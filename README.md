@@ -11,6 +11,7 @@ Minimal GPU-rendered Wayland launcher written in Rust without third-party Rust c
 - Supports core Wayland clipboard text: Ctrl+C copies the selected query text, Ctrl+X copies then removes it, and Ctrl+V inserts the current selection. `text/plain;charset=utf-8` is preferred over `text/plain`; reads are nonblocking pipes limited to 1 MiB and invalid UTF-8 is discarded. Copy and cut only run while the launcher holds a current seat input serial; the serial is cleared on keyboard focus/capability/seat loss.
 - Uses the compositor-provided XKB keymap for text input, including locale-selected XKB Compose tables for dead keys and Compose sequences (for example, `´` then `a` produces `á`). The completed character is inserted once; a held completing key then repeats its ordinary base text. If the system has no Compose table or state, Wayface reports that dead-key/Compose input is disabled and continues with ordinary XKB text input. IME composition protocols remain intentionally out of scope because Wayface targets English and Spanish input.
 - Closes when a pointer button is pressed outside the rounded panel.
+- Discovers visible non-terminal XDG desktop entries once per launcher session, filters them by the search text, renders up to sixteen tiles with system icon-theme images when available (otherwise glyph fallbacks), and launches the first matching tile with Enter or a tile click.
 
 The transparent full-output surface is intentional: a 488×548 surface cannot receive clicks outside its own bounds in Wayland. It lets the application implement reliable outside-click dismissal without global input capture.
 The layer surface uses an exclusive zone of `-1`, so the panel is centered against the full physical output and may overlap a top bar.
@@ -20,19 +21,19 @@ The layer surface uses an exclusive zone of `-1`, so the panel is centered again
 ```text
 app       Wayland lifecycle and outside-click policy
 platform  Small FFI boundary for Wayland, xkbcommon, Fontconfig, and FreeType
-render    EGL/OpenGL ES 2 surface, glyph texture cache, and drawing
+render    EGL/OpenGL ES 2 surface, glyph/icon texture caches, and drawing
 ui        Reusable rounded rectangles, text/search-input models, panel layout, and hit testing
 ```
 
 `platform::wayland` is the only module allowed to know Wayland request opcodes and C ABI details; `platform::font` similarly isolates Fontconfig and FreeType. Fontconfig resolves family names to a file and face index, avoiding hardcoded paths. The rendering backend is independent from Wayland event handling, while `ui` owns logical visual geometry and text placement. `RoundedRect` supports per-corner radii, RGBA fill, an optional border, and antialias softness; it is suitable for panels, cards, buttons, and inputs.
 
-The event loop uses `wl_display_prepare_read`/`read_events`/`cancel_read`/`dispatch_pending` plus a one-shot `timerfd`, avoiding blocking Wayland dispatch, busy polling, and threads.
+The event loop uses `wl_display_prepare_read`/`read_events`/`cancel_read`/`dispatch_pending` plus a one-shot `timerfd`, avoiding blocking Wayland dispatch and busy polling. One icon worker owns GTK icon lookup and bounded PNG/SVG decoding; it signals the owner loop with Linux `eventfd`. The owner thread alone mutates launcher state and uploads GLES textures. Its job queue holds 16 requests and its result queue holds 8 decoded icons. Full job queues retain glyph fallbacks for a later nonblocking retry; full result queues drop the decoded result, also retaining fallback and retry eligibility. Results carry a source/scale generation and are ignored after visible icon sources or output scale changes.
 
 ## Requirements
 
 - Rust toolchain
 - A Wayland session with `wlr-layer-shell` (Hyprland provides it)
-- System libraries: `wayland-client`, `wayland-egl`, `EGL`, `GLESv2`, `Fontconfig`, `FreeType`, and `xkbcommon`
+- System libraries: `wayland-client`, `wayland-egl`, `EGL`, `GLESv2`, `Fontconfig`, `FreeType`, `xkbcommon`, `gtk4`, `librsvg-2.0`, `cairo`, and `libpng`. GTK4 only resolves system icon themes; librsvg/Cairo and libpng only perform bounded local icon decoding.
 
 On Arch these are supplied by the `wayland`, `libglvnd`, and Mesa driver packages.
 

@@ -4,7 +4,10 @@
 //! `Renderer` owns every EGL and `wl_egl_window` resource it creates, and its
 //! destructor releases them before the associated `wl_surface` is destroyed.
 
+use crate::diagnostic::OnceDiagnostics;
 use crate::platform::font::{FontRasterizer, RasterizedGlyph};
+use crate::platform::icon::IconPixels;
+use crate::platform::icon_worker::IconIdentity;
 use crate::platform::wayland::{wl_display, wl_surface};
 use crate::ui::{Border, Color, FontFamily, LineMetrics, Rect, RoundedRect, Text};
 use std::collections::HashMap;
@@ -38,12 +41,18 @@ const GL_LINEAR: i32 = 0x2601;
 const GL_CLAMP_TO_EDGE: i32 = 0x812F;
 const GL_UNPACK_ALIGNMENT: u32 = 0x0CF5;
 const GL_LUMINANCE: u32 = 0x1909;
+const GL_RGBA: u32 = 0x1908;
 const GL_UNSIGNED_BYTE: u32 = 0x1401;
 const GL_TEXTURE0: u32 = 0x84C0;
 const GL_BLEND: u32 = 0x0BE2;
 const GL_SCISSOR_TEST: u32 = 0x0C11;
 const GL_ONE: u32 = 1;
 const GL_ONE_MINUS_SRC_ALPHA: u32 = 0x0303;
+const GL_NO_ERROR: u32 = 0;
+const GL_INVALID_ENUM: u32 = 0x0500;
+const GL_INVALID_VALUE: u32 = 0x0501;
+const GL_INVALID_OPERATION: u32 = 0x0502;
+const GL_OUT_OF_MEMORY: u32 = 0x0505;
 
 type EglDisplay = *mut c_void;
 type EglConfig = *mut c_void;
@@ -137,6 +146,7 @@ unsafe extern "C" {
     fn glDrawArrays(mode: u32, first: i32, count: i32);
     fn glGenTextures(count: i32, textures: *mut u32);
     fn glDeleteTextures(count: i32, textures: *const u32);
+    fn glGetError() -> u32;
     fn glBindTexture(target: u32, texture: u32);
     fn glTexParameteri(target: u32, name: u32, value: i32);
     fn glPixelStorei(name: u32, value: i32);
@@ -170,6 +180,25 @@ struct GlyphTexture {
     advance_x: i32,
 }
 
+#[derive(Debug, Clone, PartialEq, Eq, Hash)]
+struct IconTextureKey {
+    identity: IconIdentity,
+}
+
+struct IconTexture {
+    texture: u32,
+}
+
+/// A physical application icon and its glyph fallback.
+pub struct RenderIcon<'a> {
+    pub desktop_entry: &'a str,
+    pub icon_name: Option<&'a str>,
+    pub identity: Option<&'a IconIdentity>,
+    pub pixels: Option<&'a IconPixels>,
+    pub bounds: Rect,
+    pub fallback: Text<'a>,
+}
+
 pub struct Renderer {
     display: EglDisplay,
     context: EglContext,
@@ -180,14 +209,18 @@ pub struct Renderer {
     height: i32,
     rounded_rect_program: u32,
     text_program: u32,
+    image_program: u32,
     fonts: Option<FontRasterizer>,
     glyphs: HashMap<GlyphKey, GlyphTexture>,
+    icons: HashMap<IconTextureKey, Option<IconTexture>>,
+    icon_diagnostics: OnceDiagnostics,
 }
 
 /// Ordered render layers for one physical buffer.
 pub struct RenderScene<'a> {
     pub shapes: &'a [RoundedRect],
     pub text: &'a [Text<'a>],
+    pub icons: &'a [RenderIcon<'a>],
     /// Physical buffer bounds for editable text and its affordances.
     pub editor_clip: Option<Rect>,
     pub underlays: &'a [RoundedRect],
@@ -263,8 +296,11 @@ impl Renderer {
             height: 0,
             rounded_rect_program: 0,
             text_program: 0,
+            image_program: 0,
             fonts: None,
             glyphs: HashMap::new(),
+            icons: HashMap::new(),
+            icon_diagnostics: OnceDiagnostics::default(),
         })
     }
 
@@ -318,6 +354,16 @@ impl Renderer {
             }
             for text_run in scene.text {
                 self.draw_text(width, height, *text_run)?;
+            }
+            for icon in scene.icons {
+                match self.draw_icon(width, height, icon) {
+                    Ok(true) => {}
+                    Ok(false) => self.draw_text(width, height, icon.fallback)?,
+                    Err(error) => {
+                        self.report_icon_failure(icon, &error);
+                        self.draw_text(width, height, icon.fallback)?;
+                    }
+                }
             }
             if let Some(clip) = scene.editor_clip {
                 set_scissor(clip, width, height);
@@ -602,6 +648,136 @@ impl Renderer {
         }
         Ok(())
     }
+
+    unsafe fn draw_icon(
+        &mut self,
+        surface_width: i32,
+        surface_height: i32,
+        icon: &RenderIcon<'_>,
+    ) -> Result<bool, String> {
+        if !icon_is_ready(icon) {
+            return Ok(false);
+        }
+        let Some(identity) = icon.identity else {
+            return Ok(false);
+        };
+        let Some(pixels) = icon.pixels else {
+            return Ok(false);
+        };
+        let width = icon.bounds.width.round() as i32;
+        let height = icon.bounds.height.round() as i32;
+        if width <= 0 || height <= 0 {
+            return Err("icon bounds are not positive".into());
+        }
+        let key = IconTextureKey {
+            identity: identity.clone(),
+        };
+        if !self.icons.contains_key(&key) {
+            if self.icons.len() >= 64 {
+                for texture in self.icons.values().flatten() {
+                    if texture.texture != 0 {
+                        // SAFETY: the EGL context is current for this render call and owns these textures.
+                        unsafe { glDeleteTextures(1, &texture.texture) };
+                    }
+                }
+                self.icons.clear();
+            }
+            match unsafe { upload_icon_texture(pixels) } {
+                Ok(texture) => {
+                    self.icons.insert(key.clone(), Some(texture));
+                }
+                Err(error) => {
+                    self.icons.insert(key.clone(), None);
+                    return Err(error);
+                }
+            }
+        }
+        let Some(texture) = self.icons.get(&key).and_then(Option::as_ref) else {
+            return Ok(false);
+        };
+        if self.image_program == 0 {
+            self.image_program = unsafe { create_image_program() }
+                .map_err(|error| format!("image program failure: {error}"))?;
+        }
+        let program = self.image_program;
+        unsafe { glUseProgram(program) };
+        let position = unsafe { glGetAttribLocation(program, c"a_position".as_ptr()) };
+        let texcoord = unsafe { glGetAttribLocation(program, c"a_texcoord".as_ptr()) };
+        let surface_size = unsafe { glGetUniformLocation(program, c"u_surface_size".as_ptr()) };
+        let image = unsafe { glGetUniformLocation(program, c"u_image".as_ptr()) };
+        if position < 0 || texcoord < 0 || surface_size < 0 || image < 0 {
+            return Err(
+                "image draw failure: shader is missing an expected attribute or uniform".into(),
+            );
+        }
+        let x = icon.bounds.x;
+        let y = icon.bounds.y;
+        let width = icon.bounds.width;
+        let height = icon.bounds.height;
+        let positions = [
+            x,
+            y,
+            x + width,
+            y,
+            x,
+            y + height,
+            x,
+            y + height,
+            x + width,
+            y,
+            x + width,
+            y + height,
+        ];
+        let texcoords = [
+            0.0_f32, 0.0, 1.0, 0.0, 0.0, 1.0, 0.0, 1.0, 1.0, 0.0, 1.0, 1.0,
+        ];
+        unsafe {
+            clear_gl_errors();
+            glUniform2f(surface_size, surface_width as f32, surface_height as f32);
+            glUniform1i(image, 0);
+            glActiveTexture(GL_TEXTURE0);
+            glBindTexture(GL_TEXTURE_2D, texture.texture);
+            glVertexAttribPointer(
+                position as u32,
+                2,
+                GL_FLOAT,
+                0,
+                0,
+                positions.as_ptr().cast(),
+            );
+            glVertexAttribPointer(
+                texcoord as u32,
+                2,
+                GL_FLOAT,
+                0,
+                0,
+                texcoords.as_ptr().cast(),
+            );
+            glEnableVertexAttribArray(position as u32);
+            glEnableVertexAttribArray(texcoord as u32);
+            glDrawArrays(GL_TRIANGLES, 0, 6);
+            glDisableVertexAttribArray(position as u32);
+            glDisableVertexAttribArray(texcoord as u32);
+        }
+        unsafe { icon_gl_error("image draw")? };
+        Ok(true)
+    }
+
+    fn report_icon_failure(&mut self, icon: &RenderIcon<'_>, error: &str) {
+        let diagnostic = format!(
+            "icon fallback desktop_entry={:?} icon={:?} generation={:?} failure={error}",
+            icon.desktop_entry,
+            icon.icon_name,
+            icon.identity.map(|identity| identity.generation)
+        );
+        if self.icon_diagnostics.should_emit(diagnostic.clone()) {
+            eprintln!("wayface: {diagnostic}");
+        }
+    }
+}
+
+fn icon_is_ready(icon: &RenderIcon<'_>) -> bool {
+    icon.identity.is_some() && icon.pixels.is_some()
 }
 
 unsafe fn set_scissor(clip: Rect, surface_width: i32, surface_height: i32) {
@@ -737,6 +913,43 @@ void main() {
     Ok(program)
 }
 
+unsafe fn create_image_program() -> Result<u32, String> {
+    const VERTEX: &[u8] = br#"attribute vec2 a_position;
+attribute vec2 a_texcoord;
+uniform vec2 u_surface_size;
+varying vec2 v_texcoord;
+
+void main() {
+    v_texcoord = a_texcoord;
+    vec2 ndc = (a_position / u_surface_size) * 2.0 - 1.0;
+    gl_Position = vec4(ndc.x, -ndc.y, 0.0, 1.0);
+}"#;
+    const FRAGMENT: &[u8] = br#"precision mediump float;
+uniform sampler2D u_image;
+varying vec2 v_texcoord;
+
+void main() {
+    gl_FragColor = texture2D(u_image, v_texcoord);
+}"#;
+    let vertex = unsafe { compile_shader(GL_VERTEX_SHADER, VERTEX)? };
+    let fragment = unsafe { compile_shader(GL_FRAGMENT_SHADER, FRAGMENT)? };
+    let program = unsafe { glCreateProgram() };
+    unsafe {
+        glAttachShader(program, vertex);
+        glAttachShader(program, fragment);
+        glLinkProgram(program);
+        glDeleteShader(vertex);
+        glDeleteShader(fragment);
+    }
+    let mut linked = 0;
+    unsafe { glGetProgramiv(program, GL_LINK_STATUS, &mut linked) };
+    if linked == 0 {
+        unsafe { glDeleteProgram(program) };
+        return Err("could not link image shader program".into());
+    }
+    Ok(program)
+}
+
 unsafe fn upload_glyph_texture(glyph: RasterizedGlyph) -> Result<GlyphTexture, String> {
     if glyph.width == 0 || glyph.height == 0 {
         return Ok(GlyphTexture {
@@ -793,6 +1006,82 @@ unsafe fn upload_glyph_texture(glyph: RasterizedGlyph) -> Result<GlyphTexture, S
     })
 }
 
+unsafe fn upload_icon_texture(icon: &IconPixels) -> Result<IconTexture, String> {
+    if icon.width <= 0 || icon.height <= 0 {
+        return Err("decoded icon has invalid dimensions".into());
+    }
+    let expected_size = usize::try_from(icon.width)
+        .ok()
+        .and_then(|width| {
+            usize::try_from(icon.height)
+                .ok()
+                .and_then(|height| width.checked_mul(height))
+        })
+        .and_then(|pixels| pixels.checked_mul(4))
+        .ok_or("icon texture size overflows")?;
+    if icon.pixels.len() != expected_size {
+        return Err("decoded icon data has an unexpected size".into());
+    }
+    let mut texture = 0;
+    unsafe {
+        clear_gl_errors();
+        glGenTextures(1, &mut texture);
+        glBindTexture(GL_TEXTURE_2D, texture);
+        glPixelStorei(GL_UNPACK_ALIGNMENT, 1);
+        glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MIN_FILTER, GL_LINEAR);
+        glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MAG_FILTER, GL_LINEAR);
+        glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_WRAP_S, GL_CLAMP_TO_EDGE);
+        glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_WRAP_T, GL_CLAMP_TO_EDGE);
+        glTexImage2D(
+            GL_TEXTURE_2D,
+            0,
+            GL_RGBA as i32,
+            icon.width,
+            icon.height,
+            0,
+            GL_RGBA,
+            GL_UNSIGNED_BYTE,
+            icon.pixels.as_ptr().cast(),
+        );
+    }
+    if let Err(error) = unsafe { icon_gl_error("texture upload") } {
+        if texture != 0 {
+            // SAFETY: The EGL context is current and owns the texture allocated above.
+            unsafe { glDeleteTextures(1, &texture) };
+        }
+        return Err(error);
+    }
+    if texture == 0 {
+        return Err("texture upload failure: OpenGL ES did not create an icon texture".into());
+    }
+    Ok(IconTexture { texture })
+}
+
+unsafe fn clear_gl_errors() {
+    while unsafe { glGetError() } != GL_NO_ERROR {}
+}
+
+unsafe fn icon_gl_error(stage: &str) -> Result<(), String> {
+    let error = unsafe { glGetError() };
+    if error == GL_NO_ERROR {
+        return Ok(());
+    }
+    Err(format!(
+        "{stage} failure: {} (0x{error:04x})",
+        gl_error_name(error)
+    ))
+}
+
+fn gl_error_name(error: u32) -> &'static str {
+    match error {
+        GL_INVALID_ENUM => "GL_INVALID_ENUM",
+        GL_INVALID_VALUE => "GL_INVALID_VALUE",
+        GL_INVALID_OPERATION => "GL_INVALID_OPERATION",
+        GL_OUT_OF_MEMORY => "GL_OUT_OF_MEMORY",
+        _ => "GL_UNKNOWN_ERROR",
+    }
+}
+
 unsafe fn compile_shader(shader_type: u32, source: &[u8]) -> Result<u32, String> {
     let shader = unsafe { glCreateShader(shader_type) };
     let source_ptr = source.as_ptr().cast();
@@ -821,9 +1110,18 @@ impl Drop for Renderer {
                 eglMakeCurrent(self.display, self.surface, self.surface, self.context);
                 glDeleteProgram(self.text_program);
             }
+            if self.image_program != 0 {
+                eglMakeCurrent(self.display, self.surface, self.surface, self.context);
+                glDeleteProgram(self.image_program);
+            }
             for glyph in self.glyphs.values() {
                 if glyph.texture != 0 {
                     glDeleteTextures(1, &glyph.texture);
+                }
+            }
+            for icon in self.icons.values().flatten() {
+                if icon.texture != 0 {
+                    glDeleteTextures(1, &icon.texture);
                 }
             }
             if !self.surface.is_null() {
@@ -839,5 +1137,55 @@ impl Drop for Renderer {
                 eglTerminate(self.display);
             }
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn identity() -> IconIdentity {
+        IconIdentity {
+            desktop_entry: "org.example.App.desktop".into(),
+            icon_name: "example".into(),
+            width: 48,
+            height: 48,
+            generation: 1,
+        }
+    }
+
+    fn fallback() -> Text<'static> {
+        Text::new(
+            "?",
+            FontFamily::SystemUi,
+            (0.0, 0.0),
+            12.0,
+            Color::TRANSPARENT,
+        )
+    }
+
+    #[test]
+    fn scene_icons_keep_the_glyph_fallback_until_pixels_are_ready() {
+        let identity = identity();
+        let pending = RenderIcon {
+            desktop_entry: "org.example.App.desktop",
+            icon_name: Some("example"),
+            identity: Some(&identity),
+            pixels: None,
+            bounds: Rect::new(0.0, 0.0, 48.0, 48.0),
+            fallback: fallback(),
+        };
+        let pixels = IconPixels {
+            width: 48,
+            height: 48,
+            pixels: vec![0; 48 * 48 * 4],
+        };
+        let ready = RenderIcon {
+            pixels: Some(&pixels),
+            ..pending
+        };
+
+        assert!(!icon_is_ready(&pending));
+        assert!(icon_is_ready(&ready));
     }
 }

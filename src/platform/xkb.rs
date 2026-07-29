@@ -27,9 +27,12 @@ const XKB_KEY_BACKSPACE: u32 = 0xff08;
 const XKB_KEY_DELETE: u32 = 0xffff;
 const XKB_KEY_LEFT: u32 = 0xff51;
 const XKB_KEY_RIGHT: u32 = 0xff53;
+const XKB_KEY_UP: u32 = 0xff52;
+const XKB_KEY_DOWN: u32 = 0xff54;
 const XKB_KEY_HOME: u32 = 0xff50;
 const XKB_KEY_END: u32 = 0xff57;
 const XKB_KEY_ESCAPE: u32 = 0xff1b;
+const XKB_KEY_RETURN: u32 = 0xff0d;
 const XKB_KEY_A: u32 = 0x0061;
 const XKB_KEY_A_UPPER: u32 = 0x0041;
 const XKB_KEY_C: u32 = 0x0063;
@@ -137,12 +140,15 @@ pub enum KeyAction {
     Delete { by_word: bool },
     Left { extend: bool, by_word: bool },
     Right { extend: bool, by_word: bool },
+    Up,
+    Down,
     Home { extend: bool },
     End { extend: bool },
     SelectAll,
     Copy,
     Cut,
     Paste,
+    Activate,
     Dismiss,
 }
 
@@ -425,8 +431,11 @@ impl Keyboard {
                 extend: shift,
                 by_word: control,
             }),
+            XKB_KEY_UP => Some(KeyAction::Up),
+            XKB_KEY_DOWN => Some(KeyAction::Down),
             XKB_KEY_HOME => Some(KeyAction::Home { extend: shift }),
             XKB_KEY_END => Some(KeyAction::End { extend: shift }),
+            XKB_KEY_RETURN => Some(KeyAction::Activate),
             XKB_KEY_A | XKB_KEY_A_UPPER if control => Some(KeyAction::SelectAll),
             XKB_KEY_C | XKB_KEY_C_UPPER if control => Some(KeyAction::Copy),
             XKB_KEY_X | XKB_KEY_X_UPPER if control => Some(KeyAction::Cut),

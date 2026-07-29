@@ -1,15 +1,20 @@
 //! Application orchestration: Wayland lifecycle, input policy, and render pacing.
 
+use crate::diagnostic::OnceDiagnostics;
 use crate::input_timing::InputTiming;
+use crate::platform::apps::{AppEntry, discover as discover_apps, launch as launch_app};
 use crate::platform::clipboard::{ClipboardRead, ClipboardWrite, ReadProgress};
+use crate::platform::icon::IconPixels;
+use crate::platform::icon_worker::{IconIdentity, IconWorker, result_is_current};
 use crate::platform::timer::{POLLERR, POLLHUP, POLLIN, POLLNVAL, POLLOUT, PollFd, TimerFd, poll};
 use crate::platform::wayland::*;
 use crate::platform::xkb::{KeyAction, KeyInput, KeyRepeat, Keyboard};
-use crate::render::{RenderScene, Renderer};
+use crate::render::{RenderIcon, RenderScene, Renderer};
 use crate::ui::{
-    CornerRadii, EditAction, FontFamily, LineMetrics, Panel, Rect, RoundedRect, SearchInput,
-    SearchQuery, Text, nearest_text_boundary, theme,
+    AppGrid, CornerRadii, EditAction, FontFamily, LineMetrics, Panel, Rect, RoundedRect,
+    SearchInput, SearchQuery, Text, nearest_text_boundary, theme,
 };
+use std::collections::{HashMap, HashSet};
 use std::ffi::{CStr, c_char, c_void};
 use std::os::fd::{AsRawFd, FromRawFd, OwnedFd};
 use std::ptr;
@@ -26,6 +31,7 @@ const MAX_RETIRED_CLIPBOARD_SOURCES: usize = 8;
 const MAX_CLIPBOARD_WRITES: usize = 8;
 const DOUBLE_CLICK_INTERVAL_MILLIS: u32 = 400;
 const DOUBLE_CLICK_DISTANCE: i32 = 4;
+const WL_POINTER_AXIS_VERTICAL_SCROLL: u32 = 0;
 
 struct ClipboardOffer {
     proxy: *mut wl_data_offer,
@@ -140,6 +146,34 @@ fn is_double_click(previous: Option<PointerClick>, time_millis: u32, x: i32, y: 
         && y.saturating_sub(previous.y).unsigned_abs() <= DOUBLE_CLICK_DISTANCE as u32
 }
 
+#[derive(Clone, Copy)]
+enum GridDirection {
+    Left,
+    Right,
+    Up,
+    Down,
+}
+
+fn move_grid_selection(
+    selected: usize,
+    count: usize,
+    columns: usize,
+    direction: GridDirection,
+) -> Option<usize> {
+    if selected >= count || columns == 0 {
+        return None;
+    }
+    match direction {
+        GridDirection::Left if !selected.is_multiple_of(columns) => Some(selected - 1),
+        GridDirection::Right if selected % columns + 1 < columns && selected + 1 < count => {
+            Some(selected + 1)
+        }
+        GridDirection::Up if selected >= columns => Some(selected - columns),
+        GridDirection::Down if selected + columns < count => Some(selected + columns),
+        _ => None,
+    }
+}
+
 impl PointerDrag {
     fn begin(&mut self) {
         self.active = true;
@@ -223,6 +257,15 @@ pub struct App {
     renderer: Option<Renderer>,
     panel: Panel,
     query: SearchQuery,
+    apps: Vec<AppEntry>,
+    selected_app: usize,
+    app_scroll_rows: usize,
+    icon_diagnostics: OnceDiagnostics,
+    icon_worker: Option<IconWorker>,
+    icon_generation: u64,
+    visible_icon_sources: HashSet<IconIdentity>,
+    icon_pixels: HashMap<IconIdentity, IconPixels>,
+    icon_failures: HashSet<IconIdentity>,
     width: i32,
     height: i32,
     pointer_x: i32,
@@ -269,6 +312,8 @@ impl App {
                         .into(),
                 );
             }
+            app.apps = discover_apps();
+            app.icon_worker = Some(IconWorker::new()?);
 
             app.surface = compositor_create_surface(app.compositor);
             app.layer =
@@ -295,6 +340,7 @@ impl App {
             surface_commit(app.surface);
             app.event_loop();
         }
+        app.shutdown_icon_worker();
         app.failure.take().map_or(Ok(()), Err)
     }
 
@@ -345,6 +391,15 @@ impl App {
             renderer: None,
             panel: Panel::launcher(),
             query: SearchQuery::default(),
+            apps: Vec::new(),
+            selected_app: 0,
+            app_scroll_rows: 0,
+            icon_diagnostics: OnceDiagnostics::default(),
+            icon_worker: None,
+            icon_generation: 0,
+            visible_icon_sources: HashSet::new(),
+            icon_pixels: HashMap::new(),
+            icon_failures: HashSet::new(),
             width: 0,
             height: 0,
             pointer_x: -1,
@@ -530,6 +585,93 @@ impl App {
         }
     }
 
+    fn update_visible_icon_sources(&mut self, mut sources: HashSet<IconIdentity>) {
+        if sources == self.visible_icon_sources {
+            return;
+        }
+        self.icon_generation = self.icon_generation.saturating_add(1);
+        self.visible_icon_sources = sources
+            .drain()
+            .map(|mut source| {
+                source.generation = self.icon_generation;
+                source
+            })
+            .collect();
+        self.icon_pixels.clear();
+        self.icon_failures.clear();
+    }
+
+    fn submit_visible_icon_jobs(&self) {
+        let Some(worker) = &self.icon_worker else {
+            return;
+        };
+        for identity in &self.visible_icon_sources {
+            if !self.icon_pixels.contains_key(identity) && !self.icon_failures.contains(identity) {
+                let _ = worker.submit(identity.clone());
+            }
+        }
+    }
+
+    fn drain_icon_results(&mut self) {
+        let Some(worker) = &self.icon_worker else {
+            return;
+        };
+        let results = worker.drain();
+        let mut changed = false;
+        for result in results {
+            if !result_is_current(
+                &result.identity,
+                self.icon_generation,
+                &self.visible_icon_sources,
+            ) {
+                continue;
+            }
+            match result.pixels {
+                Ok(pixels) => {
+                    let diagnostic = format!(
+                        "icon worker ready desktop_entry={:?} icon={:?} path={}",
+                        result.identity.desktop_entry,
+                        result.identity.icon_name,
+                        result
+                            .path
+                            .as_ref()
+                            .map_or_else(|| "<missing>".into(), |path| path.display().to_string())
+                    );
+                    if self.icon_diagnostics.should_emit(diagnostic.clone()) {
+                        eprintln!("wayface: {diagnostic}");
+                    }
+                    self.icon_pixels.insert(result.identity, pixels);
+                    changed = true;
+                }
+                Err(error) => {
+                    let diagnostic = format!(
+                        "icon worker fallback desktop_entry={:?} icon={:?} path={} failure={error}",
+                        result.identity.desktop_entry,
+                        result.identity.icon_name,
+                        result
+                            .path
+                            .as_ref()
+                            .map_or_else(|| "<missing>".into(), |path| path.display().to_string())
+                    );
+                    if self.icon_diagnostics.should_emit(diagnostic.clone()) {
+                        eprintln!("wayface: {diagnostic}");
+                    }
+                    self.icon_failures.insert(result.identity);
+                    changed = true;
+                }
+            }
+        }
+        if changed {
+            self.mark_dirty();
+        }
+    }
+
+    fn shutdown_icon_worker(&mut self) {
+        if let Some(mut worker) = self.icon_worker.take() {
+            worker.shutdown();
+        }
+    }
+
     unsafe fn event_loop(&mut self) {
         while self.running {
             loop {
@@ -584,6 +726,15 @@ impl App {
                     revents: 0,
                 },
             ];
+            let icon_worker_index = self.icon_worker.as_ref().map(|worker| {
+                let index = fds.len();
+                fds.push(PollFd {
+                    fd: worker.fd(),
+                    events: POLLIN,
+                    revents: 0,
+                });
+                index
+            });
             let clipboard_read_index = clipboard_read_fd.map(|fd| {
                 let index = fds.len();
                 fds.push(PollFd {
@@ -653,6 +804,16 @@ impl App {
                 }
                 if effects.caret_visibility_changed {
                     self.mark_dirty();
+                }
+            }
+            if self.running
+                && let Some(index) = icon_worker_index
+                && fds[index].revents & (POLLIN | POLLERR | POLLHUP | POLLNVAL) != 0
+            {
+                if fds[index].revents & (POLLERR | POLLHUP | POLLNVAL) != 0 {
+                    self.fail("icon worker eventfd became unavailable");
+                } else {
+                    self.drain_icon_results();
                 }
             }
             if self.running
@@ -753,22 +914,84 @@ impl App {
         self.frame_ready = false;
         let logical_panel = self.panel.rounded_rect(self.width, self.height);
         let logical_search_input = self.panel.search_input(self.width, self.height);
-        let physical_shapes = [
+        let logical_grid = self.app_grid();
+        let apps = self.visible_apps();
+        let rendered_apps: Vec<_> = logical_grid
+            .visible_range(apps.len())
+            .map(|index| {
+                (
+                    index,
+                    apps[index].id.clone(),
+                    apps[index].name.clone(),
+                    apps[index].icon.clone(),
+                    logical_grid.tile(index, index == self.selected_app),
+                )
+            })
+            .collect();
+        let mut physical_shapes = vec![
             logical_panel.scaled(self.buffer_scale as f32),
             logical_search_input
                 .rounded_rect()
                 .scaled(self.buffer_scale as f32),
         ];
-        let query_text = self.query.text();
-        let query_cursor = self.query.cursor();
-        let query_selection = self.query.selection();
-        let display = logical_search_input.display(query_text, query_cursor);
+        physical_shapes.extend(
+            rendered_apps
+                .iter()
+                .map(|(_, _, _, _, tile)| tile.scaled(self.buffer_scale as f32)),
+        );
         let buffer_scale = self.buffer_scale;
+        let scale = buffer_scale as f32;
+        let physical_icon_size = 48.0 * scale;
+        let icon_dimension = physical_icon_size.round() as u32;
+        let icon_sources: HashSet<_> = rendered_apps
+            .iter()
+            .filter_map(|(_, desktop_entry, _, icon_name, _)| {
+                icon_name.as_ref().map(|icon_name| IconIdentity {
+                    desktop_entry: desktop_entry.clone(),
+                    icon_name: icon_name.clone(),
+                    width: icon_dimension,
+                    height: icon_dimension,
+                    generation: self.icon_generation,
+                })
+            })
+            .collect();
+        self.update_visible_icon_sources(icon_sources);
+        self.submit_visible_icon_jobs();
+        let physical_icons: Vec<_> = rendered_apps
+            .iter()
+            .map(|(index, desktop_entry, _, icon_name, _)| {
+                let cell = logical_grid.cell(*index);
+                let bounds = Rect::new(
+                    (cell.x + (cell.width - 48.0) * 0.5) * scale,
+                    (cell.y + 12.0) * scale,
+                    physical_icon_size,
+                    physical_icon_size,
+                );
+                let identity = icon_name.as_ref().and_then(|icon_name| {
+                    self.visible_icon_sources.iter().find(|identity| {
+                        identity.desktop_entry == *desktop_entry && identity.icon_name == *icon_name
+                    })
+                });
+                RenderIcon {
+                    desktop_entry,
+                    icon_name: icon_name.as_deref(),
+                    identity,
+                    pixels: identity.and_then(|identity| self.icon_pixels.get(identity)),
+                    bounds,
+                    fallback: Text::new(
+                        "\u{f1b2}",
+                        FontFamily::SymbolsNerd,
+                        (bounds.x + 13.0 * scale, bounds.y + 39.0 * scale),
+                        28.0 * scale,
+                        theme::INPUT_TEXT,
+                    ),
+                }
+            })
+            .collect();
         let Some(renderer) = self.renderer.as_mut() else {
             self.fail("the renderer could not be initialized");
             return;
         };
-        let scale = buffer_scale as f32;
         let physical_text_size = theme::INPUT_TEXT_SIZE * scale;
         let pixel_size = physical_text_size.round().max(1.0) as u32;
         let line_metrics = match renderer.line_metrics(FontFamily::SystemUi, pixel_size) {
@@ -791,7 +1014,7 @@ impl App {
             physical_text_size,
             theme::INPUT_TEXT,
         );
-        let physical_text = vec![Text::new(
+        let mut physical_text = vec![Text::new(
             "\u{f002}",
             FontFamily::SymbolsNerd,
             (
@@ -801,6 +1024,20 @@ impl App {
             theme::INPUT_ICON_SIZE * scale,
             theme::INPUT_BORDER,
         )];
+        for (index, _, name, _, _) in &rendered_apps {
+            let cell = logical_grid.cell(*index);
+            physical_text.push(Text::new(
+                name,
+                FontFamily::SystemUi,
+                ((cell.x + 10.0) * scale, (cell.y + 78.0) * scale),
+                13.0 * scale,
+                theme::INPUT_TEXT,
+            ));
+        }
+        let query_text = self.query.text();
+        let query_cursor = self.query.cursor();
+        let query_selection = self.query.selection();
+        let display = logical_search_input.display(query_text, query_cursor);
         let (underlays, mut caret, scroll) = match Self::editor_overlays(
             display.text,
             display.cursor,
@@ -846,6 +1083,7 @@ impl App {
                 RenderScene {
                     shapes: &physical_shapes,
                     text: &physical_text,
+                    icons: &physical_icons,
                     editor_clip: Some(physical_viewport.clip_bounds),
                     underlays: &underlays,
                     clipped_text: &clipped_text,
@@ -928,8 +1166,26 @@ impl App {
             && reset_caret
             && self.input_timing.reset_after_editor_input(self.now());
         let changed = match input {
-            KeyInput::Text(text) | KeyInput::ComposedText(text) => self.query.insert(&text),
-            KeyInput::Action(action) => self.apply_key_action(action),
+            KeyInput::Text(text) | KeyInput::ComposedText(text) => {
+                let changed = self.query.insert(&text);
+                if changed {
+                    self.selected_app = 0;
+                    self.app_scroll_rows = 0;
+                }
+                changed
+            }
+            KeyInput::Action(action) => {
+                let changed = self.apply_key_action(action);
+                if matches!(
+                    action,
+                    KeyAction::Backspace { .. } | KeyAction::Delete { .. }
+                ) && changed
+                {
+                    self.selected_app = 0;
+                    self.app_scroll_rows = 0;
+                }
+                changed
+            }
         };
         if changed || caret_became_visible {
             self.mark_dirty();
@@ -947,11 +1203,23 @@ impl App {
             KeyAction::Backspace { by_word } => self.query.apply(EditAction::Backspace { by_word }),
             KeyAction::Delete { by_word } => self.query.apply(EditAction::Delete { by_word }),
             KeyAction::Left { extend, by_word } => {
-                self.query.apply(EditAction::MoveLeft { extend, by_word })
+                let changed = self.query.apply(EditAction::MoveLeft { extend, by_word });
+                if changed {
+                    changed
+                } else {
+                    self.move_selected_app(GridDirection::Left)
+                }
             }
             KeyAction::Right { extend, by_word } => {
-                self.query.apply(EditAction::MoveRight { extend, by_word })
+                let changed = self.query.apply(EditAction::MoveRight { extend, by_word });
+                if changed {
+                    changed
+                } else {
+                    self.move_selected_app(GridDirection::Right)
+                }
             }
+            KeyAction::Up => self.move_selected_app(GridDirection::Up),
+            KeyAction::Down => self.move_selected_app(GridDirection::Down),
             KeyAction::Home { extend } => self.query.apply(EditAction::Home { extend }),
             KeyAction::End { extend } => self.query.apply(EditAction::End { extend }),
             KeyAction::SelectAll => self.query.apply(EditAction::SelectAll),
@@ -959,11 +1227,85 @@ impl App {
                 self.copy_selection(false);
                 false
             }
-            KeyAction::Cut => self.copy_selection(true),
+            KeyAction::Cut => {
+                let changed = self.copy_selection(true);
+                if changed {
+                    self.selected_app = 0;
+                    self.app_scroll_rows = 0;
+                }
+                changed
+            }
             KeyAction::Paste => {
                 self.begin_paste();
                 false
             }
+            KeyAction::Activate => self.launch_selected_app(),
+        }
+    }
+
+    fn visible_apps(&self) -> Vec<&AppEntry> {
+        self.apps
+            .iter()
+            .filter(|app| app.matches(self.query.text()))
+            .collect()
+    }
+
+    fn launch_selected_app(&mut self) -> bool {
+        let apps = self.visible_apps();
+        let Some(app) = apps.get(self.selected_app).copied() else {
+            return false;
+        };
+        match launch_app(app) {
+            Ok(()) => {
+                self.running = false;
+                self.input_timing.stop_repeat();
+                true
+            }
+            Err(error) => {
+                eprintln!("wayface: {error}");
+                false
+            }
+        }
+    }
+
+    fn move_selected_app(&mut self, direction: GridDirection) -> bool {
+        let count = self.visible_apps().len();
+        let Some(selected) =
+            move_grid_selection(self.selected_app, count, self.app_grid().columns, direction)
+        else {
+            return false;
+        };
+        self.selected_app = selected;
+        self.reveal_selected_app(count);
+        true
+    }
+
+    fn scroll_app_grid(&mut self, rows: i32) -> bool {
+        let count = self.visible_apps().len();
+        let grid = self.app_grid();
+        let next = self
+            .app_scroll_rows
+            .saturating_add_signed(rows as isize)
+            .min(grid.max_scroll_rows(count));
+        if next == self.app_scroll_rows {
+            return false;
+        }
+        self.app_scroll_rows = next;
+        true
+    }
+
+    fn reveal_selected_app(&mut self, count: usize) {
+        let grid = self.app_grid();
+        let selected_row = self.selected_app / grid.columns;
+        let visible_rows = grid.visible_rows();
+        let max_scroll = grid.max_scroll_rows(count);
+        if selected_row < self.app_scroll_rows {
+            self.app_scroll_rows = selected_row;
+        } else if selected_row >= self.app_scroll_rows.saturating_add(visible_rows) {
+            self.app_scroll_rows = selected_row
+                .saturating_add(1)
+                .saturating_sub(visible_rows)
+                .min(max_scroll);
         }
     }
 
@@ -1109,6 +1451,14 @@ impl App {
             return;
         }
         if target == PointerPressTarget::Ignore {
+            let count = self.visible_apps().len();
+            if let Some(index) =
+                self.app_grid()
+                    .hit(self.pointer_x as f32, self.pointer_y as f32, count)
+            {
+                self.selected_app = index;
+                self.launch_selected_app();
+            }
             self.previous_pointer_click = None;
             return;
         }
@@ -1137,6 +1487,21 @@ impl App {
         };
         if changed || caret_became_visible {
             self.mark_dirty();
+        }
+    }
+
+    fn app_grid(&self) -> AppGrid {
+        let panel = self.panel.rounded_rect(self.width, self.height);
+        let input = self.panel.search_input(self.width, self.height);
+        AppGrid {
+            bounds: Rect::new(
+                panel.bounds.x + theme::INPUT_HORIZONTAL_INSET,
+                input.bounds.y + input.bounds.height + 12.0,
+                panel.bounds.width - theme::INPUT_HORIZONTAL_INSET * 2.0,
+                panel.bounds.height - theme::INPUT_HEIGHT - theme::INPUT_TOP_INSET - 40.0,
+            ),
+            columns: 4,
+            scroll_rows: self.app_scroll_rows,
         }
     }
 
@@ -1600,7 +1965,19 @@ unsafe extern "C" fn pointer_axis(_: *mut c_void, _: *mut wl_pointer, _: u32, _:
 unsafe extern "C" fn pointer_frame(_: *mut c_void, _: *mut wl_pointer) {}
 unsafe extern "C" fn pointer_axis_source(_: *mut c_void, _: *mut wl_pointer, _: u32) {}
 unsafe extern "C" fn pointer_axis_stop(_: *mut c_void, _: *mut wl_pointer, _: u32, _: u32) {}
-unsafe extern "C" fn pointer_axis_discrete(_: *mut c_void, _: *mut wl_pointer, _: u32, _: i32) {}
+unsafe extern "C" fn pointer_axis_discrete(
+    data: *mut c_void,
+    _: *mut wl_pointer,
+    axis: u32,
+    discrete: i32,
+) {
+    if axis == WL_POINTER_AXIS_VERTICAL_SCROLL
+        && let Some(app) = unsafe { app_from_data(data) }
+        && app.scroll_app_grid(discrete)
+    {
+        app.mark_dirty();
+    }
+}
 
 unsafe extern "C" fn keyboard_keymap(
     data: *mut c_void,
@@ -1937,15 +2314,18 @@ static DATA_SOURCE_LISTENER: DataSourceListener = DataSourceListener {
 #[cfg(test)]
 mod tests {
     use super::{
-        App, ClipboardOffer, ClipboardSource, KeyboardCapabilityTransition, MAX_CLIPBOARD_WRITES,
-        Output, PointerClick, PointerDrag, PointerPressTarget, SelectionSerial,
-        WL_KEYBOARD_KEY_STATE_PRESSED, is_double_click, keyboard_capability_transition,
-        keyboard_key, pointer_enter, pointer_leave, pointer_press_target,
-        pointer_text_boundary_for, preferred_clipboard_mime,
+        App, ClipboardOffer, ClipboardSource, GridDirection, KeyboardCapabilityTransition,
+        MAX_CLIPBOARD_WRITES, Output, PointerClick, PointerDrag, PointerPressTarget,
+        SelectionSerial, WL_KEYBOARD_KEY_STATE_PRESSED, is_double_click,
+        keyboard_capability_transition, keyboard_key, move_grid_selection, pointer_enter,
+        pointer_leave, pointer_press_target, pointer_text_boundary_for, preferred_clipboard_mime,
     };
     use crate::platform::clipboard::{ClipboardRead, ClipboardWrite};
+    use crate::platform::icon::IconPixels;
+    use crate::platform::icon_worker::IconIdentity;
     use crate::platform::xkb::{KeyAction, KeyInput, KeyRepeat};
     use crate::ui::{LineMetrics, Rect, SearchInput};
+    use std::collections::HashSet;
     use std::ptr;
     use std::time::Duration;
 
@@ -2162,6 +2542,45 @@ mod tests {
     }
 
     #[test]
+    fn visible_icon_source_or_scale_change_advances_generation_and_discards_pixels() {
+        let mut app = App::new();
+        let source = IconIdentity {
+            desktop_entry: "org.example.App.desktop".into(),
+            icon_name: "example".into(),
+            width: 48,
+            height: 48,
+            generation: 0,
+        };
+
+        app.update_visible_icon_sources(HashSet::from([source]));
+        let first = app.visible_icon_sources.iter().next().unwrap().clone();
+        app.icon_pixels.insert(
+            first.clone(),
+            IconPixels {
+                width: 48,
+                height: 48,
+                pixels: vec![0; 48 * 48 * 4],
+            },
+        );
+        app.update_visible_icon_sources(HashSet::from([first.clone()]));
+        assert_eq!(app.icon_generation, 1);
+        assert_eq!(app.icon_pixels.len(), 1);
+
+        let mut scaled = first;
+        scaled.width = 96;
+        scaled.height = 96;
+        app.update_visible_icon_sources(HashSet::from([scaled]));
+
+        assert_eq!(app.icon_generation, 2);
+        assert!(app.icon_pixels.is_empty());
+        assert!(
+            app.visible_icon_sources
+                .iter()
+                .all(|source| source.generation == 2)
+        );
+    }
+
+    #[test]
     fn pointer_mapping_uses_physical_scale_scroll_and_utf8_boundaries() {
         let input = SearchInput::new(Rect::new(100.0, 20.0, 100.0, 42.0));
         let metrics = LineMetrics {
@@ -2301,5 +2720,15 @@ mod tests {
         }
         assert_eq!(app.pointer_enter_serial, None);
         assert_eq!(app.selection_serial, None);
+    }
+
+    #[test]
+    fn grid_navigation_stays_within_the_visible_result_range() {
+        assert_eq!(move_grid_selection(0, 6, 4, GridDirection::Left), None);
+        assert_eq!(move_grid_selection(0, 6, 4, GridDirection::Right), Some(1));
+        assert_eq!(move_grid_selection(3, 6, 4, GridDirection::Right), None);
+        assert_eq!(move_grid_selection(5, 6, 4, GridDirection::Up), Some(1));
+        assert_eq!(move_grid_selection(2, 6, 4, GridDirection::Down), None);
+        assert_eq!(move_grid_selection(0, 0, 4, GridDirection::Down), None);
     }
 }
