@@ -1,0 +1,84 @@
+# Wayface Agent Guide
+
+Wayface is a session-scoped Wayland shell client for an existing compositor. It is not a compositor, display manager, or privileged daemon.
+
+## Project constraints
+
+- Write Rust 2024 without third-party Rust crates.
+- System libraries are allowed through explicit FFI: `wayland-client`, `wayland-egl`, `EGL`, and `GLESv2`.
+- `zwlr_layer_shell_v1` is required for the launcher. Report a clear unsupported error when it is absent; do not pretend that `xdg_toplevel` is equivalent.
+- Keep the initial architecture proportional. Do not add a toolkit, ECS, Tokio, plugins, or a scene graph until a concrete feature needs one.
+
+## Protocol source and compatibility
+
+- Hyprland is the initial target compositor. Treat behavior not guaranteed by Wayland or `wlr-layer-shell` as compositor-specific and document it.
+- Verify manually maintained opcodes, signatures, and interface versions against the upstream Wayland protocol XML before changing FFI.
+- Prefer `wayland-scanner` generated bindings when protocol coverage grows enough that manual metadata becomes risky.
+- Detect optional protocols at runtime and define feature-local degradation. Do not claim support for a compositor or protocol that has not been validated.
+
+## Module boundaries
+
+- `src/platform/wayland.rs`: the only module that knows protocol opcodes and C ABI details.
+- `src/app.rs`: owns Wayland lifecycle, authoritative state, input policy, output state, and render pacing.
+- `src/render.rs`: owns EGL/GLES resources and consumes UI primitives; it must not mutate application state.
+- `src/ui/`: pure reusable geometry and style values. Keep it independent of Wayland and OpenGL where practical.
+
+## Render contract
+
+- UI layout uses logical coordinates; `render` converts primitives to physical buffer coordinates using the active integer output scale.
+- Output premultiplied alpha from GLES shaders so anti-aliased edges composite without halos.
+- EGL/GLES is the visual backend. Do not introduce `wl_shm` as a parallel rendering path without a concrete fallback requirement.
+
+## Wayland lifecycle rules
+
+- Bind globals at `min(advertised_version, supported_version)`.
+- Handle `wl_registry.global_remove` and only locally destroy dependent proxies after removal.
+- Give every `wl_surface` exactly one role for its lifetime.
+- Configure layer-surface properties before its initial null-buffer commit.
+- Never attach/present the first buffer before the initial `configure` is acknowledged.
+- Treat seat capabilities and outputs as dynamic; create and destroy dependent objects as they appear or disappear.
+- Keep at most one pending `wl_surface.frame` callback. Render only when `dirty` and frame-ready.
+- Keep layout in logical coordinates. Apply integer output scale to buffer dimensions, UI primitives, radii, borders, and antialias softness together.
+- Add fractional scaling only when both `wp_fractional_scale_v1` and `wp_viewporter` are implemented.
+
+## FFI and Rust safety
+
+- Keep unsafe blocks narrow and document their invariants with `SAFETY` comments.
+- Never panic or use `expect` in an `extern "C"` callback. Mark the app unavailable or stop it cleanly instead.
+- Close file descriptors transferred by Wayland protocols, including `wl_keyboard.keymap` FDs.
+- Use C string literals (`c"..."`) for C API strings.
+- Prefer value objects and pure helpers for UI geometry; validate or sanitize externally configurable visual values before rendering.
+
+## Validation
+
+Before debugging a startup or graphics failure, verify that the active Wayland session exposes the required system libraries:
+
+```sh
+pkg-config --modversion wayland-client wayland-egl egl glesv2
+```
+
+Run before completing Rust changes:
+
+```sh
+cargo fmt --check
+cargo clippy --all-targets -- -D warnings
+cargo test
+cargo build
+```
+
+For lifecycle/rendering changes, also run a bounded smoke test from an active Wayland session:
+
+```sh
+if timeout 5s cargo run --quiet; then
+  exit 0 # The user dismissed the launcher normally.
+else
+  exit_code=$?
+  test "$exit_code" -eq 124 # Expected: launcher stayed alive for five seconds.
+fi
+```
+
+Exit code `124` is success only because `timeout` stopped a still-running launcher. Any other non-zero result is a startup or runtime failure.
+
+## Current scope
+
+The launcher is a centered layer-shell overlay with outside-click and Escape dismissal. Preserve this behavior while adding components. Add focused unit tests for pure UI/layout behavior; add nested-compositor tests before relying on hotplug, global-removal, or scaling behavior in releases.

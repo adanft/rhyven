@@ -1,0 +1,455 @@
+//! Minimal, generated-code-free bindings for the Wayland objects used by Wayface.
+//! Protocol opcodes come from wayland.xml and wlr-layer-shell-unstable-v1.xml.
+
+use std::ffi::{c_char, c_void};
+use std::ptr;
+
+#[repr(C)]
+pub struct wl_display {
+    _private: [u8; 0],
+}
+#[repr(C)]
+pub struct wl_proxy {
+    _private: [u8; 0],
+}
+#[repr(C)]
+pub struct wl_registry {
+    _private: [u8; 0],
+}
+#[repr(C)]
+pub struct wl_compositor {
+    _private: [u8; 0],
+}
+#[repr(C)]
+pub struct wl_surface {
+    _private: [u8; 0],
+}
+#[repr(C)]
+pub struct wl_seat {
+    _private: [u8; 0],
+}
+#[repr(C)]
+pub struct wl_pointer {
+    _private: [u8; 0],
+}
+#[repr(C)]
+pub struct wl_keyboard {
+    _private: [u8; 0],
+}
+#[repr(C)]
+pub struct wl_output {
+    _private: [u8; 0],
+}
+#[repr(C)]
+pub struct wl_callback {
+    _private: [u8; 0],
+}
+#[repr(C)]
+pub struct zwlr_layer_shell_v1 {
+    _private: [u8; 0],
+}
+#[repr(C)]
+pub struct zwlr_layer_surface_v1 {
+    _private: [u8; 0],
+}
+
+#[repr(C)]
+pub union wl_argument {
+    pub i: i32,
+    pub u: u32,
+    pub f: i32,
+    pub s: *const c_char,
+    pub o: *mut c_void,
+    pub n: u32,
+    pub a: *mut c_void,
+    pub h: i32,
+}
+#[repr(C)]
+pub struct wl_message {
+    pub name: *const c_char,
+    pub signature: *const c_char,
+    pub types: *const *const wl_interface,
+}
+// These structs describe immutable C protocol metadata. Wayland never mutates them.
+unsafe impl Sync for wl_message {}
+#[repr(C)]
+pub struct wl_interface {
+    pub name: *const c_char,
+    pub version: i32,
+    pub method_count: i32,
+    pub methods: *const wl_message,
+    pub event_count: i32,
+    pub events: *const wl_message,
+}
+// See the safety note on `wl_message` above.
+unsafe impl Sync for wl_interface {}
+
+#[link(name = "wayland-client")]
+unsafe extern "C" {
+    pub fn wl_display_connect(name: *const c_char) -> *mut wl_display;
+    pub fn wl_display_disconnect(display: *mut wl_display);
+    pub fn wl_display_dispatch(display: *mut wl_display) -> i32;
+    pub fn wl_display_roundtrip(display: *mut wl_display) -> i32;
+    pub fn wl_proxy_add_listener(
+        proxy: *mut wl_proxy,
+        implementation: *mut *const c_void,
+        data: *mut c_void,
+    ) -> i32;
+    /// Frees a local proxy without sending a request. This is the only safe
+    /// operation left for a proxy whose registry global was removed.
+    pub fn wl_proxy_destroy(proxy: *mut wl_proxy);
+    pub fn wl_proxy_marshal_array_flags(
+        proxy: *mut wl_proxy,
+        opcode: u32,
+        interface: *const wl_interface,
+        version: u32,
+        flags: u32,
+        args: *mut wl_argument,
+    ) -> *mut wl_proxy;
+    pub static wl_registry_interface: wl_interface;
+    pub static wl_compositor_interface: wl_interface;
+    pub static wl_surface_interface: wl_interface;
+    pub static wl_seat_interface: wl_interface;
+    pub static wl_pointer_interface: wl_interface;
+    pub static wl_keyboard_interface: wl_interface;
+    pub static wl_output_interface: wl_interface;
+    pub static wl_callback_interface: wl_interface;
+}
+
+const fn message(name: &'static [u8], signature: &'static [u8]) -> wl_message {
+    wl_message {
+        name: name.as_ptr().cast(),
+        signature: signature.as_ptr().cast(),
+        types: ptr::null(),
+    }
+}
+static LAYER_SHELL_METHODS: [wl_message; 2] = [
+    message(b"get_layer_surface\0", b"no?ous\0"),
+    message(b"destroy\0", b"\0"),
+];
+static LAYER_SURFACE_METHODS: [wl_message; 9] = [
+    message(b"set_size\0", b"uu\0"),
+    message(b"set_anchor\0", b"u\0"),
+    message(b"set_exclusive_zone\0", b"i\0"),
+    message(b"set_margin\0", b"iiii\0"),
+    message(b"set_keyboard_interactivity\0", b"u\0"),
+    message(b"get_popup\0", b"o\0"),
+    message(b"ack_configure\0", b"u\0"),
+    message(b"destroy\0", b"\0"),
+    message(b"set_layer\0", b"u\0"),
+];
+static LAYER_SURFACE_EVENTS: [wl_message; 2] = [
+    message(b"configure\0", b"uuu\0"),
+    message(b"closed\0", b"\0"),
+];
+pub static ZWLR_LAYER_SHELL_V1_INTERFACE: wl_interface = wl_interface {
+    name: c"zwlr_layer_shell_v1".as_ptr(),
+    version: 4,
+    method_count: 2,
+    methods: LAYER_SHELL_METHODS.as_ptr(),
+    event_count: 0,
+    events: ptr::null(),
+};
+pub static ZWLR_LAYER_SURFACE_V1_INTERFACE: wl_interface = wl_interface {
+    name: c"zwlr_layer_surface_v1".as_ptr(),
+    version: 4,
+    method_count: 9,
+    methods: LAYER_SURFACE_METHODS.as_ptr(),
+    event_count: 2,
+    events: LAYER_SURFACE_EVENTS.as_ptr(),
+};
+
+unsafe fn marshal(
+    proxy: *mut c_void,
+    opcode: u32,
+    interface: *const wl_interface,
+    version: u32,
+    args: &mut [wl_argument],
+) -> *mut c_void {
+    unsafe {
+        wl_proxy_marshal_array_flags(
+            proxy.cast(),
+            opcode,
+            interface,
+            version,
+            0,
+            args.as_mut_ptr(),
+        )
+        .cast()
+    }
+}
+/// Destroys only the client's local proxy state.
+///
+/// # Safety
+/// `proxy` must either be null or a live proxy owned by this client. Unlike a
+/// protocol destructor, this sends no request and is therefore safe after the
+/// server has announced `wl_registry.global_remove` for the proxy's global.
+pub unsafe fn proxy_destroy(proxy: *mut c_void) {
+    if !proxy.is_null() {
+        // SAFETY: The caller guarantees ownership of this live local proxy.
+        unsafe { wl_proxy_destroy(proxy.cast()) };
+    }
+}
+pub unsafe fn display_get_registry(display: *mut wl_display) -> *mut wl_registry {
+    unsafe {
+        marshal(
+            display.cast(),
+            1,
+            &raw const wl_registry_interface,
+            1,
+            // `get_registry` has one `new_id` argument. The array API still
+            // requires its NULL placeholder even though Wayland allocates it.
+            &mut [wl_argument { o: ptr::null_mut() }],
+        )
+        .cast()
+    }
+}
+pub unsafe fn registry_bind(
+    registry: *mut wl_registry,
+    name: u32,
+    interface_name: *const c_char,
+    version: u32,
+    interface: *const wl_interface,
+) -> *mut c_void {
+    let mut args = [
+        wl_argument { u: name },
+        wl_argument { s: interface_name },
+        wl_argument { u: version },
+        wl_argument { o: ptr::null_mut() },
+    ];
+    unsafe { marshal(registry.cast(), 0, interface, version, &mut args) }
+}
+pub unsafe fn compositor_create_surface(compositor: *mut wl_compositor) -> *mut wl_surface {
+    unsafe {
+        marshal(
+            compositor.cast(),
+            0,
+            &raw const wl_surface_interface,
+            1,
+            &mut [wl_argument { o: ptr::null_mut() }],
+        )
+        .cast()
+    }
+}
+pub unsafe fn layer_shell_get_surface(
+    shell: *mut zwlr_layer_shell_v1,
+    surface: *mut wl_surface,
+    version: u32,
+) -> *mut zwlr_layer_surface_v1 {
+    let mut args = [
+        wl_argument { o: ptr::null_mut() },
+        wl_argument { o: surface.cast() },
+        wl_argument { o: ptr::null_mut() },
+        wl_argument { u: 3 },
+        wl_argument {
+            s: c"wayface".as_ptr(),
+        },
+    ];
+    unsafe {
+        marshal(
+            shell.cast(),
+            0,
+            &raw const ZWLR_LAYER_SURFACE_V1_INTERFACE,
+            version,
+            &mut args,
+        )
+        .cast()
+    }
+}
+pub unsafe fn layer_set_size(surface: *mut zwlr_layer_surface_v1, width: u32, height: u32) {
+    unsafe {
+        marshal(
+            surface.cast(),
+            0,
+            ptr::null(),
+            4,
+            &mut [wl_argument { u: width }, wl_argument { u: height }],
+        );
+    }
+}
+pub unsafe fn layer_set_anchor(surface: *mut zwlr_layer_surface_v1, anchor: u32) {
+    unsafe {
+        marshal(
+            surface.cast(),
+            1,
+            ptr::null(),
+            4,
+            &mut [wl_argument { u: anchor }],
+        );
+    }
+}
+pub unsafe fn layer_set_exclusive_zone(surface: *mut zwlr_layer_surface_v1, zone: i32) {
+    unsafe {
+        marshal(
+            surface.cast(),
+            2,
+            ptr::null(),
+            4,
+            &mut [wl_argument { i: zone }],
+        );
+    }
+}
+pub unsafe fn layer_set_keyboard_interactivity(surface: *mut zwlr_layer_surface_v1, mode: u32) {
+    unsafe {
+        marshal(
+            surface.cast(),
+            4,
+            ptr::null(),
+            4,
+            &mut [wl_argument { u: mode }],
+        );
+    }
+}
+pub unsafe fn layer_ack_configure(surface: *mut zwlr_layer_surface_v1, serial: u32) {
+    unsafe {
+        marshal(
+            surface.cast(),
+            6,
+            ptr::null(),
+            4,
+            &mut [wl_argument { u: serial }],
+        );
+    }
+}
+pub unsafe fn surface_commit(surface: *mut wl_surface) {
+    unsafe {
+        marshal(surface.cast(), 6, ptr::null(), 1, &mut []);
+    }
+}
+/// Requests the next presentation opportunity for `surface`.
+///
+/// # Safety
+/// `surface` must be a live `wl_surface`; the returned callback is owned by
+/// the caller and must be destroyed after its `done` event or during teardown.
+pub unsafe fn surface_frame(surface: *mut wl_surface) -> *mut wl_callback {
+    unsafe {
+        marshal(
+            surface.cast(),
+            3,
+            &raw const wl_callback_interface,
+            1,
+            &mut [wl_argument { o: ptr::null_mut() }],
+        )
+        .cast()
+    }
+}
+/// Sets the integer scale used to interpret the surface's attached buffers.
+///
+/// # Safety
+/// `surface` must be a live surface created from a compositor bound at version
+/// 3 or later, and `scale` must be positive.
+pub unsafe fn surface_set_buffer_scale(surface: *mut wl_surface, scale: i32) {
+    unsafe {
+        marshal(
+            surface.cast(),
+            8,
+            ptr::null(),
+            3,
+            &mut [wl_argument { i: scale }],
+        );
+    }
+}
+pub unsafe fn seat_get_pointer(seat: *mut wl_seat) -> *mut wl_pointer {
+    unsafe {
+        marshal(
+            seat.cast(),
+            0,
+            &raw const wl_pointer_interface,
+            5,
+            &mut [wl_argument { o: ptr::null_mut() }],
+        )
+        .cast()
+    }
+}
+pub unsafe fn seat_get_keyboard(seat: *mut wl_seat) -> *mut wl_keyboard {
+    unsafe {
+        marshal(
+            seat.cast(),
+            1,
+            &raw const wl_keyboard_interface,
+            5,
+            &mut [wl_argument { o: ptr::null_mut() }],
+        )
+        .cast()
+    }
+}
+#[repr(C)]
+pub struct RegistryListener {
+    pub global: unsafe extern "C" fn(*mut c_void, *mut wl_registry, u32, *const c_char, u32),
+    pub global_remove: unsafe extern "C" fn(*mut c_void, *mut wl_registry, u32),
+}
+#[repr(C)]
+pub struct LayerListener {
+    pub configure: unsafe extern "C" fn(*mut c_void, *mut zwlr_layer_surface_v1, u32, u32, u32),
+    pub closed: unsafe extern "C" fn(*mut c_void, *mut zwlr_layer_surface_v1),
+}
+#[repr(C)]
+pub struct SurfaceListener {
+    pub enter: unsafe extern "C" fn(*mut c_void, *mut wl_surface, *mut wl_output),
+    pub leave: unsafe extern "C" fn(*mut c_void, *mut wl_surface, *mut wl_output),
+}
+#[repr(C)]
+pub struct SeatListener {
+    pub capabilities: unsafe extern "C" fn(*mut c_void, *mut wl_seat, u32),
+    pub name: unsafe extern "C" fn(*mut c_void, *mut wl_seat, *const c_char),
+}
+#[repr(C)]
+pub struct PointerListener {
+    pub enter: unsafe extern "C" fn(*mut c_void, *mut wl_pointer, u32, *mut wl_surface, i32, i32),
+    pub leave: unsafe extern "C" fn(*mut c_void, *mut wl_pointer, u32, *mut wl_surface),
+    pub motion: unsafe extern "C" fn(*mut c_void, *mut wl_pointer, u32, i32, i32),
+    pub button: unsafe extern "C" fn(*mut c_void, *mut wl_pointer, u32, u32, u32, u32),
+    pub axis: unsafe extern "C" fn(*mut c_void, *mut wl_pointer, u32, u32, i32),
+    pub frame: unsafe extern "C" fn(*mut c_void, *mut wl_pointer),
+    pub axis_source: unsafe extern "C" fn(*mut c_void, *mut wl_pointer, u32),
+    pub axis_stop: unsafe extern "C" fn(*mut c_void, *mut wl_pointer, u32, u32),
+    pub axis_discrete: unsafe extern "C" fn(*mut c_void, *mut wl_pointer, u32, i32),
+}
+#[repr(C)]
+pub struct KeyboardListener {
+    pub keymap: unsafe extern "C" fn(*mut c_void, *mut wl_keyboard, u32, i32, u32),
+    pub enter:
+        unsafe extern "C" fn(*mut c_void, *mut wl_keyboard, u32, *mut wl_surface, *mut c_void),
+    pub leave: unsafe extern "C" fn(*mut c_void, *mut wl_keyboard, u32, *mut wl_surface),
+    pub key: unsafe extern "C" fn(*mut c_void, *mut wl_keyboard, u32, u32, u32, u32),
+    pub modifiers: unsafe extern "C" fn(*mut c_void, *mut wl_keyboard, u32, u32, u32, u32, u32),
+    pub repeat_info: unsafe extern "C" fn(*mut c_void, *mut wl_keyboard, i32, i32),
+}
+#[repr(C)]
+pub struct OutputListener {
+    pub geometry: unsafe extern "C" fn(
+        *mut c_void,
+        *mut wl_output,
+        i32,
+        i32,
+        i32,
+        i32,
+        i32,
+        *const c_char,
+        *const c_char,
+        i32,
+    ),
+    pub mode: unsafe extern "C" fn(*mut c_void, *mut wl_output, u32, i32, i32, i32),
+    pub done: unsafe extern "C" fn(*mut c_void, *mut wl_output),
+    pub scale: unsafe extern "C" fn(*mut c_void, *mut wl_output, i32),
+    pub name: unsafe extern "C" fn(*mut c_void, *mut wl_output, *const c_char),
+    pub description: unsafe extern "C" fn(*mut c_void, *mut wl_output, *const c_char),
+}
+#[repr(C)]
+pub struct CallbackListener {
+    pub done: unsafe extern "C" fn(*mut c_void, *mut wl_callback, u32),
+}
+pub unsafe fn add_listener<T>(
+    proxy: *mut c_void,
+    listener: &T,
+    data: *mut c_void,
+) -> Result<(), String> {
+    let result = unsafe {
+        wl_proxy_add_listener(proxy.cast(), (listener as *const T).cast_mut().cast(), data)
+    };
+    if result == 0 {
+        Ok(())
+    } else {
+        Err("wl_proxy_add_listener failed".into())
+    }
+}
