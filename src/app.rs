@@ -1462,18 +1462,8 @@ impl App {
     }
 
     fn app_grid(&self) -> AppGrid {
-        let panel = self.panel.rounded_rect(self.width, self.height);
-        let input = self.panel.search_input(self.width, self.height);
-        AppGrid {
-            bounds: Rect::new(
-                panel.bounds.x + theme::INPUT_HORIZONTAL_INSET,
-                input.bounds.y + input.bounds.height + 12.0,
-                panel.bounds.width - theme::INPUT_HORIZONTAL_INSET * 2.0,
-                panel.bounds.height - theme::INPUT_HEIGHT - theme::INPUT_TOP_INSET - 40.0,
-            ),
-            columns: 4,
-            scroll_rows: self.app_scroll_rows,
-        }
+        self.panel
+            .app_grid(self.width, self.height, self.app_scroll_rows)
     }
 
     fn pointer_motion(&mut self) {

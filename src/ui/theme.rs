@@ -5,9 +5,11 @@ use super::Color;
 pub const PANEL_BACKGROUND: Color = Color::srgb8(0x18, 0x18, 0x25);
 pub const PANEL_BORDER: Color = Color::srgb8(0x45, 0x47, 0x5a);
 pub const PANEL_WIDTH: i32 = 488;
-pub const PANEL_HEIGHT: i32 = 548;
+pub const PANEL_HEIGHT: i32 = 554;
 pub const PANEL_RADIUS: f32 = 18.0;
 pub const PANEL_BORDER_WIDTH: f32 = 2.0;
+pub const LAUNCHER_OUTER_SPACING: f32 = 24.0;
+pub const LAUNCHER_SECTION_GAP: f32 = 24.0;
 
 pub const INPUT_BACKGROUND: Color = Color::srgb8(0x31, 0x32, 0x44);
 pub const INPUT_BORDER: Color = Color::srgb8(0xcb, 0xa6, 0xf7);
@@ -20,8 +22,6 @@ pub const INPUT_SELECTION: Color = Color::rgba(
     0.35,
 );
 pub const INPUT_CARET: Color = Color::srgb8(0xcd, 0xd6, 0xf4);
-pub const INPUT_HORIZONTAL_INSET: f32 = 24.0;
-pub const INPUT_TOP_INSET: f32 = 24.0;
 pub const INPUT_HEIGHT: f32 = 42.0;
 pub const INPUT_RADIUS: f32 = 999.0;
 pub const INPUT_BORDER_WIDTH: f32 = 2.0;
@@ -29,3 +29,8 @@ pub const INPUT_ICON_SIZE: f32 = 16.0;
 pub const INPUT_ICON_INSET: f32 = 16.0;
 pub const INPUT_TEXT_INSET: f32 = 40.0;
 pub const INPUT_TEXT_SIZE: f32 = 14.0;
+
+pub const APP_GRID_COLUMNS: usize = 4;
+pub const APP_GRID_ROWS: usize = 4;
+pub const APP_GRID_CELL_HEIGHT: f32 = 110.0;
+pub const APP_GRID_TILE_RADIUS: f32 = 12.0;
