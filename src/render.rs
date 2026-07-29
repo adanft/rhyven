@@ -4,8 +4,10 @@
 //! `Renderer` owns every EGL and `wl_egl_window` resource it creates, and its
 //! destructor releases them before the associated `wl_surface` is destroyed.
 
+use crate::platform::font::{FontRasterizer, RasterizedGlyph};
 use crate::platform::wayland::{wl_display, wl_surface};
-use crate::ui::{Border, Color, RoundedRect};
+use crate::ui::{Border, Color, FontFamily, LineMetrics, Rect, RoundedRect, Text};
+use std::collections::HashMap;
 use std::ffi::c_void;
 use std::ptr;
 
@@ -27,6 +29,21 @@ const GL_VERTEX_SHADER: u32 = 0x8B31;
 const GL_FRAGMENT_SHADER: u32 = 0x8B30;
 const GL_COMPILE_STATUS: u32 = 0x8B81;
 const GL_LINK_STATUS: u32 = 0x8B82;
+const GL_TEXTURE_2D: u32 = 0x0DE1;
+const GL_TEXTURE_MIN_FILTER: u32 = 0x2801;
+const GL_TEXTURE_MAG_FILTER: u32 = 0x2800;
+const GL_TEXTURE_WRAP_S: u32 = 0x2802;
+const GL_TEXTURE_WRAP_T: u32 = 0x2803;
+const GL_LINEAR: i32 = 0x2601;
+const GL_CLAMP_TO_EDGE: i32 = 0x812F;
+const GL_UNPACK_ALIGNMENT: u32 = 0x0CF5;
+const GL_LUMINANCE: u32 = 0x1909;
+const GL_UNSIGNED_BYTE: u32 = 0x1401;
+const GL_TEXTURE0: u32 = 0x84C0;
+const GL_BLEND: u32 = 0x0BE2;
+const GL_SCISSOR_TEST: u32 = 0x0C11;
+const GL_ONE: u32 = 1;
+const GL_ONE_MINUS_SRC_ALPHA: u32 = 0x0303;
 
 type EglDisplay = *mut c_void;
 type EglConfig = *mut c_void;
@@ -86,6 +103,10 @@ unsafe extern "C" {
     fn glViewport(x: i32, y: i32, width: i32, height: i32);
     fn glClearColor(red: f32, green: f32, blue: f32, alpha: f32);
     fn glClear(mask: u32);
+    fn glEnable(cap: u32);
+    fn glDisable(cap: u32);
+    fn glBlendFunc(source: u32, destination: u32);
+    fn glScissor(x: i32, y: i32, width: i32, height: i32);
     fn glCreateShader(shader_type: u32) -> u32;
     fn glShaderSource(shader: u32, count: i32, source: *const *const i8, lengths: *const i32);
     fn glCompileShader(shader: u32);
@@ -101,6 +122,7 @@ unsafe extern "C" {
     fn glGetUniformLocation(program: u32, name: *const i8) -> i32;
     fn glUniform2f(location: i32, x: f32, y: f32);
     fn glUniform1f(location: i32, value: f32);
+    fn glUniform1i(location: i32, value: i32);
     fn glUniform4f(location: i32, x: f32, y: f32, z: f32, w: f32);
     fn glEnableVertexAttribArray(index: u32);
     fn glDisableVertexAttribArray(index: u32);
@@ -113,6 +135,39 @@ unsafe extern "C" {
         pointer: *const c_void,
     );
     fn glDrawArrays(mode: u32, first: i32, count: i32);
+    fn glGenTextures(count: i32, textures: *mut u32);
+    fn glDeleteTextures(count: i32, textures: *const u32);
+    fn glBindTexture(target: u32, texture: u32);
+    fn glTexParameteri(target: u32, name: u32, value: i32);
+    fn glPixelStorei(name: u32, value: i32);
+    fn glTexImage2D(
+        target: u32,
+        level: i32,
+        internal_format: i32,
+        width: i32,
+        height: i32,
+        border: i32,
+        format: u32,
+        data_type: u32,
+        pixels: *const c_void,
+    );
+    fn glActiveTexture(texture: u32);
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+struct GlyphKey {
+    family: FontFamily,
+    codepoint: char,
+    pixel_size: u32,
+}
+
+struct GlyphTexture {
+    texture: u32,
+    width: i32,
+    height: i32,
+    left: i32,
+    top: i32,
+    advance_x: i32,
 }
 
 pub struct Renderer {
@@ -124,6 +179,20 @@ pub struct Renderer {
     width: i32,
     height: i32,
     rounded_rect_program: u32,
+    text_program: u32,
+    fonts: Option<FontRasterizer>,
+    glyphs: HashMap<GlyphKey, GlyphTexture>,
+}
+
+/// Ordered render layers for one physical buffer.
+pub struct RenderScene<'a> {
+    pub shapes: &'a [RoundedRect],
+    pub text: &'a [Text<'a>],
+    /// Physical buffer bounds for editable text and its affordances.
+    pub editor_clip: Option<Rect>,
+    pub underlays: &'a [RoundedRect],
+    pub clipped_text: &'a [Text<'a>],
+    pub overlays: &'a [RoundedRect],
 }
 
 impl Renderer {
@@ -193,6 +262,9 @@ impl Renderer {
             width: 0,
             height: 0,
             rounded_rect_program: 0,
+            text_program: 0,
+            fonts: None,
+            glyphs: HashMap::new(),
         })
     }
 
@@ -206,7 +278,7 @@ impl Renderer {
         wayland_surface: *mut wl_surface,
         width: i32,
         height: i32,
-        rounded_rect: RoundedRect,
+        scene: RenderScene<'_>,
     ) -> Result<(), String> {
         if width <= 0 || height <= 0 {
             return Ok(());
@@ -236,12 +308,74 @@ impl Renderer {
             glViewport(0, 0, width, height);
             glClearColor(0.0, 0.0, 0.0, 0.0);
             glClear(GL_COLOR_BUFFER_BIT);
-            self.draw_rounded_rect(width, height, rounded_rect)?;
+            // All UI shaders emit premultiplied alpha. Blend layers rather than
+            // replacing framebuffer pixels, otherwise antialiased edges expose
+            // the transparent surface instead of the panel beneath them.
+            glEnable(GL_BLEND);
+            glBlendFunc(GL_ONE, GL_ONE_MINUS_SRC_ALPHA);
+            for rounded_rect in scene.shapes {
+                self.draw_rounded_rect(width, height, *rounded_rect)?;
+            }
+            for text_run in scene.text {
+                self.draw_text(width, height, *text_run)?;
+            }
+            if let Some(clip) = scene.editor_clip {
+                set_scissor(clip, width, height);
+            }
+            for underlay in scene.underlays {
+                self.draw_rounded_rect(width, height, *underlay)?;
+            }
+            for text_run in scene.clipped_text {
+                self.draw_text(width, height, *text_run)?;
+            }
+            for overlay in scene.overlays {
+                self.draw_rounded_rect(width, height, *overlay)?;
+            }
+            if scene.editor_clip.is_some() {
+                glDisable(GL_SCISSOR_TEST);
+            }
             if eglSwapBuffers(self.display, self.surface) == 0 {
                 return Err("eglSwapBuffers failed".into());
             }
         }
         Ok(())
+    }
+
+    /// Measures a text run's advance in the same physical-pixel font settings used to draw it.
+    pub fn measure_text(&mut self, text: Text<'_>) -> Result<f32, String> {
+        if text.size <= 0.0 || !text.size.is_finite() {
+            return Ok(0.0);
+        }
+        let pixel_size = text.size.round().max(1.0) as u32;
+        if self.fonts.is_none() {
+            self.fonts = Some(FontRasterizer::new()?);
+        }
+        let Some(fonts) = self.fonts.as_mut() else {
+            return Err("font rasterizer could not be initialized".into());
+        };
+        text.content
+            .chars()
+            .try_fold(0_i32, |advance, character| {
+                fonts
+                    .advance(text.family, character, pixel_size)
+                    .map(|width| advance.saturating_add(width))
+            })
+            .map(|width| width as f32)
+    }
+
+    /// Returns FreeType's scaled line metrics for text rendered at `pixel_size`.
+    pub fn line_metrics(
+        &mut self,
+        family: FontFamily,
+        pixel_size: u32,
+    ) -> Result<LineMetrics, String> {
+        if self.fonts.is_none() {
+            self.fonts = Some(FontRasterizer::new()?);
+        }
+        let Some(fonts) = self.fonts.as_mut() else {
+            return Err("font rasterizer could not be initialized".into());
+        };
+        fonts.line_metrics(family, pixel_size)
     }
 
     unsafe fn draw_rounded_rect(
@@ -333,6 +467,157 @@ impl Renderer {
         }
         Ok(())
     }
+
+    unsafe fn draw_text(
+        &mut self,
+        surface_width: i32,
+        surface_height: i32,
+        text: Text<'_>,
+    ) -> Result<(), String> {
+        if text.size <= 0.0 || !text.size.is_finite() {
+            return Ok(());
+        }
+        if self.text_program == 0 {
+            self.text_program = unsafe { create_text_program()? };
+        }
+        let pixel_size = text.size.round().max(1.0) as u32;
+        let mut pen_x = text.baseline.0.round() as i32;
+        let baseline_y = text.baseline.1.round() as i32;
+        for codepoint in text.content.chars() {
+            let key = GlyphKey {
+                family: text.family,
+                codepoint,
+                pixel_size,
+            };
+            if !self.glyphs.contains_key(&key) {
+                let glyph = unsafe { self.rasterize_glyph(key) }?;
+                self.glyphs.insert(key, glyph);
+            }
+            let glyph = self
+                .glyphs
+                .get(&key)
+                .ok_or("glyph cache insertion failed")?;
+            unsafe {
+                self.draw_glyph(
+                    surface_width,
+                    surface_height,
+                    pen_x,
+                    baseline_y,
+                    glyph,
+                    text,
+                )
+            }?;
+            pen_x = pen_x.saturating_add(glyph.advance_x);
+        }
+        Ok(())
+    }
+
+    unsafe fn rasterize_glyph(&mut self, key: GlyphKey) -> Result<GlyphTexture, String> {
+        if self.fonts.is_none() {
+            self.fonts = Some(FontRasterizer::new()?);
+        }
+        let Some(fonts) = self.fonts.as_mut() else {
+            return Err("font rasterizer could not be initialized".into());
+        };
+        let glyph = fonts.rasterize(key.family, key.codepoint, key.pixel_size)?;
+        unsafe { upload_glyph_texture(glyph) }
+    }
+
+    unsafe fn draw_glyph(
+        &self,
+        surface_width: i32,
+        surface_height: i32,
+        pen_x: i32,
+        baseline_y: i32,
+        glyph: &GlyphTexture,
+        text: Text<'_>,
+    ) -> Result<(), String> {
+        if glyph.texture == 0 || glyph.width == 0 || glyph.height == 0 {
+            return Ok(());
+        }
+        let program = self.text_program;
+        unsafe { glUseProgram(program) };
+        let position = unsafe { glGetAttribLocation(program, c"a_position".as_ptr()) };
+        let texcoord = unsafe { glGetAttribLocation(program, c"a_texcoord".as_ptr()) };
+        let surface_size = unsafe { glGetUniformLocation(program, c"u_surface_size".as_ptr()) };
+        let color = unsafe { glGetUniformLocation(program, c"u_color".as_ptr()) };
+        let glyph_texture = unsafe { glGetUniformLocation(program, c"u_glyph".as_ptr()) };
+        if position < 0 || texcoord < 0 || surface_size < 0 || color < 0 || glyph_texture < 0 {
+            return Err("text shader is missing an expected attribute or uniform".into());
+        }
+        let x = pen_x.saturating_add(glyph.left) as f32;
+        let y = baseline_y.saturating_sub(glyph.top) as f32;
+        let width = glyph.width as f32;
+        let height = glyph.height as f32;
+        let positions = [
+            x,
+            y,
+            x + width,
+            y,
+            x,
+            y + height,
+            x,
+            y + height,
+            x + width,
+            y,
+            x + width,
+            y + height,
+        ];
+        let texcoords = [
+            0.0_f32, 0.0, 1.0, 0.0, 0.0, 1.0, 0.0, 1.0, 1.0, 0.0, 1.0, 1.0,
+        ];
+        unsafe {
+            glUniform2f(surface_size, surface_width as f32, surface_height as f32);
+            glUniform4f(
+                color,
+                text.color.red,
+                text.color.green,
+                text.color.blue,
+                text.color.alpha,
+            );
+            glUniform1i(glyph_texture, 0);
+            glActiveTexture(GL_TEXTURE0);
+            glBindTexture(GL_TEXTURE_2D, glyph.texture);
+            glVertexAttribPointer(
+                position as u32,
+                2,
+                GL_FLOAT,
+                0,
+                0,
+                positions.as_ptr().cast(),
+            );
+            glVertexAttribPointer(
+                texcoord as u32,
+                2,
+                GL_FLOAT,
+                0,
+                0,
+                texcoords.as_ptr().cast(),
+            );
+            glEnableVertexAttribArray(position as u32);
+            glEnableVertexAttribArray(texcoord as u32);
+            glDrawArrays(GL_TRIANGLES, 0, 6);
+            glDisableVertexAttribArray(position as u32);
+            glDisableVertexAttribArray(texcoord as u32);
+        }
+        Ok(())
+    }
+}
+
+unsafe fn set_scissor(clip: Rect, surface_width: i32, surface_height: i32) {
+    let x = clip.x.floor().clamp(0.0, surface_width as f32) as i32;
+    let top = clip.y.floor().clamp(0.0, surface_height as f32) as i32;
+    let right = (clip.x + clip.width)
+        .ceil()
+        .clamp(x as f32, surface_width as f32) as i32;
+    let bottom = (clip.y + clip.height)
+        .ceil()
+        .clamp(top as f32, surface_height as f32) as i32;
+    // OpenGL scissor coordinates start at the lower-left; UI coordinates start at the top-left.
+    unsafe {
+        glEnable(GL_SCISSOR_TEST);
+        glScissor(x, surface_height - bottom, right - x, bottom - top);
+    }
 }
 
 unsafe fn create_rounded_rect_program() -> Result<u32, String> {
@@ -410,6 +695,104 @@ void main() {
     Ok(program)
 }
 
+unsafe fn create_text_program() -> Result<u32, String> {
+    const VERTEX: &[u8] = br#"attribute vec2 a_position;
+attribute vec2 a_texcoord;
+uniform vec2 u_surface_size;
+varying vec2 v_texcoord;
+
+void main() {
+    v_texcoord = a_texcoord;
+    vec2 ndc = (a_position / u_surface_size) * 2.0 - 1.0;
+    gl_Position = vec4(ndc.x, -ndc.y, 0.0, 1.0);
+}"#;
+    const FRAGMENT: &[u8] = br#"precision mediump float;
+uniform vec4 u_color;
+uniform sampler2D u_glyph;
+varying vec2 v_texcoord;
+
+void main() {
+    float coverage = texture2D(u_glyph, v_texcoord).r;
+    float alpha = u_color.a * coverage;
+    if (alpha <= 0.0) discard;
+    gl_FragColor = vec4(u_color.rgb * alpha, alpha);
+}"#;
+
+    let vertex = unsafe { compile_shader(GL_VERTEX_SHADER, VERTEX)? };
+    let fragment = unsafe { compile_shader(GL_FRAGMENT_SHADER, FRAGMENT)? };
+    let program = unsafe { glCreateProgram() };
+    unsafe {
+        glAttachShader(program, vertex);
+        glAttachShader(program, fragment);
+        glLinkProgram(program);
+        glDeleteShader(vertex);
+        glDeleteShader(fragment);
+    }
+    let mut linked = 0;
+    unsafe { glGetProgramiv(program, GL_LINK_STATUS, &mut linked) };
+    if linked == 0 {
+        unsafe { glDeleteProgram(program) };
+        return Err("could not link text shader program".into());
+    }
+    Ok(program)
+}
+
+unsafe fn upload_glyph_texture(glyph: RasterizedGlyph) -> Result<GlyphTexture, String> {
+    if glyph.width == 0 || glyph.height == 0 {
+        return Ok(GlyphTexture {
+            texture: 0,
+            width: glyph.width,
+            height: glyph.height,
+            left: glyph.left,
+            top: glyph.top,
+            advance_x: glyph.advance_x,
+        });
+    }
+    let expected_size = usize::try_from(glyph.width)
+        .ok()
+        .and_then(|width| {
+            usize::try_from(glyph.height)
+                .ok()
+                .and_then(|height| width.checked_mul(height))
+        })
+        .ok_or("glyph texture size overflows")?;
+    if glyph.pixels.len() != expected_size {
+        return Err("glyph raster data has an unexpected size".into());
+    }
+    let mut texture = 0;
+    unsafe {
+        glGenTextures(1, &mut texture);
+        glBindTexture(GL_TEXTURE_2D, texture);
+        glPixelStorei(GL_UNPACK_ALIGNMENT, 1);
+        glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MIN_FILTER, GL_LINEAR);
+        glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MAG_FILTER, GL_LINEAR);
+        glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_WRAP_S, GL_CLAMP_TO_EDGE);
+        glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_WRAP_T, GL_CLAMP_TO_EDGE);
+        glTexImage2D(
+            GL_TEXTURE_2D,
+            0,
+            GL_LUMINANCE as i32,
+            glyph.width,
+            glyph.height,
+            0,
+            GL_LUMINANCE,
+            GL_UNSIGNED_BYTE,
+            glyph.pixels.as_ptr().cast(),
+        );
+    }
+    if texture == 0 {
+        return Err("OpenGL ES could not create a glyph texture".into());
+    }
+    Ok(GlyphTexture {
+        texture,
+        width: glyph.width,
+        height: glyph.height,
+        left: glyph.left,
+        top: glyph.top,
+        advance_x: glyph.advance_x,
+    })
+}
+
 unsafe fn compile_shader(shader_type: u32, source: &[u8]) -> Result<u32, String> {
     let shader = unsafe { glCreateShader(shader_type) };
     let source_ptr = source.as_ptr().cast();
@@ -433,6 +816,15 @@ impl Drop for Renderer {
             if self.rounded_rect_program != 0 {
                 eglMakeCurrent(self.display, self.surface, self.surface, self.context);
                 glDeleteProgram(self.rounded_rect_program);
+            }
+            if self.text_program != 0 {
+                eglMakeCurrent(self.display, self.surface, self.surface, self.context);
+                glDeleteProgram(self.text_program);
+            }
+            for glyph in self.glyphs.values() {
+                if glyph.texture != 0 {
+                    glDeleteTextures(1, &glyph.texture);
+                }
             }
             if !self.surface.is_null() {
                 eglDestroySurface(self.display, self.surface);

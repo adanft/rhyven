@@ -1,4 +1,4 @@
-use super::{Border, Color, CornerRadii, Rect, RoundedRect};
+use super::{Border, CornerRadii, Rect, RoundedRect, SearchInput, theme};
 
 /// Launcher-specific layout. It produces a generic UI primitive rather than renderer state.
 #[derive(Debug, Clone, Copy)]
@@ -11,9 +11,9 @@ pub struct Panel {
 impl Panel {
     pub const fn launcher() -> Self {
         Self {
-            width: 488,
-            height: 548,
-            radius: 12.0,
+            width: theme::PANEL_WIDTH,
+            height: theme::PANEL_HEIGHT,
+            radius: theme::PANEL_RADIUS,
         }
     }
 
@@ -31,19 +31,30 @@ impl Panel {
                 self.height as f32,
             ),
             CornerRadii::all(self.radius),
-            Color::srgb8(0x18, 0x18, 0x25),
+            theme::PANEL_BACKGROUND,
         );
         rounded_rect.border = Some(Border {
-            width: 2.0,
-            color: Color::srgb8(0x45, 0x47, 0x5a),
+            width: theme::PANEL_BORDER_WIDTH,
+            color: theme::PANEL_BORDER,
         });
         rounded_rect
+    }
+
+    /// Places the launcher search field within this panel without coupling its visual model to panels.
+    pub fn search_input(self, output_width: i32, output_height: i32) -> SearchInput {
+        let panel = self.rounded_rect(output_width, output_height);
+        SearchInput::new(Rect::new(
+            panel.bounds.x + theme::INPUT_HORIZONTAL_INSET,
+            panel.bounds.y + theme::INPUT_TOP_INSET,
+            panel.bounds.width - theme::INPUT_HORIZONTAL_INSET * 2.0,
+            theme::INPUT_HEIGHT,
+        ))
     }
 }
 
 #[cfg(test)]
 mod tests {
-    use super::{Border, Color, CornerRadii, Panel};
+    use super::{Border, CornerRadii, Panel, Rect, theme};
 
     #[test]
     fn launcher_is_centered_and_excludes_its_right_edge() {
@@ -52,18 +63,33 @@ mod tests {
         let rect = rounded_rect.bounds;
         assert_eq!(rect.x, 716.0);
         assert_eq!(rect.y, 266.0);
-        assert_eq!(rounded_rect.radii, CornerRadii::all(12.0));
-        assert_eq!(rounded_rect.fill, Color::srgb8(0x18, 0x18, 0x25));
+        assert_eq!(rounded_rect.radii, CornerRadii::all(theme::PANEL_RADIUS));
+        assert_eq!(rounded_rect.fill, theme::PANEL_BACKGROUND);
         assert_eq!(
             rounded_rect.border,
             Some(Border {
-                width: 2.0,
-                color: Color::srgb8(0x45, 0x47, 0x5a),
+                width: theme::PANEL_BORDER_WIDTH,
+                color: theme::PANEL_BORDER,
             })
         );
         assert!(!panel.contains(1920, 1080, 716, 266));
-        assert!(panel.contains(1920, 1080, 728, 266));
-        assert!(panel.contains(1920, 1080, 1191, 813));
+        assert!(panel.contains(1920, 1080, 740, 266));
+        assert!(panel.contains(1920, 1080, 1180, 813));
         assert!(!panel.contains(1920, 1080, 1204, 814));
+    }
+
+    #[test]
+    fn launcher_search_input_is_inset_near_the_panel_top() {
+        let input = Panel::launcher().search_input(1920, 1080);
+
+        assert_eq!(
+            input.bounds,
+            Rect::new(
+                716.0 + theme::INPUT_HORIZONTAL_INSET,
+                266.0 + theme::INPUT_TOP_INSET,
+                theme::PANEL_WIDTH as f32 - theme::INPUT_HORIZONTAL_INSET * 2.0,
+                theme::INPUT_HEIGHT,
+            )
+        );
     }
 }

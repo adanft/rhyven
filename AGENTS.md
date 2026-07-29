@@ -5,7 +5,7 @@ Wayface is a session-scoped Wayland shell client for an existing compositor. It 
 ## Project constraints
 
 - Write Rust 2024 without third-party Rust crates.
-- System libraries are allowed through explicit FFI: `wayland-client`, `wayland-egl`, `EGL`, and `GLESv2`.
+- System libraries are allowed through explicit FFI: `wayland-client`, `wayland-egl`, `EGL`, `GLESv2`, `Fontconfig`, `FreeType`, and `xkbcommon`.
 - `zwlr_layer_shell_v1` is required for the launcher. Report a clear unsupported error when it is absent; do not pretend that `xdg_toplevel` is equivalent.
 - Keep the initial architecture proportional. Do not add a toolkit, ECS, Tokio, plugins, or a scene graph until a concrete feature needs one.
 
@@ -15,10 +15,14 @@ Wayface is a session-scoped Wayland shell client for an existing compositor. It 
 - Verify manually maintained opcodes, signatures, and interface versions against the upstream Wayland protocol XML before changing FFI.
 - Prefer `wayland-scanner` generated bindings when protocol coverage grows enough that manual metadata becomes risky.
 - Detect optional protocols at runtime and define feature-local degradation. Do not claim support for a compositor or protocol that has not been validated.
+- Clipboard uses core `wl_data_device_manager` and is feature-local: missing global disables Ctrl+C/Ctrl+X/Ctrl+V without affecting editing. A selection request is issued only from a current seat input serial and that serial must be discarded on focus, capability, or seat loss. Limit received text and close every transferred descriptor.
 
 ## Module boundaries
 
-- `src/platform/wayland.rs`: the only module that knows protocol opcodes and C ABI details.
+- `src/platform/wayland.rs`: the only module that knows Wayland protocol opcodes and Wayland C ABI details.
+- `src/platform/font.rs`: the only module that knows Fontconfig/FreeType C ABI details. Resolve family names through `FcFontMatch`; never hardcode font paths.
+- `src/platform/xkb.rs`: the only module that knows the xkbcommon C ABI details.
+- `src/platform/timer.rs`: the only module that knows Linux `timerfd`/`poll` C ABI details.
 - `src/app.rs`: owns Wayland lifecycle, authoritative state, input policy, output state, and render pacing.
 - `src/render.rs`: owns EGL/GLES resources and consumes UI primitives; it must not mutate application state.
 - `src/ui/`: pure reusable geometry and style values. Keep it independent of Wayland and OpenGL where practical.
@@ -28,6 +32,7 @@ Wayface is a session-scoped Wayland shell client for an existing compositor. It 
 - UI layout uses logical coordinates; `render` converts primitives to physical buffer coordinates using the active integer output scale.
 - Output premultiplied alpha from GLES shaders so anti-aliased edges composite without halos.
 - EGL/GLES is the visual backend. Do not introduce `wl_shm` as a parallel rendering path without a concrete fallback requirement.
+- Typography layout stays logical in `src/ui/`; the renderer scales text to physical pixels, rasterizes through FreeType, and owns/deletes its GLES glyph textures. Use grayscale alpha textures with premultiplied shader output.
 
 ## Wayland lifecycle rules
 
@@ -38,6 +43,7 @@ Wayface is a session-scoped Wayland shell client for an existing compositor. It 
 - Never attach/present the first buffer before the initial `configure` is acknowledged.
 - Treat seat capabilities and outputs as dynamic; create and destroy dependent objects as they appear or disappear.
 - Keep at most one pending `wl_surface.frame` callback. Render only when `dirty` and frame-ready.
+- Integrate timer-driven input through Linux `timerfd` and `poll` with `wl_display_prepare_read`/`read_events`/`cancel_read`/`dispatch_pending`; never use blocking `wl_display_dispatch`, busy polling, or a worker thread. Keep keyboard repeat and caret blink event-driven and frame-paced; rearm one-shot deadlines after every input/lifecycle transition.
 - Keep layout in logical coordinates. Apply integer output scale to buffer dimensions, UI primitives, radii, borders, and antialias softness together.
 - Add fractional scaling only when both `wp_fractional_scale_v1` and `wp_viewporter` are implemented.
 
@@ -54,7 +60,7 @@ Wayface is a session-scoped Wayland shell client for an existing compositor. It 
 Before debugging a startup or graphics failure, verify that the active Wayland session exposes the required system libraries:
 
 ```sh
-pkg-config --modversion wayland-client wayland-egl egl glesv2
+pkg-config --modversion wayland-client wayland-egl egl glesv2 fontconfig freetype2 xkbcommon
 ```
 
 Run before completing Rust changes:

@@ -1,0 +1,139 @@
+//! Linux timerfd and poll adapters for the single-threaded application loop.
+
+use std::mem::MaybeUninit;
+use std::os::fd::{AsRawFd, FromRawFd, OwnedFd, RawFd};
+use std::time::Duration;
+
+const CLOCK_MONOTONIC: i32 = 1;
+const TFD_CLOEXEC: i32 = 0o2000000;
+const TFD_NONBLOCK: i32 = 0o4000;
+pub const POLLIN: i16 = 0x0001;
+pub const POLLOUT: i16 = 0x0004;
+pub const POLLERR: i16 = 0x0008;
+pub const POLLHUP: i16 = 0x0010;
+pub const POLLNVAL: i16 = 0x0020;
+
+#[repr(C)]
+struct Timespec {
+    tv_sec: i64,
+    tv_nsec: i64,
+}
+
+#[repr(C)]
+struct Itimerspec {
+    it_interval: Timespec,
+    it_value: Timespec,
+}
+
+#[repr(C)]
+#[derive(Clone, Copy)]
+pub struct PollFd {
+    pub fd: RawFd,
+    pub events: i16,
+    pub revents: i16,
+}
+
+#[link(name = "c")]
+unsafe extern "C" {
+    fn timerfd_create(clockid: i32, flags: i32) -> i32;
+    fn timerfd_settime(
+        fd: i32,
+        flags: i32,
+        new_value: *const Itimerspec,
+        old_value: *mut Itimerspec,
+    ) -> i32;
+    fn read(fd: i32, buffer: *mut u8, count: usize) -> isize;
+    pub fn poll(fds: *mut PollFd, nfds: usize, timeout: i32) -> i32;
+}
+
+/// A one-shot wakeup source. The caller owns the scheduling policy.
+pub struct TimerFd {
+    fd: OwnedFd,
+}
+
+impl TimerFd {
+    pub fn new() -> Result<Self, String> {
+        // SAFETY: timerfd_create has no pointer arguments and returns an owned descriptor.
+        let fd = unsafe { timerfd_create(CLOCK_MONOTONIC, TFD_CLOEXEC | TFD_NONBLOCK) };
+        if fd < 0 {
+            return Err(format!(
+                "unable to create timerfd: {}",
+                std::io::Error::last_os_error()
+            ));
+        }
+        // SAFETY: A non-negative descriptor returned by timerfd_create is newly owned here.
+        Ok(Self {
+            fd: unsafe { OwnedFd::from_raw_fd(fd) },
+        })
+    }
+
+    pub fn arm_after(&self, duration: Duration) -> Result<(), String> {
+        let seconds = i64::try_from(duration.as_secs())
+            .map_err(|_| "timer deadline exceeds Linux timespec range")?;
+        let nanoseconds = i64::from(duration.subsec_nanos());
+        let value = Timespec {
+            tv_sec: seconds,
+            tv_nsec: nanoseconds,
+        };
+        let spec = Itimerspec {
+            it_interval: Timespec {
+                tv_sec: 0,
+                tv_nsec: 0,
+            },
+            it_value: value,
+        };
+        // SAFETY: `spec` is initialized and valid for the duration of this call.
+        if unsafe { timerfd_settime(self.fd.as_raw_fd(), 0, &spec, std::ptr::null_mut()) } < 0 {
+            return Err(format!(
+                "unable to arm timerfd: {}",
+                std::io::Error::last_os_error()
+            ));
+        }
+        Ok(())
+    }
+
+    pub fn disarm(&self) -> Result<(), String> {
+        let spec = Itimerspec {
+            it_interval: Timespec {
+                tv_sec: 0,
+                tv_nsec: 0,
+            },
+            it_value: Timespec {
+                tv_sec: 0,
+                tv_nsec: 0,
+            },
+        };
+        // SAFETY: `spec` is initialized and a zero value disarms a timerfd.
+        if unsafe { timerfd_settime(self.fd.as_raw_fd(), 0, &spec, std::ptr::null_mut()) } < 0 {
+            return Err(format!(
+                "unable to disarm timerfd: {}",
+                std::io::Error::last_os_error()
+            ));
+        }
+        Ok(())
+    }
+
+    pub fn consume(&self) -> Result<u64, String> {
+        let mut expirations = MaybeUninit::<u64>::uninit();
+        // SAFETY: `expirations` has exactly the required eight writable bytes.
+        let result = unsafe {
+            read(
+                self.fd.as_raw_fd(),
+                expirations.as_mut_ptr().cast(),
+                std::mem::size_of::<u64>(),
+            )
+        };
+        if result != std::mem::size_of::<u64>() as isize {
+            return Err(format!(
+                "unable to read timerfd expiration: {}",
+                std::io::Error::last_os_error()
+            ));
+        }
+        // SAFETY: A successful full read initialized the u64 value.
+        Ok(unsafe { expirations.assume_init() })
+    }
+
+    pub fn fd(&self) -> RawFd {
+        self.fd.as_raw_fd()
+    }
+}

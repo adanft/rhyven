@@ -1,4 +1,5 @@
 mod app;
+mod input_timing;
 mod platform;
 mod render;
 mod ui;

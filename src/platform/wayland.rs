@@ -45,6 +45,30 @@ pub struct wl_callback {
     _private: [u8; 0],
 }
 #[repr(C)]
+pub struct wl_data_device_manager {
+    _private: [u8; 0],
+}
+#[repr(C)]
+pub struct wl_data_device {
+    _private: [u8; 0],
+}
+#[repr(C)]
+pub struct wl_data_source {
+    _private: [u8; 0],
+}
+#[repr(C)]
+pub struct wl_data_offer {
+    _private: [u8; 0],
+}
+#[repr(C)]
+pub struct wp_cursor_shape_manager_v1 {
+    _private: [u8; 0],
+}
+#[repr(C)]
+pub struct wp_cursor_shape_device_v1 {
+    _private: [u8; 0],
+}
+#[repr(C)]
 pub struct zwlr_layer_shell_v1 {
     _private: [u8; 0],
 }
@@ -88,7 +112,12 @@ unsafe impl Sync for wl_interface {}
 unsafe extern "C" {
     pub fn wl_display_connect(name: *const c_char) -> *mut wl_display;
     pub fn wl_display_disconnect(display: *mut wl_display);
-    pub fn wl_display_dispatch(display: *mut wl_display) -> i32;
+    pub fn wl_display_dispatch_pending(display: *mut wl_display) -> i32;
+    pub fn wl_display_prepare_read(display: *mut wl_display) -> i32;
+    pub fn wl_display_cancel_read(display: *mut wl_display);
+    pub fn wl_display_read_events(display: *mut wl_display) -> i32;
+    pub fn wl_display_flush(display: *mut wl_display) -> i32;
+    pub fn wl_display_get_fd(display: *mut wl_display) -> i32;
     pub fn wl_display_roundtrip(display: *mut wl_display) -> i32;
     pub fn wl_proxy_add_listener(
         proxy: *mut wl_proxy,
@@ -114,6 +143,9 @@ unsafe extern "C" {
     pub static wl_keyboard_interface: wl_interface;
     pub static wl_output_interface: wl_interface;
     pub static wl_callback_interface: wl_interface;
+    pub static wl_data_device_manager_interface: wl_interface;
+    pub static wl_data_device_interface: wl_interface;
+    pub static wl_data_source_interface: wl_interface;
 }
 
 const fn message(name: &'static [u8], signature: &'static [u8]) -> wl_message {
@@ -157,6 +189,30 @@ pub static ZWLR_LAYER_SURFACE_V1_INTERFACE: wl_interface = wl_interface {
     methods: LAYER_SURFACE_METHODS.as_ptr(),
     event_count: 2,
     events: LAYER_SURFACE_EVENTS.as_ptr(),
+};
+static CURSOR_SHAPE_MANAGER_METHODS: [wl_message; 2] = [
+    message(b"destroy\0", b"\0"),
+    message(b"get_pointer\0", b"no\0"),
+];
+static CURSOR_SHAPE_DEVICE_METHODS: [wl_message; 2] = [
+    message(b"destroy\0", b"\0"),
+    message(b"set_shape\0", b"uu\0"),
+];
+pub static WP_CURSOR_SHAPE_MANAGER_V1_INTERFACE: wl_interface = wl_interface {
+    name: c"wp_cursor_shape_manager_v1".as_ptr(),
+    version: 1,
+    method_count: 2,
+    methods: CURSOR_SHAPE_MANAGER_METHODS.as_ptr(),
+    event_count: 0,
+    events: ptr::null(),
+};
+static WP_CURSOR_SHAPE_DEVICE_V1_INTERFACE: wl_interface = wl_interface {
+    name: c"wp_cursor_shape_device_v1".as_ptr(),
+    version: 1,
+    method_count: 2,
+    methods: CURSOR_SHAPE_DEVICE_METHODS.as_ptr(),
+    event_count: 0,
+    events: ptr::null(),
 };
 
 unsafe fn marshal(
@@ -373,6 +429,113 @@ pub unsafe fn seat_get_keyboard(seat: *mut wl_seat) -> *mut wl_keyboard {
         .cast()
     }
 }
+/// Creates a cursor-shape device for a live pointer using the optional cursor-shape protocol.
+///
+/// # Safety
+/// `manager` and `pointer` must be live proxies owned by this client.
+pub unsafe fn cursor_shape_manager_get_pointer(
+    manager: *mut wp_cursor_shape_manager_v1,
+    pointer: *mut wl_pointer,
+) -> *mut wp_cursor_shape_device_v1 {
+    unsafe {
+        marshal(
+            manager.cast(),
+            1,
+            &raw const WP_CURSOR_SHAPE_DEVICE_V1_INTERFACE,
+            1,
+            &mut [
+                wl_argument { o: ptr::null_mut() },
+                wl_argument { o: pointer.cast() },
+            ],
+        )
+        .cast()
+    }
+}
+/// Requests the protocol's default cursor for the pointer enter authorized by `serial`.
+///
+/// # Safety
+/// `device` must be a live cursor-shape device owned by this client, and `serial` must be the
+/// most recent `wl_pointer.enter` serial for a surface owned by this client.
+pub unsafe fn cursor_shape_device_set_default(device: *mut wp_cursor_shape_device_v1, serial: u32) {
+    unsafe {
+        marshal(
+            device.cast(),
+            1,
+            ptr::null(),
+            1,
+            &mut [wl_argument { u: serial }, wl_argument { u: 1 }],
+        );
+    }
+}
+pub unsafe fn data_device_manager_get_data_device(
+    manager: *mut wl_data_device_manager,
+    seat: *mut wl_seat,
+) -> *mut wl_data_device {
+    unsafe {
+        marshal(
+            manager.cast(),
+            1,
+            &raw const wl_data_device_interface,
+            1,
+            &mut [
+                wl_argument { o: ptr::null_mut() },
+                wl_argument { o: seat.cast() },
+            ],
+        )
+        .cast()
+    }
+}
+pub unsafe fn data_device_manager_create_data_source(
+    manager: *mut wl_data_device_manager,
+) -> *mut wl_data_source {
+    unsafe {
+        marshal(
+            manager.cast(),
+            0,
+            &raw const wl_data_source_interface,
+            1,
+            &mut [wl_argument { o: ptr::null_mut() }],
+        )
+        .cast()
+    }
+}
+pub unsafe fn data_device_set_selection(
+    device: *mut wl_data_device,
+    source: *mut wl_data_source,
+    serial: u32,
+) {
+    unsafe {
+        marshal(
+            device.cast(),
+            1,
+            ptr::null(),
+            1,
+            &mut [wl_argument { o: source.cast() }, wl_argument { u: serial }],
+        );
+    }
+}
+pub unsafe fn data_offer_receive(offer: *mut wl_data_offer, mime: *const c_char, fd: i32) {
+    unsafe {
+        marshal(
+            offer.cast(),
+            1,
+            ptr::null(),
+            1,
+            &mut [wl_argument { s: mime }, wl_argument { h: fd }],
+        );
+    }
+}
+pub unsafe fn data_source_offer(source: *mut wl_data_source, mime: *const c_char) {
+    unsafe {
+        marshal(
+            source.cast(),
+            0,
+            ptr::null(),
+            1,
+            &mut [wl_argument { s: mime }],
+        );
+    }
+}
 #[repr(C)]
 pub struct RegistryListener {
     pub global: unsafe extern "C" fn(*mut c_void, *mut wl_registry, u32, *const c_char, u32),
@@ -438,6 +601,33 @@ pub struct OutputListener {
 #[repr(C)]
 pub struct CallbackListener {
     pub done: unsafe extern "C" fn(*mut c_void, *mut wl_callback, u32),
+}
+#[repr(C)]
+pub struct DataDeviceListener {
+    pub data_offer: unsafe extern "C" fn(*mut c_void, *mut wl_data_device, *mut wl_data_offer),
+    pub enter: unsafe extern "C" fn(
+        *mut c_void,
+        *mut wl_data_device,
+        u32,
+        *mut wl_surface,
+        i32,
+        i32,
+        *mut wl_data_offer,
+    ),
+    pub leave: unsafe extern "C" fn(*mut c_void, *mut wl_data_device),
+    pub motion: unsafe extern "C" fn(*mut c_void, *mut wl_data_device, u32, i32, i32),
+    pub drop: unsafe extern "C" fn(*mut c_void, *mut wl_data_device),
+    pub selection: unsafe extern "C" fn(*mut c_void, *mut wl_data_device, *mut wl_data_offer),
+}
+#[repr(C)]
+pub struct DataOfferListener {
+    pub offer: unsafe extern "C" fn(*mut c_void, *mut wl_data_offer, *const c_char),
+}
+#[repr(C)]
+pub struct DataSourceListener {
+    pub target: unsafe extern "C" fn(*mut c_void, *mut wl_data_source, *const c_char),
+    pub send: unsafe extern "C" fn(*mut c_void, *mut wl_data_source, *const c_char, i32),
+    pub cancelled: unsafe extern "C" fn(*mut c_void, *mut wl_data_source),
 }
 pub unsafe fn add_listener<T>(
     proxy: *mut c_void,

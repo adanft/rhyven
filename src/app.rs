@@ -1,25 +1,180 @@
 //! Application orchestration: Wayland lifecycle, input policy, and render pacing.
 
+use crate::input_timing::InputTiming;
+use crate::platform::clipboard::{ClipboardRead, ClipboardWrite, ReadProgress};
+use crate::platform::timer::{POLLERR, POLLHUP, POLLIN, POLLNVAL, POLLOUT, PollFd, TimerFd, poll};
 use crate::platform::wayland::*;
-use crate::render::Renderer;
-use crate::ui::Panel;
+use crate::platform::xkb::{KeyAction, KeyInput, KeyRepeat, Keyboard};
+use crate::render::{RenderScene, Renderer};
+use crate::ui::{
+    CornerRadii, EditAction, FontFamily, LineMetrics, Panel, Rect, RoundedRect, SearchInput,
+    SearchQuery, Text, nearest_text_boundary, theme,
+};
 use std::ffi::{CStr, c_char, c_void};
+use std::os::fd::{AsRawFd, FromRawFd, OwnedFd};
 use std::ptr;
+use std::time::{Duration, Instant};
 
 const WL_SEAT_CAPABILITY_POINTER: u32 = 1;
 const WL_SEAT_CAPABILITY_KEYBOARD: u32 = 2;
+const BTN_LEFT: u32 = 0x110;
+const WL_POINTER_BUTTON_STATE_RELEASED: u32 = 0;
 const WL_POINTER_BUTTON_STATE_PRESSED: u32 = 1;
 const WL_KEYBOARD_KEY_STATE_PRESSED: u32 = 1;
-const KEY_ESC: u32 = 1;
+const CLIPBOARD_LIMIT: usize = 1_048_576;
+const MAX_RETIRED_CLIPBOARD_SOURCES: usize = 8;
+const MAX_CLIPBOARD_WRITES: usize = 8;
+const DOUBLE_CLICK_INTERVAL_MILLIS: u32 = 400;
+const DOUBLE_CLICK_DISTANCE: i32 = 4;
 
-unsafe extern "C" {
-    fn close(fd: i32) -> i32;
+struct ClipboardOffer {
+    proxy: *mut wl_data_offer,
+    utf8: bool,
+    plain: bool,
+}
+
+struct ClipboardSource {
+    proxy: *mut wl_data_source,
+    text: Vec<u8>,
+}
+
+fn preferred_clipboard_mime(offer: &ClipboardOffer) -> Option<&'static CStr> {
+    if offer.utf8 {
+        Some(c"text/plain;charset=utf-8")
+    } else if offer.plain {
+        Some(c"text/plain")
+    } else {
+        None
+    }
 }
 
 struct Output {
     name: u32,
     proxy: *mut wl_output,
     scale: i32,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum KeyboardCapabilityTransition {
+    Acquire,
+    Release,
+    Unchanged,
+}
+
+fn keyboard_capability_transition(
+    has_keyboard: bool,
+    capabilities: u32,
+) -> KeyboardCapabilityTransition {
+    match (
+        has_keyboard,
+        capabilities & WL_SEAT_CAPABILITY_KEYBOARD != 0,
+    ) {
+        (false, true) => KeyboardCapabilityTransition::Acquire,
+        (true, false) => KeyboardCapabilityTransition::Release,
+        _ => KeyboardCapabilityTransition::Unchanged,
+    }
+}
+
+fn keyboard_press_targets_app_surface(
+    keyboard_focused: bool,
+    focused_surface: *mut wl_surface,
+    app_surface: *mut wl_surface,
+) -> bool {
+    keyboard_focused && !app_surface.is_null() && focused_surface == app_surface
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum PointerPressTarget {
+    Dismiss,
+    Editor,
+    Ignore,
+}
+
+fn pointer_press_target(
+    in_panel: bool,
+    input: SearchInput,
+    pointer_x: f32,
+    pointer_y: f32,
+) -> PointerPressTarget {
+    if !in_panel {
+        PointerPressTarget::Dismiss
+    } else if input.bounds.contains(pointer_x, pointer_y) {
+        PointerPressTarget::Editor
+    } else {
+        PointerPressTarget::Ignore
+    }
+}
+
+#[derive(Debug, Default)]
+struct PointerDrag {
+    active: bool,
+}
+
+#[derive(Debug, Clone, Copy)]
+struct PointerClick {
+    time_millis: u32,
+    x: i32,
+    y: i32,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum SelectionSerial {
+    Keyboard(u32),
+    Pointer(u32),
+}
+
+impl SelectionSerial {
+    fn value(self) -> u32 {
+        match self {
+            Self::Keyboard(serial) | Self::Pointer(serial) => serial,
+        }
+    }
+}
+
+fn is_double_click(previous: Option<PointerClick>, time_millis: u32, x: i32, y: i32) -> bool {
+    let Some(previous) = previous else {
+        return false;
+    };
+    time_millis.wrapping_sub(previous.time_millis) <= DOUBLE_CLICK_INTERVAL_MILLIS
+        && x.saturating_sub(previous.x).unsigned_abs() <= DOUBLE_CLICK_DISTANCE as u32
+        && y.saturating_sub(previous.y).unsigned_abs() <= DOUBLE_CLICK_DISTANCE as u32
+}
+
+impl PointerDrag {
+    fn begin(&mut self) {
+        self.active = true;
+    }
+
+    fn motion_boundary(&self, boundary: Option<usize>) -> Option<usize> {
+        self.active.then_some(boundary).flatten()
+    }
+
+    fn end(&mut self) {
+        self.active = false;
+    }
+}
+
+/// Maps a logical pointer x-coordinate into a UTF-8 scalar boundary using the
+/// physical-pixel geometry and advances that are used for rendering.
+fn pointer_text_boundary_for(
+    text: &str,
+    logical_pointer_x: f32,
+    input: SearchInput,
+    scale: f32,
+    metrics: LineMetrics,
+    caret_offset: f32,
+    advances: &[f32],
+) -> usize {
+    let viewport = input.scaled(scale).editor_viewport(metrics);
+    let caret_width = crate::ui::EditorViewport::caret_width(theme::INPUT_TEXT_SIZE * scale);
+    let scroll = viewport.scroll_offset(caret_offset, caret_width);
+    let pointer_x = (logical_pointer_x * scale).clamp(
+        viewport.clip_bounds.x,
+        viewport.clip_bounds.x + viewport.clip_bounds.width,
+    );
+    let x = pointer_x - viewport.clip_bounds.x + scroll;
+    let mut advances = advances.iter().copied();
+    nearest_text_boundary(text, x, |_| advances.next().unwrap_or(0.0))
 }
 
 pub struct App {
@@ -36,7 +191,29 @@ pub struct App {
     seat: *mut wl_seat,
     seat_name: Option<u32>,
     pointer: *mut wl_pointer,
+    pointer_enter_serial: Option<u32>,
+    cursor_shape_manager: *mut wp_cursor_shape_manager_v1,
+    cursor_shape_manager_name: Option<u32>,
+    cursor_shape_device: *mut wp_cursor_shape_device_v1,
     keyboard: *mut wl_keyboard,
+    keyboard_state: Option<Keyboard>,
+    keyboard_repeat: Option<KeyRepeat>,
+    keyboard_focused: bool,
+    keyboard_focus_surface: *mut wl_surface,
+    selection_serial: Option<SelectionSerial>,
+    data_device_manager: *mut wl_data_device_manager,
+    data_device_manager_name: Option<u32>,
+    data_device: *mut wl_data_device,
+    clipboard_source: Option<ClipboardSource>,
+    retired_clipboard_sources: Vec<ClipboardSource>,
+    clipboard_offers: Vec<ClipboardOffer>,
+    selection_offer: *mut wl_data_offer,
+    drag_offer: *mut wl_data_offer,
+    clipboard_read: Option<ClipboardRead>,
+    clipboard_writes: Vec<ClipboardWrite>,
+    timer: Option<TimerFd>,
+    input_timing: InputTiming,
+    clock_started: Instant,
     outputs: Vec<Output>,
     entered_outputs: Vec<u32>,
     buffer_scale: i32,
@@ -45,10 +222,13 @@ pub struct App {
     dirty: bool,
     renderer: Option<Renderer>,
     panel: Panel,
+    query: SearchQuery,
     width: i32,
     height: i32,
     pointer_x: i32,
     pointer_y: i32,
+    previous_pointer_click: Option<PointerClick>,
+    pointer_drag: PointerDrag,
     running: bool,
     failure: Option<String>,
 }
@@ -63,6 +243,7 @@ impl App {
             if app.display.is_null() {
                 return Err("unable to connect to the Wayland compositor".into());
             }
+            app.timer = Some(TimerFd::new()?);
             app.registry = display_get_registry(app.display);
             if app.registry.is_null() {
                 return Err("unable to create the Wayland registry".into());
@@ -112,11 +293,7 @@ impl App {
             )?;
             app.apply_buffer_scale();
             surface_commit(app.surface);
-            while app.running {
-                if wl_display_dispatch(app.display) < 0 {
-                    app.fail("lost the connection to the Wayland compositor");
-                }
-            }
+            app.event_loop();
         }
         app.failure.take().map_or(Ok(()), Err)
     }
@@ -136,7 +313,29 @@ impl App {
             seat: ptr::null_mut(),
             seat_name: None,
             pointer: ptr::null_mut(),
+            pointer_enter_serial: None,
+            cursor_shape_manager: ptr::null_mut(),
+            cursor_shape_manager_name: None,
+            cursor_shape_device: ptr::null_mut(),
             keyboard: ptr::null_mut(),
+            keyboard_state: None,
+            keyboard_repeat: None,
+            keyboard_focused: false,
+            keyboard_focus_surface: ptr::null_mut(),
+            selection_serial: None,
+            data_device_manager: ptr::null_mut(),
+            data_device_manager_name: None,
+            data_device: ptr::null_mut(),
+            clipboard_source: None,
+            retired_clipboard_sources: Vec::new(),
+            clipboard_offers: Vec::new(),
+            selection_offer: ptr::null_mut(),
+            drag_offer: ptr::null_mut(),
+            clipboard_read: None,
+            clipboard_writes: Vec::new(),
+            timer: None,
+            input_timing: InputTiming::default(),
+            clock_started: Instant::now(),
             outputs: Vec::new(),
             entered_outputs: Vec::new(),
             buffer_scale: 1,
@@ -145,10 +344,13 @@ impl App {
             dirty: false,
             renderer: None,
             panel: Panel::launcher(),
+            query: SearchQuery::default(),
             width: 0,
             height: 0,
             pointer_x: -1,
             pointer_y: -1,
+            previous_pointer_click: None,
+            pointer_drag: PointerDrag::default(),
             running: true,
             failure: None,
         }
@@ -161,15 +363,344 @@ impl App {
             self.failure = Some(message);
         }
         self.running = false;
+        self.input_timing.stop_repeat();
+        if let Some(timer) = &self.timer {
+            let _ = timer.disarm();
+        }
+    }
+
+    fn now(&self) -> Duration {
+        self.clock_started.elapsed()
+    }
+
+    fn update_timer(&mut self) {
+        let Some(timer) = &self.timer else {
+            return;
+        };
+        let result = match self.input_timing.next_deadline() {
+            Some(deadline) => {
+                let delay = deadline.saturating_sub(self.now());
+                timer.arm_after(if delay.is_zero() {
+                    Duration::from_nanos(1)
+                } else {
+                    delay
+                })
+            }
+            None => timer.disarm(),
+        };
+        if let Err(error) = result {
+            self.fail(error);
+        }
+    }
+
+    unsafe fn ensure_seat_features(&mut self, data: *mut c_void) {
+        if !self.seat.is_null() && !self.data_device_manager.is_null() && self.data_device.is_null()
+        {
+            self.data_device =
+                unsafe { data_device_manager_get_data_device(self.data_device_manager, self.seat) };
+            if self.data_device.is_null()
+                || unsafe { add_listener(self.data_device.cast(), &DATA_DEVICE_LISTENER, data) }
+                    .is_err()
+            {
+                self.fail("unable to register the wl_data_device listener");
+            }
+        }
+        if !self.pointer.is_null()
+            && !self.cursor_shape_manager.is_null()
+            && self.cursor_shape_device.is_null()
+        {
+            self.cursor_shape_device = unsafe {
+                cursor_shape_manager_get_pointer(self.cursor_shape_manager, self.pointer)
+            };
+            if self.cursor_shape_device.is_null() {
+                // Cursor shape is an optional cosmetic feature; keep pointer input usable.
+                unsafe { proxy_destroy(self.cursor_shape_manager.cast()) };
+                self.cursor_shape_manager = ptr::null_mut();
+                self.cursor_shape_manager_name = None;
+            } else {
+                unsafe { self.set_default_pointer_cursor() };
+            }
+        }
+    }
+
+    unsafe fn set_default_pointer_cursor(&self) {
+        let Some(serial) = self.pointer_enter_serial else {
+            return;
+        };
+        if !self.cursor_shape_device.is_null() {
+            unsafe { cursor_shape_device_set_default(self.cursor_shape_device, serial) };
+        }
+    }
+
+    unsafe fn destroy_clipboard(&mut self) {
+        self.clipboard_read = None;
+        self.clipboard_writes.clear();
+        if let Some(source) = self.clipboard_source.take() {
+            unsafe { proxy_destroy(source.proxy.cast()) };
+        }
+        for source in self.retired_clipboard_sources.drain(..) {
+            unsafe { proxy_destroy(source.proxy.cast()) };
+        }
+        unsafe { proxy_destroy(self.data_device.cast()) };
+        for offer in self.clipboard_offers.drain(..) {
+            unsafe { proxy_destroy(offer.proxy.cast()) };
+        }
+        self.data_device = ptr::null_mut();
+        self.selection_offer = ptr::null_mut();
+        self.drag_offer = ptr::null_mut();
+        self.selection_serial = None;
+    }
+
+    fn clipboard_offer_mut(&mut self, proxy: *mut wl_data_offer) -> Option<&mut ClipboardOffer> {
+        self.clipboard_offers
+            .iter_mut()
+            .find(|offer| offer.proxy == proxy)
+    }
+
+    fn clipboard_source_text(&self, proxy: *mut wl_data_source) -> Option<&[u8]> {
+        self.clipboard_source
+            .iter()
+            .chain(self.retired_clipboard_sources.iter())
+            .find(|source| source.proxy == proxy)
+            .map(|source| source.text.as_slice())
+    }
+
+    fn replace_clipboard_source(&mut self, source: ClipboardSource) {
+        if let Some(previous) = self.clipboard_source.replace(source) {
+            self.retired_clipboard_sources.push(previous);
+        }
+    }
+
+    fn take_clipboard_source(&mut self, proxy: *mut wl_data_source) -> Option<ClipboardSource> {
+        if self
+            .clipboard_source
+            .as_ref()
+            .is_some_and(|source| source.proxy == proxy)
+        {
+            return self.clipboard_source.take();
+        }
+        self.retired_clipboard_sources
+            .iter()
+            .position(|source| source.proxy == proxy)
+            .map(|index| self.retired_clipboard_sources.swap_remove(index))
+    }
+
+    fn enqueue_clipboard_write(&mut self, write: ClipboardWrite) -> bool {
+        if self.clipboard_writes.len() >= MAX_CLIPBOARD_WRITES {
+            return false;
+        }
+        self.clipboard_writes.push(write);
+        true
+    }
+
+    fn begin_paste(&mut self) {
+        if self.clipboard_read.is_some() || self.selection_offer.is_null() {
+            return;
+        }
+        let Some(mime) = self
+            .clipboard_offer_mut(self.selection_offer)
+            .and_then(|offer| preferred_clipboard_mime(offer))
+        else {
+            return;
+        };
+        let Ok((read, write)) = ClipboardRead::new(CLIPBOARD_LIMIT) else {
+            return;
+        };
+        // SAFETY: `selection_offer` is live and Wayland duplicates the supplied write descriptor.
+        unsafe { data_offer_receive(self.selection_offer, mime.as_ptr(), write.as_raw_fd()) };
+        drop(write);
+        self.clipboard_read = Some(read);
+    }
+
+    fn finish_clipboard_read(&mut self) {
+        let Some(read) = self.clipboard_read.as_mut() else {
+            return;
+        };
+        match read.consume() {
+            ReadProgress::Pending => {}
+            ReadProgress::Complete(bytes) => {
+                self.clipboard_read = None;
+                if let Ok(text) = String::from_utf8(bytes)
+                    && self.apply_key_input(KeyInput::Text(text), true)
+                {
+                    self.mark_dirty();
+                }
+            }
+            ReadProgress::TooLarge | ReadProgress::Failed => self.clipboard_read = None,
+        }
+    }
+
+    unsafe fn event_loop(&mut self) {
+        while self.running {
+            loop {
+                if unsafe { wl_display_dispatch_pending(self.display) } < 0 {
+                    self.fail(
+                        "lost the connection to the Wayland compositor while dispatching events",
+                    );
+                    break;
+                }
+                if unsafe { wl_display_prepare_read(self.display) } == 0 {
+                    break;
+                }
+            }
+            if !self.running {
+                break;
+            }
+            self.update_timer();
+            if !self.running {
+                // SAFETY: prepare_read succeeded above, so this cancels its outstanding read intent.
+                unsafe { wl_display_cancel_read(self.display) };
+                break;
+            }
+
+            let flush_blocked = unsafe { wl_display_flush(self.display) } < 0;
+            if flush_blocked && std::io::Error::last_os_error().raw_os_error() != Some(11) {
+                // SAFETY: prepare_read succeeded above, so this cancels its outstanding read intent.
+                unsafe { wl_display_cancel_read(self.display) };
+                self.fail("lost the connection to the Wayland compositor while flushing requests");
+                break;
+            }
+            let Some(timer) = &self.timer else {
+                // SAFETY: prepare_read succeeded above, so this cancels its outstanding read intent.
+                unsafe { wl_display_cancel_read(self.display) };
+                self.fail("input timer is unavailable");
+                break;
+            };
+            let clipboard_read_fd = self.clipboard_read.as_ref().map(ClipboardRead::fd);
+            let clipboard_write_fds: Vec<_> = self
+                .clipboard_writes
+                .iter()
+                .map(ClipboardWrite::fd)
+                .collect();
+            let mut fds = vec![
+                PollFd {
+                    fd: unsafe { wl_display_get_fd(self.display) },
+                    events: POLLIN | if flush_blocked { POLLOUT } else { 0 },
+                    revents: 0,
+                },
+                PollFd {
+                    fd: timer.fd(),
+                    events: POLLIN,
+                    revents: 0,
+                },
+            ];
+            let clipboard_read_index = clipboard_read_fd.map(|fd| {
+                let index = fds.len();
+                fds.push(PollFd {
+                    fd,
+                    events: POLLIN,
+                    revents: 0,
+                });
+                index
+            });
+            let clipboard_write_indices: Vec<_> = clipboard_write_fds
+                .iter()
+                .map(|fd| {
+                    let index = fds.len();
+                    fds.push(PollFd {
+                        fd: *fd,
+                        events: POLLOUT,
+                        revents: 0,
+                    });
+                    index
+                })
+                .collect();
+            // SAFETY: `fds` is a valid mutable array for the duration of this blocking call.
+            let poll_result = unsafe { poll(fds.as_mut_ptr(), fds.len(), -1) };
+            if poll_result < 0 {
+                // SAFETY: prepare_read succeeded above, so this cancels its outstanding read intent.
+                unsafe { wl_display_cancel_read(self.display) };
+                if std::io::Error::last_os_error().kind() != std::io::ErrorKind::Interrupted {
+                    self.fail("unable to poll Wayland and input timer file descriptors");
+                }
+                continue;
+            }
+            if fds[0].revents & (POLLERR | POLLHUP | POLLNVAL) != 0 {
+                // SAFETY: prepare_read succeeded above, so this cancels its outstanding read intent.
+                unsafe { wl_display_cancel_read(self.display) };
+                self.fail("lost the connection to the Wayland compositor");
+                continue;
+            }
+            if fds[1].revents & (POLLERR | POLLHUP | POLLNVAL) != 0 {
+                // SAFETY: prepare_read succeeded above, so this cancels its outstanding read intent.
+                unsafe { wl_display_cancel_read(self.display) };
+                self.fail("input timer became unavailable");
+                continue;
+            }
+            if fds[0].revents & POLLIN != 0 {
+                if unsafe { wl_display_read_events(self.display) } < 0 {
+                    self.fail("lost the connection to the Wayland compositor while reading events");
+                    continue;
+                }
+                if unsafe { wl_display_dispatch_pending(self.display) } < 0 {
+                    self.fail(
+                        "lost the connection to the Wayland compositor while dispatching events",
+                    );
+                    continue;
+                }
+            } else {
+                // SAFETY: prepare_read succeeded above and poll did not report readable Wayland data.
+                unsafe { wl_display_cancel_read(self.display) };
+            }
+            if self.running && fds[1].revents & POLLIN != 0 {
+                if let Err(error) = timer.consume() {
+                    self.fail(error);
+                    continue;
+                }
+                let effects = self.input_timing.on_timer(self.now());
+                if let Some(input) = effects.repeat {
+                    self.apply_key_input(input, false);
+                }
+                if effects.caret_visibility_changed {
+                    self.mark_dirty();
+                }
+            }
+            if self.running
+                && let Some(index) = clipboard_read_index
+                && fds[index].revents & (POLLIN | POLLERR | POLLHUP | POLLNVAL) != 0
+            {
+                self.finish_clipboard_read();
+            }
+            if self.running {
+                for (write_index, poll_index) in
+                    clipboard_write_indices.into_iter().enumerate().rev()
+                {
+                    let ready =
+                        fds[poll_index].revents & (POLLOUT | POLLERR | POLLHUP | POLLNVAL) != 0;
+                    let completed = ready
+                        && self
+                            .clipboard_writes
+                            .get_mut(write_index)
+                            .is_some_and(|write| {
+                                write.fd() == clipboard_write_fds[write_index] && write.consume()
+                            });
+                    if completed {
+                        self.clipboard_writes.swap_remove(write_index);
+                    }
+                }
+            }
+        }
     }
 
     unsafe fn configure(&mut self, serial: u32, width: u32, height: u32) {
         // SAFETY: The configure event authorizes acknowledging this serial on the live layer surface.
         unsafe { layer_ack_configure(self.layer, serial) };
-        self.width = width as i32;
-        self.height = height as i32;
-        self.dirty = true;
+        if let Err(error) = self.apply_configure(width, height) {
+            self.fail(error);
+            return;
+        }
         self.try_render();
+    }
+
+    fn apply_configure(&mut self, width: u32, height: u32) -> Result<(), &'static str> {
+        let width = i32::try_from(width)
+            .map_err(|_| "layer configure width exceeds the supported i32 range")?;
+        let height = i32::try_from(height)
+            .map_err(|_| "layer configure height exceeds the supported i32 range")?;
+        self.width = width;
+        self.height = height;
+        self.dirty = true;
+        Ok(())
     }
 
     fn mark_dirty(&mut self) {
@@ -182,15 +713,6 @@ impl App {
         {
             return;
         }
-        let Some(physical_width) = self.width.checked_mul(self.buffer_scale) else {
-            self.fail("buffer width overflows while applying the output scale");
-            return;
-        };
-        let Some(physical_height) = self.height.checked_mul(self.buffer_scale) else {
-            self.fail("buffer height overflows while applying the output scale");
-            return;
-        };
-
         if self.renderer.is_none() {
             // SAFETY: Display and surface are live until teardown; Renderer owns only EGL resources.
             match unsafe { Renderer::new(self.display, self.surface) } {
@@ -201,6 +723,15 @@ impl App {
                 }
             }
         }
+
+        let Some(physical_width) = self.width.checked_mul(self.buffer_scale) else {
+            self.fail("buffer width overflows while applying the output scale");
+            return;
+        };
+        let Some(physical_height) = self.height.checked_mul(self.buffer_scale) else {
+            self.fail("buffer height overflows while applying the output scale");
+            return;
+        };
 
         // Request the callback before eglSwapBuffers commits this frame. Exactly one callback is kept.
         // SAFETY: The surface is live and the callback proxy is retained until `frame_done`.
@@ -220,18 +751,106 @@ impl App {
         }
         self.frame_callback = callback;
         self.frame_ready = false;
-        let logical_rect = self.panel.rounded_rect(self.width, self.height);
-        // SAFETY: Renderer owns EGL state and receives the live Wayland surface plus validated dimensions.
+        let logical_panel = self.panel.rounded_rect(self.width, self.height);
+        let logical_search_input = self.panel.search_input(self.width, self.height);
+        let physical_shapes = [
+            logical_panel.scaled(self.buffer_scale as f32),
+            logical_search_input
+                .rounded_rect()
+                .scaled(self.buffer_scale as f32),
+        ];
+        let query_text = self.query.text();
+        let query_cursor = self.query.cursor();
+        let query_selection = self.query.selection();
+        let display = logical_search_input.display(query_text, query_cursor);
+        let buffer_scale = self.buffer_scale;
         let Some(renderer) = self.renderer.as_mut() else {
             self.fail("the renderer could not be initialized");
             return;
         };
+        let scale = buffer_scale as f32;
+        let physical_text_size = theme::INPUT_TEXT_SIZE * scale;
+        let pixel_size = physical_text_size.round().max(1.0) as u32;
+        let line_metrics = match renderer.line_metrics(FontFamily::SystemUi, pixel_size) {
+            Ok(metrics) => metrics,
+            Err(error) => {
+                self.fail(format!("font line measurement failed: {error}"));
+                return;
+            }
+        };
+        let physical_viewport = logical_search_input
+            .scaled(scale)
+            .editor_viewport(line_metrics);
+        let physical_template = Text::new(
+            "",
+            FontFamily::SystemUi,
+            (
+                physical_viewport.clip_bounds.x,
+                physical_viewport.baseline_y,
+            ),
+            physical_text_size,
+            theme::INPUT_TEXT,
+        );
+        let physical_text = vec![Text::new(
+            "\u{f002}",
+            FontFamily::SymbolsNerd,
+            (
+                (logical_search_input.bounds.x + theme::INPUT_ICON_INSET) * scale,
+                physical_viewport.baseline_y,
+            ),
+            theme::INPUT_ICON_SIZE * scale,
+            theme::INPUT_BORDER,
+        )];
+        let (underlays, mut caret, scroll) = match Self::editor_overlays(
+            display.text,
+            display.cursor,
+            query_selection,
+            renderer,
+            physical_viewport,
+            physical_template,
+        ) {
+            Ok(overlays) => overlays,
+            Err(error) => {
+                self.fail(format!("text measurement failed: {error}"));
+                return;
+            }
+        };
+        let mut query_text = physical_template;
+        query_text.baseline.0 -= scroll;
+        let mut clipped_text = Vec::with_capacity(1);
+        if display.placeholder {
+            clipped_text.push(Text::new(
+                "Search Apps",
+                query_text.family,
+                query_text.baseline,
+                query_text.size,
+                theme::INPUT_PLACEHOLDER,
+            ));
+        } else {
+            clipped_text.push(Text::new(
+                display.text,
+                query_text.family,
+                query_text.baseline,
+                query_text.size,
+                query_text.color,
+            ));
+        }
+        if !self.input_timing.caret_is_visible() {
+            caret.clear();
+        }
         let result = unsafe {
             renderer.render(
                 self.surface,
                 physical_width,
                 physical_height,
-                logical_rect.scaled(self.buffer_scale as f32),
+                RenderScene {
+                    shapes: &physical_shapes,
+                    text: &physical_text,
+                    editor_clip: Some(physical_viewport.clip_bounds),
+                    underlays: &underlays,
+                    clipped_text: &clipped_text,
+                    overlays: &caret,
+                },
             )
         };
         if let Err(error) = result {
@@ -239,6 +858,159 @@ impl App {
             return;
         }
         self.dirty = false;
+    }
+
+    fn editor_overlays(
+        text: &str,
+        cursor: usize,
+        selection: Option<std::ops::Range<usize>>,
+        renderer: &mut Renderer,
+        viewport: crate::ui::EditorViewport,
+        physical_text: Text<'_>,
+    ) -> Result<(Vec<RoundedRect>, Vec<RoundedRect>, f32), String> {
+        let caret_width = crate::ui::EditorViewport::caret_width(physical_text.size);
+        let caret_offset = renderer.measure_text(Text::new(
+            &text[..cursor],
+            physical_text.family,
+            physical_text.baseline,
+            physical_text.size,
+            physical_text.color,
+        ))?;
+        let scroll = viewport.scroll_offset(caret_offset, caret_width);
+        let mut underlays = Vec::with_capacity(3);
+        if let Some(selection) = selection {
+            let selection_start = selection.start;
+            let selection_end = selection.end;
+            let selected_width = renderer.measure_text(Text::new(
+                &text[selection_start..selection_end],
+                physical_text.family,
+                physical_text.baseline,
+                physical_text.size,
+                physical_text.color,
+            ))?;
+            if selected_width > 0.0 {
+                underlays.push(RoundedRect::new(
+                    Rect::new(
+                        physical_text.baseline.0 - scroll
+                            + renderer.measure_text(Text::new(
+                                &text[..selection_start],
+                                physical_text.family,
+                                physical_text.baseline,
+                                physical_text.size,
+                                physical_text.color,
+                            ))?,
+                        viewport.line_bounds.y,
+                        selected_width,
+                        viewport.line_bounds.height,
+                    ),
+                    CornerRadii::all(2.0),
+                    theme::INPUT_SELECTION,
+                ));
+            }
+        }
+        let caret_x = physical_text.baseline.0 - scroll + caret_offset;
+        let caret = vec![RoundedRect::new(
+            Rect::new(
+                caret_x,
+                viewport.line_bounds.y,
+                caret_width,
+                viewport.line_bounds.height,
+            ),
+            CornerRadii::all(0.0),
+            theme::INPUT_CARET,
+        )];
+        Ok((underlays, caret, scroll))
+    }
+
+    fn apply_key_input(&mut self, input: KeyInput, reset_caret: bool) -> bool {
+        let is_editor_input = !matches!(input, KeyInput::Action(KeyAction::Dismiss));
+        let caret_became_visible = is_editor_input
+            && reset_caret
+            && self.input_timing.reset_after_editor_input(self.now());
+        let changed = match input {
+            KeyInput::Text(text) | KeyInput::ComposedText(text) => self.query.insert(&text),
+            KeyInput::Action(action) => self.apply_key_action(action),
+        };
+        if changed || caret_became_visible {
+            self.mark_dirty();
+        }
+        changed
+    }
+
+    fn apply_key_action(&mut self, action: KeyAction) -> bool {
+        match action {
+            KeyAction::Dismiss => {
+                self.running = false;
+                self.input_timing.stop_repeat();
+                false
+            }
+            KeyAction::Backspace { by_word } => self.query.apply(EditAction::Backspace { by_word }),
+            KeyAction::Delete { by_word } => self.query.apply(EditAction::Delete { by_word }),
+            KeyAction::Left { extend, by_word } => {
+                self.query.apply(EditAction::MoveLeft { extend, by_word })
+            }
+            KeyAction::Right { extend, by_word } => {
+                self.query.apply(EditAction::MoveRight { extend, by_word })
+            }
+            KeyAction::Home { extend } => self.query.apply(EditAction::Home { extend }),
+            KeyAction::End { extend } => self.query.apply(EditAction::End { extend }),
+            KeyAction::SelectAll => self.query.apply(EditAction::SelectAll),
+            KeyAction::Copy => {
+                self.copy_selection(false);
+                false
+            }
+            KeyAction::Cut => self.copy_selection(true),
+            KeyAction::Paste => {
+                self.begin_paste();
+                false
+            }
+        }
+    }
+
+    fn copy_selection(&mut self, cut: bool) -> bool {
+        let Some(serial) = self.selection_serial.map(SelectionSerial::value) else {
+            return false;
+        };
+        let Some(selected) = self.query.selected_text() else {
+            return false;
+        };
+        let end = selected.len().min(CLIPBOARD_LIMIT);
+        let end = selected.floor_char_boundary(end);
+        if end == 0 || self.data_device_manager.is_null() || self.data_device.is_null() {
+            return false;
+        }
+        if self.clipboard_source.is_some()
+            && self.retired_clipboard_sources.len() >= MAX_RETIRED_CLIPBOARD_SOURCES
+        {
+            eprintln!("wayface: too many retired clipboard sources");
+            return false;
+        }
+        let selected = selected.as_bytes()[..end].to_vec();
+        // SAFETY: The manager and device are live for the active seat and this source is owned here.
+        let source = unsafe { data_device_manager_create_data_source(self.data_device_manager) };
+        if source.is_null()
+            // SAFETY: The app owns the just-created source until cancelled or teardown.
+            || unsafe { add_listener(source.cast(), &DATA_SOURCE_LISTENER, (self as *mut Self).cast()) }.is_err()
+        {
+            // SAFETY: A null proxy is harmless; a listener-less new proxy is locally owned.
+            unsafe { proxy_destroy(source.cast()) };
+            return false;
+        }
+        // SAFETY: The source is live and advertises exactly the MIME types handled by `data_source_send`.
+        unsafe {
+            data_source_offer(source, c"text/plain;charset=utf-8".as_ptr());
+            data_source_offer(source, c"text/plain".as_ptr());
+            data_device_set_selection(self.data_device, source, serial);
+        }
+        self.replace_clipboard_source(ClipboardSource {
+            proxy: source,
+            text: selected,
+        });
+        if cut {
+            self.query.apply(EditAction::Delete { by_word: false })
+        } else {
+            false
+        }
     }
 
     fn preferred_scale(&self) -> i32 {
@@ -250,29 +1022,69 @@ impl App {
             .unwrap_or(1)
     }
 
-    unsafe fn apply_buffer_scale(&mut self) {
+    fn remove_output(&mut self, name: u32) -> Option<*mut wl_output> {
+        let index = self.outputs.iter().position(|output| output.name == name)?;
+        let output = self.outputs.remove(index);
+        self.entered_outputs.retain(|entered| *entered != name);
+        Some(output.proxy)
+    }
+
+    fn update_buffer_scale(&mut self) -> bool {
         let scale = self.preferred_scale();
         if scale != self.buffer_scale {
             self.buffer_scale = scale;
-            if !self.surface.is_null() {
-                // SAFETY: startup requires wl_compositor v3 and scale is guaranteed positive.
-                unsafe { surface_set_buffer_scale(self.surface, scale) };
-            }
+            true
+        } else {
+            false
+        }
+    }
+
+    unsafe fn apply_buffer_scale(&mut self) {
+        if !self.update_buffer_scale() {
+            return;
+        }
+        if !self.surface.is_null() {
+            // SAFETY: startup requires wl_compositor v3 and scale is guaranteed positive.
+            unsafe { surface_set_buffer_scale(self.surface, self.buffer_scale) };
+        }
+        self.mark_dirty();
+    }
+
+    fn clear_keyboard_focus(&mut self) {
+        if let Some(keyboard) = self.keyboard_state.as_mut() {
+            keyboard.reset_composition();
+        }
+        self.keyboard_focused = false;
+        self.keyboard_focus_surface = ptr::null_mut();
+        if matches!(self.selection_serial, Some(SelectionSerial::Keyboard(_))) {
+            self.selection_serial = None;
+        }
+        if self.input_timing.focus_lost() {
             self.mark_dirty();
         }
     }
 
     unsafe fn destroy_input(&mut self) {
         // SAFETY: These are local objects. Avoid release requests because the seat may already be gone.
+        self.clear_keyboard_focus();
+        self.keyboard_state = None;
+        self.keyboard_repeat = None;
+        self.pointer_drag.end();
+        self.pointer_enter_serial = None;
+        self.previous_pointer_click = None;
+        self.selection_serial = None;
+        unsafe { proxy_destroy(self.cursor_shape_device.cast()) };
         unsafe { proxy_destroy(self.pointer.cast()) };
         unsafe { proxy_destroy(self.keyboard.cast()) };
         self.pointer = ptr::null_mut();
+        self.cursor_shape_device = ptr::null_mut();
         self.keyboard = ptr::null_mut();
     }
 
     unsafe fn destroy_surface(&mut self) {
         // SAFETY: Renderer owns the wl_egl_window, so it must be dropped before its wl_surface.
         self.renderer.take();
+        self.input_timing.focus_lost();
         unsafe { proxy_destroy(self.frame_callback.cast()) };
         unsafe { proxy_destroy(self.layer.cast()) };
         unsafe { proxy_destroy(self.surface.cast()) };
@@ -281,13 +1093,131 @@ impl App {
         self.surface = ptr::null_mut();
     }
 
-    fn click(&mut self) {
-        if !self
-            .panel
-            .contains(self.width, self.height, self.pointer_x, self.pointer_y)
-        {
+    fn pointer_press(&mut self, time_millis: u32) {
+        let input = self.panel.search_input(self.width, self.height);
+        let target = pointer_press_target(
+            self.panel
+                .contains(self.width, self.height, self.pointer_x, self.pointer_y),
+            input,
+            self.pointer_x as f32,
+            self.pointer_y as f32,
+        );
+        if target == PointerPressTarget::Dismiss {
+            self.previous_pointer_click = None;
             self.running = false;
+            self.input_timing.stop_repeat();
+            return;
         }
+        if target == PointerPressTarget::Ignore {
+            self.previous_pointer_click = None;
+            return;
+        }
+        let Some(boundary) = self.pointer_text_boundary() else {
+            eprintln!("wayface: unable to map pointer position to text boundary");
+            return;
+        };
+        self.pointer_drag.begin();
+        let caret_became_visible = self.input_timing.reset_after_editor_input(self.now());
+        let double_click = is_double_click(
+            self.previous_pointer_click,
+            time_millis,
+            self.pointer_x,
+            self.pointer_y,
+        );
+        self.previous_pointer_click = (!double_click).then_some(PointerClick {
+            time_millis,
+            x: self.pointer_x,
+            y: self.pointer_y,
+        });
+        let changed = if double_click {
+            self.pointer_drag.end();
+            self.query.select_word_at(boundary)
+        } else {
+            self.query.place_caret(boundary)
+        };
+        if changed || caret_became_visible {
+            self.mark_dirty();
+        }
+    }
+
+    fn pointer_motion(&mut self) {
+        if !self.pointer_drag.active {
+            return;
+        }
+        let mapped_boundary = self.pointer_text_boundary();
+        let boundary = self.pointer_drag.motion_boundary(mapped_boundary);
+        let Some(boundary) = boundary else {
+            return;
+        };
+        let caret_became_visible = self.input_timing.reset_after_editor_input(self.now());
+        if self.query.move_to(boundary, true) || caret_became_visible {
+            self.mark_dirty();
+        }
+    }
+
+    fn pointer_text_boundary(&mut self) -> Option<usize> {
+        let scale = self.buffer_scale as f32;
+        let input = self.panel.search_input(self.width, self.height);
+        let text_size = theme::INPUT_TEXT_SIZE * scale;
+        let pixel_size = text_size.round().max(1.0) as u32;
+        let renderer = self.renderer.as_mut()?;
+        let metrics = match renderer.line_metrics(FontFamily::SystemUi, pixel_size) {
+            Ok(metrics) => metrics,
+            Err(error) => {
+                self.fail(format!("font line measurement failed: {error}"));
+                return None;
+            }
+        };
+        let text = self.query.text();
+        let text_style = Text::new(
+            "",
+            FontFamily::SystemUi,
+            (0.0, 0.0),
+            text_size,
+            theme::INPUT_TEXT,
+        );
+        let caret_offset = match renderer.measure_text(Text::new(
+            text,
+            text_style.family,
+            text_style.baseline,
+            text_style.size,
+            text_style.color,
+        )) {
+            Ok(width) => width,
+            Err(error) => {
+                self.fail(format!("text measurement failed: {error}"));
+                return None;
+            }
+        };
+        let advances = match text
+            .chars()
+            .map(|character| {
+                let mut utf8 = [0; 4];
+                renderer.measure_text(Text::new(
+                    character.encode_utf8(&mut utf8),
+                    text_style.family,
+                    text_style.baseline,
+                    text_style.size,
+                    text_style.color,
+                ))
+            })
+            .collect::<Result<Vec<_>, _>>()
+        {
+            Ok(advances) => advances,
+            Err(error) => {
+                self.fail(format!("text measurement failed: {error}"));
+                return None;
+            }
+        };
+        Some(pointer_text_boundary_for(
+            text,
+            self.pointer_x as f32,
+            input,
+            scale,
+            metrics,
+            caret_offset,
+            &advances,
+        ))
     }
 }
 
@@ -296,11 +1226,15 @@ impl Drop for App {
         // SAFETY: All calls only free local client proxy state; no protocol request is sent during teardown.
         unsafe {
             self.destroy_input();
+            self.destroy_clipboard();
             self.destroy_surface();
             for output in &self.outputs {
                 proxy_destroy(output.proxy.cast());
             }
             proxy_destroy(self.seat.cast());
+            proxy_destroy(self.cursor_shape_device.cast());
+            proxy_destroy(self.cursor_shape_manager.cast());
+            proxy_destroy(self.data_device_manager.cast());
             proxy_destroy(self.layer_shell.cast());
             proxy_destroy(self.compositor.cast());
             proxy_destroy(self.registry.cast());
@@ -368,7 +1302,35 @@ unsafe extern "C" fn registry_global(
             app.seat_name = Some(name);
             if app.seat.is_null() || add_listener(app.seat.cast(), &SEAT_LISTENER, data).is_err() {
                 app.fail("unable to register the wl_seat listener");
+            } else {
+                app.ensure_seat_features(data);
             }
+        } else if interface == b"wp_cursor_shape_manager_v1" && app.cursor_shape_manager.is_null() {
+            app.cursor_shape_manager = registry_bind(
+                registry,
+                name,
+                c"wp_cursor_shape_manager_v1".as_ptr(),
+                version.min(1),
+                &raw const WP_CURSOR_SHAPE_MANAGER_V1_INTERFACE,
+            )
+            .cast();
+            if app.cursor_shape_manager.is_null() {
+                // Optional protocol: retain normal pointer behavior without cursor-shape control.
+            } else {
+                app.cursor_shape_manager_name = Some(name);
+                app.ensure_seat_features(data);
+            }
+        } else if interface == b"wl_data_device_manager" && app.data_device_manager.is_null() {
+            app.data_device_manager = registry_bind(
+                registry,
+                name,
+                c"wl_data_device_manager".as_ptr(),
+                version.min(1),
+                &raw const wl_data_device_manager_interface,
+            )
+            .cast();
+            app.data_device_manager_name = Some(name);
+            app.ensure_seat_features(data);
         } else if interface == b"wl_output" {
             let output: *mut wl_output = registry_bind(
                 registry,
@@ -409,13 +1371,23 @@ unsafe extern "C" fn registry_remove(data: *mut c_void, _: *mut wl_registry, nam
             app.fail("wlr-layer-shell was removed");
         } else if app.seat_name == Some(name) {
             app.destroy_input();
+            app.destroy_clipboard();
             proxy_destroy(app.seat.cast());
             app.seat = ptr::null_mut();
             app.fail("wl_seat was removed");
-        } else if let Some(index) = app.outputs.iter().position(|output| output.name == name) {
-            let output = app.outputs.remove(index);
-            proxy_destroy(output.proxy.cast());
-            app.entered_outputs.retain(|entered| *entered != name);
+        } else if app.cursor_shape_manager_name == Some(name) {
+            proxy_destroy(app.cursor_shape_device.cast());
+            proxy_destroy(app.cursor_shape_manager.cast());
+            app.cursor_shape_device = ptr::null_mut();
+            app.cursor_shape_manager = ptr::null_mut();
+            app.cursor_shape_manager_name = None;
+        } else if app.data_device_manager_name == Some(name) {
+            app.destroy_clipboard();
+            proxy_destroy(app.data_device_manager.cast());
+            app.data_device_manager = ptr::null_mut();
+            app.data_device_manager_name = None;
+        } else if let Some(output) = app.remove_output(name) {
+            proxy_destroy(output.cast());
             app.apply_buffer_scale();
         }
     }
@@ -434,6 +1406,7 @@ unsafe extern "C" fn layer_configure(
 }
 unsafe extern "C" fn layer_closed(data: *mut c_void, _: *mut zwlr_layer_surface_v1) {
     if let Some(app) = unsafe { app_from_data(data) } {
+        app.input_timing.focus_lost();
         app.running = false;
     }
 }
@@ -484,21 +1457,46 @@ unsafe extern "C" fn seat_capabilities(data: *mut c_void, seat: *mut wl_seat, ca
                 || add_listener(app.pointer.cast(), &POINTER_LISTENER, data).is_err()
             {
                 app.fail("unable to register the wl_pointer listener");
+            } else {
+                app.ensure_seat_features(data);
             }
         } else if capabilities & WL_SEAT_CAPABILITY_POINTER == 0 {
+            proxy_destroy(app.cursor_shape_device.cast());
+            app.cursor_shape_device = ptr::null_mut();
+            app.pointer_enter_serial = None;
+            if matches!(app.selection_serial, Some(SelectionSerial::Pointer(_))) {
+                app.selection_serial = None;
+            }
             proxy_destroy(app.pointer.cast());
             app.pointer = ptr::null_mut();
         }
-        if capabilities & WL_SEAT_CAPABILITY_KEYBOARD != 0 && app.keyboard.is_null() {
-            app.keyboard = seat_get_keyboard(seat);
-            if app.keyboard.is_null()
-                || add_listener(app.keyboard.cast(), &KEYBOARD_LISTENER, data).is_err()
-            {
-                app.fail("unable to register the wl_keyboard listener");
+        match keyboard_capability_transition(!app.keyboard.is_null(), capabilities) {
+            KeyboardCapabilityTransition::Acquire => {
+                app.keyboard = seat_get_keyboard(seat);
+                if app.keyboard.is_null()
+                    || add_listener(app.keyboard.cast(), &KEYBOARD_LISTENER, data).is_err()
+                {
+                    app.fail("unable to register the wl_keyboard listener");
+                } else {
+                    match Keyboard::new() {
+                        Ok(keyboard) => {
+                            if let Some(diagnostic) = keyboard.compose_diagnostic() {
+                                eprintln!("wayface: {diagnostic}");
+                            }
+                            app.keyboard_state = Some(keyboard);
+                        }
+                        Err(error) => app.fail(error),
+                    }
+                }
             }
-        } else if capabilities & WL_SEAT_CAPABILITY_KEYBOARD == 0 {
-            proxy_destroy(app.keyboard.cast());
-            app.keyboard = ptr::null_mut();
+            KeyboardCapabilityTransition::Release => {
+                app.clear_keyboard_focus();
+                app.keyboard_state = None;
+                app.keyboard_repeat = None;
+                proxy_destroy(app.keyboard.cast());
+                app.keyboard = ptr::null_mut();
+            }
+            KeyboardCapabilityTransition::Unchanged => {}
         }
     }
 }
@@ -542,7 +1540,7 @@ unsafe extern "C" fn output_description(_: *mut c_void, _: *mut wl_output, _: *c
 unsafe extern "C" fn pointer_enter(
     data: *mut c_void,
     _: *mut wl_pointer,
-    _: u32,
+    serial: u32,
     _: *mut wl_surface,
     x: i32,
     y: i32,
@@ -550,28 +1548,52 @@ unsafe extern "C" fn pointer_enter(
     if let Some(app) = unsafe { app_from_data(data) } {
         app.pointer_x = x >> 8;
         app.pointer_y = y >> 8;
+        app.pointer_enter_serial = Some(serial);
+        unsafe { app.set_default_pointer_cursor() };
     }
 }
-unsafe extern "C" fn pointer_leave(_: *mut c_void, _: *mut wl_pointer, _: u32, _: *mut wl_surface) {
+unsafe extern "C" fn pointer_leave(
+    data: *mut c_void,
+    _: *mut wl_pointer,
+    _: u32,
+    _: *mut wl_surface,
+) {
+    if let Some(app) = unsafe { app_from_data(data) } {
+        app.pointer_drag.end();
+        app.pointer_enter_serial = None;
+        app.previous_pointer_click = None;
+        if matches!(app.selection_serial, Some(SelectionSerial::Pointer(_))) {
+            app.selection_serial = None;
+        }
+    }
 }
 unsafe extern "C" fn pointer_motion(data: *mut c_void, _: *mut wl_pointer, _: u32, x: i32, y: i32) {
     if let Some(app) = unsafe { app_from_data(data) } {
         app.pointer_x = x >> 8;
         app.pointer_y = y >> 8;
+        app.pointer_motion();
     }
 }
 unsafe extern "C" fn pointer_button(
     data: *mut c_void,
     _: *mut wl_pointer,
-    _: u32,
-    _: u32,
-    _: u32,
+    serial: u32,
+    time_millis: u32,
+    button: u32,
     state: u32,
 ) {
-    if state == WL_POINTER_BUTTON_STATE_PRESSED
-        && let Some(app) = unsafe { app_from_data(data) }
-    {
-        app.click();
+    if button != BTN_LEFT {
+        return;
+    }
+    if let Some(app) = unsafe { app_from_data(data) } {
+        match state {
+            WL_POINTER_BUTTON_STATE_PRESSED => {
+                app.selection_serial = Some(SelectionSerial::Pointer(serial));
+                app.pointer_press(time_millis);
+            }
+            WL_POINTER_BUTTON_STATE_RELEASED => app.pointer_drag.end(),
+            _ => {}
+        }
     }
 }
 unsafe extern "C" fn pointer_axis(_: *mut c_void, _: *mut wl_pointer, _: u32, _: u32, _: i32) {}
@@ -583,63 +1605,273 @@ unsafe extern "C" fn pointer_axis_discrete(_: *mut c_void, _: *mut wl_pointer, _
 unsafe extern "C" fn keyboard_keymap(
     data: *mut c_void,
     _: *mut wl_keyboard,
-    _: u32,
+    format: u32,
     fd: i32,
-    _: u32,
+    size: u32,
 ) {
     let Some(app) = (unsafe { app_from_data(data) }) else {
+        Keyboard::close_keymap_fd(fd);
         return;
     };
-    if fd < 0 {
-        app.fail("wl_keyboard.keymap received an invalid file descriptor");
+    app.input_timing.stop_repeat();
+    let Some(keyboard) = app.keyboard_state.as_mut() else {
+        Keyboard::close_keymap_fd(fd);
+        app.fail("wl_keyboard.keymap arrived without keyboard state");
         return;
-    }
-    // SAFETY: Wayland transfers ownership of this fd to the client; close it once and never retry on EINTR.
-    if unsafe { close(fd) } != 0 {
-        app.fail("unable to close the wl_keyboard.keymap file descriptor");
+    };
+    if let Err(error) = keyboard.install_keymap(format, fd, size) {
+        app.fail(error);
     }
 }
 unsafe extern "C" fn keyboard_enter(
-    _: *mut c_void,
+    data: *mut c_void,
     _: *mut wl_keyboard,
-    _: u32,
-    _: *mut wl_surface,
+    serial: u32,
+    surface: *mut wl_surface,
     _: *mut c_void,
 ) {
+    if let Some(app) = unsafe { app_from_data(data) }
+        && surface == app.surface
+    {
+        app.keyboard_focused = true;
+        app.keyboard_focus_surface = surface;
+        app.selection_serial = Some(SelectionSerial::Keyboard(serial));
+        if app.input_timing.focus_gained(app.now()) {
+            app.mark_dirty();
+        }
+    }
 }
 unsafe extern "C" fn keyboard_leave(
-    _: *mut c_void,
+    data: *mut c_void,
     _: *mut wl_keyboard,
     _: u32,
-    _: *mut wl_surface,
+    surface: *mut wl_surface,
 ) {
+    if let Some(app) = unsafe { app_from_data(data) }
+        && app.keyboard_focus_surface == surface
+    {
+        app.clear_keyboard_focus();
+    }
 }
 unsafe extern "C" fn keyboard_key(
     data: *mut c_void,
     _: *mut wl_keyboard,
-    _: u32,
+    serial: u32,
     _: u32,
     key: u32,
     state: u32,
 ) {
-    if key == KEY_ESC
-        && state == WL_KEYBOARD_KEY_STATE_PRESSED
-        && let Some(app) = unsafe { app_from_data(data) }
-    {
-        app.running = false;
+    let Some(app) = (unsafe { app_from_data(data) }) else {
+        return;
+    };
+    if state != WL_KEYBOARD_KEY_STATE_PRESSED {
+        app.input_timing.stop_repeat_for(key);
+        return;
+    }
+    if !keyboard_press_targets_app_surface(
+        app.keyboard_focused,
+        app.keyboard_focus_surface,
+        app.surface,
+    ) {
+        return;
+    }
+    app.selection_serial = Some(SelectionSerial::Keyboard(serial));
+    let input = app
+        .keyboard_state
+        .as_mut()
+        .and_then(|keyboard| keyboard.input_for_key(key));
+    if let Some(input) = input {
+        let now = app.now();
+        if let Some(repeat_input) = app
+            .keyboard_state
+            .as_ref()
+            .and_then(|keyboard| keyboard.repeat_input_for_key(&input, key))
+        {
+            app.input_timing
+                .start_repeat(key, &repeat_input, app.keyboard_repeat, now);
+        }
+        app.apply_key_input(input, true);
     }
 }
 unsafe extern "C" fn keyboard_modifiers(
-    _: *mut c_void,
+    data: *mut c_void,
     _: *mut wl_keyboard,
     _: u32,
+    depressed: u32,
+    latched: u32,
+    locked: u32,
+    group: u32,
+) {
+    if let Some(app) = unsafe { app_from_data(data) }
+        && let Some(keyboard) = app.keyboard_state.as_mut()
+    {
+        keyboard.update_modifiers(depressed, latched, locked, group);
+    }
+}
+unsafe extern "C" fn keyboard_repeat_info(
+    data: *mut c_void,
+    _: *mut wl_keyboard,
+    rate: i32,
+    delay: i32,
+) {
+    if let Some(app) = unsafe { app_from_data(data) } {
+        app.keyboard_repeat = KeyRepeat::from_wayland(rate, delay);
+        if app.keyboard_repeat.is_none() {
+            app.input_timing.stop_repeat();
+        }
+    }
+}
+
+unsafe extern "C" fn data_device_offer(
+    data: *mut c_void,
+    _: *mut wl_data_device,
+    offer: *mut wl_data_offer,
+) {
+    let Some(app) = (unsafe { app_from_data(data) }) else {
+        return;
+    };
+    if offer.is_null()
+        // SAFETY: The callback-introduced offer is owned by this client if non-null.
+        || unsafe { add_listener(offer.cast(), &DATA_OFFER_LISTENER, data) }.is_err()
+    {
+        // SAFETY: A null proxy is harmless; a listener-less offer must not leak.
+        unsafe { proxy_destroy(offer.cast()) };
+        return;
+    }
+    app.clipboard_offers.push(ClipboardOffer {
+        proxy: offer,
+        utf8: false,
+        plain: false,
+    });
+}
+
+unsafe extern "C" fn data_offer_mime(
+    data: *mut c_void,
+    offer: *mut wl_data_offer,
+    mime: *const c_char,
+) {
+    let Some(app) = (unsafe { app_from_data(data) }) else {
+        return;
+    };
+    if mime.is_null() {
+        return;
+    }
+    // SAFETY: Wayland provides a NUL-terminated MIME name for this callback.
+    let mime = unsafe { CStr::from_ptr(mime) }.to_bytes();
+    if let Some(entry) = app.clipboard_offer_mut(offer) {
+        entry.utf8 |= mime == b"text/plain;charset=utf-8";
+        entry.plain |= mime == b"text/plain";
+    }
+}
+
+unsafe extern "C" fn data_device_enter(
+    data: *mut c_void,
+    _: *mut wl_data_device,
     _: u32,
+    _: *mut wl_surface,
+    _: i32,
+    _: i32,
+    offer: *mut wl_data_offer,
+) {
+    if let Some(app) = unsafe { app_from_data(data) } {
+        app.drag_offer = offer;
+    }
+}
+unsafe extern "C" fn data_device_leave(data: *mut c_void, _: *mut wl_data_device) {
+    let Some(app) = (unsafe { app_from_data(data) }) else {
+        return;
+    };
+    let offer = app.drag_offer;
+    app.drag_offer = ptr::null_mut();
+    if offer == app.selection_offer || offer.is_null() {
+        return;
+    }
+    if let Some(index) = app
+        .clipboard_offers
+        .iter()
+        .position(|entry| entry.proxy == offer)
+    {
+        let offer = app.clipboard_offers.remove(index);
+        // SAFETY: This drag offer is no longer valid after `leave` and is locally owned.
+        unsafe { proxy_destroy(offer.proxy.cast()) };
+    }
+}
+unsafe extern "C" fn data_device_motion(
+    _: *mut c_void,
+    _: *mut wl_data_device,
     _: u32,
-    _: u32,
-    _: u32,
+    _: i32,
+    _: i32,
 ) {
 }
-unsafe extern "C" fn keyboard_repeat_info(_: *mut c_void, _: *mut wl_keyboard, _: i32, _: i32) {}
+unsafe extern "C" fn data_device_drop(_: *mut c_void, _: *mut wl_data_device) {}
+unsafe extern "C" fn data_device_selection(
+    data: *mut c_void,
+    _: *mut wl_data_device,
+    offer: *mut wl_data_offer,
+) {
+    let Some(app) = (unsafe { app_from_data(data) }) else {
+        return;
+    };
+    let old = app.selection_offer;
+    app.selection_offer = offer;
+    if old.is_null() || old == offer || old == app.drag_offer {
+        return;
+    }
+    if let Some(index) = app
+        .clipboard_offers
+        .iter()
+        .position(|entry| entry.proxy == old)
+    {
+        let old = app.clipboard_offers.remove(index);
+        // SAFETY: The replaced selection offer is locally owned and no longer selected.
+        unsafe { proxy_destroy(old.proxy.cast()) };
+    }
+}
+
+unsafe extern "C" fn data_source_target(_: *mut c_void, _: *mut wl_data_source, _: *const c_char) {}
+unsafe extern "C" fn data_source_send(
+    data: *mut c_void,
+    source: *mut wl_data_source,
+    mime: *const c_char,
+    fd: i32,
+) {
+    if fd < 0 {
+        return;
+    }
+    // SAFETY: Wayland transfers ownership of the descriptor to this callback.
+    let fd = unsafe { OwnedFd::from_raw_fd(fd) };
+    let Some(app) = (unsafe { app_from_data(data) }) else {
+        return;
+    };
+    if mime.is_null() {
+        return;
+    }
+    // SAFETY: Wayland provides a NUL-terminated MIME name for this callback.
+    let mime = unsafe { CStr::from_ptr(mime) }.to_bytes();
+    if mime != b"text/plain;charset=utf-8" && mime != b"text/plain" {
+        return;
+    }
+    let Some(text) = app.clipboard_source_text(source).map(ToOwned::to_owned) else {
+        return;
+    };
+    match ClipboardWrite::new(fd, text) {
+        Ok(write) => {
+            if !app.enqueue_clipboard_write(write) {
+                eprintln!("wayface: too many concurrent clipboard transfers");
+            }
+        }
+        Err(error) => eprintln!("wayface: {error}"),
+    }
+}
+unsafe extern "C" fn data_source_cancelled(data: *mut c_void, source: *mut wl_data_source) {
+    if let Some(app) = unsafe { app_from_data(data) }
+        && let Some(source) = app.take_clipboard_source(source)
+    {
+        // SAFETY: The compositor cancelled this client-owned source.
+        unsafe { proxy_destroy(source.proxy.cast()) };
+    }
+}
 
 static REGISTRY_LISTENER: RegistryListener = RegistryListener {
     global: registry_global,
@@ -685,3 +1917,389 @@ static KEYBOARD_LISTENER: KeyboardListener = KeyboardListener {
     modifiers: keyboard_modifiers,
     repeat_info: keyboard_repeat_info,
 };
+static DATA_DEVICE_LISTENER: DataDeviceListener = DataDeviceListener {
+    data_offer: data_device_offer,
+    enter: data_device_enter,
+    leave: data_device_leave,
+    motion: data_device_motion,
+    drop: data_device_drop,
+    selection: data_device_selection,
+};
+static DATA_OFFER_LISTENER: DataOfferListener = DataOfferListener {
+    offer: data_offer_mime,
+};
+static DATA_SOURCE_LISTENER: DataSourceListener = DataSourceListener {
+    target: data_source_target,
+    send: data_source_send,
+    cancelled: data_source_cancelled,
+};
+
+#[cfg(test)]
+mod tests {
+    use super::{
+        App, ClipboardOffer, ClipboardSource, KeyboardCapabilityTransition, MAX_CLIPBOARD_WRITES,
+        Output, PointerClick, PointerDrag, PointerPressTarget, SelectionSerial,
+        WL_KEYBOARD_KEY_STATE_PRESSED, is_double_click, keyboard_capability_transition,
+        keyboard_key, pointer_enter, pointer_leave, pointer_press_target,
+        pointer_text_boundary_for, preferred_clipboard_mime,
+    };
+    use crate::platform::clipboard::{ClipboardRead, ClipboardWrite};
+    use crate::platform::xkb::{KeyAction, KeyInput, KeyRepeat};
+    use crate::ui::{LineMetrics, Rect, SearchInput};
+    use std::ptr;
+    use std::time::Duration;
+
+    #[test]
+    fn clipboard_prefers_explicit_utf8_over_generic_plain_text() {
+        let both = ClipboardOffer {
+            proxy: ptr::null_mut(),
+            utf8: true,
+            plain: true,
+        };
+        assert_eq!(
+            preferred_clipboard_mime(&both).unwrap().to_bytes(),
+            b"text/plain;charset=utf-8"
+        );
+        let plain = ClipboardOffer {
+            proxy: ptr::null_mut(),
+            utf8: false,
+            plain: true,
+        };
+        assert_eq!(
+            preferred_clipboard_mime(&plain).unwrap().to_bytes(),
+            b"text/plain"
+        );
+    }
+
+    #[test]
+    fn clipboard_source_replacement_retains_each_source_until_cancelled() {
+        let mut app = App::new();
+        app.replace_clipboard_source(ClipboardSource {
+            proxy: ptr::null_mut(),
+            text: b"old".to_vec(),
+        });
+        app.replace_clipboard_source(ClipboardSource {
+            proxy: ptr::null_mut(),
+            text: b"new".to_vec(),
+        });
+
+        assert_eq!(
+            app.clipboard_source_text(ptr::null_mut()),
+            Some(&b"new"[..])
+        );
+        assert_eq!(app.retired_clipboard_sources.len(), 1);
+        assert_eq!(
+            app.take_clipboard_source(ptr::null_mut()).unwrap().text,
+            b"new"
+        );
+        assert_eq!(
+            app.take_clipboard_source(ptr::null_mut()).unwrap().text,
+            b"old"
+        );
+    }
+
+    #[test]
+    fn clipboard_write_queue_accepts_multiple_transfers_up_to_its_bound() {
+        let mut app = App::new();
+        let mut reads = Vec::new();
+        for _ in 0..MAX_CLIPBOARD_WRITES {
+            let (read, write) = ClipboardRead::new(16).expect("create clipboard transfer pipe");
+            reads.push(read);
+            assert!(app.enqueue_clipboard_write(
+                ClipboardWrite::new(write, b"text".to_vec()).expect("configure clipboard writer")
+            ));
+        }
+        let (read, write) = ClipboardRead::new(16).expect("create clipboard transfer pipe");
+        reads.push(read);
+        assert!(!app.enqueue_clipboard_write(
+            ClipboardWrite::new(write, b"text".to_vec()).expect("configure clipboard writer")
+        ));
+        assert_eq!(app.clipboard_writes.len(), MAX_CLIPBOARD_WRITES);
+    }
+
+    #[test]
+    fn keyboard_capability_loss_clears_focus_and_selection_authority() {
+        let mut app = App::new();
+        app.keyboard_focused = true;
+        app.keyboard_focus_surface = ptr::dangling_mut();
+        app.selection_serial = Some(SelectionSerial::Keyboard(42));
+
+        app.clear_keyboard_focus();
+
+        assert!(!app.keyboard_focused);
+        assert!(app.keyboard_focus_surface.is_null());
+        assert_eq!(app.selection_serial, None);
+    }
+
+    #[test]
+    fn keyboard_key_ignores_foreign_focus_presses_but_stops_their_repeats_on_release() {
+        let mut app = App::new();
+        app.surface = ptr::dangling_mut();
+        app.keyboard_focused = true;
+        app.keyboard_focus_surface = ptr::null_mut();
+        app.input_timing.focus_gained(Duration::ZERO);
+        app.input_timing.start_repeat(
+            24,
+            &KeyInput::Action(KeyAction::Left {
+                extend: false,
+                by_word: false,
+            }),
+            Some(KeyRepeat {
+                rate_per_second: 30,
+                delay_millis: 1,
+            }),
+            Duration::ZERO,
+        );
+
+        // SAFETY: The callback receives a valid mutable App pointer; no Wayland proxy is used.
+        unsafe {
+            keyboard_key(
+                (&mut app as *mut App).cast(),
+                ptr::null_mut(),
+                42,
+                0,
+                24,
+                WL_KEYBOARD_KEY_STATE_PRESSED,
+            );
+        }
+
+        // This is a synthetic non-null proxy identity, not an owned Wayland surface.
+        app.surface = ptr::null_mut();
+        assert_eq!(app.selection_serial, None);
+        // SAFETY: As above; the release must remain able to cancel a pending repeat.
+        unsafe { keyboard_key((&mut app as *mut App).cast(), ptr::null_mut(), 0, 0, 24, 0) };
+        assert_eq!(
+            app.input_timing.on_timer(Duration::from_millis(1)).repeat,
+            None
+        );
+    }
+
+    #[test]
+    fn configure_churn_keeps_the_newest_size_dirty() {
+        let mut app = App::new();
+
+        assert_eq!(app.apply_configure(640, 480), Ok(()));
+        assert_eq!(app.apply_configure(960, 540), Ok(()));
+
+        assert_eq!((app.width, app.height), (960, 540));
+        assert!(app.dirty);
+    }
+
+    #[test]
+    fn configure_accepts_i32_dimension_boundaries() {
+        let mut app = App::new();
+
+        assert_eq!(
+            app.apply_configure(i32::MAX as u32, i32::MAX as u32),
+            Ok(())
+        );
+
+        assert_eq!((app.width, app.height), (i32::MAX, i32::MAX));
+        assert!(app.dirty);
+    }
+
+    #[test]
+    fn configure_rejects_out_of_range_dimensions_without_mutating_size() {
+        let mut app = App::new();
+        assert_eq!(app.apply_configure(640, 480), Ok(()));
+        app.dirty = false;
+
+        assert_eq!(
+            app.apply_configure(i32::MAX as u32 + 1, 480),
+            Err("layer configure width exceeds the supported i32 range")
+        );
+        assert_eq!((app.width, app.height), (640, 480));
+        assert!(!app.dirty);
+        assert_eq!(
+            app.apply_configure(640, i32::MAX as u32 + 1),
+            Err("layer configure height exceeds the supported i32 range")
+        );
+        assert_eq!((app.width, app.height), (640, 480));
+        assert!(!app.dirty);
+    }
+
+    #[test]
+    fn keyboard_capability_loss_and_regain_request_one_release_then_acquire() {
+        assert_eq!(
+            keyboard_capability_transition(true, 0),
+            KeyboardCapabilityTransition::Release
+        );
+        assert_eq!(
+            keyboard_capability_transition(false, 2),
+            KeyboardCapabilityTransition::Acquire
+        );
+        assert_eq!(
+            keyboard_capability_transition(true, 2),
+            KeyboardCapabilityTransition::Unchanged
+        );
+    }
+
+    #[test]
+    fn output_global_removal_discards_membership_and_recomputes_scale() {
+        let mut app = App::new();
+        app.outputs = vec![
+            Output {
+                name: 10,
+                proxy: ptr::null_mut(),
+                scale: 2,
+            },
+            Output {
+                name: 11,
+                proxy: ptr::null_mut(),
+                scale: 3,
+            },
+        ];
+        app.entered_outputs = vec![10, 11];
+        app.buffer_scale = 3;
+
+        assert!(app.remove_output(11).is_some());
+        assert!(app.update_buffer_scale());
+
+        assert_eq!(app.outputs.len(), 1);
+        assert_eq!(app.entered_outputs, vec![10]);
+        assert_eq!(app.buffer_scale, 2);
+        assert!(!app.dirty);
+    }
+
+    #[test]
+    fn pointer_mapping_uses_physical_scale_scroll_and_utf8_boundaries() {
+        let input = SearchInput::new(Rect::new(100.0, 20.0, 100.0, 42.0));
+        let metrics = LineMetrics {
+            ascender: 11.0,
+            descender: -3.0,
+            line_height: 14.0,
+        };
+        let scale = 2.0;
+        let advances = [100.0, 120.0, 80.0];
+        let text = "aé文";
+        let viewport = input.scaled(scale).editor_viewport(metrics);
+        let caret_width = crate::ui::EditorViewport::caret_width(18.0 * scale);
+        let scroll = viewport.scroll_offset(advances.iter().sum(), caret_width);
+        let logical_pointer_x = (viewport.clip_bounds.x + 161.0 - scroll) / scale;
+
+        assert_eq!(
+            pointer_text_boundary_for(
+                text,
+                logical_pointer_x,
+                input,
+                scale,
+                metrics,
+                advances.iter().sum(),
+                &advances,
+            ),
+            3,
+        );
+    }
+
+    #[test]
+    fn pointer_press_target_activates_the_full_input_but_ignores_the_rest_of_the_panel() {
+        let input = SearchInput::new(Rect::new(100.0, 20.0, 100.0, 42.0));
+        let editor = input.text_bounds();
+        assert_eq!(
+            pointer_press_target(false, input, editor.x, editor.y),
+            PointerPressTarget::Dismiss
+        );
+        assert_eq!(
+            pointer_press_target(true, input, input.bounds.x, input.bounds.y),
+            PointerPressTarget::Editor
+        );
+        assert_eq!(
+            pointer_press_target(true, input, editor.x, editor.y),
+            PointerPressTarget::Editor
+        );
+        assert_eq!(
+            pointer_press_target(true, input, input.bounds.x - 1.0, input.bounds.y),
+            PointerPressTarget::Ignore
+        );
+    }
+
+    #[test]
+    fn pointer_mapping_clamps_input_icon_and_padding_to_the_editable_viewport() {
+        let input = SearchInput::new(Rect::new(100.0, 20.0, 100.0, 42.0));
+        let metrics = LineMetrics {
+            ascender: 11.0,
+            descender: -3.0,
+            line_height: 14.0,
+        };
+        let advances = [10.0, 10.0];
+
+        assert_eq!(
+            pointer_text_boundary_for("ab", input.bounds.x, input, 1.0, metrics, 20.0, &advances),
+            0
+        );
+        assert_eq!(
+            pointer_text_boundary_for(
+                "ab",
+                input.bounds.x + input.bounds.width,
+                input,
+                1.0,
+                metrics,
+                20.0,
+                &advances,
+            ),
+            2
+        );
+    }
+
+    #[test]
+    fn pointer_drag_stops_after_leave_or_left_button_release() {
+        let mut drag = PointerDrag::default();
+        assert_eq!(drag.motion_boundary(Some(3)), None);
+
+        drag.begin();
+        assert_eq!(drag.motion_boundary(Some(3)), Some(3));
+        drag.end(); // wl_pointer.leave
+        assert_eq!(drag.motion_boundary(Some(6)), None);
+
+        drag.begin();
+        drag.end(); // wl_pointer.button release
+        assert_eq!(drag.motion_boundary(Some(6)), None);
+    }
+
+    #[test]
+    fn double_click_requires_a_nearby_second_press_within_the_time_limit() {
+        let previous = Some(PointerClick {
+            time_millis: 100,
+            x: 20,
+            y: 30,
+        });
+
+        assert!(is_double_click(previous, 500, 24, 26));
+        assert!(!is_double_click(previous, 501, 20, 30));
+        assert!(!is_double_click(previous, 300, 25, 30));
+        assert!(!is_double_click(None, 200, 20, 30));
+    }
+
+    #[test]
+    fn pointer_enter_serial_is_available_only_while_the_pointer_is_focused() {
+        let mut app = App::new();
+        app.selection_serial = Some(SelectionSerial::Pointer(42));
+
+        // SAFETY: The callbacks receive a valid mutable App pointer and no Wayland proxy is used
+        // because the optional cursor-shape device is absent.
+        unsafe {
+            pointer_enter(
+                (&mut app as *mut App).cast(),
+                ptr::null_mut(),
+                77,
+                ptr::null_mut(),
+                256,
+                512,
+            );
+        }
+        assert_eq!(app.pointer_enter_serial, Some(77));
+        assert_eq!((app.pointer_x, app.pointer_y), (1, 2));
+
+        // SAFETY: As above; leaving must invalidate the serial needed for cursor changes.
+        unsafe {
+            pointer_leave(
+                (&mut app as *mut App).cast(),
+                ptr::null_mut(),
+                77,
+                ptr::null_mut(),
+            );
+        }
+        assert_eq!(app.pointer_enter_serial, None);
+        assert_eq!(app.selection_serial, None);
+    }
+}

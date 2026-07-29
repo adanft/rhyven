@@ -5,8 +5,12 @@ Minimal GPU-rendered Wayland launcher written in Rust without third-party Rust c
 ## Current behaviour
 
 - Opens a transparent, full-output `wlr-layer-shell` surface.
-- Draws only a `#181825` `488 × 548` panel with a `12px` corner radius and a `2px` `#45475a` border at its center using EGL and OpenGL ES 2.
-- Closes when a pointer button is pressed outside that square.
+- Draws a `#181825` `488 × 548` panel with an `18px` corner radius and a `2px` `#45475a` border at its center using EGL and OpenGL ES 2.
+- Draws a `#313244` search input with a `999px` radius, producing a full pill shape after geometry sanitization.
+- Shows a single-line UTF-8-safe editable search field near the panel top: cursor movement, Shift selection, replacement, Backspace/Delete, Home/End, Ctrl+A, and Ctrl+word deletion all use the compositor-provided XKB keymap through xkbcommon. The active selection is drawn behind text and the caret above it; Escape still dismisses the launcher. Keyboard repeat follows `wl_keyboard.repeat_info`, and the caret blinks through a Linux `timerfd` integrated with the Wayland poll loop.
+- Supports core Wayland clipboard text: Ctrl+C copies the selected query text, Ctrl+X copies then removes it, and Ctrl+V inserts the current selection. `text/plain;charset=utf-8` is preferred over `text/plain`; reads are nonblocking pipes limited to 1 MiB and invalid UTF-8 is discarded. Copy and cut only run while the launcher holds a current seat input serial; the serial is cleared on keyboard focus/capability/seat loss.
+- Uses the compositor-provided XKB keymap for text input, including locale-selected XKB Compose tables for dead keys and Compose sequences (for example, `´` then `a` produces `á`). The completed character is inserted once; a held completing key then repeats its ordinary base text. If the system has no Compose table or state, Wayface reports that dead-key/Compose input is disabled and continues with ordinary XKB text input. IME composition protocols remain intentionally out of scope because Wayface targets English and Spanish input.
+- Closes when a pointer button is pressed outside the rounded panel.
 
 The transparent full-output surface is intentional: a 488×548 surface cannot receive clicks outside its own bounds in Wayland. It lets the application implement reliable outside-click dismissal without global input capture.
 The layer surface uses an exclusive zone of `-1`, so the panel is centered against the full physical output and may overlap a top bar.
@@ -15,18 +19,20 @@ The layer surface uses an exclusive zone of `-1`, so the panel is centered again
 
 ```text
 app       Wayland lifecycle and outside-click policy
-platform  Small FFI boundary for libwayland-client and wlr-layer-shell
-render    EGL/OpenGL ES 2 surface and drawing
-ui        Reusable RoundedRect primitive, panel layout, and hit testing
+platform  Small FFI boundary for Wayland, xkbcommon, Fontconfig, and FreeType
+render    EGL/OpenGL ES 2 surface, glyph texture cache, and drawing
+ui        Reusable rounded rectangles, text/search-input models, panel layout, and hit testing
 ```
 
-`platform::wayland` is the only module allowed to know Wayland request opcodes and C ABI details. The rendering backend is independent from Wayland event handling, while `ui` owns visual geometry and hit testing. `RoundedRect` supports per-corner radii, RGBA fill, an optional border, and antialias softness; it is suitable for panels, cards, buttons, and inputs.
+`platform::wayland` is the only module allowed to know Wayland request opcodes and C ABI details; `platform::font` similarly isolates Fontconfig and FreeType. Fontconfig resolves family names to a file and face index, avoiding hardcoded paths. The rendering backend is independent from Wayland event handling, while `ui` owns logical visual geometry and text placement. `RoundedRect` supports per-corner radii, RGBA fill, an optional border, and antialias softness; it is suitable for panels, cards, buttons, and inputs.
+
+The event loop uses `wl_display_prepare_read`/`read_events`/`cancel_read`/`dispatch_pending` plus a one-shot `timerfd`, avoiding blocking Wayland dispatch, busy polling, and threads.
 
 ## Requirements
 
 - Rust toolchain
 - A Wayland session with `wlr-layer-shell` (Hyprland provides it)
-- System libraries: `wayland-client`, `wayland-egl`, `EGL`, and `GLESv2`
+- System libraries: `wayland-client`, `wayland-egl`, `EGL`, `GLESv2`, `Fontconfig`, `FreeType`, and `xkbcommon`
 
 On Arch these are supplied by the `wayland`, `libglvnd`, and Mesa driver packages.
 

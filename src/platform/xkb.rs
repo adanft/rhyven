@@ -1,0 +1,661 @@
+//! xkbcommon-backed translation of Wayland keyboard events into UTF-8 text.
+
+use std::ffi::{CString, c_char, c_void};
+use std::os::fd::{AsRawFd, FromRawFd, OwnedFd};
+use std::os::unix::ffi::OsStrExt;
+use std::ptr;
+
+const WL_KEYBOARD_KEYMAP_FORMAT_XKB_V1: u32 = 1;
+const XKB_CONTEXT_NO_FLAGS: u32 = 0;
+const XKB_KEYMAP_FORMAT_TEXT_V1: u32 = 1;
+const XKB_KEYMAP_COMPILE_NO_FLAGS: u32 = 0;
+const PROT_READ: i32 = 0x1;
+const MAP_PRIVATE: i32 = 0x02;
+const MAP_FAILED: *mut c_void = (-1_isize) as *mut c_void;
+const XKB_EVDEV_OFFSET: u32 = 8;
+const XKB_STATE_MODS_EFFECTIVE: u32 = 1;
+const XKB_COMPOSE_COMPILE_NO_FLAGS: u32 = 0;
+const XKB_COMPOSE_STATE_NO_FLAGS: u32 = 0;
+#[cfg(test)]
+const XKB_COMPOSE_FORMAT_TEXT_V1: u32 = 1;
+const XKB_COMPOSE_NOTHING: u32 = 0;
+const XKB_COMPOSE_COMPOSING: u32 = 1;
+const XKB_COMPOSE_COMPOSED: u32 = 2;
+const XKB_COMPOSE_CANCELLED: u32 = 3;
+const COMPOSE_TEXT_LIMIT: usize = 4_096;
+const XKB_KEY_BACKSPACE: u32 = 0xff08;
+const XKB_KEY_DELETE: u32 = 0xffff;
+const XKB_KEY_LEFT: u32 = 0xff51;
+const XKB_KEY_RIGHT: u32 = 0xff53;
+const XKB_KEY_HOME: u32 = 0xff50;
+const XKB_KEY_END: u32 = 0xff57;
+const XKB_KEY_ESCAPE: u32 = 0xff1b;
+const XKB_KEY_A: u32 = 0x0061;
+const XKB_KEY_A_UPPER: u32 = 0x0041;
+const XKB_KEY_C: u32 = 0x0063;
+const XKB_KEY_C_UPPER: u32 = 0x0043;
+const XKB_KEY_V: u32 = 0x0076;
+const XKB_KEY_V_UPPER: u32 = 0x0056;
+const XKB_KEY_X: u32 = 0x0078;
+const XKB_KEY_X_UPPER: u32 = 0x0058;
+
+#[repr(C)]
+struct XkbContext {
+    _private: [u8; 0],
+}
+
+#[repr(C)]
+struct XkbKeymap {
+    _private: [u8; 0],
+}
+
+#[repr(C)]
+struct XkbState {
+    _private: [u8; 0],
+}
+
+#[repr(C)]
+struct XkbComposeTable {
+    _private: [u8; 0],
+}
+
+#[repr(C)]
+struct XkbComposeState {
+    _private: [u8; 0],
+}
+
+#[link(name = "xkbcommon")]
+unsafe extern "C" {
+    fn xkb_context_new(flags: u32) -> *mut XkbContext;
+    fn xkb_context_unref(context: *mut XkbContext);
+    fn xkb_keymap_new_from_string(
+        context: *mut XkbContext,
+        string: *const c_char,
+        format: u32,
+        flags: u32,
+    ) -> *mut XkbKeymap;
+    fn xkb_keymap_unref(keymap: *mut XkbKeymap);
+    fn xkb_state_new(keymap: *mut XkbKeymap) -> *mut XkbState;
+    fn xkb_state_unref(state: *mut XkbState);
+    fn xkb_state_update_mask(
+        state: *mut XkbState,
+        depressed_mods: u32,
+        latched_mods: u32,
+        locked_mods: u32,
+        depressed_layout: u32,
+        latched_layout: u32,
+        locked_layout: u32,
+    ) -> u32;
+    fn xkb_state_key_get_utf8(
+        state: *mut XkbState,
+        key: u32,
+        buffer: *mut c_char,
+        size: usize,
+    ) -> i32;
+    fn xkb_state_key_get_one_sym(state: *mut XkbState, key: u32) -> u32;
+    fn xkb_state_mod_name_is_active(state: *mut XkbState, name: *const c_char, ty: u32) -> i32;
+    fn xkb_compose_table_new_from_locale(
+        context: *mut XkbContext,
+        locale: *const c_char,
+        flags: u32,
+    ) -> *mut XkbComposeTable;
+    #[cfg(test)]
+    fn xkb_compose_table_new_from_buffer(
+        context: *mut XkbContext,
+        buffer: *const c_char,
+        length: usize,
+        locale: *const c_char,
+        format: u32,
+        flags: u32,
+    ) -> *mut XkbComposeTable;
+    fn xkb_compose_table_unref(table: *mut XkbComposeTable);
+    fn xkb_compose_state_new(table: *mut XkbComposeTable, flags: u32) -> *mut XkbComposeState;
+    fn xkb_compose_state_unref(state: *mut XkbComposeState);
+    fn xkb_compose_state_feed(state: *mut XkbComposeState, keysym: u32) -> u32;
+    fn xkb_compose_state_get_status(state: *mut XkbComposeState) -> u32;
+    fn xkb_compose_state_get_utf8(
+        state: *mut XkbComposeState,
+        buffer: *mut c_char,
+        size: usize,
+    ) -> i32;
+    fn xkb_compose_state_reset(state: *mut XkbComposeState);
+    fn mmap(
+        address: *mut c_void,
+        length: usize,
+        protection: i32,
+        flags: i32,
+        fd: i32,
+        offset: isize,
+    ) -> *mut c_void;
+    fn munmap(address: *mut c_void, length: usize) -> i32;
+}
+
+/// Editor-directed key command, after keymap and modifier translation.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum KeyAction {
+    Backspace { by_word: bool },
+    Delete { by_word: bool },
+    Left { extend: bool, by_word: bool },
+    Right { extend: bool, by_word: bool },
+    Home { extend: bool },
+    End { extend: bool },
+    SelectAll,
+    Copy,
+    Cut,
+    Paste,
+    Dismiss,
+}
+
+/// One press translated from the compositor's keymap.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum KeyInput {
+    Action(KeyAction),
+    Text(String),
+    /// Text produced by a completed XKB compose sequence. The completed result is
+    /// inserted once; held-key repeats use the ordinary base key text instead.
+    ComposedText(String),
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum ComposeAvailability {
+    Available,
+    TableUnavailable,
+    StateUnavailable,
+}
+
+impl ComposeAvailability {
+    fn diagnostic(self) -> Option<&'static str> {
+        match self {
+            Self::Available => None,
+            Self::TableUnavailable => Some(
+                "XKB Compose table is unavailable; dead-key and Compose sequences are disabled",
+            ),
+            Self::StateUnavailable => Some(
+                "XKB Compose state is unavailable; dead-key and Compose sequences are disabled",
+            ),
+        }
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+enum ComposeDecision {
+    UseKeymapText,
+    Suppress,
+    Text(String),
+}
+
+fn compose_decision(status: u32, composed_text: Option<String>) -> ComposeDecision {
+    match status {
+        XKB_COMPOSE_NOTHING => ComposeDecision::UseKeymapText,
+        XKB_COMPOSE_COMPOSING | XKB_COMPOSE_CANCELLED => ComposeDecision::Suppress,
+        XKB_COMPOSE_COMPOSED => {
+            composed_text.map_or(ComposeDecision::Suppress, ComposeDecision::Text)
+        }
+        _ => ComposeDecision::Suppress,
+    }
+}
+
+fn repeat_input(input: &KeyInput, base_text: Option<String>) -> Option<KeyInput> {
+    match input {
+        KeyInput::ComposedText(_) => base_text.map(KeyInput::Text),
+        _ => Some(input.clone()),
+    }
+}
+
+/// Repeat parameters advertised by `wl_keyboard.repeat_info`.
+///
+/// Scheduling is deliberately left to the application's future event source:
+/// `wl_display_dispatch` has no timer integration, so synthesizing repeats here
+/// would require polling or blocking the Wayland thread.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct KeyRepeat {
+    pub rate_per_second: u32,
+    pub delay_millis: u32,
+}
+
+impl KeyRepeat {
+    pub fn from_wayland(rate: i32, delay: i32) -> Option<Self> {
+        Some(Self {
+            rate_per_second: u32::try_from(rate).ok().filter(|rate| *rate > 0)?,
+            delay_millis: u32::try_from(delay).ok()?,
+        })
+    }
+}
+
+/// Keyboard translation state for a single Wayland seat.
+pub struct Keyboard {
+    context: *mut XkbContext,
+    keymap: *mut XkbKeymap,
+    state: *mut XkbState,
+    compose_table: *mut XkbComposeTable,
+    compose_state: *mut XkbComposeState,
+    compose_availability: ComposeAvailability,
+}
+
+impl Keyboard {
+    pub fn new() -> Result<Self, String> {
+        // SAFETY: xkbcommon creates an independent context with no caller-owned pointers.
+        let context = unsafe { xkb_context_new(XKB_CONTEXT_NO_FLAGS) };
+        if context.is_null() {
+            return Err("xkbcommon could not create a keyboard context".into());
+        }
+        let (compose_table, compose_state, compose_availability) = Self::new_compose_state(context);
+        Ok(Self {
+            context,
+            keymap: ptr::null_mut(),
+            state: ptr::null_mut(),
+            compose_table,
+            compose_state,
+            compose_availability,
+        })
+    }
+
+    fn new_compose_state(
+        context: *mut XkbContext,
+    ) -> (
+        *mut XkbComposeTable,
+        *mut XkbComposeState,
+        ComposeAvailability,
+    ) {
+        let locale = compose_locale();
+        // SAFETY: `context` is live and `locale` remains NUL-terminated for the call.
+        let table = unsafe {
+            xkb_compose_table_new_from_locale(
+                context,
+                locale.as_ptr(),
+                XKB_COMPOSE_COMPILE_NO_FLAGS,
+            )
+        };
+        if table.is_null() {
+            return (
+                ptr::null_mut(),
+                ptr::null_mut(),
+                ComposeAvailability::TableUnavailable,
+            );
+        }
+        // SAFETY: `table` is a live compose table owned by this Keyboard on success.
+        let state = unsafe { xkb_compose_state_new(table, XKB_COMPOSE_STATE_NO_FLAGS) };
+        if state.is_null() {
+            // SAFETY: `table` was allocated above and has not been retained elsewhere.
+            unsafe { xkb_compose_table_unref(table) };
+            return (
+                ptr::null_mut(),
+                ptr::null_mut(),
+                ComposeAvailability::StateUnavailable,
+            );
+        }
+        (table, state, ComposeAvailability::Available)
+    }
+
+    /// Explains why XKB Compose input is unavailable, if this keyboard is degraded.
+    pub fn compose_diagnostic(&self) -> Option<&'static str> {
+        self.compose_availability.diagnostic()
+    }
+
+    /// Replaces the active keymap using the file descriptor owned by the Wayland event.
+    pub fn install_keymap(&mut self, format: u32, fd: i32, size: u32) -> Result<(), String> {
+        if fd < 0 {
+            return Err("wl_keyboard.keymap received an invalid file descriptor".into());
+        }
+        // SAFETY: Wayland transfers ownership of a valid file descriptor to the client.
+        // `OwnedFd` closes it on every return path, including mmap/keymap parse failures.
+        let fd = unsafe { OwnedFd::from_raw_fd(fd) };
+        if format != WL_KEYBOARD_KEYMAP_FORMAT_XKB_V1 {
+            return Err("wl_keyboard.keymap uses an unsupported keymap format".into());
+        }
+        let size = usize::try_from(size).map_err(|_| "wl_keyboard.keymap size overflows")?;
+        if size == 0 {
+            return Err("wl_keyboard.keymap has an empty keymap".into());
+        }
+        // SAFETY: `fd` remains open while the mapping is used, and Wayland specifies a readable
+        // keymap payload of exactly `size` bytes.
+        let mapping = unsafe {
+            mmap(
+                ptr::null_mut(),
+                size,
+                PROT_READ,
+                MAP_PRIVATE,
+                fd.as_raw_fd(),
+                0,
+            )
+        };
+        if mapping == MAP_FAILED {
+            return Err("unable to map the wl_keyboard.keymap file descriptor".into());
+        }
+        // SAFETY: `mapping` is a readable XKB text payload for this call. It is unmapped before
+        // returning, after xkbcommon has parsed it.
+        let keymap = unsafe {
+            xkb_keymap_new_from_string(
+                self.context,
+                mapping.cast(),
+                XKB_KEYMAP_FORMAT_TEXT_V1,
+                XKB_KEYMAP_COMPILE_NO_FLAGS,
+            )
+        };
+        // SAFETY: `mapping` was returned by mmap with this exact length and is no longer used.
+        let unmap_result = unsafe { munmap(mapping, size) };
+        if unmap_result != 0 {
+            if !keymap.is_null() {
+                // SAFETY: This newly-created keymap has not been installed into state.
+                unsafe { xkb_keymap_unref(keymap) };
+            }
+            return Err("unable to unmap the wl_keyboard.keymap payload".into());
+        }
+        if keymap.is_null() {
+            return Err("xkbcommon could not parse the wl_keyboard keymap".into());
+        }
+        // SAFETY: `keymap` is a live object returned by xkbcommon.
+        let state = unsafe { xkb_state_new(keymap) };
+        if state.is_null() {
+            // SAFETY: The keymap was created above and is not yet owned by this Keyboard.
+            unsafe { xkb_keymap_unref(keymap) };
+            return Err("xkbcommon could not create keyboard state".into());
+        }
+
+        // SAFETY: Existing objects, if any, are exclusively owned by this Keyboard.
+        unsafe {
+            xkb_state_unref(self.state);
+            xkb_keymap_unref(self.keymap);
+        }
+        self.keymap = keymap;
+        self.state = state;
+        self.reset_composition();
+        Ok(())
+    }
+
+    /// Closes a received Wayland keymap descriptor when no keyboard state exists.
+    pub fn close_keymap_fd(fd: i32) {
+        if fd >= 0 {
+            // SAFETY: Wayland transfers ownership of this descriptor to the client.
+            drop(unsafe { OwnedFd::from_raw_fd(fd) });
+        }
+    }
+
+    pub fn update_modifiers(&mut self, depressed: u32, latched: u32, locked: u32, group: u32) {
+        if !self.state.is_null() {
+            // SAFETY: The state is owned by this Keyboard. Wayland modifier masks are xkb masks.
+            unsafe { xkb_state_update_mask(self.state, depressed, latched, locked, 0, 0, group) };
+        }
+    }
+
+    /// Converts an evdev key code from `wl_keyboard.key` to one UTF-8 text fragment.
+    pub fn utf8_for_key(&self, evdev_key: u32) -> Option<String> {
+        if self.state.is_null() {
+            return None;
+        }
+        let keycode = evdev_key.checked_add(XKB_EVDEV_OFFSET)?;
+        let mut buffer = [0_u8; 64];
+        // SAFETY: `state` is live and buffer is writable for its declared length.
+        let length = unsafe {
+            xkb_state_key_get_utf8(
+                self.state,
+                keycode,
+                buffer.as_mut_ptr().cast(),
+                buffer.len(),
+            )
+        };
+        let length = usize::try_from(length).ok()?;
+        if length == 0 || length >= buffer.len() {
+            return None;
+        }
+        std::str::from_utf8(&buffer[..length])
+            .ok()
+            .map(str::to_owned)
+    }
+
+    /// Converts a pressed key into an editor command or printable UTF-8 text.
+    pub fn input_for_key(&mut self, evdev_key: u32) -> Option<KeyInput> {
+        if self.state.is_null() {
+            return None;
+        }
+        let keycode = evdev_key.checked_add(XKB_EVDEV_OFFSET)?;
+        // SAFETY: The state is live and the keycode uses xkbcommon's evdev offset.
+        let keysym = unsafe { xkb_state_key_get_one_sym(self.state, keycode) };
+        let control = self.control_active();
+        let shift = self.shift_active();
+        let action = match keysym {
+            XKB_KEY_ESCAPE => Some(KeyAction::Dismiss),
+            XKB_KEY_BACKSPACE => Some(KeyAction::Backspace { by_word: control }),
+            XKB_KEY_DELETE => Some(KeyAction::Delete { by_word: control }),
+            XKB_KEY_LEFT => Some(KeyAction::Left {
+                extend: shift,
+                by_word: control,
+            }),
+            XKB_KEY_RIGHT => Some(KeyAction::Right {
+                extend: shift,
+                by_word: control,
+            }),
+            XKB_KEY_HOME => Some(KeyAction::Home { extend: shift }),
+            XKB_KEY_END => Some(KeyAction::End { extend: shift }),
+            XKB_KEY_A | XKB_KEY_A_UPPER if control => Some(KeyAction::SelectAll),
+            XKB_KEY_C | XKB_KEY_C_UPPER if control => Some(KeyAction::Copy),
+            XKB_KEY_X | XKB_KEY_X_UPPER if control => Some(KeyAction::Cut),
+            XKB_KEY_V | XKB_KEY_V_UPPER if control => Some(KeyAction::Paste),
+            _ => None,
+        };
+        if let Some(action) = action {
+            // Navigation and shortcuts must not leave a pending dead-key sequence behind.
+            self.reset_composition();
+            return Some(KeyInput::Action(action));
+        }
+        if control {
+            return None;
+        }
+        self.compose_input(keysym, evdev_key)
+    }
+
+    /// Returns the text/action to synthesize while this physical key remains held.
+    /// A compose result is emitted only for its completing press; repeats are the
+    /// ordinary text from that base key after the compose state has been reset.
+    pub fn repeat_input_for_key(&self, input: &KeyInput, evdev_key: u32) -> Option<KeyInput> {
+        repeat_input(input, self.utf8_for_key(evdev_key))
+    }
+
+    /// Discards a pending dead-key sequence when focus or the active keymap changes.
+    pub fn reset_composition(&mut self) {
+        if !self.compose_state.is_null() {
+            // SAFETY: The compose state is exclusively owned by this Keyboard.
+            unsafe { xkb_compose_state_reset(self.compose_state) };
+        }
+    }
+
+    fn compose_input(&mut self, keysym: u32, evdev_key: u32) -> Option<KeyInput> {
+        if self.compose_state.is_null() {
+            return self.utf8_for_key(evdev_key).map(KeyInput::Text);
+        }
+        // SAFETY: The compose state is live and the keysym came from the current XKB state.
+        unsafe { xkb_compose_state_feed(self.compose_state, keysym) };
+        // SAFETY: The compose state is live and exclusively owned by this Keyboard.
+        let status = unsafe { xkb_compose_state_get_status(self.compose_state) };
+        let composed_text = (status == XKB_COMPOSE_COMPOSED)
+            .then(|| self.composed_utf8())
+            .flatten();
+        let decision = compose_decision(status, composed_text);
+        if status == XKB_COMPOSE_COMPOSED || status == XKB_COMPOSE_CANCELLED {
+            self.reset_composition();
+        }
+        match decision {
+            ComposeDecision::UseKeymapText => self.utf8_for_key(evdev_key).map(KeyInput::Text),
+            ComposeDecision::Suppress => None,
+            ComposeDecision::Text(text) => Some(KeyInput::ComposedText(text)),
+        }
+    }
+
+    fn composed_utf8(&self) -> Option<String> {
+        // SAFETY: The compose state is live. xkbcommon permits a null output buffer to query length.
+        let length = unsafe { xkb_compose_state_get_utf8(self.compose_state, ptr::null_mut(), 0) };
+        let length = usize::try_from(length).ok()?;
+        if length == 0 || length > COMPOSE_TEXT_LIMIT {
+            return None;
+        }
+        let mut buffer = vec![0_u8; length.checked_add(1)?];
+        // SAFETY: `buffer` has the queried length plus its required trailing NUL byte.
+        let written = unsafe {
+            xkb_compose_state_get_utf8(self.compose_state, buffer.as_mut_ptr().cast(), buffer.len())
+        };
+        let written = usize::try_from(written).ok()?;
+        (written == length)
+            .then(|| {
+                std::str::from_utf8(&buffer[..written])
+                    .ok()
+                    .map(str::to_owned)
+            })
+            .flatten()
+    }
+
+    fn control_active(&self) -> bool {
+        self.modifier_active(c"Control")
+    }
+
+    fn shift_active(&self) -> bool {
+        self.modifier_active(c"Shift")
+    }
+
+    fn modifier_active(&self, name: &std::ffi::CStr) -> bool {
+        // SAFETY: The state is live and `name` is a static NUL-terminated xkb modifier name.
+        (unsafe {
+            xkb_state_mod_name_is_active(self.state, name.as_ptr(), XKB_STATE_MODS_EFFECTIVE)
+        }) > 0
+    }
+}
+
+impl Drop for Keyboard {
+    fn drop(&mut self) {
+        // SAFETY: All pointers are either null or exclusively owned xkbcommon objects.
+        unsafe {
+            xkb_compose_state_unref(self.compose_state);
+            xkb_compose_table_unref(self.compose_table);
+            xkb_state_unref(self.state);
+            xkb_keymap_unref(self.keymap);
+            xkb_context_unref(self.context);
+        }
+    }
+}
+
+fn compose_locale() -> CString {
+    ["LC_ALL", "LC_CTYPE", "LANG"]
+        .into_iter()
+        .filter_map(std::env::var_os)
+        .find(|value| !value.is_empty())
+        .and_then(|value| CString::new(value.as_bytes()).ok())
+        .unwrap_or_else(|| c"C".to_owned())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn repeat_policy_rejects_disabled_or_invalid_compositor_values() {
+        assert_eq!(
+            KeyRepeat::from_wayland(25, 600),
+            Some(KeyRepeat {
+                rate_per_second: 25,
+                delay_millis: 600
+            })
+        );
+        assert_eq!(KeyRepeat::from_wayland(0, 600), None);
+        assert_eq!(KeyRepeat::from_wayland(-1, 600), None);
+        assert_eq!(KeyRepeat::from_wayland(25, -1), None);
+    }
+
+    #[test]
+    fn compose_decision_suppresses_pending_and_cancelled_sequences() {
+        assert_eq!(
+            compose_decision(XKB_COMPOSE_COMPOSING, None),
+            ComposeDecision::Suppress
+        );
+        assert_eq!(
+            compose_decision(XKB_COMPOSE_CANCELLED, None),
+            ComposeDecision::Suppress
+        );
+    }
+
+    #[test]
+    fn compose_decision_emits_only_completed_utf8() {
+        assert_eq!(
+            compose_decision(XKB_COMPOSE_COMPOSED, Some("á".into())),
+            ComposeDecision::Text("á".into())
+        );
+        assert_eq!(
+            compose_decision(XKB_COMPOSE_COMPOSED, None),
+            ComposeDecision::Suppress
+        );
+        assert_eq!(
+            compose_decision(XKB_COMPOSE_NOTHING, None),
+            ComposeDecision::UseKeymapText
+        );
+    }
+
+    #[test]
+    fn completed_compose_repeats_the_base_key_not_the_composed_text() {
+        assert_eq!(
+            repeat_input(&KeyInput::ComposedText("á".into()), Some("a".into())),
+            Some(KeyInput::Text("a".into()))
+        );
+        assert_eq!(
+            repeat_input(&KeyInput::ComposedText("á".into()), None),
+            None
+        );
+    }
+
+    #[test]
+    fn missing_compose_resources_have_explicit_degraded_diagnostics() {
+        assert_eq!(ComposeAvailability::Available.diagnostic(), None);
+        assert_eq!(
+            ComposeAvailability::TableUnavailable.diagnostic(),
+            Some("XKB Compose table is unavailable; dead-key and Compose sequences are disabled")
+        );
+        assert_eq!(
+            ComposeAvailability::StateUnavailable.diagnostic(),
+            Some("XKB Compose state is unavailable; dead-key and Compose sequences are disabled")
+        );
+    }
+
+    #[test]
+    fn compose_state_resolves_a_latin_acute_sequence_from_a_fixture() {
+        // SAFETY: xkbcommon creates an independent context with no caller-owned pointers.
+        let context = unsafe { xkb_context_new(XKB_CONTEXT_NO_FLAGS) };
+        assert!(
+            !context.is_null(),
+            "xkbcommon context should be available for tests"
+        );
+        let compose_definition = c"<dead_acute> <a> : \"á\"\n";
+        // SAFETY: The context is live and the static Compose fixture is valid UTF-8 text.
+        let table = unsafe {
+            xkb_compose_table_new_from_buffer(
+                context,
+                compose_definition.as_ptr(),
+                compose_definition.to_bytes().len(),
+                c"C".as_ptr(),
+                XKB_COMPOSE_FORMAT_TEXT_V1,
+                XKB_COMPOSE_COMPILE_NO_FLAGS,
+            )
+        };
+        assert!(
+            !table.is_null(),
+            "xkbcommon should compile the explicit Compose fixture"
+        );
+        // SAFETY: The table is live and exclusively owned by this test.
+        let state = unsafe { xkb_compose_state_new(table, XKB_COMPOSE_STATE_NO_FLAGS) };
+        assert!(
+            !state.is_null(),
+            "xkbcommon should create compose state from the explicit fixture"
+        );
+        // SAFETY: The test owns the live compose state and feeds documented XKB keysyms.
+        unsafe {
+            xkb_compose_state_feed(state, 0xfe51); // XKB_KEY_dead_acute
+            assert_eq!(xkb_compose_state_get_status(state), XKB_COMPOSE_COMPOSING);
+            xkb_compose_state_feed(state, XKB_KEY_A);
+        }
+        let keyboard = Keyboard {
+            context,
+            keymap: ptr::null_mut(),
+            state: ptr::null_mut(),
+            compose_table: table,
+            compose_state: state,
+            compose_availability: ComposeAvailability::Available,
+        };
+        assert_eq!(keyboard.composed_utf8().as_deref(), Some("á"));
+    }
+}
