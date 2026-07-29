@@ -36,7 +36,6 @@ pub struct IconIdentity {
 
 pub struct DecodedIcon {
     pub identity: IconIdentity,
-    pub path: Option<std::path::PathBuf>,
     pub pixels: Result<IconPixels, String>,
 }
 
@@ -141,31 +140,20 @@ fn run_worker(
         if cancelled.load(Ordering::Acquire) {
             break;
         }
-        let path = resolve(
+        let pixels = match resolve(
             &identity.icon_name,
             i32::try_from(identity.width).unwrap_or(i32::MAX),
-        );
-        let (path, pixels) = match path {
-            Ok(Some(path)) => {
-                let pixels = decode(&path, identity.width, identity.height);
-                (Some(path), pixels)
-            }
-            Ok(None) => (None, Err("icon lookup returned no local file".into())),
-            Err(error) => (None, Err(format!("icon lookup failed: {error}"))),
+        ) {
+            Ok(Some(path)) => decode(&path, identity.width, identity.height),
+            Ok(None) => Err("icon lookup returned no local file".into()),
+            Err(error) => Err(format!("icon lookup failed: {error}")),
         };
         if cancelled.load(Ordering::Acquire) {
             break;
         }
         // A full result queue drops this owned result. The owner keeps its glyph fallback and
         // submits again on a later render if this current identity still has no pixels.
-        if results
-            .try_send(DecodedIcon {
-                identity,
-                path,
-                pixels,
-            })
-            .is_ok()
-        {
+        if results.try_send(DecodedIcon { identity, pixels }).is_ok() {
             signal_wake(wake.as_raw_fd());
         }
     }

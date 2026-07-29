@@ -4,7 +4,6 @@
 //! `Renderer` owns every EGL and `wl_egl_window` resource it creates, and its
 //! destructor releases them before the associated `wl_surface` is destroyed.
 
-use crate::diagnostic::OnceDiagnostics;
 use crate::platform::font::{FontRasterizer, RasterizedGlyph};
 use crate::platform::icon::IconPixels;
 use crate::platform::icon_worker::IconIdentity;
@@ -191,8 +190,6 @@ struct IconTexture {
 
 /// A physical application icon and its glyph fallback.
 pub struct RenderIcon<'a> {
-    pub desktop_entry: &'a str,
-    pub icon_name: Option<&'a str>,
     pub identity: Option<&'a IconIdentity>,
     pub pixels: Option<&'a IconPixels>,
     pub bounds: Rect,
@@ -213,7 +210,6 @@ pub struct Renderer {
     fonts: Option<FontRasterizer>,
     glyphs: HashMap<GlyphKey, GlyphTexture>,
     icons: HashMap<IconTextureKey, Option<IconTexture>>,
-    icon_diagnostics: OnceDiagnostics,
 }
 
 /// Ordered render layers for one physical buffer.
@@ -300,7 +296,6 @@ impl Renderer {
             fonts: None,
             glyphs: HashMap::new(),
             icons: HashMap::new(),
-            icon_diagnostics: OnceDiagnostics::default(),
         })
     }
 
@@ -359,10 +354,7 @@ impl Renderer {
                 match self.draw_icon(width, height, icon) {
                     Ok(true) => {}
                     Ok(false) => self.draw_text(width, height, icon.fallback)?,
-                    Err(error) => {
-                        self.report_icon_failure(icon, &error);
-                        self.draw_text(width, height, icon.fallback)?;
-                    }
+                    Err(_) => self.draw_text(width, height, icon.fallback)?,
                 }
             }
             if let Some(clip) = scene.editor_clip {
@@ -762,18 +754,6 @@ impl Renderer {
         unsafe { icon_gl_error("image draw")? };
         Ok(true)
     }
-
-    fn report_icon_failure(&mut self, icon: &RenderIcon<'_>, error: &str) {
-        let diagnostic = format!(
-            "icon fallback desktop_entry={:?} icon={:?} generation={:?} failure={error}",
-            icon.desktop_entry,
-            icon.icon_name,
-            icon.identity.map(|identity| identity.generation)
-        );
-        if self.icon_diagnostics.should_emit(diagnostic.clone()) {
-            eprintln!("wayface: {diagnostic}");
-        }
-    }
 }
 
 fn icon_is_ready(icon: &RenderIcon<'_>) -> bool {
@@ -1168,8 +1148,6 @@ mod tests {
     fn scene_icons_keep_the_glyph_fallback_until_pixels_are_ready() {
         let identity = identity();
         let pending = RenderIcon {
-            desktop_entry: "org.example.App.desktop",
-            icon_name: Some("example"),
             identity: Some(&identity),
             pixels: None,
             bounds: Rect::new(0.0, 0.0, 48.0, 48.0),

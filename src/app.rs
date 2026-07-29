@@ -1,6 +1,5 @@
 //! Application orchestration: Wayland lifecycle, input policy, and render pacing.
 
-use crate::diagnostic::OnceDiagnostics;
 use crate::input_timing::InputTiming;
 use crate::platform::apps::{AppEntry, discover as discover_apps, launch as launch_app};
 use crate::platform::clipboard::{ClipboardRead, ClipboardWrite, ReadProgress};
@@ -260,7 +259,6 @@ pub struct App {
     apps: Vec<AppEntry>,
     selected_app: usize,
     app_scroll_rows: usize,
-    icon_diagnostics: OnceDiagnostics,
     icon_worker: Option<IconWorker>,
     icon_generation: u64,
     visible_icon_sources: HashSet<IconIdentity>,
@@ -394,7 +392,6 @@ impl App {
             apps: Vec::new(),
             selected_app: 0,
             app_scroll_rows: 0,
-            icon_diagnostics: OnceDiagnostics::default(),
             icon_worker: None,
             icon_generation: 0,
             visible_icon_sources: HashSet::new(),
@@ -628,34 +625,10 @@ impl App {
             }
             match result.pixels {
                 Ok(pixels) => {
-                    let diagnostic = format!(
-                        "icon worker ready desktop_entry={:?} icon={:?} path={}",
-                        result.identity.desktop_entry,
-                        result.identity.icon_name,
-                        result
-                            .path
-                            .as_ref()
-                            .map_or_else(|| "<missing>".into(), |path| path.display().to_string())
-                    );
-                    if self.icon_diagnostics.should_emit(diagnostic.clone()) {
-                        eprintln!("wayface: {diagnostic}");
-                    }
                     self.icon_pixels.insert(result.identity, pixels);
                     changed = true;
                 }
-                Err(error) => {
-                    let diagnostic = format!(
-                        "icon worker fallback desktop_entry={:?} icon={:?} path={} failure={error}",
-                        result.identity.desktop_entry,
-                        result.identity.icon_name,
-                        result
-                            .path
-                            .as_ref()
-                            .map_or_else(|| "<missing>".into(), |path| path.display().to_string())
-                    );
-                    if self.icon_diagnostics.should_emit(diagnostic.clone()) {
-                        eprintln!("wayface: {diagnostic}");
-                    }
+                Err(_) => {
                     self.icon_failures.insert(result.identity);
                     changed = true;
                 }
@@ -973,8 +946,6 @@ impl App {
                     })
                 });
                 RenderIcon {
-                    desktop_entry,
-                    icon_name: icon_name.as_deref(),
                     identity,
                     pixels: identity.and_then(|identity| self.icon_pixels.get(identity)),
                     bounds,

@@ -1,5 +1,4 @@
 mod app;
-mod diagnostic;
 mod input_timing;
 mod platform;
 mod render;
