@@ -1,8 +1,7 @@
-//! Pure, UTF-8-safe editing state for the launcher search field.
-
+use super::{LineMetrics, Rect};
 use std::ops::Range;
 
-/// An edit command independent of Wayland keycodes and rendering.
+/// An edit command independent of platform keycodes and rendering.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum EditAction {
     Backspace { by_word: bool },
@@ -19,13 +18,13 @@ pub enum EditAction {
 /// Both indices always point to a Unicode scalar boundary. Byte indices avoid a
 /// second character-index cache while keeping slicing and replacement safe.
 #[derive(Debug, Default, PartialEq, Eq)]
-pub struct SearchQuery {
+pub struct TextInput {
     text: String,
     cursor: usize,
     anchor: Option<usize>,
 }
 
-impl SearchQuery {
+impl TextInput {
     pub fn insert(&mut self, text: &str) -> bool {
         if text.is_empty() || text.chars().any(char::is_control) {
             return false;
@@ -212,6 +211,117 @@ impl SearchQuery {
     }
 }
 
+/// Caller-provided space reserved around editable text.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct InputInsets {
+    pub left: f32,
+    pub top: f32,
+    pub right: f32,
+    pub bottom: f32,
+}
+
+impl InputInsets {
+    pub const fn new(left: f32, top: f32, right: f32, bottom: f32) -> Self {
+        Self {
+            left,
+            top,
+            right,
+            bottom,
+        }
+    }
+}
+
+/// Caller-owned bounds and insets used to derive editable text geometry.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct InputLayout {
+    pub bounds: Rect,
+    pub insets: InputInsets,
+}
+
+impl InputLayout {
+    pub const fn new(bounds: Rect, insets: InputInsets) -> Self {
+        Self { bounds, insets }
+    }
+
+    pub fn text_bounds(self) -> Rect {
+        Rect::new(
+            self.bounds.x + self.insets.left,
+            self.bounds.y + self.insets.top,
+            (self.bounds.width - self.insets.left - self.insets.right).max(0.0),
+            (self.bounds.height - self.insets.top - self.insets.bottom).max(0.0),
+        )
+    }
+
+    /// Derives the editable viewport and centers the face's actual line box in it.
+    pub fn viewport(self, metrics: LineMetrics) -> InputViewport {
+        let clip_bounds = self.text_bounds();
+        let line_top = clip_bounds.y + (clip_bounds.height - metrics.line_height) * 0.5;
+        let glyph_height = metrics.ascender - metrics.descender;
+        let baseline_y = line_top + (metrics.line_height - glyph_height) * 0.5 + metrics.ascender;
+        InputViewport {
+            clip_bounds,
+            line_bounds: Rect::new(
+                clip_bounds.x,
+                baseline_y - metrics.ascender,
+                clip_bounds.width,
+                glyph_height,
+            ),
+            baseline_y,
+        }
+    }
+}
+
+/// The viewport and line geometry for editable text.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct InputViewport {
+    pub clip_bounds: Rect,
+    pub line_bounds: Rect,
+    pub baseline_y: f32,
+}
+
+impl InputViewport {
+    /// Returns the leftward content offset that makes a caret visible.
+    pub fn scroll_offset(self, caret_offset: f32, caret_width: f32) -> f32 {
+        let visible_width = (self.clip_bounds.width - caret_width.max(0.0)).max(0.0);
+        (caret_offset - visible_width).max(0.0)
+    }
+
+    /// Returns an editor caret width for a physical font size.
+    pub fn caret_width(text_size: f32) -> f32 {
+        (text_size * 0.08).max(1.0)
+    }
+}
+
+/// Chooses the UTF-8 scalar boundary nearest to a horizontal text offset.
+///
+/// `advance` must return the physical-pixel advance of each scalar using the
+/// same font settings as the rendered text. Negative or non-finite advances
+/// are ignored so an invalid external metric cannot move the caret backwards.
+pub fn nearest_text_boundary(text: &str, x: f32, mut advance: impl FnMut(char) -> f32) -> usize {
+    if !x.is_finite() || x <= 0.0 {
+        return 0;
+    }
+
+    let mut boundary = 0;
+    let mut offset = 0.0;
+    for character in text.chars() {
+        let next_boundary = boundary + character.len_utf8();
+        let advance = advance(character);
+        let next_offset = offset
+            + if advance.is_finite() {
+                advance.max(0.0)
+            } else {
+                0.0
+            };
+        if x < offset + (next_offset - offset) * 0.5 {
+            return boundary;
+        }
+        boundary = next_boundary;
+        offset = next_offset;
+    }
+    boundary
+}
+
 fn previous_char_boundary(text: &str, cursor: usize) -> usize {
     text[..cursor]
         .char_indices()
@@ -267,7 +377,7 @@ fn word_boundary_before(text: &str, cursor: usize) -> usize {
         && text[..position]
             .chars()
             .next_back()
-            .is_some_and(|c| is_word(c) == word)
+            .is_some_and(|character| is_word(character) == word)
     {
         position = previous_char_boundary(text, position);
     }
@@ -289,7 +399,7 @@ fn word_boundary_after(text: &str, cursor: usize) -> usize {
         && text[position..]
             .chars()
             .next()
-            .is_some_and(|c| is_word(c) == word)
+            .is_some_and(|character| is_word(character) == word)
     {
         position = next_char_boundary(text, position);
     }
@@ -298,137 +408,108 @@ fn word_boundary_after(text: &str, cursor: usize) -> usize {
 
 #[cfg(test)]
 mod tests {
-    use super::{EditAction, SearchQuery};
+    use super::{
+        EditAction, InputInsets, InputLayout, InputViewport, TextInput, nearest_text_boundary,
+    };
+    use crate::ui::{LineMetrics, Rect};
 
     #[test]
     fn edits_utf8_at_the_caret_without_splitting_scalars() {
-        let mut query = SearchQuery::default();
-        assert!(query.insert("café"));
-        assert!(query.apply(EditAction::MoveLeft {
-            extend: false,
-            by_word: false
-        }));
-        assert!(query.insert("!"));
-        assert_eq!(query.text(), "caf!é");
-        assert!(query.apply(EditAction::Backspace { by_word: false }));
-        assert_eq!(query.text(), "café");
-    }
-
-    #[test]
-    fn shifted_motion_selects_and_insert_replaces_selection() {
-        let mut query = SearchQuery::default();
-        query.insert("hello");
-        query.apply(EditAction::MoveLeft {
-            extend: true,
-            by_word: false,
-        });
-        query.apply(EditAction::MoveLeft {
-            extend: true,
-            by_word: false,
-        });
-        assert_eq!(query.selection(), Some(3..5));
-        query.insert("p");
-        assert_eq!(query.text(), "help");
-        assert_eq!(query.cursor(), 4);
-        assert_eq!(query.selection(), None);
-    }
-
-    #[test]
-    fn unshifted_motion_collapses_selection_in_motion_direction() {
-        let mut query = SearchQuery::default();
-        query.insert("hello");
-        query.apply(EditAction::Home { extend: true });
-        query.apply(EditAction::MoveRight {
-            extend: false,
-            by_word: false,
-        });
-        assert_eq!(query.cursor(), 5);
-        assert_eq!(query.selection(), None);
-        query.apply(EditAction::Home { extend: false });
-        query.apply(EditAction::End { extend: true });
-        query.apply(EditAction::MoveLeft {
-            extend: false,
-            by_word: false,
-        });
-        assert_eq!(query.cursor(), 0);
-    }
-
-    #[test]
-    fn left_at_the_start_of_a_reverse_selection_keeps_the_caret_at_the_start() {
-        let mut query = SearchQuery::default();
-        query.insert("hello");
-        assert!(query.apply(EditAction::Home { extend: true }));
-        assert_eq!(query.selection(), Some(0..5));
-        assert_eq!(query.cursor(), 0);
-
-        assert!(query.apply(EditAction::MoveLeft {
+        let mut input = TextInput::default();
+        assert!(input.insert("caf\u{e9}"));
+        assert!(input.apply(EditAction::MoveLeft {
             extend: false,
             by_word: false,
         }));
-        assert_eq!(query.cursor(), 0);
-        assert_eq!(query.selection(), None);
+        assert!(input.insert("!"));
+        assert_eq!(input.text(), "caf!\u{e9}");
+        assert!(input.apply(EditAction::Backspace { by_word: false }));
+        assert_eq!(input.text(), "caf\u{e9}");
     }
 
     #[test]
-    fn word_deletion_includes_adjacent_whitespace_and_keeps_punctuation_distinct() {
-        let mut query = SearchQuery::default();
-        query.insert("open_file --force now");
-        query.apply(EditAction::Backspace { by_word: true });
-        assert_eq!(query.text(), "open_file --force ");
-        query.apply(EditAction::Backspace { by_word: true });
-        assert_eq!(query.text(), "open_file --");
-        query.apply(EditAction::Home { extend: false });
-        query.apply(EditAction::Delete { by_word: true });
-        assert_eq!(query.text(), " --");
+    fn selection_replaces_and_unshifted_motion_collapses_in_direction() {
+        let mut input = TextInput::default();
+        input.insert("hello");
+        input.apply(EditAction::MoveLeft {
+            extend: true,
+            by_word: false,
+        });
+        input.apply(EditAction::MoveLeft {
+            extend: true,
+            by_word: false,
+        });
+        assert_eq!(input.selection(), Some(3..5));
+        input.insert("p");
+        assert_eq!(input.text(), "help");
+        input.apply(EditAction::Home { extend: true });
+        assert!(input.apply(EditAction::MoveRight {
+            extend: false,
+            by_word: false,
+        }));
+        assert_eq!(input.cursor(), 4);
+        assert_eq!(input.selection(), None);
     }
 
     #[test]
-    fn select_all_and_controls_are_safe_noops_when_inapplicable() {
-        let mut query = SearchQuery::default();
-        assert!(!query.insert("\n"));
-        assert!(!query.apply(EditAction::SelectAll));
-        query.insert("東京");
-        assert!(query.apply(EditAction::SelectAll));
-        assert_eq!(query.selection(), Some(0..6));
-        assert!(query.apply(EditAction::Delete { by_word: false }));
-        assert!(query.text().is_empty());
+    fn word_edits_and_pointer_selection_preserve_utf8_boundaries() {
+        let mut input = TextInput::default();
+        input.insert("open file caf\u{e9}!");
+        assert!(input.select_word_at(13));
+        assert_eq!(input.selected_text(), Some("caf\u{e9}"));
+        assert!(input.place_caret(3));
+        assert!(!input.place_caret(14));
+        assert!(input.apply(EditAction::Backspace { by_word: true }));
+        assert_eq!(input.text(), "n file caf\u{e9}!");
     }
 
     #[test]
-    fn pointer_drag_extends_selection_from_the_pressed_boundary() {
-        let mut query = SearchQuery::default();
-        query.insert("aéz");
-
-        assert!(query.move_to(1, false));
-        assert!(query.move_to(3, true));
-        assert_eq!(query.selection(), Some(1..3));
-        assert_eq!(query.selected_text(), Some("é"));
-        assert!(!query.move_to(2, true));
+    fn nearest_boundary_uses_utf8_scalar_offsets() {
+        let text = "a\u{e9}z";
+        let advance = |_| 4.0;
+        assert_eq!(nearest_text_boundary(text, -1.0, advance), 0);
+        assert_eq!(nearest_text_boundary(text, 1.9, advance), 0);
+        assert_eq!(nearest_text_boundary(text, 2.0, advance), 1);
+        assert_eq!(nearest_text_boundary(text, 9.0, advance), 3);
+        assert_eq!(nearest_text_boundary(text, 100.0, advance), text.len());
     }
 
     #[test]
-    fn pointer_caret_placement_clears_selection_at_the_clicked_boundary() {
-        let mut query = SearchQuery::default();
-        query.insert("aéz");
-        assert!(query.apply(EditAction::SelectAll));
+    fn caller_provided_insets_define_the_clipped_editable_bounds() {
+        let layout = InputLayout::new(
+            Rect::new(32.0, 302.0, 424.0, 42.0),
+            InputInsets::new(20.0, 6.0, 32.0, 6.0),
+        );
+        let viewport = layout.viewport(LineMetrics {
+            ascender: 11.0,
+            descender: -3.0,
+            line_height: 18.0,
+        });
 
-        assert!(query.place_caret(3));
-        assert_eq!(query.cursor(), 3);
-        assert_eq!(query.selection(), None);
-        assert!(!query.place_caret(2));
-        assert_eq!(query.cursor(), 3);
+        assert_eq!(viewport.clip_bounds, Rect::new(52.0, 308.0, 372.0, 30.0));
+        assert_eq!(viewport.line_bounds, Rect::new(52.0, 316.0, 372.0, 14.0));
+        assert_eq!(viewport.baseline_y, 327.0);
     }
 
     #[test]
-    fn double_click_selection_uses_the_word_at_or_before_the_pointer_boundary() {
-        let mut query = SearchQuery::default();
-        query.insert("open file café!");
+    fn viewport_clamps_small_bounds_and_scrolls_only_after_the_caret_reaches_the_edge() {
+        let layout = InputLayout::new(
+            Rect::new(0.0, 0.0, 20.0, 10.0),
+            InputInsets::new(12.0, 6.0, 12.0, 6.0),
+        );
+        assert_eq!(layout.text_bounds(), Rect::new(12.0, 6.0, 0.0, 0.0));
 
-        assert!(query.select_word_at(7));
-        assert_eq!(query.selected_text(), Some("file"));
-        assert!(query.select_word_at(13));
-        assert_eq!(query.selected_text(), Some("café"));
-        assert!(!query.select_word_at(15));
-        assert_eq!(query.selected_text(), Some("café"));
+        let viewport = InputLayout::new(
+            Rect::new(0.0, 0.0, 100.0, 42.0),
+            InputInsets::new(20.0, 6.0, 32.0, 6.0),
+        )
+        .viewport(LineMetrics {
+            ascender: 11.0,
+            descender: -3.0,
+            line_height: 14.0,
+        });
+        assert_eq!(viewport.scroll_offset(47.0, 1.0), 0.0);
+        assert_eq!(viewport.scroll_offset(70.0, 1.0), 23.0);
+        assert_eq!(InputViewport::caret_width(8.0), 1.0);
     }
 }

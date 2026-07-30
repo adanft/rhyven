@@ -1,4 +1,57 @@
-use super::{AppGrid, Border, CornerRadii, Rect, RoundedRect, SearchInput, theme};
+use super::{AppGrid, Border, CornerRadii, InputInsets, InputLayout, Rect, RoundedRect, theme};
+
+/// Launcher-owned visual composition around the reusable editable text core.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub(crate) struct LauncherSearchField {
+    pub bounds: Rect,
+    radius: f32,
+}
+
+impl LauncherSearchField {
+    pub const fn new(bounds: Rect) -> Self {
+        Self {
+            bounds,
+            radius: theme::INPUT_RADIUS,
+        }
+    }
+
+    pub fn rounded_rect(self) -> RoundedRect {
+        let mut rounded_rect = RoundedRect::new(
+            self.bounds,
+            CornerRadii::all(self.radius),
+            theme::INPUT_BACKGROUND,
+        );
+        rounded_rect.border = Some(Border {
+            width: theme::INPUT_BORDER_WIDTH,
+            color: theme::INPUT_BORDER,
+        });
+        rounded_rect
+    }
+
+    pub const fn input_layout(self) -> InputLayout {
+        InputLayout::new(
+            self.bounds,
+            InputInsets::new(theme::INPUT_TEXT_INSET, 6.0, theme::INPUT_ICON_INSET, 6.0),
+        )
+    }
+
+    /// Converts launcher visual bounds to physical buffer coordinates.
+    pub fn scaled(mut self, scale: f32) -> Self {
+        let scale = if scale.is_finite() {
+            scale.max(0.0)
+        } else {
+            0.0
+        };
+        self.bounds = Rect::new(
+            self.bounds.x * scale,
+            self.bounds.y * scale,
+            self.bounds.width * scale,
+            self.bounds.height * scale,
+        );
+        self.radius *= scale;
+        self
+    }
+}
 
 /// Launcher-specific layout. It produces a generic UI primitive rather than renderer state.
 #[derive(Debug, Clone, Copy)]
@@ -40,10 +93,10 @@ impl Panel {
         rounded_rect
     }
 
-    /// Places the launcher search field within this panel without coupling its visual model to panels.
-    pub fn search_input(self, output_width: i32, output_height: i32) -> SearchInput {
+    /// Places the launcher-owned search field within this panel.
+    pub(crate) fn search_input(self, output_width: i32, output_height: i32) -> LauncherSearchField {
         let panel = self.rounded_rect(output_width, output_height);
-        SearchInput::new(Rect::new(
+        LauncherSearchField::new(Rect::new(
             panel.bounds.x + theme::LAUNCHER_OUTER_SPACING,
             panel.bounds.y + theme::LAUNCHER_OUTER_SPACING,
             panel.bounds.width - theme::LAUNCHER_OUTER_SPACING * 2.0,
@@ -69,7 +122,7 @@ impl Panel {
 
 #[cfg(test)]
 mod tests {
-    use super::{Border, CornerRadii, Panel, Rect, theme};
+    use super::{Border, CornerRadii, LauncherSearchField, Panel, Rect, theme};
 
     #[test]
     fn launcher_is_centered_and_excludes_its_right_edge() {
@@ -132,5 +185,25 @@ mod tests {
             theme::LAUNCHER_OUTER_SPACING
         );
         assert_eq!(grid.visible_rows(), theme::APP_GRID_ROWS);
+    }
+
+    #[test]
+    fn launcher_search_field_keeps_its_existing_visual_design() {
+        let field = LauncherSearchField::new(Rect::new(32.0, 302.0, 424.0, 42.0));
+        let visual = field.rounded_rect();
+
+        assert_eq!(visual.fill, theme::INPUT_BACKGROUND);
+        assert_eq!(visual.radii, CornerRadii::all(theme::INPUT_RADIUS));
+        assert_eq!(
+            visual.border,
+            Some(Border {
+                width: theme::INPUT_BORDER_WIDTH,
+                color: theme::INPUT_BORDER,
+            })
+        );
+        assert_eq!(
+            field.input_layout().text_bounds(),
+            Rect::new(72.0, 308.0, 368.0, 30.0)
+        );
     }
 }

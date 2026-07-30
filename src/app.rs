@@ -13,8 +13,8 @@ use crate::platform::xkb::{KeyAction, KeyInput, KeyRepeat, Keyboard};
 use crate::render::{RenderIcon, RenderScene, Renderer};
 use crate::services::desktop_activation::launch as launch_app;
 use crate::ui::{
-    AppGrid, CornerRadii, EditAction, FontFamily, LineMetrics, Panel, Rect, RoundedRect,
-    SearchInput, SearchQuery, Text, nearest_text_boundary, theme, truncate_label,
+    AppGrid, CornerRadii, EditAction, FontFamily, InputViewport, LauncherSearchField, LineMetrics,
+    Panel, Rect, RoundedRect, Text, TextInput, nearest_text_boundary, theme, truncate_label,
 };
 use std::collections::{HashMap, HashSet};
 use std::ffi::{CStr, c_char, c_void};
@@ -131,7 +131,7 @@ enum PointerPressTarget {
 
 fn pointer_press_target(
     in_panel: bool,
-    input: SearchInput,
+    input: LauncherSearchField,
     pointer_x: f32,
     pointer_y: f32,
 ) -> PointerPressTarget {
@@ -232,14 +232,14 @@ impl PointerDrag {
 fn pointer_text_boundary_for(
     text: &str,
     logical_pointer_x: f32,
-    input: SearchInput,
+    input: LauncherSearchField,
     scale: f32,
     metrics: LineMetrics,
     caret_offset: f32,
     advances: &[f32],
 ) -> usize {
-    let viewport = input.scaled(scale).editor_viewport(metrics);
-    let caret_width = crate::ui::EditorViewport::caret_width(theme::INPUT_TEXT_SIZE * scale);
+    let viewport = input.scaled(scale).input_layout().viewport(metrics);
+    let caret_width = InputViewport::caret_width(theme::INPUT_TEXT_SIZE * scale);
     let scroll = viewport.scroll_offset(caret_offset, caret_width);
     let pointer_x = (logical_pointer_x * scale).clamp(
         viewport.clip_bounds.x,
@@ -296,7 +296,7 @@ pub struct App {
     dirty: bool,
     renderer: Option<Renderer>,
     panel: Panel,
-    query: SearchQuery,
+    query: TextInput,
     apps: Vec<AppEntry>,
     selected_app: usize,
     hovered_app: Option<usize>,
@@ -432,7 +432,7 @@ impl App {
             dirty: false,
             renderer: None,
             panel: Panel::launcher(),
-            query: SearchQuery::default(),
+            query: TextInput::default(),
             apps: Vec::new(),
             selected_app: 0,
             hovered_app: None,
@@ -1070,7 +1070,8 @@ impl App {
         };
         let physical_viewport = logical_search_input
             .scaled(scale)
-            .editor_viewport(line_metrics);
+            .input_layout()
+            .viewport(line_metrics);
         let physical_template = Text::new(
             "",
             FontFamily::SystemUi,
@@ -1142,10 +1143,9 @@ impl App {
         let query_text = self.query.text();
         let query_cursor = self.query.cursor();
         let query_selection = self.query.selection();
-        let display = logical_search_input.display(query_text, query_cursor);
         let (underlays, mut caret, scroll) = match Self::editor_overlays(
-            display.text,
-            display.cursor,
+            query_text,
+            query_cursor,
             query_selection,
             renderer,
             physical_viewport,
@@ -1157,24 +1157,24 @@ impl App {
                 return;
             }
         };
-        let mut query_text = physical_template;
-        query_text.baseline.0 -= scroll;
+        let mut rendered_query = physical_template;
+        rendered_query.baseline.0 -= scroll;
         let mut clipped_text = Vec::with_capacity(1);
-        if display.placeholder {
+        if query_text.is_empty() {
             clipped_text.push(Text::new(
                 "Search Apps",
-                query_text.family,
-                query_text.baseline,
-                query_text.size,
+                rendered_query.family,
+                rendered_query.baseline,
+                rendered_query.size,
                 theme::INPUT_PLACEHOLDER,
             ));
         } else {
             clipped_text.push(Text::new(
-                display.text,
-                query_text.family,
-                query_text.baseline,
-                query_text.size,
-                query_text.color,
+                query_text,
+                rendered_query.family,
+                rendered_query.baseline,
+                rendered_query.size,
+                rendered_query.color,
             ));
         }
         if !self.input_timing.caret_is_visible() {
@@ -1208,10 +1208,10 @@ impl App {
         cursor: usize,
         selection: Option<std::ops::Range<usize>>,
         renderer: &mut Renderer,
-        viewport: crate::ui::EditorViewport,
+        viewport: InputViewport,
         physical_text: Text<'_>,
     ) -> Result<(Vec<RoundedRect>, Vec<RoundedRect>, f32), String> {
-        let caret_width = crate::ui::EditorViewport::caret_width(physical_text.size);
+        let caret_width = InputViewport::caret_width(physical_text.size);
         let caret_offset = renderer.measure_text(Text::new(
             &text[..cursor],
             physical_text.family,
@@ -2458,7 +2458,7 @@ mod tests {
     use crate::platform::icon::IconPixels;
     use crate::platform::icon_worker::{DecodedIcon, IconBitmapKey, IconRequest};
     use crate::platform::xkb::{KeyAction, KeyInput, KeyRepeat};
-    use crate::ui::{EditAction, LineMetrics, Rect, SearchInput, SearchQuery};
+    use crate::ui::{EditAction, InputViewport, LauncherSearchField, LineMetrics, Rect, TextInput};
     use std::collections::{HashMap, HashSet};
     use std::ptr;
     use std::time::Duration;
@@ -2782,7 +2782,7 @@ mod tests {
 
     #[test]
     fn pointer_mapping_uses_physical_scale_scroll_and_utf8_boundaries() {
-        let input = SearchInput::new(Rect::new(100.0, 20.0, 100.0, 42.0));
+        let input = LauncherSearchField::new(Rect::new(100.0, 20.0, 100.0, 42.0));
         let metrics = LineMetrics {
             ascender: 11.0,
             descender: -3.0,
@@ -2791,8 +2791,8 @@ mod tests {
         let scale = 2.0;
         let advances = [100.0, 120.0, 80.0];
         let text = "aé文";
-        let viewport = input.scaled(scale).editor_viewport(metrics);
-        let caret_width = crate::ui::EditorViewport::caret_width(18.0 * scale);
+        let viewport = input.scaled(scale).input_layout().viewport(metrics);
+        let caret_width = InputViewport::caret_width(18.0 * scale);
         let scroll = viewport.scroll_offset(advances.iter().sum(), caret_width);
         let logical_pointer_x = (viewport.clip_bounds.x + 161.0 - scroll) / scale;
 
@@ -2812,8 +2812,8 @@ mod tests {
 
     #[test]
     fn pointer_press_target_activates_the_full_input_but_ignores_the_rest_of_the_panel() {
-        let input = SearchInput::new(Rect::new(100.0, 20.0, 100.0, 42.0));
-        let editor = input.text_bounds();
+        let input = LauncherSearchField::new(Rect::new(100.0, 20.0, 100.0, 42.0));
+        let editor = input.input_layout().text_bounds();
         assert_eq!(
             pointer_press_target(false, input, editor.x, editor.y),
             PointerPressTarget::Dismiss
@@ -2834,7 +2834,7 @@ mod tests {
 
     #[test]
     fn pointer_mapping_clamps_input_icon_and_padding_to_the_editable_viewport() {
-        let input = SearchInput::new(Rect::new(100.0, 20.0, 100.0, 42.0));
+        let input = LauncherSearchField::new(Rect::new(100.0, 20.0, 100.0, 42.0));
         let metrics = LineMetrics {
             ascender: 11.0,
             descender: -3.0,
@@ -2892,7 +2892,7 @@ mod tests {
 
     #[test]
     fn third_nearby_press_selects_all_input_text() {
-        let mut query = SearchQuery::default();
+        let mut query = TextInput::default();
         assert!(query.insert("first second"));
         let first = PointerClick {
             time_millis: 100,
@@ -2912,7 +2912,7 @@ mod tests {
         assert!(query.apply(EditAction::SelectAll));
         assert_eq!(query.selected_text(), Some("first second"));
 
-        let mut empty_query = SearchQuery::default();
+        let mut empty_query = TextInput::default();
         assert!(!empty_query.apply(EditAction::SelectAll));
     }
 
