@@ -5,7 +5,7 @@ use crate::platform::apps::{AppEntry, discover as discover_apps};
 use crate::platform::clipboard::{ClipboardRead, ClipboardWrite, ReadProgress};
 use crate::platform::icon::{IconPixels, check_theme_changed};
 use crate::platform::icon_worker::{
-    Admission, IconBitmapKey, IconRequest, IconWorker, result_is_current,
+    Admission, DecodedIcon, IconBitmapKey, IconRequest, IconWorker, result_is_current,
 };
 use crate::platform::timer::{POLLERR, POLLHUP, POLLIN, POLLNVAL, POLLOUT, PollFd, TimerFd, poll};
 use crate::platform::wayland::*;
@@ -35,6 +35,27 @@ const DOUBLE_CLICK_INTERVAL_MILLIS: u32 = 400;
 const DOUBLE_CLICK_DISTANCE: i32 = 4;
 const WL_POINTER_AXIS_VERTICAL_SCROLL: u32 = 0;
 const ICON_THEME_POLL_INTERVAL: Duration = Duration::from_secs(60);
+const ICON_PREFETCH_ROWS: usize = 1;
+
+fn prioritized_icon_indices(grid: AppGrid, count: usize) -> Vec<usize> {
+    let visible = grid.visible_range(count);
+    let prefetch_end = visible
+        .end
+        .saturating_add(grid.columns.saturating_mul(ICON_PREFETCH_ROWS))
+        .min(count);
+    let mut indices = Vec::with_capacity(prefetch_end.saturating_sub(visible.start));
+    indices.extend(visible.start..prefetch_end);
+    indices
+}
+
+fn icon_bitmap_key(app: &AppEntry, icon_name: &str, dimension: u32) -> IconBitmapKey {
+    IconBitmapKey {
+        desktop_entry: app.id.clone(),
+        icon_name: icon_name.into(),
+        width: dimension,
+        height: dimension,
+    }
+}
 
 fn should_submit_icon_request(
     key: &IconBitmapKey,
@@ -281,7 +302,7 @@ pub struct App {
     hovered_app: Option<usize>,
     app_scroll_rows: usize,
     icon_worker: Option<IconWorker>,
-    icon_generation: u64,
+    icon_cache_generation: u64,
     visible_icon_sources: HashSet<IconBitmapKey>,
     icon_pixels: HashMap<IconBitmapKey, IconPixels>,
     icon_failures: HashSet<IconBitmapKey>,
@@ -417,7 +438,7 @@ impl App {
             hovered_app: None,
             app_scroll_rows: 0,
             icon_worker: None,
-            icon_generation: 0,
+            icon_cache_generation: 0,
             visible_icon_sources: HashSet::new(),
             icon_pixels: HashMap::new(),
             icon_failures: HashSet::new(),
@@ -609,41 +630,38 @@ impl App {
     }
 
     fn update_visible_icon_sources(&mut self, sources: HashSet<IconBitmapKey>) {
-        if sources == self.visible_icon_sources {
-            return;
-        }
-        self.icon_generation = self.icon_generation.saturating_add(1);
         self.visible_icon_sources = sources;
     }
 
     fn invalidate_icon_cache(&mut self) {
-        self.icon_generation = self.icon_generation.saturating_add(1);
+        self.icon_cache_generation = self.icon_cache_generation.saturating_add(1);
         self.icon_pixels.clear();
         self.icon_failures.clear();
+        self.pending_icon_requests.clear();
         if let Some(renderer) = self.renderer.as_mut() {
             renderer.invalidate_icon_cache();
         }
     }
 
-    fn submit_visible_icon_jobs(&mut self) {
+    fn submit_icon_jobs(&mut self, sources: &[IconBitmapKey]) {
         let Some(worker) = &self.icon_worker else {
             return;
         };
-        for key in self.visible_icon_sources.clone() {
+        for key in sources {
             if should_submit_icon_request(
-                &key,
+                key,
                 &self.icon_pixels,
                 &self.icon_failures,
                 &self.pending_icon_requests,
             ) {
                 self.pending_icon_requests
-                    .insert(key.clone(), self.icon_generation);
+                    .insert(key.clone(), self.icon_cache_generation);
                 let request = IconRequest {
                     key: key.clone(),
-                    generation: self.icon_generation,
+                    generation: self.icon_cache_generation,
                 };
                 if !matches!(worker.submit(request), Admission::Accepted) {
-                    self.pending_icon_requests.remove(&key);
+                    self.pending_icon_requests.remove(key);
                 }
             }
         }
@@ -656,37 +674,29 @@ impl App {
         let results = worker.drain();
         let mut changed = false;
         for result in results {
-            if self.pending_icon_requests.get(&result.request.key)
-                == Some(&result.request.generation)
-            {
-                self.pending_icon_requests.remove(&result.request.key);
-            }
-            if !result_is_current(
-                &result.request,
-                self.icon_generation,
-                &self.visible_icon_sources,
-            ) {
-                if self.visible_icon_sources.contains(&result.request.key)
-                    && !self.icon_pixels.contains_key(&result.request.key)
-                    && !self.icon_failures.contains(&result.request.key)
-                {
-                    changed = true;
-                }
-                continue;
-            }
-            match result.pixels {
-                Ok(pixels) => {
-                    self.icon_pixels.insert(result.request.key, pixels);
-                    changed = true;
-                }
-                Err(_) => {
-                    self.icon_failures.insert(result.request.key);
-                    changed = true;
-                }
-            }
+            changed |= self.apply_icon_result(result);
         }
         if changed {
             self.mark_dirty();
+        }
+    }
+
+    fn apply_icon_result(&mut self, result: DecodedIcon) -> bool {
+        if self.pending_icon_requests.get(&result.request.key) == Some(&result.request.generation) {
+            self.pending_icon_requests.remove(&result.request.key);
+        }
+        if !result_is_current(&result.request, self.icon_cache_generation) {
+            return false;
+        }
+        match result.pixels {
+            Ok(pixels) => {
+                self.icon_pixels.insert(result.request.key, pixels);
+                true
+            }
+            Err(_) => {
+                self.icon_failures.insert(result.request.key);
+                true
+            }
         }
     }
 
@@ -978,19 +988,24 @@ impl App {
         let scale = buffer_scale as f32;
         let physical_icon_size = theme::APP_CARD_ICON_SIZE * scale;
         let icon_dimension = physical_icon_size.round() as u32;
-        let icon_sources: HashSet<_> = rendered_apps
-            .iter()
-            .filter_map(|(_, desktop_entry, _, icon_name, _)| {
-                icon_name.as_ref().map(|icon_name| IconBitmapKey {
-                    desktop_entry: desktop_entry.clone(),
-                    icon_name: icon_name.clone(),
-                    width: icon_dimension,
-                    height: icon_dimension,
-                })
-            })
-            .collect();
-        self.update_visible_icon_sources(icon_sources);
-        self.submit_visible_icon_jobs();
+        let visible_range = logical_grid.visible_range(apps.len());
+        let mut visible_icon_sources = HashSet::new();
+        let mut icon_request_sources = Vec::new();
+        let mut requested_icon_sources = HashSet::new();
+        for index in prioritized_icon_indices(logical_grid, apps.len()) {
+            let Some(icon_name) = apps[index].icon.as_deref() else {
+                continue;
+            };
+            let key = icon_bitmap_key(apps[index], icon_name, icon_dimension);
+            if visible_range.contains(&index) {
+                visible_icon_sources.insert(key.clone());
+            }
+            if requested_icon_sources.insert(key.clone()) {
+                icon_request_sources.push(key);
+            }
+        }
+        self.update_visible_icon_sources(visible_icon_sources);
+        self.submit_icon_jobs(&icon_request_sources);
         let physical_label_size = theme::APP_CARD_LABEL_SIZE * scale;
         let label_pixel_size = physical_label_size.round().max(1.0) as u32;
         let physical_label_metrics = match self.renderer.as_mut() {
@@ -2432,16 +2447,16 @@ static DATA_SOURCE_LISTENER: DataSourceListener = DataSourceListener {
 #[cfg(test)]
 mod tests {
     use super::{
-        App, ClipboardOffer, ClipboardSource, GridDirection, KeyboardCapabilityTransition,
+        App, AppGrid, ClipboardOffer, ClipboardSource, GridDirection, KeyboardCapabilityTransition,
         MAX_CLIPBOARD_WRITES, Output, PointerClick, PointerDrag, PointerPressTarget,
         SelectionSerial, WL_KEYBOARD_KEY_STATE_PRESSED, keyboard_capability_transition,
         keyboard_key, move_grid_selection, next_click_count, pointer_enter, pointer_leave,
         pointer_press_target, pointer_text_boundary_for, preferred_clipboard_mime,
-        should_submit_icon_request,
+        prioritized_icon_indices, should_submit_icon_request,
     };
     use crate::platform::clipboard::{ClipboardRead, ClipboardWrite};
     use crate::platform::icon::IconPixels;
-    use crate::platform::icon_worker::IconBitmapKey;
+    use crate::platform::icon_worker::{DecodedIcon, IconBitmapKey, IconRequest};
     use crate::platform::xkb::{KeyAction, KeyInput, KeyRepeat};
     use crate::ui::{EditAction, LineMetrics, Rect, SearchInput, SearchQuery};
     use std::collections::{HashMap, HashSet};
@@ -2661,7 +2676,7 @@ mod tests {
     }
 
     #[test]
-    fn visible_icon_change_retains_compatible_decoded_pixels() {
+    fn late_icon_result_remains_reusable_after_viewport_change() {
         let mut app = App::new();
         let source = IconBitmapKey {
             desktop_entry: "org.example.App.desktop".into(),
@@ -2671,23 +2686,76 @@ mod tests {
         };
 
         app.update_visible_icon_sources(HashSet::from([source.clone()]));
-        app.icon_pixels.insert(
-            source.clone(),
-            IconPixels {
-                width: 48,
-                height: 48,
-                pixels: vec![0; 48 * 48 * 4],
-            },
-        );
         let other = IconBitmapKey {
             desktop_entry: "org.example.Other.desktop".into(),
             icon_name: "other".into(),
             width: 48,
             height: 48,
         };
-        app.update_visible_icon_sources(HashSet::from([source.clone(), other]));
-        assert_eq!(app.icon_generation, 2);
+        app.update_visible_icon_sources(HashSet::from([other]));
+
+        assert!(app.apply_icon_result(DecodedIcon {
+            request: IconRequest {
+                key: source.clone(),
+                generation: app.icon_cache_generation,
+            },
+            pixels: Ok(IconPixels {
+                width: 48,
+                height: 48,
+                pixels: vec![0; 48 * 48 * 4],
+            }),
+        }));
+        assert_eq!(app.icon_cache_generation, 0);
         assert!(app.icon_pixels.contains_key(&source));
+    }
+
+    #[test]
+    fn icon_prefetch_is_bounded_and_follows_the_visible_window() {
+        let grid = AppGrid {
+            bounds: Rect::new(0.0, 0.0, 440.0, 440.0),
+            columns: 4,
+            scroll_rows: 1,
+        };
+
+        assert_eq!(
+            prioritized_icon_indices(grid, 40),
+            (4..24).collect::<Vec<_>>()
+        );
+    }
+
+    #[test]
+    fn filtered_results_use_the_same_visible_first_prefetch_policy() {
+        let grid = AppGrid {
+            bounds: Rect::new(0.0, 0.0, 440.0, 220.0),
+            columns: 4,
+            scroll_rows: 1,
+        };
+        let filtered = [
+            "calculator",
+            "calendar",
+            "camera",
+            "capture",
+            "catalog",
+            "cava",
+            "celluloid",
+            "chat",
+            "chromium",
+            "clock",
+            "color picker",
+            "console",
+            "contacts",
+            "control center",
+            "convert",
+            "copyq",
+            "cowsay",
+            "cryptomator",
+        ];
+
+        let selected: Vec<_> = prioritized_icon_indices(grid, filtered.len())
+            .into_iter()
+            .map(|index| filtered[index])
+            .collect();
+        assert_eq!(selected, filtered[4..16]);
     }
 
     #[test]

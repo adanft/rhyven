@@ -33,7 +33,7 @@ pub struct IconBitmapKey {
     pub height: u32,
 }
 
-/// Tags a bitmap request with the visible source set that admitted it.
+/// Tags a bitmap request with the cache state that admitted it.
 #[derive(Debug, Clone, PartialEq, Eq, Hash)]
 pub struct IconRequest {
     pub key: IconBitmapKey,
@@ -192,18 +192,13 @@ fn consume_wake(fd: RawFd) {
     }
 }
 
-pub fn result_is_current(
-    request: &IconRequest,
-    generation: u64,
-    visible: &std::collections::HashSet<IconBitmapKey>,
-) -> bool {
-    request.generation == generation && visible.contains(&request.key)
+pub fn result_is_current(request: &IconRequest, generation: u64) -> bool {
+    request.generation == generation
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
-    use std::collections::HashSet;
     use std::sync::{Arc, mpsc};
     use std::time::Duration;
 
@@ -235,11 +230,10 @@ mod tests {
     }
 
     #[test]
-    fn stale_results_are_rejected_after_visible_set_changes() {
+    fn stale_results_are_rejected_after_cache_invalidation() {
         let current = request(2);
-        let visible = HashSet::from([current.key.clone()]);
-        assert!(result_is_current(&current, 2, &visible));
-        assert!(!result_is_current(&request(1), 2, &visible));
+        assert!(result_is_current(&current, 2));
+        assert!(!result_is_current(&request(1), 2));
     }
 
     #[test]
