@@ -1,8 +1,10 @@
 pub mod apps;
 pub mod clipboard;
 pub mod font;
+pub mod gio;
 pub mod icon;
 pub mod icon_worker;
+pub mod process;
 mod settings;
 pub mod timer;
 pub mod wayland;

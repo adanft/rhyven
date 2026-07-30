@@ -1,40 +1,24 @@
-//! XDG desktop-entry discovery and direct, shell-free application launching.
+//! XDG desktop-entry discovery and parsing.
 
 use std::collections::HashSet;
 use std::env;
-use std::ffi::{OsStr, OsString};
 use std::fs;
-use std::os::unix::fs::PermissionsExt;
 use std::path::{Path, PathBuf};
-use std::process::Command;
 
 const MAX_DESKTOP_FILES: usize = 4096;
 const MAX_DESKTOP_FILE_BYTES: u64 = 256 * 1024;
-const TERMINAL_CANDIDATES: [&str; 11] = [
-    "x-terminal-emulator",
-    "foot",
-    "kitty",
-    "alacritty",
-    "wezterm",
-    "ghostty",
-    "konsole",
-    "gnome-terminal",
-    "kgx",
-    "ptyxis",
-    "xterm",
-];
-
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct AppEntry {
     pub id: String,
     pub name: String,
     pub generic_name: String,
-    pub exec: String,
-    terminal: bool,
+    pub(crate) exec: Option<Vec<String>>,
+    pub(crate) terminal: bool,
+    pub(crate) dbus_activatable: bool,
     pub icon: Option<String>,
     pub working_dir: Option<PathBuf>,
-    desktop_path: PathBuf,
-    keywords: String,
+    pub(crate) desktop_path: PathBuf,
+    pub(crate) keywords: String,
 }
 
 impl AppEntry {
@@ -56,89 +40,6 @@ pub fn discover() -> Vec<AppEntry> {
     }
     apps.sort_by_key(|app| app.name.to_lowercase());
     apps
-}
-
-pub fn launch(entry: &AppEntry) -> Result<(), String> {
-    let argv = parse_exec(
-        &entry.exec,
-        &entry.name,
-        &entry.desktop_path,
-        entry.icon.as_deref(),
-    )?;
-    let (program, args) = argv.split_first().ok_or("desktop entry Exec is empty")?;
-    let mut command = if entry.terminal {
-        let terminal = resolve_terminal()?;
-        let mut command = Command::new(&terminal);
-        command.args(terminal_arguments(&terminal, &argv));
-        command
-    } else {
-        let mut command = Command::new(program);
-        command.args(args);
-        command
-    };
-    if let Some(directory) = &entry.working_dir {
-        command.current_dir(directory);
-    }
-    command
-        .spawn()
-        .map(|_| ())
-        .map_err(|error| format!("unable to launch {}: {error}", entry.name))
-}
-
-fn resolve_terminal() -> Result<OsString, String> {
-    if let Some(terminal) = env::var_os("TERMINAL")
-        && is_single_program(&terminal)
-        && executable_on_path(&terminal)
-    {
-        return Ok(terminal);
-    }
-    TERMINAL_CANDIDATES
-        .iter()
-        .map(OsString::from)
-        .find(|terminal| executable_on_path(terminal))
-        .ok_or_else(|| "no supported terminal found; set TERMINAL to one executable".into())
-}
-
-fn is_single_program(program: &OsStr) -> bool {
-    program
-        .to_str()
-        .is_some_and(|program| !program.is_empty() && !program.chars().any(char::is_whitespace))
-}
-
-fn executable_on_path(program: &OsStr) -> bool {
-    let path = Path::new(program);
-    if path.is_absolute() {
-        return is_executable_file(path);
-    }
-    if path.components().count() != 1 {
-        return false;
-    }
-    env::var_os("PATH").is_some_and(|paths| {
-        env::split_paths(&paths).any(|directory| is_executable_file(&directory.join(path)))
-    })
-}
-
-fn is_executable_file(path: &Path) -> bool {
-    path.metadata()
-        .is_ok_and(|metadata| metadata.is_file() && metadata.permissions().mode() & 0o111 != 0)
-}
-
-fn terminal_arguments(terminal: &OsStr, app_argv: &[String]) -> Vec<OsString> {
-    let terminal_name = Path::new(terminal)
-        .file_name()
-        .and_then(OsStr::to_str)
-        .unwrap_or_default();
-    let mut arguments = Vec::with_capacity(app_argv.len() + 2);
-    if terminal_name == "wezterm" {
-        arguments.push("start".into());
-        arguments.push("--".into());
-    } else if matches!(terminal_name, "gnome-terminal" | "kgx" | "ptyxis") {
-        arguments.push("--".into());
-    } else {
-        arguments.push("-e".into());
-    }
-    arguments.extend(app_argv.iter().map(OsString::from));
-    arguments
 }
 
 fn application_roots() -> Vec<PathBuf> {
@@ -265,8 +166,14 @@ fn parse_desktop_entry(id: &str, path: &Path, contents: &str) -> Option<AppEntry
         return None;
     }
     let name = values.remove("Name")?;
-    let exec = values.remove("Exec")?;
-    if name.is_empty() || exec.is_empty() {
+    let dbus_activatable = is_true(values.get("DBusActivatable"));
+    let exec = values
+        .remove("Exec")
+        .filter(|exec| !exec.is_empty())
+        .map(|exec| parse_exec(&exec, &name, path, values.get("Icon").map(String::as_str)))
+        .transpose()
+        .ok()?;
+    if name.is_empty() || (exec.is_none() && !dbus_activatable) {
         return None;
     }
     Some(AppEntry {
@@ -274,6 +181,7 @@ fn parse_desktop_entry(id: &str, path: &Path, contents: &str) -> Option<AppEntry
         name,
         exec,
         terminal: is_true(values.get("Terminal")),
+        dbus_activatable,
         generic_name: values.remove("GenericName").unwrap_or_default(),
         icon: values.remove("Icon"),
         working_dir: values
@@ -382,10 +290,7 @@ fn parse_exec(
 
 #[cfg(test)]
 mod tests {
-    use super::{
-        application_roots_from, parse_desktop_entry, parse_exec, scan_root, terminal_arguments,
-    };
-    use std::ffi::OsString;
+    use super::{application_roots_from, parse_desktop_entry, parse_exec, scan_root};
     use std::path::{Path, PathBuf};
     #[test]
     fn parser_rejects_hidden_entries_and_keeps_terminal_entries() {
@@ -466,6 +371,19 @@ mod tests {
         assert!(app.matches("demo"));
         assert_eq!(app.icon.as_deref(), Some("app-icon"));
     }
+
+    #[test]
+    fn parser_keeps_dbus_activation_without_exec() {
+        let app = parse_desktop_entry(
+            "org.test.Dbus.desktop",
+            Path::new("dbus.desktop"),
+            "[Desktop Entry]\nType=Application\nName=D-Bus App\nDBusActivatable=true",
+        )
+        .unwrap();
+
+        assert!(app.dbus_activatable);
+        assert_eq!(app.exec, None);
+    }
     #[test]
     fn exec_parser_unquotes_and_removes_file_codes() {
         assert_eq!(
@@ -485,24 +403,6 @@ mod tests {
                 "/apps/app.desktop",
                 "%"
             ]
-        );
-    }
-
-    #[test]
-    fn terminal_arguments_preserve_the_parsed_application_argv() {
-        let app_argv = vec!["runner".into(), "argument with spaces".into()];
-
-        assert_eq!(
-            terminal_arguments(OsString::from("foot").as_os_str(), &app_argv),
-            ["-e", "runner", "argument with spaces"].map(OsString::from)
-        );
-        assert_eq!(
-            terminal_arguments(OsString::from("gnome-terminal").as_os_str(), &app_argv),
-            ["--", "runner", "argument with spaces"].map(OsString::from)
-        );
-        assert_eq!(
-            terminal_arguments(OsString::from("wezterm").as_os_str(), &app_argv),
-            ["start", "--", "runner", "argument with spaces"].map(OsString::from)
         );
     }
 }

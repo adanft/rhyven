@@ -1,7 +1,7 @@
 //! Application orchestration: Wayland lifecycle, input policy, and render pacing.
 
 use crate::input_timing::InputTiming;
-use crate::platform::apps::{AppEntry, discover as discover_apps, launch as launch_app};
+use crate::platform::apps::{AppEntry, discover as discover_apps};
 use crate::platform::clipboard::{ClipboardRead, ClipboardWrite, ReadProgress};
 use crate::platform::icon::{IconPixels, check_theme_changed};
 use crate::platform::icon_worker::{IconIdentity, IconWorker, result_is_current};
@@ -9,6 +9,7 @@ use crate::platform::timer::{POLLERR, POLLHUP, POLLIN, POLLNVAL, POLLOUT, PollFd
 use crate::platform::wayland::*;
 use crate::platform::xkb::{KeyAction, KeyInput, KeyRepeat, Keyboard};
 use crate::render::{RenderIcon, RenderScene, Renderer};
+use crate::services::desktop_activation::launch as launch_app;
 use crate::ui::{
     AppGrid, CornerRadii, EditAction, FontFamily, LineMetrics, Panel, Rect, RoundedRect,
     SearchInput, SearchQuery, Text, nearest_text_boundary, theme, truncate_label,
