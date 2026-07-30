@@ -12,3 +12,4 @@ pub use search_query::{EditAction, SearchQuery};
 pub use text::{FontFamily, LineMetrics, Text};
 mod app_grid;
 pub use app_grid::AppGrid;
+pub(crate) use app_grid::truncate_label;

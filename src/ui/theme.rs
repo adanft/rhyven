@@ -34,3 +34,7 @@ pub const APP_GRID_COLUMNS: usize = 4;
 pub const APP_GRID_ROWS: usize = 4;
 pub const APP_GRID_CELL_HEIGHT: f32 = 110.0;
 pub const APP_GRID_TILE_RADIUS: f32 = 12.0;
+pub const APP_CARD_ICON_SIZE: f32 = 52.0;
+pub const APP_CARD_ICON_LABEL_GAP: f32 = 6.0;
+pub const APP_CARD_LABEL_SIZE: f32 = 16.0;
+pub const APP_CARD_LABEL_HORIZONTAL_INSET: f32 = 8.0;

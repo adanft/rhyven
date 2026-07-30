@@ -27,13 +27,13 @@ ui        Reusable rounded rectangles, text/search-input models, panel layout, a
 
 `platform::wayland` is the only module allowed to know Wayland request opcodes and C ABI details; `platform::font` similarly isolates Fontconfig and FreeType. Fontconfig resolves family names to a file and face index, avoiding hardcoded paths. The rendering backend is independent from Wayland event handling, while `ui` owns logical visual geometry and text placement. `RoundedRect` supports per-corner radii, RGBA fill, an optional border, and antialias softness; it is suitable for panels, cards, buttons, and inputs.
 
-The event loop uses `wl_display_prepare_read`/`read_events`/`cancel_read`/`dispatch_pending` plus a one-shot `timerfd`, avoiding blocking Wayland dispatch and busy polling. One icon worker owns GTK icon lookup and bounded PNG/SVG decoding; it signals the owner loop with Linux `eventfd`. The owner thread alone mutates launcher state and uploads GLES textures. Its job queue holds 16 requests and its result queue holds 8 decoded icons. Full job queues retain glyph fallbacks for a later nonblocking retry; full result queues drop the decoded result, also retaining fallback and retry eligibility. Results carry a source/scale generation and are ignored after visible icon sources or output scale changes.
+The event loop uses `wl_display_prepare_read`/`read_events`/`cancel_read`/`dispatch_pending` plus a one-shot `timerfd`, avoiding blocking Wayland dispatch and busy polling. One icon worker resolves local themes with Noctalia-compatible GLib/GIO policy and bounded PNG/SVG decoding; it signals the owner loop with Linux `eventfd`. The owner thread alone mutates launcher state and uploads GLES textures. Its job queue holds 16 requests and its result queue holds 8 decoded icons. Full job queues retain glyph fallbacks for a later nonblocking retry; full result queues drop the decoded result, also retaining fallback and retry eligibility. Results carry a source/scale generation and are ignored after visible icon sources or output scale changes. Theme signatures are checked every 60 seconds and invalidate the visible icon cache when roots or resolved theme directories change.
 
 ## Requirements
 
 - Rust toolchain
 - A Wayland session with `wlr-layer-shell` (Hyprland provides it)
-- System libraries: `wayland-client`, `wayland-egl`, `EGL`, `GLESv2`, `Fontconfig`, `FreeType`, `xkbcommon`, `gtk4`, `librsvg-2.0`, `cairo`, and `libpng`. GTK4 only resolves system icon themes; librsvg/Cairo and libpng only perform bounded local icon decoding.
+- System libraries: `wayland-client`, `wayland-egl`, `EGL`, `GLESv2`, `Fontconfig`, `FreeType`, `xkbcommon`, `glib-2.0`, `gio-2.0`, `gobject-2.0`, `librsvg-2.0`, `cairo`, and `libpng`. GLib/GIO provide schema-safe icon-theme policy access; librsvg/Cairo and libpng only perform bounded local icon decoding.
 
 On Arch these are supplied by the `wayland`, `libglvnd`, and Mesa driver packages.
 

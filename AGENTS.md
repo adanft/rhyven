@@ -5,7 +5,7 @@ Wayface is a session-scoped Wayland shell client for an existing compositor. It 
 ## Project constraints
 
 - Write Rust 2024 without third-party Rust crates.
-- System libraries are allowed through explicit FFI: `wayland-client`, `wayland-egl`, `EGL`, `GLESv2`, `Fontconfig`, `FreeType`, `xkbcommon`, `gtk4`, `librsvg-2.0`, `cairo`, and `libpng`. GTK4 only resolves system icon themes; librsvg/Cairo and libpng only perform bounded local icon decoding.
+- System libraries are allowed through explicit FFI: `wayland-client`, `wayland-egl`, `EGL`, `GLESv2`, `Fontconfig`, `FreeType`, `xkbcommon`, `glib-2.0`, `gio-2.0`, `gobject-2.0`, `librsvg-2.0`, `cairo`, and `libpng`. GLib/GIO provide schema-safe icon-theme policy access; librsvg/Cairo and libpng only perform bounded local icon decoding.
 - `zwlr_layer_shell_v1` is required for the launcher. Report a clear unsupported error when it is absent; do not pretend that `xdg_toplevel` is equivalent.
 - Keep the initial architecture proportional. Do not add a toolkit, ECS, Tokio, plugins, or a scene graph until a concrete feature needs one.
 
@@ -60,7 +60,7 @@ Wayface is a session-scoped Wayland shell client for an existing compositor. It 
 Before debugging a startup or graphics failure, verify that the active Wayland session exposes the required system libraries:
 
 ```sh
-pkg-config --modversion wayland-client wayland-egl egl glesv2 fontconfig freetype2 xkbcommon gtk4 librsvg-2.0 cairo libpng
+pkg-config --modversion wayland-client wayland-egl egl glesv2 fontconfig freetype2 xkbcommon glib-2.0 gio-2.0 gobject-2.0 librsvg-2.0 cairo libpng
 ```
 
 Run before completing Rust changes:

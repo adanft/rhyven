@@ -3,7 +3,7 @@
 use crate::input_timing::InputTiming;
 use crate::platform::apps::{AppEntry, discover as discover_apps, launch as launch_app};
 use crate::platform::clipboard::{ClipboardRead, ClipboardWrite, ReadProgress};
-use crate::platform::icon::IconPixels;
+use crate::platform::icon::{IconPixels, check_theme_changed};
 use crate::platform::icon_worker::{IconIdentity, IconWorker, result_is_current};
 use crate::platform::timer::{POLLERR, POLLHUP, POLLIN, POLLNVAL, POLLOUT, PollFd, TimerFd, poll};
 use crate::platform::wayland::*;
@@ -11,7 +11,7 @@ use crate::platform::xkb::{KeyAction, KeyInput, KeyRepeat, Keyboard};
 use crate::render::{RenderIcon, RenderScene, Renderer};
 use crate::ui::{
     AppGrid, CornerRadii, EditAction, FontFamily, LineMetrics, Panel, Rect, RoundedRect,
-    SearchInput, SearchQuery, Text, nearest_text_boundary, theme,
+    SearchInput, SearchQuery, Text, nearest_text_boundary, theme, truncate_label,
 };
 use std::collections::{HashMap, HashSet};
 use std::ffi::{CStr, c_char, c_void};
@@ -31,6 +31,7 @@ const MAX_CLIPBOARD_WRITES: usize = 8;
 const DOUBLE_CLICK_INTERVAL_MILLIS: u32 = 400;
 const DOUBLE_CLICK_DISTANCE: i32 = 4;
 const WL_POINTER_AXIS_VERTICAL_SCROLL: u32 = 0;
+const ICON_THEME_POLL_INTERVAL: Duration = Duration::from_secs(60);
 
 struct ClipboardOffer {
     proxy: *mut wl_data_offer,
@@ -247,6 +248,7 @@ pub struct App {
     timer: Option<TimerFd>,
     input_timing: InputTiming,
     clock_started: Instant,
+    next_icon_theme_check: Duration,
     outputs: Vec<Output>,
     entered_outputs: Vec<u32>,
     buffer_scale: i32,
@@ -380,6 +382,7 @@ impl App {
             timer: None,
             input_timing: InputTiming::default(),
             clock_started: Instant::now(),
+            next_icon_theme_check: ICON_THEME_POLL_INTERVAL,
             outputs: Vec::new(),
             entered_outputs: Vec::new(),
             buffer_scale: 1,
@@ -429,17 +432,18 @@ impl App {
         let Some(timer) = &self.timer else {
             return;
         };
-        let result = match self.input_timing.next_deadline() {
-            Some(deadline) => {
-                let delay = deadline.saturating_sub(self.now());
-                timer.arm_after(if delay.is_zero() {
-                    Duration::from_nanos(1)
-                } else {
-                    delay
-                })
-            }
-            None => timer.disarm(),
-        };
+        let deadline = self
+            .input_timing
+            .next_deadline()
+            .map_or(self.next_icon_theme_check, |input| {
+                input.min(self.next_icon_theme_check)
+            });
+        let delay = deadline.saturating_sub(self.now());
+        let result = timer.arm_after(if delay.is_zero() {
+            Duration::from_nanos(1)
+        } else {
+            delay
+        });
         if let Err(error) = result {
             self.fail(error);
         }
@@ -586,8 +590,20 @@ impl App {
         if sources == self.visible_icon_sources {
             return;
         }
-        self.icon_generation = self.icon_generation.saturating_add(1);
+        self.invalidate_icon_cache();
         self.visible_icon_sources = sources
+            .drain()
+            .map(|mut source| {
+                source.generation = self.icon_generation;
+                source
+            })
+            .collect();
+    }
+
+    fn invalidate_icon_cache(&mut self) {
+        self.icon_generation = self.icon_generation.saturating_add(1);
+        self.visible_icon_sources = self
+            .visible_icon_sources
             .drain()
             .map(|mut source| {
                 source.generation = self.icon_generation;
@@ -778,6 +794,13 @@ impl App {
                 if effects.caret_visibility_changed {
                     self.mark_dirty();
                 }
+                if self.now() >= self.next_icon_theme_check {
+                    self.next_icon_theme_check = self.now() + ICON_THEME_POLL_INTERVAL;
+                    if check_theme_changed() {
+                        self.invalidate_icon_cache();
+                        self.mark_dirty();
+                    }
+                }
             }
             if self.running
                 && let Some(index) = icon_worker_index
@@ -914,7 +937,7 @@ impl App {
         );
         let buffer_scale = self.buffer_scale;
         let scale = buffer_scale as f32;
-        let physical_icon_size = 48.0 * scale;
+        let physical_icon_size = theme::APP_CARD_ICON_SIZE * scale;
         let icon_dimension = physical_icon_size.round() as u32;
         let icon_sources: HashSet<_> = rendered_apps
             .iter()
@@ -930,13 +953,33 @@ impl App {
             .collect();
         self.update_visible_icon_sources(icon_sources);
         self.submit_visible_icon_jobs();
+        let physical_label_size = theme::APP_CARD_LABEL_SIZE * scale;
+        let label_pixel_size = physical_label_size.round().max(1.0) as u32;
+        let physical_label_metrics = match self.renderer.as_mut() {
+            Some(renderer) => match renderer.line_metrics(FontFamily::SystemUi, label_pixel_size) {
+                Ok(metrics) => metrics,
+                Err(error) => {
+                    self.fail(format!("app label line measurement failed: {error}"));
+                    return;
+                }
+            },
+            None => {
+                self.fail("the renderer could not be initialized");
+                return;
+            }
+        };
+        let label_metrics = LineMetrics {
+            ascender: physical_label_metrics.ascender / scale,
+            descender: physical_label_metrics.descender / scale,
+            line_height: physical_label_metrics.line_height / scale,
+        };
         let physical_icons: Vec<_> = rendered_apps
             .iter()
             .map(|(index, desktop_entry, _, icon_name, _)| {
-                let cell = logical_grid.cell(*index);
+                let content = logical_grid.card_content(*index, label_metrics);
                 let bounds = Rect::new(
-                    (cell.x + (cell.width - 48.0) * 0.5) * scale,
-                    (cell.y + 12.0) * scale,
+                    content.icon_bounds.x * scale,
+                    content.icon_bounds.y * scale,
                     physical_icon_size,
                     physical_icon_size,
                 );
@@ -985,6 +1028,40 @@ impl App {
             physical_text_size,
             theme::INPUT_TEXT,
         );
+        let mut app_labels = Vec::with_capacity(rendered_apps.len());
+        for (index, _, name, _, _) in &rendered_apps {
+            let content = logical_grid.card_content(*index, label_metrics);
+            let label =
+                match truncate_label(name, content.label_bounds.width * scale, |candidate| {
+                    renderer.measure_text(Text::new(
+                        candidate,
+                        FontFamily::SystemUi,
+                        (0.0, 0.0),
+                        physical_label_size,
+                        theme::INPUT_TEXT,
+                    ))
+                }) {
+                    Ok(label) => label,
+                    Err(error) => {
+                        self.fail(format!("app label measurement failed: {error}"));
+                        return;
+                    }
+                };
+            let label_width = match renderer.measure_text(Text::new(
+                &label,
+                FontFamily::SystemUi,
+                (0.0, 0.0),
+                physical_label_size,
+                theme::INPUT_TEXT,
+            )) {
+                Ok(width) => width,
+                Err(error) => {
+                    self.fail(format!("app label measurement failed: {error}"));
+                    return;
+                }
+            };
+            app_labels.push((label, label_width));
+        }
         let mut physical_text = vec![Text::new(
             "\u{f002}",
             FontFamily::SymbolsNerd,
@@ -995,13 +1072,17 @@ impl App {
             theme::INPUT_ICON_SIZE * scale,
             theme::INPUT_BORDER,
         )];
-        for (index, _, name, _, _) in &rendered_apps {
-            let cell = logical_grid.cell(*index);
+        for ((index, _, _, _, _), (label, label_width)) in rendered_apps.iter().zip(&app_labels) {
+            let content = logical_grid.card_content(*index, label_metrics);
             physical_text.push(Text::new(
-                name,
+                label,
                 FontFamily::SystemUi,
-                ((cell.x + 10.0) * scale, (cell.y + 78.0) * scale),
-                13.0 * scale,
+                (
+                    content.label_bounds.x * scale
+                        + (content.label_bounds.width * scale - label_width) * 0.5,
+                    content.label_baseline_y * scale,
+                ),
+                physical_label_size,
                 theme::INPUT_TEXT,
             ));
         }
