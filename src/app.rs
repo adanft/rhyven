@@ -121,6 +121,7 @@ struct PointerClick {
     time_millis: u32,
     x: i32,
     y: i32,
+    count: u8,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -137,13 +138,18 @@ impl SelectionSerial {
     }
 }
 
-fn is_double_click(previous: Option<PointerClick>, time_millis: u32, x: i32, y: i32) -> bool {
+fn next_click_count(previous: Option<PointerClick>, time_millis: u32, x: i32, y: i32) -> u8 {
     let Some(previous) = previous else {
-        return false;
+        return 1;
     };
-    time_millis.wrapping_sub(previous.time_millis) <= DOUBLE_CLICK_INTERVAL_MILLIS
+    let nearby = time_millis.wrapping_sub(previous.time_millis) <= DOUBLE_CLICK_INTERVAL_MILLIS
         && x.saturating_sub(previous.x).unsigned_abs() <= DOUBLE_CLICK_DISTANCE as u32
-        && y.saturating_sub(previous.y).unsigned_abs() <= DOUBLE_CLICK_DISTANCE as u32
+        && y.saturating_sub(previous.y).unsigned_abs() <= DOUBLE_CLICK_DISTANCE as u32;
+    if nearby && previous.count < 3 {
+        previous.count + 1
+    } else {
+        1
+    }
 }
 
 #[derive(Clone, Copy)]
@@ -1531,22 +1537,29 @@ impl App {
         };
         self.pointer_drag.begin();
         let caret_became_visible = self.input_timing.reset_after_editor_input(self.now());
-        let double_click = is_double_click(
+        let click_count = next_click_count(
             self.previous_pointer_click,
             time_millis,
             self.pointer_x,
             self.pointer_y,
         );
-        self.previous_pointer_click = (!double_click).then_some(PointerClick {
+        self.previous_pointer_click = Some(PointerClick {
             time_millis,
             x: self.pointer_x,
             y: self.pointer_y,
+            count: click_count,
         });
-        let changed = if double_click {
-            self.pointer_drag.end();
-            self.query.select_word_at(boundary)
-        } else {
-            self.query.place_caret(boundary)
+        let changed = match click_count {
+            1 => self.query.place_caret(boundary),
+            2 => {
+                self.pointer_drag.end();
+                self.query.select_word_at(boundary)
+            }
+            3 => {
+                self.pointer_drag.end();
+                self.query.apply(EditAction::SelectAll)
+            }
+            _ => unreachable!(),
         };
         if changed || caret_became_visible {
             self.mark_dirty();
@@ -2395,15 +2408,15 @@ mod tests {
     use super::{
         App, ClipboardOffer, ClipboardSource, GridDirection, KeyboardCapabilityTransition,
         MAX_CLIPBOARD_WRITES, Output, PointerClick, PointerDrag, PointerPressTarget,
-        SelectionSerial, WL_KEYBOARD_KEY_STATE_PRESSED, is_double_click,
-        keyboard_capability_transition, keyboard_key, move_grid_selection, pointer_enter,
-        pointer_leave, pointer_press_target, pointer_text_boundary_for, preferred_clipboard_mime,
+        SelectionSerial, WL_KEYBOARD_KEY_STATE_PRESSED, keyboard_capability_transition,
+        keyboard_key, move_grid_selection, next_click_count, pointer_enter, pointer_leave,
+        pointer_press_target, pointer_text_boundary_for, preferred_clipboard_mime,
     };
     use crate::platform::clipboard::{ClipboardRead, ClipboardWrite};
     use crate::platform::icon::IconPixels;
     use crate::platform::icon_worker::IconIdentity;
     use crate::platform::xkb::{KeyAction, KeyInput, KeyRepeat};
-    use crate::ui::{LineMetrics, Rect, SearchInput};
+    use crate::ui::{EditAction, LineMetrics, Rect, SearchInput, SearchQuery};
     use std::collections::HashSet;
     use std::ptr;
     use std::time::Duration;
@@ -2755,17 +2768,44 @@ mod tests {
     }
 
     #[test]
-    fn double_click_requires_a_nearby_second_press_within_the_time_limit() {
+    fn multi_click_count_advances_only_for_nearby_presses() {
         let previous = Some(PointerClick {
             time_millis: 100,
             x: 20,
             y: 30,
+            count: 1,
         });
 
-        assert!(is_double_click(previous, 500, 24, 26));
-        assert!(!is_double_click(previous, 501, 20, 30));
-        assert!(!is_double_click(previous, 300, 25, 30));
-        assert!(!is_double_click(None, 200, 20, 30));
+        assert_eq!(next_click_count(previous, 500, 24, 26), 2);
+        assert_eq!(next_click_count(previous, 501, 20, 30), 1);
+        assert_eq!(next_click_count(previous, 300, 25, 30), 1);
+        assert_eq!(next_click_count(None, 200, 20, 30), 1);
+    }
+
+    #[test]
+    fn third_nearby_press_selects_all_input_text() {
+        let mut query = SearchQuery::default();
+        assert!(query.insert("first second"));
+        let first = PointerClick {
+            time_millis: 100,
+            x: 20,
+            y: 30,
+            count: 1,
+        };
+        let second = PointerClick {
+            time_millis: 200,
+            x: 22,
+            y: 28,
+            count: next_click_count(Some(first), 200, 22, 28),
+        };
+
+        assert_eq!(second.count, 2);
+        assert_eq!(next_click_count(Some(second), 300, 24, 26), 3);
+        assert!(query.apply(EditAction::SelectAll));
+        assert_eq!(query.selected_text(), Some("first second"));
+
+        let mut empty_query = SearchQuery::default();
+        assert!(!empty_query.apply(EditAction::SelectAll));
     }
 
     #[test]
