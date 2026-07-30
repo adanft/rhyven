@@ -95,20 +95,6 @@ unsafe extern "C" {
     fn g_object_unref(object: *mut c_void);
 }
 
-#[link(name = "gio-2.0")]
-unsafe extern "C" {
-    fn g_settings_schema_source_get_default() -> *mut c_void;
-    fn g_settings_schema_source_lookup(
-        source: *mut c_void,
-        schema_id: *const c_char,
-        recursive: c_int,
-    ) -> *mut c_void;
-    fn g_settings_schema_has_key(schema: *mut c_void, name: *const c_char) -> c_int;
-    fn g_settings_schema_unref(schema: *mut c_void);
-    fn g_settings_new(schema_id: *const c_char) -> *mut c_void;
-    fn g_settings_get_string(settings: *mut c_void, key: *const c_char) -> *mut c_char;
-}
-
 #[link(name = "glib-2.0")]
 unsafe extern "C" {
     fn g_free(memory: *mut c_void);
@@ -305,36 +291,9 @@ fn pixmap_dirs(data_dirs: &[PathBuf]) -> Vec<PathBuf> {
 }
 
 fn read_gsettings_icon_theme() -> Option<String> {
-    // SAFETY: GLib returns borrowed schema sources and owned schema/settings/string objects;
-    // every owned object is released before returning.
-    unsafe {
-        let source = g_settings_schema_source_get_default();
-        if source.is_null() {
-            return None;
-        }
-        let schema =
-            g_settings_schema_source_lookup(source, c"org.gnome.desktop.interface".as_ptr(), 1);
-        if schema.is_null() {
-            return None;
-        }
-        let has_key = g_settings_schema_has_key(schema, c"icon-theme".as_ptr()) != 0;
-        g_settings_schema_unref(schema);
-        if !has_key {
-            return None;
-        }
-        let settings = g_settings_new(c"org.gnome.desktop.interface".as_ptr());
-        if settings.is_null() {
-            return None;
-        }
-        let raw = g_settings_get_string(settings, c"icon-theme".as_ptr());
-        g_object_unref(settings);
-        if raw.is_null() {
-            return None;
-        }
-        let value = CStr::from_ptr(raw).to_str().ok().map(trim_and_unquote);
-        g_free(raw.cast());
-        value.filter(|value| !value.is_empty())
-    }
+    super::settings::string(c"org.gnome.desktop.interface", c"icon-theme")
+        .map(|value| trim_and_unquote(&value))
+        .filter(|value| !value.is_empty())
 }
 
 fn key_file_icon_theme(path: &Path) -> Option<String> {

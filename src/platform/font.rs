@@ -15,6 +15,7 @@ type FtSize = *mut FtSizeRec;
 
 const FT_LOAD_RENDER: c_int = 0x4;
 const FC_RESULT_MATCH: c_int = 0;
+const FC_WEIGHT_MEDIUM: c_int = 100;
 
 #[repr(C)]
 struct FtVector {
@@ -131,6 +132,7 @@ unsafe extern "C" {
         object: *const c_char,
         value: *const c_uchar,
     ) -> c_int;
+    fn FcPatternAddInteger(pattern: *mut c_void, object: *const c_char, value: c_int) -> c_int;
     fn FcConfigSubstitute(config: *mut c_void, pattern: *mut c_void, kind: c_int) -> c_int;
     fn FcDefaultSubstitute(pattern: *mut c_void);
     fn FcFontMatch(config: *mut c_void, pattern: *mut c_void, result: *mut c_int) -> *mut c_void;
@@ -394,10 +396,16 @@ impl Drop for FontRasterizer {
 
 fn load_face(library: FtLibrary, family: FontFamily) -> Result<Face, String> {
     let family_name = match family {
-        FontFamily::SystemUi => c"sans-serif",
-        FontFamily::SymbolsNerd => c"Symbols Nerd Font",
+        FontFamily::SystemUi => system_ui_family(read_system_ui_font().as_deref()),
+        FontFamily::SymbolsNerd => "Symbols Nerd Font".into(),
     };
-    let (path, index) = match_font(family_name)?;
+    let family_name = CString::new(family_name).map_err(|_| "font family contains a NUL byte")?;
+    let weight = font_weight(family);
+    let (path, index) = match match_font(&family_name, weight) {
+        Ok(face) => face,
+        Err(_) if family == FontFamily::SystemUi => match_font(c"sans-serif", weight)?,
+        Err(error) => return Err(error),
+    };
     let mut raw = ptr::null_mut();
     // SAFETY: Fontconfig returned a NUL-terminated font path and face index; `library` is live.
     if unsafe { FT_New_Face(library, path.as_ptr(), c_long::from(index), &mut raw) } != 0
@@ -411,7 +419,62 @@ fn load_face(library: FtLibrary, family: FontFamily) -> Result<Face, String> {
     Ok(Face { raw, _path: path })
 }
 
-fn match_font(family: &CStr) -> Result<(CString, c_int), String> {
+fn read_system_ui_font() -> Option<String> {
+    super::settings::string(c"org.gnome.desktop.interface", c"font-name")
+}
+
+fn system_ui_family(description: Option<&str>) -> String {
+    description
+        .and_then(font_family_from_description)
+        .unwrap_or_else(|| "sans-serif".into())
+}
+
+const fn font_weight(family: FontFamily) -> Option<c_int> {
+    match family {
+        FontFamily::SystemUi => Some(FC_WEIGHT_MEDIUM),
+        FontFamily::SymbolsNerd => None,
+    }
+}
+
+fn font_family_from_description(description: &str) -> Option<String> {
+    let mut words = description.split_whitespace().collect::<Vec<_>>();
+    let size = words.pop()?.parse::<f32>().ok()?;
+    if !size.is_finite() || size <= 0.0 {
+        return None;
+    }
+    while words.last().is_some_and(|word| is_style_word(word)) {
+        words.pop();
+    }
+    (!words.is_empty()).then(|| words.join(" "))
+}
+
+fn is_style_word(word: &str) -> bool {
+    matches!(
+        word.to_ascii_lowercase().as_str(),
+        "thin"
+            | "extralight"
+            | "ultralight"
+            | "light"
+            | "book"
+            | "regular"
+            | "normal"
+            | "medium"
+            | "demi"
+            | "semibold"
+            | "demibold"
+            | "bold"
+            | "extrabold"
+            | "ultrabold"
+            | "black"
+            | "heavy"
+            | "italic"
+            | "oblique"
+            | "condensed"
+            | "narrow"
+    )
+}
+
+fn match_font(family: &CStr, weight: Option<c_int>) -> Result<(CString, c_int), String> {
     // SAFETY: Fontconfig allocates the pattern and all subsequent calls use it only until destruction below.
     let pattern = unsafe { FcPatternCreate() };
     if pattern.is_null() {
@@ -422,6 +485,13 @@ fn match_font(family: &CStr) -> Result<(CString, c_int), String> {
         // SAFETY: This is the sole owner of the pattern.
         unsafe { FcPatternDestroy(pattern) };
         return Err("Fontconfig could not set the requested font family".into());
+    }
+    if let Some(weight) = weight
+        && unsafe { FcPatternAddInteger(pattern, c"weight".as_ptr(), weight) } == 0
+    {
+        // SAFETY: This is the sole owner of the pattern.
+        unsafe { FcPatternDestroy(pattern) };
+        return Err("Fontconfig could not set the requested font weight".into());
     }
     // SAFETY: The pattern is mutable and valid for matching.
     unsafe {
@@ -501,11 +571,55 @@ fn family_label(family: FontFamily) -> &'static str {
 
 #[cfg(test)]
 mod tests {
-    use super::fixed_26_6_to_pixels;
+    use super::{
+        FC_WEIGHT_MEDIUM, fixed_26_6_to_pixels, font_family_from_description, font_weight,
+        system_ui_family,
+    };
+    use crate::ui::FontFamily;
 
     #[test]
     fn converts_freetype_26_6_line_metrics_to_physical_pixels() {
         assert_eq!(fixed_26_6_to_pixels(704), 11.0);
         assert_eq!(fixed_26_6_to_pixels(-192), -3.0);
+    }
+
+    #[test]
+    fn parses_system_font_names_with_spaces_styles_and_numeric_suffixes() {
+        assert_eq!(
+            font_family_from_description("Cantarell 11").as_deref(),
+            Some("Cantarell")
+        );
+        assert_eq!(
+            font_family_from_description("Source Sans Pro Semibold 10.5").as_deref(),
+            Some("Source Sans Pro")
+        );
+        assert_eq!(
+            font_family_from_description("Noto Sans CJK JP 11").as_deref(),
+            Some("Noto Sans CJK JP")
+        );
+        assert_eq!(
+            font_family_from_description("Source Sans 3 Bold 12").as_deref(),
+            Some("Source Sans 3")
+        );
+    }
+
+    #[test]
+    fn falls_back_for_missing_or_malformed_system_font_descriptions() {
+        for description in [
+            None,
+            Some(""),
+            Some("Cantarell"),
+            Some("Cantarell 0"),
+            Some("Bold 11"),
+        ] {
+            assert_eq!(system_ui_family(description), "sans-serif");
+        }
+    }
+
+    #[test]
+    fn requests_fontconfig_medium_weight_only_for_system_ui_text() {
+        assert_eq!(font_weight(FontFamily::SystemUi), Some(FC_WEIGHT_MEDIUM));
+        assert_eq!(FC_WEIGHT_MEDIUM, 100);
+        assert_eq!(font_weight(FontFamily::SymbolsNerd), None);
     }
 }

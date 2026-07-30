@@ -28,7 +28,7 @@ pub const INPUT_BORDER_WIDTH: f32 = 2.0;
 pub const INPUT_ICON_SIZE: f32 = 16.0;
 pub const INPUT_ICON_INSET: f32 = 16.0;
 pub const INPUT_TEXT_INSET: f32 = 40.0;
-pub const INPUT_TEXT_SIZE: f32 = 14.0;
+pub const INPUT_TEXT_SIZE: f32 = 16.0;
 
 pub const APP_GRID_COLUMNS: usize = 4;
 pub const APP_GRID_ROWS: usize = 4;
