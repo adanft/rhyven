@@ -3,8 +3,8 @@
 //! The worker owns all GTK/GDK, file, librsvg, Cairo, and libpng use. The
 //! Wayland event-loop thread owns scene state and GLES uploads. Jobs are capped
 //! at 16 and results at 8; a full job queue leaves the glyph fallback in place
-//! for a later nonblocking retry, while a full result queue drops the decoded
-//! result and likewise leaves it eligible for retry.
+//! for a later nonblocking retry, while the worker waits to deliver accepted
+//! decoded results.
 
 use crate::platform::icon::{IconPixels, decode, resolve};
 use std::os::fd::{AsRawFd, FromRawFd, OwnedFd, RawFd};
@@ -24,18 +24,24 @@ unsafe extern "C" {
     fn write(fd: i32, buffer: *const u8, count: usize) -> isize;
 }
 
-/// Identifies one scale-specific icon request from a single visible source set.
+/// Identifies a reusable scale-specific icon bitmap.
 #[derive(Debug, Clone, PartialEq, Eq, Hash)]
-pub struct IconIdentity {
+pub struct IconBitmapKey {
     pub desktop_entry: String,
     pub icon_name: String,
     pub width: u32,
     pub height: u32,
+}
+
+/// Tags a bitmap request with the visible source set that admitted it.
+#[derive(Debug, Clone, PartialEq, Eq, Hash)]
+pub struct IconRequest {
+    pub key: IconBitmapKey,
     pub generation: u64,
 }
 
 pub struct DecodedIcon {
-    pub identity: IconIdentity,
+    pub request: IconRequest,
     pub pixels: Result<IconPixels, String>,
 }
 
@@ -47,8 +53,8 @@ pub enum Admission {
 }
 
 pub struct IconWorker {
-    jobs: Option<SyncSender<IconIdentity>>,
-    results: Receiver<DecodedIcon>,
+    jobs: Option<SyncSender<IconRequest>>,
+    results: Option<Receiver<DecodedIcon>>,
     wake: Arc<OwnedFd>,
     cancelled: Arc<AtomicBool>,
     thread: Option<JoinHandle<()>>,
@@ -77,7 +83,7 @@ impl IconWorker {
             .map_err(|error| format!("unable to start icon worker: {error}"))?;
         Ok(Self {
             jobs: Some(job_sender),
-            results: result_receiver,
+            results: Some(result_receiver),
             wake,
             cancelled,
             thread: Some(thread),
@@ -88,28 +94,32 @@ impl IconWorker {
         self.wake.as_raw_fd()
     }
 
-    pub fn submit(&self, identity: IconIdentity) -> Admission {
+    pub fn submit(&self, request: IconRequest) -> Admission {
         let Some(jobs) = &self.jobs else {
             return Admission::Closed;
         };
-        admit(jobs, identity)
+        admit(jobs, request)
     }
 
     pub fn drain(&self) -> Vec<DecodedIcon> {
         consume_wake(self.wake.as_raw_fd());
         let mut results = Vec::new();
+        let Some(receiver) = &self.results else {
+            return results;
+        };
         loop {
-            match self.results.try_recv() {
+            match receiver.try_recv() {
                 Ok(result) => results.push(result),
                 Err(TryRecvError::Empty | TryRecvError::Disconnected) => return results,
             }
         }
     }
 
-    /// Stops new work and joins only after the owner event loop has exited.
+    /// Stops admission, cancels work, closes result delivery, and joins after the owner event loop exits.
     pub fn shutdown(&mut self) {
-        self.cancelled.store(true, Ordering::Release);
         self.jobs = None;
+        self.cancelled.store(true, Ordering::Release);
+        self.results = None;
         if let Some(thread) = self.thread.take() {
             let _ = thread.join();
         }
@@ -122,8 +132,8 @@ impl Drop for IconWorker {
     }
 }
 
-fn admit(sender: &SyncSender<IconIdentity>, identity: IconIdentity) -> Admission {
-    match sender.try_send(identity) {
+fn admit(sender: &SyncSender<IconRequest>, request: IconRequest) -> Admission {
+    match sender.try_send(request) {
         Ok(()) => Admission::Accepted,
         Err(TrySendError::Full(_)) => Admission::Full,
         Err(TrySendError::Disconnected(_)) => Admission::Closed,
@@ -131,32 +141,38 @@ fn admit(sender: &SyncSender<IconIdentity>, identity: IconIdentity) -> Admission
 }
 
 fn run_worker(
-    jobs: Receiver<IconIdentity>,
+    jobs: Receiver<IconRequest>,
     results: SyncSender<DecodedIcon>,
     wake: Arc<OwnedFd>,
     cancelled: Arc<AtomicBool>,
 ) {
-    while let Ok(identity) = jobs.recv() {
+    while let Ok(request) = jobs.recv() {
         if cancelled.load(Ordering::Acquire) {
             break;
         }
         let pixels = match resolve(
-            &identity.icon_name,
-            i32::try_from(identity.width).unwrap_or(i32::MAX),
+            &request.key.icon_name,
+            i32::try_from(request.key.width).unwrap_or(i32::MAX),
         ) {
-            Ok(Some(path)) => decode(&path, identity.width, identity.height),
+            Ok(Some(path)) => decode(&path, request.key.width, request.key.height),
             Ok(None) => Err("icon lookup returned no local file".into()),
             Err(error) => Err(format!("icon lookup failed: {error}")),
         };
         if cancelled.load(Ordering::Acquire) {
             break;
         }
-        // A full result queue drops this owned result. The owner keeps its glyph fallback and
-        // submits again on a later render if this current identity still has no pixels.
-        if results.try_send(DecodedIcon { identity, pixels }).is_ok() {
+        if publish_result(&results, DecodedIcon { request, pixels }, &cancelled) {
             signal_wake(wake.as_raw_fd());
         }
     }
+}
+
+fn publish_result(
+    results: &SyncSender<DecodedIcon>,
+    result: DecodedIcon,
+    cancelled: &AtomicBool,
+) -> bool {
+    !cancelled.load(Ordering::Acquire) && results.send(result).is_ok()
 }
 
 fn signal_wake(fd: RawFd) {
@@ -177,48 +193,126 @@ fn consume_wake(fd: RawFd) {
 }
 
 pub fn result_is_current(
-    identity: &IconIdentity,
+    request: &IconRequest,
     generation: u64,
-    visible: &std::collections::HashSet<IconIdentity>,
+    visible: &std::collections::HashSet<IconBitmapKey>,
 ) -> bool {
-    identity.generation == generation && visible.contains(identity)
+    request.generation == generation && visible.contains(&request.key)
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
     use std::collections::HashSet;
+    use std::sync::{Arc, mpsc};
+    use std::time::Duration;
 
-    fn identity(generation: u64) -> IconIdentity {
-        IconIdentity {
-            desktop_entry: "org.example.App.desktop".into(),
-            icon_name: "example".into(),
-            width: 48,
-            height: 48,
+    fn request(generation: u64) -> IconRequest {
+        IconRequest {
+            key: IconBitmapKey {
+                desktop_entry: "org.example.App.desktop".into(),
+                icon_name: "example".into(),
+                width: 48,
+                height: 48,
+            },
             generation,
         }
     }
 
+    fn failed_result(generation: u64) -> DecodedIcon {
+        DecodedIcon {
+            request: request(generation),
+            pixels: Err("decode failed".into()),
+        }
+    }
+
     #[test]
-    fn identity_includes_dimensions_and_generation() {
-        assert_ne!(identity(1), identity(2));
-        let mut resized = identity(1);
+    fn bitmap_key_is_stable_across_request_generations() {
+        assert_eq!(request(1).key, request(2).key);
+        let mut resized = request(1).key;
         resized.width = 96;
-        assert_ne!(identity(1), resized);
+        assert_ne!(request(1).key, resized);
     }
 
     #[test]
     fn stale_results_are_rejected_after_visible_set_changes() {
-        let current = identity(2);
-        let visible = HashSet::from([current.clone()]);
+        let current = request(2);
+        let visible = HashSet::from([current.key.clone()]);
         assert!(result_is_current(&current, 2, &visible));
-        assert!(!result_is_current(&identity(1), 2, &visible));
+        assert!(!result_is_current(&request(1), 2, &visible));
     }
 
     #[test]
     fn full_admission_never_waits() {
         let (sender, _receiver) = mpsc::sync_channel(1);
-        assert_eq!(admit(&sender, identity(1)), Admission::Accepted);
-        assert_eq!(admit(&sender, identity(1)), Admission::Full);
+        assert_eq!(admit(&sender, request(1)), Admission::Accepted);
+        assert_eq!(admit(&sender, request(1)), Admission::Full);
+    }
+
+    #[test]
+    fn full_result_queue_eventually_delivers_accepted_completion() {
+        let (sender, receiver) = mpsc::sync_channel(1);
+        sender.send(failed_result(1)).unwrap();
+        let cancelled = Arc::new(AtomicBool::new(false));
+        let (started_sender, started_receiver) = mpsc::channel();
+        let (done_sender, done_receiver) = mpsc::channel();
+        let publish_cancelled = Arc::clone(&cancelled);
+        let thread = thread::spawn(move || {
+            started_sender.send(()).unwrap();
+            done_sender
+                .send(publish_result(
+                    &sender,
+                    failed_result(2),
+                    &publish_cancelled,
+                ))
+                .unwrap();
+        });
+
+        started_receiver
+            .recv_timeout(Duration::from_secs(1))
+            .unwrap();
+        assert_eq!(receiver.recv().unwrap().request.generation, 1);
+        assert!(done_receiver.recv_timeout(Duration::from_secs(1)).unwrap());
+        assert_eq!(receiver.recv().unwrap().request.generation, 2);
+        thread.join().unwrap();
+    }
+
+    #[test]
+    fn shutdown_releases_worker_waiting_for_result_delivery() {
+        let (jobs, _job_receiver) = mpsc::sync_channel(1);
+        let (sender, receiver) = mpsc::sync_channel(1);
+        sender.send(failed_result(1)).unwrap();
+        let cancelled = Arc::new(AtomicBool::new(false));
+        let (started_sender, started_receiver) = mpsc::channel();
+        let (done_sender, done_receiver) = mpsc::channel();
+        let publish_cancelled = Arc::clone(&cancelled);
+        let thread = thread::spawn(move || {
+            started_sender.send(()).unwrap();
+            done_sender
+                .send(publish_result(
+                    &sender,
+                    failed_result(2),
+                    &publish_cancelled,
+                ))
+                .unwrap();
+        });
+
+        started_receiver
+            .recv_timeout(Duration::from_secs(1))
+            .unwrap();
+
+        // SAFETY: eventfd has no pointer arguments and returns a newly owned descriptor.
+        let wake = unsafe { eventfd(0, EFD_CLOEXEC | EFD_NONBLOCK) };
+        assert!(wake >= 0);
+        let mut worker = IconWorker {
+            jobs: Some(jobs),
+            results: Some(receiver),
+            // SAFETY: `wake` is a non-negative descriptor newly returned above.
+            wake: Arc::new(unsafe { OwnedFd::from_raw_fd(wake) }),
+            cancelled,
+            thread: Some(thread),
+        };
+        worker.shutdown();
+        assert!(!done_receiver.recv_timeout(Duration::from_secs(1)).unwrap());
     }
 }

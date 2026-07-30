@@ -4,7 +4,9 @@ use crate::input_timing::InputTiming;
 use crate::platform::apps::{AppEntry, discover as discover_apps};
 use crate::platform::clipboard::{ClipboardRead, ClipboardWrite, ReadProgress};
 use crate::platform::icon::{IconPixels, check_theme_changed};
-use crate::platform::icon_worker::{IconIdentity, IconWorker, result_is_current};
+use crate::platform::icon_worker::{
+    Admission, IconBitmapKey, IconRequest, IconWorker, result_is_current,
+};
 use crate::platform::timer::{POLLERR, POLLHUP, POLLIN, POLLNVAL, POLLOUT, PollFd, TimerFd, poll};
 use crate::platform::wayland::*;
 use crate::platform::xkb::{KeyAction, KeyInput, KeyRepeat, Keyboard};
@@ -33,6 +35,15 @@ const DOUBLE_CLICK_INTERVAL_MILLIS: u32 = 400;
 const DOUBLE_CLICK_DISTANCE: i32 = 4;
 const WL_POINTER_AXIS_VERTICAL_SCROLL: u32 = 0;
 const ICON_THEME_POLL_INTERVAL: Duration = Duration::from_secs(60);
+
+fn should_submit_icon_request(
+    key: &IconBitmapKey,
+    pixels: &HashMap<IconBitmapKey, IconPixels>,
+    failures: &HashSet<IconBitmapKey>,
+    pending: &HashMap<IconBitmapKey, u64>,
+) -> bool {
+    !pixels.contains_key(key) && !failures.contains(key) && !pending.contains_key(key)
+}
 
 struct ClipboardOffer {
     proxy: *mut wl_data_offer,
@@ -271,9 +282,10 @@ pub struct App {
     app_scroll_rows: usize,
     icon_worker: Option<IconWorker>,
     icon_generation: u64,
-    visible_icon_sources: HashSet<IconIdentity>,
-    icon_pixels: HashMap<IconIdentity, IconPixels>,
-    icon_failures: HashSet<IconIdentity>,
+    visible_icon_sources: HashSet<IconBitmapKey>,
+    icon_pixels: HashMap<IconBitmapKey, IconPixels>,
+    icon_failures: HashSet<IconBitmapKey>,
+    pending_icon_requests: HashMap<IconBitmapKey, u64>,
     width: i32,
     height: i32,
     pointer_x: i32,
@@ -409,6 +421,7 @@ impl App {
             visible_icon_sources: HashSet::new(),
             icon_pixels: HashMap::new(),
             icon_failures: HashSet::new(),
+            pending_icon_requests: HashMap::new(),
             width: 0,
             height: 0,
             pointer_x: -1,
@@ -595,41 +608,43 @@ impl App {
         }
     }
 
-    fn update_visible_icon_sources(&mut self, mut sources: HashSet<IconIdentity>) {
+    fn update_visible_icon_sources(&mut self, sources: HashSet<IconBitmapKey>) {
         if sources == self.visible_icon_sources {
             return;
         }
-        self.invalidate_icon_cache();
-        self.visible_icon_sources = sources
-            .drain()
-            .map(|mut source| {
-                source.generation = self.icon_generation;
-                source
-            })
-            .collect();
+        self.icon_generation = self.icon_generation.saturating_add(1);
+        self.visible_icon_sources = sources;
     }
 
     fn invalidate_icon_cache(&mut self) {
         self.icon_generation = self.icon_generation.saturating_add(1);
-        self.visible_icon_sources = self
-            .visible_icon_sources
-            .drain()
-            .map(|mut source| {
-                source.generation = self.icon_generation;
-                source
-            })
-            .collect();
         self.icon_pixels.clear();
         self.icon_failures.clear();
+        if let Some(renderer) = self.renderer.as_mut() {
+            renderer.invalidate_icon_cache();
+        }
     }
 
-    fn submit_visible_icon_jobs(&self) {
+    fn submit_visible_icon_jobs(&mut self) {
         let Some(worker) = &self.icon_worker else {
             return;
         };
-        for identity in &self.visible_icon_sources {
-            if !self.icon_pixels.contains_key(identity) && !self.icon_failures.contains(identity) {
-                let _ = worker.submit(identity.clone());
+        for key in self.visible_icon_sources.clone() {
+            if should_submit_icon_request(
+                &key,
+                &self.icon_pixels,
+                &self.icon_failures,
+                &self.pending_icon_requests,
+            ) {
+                self.pending_icon_requests
+                    .insert(key.clone(), self.icon_generation);
+                let request = IconRequest {
+                    key: key.clone(),
+                    generation: self.icon_generation,
+                };
+                if !matches!(worker.submit(request), Admission::Accepted) {
+                    self.pending_icon_requests.remove(&key);
+                }
             }
         }
     }
@@ -641,20 +656,31 @@ impl App {
         let results = worker.drain();
         let mut changed = false;
         for result in results {
+            if self.pending_icon_requests.get(&result.request.key)
+                == Some(&result.request.generation)
+            {
+                self.pending_icon_requests.remove(&result.request.key);
+            }
             if !result_is_current(
-                &result.identity,
+                &result.request,
                 self.icon_generation,
                 &self.visible_icon_sources,
             ) {
+                if self.visible_icon_sources.contains(&result.request.key)
+                    && !self.icon_pixels.contains_key(&result.request.key)
+                    && !self.icon_failures.contains(&result.request.key)
+                {
+                    changed = true;
+                }
                 continue;
             }
             match result.pixels {
                 Ok(pixels) => {
-                    self.icon_pixels.insert(result.identity, pixels);
+                    self.icon_pixels.insert(result.request.key, pixels);
                     changed = true;
                 }
                 Err(_) => {
-                    self.icon_failures.insert(result.identity);
+                    self.icon_failures.insert(result.request.key);
                     changed = true;
                 }
             }
@@ -955,12 +981,11 @@ impl App {
         let icon_sources: HashSet<_> = rendered_apps
             .iter()
             .filter_map(|(_, desktop_entry, _, icon_name, _)| {
-                icon_name.as_ref().map(|icon_name| IconIdentity {
+                icon_name.as_ref().map(|icon_name| IconBitmapKey {
                     desktop_entry: desktop_entry.clone(),
                     icon_name: icon_name.clone(),
                     width: icon_dimension,
                     height: icon_dimension,
-                    generation: self.icon_generation,
                 })
             })
             .collect();
@@ -996,14 +1021,14 @@ impl App {
                     physical_icon_size,
                     physical_icon_size,
                 );
-                let identity = icon_name.as_ref().and_then(|icon_name| {
+                let bitmap = icon_name.as_ref().and_then(|icon_name| {
                     self.visible_icon_sources.iter().find(|identity| {
                         identity.desktop_entry == *desktop_entry && identity.icon_name == *icon_name
                     })
                 });
                 RenderIcon {
-                    identity,
-                    pixels: identity.and_then(|identity| self.icon_pixels.get(identity)),
+                    bitmap,
+                    pixels: bitmap.and_then(|bitmap| self.icon_pixels.get(bitmap)),
                     bounds,
                     fallback: Text::new(
                         "\u{f1b2}",
@@ -2412,13 +2437,14 @@ mod tests {
         SelectionSerial, WL_KEYBOARD_KEY_STATE_PRESSED, keyboard_capability_transition,
         keyboard_key, move_grid_selection, next_click_count, pointer_enter, pointer_leave,
         pointer_press_target, pointer_text_boundary_for, preferred_clipboard_mime,
+        should_submit_icon_request,
     };
     use crate::platform::clipboard::{ClipboardRead, ClipboardWrite};
     use crate::platform::icon::IconPixels;
-    use crate::platform::icon_worker::IconIdentity;
+    use crate::platform::icon_worker::IconBitmapKey;
     use crate::platform::xkb::{KeyAction, KeyInput, KeyRepeat};
     use crate::ui::{EditAction, LineMetrics, Rect, SearchInput, SearchQuery};
-    use std::collections::HashSet;
+    use std::collections::{HashMap, HashSet};
     use std::ptr;
     use std::time::Duration;
 
@@ -2635,42 +2661,55 @@ mod tests {
     }
 
     #[test]
-    fn visible_icon_source_or_scale_change_advances_generation_and_discards_pixels() {
+    fn visible_icon_change_retains_compatible_decoded_pixels() {
         let mut app = App::new();
-        let source = IconIdentity {
+        let source = IconBitmapKey {
             desktop_entry: "org.example.App.desktop".into(),
             icon_name: "example".into(),
             width: 48,
             height: 48,
-            generation: 0,
         };
 
-        app.update_visible_icon_sources(HashSet::from([source]));
-        let first = app.visible_icon_sources.iter().next().unwrap().clone();
+        app.update_visible_icon_sources(HashSet::from([source.clone()]));
         app.icon_pixels.insert(
-            first.clone(),
+            source.clone(),
             IconPixels {
                 width: 48,
                 height: 48,
                 pixels: vec![0; 48 * 48 * 4],
             },
         );
-        app.update_visible_icon_sources(HashSet::from([first.clone()]));
-        assert_eq!(app.icon_generation, 1);
-        assert_eq!(app.icon_pixels.len(), 1);
-
-        let mut scaled = first;
-        scaled.width = 96;
-        scaled.height = 96;
-        app.update_visible_icon_sources(HashSet::from([scaled]));
-
+        let other = IconBitmapKey {
+            desktop_entry: "org.example.Other.desktop".into(),
+            icon_name: "other".into(),
+            width: 48,
+            height: 48,
+        };
+        app.update_visible_icon_sources(HashSet::from([source.clone(), other]));
         assert_eq!(app.icon_generation, 2);
-        assert!(app.icon_pixels.is_empty());
-        assert!(
-            app.visible_icon_sources
-                .iter()
-                .all(|source| source.generation == 2)
-        );
+        assert!(app.icon_pixels.contains_key(&source));
+    }
+
+    #[test]
+    fn pending_icon_request_blocks_duplicates_and_allows_retry_after_clear() {
+        let key = IconBitmapKey {
+            desktop_entry: "org.example.App.desktop".into(),
+            icon_name: "example".into(),
+            width: 48,
+            height: 48,
+        };
+        let pixels = HashMap::new();
+        let failures = HashSet::new();
+        let mut pending = HashMap::from([(key.clone(), 1)]);
+
+        assert!(!should_submit_icon_request(
+            &key, &pixels, &failures, &pending
+        ));
+        pending.remove(&key);
+
+        assert!(should_submit_icon_request(
+            &key, &pixels, &failures, &pending
+        ));
     }
 
     #[test]

@@ -6,7 +6,7 @@
 
 use crate::platform::font::{FontRasterizer, RasterizedGlyph};
 use crate::platform::icon::IconPixels;
-use crate::platform::icon_worker::IconIdentity;
+use crate::platform::icon_worker::IconBitmapKey;
 use crate::platform::wayland::{wl_display, wl_surface};
 use crate::ui::{Border, Color, FontFamily, LineMetrics, Rect, RoundedRect, Text};
 use std::collections::HashMap;
@@ -181,7 +181,15 @@ struct GlyphTexture {
 
 #[derive(Debug, Clone, PartialEq, Eq, Hash)]
 struct IconTextureKey {
-    identity: IconIdentity,
+    bitmap: IconBitmapKey,
+}
+
+impl IconTextureKey {
+    fn new(bitmap: &IconBitmapKey) -> Self {
+        Self {
+            bitmap: bitmap.clone(),
+        }
+    }
 }
 
 struct IconTexture {
@@ -190,7 +198,7 @@ struct IconTexture {
 
 /// A physical application icon and its glyph fallback.
 pub struct RenderIcon<'a> {
-    pub identity: Option<&'a IconIdentity>,
+    pub bitmap: Option<&'a IconBitmapKey>,
     pub pixels: Option<&'a IconPixels>,
     pub bounds: Rect,
     pub fallback: Text<'a>,
@@ -210,6 +218,7 @@ pub struct Renderer {
     fonts: Option<FontRasterizer>,
     glyphs: HashMap<GlyphKey, GlyphTexture>,
     icons: HashMap<IconTextureKey, Option<IconTexture>>,
+    icon_cache_invalidated: bool,
 }
 
 /// Ordered render layers for one physical buffer.
@@ -296,6 +305,7 @@ impl Renderer {
             fonts: None,
             glyphs: HashMap::new(),
             icons: HashMap::new(),
+            icon_cache_invalidated: false,
         })
     }
 
@@ -332,6 +342,10 @@ impl Renderer {
         self.height = height;
         if unsafe { eglMakeCurrent(self.display, self.surface, self.surface, self.context) } == 0 {
             return Err("eglMakeCurrent failed".into());
+        }
+        if self.icon_cache_invalidated {
+            unsafe { self.clear_icon_textures() };
+            self.icon_cache_invalidated = false;
         }
 
         // The full-screen surface stays transparent; the shader writes only panel pixels.
@@ -414,6 +428,21 @@ impl Renderer {
             return Err("font rasterizer could not be initialized".into());
         };
         fonts.line_metrics(family, pixel_size)
+    }
+
+    /// Defers texture deletion until the renderer has made its EGL context current.
+    pub fn invalidate_icon_cache(&mut self) {
+        self.icon_cache_invalidated = true;
+    }
+
+    unsafe fn clear_icon_textures(&mut self) {
+        for texture in self.icons.values().flatten() {
+            if texture.texture != 0 {
+                // SAFETY: the EGL context is current for this render call and owns these textures.
+                unsafe { glDeleteTextures(1, &texture.texture) };
+            }
+        }
+        self.icons.clear();
     }
 
     unsafe fn draw_rounded_rect(
@@ -650,7 +679,7 @@ impl Renderer {
         if !icon_is_ready(icon) {
             return Ok(false);
         }
-        let Some(identity) = icon.identity else {
+        let Some(bitmap) = icon.bitmap else {
             return Ok(false);
         };
         let Some(pixels) = icon.pixels else {
@@ -661,18 +690,10 @@ impl Renderer {
         if width <= 0 || height <= 0 {
             return Err("icon bounds are not positive".into());
         }
-        let key = IconTextureKey {
-            identity: identity.clone(),
-        };
+        let key = IconTextureKey::new(bitmap);
         if !self.icons.contains_key(&key) {
             if self.icons.len() >= 64 {
-                for texture in self.icons.values().flatten() {
-                    if texture.texture != 0 {
-                        // SAFETY: the EGL context is current for this render call and owns these textures.
-                        unsafe { glDeleteTextures(1, &texture.texture) };
-                    }
-                }
-                self.icons.clear();
+                unsafe { self.clear_icon_textures() };
             }
             match unsafe { upload_icon_texture(pixels) } {
                 Ok(texture) => {
@@ -757,7 +778,7 @@ impl Renderer {
 }
 
 fn icon_is_ready(icon: &RenderIcon<'_>) -> bool {
-    icon.identity.is_some() && icon.pixels.is_some()
+    icon.bitmap.is_some() && icon.pixels.is_some()
 }
 
 unsafe fn set_scissor(clip: Rect, surface_width: i32, surface_height: i32) {
@@ -1123,14 +1144,14 @@ impl Drop for Renderer {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::platform::icon_worker::IconRequest;
 
-    fn identity() -> IconIdentity {
-        IconIdentity {
+    fn bitmap() -> IconBitmapKey {
+        IconBitmapKey {
             desktop_entry: "org.example.App.desktop".into(),
             icon_name: "example".into(),
             width: 48,
             height: 48,
-            generation: 1,
         }
     }
 
@@ -1146,9 +1167,9 @@ mod tests {
 
     #[test]
     fn scene_icons_keep_the_glyph_fallback_until_pixels_are_ready() {
-        let identity = identity();
+        let bitmap = bitmap();
         let pending = RenderIcon {
-            identity: Some(&identity),
+            bitmap: Some(&bitmap),
             pixels: None,
             bounds: Rect::new(0.0, 0.0, 48.0, 48.0),
             fallback: fallback(),
@@ -1165,5 +1186,23 @@ mod tests {
 
         assert!(!icon_is_ready(&pending));
         assert!(icon_is_ready(&ready));
+    }
+
+    #[test]
+    fn icon_texture_key_is_stable_across_request_generations() {
+        let bitmap = bitmap();
+        let first = IconRequest {
+            key: bitmap.clone(),
+            generation: 1,
+        };
+        let second = IconRequest {
+            key: bitmap,
+            generation: 2,
+        };
+
+        assert_eq!(
+            IconTextureKey::new(&first.key),
+            IconTextureKey::new(&second.key)
+        );
     }
 }
