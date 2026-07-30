@@ -260,6 +260,7 @@ pub struct App {
     query: SearchQuery,
     apps: Vec<AppEntry>,
     selected_app: usize,
+    hovered_app: Option<usize>,
     app_scroll_rows: usize,
     icon_worker: Option<IconWorker>,
     icon_generation: u64,
@@ -394,6 +395,7 @@ impl App {
             query: SearchQuery::default(),
             apps: Vec::new(),
             selected_app: 0,
+            hovered_app: None,
             app_scroll_rows: 0,
             icon_worker: None,
             icon_generation: 0,
@@ -920,7 +922,11 @@ impl App {
                     apps[index].id.clone(),
                     apps[index].name.clone(),
                     apps[index].icon.clone(),
-                    logical_grid.tile(index, index == self.selected_app),
+                    logical_grid.tile(
+                        index,
+                        index == self.selected_app,
+                        self.hovered_app == Some(index),
+                    ),
                 )
             })
             .collect();
@@ -1239,6 +1245,9 @@ impl App {
                 changed
             }
         };
+        if changed {
+            self.update_hovered_app();
+        }
         if changed || caret_became_visible {
             self.mark_dirty();
         }
@@ -1329,6 +1338,7 @@ impl App {
         };
         self.selected_app = selected;
         self.reveal_selected_app(count);
+        self.update_hovered_app();
         true
     }
 
@@ -1343,6 +1353,7 @@ impl App {
             return false;
         }
         self.app_scroll_rows = next;
+        self.update_hovered_app();
         true
     }
 
@@ -1548,18 +1559,38 @@ impl App {
     }
 
     fn pointer_motion(&mut self) {
+        let hovered_app_changed = self.update_hovered_app();
         if !self.pointer_drag.active {
+            if hovered_app_changed {
+                self.mark_dirty();
+            }
             return;
         }
         let mapped_boundary = self.pointer_text_boundary();
         let boundary = self.pointer_drag.motion_boundary(mapped_boundary);
         let Some(boundary) = boundary else {
+            if hovered_app_changed {
+                self.mark_dirty();
+            }
             return;
         };
         let caret_became_visible = self.input_timing.reset_after_editor_input(self.now());
-        if self.query.move_to(boundary, true) || caret_became_visible {
+        if self.query.move_to(boundary, true) || caret_became_visible || hovered_app_changed {
             self.mark_dirty();
         }
+    }
+
+    fn update_hovered_app(&mut self) -> bool {
+        let hovered_app = self.app_grid().hit(
+            self.pointer_x as f32,
+            self.pointer_y as f32,
+            self.visible_apps().len(),
+        );
+        if hovered_app == self.hovered_app {
+            return false;
+        }
+        self.hovered_app = hovered_app;
+        true
     }
 
     fn pointer_text_boundary(&mut self) -> Option<usize> {
@@ -1956,6 +1987,9 @@ unsafe extern "C" fn pointer_enter(
         app.pointer_x = x >> 8;
         app.pointer_y = y >> 8;
         app.pointer_enter_serial = Some(serial);
+        if app.update_hovered_app() {
+            app.mark_dirty();
+        }
         unsafe { app.set_default_pointer_cursor() };
     }
 }
@@ -1969,6 +2003,9 @@ unsafe extern "C" fn pointer_leave(
         app.pointer_drag.end();
         app.pointer_enter_serial = None;
         app.previous_pointer_click = None;
+        if app.hovered_app.take().is_some() {
+            app.mark_dirty();
+        }
         if matches!(app.selection_serial, Some(SelectionSerial::Pointer(_))) {
             app.selection_serial = None;
         }

@@ -1,4 +1,4 @@
-use super::{Color, CornerRadii, LineMetrics, Rect, RoundedRect, theme};
+use super::{Border, Color, CornerRadii, LineMetrics, Rect, RoundedRect, theme};
 
 /// Layout for the icon and one single-line label inside an application card.
 #[derive(Debug, Clone, Copy, PartialEq)]
@@ -54,17 +54,28 @@ impl AppGrid {
         let index = row.saturating_mul(self.columns).saturating_add(column);
         (index < count).then_some(index)
     }
-    pub fn tile(self, index: usize, selected: bool) -> RoundedRect {
+    pub fn tile(self, index: usize, selected: bool, hovered: bool) -> RoundedRect {
         let rect = self.cell(index);
-        RoundedRect::new(
+        let mut tile = RoundedRect::new(
             rect,
-            CornerRadii::all(theme::APP_GRID_TILE_RADIUS),
-            if selected {
-                Color::rgba(0.8, 0.65, 0.97, 0.16)
+            CornerRadii::all(if selected {
+                theme::APP_GRID_SELECTION_RADIUS
+            } else {
+                theme::APP_GRID_TILE_RADIUS
+            }),
+            if selected || hovered {
+                theme::APP_GRID_TILE_FILL
             } else {
                 Color::TRANSPARENT
             },
-        )
+        );
+        if selected {
+            tile.border = Some(Border {
+                width: theme::APP_GRID_SELECTION_BORDER_WIDTH,
+                color: theme::APP_GRID_SELECTION_BORDER,
+            });
+        }
+        tile
     }
 
     pub(crate) fn card_content(self, index: usize, label_metrics: LineMetrics) -> AppCardContent {
@@ -137,7 +148,7 @@ fn fits(width: f32, maximum_width: f32) -> bool {
 #[cfg(test)]
 mod tests {
     use super::{AppGrid, truncate_label};
-    use crate::ui::{LineMetrics, Rect, theme};
+    use crate::ui::{Border, CornerRadii, LineMetrics, Rect, theme};
 
     #[test]
     fn grid_maps_pointer_positions_to_visible_cells() {
@@ -175,7 +186,37 @@ mod tests {
         assert_eq!(grid.visible_rows(), theme::APP_GRID_ROWS);
         assert_eq!(grid.cell(0), Rect::new(0.0, 0.0, 110.0, 110.0));
         assert_eq!(grid.cell(15), Rect::new(330.0, 330.0, 110.0, 110.0));
-        assert_eq!(grid.tile(5, true).bounds, grid.cell(5));
+        assert_eq!(grid.tile(5, true, false).bounds, grid.cell(5));
+    }
+
+    #[test]
+    fn hover_uses_selection_fill_without_changing_selection_visuals() {
+        let grid = AppGrid {
+            bounds: Rect::new(0.0, 0.0, 440.0, 440.0),
+            columns: theme::APP_GRID_COLUMNS,
+            scroll_rows: 0,
+        };
+
+        let hovered = grid.tile(5, false, true);
+        let selected = grid.tile(5, true, false);
+        let selected_and_hovered = grid.tile(5, true, true);
+
+        assert_eq!(hovered.fill, theme::APP_GRID_TILE_FILL);
+        assert_eq!(hovered.border, None);
+        assert_eq!(hovered.radii, CornerRadii::all(theme::APP_GRID_TILE_RADIUS));
+        assert_eq!(selected.fill, theme::APP_GRID_TILE_FILL);
+        assert_eq!(
+            selected.border,
+            Some(Border {
+                width: theme::APP_GRID_SELECTION_BORDER_WIDTH,
+                color: theme::APP_GRID_SELECTION_BORDER,
+            })
+        );
+        assert_eq!(
+            selected.radii,
+            CornerRadii::all(theme::APP_GRID_SELECTION_RADIUS)
+        );
+        assert_eq!(selected_and_hovered, selected);
     }
 
     #[test]
