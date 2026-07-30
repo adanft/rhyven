@@ -15,84 +15,18 @@ use std::time::UNIX_EPOCH;
 const MAX_FILE_BYTES: u64 = 8 * 1024 * 1024;
 const MAX_ICON_DIMENSION: u32 = 512;
 const MAX_TARGET_PIXELS: u32 = 512 * 512;
-const MAX_SOURCE_PIXELS: u64 = 4 * 1024 * 1024;
-const PNG_IMAGE_VERSION: u32 = 1;
-const PNG_FORMAT_RGBA: u32 = 0x03;
-const CAIRO_FORMAT_ARGB32: c_int = 0;
-
-#[repr(C)]
-struct PngImage {
-    opaque: *mut c_void,
-    version: u32,
-    width: u32,
-    height: u32,
-    format: u32,
-    flags: u32,
-    colormap_entries: u32,
-    warning_or_error: u32,
-    message: [c_char; 64],
-}
-
-#[repr(C)]
-struct RsvgRectangle {
-    x: f64,
-    y: f64,
-    width: f64,
-    height: f64,
-}
-
-#[link(name = "png16")]
-unsafe extern "C" {
-    fn png_image_begin_read_from_memory(
-        image: *mut PngImage,
-        memory: *const c_void,
-        size: usize,
-    ) -> c_int;
-    fn png_image_finish_read(
-        image: *mut PngImage,
-        background: *const c_void,
-        buffer: *mut c_void,
-        row_stride: i32,
-        colormap: *mut c_void,
-    ) -> c_int;
-    fn png_image_free(image: *mut PngImage);
-}
-
-#[link(name = "rsvg-2")]
-unsafe extern "C" {
-    fn rsvg_handle_new_from_data(
-        data: *const u8,
-        data_len: usize,
-        error: *mut *mut c_void,
-    ) -> *mut c_void;
-    fn rsvg_handle_render_document(
-        handle: *mut c_void,
-        context: *mut c_void,
-        viewport: *const RsvgRectangle,
-        error: *mut *mut c_void,
-    ) -> c_int;
-}
-
-#[link(name = "cairo")]
-unsafe extern "C" {
-    fn cairo_image_surface_create_for_data(
-        data: *mut u8,
-        format: c_int,
-        width: c_int,
-        height: c_int,
-        stride: c_int,
-    ) -> *mut c_void;
-    fn cairo_surface_status(surface: *mut c_void) -> c_int;
-    fn cairo_surface_flush(surface: *mut c_void);
-    fn cairo_surface_destroy(surface: *mut c_void);
-    fn cairo_create(surface: *mut c_void) -> *mut c_void;
-    fn cairo_status(context: *mut c_void) -> c_int;
-    fn cairo_destroy(context: *mut c_void);
-}
 
 #[link(name = "gobject-2.0")]
 unsafe extern "C" {
     fn g_object_unref(object: *mut c_void);
+    fn g_signal_connect_data(
+        instance: *mut c_void,
+        detailed_signal: *const c_char,
+        callback: *mut c_void,
+        data: *mut c_void,
+        destroy_data: *mut c_void,
+        connect_flags: u32,
+    ) -> u64;
 }
 
 #[link(name = "glib-2.0")]
@@ -113,6 +47,33 @@ unsafe extern "C" {
     ) -> *mut c_char;
     fn g_key_file_free(key_file: *mut c_void);
 }
+
+#[link(name = "gdk_pixbuf-2.0")]
+unsafe extern "C" {
+    fn gdk_pixbuf_loader_new() -> *mut c_void;
+    fn gdk_pixbuf_loader_write(
+        loader: *mut c_void,
+        buffer: *const u8,
+        count: usize,
+        error: *mut *mut c_void,
+    ) -> c_int;
+    fn gdk_pixbuf_loader_close(loader: *mut c_void, error: *mut *mut c_void) -> c_int;
+    fn gdk_pixbuf_loader_get_pixbuf(loader: *mut c_void) -> *mut c_void;
+    fn gdk_pixbuf_loader_set_size(loader: *mut c_void, width: c_int, height: c_int);
+    fn gdk_pixbuf_get_width(pixbuf: *mut c_void) -> c_int;
+    fn gdk_pixbuf_get_height(pixbuf: *mut c_void) -> c_int;
+    fn gdk_pixbuf_get_rowstride(pixbuf: *mut c_void) -> c_int;
+    fn gdk_pixbuf_get_n_channels(pixbuf: *mut c_void) -> c_int;
+    fn gdk_pixbuf_get_pixels(pixbuf: *mut c_void) -> *const u8;
+    fn gdk_pixbuf_scale_simple(
+        pixbuf: *mut c_void,
+        dest_width: c_int,
+        dest_height: c_int,
+        interpolation: c_int,
+    ) -> *mut c_void;
+}
+
+const GDK_INTERP_HYPER: c_int = 3;
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 struct IconSearchDir {
@@ -607,11 +568,10 @@ pub fn decode(
     }
     let bytes = read_bounded(path)?;
     match path.extension().and_then(|extension| extension.to_str()) {
-        Some(extension) if extension.eq_ignore_ascii_case("png") => {
-            decode_png(&bytes, requested_width, requested_height)
-        }
-        Some(extension) if extension.eq_ignore_ascii_case("svg") => {
-            decode_svg(&bytes, requested_width, requested_height)
+        Some(extension)
+            if extension.eq_ignore_ascii_case("png") || extension.eq_ignore_ascii_case("svg") =>
+        {
+            decode_gdk_pixbuf(&bytes, requested_width, requested_height)
         }
         _ => Err("icon format is not PNG or SVG".into()),
     }
@@ -683,162 +643,184 @@ fn read_bounded(path: &Path) -> Result<Vec<u8>, String> {
     Ok(bytes)
 }
 
-fn decode_png(
+struct LoaderSize {
+    requested_width: u32,
+    requested_height: u32,
+    invalid_source_size: bool,
+}
+
+fn decode_gdk_pixbuf(
     bytes: &[u8],
     requested_width: u32,
     requested_height: u32,
 ) -> Result<IconPixels, String> {
-    let mut image = PngImage {
-        opaque: std::ptr::null_mut(),
-        version: PNG_IMAGE_VERSION,
-        width: 0,
-        height: 0,
-        format: 0,
-        flags: 0,
-        colormap_entries: 0,
-        warning_or_error: 0,
-        message: [0; 64],
-    };
-    // SAFETY: `image` has the exact png_image layout from png.h and `bytes` remains live for the call.
-    if unsafe { png_image_begin_read_from_memory(&mut image, bytes.as_ptr().cast(), bytes.len()) }
-        == 0
-    {
-        return Err(png_error(&image));
-    }
-    let source_pixels = u64::from(image.width) * u64::from(image.height);
-    if image.width == 0 || image.height == 0 || source_pixels > MAX_SOURCE_PIXELS {
-        // SAFETY: libpng initialized `image`; this releases any internal state.
-        unsafe { png_image_free(&mut image) };
-        return Err("PNG dimensions exceed the decoder limit".into());
-    }
-    image.format = PNG_FORMAT_RGBA;
-    let source_len = usize::try_from(
-        source_pixels
-            .checked_mul(4)
-            .ok_or("PNG byte length overflows")?,
-    )
-    .map_err(|_| "PNG byte length overflows memory size")?;
-    let mut source = allocate_zeroed(source_len)?;
-    // SAFETY: `source` is exactly width*height*4 bytes for PNG_FORMAT_RGBA and `image` is valid.
-    let read = unsafe {
-        png_image_finish_read(
-            &mut image,
-            std::ptr::null(),
-            source.as_mut_ptr().cast(),
-            0,
-            std::ptr::null_mut(),
-        )
-    } != 0;
-    // SAFETY: png_image_free is valid after begin_read whether finishing succeeded or failed.
-    unsafe { png_image_free(&mut image) };
-    if !read {
-        return Err(png_error(&image));
-    }
-    premultiply_rgba(&mut source);
-    scale_rgba(
-        &source,
-        image.width,
-        image.height,
+    let mut size = LoaderSize {
         requested_width,
         requested_height,
-    )
-}
-
-fn decode_svg(bytes: &[u8], width: u32, height: u32) -> Result<IconPixels, String> {
-    let width_i32 = i32::try_from(width).map_err(|_| "SVG width overflows Cairo")?;
-    let height_i32 = i32::try_from(height).map_err(|_| "SVG height overflows Cairo")?;
-    let stride = width_i32.checked_mul(4).ok_or("SVG row stride overflows")?;
-    let mut pixels = allocate_zeroed(
-        usize::try_from(
-            stride
-                .checked_mul(height_i32)
-                .ok_or("SVG byte length overflows")?,
-        )
-        .map_err(|_| "SVG byte length overflows memory size")?,
-    )?;
-    // SAFETY: librsvg reads `bytes` only during construction and the supplied buffer is non-empty.
-    let handle =
-        unsafe { rsvg_handle_new_from_data(bytes.as_ptr(), bytes.len(), std::ptr::null_mut()) };
-    if handle.is_null() {
-        return Err("librsvg could not parse icon SVG".into());
-    }
-    // SAFETY: `pixels` remains allocated and correctly sized/strided for ARGB32 until Cairo is destroyed.
-    let surface = unsafe {
-        cairo_image_surface_create_for_data(
-            pixels.as_mut_ptr(),
-            CAIRO_FORMAT_ARGB32,
-            width_i32,
-            height_i32,
-            stride,
-        )
+        invalid_source_size: false,
     };
-    if surface.is_null() {
-        // SAFETY: `handle` is the owned GObject created above.
-        unsafe { g_object_unref(handle) };
-        return Err("Cairo could not create icon surface".into());
+    // SAFETY: GdkPixbuf returns a newly owned loader or null on allocation failure.
+    let loader = unsafe { gdk_pixbuf_loader_new() };
+    if loader.is_null() {
+        return Err("GdkPixbuf could not create an icon loader".into());
     }
-    // SAFETY: `surface` is a live Cairo surface returned by the previous call.
-    if unsafe { cairo_surface_status(surface) } != 0 {
-        // SAFETY: These resources are exclusively owned by this function.
-        unsafe {
-            cairo_surface_destroy(surface);
-            g_object_unref(handle);
-        }
-        return Err("Cairo icon surface is invalid".into());
-    }
-    // SAFETY: `surface` is valid and remains live until the context is destroyed.
-    let context = unsafe { cairo_create(surface) };
-    if context.is_null() || unsafe { cairo_status(context) } != 0 {
-        if !context.is_null() {
-            // SAFETY: `context` is owned by this function.
-            unsafe { cairo_destroy(context) };
-        }
-        // SAFETY: These resources are exclusively owned by this function.
-        unsafe {
-            cairo_surface_destroy(surface);
-            g_object_unref(handle);
-        }
-        return Err("Cairo could not create icon context".into());
-    }
-    let viewport = RsvgRectangle {
-        x: 0.0,
-        y: 0.0,
-        width: f64::from(width),
-        height: f64::from(height),
-    };
-    // SAFETY: all C objects are live and the viewport points to initialized storage for this synchronous call.
-    let rendered =
-        unsafe { rsvg_handle_render_document(handle, context, &viewport, std::ptr::null_mut()) }
-            != 0;
-    // SAFETY: rendering has completed synchronously; these objects are no longer needed.
+    // SAFETY: The loader is live, the signal name is static, and `size` remains live until the loader is destroyed.
     unsafe {
-        cairo_surface_flush(surface);
-        cairo_destroy(context);
-        cairo_surface_destroy(surface);
-        g_object_unref(handle);
-    };
-    if !rendered {
-        return Err("librsvg could not render icon SVG".into());
+        g_signal_connect_data(
+            loader,
+            c"size-prepared".as_ptr(),
+            size_prepared as *const () as *mut c_void,
+            (&raw mut size).cast(),
+            std::ptr::null_mut(),
+            0,
+        );
     }
-    cairo_argb32_to_rgba(&mut pixels);
-    Ok(IconPixels {
-        width: width_i32,
-        height: height_i32,
-        pixels,
-    })
+    // SAFETY: The loader is live and GdkPixbuf reads `bytes` only for this synchronous call.
+    let written = unsafe {
+        gdk_pixbuf_loader_write(loader, bytes.as_ptr(), bytes.len(), std::ptr::null_mut()) != 0
+    };
+    // SAFETY: The loader is live and this completes its synchronous input stream.
+    let closed = unsafe { gdk_pixbuf_loader_close(loader, std::ptr::null_mut()) != 0 };
+    if !written || !closed || size.invalid_source_size {
+        // SAFETY: `loader` is exclusively owned by this function.
+        unsafe { g_object_unref(loader) };
+        return Err("GdkPixbuf could not decode icon image".into());
+    }
+    // SAFETY: The loader remains live and owns the returned pixbuf for the duration of this function.
+    let pixbuf = unsafe { gdk_pixbuf_loader_get_pixbuf(loader) };
+    if pixbuf.is_null() {
+        // SAFETY: `loader` is exclusively owned by this function.
+        unsafe { g_object_unref(loader) };
+        return Err("GdkPixbuf decoded no icon image".into());
+    }
+    let source_width = pixbuf_dimension(unsafe { gdk_pixbuf_get_width(pixbuf) }, "width");
+    let source_height = pixbuf_dimension(unsafe { gdk_pixbuf_get_height(pixbuf) }, "height");
+    let dimensions = source_width.and_then(|width| {
+        source_height
+            .and_then(|height| contain_size(width, height, requested_width, requested_height))
+    });
+    let (target_width, target_height) = match dimensions {
+        Ok(dimensions) => dimensions,
+        Err(error) => {
+            // SAFETY: `loader` is exclusively owned by this function.
+            unsafe { g_object_unref(loader) };
+            return Err(error);
+        }
+    };
+    let target_width = match i32::try_from(target_width) {
+        Ok(width) => width,
+        Err(_) => {
+            // SAFETY: `loader` is exclusively owned by this function.
+            unsafe { g_object_unref(loader) };
+            return Err("icon width overflows".into());
+        }
+    };
+    let target_height = match i32::try_from(target_height) {
+        Ok(height) => height,
+        Err(_) => {
+            // SAFETY: `loader` is exclusively owned by this function.
+            unsafe { g_object_unref(loader) };
+            return Err("icon height overflows".into());
+        }
+    };
+    // The loader normally produces this size because `size_prepared` set it before decoding.
+    // Keep the HYPER fallback for loaders that do not honor the requested dimensions.
+    let loaded_width = unsafe { gdk_pixbuf_get_width(pixbuf) };
+    let loaded_height = unsafe { gdk_pixbuf_get_height(pixbuf) };
+    if loaded_width == target_width && loaded_height == target_height {
+        let pixels = copy_gdk_pixbuf(pixbuf);
+        // SAFETY: `loader` is exclusively owned by this function.
+        unsafe { g_object_unref(loader) };
+        return pixels;
+    }
+    // SAFETY: `pixbuf` is borrowed from the live loader; the returned scaled pixbuf is newly owned.
+    let scaled =
+        unsafe { gdk_pixbuf_scale_simple(pixbuf, target_width, target_height, GDK_INTERP_HYPER) };
+    if scaled.is_null() {
+        // SAFETY: `loader` is exclusively owned by this function.
+        unsafe { g_object_unref(loader) };
+        return Err("GdkPixbuf could not scale icon image".into());
+    }
+    let pixels = copy_gdk_pixbuf(scaled);
+    // SAFETY: `scaled` and `loader` are exclusively owned by this function.
+    unsafe {
+        g_object_unref(scaled);
+        g_object_unref(loader);
+    }
+    pixels
 }
 
-fn png_error(image: &PngImage) -> String {
-    let bytes: Vec<u8> = image
-        .message
-        .iter()
-        .map(|byte| *byte as u8)
-        .take_while(|byte| *byte != 0)
-        .collect();
-    String::from_utf8(bytes).map_or_else(
-        |_| "libpng could not decode icon".into(),
-        |message| format!("libpng could not decode icon: {message}"),
-    )
+unsafe extern "C" fn size_prepared(
+    loader: *mut c_void,
+    width: c_int,
+    height: c_int,
+    data: *mut c_void,
+) {
+    // SAFETY: `data` is a valid mutable `LoaderSize` supplied to this synchronous loader callback.
+    let size = unsafe { &mut *data.cast::<LoaderSize>() };
+    let Ok(source_width) = u32::try_from(width) else {
+        size.invalid_source_size = true;
+        return;
+    };
+    let Ok(source_height) = u32::try_from(height) else {
+        size.invalid_source_size = true;
+        return;
+    };
+    if source_width == 0 || source_height == 0 {
+        size.invalid_source_size = true;
+        return;
+    }
+    let Ok((width, height)) = contain_size(
+        source_width,
+        source_height,
+        size.requested_width,
+        size.requested_height,
+    ) else {
+        size.invalid_source_size = true;
+        return;
+    };
+    let Ok(width) = i32::try_from(width) else {
+        size.invalid_source_size = true;
+        return;
+    };
+    let Ok(height) = i32::try_from(height) else {
+        size.invalid_source_size = true;
+        return;
+    };
+    // SAFETY: Setting the physical target here makes vector loaders rasterize at display resolution
+    // and bounds raster image allocation before pixels are decoded.
+    unsafe { gdk_pixbuf_loader_set_size(loader, width, height) };
+}
+
+fn pixbuf_dimension(value: c_int, name: &str) -> Result<u32, String> {
+    u32::try_from(value).map_err(|_| format!("GdkPixbuf icon {name} is invalid"))
+}
+
+fn contain_size(
+    source_width: u32,
+    source_height: u32,
+    maximum_width: u32,
+    maximum_height: u32,
+) -> Result<(u32, u32), String> {
+    if source_width == 0 || source_height == 0 || maximum_width == 0 || maximum_height == 0 {
+        return Err("icon dimensions must be positive".into());
+    }
+    let width_limited = u64::from(maximum_width) * u64::from(source_height)
+        <= u64::from(maximum_height) * u64::from(source_width);
+    let (width, height) = if width_limited {
+        let height = u64::from(source_height) * u64::from(maximum_width) / u64::from(source_width);
+        (
+            maximum_width,
+            u32::try_from(height.max(1)).map_err(|_| "icon height overflows")?,
+        )
+    } else {
+        let width = u64::from(source_width) * u64::from(maximum_height) / u64::from(source_height);
+        (
+            u32::try_from(width.max(1)).map_err(|_| "icon width overflows")?,
+            maximum_height,
+        )
+    };
+    Ok((width, height))
 }
 
 fn allocate_zeroed(length: usize) -> Result<Vec<u8>, String> {
@@ -850,47 +832,81 @@ fn allocate_zeroed(length: usize) -> Result<Vec<u8>, String> {
     Ok(bytes)
 }
 
-fn scale_rgba(
-    source: &[u8],
-    source_width: u32,
-    source_height: u32,
-    target_width: u32,
-    target_height: u32,
-) -> Result<IconPixels, String> {
-    if source_width == target_width && source_height == target_height {
-        return Ok(IconPixels {
-            width: i32::try_from(source_width).map_err(|_| "icon width overflows")?,
-            height: i32::try_from(source_height).map_err(|_| "icon height overflows")?,
-            pixels: source.to_vec(),
-        });
+fn copy_gdk_pixbuf(pixbuf: *mut c_void) -> Result<IconPixels, String> {
+    // SAFETY: `pixbuf` is a live GdkPixbuf owned by the caller until this synchronous copy finishes.
+    let width = unsafe { gdk_pixbuf_get_width(pixbuf) };
+    // SAFETY: `pixbuf` is a live GdkPixbuf owned by the caller until this synchronous copy finishes.
+    let height = unsafe { gdk_pixbuf_get_height(pixbuf) };
+    // SAFETY: `pixbuf` is a live GdkPixbuf owned by the caller until this synchronous copy finishes.
+    let rowstride = unsafe { gdk_pixbuf_get_rowstride(pixbuf) };
+    // SAFETY: `pixbuf` is a live GdkPixbuf owned by the caller until this synchronous copy finishes.
+    let channels = unsafe { gdk_pixbuf_get_n_channels(pixbuf) };
+    // SAFETY: `pixbuf` is a live GdkPixbuf owned by the caller until this synchronous copy finishes.
+    let pixels = unsafe { gdk_pixbuf_get_pixels(pixbuf) };
+    let width = pixbuf_dimension(width, "width")?;
+    let height = pixbuf_dimension(height, "height")?;
+    let rowstride =
+        usize::try_from(rowstride).map_err(|_| "GdkPixbuf icon row stride is invalid")?;
+    let channels =
+        usize::try_from(channels).map_err(|_| "GdkPixbuf icon channel count is invalid")?;
+    let byte_len = rowstride
+        .checked_mul(usize::try_from(height).map_err(|_| "icon height overflows memory size")?)
+        .ok_or("GdkPixbuf icon byte length overflows")?;
+    if pixels.is_null() {
+        return Err("GdkPixbuf icon pixels are unavailable".into());
     }
-    let target_pixels = usize::try_from(
-        target_width
-            .checked_mul(target_height)
-            .ok_or("target dimensions overflow")?,
-    )
-    .map_err(|_| "target dimensions overflow memory size")?;
-    let mut target = allocate_zeroed(
-        target_pixels
-            .checked_mul(4)
-            .ok_or("target byte length overflows")?,
-    )?;
-    for y in 0..target_height {
-        let source_y = y.saturating_mul(source_height) / target_height;
-        for x in 0..target_width {
-            let source_x = x.saturating_mul(source_width) / target_width;
-            let source_offset = usize::try_from((source_y * source_width + source_x) * 4)
-                .map_err(|_| "source pixel offset overflows")?;
-            let target_offset = usize::try_from((y * target_width + x) * 4)
-                .map_err(|_| "target pixel offset overflows")?;
-            target[target_offset..target_offset + 4]
-                .copy_from_slice(&source[source_offset..source_offset + 4]);
+    // SAFETY: GdkPixbuf guarantees `rowstride * height` readable bytes while `pixbuf` remains live.
+    let source = unsafe { std::slice::from_raw_parts(pixels, byte_len) };
+    copy_gdk_pixbuf_rows(source, width, height, rowstride, channels)
+}
+
+fn copy_gdk_pixbuf_rows(
+    source: &[u8],
+    width: u32,
+    height: u32,
+    rowstride: usize,
+    channels: usize,
+) -> Result<IconPixels, String> {
+    if width == 0 || height == 0 || !matches!(channels, 3 | 4) {
+        return Err("GdkPixbuf icon layout is invalid".into());
+    }
+    let row_bytes = usize::try_from(width)
+        .map_err(|_| "icon width overflows memory size")?
+        .checked_mul(channels)
+        .ok_or("GdkPixbuf icon row length overflows")?;
+    let source_len = rowstride
+        .checked_mul(usize::try_from(height).map_err(|_| "icon height overflows memory size")?)
+        .ok_or("GdkPixbuf icon byte length overflows")?;
+    if rowstride < row_bytes || source.len() < source_len {
+        return Err("GdkPixbuf icon rows are truncated".into());
+    }
+    let output_len = usize::try_from(width)
+        .map_err(|_| "icon width overflows memory size")?
+        .checked_mul(usize::try_from(height).map_err(|_| "icon height overflows memory size")?)
+        .and_then(|pixels| pixels.checked_mul(4))
+        .ok_or("icon byte length overflows")?;
+    let target_row_bytes = usize::try_from(width)
+        .map_err(|_| "icon width overflows memory size")?
+        .checked_mul(4)
+        .ok_or("icon row length overflows")?;
+    let mut pixels = allocate_zeroed(output_len)?;
+    for (source_row, target_row) in source[..source_len]
+        .chunks_exact(rowstride)
+        .zip(pixels.chunks_exact_mut(target_row_bytes))
+    {
+        for (source_pixel, target_pixel) in source_row[..row_bytes]
+            .chunks_exact(channels)
+            .zip(target_row.chunks_exact_mut(4))
+        {
+            target_pixel[..3].copy_from_slice(&source_pixel[..3]);
+            target_pixel[3] = if channels == 4 { source_pixel[3] } else { 255 };
         }
     }
+    premultiply_rgba(&mut pixels);
     Ok(IconPixels {
-        width: i32::try_from(target_width).map_err(|_| "icon width overflows")?,
-        height: i32::try_from(target_height).map_err(|_| "icon height overflows")?,
-        pixels: target,
+        width: i32::try_from(width).map_err(|_| "icon width overflows")?,
+        height: i32::try_from(height).map_err(|_| "icon height overflows")?,
+        pixels,
     })
 }
 
@@ -900,15 +916,6 @@ fn premultiply_rgba(pixels: &mut [u8]) {
         for component in &mut pixel[..3] {
             *component = ((u16::from(*component) * alpha + 127) / 255) as u8;
         }
-    }
-}
-
-fn cairo_argb32_to_rgba(pixels: &mut [u8]) {
-    for pixel in pixels.chunks_exact_mut(4) {
-        #[cfg(target_endian = "little")]
-        pixel.swap(0, 2); // BGRA native bytes -> RGBA
-        #[cfg(target_endian = "big")]
-        pixel.rotate_left(1); // ARGB native bytes -> RGBA
     }
 }
 
@@ -1184,5 +1191,42 @@ mod tests {
         premultiply_rgba(&mut pixels);
 
         assert_eq!(pixels, [128, 64, 32, 128, 0, 0, 0, 0, 20, 40, 60, 255]);
+    }
+
+    #[test]
+    fn contain_size_preserves_aspect_ratio_in_physical_bounds() {
+        assert_eq!(contain_size(200, 100, 48, 48), Ok((48, 24)));
+        assert_eq!(contain_size(100, 200, 48, 48), Ok((24, 48)));
+        assert_eq!(contain_size(16, 9, 50, 40), Ok((50, 28)));
+    }
+
+    #[test]
+    fn contain_size_uses_the_requested_hidpi_pixel_bounds() {
+        assert_eq!(contain_size(16, 16, 96, 96), Ok((96, 96)));
+        assert_eq!(contain_size(16, 9, 96, 96), Ok((96, 54)));
+    }
+
+    #[test]
+    fn gdk_pixbuf_row_copy_ignores_padding_and_premultiplies_rgba() {
+        let source = [
+            255, 128, 64, 128, 10, 20, 30, 255, 99, 99, 99, 99, 40, 80, 120, 0, 1, 2, 3, 4, 88, 88,
+            88, 88,
+        ];
+
+        let icon = copy_gdk_pixbuf_rows(&source, 2, 2, 12, 4).unwrap();
+
+        assert_eq!(icon.width, 2);
+        assert_eq!(icon.height, 2);
+        assert_eq!(
+            icon.pixels,
+            vec![128, 64, 32, 128, 10, 20, 30, 255, 0, 0, 0, 0, 0, 0, 0, 4]
+        );
+    }
+
+    #[test]
+    fn gdk_pixbuf_row_copy_adds_opaque_alpha_to_rgb() {
+        let icon = copy_gdk_pixbuf_rows(&[10, 20, 30, 99], 1, 1, 4, 3).unwrap();
+
+        assert_eq!(icon.pixels, vec![10, 20, 30, 255]);
     }
 }

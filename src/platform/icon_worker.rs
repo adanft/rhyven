@@ -1,6 +1,6 @@
 //! Bounded background icon lookup and decode work.
 //!
-//! The worker owns all GTK/GDK, file, librsvg, Cairo, and libpng use. The
+//! The worker owns all GdkPixbuf and file use. The
 //! Wayland event-loop thread owns scene state and GLES uploads. Jobs are capped
 //! at 16 and results at 8; a full job queue leaves the glyph fallback in place
 //! for a later nonblocking retry, while the worker waits to deliver accepted

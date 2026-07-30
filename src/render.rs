@@ -685,11 +685,6 @@ impl Renderer {
         let Some(pixels) = icon.pixels else {
             return Ok(false);
         };
-        let width = icon.bounds.width.round() as i32;
-        let height = icon.bounds.height.round() as i32;
-        if width <= 0 || height <= 0 {
-            return Err("icon bounds are not positive".into());
-        }
         let key = IconTextureKey::new(bitmap);
         if !self.icons.contains_key(&key) {
             if self.icons.len() >= 64 {
@@ -723,10 +718,11 @@ impl Renderer {
                 "image draw failure: shader is missing an expected attribute or uniform".into(),
             );
         }
-        let x = icon.bounds.x;
-        let y = icon.bounds.y;
-        let width = icon.bounds.width;
-        let height = icon.bounds.height;
+        let bounds = contained_icon_bounds(icon.bounds, pixels.width, pixels.height);
+        let x = bounds.x;
+        let y = bounds.y;
+        let width = bounds.width;
+        let height = bounds.height;
         let positions = [
             x,
             y,
@@ -1083,6 +1079,36 @@ fn gl_error_name(error: u32) -> &'static str {
     }
 }
 
+fn contained_icon_bounds(bounds: Rect, image_width: i32, image_height: i32) -> Rect {
+    if image_width <= 0 || image_height <= 0 || bounds.width <= 0.0 || bounds.height <= 0.0 {
+        return bounds;
+    }
+
+    let left = bounds.x.ceil();
+    let top = bounds.y.ceil();
+    let right = (bounds.x + bounds.width).floor();
+    let bottom = (bounds.y + bounds.height).floor();
+    let slot_width = right - left;
+    let slot_height = bottom - top;
+    if slot_width <= 0.0 || slot_height <= 0.0 {
+        return Rect::new(left, top, 0.0, 0.0);
+    }
+
+    let image_ratio = image_width as f32 / image_height as f32;
+    let slot_ratio = slot_width / slot_height;
+    let (width, height) = if image_ratio > slot_ratio {
+        (slot_width, (slot_width / image_ratio).round())
+    } else {
+        ((slot_height * image_ratio).round(), slot_height)
+    };
+    Rect::new(
+        left + ((slot_width - width) * 0.5).round(),
+        top + ((slot_height - height) * 0.5).round(),
+        width,
+        height,
+    )
+}
+
 unsafe fn compile_shader(shader_type: u32, source: &[u8]) -> Result<u32, String> {
     let shader = unsafe { glCreateShader(shader_type) };
     let source_ptr = source.as_ptr().cast();
@@ -1204,5 +1230,33 @@ mod tests {
             IconTextureKey::new(&first.key),
             IconTextureKey::new(&second.key)
         );
+    }
+
+    #[test]
+    fn icon_bounds_snap_horizontal_bitmaps_to_physical_pixels() {
+        assert_eq!(
+            contained_icon_bounds(Rect::new(10.0, 20.0, 52.0, 52.0), 3, 2),
+            Rect::new(10.0, 29.0, 52.0, 35.0)
+        );
+    }
+
+    #[test]
+    fn icon_bounds_snap_vertical_bitmaps_to_physical_pixels() {
+        assert_eq!(
+            contained_icon_bounds(Rect::new(10.0, 20.0, 52.0, 52.0), 2, 3),
+            Rect::new(19.0, 20.0, 35.0, 52.0)
+        );
+    }
+
+    #[test]
+    fn icon_bounds_stay_contained_in_the_integer_slot() {
+        let slot = Rect::new(10.2, 20.2, 52.0, 52.0);
+        let icon = contained_icon_bounds(slot, 3, 2);
+
+        assert_eq!(icon, Rect::new(11.0, 30.0, 51.0, 34.0));
+        assert!(icon.x >= slot.x.ceil());
+        assert!(icon.y >= slot.y.ceil());
+        assert!(icon.x + icon.width <= (slot.x + slot.width).floor());
+        assert!(icon.y + icon.height <= (slot.y + slot.height).floor());
     }
 }
