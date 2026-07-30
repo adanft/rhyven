@@ -36,9 +36,19 @@ pub const APP_GRID_CELL_HEIGHT: f32 = 110.0;
 pub const APP_GRID_TILE_RADIUS: f32 = 12.0;
 pub const APP_GRID_SELECTION_RADIUS: f32 = 12.0;
 pub const APP_GRID_SELECTION_BORDER_WIDTH: f32 = 2.0;
-pub const APP_GRID_TILE_FILL: Color = Color::rgba(0.8, 0.65, 0.97, 0.16);
+pub const APP_GRID_TILE_FILL: Color = INPUT_BACKGROUND;
 pub const APP_GRID_SELECTION_BORDER: Color = INPUT_BORDER;
 pub const APP_CARD_ICON_SIZE: f32 = 52.0;
 pub const APP_CARD_ICON_LABEL_GAP: f32 = 6.0;
 pub const APP_CARD_LABEL_SIZE: f32 = 16.0;
 pub const APP_CARD_LABEL_HORIZONTAL_INSET: f32 = 8.0;
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn app_grid_tile_fill_matches_input_background() {
+        assert_eq!(APP_GRID_TILE_FILL, INPUT_BACKGROUND);
+    }
+}
