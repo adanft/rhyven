@@ -174,6 +174,8 @@ fn move_grid_selection(
         GridDirection::Right if selected + 1 < count => Some(selected + 1),
         GridDirection::Up if selected >= columns => Some(selected - columns),
         GridDirection::Down if selected + columns < count => Some(selected + columns),
+        GridDirection::Up => (selected > 0).then_some(0),
+        GridDirection::Down => (selected + 1 < count).then_some(count - 1),
         _ => None,
     }
 }
@@ -2850,7 +2852,8 @@ mod tests {
         assert_eq!(move_grid_selection(4, 6, 4, GridDirection::Right), Some(5));
         assert_eq!(move_grid_selection(5, 6, 4, GridDirection::Right), None);
         assert_eq!(move_grid_selection(5, 6, 4, GridDirection::Up), Some(1));
-        assert_eq!(move_grid_selection(2, 6, 4, GridDirection::Down), None);
+        assert_eq!(move_grid_selection(2, 6, 4, GridDirection::Down), Some(5));
+        assert_eq!(move_grid_selection(1, 6, 4, GridDirection::Up), Some(0));
         assert_eq!(move_grid_selection(0, 0, 4, GridDirection::Down), None);
     }
 
@@ -2860,7 +2863,9 @@ mod tests {
         assert_eq!(move_grid_selection(6, 7, 4, GridDirection::Left), Some(5));
         assert_eq!(move_grid_selection(6, 7, 4, GridDirection::Right), None);
         assert_eq!(move_grid_selection(2, 7, 4, GridDirection::Down), Some(6));
-        assert_eq!(move_grid_selection(3, 7, 4, GridDirection::Down), None);
+        assert_eq!(move_grid_selection(3, 7, 4, GridDirection::Down), Some(6));
         assert_eq!(move_grid_selection(6, 7, 4, GridDirection::Up), Some(2));
+        assert_eq!(move_grid_selection(1, 7, 4, GridDirection::Up), Some(0));
+        assert_eq!(move_grid_selection(6, 7, 4, GridDirection::Down), None);
     }
 }
