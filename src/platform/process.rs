@@ -10,15 +10,15 @@ use std::process::{Command, Stdio};
 
 const TERMINAL_CANDIDATES: [&str; 11] = [
     "x-terminal-emulator",
-    "foot",
+    "ghostty",
     "kitty",
     "alacritty",
     "wezterm",
-    "ghostty",
+    "foot",
     "konsole",
     "gnome-terminal",
-    "kgx",
     "ptyxis",
+    "kgx",
     "xterm",
 ];
 
@@ -124,11 +124,21 @@ fn command_from_argv(
 }
 
 fn resolve_terminal() -> Result<OsString, String> {
-    if let Some(terminal) = env::var_os("TERMINAL")
+    resolve_terminal_with(env::var_os("TERMINAL"), executable_on_path)
+}
+
+fn resolve_terminal_with(
+    terminal: Option<OsString>,
+    executable_on_path: impl Fn(&OsStr) -> bool,
+) -> Result<OsString, String> {
+    if let Some(terminal) = terminal
         && is_single_program(&terminal)
         && executable_on_path(&terminal)
     {
         return Ok(terminal);
+    }
+    if executable_on_path(OsStr::new("xdg-terminal-exec")) {
+        return Ok(OsString::from("xdg-terminal-exec"));
     }
     TERMINAL_CANDIDATES
         .iter()
@@ -165,7 +175,9 @@ fn terminal_arguments(terminal: &OsStr, app_argv: &[String]) -> Vec<OsString> {
         .and_then(OsStr::to_str)
         .unwrap_or_default();
     let mut arguments = Vec::with_capacity(app_argv.len() + 2);
-    if terminal_name == "wezterm" {
+    if terminal_name == "xdg-terminal-exec" {
+        arguments.push("--".into());
+    } else if terminal_name == "wezterm" {
         arguments.extend([OsString::from("start"), OsString::from("--")]);
     } else if matches!(terminal_name, "gnome-terminal" | "kgx" | "ptyxis") {
         arguments.push("--".into());
@@ -178,8 +190,8 @@ fn terminal_arguments(terminal: &OsStr, app_argv: &[String]) -> Vec<OsString> {
 
 #[cfg(test)]
 mod tests {
-    use super::{command_from_argv, terminal_arguments};
-    use std::ffi::OsString;
+    use super::{command_from_argv, resolve_terminal_with, terminal_arguments};
+    use std::ffi::{OsStr, OsString};
     use std::path::PathBuf;
 
     #[test]
@@ -214,6 +226,56 @@ mod tests {
         assert_eq!(
             terminal_arguments(OsString::from("wezterm").as_os_str(), &app_argv),
             ["start", "--", "runner", "argument with spaces"].map(OsString::from)
+        );
+    }
+
+    #[test]
+    fn terminal_environment_beats_xdg_terminal_exec() {
+        let terminal = resolve_terminal_with(Some("custom-terminal".into()), |program| {
+            matches!(
+                program.to_str(),
+                Some("custom-terminal" | "xdg-terminal-exec")
+            )
+        })
+        .unwrap();
+
+        assert_eq!(terminal, OsString::from("custom-terminal"));
+    }
+
+    #[test]
+    fn xdg_terminal_exec_beats_known_terminal_candidates() {
+        let terminal = resolve_terminal_with(None, |program| {
+            matches!(program.to_str(), Some("xdg-terminal-exec" | "foot"))
+        })
+        .unwrap();
+
+        assert_eq!(terminal, OsString::from("xdg-terminal-exec"));
+    }
+
+    #[test]
+    fn known_terminal_is_used_when_xdg_terminal_exec_is_unavailable() {
+        let terminal = resolve_terminal_with(None, |program| program == "foot").unwrap();
+
+        assert_eq!(terminal, OsString::from("foot"));
+    }
+
+    #[test]
+    fn xdg_terminal_exec_command_preserves_literal_application_argv() {
+        let command = command_from_argv(
+            &[
+                "runner".into(),
+                "argument with spaces".into(),
+                "--not-an-option".into(),
+            ],
+            Some(OsStr::new("xdg-terminal-exec")),
+            None,
+        )
+        .unwrap();
+
+        assert_eq!(command.program, OsString::from("xdg-terminal-exec"));
+        assert_eq!(
+            command.arguments,
+            ["--", "runner", "argument with spaces", "--not-an-option"].map(OsString::from)
         );
     }
 }
