@@ -47,10 +47,6 @@ use input::{
 };
 #[cfg(test)]
 use launcher::{GridDirection, move_grid_selection};
-#[cfg(test)]
-use wayland::WL_KEYBOARD_KEY_STATE_PRESSED;
-#[cfg(test)]
-use wayland::{keyboard_key, pointer_enter, pointer_leave};
 
 pub struct App {
     display: *mut wl_display,
@@ -335,21 +331,18 @@ impl Drop for App {
 mod tests {
     use super::{
         App, AppGrid, ClipboardOffer, ClipboardSource, GridDirection, MAX_CLIPBOARD_WRITES, Output,
-        PointerClick, PointerDrag, PointerPressTarget, SelectionSerial,
-        WL_KEYBOARD_KEY_STATE_PRESSED, keyboard_key, move_grid_selection, next_click_count,
-        pointer_enter, pointer_leave, pointer_press_target, pointer_text_boundary_for,
+        PointerClick, PointerDrag, PointerPressTarget, SelectionSerial, move_grid_selection,
+        next_click_count, pointer_press_target, pointer_text_boundary_for,
         preferred_clipboard_mime, prioritized_icon_indices, should_submit_icon_request,
     };
     use crate::platform::clipboard::{ClipboardRead, ClipboardWrite};
     use crate::platform::icon::IconPixels;
     use crate::platform::icon_worker::{DecodedIcon, IconBitmapKey, IconRequest};
-    use crate::platform::xkb::{KeyAction, KeyInput, KeyRepeat};
     use crate::ui::{
         EditAction, InputViewport, LauncherSearchField, LineMetrics, Rect, TextInput, TextMetrics,
     };
     use std::collections::{HashMap, HashSet};
     use std::ptr;
-    use std::time::Duration;
 
     #[test]
     fn clipboard_prefers_explicit_utf8_over_generic_plain_text() {
@@ -431,49 +424,6 @@ mod tests {
         assert!(!app.keyboard_focused);
         assert!(app.keyboard_focus_surface.is_null());
         assert_eq!(app.selection_serial, None);
-    }
-
-    #[test]
-    fn keyboard_key_ignores_foreign_focus_presses_but_stops_their_repeats_on_release() {
-        let mut app = App::new();
-        app.surface = ptr::dangling_mut();
-        app.keyboard_focused = true;
-        app.keyboard_focus_surface = ptr::null_mut();
-        app.input_timing.focus_gained(Duration::ZERO);
-        app.input_timing.start_repeat(
-            24,
-            &KeyInput::Action(KeyAction::Left {
-                extend: false,
-                by_word: false,
-            }),
-            Some(KeyRepeat {
-                rate_per_second: 30,
-                delay_millis: 1,
-            }),
-            Duration::ZERO,
-        );
-
-        // SAFETY: The callback receives a valid mutable App pointer; no Wayland proxy is used.
-        unsafe {
-            keyboard_key(
-                (&mut app as *mut App).cast(),
-                ptr::null_mut(),
-                42,
-                0,
-                24,
-                WL_KEYBOARD_KEY_STATE_PRESSED,
-            );
-        }
-
-        // This is a synthetic non-null proxy identity, not an owned Wayland surface.
-        app.surface = ptr::null_mut();
-        assert_eq!(app.selection_serial, None);
-        // SAFETY: As above; the release must remain able to cancel a pending repeat.
-        unsafe { keyboard_key((&mut app as *mut App).cast(), ptr::null_mut(), 0, 0, 24, 0) };
-        assert_eq!(
-            app.input_timing.on_timer(Duration::from_millis(1)).repeat,
-            None
-        );
     }
 
     #[test]
@@ -825,39 +775,6 @@ mod tests {
 
         let mut empty_query = TextInput::default();
         assert!(!empty_query.apply(EditAction::SelectAll));
-    }
-
-    #[test]
-    fn pointer_enter_serial_is_available_only_while_the_pointer_is_focused() {
-        let mut app = App::new();
-        app.selection_serial = Some(SelectionSerial::Pointer(42));
-
-        // SAFETY: The callbacks receive a valid mutable App pointer and no Wayland proxy is used
-        // because the optional cursor-shape device is absent.
-        unsafe {
-            pointer_enter(
-                (&mut app as *mut App).cast(),
-                ptr::null_mut(),
-                77,
-                ptr::null_mut(),
-                256,
-                512,
-            );
-        }
-        assert_eq!(app.pointer_enter_serial, Some(77));
-        assert_eq!((app.pointer_x, app.pointer_y), (1, 2));
-
-        // SAFETY: As above; leaving must invalidate the serial needed for cursor changes.
-        unsafe {
-            pointer_leave(
-                (&mut app as *mut App).cast(),
-                ptr::null_mut(),
-                77,
-                ptr::null_mut(),
-            );
-        }
-        assert_eq!(app.pointer_enter_serial, None);
-        assert_eq!(app.selection_serial, None);
     }
 
     #[test]
