@@ -172,8 +172,8 @@ impl LauncherFeature {
         self.hovered_app.take().is_some()
     }
 
-    pub(super) fn pointer_x(&self) -> i32 {
-        self.pointer_x
+    pub(super) fn pointer_position(&self) -> (i32, i32) {
+        (self.pointer_x, self.pointer_y)
     }
 
     pub(super) fn size(&self) -> (i32, i32) {

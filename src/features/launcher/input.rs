@@ -2,6 +2,7 @@
 
 use super::*;
 use crate::features::launcher::ui::{LauncherSearchField, theme};
+use crate::runtime::overlay::SessionInputEvent;
 use crate::shared::ui::{
     FontStack, InputViewport, Text, TextCursorMap, TextMetrics, TextStyle, nearest_text_boundary,
 };
@@ -148,7 +149,8 @@ impl App {
     }
 
     pub(super) fn launcher_pointer_pressed(&mut self, time_millis: u32) {
-        let boundary = self.pointer_text_boundary(self.launcher.pointer_x());
+        let (pointer_x, _) = self.launcher.pointer_position();
+        let boundary = self.pointer_text_boundary(pointer_x);
         let output = self.launcher.handle(LauncherInput::PointerPressed {
             time_millis,
             text_boundary: boundary,
@@ -159,35 +161,64 @@ impl App {
 
 impl App {
     pub(super) fn clear_keyboard_focus(&mut self) {
-        if let Some(keyboard) = self.keyboard_state.as_mut() {
-            keyboard.reset_composition();
-        }
-        self.keyboard_focused = false;
-        self.keyboard_focus_surface = ptr::null_mut();
-        if matches!(self.selection_serial, Some(SelectionSerial::Keyboard(_))) {
-            self.selection_serial = None;
-        }
-        if self.input_timing.focus_lost() {
-            self.mark_dirty();
+        if let Some(event) = self.session_input.keyboard_leave() {
+            self.handle_session_input(event);
         }
     }
 }
 
 impl App {
-    pub(super) fn apply_key_input(&mut self, input: KeyInput, reset_caret: bool) -> bool {
-        let is_editor_input = !matches!(input, KeyInput::Action(KeyAction::Dismiss));
-        let caret_became_visible = is_editor_input
-            && reset_caret
-            && self.input_timing.reset_after_editor_input(self.now());
+    pub(super) fn apply_key_input(&mut self, input: KeyInput) -> bool {
         let output = self.launcher.handle(LauncherInput::Key(input));
         let changed = matches!(
             output.effect,
             crate::runtime::overlay::OverlayEffect::Redraw
         );
         self.apply_launcher_output(output);
-        if caret_became_visible && self.running {
-            self.mark_dirty();
-        }
         changed
+    }
+
+    pub(super) fn handle_session_input(&mut self, event: SessionInputEvent) {
+        match event {
+            SessionInputEvent::PointerMoved { x, y } => self.launcher_pointer_moved(x, y),
+            SessionInputEvent::PointerLeft => {
+                if self.clear_pointer_interaction() {
+                    self.mark_dirty();
+                }
+            }
+            SessionInputEvent::PointerPressed {
+                serial,
+                time_millis,
+                ..
+            } => {
+                self.selection_serial = Some(SelectionSerial::Pointer(serial));
+                self.launcher_pointer_pressed(time_millis);
+            }
+            SessionInputEvent::PointerReleased { .. } => {
+                let output = self.launcher.handle(LauncherInput::PointerReleased);
+                self.apply_launcher_output(output);
+            }
+            SessionInputEvent::PointerScrolled { rows } => {
+                let output = self.launcher.handle(LauncherInput::PointerScroll { rows });
+                self.apply_launcher_output(output);
+            }
+            SessionInputEvent::KeyboardFocused { serial } => {
+                self.selection_serial = Some(SelectionSerial::Keyboard(serial));
+                self.mark_dirty();
+            }
+            SessionInputEvent::KeyboardUnfocused => {
+                if matches!(self.selection_serial, Some(SelectionSerial::Keyboard(_))) {
+                    self.selection_serial = None;
+                }
+                self.mark_dirty();
+            }
+            SessionInputEvent::Key { serial, input, .. } => {
+                if serial != 0 {
+                    self.selection_serial = Some(SelectionSerial::Keyboard(serial));
+                }
+                self.apply_key_input(input);
+            }
+            SessionInputEvent::CaretVisibilityChanged => self.mark_dirty(),
+        }
     }
 }

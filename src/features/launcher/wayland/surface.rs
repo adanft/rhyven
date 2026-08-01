@@ -31,7 +31,7 @@ unsafe extern "C" fn layer_configure(
 }
 unsafe extern "C" fn layer_closed(data: *mut c_void, _: *mut zwlr_layer_surface_v1) {
     if let Some(app) = unsafe { app_from_data(data) } {
-        app.input_timing.focus_lost();
+        app.session_input.cancel();
         app.running = false;
     }
 }

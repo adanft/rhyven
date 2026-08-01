@@ -1,8 +1,6 @@
-use crate::platform::timer::{POLLERR, POLLHUP, POLLIN, POLLNVAL, POLLOUT, PollFd, TimerFd, poll};
 use crate::platform::wayland::*;
-use crate::platform::xkb::Keyboard;
 use crate::render::{RenderScene, Renderer};
-use crate::runtime::overlay::RenderPacing;
+use crate::runtime::overlay::{RenderPacing, SessionInput, SessionInputEvent, SessionPump};
 use crate::runtime::surface_scale::{SurfaceScale, select_surface_scale};
 use crate::shared::ui::{RoundedRect, Text, TextStyle};
 use std::ffi::{CStr, c_char, c_void};
@@ -40,8 +38,7 @@ pub(crate) struct OverlayScene {
 /// Narrow feature contract. It deliberately exposes no Wayland, EGL, file descriptor, or renderer handle.
 pub(crate) trait OverlayFeature: 'static {
     fn resized(&mut self, width: i32, height: i32);
-    fn pointer_press(&mut self, x: i32, y: i32) -> OverlayEffect;
-    fn escape(&mut self) -> OverlayEffect;
+    fn handle_input(&mut self, event: SessionInputEvent) -> OverlayEffect;
     fn scene(&self, width: i32, height: i32) -> OverlayScene;
 }
 
@@ -68,7 +65,6 @@ pub(crate) struct OverlaySession<F> {
     seat_name: Option<u32>,
     pointer: *mut wl_pointer,
     keyboard: *mut wl_keyboard,
-    keyboard_focused: bool,
     viewporter: *mut wp_viewporter,
     viewporter_name: Option<u32>,
     fractional_scale_manager: *mut wp_fractional_scale_manager_v1,
@@ -81,12 +77,11 @@ pub(crate) struct OverlaySession<F> {
     surface_scale: SurfaceScale,
     width: i32,
     height: i32,
-    pointer_x: i32,
-    pointer_y: i32,
+    input: SessionInput,
     frame_callback: *mut wl_callback,
     pacing: RenderPacing,
     renderer: Option<Renderer>,
-    timer: Option<TimerFd>,
+    pump: Option<SessionPump>,
     running: bool,
     failure: Option<String>,
     registry_listener: RegistryListener,
@@ -118,7 +113,6 @@ impl<F: OverlayFeature> OverlaySession<F> {
             seat_name: None,
             pointer: ptr::null_mut(),
             keyboard: ptr::null_mut(),
-            keyboard_focused: false,
             viewporter: ptr::null_mut(),
             viewporter_name: None,
             fractional_scale_manager: ptr::null_mut(),
@@ -131,12 +125,11 @@ impl<F: OverlayFeature> OverlaySession<F> {
             surface_scale: SurfaceScale::Integer(1),
             width: 0,
             height: 0,
-            pointer_x: -1,
-            pointer_y: -1,
+            input: SessionInput::default(),
             frame_callback: ptr::null_mut(),
             pacing: RenderPacing::default(),
             renderer: None,
-            timer: None,
+            pump: None,
             running: true,
             failure: None,
             registry_listener: RegistryListener {
@@ -167,12 +160,12 @@ impl<F: OverlayFeature> OverlaySession<F> {
                 axis_discrete: pointer_axis_discrete,
             },
             keyboard_listener: KeyboardListener {
-                keymap: keyboard_keymap,
+                keymap: keyboard_keymap::<F>,
                 enter: keyboard_enter::<F>,
                 leave: keyboard_leave::<F>,
                 key: keyboard_key::<F>,
-                modifiers: keyboard_modifiers,
-                repeat_info: keyboard_repeat_info,
+                modifiers: keyboard_modifiers::<F>,
+                repeat_info: keyboard_repeat_info::<F>,
             },
             output_listener: OutputListener {
                 geometry: output_geometry,
@@ -198,7 +191,7 @@ impl<F: OverlayFeature> OverlaySession<F> {
             if self.display.is_null() {
                 return Err("unable to connect to the Wayland compositor".into());
             }
-            self.timer = Some(TimerFd::new()?);
+            self.pump = Some(SessionPump::new()?);
             self.registry = display_get_registry(self.display);
             if self.registry.is_null() {
                 return Err("unable to create the Wayland registry".into());
@@ -251,8 +244,9 @@ impl<F: OverlayFeature> OverlaySession<F> {
             self.failure = Some(message.into());
         }
         self.running = false;
-        if let Some(timer) = &self.timer {
-            let _ = timer.disarm();
+        self.input.cancel();
+        if let Some(pump) = &self.pump {
+            pump.disarm();
         }
     }
 
@@ -267,71 +261,33 @@ impl<F: OverlayFeature> OverlaySession<F> {
         }
     }
 
+    fn handle_input(&mut self, event: SessionInputEvent) {
+        let effect = self.feature.handle_input(event);
+        self.apply_effect(effect);
+    }
+
     unsafe fn event_loop(&mut self) {
         while self.running {
-            loop {
-                if unsafe { wl_display_dispatch_pending(self.display) } < 0 {
-                    self.fail(
-                        "lost the connection to the Wayland compositor while dispatching events",
-                    );
-                    break;
-                }
-                if unsafe { wl_display_prepare_read(self.display) } == 0 {
-                    break;
-                }
-            }
-            if !self.running {
-                break;
-            }
-            let blocked = unsafe { wl_display_flush(self.display) } < 0;
-            if blocked && std::io::Error::last_os_error().raw_os_error() != Some(11) {
-                unsafe { wl_display_cancel_read(self.display) };
-                self.fail("lost the connection to the Wayland compositor while flushing requests");
-                break;
-            }
-            let Some(timer_fd) = self.timer.as_ref().map(TimerFd::fd) else {
-                unsafe { wl_display_cancel_read(self.display) };
-                self.fail("input timer is unavailable");
+            let Some(pump) = &self.pump else {
+                self.fail("input pump is unavailable");
                 break;
             };
-            let mut fds = [
-                PollFd {
-                    fd: unsafe { wl_display_get_fd(self.display) },
-                    events: POLLIN | if blocked { POLLOUT } else { 0 },
-                    revents: 0,
-                },
-                PollFd {
-                    fd: timer_fd,
-                    events: POLLIN,
-                    revents: 0,
-                },
-            ];
-            let result = unsafe { poll(fds.as_mut_ptr(), fds.len(), -1) };
-            if result < 0 {
-                unsafe { wl_display_cancel_read(self.display) };
-                if std::io::Error::last_os_error().kind() != std::io::ErrorKind::Interrupted {
-                    self.fail("unable to poll Wayland and input timer file descriptors");
-                }
-                continue;
-            }
-            if fds[0].revents & (POLLERR | POLLHUP | POLLNVAL) != 0 {
-                unsafe { wl_display_cancel_read(self.display) };
-                self.fail("lost the connection to the Wayland compositor");
-                continue;
-            }
-            if fds[0].revents & POLLIN != 0 {
-                if unsafe { wl_display_read_events(self.display) } < 0
-                    || unsafe { wl_display_dispatch_pending(self.display) } < 0
-                {
-                    self.fail("lost the connection to the Wayland compositor while reading events");
+            if let Some(deadline) = self.input.next_deadline() {
+                if let Err(error) = pump.arm_after(deadline.saturating_sub(self.input.now())) {
+                    self.fail(error);
+                    continue;
                 }
             } else {
-                unsafe { wl_display_cancel_read(self.display) };
+                pump.disarm();
             }
-            if fds[1].revents & POLLIN != 0
-                && let Some(timer) = &self.timer
-            {
-                let _ = timer.consume();
+            match unsafe { pump.wait(self.display, &[]) } {
+                Ok(ready) if ready.timer => {
+                    for event in self.input.on_timer() {
+                        self.handle_input(event);
+                    }
+                }
+                Ok(_) => {}
+                Err(error) => self.fail(error),
             }
         }
     }
@@ -813,8 +769,7 @@ unsafe extern "C" fn seat_capabilities<F: OverlayFeature>(
         } else if capabilities & WL_SEAT_CAPABILITY_POINTER == 0 && !app.pointer.is_null() {
             proxy_destroy(app.pointer.cast());
             app.pointer = ptr::null_mut();
-            app.pointer_x = -1;
-            app.pointer_y = -1;
+            app.input.pointer_leave();
         }
         if capabilities & WL_SEAT_CAPABILITY_KEYBOARD != 0 && app.keyboard.is_null() {
             app.keyboard = seat_get_keyboard(seat);
@@ -822,11 +777,15 @@ unsafe extern "C" fn seat_capabilities<F: OverlayFeature>(
                 || add_listener(app.keyboard.cast(), &app.keyboard_listener, data).is_err()
             {
                 app.fail("unable to register the wl_keyboard listener");
+            } else if let Err(error) = app.input.acquire_keyboard() {
+                app.fail(error);
             }
         } else if capabilities & WL_SEAT_CAPABILITY_KEYBOARD == 0 && !app.keyboard.is_null() {
             proxy_destroy(app.keyboard.cast());
             app.keyboard = ptr::null_mut();
-            app.keyboard_focused = false;
+            if let Some(event) = app.input.release_keyboard() {
+                app.handle_input(event);
+            }
         }
     }
 }
@@ -844,8 +803,8 @@ unsafe extern "C" fn pointer_enter<F: OverlayFeature>(
     if let Some(app) = unsafe { app_from_data::<F>(data) }
         && surface == app.surface
     {
-        app.pointer_x = x >> 8;
-        app.pointer_y = y >> 8;
+        let event = app.input.pointer_enter(x >> 8, y >> 8);
+        app.handle_input(event);
     }
 }
 unsafe extern "C" fn pointer_leave<F: OverlayFeature>(
@@ -855,8 +814,8 @@ unsafe extern "C" fn pointer_leave<F: OverlayFeature>(
     _: *mut wl_surface,
 ) {
     if let Some(app) = unsafe { app_from_data::<F>(data) } {
-        app.pointer_x = -1;
-        app.pointer_y = -1;
+        let event = app.input.pointer_leave();
+        app.handle_input(event);
     }
 }
 unsafe extern "C" fn pointer_motion<F: OverlayFeature>(
@@ -867,24 +826,27 @@ unsafe extern "C" fn pointer_motion<F: OverlayFeature>(
     y: i32,
 ) {
     if let Some(app) = unsafe { app_from_data::<F>(data) } {
-        app.pointer_x = x >> 8;
-        app.pointer_y = y >> 8;
+        let event = app.input.pointer_motion(x >> 8, y >> 8);
+        app.handle_input(event);
     }
 }
 unsafe extern "C" fn pointer_button<F: OverlayFeature>(
     data: *mut c_void,
     _: *mut wl_pointer,
-    _: u32,
-    _: u32,
+    serial: u32,
+    time_millis: u32,
     button: u32,
     state: u32,
 ) {
     if button == BTN_LEFT
-        && state == WL_POINTER_BUTTON_STATE_PRESSED
         && let Some(app) = unsafe { app_from_data::<F>(data) }
+        && let Some(event) = app.input.pointer_button(
+            serial,
+            time_millis,
+            state == WL_POINTER_BUTTON_STATE_PRESSED,
+        )
     {
-        let effect = app.feature.pointer_press(app.pointer_x, app.pointer_y);
-        app.apply_effect(effect);
+        app.handle_input(event);
     }
 }
 unsafe extern "C" fn pointer_axis(_: *mut c_void, _: *mut wl_pointer, _: u32, _: u32, _: i32) {}
@@ -893,18 +855,32 @@ unsafe extern "C" fn pointer_axis_source(_: *mut c_void, _: *mut wl_pointer, _: 
 unsafe extern "C" fn pointer_axis_stop(_: *mut c_void, _: *mut wl_pointer, _: u32, _: u32) {}
 unsafe extern "C" fn pointer_axis_discrete(_: *mut c_void, _: *mut wl_pointer, _: u32, _: i32) {}
 
-unsafe extern "C" fn keyboard_keymap(_: *mut c_void, _: *mut wl_keyboard, _: u32, fd: i32, _: u32) {
-    Keyboard::close_keymap_fd(fd);
+unsafe extern "C" fn keyboard_keymap<F: OverlayFeature>(
+    data: *mut c_void,
+    _: *mut wl_keyboard,
+    format: u32,
+    fd: i32,
+    size: u32,
+) {
+    if let Some(app) = unsafe { app_from_data::<F>(data) } {
+        if let Err(error) = app.input.install_keymap(format, fd, size) {
+            app.fail(error);
+        }
+    } else {
+        crate::platform::xkb::Keyboard::close_keymap_fd(fd);
+    }
 }
 unsafe extern "C" fn keyboard_enter<F: OverlayFeature>(
     data: *mut c_void,
     _: *mut wl_keyboard,
-    _: u32,
+    serial: u32,
     surface: *mut wl_surface,
     _: *mut c_void,
 ) {
-    if let Some(app) = unsafe { app_from_data::<F>(data) } {
-        app.keyboard_focused = surface == app.surface;
+    if let Some(app) = unsafe { app_from_data::<F>(data) }
+        && let Some(event) = app.input.keyboard_enter(surface == app.surface, serial)
+    {
+        app.handle_input(event);
     }
 }
 unsafe extern "C" fn keyboard_leave<F: OverlayFeature>(
@@ -913,39 +889,52 @@ unsafe extern "C" fn keyboard_leave<F: OverlayFeature>(
     _: u32,
     _: *mut wl_surface,
 ) {
-    if let Some(app) = unsafe { app_from_data::<F>(data) } {
-        app.keyboard_focused = false;
+    if let Some(app) = unsafe { app_from_data::<F>(data) }
+        && let Some(event) = app.input.keyboard_leave()
+    {
+        app.handle_input(event);
     }
 }
 unsafe extern "C" fn keyboard_key<F: OverlayFeature>(
     data: *mut c_void,
     _: *mut wl_keyboard,
-    _: u32,
+    serial: u32,
     _: u32,
     key: u32,
     state: u32,
 ) {
-    // Linux evdev key 1 is Escape. No feature text editing is exposed by this narrow overlay contract.
-    if key == 1
-        && state == WL_KEYBOARD_KEY_STATE_PRESSED
-        && let Some(app) = unsafe { app_from_data::<F>(data) }
-        && app.keyboard_focused
+    if let Some(app) = unsafe { app_from_data::<F>(data) }
+        && let Some(event) =
+            app.input
+                .keyboard_key(serial, key, state == WL_KEYBOARD_KEY_STATE_PRESSED)
     {
-        let effect = app.feature.escape();
-        app.apply_effect(effect);
+        app.handle_input(event);
     }
 }
-unsafe extern "C" fn keyboard_modifiers(
-    _: *mut c_void,
+unsafe extern "C" fn keyboard_modifiers<F: OverlayFeature>(
+    data: *mut c_void,
     _: *mut wl_keyboard,
     _: u32,
-    _: u32,
-    _: u32,
-    _: u32,
-    _: u32,
+    depressed: u32,
+    latched: u32,
+    locked: u32,
+    group: u32,
 ) {
+    if let Some(app) = unsafe { app_from_data::<F>(data) } {
+        app.input
+            .keyboard_modifiers(depressed, latched, locked, group);
+    }
 }
-unsafe extern "C" fn keyboard_repeat_info(_: *mut c_void, _: *mut wl_keyboard, _: i32, _: i32) {}
+unsafe extern "C" fn keyboard_repeat_info<F: OverlayFeature>(
+    data: *mut c_void,
+    _: *mut wl_keyboard,
+    rate: i32,
+    delay: i32,
+) {
+    if let Some(app) = unsafe { app_from_data::<F>(data) } {
+        app.input.keyboard_repeat_info(rate, delay);
+    }
+}
 
 unsafe extern "C" fn output_geometry(
     _: *mut c_void,
@@ -988,6 +977,7 @@ unsafe extern "C" fn output_description(_: *mut c_void, _: *mut wl_output, _: *c
 #[cfg(test)]
 mod tests {
     use super::{OverlayEffect, OverlayFeature, OverlayScene, OverlaySession};
+    use crate::runtime::overlay::SessionInputEvent;
 
     #[derive(Default)]
     struct Feature {
@@ -999,12 +989,12 @@ mod tests {
             self.size = (width, height);
         }
 
-        fn pointer_press(&mut self, _: i32, _: i32) -> OverlayEffect {
-            OverlayEffect::Redraw
-        }
-
-        fn escape(&mut self) -> OverlayEffect {
-            OverlayEffect::Dismiss
+        fn handle_input(&mut self, event: SessionInputEvent) -> OverlayEffect {
+            match event {
+                SessionInputEvent::PointerPressed { .. } => OverlayEffect::Redraw,
+                SessionInputEvent::Key { .. } => OverlayEffect::Dismiss,
+                _ => OverlayEffect::None,
+            }
         }
 
         fn scene(&self, _: i32, _: i32) -> OverlayScene {

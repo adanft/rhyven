@@ -369,7 +369,7 @@ impl App {
                 rendered_query.style,
             ));
         }
-        if !self.input_timing.caret_is_visible() {
+        if !self.session_input.caret_is_visible() {
             caret.clear();
         }
         let result = unsafe {

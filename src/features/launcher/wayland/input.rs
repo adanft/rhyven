@@ -60,21 +60,17 @@ unsafe extern "C" fn seat_capabilities(data: *mut c_void, seat: *mut wl_seat, ca
                 {
                     app.fail("unable to register the wl_keyboard listener");
                 } else {
-                    match Keyboard::new() {
-                        Ok(keyboard) => {
-                            if let Some(diagnostic) = keyboard.compose_diagnostic() {
-                                eprintln!("wayface: {diagnostic}");
-                            }
-                            app.keyboard_state = Some(keyboard);
-                        }
+                    match app.session_input.acquire_keyboard() {
+                        Ok(Some(diagnostic)) => eprintln!("wayface: {diagnostic}"),
+                        Ok(None) => {}
                         Err(error) => app.fail(error),
                     }
                 }
             }
             KeyboardCapabilityTransition::Release => {
-                app.clear_keyboard_focus();
-                app.keyboard_state = None;
-                app.keyboard_repeat = None;
+                if let Some(event) = app.session_input.release_keyboard() {
+                    app.handle_session_input(event);
+                }
                 proxy_destroy(app.keyboard.cast());
                 app.keyboard = ptr::null_mut();
             }
@@ -94,7 +90,8 @@ unsafe extern "C" fn pointer_enter(
 ) {
     if let Some(app) = unsafe { app_from_data(data) } {
         app.pointer_enter_serial = Some(serial);
-        app.launcher_pointer_moved(x >> 8, y >> 8);
+        let event = app.session_input.pointer_enter(x >> 8, y >> 8);
+        app.handle_session_input(event);
         unsafe { app.set_default_pointer_cursor() };
     }
 }
@@ -104,15 +101,15 @@ unsafe extern "C" fn pointer_leave(
     _: u32,
     _: *mut wl_surface,
 ) {
-    if let Some(app) = unsafe { app_from_data(data) }
-        && app.clear_pointer_interaction()
-    {
-        app.mark_dirty();
+    if let Some(app) = unsafe { app_from_data(data) } {
+        let event = app.session_input.pointer_leave();
+        app.handle_session_input(event);
     }
 }
 unsafe extern "C" fn pointer_motion(data: *mut c_void, _: *mut wl_pointer, _: u32, x: i32, y: i32) {
     if let Some(app) = unsafe { app_from_data(data) } {
-        app.launcher_pointer_moved(x >> 8, y >> 8);
+        let event = app.session_input.pointer_motion(x >> 8, y >> 8);
+        app.handle_session_input(event);
     }
 }
 unsafe extern "C" fn pointer_button(
@@ -126,18 +123,14 @@ unsafe extern "C" fn pointer_button(
     if button != BTN_LEFT {
         return;
     }
-    if let Some(app) = unsafe { app_from_data(data) } {
-        match state {
-            WL_POINTER_BUTTON_STATE_PRESSED => {
-                app.selection_serial = Some(SelectionSerial::Pointer(serial));
-                app.launcher_pointer_pressed(time_millis);
-            }
-            WL_POINTER_BUTTON_STATE_RELEASED => {
-                let output = app.launcher.handle(LauncherInput::PointerReleased);
-                app.apply_launcher_output(output);
-            }
-            _ => {}
-        }
+    if let Some(app) = unsafe { app_from_data(data) }
+        && let Some(event) = app.session_input.pointer_button(
+            serial,
+            time_millis,
+            state == WL_POINTER_BUTTON_STATE_PRESSED,
+        )
+    {
+        app.handle_session_input(event);
     }
 }
 unsafe extern "C" fn pointer_axis(_: *mut c_void, _: *mut wl_pointer, _: u32, _: u32, _: i32) {}
@@ -153,10 +146,7 @@ unsafe extern "C" fn pointer_axis_discrete(
     if axis == WL_POINTER_AXIS_VERTICAL_SCROLL
         && let Some(app) = unsafe { app_from_data(data) }
     {
-        let output = app
-            .launcher
-            .handle(LauncherInput::PointerScroll { rows: discrete });
-        app.apply_launcher_output(output);
+        app.handle_session_input(app.session_input.pointer_scroll(discrete));
     }
 }
 
@@ -168,16 +158,10 @@ unsafe extern "C" fn keyboard_keymap(
     size: u32,
 ) {
     let Some(app) = (unsafe { app_from_data(data) }) else {
-        Keyboard::close_keymap_fd(fd);
+        crate::platform::xkb::Keyboard::close_keymap_fd(fd);
         return;
     };
-    app.input_timing.stop_repeat();
-    let Some(keyboard) = app.keyboard_state.as_mut() else {
-        Keyboard::close_keymap_fd(fd);
-        app.fail("wl_keyboard.keymap arrived without keyboard state");
-        return;
-    };
-    if let Err(error) = keyboard.install_keymap(format, fd, size) {
+    if let Err(error) = app.session_input.install_keymap(format, fd, size) {
         app.fail(error);
     }
 }
@@ -189,26 +173,23 @@ unsafe extern "C" fn keyboard_enter(
     _: *mut c_void,
 ) {
     if let Some(app) = unsafe { app_from_data(data) }
-        && surface == app.surface
+        && let Some(event) = app
+            .session_input
+            .keyboard_enter(surface == app.surface, serial)
     {
-        app.keyboard_focused = true;
-        app.keyboard_focus_surface = surface;
-        app.selection_serial = Some(SelectionSerial::Keyboard(serial));
-        if app.input_timing.focus_gained(app.now()) {
-            app.mark_dirty();
-        }
+        app.handle_session_input(event);
     }
 }
 unsafe extern "C" fn keyboard_leave(
     data: *mut c_void,
     _: *mut wl_keyboard,
     _: u32,
-    surface: *mut wl_surface,
+    _: *mut wl_surface,
 ) {
     if let Some(app) = unsafe { app_from_data(data) }
-        && app.keyboard_focus_surface == surface
+        && let Some(event) = app.session_input.keyboard_leave()
     {
-        app.clear_keyboard_focus();
+        app.handle_session_input(event);
     }
 }
 unsafe extern "C" fn keyboard_key(
@@ -222,33 +203,11 @@ unsafe extern "C" fn keyboard_key(
     let Some(app) = (unsafe { app_from_data(data) }) else {
         return;
     };
-    if state != WL_KEYBOARD_KEY_STATE_PRESSED {
-        app.input_timing.stop_repeat_for(key);
-        return;
-    }
-    if !keyboard_press_targets_app_surface(
-        app.keyboard_focused,
-        app.keyboard_focus_surface,
-        app.surface,
-    ) {
-        return;
-    }
-    app.selection_serial = Some(SelectionSerial::Keyboard(serial));
-    let input = app
-        .keyboard_state
-        .as_mut()
-        .and_then(|keyboard| keyboard.input_for_key(key));
-    if let Some(input) = input {
-        let now = app.now();
-        if let Some(repeat_input) = app
-            .keyboard_state
-            .as_ref()
-            .and_then(|keyboard| keyboard.repeat_input_for_key(&input, key))
-        {
-            app.input_timing
-                .start_repeat(key, &repeat_input, app.keyboard_repeat, now);
-        }
-        app.apply_key_input(input, true);
+    if let Some(event) =
+        app.session_input
+            .keyboard_key(serial, key, state == WL_KEYBOARD_KEY_STATE_PRESSED)
+    {
+        app.handle_session_input(event);
     }
 }
 unsafe extern "C" fn keyboard_modifiers(
@@ -260,10 +219,9 @@ unsafe extern "C" fn keyboard_modifiers(
     locked: u32,
     group: u32,
 ) {
-    if let Some(app) = unsafe { app_from_data(data) }
-        && let Some(keyboard) = app.keyboard_state.as_mut()
-    {
-        keyboard.update_modifiers(depressed, latched, locked, group);
+    if let Some(app) = unsafe { app_from_data(data) } {
+        app.session_input
+            .keyboard_modifiers(depressed, latched, locked, group);
     }
 }
 unsafe extern "C" fn keyboard_repeat_info(
@@ -273,109 +231,31 @@ unsafe extern "C" fn keyboard_repeat_info(
     delay: i32,
 ) {
     if let Some(app) = unsafe { app_from_data(data) } {
-        app.keyboard_repeat = KeyRepeat::from_wayland(rate, delay);
-        if app.keyboard_repeat.is_none() {
-            app.input_timing.stop_repeat();
-        }
+        app.session_input.keyboard_repeat_info(rate, delay);
     }
 }
 
-#[cfg(any())]
-mod tests {
+#[cfg(test)]
+mod adapter_tests {
     use super::*;
-    use crate::platform::xkb::{KeyAction, KeyInput, KeyRepeat};
-    use std::ptr;
-    use std::time::Duration;
+    use crate::runtime::overlay::SessionInputEvent;
 
     #[test]
-    fn keyboard_capability_loss_and_regain_request_one_release_then_acquire() {
-        assert_eq!(
-            keyboard_capability_transition(true, 0),
-            KeyboardCapabilityTransition::Release
-        );
-        assert_eq!(
-            keyboard_capability_transition(false, 2),
-            KeyboardCapabilityTransition::Acquire
-        );
-        assert_eq!(
-            keyboard_capability_transition(true, 2),
-            KeyboardCapabilityTransition::Unchanged
-        );
+    fn typed_keyboard_focus_keeps_selection_serial_local_to_launcher() {
+        let mut app = App::new();
+        app.handle_session_input(SessionInputEvent::KeyboardFocused { serial: 17 });
+
+        assert_eq!(app.selection_serial, Some(SelectionSerial::Keyboard(17)));
+
+        app.handle_session_input(SessionInputEvent::KeyboardUnfocused);
+        assert_eq!(app.selection_serial, None);
     }
 
     #[test]
-    fn keyboard_key_ignores_foreign_focus_presses_but_stops_their_repeats_on_release() {
+    fn typed_pointer_motion_uses_the_existing_renderer_boundary_adapter() {
         let mut app = App::new();
-        app.surface = ptr::dangling_mut();
-        app.keyboard_focused = true;
-        app.keyboard_focus_surface = ptr::null_mut();
-        app.input_timing.focus_gained(Duration::ZERO);
-        app.input_timing.start_repeat(
-            24,
-            &KeyInput::Action(KeyAction::Left {
-                extend: false,
-                by_word: false,
-            }),
-            Some(KeyRepeat {
-                rate_per_second: 30,
-                delay_millis: 1,
-            }),
-            Duration::ZERO,
-        );
+        app.handle_session_input(SessionInputEvent::PointerMoved { x: 40, y: 50 });
 
-        // SAFETY: The callback receives a valid mutable App pointer; no Wayland proxy is used.
-        unsafe {
-            keyboard_key(
-                (&mut app as *mut App).cast(),
-                ptr::null_mut(),
-                42,
-                0,
-                24,
-                WL_KEYBOARD_KEY_STATE_PRESSED,
-            );
-        }
-
-        // This is a synthetic non-null proxy identity, not an owned Wayland surface.
-        app.surface = ptr::null_mut();
-        assert_eq!(app.selection_serial, None);
-        // SAFETY: As above; the release must remain able to cancel a pending repeat.
-        unsafe { keyboard_key((&mut app as *mut App).cast(), ptr::null_mut(), 0, 0, 24, 0) };
-        assert_eq!(
-            app.input_timing.on_timer(Duration::from_millis(1)).repeat,
-            None
-        );
-    }
-
-    #[test]
-    fn pointer_enter_serial_is_available_only_while_the_pointer_is_focused() {
-        let mut app = App::new();
-        app.selection_serial = Some(SelectionSerial::Pointer(42));
-
-        // SAFETY: The callbacks receive a valid mutable App pointer and no Wayland proxy is used
-        // because the optional cursor-shape device is absent.
-        unsafe {
-            pointer_enter(
-                (&mut app as *mut App).cast(),
-                ptr::null_mut(),
-                77,
-                ptr::null_mut(),
-                256,
-                512,
-            );
-        }
-        assert_eq!(app.pointer_enter_serial, Some(77));
-        assert_eq!((app.pointer_x, app.pointer_y), (1, 2));
-
-        // SAFETY: As above; leaving must invalidate the serial needed for cursor changes.
-        unsafe {
-            pointer_leave(
-                (&mut app as *mut App).cast(),
-                ptr::null_mut(),
-                77,
-                ptr::null_mut(),
-            );
-        }
-        assert_eq!(app.pointer_enter_serial, None);
-        assert_eq!(app.selection_serial, None);
+        assert_eq!(app.launcher.pointer_position(), (40, 50));
     }
 }

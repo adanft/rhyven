@@ -21,7 +21,6 @@ pub(super) use surface::{FRAME_LISTENER, LAYER_LISTENER, SURFACE_LISTENER};
 pub(super) const WL_SEAT_CAPABILITY_POINTER: u32 = 1;
 pub(super) const WL_SEAT_CAPABILITY_KEYBOARD: u32 = 2;
 pub(super) const BTN_LEFT: u32 = 0x110;
-pub(super) const WL_POINTER_BUTTON_STATE_RELEASED: u32 = 0;
 pub(super) const WL_POINTER_BUTTON_STATE_PRESSED: u32 = 1;
 pub(super) const WL_KEYBOARD_KEY_STATE_PRESSED: u32 = 1;
 pub(super) const WL_POINTER_AXIS_VERTICAL_SCROLL: u32 = 0;
@@ -69,19 +68,11 @@ pub(super) fn keyboard_capability_transition(
         _ => KeyboardCapabilityTransition::Unchanged,
     }
 }
-pub(super) fn keyboard_press_targets_app_surface(
-    keyboard_focused: bool,
-    focused_surface: *mut wl_surface,
-    app_surface: *mut wl_surface,
-) -> bool {
-    keyboard_focused && !app_surface.is_null() && focused_surface == app_surface
-}
-
 impl App {
     pub(super) unsafe fn destroy_surface(&mut self) {
         // SAFETY: Renderer owns the wl_egl_window, so it must be dropped before its wl_surface.
         self.renderer.take();
-        self.input_timing.focus_lost();
+        self.session_input.cancel();
         unsafe { proxy_destroy(self.frame_callback.cast()) };
         unsafe { self.destroy_fractional_surface() };
         unsafe { proxy_destroy(self.layer.cast()) };
@@ -168,8 +159,7 @@ impl App {
     pub(super) unsafe fn destroy_input(&mut self) {
         // SAFETY: These are local objects. Avoid release requests because the seat may already be gone.
         self.clear_keyboard_focus();
-        self.keyboard_state = None;
-        self.keyboard_repeat = None;
+        self.session_input.cancel();
         self.pointer_enter_serial = None;
         self.launcher.clear_pointer_interaction();
         self.selection_serial = None;
@@ -267,136 +257,55 @@ impl App {
 impl App {
     pub(super) unsafe fn event_loop(&mut self) {
         while self.running {
-            loop {
-                if unsafe { wl_display_dispatch_pending(self.display) } < 0 {
-                    self.fail(
-                        "lost the connection to the Wayland compositor while dispatching events",
-                    );
-                    break;
-                }
-                if unsafe { wl_display_prepare_read(self.display) } == 0 {
-                    break;
-                }
-            }
-            if !self.running {
-                break;
-            }
             self.update_timer();
-            if !self.running {
-                // SAFETY: prepare_read succeeded above, so this cancels its outstanding read intent.
-                unsafe { wl_display_cancel_read(self.display) };
-                break;
-            }
-
-            let flush_blocked = unsafe { wl_display_flush(self.display) } < 0;
-            if flush_blocked && std::io::Error::last_os_error().raw_os_error() != Some(11) {
-                // SAFETY: prepare_read succeeded above, so this cancels its outstanding read intent.
-                unsafe { wl_display_cancel_read(self.display) };
-                self.fail("lost the connection to the Wayland compositor while flushing requests");
-                break;
-            }
-            let Some(timer) = &self.timer else {
-                // SAFETY: prepare_read succeeded above, so this cancels its outstanding read intent.
-                unsafe { wl_display_cancel_read(self.display) };
-                self.fail("input timer is unavailable");
-                break;
-            };
             let clipboard_read_fd = self.clipboard_read.as_ref().map(ClipboardRead::fd);
             let clipboard_write_fds: Vec<_> = self
                 .clipboard_writes
                 .iter()
                 .map(ClipboardWrite::fd)
                 .collect();
-            let mut fds = vec![
-                PollFd {
-                    fd: unsafe { wl_display_get_fd(self.display) },
-                    events: POLLIN | if flush_blocked { POLLOUT } else { 0 },
-                    revents: 0,
-                },
-                PollFd {
-                    fd: timer.fd(),
-                    events: POLLIN,
-                    revents: 0,
-                },
-            ];
+            let mut sources = Vec::with_capacity(10);
             let icon_worker_index = self.icon_worker.as_ref().map(|worker| {
-                let index = fds.len();
-                fds.push(PollFd {
+                let index = sources.len();
+                sources.push(crate::runtime::overlay::PumpSource {
                     fd: worker.fd(),
-                    events: POLLIN,
-                    revents: 0,
+                    events: crate::platform::timer::POLLIN,
                 });
                 index
             });
             let clipboard_read_index = clipboard_read_fd.map(|fd| {
-                let index = fds.len();
-                fds.push(PollFd {
+                let index = sources.len();
+                sources.push(crate::runtime::overlay::PumpSource {
                     fd,
-                    events: POLLIN,
-                    revents: 0,
+                    events: crate::platform::timer::POLLIN,
                 });
                 index
             });
             let clipboard_write_indices: Vec<_> = clipboard_write_fds
                 .iter()
                 .map(|fd| {
-                    let index = fds.len();
-                    fds.push(PollFd {
+                    let index = sources.len();
+                    sources.push(crate::runtime::overlay::PumpSource {
                         fd: *fd,
-                        events: POLLOUT,
-                        revents: 0,
+                        events: crate::platform::timer::POLLOUT,
                     });
                     index
                 })
                 .collect();
-            // SAFETY: `fds` is a valid mutable array for the duration of this blocking call.
-            let poll_result = unsafe { poll(fds.as_mut_ptr(), fds.len(), -1) };
-            if poll_result < 0 {
-                // SAFETY: prepare_read succeeded above, so this cancels its outstanding read intent.
-                unsafe { wl_display_cancel_read(self.display) };
-                if std::io::Error::last_os_error().kind() != std::io::ErrorKind::Interrupted {
-                    self.fail("unable to poll Wayland and input timer file descriptors");
-                }
-                continue;
-            }
-            if fds[0].revents & (POLLERR | POLLHUP | POLLNVAL) != 0 {
-                // SAFETY: prepare_read succeeded above, so this cancels its outstanding read intent.
-                unsafe { wl_display_cancel_read(self.display) };
-                self.fail("lost the connection to the Wayland compositor");
-                continue;
-            }
-            if fds[1].revents & (POLLERR | POLLHUP | POLLNVAL) != 0 {
-                // SAFETY: prepare_read succeeded above, so this cancels its outstanding read intent.
-                unsafe { wl_display_cancel_read(self.display) };
-                self.fail("input timer became unavailable");
-                continue;
-            }
-            if fds[0].revents & POLLIN != 0 {
-                if unsafe { wl_display_read_events(self.display) } < 0 {
-                    self.fail("lost the connection to the Wayland compositor while reading events");
-                    continue;
-                }
-                if unsafe { wl_display_dispatch_pending(self.display) } < 0 {
-                    self.fail(
-                        "lost the connection to the Wayland compositor while dispatching events",
-                    );
-                    continue;
-                }
-            } else {
-                // SAFETY: prepare_read succeeded above and poll did not report readable Wayland data.
-                unsafe { wl_display_cancel_read(self.display) };
-            }
-            if self.running && fds[1].revents & POLLIN != 0 {
-                if let Err(error) = timer.consume() {
+            let Some(pump) = &self.pump else {
+                self.fail("input pump is unavailable");
+                break;
+            };
+            let ready = match unsafe { pump.wait(self.display, &sources) } {
+                Ok(ready) => ready,
+                Err(error) => {
                     self.fail(error);
                     continue;
                 }
-                let effects = self.input_timing.on_timer(self.now());
-                if let Some(input) = effects.repeat {
-                    self.apply_key_input(input, false);
-                }
-                if effects.caret_visibility_changed {
-                    self.mark_dirty();
+            };
+            if self.running && ready.timer {
+                for event in self.session_input.on_timer() {
+                    self.handle_session_input(event);
                 }
                 if self.now() >= self.next_icon_theme_check {
                     self.next_icon_theme_check = self.now() + ICON_THEME_POLL_INTERVAL;
@@ -408,9 +317,19 @@ impl App {
             }
             if self.running
                 && let Some(index) = icon_worker_index
-                && fds[index].revents & (POLLIN | POLLERR | POLLHUP | POLLNVAL) != 0
+                && ready.sources[index]
+                    & (crate::platform::timer::POLLIN
+                        | crate::platform::timer::POLLERR
+                        | crate::platform::timer::POLLHUP
+                        | crate::platform::timer::POLLNVAL)
+                    != 0
             {
-                if fds[index].revents & (POLLERR | POLLHUP | POLLNVAL) != 0 {
+                if ready.sources[index]
+                    & (crate::platform::timer::POLLERR
+                        | crate::platform::timer::POLLHUP
+                        | crate::platform::timer::POLLNVAL)
+                    != 0
+                {
                     self.fail("icon worker eventfd became unavailable");
                 } else {
                     self.drain_icon_results();
@@ -418,16 +337,25 @@ impl App {
             }
             if self.running
                 && let Some(index) = clipboard_read_index
-                && fds[index].revents & (POLLIN | POLLERR | POLLHUP | POLLNVAL) != 0
+                && ready.sources[index]
+                    & (crate::platform::timer::POLLIN
+                        | crate::platform::timer::POLLERR
+                        | crate::platform::timer::POLLHUP
+                        | crate::platform::timer::POLLNVAL)
+                    != 0
             {
                 self.finish_clipboard_read();
             }
             if self.running {
-                for (write_index, poll_index) in
+                for (write_index, source_index) in
                     clipboard_write_indices.into_iter().enumerate().rev()
                 {
-                    let ready =
-                        fds[poll_index].revents & (POLLOUT | POLLERR | POLLHUP | POLLNVAL) != 0;
+                    let ready = ready.sources[source_index]
+                        & (crate::platform::timer::POLLOUT
+                            | crate::platform::timer::POLLERR
+                            | crate::platform::timer::POLLHUP
+                            | crate::platform::timer::POLLNVAL)
+                        != 0;
                     let completed = ready
                         && self
                             .clipboard_writes
@@ -489,21 +417,17 @@ impl App {
 
 impl App {
     pub(super) fn update_timer(&mut self) {
-        let Some(timer) = &self.timer else {
+        let Some(pump) = &self.pump else {
             return;
         };
         let deadline = self
-            .input_timing
+            .session_input
             .next_deadline()
             .map_or(self.next_icon_theme_check, |input| {
                 input.min(self.next_icon_theme_check)
             });
         let delay = deadline.saturating_sub(self.now());
-        let result = timer.arm_after(if delay.is_zero() {
-            Duration::from_nanos(1)
-        } else {
-            delay
-        });
+        let result = pump.arm_after(delay);
         if let Err(error) = result {
             self.fail(error);
         }

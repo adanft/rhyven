@@ -280,15 +280,14 @@ mod tests {
     fn registry_remove_seat_clears_input_and_clipboard_authority_then_stops() {
         let mut app = App::new();
         app.seat_name = Some(30);
-        app.keyboard_focused = true;
+        let event = app.session_input.keyboard_enter(true, 32).unwrap();
+        app.handle_session_input(event);
         app.pointer_enter_serial = Some(31);
-        app.selection_serial = Some(SelectionSerial::Keyboard(32));
 
         // SAFETY: `app` remains live for this direct callback invocation; all proxies are null.
         unsafe { registry_remove((&mut app as *mut App).cast(), ptr::null_mut(), 30) };
 
         assert!(app.seat.is_null());
-        assert!(!app.keyboard_focused);
         assert!(app.pointer_enter_serial.is_none());
         assert!(app.selection_serial.is_none());
         assert!(app.data_device.is_null());

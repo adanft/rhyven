@@ -24,17 +24,15 @@ use crate::platform::icon::{IconPixels, check_theme_changed};
 use crate::platform::icon_worker::{
     Admission, DecodedIcon, IconBitmapKey, IconRequest, IconWorker, result_is_current,
 };
-use crate::platform::timer::{POLLERR, POLLHUP, POLLIN, POLLNVAL, POLLOUT, PollFd, TimerFd, poll};
 use crate::platform::wayland::*;
-use crate::platform::xkb::{KeyAction, KeyInput, KeyRepeat, Keyboard};
+use crate::platform::xkb::KeyInput;
 use crate::render::{RenderIcon, RenderScene, Renderer};
-use crate::runtime::input_timing::InputTiming;
-use crate::runtime::overlay::RenderPacing;
+use crate::runtime::overlay::{RenderPacing, SessionInput, SessionPump};
 use std::collections::{HashMap, HashSet};
 use std::ffi::{CStr, c_char, c_void};
 use std::os::fd::{AsRawFd, FromRawFd, OwnedFd};
 use std::ptr;
-use std::time::{Duration, Instant};
+use std::time::Duration;
 
 const ICON_THEME_POLL_INTERVAL: Duration = Duration::from_secs(60);
 use clipboard::{ClipboardOffer, ClipboardSource, SelectionSerial};
@@ -67,10 +65,7 @@ struct App {
     cursor_shape_manager_name: Option<u32>,
     cursor_shape_device: *mut wp_cursor_shape_device_v1,
     keyboard: *mut wl_keyboard,
-    keyboard_state: Option<Keyboard>,
-    keyboard_repeat: Option<KeyRepeat>,
-    keyboard_focused: bool,
-    keyboard_focus_surface: *mut wl_surface,
+    session_input: SessionInput,
     selection_serial: Option<SelectionSerial>,
     data_device_manager: *mut wl_data_device_manager,
     data_device_manager_name: Option<u32>,
@@ -82,9 +77,7 @@ struct App {
     drag_offer: *mut wl_data_offer,
     clipboard_read: Option<ClipboardRead>,
     clipboard_writes: Vec<ClipboardWrite>,
-    timer: Option<TimerFd>,
-    input_timing: InputTiming,
-    clock_started: Instant,
+    pump: Option<SessionPump>,
     next_icon_theme_check: Duration,
     outputs: Vec<Output>,
     entered_outputs: Vec<u32>,
@@ -116,7 +109,7 @@ impl App {
             if app.display.is_null() {
                 return Err("unable to connect to the Wayland compositor".into());
             }
-            app.timer = Some(TimerFd::new()?);
+            app.pump = Some(SessionPump::new()?);
             app.registry = display_get_registry(app.display);
             if app.registry.is_null() {
                 return Err("unable to create the Wayland registry".into());
@@ -207,10 +200,7 @@ impl App {
             cursor_shape_manager_name: None,
             cursor_shape_device: ptr::null_mut(),
             keyboard: ptr::null_mut(),
-            keyboard_state: None,
-            keyboard_repeat: None,
-            keyboard_focused: false,
-            keyboard_focus_surface: ptr::null_mut(),
+            session_input: SessionInput::default(),
             selection_serial: None,
             data_device_manager: ptr::null_mut(),
             data_device_manager_name: None,
@@ -222,9 +212,7 @@ impl App {
             drag_offer: ptr::null_mut(),
             clipboard_read: None,
             clipboard_writes: Vec::new(),
-            timer: None,
-            input_timing: InputTiming::default(),
-            clock_started: Instant::now(),
+            pump: None,
             next_icon_theme_check: ICON_THEME_POLL_INTERVAL,
             outputs: Vec::new(),
             entered_outputs: Vec::new(),
@@ -250,14 +238,14 @@ impl App {
             self.failure = Some(message);
         }
         self.running = false;
-        self.input_timing.stop_repeat();
-        if let Some(timer) = &self.timer {
-            let _ = timer.disarm();
+        self.session_input.cancel();
+        if let Some(pump) = &self.pump {
+            pump.disarm();
         }
     }
 
     fn now(&self) -> Duration {
-        self.clock_started.elapsed()
+        self.session_input.now()
     }
 
     fn clear_pointer_interaction(&mut self) -> bool {
@@ -274,7 +262,7 @@ impl App {
             crate::runtime::overlay::OverlayEffect::Redraw => self.mark_dirty(),
             crate::runtime::overlay::OverlayEffect::Dismiss => {
                 self.running = false;
-                self.input_timing.stop_repeat();
+                self.session_input.cancel();
             }
         }
         if let Some(intent) = output.intent {
@@ -442,14 +430,11 @@ mod tests {
     #[test]
     fn keyboard_capability_loss_clears_focus_and_selection_authority() {
         let mut app = App::new();
-        app.keyboard_focused = true;
-        app.keyboard_focus_surface = ptr::dangling_mut();
-        app.selection_serial = Some(SelectionSerial::Keyboard(42));
+        let event = app.session_input.keyboard_enter(true, 42).unwrap();
+        app.handle_session_input(event);
 
         app.clear_keyboard_focus();
 
-        assert!(!app.keyboard_focused);
-        assert!(app.keyboard_focus_surface.is_null());
         assert_eq!(app.selection_serial, None);
     }
 
