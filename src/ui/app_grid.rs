@@ -54,8 +54,17 @@ impl AppGrid {
         let index = row.saturating_mul(self.columns).saturating_add(column);
         (index < count).then_some(index)
     }
+    pub fn card(self, index: usize) -> Rect {
+        let cell = self.cell(index);
+        Rect::new(
+            cell.x + (cell.width - theme::APP_CARD_SIZE) * 0.5,
+            cell.y + (cell.height - theme::APP_CARD_SIZE) * 0.5,
+            theme::APP_CARD_SIZE,
+            theme::APP_CARD_SIZE,
+        )
+    }
     pub fn tile(self, index: usize, selected: bool, hovered: bool) -> RoundedRect {
-        let rect = self.cell(index);
+        let rect = self.card(index);
         let mut tile = RoundedRect::new(
             rect,
             CornerRadii::all(if selected {
@@ -79,21 +88,23 @@ impl AppGrid {
     }
 
     pub(crate) fn card_content(self, index: usize, label_metrics: LineMetrics) -> AppCardContent {
-        let cell = self.cell(index);
+        let card = self.card(index);
         let label_height = label_metrics.line_height.max(0.0);
-        let content_height =
-            theme::APP_CARD_ICON_SIZE + theme::APP_CARD_ICON_LABEL_GAP + label_height;
-        let content_y = cell.y + (cell.height - content_height) * 0.5;
+        let icon_slot_height = theme::APP_CARD_ICON_SIZE + 4.0;
+        let label_top = card.y
+            + theme::APP_CARD_CONTENT_PADDING
+            + icon_slot_height
+            + theme::APP_CARD_ICON_LABEL_GAP;
         let icon_bounds = Rect::new(
-            cell.x + (cell.width - theme::APP_CARD_ICON_SIZE) * 0.5,
-            content_y,
+            card.x + 26.0,
+            card.y + 10.0,
             theme::APP_CARD_ICON_SIZE,
             theme::APP_CARD_ICON_SIZE,
         );
         let label_bounds = Rect::new(
-            cell.x + theme::APP_CARD_LABEL_HORIZONTAL_INSET,
-            icon_bounds.y + icon_bounds.height + theme::APP_CARD_ICON_LABEL_GAP,
-            (cell.width - theme::APP_CARD_LABEL_HORIZONTAL_INSET * 2.0).max(0.0),
+            card.x + theme::APP_CARD_CONTENT_PADDING,
+            label_top,
+            (card.width - theme::APP_CARD_CONTENT_PADDING * 2.0).max(0.0),
             label_height,
         );
         let glyph_height = (label_metrics.ascender - label_metrics.descender).max(0.0);
@@ -116,30 +127,31 @@ mod tests {
     #[test]
     fn grid_maps_pointer_positions_to_visible_cells() {
         let grid = AppGrid {
-            bounds: Rect::new(0.0, 0.0, 400.0, 300.0),
+            bounds: Rect::new(0.0, 0.0, 440.0, 440.0),
             columns: 4,
             scroll_rows: 0,
         };
         assert_eq!(grid.hit(150.0, 50.0, 6), Some(1));
+        assert_eq!(grid.hit(109.0, 109.0, 6), Some(0));
         assert_eq!(grid.hit(350.0, 250.0, 6), None);
     }
 
     #[test]
     fn grid_scrolls_full_rows_and_only_exposes_visible_cells() {
         let grid = AppGrid {
-            bounds: Rect::new(0.0, 0.0, 400.0, 220.0),
+            bounds: Rect::new(0.0, 0.0, 440.0, 220.0),
             columns: 4,
             scroll_rows: 1,
         };
 
         assert_eq!(grid.max_scroll_rows(15), 2);
         assert_eq!(grid.visible_range(15), 4..12);
-        assert_eq!(grid.cell(4), Rect::new(0.0, 0.0, 100.0, 110.0));
+        assert_eq!(grid.cell(4), Rect::new(0.0, 0.0, 110.0, 110.0));
         assert_eq!(grid.hit(150.0, 50.0, 15), Some(5));
     }
 
     #[test]
-    fn tiles_fill_their_cells_without_inter_card_gaps() {
+    fn cards_are_centered_in_their_layout_cells() {
         let grid = AppGrid {
             bounds: Rect::new(0.0, 0.0, 440.0, 440.0),
             columns: theme::APP_GRID_COLUMNS,
@@ -149,7 +161,8 @@ mod tests {
         assert_eq!(grid.visible_rows(), theme::APP_GRID_ROWS);
         assert_eq!(grid.cell(0), Rect::new(0.0, 0.0, 110.0, 110.0));
         assert_eq!(grid.cell(15), Rect::new(330.0, 330.0, 110.0, 110.0));
-        assert_eq!(grid.tile(5, true, false).bounds, grid.cell(5));
+        assert_eq!(grid.card(0), Rect::new(3.0, 3.0, 104.0, 104.0));
+        assert_eq!(grid.tile(5, true, false).bounds, grid.card(5));
     }
 
     #[test]
@@ -183,7 +196,7 @@ mod tests {
     }
 
     #[test]
-    fn card_content_centers_a_52px_icon_and_16px_label_group() {
+    fn card_content_uses_the_fixed_qsrice_composition() {
         let grid = AppGrid {
             bounds: Rect::new(0.0, 0.0, 440.0, 440.0),
             columns: theme::APP_GRID_COLUMNS,
@@ -198,9 +211,9 @@ mod tests {
         let content = grid.card_content(0, metrics);
 
         assert_eq!(theme::APP_CARD_LABEL_SIZE, 16.0);
-        assert_eq!(content.icon_bounds, Rect::new(29.0, 16.0, 52.0, 52.0));
-        assert_eq!(content.label_bounds, Rect::new(8.0, 74.0, 94.0, 20.0));
-        assert_eq!(content.label_baseline_y, 88.0);
+        assert_eq!(content.icon_bounds, Rect::new(29.0, 13.0, 52.0, 52.0));
+        assert_eq!(content.label_bounds, Rect::new(11.0, 73.0, 88.0, 20.0));
+        assert_eq!(content.label_baseline_y, 87.0);
     }
 
     #[test]
