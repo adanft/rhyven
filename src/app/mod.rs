@@ -48,9 +48,7 @@ use input::{
 #[cfg(test)]
 use launcher::{GridDirection, move_grid_selection};
 #[cfg(test)]
-use wayland::{
-    KeyboardCapabilityTransition, WL_KEYBOARD_KEY_STATE_PRESSED, keyboard_capability_transition,
-};
+use wayland::WL_KEYBOARD_KEY_STATE_PRESSED;
 #[cfg(test)]
 use wayland::{keyboard_key, pointer_enter, pointer_leave};
 
@@ -323,12 +321,11 @@ impl Drop for App {
 #[cfg(test)]
 mod tests {
     use super::{
-        App, AppGrid, ClipboardOffer, ClipboardSource, GridDirection, KeyboardCapabilityTransition,
-        MAX_CLIPBOARD_WRITES, Output, PointerClick, PointerDrag, PointerPressTarget,
-        SelectionSerial, WL_KEYBOARD_KEY_STATE_PRESSED, keyboard_capability_transition,
-        keyboard_key, move_grid_selection, next_click_count, pointer_enter, pointer_leave,
-        pointer_press_target, pointer_text_boundary_for, preferred_clipboard_mime,
-        prioritized_icon_indices, should_submit_icon_request,
+        App, AppGrid, ClipboardOffer, ClipboardSource, GridDirection, MAX_CLIPBOARD_WRITES, Output,
+        PointerClick, PointerDrag, PointerPressTarget, SelectionSerial,
+        WL_KEYBOARD_KEY_STATE_PRESSED, keyboard_key, move_grid_selection, next_click_count,
+        pointer_enter, pointer_leave, pointer_press_target, pointer_text_boundary_for,
+        preferred_clipboard_mime, prioritized_icon_indices, should_submit_icon_request,
     };
     use crate::platform::clipboard::{ClipboardRead, ClipboardWrite};
     use crate::platform::icon::IconPixels;
@@ -508,22 +505,6 @@ mod tests {
         );
         assert_eq!((app.width, app.height), (640, 480));
         assert!(!app.dirty);
-    }
-
-    #[test]
-    fn keyboard_capability_loss_and_regain_request_one_release_then_acquire() {
-        assert_eq!(
-            keyboard_capability_transition(true, 0),
-            KeyboardCapabilityTransition::Release
-        );
-        assert_eq!(
-            keyboard_capability_transition(false, 2),
-            KeyboardCapabilityTransition::Acquire
-        );
-        assert_eq!(
-            keyboard_capability_transition(true, 2),
-            KeyboardCapabilityTransition::Unchanged
-        );
     }
 
     #[test]

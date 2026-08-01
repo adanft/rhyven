@@ -3,6 +3,19 @@
 use super::*;
 use crate::platform::wayland::{wl_output, wl_surface};
 
+mod clipboard;
+mod input;
+mod registry;
+mod surface;
+
+pub(super) use clipboard::DATA_SOURCE_LISTENER;
+use clipboard::{DATA_DEVICE_LISTENER, DATA_OFFER_LISTENER};
+use input::{KEYBOARD_LISTENER, POINTER_LISTENER, SEAT_LISTENER};
+use registry::OUTPUT_LISTENER;
+pub(super) use registry::REGISTRY_LISTENER;
+use surface::FRACTIONAL_SCALE_LISTENER;
+pub(super) use surface::{FRAME_LISTENER, LAYER_LISTENER, SURFACE_LISTENER};
+
 pub(super) const WL_SEAT_CAPABILITY_POINTER: u32 = 1;
 pub(super) const WL_SEAT_CAPABILITY_KEYBOARD: u32 = 2;
 pub(super) const BTN_LEFT: u32 = 0x110;
@@ -1253,117 +1266,5 @@ unsafe extern "C" fn data_source_cancelled(data: *mut c_void, source: *mut wl_da
     {
         // SAFETY: The compositor cancelled this client-owned source.
         unsafe { proxy_destroy(source.proxy.cast()) };
-    }
-}
-
-pub(super) static REGISTRY_LISTENER: RegistryListener = RegistryListener {
-    global: registry_global,
-    global_remove: registry_remove,
-};
-pub(super) static LAYER_LISTENER: LayerListener = LayerListener {
-    configure: layer_configure,
-    closed: layer_closed,
-};
-pub(super) static SURFACE_LISTENER: SurfaceListener = SurfaceListener {
-    enter: surface_enter,
-    leave: surface_leave,
-};
-pub(super) static FRAME_LISTENER: CallbackListener = CallbackListener { done: frame_done };
-static SEAT_LISTENER: SeatListener = SeatListener {
-    capabilities: seat_capabilities,
-    name: seat_name,
-};
-static OUTPUT_LISTENER: OutputListener = OutputListener {
-    geometry: output_geometry,
-    mode: output_mode,
-    done: output_done,
-    scale: output_scale,
-    name: output_name,
-    description: output_description,
-};
-static FRACTIONAL_SCALE_LISTENER: FractionalScaleListener = FractionalScaleListener {
-    preferred_scale: fractional_scale_preferred_scale,
-};
-static POINTER_LISTENER: PointerListener = PointerListener {
-    enter: pointer_enter,
-    leave: pointer_leave,
-    motion: pointer_motion,
-    button: pointer_button,
-    axis: pointer_axis,
-    frame: pointer_frame,
-    axis_source: pointer_axis_source,
-    axis_stop: pointer_axis_stop,
-    axis_discrete: pointer_axis_discrete,
-};
-static KEYBOARD_LISTENER: KeyboardListener = KeyboardListener {
-    keymap: keyboard_keymap,
-    enter: keyboard_enter,
-    leave: keyboard_leave,
-    key: keyboard_key,
-    modifiers: keyboard_modifiers,
-    repeat_info: keyboard_repeat_info,
-};
-static DATA_DEVICE_LISTENER: DataDeviceListener = DataDeviceListener {
-    data_offer: data_device_offer,
-    enter: data_device_enter,
-    leave: data_device_leave,
-    motion: data_device_motion,
-    drop: data_device_drop,
-    selection: data_device_selection,
-};
-static DATA_OFFER_LISTENER: DataOfferListener = DataOfferListener {
-    offer: data_offer_mime,
-};
-pub(super) static DATA_SOURCE_LISTENER: DataSourceListener = DataSourceListener {
-    target: data_source_target,
-    send: data_source_send,
-    cancelled: data_source_cancelled,
-};
-
-#[cfg(test)]
-mod tests {
-    use super::{
-        FractionalProxyTransition, SurfaceScale, fractional_proxy_transition, select_surface_scale,
-    };
-
-    #[test]
-    fn physical_size_rounds_fractional_buffers_up() {
-        let scale = SurfaceScale::Fractional(150);
-
-        assert_eq!(scale.physical_size(1), Some(2));
-        assert_eq!(scale.physical_size(640), Some(800));
-        assert_eq!(scale.physical_size(641), Some(802));
-    }
-
-    #[test]
-    fn scale_selection_uses_fractional_only_with_active_proxies() {
-        assert_eq!(
-            select_surface_scale(2, true, 180),
-            SurfaceScale::Fractional(180)
-        );
-        assert_eq!(
-            select_surface_scale(2, false, 180),
-            SurfaceScale::Integer(2)
-        );
-    }
-
-    #[test]
-    fn fractional_proxy_transitions_cover_availability_churn() {
-        assert_eq!(
-            fractional_proxy_transition(true, false, false),
-            FractionalProxyTransition::Create
-        );
-        assert_eq!(
-            fractional_proxy_transition(true, true, true),
-            FractionalProxyTransition::Keep
-        );
-        assert_eq!(
-            fractional_proxy_transition(false, true, true),
-            FractionalProxyTransition::Destroy
-        );
-        assert_eq!(
-            fractional_proxy_transition(true, true, false),
-            FractionalProxyTransition::Destroy
-        );
     }
 }
