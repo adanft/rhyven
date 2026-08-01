@@ -211,7 +211,6 @@ impl App {
             layer_shell_version: 0,
             layer: ptr::null_mut(),
             surface: ptr::null_mut(),
-            seat: ptr::null_mut(),
             viewporter: ptr::null_mut(),
             viewporter_name: None,
             fractional_scale_manager: ptr::null_mut(),
@@ -220,6 +219,7 @@ impl App {
             fractional_scale: ptr::null_mut(),
             preferred_fractional_scale: 120,
             surface_scale: wayland::SurfaceScale::Integer(1),
+            seat: ptr::null_mut(),
             seat_name: None,
             pointer: ptr::null_mut(),
             pointer_enter_serial: None,
@@ -307,9 +307,9 @@ impl Drop for App {
             proxy_destroy(self.seat.cast());
             proxy_destroy(self.cursor_shape_device.cast());
             proxy_destroy(self.cursor_shape_manager.cast());
+            proxy_destroy(self.data_device_manager.cast());
             proxy_destroy(self.fractional_scale_manager.cast());
             proxy_destroy(self.viewporter.cast());
-            proxy_destroy(self.data_device_manager.cast());
             proxy_destroy(self.layer_shell.cast());
             proxy_destroy(self.compositor.cast());
             proxy_destroy(self.registry.cast());
