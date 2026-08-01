@@ -686,7 +686,10 @@ unsafe extern "C" fn registry_global(
                 &raw const wl_output_interface,
             )
             .cast();
-            if output.is_null() || add_listener(output.cast(), &OUTPUT_LISTENER, data).is_err() {
+            if output.is_null() {
+                app.fail("unable to register the wl_output listener");
+            } else if add_listener(output.cast(), &OUTPUT_LISTENER, data).is_err() {
+                proxy_destroy(output.cast());
                 app.fail("unable to register the wl_output listener");
             } else {
                 app.outputs.push(Output {
@@ -838,12 +841,11 @@ unsafe extern "C" fn seat_capabilities(data: *mut c_void, seat: *mut wl_seat, ca
             } else {
                 app.ensure_seat_features(data);
             }
-        } else if capabilities & WL_SEAT_CAPABILITY_POINTER == 0 {
+        } else if capabilities & WL_SEAT_CAPABILITY_POINTER == 0 && !app.pointer.is_null() {
             proxy_destroy(app.cursor_shape_device.cast());
             app.cursor_shape_device = ptr::null_mut();
-            app.pointer_enter_serial = None;
-            if matches!(app.selection_serial, Some(SelectionSerial::Pointer(_))) {
-                app.selection_serial = None;
+            if app.clear_pointer_interaction() {
+                app.mark_dirty();
             }
             proxy_destroy(app.pointer.cast());
             app.pointer = ptr::null_mut();
@@ -939,16 +941,10 @@ pub(super) unsafe extern "C" fn pointer_leave(
     _: u32,
     _: *mut wl_surface,
 ) {
-    if let Some(app) = unsafe { app_from_data(data) } {
-        app.pointer_drag.end();
-        app.pointer_enter_serial = None;
-        app.previous_pointer_click = None;
-        if app.hovered_app.take().is_some() {
-            app.mark_dirty();
-        }
-        if matches!(app.selection_serial, Some(SelectionSerial::Pointer(_))) {
-            app.selection_serial = None;
-        }
+    if let Some(app) = unsafe { app_from_data(data) }
+        && app.clear_pointer_interaction()
+    {
+        app.mark_dirty();
     }
 }
 unsafe extern "C" fn pointer_motion(data: *mut c_void, _: *mut wl_pointer, _: u32, x: i32, y: i32) {

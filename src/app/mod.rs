@@ -167,9 +167,12 @@ impl App {
             app.icon_worker = Some(IconWorker::new()?);
 
             app.surface = compositor_create_surface(app.compositor);
+            if app.surface.is_null() {
+                return Err("unable to create the layer-shell surface".into());
+            }
             app.layer =
                 layer_shell_get_surface(app.layer_shell, app.surface, app.layer_shell_version);
-            if app.surface.is_null() || app.layer.is_null() {
+            if app.layer.is_null() {
                 return Err("unable to create the layer-shell surface".into());
             }
             add_listener(
@@ -289,6 +292,16 @@ impl App {
 
     fn now(&self) -> Duration {
         self.clock_started.elapsed()
+    }
+
+    fn clear_pointer_interaction(&mut self) -> bool {
+        self.pointer_drag.end();
+        self.pointer_enter_serial = None;
+        self.previous_pointer_click = None;
+        if matches!(self.selection_serial, Some(SelectionSerial::Pointer(_))) {
+            self.selection_serial = None;
+        }
+        self.hovered_app.take().is_some()
     }
 }
 
@@ -738,6 +751,39 @@ mod tests {
         drag.begin();
         drag.end(); // wl_pointer.button release
         assert_eq!(drag.motion_boundary(Some(6)), None);
+    }
+
+    #[test]
+    fn pointer_interaction_cleanup_ends_drag_and_revokes_pointer_authority() {
+        let mut app = App::new();
+        app.pointer_drag.begin();
+        app.pointer_enter_serial = Some(77);
+        app.previous_pointer_click = Some(PointerClick {
+            time_millis: 100,
+            x: 20,
+            y: 30,
+            count: 2,
+        });
+        app.hovered_app = Some(3);
+        app.selection_serial = Some(SelectionSerial::Pointer(42));
+
+        assert!(app.clear_pointer_interaction());
+
+        assert_eq!(app.pointer_drag.motion_boundary(Some(6)), None);
+        assert_eq!(app.pointer_enter_serial, None);
+        assert!(app.previous_pointer_click.is_none());
+        assert_eq!(app.hovered_app, None);
+        assert_eq!(app.selection_serial, None);
+    }
+
+    #[test]
+    fn pointer_interaction_cleanup_preserves_keyboard_selection_authority() {
+        let mut app = App::new();
+        app.selection_serial = Some(SelectionSerial::Keyboard(42));
+
+        assert!(!app.clear_pointer_interaction());
+
+        assert_eq!(app.selection_serial, Some(SelectionSerial::Keyboard(42)));
     }
 
     #[test]
