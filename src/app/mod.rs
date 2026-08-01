@@ -65,6 +65,14 @@ pub struct App {
     layer_shell_version: u32,
     layer: *mut zwlr_layer_surface_v1,
     surface: *mut wl_surface,
+    viewporter: *mut wp_viewporter,
+    viewporter_name: Option<u32>,
+    fractional_scale_manager: *mut wp_fractional_scale_manager_v1,
+    fractional_scale_manager_name: Option<u32>,
+    viewport: *mut wp_viewport,
+    fractional_scale: *mut wp_fractional_scale_v1,
+    preferred_fractional_scale: u32,
+    surface_scale: wayland::SurfaceScale,
     seat: *mut wl_seat,
     seat_name: Option<u32>,
     pointer: *mut wl_pointer,
@@ -94,7 +102,6 @@ pub struct App {
     next_icon_theme_check: Duration,
     outputs: Vec<Output>,
     entered_outputs: Vec<u32>,
-    buffer_scale: i32,
     frame_callback: *mut wl_callback,
     frame_ready: bool,
     dirty: bool,
@@ -181,6 +188,8 @@ impl App {
                 &LAYER_LISTENER,
                 (&mut app as *mut Self).cast(),
             )?;
+            let app_data = (&mut app as *mut Self).cast();
+            app.sync_fractional_surface(app_data);
             app.apply_buffer_scale();
             surface_commit(app.surface);
             app.event_loop();
@@ -202,6 +211,14 @@ impl App {
             layer: ptr::null_mut(),
             surface: ptr::null_mut(),
             seat: ptr::null_mut(),
+            viewporter: ptr::null_mut(),
+            viewporter_name: None,
+            fractional_scale_manager: ptr::null_mut(),
+            fractional_scale_manager_name: None,
+            viewport: ptr::null_mut(),
+            fractional_scale: ptr::null_mut(),
+            preferred_fractional_scale: 120,
+            surface_scale: wayland::SurfaceScale::Integer(1),
             seat_name: None,
             pointer: ptr::null_mut(),
             pointer_enter_serial: None,
@@ -230,7 +247,6 @@ impl App {
             next_icon_theme_check: ICON_THEME_POLL_INTERVAL,
             outputs: Vec::new(),
             entered_outputs: Vec::new(),
-            buffer_scale: 1,
             frame_callback: ptr::null_mut(),
             frame_ready: true,
             dirty: false,
@@ -289,6 +305,8 @@ impl Drop for App {
             proxy_destroy(self.seat.cast());
             proxy_destroy(self.cursor_shape_device.cast());
             proxy_destroy(self.cursor_shape_manager.cast());
+            proxy_destroy(self.fractional_scale_manager.cast());
+            proxy_destroy(self.viewporter.cast());
             proxy_destroy(self.data_device_manager.cast());
             proxy_destroy(self.layer_shell.cast());
             proxy_destroy(self.compositor.cast());
@@ -505,7 +523,7 @@ mod tests {
     }
 
     #[test]
-    fn output_global_removal_discards_membership_and_recomputes_scale() {
+    fn output_global_removal_discards_membership_and_recomputes_integer_scale() {
         let mut app = App::new();
         app.outputs = vec![
             Output {
@@ -520,14 +538,12 @@ mod tests {
             },
         ];
         app.entered_outputs = vec![10, 11];
-        app.buffer_scale = 3;
 
         assert!(app.remove_output(11).is_some());
-        assert!(app.update_buffer_scale());
 
         assert_eq!(app.outputs.len(), 1);
         assert_eq!(app.entered_outputs, vec![10]);
-        assert_eq!(app.buffer_scale, 2);
+        assert_eq!(app.preferred_scale(), 2);
         assert!(!app.dirty);
     }
 

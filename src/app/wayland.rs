@@ -10,6 +10,77 @@ pub(super) const WL_POINTER_BUTTON_STATE_RELEASED: u32 = 0;
 pub(super) const WL_POINTER_BUTTON_STATE_PRESSED: u32 = 1;
 pub(super) const WL_KEYBOARD_KEY_STATE_PRESSED: u32 = 1;
 pub(super) const WL_POINTER_AXIS_VERTICAL_SCROLL: u32 = 0;
+const FRACTIONAL_SCALE_DENOMINATOR: u64 = 120;
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(super) enum SurfaceScale {
+    Integer(i32),
+    Fractional(u32),
+}
+
+impl SurfaceScale {
+    pub(super) fn factor(self) -> f32 {
+        match self {
+            Self::Integer(scale) => scale.max(1) as f32,
+            Self::Fractional(numerator) => {
+                numerator.max(1) as f32 / FRACTIONAL_SCALE_DENOMINATOR as f32
+            }
+        }
+    }
+
+    pub(super) fn buffer_scale(self) -> i32 {
+        match self {
+            Self::Integer(scale) => scale.max(1),
+            Self::Fractional(_) => 1,
+        }
+    }
+
+    pub(super) fn physical_size(self, logical_size: i32) -> Option<i32> {
+        let logical_size = u64::try_from(logical_size).ok()?;
+        let numerator = match self {
+            Self::Integer(scale) => u64::try_from(scale.max(1))
+                .ok()?
+                .checked_mul(FRACTIONAL_SCALE_DENOMINATOR)?,
+            Self::Fractional(numerator) => u64::from(numerator.max(1)),
+        };
+        let physical_size = logical_size
+            .checked_mul(numerator)?
+            .checked_add(FRACTIONAL_SCALE_DENOMINATOR - 1)?
+            / FRACTIONAL_SCALE_DENOMINATOR;
+        i32::try_from(physical_size).ok()
+    }
+}
+
+pub(super) fn select_surface_scale(
+    integer_scale: i32,
+    fractional_active: bool,
+    preferred_fractional_scale: u32,
+) -> SurfaceScale {
+    if fractional_active {
+        SurfaceScale::Fractional(preferred_fractional_scale.max(1))
+    } else {
+        SurfaceScale::Integer(integer_scale.max(1))
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(super) enum FractionalProxyTransition {
+    Keep,
+    Create,
+    Destroy,
+}
+
+pub(super) fn fractional_proxy_transition(
+    globals_available: bool,
+    has_viewport: bool,
+    has_fractional_scale: bool,
+) -> FractionalProxyTransition {
+    match (globals_available, has_viewport, has_fractional_scale) {
+        (true, false, false) => FractionalProxyTransition::Create,
+        (true, true, true) | (false, false, false) => FractionalProxyTransition::Keep,
+        _ => FractionalProxyTransition::Destroy,
+    }
+}
 
 pub(super) struct Output {
     pub(super) name: u32,
@@ -49,11 +120,84 @@ impl App {
         self.renderer.take();
         self.input_timing.focus_lost();
         unsafe { proxy_destroy(self.frame_callback.cast()) };
+        unsafe { self.destroy_fractional_surface() };
         unsafe { proxy_destroy(self.layer.cast()) };
         unsafe { proxy_destroy(self.surface.cast()) };
         self.frame_callback = ptr::null_mut();
         self.layer = ptr::null_mut();
         self.surface = ptr::null_mut();
+    }
+}
+
+impl App {
+    pub(super) unsafe fn destroy_fractional_surface(&mut self) {
+        // SAFETY: These are local objects. Avoid requests because either global may be gone.
+        unsafe { proxy_destroy(self.fractional_scale.cast()) };
+        unsafe { proxy_destroy(self.viewport.cast()) };
+        self.fractional_scale = ptr::null_mut();
+        self.viewport = ptr::null_mut();
+    }
+
+    pub(super) unsafe fn remove_fractional_surface_after_viewporter_removal(&mut self) {
+        if !self.fractional_scale.is_null() {
+            // SAFETY: The fractional-scale manager remains live while only viewporter is removed.
+            unsafe { fractional_scale_destroy(self.fractional_scale) };
+        }
+        unsafe { self.destroy_fractional_surface() };
+    }
+
+    pub(super) unsafe fn remove_fractional_surface_after_manager_removal(&mut self) {
+        if !self.viewport.is_null() {
+            // SAFETY: The viewporter global remains live while only the fractional manager is removed.
+            unsafe { viewport_destroy(self.viewport) };
+        }
+        unsafe { self.destroy_fractional_surface() };
+    }
+
+    pub(super) fn fractional_globals_available(&self) -> bool {
+        !self.viewporter.is_null() && !self.fractional_scale_manager.is_null()
+    }
+
+    pub(super) fn fractional_surface_active(&self) -> bool {
+        !self.viewport.is_null() && !self.fractional_scale.is_null()
+    }
+
+    pub(super) unsafe fn sync_fractional_surface(&mut self, data: *mut c_void) {
+        if self.surface.is_null() {
+            return;
+        }
+        match fractional_proxy_transition(
+            self.fractional_globals_available(),
+            !self.viewport.is_null(),
+            !self.fractional_scale.is_null(),
+        ) {
+            FractionalProxyTransition::Keep => {}
+            FractionalProxyTransition::Destroy => unsafe { self.destroy_fractional_surface() },
+            FractionalProxyTransition::Create => {
+                let viewport = unsafe { viewporter_get_viewport(self.viewporter, self.surface) };
+                let fractional_scale = unsafe {
+                    fractional_scale_manager_get_fractional_scale(
+                        self.fractional_scale_manager,
+                        self.surface,
+                    )
+                };
+                if viewport.is_null()
+                    || fractional_scale.is_null()
+                    || unsafe {
+                        add_listener(fractional_scale.cast(), &FRACTIONAL_SCALE_LISTENER, data)
+                    }
+                    .is_err()
+                {
+                    // Optional protocol setup failed; leave the integer path untouched.
+                    unsafe { proxy_destroy(fractional_scale.cast()) };
+                    unsafe { proxy_destroy(viewport.cast()) };
+                    return;
+                }
+                self.viewport = viewport;
+                self.fractional_scale = fractional_scale;
+                self.preferred_fractional_scale = FRACTIONAL_SCALE_DENOMINATOR as u32;
+            }
+        }
     }
 }
 
@@ -78,25 +222,27 @@ impl App {
 
 impl App {
     pub(super) unsafe fn apply_buffer_scale(&mut self) {
-        if !self.update_buffer_scale() {
-            return;
-        }
+        let scale = select_surface_scale(
+            self.preferred_scale(),
+            self.fractional_surface_active(),
+            self.preferred_fractional_scale,
+        );
+        let changed = self.surface_scale != scale;
+        self.surface_scale = scale;
         if !self.surface.is_null() {
-            // SAFETY: startup requires wl_compositor v3 and scale is guaranteed positive.
-            unsafe { surface_set_buffer_scale(self.surface, self.buffer_scale) };
+            // SAFETY: startup requires wl_compositor v3 and the selected scale is positive.
+            unsafe { surface_set_buffer_scale(self.surface, scale.buffer_scale()) };
+            if let SurfaceScale::Fractional(_) = scale
+                && self.width > 0
+                && self.height > 0
+                && !self.viewport.is_null()
+            {
+                // SAFETY: The viewport is active for this live surface and preserves configured logical size.
+                unsafe { viewport_set_destination(self.viewport, self.width, self.height) };
+            }
         }
-        self.mark_dirty();
-    }
-}
-
-impl App {
-    pub(super) fn update_buffer_scale(&mut self) -> bool {
-        let scale = self.preferred_scale();
-        if scale != self.buffer_scale {
-            self.buffer_scale = scale;
-            true
-        } else {
-            false
+        if changed {
+            self.mark_dirty();
         }
     }
 }
@@ -149,6 +295,7 @@ impl App {
             self.fail(error);
             return;
         }
+        unsafe { self.apply_buffer_scale() };
         self.try_render();
     }
 }
@@ -485,6 +632,32 @@ unsafe extern "C" fn registry_global(
             .cast();
             app.data_device_manager_name = Some(name);
             app.ensure_seat_features(data);
+        } else if interface == b"wp_viewporter" && app.viewporter.is_null() {
+            app.viewporter = registry_bind(
+                registry,
+                name,
+                c"wp_viewporter".as_ptr(),
+                version.min(1),
+                &raw const WP_VIEWPORTER_INTERFACE,
+            )
+            .cast();
+            if !app.viewporter.is_null() {
+                app.viewporter_name = Some(name);
+            }
+        } else if interface == b"wp_fractional_scale_manager_v1"
+            && app.fractional_scale_manager.is_null()
+        {
+            app.fractional_scale_manager = registry_bind(
+                registry,
+                name,
+                c"wp_fractional_scale_manager_v1".as_ptr(),
+                version.min(1),
+                &raw const WP_FRACTIONAL_SCALE_MANAGER_V1_INTERFACE,
+            )
+            .cast();
+            if !app.fractional_scale_manager.is_null() {
+                app.fractional_scale_manager_name = Some(name);
+            }
         } else if interface == b"wl_output" {
             let output: *mut wl_output = registry_bind(
                 registry,
@@ -503,6 +676,12 @@ unsafe extern "C" fn registry_global(
                     scale: 1,
                 });
             }
+        }
+        if (interface == b"wp_viewporter" || interface == b"wp_fractional_scale_manager_v1")
+            && !app.surface.is_null()
+        {
+            app.sync_fractional_surface(data);
+            app.apply_buffer_scale();
         }
     }
 }
@@ -540,6 +719,18 @@ unsafe extern "C" fn registry_remove(data: *mut c_void, _: *mut wl_registry, nam
             proxy_destroy(app.data_device_manager.cast());
             app.data_device_manager = ptr::null_mut();
             app.data_device_manager_name = None;
+        } else if app.viewporter_name == Some(name) {
+            app.remove_fractional_surface_after_viewporter_removal();
+            proxy_destroy(app.viewporter.cast());
+            app.viewporter = ptr::null_mut();
+            app.viewporter_name = None;
+            app.apply_buffer_scale();
+        } else if app.fractional_scale_manager_name == Some(name) {
+            app.remove_fractional_surface_after_manager_removal();
+            proxy_destroy(app.fractional_scale_manager.cast());
+            app.fractional_scale_manager = ptr::null_mut();
+            app.fractional_scale_manager_name = None;
+            app.apply_buffer_scale();
         } else if let Some(output) = app.remove_output(name) {
             proxy_destroy(output.cast());
             app.apply_buffer_scale();
@@ -562,6 +753,20 @@ unsafe extern "C" fn layer_closed(data: *mut c_void, _: *mut zwlr_layer_surface_
     if let Some(app) = unsafe { app_from_data(data) } {
         app.input_timing.focus_lost();
         app.running = false;
+    }
+}
+
+unsafe extern "C" fn fractional_scale_preferred_scale(
+    data: *mut c_void,
+    scale_object: *mut wp_fractional_scale_v1,
+    scale: u32,
+) {
+    let Some(app) = (unsafe { app_from_data(data) }) else {
+        return;
+    };
+    if scale_object == app.fractional_scale {
+        app.preferred_fractional_scale = scale.max(1);
+        unsafe { app.apply_buffer_scale() };
     }
 }
 
@@ -1070,6 +1275,9 @@ static OUTPUT_LISTENER: OutputListener = OutputListener {
     name: output_name,
     description: output_description,
 };
+static FRACTIONAL_SCALE_LISTENER: FractionalScaleListener = FractionalScaleListener {
+    preferred_scale: fractional_scale_preferred_scale,
+};
 static POINTER_LISTENER: PointerListener = PointerListener {
     enter: pointer_enter,
     leave: pointer_leave,
@@ -1105,3 +1313,51 @@ pub(super) static DATA_SOURCE_LISTENER: DataSourceListener = DataSourceListener 
     send: data_source_send,
     cancelled: data_source_cancelled,
 };
+
+#[cfg(test)]
+mod tests {
+    use super::{
+        FractionalProxyTransition, SurfaceScale, fractional_proxy_transition, select_surface_scale,
+    };
+
+    #[test]
+    fn physical_size_rounds_fractional_buffers_up() {
+        let scale = SurfaceScale::Fractional(150);
+
+        assert_eq!(scale.physical_size(1), Some(2));
+        assert_eq!(scale.physical_size(640), Some(800));
+        assert_eq!(scale.physical_size(641), Some(802));
+    }
+
+    #[test]
+    fn scale_selection_uses_fractional_only_with_active_proxies() {
+        assert_eq!(
+            select_surface_scale(2, true, 180),
+            SurfaceScale::Fractional(180)
+        );
+        assert_eq!(
+            select_surface_scale(2, false, 180),
+            SurfaceScale::Integer(2)
+        );
+    }
+
+    #[test]
+    fn fractional_proxy_transitions_cover_availability_churn() {
+        assert_eq!(
+            fractional_proxy_transition(true, false, false),
+            FractionalProxyTransition::Create
+        );
+        assert_eq!(
+            fractional_proxy_transition(true, true, true),
+            FractionalProxyTransition::Keep
+        );
+        assert_eq!(
+            fractional_proxy_transition(false, true, true),
+            FractionalProxyTransition::Destroy
+        );
+        assert_eq!(
+            fractional_proxy_transition(true, true, false),
+            FractionalProxyTransition::Destroy
+        );
+    }
+}

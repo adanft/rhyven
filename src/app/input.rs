@@ -98,7 +98,7 @@ pub(super) fn pointer_text_boundary_for(
 
 impl App {
     pub(super) fn pointer_text_boundary(&mut self) -> Option<usize> {
-        let scale = self.buffer_scale as f32;
+        let scale = self.surface_scale.factor();
         let input = self.panel.search_input(self.width, self.height);
         let text_size = theme::INPUT_TEXT_SIZE * scale;
         let pixel_size = text_size.round().max(1.0) as u32;

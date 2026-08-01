@@ -90,12 +90,12 @@ impl App {
             }
         }
 
-        let Some(physical_width) = self.width.checked_mul(self.buffer_scale) else {
-            self.fail("buffer width overflows while applying the output scale");
+        let Some(physical_width) = self.surface_scale.physical_size(self.width) else {
+            self.fail("buffer width overflows while applying the surface scale");
             return;
         };
-        let Some(physical_height) = self.height.checked_mul(self.buffer_scale) else {
-            self.fail("buffer height overflows while applying the output scale");
+        let Some(physical_height) = self.surface_scale.physical_size(self.height) else {
+            self.fail("buffer height overflows while applying the surface scale");
             return;
         };
 
@@ -137,21 +137,16 @@ impl App {
                 )
             })
             .collect();
-        let mut physical_shapes = vec![
-            logical_panel.scaled(self.buffer_scale as f32),
-            logical_search_input
-                .rounded_rect()
-                .scaled(self.buffer_scale as f32),
-        ];
+        let scale = self.surface_scale.factor();
+        let physical_search_input = logical_search_input.rounded_rect().scaled(scale);
+        let mut physical_shapes = vec![logical_panel.scaled(scale), physical_search_input];
         physical_shapes.extend(
             rendered_apps
                 .iter()
-                .map(|(_, _, _, _, tile)| tile.scaled(self.buffer_scale as f32)),
+                .map(|(_, _, _, _, tile)| tile.scaled(scale)),
         );
-        let buffer_scale = self.buffer_scale;
-        let scale = buffer_scale as f32;
         let physical_icon_size = theme::APP_CARD_ICON_SIZE * scale;
-        let icon_dimension = physical_icon_size.round() as u32;
+        let icon_dimension = physical_icon_size.ceil().max(1.0) as u32;
         let visible_range = logical_grid.visible_range(apps.len());
         let mut visible_icon_sources = HashSet::new();
         let mut icon_request_sources = Vec::new();

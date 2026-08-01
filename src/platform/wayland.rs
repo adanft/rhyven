@@ -1,5 +1,6 @@
 //! Minimal, generated-code-free bindings for the Wayland objects used by Wayface.
-//! Protocol opcodes come from wayland.xml and wlr-layer-shell-unstable-v1.xml.
+//! Protocol opcodes come from wayland.xml, wlr-layer-shell-unstable-v1.xml,
+//! fractional-scale-v1.xml, and viewporter.xml.
 
 use std::ffi::{c_char, c_void};
 use std::ptr;
@@ -66,6 +67,22 @@ pub struct wp_cursor_shape_manager_v1 {
 }
 #[repr(C)]
 pub struct wp_cursor_shape_device_v1 {
+    _private: [u8; 0],
+}
+#[repr(C)]
+pub struct wp_viewporter {
+    _private: [u8; 0],
+}
+#[repr(C)]
+pub struct wp_viewport {
+    _private: [u8; 0],
+}
+#[repr(C)]
+pub struct wp_fractional_scale_manager_v1 {
+    _private: [u8; 0],
+}
+#[repr(C)]
+pub struct wp_fractional_scale_v1 {
     _private: [u8; 0],
 }
 #[repr(C)]
@@ -213,6 +230,53 @@ static WP_CURSOR_SHAPE_DEVICE_V1_INTERFACE: wl_interface = wl_interface {
     methods: CURSOR_SHAPE_DEVICE_METHODS.as_ptr(),
     event_count: 0,
     events: ptr::null(),
+};
+static WP_VIEWPORTER_METHODS: [wl_message; 2] = [
+    message(b"destroy\0", b"\0"),
+    message(b"get_viewport\0", b"no\0"),
+];
+static WP_VIEWPORT_METHODS: [wl_message; 3] = [
+    message(b"destroy\0", b"\0"),
+    message(b"set_source\0", b"ffff\0"),
+    message(b"set_destination\0", b"ii\0"),
+];
+pub static WP_VIEWPORTER_INTERFACE: wl_interface = wl_interface {
+    name: c"wp_viewporter".as_ptr(),
+    version: 1,
+    method_count: 2,
+    methods: WP_VIEWPORTER_METHODS.as_ptr(),
+    event_count: 0,
+    events: ptr::null(),
+};
+pub static WP_VIEWPORT_INTERFACE: wl_interface = wl_interface {
+    name: c"wp_viewport".as_ptr(),
+    version: 1,
+    method_count: 3,
+    methods: WP_VIEWPORT_METHODS.as_ptr(),
+    event_count: 0,
+    events: ptr::null(),
+};
+static WP_FRACTIONAL_SCALE_MANAGER_V1_METHODS: [wl_message; 2] = [
+    message(b"destroy\0", b"\0"),
+    message(b"get_fractional_scale\0", b"no\0"),
+];
+static WP_FRACTIONAL_SCALE_V1_METHODS: [wl_message; 1] = [message(b"destroy\0", b"\0")];
+static WP_FRACTIONAL_SCALE_V1_EVENTS: [wl_message; 1] = [message(b"preferred_scale\0", b"u\0")];
+pub static WP_FRACTIONAL_SCALE_MANAGER_V1_INTERFACE: wl_interface = wl_interface {
+    name: c"wp_fractional_scale_manager_v1".as_ptr(),
+    version: 1,
+    method_count: 2,
+    methods: WP_FRACTIONAL_SCALE_MANAGER_V1_METHODS.as_ptr(),
+    event_count: 0,
+    events: ptr::null(),
+};
+pub static WP_FRACTIONAL_SCALE_V1_INTERFACE: wl_interface = wl_interface {
+    name: c"wp_fractional_scale_v1".as_ptr(),
+    version: 1,
+    method_count: 1,
+    methods: WP_FRACTIONAL_SCALE_V1_METHODS.as_ptr(),
+    event_count: 1,
+    events: WP_FRACTIONAL_SCALE_V1_EVENTS.as_ptr(),
 };
 
 unsafe fn marshal(
@@ -403,6 +467,83 @@ pub unsafe fn surface_set_buffer_scale(surface: *mut wl_surface, scale: i32) {
             3,
             &mut [wl_argument { i: scale }],
         );
+    }
+}
+/// Creates the viewport extension for a live surface.
+///
+/// # Safety
+/// `viewporter` and `surface` must be live proxies owned by this client.
+pub unsafe fn viewporter_get_viewport(
+    viewporter: *mut wp_viewporter,
+    surface: *mut wl_surface,
+) -> *mut wp_viewport {
+    unsafe {
+        marshal(
+            viewporter.cast(),
+            1,
+            &raw const WP_VIEWPORT_INTERFACE,
+            1,
+            &mut [
+                wl_argument { o: ptr::null_mut() },
+                wl_argument { o: surface.cast() },
+            ],
+        )
+        .cast()
+    }
+}
+/// Sets the logical destination size for a live viewport.
+///
+/// # Safety
+/// `viewport` must be live and both dimensions must be positive.
+pub unsafe fn viewport_set_destination(viewport: *mut wp_viewport, width: i32, height: i32) {
+    unsafe {
+        marshal(
+            viewport.cast(),
+            2,
+            ptr::null(),
+            1,
+            &mut [wl_argument { i: width }, wl_argument { i: height }],
+        );
+    }
+}
+/// Removes a viewport while its global remains live.
+///
+/// # Safety
+/// `viewport` must be live and its `wp_viewporter` global must not have been removed.
+pub unsafe fn viewport_destroy(viewport: *mut wp_viewport) {
+    unsafe {
+        marshal(viewport.cast(), 0, ptr::null(), 1, &mut []);
+    }
+}
+/// Creates fractional-scale state for a live surface.
+///
+/// # Safety
+/// `manager` and `surface` must be live proxies owned by this client.
+pub unsafe fn fractional_scale_manager_get_fractional_scale(
+    manager: *mut wp_fractional_scale_manager_v1,
+    surface: *mut wl_surface,
+) -> *mut wp_fractional_scale_v1 {
+    unsafe {
+        marshal(
+            manager.cast(),
+            1,
+            &raw const WP_FRACTIONAL_SCALE_V1_INTERFACE,
+            1,
+            &mut [
+                wl_argument { o: ptr::null_mut() },
+                wl_argument { o: surface.cast() },
+            ],
+        )
+        .cast()
+    }
+}
+/// Removes fractional-scale state while its manager global remains live.
+///
+/// # Safety
+/// `scale` must be live and its manager global must not have been removed.
+pub unsafe fn fractional_scale_destroy(scale: *mut wp_fractional_scale_v1) {
+    unsafe {
+        marshal(scale.cast(), 0, ptr::null(), 1, &mut []);
     }
 }
 pub unsafe fn seat_get_pointer(seat: *mut wl_seat) -> *mut wl_pointer {
@@ -601,6 +742,10 @@ pub struct OutputListener {
 #[repr(C)]
 pub struct CallbackListener {
     pub done: unsafe extern "C" fn(*mut c_void, *mut wl_callback, u32),
+}
+#[repr(C)]
+pub struct FractionalScaleListener {
+    pub preferred_scale: unsafe extern "C" fn(*mut c_void, *mut wp_fractional_scale_v1, u32),
 }
 #[repr(C)]
 pub struct DataDeviceListener {
