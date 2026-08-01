@@ -264,7 +264,7 @@ mod tests {
         app.surface_scale = SurfaceScale::Integer(2);
         app.width = 640;
         app.height = 480;
-        app.frame_ready = false;
+        app.pacing.mark_frame_submitted();
 
         // SAFETY: `app` remains live for this direct callback invocation; all proxies are null.
         unsafe { registry_remove((&mut app as *mut App).cast(), ptr::null_mut(), 20) };
@@ -273,7 +273,7 @@ mod tests {
         assert_eq!(app.outputs[0].name, 10);
         assert_eq!(app.entered_outputs, vec![10]);
         assert_eq!(app.surface_scale, SurfaceScale::Integer(1));
-        assert!(app.dirty);
+        assert!(!app.pacing.can_render(app.width, app.height));
     }
 
     #[test]

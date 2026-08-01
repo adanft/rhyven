@@ -2,6 +2,9 @@
 
 use super::*;
 use crate::platform::wayland::{wl_output, wl_surface};
+use crate::runtime::surface_scale::{
+    FRACTIONAL_SCALE_DENOMINATOR, SurfaceScale, select_surface_scale,
+};
 
 mod clipboard;
 mod input;
@@ -22,58 +25,6 @@ pub(super) const WL_POINTER_BUTTON_STATE_RELEASED: u32 = 0;
 pub(super) const WL_POINTER_BUTTON_STATE_PRESSED: u32 = 1;
 pub(super) const WL_KEYBOARD_KEY_STATE_PRESSED: u32 = 1;
 pub(super) const WL_POINTER_AXIS_VERTICAL_SCROLL: u32 = 0;
-const FRACTIONAL_SCALE_DENOMINATOR: u64 = 120;
-
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub(super) enum SurfaceScale {
-    Integer(i32),
-    Fractional(u32),
-}
-
-impl SurfaceScale {
-    pub(super) fn factor(self) -> f32 {
-        match self {
-            Self::Integer(scale) => scale.max(1) as f32,
-            Self::Fractional(numerator) => {
-                numerator.max(1) as f32 / FRACTIONAL_SCALE_DENOMINATOR as f32
-            }
-        }
-    }
-
-    pub(super) fn buffer_scale(self) -> i32 {
-        match self {
-            Self::Integer(scale) => scale.max(1),
-            Self::Fractional(_) => 1,
-        }
-    }
-
-    pub(super) fn physical_size(self, logical_size: i32) -> Option<i32> {
-        let logical_size = u64::try_from(logical_size).ok()?;
-        let numerator = match self {
-            Self::Integer(scale) => u64::try_from(scale.max(1))
-                .ok()?
-                .checked_mul(FRACTIONAL_SCALE_DENOMINATOR)?,
-            Self::Fractional(numerator) => u64::from(numerator.max(1)),
-        };
-        let physical_size = logical_size
-            .checked_mul(numerator)?
-            .checked_add(FRACTIONAL_SCALE_DENOMINATOR - 1)?
-            / FRACTIONAL_SCALE_DENOMINATOR;
-        i32::try_from(physical_size).ok()
-    }
-}
-
-pub(super) fn select_surface_scale(
-    integer_scale: i32,
-    fractional_active: bool,
-    preferred_fractional_scale: u32,
-) -> SurfaceScale {
-    if fractional_active {
-        SurfaceScale::Fractional(preferred_fractional_scale.max(1))
-    } else {
-        SurfaceScale::Integer(integer_scale.max(1))
-    }
-}
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(super) enum FractionalProxyTransition {
@@ -244,7 +195,7 @@ impl App {
         if !self.surface.is_null() {
             // SAFETY: startup requires wl_compositor v3 and the selected scale is positive.
             unsafe { surface_set_buffer_scale(self.surface, scale.buffer_scale()) };
-            if let SurfaceScale::Fractional(_) = scale
+            if matches!(scale, SurfaceScale::Fractional(_))
                 && self.width > 0
                 && self.height > 0
                 && !self.viewport.is_null()
@@ -284,7 +235,7 @@ impl App {
 
 impl App {
     pub(super) fn mark_dirty(&mut self) {
-        self.dirty = true;
+        self.pacing.mark_dirty();
         self.try_render();
     }
 }
@@ -300,7 +251,7 @@ impl App {
         }
         self.width = width;
         self.height = height;
-        self.dirty = true;
+        self.pacing.mark_dirty();
         Ok(())
     }
 }

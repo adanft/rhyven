@@ -105,8 +105,7 @@ fn editor_line_rect(
 
 impl App {
     pub(super) fn try_render(&mut self) {
-        if !self.running || !self.dirty || !self.frame_ready || self.width <= 0 || self.height <= 0
-        {
+        if !self.running || !self.pacing.can_render(self.width, self.height) {
             return;
         }
         if self.renderer.is_none() {
@@ -146,7 +145,7 @@ impl App {
             return;
         }
         self.frame_callback = callback;
-        self.frame_ready = false;
+        self.pacing.mark_frame_submitted();
         let logical_panel = self.panel.rounded_rect(self.width, self.height);
         let logical_search_input = self.panel.search_input(self.width, self.height);
         let logical_grid = self.app_grid();
@@ -379,7 +378,7 @@ impl App {
             self.fail(format!("wayface renderer: {error}"));
             return;
         }
-        self.dirty = false;
+        self.pacing.mark_render_succeeded();
     }
 }
 

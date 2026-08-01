@@ -30,6 +30,7 @@ use crate::platform::wayland::*;
 use crate::platform::xkb::{KeyAction, KeyInput, KeyRepeat, Keyboard};
 use crate::render::{RenderIcon, RenderScene, Renderer};
 use crate::runtime::input_timing::InputTiming;
+use crate::runtime::overlay::RenderPacing;
 use crate::shared::ui::{TextCursorMap, TextInput};
 use std::collections::{HashMap, HashSet};
 use std::ffi::{CStr, c_char, c_void};
@@ -73,7 +74,7 @@ struct App {
     viewport: *mut wp_viewport,
     fractional_scale: *mut wp_fractional_scale_v1,
     preferred_fractional_scale: u32,
-    surface_scale: wayland::SurfaceScale,
+    surface_scale: crate::runtime::surface_scale::SurfaceScale,
     seat: *mut wl_seat,
     seat_name: Option<u32>,
     pointer: *mut wl_pointer,
@@ -104,8 +105,7 @@ struct App {
     outputs: Vec<Output>,
     entered_outputs: Vec<u32>,
     frame_callback: *mut wl_callback,
-    frame_ready: bool,
-    dirty: bool,
+    pacing: RenderPacing,
     renderer: Option<Renderer>,
     panel: Panel,
     query: TextInput,
@@ -226,7 +226,7 @@ impl App {
             viewport: ptr::null_mut(),
             fractional_scale: ptr::null_mut(),
             preferred_fractional_scale: 120,
-            surface_scale: wayland::SurfaceScale::Integer(1),
+            surface_scale: crate::runtime::surface_scale::SurfaceScale::Integer(1),
             seat: ptr::null_mut(),
             seat_name: None,
             pointer: ptr::null_mut(),
@@ -257,8 +257,7 @@ impl App {
             outputs: Vec::new(),
             entered_outputs: Vec::new(),
             frame_callback: ptr::null_mut(),
-            frame_ready: true,
-            dirty: false,
+            pacing: RenderPacing::default(),
             renderer: None,
             panel: Panel::launcher(),
             query: TextInput::default(),
@@ -463,7 +462,7 @@ mod tests {
         assert_eq!(app.apply_configure(960, 540), Ok(()));
 
         assert_eq!((app.width, app.height), (960, 540));
-        assert!(app.dirty);
+        assert!(app.pacing.can_render(app.width, app.height));
     }
 
     #[test]
@@ -476,27 +475,27 @@ mod tests {
         );
 
         assert_eq!((app.width, app.height), (i32::MAX, i32::MAX));
-        assert!(app.dirty);
+        assert!(app.pacing.can_render(app.width, app.height));
     }
 
     #[test]
     fn configure_rejects_out_of_range_dimensions_without_mutating_size() {
         let mut app = App::new();
         assert_eq!(app.apply_configure(640, 480), Ok(()));
-        app.dirty = false;
+        app.pacing.mark_render_succeeded();
 
         assert_eq!(
             app.apply_configure(i32::MAX as u32 + 1, 480),
             Err("layer configure width exceeds the supported i32 range")
         );
         assert_eq!((app.width, app.height), (640, 480));
-        assert!(!app.dirty);
+        assert!(!app.pacing.can_render(app.width, app.height));
         assert_eq!(
             app.apply_configure(640, i32::MAX as u32 + 1),
             Err("layer configure height exceeds the supported i32 range")
         );
         assert_eq!((app.width, app.height), (640, 480));
-        assert!(!app.dirty);
+        assert!(!app.pacing.can_render(app.width, app.height));
     }
 
     #[test]
@@ -521,7 +520,7 @@ mod tests {
         assert_eq!(app.outputs.len(), 1);
         assert_eq!(app.entered_outputs, vec![10]);
         assert_eq!(app.preferred_scale(), 2);
-        assert!(!app.dirty);
+        assert!(!app.pacing.can_render(1, 1));
     }
 
     #[test]

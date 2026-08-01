@@ -76,37 +76,14 @@ unsafe extern "C" fn frame_done(data: *mut c_void, callback: *mut wl_callback, _
     unsafe { proxy_destroy(callback.cast()) };
     if app.frame_callback == callback {
         app.frame_callback = ptr::null_mut();
-        app.frame_ready = true;
+        app.pacing.accept_frame_completion();
         app.try_render();
     }
 }
 
 #[cfg(test)]
 mod tests {
-    use super::{
-        FractionalProxyTransition, SurfaceScale, fractional_proxy_transition, select_surface_scale,
-    };
-
-    #[test]
-    fn physical_size_rounds_fractional_buffers_up() {
-        let scale = SurfaceScale::Fractional(150);
-
-        assert_eq!(scale.physical_size(1), Some(2));
-        assert_eq!(scale.physical_size(640), Some(800));
-        assert_eq!(scale.physical_size(641), Some(802));
-    }
-
-    #[test]
-    fn scale_selection_uses_fractional_only_with_active_proxies() {
-        assert_eq!(
-            select_surface_scale(2, true, 180),
-            SurfaceScale::Fractional(180)
-        );
-        assert_eq!(
-            select_surface_scale(2, false, 180),
-            SurfaceScale::Integer(2)
-        );
-    }
+    use super::{FractionalProxyTransition, fractional_proxy_transition};
 
     #[test]
     fn fractional_proxy_transitions_cover_availability_churn() {

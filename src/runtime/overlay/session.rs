@@ -2,7 +2,8 @@ use crate::platform::timer::{POLLERR, POLLHUP, POLLIN, POLLNVAL, POLLOUT, PollFd
 use crate::platform::wayland::*;
 use crate::platform::xkb::Keyboard;
 use crate::render::{RenderScene, Renderer};
-use crate::runtime::overlay::wayland::{SurfaceScale, select_surface_scale};
+use crate::runtime::overlay::RenderPacing;
+use crate::runtime::surface_scale::{SurfaceScale, select_surface_scale};
 use crate::shared::ui::{RoundedRect, Text, TextStyle};
 use std::ffi::{CStr, c_char, c_void};
 use std::ptr;
@@ -83,8 +84,7 @@ pub(crate) struct OverlaySession<F> {
     pointer_x: i32,
     pointer_y: i32,
     frame_callback: *mut wl_callback,
-    frame_ready: bool,
-    dirty: bool,
+    pacing: RenderPacing,
     renderer: Option<Renderer>,
     timer: Option<TimerFd>,
     running: bool,
@@ -134,8 +134,7 @@ impl<F: OverlayFeature> OverlaySession<F> {
             pointer_x: -1,
             pointer_y: -1,
             frame_callback: ptr::null_mut(),
-            frame_ready: true,
-            dirty: false,
+            pacing: RenderPacing::default(),
             renderer: None,
             timer: None,
             running: true,
@@ -261,7 +260,7 @@ impl<F: OverlayFeature> OverlaySession<F> {
         match effect {
             OverlayEffect::None => {}
             OverlayEffect::Redraw => {
-                self.dirty = true;
+                self.pacing.mark_dirty();
                 self.try_render();
             }
             OverlayEffect::Dismiss => self.running = false,
@@ -347,13 +346,12 @@ impl<F: OverlayFeature> OverlaySession<F> {
         self.height = height;
         self.feature.resized(width, height);
         unsafe { self.apply_buffer_scale() };
-        self.dirty = true;
+        self.pacing.mark_dirty();
         self.try_render();
     }
 
     fn try_render(&mut self) {
-        if !self.running || !self.dirty || !self.frame_ready || self.width <= 0 || self.height <= 0
-        {
+        if !self.running || !self.pacing.can_render(self.width, self.height) {
             return;
         }
         if self.renderer.is_none() {
@@ -388,7 +386,7 @@ impl<F: OverlayFeature> OverlaySession<F> {
             return;
         }
         self.frame_callback = callback;
-        self.frame_ready = false;
+        self.pacing.mark_frame_submitted();
         let scale = self.surface_scale.factor();
         let scene = self.feature.scene(self.width, self.height);
         let shapes: Vec<_> = scene
@@ -431,7 +429,7 @@ impl<F: OverlayFeature> OverlaySession<F> {
                 },
             )
         } {
-            Ok(()) => self.dirty = false,
+            Ok(()) => self.pacing.mark_render_succeeded(),
             Err(error) => self.fail(format!("wayface renderer: {error}")),
         }
     }
@@ -455,11 +453,7 @@ impl<F: OverlayFeature> OverlaySession<F> {
         let changed = self.surface_scale != scale;
         self.surface_scale = scale;
         if !self.surface.is_null() {
-            let buffer_scale = match scale {
-                SurfaceScale::Integer(scale) => scale.max(1),
-                SurfaceScale::Fractional(_) => 1,
-            };
-            unsafe { surface_set_buffer_scale(self.surface, buffer_scale) };
+            unsafe { surface_set_buffer_scale(self.surface, scale.buffer_scale()) };
             if matches!(scale, SurfaceScale::Fractional(_))
                 && self.width > 0
                 && self.height > 0
@@ -469,7 +463,7 @@ impl<F: OverlayFeature> OverlaySession<F> {
             }
         }
         if changed {
-            self.dirty = true;
+            self.pacing.mark_dirty();
             self.try_render();
         }
     }
@@ -782,7 +776,7 @@ unsafe extern "C" fn frame_done<F: OverlayFeature>(
     unsafe { proxy_destroy(callback.cast()) };
     if app.frame_callback == callback {
         app.frame_callback = ptr::null_mut();
-        app.frame_ready = true;
+        app.pacing.accept_frame_completion();
         app.try_render();
     }
 }
@@ -1022,7 +1016,7 @@ mod tests {
     fn feature_effects_only_request_session_owned_lifecycle_changes() {
         let mut session = OverlaySession::new(Feature::default());
         session.apply_effect(OverlayEffect::Redraw);
-        assert!(session.dirty);
+        assert!(session.pacing.can_render(1, 1));
         assert!(session.running);
         session.apply_effect(OverlayEffect::Dismiss);
         assert!(!session.running);
