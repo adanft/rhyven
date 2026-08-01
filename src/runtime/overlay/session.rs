@@ -343,8 +343,21 @@ impl<F: OverlayFeature> OverlaySession<F> {
         }
         self.frame_callback = callback;
         self.pacing.mark_frame_submitted();
-        let scale = self.surface_scale.factor();
         let scene = self.feature.scene(self.width, self.height);
+        match self.render_scene(scene, physical_width, physical_height) {
+            Ok(()) => self.pacing.mark_render_succeeded(),
+            Err(error) => self.fail(format!("wayface renderer: {error}")),
+        }
+    }
+
+    /// Materializes a value-only feature scene at the session's active buffer scale.
+    fn render_scene(
+        &mut self,
+        scene: OverlayScene,
+        physical_width: i32,
+        physical_height: i32,
+    ) -> Result<(), String> {
+        let scale = self.surface_scale.factor();
         let shapes: Vec<_> = scene
             .shapes
             .iter()
@@ -363,12 +376,12 @@ impl<F: OverlayFeature> OverlaySession<F> {
                 )
             })
             .collect();
-        let Some(renderer) = self.renderer.as_mut() else {
-            self.fail("the renderer could not be initialized");
-            return;
-        };
+        let renderer = self
+            .renderer
+            .as_mut()
+            .ok_or("the renderer could not be initialized")?;
         // SAFETY: the renderer owns EGL state for this still-live Wayland surface.
-        match unsafe {
+        unsafe {
             renderer.render(
                 self.surface,
                 physical_width,
@@ -384,9 +397,6 @@ impl<F: OverlayFeature> OverlaySession<F> {
                     overlays: &[],
                 },
             )
-        } {
-            Ok(()) => self.pacing.mark_render_succeeded(),
-            Err(error) => self.fail(format!("wayface renderer: {error}")),
         }
     }
 

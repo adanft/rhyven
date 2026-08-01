@@ -3,16 +3,119 @@
 //! Scene construction stays value-oriented; renderer resources remain owned by
 //! `render.rs` and are only consumed at the frame boundary.
 
+use super::super::feature::LauncherView;
 use super::icons::{icon_bitmap_key, prioritized_icon_indices};
 use super::wayland::FRAME_LISTENER;
 use super::*;
 use crate::features::launcher::ui::theme;
+use crate::platform::apps::AppEntry;
 use crate::render::Renderer;
 use crate::shared::ui::{
     Color, CornerRadii, FontStack, IconGlyph, InputViewport, LineMetrics, Rect, RoundedRect, Text,
     TextAlignment, TextConstraint, TextCursorMap, TextOverflow, TextStyle,
 };
 use std::ops::Range;
+
+/// A launcher-owned icon lookup request without worker or renderer ownership.
+#[derive(Debug, Clone, PartialEq, Eq, Hash)]
+pub(super) struct IconRequestIntent {
+    desktop_entry: String,
+    icon_name: String,
+}
+
+#[derive(Debug, Clone)]
+pub(super) struct LauncherCard {
+    index: usize,
+    entry: AppEntry,
+    tile: RoundedRect,
+    icon: Option<IconRequestIntent>,
+}
+
+/// Immutable launcher visual intent in logical coordinates.
+///
+/// The session/render adapter supplies physical scale, icon pixels, shaping, and
+/// frame pacing. This plan intentionally contains no renderer or Wayland state.
+#[derive(Debug, Clone)]
+pub(super) struct LauncherRenderPlan {
+    pub(super) panel: RoundedRect,
+    pub(super) search_input: crate::features::launcher::ui::LauncherSearchField,
+    pub(super) grid: crate::features::launcher::ui::AppGrid,
+    pub(super) cards: Vec<LauncherCard>,
+    pub(super) icon_requests: Vec<IconRequestIntent>,
+    pub(super) query: String,
+    pub(super) cursor: usize,
+    pub(super) selection: Option<Range<usize>>,
+    pub(super) query_revision: u64,
+}
+
+fn physical_icon_dimension(scale: f32) -> u32 {
+    (theme::APP_CARD_ICON_SIZE * scale).ceil().max(1.0) as u32
+}
+
+fn editor_content(query: &str, caret_is_visible: bool) -> (&str, bool) {
+    (
+        if query.is_empty() {
+            "Search Apps"
+        } else {
+            query
+        },
+        caret_is_visible,
+    )
+}
+
+/// Derives all launcher-owned visual intent before the render boundary applies scale.
+pub(super) fn render_plan(view: LauncherView<'_>) -> LauncherRenderPlan {
+    let panel = crate::features::launcher::ui::Panel::launcher();
+    let logical_panel = panel.rounded_rect(view.width, view.height);
+    let search_input = panel.search_input(view.width, view.height);
+    let grid = view.app_grid();
+    let apps = view.visible_apps();
+    let cards = grid
+        .visible_range(apps.len())
+        .map(|index| {
+            let entry = apps[index].clone();
+            let icon = entry.icon.as_ref().map(|icon_name| IconRequestIntent {
+                desktop_entry: entry.id.clone(),
+                icon_name: icon_name.clone(),
+            });
+            LauncherCard {
+                index,
+                tile: grid.tile(
+                    index,
+                    index == view.selected_app,
+                    view.hovered_app == Some(index),
+                ),
+                entry,
+                icon,
+            }
+        })
+        .collect();
+    let mut icon_requests = Vec::new();
+    let mut requested = HashSet::new();
+    for index in prioritized_icon_indices(grid, apps.len()) {
+        let Some(icon_name) = apps[index].icon.as_ref() else {
+            continue;
+        };
+        let intent = IconRequestIntent {
+            desktop_entry: apps[index].id.clone(),
+            icon_name: icon_name.clone(),
+        };
+        if requested.insert(intent.clone()) {
+            icon_requests.push(intent);
+        }
+    }
+    LauncherRenderPlan {
+        panel: logical_panel,
+        search_input,
+        grid,
+        cards,
+        icon_requests,
+        query: view.query.text().to_owned(),
+        cursor: view.query.cursor(),
+        selection: view.query.selection(),
+        query_revision: view.query.revision(),
+    }
+}
 
 /// Builds editor selection and caret primitives from immutable editor values.
 pub(super) fn editor_overlays(
@@ -147,66 +250,24 @@ impl App {
         }
         self.frame_callback = callback;
         self.pacing.mark_frame_submitted();
-        let (
-            logical_panel,
-            logical_search_input,
-            logical_grid,
-            rendered_apps,
-            visible_icon_sources,
-            icon_request_sources,
-        ) = {
-            let view = self.launcher.view();
-            let panel = crate::features::launcher::ui::Panel::launcher();
-            let logical_panel = panel.rounded_rect(view.width, view.height);
-            let logical_search_input = panel.search_input(view.width, view.height);
-            let logical_grid = view.app_grid();
-            let apps = view.visible_apps();
-            let rendered_apps: Vec<_> = logical_grid
-                .visible_range(apps.len())
-                .map(|index| {
-                    (
-                        index,
-                        apps[index].clone(),
-                        logical_grid.tile(
-                            index,
-                            index == view.selected_app,
-                            view.hovered_app == Some(index),
-                        ),
-                    )
-                })
-                .collect();
-            let visible_range = logical_grid.visible_range(apps.len());
-            let mut visible_icon_sources = HashSet::new();
-            let mut icon_request_sources = Vec::new();
-            let mut requested_icon_sources = HashSet::new();
-            let scale = self.surface_scale.factor();
-            let icon_dimension = (theme::APP_CARD_ICON_SIZE * scale).ceil().max(1.0) as u32;
-            for index in prioritized_icon_indices(logical_grid, apps.len()) {
-                let Some(icon_name) = apps[index].icon.as_deref() else {
-                    continue;
-                };
-                let key = icon_bitmap_key(apps[index], icon_name, icon_dimension);
-                if visible_range.contains(&index) {
-                    visible_icon_sources.insert(key.clone());
-                }
-                if requested_icon_sources.insert(key.clone()) {
-                    icon_request_sources.push(key);
-                }
-            }
-            (
-                logical_panel,
-                logical_search_input,
-                logical_grid,
-                rendered_apps,
-                visible_icon_sources,
-                icon_request_sources,
-            )
-        };
+        let plan = render_plan(self.launcher.view());
         let scale = self.surface_scale.factor();
-        let physical_search_input = logical_search_input.rounded_rect().scaled(scale);
-        let mut physical_shapes = vec![logical_panel.scaled(scale), physical_search_input];
-        physical_shapes.extend(rendered_apps.iter().map(|(_, _, tile)| tile.scaled(scale)));
+        let physical_search_input = plan.search_input.rounded_rect().scaled(scale);
+        let mut physical_shapes = vec![plan.panel.scaled(scale), physical_search_input];
+        physical_shapes.extend(plan.cards.iter().map(|card| card.tile.scaled(scale)));
         let physical_icon_size = theme::APP_CARD_ICON_SIZE * scale;
+        let icon_dimension = physical_icon_dimension(scale);
+        let icon_request_sources: Vec<_> = plan
+            .icon_requests
+            .iter()
+            .map(|intent| icon_bitmap_key(&intent.desktop_entry, &intent.icon_name, icon_dimension))
+            .collect();
+        let visible_icon_sources: HashSet<_> = plan
+            .cards
+            .iter()
+            .filter_map(|card| card.icon.as_ref())
+            .map(|intent| icon_bitmap_key(&intent.desktop_entry, &intent.icon_name, icon_dimension))
+            .collect();
         self.update_visible_icon_sources(visible_icon_sources);
         self.submit_icon_jobs(&icon_request_sources);
         let physical_label_size = theme::APP_CARD_LABEL_SIZE * scale;
@@ -229,20 +290,21 @@ impl App {
             descender: physical_label_metrics.descender / scale,
             line_height: physical_label_metrics.line_height / scale,
         };
-        let physical_icons: Vec<_> = rendered_apps
+        let physical_icons: Vec<_> = plan
+            .cards
             .iter()
-            .map(|(index, entry, _)| {
-                let content = logical_grid.card_content(*index, label_metrics);
+            .map(|card| {
+                let content = plan.grid.card_content(card.index, label_metrics);
                 let bounds = Rect::new(
                     content.icon_bounds.x * scale,
                     content.icon_bounds.y * scale,
                     physical_icon_size,
                     physical_icon_size,
                 );
-                let bitmap = entry.icon.as_deref().and_then(|icon_name| {
-                    self.visible_icon_sources.iter().find(|identity| {
-                        identity.desktop_entry == entry.id && identity.icon_name == icon_name
-                    })
+                let bitmap = card.icon.as_ref().and_then(|intent| {
+                    let key =
+                        icon_bitmap_key(&intent.desktop_entry, &intent.icon_name, icon_dimension);
+                    self.visible_icon_sources.get(&key)
                 });
                 RenderIcon {
                     bitmap,
@@ -261,8 +323,6 @@ impl App {
             return;
         };
         let physical_text_size = theme::INPUT_TEXT_SIZE * scale;
-        let view = self.launcher.view();
-        let query_text = view.query.text();
         let input_line_metrics = match renderer
             .line_metrics(FontStack::UI, physical_text_size.round().max(1.0) as u32)
         {
@@ -272,7 +332,8 @@ impl App {
                 return;
             }
         };
-        let physical_viewport = logical_search_input
+        let physical_viewport = plan
+            .search_input
             .scaled(scale)
             .input_layout()
             .viewport(input_line_metrics);
@@ -304,10 +365,10 @@ impl App {
             ),
         )];
         let mut physical_text = Vec::new();
-        for (index, entry, _) in &rendered_apps {
-            let content = logical_grid.card_content(*index, label_metrics);
+        for card in &plan.cards {
+            let content = plan.grid.card_content(card.index, label_metrics);
             physical_text.push(Text::constrained(
-                &entry.name,
+                &card.entry.name,
                 (
                     content.label_bounds.x * scale,
                     content.label_baseline_y * scale,
@@ -320,9 +381,7 @@ impl App {
                 },
             ));
         }
-        let query_cursor = view.query.cursor();
-        let query_selection = view.query.selection();
-        let query_revision = view.query.revision();
+        let query_text = &plan.query;
         let cursor_map = renderer
             .text_cursor_map(
                 Text::new(
@@ -330,14 +389,14 @@ impl App {
                     physical_template.baseline,
                     physical_template.style,
                 ),
-                query_revision,
-                query_selection.clone(),
+                plan.query_revision,
+                plan.selection.clone(),
             )
             .ok();
         let (underlays, mut caret, scroll) = match editor_overlays(
             query_text,
-            query_cursor,
-            query_selection,
+            plan.cursor,
+            plan.selection.clone(),
             renderer,
             physical_viewport,
             physical_template,
@@ -352,9 +411,11 @@ impl App {
         let mut rendered_query = physical_template;
         rendered_query.baseline.0 -= scroll;
         let mut clipped_text = Vec::with_capacity(1);
+        let (editor_content, caret_is_visible) =
+            editor_content(query_text, self.session_input.caret_is_visible());
         if query_text.is_empty() {
             clipped_text.push(Text::new(
-                "Search Apps",
+                editor_content,
                 rendered_query.baseline,
                 TextStyle::new(
                     rendered_query.style.font_stack,
@@ -364,12 +425,12 @@ impl App {
             ));
         } else {
             clipped_text.push(Text::new(
-                query_text,
+                editor_content,
                 rendered_query.baseline,
                 rendered_query.style,
             ));
         }
-        if !self.session_input.caret_is_visible() {
+        if !caret_is_visible {
             caret.clear();
         }
         let result = unsafe {
@@ -403,7 +464,7 @@ impl App {
 
 #[cfg(test)]
 mod tests {
-    use super::editor_line_rect;
+    use super::{editor_content, editor_line_rect, physical_icon_dimension};
     use crate::shared::ui::{Color, FontStack, IconGlyph, InputViewport, Rect, Text, TextStyle};
 
     #[test]
@@ -452,5 +513,18 @@ mod tests {
                 viewport.line_bounds.height
             ),
         );
+    }
+
+    #[test]
+    fn icon_request_dimension_uses_the_physical_scale() {
+        assert_eq!(physical_icon_dimension(1.0), 52);
+        assert_eq!(physical_icon_dimension(1.5), 78);
+        assert_eq!(physical_icon_dimension(0.0), 1);
+    }
+
+    #[test]
+    fn editor_uses_placeholder_and_hides_the_caret_when_unfocused() {
+        assert_eq!(editor_content("", false), ("Search Apps", false));
+        assert_eq!(editor_content("term", true), ("term", true));
     }
 }

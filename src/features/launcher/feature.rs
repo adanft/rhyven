@@ -517,6 +517,7 @@ fn next_click_count(previous: Option<PointerClick>, time_millis: u32, x: i32, y:
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::shared::ui::{CursorStop, TextCursorMap};
     use std::path::PathBuf;
 
     fn app() -> AppEntry {
@@ -612,5 +613,28 @@ mod tests {
                 .effect,
             OverlayEffect::Dismiss
         );
+    }
+
+    #[test]
+    fn stale_shaped_query_is_rejected_after_the_query_revision_changes() {
+        let mut feature = LauncherFeature::new(Vec::new());
+        feature.handle(LauncherInput::Key(KeyInput::Text("term".into())));
+        let stale = TextCursorMap::from_shaped(
+            feature.view().query.revision(),
+            feature.view().query.text().len(),
+            vec![CursorStop {
+                byte: 0,
+                strong_x: 0.0,
+                visual_left: 0,
+                visual_right: 4,
+            }],
+            vec![0, 4],
+            None,
+            Vec::new(),
+        );
+        feature.handle(LauncherInput::Key(KeyInput::Text("inal".into())));
+        feature.handle(LauncherInput::ShapedQuery(ShapedQueryFact::new(stale)));
+
+        assert!(feature.view().cursor_map.is_none());
     }
 }

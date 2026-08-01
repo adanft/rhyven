@@ -2,7 +2,6 @@
 
 use super::*;
 use crate::features::launcher::ui::AppGrid;
-use crate::platform::apps::AppEntry;
 use crate::platform::icon::IconPixels;
 use crate::platform::icon_worker::IconBitmapKey;
 use std::collections::{HashMap, HashSet};
@@ -20,9 +19,13 @@ pub(super) fn prioritized_icon_indices(grid: AppGrid, count: usize) -> Vec<usize
     indices
 }
 
-pub(super) fn icon_bitmap_key(app: &AppEntry, icon_name: &str, dimension: u32) -> IconBitmapKey {
+pub(super) fn icon_bitmap_key(
+    desktop_entry: &str,
+    icon_name: &str,
+    dimension: u32,
+) -> IconBitmapKey {
     IconBitmapKey {
-        desktop_entry: app.id.clone(),
+        desktop_entry: desktop_entry.into(),
         icon_name: icon_name.into(),
         width: dimension,
         height: dimension,
