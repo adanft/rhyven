@@ -41,6 +41,7 @@ const GL_TEXTURE_MAG_FILTER: u32 = 0x2800;
 const GL_TEXTURE_WRAP_S: u32 = 0x2802;
 const GL_TEXTURE_WRAP_T: u32 = 0x2803;
 const GL_LINEAR: i32 = 0x2601;
+const GL_LINEAR_MIPMAP_LINEAR: i32 = 0x2703;
 const GL_CLAMP_TO_EDGE: i32 = 0x812F;
 const GL_UNPACK_ALIGNMENT: u32 = 0x0CF5;
 const GL_LUMINANCE: u32 = 0x1909;
@@ -165,6 +166,7 @@ unsafe extern "C" {
         data_type: u32,
         pixels: *const c_void,
     );
+    fn glGenerateMipmap(target: u32);
     fn glActiveTexture(texture: u32);
 }
 
@@ -899,13 +901,15 @@ impl Renderer {
         let position = unsafe { glGetAttribLocation(program, c"a_position".as_ptr()) };
         let texcoord = unsafe { glGetAttribLocation(program, c"a_texcoord".as_ptr()) };
         let surface_size = unsafe { glGetUniformLocation(program, c"u_surface_size".as_ptr()) };
+        let icon_bounds = unsafe { glGetUniformLocation(program, c"u_icon_bounds".as_ptr()) };
         let image = unsafe { glGetUniformLocation(program, c"u_image".as_ptr()) };
-        if position < 0 || texcoord < 0 || surface_size < 0 || image < 0 {
+        if position < 0 || texcoord < 0 || surface_size < 0 || icon_bounds < 0 || image < 0 {
             return Err(
                 "image draw failure: shader is missing an expected attribute or uniform".into(),
             );
         }
         let bounds = contained_icon_bounds(icon.bounds, pixels.width, pixels.height);
+        let coverage_bounds = icon_coverage_bounds(bounds);
         let x = bounds.x;
         let y = bounds.y;
         let width = bounds.width;
@@ -930,6 +934,13 @@ impl Renderer {
         unsafe {
             clear_gl_errors();
             glUniform2f(surface_size, surface_width as f32, surface_height as f32);
+            glUniform4f(
+                icon_bounds,
+                coverage_bounds[0],
+                coverage_bounds[1],
+                coverage_bounds[2],
+                coverage_bounds[3],
+            );
             glUniform1i(image, 0);
             glActiveTexture(GL_TEXTURE0);
             glBindTexture(GL_TEXTURE_2D, texture.texture);
@@ -962,6 +973,10 @@ impl Renderer {
 
 fn icon_is_ready(icon: &RenderIcon<'_>) -> bool {
     icon.bitmap.is_some() && icon.pixels.is_some()
+}
+
+fn icon_coverage_bounds(bounds: Rect) -> [f32; 4] {
+    [bounds.x, bounds.y, bounds.width, bounds.height]
 }
 
 unsafe fn set_scissor(clip: Rect, surface_width: i32, surface_height: i32) {
@@ -1101,19 +1116,37 @@ unsafe fn create_image_program() -> Result<u32, String> {
     const VERTEX: &[u8] = br#"attribute vec2 a_position;
 attribute vec2 a_texcoord;
 uniform vec2 u_surface_size;
+uniform vec4 u_icon_bounds;
 varying vec2 v_texcoord;
+varying vec2 v_local;
 
 void main() {
     v_texcoord = a_texcoord;
+    v_local = a_position - u_icon_bounds.xy;
     vec2 ndc = (a_position / u_surface_size) * 2.0 - 1.0;
     gl_Position = vec4(ndc.x, -ndc.y, 0.0, 1.0);
 }"#;
     const FRAGMENT: &[u8] = br#"precision mediump float;
 uniform sampler2D u_image;
+uniform vec4 u_icon_bounds;
 varying vec2 v_texcoord;
+varying vec2 v_local;
+
+float rounded_rect_distance(vec2 centered, vec2 half_size) {
+    vec2 q = abs(centered) - half_size;
+    return length(max(q, 0.0)) + min(max(q.x, q.y), 0.0);
+}
 
 void main() {
-    gl_FragColor = texture2D(u_image, v_texcoord);
+    vec4 sample = texture2D(u_image, v_texcoord);
+    vec2 size = u_icon_bounds.zw;
+    float outer_distance = rounded_rect_distance(v_local - size * 0.5, size * 0.5);
+    float coverage = 1.0 - smoothstep(-0.85, 0.85, outer_distance);
+    if (coverage <= 0.0) {
+        discard;
+    }
+    vec4 premultiplied = vec4(sample.rgb * sample.a, sample.a);
+    gl_FragColor = premultiplied * coverage;
 }"#;
     let vertex = unsafe { compile_shader(GL_VERTEX_SHADER, VERTEX)? };
     let fragment = unsafe { compile_shader(GL_FRAGMENT_SHADER, FRAGMENT)? };
@@ -1210,7 +1243,11 @@ unsafe fn upload_icon_texture(icon: &IconPixels) -> Result<IconTexture, String> 
         glGenTextures(1, &mut texture);
         glBindTexture(GL_TEXTURE_2D, texture);
         glPixelStorei(GL_UNPACK_ALIGNMENT, 1);
-        glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MIN_FILTER, GL_LINEAR);
+        glTexParameteri(
+            GL_TEXTURE_2D,
+            GL_TEXTURE_MIN_FILTER,
+            GL_LINEAR_MIPMAP_LINEAR,
+        );
         glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MAG_FILTER, GL_LINEAR);
         glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_WRAP_S, GL_CLAMP_TO_EDGE);
         glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_WRAP_T, GL_CLAMP_TO_EDGE);
@@ -1225,6 +1262,8 @@ unsafe fn upload_icon_texture(icon: &IconPixels) -> Result<IconTexture, String> 
             GL_UNSIGNED_BYTE,
             icon.pixels.as_ptr().cast(),
         );
+        // SAFETY: level zero is defined above for the currently bound 2D icon texture.
+        glGenerateMipmap(GL_TEXTURE_2D);
     }
     if let Err(error) = unsafe { icon_gl_error("texture upload") } {
         if texture != 0 {
@@ -1574,6 +1613,14 @@ mod tests {
         assert!(icon.y >= slot.y.ceil());
         assert!(icon.x + icon.width <= (slot.x + slot.width).floor());
         assert!(icon.y + icon.height <= (slot.y + slot.height).floor());
+    }
+
+    #[test]
+    fn icon_coverage_uniform_preserves_physical_bounds() {
+        assert_eq!(
+            icon_coverage_bounds(Rect::new(19.0, 20.0, 35.0, 52.0)),
+            [19.0, 20.0, 35.0, 52.0]
+        );
     }
 
     #[test]

@@ -5,7 +5,7 @@ Wayface is a session-scoped Wayland shell client for an existing compositor. It 
 ## Project constraints
 
 - Write Rust 2024 without third-party Rust crates.
-- System libraries are allowed through explicit FFI: `wayland-client`, `wayland-egl`, `EGL`, `GLESv2`, `Fontconfig`, `FreeType`, `Pango`, `PangoCairo`, `xkbcommon`, `glib-2.0`, `gio-2.0`, `gobject-2.0`, `gdk-pixbuf-2.0`, and `cairo`. GLib/GIO provide schema-safe icon-theme policy access; GdkPixbuf performs bounded local icon decoding.
+- System libraries are allowed through explicit FFI: `wayland-client`, `wayland-egl`, `EGL`, `GLESv2`, `Fontconfig`, `FreeType`, `Pango`, `PangoCairo`, `xkbcommon`, `glib-2.0`, `gio-2.0`, `gobject-2.0`, `librsvg-2.0`, `cairo`, and `libpng`. GLib/GIO provide schema-safe icon-theme policy access; `src/platform/font.rs` owns Fontconfig/FreeType/Pango/PangoCairo and text-specific Cairo FFI; `src/platform/cairo.rs` owns shared Cairo image-surface and context ABI details; librsvg/Cairo and libpng only perform bounded local icon decoding.
 - `zwlr_layer_shell_v1` is required for the launcher. Report a clear unsupported error when it is absent; do not pretend that `xdg_toplevel` is equivalent.
 - Keep the initial architecture proportional. Do not add a toolkit, ECS, Tokio, plugins, or a scene graph until a concrete feature needs one.
 
@@ -20,8 +20,8 @@ Wayface is a session-scoped Wayland shell client for an existing compositor. It 
 ## Module boundaries
 
 - `src/platform/wayland.rs`: the only module that knows Wayland protocol opcodes and Wayland C ABI details.
-- `src/platform/font.rs`: the only module that knows Fontconfig/FreeType/Pango/PangoCairo C ABI details. Resolve text families through Pango descriptions and system fallback; never hardcode font paths.
-- `src/platform/cairo.rs`: the only module that knows shared Cairo image-surface and context C ABI details used by text rasterization.
+- `src/platform/font.rs`: the only module that knows Fontconfig/FreeType/Pango/PangoCairo and text-specific Cairo C ABI details. Resolve text families through Pango descriptions and system fallback; never hardcode font paths.
+- `src/platform/cairo.rs`: the only module that knows shared Cairo image-surface and context C ABI details used by text and icon rasterization.
 - `src/platform/xkb.rs`: the only module that knows the xkbcommon C ABI details.
 - `src/platform/timer.rs`: the only module that knows Linux `timerfd`/`poll` C ABI details.
 - `src/app.rs`: owns Wayland lifecycle, authoritative state, input policy, output state, and render pacing.
@@ -61,7 +61,7 @@ Wayface is a session-scoped Wayland shell client for an existing compositor. It 
 Before debugging a startup or graphics failure, verify that the active Wayland session exposes the required system libraries:
 
 ```sh
-pkg-config --modversion wayland-client wayland-egl egl glesv2 fontconfig freetype2 pango pangocairo xkbcommon glib-2.0 gio-2.0 gobject-2.0 gdk-pixbuf-2.0 cairo
+pkg-config --modversion wayland-client wayland-egl egl glesv2 fontconfig freetype2 pango pangocairo xkbcommon glib-2.0 gio-2.0 gobject-2.0 librsvg-2.0 cairo libpng
 ```
 
 Run before completing Rust changes:
