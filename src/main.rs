@@ -1,4 +1,5 @@
 mod app;
+mod cli;
 mod input_timing;
 mod platform;
 mod render;
@@ -6,41 +7,45 @@ mod services;
 mod ui;
 
 fn main() {
-    if let Some(icon_name) = std::env::args()
-        .skip(1)
-        .find_map(|argument| argument.strip_prefix("--resolve-icon=").map(str::to_owned))
-    {
-        match platform::icon::resolve(&icon_name, 40) {
+    let command = match cli::parse(std::env::args().skip(1)) {
+        Ok(command) => command,
+        Err(error) => {
+            eprintln!("wayface: {error}\n\n{}", cli::USAGE);
+            std::process::exit(2);
+        }
+    };
+
+    match command {
+        cli::Command::Help => println!("{}", cli::USAGE),
+        cli::Command::Launcher => {
+            if let Err(error) = app::App::run() {
+                eprintln!("wayface: {error}");
+                std::process::exit(1);
+            }
+        }
+        cli::Command::Screenshot => {
+            eprintln!("wayface: screenshot interface is not implemented yet");
+            std::process::exit(1);
+        }
+        cli::Command::ResolveIcon(icon_name) => match platform::icon::resolve(&icon_name, 40) {
             Ok(Some(path)) => println!("{}", path.display()),
             Ok(None) => std::process::exit(2),
             Err(error) => {
                 eprintln!("wayface: {error}");
                 std::process::exit(1);
             }
-        }
-        return;
-    }
-    if let Some(icon_path) = std::env::args().skip(1).find_map(|argument| {
-        argument
-            .strip_prefix("--decode-icon=")
-            .map(std::path::PathBuf::from)
-    }) {
-        match platform::icon::decode(&icon_path, 40, 40) {
-            Ok(_) => return,
+        },
+        cli::Command::DecodeIcon(icon_path) => match platform::icon::decode(&icon_path, 40, 40) {
+            Ok(_) => (),
             Err(error) => {
                 eprintln!("wayface: {error}");
                 std::process::exit(1);
             }
+        },
+        cli::Command::ListApps => {
+            for app in platform::apps::discover() {
+                println!("{}\t{}", app.id, app.name);
+            }
         }
-    }
-    if std::env::args().nth(1).as_deref() == Some("--list-apps") {
-        for app in platform::apps::discover() {
-            println!("{}\t{}", app.id, app.name);
-        }
-        return;
-    }
-    if let Err(error) = app::App::run() {
-        eprintln!("wayface: {error}");
-        std::process::exit(1);
     }
 }
