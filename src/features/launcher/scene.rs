@@ -3,13 +3,14 @@
 //! Scene construction stays value-oriented; renderer resources remain owned by
 //! `render.rs` and are only consumed at the frame boundary.
 
+use super::icons::{icon_bitmap_key, prioritized_icon_indices};
+use super::wayland::FRAME_LISTENER;
 use super::*;
-use crate::app::icons::{icon_bitmap_key, prioritized_icon_indices};
-use crate::app::wayland::FRAME_LISTENER;
+use crate::features::launcher::ui::theme;
 use crate::render::Renderer;
-use crate::ui::{
+use crate::shared::ui::{
     Color, CornerRadii, FontStack, IconGlyph, InputViewport, LineMetrics, Rect, RoundedRect, Text,
-    TextAlignment, TextConstraint, TextCursorMap, TextOverflow, TextStyle, theme,
+    TextAlignment, TextConstraint, TextCursorMap, TextOverflow, TextStyle,
 };
 use std::ops::Range;
 
@@ -88,7 +89,7 @@ fn editor_line_rect(
     x: f32,
     width: f32,
     radius: f32,
-    color: crate::ui::Color,
+    color: crate::shared::ui::Color,
 ) -> RoundedRect {
     RoundedRect::new(
         Rect::new(
@@ -385,7 +386,7 @@ impl App {
 #[cfg(test)]
 mod tests {
     use super::editor_line_rect;
-    use crate::ui::{Color, FontStack, IconGlyph, InputViewport, Rect, Text, TextStyle};
+    use crate::shared::ui::{Color, FontStack, IconGlyph, InputViewport, Rect, Text, TextStyle};
 
     #[test]
     fn input_scene_uses_the_viewport_for_text_icon_and_editor_line_geometry() {

@@ -1,9 +1,9 @@
 //! Clipboard transfer state and selection authorization policy.
 
+use super::wayland::DATA_SOURCE_LISTENER;
 use super::*;
-use crate::app::wayland::DATA_SOURCE_LISTENER;
 use crate::platform::wayland::{wl_data_offer, wl_data_source};
-use crate::ui::EditAction;
+use crate::shared::ui::EditAction;
 use std::ffi::CStr;
 
 pub(super) const CLIPBOARD_LIMIT: usize = 1_048_576;

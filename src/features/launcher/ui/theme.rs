@@ -1,6 +1,6 @@
 //! Built-in theme values. A future configuration loader will replace these defaults.
 
-use super::Color;
+use crate::shared::ui::Color;
 
 pub const PANEL_BACKGROUND: Color = Color::srgb8(0x18, 0x18, 0x25);
 pub const PANEL_BORDER: Color = Color::srgb8(0x45, 0x47, 0x5a);

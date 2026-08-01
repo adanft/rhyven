@@ -1,10 +1,11 @@
 //! Pointer hit-testing and selection gestures adapted to the generic text input.
 
+use super::launcher::GridDirection;
 use super::*;
-use crate::app::launcher::GridDirection;
-use crate::ui::{EditAction, FontStack, Text, TextStyle};
-use crate::ui::{
-    InputViewport, LauncherSearchField, TextCursorMap, TextMetrics, nearest_text_boundary, theme,
+use crate::features::launcher::ui::{LauncherSearchField, theme};
+use crate::shared::ui::{
+    EditAction, FontStack, InputViewport, Text, TextCursorMap, TextMetrics, TextStyle,
+    nearest_text_boundary,
 };
 
 const DOUBLE_CLICK_INTERVAL_MILLIS: u32 = 400;

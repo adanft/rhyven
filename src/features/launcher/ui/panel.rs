@@ -1,4 +1,6 @@
-use super::{AppGrid, Border, CornerRadii, InputInsets, InputLayout, Rect, RoundedRect, theme};
+use super::{AppGrid, theme};
+use crate::shared::ui::input::{InputInsets, InputLayout};
+use crate::shared::ui::{Border, CornerRadii, Rect, RoundedRect};
 
 /// Launcher-owned visual composition around the reusable editable text core.
 #[derive(Debug, Clone, Copy, PartialEq)]
@@ -124,7 +126,7 @@ impl Panel {
 #[cfg(test)]
 mod tests {
     use super::{Border, CornerRadii, LauncherSearchField, Panel, Rect, theme};
-    use crate::ui::{LineMetrics, TextMetrics};
+    use crate::shared::ui::{LineMetrics, TextMetrics};
 
     #[test]
     fn launcher_is_centered_and_excludes_its_right_edge() {

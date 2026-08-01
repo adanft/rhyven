@@ -8,7 +8,7 @@ use crate::platform::font::{FontRasterizer, RasterizedText, TextRunRequest};
 use crate::platform::icon::IconPixels;
 use crate::platform::icon_worker::IconBitmapKey;
 use crate::platform::wayland::{wl_display, wl_surface};
-use crate::ui::{
+use crate::shared::ui::{
     Border, Color, FontStack, IconGlyph, LineMetrics, Rect, RoundedRect, Text, TextAlignment,
     TextCursorMap, TextMetrics, TextOverflow,
 };
@@ -1546,7 +1546,7 @@ const fn should_evict_text_run_cache(entry_count: usize) -> bool {
 mod tests {
     use super::*;
     use crate::platform::icon_worker::IconRequest;
-    use crate::ui::{FontStack, TextConstraint, TextStyle};
+    use crate::shared::ui::{FontStack, TextConstraint, TextStyle};
 
     fn bitmap() -> IconBitmapKey {
         IconBitmapKey {

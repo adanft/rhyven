@@ -1,7 +1,7 @@
 //! Launcher grid navigation rules independent of Wayland callbacks.
 
 use super::*;
-use crate::ui::AppGrid;
+use crate::features::launcher::ui::AppGrid;
 #[derive(Clone, Copy)]
 pub(super) enum GridDirection {
     Left,

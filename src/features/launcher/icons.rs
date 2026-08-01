@@ -1,10 +1,10 @@
 //! Icon cache keys and bounded visible-window prefetch policy.
 
 use super::*;
+use crate::features::launcher::ui::AppGrid;
 use crate::platform::apps::AppEntry;
 use crate::platform::icon::IconPixels;
 use crate::platform::icon_worker::IconBitmapKey;
-use crate::ui::AppGrid;
 use std::collections::{HashMap, HashSet};
 
 const ICON_PREFETCH_ROWS: usize = 1;

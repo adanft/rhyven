@@ -4,14 +4,21 @@
 //! Feature modules keep their state rules and protocol adapters cohesive while
 //! this root retains construction, shutdown, and cross-feature orchestration.
 
+#[path = "clipboard.rs"]
 mod clipboard;
+#[path = "icons.rs"]
 mod icons;
+#[path = "input.rs"]
 mod input;
+#[path = "launcher.rs"]
 mod launcher;
+#[path = "scene.rs"]
 mod scene;
+#[path = "wayland/mod.rs"]
 mod wayland;
 
-use crate::input_timing::InputTiming;
+use crate::features::launcher::desktop_activation::launch as launch_app;
+use crate::features::launcher::ui::Panel;
 use crate::platform::apps::{AppEntry, discover as discover_apps};
 use crate::platform::clipboard::{ClipboardRead, ClipboardWrite, ReadProgress};
 use crate::platform::icon::{IconPixels, check_theme_changed};
@@ -22,8 +29,8 @@ use crate::platform::timer::{POLLERR, POLLHUP, POLLIN, POLLNVAL, POLLOUT, PollFd
 use crate::platform::wayland::*;
 use crate::platform::xkb::{KeyAction, KeyInput, KeyRepeat, Keyboard};
 use crate::render::{RenderIcon, RenderScene, Renderer};
-use crate::services::desktop_activation::launch as launch_app;
-use crate::ui::{Panel, TextCursorMap, TextInput};
+use crate::runtime::input_timing::InputTiming;
+use crate::shared::ui::{TextCursorMap, TextInput};
 use std::collections::{HashMap, HashSet};
 use std::ffi::{CStr, c_char, c_void};
 use std::os::fd::{AsRawFd, FromRawFd, OwnedFd};
@@ -36,7 +43,7 @@ use input::{PointerClick, PointerDrag};
 use wayland::{LAYER_LISTENER, Output, REGISTRY_LISTENER, SURFACE_LISTENER};
 
 #[cfg(test)]
-use crate::ui::AppGrid;
+use crate::features::launcher::ui::AppGrid;
 #[cfg(test)]
 use clipboard::{CLIPBOARD_LIMIT, MAX_CLIPBOARD_WRITES, preferred_clipboard_mime};
 #[cfg(test)]
@@ -48,7 +55,7 @@ use input::{
 #[cfg(test)]
 use launcher::{GridDirection, move_grid_selection};
 
-pub struct App {
+struct App {
     display: *mut wl_display,
     registry: *mut wl_registry,
     compositor: *mut wl_compositor,
@@ -123,8 +130,12 @@ pub struct App {
     failure: Option<String>,
 }
 
+pub(super) fn run() -> Result<(), String> {
+    App::run()
+}
+
 impl App {
-    pub fn run() -> Result<(), String> {
+    fn run() -> Result<(), String> {
         let mut app = Self::new();
         // SAFETY: `app` stays pinned on this stack for the complete dispatch loop;
         // Wayland callbacks receive only this pointer and run on this thread.
@@ -336,12 +347,11 @@ mod tests {
         pointer_text_boundary_for, preferred_clipboard_mime, prioritized_icon_indices,
         should_submit_icon_request,
     };
+    use crate::features::launcher::ui::LauncherSearchField;
     use crate::platform::clipboard::{ClipboardRead, ClipboardWrite};
     use crate::platform::icon::IconPixels;
     use crate::platform::icon_worker::{DecodedIcon, IconBitmapKey, IconRequest};
-    use crate::ui::{
-        EditAction, InputViewport, LauncherSearchField, LineMetrics, Rect, TextInput, TextMetrics,
-    };
+    use crate::shared::ui::{EditAction, InputViewport, LineMetrics, Rect, TextInput, TextMetrics};
     use std::collections::{HashMap, HashSet};
     use std::fs::File;
     use std::io::Write;

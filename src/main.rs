@@ -1,10 +1,9 @@
-mod app;
 mod cli;
-mod input_timing;
+mod features;
 mod platform;
 mod render;
-mod services;
-mod ui;
+mod runtime;
+mod shared;
 
 fn main() {
     let command = match cli::parse(std::env::args().skip(1)) {
@@ -18,7 +17,7 @@ fn main() {
     match command {
         cli::Command::Help => println!("{}", cli::USAGE),
         cli::Command::Launcher => {
-            if let Err(error) = app::App::run() {
+            if let Err(error) = features::launcher::run() {
                 eprintln!("wayface: {error}");
                 std::process::exit(1);
             }

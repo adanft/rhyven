@@ -1,4 +1,5 @@
-use super::{Border, Color, CornerRadii, LineMetrics, Rect, RoundedRect, theme};
+use super::theme;
+use crate::shared::ui::{Border, Color, CornerRadii, LineMetrics, Rect, RoundedRect};
 
 /// Layout for the icon and one single-line label inside an application card.
 #[derive(Debug, Clone, Copy, PartialEq)]
@@ -122,7 +123,8 @@ impl AppGrid {
 #[cfg(test)]
 mod tests {
     use super::AppGrid;
-    use crate::ui::{Border, CornerRadii, LineMetrics, Rect, theme};
+    use crate::features::launcher::ui::theme;
+    use crate::shared::ui::{Border, CornerRadii, LineMetrics, Rect};
 
     #[test]
     fn grid_maps_pointer_positions_to_visible_cells() {

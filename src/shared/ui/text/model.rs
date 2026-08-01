@@ -1,4 +1,4 @@
-use crate::ui::{Color, Rect};
+use crate::shared::ui::{Color, Rect};
 
 /// An ordered, explicit font fallback stack independent of platform font APIs.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]

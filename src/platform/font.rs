@@ -10,7 +10,7 @@ use super::cairo::{
     cairo_image_surface_get_data, cairo_image_surface_get_stride, cairo_status,
     cairo_surface_destroy, cairo_surface_flush, cairo_surface_status,
 };
-use crate::ui::{
+use crate::shared::ui::{
     CursorStop, FontStack, LineMetrics, TextAlignment, TextCursorMap, TextMetrics, TextOverflow,
 };
 use std::ffi::{c_char, c_double, c_int, c_void};
@@ -662,7 +662,7 @@ mod tests {
         FontRasterizer, PangoRectangle, TextRunRequest, line_metrics_from_logical_extents,
         pango_width,
     };
-    use crate::ui::{FontStack, TextAlignment, TextOverflow};
+    use crate::shared::ui::{FontStack, TextAlignment, TextOverflow};
 
     #[test]
     fn converts_a_pixel_constraint_to_pango_units() {
