@@ -8,8 +8,8 @@ use crate::app::icons::{icon_bitmap_key, prioritized_icon_indices};
 use crate::app::wayland::FRAME_LISTENER;
 use crate::render::Renderer;
 use crate::ui::{
-    Color, CornerRadii, FontFamily, IconGlyph, InputViewport, LineMetrics, Rect, RoundedRect, Text,
-    TextAlignment, TextConstraint, TextCursorMap, TextOverflow, theme,
+    Color, CornerRadii, FontStack, IconGlyph, InputViewport, LineMetrics, Rect, RoundedRect, Text,
+    TextAlignment, TextConstraint, TextCursorMap, TextOverflow, TextStyle, theme,
 };
 use std::ops::Range;
 
@@ -23,15 +23,13 @@ pub(super) fn editor_overlays(
     physical_text: Text<'_>,
     cursor_map: Option<&TextCursorMap>,
 ) -> Result<(Vec<RoundedRect>, Vec<RoundedRect>, f32), String> {
-    let caret_width = InputViewport::caret_width(physical_text.size);
+    let caret_width = InputViewport::caret_width(physical_text.style.size);
     let caret_offset = match cursor_map.and_then(|map| map.caret_x(cursor)) {
         Some(offset) => offset,
         None => renderer.measure_text(Text::new(
             &text[..cursor],
-            physical_text.family,
             physical_text.baseline,
-            physical_text.size,
-            physical_text.color,
+            physical_text.style,
         ))?,
     };
     let scroll = viewport.scroll_offset(caret_offset, caret_width);
@@ -55,17 +53,13 @@ pub(super) fn editor_overlays(
         } else {
             let selected_end = renderer.measure_text(Text::new(
                 &text[..selection.end],
-                physical_text.family,
                 physical_text.baseline,
-                physical_text.size,
-                physical_text.color,
+                physical_text.style,
             ))?;
             let selected_start = renderer.measure_text(Text::new(
                 &text[..selection.start],
-                physical_text.family,
                 physical_text.baseline,
-                physical_text.size,
-                physical_text.color,
+                physical_text.style,
             ))?;
             let selected_width = (selected_end - selected_start).max(0.0);
             if selected_width > 0.0 {
@@ -203,15 +197,13 @@ impl App {
         let physical_label_size = theme::APP_CARD_LABEL_SIZE * scale;
         let label_pixel_size = physical_label_size.round().max(1.0) as u32;
         let physical_label_metrics = match self.renderer.as_mut() {
-            Some(renderer) => {
-                match renderer.line_metrics(FontFamily::SfProDisplayMedium, label_pixel_size) {
-                    Ok(metrics) => metrics,
-                    Err(error) => {
-                        self.fail(format!("app label line measurement failed: {error}"));
-                        return;
-                    }
+            Some(renderer) => match renderer.line_metrics(FontStack::UI, label_pixel_size) {
+                Ok(metrics) => metrics,
+                Err(error) => {
+                    self.fail(format!("app label line measurement failed: {error}"));
+                    return;
                 }
-            }
+            },
             None => {
                 self.fail("the renderer could not be initialized");
                 return;
@@ -243,10 +235,8 @@ impl App {
                     bounds,
                     fallback: IconGlyph::new(
                         "\u{f1b2}",
-                        FontFamily::SymbolsNerd,
                         bounds,
-                        28.0 * scale,
-                        theme::INPUT_TEXT,
+                        TextStyle::new(FontStack::SYMBOLS, 28.0 * scale, theme::INPUT_TEXT),
                     ),
                 }
             })
@@ -257,10 +247,9 @@ impl App {
         };
         let physical_text_size = theme::INPUT_TEXT_SIZE * scale;
         let query_text = self.query.text();
-        let input_line_metrics = match renderer.line_metrics(
-            FontFamily::SfProDisplayMedium,
-            physical_text_size.round().max(1.0) as u32,
-        ) {
+        let input_line_metrics = match renderer
+            .line_metrics(FontStack::UI, physical_text_size.round().max(1.0) as u32)
+        {
             Ok(metrics) => metrics,
             Err(error) => {
                 self.fail(format!("input line measurement failed: {error}"));
@@ -276,13 +265,11 @@ impl App {
         physical_shapes.push(input_border);
         let physical_template = Text::new(
             "",
-            FontFamily::SfProDisplayMedium,
             (
                 physical_viewport.clip_bounds.x.round(),
                 physical_viewport.baseline_y,
             ),
-            physical_text_size,
-            theme::INPUT_TEXT,
+            TextStyle::new(FontStack::UI, physical_text_size, theme::INPUT_TEXT),
         );
         let icon_visual_bounds = Rect::new(
             physical_search_input.bounds.x + theme::INPUT_ICON_INSET * scale,
@@ -293,23 +280,23 @@ impl App {
         );
         let physical_icon_glyphs = vec![IconGlyph::new(
             "\u{f002}",
-            FontFamily::SymbolsNerd,
             icon_visual_bounds,
-            theme::INPUT_ICON_SIZE * scale,
-            theme::INPUT_BORDER,
+            TextStyle::new(
+                FontStack::SYMBOLS,
+                theme::INPUT_ICON_SIZE * scale,
+                theme::INPUT_BORDER,
+            ),
         )];
         let mut physical_text = Vec::new();
         for (index, _, name, _, _) in &rendered_apps {
             let content = logical_grid.card_content(*index, label_metrics);
             physical_text.push(Text::constrained(
                 name,
-                FontFamily::SfProDisplayMedium,
                 (
                     content.label_bounds.x * scale,
                     content.label_baseline_y * scale,
                 ),
-                physical_label_size,
-                theme::INPUT_TEXT,
+                TextStyle::new(FontStack::UI, physical_label_size, theme::INPUT_TEXT),
                 TextConstraint {
                     maximum_width: content.label_bounds.width * scale,
                     alignment: TextAlignment::Center,
@@ -324,10 +311,8 @@ impl App {
             .text_cursor_map(
                 Text::new(
                     query_text,
-                    physical_template.family,
                     physical_template.baseline,
-                    physical_template.size,
-                    physical_template.color,
+                    physical_template.style,
                 ),
                 query_revision,
                 query_selection.clone(),
@@ -355,18 +340,18 @@ impl App {
         if query_text.is_empty() {
             clipped_text.push(Text::new(
                 "Search Apps",
-                rendered_query.family,
                 rendered_query.baseline,
-                rendered_query.size,
-                theme::INPUT_PLACEHOLDER,
+                TextStyle::new(
+                    rendered_query.style.font_stack,
+                    rendered_query.style.size,
+                    theme::INPUT_PLACEHOLDER,
+                ),
             ));
         } else {
             clipped_text.push(Text::new(
                 query_text,
-                rendered_query.family,
                 rendered_query.baseline,
-                rendered_query.size,
-                rendered_query.color,
+                rendered_query.style,
             ));
         }
         if !self.input_timing.caret_is_visible() {
@@ -400,7 +385,7 @@ impl App {
 #[cfg(test)]
 mod tests {
     use super::editor_line_rect;
-    use crate::ui::{Color, FontFamily, IconGlyph, InputViewport, Rect, Text};
+    use crate::ui::{Color, FontStack, IconGlyph, InputViewport, Rect, Text, TextStyle};
 
     #[test]
     fn input_scene_uses_the_viewport_for_text_icon_and_editor_line_geometry() {
@@ -411,26 +396,15 @@ mod tests {
         };
         let placeholder = Text::new(
             "Search Apps",
-            FontFamily::SfProDisplayMedium,
             (72.0, viewport.baseline_y),
-            16.0,
-            Color::TRANSPARENT,
+            TextStyle::new(FontStack::UI, 16.0, Color::TRANSPARENT),
         );
-        let typed = ["a", "l", "q"].map(|content| {
-            Text::new(
-                content,
-                placeholder.family,
-                placeholder.baseline,
-                placeholder.size,
-                placeholder.color,
-            )
-        });
+        let typed = ["a", "l", "q"]
+            .map(|content| Text::new(content, placeholder.baseline, placeholder.style));
         let icon = IconGlyph::new(
             "\u{f002}",
-            FontFamily::SymbolsNerd,
             Rect::new(48.0, 113.0, 16.0, 16.0),
-            16.0,
-            Color::TRANSPARENT,
+            TextStyle::new(FontStack::SYMBOLS, 16.0, Color::TRANSPARENT),
         );
 
         assert_eq!(placeholder.baseline.1, viewport.baseline_y);

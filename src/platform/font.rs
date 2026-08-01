@@ -11,7 +11,7 @@ use super::cairo::{
     cairo_surface_destroy, cairo_surface_flush, cairo_surface_status,
 };
 use crate::ui::{
-    CursorStop, FontFamily, LineMetrics, TextAlignment, TextCursorMap, TextMetrics, TextOverflow,
+    CursorStop, FontStack, LineMetrics, TextAlignment, TextCursorMap, TextMetrics, TextOverflow,
 };
 use std::ffi::{c_char, c_double, c_int, c_void};
 use std::ops::Range;
@@ -123,12 +123,8 @@ unsafe extern "C" {
     );
     fn g_free(memory: *mut c_void);
 
-    fn pango_font_description_new() -> *mut PangoFontDescription;
+    fn pango_font_description_from_string(description: *const c_char) -> *mut PangoFontDescription;
     fn pango_font_description_free(description: *mut PangoFontDescription);
-    fn pango_font_description_set_family(
-        description: *mut PangoFontDescription,
-        family: *const c_char,
-    );
     fn pango_font_description_set_weight(description: *mut PangoFontDescription, weight: c_int);
     fn pango_font_description_set_absolute_size(
         description: *mut PangoFontDescription,
@@ -163,7 +159,7 @@ unsafe extern "C" {}
 #[derive(Debug, Clone, Copy)]
 pub struct TextRunRequest<'a> {
     pub content: &'a str,
-    pub family: FontFamily,
+    pub font_stack: FontStack,
     pub pixel_size: u32,
     pub maximum_width: Option<i32>,
     pub alignment: TextAlignment,
@@ -266,8 +262,7 @@ impl FontRasterizer {
             return Err("Pango could not create a text layout".into());
         }
         let layout = LayoutOwner { raw };
-        let description =
-            FontDescription::new(Self::family_name(request.family), request.pixel_size)?;
+        let description = FontDescription::new(request.font_stack, request.pixel_size)?;
         // SAFETY: All pointers remain valid for these calls; Pango copies text and font description values.
         unsafe {
             pango_layout_set_text(layout.raw, text.as_ptr(), -1);
@@ -278,13 +273,6 @@ impl FontRasterizer {
             pango_layout_set_width(layout.raw, pango_width(request.maximum_width)?);
         }
         Ok(layout)
-    }
-
-    fn family_name(family: FontFamily) -> &'static str {
-        match family {
-            FontFamily::SfProDisplayMedium => "SF Pro Display",
-            FontFamily::SymbolsNerd => "Symbols Nerd Font",
-        }
     }
 }
 
@@ -594,11 +582,12 @@ struct FontDescription {
 }
 
 impl FontDescription {
-    fn new(family: &str, pixel_size: u32) -> Result<Self, String> {
-        let family =
-            std::ffi::CString::new(family).map_err(|_| "font family contains a NUL byte")?;
-        // SAFETY: Pango returns an owned font description or null on allocation failure.
-        let raw = unsafe { pango_font_description_new() };
+    fn new(font_stack: FontStack, pixel_size: u32) -> Result<Self, String> {
+        let description = font_stack.families().join(", ");
+        let description =
+            std::ffi::CString::new(description).map_err(|_| "font stack contains a NUL byte")?;
+        // SAFETY: Pango parses the copied comma-separated description and returns owned memory.
+        let raw = unsafe { pango_font_description_from_string(description.as_ptr()) };
         if raw.is_null() {
             return Err("Pango could not create a font description".into());
         }
@@ -606,9 +595,8 @@ impl FontDescription {
             .checked_mul(PANGO_SCALE as u32)
             .ok_or("font size is too large")?;
         let size = c_double::from(i32::try_from(size).map_err(|_| "font size is too large")?);
-        // SAFETY: `raw` is live and Pango copies the supplied family string.
+        // SAFETY: `raw` is live and Pango updates only this owned description.
         unsafe {
-            pango_font_description_set_family(raw, family.as_ptr());
             pango_font_description_set_weight(raw, PANGO_WEIGHT_MEDIUM);
             pango_font_description_set_absolute_size(raw, size);
         }
@@ -674,7 +662,7 @@ mod tests {
         FontRasterizer, PangoRectangle, TextRunRequest, line_metrics_from_logical_extents,
         pango_width,
     };
-    use crate::ui::{FontFamily, TextAlignment, TextOverflow};
+    use crate::ui::{FontStack, TextAlignment, TextOverflow};
 
     #[test]
     fn converts_a_pixel_constraint_to_pango_units() {
@@ -684,13 +672,13 @@ mod tests {
     }
 
     #[test]
-    fn pango_shapes_a_complete_run_when_the_local_stack_is_available() {
+    fn pango_shapes_rasterizes_and_maps_a_mixed_unicode_run_with_one_stack() {
         let Ok(mut fonts) = FontRasterizer::new() else {
             return;
         };
         let request = TextRunRequest {
-            content: "ffi AV office \u{0644}\u{0627}",
-            family: FontFamily::SfProDisplayMedium,
+            content: "office \u{f002} e\u{301} \u{1f642} \u{0644}\u{0627}",
+            font_stack: FontStack::UI,
             pixel_size: 16,
             maximum_width: Some(240),
             alignment: TextAlignment::Start,
@@ -701,6 +689,14 @@ mod tests {
         };
         assert!(metrics.advance > 0.0);
         assert!(metrics.text_metrics.line.line_height > 0.0);
+        let raster = fonts
+            .rasterize(request)
+            .expect("local stack should rasterize shaped text");
+        assert!(!raster.pixels.is_empty());
+        let map = fonts
+            .cursor_map(request, 3, Some(0..request.content.len()))
+            .expect("cursor map uses the same request");
+        assert!(map.valid_for(request.content, 3));
     }
 
     #[test]
@@ -730,7 +726,7 @@ mod tests {
         let Ok(map) = fonts.cursor_map(
             TextRunRequest {
                 content: text,
-                family: FontFamily::SfProDisplayMedium,
+                font_stack: FontStack::UI,
                 pixel_size: 16,
                 maximum_width: None,
                 alignment: TextAlignment::Start,

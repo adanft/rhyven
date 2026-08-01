@@ -2,7 +2,7 @@
 
 use super::*;
 use crate::app::launcher::GridDirection;
-use crate::ui::{EditAction, FontFamily, Text};
+use crate::ui::{EditAction, FontStack, Text, TextStyle};
 use crate::ui::{
     InputViewport, LauncherSearchField, TextCursorMap, TextMetrics, nearest_text_boundary, theme,
 };
@@ -131,10 +131,8 @@ impl App {
         };
         let metrics = match renderer.text_metrics(Text::new(
             metric_text,
-            FontFamily::SfProDisplayMedium,
             (0.0, 0.0),
-            text_size,
-            theme::INPUT_TEXT,
+            TextStyle::new(FontStack::UI, text_size, theme::INPUT_TEXT),
         )) {
             Ok(metrics) => metrics,
             Err(error) => {
@@ -145,10 +143,8 @@ impl App {
         let text = self.query.text();
         let text_style = Text::new(
             "",
-            FontFamily::SfProDisplayMedium,
             (0.0, 0.0),
-            text_size,
-            theme::INPUT_TEXT,
+            TextStyle::new(FontStack::UI, text_size, theme::INPUT_TEXT),
         );
         let map_caret = self
             .cursor_map
@@ -157,19 +153,16 @@ impl App {
             .and_then(|map| map.caret_x(self.query.cursor()));
         let caret_offset = match map_caret {
             Some(offset) => offset,
-            None => match renderer.measure_text(Text::new(
-                text,
-                text_style.family,
-                text_style.baseline,
-                text_style.size,
-                text_style.color,
-            )) {
-                Ok(width) => width,
-                Err(error) => {
-                    self.fail(format!("text measurement failed: {error}"));
-                    return None;
+            None => {
+                match renderer.measure_text(Text::new(text, text_style.baseline, text_style.style))
+                {
+                    Ok(width) => width,
+                    Err(error) => {
+                        self.fail(format!("text measurement failed: {error}"));
+                        return None;
+                    }
                 }
-            },
+            }
         };
         if let Some(cursor_map) = self
             .cursor_map
@@ -191,10 +184,8 @@ impl App {
                 let mut utf8 = [0; 4];
                 renderer.measure_text(Text::new(
                     character.encode_utf8(&mut utf8),
-                    text_style.family,
                     text_style.baseline,
-                    text_style.size,
-                    text_style.color,
+                    text_style.style,
                 ))
             })
             .collect::<Result<Vec<_>, _>>()

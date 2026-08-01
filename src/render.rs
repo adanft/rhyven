@@ -9,7 +9,7 @@ use crate::platform::icon::IconPixels;
 use crate::platform::icon_worker::IconBitmapKey;
 use crate::platform::wayland::{wl_display, wl_surface};
 use crate::ui::{
-    Border, Color, FontFamily, IconGlyph, LineMetrics, Rect, RoundedRect, Text, TextAlignment,
+    Border, Color, FontStack, IconGlyph, LineMetrics, Rect, RoundedRect, Text, TextAlignment,
     TextCursorMap, TextMetrics, TextOverflow,
 };
 use std::collections::HashMap;
@@ -172,7 +172,7 @@ unsafe extern "C" {
 
 #[derive(Debug, Clone, PartialEq, Eq, Hash)]
 struct TextRunKey {
-    family: FontFamily,
+    font_stack: FontStack,
     pixel_size: u32,
     content: String,
     maximum_width: Option<i32>,
@@ -183,12 +183,18 @@ struct TextRunKey {
 impl TextRunKey {
     fn new(text: Text<'_>, pixel_size: u32) -> Result<Self, String> {
         Ok(Self {
-            family: text.family,
+            font_stack: text.style.font_stack,
             pixel_size,
             content: text.content.into(),
-            maximum_width: text_width_constraint(text.maximum_width)?,
-            alignment: text.alignment,
-            overflow: text.overflow,
+            maximum_width: text_width_constraint(
+                text.constraint.map(|constraint| constraint.maximum_width),
+            )?,
+            alignment: text
+                .constraint
+                .map_or(TextAlignment::Start, |constraint| constraint.alignment),
+            overflow: text
+                .constraint
+                .map_or(TextOverflow::Clip, |constraint| constraint.overflow),
         })
     }
 }
@@ -421,10 +427,10 @@ impl Renderer {
 
     /// Measures a shaped text run in the same physical-pixel settings used to draw it.
     pub fn measure_text(&mut self, text: Text<'_>) -> Result<f32, String> {
-        if text.size <= 0.0 || !text.size.is_finite() {
+        if text.style.size <= 0.0 || !text.style.size.is_finite() {
             return Ok(0.0);
         }
-        let pixel_size = text.size.round().max(1.0) as u32;
+        let pixel_size = text.style.size.round().max(1.0) as u32;
         if self.fonts.is_none() {
             self.fonts = Some(FontRasterizer::new()?);
         }
@@ -441,10 +447,10 @@ impl Renderer {
         revision: u64,
         selection: Option<Range<usize>>,
     ) -> Result<TextCursorMap, String> {
-        if text.size <= 0.0 || !text.size.is_finite() {
+        if text.style.size <= 0.0 || !text.style.size.is_finite() {
             return Err("text size must be positive".into());
         }
-        let pixel_size = text.size.round().max(1.0) as u32;
+        let pixel_size = text.style.size.round().max(1.0) as u32;
         if self.fonts.is_none() {
             self.fonts = Some(FontRasterizer::new()?);
         }
@@ -454,7 +460,7 @@ impl Renderer {
         fonts.cursor_map(
             TextRunRequest {
                 content: text.content,
-                family: text.family,
+                font_stack: text.style.font_stack,
                 pixel_size,
                 maximum_width: None,
                 alignment: TextAlignment::Start,
@@ -468,7 +474,7 @@ impl Renderer {
     /// Returns Pango line metrics from a stable reference run at `pixel_size`.
     pub fn line_metrics(
         &mut self,
-        family: FontFamily,
+        font_stack: FontStack,
         pixel_size: u32,
     ) -> Result<LineMetrics, String> {
         if self.fonts.is_none() {
@@ -480,7 +486,7 @@ impl Renderer {
         Ok(fonts
             .measure(TextRunRequest {
                 content: " ",
-                family,
+                font_stack,
                 pixel_size,
                 maximum_width: None,
                 alignment: TextAlignment::Start,
@@ -492,7 +498,7 @@ impl Renderer {
 
     /// Returns Pango logical and ink metrics for the exact text run that will be drawn.
     pub fn text_metrics(&mut self, text: Text<'_>) -> Result<TextMetrics, String> {
-        if text.size <= 0.0 || !text.size.is_finite() {
+        if text.style.size <= 0.0 || !text.style.size.is_finite() {
             return Ok(TextMetrics {
                 line: LineMetrics {
                     ascender: 0.0,
@@ -503,7 +509,7 @@ impl Renderer {
                 ink_height: 0.0,
             });
         }
-        let pixel_size = text.size.round().max(1.0) as u32;
+        let pixel_size = text.style.size.round().max(1.0) as u32;
         if self.fonts.is_none() {
             self.fonts = Some(FontRasterizer::new()?);
         }
@@ -636,13 +642,13 @@ impl Renderer {
         surface_height: i32,
         text: Text<'_>,
     ) -> Result<(), String> {
-        if text.size <= 0.0 || !text.size.is_finite() {
+        if text.style.size <= 0.0 || !text.style.size.is_finite() {
             return Ok(());
         }
         if self.text_program == 0 {
             self.text_program = unsafe { create_text_program()? };
         }
-        let pixel_size = text.size.round().max(1.0) as u32;
+        let pixel_size = text.style.size.round().max(1.0) as u32;
         let key = TextRunKey::new(text, pixel_size)?;
         if self.fonts.is_none() {
             self.fonts = Some(FontRasterizer::new()?);
@@ -673,13 +679,13 @@ impl Renderer {
         surface_height: i32,
         icon_glyph: IconGlyph<'_>,
     ) -> Result<(), String> {
-        if icon_glyph.size <= 0.0 || !icon_glyph.size.is_finite() {
+        if icon_glyph.style.size <= 0.0 || !icon_glyph.style.size.is_finite() {
             return Ok(());
         }
         if self.text_program == 0 {
             self.text_program = unsafe { create_text_program()? };
         }
-        let pixel_size = icon_glyph.size.round().max(1.0) as u32;
+        let pixel_size = icon_glyph.style.size.round().max(1.0) as u32;
         let key = icon_glyph_run_key(icon_glyph, pixel_size);
         if self.fonts.is_none() {
             self.fonts = Some(FontRasterizer::new()?);
@@ -747,10 +753,10 @@ impl Renderer {
             glUniform2f(surface_size, surface_width as f32, surface_height as f32);
             glUniform4f(
                 color,
-                text.color.red,
-                text.color.green,
-                text.color.blue,
-                text.color.alpha,
+                text.style.color.red,
+                text.style.color.green,
+                text.style.color.blue,
+                text.style.color.alpha,
             );
             glUniform1i(text_texture, 0);
             glActiveTexture(GL_TEXTURE0);
@@ -826,10 +832,10 @@ impl Renderer {
             glUniform2f(surface_size, surface_width as f32, surface_height as f32);
             glUniform4f(
                 color,
-                icon_glyph.color.red,
-                icon_glyph.color.green,
-                icon_glyph.color.blue,
-                icon_glyph.color.alpha,
+                icon_glyph.style.color.red,
+                icon_glyph.style.color.green,
+                icon_glyph.style.color.blue,
+                icon_glyph.style.color.alpha,
             );
             glUniform1i(text_texture, 0);
             glActiveTexture(GL_TEXTURE0);
@@ -1407,17 +1413,23 @@ fn text_width_constraint(maximum_width: Option<f32>) -> Result<Option<i32>, Stri
 fn text_run_request<'a>(text: Text<'a>, pixel_size: u32) -> Result<TextRunRequest<'a>, String> {
     Ok(TextRunRequest {
         content: text.content,
-        family: text.family,
+        font_stack: text.style.font_stack,
         pixel_size,
-        maximum_width: text_width_constraint(text.maximum_width)?,
-        alignment: text.alignment,
-        overflow: text.overflow,
+        maximum_width: text_width_constraint(
+            text.constraint.map(|constraint| constraint.maximum_width),
+        )?,
+        alignment: text
+            .constraint
+            .map_or(TextAlignment::Start, |constraint| constraint.alignment),
+        overflow: text
+            .constraint
+            .map_or(TextOverflow::Clip, |constraint| constraint.overflow),
     })
 }
 
 fn icon_glyph_run_key(icon_glyph: IconGlyph<'_>, pixel_size: u32) -> TextRunKey {
     TextRunKey {
-        family: icon_glyph.family,
+        font_stack: icon_glyph.style.font_stack,
         pixel_size,
         content: icon_glyph.content.into(),
         maximum_width: None,
@@ -1429,7 +1441,7 @@ fn icon_glyph_run_key(icon_glyph: IconGlyph<'_>, pixel_size: u32) -> TextRunKey 
 fn icon_glyph_run_request<'a>(icon_glyph: IconGlyph<'a>, pixel_size: u32) -> TextRunRequest<'a> {
     TextRunRequest {
         content: icon_glyph.content,
-        family: icon_glyph.family,
+        font_stack: icon_glyph.style.font_stack,
         pixel_size,
         maximum_width: None,
         alignment: TextAlignment::Start,
@@ -1486,7 +1498,7 @@ const fn should_evict_text_run_cache(entry_count: usize) -> bool {
 mod tests {
     use super::*;
     use crate::platform::icon_worker::IconRequest;
-    use crate::ui::TextConstraint;
+    use crate::ui::{FontStack, TextConstraint, TextStyle};
 
     fn bitmap() -> IconBitmapKey {
         IconBitmapKey {
@@ -1500,10 +1512,8 @@ mod tests {
     fn fallback() -> IconGlyph<'static> {
         IconGlyph::new(
             "?",
-            FontFamily::SfProDisplayMedium,
             Rect::new(0.0, 0.0, 12.0, 12.0),
-            12.0,
-            Color::TRANSPARENT,
+            TextStyle::new(FontStack::SYMBOLS, 12.0, Color::TRANSPARENT),
         )
     }
 
@@ -1531,6 +1541,15 @@ mod tests {
     }
 
     #[test]
+    fn standalone_icon_glyph_retains_visual_box_composition() {
+        let icon = fallback();
+
+        assert_eq!(icon.visual_bounds, Rect::new(0.0, 0.0, 12.0, 12.0));
+        assert_eq!(icon.style.font_stack, FontStack::SYMBOLS);
+        assert_eq!(icon_glyph_run_key(icon, 12).font_stack, FontStack::SYMBOLS);
+    }
+
+    #[test]
     fn icon_texture_key_is_stable_across_request_generations() {
         let bitmap = bitmap();
         let first = IconRequest {
@@ -1552,17 +1571,13 @@ mod tests {
     fn text_run_cache_key_keeps_shaping_constraints_distinct() {
         let base = Text::new(
             "office",
-            FontFamily::SfProDisplayMedium,
             (0.0, 0.0),
-            16.0,
-            Color::TRANSPARENT,
+            TextStyle::new(FontStack::UI, 16.0, Color::TRANSPARENT),
         );
         let centered = Text::constrained(
             "office",
-            FontFamily::SfProDisplayMedium,
             (0.0, 0.0),
-            16.0,
-            Color::TRANSPARENT,
+            TextStyle::new(FontStack::UI, 16.0, Color::TRANSPARENT),
             TextConstraint {
                 maximum_width: 88.0,
                 alignment: TextAlignment::Center,
@@ -1571,6 +1586,12 @@ mod tests {
         );
 
         assert_ne!(TextRunKey::new(base, 16), TextRunKey::new(centered, 16));
+        let symbols = Text::new(
+            "office",
+            (0.0, 0.0),
+            TextStyle::new(FontStack::SYMBOLS, 16.0, Color::TRANSPARENT),
+        );
+        assert_ne!(TextRunKey::new(base, 16), TextRunKey::new(symbols, 16));
     }
 
     #[test]
