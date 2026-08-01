@@ -8,8 +8,8 @@ use crate::app::icons::{icon_bitmap_key, prioritized_icon_indices};
 use crate::app::wayland::FRAME_LISTENER;
 use crate::render::Renderer;
 use crate::ui::{
-    CornerRadii, FontFamily, InputViewport, LineMetrics, Rect, RoundedRect, Text, theme,
-    truncate_label,
+    Color, CornerRadii, FontFamily, IconGlyph, InputViewport, LineMetrics, Rect, RoundedRect, Text,
+    TextAlignment, TextConstraint, TextCursorMap, TextOverflow, theme,
 };
 use std::ops::Range;
 
@@ -21,26 +21,45 @@ pub(super) fn editor_overlays(
     renderer: &mut Renderer,
     viewport: InputViewport,
     physical_text: Text<'_>,
+    cursor_map: Option<&TextCursorMap>,
 ) -> Result<(Vec<RoundedRect>, Vec<RoundedRect>, f32), String> {
     let caret_width = InputViewport::caret_width(physical_text.size);
-    let caret_offset = renderer.measure_text(Text::new(
-        &text[..cursor],
-        physical_text.family,
-        physical_text.baseline,
-        physical_text.size,
-        physical_text.color,
-    ))?;
-    let scroll = viewport.scroll_offset(caret_offset, caret_width);
-    let mut underlays = Vec::with_capacity(3);
-    if let Some(selection) = selection {
-        let selected_width = renderer.measure_text(Text::new(
-            &text[selection.start..selection.end],
+    let caret_offset = match cursor_map.and_then(|map| map.caret_x(cursor)) {
+        Some(offset) => offset,
+        None => renderer.measure_text(Text::new(
+            &text[..cursor],
             physical_text.family,
             physical_text.baseline,
             physical_text.size,
             physical_text.color,
-        ))?;
-        if selected_width > 0.0 {
+        ))?,
+    };
+    let scroll = viewport.scroll_offset(caret_offset, caret_width);
+    let mut underlays = Vec::with_capacity(3);
+    if let Some(selection) = selection {
+        if let Some(intervals) =
+            cursor_map.and_then(|map| map.selection_intervals(selection.clone()))
+        {
+            for interval in intervals {
+                if interval.end <= interval.start {
+                    continue;
+                }
+                underlays.push(editor_line_rect(
+                    viewport,
+                    physical_text.baseline.0 - scroll + interval.start,
+                    interval.end - interval.start,
+                    2.0,
+                    theme::INPUT_SELECTION,
+                ));
+            }
+        } else {
+            let selected_end = renderer.measure_text(Text::new(
+                &text[..selection.end],
+                physical_text.family,
+                physical_text.baseline,
+                physical_text.size,
+                physical_text.color,
+            ))?;
             let selected_start = renderer.measure_text(Text::new(
                 &text[..selection.start],
                 physical_text.family,
@@ -48,29 +67,45 @@ pub(super) fn editor_overlays(
                 physical_text.size,
                 physical_text.color,
             ))?;
-            underlays.push(RoundedRect::new(
-                Rect::new(
+            let selected_width = (selected_end - selected_start).max(0.0);
+            if selected_width > 0.0 {
+                underlays.push(editor_line_rect(
+                    viewport,
                     physical_text.baseline.0 - scroll + selected_start,
-                    viewport.line_bounds.y,
                     selected_width,
-                    viewport.line_bounds.height,
-                ),
-                CornerRadii::all(2.0),
-                theme::INPUT_SELECTION,
-            ));
+                    2.0,
+                    theme::INPUT_SELECTION,
+                ));
+            }
         }
     }
-    let caret = vec![RoundedRect::new(
-        Rect::new(
-            physical_text.baseline.0 - scroll + caret_offset,
-            viewport.line_bounds.y,
-            caret_width,
-            viewport.line_bounds.height,
-        ),
-        CornerRadii::all(0.0),
+    let caret = vec![editor_line_rect(
+        viewport,
+        physical_text.baseline.0 - scroll + caret_offset,
+        caret_width,
+        0.0,
         theme::INPUT_CARET,
     )];
     Ok((underlays, caret, scroll))
+}
+
+fn editor_line_rect(
+    viewport: InputViewport,
+    x: f32,
+    width: f32,
+    radius: f32,
+    color: crate::ui::Color,
+) -> RoundedRect {
+    RoundedRect::new(
+        Rect::new(
+            x,
+            viewport.line_bounds.y,
+            width,
+            viewport.line_bounds.height,
+        ),
+        CornerRadii::all(radius),
+        color,
+    )
 }
 
 impl App {
@@ -168,13 +203,15 @@ impl App {
         let physical_label_size = theme::APP_CARD_LABEL_SIZE * scale;
         let label_pixel_size = physical_label_size.round().max(1.0) as u32;
         let physical_label_metrics = match self.renderer.as_mut() {
-            Some(renderer) => match renderer.line_metrics(FontFamily::SystemUi, label_pixel_size) {
-                Ok(metrics) => metrics,
-                Err(error) => {
-                    self.fail(format!("app label line measurement failed: {error}"));
-                    return;
+            Some(renderer) => {
+                match renderer.line_metrics(FontFamily::SfProDisplayMedium, label_pixel_size) {
+                    Ok(metrics) => metrics,
+                    Err(error) => {
+                        self.fail(format!("app label line measurement failed: {error}"));
+                        return;
+                    }
                 }
-            },
+            }
             None => {
                 self.fail("the renderer could not be initialized");
                 return;
@@ -204,10 +241,10 @@ impl App {
                     bitmap,
                     pixels: bitmap.and_then(|bitmap| self.icon_pixels.get(bitmap)),
                     bounds,
-                    fallback: Text::new(
+                    fallback: IconGlyph::new(
                         "\u{f1b2}",
                         FontFamily::SymbolsNerd,
-                        (bounds.x + 13.0 * scale, bounds.y + 39.0 * scale),
+                        bounds,
                         28.0 * scale,
                         theme::INPUT_TEXT,
                     ),
@@ -219,89 +256,83 @@ impl App {
             return;
         };
         let physical_text_size = theme::INPUT_TEXT_SIZE * scale;
-        let pixel_size = physical_text_size.round().max(1.0) as u32;
-        let line_metrics = match renderer.line_metrics(FontFamily::SystemUi, pixel_size) {
+        let query_text = self.query.text();
+        let input_line_metrics = match renderer.line_metrics(
+            FontFamily::SfProDisplayMedium,
+            physical_text_size.round().max(1.0) as u32,
+        ) {
             Ok(metrics) => metrics,
             Err(error) => {
-                self.fail(format!("font line measurement failed: {error}"));
+                self.fail(format!("input line measurement failed: {error}"));
                 return;
             }
         };
         let physical_viewport = logical_search_input
             .scaled(scale)
             .input_layout()
-            .viewport(line_metrics);
+            .viewport(input_line_metrics);
+        let mut input_border = physical_search_input;
+        input_border.fill = Color::TRANSPARENT;
+        physical_shapes.push(input_border);
         let physical_template = Text::new(
             "",
-            FontFamily::SystemUi,
+            FontFamily::SfProDisplayMedium,
             (
-                physical_viewport.clip_bounds.x,
+                physical_viewport.clip_bounds.x.round(),
                 physical_viewport.baseline_y,
             ),
             physical_text_size,
             theme::INPUT_TEXT,
         );
-        let mut app_labels = Vec::with_capacity(rendered_apps.len());
-        for (index, _, name, _, _) in &rendered_apps {
-            let content = logical_grid.card_content(*index, label_metrics);
-            let label =
-                match truncate_label(name, content.label_bounds.width * scale, |candidate| {
-                    renderer.measure_text(Text::new(
-                        candidate,
-                        FontFamily::SystemUi,
-                        (0.0, 0.0),
-                        physical_label_size,
-                        theme::INPUT_TEXT,
-                    ))
-                }) {
-                    Ok(label) => label,
-                    Err(error) => {
-                        self.fail(format!("app label measurement failed: {error}"));
-                        return;
-                    }
-                };
-            let label_width = match renderer.measure_text(Text::new(
-                &label,
-                FontFamily::SystemUi,
-                (0.0, 0.0),
-                physical_label_size,
-                theme::INPUT_TEXT,
-            )) {
-                Ok(width) => width,
-                Err(error) => {
-                    self.fail(format!("app label measurement failed: {error}"));
-                    return;
-                }
-            };
-            app_labels.push((label, label_width));
-        }
-        let mut physical_text = vec![Text::new(
+        let icon_visual_bounds = Rect::new(
+            physical_search_input.bounds.x + theme::INPUT_ICON_INSET * scale,
+            physical_search_input.bounds.y
+                + (physical_search_input.bounds.height - theme::INPUT_ICON_SIZE * scale) * 0.5,
+            theme::INPUT_ICON_SIZE * scale,
+            theme::INPUT_ICON_SIZE * scale,
+        );
+        let physical_icon_glyphs = vec![IconGlyph::new(
             "\u{f002}",
             FontFamily::SymbolsNerd,
-            (
-                (logical_search_input.bounds.x + theme::INPUT_ICON_INSET) * scale,
-                physical_viewport.baseline_y,
-            ),
+            icon_visual_bounds,
             theme::INPUT_ICON_SIZE * scale,
             theme::INPUT_BORDER,
         )];
-        for ((index, _, _, _, _), (label, label_width)) in rendered_apps.iter().zip(&app_labels) {
+        let mut physical_text = Vec::new();
+        for (index, _, name, _, _) in &rendered_apps {
             let content = logical_grid.card_content(*index, label_metrics);
-            physical_text.push(Text::new(
-                label,
-                FontFamily::SystemUi,
+            physical_text.push(Text::constrained(
+                name,
+                FontFamily::SfProDisplayMedium,
                 (
-                    content.label_bounds.x * scale
-                        + (content.label_bounds.width * scale - label_width) * 0.5,
+                    content.label_bounds.x * scale,
                     content.label_baseline_y * scale,
                 ),
                 physical_label_size,
                 theme::INPUT_TEXT,
+                TextConstraint {
+                    maximum_width: content.label_bounds.width * scale,
+                    alignment: TextAlignment::Center,
+                    overflow: TextOverflow::EndEllipsis,
+                },
             ));
         }
-        let query_text = self.query.text();
         let query_cursor = self.query.cursor();
         let query_selection = self.query.selection();
+        let query_revision = self.query.revision();
+        let cursor_map = renderer
+            .text_cursor_map(
+                Text::new(
+                    query_text,
+                    physical_template.family,
+                    physical_template.baseline,
+                    physical_template.size,
+                    physical_template.color,
+                ),
+                query_revision,
+                query_selection.clone(),
+            )
+            .ok();
         let (underlays, mut caret, scroll) = match editor_overlays(
             query_text,
             query_cursor,
@@ -309,6 +340,7 @@ impl App {
             renderer,
             physical_viewport,
             physical_template,
+            cursor_map.as_ref(),
         ) {
             Ok(overlays) => overlays,
             Err(error) => {
@@ -316,6 +348,7 @@ impl App {
                 return;
             }
         };
+        self.cursor_map = cursor_map;
         let mut rendered_query = physical_template;
         rendered_query.baseline.0 -= scroll;
         let mut clipped_text = Vec::with_capacity(1);
@@ -347,6 +380,7 @@ impl App {
                 RenderScene {
                     shapes: &physical_shapes,
                     text: &physical_text,
+                    icon_glyphs: &physical_icon_glyphs,
                     icons: &physical_icons,
                     editor_clip: Some(physical_viewport.clip_bounds),
                     underlays: &underlays,
@@ -360,5 +394,70 @@ impl App {
             return;
         }
         self.dirty = false;
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::editor_line_rect;
+    use crate::ui::{Color, FontFamily, IconGlyph, InputViewport, Rect, Text};
+
+    #[test]
+    fn input_scene_uses_the_viewport_for_text_icon_and_editor_line_geometry() {
+        let viewport = InputViewport {
+            clip_bounds: Rect::new(40.0, 100.0, 320.0, 42.0),
+            line_bounds: Rect::new(40.0, 108.0, 320.0, 26.0),
+            baseline_y: 128.0,
+        };
+        let placeholder = Text::new(
+            "Search Apps",
+            FontFamily::SfProDisplayMedium,
+            (72.0, viewport.baseline_y),
+            16.0,
+            Color::TRANSPARENT,
+        );
+        let typed = ["a", "l", "q"].map(|content| {
+            Text::new(
+                content,
+                placeholder.family,
+                placeholder.baseline,
+                placeholder.size,
+                placeholder.color,
+            )
+        });
+        let icon = IconGlyph::new(
+            "\u{f002}",
+            FontFamily::SymbolsNerd,
+            Rect::new(48.0, 113.0, 16.0, 16.0),
+            16.0,
+            Color::TRANSPARENT,
+        );
+
+        assert_eq!(placeholder.baseline.1, viewport.baseline_y);
+        assert!(
+            typed
+                .iter()
+                .all(|text| text.baseline.1 == viewport.baseline_y)
+        );
+        assert_eq!(placeholder.baseline.0, 72.0);
+        assert_eq!(icon.visual_bounds, Rect::new(48.0, 113.0, 16.0, 16.0));
+        assert_eq!(
+            editor_line_rect(viewport, 80.0, 32.0, 2.0, Color::TRANSPARENT).bounds,
+            Rect::new(
+                80.0,
+                viewport.line_bounds.y,
+                32.0,
+                viewport.line_bounds.height
+            ),
+        );
+        assert_eq!(
+            editor_line_rect(viewport, 112.0, 1.5, 0.0, Color::TRANSPARENT).bounds,
+            Rect::new(
+                112.0,
+                viewport.line_bounds.y,
+                1.5,
+                viewport.line_bounds.height
+            ),
+        );
     }
 }

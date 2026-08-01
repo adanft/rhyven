@@ -242,6 +242,9 @@ impl App {
             }
         }
         if changed {
+            // Cursor geometry is physical-pixel shaped data, so output-scale changes
+            // must not reuse it before the next renderer pass.
+            self.cursor_map = None;
             self.mark_dirty();
         }
     }
@@ -280,6 +283,9 @@ impl App {
             .map_err(|_| "layer configure width exceeds the supported i32 range")?;
         let height = i32::try_from(height)
             .map_err(|_| "layer configure height exceeds the supported i32 range")?;
+        if self.width != width || self.height != height {
+            self.cursor_map = None;
+        }
         self.width = width;
         self.height = height;
         self.dirty = true;

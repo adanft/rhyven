@@ -3,7 +3,9 @@
 use super::*;
 use crate::app::launcher::GridDirection;
 use crate::ui::{EditAction, FontFamily, Text};
-use crate::ui::{InputViewport, LauncherSearchField, LineMetrics, nearest_text_boundary, theme};
+use crate::ui::{
+    InputViewport, LauncherSearchField, TextCursorMap, TextMetrics, nearest_text_boundary, theme,
+};
 
 const DOUBLE_CLICK_INTERVAL_MILLIS: u32 = 400;
 const DOUBLE_CLICK_DISTANCE: i32 = 4;
@@ -77,11 +79,11 @@ pub(super) fn pointer_text_boundary_for(
     logical_pointer_x: f32,
     input: LauncherSearchField,
     scale: f32,
-    metrics: LineMetrics,
+    metrics: TextMetrics,
     caret_offset: f32,
     advances: &[f32],
 ) -> usize {
-    let viewport = input.scaled(scale).input_layout().viewport(metrics);
+    let viewport = input.scaled(scale).input_layout().viewport(metrics.line);
     let scroll = viewport.scroll_offset(
         caret_offset,
         InputViewport::caret_width(theme::INPUT_TEXT_SIZE * scale),
@@ -96,41 +98,93 @@ pub(super) fn pointer_text_boundary_for(
     })
 }
 
+fn pointer_text_boundary_from_map(
+    cursor_map: &TextCursorMap,
+    logical_pointer_x: f32,
+    input: LauncherSearchField,
+    scale: f32,
+    metrics: TextMetrics,
+    caret_offset: f32,
+) -> Option<usize> {
+    let viewport = input.scaled(scale).input_layout().viewport(metrics.line);
+    let scroll = viewport.scroll_offset(
+        caret_offset,
+        InputViewport::caret_width(theme::INPUT_TEXT_SIZE * scale),
+    );
+    let pointer_x = (logical_pointer_x * scale).clamp(
+        viewport.clip_bounds.x,
+        viewport.clip_bounds.x + viewport.clip_bounds.width,
+    );
+    cursor_map.pointer_stop(pointer_x - viewport.clip_bounds.x + scroll)
+}
+
 impl App {
     pub(super) fn pointer_text_boundary(&mut self) -> Option<usize> {
         let scale = self.surface_scale.factor();
         let input = self.panel.search_input(self.width, self.height);
         let text_size = theme::INPUT_TEXT_SIZE * scale;
-        let pixel_size = text_size.round().max(1.0) as u32;
         let renderer = self.renderer.as_mut()?;
-        let metrics = match renderer.line_metrics(FontFamily::SystemUi, pixel_size) {
+        let metric_text = if self.query.text().is_empty() {
+            "Search Apps"
+        } else {
+            self.query.text()
+        };
+        let metrics = match renderer.text_metrics(Text::new(
+            metric_text,
+            FontFamily::SfProDisplayMedium,
+            (0.0, 0.0),
+            text_size,
+            theme::INPUT_TEXT,
+        )) {
             Ok(metrics) => metrics,
             Err(error) => {
-                self.fail(format!("font line measurement failed: {error}"));
+                self.fail(format!("input text measurement failed: {error}"));
                 return None;
             }
         };
         let text = self.query.text();
         let text_style = Text::new(
             "",
-            FontFamily::SystemUi,
+            FontFamily::SfProDisplayMedium,
             (0.0, 0.0),
             text_size,
             theme::INPUT_TEXT,
         );
-        let caret_offset = match renderer.measure_text(Text::new(
-            text,
-            text_style.family,
-            text_style.baseline,
-            text_style.size,
-            text_style.color,
-        )) {
-            Ok(width) => width,
-            Err(error) => {
-                self.fail(format!("text measurement failed: {error}"));
-                return None;
-            }
+        let map_caret = self
+            .cursor_map
+            .as_ref()
+            .filter(|map| map.valid_for(text, self.query.revision()))
+            .and_then(|map| map.caret_x(self.query.cursor()));
+        let caret_offset = match map_caret {
+            Some(offset) => offset,
+            None => match renderer.measure_text(Text::new(
+                text,
+                text_style.family,
+                text_style.baseline,
+                text_style.size,
+                text_style.color,
+            )) {
+                Ok(width) => width,
+                Err(error) => {
+                    self.fail(format!("text measurement failed: {error}"));
+                    return None;
+                }
+            },
         };
+        if let Some(cursor_map) = self
+            .cursor_map
+            .as_ref()
+            .filter(|map| map.valid_for(text, self.query.revision()))
+        {
+            return pointer_text_boundary_from_map(
+                cursor_map,
+                self.pointer_x as f32,
+                input,
+                scale,
+                metrics,
+                caret_offset,
+            );
+        }
         let advances = match text
             .chars()
             .map(|character| {
@@ -237,7 +291,8 @@ impl App {
             1 => self.query.place_caret(boundary),
             2 => {
                 self.pointer_drag.end();
-                self.query.select_word_at(boundary)
+                self.query
+                    .select_word_at_with_cursor_map(boundary, self.cursor_map.as_ref())
             }
             3 => {
                 self.pointer_drag.end();
@@ -275,10 +330,17 @@ impl App {
                 self.input_timing.stop_repeat();
                 false
             }
-            KeyAction::Backspace { by_word } => self.query.apply(EditAction::Backspace { by_word }),
-            KeyAction::Delete { by_word } => self.query.apply(EditAction::Delete { by_word }),
+            KeyAction::Backspace { by_word } => self
+                .query
+                .apply_with_cursor_map(EditAction::Backspace { by_word }, self.cursor_map.as_ref()),
+            KeyAction::Delete { by_word } => self
+                .query
+                .apply_with_cursor_map(EditAction::Delete { by_word }, self.cursor_map.as_ref()),
             KeyAction::Left { extend, by_word } => {
-                let changed = self.query.apply(EditAction::MoveLeft { extend, by_word });
+                let changed = self.query.apply_with_cursor_map(
+                    EditAction::MoveLeft { extend, by_word },
+                    self.cursor_map.as_ref(),
+                );
                 if changed {
                     changed
                 } else {
@@ -286,7 +348,10 @@ impl App {
                 }
             }
             KeyAction::Right { extend, by_word } => {
-                let changed = self.query.apply(EditAction::MoveRight { extend, by_word });
+                let changed = self.query.apply_with_cursor_map(
+                    EditAction::MoveRight { extend, by_word },
+                    self.cursor_map.as_ref(),
+                );
                 if changed {
                     changed
                 } else {

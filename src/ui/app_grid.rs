@@ -108,46 +108,9 @@ impl AppGrid {
     }
 }
 
-/// Keeps a single-line label within `maximum_width` using only UTF-8 character boundaries.
-/// `measure` must use the same font settings as the eventual rendered text.
-pub(crate) fn truncate_label<E>(
-    label: &str,
-    maximum_width: f32,
-    mut measure: impl FnMut(&str) -> Result<f32, E>,
-) -> Result<String, E> {
-    if !maximum_width.is_finite() || maximum_width <= 0.0 {
-        return Ok(String::new());
-    }
-    if fits(measure(label)?, maximum_width) {
-        return Ok(label.into());
-    }
-
-    const ELLIPSIS: &str = "…";
-    if !fits(measure(ELLIPSIS)?, maximum_width) {
-        return Ok(String::new());
-    }
-
-    let mut visible = String::new();
-    for character in label.chars() {
-        visible.push(character);
-        let mut candidate = visible.clone();
-        candidate.push_str(ELLIPSIS);
-        if !fits(measure(&candidate)?, maximum_width) {
-            visible.pop();
-            break;
-        }
-    }
-    visible.push_str(ELLIPSIS);
-    Ok(visible)
-}
-
-fn fits(width: f32, maximum_width: f32) -> bool {
-    width.is_finite() && width <= maximum_width
-}
-
 #[cfg(test)]
 mod tests {
-    use super::{AppGrid, truncate_label};
+    use super::AppGrid;
     use crate::ui::{Border, CornerRadii, LineMetrics, Rect, theme};
 
     #[test]
@@ -260,20 +223,6 @@ mod tests {
         assert_eq!(
             content.label_bounds.x + (content.label_bounds.width - text_width) * 0.5,
             37.0
-        );
-    }
-
-    #[test]
-    fn long_unicode_labels_truncate_at_character_boundaries_with_an_ellipsis() {
-        let measure = |text: &str| Ok::<f32, ()>(text.chars().count() as f32 * 10.0);
-
-        assert_eq!(
-            truncate_label("Calculator", 50.0, measure),
-            Ok("Calc…".into())
-        );
-        assert_eq!(
-            truncate_label("Caf\u{00e9}Test", 50.0, measure),
-            Ok("Caf\u{00e9}…".into())
         );
     }
 }

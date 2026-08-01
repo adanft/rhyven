@@ -22,6 +22,127 @@ pub struct TextInput {
     text: String,
     cursor: usize,
     anchor: Option<usize>,
+    revision: u64,
+}
+
+/// Immutable shaped cursor data owned by the renderer boundary.
+///
+/// The UI stores only UTF-8 byte offsets and physical coordinates; it does not
+/// depend on Pango or any platform FFI. A map is usable only for the exact text
+/// revision that produced it.
+#[derive(Debug, Clone, PartialEq)]
+pub struct TextCursorMap {
+    revision: u64,
+    text_len: usize,
+    stops: Vec<CursorStop>,
+    word_stops: Vec<usize>,
+    selection: Option<Range<usize>>,
+    selection_intervals: Vec<Range<f32>>,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub(crate) struct CursorStop {
+    pub byte: usize,
+    pub strong_x: f32,
+    pub visual_left: usize,
+    pub visual_right: usize,
+}
+
+impl TextCursorMap {
+    pub(crate) fn from_shaped(
+        revision: u64,
+        text_len: usize,
+        stops: Vec<CursorStop>,
+        word_stops: Vec<usize>,
+        selection: Option<Range<usize>>,
+        selection_intervals: Vec<Range<f32>>,
+    ) -> Self {
+        Self {
+            revision,
+            text_len,
+            stops,
+            word_stops,
+            selection,
+            selection_intervals,
+        }
+    }
+
+    pub fn valid_for(&self, text: &str, revision: u64) -> bool {
+        self.revision == revision && self.text_len == text.len()
+    }
+
+    pub fn caret_x(&self, byte: usize) -> Option<f32> {
+        self.stops
+            .iter()
+            .find(|stop| stop.byte == byte)
+            .map(|stop| stop.strong_x)
+    }
+
+    pub fn pointer_stop(&self, x: f32) -> Option<usize> {
+        self.stops
+            .iter()
+            .min_by(|left, right| {
+                (left.strong_x - x)
+                    .abs()
+                    .total_cmp(&(right.strong_x - x).abs())
+            })
+            .map(|stop| stop.byte)
+    }
+
+    pub fn visual_move(&self, byte: usize, left: bool) -> Option<usize> {
+        self.stops
+            .iter()
+            .find(|stop| stop.byte == byte)
+            .map(|stop| {
+                if left {
+                    stop.visual_left
+                } else {
+                    stop.visual_right
+                }
+            })
+    }
+
+    pub fn cluster_before(&self, byte: usize) -> Option<usize> {
+        self.stops
+            .iter()
+            .map(|stop| stop.byte)
+            .take_while(|&stop| stop < byte)
+            .last()
+    }
+
+    pub fn cluster_after(&self, byte: usize) -> Option<usize> {
+        self.stops
+            .iter()
+            .map(|stop| stop.byte)
+            .find(|&stop| stop > byte)
+    }
+
+    pub fn word_before(&self, byte: usize) -> Option<usize> {
+        self.word_stops
+            .iter()
+            .copied()
+            .take_while(|&stop| stop < byte)
+            .last()
+    }
+
+    pub fn word_after(&self, byte: usize) -> Option<usize> {
+        self.word_stops.iter().copied().find(|&stop| stop > byte)
+    }
+
+    pub fn word_range_at(&self, byte: usize) -> Option<Range<usize>> {
+        let start = self
+            .word_stops
+            .iter()
+            .copied()
+            .take_while(|&stop| stop <= byte)
+            .last()?;
+        let end = self.word_stops.iter().copied().find(|&stop| stop > byte)?;
+        (start < end).then_some(start..end)
+    }
+
+    pub fn selection_intervals(&self, selection: Range<usize>) -> Option<&[Range<f32>]> {
+        (self.selection.as_ref() == Some(&selection)).then_some(&self.selection_intervals)
+    }
 }
 
 impl TextInput {
@@ -34,14 +155,41 @@ impl TextInput {
     }
 
     pub fn apply(&mut self, action: EditAction) -> bool {
+        self.apply_with_cursor_map(action, None)
+    }
+
+    pub fn apply_with_cursor_map(
+        &mut self,
+        action: EditAction,
+        cursor_map: Option<&TextCursorMap>,
+    ) -> bool {
+        let cursor_map = cursor_map.filter(|map| map.valid_for(&self.text, self.revision));
         match action {
-            EditAction::Backspace { by_word } => self.delete_before(by_word),
-            EditAction::Delete { by_word } => self.delete_after(by_word),
+            EditAction::Backspace { by_word } => self.delete_before(by_word, cursor_map),
+            EditAction::Delete { by_word } => self.delete_after(by_word, cursor_map),
             EditAction::MoveLeft { extend, by_word } => {
-                self.move_for_keyboard(self.previous_boundary(by_word), extend, true)
+                let destination = if by_word {
+                    cursor_map
+                        .and_then(|map| map.word_before(self.cursor))
+                        .unwrap_or_else(|| self.previous_boundary(true))
+                } else {
+                    cursor_map
+                        .and_then(|map| map.visual_move(self.cursor, true))
+                        .unwrap_or_else(|| self.previous_boundary(false))
+                };
+                self.move_for_keyboard(destination, extend, true)
             }
             EditAction::MoveRight { extend, by_word } => {
-                self.move_for_keyboard(self.next_boundary(by_word), extend, false)
+                let destination = if by_word {
+                    cursor_map
+                        .and_then(|map| map.word_after(self.cursor))
+                        .unwrap_or_else(|| self.next_boundary(true))
+                } else {
+                    cursor_map
+                        .and_then(|map| map.visual_move(self.cursor, false))
+                        .unwrap_or_else(|| self.next_boundary(false))
+                };
+                self.move_for_keyboard(destination, extend, false)
             }
             EditAction::Home { extend } => self.move_for_keyboard(0, extend, true),
             EditAction::End { extend } => self.move_for_keyboard(self.text.len(), extend, false),
@@ -65,6 +213,10 @@ impl TextInput {
 
     pub fn cursor(&self) -> usize {
         self.cursor
+    }
+
+    pub fn revision(&self) -> u64 {
+        self.revision
     }
 
     pub fn selection(&self) -> Option<Range<usize>> {
@@ -103,11 +255,16 @@ impl TextInput {
         changed
     }
 
-    /// Selects the word at `position`, preferring the word immediately before a boundary.
-    ///
-    /// The position must be a UTF-8 scalar boundary, as produced by pointer hit testing.
-    pub fn select_word_at(&mut self, position: usize) -> bool {
-        let Some(range) = word_range_at(&self.text, position) else {
+    pub fn select_word_at_with_cursor_map(
+        &mut self,
+        position: usize,
+        cursor_map: Option<&TextCursorMap>,
+    ) -> bool {
+        let range = cursor_map
+            .filter(|map| map.valid_for(&self.text, self.revision))
+            .and_then(|map| map.word_range_at(position))
+            .or_else(|| word_range_at(&self.text, position));
+        let Some(range) = range else {
             return false;
         };
         if self.cursor == range.end && self.anchor == Some(range.start) {
@@ -118,12 +275,20 @@ impl TextInput {
         true
     }
 
-    fn delete_before(&mut self, by_word: bool) -> bool {
+    fn delete_before(&mut self, by_word: bool, cursor_map: Option<&TextCursorMap>) -> bool {
         if let Some(range) = self.selection() {
             self.delete_range(range);
             return true;
         }
-        let start = self.previous_boundary(by_word);
+        let start = if by_word {
+            cursor_map
+                .and_then(|map| map.word_before(self.cursor))
+                .unwrap_or_else(|| self.previous_boundary(true))
+        } else {
+            cursor_map
+                .and_then(|map| map.cluster_before(self.cursor))
+                .unwrap_or_else(|| self.previous_boundary(false))
+        };
         if start == self.cursor {
             return false;
         }
@@ -131,12 +296,20 @@ impl TextInput {
         true
     }
 
-    fn delete_after(&mut self, by_word: bool) -> bool {
+    fn delete_after(&mut self, by_word: bool, cursor_map: Option<&TextCursorMap>) -> bool {
         if let Some(range) = self.selection() {
             self.delete_range(range);
             return true;
         }
-        let end = self.next_boundary(by_word);
+        let end = if by_word {
+            cursor_map
+                .and_then(|map| map.word_after(self.cursor))
+                .unwrap_or_else(|| self.next_boundary(true))
+        } else {
+            cursor_map
+                .and_then(|map| map.cluster_after(self.cursor))
+                .unwrap_or_else(|| self.next_boundary(false))
+        };
         if end == self.cursor {
             return false;
         }
@@ -148,6 +321,7 @@ impl TextInput {
         self.text.replace_range(range.clone(), "");
         self.cursor = range.start;
         self.anchor = None;
+        self.revision = self.revision.wrapping_add(1);
     }
 
     fn replace_selection(&mut self, replacement: &str) {
@@ -155,6 +329,7 @@ impl TextInput {
         self.text.replace_range(range.clone(), replacement);
         self.cursor = range.start + replacement.len();
         self.anchor = None;
+        self.revision = self.revision.wrapping_add(1);
     }
 
     fn move_cursor(&mut self, destination: usize, extend: bool) -> bool {
@@ -252,20 +427,19 @@ impl InputLayout {
         )
     }
 
-    /// Derives the editable viewport and centers the face's actual line box in it.
+    /// Derives an editor viewport from stable, font-level line metrics.
     pub fn viewport(self, metrics: LineMetrics) -> InputViewport {
         let clip_bounds = self.text_bounds();
-        let line_top = clip_bounds.y + (clip_bounds.height - metrics.line_height) * 0.5;
-        let glyph_height = metrics.ascender - metrics.descender;
-        let baseline_y = line_top + (metrics.line_height - glyph_height) * 0.5 + metrics.ascender;
+        let line_height = metrics.line_height.max(0.0);
+        let ascender = metrics.ascender;
+        // Input geometry is already in physical coordinates at the call site.
+        // Keep the baseline on the pixel grid so Pango's pixel raster stays crisp.
+        let baseline_y =
+            (clip_bounds.y + (clip_bounds.height - line_height) * 0.5 + ascender).round();
+        let line_top = baseline_y - ascender;
         InputViewport {
             clip_bounds,
-            line_bounds: Rect::new(
-                clip_bounds.x,
-                baseline_y - metrics.ascender,
-                clip_bounds.width,
-                glyph_height,
-            ),
+            line_bounds: Rect::new(clip_bounds.x, line_top, clip_bounds.width, line_height),
             baseline_y,
         }
     }
@@ -409,7 +583,8 @@ fn word_boundary_after(text: &str, cursor: usize) -> usize {
 #[cfg(test)]
 mod tests {
     use super::{
-        EditAction, InputInsets, InputLayout, InputViewport, TextInput, nearest_text_boundary,
+        CursorStop, EditAction, InputInsets, InputLayout, InputViewport, TextCursorMap, TextInput,
+        nearest_text_boundary,
     };
     use crate::ui::{LineMetrics, Rect};
 
@@ -452,15 +627,116 @@ mod tests {
     }
 
     #[test]
-    fn word_edits_and_pointer_selection_preserve_utf8_boundaries() {
+    fn word_edits_preserve_utf8_boundaries() {
         let mut input = TextInput::default();
         input.insert("open file caf\u{e9}!");
-        assert!(input.select_word_at(13));
-        assert_eq!(input.selected_text(), Some("caf\u{e9}"));
         assert!(input.place_caret(3));
         assert!(!input.place_caret(14));
         assert!(input.apply(EditAction::Backspace { by_word: true }));
         assert_eq!(input.text(), "n file caf\u{e9}!");
+    }
+
+    #[test]
+    fn shaped_clusters_delete_combining_marks_and_emoji_zwj_as_one_unit() {
+        let mut input = TextInput::default();
+        input.insert("e\u{301}\u{1f469}\u{200d}\u{1f4bb}");
+        let map = TextCursorMap::from_shaped(
+            input.revision(),
+            input.text().len(),
+            vec![
+                CursorStop {
+                    byte: 0,
+                    strong_x: 0.0,
+                    visual_left: 0,
+                    visual_right: 3,
+                },
+                CursorStop {
+                    byte: 3,
+                    strong_x: 8.0,
+                    visual_left: 0,
+                    visual_right: input.text().len(),
+                },
+                CursorStop {
+                    byte: input.text().len(),
+                    strong_x: 24.0,
+                    visual_left: 3,
+                    visual_right: input.text().len(),
+                },
+            ],
+            vec![0, input.text().len()],
+            None,
+            Vec::new(),
+        );
+        assert!(input.apply_with_cursor_map(EditAction::Backspace { by_word: false }, Some(&map)));
+        assert_eq!(input.text(), "e\u{301}");
+        let map = TextCursorMap::from_shaped(
+            input.revision(),
+            input.text().len(),
+            vec![
+                CursorStop {
+                    byte: 0,
+                    strong_x: 0.0,
+                    visual_left: 0,
+                    visual_right: 3,
+                },
+                CursorStop {
+                    byte: 3,
+                    strong_x: 8.0,
+                    visual_left: 0,
+                    visual_right: 3,
+                },
+            ],
+            vec![0, 3],
+            None,
+            Vec::new(),
+        );
+        assert!(input.apply_with_cursor_map(EditAction::Backspace { by_word: false }, Some(&map)));
+        assert_eq!(input.text(), "");
+    }
+
+    #[test]
+    fn shaped_map_uses_visual_moves_pointer_stops_and_multiple_selection_ranges() {
+        let map = TextCursorMap::from_shaped(
+            7,
+            6,
+            vec![
+                CursorStop {
+                    byte: 0,
+                    strong_x: 0.0,
+                    visual_left: 0,
+                    visual_right: 4,
+                },
+                CursorStop {
+                    byte: 2,
+                    strong_x: 30.0,
+                    visual_left: 4,
+                    visual_right: 6,
+                },
+                CursorStop {
+                    byte: 4,
+                    strong_x: 10.0,
+                    visual_left: 0,
+                    visual_right: 2,
+                },
+                CursorStop {
+                    byte: 6,
+                    strong_x: 40.0,
+                    visual_left: 2,
+                    visual_right: 6,
+                },
+            ],
+            vec![0, 2, 4, 6],
+            Some(0..6),
+            vec![0.0..10.0, 30.0..40.0],
+        );
+        assert_eq!(map.visual_move(2, true), Some(4));
+        assert_eq!(map.pointer_stop(11.0), Some(4));
+        assert_eq!(
+            map.selection_intervals(0..6),
+            Some([0.0..10.0, 30.0..40.0].as_slice())
+        );
+        assert!(map.valid_for("abcdef", 7));
+        assert!(!map.valid_for("abcdef", 8));
     }
 
     #[test]
@@ -487,8 +763,61 @@ mod tests {
         });
 
         assert_eq!(viewport.clip_bounds, Rect::new(52.0, 308.0, 372.0, 30.0));
-        assert_eq!(viewport.line_bounds, Rect::new(52.0, 316.0, 372.0, 14.0));
-        assert_eq!(viewport.baseline_y, 327.0);
+        assert_eq!(viewport.line_bounds, Rect::new(52.0, 314.0, 372.0, 18.0));
+        assert_eq!(viewport.baseline_y, 325.0);
+    }
+
+    #[test]
+    fn viewport_centers_the_stable_logical_line_in_its_content_bounds() {
+        let viewport = InputLayout::new(
+            Rect::new(0.0, 0.0, 100.0, 42.0),
+            InputInsets::new(0.0, 0.0, 0.0, 0.0),
+        )
+        .viewport(LineMetrics {
+            ascender: 10.0,
+            descender: -3.0,
+            line_height: 18.0,
+        });
+
+        assert_eq!(viewport.baseline_y, 22.0);
+        assert_eq!(
+            viewport.line_bounds.y + viewport.line_bounds.height * 0.5,
+            21.0
+        );
+    }
+
+    #[test]
+    fn viewport_baselines_snap_for_integer_output_scales() {
+        for scale in [1.0, 2.0, 3.0] {
+            let viewport = InputLayout::new(
+                Rect::new(20.5 * scale, 100.5 * scale, 424.0 * scale, 42.0 * scale),
+                InputInsets::new(20.0 * scale, 6.0 * scale, 32.0 * scale, 6.0 * scale),
+            )
+            .viewport(LineMetrics {
+                ascender: 11.0 * scale,
+                descender: -3.0 * scale,
+                line_height: 18.0 * scale,
+            });
+
+            assert_eq!(viewport.baseline_y.fract(), 0.0);
+            assert_eq!(viewport.line_bounds.y.fract(), 0.0);
+        }
+    }
+
+    #[test]
+    fn viewport_keeps_a_finite_baseline_for_zero_height_line_metrics() {
+        let viewport = InputLayout::new(
+            Rect::new(0.0, 0.0, 20.0, 10.0),
+            InputInsets::new(12.0, 6.0, 12.0, 6.0),
+        )
+        .viewport(LineMetrics {
+            ascender: 0.0,
+            descender: 0.0,
+            line_height: 0.0,
+        });
+
+        assert_eq!(viewport.line_bounds, Rect::new(12.0, 6.0, 0.0, 0.0));
+        assert_eq!(viewport.baseline_y, 6.0);
     }
 
     #[test]

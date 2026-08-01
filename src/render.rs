@@ -4,13 +4,17 @@
 //! `Renderer` owns every EGL and `wl_egl_window` resource it creates, and its
 //! destructor releases them before the associated `wl_surface` is destroyed.
 
-use crate::platform::font::{FontRasterizer, RasterizedGlyph};
+use crate::platform::font::{FontRasterizer, RasterizedText, TextRunRequest};
 use crate::platform::icon::IconPixels;
 use crate::platform::icon_worker::IconBitmapKey;
 use crate::platform::wayland::{wl_display, wl_surface};
-use crate::ui::{Border, Color, FontFamily, LineMetrics, Rect, RoundedRect, Text};
+use crate::ui::{
+    Border, Color, FontFamily, IconGlyph, LineMetrics, Rect, RoundedRect, Text, TextAlignment,
+    TextCursorMap, TextMetrics, TextOverflow,
+};
 use std::collections::HashMap;
 use std::ffi::c_void;
+use std::ops::Range;
 use std::ptr;
 
 const EGL_NONE: i32 = 0x3038;
@@ -52,6 +56,7 @@ const GL_INVALID_ENUM: u32 = 0x0500;
 const GL_INVALID_VALUE: u32 = 0x0501;
 const GL_INVALID_OPERATION: u32 = 0x0502;
 const GL_OUT_OF_MEMORY: u32 = 0x0505;
+const TEXT_RUN_CACHE_LIMIT: usize = 128;
 
 type EglDisplay = *mut c_void;
 type EglConfig = *mut c_void;
@@ -163,20 +168,35 @@ unsafe extern "C" {
     fn glActiveTexture(texture: u32);
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
-struct GlyphKey {
+#[derive(Debug, Clone, PartialEq, Eq, Hash)]
+struct TextRunKey {
     family: FontFamily,
-    codepoint: char,
     pixel_size: u32,
+    content: String,
+    maximum_width: Option<i32>,
+    alignment: TextAlignment,
+    overflow: TextOverflow,
 }
 
-struct GlyphTexture {
+impl TextRunKey {
+    fn new(text: Text<'_>, pixel_size: u32) -> Result<Self, String> {
+        Ok(Self {
+            family: text.family,
+            pixel_size,
+            content: text.content.into(),
+            maximum_width: text_width_constraint(text.maximum_width)?,
+            alignment: text.alignment,
+            overflow: text.overflow,
+        })
+    }
+}
+
+struct TextRunTexture {
     texture: u32,
     width: i32,
     height: i32,
-    left: i32,
-    top: i32,
-    advance_x: i32,
+    offset_x: i32,
+    offset_y: i32,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Hash)]
@@ -201,7 +221,7 @@ pub struct RenderIcon<'a> {
     pub bitmap: Option<&'a IconBitmapKey>,
     pub pixels: Option<&'a IconPixels>,
     pub bounds: Rect,
-    pub fallback: Text<'a>,
+    pub fallback: IconGlyph<'a>,
 }
 
 pub struct Renderer {
@@ -216,7 +236,7 @@ pub struct Renderer {
     text_program: u32,
     image_program: u32,
     fonts: Option<FontRasterizer>,
-    glyphs: HashMap<GlyphKey, GlyphTexture>,
+    text_runs: HashMap<TextRunKey, TextRunTexture>,
     icons: HashMap<IconTextureKey, Option<IconTexture>>,
     icon_cache_invalidated: bool,
 }
@@ -225,6 +245,7 @@ pub struct Renderer {
 pub struct RenderScene<'a> {
     pub shapes: &'a [RoundedRect],
     pub text: &'a [Text<'a>],
+    pub icon_glyphs: &'a [IconGlyph<'a>],
     pub icons: &'a [RenderIcon<'a>],
     /// Physical buffer bounds for editable text and its affordances.
     pub editor_clip: Option<Rect>,
@@ -303,7 +324,7 @@ impl Renderer {
             text_program: 0,
             image_program: 0,
             fonts: None,
-            glyphs: HashMap::new(),
+            text_runs: HashMap::new(),
             icons: HashMap::new(),
             icon_cache_invalidated: false,
         })
@@ -364,11 +385,14 @@ impl Renderer {
             for text_run in scene.text {
                 self.draw_text(width, height, *text_run)?;
             }
+            for icon_glyph in scene.icon_glyphs {
+                self.draw_icon_glyph(width, height, *icon_glyph)?;
+            }
             for icon in scene.icons {
                 match self.draw_icon(width, height, icon) {
                     Ok(true) => {}
-                    Ok(false) => self.draw_text(width, height, icon.fallback)?,
-                    Err(_) => self.draw_text(width, height, icon.fallback)?,
+                    Ok(false) => self.draw_icon_glyph(width, height, icon.fallback)?,
+                    Err(_) => self.draw_icon_glyph(width, height, icon.fallback)?,
                 }
             }
             if let Some(clip) = scene.editor_clip {
@@ -393,7 +417,7 @@ impl Renderer {
         Ok(())
     }
 
-    /// Measures a text run's advance in the same physical-pixel font settings used to draw it.
+    /// Measures a shaped text run in the same physical-pixel settings used to draw it.
     pub fn measure_text(&mut self, text: Text<'_>) -> Result<f32, String> {
         if text.size <= 0.0 || !text.size.is_finite() {
             return Ok(0.0);
@@ -405,17 +429,41 @@ impl Renderer {
         let Some(fonts) = self.fonts.as_mut() else {
             return Err("font rasterizer could not be initialized".into());
         };
-        text.content
-            .chars()
-            .try_fold(0_i32, |advance, character| {
-                fonts
-                    .advance(text.family, character, pixel_size)
-                    .map(|width| advance.saturating_add(width))
-            })
-            .map(|width| width as f32)
+        Ok(fonts.measure(text_run_request(text, pixel_size)?)?.advance)
     }
 
-    /// Returns FreeType's scaled line metrics for text rendered at `pixel_size`.
+    /// Shapes the unconstrained, start-aligned editor line into immutable cursor data.
+    pub fn text_cursor_map(
+        &mut self,
+        text: Text<'_>,
+        revision: u64,
+        selection: Option<Range<usize>>,
+    ) -> Result<TextCursorMap, String> {
+        if text.size <= 0.0 || !text.size.is_finite() {
+            return Err("text size must be positive".into());
+        }
+        let pixel_size = text.size.round().max(1.0) as u32;
+        if self.fonts.is_none() {
+            self.fonts = Some(FontRasterizer::new()?);
+        }
+        let Some(fonts) = self.fonts.as_mut() else {
+            return Err("font rasterizer could not be initialized".into());
+        };
+        fonts.cursor_map(
+            TextRunRequest {
+                content: text.content,
+                family: text.family,
+                pixel_size,
+                maximum_width: None,
+                alignment: TextAlignment::Start,
+                overflow: TextOverflow::Clip,
+            },
+            revision,
+            selection,
+        )
+    }
+
+    /// Returns Pango line metrics from a stable reference run at `pixel_size`.
     pub fn line_metrics(
         &mut self,
         family: FontFamily,
@@ -427,7 +475,42 @@ impl Renderer {
         let Some(fonts) = self.fonts.as_mut() else {
             return Err("font rasterizer could not be initialized".into());
         };
-        fonts.line_metrics(family, pixel_size)
+        Ok(fonts
+            .measure(TextRunRequest {
+                content: " ",
+                family,
+                pixel_size,
+                maximum_width: None,
+                alignment: TextAlignment::Start,
+                overflow: TextOverflow::Clip,
+            })?
+            .text_metrics
+            .line)
+    }
+
+    /// Returns Pango logical and ink metrics for the exact text run that will be drawn.
+    pub fn text_metrics(&mut self, text: Text<'_>) -> Result<TextMetrics, String> {
+        if text.size <= 0.0 || !text.size.is_finite() {
+            return Ok(TextMetrics {
+                line: LineMetrics {
+                    ascender: 0.0,
+                    descender: 0.0,
+                    line_height: 0.0,
+                },
+                ink_top: 0.0,
+                ink_height: 0.0,
+            });
+        }
+        let pixel_size = text.size.round().max(1.0) as u32;
+        if self.fonts.is_none() {
+            self.fonts = Some(FontRasterizer::new()?);
+        }
+        let Some(fonts) = self.fonts.as_mut() else {
+            return Err("font rasterizer could not be initialized".into());
+        };
+        Ok(fonts
+            .measure(text_run_request(text, pixel_size)?)?
+            .text_metrics)
     }
 
     /// Defers texture deletion until the renderer has made its EGL context current.
@@ -443,6 +526,16 @@ impl Renderer {
             }
         }
         self.icons.clear();
+    }
+
+    unsafe fn clear_text_run_textures(&mut self) {
+        for texture in self.text_runs.values() {
+            if texture.texture != 0 {
+                // SAFETY: The EGL context is current for this render call and owns these textures.
+                unsafe { glDeleteTextures(1, &texture.texture) };
+            }
+        }
+        self.text_runs.clear();
     }
 
     unsafe fn draw_rounded_rect(
@@ -548,58 +641,74 @@ impl Renderer {
             self.text_program = unsafe { create_text_program()? };
         }
         let pixel_size = text.size.round().max(1.0) as u32;
-        let mut pen_x = text.baseline.0.round() as i32;
-        let baseline_y = text.baseline.1.round() as i32;
-        for codepoint in text.content.chars() {
-            let key = GlyphKey {
-                family: text.family,
-                codepoint,
-                pixel_size,
-            };
-            if !self.glyphs.contains_key(&key) {
-                let glyph = unsafe { self.rasterize_glyph(key) }?;
-                self.glyphs.insert(key, glyph);
-            }
-            let glyph = self
-                .glyphs
-                .get(&key)
-                .ok_or("glyph cache insertion failed")?;
-            unsafe {
-                self.draw_glyph(
-                    surface_width,
-                    surface_height,
-                    pen_x,
-                    baseline_y,
-                    glyph,
-                    text,
-                )
-            }?;
-            pen_x = pen_x.saturating_add(glyph.advance_x);
-        }
-        Ok(())
-    }
-
-    unsafe fn rasterize_glyph(&mut self, key: GlyphKey) -> Result<GlyphTexture, String> {
+        let key = TextRunKey::new(text, pixel_size)?;
         if self.fonts.is_none() {
             self.fonts = Some(FontRasterizer::new()?);
         }
-        let Some(fonts) = self.fonts.as_mut() else {
-            return Err("font rasterizer could not be initialized".into());
-        };
-        let glyph = fonts.rasterize(key.family, key.codepoint, key.pixel_size)?;
-        unsafe { upload_glyph_texture(glyph) }
+        if !self.text_runs.contains_key(&key) {
+            if should_evict_text_run_cache(self.text_runs.len()) {
+                unsafe { self.clear_text_run_textures() };
+            }
+            let fonts = self
+                .fonts
+                .as_mut()
+                .ok_or("font rasterizer could not be initialized")?;
+            let run = fonts.rasterize(text_run_request(text, pixel_size)?)?;
+            let texture = unsafe { upload_text_run_texture(run) }?;
+            self.text_runs.insert(key.clone(), texture);
+        }
+        let texture = self
+            .text_runs
+            .get(&key)
+            .ok_or("text run cache insertion failed")?;
+        unsafe { self.draw_text_run(surface_width, surface_height, texture, text) }?;
+        Ok(())
     }
 
-    unsafe fn draw_glyph(
+    unsafe fn draw_icon_glyph(
+        &mut self,
+        surface_width: i32,
+        surface_height: i32,
+        icon_glyph: IconGlyph<'_>,
+    ) -> Result<(), String> {
+        if icon_glyph.size <= 0.0 || !icon_glyph.size.is_finite() {
+            return Ok(());
+        }
+        if self.text_program == 0 {
+            self.text_program = unsafe { create_text_program()? };
+        }
+        let pixel_size = icon_glyph.size.round().max(1.0) as u32;
+        let key = icon_glyph_run_key(icon_glyph, pixel_size);
+        if self.fonts.is_none() {
+            self.fonts = Some(FontRasterizer::new()?);
+        }
+        if !self.text_runs.contains_key(&key) {
+            if should_evict_text_run_cache(self.text_runs.len()) {
+                unsafe { self.clear_text_run_textures() };
+            }
+            let fonts = self
+                .fonts
+                .as_mut()
+                .ok_or("font rasterizer could not be initialized")?;
+            let run = fonts.rasterize(icon_glyph_run_request(icon_glyph, pixel_size))?;
+            let texture = unsafe { upload_text_run_texture(run) }?;
+            self.text_runs.insert(key.clone(), texture);
+        }
+        let texture = self
+            .text_runs
+            .get(&key)
+            .ok_or("icon glyph cache insertion failed")?;
+        unsafe { self.draw_icon_glyph_run(surface_width, surface_height, texture, icon_glyph) }
+    }
+
+    unsafe fn draw_text_run(
         &self,
         surface_width: i32,
         surface_height: i32,
-        pen_x: i32,
-        baseline_y: i32,
-        glyph: &GlyphTexture,
+        text_run: &TextRunTexture,
         text: Text<'_>,
     ) -> Result<(), String> {
-        if glyph.texture == 0 || glyph.width == 0 || glyph.height == 0 {
+        if text_run.texture == 0 || text_run.width == 0 || text_run.height == 0 {
             return Ok(());
         }
         let program = self.text_program;
@@ -608,14 +717,13 @@ impl Renderer {
         let texcoord = unsafe { glGetAttribLocation(program, c"a_texcoord".as_ptr()) };
         let surface_size = unsafe { glGetUniformLocation(program, c"u_surface_size".as_ptr()) };
         let color = unsafe { glGetUniformLocation(program, c"u_color".as_ptr()) };
-        let glyph_texture = unsafe { glGetUniformLocation(program, c"u_glyph".as_ptr()) };
-        if position < 0 || texcoord < 0 || surface_size < 0 || color < 0 || glyph_texture < 0 {
+        let text_texture = unsafe { glGetUniformLocation(program, c"u_glyph".as_ptr()) };
+        if position < 0 || texcoord < 0 || surface_size < 0 || color < 0 || text_texture < 0 {
             return Err("text shader is missing an expected attribute or uniform".into());
         }
-        let x = pen_x.saturating_add(glyph.left) as f32;
-        let y = baseline_y.saturating_sub(glyph.top) as f32;
-        let width = glyph.width as f32;
-        let height = glyph.height as f32;
+        let (x, y) = snapped_text_run_origin(text.baseline, text_run);
+        let width = text_run.width as f32;
+        let height = text_run.height as f32;
         let positions = [
             x,
             y,
@@ -642,9 +750,88 @@ impl Renderer {
                 text.color.blue,
                 text.color.alpha,
             );
-            glUniform1i(glyph_texture, 0);
+            glUniform1i(text_texture, 0);
             glActiveTexture(GL_TEXTURE0);
-            glBindTexture(GL_TEXTURE_2D, glyph.texture);
+            glBindTexture(GL_TEXTURE_2D, text_run.texture);
+            glVertexAttribPointer(
+                position as u32,
+                2,
+                GL_FLOAT,
+                0,
+                0,
+                positions.as_ptr().cast(),
+            );
+            glVertexAttribPointer(
+                texcoord as u32,
+                2,
+                GL_FLOAT,
+                0,
+                0,
+                texcoords.as_ptr().cast(),
+            );
+            glEnableVertexAttribArray(position as u32);
+            glEnableVertexAttribArray(texcoord as u32);
+            glDrawArrays(GL_TRIANGLES, 0, 6);
+            glDisableVertexAttribArray(position as u32);
+            glDisableVertexAttribArray(texcoord as u32);
+        }
+        Ok(())
+    }
+
+    unsafe fn draw_icon_glyph_run(
+        &self,
+        surface_width: i32,
+        surface_height: i32,
+        text_run: &TextRunTexture,
+        icon_glyph: IconGlyph<'_>,
+    ) -> Result<(), String> {
+        if text_run.texture == 0 || text_run.width <= 0 || text_run.height <= 0 {
+            return Ok(());
+        }
+        let Some(bounds) = composed_icon_ink_bounds(icon_glyph.visual_bounds, text_run) else {
+            return Ok(());
+        };
+        let program = self.text_program;
+        unsafe { glUseProgram(program) };
+        let position = unsafe { glGetAttribLocation(program, c"a_position".as_ptr()) };
+        let texcoord = unsafe { glGetAttribLocation(program, c"a_texcoord".as_ptr()) };
+        let surface_size = unsafe { glGetUniformLocation(program, c"u_surface_size".as_ptr()) };
+        let color = unsafe { glGetUniformLocation(program, c"u_color".as_ptr()) };
+        let text_texture = unsafe { glGetUniformLocation(program, c"u_glyph".as_ptr()) };
+        if position < 0 || texcoord < 0 || surface_size < 0 || color < 0 || text_texture < 0 {
+            return Err("text shader is missing an expected attribute or uniform".into());
+        }
+        let x = bounds.x;
+        let y = bounds.y;
+        let positions = [
+            x,
+            y,
+            x + bounds.width,
+            y,
+            x,
+            y + bounds.height,
+            x,
+            y + bounds.height,
+            x + bounds.width,
+            y,
+            x + bounds.width,
+            y + bounds.height,
+        ];
+        let texcoords = [
+            0.0_f32, 0.0, 1.0, 0.0, 0.0, 1.0, 0.0, 1.0, 1.0, 0.0, 1.0, 1.0,
+        ];
+        unsafe {
+            glUniform2f(surface_size, surface_width as f32, surface_height as f32);
+            glUniform4f(
+                color,
+                icon_glyph.color.red,
+                icon_glyph.color.green,
+                icon_glyph.color.blue,
+                icon_glyph.color.alpha,
+            );
+            glUniform1i(text_texture, 0);
+            glActiveTexture(GL_TEXTURE0);
+            glBindTexture(GL_TEXTURE_2D, text_run.texture);
             glVertexAttribPointer(
                 position as u32,
                 2,
@@ -947,27 +1134,26 @@ void main() {
     Ok(program)
 }
 
-unsafe fn upload_glyph_texture(glyph: RasterizedGlyph) -> Result<GlyphTexture, String> {
-    if glyph.width == 0 || glyph.height == 0 {
-        return Ok(GlyphTexture {
+unsafe fn upload_text_run_texture(text_run: RasterizedText) -> Result<TextRunTexture, String> {
+    if text_run.width == 0 || text_run.height == 0 {
+        return Ok(TextRunTexture {
             texture: 0,
-            width: glyph.width,
-            height: glyph.height,
-            left: glyph.left,
-            top: glyph.top,
-            advance_x: glyph.advance_x,
+            width: text_run.width,
+            height: text_run.height,
+            offset_x: text_run.offset_x,
+            offset_y: text_run.offset_y,
         });
     }
-    let expected_size = usize::try_from(glyph.width)
+    let expected_size = usize::try_from(text_run.width)
         .ok()
         .and_then(|width| {
-            usize::try_from(glyph.height)
+            usize::try_from(text_run.height)
                 .ok()
                 .and_then(|height| width.checked_mul(height))
         })
         .ok_or("glyph texture size overflows")?;
-    if glyph.pixels.len() != expected_size {
-        return Err("glyph raster data has an unexpected size".into());
+    if text_run.pixels.len() != expected_size {
+        return Err("text run raster data has an unexpected size".into());
     }
     let mut texture = 0;
     unsafe {
@@ -982,24 +1168,23 @@ unsafe fn upload_glyph_texture(glyph: RasterizedGlyph) -> Result<GlyphTexture, S
             GL_TEXTURE_2D,
             0,
             GL_LUMINANCE as i32,
-            glyph.width,
-            glyph.height,
+            text_run.width,
+            text_run.height,
             0,
             GL_LUMINANCE,
             GL_UNSIGNED_BYTE,
-            glyph.pixels.as_ptr().cast(),
+            text_run.pixels.as_ptr().cast(),
         );
     }
     if texture == 0 {
-        return Err("OpenGL ES could not create a glyph texture".into());
+        return Err("OpenGL ES could not create a text run texture".into());
     }
-    Ok(GlyphTexture {
+    Ok(TextRunTexture {
         texture,
-        width: glyph.width,
-        height: glyph.height,
-        left: glyph.left,
-        top: glyph.top,
-        advance_x: glyph.advance_x,
+        width: text_run.width,
+        height: text_run.height,
+        offset_x: text_run.offset_x,
+        offset_y: text_run.offset_y,
     })
 }
 
@@ -1141,9 +1326,9 @@ impl Drop for Renderer {
                 eglMakeCurrent(self.display, self.surface, self.surface, self.context);
                 glDeleteProgram(self.image_program);
             }
-            for glyph in self.glyphs.values() {
-                if glyph.texture != 0 {
-                    glDeleteTextures(1, &glyph.texture);
+            for text_run in self.text_runs.values() {
+                if text_run.texture != 0 {
+                    glDeleteTextures(1, &text_run.texture);
                 }
             }
             for icon in self.icons.values().flatten() {
@@ -1167,10 +1352,102 @@ impl Drop for Renderer {
     }
 }
 
+fn text_width_constraint(maximum_width: Option<f32>) -> Result<Option<i32>, String> {
+    let Some(width) = maximum_width else {
+        return Ok(None);
+    };
+    if !width.is_finite() || width <= 0.0 {
+        return Err("text width constraint must be finite and positive".into());
+    }
+    if width > i32::MAX as f32 {
+        return Err("text width constraint exceeds i32".into());
+    }
+    Ok(Some(width.round().max(1.0) as i32))
+}
+
+fn text_run_request<'a>(text: Text<'a>, pixel_size: u32) -> Result<TextRunRequest<'a>, String> {
+    Ok(TextRunRequest {
+        content: text.content,
+        family: text.family,
+        pixel_size,
+        maximum_width: text_width_constraint(text.maximum_width)?,
+        alignment: text.alignment,
+        overflow: text.overflow,
+    })
+}
+
+fn icon_glyph_run_key(icon_glyph: IconGlyph<'_>, pixel_size: u32) -> TextRunKey {
+    TextRunKey {
+        family: icon_glyph.family,
+        pixel_size,
+        content: icon_glyph.content.into(),
+        maximum_width: None,
+        alignment: TextAlignment::Start,
+        overflow: TextOverflow::Clip,
+    }
+}
+
+fn icon_glyph_run_request<'a>(icon_glyph: IconGlyph<'a>, pixel_size: u32) -> TextRunRequest<'a> {
+    TextRunRequest {
+        content: icon_glyph.content,
+        family: icon_glyph.family,
+        pixel_size,
+        maximum_width: None,
+        alignment: TextAlignment::Start,
+        overflow: TextOverflow::Clip,
+    }
+}
+
+/// Places integer Pango raster offsets on physical pixel boundaries.
+fn snapped_text_run_origin(baseline: (f32, f32), text_run: &TextRunTexture) -> (f32, f32) {
+    (
+        baseline.0.round() + text_run.offset_x as f32,
+        baseline.1.round() + text_run.offset_y as f32,
+    )
+}
+
+/// Fits cropped glyph ink into a physical visual box, preserving aspect ratio and pixel alignment.
+///
+/// Raster bearings are deliberately excluded: the texture is already cropped to actual ink.
+fn composed_icon_ink_bounds(visual_bounds: Rect, ink: &TextRunTexture) -> Option<Rect> {
+    if ink.width <= 0 || ink.height <= 0 {
+        return None;
+    }
+    let left = visual_bounds.x.ceil();
+    let top = visual_bounds.y.ceil();
+    let right = (visual_bounds.x + visual_bounds.width).floor();
+    let bottom = (visual_bounds.y + visual_bounds.height).floor();
+    let available_width = right - left;
+    let available_height = bottom - top;
+    if available_width <= 0.0 || available_height <= 0.0 {
+        return None;
+    }
+    let scale = (available_width / ink.width as f32)
+        .min(available_height / ink.height as f32)
+        .min(1.0);
+    let width = (ink.width as f32 * scale)
+        .round()
+        .clamp(1.0, available_width);
+    let height = (ink.height as f32 * scale)
+        .round()
+        .clamp(1.0, available_height);
+    Some(Rect::new(
+        left + ((available_width - width) * 0.5).round(),
+        top + ((available_height - height) * 0.5).round(),
+        width,
+        height,
+    ))
+}
+
+const fn should_evict_text_run_cache(entry_count: usize) -> bool {
+    entry_count >= TEXT_RUN_CACHE_LIMIT
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
     use crate::platform::icon_worker::IconRequest;
+    use crate::ui::TextConstraint;
 
     fn bitmap() -> IconBitmapKey {
         IconBitmapKey {
@@ -1181,11 +1458,11 @@ mod tests {
         }
     }
 
-    fn fallback() -> Text<'static> {
-        Text::new(
+    fn fallback() -> IconGlyph<'static> {
+        IconGlyph::new(
             "?",
-            FontFamily::SystemUi,
-            (0.0, 0.0),
+            FontFamily::SfProDisplayMedium,
+            Rect::new(0.0, 0.0, 12.0, 12.0),
             12.0,
             Color::TRANSPARENT,
         )
@@ -1233,6 +1510,45 @@ mod tests {
     }
 
     #[test]
+    fn text_run_cache_key_keeps_shaping_constraints_distinct() {
+        let base = Text::new(
+            "office",
+            FontFamily::SfProDisplayMedium,
+            (0.0, 0.0),
+            16.0,
+            Color::TRANSPARENT,
+        );
+        let centered = Text::constrained(
+            "office",
+            FontFamily::SfProDisplayMedium,
+            (0.0, 0.0),
+            16.0,
+            Color::TRANSPARENT,
+            TextConstraint {
+                maximum_width: 88.0,
+                alignment: TextAlignment::Center,
+                overflow: TextOverflow::EndEllipsis,
+            },
+        );
+
+        assert_ne!(TextRunKey::new(base, 16), TextRunKey::new(centered, 16));
+    }
+
+    #[test]
+    fn text_run_constraints_reject_non_positive_and_non_finite_widths() {
+        assert_eq!(text_width_constraint(None), Ok(None));
+        assert_eq!(text_width_constraint(Some(88.4)), Ok(Some(88)));
+        assert!(text_width_constraint(Some(0.0)).is_err());
+        assert!(text_width_constraint(Some(f32::NAN)).is_err());
+    }
+
+    #[test]
+    fn text_run_cache_evicts_before_exceeding_its_bound() {
+        assert!(!should_evict_text_run_cache(TEXT_RUN_CACHE_LIMIT - 1));
+        assert!(should_evict_text_run_cache(TEXT_RUN_CACHE_LIMIT));
+    }
+
+    #[test]
     fn icon_bounds_snap_horizontal_bitmaps_to_physical_pixels() {
         assert_eq!(
             contained_icon_bounds(Rect::new(10.0, 20.0, 52.0, 52.0), 3, 2),
@@ -1258,5 +1574,66 @@ mod tests {
         assert!(icon.y >= slot.y.ceil());
         assert!(icon.x + icon.width <= (slot.x + slot.width).floor());
         assert!(icon.y + icon.height <= (slot.y + slot.height).floor());
+    }
+
+    #[test]
+    fn text_run_texture_offsets_snap_to_physical_pixel_boundaries_at_integer_scales() {
+        let text_run = TextRunTexture {
+            texture: 1,
+            width: 10,
+            height: 10,
+            offset_x: -2,
+            offset_y: -7,
+        };
+
+        for scale in [1.0, 2.0, 3.0] {
+            let origin = snapped_text_run_origin((10.25 * scale, 20.75 * scale), &text_run);
+            assert_eq!(origin.0.fract(), 0.0);
+            assert_eq!(origin.1.fract(), 0.0);
+        }
+    }
+
+    fn ink(width: i32, height: i32, offset_x: i32, offset_y: i32) -> TextRunTexture {
+        TextRunTexture {
+            texture: 1,
+            width,
+            height,
+            offset_x,
+            offset_y,
+        }
+    }
+
+    #[test]
+    fn icon_glyph_composition_centers_narrow_ink_on_physical_pixels() {
+        assert_eq!(
+            composed_icon_ink_bounds(Rect::new(10.25, 20.25, 16.0, 16.0), &ink(5, 16, 7, -9)),
+            Some(Rect::new(16.0, 21.0, 5.0, 15.0))
+        );
+    }
+
+    #[test]
+    fn icon_glyph_composition_centers_wide_ink_on_physical_pixels() {
+        assert_eq!(
+            composed_icon_ink_bounds(Rect::new(10.25, 20.25, 16.0, 16.0), &ink(16, 5, -8, 3)),
+            Some(Rect::new(11.0, 26.0, 15.0, 5.0))
+        );
+    }
+
+    #[test]
+    fn icon_glyph_composition_preserves_asymmetric_ink_aspect_ratio() {
+        assert_eq!(
+            composed_icon_ink_bounds(Rect::new(10.25, 20.25, 16.0, 16.0), &ink(12, 20, 2, -11)),
+            Some(Rect::new(14.0, 21.0, 9.0, 15.0))
+        );
+    }
+
+    #[test]
+    fn icon_glyph_composition_ignores_raster_bearings_after_cropping_ink() {
+        let visual_bounds = Rect::new(10.25, 20.25, 16.0, 16.0);
+
+        assert_eq!(
+            composed_icon_ink_bounds(visual_bounds, &ink(10, 7, -13, 18)),
+            composed_icon_ink_bounds(visual_bounds, &ink(10, 7, 21, -24))
+        );
     }
 }

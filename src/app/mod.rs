@@ -23,7 +23,7 @@ use crate::platform::wayland::*;
 use crate::platform::xkb::{KeyAction, KeyInput, KeyRepeat, Keyboard};
 use crate::render::{RenderIcon, RenderScene, Renderer};
 use crate::services::desktop_activation::launch as launch_app;
-use crate::ui::{Panel, TextInput};
+use crate::ui::{Panel, TextCursorMap, TextInput};
 use std::collections::{HashMap, HashSet};
 use std::ffi::{CStr, c_char, c_void};
 use std::os::fd::{AsRawFd, FromRawFd, OwnedFd};
@@ -108,6 +108,7 @@ pub struct App {
     renderer: Option<Renderer>,
     panel: Panel,
     query: TextInput,
+    cursor_map: Option<TextCursorMap>,
     apps: Vec<AppEntry>,
     selected_app: usize,
     hovered_app: Option<usize>,
@@ -253,6 +254,7 @@ impl App {
             renderer: None,
             panel: Panel::launcher(),
             query: TextInput::default(),
+            cursor_map: None,
             apps: Vec::new(),
             selected_app: 0,
             hovered_app: None,
@@ -332,7 +334,9 @@ mod tests {
     use crate::platform::icon::IconPixels;
     use crate::platform::icon_worker::{DecodedIcon, IconBitmapKey, IconRequest};
     use crate::platform::xkb::{KeyAction, KeyInput, KeyRepeat};
-    use crate::ui::{EditAction, InputViewport, LauncherSearchField, LineMetrics, Rect, TextInput};
+    use crate::ui::{
+        EditAction, InputViewport, LauncherSearchField, LineMetrics, Rect, TextInput, TextMetrics,
+    };
     use std::collections::{HashMap, HashSet};
     use std::ptr;
     use std::time::Duration;
@@ -655,15 +659,19 @@ mod tests {
     #[test]
     fn pointer_mapping_uses_physical_scale_scroll_and_utf8_boundaries() {
         let input = LauncherSearchField::new(Rect::new(100.0, 20.0, 100.0, 42.0));
-        let metrics = LineMetrics {
-            ascender: 11.0,
-            descender: -3.0,
-            line_height: 14.0,
+        let metrics = TextMetrics {
+            line: LineMetrics {
+                ascender: 11.0,
+                descender: -3.0,
+                line_height: 14.0,
+            },
+            ink_top: -9.0,
+            ink_height: 12.0,
         };
         let scale = 2.0;
         let advances = [100.0, 120.0, 80.0];
         let text = "aé文";
-        let viewport = input.scaled(scale).input_layout().viewport(metrics);
+        let viewport = input.scaled(scale).input_layout().viewport(metrics.line);
         let caret_width = InputViewport::caret_width(18.0 * scale);
         let scroll = viewport.scroll_offset(advances.iter().sum(), caret_width);
         let logical_pointer_x = (viewport.clip_bounds.x + 161.0 - scroll) / scale;
@@ -707,10 +715,14 @@ mod tests {
     #[test]
     fn pointer_mapping_clamps_input_icon_and_padding_to_the_editable_viewport() {
         let input = LauncherSearchField::new(Rect::new(100.0, 20.0, 100.0, 42.0));
-        let metrics = LineMetrics {
-            ascender: 11.0,
-            descender: -3.0,
-            line_height: 14.0,
+        let metrics = TextMetrics {
+            line: LineMetrics {
+                ascender: 11.0,
+                descender: -3.0,
+                line_height: 14.0,
+            },
+            ink_top: -9.0,
+            ink_height: 12.0,
         };
         let advances = [10.0, 10.0];
 

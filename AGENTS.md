@@ -5,7 +5,7 @@ Wayface is a session-scoped Wayland shell client for an existing compositor. It 
 ## Project constraints
 
 - Write Rust 2024 without third-party Rust crates.
-- System libraries are allowed through explicit FFI: `wayland-client`, `wayland-egl`, `EGL`, `GLESv2`, `Fontconfig`, `FreeType`, `xkbcommon`, `glib-2.0`, `gio-2.0`, `gobject-2.0`, `librsvg-2.0`, `cairo`, and `libpng`. GLib/GIO provide schema-safe icon-theme policy access; librsvg/Cairo and libpng only perform bounded local icon decoding.
+- System libraries are allowed through explicit FFI: `wayland-client`, `wayland-egl`, `EGL`, `GLESv2`, `Fontconfig`, `FreeType`, `Pango`, `PangoCairo`, `xkbcommon`, `glib-2.0`, `gio-2.0`, `gobject-2.0`, `gdk-pixbuf-2.0`, and `cairo`. GLib/GIO provide schema-safe icon-theme policy access; GdkPixbuf performs bounded local icon decoding.
 - `zwlr_layer_shell_v1` is required for the launcher. Report a clear unsupported error when it is absent; do not pretend that `xdg_toplevel` is equivalent.
 - Keep the initial architecture proportional. Do not add a toolkit, ECS, Tokio, plugins, or a scene graph until a concrete feature needs one.
 
@@ -20,7 +20,8 @@ Wayface is a session-scoped Wayland shell client for an existing compositor. It 
 ## Module boundaries
 
 - `src/platform/wayland.rs`: the only module that knows Wayland protocol opcodes and Wayland C ABI details.
-- `src/platform/font.rs`: the only module that knows Fontconfig/FreeType C ABI details. Resolve family names through `FcFontMatch`; never hardcode font paths.
+- `src/platform/font.rs`: the only module that knows Fontconfig/FreeType/Pango/PangoCairo C ABI details. Resolve text families through Pango descriptions and system fallback; never hardcode font paths.
+- `src/platform/cairo.rs`: the only module that knows shared Cairo image-surface and context C ABI details used by text rasterization.
 - `src/platform/xkb.rs`: the only module that knows the xkbcommon C ABI details.
 - `src/platform/timer.rs`: the only module that knows Linux `timerfd`/`poll` C ABI details.
 - `src/app.rs`: owns Wayland lifecycle, authoritative state, input policy, output state, and render pacing.
@@ -32,7 +33,7 @@ Wayface is a session-scoped Wayland shell client for an existing compositor. It 
 - UI layout uses logical coordinates; `render` converts primitives to physical buffer coordinates using the active integer output scale.
 - Output premultiplied alpha from GLES shaders so anti-aliased edges composite without halos.
 - EGL/GLES is the visual backend. Do not introduce `wl_shm` as a parallel rendering path without a concrete fallback requirement.
-- Typography layout stays logical in `src/ui/`; the renderer scales text to physical pixels, rasterizes through FreeType, and owns/deletes its GLES glyph textures. Use grayscale alpha textures with premultiplied shader output.
+- Typography layout stays logical in `src/ui/`; the renderer scales text to physical pixels, shapes and rasterizes complete Pango/Cairo runs, and owns/deletes their GLES textures. Use grayscale alpha textures with premultiplied shader output.
 
 ## Wayland lifecycle rules
 
@@ -60,7 +61,7 @@ Wayface is a session-scoped Wayland shell client for an existing compositor. It 
 Before debugging a startup or graphics failure, verify that the active Wayland session exposes the required system libraries:
 
 ```sh
-pkg-config --modversion wayland-client wayland-egl egl glesv2 fontconfig freetype2 xkbcommon glib-2.0 gio-2.0 gobject-2.0 librsvg-2.0 cairo libpng
+pkg-config --modversion wayland-client wayland-egl egl glesv2 fontconfig freetype2 pango pangocairo xkbcommon glib-2.0 gio-2.0 gobject-2.0 gdk-pixbuf-2.0 cairo
 ```
 
 Run before completing Rust changes:

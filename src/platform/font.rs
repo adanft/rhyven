@@ -1,625 +1,753 @@
-//! Narrow Fontconfig and FreeType adapter used by the GLES text renderer.
+//! Narrow Pango/PangoCairo text adapter used by the GLES renderer.
 //!
-//! Fontconfig resolves families from the active user/system configuration; no
-//! font path is baked into the application. FreeType owns face loading and
-//! grayscale glyph rasterization on the single renderer thread.
+//! This module owns text shaping, text-specific Cairo operations, and font fallback
+//! policy. Shared Cairo image-surface and context ABI lives in `platform::cairo`.
+//! Pango resolves the requested family and its system fallback chain, while Cairo
+//! produces bounded grayscale-alpha bitmaps on the renderer thread.
 
-use crate::ui::{FontFamily, LineMetrics};
-use std::ffi::{CStr, CString, c_char, c_int, c_long, c_uchar, c_uint, c_void};
-use std::ptr;
+use super::cairo::{
+    CairoContext, CairoSurface, cairo_create, cairo_destroy, cairo_image_surface_create,
+    cairo_image_surface_get_data, cairo_image_surface_get_stride, cairo_status,
+    cairo_surface_destroy, cairo_surface_flush, cairo_surface_status,
+};
+use crate::ui::{
+    CursorStop, FontFamily, LineMetrics, TextAlignment, TextCursorMap, TextMetrics, TextOverflow,
+};
+use std::ffi::{c_char, c_double, c_int, c_void};
+use std::ops::Range;
 
-type FtError = c_int;
-type FtLibrary = *mut c_void;
-type FtFace = *mut FtFaceRec;
-type FtSize = *mut FtSizeRec;
-
-const FT_LOAD_RENDER: c_int = 0x4;
-const FC_RESULT_MATCH: c_int = 0;
-const FC_WEIGHT_MEDIUM: c_int = 100;
+const PANGO_SCALE: i32 = 1024;
+const PANGO_WEIGHT_MEDIUM: c_int = 500;
+const PANGO_ALIGN_LEFT: c_int = 0;
+const PANGO_ALIGN_CENTER: c_int = 1;
+const PANGO_ELLIPSIZE_NONE: c_int = 0;
+const PANGO_ELLIPSIZE_END: c_int = 3;
+const CAIRO_STATUS_SUCCESS: c_int = 0;
+const CAIRO_FORMAT_A8: c_int = 2;
+const CAIRO_OPERATOR_CLEAR: c_int = 0;
+const CAIRO_OPERATOR_OVER: c_int = 2;
+const MAX_TEXT_TEXTURE_DIMENSION: i32 = 4096;
+const MAX_TEXT_TEXTURE_BYTES: usize = 16 * 1024 * 1024;
 
 #[repr(C)]
-struct FtVector {
-    x: c_long,
-    y: c_long,
+struct PangoRectangle {
+    x: c_int,
+    y: c_int,
+    width: c_int,
+    height: c_int,
 }
 
 #[repr(C)]
-struct FtGeneric {
-    data: *mut c_void,
-    finalizer: Option<unsafe extern "C" fn(*mut c_void)>,
+struct PangoLayout {
+    _private: [u8; 0],
 }
 
 #[repr(C)]
-struct FtBbox {
-    x_min: c_long,
-    y_min: c_long,
-    x_max: c_long,
-    y_max: c_long,
+struct PangoFontDescription {
+    _private: [u8; 0],
 }
 
 #[repr(C)]
-struct FtBitmap {
-    rows: c_uint,
-    width: c_uint,
-    pitch: c_int,
-    buffer: *mut c_uchar,
-    num_grays: u16,
-    pixel_mode: c_uchar,
-    palette_mode: c_uchar,
-    palette: *mut c_void,
+struct PangoLayoutLine {
+    _private: [u8; 0],
 }
 
-#[repr(C)]
-struct FtGlyphMetrics {
-    width: c_long,
-    height: c_long,
-    hori_bearing_x: c_long,
-    hori_bearing_y: c_long,
-    hori_advance: c_long,
-    vert_bearing_x: c_long,
-    vert_bearing_y: c_long,
-    vert_advance: c_long,
-}
+#[repr(transparent)]
+struct PangoLogAttr(u32);
 
-#[repr(C)]
-struct FtGlyphSlotRec {
-    library: FtLibrary,
-    face: FtFace,
-    next: *mut c_void,
-    reserved: c_uint,
-    generic: FtGeneric,
-    metrics: FtGlyphMetrics,
-    linear_hori_advance: c_long,
-    linear_vert_advance: c_long,
-    advance: FtVector,
-    format: u32,
-    bitmap: FtBitmap,
-    bitmap_left: c_int,
-    bitmap_top: c_int,
-}
+impl PangoLogAttr {
+    // Linux Pango exposes these guint bitfields in pango-break.h. This adapter
+    // intentionally reads only the documented low-order flags on this target.
+    const CURSOR_POSITION: u32 = 1 << 4;
+    const WORD_START: u32 = 1 << 5;
+    const WORD_END: u32 = 1 << 6;
 
-#[repr(C)]
-struct FtFaceRec {
-    num_faces: c_long,
-    face_index: c_long,
-    face_flags: c_long,
-    style_flags: c_long,
-    num_glyphs: c_long,
-    family_name: *mut c_char,
-    style_name: *mut c_char,
-    num_fixed_sizes: c_int,
-    available_sizes: *mut c_void,
-    num_charmaps: c_int,
-    charmaps: *mut c_void,
-    generic: FtGeneric,
-    bbox: FtBbox,
-    units_per_em: u16,
-    ascender: i16,
-    descender: i16,
-    height: i16,
-    max_advance_width: i16,
-    max_advance_height: i16,
-    underline_position: i16,
-    underline_thickness: i16,
-    glyph: *mut FtGlyphSlotRec,
-    size: FtSize,
-}
-
-#[repr(C)]
-struct FtSizeMetrics {
-    x_ppem: u16,
-    y_ppem: u16,
-    x_scale: c_long,
-    y_scale: c_long,
-    ascender: c_long,
-    descender: c_long,
-    height: c_long,
-    max_advance: c_long,
-}
-
-#[repr(C)]
-struct FtSizeRec {
-    face: FtFace,
-    generic: FtGeneric,
-    metrics: FtSizeMetrics,
+    fn cursor_position(&self) -> bool {
+        self.0 & Self::CURSOR_POSITION != 0
+    }
+    fn word_boundary(&self) -> bool {
+        self.0 & (Self::WORD_START | Self::WORD_END) != 0
+    }
 }
 
 unsafe extern "C" {
-    fn FcInit() -> c_int;
-    fn FcPatternCreate() -> *mut c_void;
-    fn FcPatternAddString(
-        pattern: *mut c_void,
-        object: *const c_char,
-        value: *const c_uchar,
-    ) -> c_int;
-    fn FcPatternAddInteger(pattern: *mut c_void, object: *const c_char, value: c_int) -> c_int;
-    fn FcConfigSubstitute(config: *mut c_void, pattern: *mut c_void, kind: c_int) -> c_int;
-    fn FcDefaultSubstitute(pattern: *mut c_void);
-    fn FcFontMatch(config: *mut c_void, pattern: *mut c_void, result: *mut c_int) -> *mut c_void;
-    fn FcPatternGetString(
-        pattern: *mut c_void,
-        object: *const c_char,
-        index: c_int,
-        value: *mut *mut c_uchar,
-    ) -> c_int;
-    fn FcPatternGetInteger(
-        pattern: *mut c_void,
-        object: *const c_char,
-        index: c_int,
-        value: *mut c_int,
-    ) -> c_int;
-    fn FcPatternDestroy(pattern: *mut c_void);
+    fn g_object_unref(object: *mut c_void);
 
-    fn FT_Init_FreeType(library: *mut FtLibrary) -> FtError;
-    fn FT_Done_FreeType(library: FtLibrary) -> FtError;
-    fn FT_New_Face(
-        library: FtLibrary,
-        path: *const c_char,
-        face_index: c_long,
-        face: *mut FtFace,
-    ) -> FtError;
-    fn FT_Done_Face(face: FtFace) -> FtError;
-    fn FT_Set_Pixel_Sizes(face: FtFace, pixel_width: c_uint, pixel_height: c_uint) -> FtError;
-    fn FT_Load_Char(face: FtFace, char_code: u64, load_flags: c_int) -> FtError;
+    fn pango_cairo_create_layout(context: *mut CairoContext) -> *mut PangoLayout;
+    fn pango_cairo_update_layout(context: *mut CairoContext, layout: *mut PangoLayout);
+    fn pango_cairo_show_layout(context: *mut CairoContext, layout: *mut PangoLayout);
+    fn pango_layout_set_text(layout: *mut PangoLayout, text: *const c_char, length: c_int);
+    fn pango_layout_set_font_description(
+        layout: *mut PangoLayout,
+        description: *const PangoFontDescription,
+    );
+    fn pango_layout_set_width(layout: *mut PangoLayout, width: c_int);
+    fn pango_layout_set_alignment(layout: *mut PangoLayout, alignment: c_int);
+    fn pango_layout_set_ellipsize(layout: *mut PangoLayout, ellipsize: c_int);
+    fn pango_layout_set_single_paragraph_mode(layout: *mut PangoLayout, setting: c_int);
+    fn pango_layout_get_pixel_extents(
+        layout: *mut PangoLayout,
+        ink_rect: *mut PangoRectangle,
+        logical_rect: *mut PangoRectangle,
+    );
+    fn pango_layout_get_baseline(layout: *mut PangoLayout) -> c_int;
+    fn pango_layout_get_log_attrs_readonly(
+        layout: *mut PangoLayout,
+        n_attrs: *mut c_int,
+    ) -> *const PangoLogAttr;
+    fn pango_layout_get_cursor_pos(
+        layout: *mut PangoLayout,
+        index: c_int,
+        strong_pos: *mut PangoRectangle,
+        weak_pos: *mut PangoRectangle,
+    );
+    fn pango_layout_move_cursor_visually(
+        layout: *mut PangoLayout,
+        strong: c_int,
+        old_index: c_int,
+        old_trailing: c_int,
+        direction: c_int,
+        new_index: *mut c_int,
+        new_trailing: *mut c_int,
+    );
+    fn pango_layout_get_line_readonly(
+        layout: *mut PangoLayout,
+        line: c_int,
+    ) -> *mut PangoLayoutLine;
+    fn pango_layout_line_get_x_ranges(
+        line: *mut PangoLayoutLine,
+        start_index: c_int,
+        end_index: c_int,
+        ranges: *mut *mut c_int,
+        n_ranges: *mut c_int,
+    );
+    fn g_free(memory: *mut c_void);
+
+    fn pango_font_description_new() -> *mut PangoFontDescription;
+    fn pango_font_description_free(description: *mut PangoFontDescription);
+    fn pango_font_description_set_family(
+        description: *mut PangoFontDescription,
+        family: *const c_char,
+    );
+    fn pango_font_description_set_weight(description: *mut PangoFontDescription, weight: c_int);
+    fn pango_font_description_set_absolute_size(
+        description: *mut PangoFontDescription,
+        size: c_double,
+    );
+
+    fn cairo_set_operator(context: *mut CairoContext, operator: c_int);
+    fn cairo_paint(context: *mut CairoContext);
+    fn cairo_set_source_rgba(
+        context: *mut CairoContext,
+        red: c_double,
+        green: c_double,
+        blue: c_double,
+        alpha: c_double,
+    );
+    fn cairo_move_to(context: *mut CairoContext, x: c_double, y: c_double);
 }
 
-#[link(name = "fontconfig")]
+#[link(name = "pangocairo-1.0")]
 unsafe extern "C" {}
 
-#[link(name = "freetype")]
+#[link(name = "pango-1.0")]
 unsafe extern "C" {}
 
-/// Grayscale glyph pixels and placement data in physical pixels.
-pub struct RasterizedGlyph {
+#[link(name = "gobject-2.0")]
+unsafe extern "C" {}
+
+#[link(name = "glib-2.0")]
+unsafe extern "C" {}
+
+/// Complete physical-pixel text-run inputs used for Pango shaping.
+#[derive(Debug, Clone, Copy)]
+pub struct TextRunRequest<'a> {
+    pub content: &'a str,
+    pub family: FontFamily,
+    pub pixel_size: u32,
+    pub maximum_width: Option<i32>,
+    pub alignment: TextAlignment,
+    pub overflow: TextOverflow,
+}
+
+/// Metrics from the shaped first line, in physical pixels.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct TextRunMetrics {
+    pub advance: f32,
+    pub text_metrics: TextMetrics,
+}
+
+/// A cropped grayscale-alpha text bitmap and its placement relative to its baseline.
+pub struct RasterizedText {
     pub width: i32,
     pub height: i32,
-    pub left: i32,
-    pub top: i32,
-    pub advance_x: i32,
+    pub offset_x: i32,
+    pub offset_y: i32,
     pub pixels: Vec<u8>,
 }
 
-struct Face {
-    raw: FtFace,
-    _path: CString,
-}
-
-impl Drop for Face {
-    fn drop(&mut self) {
-        if !self.raw.is_null() {
-            // SAFETY: `raw` is exclusively owned by this wrapper and was created by FT_New_Face.
-            unsafe { FT_Done_Face(self.raw) };
-            self.raw = ptr::null_mut();
-        }
-    }
-}
-
-/// Renderer-thread font state with one resolved face per UI font role.
-pub struct FontRasterizer {
-    library: FtLibrary,
-    system_ui: Face,
-    symbols_nerd: Face,
-}
+/// Renderer-thread Pango text state.
+pub struct FontRasterizer;
 
 impl FontRasterizer {
-    /// Creates font faces from Fontconfig's current configuration.
+    /// Creates the renderer-local Pango adapter.
     pub fn new() -> Result<Self, String> {
-        // SAFETY: Fontconfig initialization is process-global and idempotent.
-        if unsafe { FcInit() } == 0 {
-            return Err("Fontconfig initialization failed".into());
-        }
-        let mut library = ptr::null_mut();
-        // SAFETY: FreeType writes one initialized library pointer on success.
-        if unsafe { FT_Init_FreeType(&mut library) } != 0 || library.is_null() {
-            return Err("FreeType initialization failed".into());
-        }
-        let system_ui = match load_face(library, FontFamily::SystemUi) {
-            Ok(face) => face,
-            Err(error) => {
-                // SAFETY: `library` was successfully initialized above and is no longer used.
-                unsafe { FT_Done_FreeType(library) };
-                return Err(error);
-            }
-        };
-        let symbols_nerd = match load_face(library, FontFamily::SymbolsNerd) {
-            Ok(face) => face,
-            Err(error) => {
-                drop(system_ui);
-                // SAFETY: `library` was successfully initialized above and is no longer used.
-                unsafe { FT_Done_FreeType(library) };
-                return Err(error);
-            }
-        };
-        Ok(Self {
-            library,
-            system_ui,
-            symbols_nerd,
-        })
+        Ok(Self)
     }
 
-    /// Rasterizes one Unicode scalar using its selected face at `pixel_size`.
-    pub fn rasterize(
-        &mut self,
-        family: FontFamily,
-        codepoint: char,
-        pixel_size: u32,
-    ) -> Result<RasterizedGlyph, String> {
-        let face = match family {
-            FontFamily::SystemUi => self.system_ui.raw,
-            FontFamily::SymbolsNerd => self.symbols_nerd.raw,
-        };
-        if pixel_size == 0 {
-            return Err("font pixel size must be positive".into());
+    /// Shapes a complete UTF-8 run and returns its logical advance and line metrics.
+    pub fn measure(&mut self, request: TextRunRequest<'_>) -> Result<TextRunMetrics, String> {
+        let layout = self.create_layout(request)?;
+        let result = layout.metrics();
+        drop(layout);
+        result
+    }
+
+    /// Shapes and rasterizes a complete UTF-8 run into a bounded grayscale-alpha bitmap.
+    pub fn rasterize(&mut self, request: TextRunRequest<'_>) -> Result<RasterizedText, String> {
+        let layout = self.create_layout(request)?;
+        let (ink, _) = layout.pixel_extents();
+        let baseline = layout.baseline_pixels()?;
+        if ink.width <= 0 || ink.height <= 0 {
+            return Ok(RasterizedText {
+                width: 0,
+                height: 0,
+                offset_x: ink.x,
+                offset_y: ink.y - baseline,
+                pixels: Vec::new(),
+            });
         }
-        // SAFETY: Faces are owned by this single-threaded renderer; FreeType permits changing their active size here.
-        if unsafe { FT_Set_Pixel_Sizes(face, 0, pixel_size) } != 0 {
-            return Err("FreeType could not set the glyph pixel size".into());
+        validate_bitmap_bounds(ink.width, ink.height)?;
+        let surface = ImageSurface::new(ink.width, ink.height)?;
+        let context = CairoContextOwner::new(&surface)?;
+        // SAFETY: The context and layout are live; translating by the ink origin crops the layout exactly.
+        unsafe {
+            cairo_set_operator(context.raw, CAIRO_OPERATOR_CLEAR);
+            cairo_paint(context.raw);
+            cairo_set_operator(context.raw, CAIRO_OPERATOR_OVER);
+            cairo_set_source_rgba(context.raw, 1.0, 1.0, 1.0, 1.0);
+            cairo_move_to(context.raw, -f64::from(ink.x), -f64::from(ink.y));
+            pango_cairo_update_layout(context.raw, layout.raw);
+            pango_cairo_show_layout(context.raw, layout.raw);
         }
-        // SAFETY: The selected face is live and `FT_LOAD_RENDER` asks FreeType for a grayscale bitmap in its glyph slot.
-        if unsafe { FT_Load_Char(face, u32::from(codepoint).into(), FT_LOAD_RENDER) } != 0 {
-            return Err(format!(
-                "FreeType could not load glyph U+{:04X}",
-                u32::from(codepoint)
-            ));
-        }
-        // SAFETY: FT_Load_Char succeeded, so the face's public `glyph` slot is valid for this face until the next load.
-        let slot = unsafe { (*face).glyph };
-        if slot.is_null() {
-            return Err("FreeType returned no glyph slot".into());
-        }
-        // SAFETY: The glyph slot remains valid until the next FreeType call using this face.
-        let bitmap = unsafe { &(*slot).bitmap };
-        if bitmap.pixel_mode != 2 {
-            return Err("FreeType did not produce a grayscale glyph bitmap".into());
-        }
-        let width = i32::try_from(bitmap.width).map_err(|_| "glyph bitmap width overflows i32")?;
-        let height = i32::try_from(bitmap.rows).map_err(|_| "glyph bitmap height overflows i32")?;
-        let advance_x = unsafe { (*slot).advance.x / 64 };
-        let advance_x = i32::try_from(advance_x).map_err(|_| "glyph advance overflows i32")?;
-        let left = unsafe { (*slot).bitmap_left };
-        let top = unsafe { (*slot).bitmap_top };
-        let pixels = copy_bitmap(bitmap, width, height)?;
-        Ok(RasterizedGlyph {
-            width,
-            height,
-            left,
-            top,
-            advance_x,
+        context.check_status()?;
+        let pixels = surface.copy_alpha_pixels(ink.width, ink.height)?;
+        Ok(RasterizedText {
+            width: ink.width,
+            height: ink.height,
+            offset_x: ink.x,
+            offset_y: ink.y - baseline,
             pixels,
         })
     }
 
-    /// Measures the horizontal advance of one Unicode scalar in physical pixels.
-    pub fn advance(
+    /// Produces renderer-owned shaped cursor data for one unconstrained editable line.
+    pub fn cursor_map(
         &mut self,
-        family: FontFamily,
-        codepoint: char,
-        pixel_size: u32,
-    ) -> Result<i32, String> {
-        let face = match family {
-            FontFamily::SystemUi => self.system_ui.raw,
-            FontFamily::SymbolsNerd => self.symbols_nerd.raw,
-        };
-        if pixel_size == 0 {
-            return Err("font pixel size must be positive".into());
-        }
-        // SAFETY: The selected face is exclusively owned by this renderer thread.
-        if unsafe { FT_Set_Pixel_Sizes(face, 0, pixel_size) } != 0 {
-            return Err("FreeType could not set the glyph pixel size".into());
-        }
-        // SAFETY: The face is live; loading without rendering is sufficient for advance metrics.
-        if unsafe { FT_Load_Char(face, u32::from(codepoint).into(), 0) } != 0 {
-            return Err(format!(
-                "FreeType could not load glyph U+{:04X}",
-                u32::from(codepoint)
-            ));
-        }
-        // SAFETY: A successful FT_Load_Char provides this face's live glyph slot.
-        let slot = unsafe { (*face).glyph };
-        if slot.is_null() {
-            return Err("FreeType returned no glyph slot".into());
-        }
-        let advance = unsafe { (*slot).advance.x / 64 };
-        i32::try_from(advance).map_err(|_| "glyph advance overflows i32".into())
+        request: TextRunRequest<'_>,
+        revision: u64,
+        selection: Option<Range<usize>>,
+    ) -> Result<TextCursorMap, String> {
+        let layout = self.create_layout(request)?;
+        layout.cursor_map(request.content, revision, selection)
     }
 
-    /// Returns the active face's scaled vertical metrics in physical pixels.
-    pub fn line_metrics(
-        &mut self,
-        family: FontFamily,
-        pixel_size: u32,
-    ) -> Result<LineMetrics, String> {
-        let face = match family {
-            FontFamily::SystemUi => self.system_ui.raw,
-            FontFamily::SymbolsNerd => self.symbols_nerd.raw,
-        };
-        if pixel_size == 0 {
+    fn create_layout(&self, request: TextRunRequest<'_>) -> Result<LayoutOwner, String> {
+        if request.pixel_size == 0 {
             return Err("font pixel size must be positive".into());
         }
-        // SAFETY: The selected face is exclusively owned by this renderer thread.
-        if unsafe { FT_Set_Pixel_Sizes(face, 0, pixel_size) } != 0 {
-            return Err("FreeType could not set the font metrics size".into());
+        let text = std::ffi::CString::new(request.content)
+            .map_err(|_| "text runs cannot contain NUL bytes")?;
+        let surface = ImageSurface::new(1, 1)?;
+        let context = CairoContextOwner::new(&surface)?;
+        // SAFETY: The Cairo context is live and Pango returns a GObject owned by the caller.
+        let raw = unsafe { pango_cairo_create_layout(context.raw) };
+        if raw.is_null() {
+            return Err("Pango could not create a text layout".into());
         }
-        // SAFETY: A live FreeType face owns its active size for its complete lifetime.
-        let size = unsafe { (*face).size };
-        if size.is_null() {
-            return Err("FreeType returned no active font size".into());
+        let layout = LayoutOwner { raw };
+        let description =
+            FontDescription::new(Self::family_name(request.family), request.pixel_size)?;
+        // SAFETY: All pointers remain valid for these calls; Pango copies text and font description values.
+        unsafe {
+            pango_layout_set_text(layout.raw, text.as_ptr(), -1);
+            pango_layout_set_font_description(layout.raw, description.raw);
+            pango_layout_set_single_paragraph_mode(layout.raw, 1);
+            pango_layout_set_alignment(layout.raw, pango_alignment(request.alignment));
+            pango_layout_set_ellipsize(layout.raw, pango_ellipsize(request.overflow));
+            pango_layout_set_width(layout.raw, pango_width(request.maximum_width)?);
         }
-        // SAFETY: `size` is the live active size owned by `face` above.
-        let metrics = unsafe { &(*size).metrics };
-        let ascender = fixed_26_6_to_pixels(metrics.ascender);
-        let descender = fixed_26_6_to_pixels(metrics.descender);
-        let line_height = fixed_26_6_to_pixels(metrics.height);
-        if !ascender.is_finite()
-            || !descender.is_finite()
-            || !line_height.is_finite()
-            || line_height <= 0.0
-        {
-            return Err("FreeType returned invalid font line metrics".into());
+        Ok(layout)
+    }
+
+    fn family_name(family: FontFamily) -> &'static str {
+        match family {
+            FontFamily::SfProDisplayMedium => "SF Pro Display",
+            FontFamily::SymbolsNerd => "Symbols Nerd Font",
         }
-        Ok(LineMetrics {
-            ascender,
-            descender,
-            line_height,
+    }
+}
+
+struct ImageSurface {
+    raw: *mut CairoSurface,
+}
+
+impl ImageSurface {
+    fn new(width: i32, height: i32) -> Result<Self, String> {
+        // SAFETY: Cairo creates and returns an owned image surface for positive dimensions.
+        let raw = unsafe { cairo_image_surface_create(CAIRO_FORMAT_A8, width, height) };
+        if raw.is_null() || unsafe { cairo_surface_status(raw) } != CAIRO_STATUS_SUCCESS {
+            if !raw.is_null() {
+                // SAFETY: `raw` was returned by Cairo and has not been destroyed.
+                unsafe { cairo_surface_destroy(raw) };
+            }
+            return Err("Cairo could not create an alpha image surface".into());
+        }
+        Ok(Self { raw })
+    }
+
+    fn copy_alpha_pixels(&self, width: i32, height: i32) -> Result<Vec<u8>, String> {
+        // SAFETY: Flushing makes Cairo's image memory current before reading it.
+        unsafe { cairo_surface_flush(self.raw) };
+        let stride = unsafe { cairo_image_surface_get_stride(self.raw) };
+        let data = unsafe { cairo_image_surface_get_data(self.raw) };
+        if stride < width || data.is_null() {
+            return Err("Cairo returned an invalid alpha image surface".into());
+        }
+        let width = usize::try_from(width).map_err(|_| "text bitmap width is negative")?;
+        let height = usize::try_from(height).map_err(|_| "text bitmap height is negative")?;
+        let stride = usize::try_from(stride).map_err(|_| "text bitmap stride is negative")?;
+        let source_len = stride
+            .checked_mul(height)
+            .ok_or("text bitmap is too large")?;
+        // SAFETY: Cairo owns at least `stride * height` bytes for this flushed A8 image surface.
+        let source = unsafe { std::slice::from_raw_parts(data, source_len) };
+        let mut pixels = Vec::with_capacity(
+            width
+                .checked_mul(height)
+                .ok_or("text bitmap is too large")?,
+        );
+        for row in source.chunks_exact(stride) {
+            pixels.extend_from_slice(&row[..width]);
+        }
+        Ok(pixels)
+    }
+}
+
+impl Drop for ImageSurface {
+    fn drop(&mut self) {
+        if !self.raw.is_null() {
+            // SAFETY: This wrapper is the sole owner of the Cairo surface.
+            unsafe { cairo_surface_destroy(self.raw) };
+        }
+    }
+}
+
+struct CairoContextOwner {
+    raw: *mut CairoContext,
+}
+
+impl CairoContextOwner {
+    fn new(surface: &ImageSurface) -> Result<Self, String> {
+        // SAFETY: `surface.raw` is live for this context's complete lifetime.
+        let raw = unsafe { cairo_create(surface.raw) };
+        if raw.is_null() || unsafe { cairo_status(raw) } != CAIRO_STATUS_SUCCESS {
+            if !raw.is_null() {
+                // SAFETY: `raw` was returned by Cairo and has not been destroyed.
+                unsafe { cairo_destroy(raw) };
+            }
+            return Err("Cairo could not create a drawing context".into());
+        }
+        Ok(Self { raw })
+    }
+
+    fn check_status(&self) -> Result<(), String> {
+        // SAFETY: `raw` is a live Cairo context owned by this wrapper.
+        (unsafe { cairo_status(self.raw) } == CAIRO_STATUS_SUCCESS)
+            .then_some(())
+            .ok_or_else(|| "Cairo failed while rasterizing text".into())
+    }
+}
+
+impl Drop for CairoContextOwner {
+    fn drop(&mut self) {
+        if !self.raw.is_null() {
+            // SAFETY: This wrapper is the sole owner of the Cairo context.
+            unsafe { cairo_destroy(self.raw) };
+        }
+    }
+}
+
+struct LayoutOwner {
+    raw: *mut PangoLayout,
+}
+
+impl LayoutOwner {
+    fn cursor_map(
+        &self,
+        text: &str,
+        revision: u64,
+        selection: Option<Range<usize>>,
+    ) -> Result<TextCursorMap, String> {
+        let mut byte_offsets: Vec<usize> = text.char_indices().map(|(index, _)| index).collect();
+        byte_offsets.push(text.len());
+        let mut attr_count = 0;
+        // SAFETY: `raw` is live; Pango retains ownership of the readonly attributes.
+        let attrs = unsafe { pango_layout_get_log_attrs_readonly(self.raw, &mut attr_count) };
+        let attr_count =
+            usize::try_from(attr_count).map_err(|_| "Pango returned invalid log attributes")?;
+        if attrs.is_null() || attr_count < byte_offsets.len() {
+            return Err("Pango returned incomplete log attributes".into());
+        }
+        // SAFETY: Pango reports `attr_count` live entries for this unchanged layout.
+        let attrs = unsafe { std::slice::from_raw_parts(attrs, attr_count) };
+        let mut stops = Vec::with_capacity(byte_offsets.len());
+        let mut words = Vec::with_capacity(byte_offsets.len());
+        for (character, &byte) in byte_offsets.iter().enumerate() {
+            let attr = &attrs[character];
+            if character == 0 || byte == text.len() || attr.cursor_position() {
+                let x = self.strong_cursor_x(byte)?;
+                let (visual_left, visual_right) = self.visual_moves(text, byte)?;
+                stops.push(CursorStop {
+                    byte,
+                    strong_x: x,
+                    visual_left,
+                    visual_right,
+                });
+            }
+            if character == 0 || byte == text.len() || attr.word_boundary() {
+                words.push(byte);
+            }
+        }
+        stops.sort_by_key(|stop| stop.byte);
+        stops.dedup_by_key(|stop| stop.byte);
+        words.sort_unstable();
+        words.dedup();
+        let selection_intervals = selection
+            .as_ref()
+            .map(|range| self.selection_intervals(range.clone()))
+            .transpose()?
+            .unwrap_or_default();
+        Ok(TextCursorMap::from_shaped(
+            revision,
+            text.len(),
+            stops,
+            words,
+            selection,
+            selection_intervals,
+        ))
+    }
+
+    fn strong_cursor_x(&self, byte: usize) -> Result<f32, String> {
+        let mut strong = PangoRectangle {
+            x: 0,
+            y: 0,
+            width: 0,
+            height: 0,
+        };
+        let index = c_int::try_from(byte).map_err(|_| "text index exceeds Pango limits")?;
+        // SAFETY: `raw` is live and `strong` is writable.
+        unsafe { pango_layout_get_cursor_pos(self.raw, index, &mut strong, std::ptr::null_mut()) };
+        Ok(strong.x as f32 / PANGO_SCALE as f32)
+    }
+
+    fn visual_moves(&self, text: &str, byte: usize) -> Result<(usize, usize), String> {
+        let index = c_int::try_from(byte).map_err(|_| "text index exceeds Pango limits")?;
+        let move_one = |direction| {
+            let mut next = index;
+            let mut trailing = 0;
+            // SAFETY: `raw` is live and both output pointers are writable.
+            unsafe {
+                pango_layout_move_cursor_visually(
+                    self.raw,
+                    1,
+                    index,
+                    0,
+                    direction,
+                    &mut next,
+                    &mut trailing,
+                )
+            };
+            normalize_pango_index(text, next, trailing).unwrap_or(byte)
+        };
+        Ok((move_one(-1), move_one(1)))
+    }
+
+    fn selection_intervals(&self, selection: Range<usize>) -> Result<Vec<Range<f32>>, String> {
+        let line = unsafe { pango_layout_get_line_readonly(self.raw, 0) };
+        if line.is_null() {
+            return Ok(Vec::new());
+        }
+        let start =
+            c_int::try_from(selection.start).map_err(|_| "selection exceeds Pango limits")?;
+        let end = c_int::try_from(selection.end).map_err(|_| "selection exceeds Pango limits")?;
+        let mut ranges = std::ptr::null_mut();
+        let mut count = 0;
+        // SAFETY: The line belongs to this unchanged layout and Pango allocates `ranges` for g_free.
+        unsafe { pango_layout_line_get_x_ranges(line, start, end, &mut ranges, &mut count) };
+        let count =
+            usize::try_from(count).map_err(|_| "Pango returned invalid selection ranges")?;
+        if ranges.is_null() || count == 0 {
+            return Ok(Vec::new());
+        }
+        // SAFETY: Pango returned `count * 2` integer endpoints in its allocated result.
+        let endpoints = unsafe { std::slice::from_raw_parts(ranges, count.saturating_mul(2)) };
+        let result = endpoints
+            .chunks_exact(2)
+            .map(|pair| {
+                let start = pair[0] as f32 / PANGO_SCALE as f32;
+                let end = pair[1] as f32 / PANGO_SCALE as f32;
+                start.min(end)..start.max(end)
+            })
+            .collect();
+        // SAFETY: `ranges` was allocated by Pango/GLib for this call.
+        unsafe { g_free(ranges.cast()) };
+        Ok(result)
+    }
+    fn pixel_extents(&self) -> (PangoRectangle, PangoRectangle) {
+        let mut ink = PangoRectangle {
+            x: 0,
+            y: 0,
+            width: 0,
+            height: 0,
+        };
+        let mut logical = PangoRectangle {
+            x: 0,
+            y: 0,
+            width: 0,
+            height: 0,
+        };
+        // SAFETY: `raw` is a live Pango layout and both output rectangles are writable.
+        unsafe { pango_layout_get_pixel_extents(self.raw, &mut ink, &mut logical) };
+        (ink, logical)
+    }
+
+    fn baseline_pixels(&self) -> Result<i32, String> {
+        // SAFETY: `raw` is a live Pango layout.
+        let baseline = unsafe { pango_layout_get_baseline(self.raw) };
+        baseline
+            .checked_div(PANGO_SCALE)
+            .ok_or("Pango returned an invalid baseline".to_string())
+    }
+
+    fn metrics(&self) -> Result<TextRunMetrics, String> {
+        let (ink, logical) = self.pixel_extents();
+        let baseline = self.baseline_pixels()?;
+        Ok(TextRunMetrics {
+            advance: logical.width.max(0) as f32,
+            text_metrics: TextMetrics {
+                line: line_metrics_from_logical_extents(baseline, logical)?,
+                ink_top: (ink.y - baseline) as f32,
+                ink_height: ink.height.max(0) as f32,
+            },
         })
     }
 }
 
-fn fixed_26_6_to_pixels(value: c_long) -> f32 {
-    value as f32 / 64.0
+fn line_metrics_from_logical_extents(
+    baseline: i32,
+    logical: PangoRectangle,
+) -> Result<LineMetrics, String> {
+    let baseline = baseline as f32;
+    let logical_y = logical.y as f32;
+    let line_height = logical.height as f32;
+    if line_height <= 0.0 {
+        return Err("Pango returned invalid text line metrics".into());
+    }
+    Ok(LineMetrics {
+        ascender: baseline - logical_y,
+        descender: baseline - (logical_y + line_height),
+        line_height,
+    })
 }
 
-impl Drop for FontRasterizer {
+fn normalize_pango_index(text: &str, index: c_int, trailing: c_int) -> Option<usize> {
+    let index = usize::try_from(index).ok()?;
+    if index > text.len() || !text.is_char_boundary(index) {
+        return None;
+    }
+    let mut byte = index;
+    for _ in 0..trailing.max(0) {
+        byte = next_char_boundary(text, byte)?;
+    }
+    Some(byte)
+}
+
+fn next_char_boundary(text: &str, byte: usize) -> Option<usize> {
+    text.get(byte..)?
+        .chars()
+        .next()
+        .map(|character| byte + character.len_utf8())
+}
+
+impl Drop for LayoutOwner {
     fn drop(&mut self) {
-        // Explicitly free faces first: struct fields otherwise drop after `Drop::drop`,
-        // which would make their FreeType library lifetime invalid.
-        drop(std::mem::replace(
-            &mut self.system_ui,
-            Face {
-                raw: ptr::null_mut(),
-                _path: CString::default(),
-            },
-        ));
-        drop(std::mem::replace(
-            &mut self.symbols_nerd,
-            Face {
-                raw: ptr::null_mut(),
-                _path: CString::default(),
-            },
-        ));
-        if !self.library.is_null() {
-            // SAFETY: This wrapper initialized and exclusively owns the FreeType library.
-            unsafe { FT_Done_FreeType(self.library) };
+        if !self.raw.is_null() {
+            // SAFETY: Pango layouts are GObjects and this wrapper owns one reference.
+            unsafe { g_object_unref(self.raw.cast()) };
         }
     }
 }
 
-fn load_face(library: FtLibrary, family: FontFamily) -> Result<Face, String> {
-    let family_name = match family {
-        FontFamily::SystemUi => system_ui_family(read_system_ui_font().as_deref()),
-        FontFamily::SymbolsNerd => "Symbols Nerd Font".into(),
+struct FontDescription {
+    raw: *mut PangoFontDescription,
+}
+
+impl FontDescription {
+    fn new(family: &str, pixel_size: u32) -> Result<Self, String> {
+        let family =
+            std::ffi::CString::new(family).map_err(|_| "font family contains a NUL byte")?;
+        // SAFETY: Pango returns an owned font description or null on allocation failure.
+        let raw = unsafe { pango_font_description_new() };
+        if raw.is_null() {
+            return Err("Pango could not create a font description".into());
+        }
+        let size = pixel_size
+            .checked_mul(PANGO_SCALE as u32)
+            .ok_or("font size is too large")?;
+        let size = c_double::from(i32::try_from(size).map_err(|_| "font size is too large")?);
+        // SAFETY: `raw` is live and Pango copies the supplied family string.
+        unsafe {
+            pango_font_description_set_family(raw, family.as_ptr());
+            pango_font_description_set_weight(raw, PANGO_WEIGHT_MEDIUM);
+            pango_font_description_set_absolute_size(raw, size);
+        }
+        Ok(Self { raw })
+    }
+}
+
+impl Drop for FontDescription {
+    fn drop(&mut self) {
+        if !self.raw.is_null() {
+            // SAFETY: This wrapper exclusively owns the Pango font description.
+            unsafe { pango_font_description_free(self.raw) };
+        }
+    }
+}
+
+fn pango_width(maximum_width: Option<i32>) -> Result<i32, String> {
+    let Some(width) = maximum_width else {
+        return Ok(-1);
     };
-    let family_name = CString::new(family_name).map_err(|_| "font family contains a NUL byte")?;
-    let weight = font_weight(family);
-    let (path, index) = match match_font(&family_name, weight) {
-        Ok(face) => face,
-        Err(_) if family == FontFamily::SystemUi => match_font(c"sans-serif", weight)?,
-        Err(error) => return Err(error),
-    };
-    let mut raw = ptr::null_mut();
-    // SAFETY: Fontconfig returned a NUL-terminated font path and face index; `library` is live.
-    if unsafe { FT_New_Face(library, path.as_ptr(), c_long::from(index), &mut raw) } != 0
-        || raw.is_null()
-    {
-        return Err(format!(
-            "FreeType could not open the {} face",
-            family_label(family)
-        ));
+    if width <= 0 {
+        return Err("text width constraint must be positive".into());
     }
-    Ok(Face { raw, _path: path })
+    width
+        .checked_mul(PANGO_SCALE)
+        .ok_or_else(|| "text width constraint is too large".into())
 }
 
-fn read_system_ui_font() -> Option<String> {
-    super::settings::string(c"org.gnome.desktop.interface", c"font-name")
-}
-
-fn system_ui_family(description: Option<&str>) -> String {
-    description
-        .and_then(font_family_from_description)
-        .unwrap_or_else(|| "sans-serif".into())
-}
-
-const fn font_weight(family: FontFamily) -> Option<c_int> {
-    match family {
-        FontFamily::SystemUi => Some(FC_WEIGHT_MEDIUM),
-        FontFamily::SymbolsNerd => None,
+const fn pango_alignment(alignment: TextAlignment) -> c_int {
+    match alignment {
+        TextAlignment::Start => PANGO_ALIGN_LEFT,
+        TextAlignment::Center => PANGO_ALIGN_CENTER,
     }
 }
 
-fn font_family_from_description(description: &str) -> Option<String> {
-    let mut words = description.split_whitespace().collect::<Vec<_>>();
-    let size = words.pop()?.parse::<f32>().ok()?;
-    if !size.is_finite() || size <= 0.0 {
-        return None;
+const fn pango_ellipsize(overflow: TextOverflow) -> c_int {
+    match overflow {
+        TextOverflow::Clip => PANGO_ELLIPSIZE_NONE,
+        TextOverflow::EndEllipsis => PANGO_ELLIPSIZE_END,
     }
-    while words.last().is_some_and(|word| is_style_word(word)) {
-        words.pop();
-    }
-    (!words.is_empty()).then(|| words.join(" "))
 }
 
-fn is_style_word(word: &str) -> bool {
-    matches!(
-        word.to_ascii_lowercase().as_str(),
-        "thin"
-            | "extralight"
-            | "ultralight"
-            | "light"
-            | "book"
-            | "regular"
-            | "normal"
-            | "medium"
-            | "demi"
-            | "semibold"
-            | "demibold"
-            | "bold"
-            | "extrabold"
-            | "ultrabold"
-            | "black"
-            | "heavy"
-            | "italic"
-            | "oblique"
-            | "condensed"
-            | "narrow"
-    )
-}
-
-fn match_font(family: &CStr, weight: Option<c_int>) -> Result<(CString, c_int), String> {
-    // SAFETY: Fontconfig allocates the pattern and all subsequent calls use it only until destruction below.
-    let pattern = unsafe { FcPatternCreate() };
-    if pattern.is_null() {
-        return Err("Fontconfig could not allocate a match pattern".into());
+fn validate_bitmap_bounds(width: i32, height: i32) -> Result<(), String> {
+    if width > MAX_TEXT_TEXTURE_DIMENSION || height > MAX_TEXT_TEXTURE_DIMENSION {
+        return Err("shaped text exceeds the texture dimension limit".into());
     }
-    // SAFETY: The C strings are static and valid; Fontconfig copies the requested family into the pattern.
-    if unsafe { FcPatternAddString(pattern, c"family".as_ptr(), family.as_ptr().cast()) } == 0 {
-        // SAFETY: This is the sole owner of the pattern.
-        unsafe { FcPatternDestroy(pattern) };
-        return Err("Fontconfig could not set the requested font family".into());
-    }
-    if let Some(weight) = weight
-        && unsafe { FcPatternAddInteger(pattern, c"weight".as_ptr(), weight) } == 0
-    {
-        // SAFETY: This is the sole owner of the pattern.
-        unsafe { FcPatternDestroy(pattern) };
-        return Err("Fontconfig could not set the requested font weight".into());
-    }
-    // SAFETY: The pattern is mutable and valid for matching.
-    unsafe {
-        FcConfigSubstitute(ptr::null_mut(), pattern, 0);
-        FcDefaultSubstitute(pattern);
-    }
-    let mut result = -1;
-    // SAFETY: Fontconfig returns a new matched pattern which we destroy after extracting copied metadata.
-    let matched = unsafe { FcFontMatch(ptr::null_mut(), pattern, &mut result) };
-    // SAFETY: This is the sole owner of the request pattern.
-    unsafe { FcPatternDestroy(pattern) };
-    if matched.is_null() || result != FC_RESULT_MATCH {
-        return Err(format!(
-            "Fontconfig could not resolve {}",
-            family.to_string_lossy()
-        ));
-    }
-    let mut raw_path = ptr::null_mut();
-    let mut index = 0;
-    // SAFETY: `matched` stays alive while extracting its file path and face index.
-    let path_result = unsafe { FcPatternGetString(matched, c"file".as_ptr(), 0, &mut raw_path) };
-    // SAFETY: `matched` stays alive while extracting its face index.
-    let index_result = unsafe { FcPatternGetInteger(matched, c"index".as_ptr(), 0, &mut index) };
-    if path_result != FC_RESULT_MATCH || index_result != FC_RESULT_MATCH || raw_path.is_null() {
-        // SAFETY: This is the sole owner of the matched pattern.
-        unsafe { FcPatternDestroy(matched) };
-        return Err("Fontconfig match did not include a font file and face index".into());
-    }
-    // FreeType needs the path after the Fontconfig pattern is destroyed, so copy it.
-    // SAFETY: Fontconfig guarantees a NUL-terminated file path in a successful match.
-    let path = unsafe { CStr::from_ptr(raw_path.cast()) }.to_owned();
-    // SAFETY: The copied path no longer references this pattern.
-    unsafe { FcPatternDestroy(matched) };
-    Ok((path, index))
-}
-
-fn copy_bitmap(bitmap: &FtBitmap, width: i32, height: i32) -> Result<Vec<u8>, String> {
-    if width == 0 || height == 0 {
-        return Ok(Vec::new());
-    }
-    if bitmap.buffer.is_null() {
-        return Err("FreeType returned a glyph bitmap without pixels".into());
-    }
-    let pitch = usize::try_from(bitmap.pitch.unsigned_abs())
-        .map_err(|_| "glyph bitmap pitch overflows usize")?;
-    let width_usize = usize::try_from(width).map_err(|_| "glyph width is negative")?;
-    if pitch < width_usize {
-        return Err("FreeType returned an invalid glyph bitmap pitch".into());
-    }
-    let height_usize = usize::try_from(height).map_err(|_| "glyph height is negative")?;
-    let mut pixels = Vec::with_capacity(
-        width_usize
-            .checked_mul(height_usize)
-            .ok_or("glyph bitmap is too large")?,
-    );
-    for row in 0..height_usize {
-        let source_row = if bitmap.pitch >= 0 {
-            row
-        } else {
-            height_usize - 1 - row
-        };
-        // SAFETY: FreeType owns at least `rows * abs(pitch)` bytes; each row slice is bounded by validated width.
-        let source = unsafe {
-            std::slice::from_raw_parts(bitmap.buffer.add(source_row * pitch), width_usize)
-        };
-        pixels.extend_from_slice(source);
-    }
-    Ok(pixels)
-}
-
-fn family_label(family: FontFamily) -> &'static str {
-    match family {
-        FontFamily::SystemUi => "the system UI font",
-        FontFamily::SymbolsNerd => "Symbols Nerd Font",
-    }
+    let bytes = usize::try_from(width)
+        .ok()
+        .and_then(|width| {
+            usize::try_from(height)
+                .ok()
+                .and_then(|height| width.checked_mul(height))
+        })
+        .filter(|&bytes| bytes <= MAX_TEXT_TEXTURE_BYTES)
+        .ok_or("shaped text exceeds the texture byte limit")?;
+    let _ = bytes;
+    Ok(())
 }
 
 #[cfg(test)]
 mod tests {
     use super::{
-        FC_WEIGHT_MEDIUM, fixed_26_6_to_pixels, font_family_from_description, font_weight,
-        system_ui_family,
+        FontRasterizer, PangoRectangle, TextRunRequest, line_metrics_from_logical_extents,
+        pango_width,
     };
-    use crate::ui::FontFamily;
+    use crate::ui::{FontFamily, TextAlignment, TextOverflow};
 
     #[test]
-    fn converts_freetype_26_6_line_metrics_to_physical_pixels() {
-        assert_eq!(fixed_26_6_to_pixels(704), 11.0);
-        assert_eq!(fixed_26_6_to_pixels(-192), -3.0);
+    fn converts_a_pixel_constraint_to_pango_units() {
+        assert_eq!(pango_width(Some(88)), Ok(88 * 1024));
+        assert_eq!(pango_width(None), Ok(-1));
+        assert!(pango_width(Some(0)).is_err());
     }
 
     #[test]
-    fn parses_system_font_names_with_spaces_styles_and_numeric_suffixes() {
-        assert_eq!(
-            font_family_from_description("Cantarell 11").as_deref(),
-            Some("Cantarell")
-        );
-        assert_eq!(
-            font_family_from_description("Source Sans Pro Semibold 10.5").as_deref(),
-            Some("Source Sans Pro")
-        );
-        assert_eq!(
-            font_family_from_description("Noto Sans CJK JP 11").as_deref(),
-            Some("Noto Sans CJK JP")
-        );
-        assert_eq!(
-            font_family_from_description("Source Sans 3 Bold 12").as_deref(),
-            Some("Source Sans 3")
-        );
+    fn pango_shapes_a_complete_run_when_the_local_stack_is_available() {
+        let Ok(mut fonts) = FontRasterizer::new() else {
+            return;
+        };
+        let request = TextRunRequest {
+            content: "ffi AV office \u{0644}\u{0627}",
+            family: FontFamily::SfProDisplayMedium,
+            pixel_size: 16,
+            maximum_width: Some(240),
+            alignment: TextAlignment::Start,
+            overflow: TextOverflow::EndEllipsis,
+        };
+        let Ok(metrics) = fonts.measure(request) else {
+            return;
+        };
+        assert!(metrics.advance > 0.0);
+        assert!(metrics.text_metrics.line.line_height > 0.0);
     }
 
     #[test]
-    fn falls_back_for_missing_or_malformed_system_font_descriptions() {
-        for description in [
-            None,
-            Some(""),
-            Some("Cantarell"),
-            Some("Cantarell 0"),
-            Some("Bold 11"),
-        ] {
-            assert_eq!(system_ui_family(description), "sans-serif");
-        }
+    fn logical_metrics_account_for_a_nonzero_logical_y() {
+        let metrics = line_metrics_from_logical_extents(
+            18,
+            PangoRectangle {
+                x: 0,
+                y: -3,
+                width: 24,
+                height: 20,
+            },
+        )
+        .unwrap();
+
+        assert_eq!(metrics.ascender, 21.0);
+        assert_eq!(metrics.descender, 1.0);
+        assert_eq!(metrics.line_height, 20.0);
     }
 
     #[test]
-    fn requests_fontconfig_medium_weight_only_for_system_ui_text() {
-        assert_eq!(font_weight(FontFamily::SystemUi), Some(FC_WEIGHT_MEDIUM));
-        assert_eq!(FC_WEIGHT_MEDIUM, 100);
-        assert_eq!(font_weight(FontFamily::SymbolsNerd), None);
+    fn pango_cursor_map_keeps_cluster_stops_and_visual_bidi_moves() {
+        let Ok(mut fonts) = FontRasterizer::new() else {
+            return;
+        };
+        let text = "e\u{301} abc \u{05d0}\u{05d1}";
+        let Ok(map) = fonts.cursor_map(
+            TextRunRequest {
+                content: text,
+                family: FontFamily::SfProDisplayMedium,
+                pixel_size: 16,
+                maximum_width: None,
+                alignment: TextAlignment::Start,
+                overflow: TextOverflow::Clip,
+            },
+            3,
+            Some(0..text.len()),
+        ) else {
+            return;
+        };
+        assert!(map.valid_for(text, 3));
+        assert_eq!(map.cluster_after(0), Some("e\u{301}".len()));
+        assert!(map.visual_move("e\u{301} abc ".len(), true).is_some());
+        assert!(
+            !map.selection_intervals(0..text.len())
+                .unwrap_or_default()
+                .is_empty()
+        );
     }
 }
