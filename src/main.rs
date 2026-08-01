@@ -23,8 +23,10 @@ fn main() {
             }
         }
         cli::Command::Screenshot => {
-            eprintln!("wayface: screenshot interface is not implemented yet");
-            std::process::exit(1);
+            if let Err(error) = features::screenshot::run() {
+                eprintln!("wayface: {error}");
+                std::process::exit(1);
+            }
         }
         cli::Command::ResolveIcon(icon_name) => match platform::icon::resolve(&icon_name, 40) {
             Ok(Some(path)) => println!("{}", path.display()),

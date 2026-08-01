@@ -1,0 +1,1030 @@
+use crate::platform::timer::{POLLERR, POLLHUP, POLLIN, POLLNVAL, POLLOUT, PollFd, TimerFd, poll};
+use crate::platform::wayland::*;
+use crate::platform::xkb::Keyboard;
+use crate::render::{RenderScene, Renderer};
+use crate::runtime::overlay::wayland::{SurfaceScale, select_surface_scale};
+use crate::shared::ui::{RoundedRect, Text, TextStyle};
+use std::ffi::{CStr, c_char, c_void};
+use std::ptr;
+
+const WL_SEAT_CAPABILITY_POINTER: u32 = 1;
+const WL_SEAT_CAPABILITY_KEYBOARD: u32 = 2;
+const WL_POINTER_BUTTON_STATE_PRESSED: u32 = 1;
+const WL_KEYBOARD_KEY_STATE_PRESSED: u32 = 1;
+const BTN_LEFT: u32 = 0x110;
+
+/// The only interaction results an overlay feature may request from its session.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum OverlayEffect {
+    None,
+    Redraw,
+    Dismiss,
+}
+
+/// Renderer-independent text owned by a feature scene.
+#[derive(Debug, Clone)]
+pub(crate) struct OverlayText {
+    pub(crate) content: String,
+    pub(crate) baseline: (f32, f32),
+    pub(crate) style: TextStyle,
+}
+
+/// Value-only scene passed from a feature to the session-owned renderer boundary.
+#[derive(Debug, Default)]
+pub(crate) struct OverlayScene {
+    pub(crate) shapes: Vec<RoundedRect>,
+    pub(crate) text: Vec<OverlayText>,
+}
+
+/// Narrow feature contract. It deliberately exposes no Wayland, EGL, file descriptor, or renderer handle.
+pub(crate) trait OverlayFeature: 'static {
+    fn resized(&mut self, width: i32, height: i32);
+    fn pointer_press(&mut self, x: i32, y: i32) -> OverlayEffect;
+    fn escape(&mut self) -> OverlayEffect;
+    fn scene(&self, width: i32, height: i32) -> OverlayScene;
+}
+
+struct Output {
+    name: u32,
+    proxy: *mut wl_output,
+    scale: i32,
+}
+
+/// Owns the complete transient layer-shell lifecycle for one pure overlay feature.
+pub(crate) struct OverlaySession<F> {
+    feature: F,
+    display: *mut wl_display,
+    registry: *mut wl_registry,
+    compositor: *mut wl_compositor,
+    compositor_name: Option<u32>,
+    compositor_version: u32,
+    layer_shell: *mut zwlr_layer_shell_v1,
+    layer_shell_name: Option<u32>,
+    layer_shell_version: u32,
+    surface: *mut wl_surface,
+    layer: *mut zwlr_layer_surface_v1,
+    seat: *mut wl_seat,
+    seat_name: Option<u32>,
+    pointer: *mut wl_pointer,
+    keyboard: *mut wl_keyboard,
+    keyboard_focused: bool,
+    viewporter: *mut wp_viewporter,
+    viewporter_name: Option<u32>,
+    fractional_scale_manager: *mut wp_fractional_scale_manager_v1,
+    fractional_scale_manager_name: Option<u32>,
+    viewport: *mut wp_viewport,
+    fractional_scale: *mut wp_fractional_scale_v1,
+    preferred_fractional_scale: u32,
+    outputs: Vec<Output>,
+    entered_outputs: Vec<u32>,
+    surface_scale: SurfaceScale,
+    width: i32,
+    height: i32,
+    pointer_x: i32,
+    pointer_y: i32,
+    frame_callback: *mut wl_callback,
+    frame_ready: bool,
+    dirty: bool,
+    renderer: Option<Renderer>,
+    timer: Option<TimerFd>,
+    running: bool,
+    failure: Option<String>,
+    registry_listener: RegistryListener,
+    layer_listener: LayerListener,
+    surface_listener: SurfaceListener,
+    seat_listener: SeatListener,
+    pointer_listener: PointerListener,
+    keyboard_listener: KeyboardListener,
+    output_listener: OutputListener,
+    frame_listener: CallbackListener,
+    fractional_scale_listener: FractionalScaleListener,
+}
+
+impl<F: OverlayFeature> OverlaySession<F> {
+    pub(crate) fn new(feature: F) -> Self {
+        Self {
+            feature,
+            display: ptr::null_mut(),
+            registry: ptr::null_mut(),
+            compositor: ptr::null_mut(),
+            compositor_name: None,
+            compositor_version: 0,
+            layer_shell: ptr::null_mut(),
+            layer_shell_name: None,
+            layer_shell_version: 0,
+            surface: ptr::null_mut(),
+            layer: ptr::null_mut(),
+            seat: ptr::null_mut(),
+            seat_name: None,
+            pointer: ptr::null_mut(),
+            keyboard: ptr::null_mut(),
+            keyboard_focused: false,
+            viewporter: ptr::null_mut(),
+            viewporter_name: None,
+            fractional_scale_manager: ptr::null_mut(),
+            fractional_scale_manager_name: None,
+            viewport: ptr::null_mut(),
+            fractional_scale: ptr::null_mut(),
+            preferred_fractional_scale: 120,
+            outputs: Vec::new(),
+            entered_outputs: Vec::new(),
+            surface_scale: SurfaceScale::Integer(1),
+            width: 0,
+            height: 0,
+            pointer_x: -1,
+            pointer_y: -1,
+            frame_callback: ptr::null_mut(),
+            frame_ready: true,
+            dirty: false,
+            renderer: None,
+            timer: None,
+            running: true,
+            failure: None,
+            registry_listener: RegistryListener {
+                global: registry_global::<F>,
+                global_remove: registry_remove::<F>,
+            },
+            layer_listener: LayerListener {
+                configure: layer_configure::<F>,
+                closed: layer_closed::<F>,
+            },
+            surface_listener: SurfaceListener {
+                enter: surface_enter::<F>,
+                leave: surface_leave::<F>,
+            },
+            seat_listener: SeatListener {
+                capabilities: seat_capabilities::<F>,
+                name: seat_name,
+            },
+            pointer_listener: PointerListener {
+                enter: pointer_enter::<F>,
+                leave: pointer_leave::<F>,
+                motion: pointer_motion::<F>,
+                button: pointer_button::<F>,
+                axis: pointer_axis,
+                frame: pointer_frame,
+                axis_source: pointer_axis_source,
+                axis_stop: pointer_axis_stop,
+                axis_discrete: pointer_axis_discrete,
+            },
+            keyboard_listener: KeyboardListener {
+                keymap: keyboard_keymap,
+                enter: keyboard_enter::<F>,
+                leave: keyboard_leave::<F>,
+                key: keyboard_key::<F>,
+                modifiers: keyboard_modifiers,
+                repeat_info: keyboard_repeat_info,
+            },
+            output_listener: OutputListener {
+                geometry: output_geometry,
+                mode: output_mode,
+                done: output_done,
+                scale: output_scale::<F>,
+                name: output_name,
+                description: output_description,
+            },
+            frame_listener: CallbackListener {
+                done: frame_done::<F>,
+            },
+            fractional_scale_listener: FractionalScaleListener {
+                preferred_scale: fractional_scale_preferred_scale::<F>,
+            },
+        }
+    }
+
+    pub(crate) fn run(mut self) -> Result<(), String> {
+        // SAFETY: `self` remains stack-pinned for the entire event loop and callbacks execute on it.
+        unsafe {
+            self.display = wl_display_connect(ptr::null());
+            if self.display.is_null() {
+                return Err("unable to connect to the Wayland compositor".into());
+            }
+            self.timer = Some(TimerFd::new()?);
+            self.registry = display_get_registry(self.display);
+            if self.registry.is_null() {
+                return Err("unable to create the Wayland registry".into());
+            }
+            let data = (&mut self as *mut Self).cast();
+            add_listener(self.registry.cast(), &self.registry_listener, data)?;
+            if wl_display_roundtrip(self.display) < 0 || !self.running {
+                return Err(self
+                    .failure
+                    .take()
+                    .unwrap_or_else(|| "Wayland interface discovery failed".into()));
+            }
+            if self.compositor.is_null()
+                || self.compositor_version < 3
+                || self.layer_shell.is_null()
+                || self.seat.is_null()
+            {
+                return Err(
+                    "the compositor does not offer wl_compositor v3, wlr-layer-shell, or wl_seat"
+                        .into(),
+                );
+            }
+            self.surface = compositor_create_surface(self.compositor);
+            if self.surface.is_null() {
+                return Err("unable to create the layer-shell surface".into());
+            }
+            self.layer =
+                layer_shell_get_surface(self.layer_shell, self.surface, self.layer_shell_version);
+            if self.layer.is_null() {
+                return Err("unable to create the layer-shell surface".into());
+            }
+            let data = (&mut self as *mut Self).cast();
+            add_listener(self.surface.cast(), &self.surface_listener, data)?;
+            layer_set_size(self.layer, 0, 0);
+            layer_set_anchor(self.layer, 1 | 2 | 4 | 8);
+            layer_set_exclusive_zone(self.layer, -1);
+            layer_set_keyboard_interactivity(self.layer, 1);
+            add_listener(self.layer.cast(), &self.layer_listener, data)?;
+            self.sync_fractional_surface(data);
+            self.apply_buffer_scale();
+            // This null-buffer commit requests the initial configure; rendering starts only after it.
+            surface_commit(self.surface);
+            self.event_loop();
+        }
+        self.failure.take().map_or(Ok(()), Err)
+    }
+
+    fn fail(&mut self, message: impl Into<String>) {
+        if self.failure.is_none() {
+            self.failure = Some(message.into());
+        }
+        self.running = false;
+        if let Some(timer) = &self.timer {
+            let _ = timer.disarm();
+        }
+    }
+
+    fn apply_effect(&mut self, effect: OverlayEffect) {
+        match effect {
+            OverlayEffect::None => {}
+            OverlayEffect::Redraw => {
+                self.dirty = true;
+                self.try_render();
+            }
+            OverlayEffect::Dismiss => self.running = false,
+        }
+    }
+
+    unsafe fn event_loop(&mut self) {
+        while self.running {
+            loop {
+                if unsafe { wl_display_dispatch_pending(self.display) } < 0 {
+                    self.fail(
+                        "lost the connection to the Wayland compositor while dispatching events",
+                    );
+                    break;
+                }
+                if unsafe { wl_display_prepare_read(self.display) } == 0 {
+                    break;
+                }
+            }
+            if !self.running {
+                break;
+            }
+            let blocked = unsafe { wl_display_flush(self.display) } < 0;
+            if blocked && std::io::Error::last_os_error().raw_os_error() != Some(11) {
+                unsafe { wl_display_cancel_read(self.display) };
+                self.fail("lost the connection to the Wayland compositor while flushing requests");
+                break;
+            }
+            let Some(timer_fd) = self.timer.as_ref().map(TimerFd::fd) else {
+                unsafe { wl_display_cancel_read(self.display) };
+                self.fail("input timer is unavailable");
+                break;
+            };
+            let mut fds = [
+                PollFd {
+                    fd: unsafe { wl_display_get_fd(self.display) },
+                    events: POLLIN | if blocked { POLLOUT } else { 0 },
+                    revents: 0,
+                },
+                PollFd {
+                    fd: timer_fd,
+                    events: POLLIN,
+                    revents: 0,
+                },
+            ];
+            let result = unsafe { poll(fds.as_mut_ptr(), fds.len(), -1) };
+            if result < 0 {
+                unsafe { wl_display_cancel_read(self.display) };
+                if std::io::Error::last_os_error().kind() != std::io::ErrorKind::Interrupted {
+                    self.fail("unable to poll Wayland and input timer file descriptors");
+                }
+                continue;
+            }
+            if fds[0].revents & (POLLERR | POLLHUP | POLLNVAL) != 0 {
+                unsafe { wl_display_cancel_read(self.display) };
+                self.fail("lost the connection to the Wayland compositor");
+                continue;
+            }
+            if fds[0].revents & POLLIN != 0 {
+                if unsafe { wl_display_read_events(self.display) } < 0
+                    || unsafe { wl_display_dispatch_pending(self.display) } < 0
+                {
+                    self.fail("lost the connection to the Wayland compositor while reading events");
+                }
+            } else {
+                unsafe { wl_display_cancel_read(self.display) };
+            }
+            if fds[1].revents & POLLIN != 0
+                && let Some(timer) = &self.timer
+            {
+                let _ = timer.consume();
+            }
+        }
+    }
+
+    unsafe fn configure(&mut self, serial: u32, width: u32, height: u32) {
+        unsafe { layer_ack_configure(self.layer, serial) };
+        let (Ok(width), Ok(height)) = (i32::try_from(width), i32::try_from(height)) else {
+            self.fail("layer configure size exceeds the supported i32 range");
+            return;
+        };
+        self.width = width;
+        self.height = height;
+        self.feature.resized(width, height);
+        unsafe { self.apply_buffer_scale() };
+        self.dirty = true;
+        self.try_render();
+    }
+
+    fn try_render(&mut self) {
+        if !self.running || !self.dirty || !self.frame_ready || self.width <= 0 || self.height <= 0
+        {
+            return;
+        }
+        if self.renderer.is_none() {
+            // SAFETY: the display and surface are live until the session teardown drops the renderer.
+            match unsafe { Renderer::new(self.display, self.surface) } {
+                Ok(renderer) => self.renderer = Some(renderer),
+                Err(error) => {
+                    self.fail(format!("EGL initialization failed: {error}"));
+                    return;
+                }
+            }
+        }
+        let Some(physical_width) = self.surface_scale.physical_size(self.width) else {
+            self.fail("buffer width overflows while applying the surface scale");
+            return;
+        };
+        let Some(physical_height) = self.surface_scale.physical_size(self.height) else {
+            self.fail("buffer height overflows while applying the surface scale");
+            return;
+        };
+        // Request exactly one callback before EGL submits the buffer.
+        let callback = unsafe { surface_frame(self.surface) };
+        if callback.is_null() {
+            self.fail("unable to request a Wayland frame callback");
+            return;
+        }
+        let callback_data = (self as *mut Self).cast();
+        let frame_listener = &self.frame_listener;
+        if unsafe { add_listener(callback.cast(), frame_listener, callback_data) }.is_err() {
+            unsafe { proxy_destroy(callback.cast()) };
+            self.fail("unable to register the Wayland frame listener");
+            return;
+        }
+        self.frame_callback = callback;
+        self.frame_ready = false;
+        let scale = self.surface_scale.factor();
+        let scene = self.feature.scene(self.width, self.height);
+        let shapes: Vec<_> = scene
+            .shapes
+            .iter()
+            .map(|shape| shape.scaled(scale))
+            .collect();
+        let text: Vec<_> = scene
+            .text
+            .iter()
+            .map(|entry| {
+                let mut style = entry.style;
+                style.size *= scale;
+                Text::new(
+                    &entry.content,
+                    (entry.baseline.0 * scale, entry.baseline.1 * scale),
+                    style,
+                )
+            })
+            .collect();
+        let Some(renderer) = self.renderer.as_mut() else {
+            self.fail("the renderer could not be initialized");
+            return;
+        };
+        // SAFETY: the renderer owns EGL state for this still-live Wayland surface.
+        match unsafe {
+            renderer.render(
+                self.surface,
+                physical_width,
+                physical_height,
+                RenderScene {
+                    shapes: &shapes,
+                    text: &text,
+                    icon_glyphs: &[],
+                    icons: &[],
+                    editor_clip: None,
+                    underlays: &[],
+                    clipped_text: &[],
+                    overlays: &[],
+                },
+            )
+        } {
+            Ok(()) => self.dirty = false,
+            Err(error) => self.fail(format!("wayface renderer: {error}")),
+        }
+    }
+
+    fn preferred_scale(&self) -> i32 {
+        self.entered_outputs
+            .iter()
+            .filter_map(|name| self.outputs.iter().find(|output| output.name == *name))
+            .map(|output| output.scale)
+            .max()
+            .unwrap_or(1)
+            .max(1)
+    }
+
+    unsafe fn apply_buffer_scale(&mut self) {
+        let scale = select_surface_scale(
+            self.preferred_scale(),
+            !self.viewport.is_null() && !self.fractional_scale.is_null(),
+            self.preferred_fractional_scale,
+        );
+        let changed = self.surface_scale != scale;
+        self.surface_scale = scale;
+        if !self.surface.is_null() {
+            let buffer_scale = match scale {
+                SurfaceScale::Integer(scale) => scale.max(1),
+                SurfaceScale::Fractional(_) => 1,
+            };
+            unsafe { surface_set_buffer_scale(self.surface, buffer_scale) };
+            if matches!(scale, SurfaceScale::Fractional(_))
+                && self.width > 0
+                && self.height > 0
+                && !self.viewport.is_null()
+            {
+                unsafe { viewport_set_destination(self.viewport, self.width, self.height) };
+            }
+        }
+        if changed {
+            self.dirty = true;
+            self.try_render();
+        }
+    }
+
+    unsafe fn sync_fractional_surface(&mut self, data: *mut c_void) {
+        if self.surface.is_null()
+            || self.viewporter.is_null()
+            || self.fractional_scale_manager.is_null()
+            || !self.viewport.is_null()
+        {
+            return;
+        }
+        let viewport = unsafe { viewporter_get_viewport(self.viewporter, self.surface) };
+        let scale = unsafe {
+            fractional_scale_manager_get_fractional_scale(
+                self.fractional_scale_manager,
+                self.surface,
+            )
+        };
+        if viewport.is_null()
+            || scale.is_null()
+            || unsafe { add_listener(scale.cast(), &self.fractional_scale_listener, data) }.is_err()
+        {
+            unsafe {
+                proxy_destroy(viewport.cast());
+                proxy_destroy(scale.cast());
+            }
+            return;
+        }
+        self.viewport = viewport;
+        self.fractional_scale = scale;
+    }
+
+    unsafe fn destroy_surface(&mut self) {
+        self.renderer.take();
+        unsafe {
+            proxy_destroy(self.frame_callback.cast());
+            proxy_destroy(self.fractional_scale.cast());
+            proxy_destroy(self.viewport.cast());
+            proxy_destroy(self.layer.cast());
+            proxy_destroy(self.surface.cast());
+        }
+        self.frame_callback = ptr::null_mut();
+        self.fractional_scale = ptr::null_mut();
+        self.viewport = ptr::null_mut();
+        self.layer = ptr::null_mut();
+        self.surface = ptr::null_mut();
+    }
+}
+
+impl<F> Drop for OverlaySession<F> {
+    fn drop(&mut self) {
+        // SAFETY: all proxies are owned by this client; local destruction sends no requests.
+        unsafe {
+            self.renderer.take();
+            proxy_destroy(self.frame_callback.cast());
+            proxy_destroy(self.fractional_scale.cast());
+            proxy_destroy(self.viewport.cast());
+            proxy_destroy(self.layer.cast());
+            proxy_destroy(self.surface.cast());
+            proxy_destroy(self.pointer.cast());
+            proxy_destroy(self.keyboard.cast());
+            for output in &self.outputs {
+                proxy_destroy(output.proxy.cast());
+            }
+            proxy_destroy(self.seat.cast());
+            proxy_destroy(self.fractional_scale_manager.cast());
+            proxy_destroy(self.viewporter.cast());
+            proxy_destroy(self.layer_shell.cast());
+            proxy_destroy(self.compositor.cast());
+            proxy_destroy(self.registry.cast());
+            if !self.display.is_null() {
+                wl_display_disconnect(self.display);
+            }
+        }
+    }
+}
+
+unsafe fn app_from_data<F: OverlayFeature>(
+    data: *mut c_void,
+) -> Option<&'static mut OverlaySession<F>> {
+    unsafe { data.cast::<OverlaySession<F>>().as_mut() }
+}
+
+unsafe extern "C" fn registry_global<F: OverlayFeature>(
+    data: *mut c_void,
+    registry: *mut wl_registry,
+    name: u32,
+    interface: *const c_char,
+    version: u32,
+) {
+    let Some(app) = (unsafe { app_from_data::<F>(data) }) else {
+        return;
+    };
+    if interface.is_null() {
+        app.fail("the Wayland registry sent a null interface name");
+        return;
+    }
+    let interface = unsafe { CStr::from_ptr(interface) }.to_bytes();
+    unsafe {
+        if interface == b"wl_compositor" && app.compositor.is_null() {
+            app.compositor = registry_bind(
+                registry,
+                name,
+                c"wl_compositor".as_ptr(),
+                version.min(4),
+                &raw const wl_compositor_interface,
+            )
+            .cast();
+            app.compositor_name = Some(name);
+            app.compositor_version = version.min(4);
+        } else if interface == b"zwlr_layer_shell_v1" && app.layer_shell.is_null() {
+            app.layer_shell = registry_bind(
+                registry,
+                name,
+                c"zwlr_layer_shell_v1".as_ptr(),
+                version.min(4),
+                &raw const ZWLR_LAYER_SHELL_V1_INTERFACE,
+            )
+            .cast();
+            app.layer_shell_name = Some(name);
+            app.layer_shell_version = version.min(4);
+        } else if interface == b"wl_seat" && app.seat.is_null() {
+            app.seat = registry_bind(
+                registry,
+                name,
+                c"wl_seat".as_ptr(),
+                version.min(5),
+                &raw const wl_seat_interface,
+            )
+            .cast();
+            app.seat_name = Some(name);
+            if app.seat.is_null()
+                || add_listener(app.seat.cast(), &app.seat_listener, data).is_err()
+            {
+                app.fail("unable to register the wl_seat listener");
+            }
+        } else if interface == b"wl_output" {
+            let output: *mut wl_output = registry_bind(
+                registry,
+                name,
+                c"wl_output".as_ptr(),
+                version.min(2),
+                &raw const wl_output_interface,
+            )
+            .cast();
+            if output.is_null() || add_listener(output.cast(), &app.output_listener, data).is_err()
+            {
+                proxy_destroy(output.cast());
+                app.fail("unable to register the wl_output listener");
+            } else {
+                app.outputs.push(Output {
+                    name,
+                    proxy: output,
+                    scale: 1,
+                });
+            }
+        } else if interface == b"wp_viewporter" && app.viewporter.is_null() {
+            app.viewporter = registry_bind(
+                registry,
+                name,
+                c"wp_viewporter".as_ptr(),
+                version.min(1),
+                &raw const WP_VIEWPORTER_INTERFACE,
+            )
+            .cast();
+            if !app.viewporter.is_null() {
+                app.viewporter_name = Some(name);
+                app.sync_fractional_surface(data);
+                app.apply_buffer_scale();
+            }
+        } else if interface == b"wp_fractional_scale_manager_v1"
+            && app.fractional_scale_manager.is_null()
+        {
+            app.fractional_scale_manager = registry_bind(
+                registry,
+                name,
+                c"wp_fractional_scale_manager_v1".as_ptr(),
+                version.min(1),
+                &raw const WP_FRACTIONAL_SCALE_MANAGER_V1_INTERFACE,
+            )
+            .cast();
+            if !app.fractional_scale_manager.is_null() {
+                app.fractional_scale_manager_name = Some(name);
+                app.sync_fractional_surface(data);
+                app.apply_buffer_scale();
+            }
+        }
+    }
+}
+
+unsafe extern "C" fn registry_remove<F: OverlayFeature>(
+    data: *mut c_void,
+    _: *mut wl_registry,
+    name: u32,
+) {
+    let Some(app) = (unsafe { app_from_data::<F>(data) }) else {
+        return;
+    };
+    unsafe {
+        if app.compositor_name == Some(name) {
+            app.destroy_surface();
+            proxy_destroy(app.compositor.cast());
+            app.compositor = ptr::null_mut();
+            app.fail("wl_compositor was removed");
+        } else if app.layer_shell_name == Some(name) {
+            app.destroy_surface();
+            proxy_destroy(app.layer_shell.cast());
+            app.layer_shell = ptr::null_mut();
+            app.fail("wlr-layer-shell was removed");
+        } else if app.seat_name == Some(name) {
+            proxy_destroy(app.pointer.cast());
+            proxy_destroy(app.keyboard.cast());
+            proxy_destroy(app.seat.cast());
+            app.pointer = ptr::null_mut();
+            app.keyboard = ptr::null_mut();
+            app.seat = ptr::null_mut();
+            app.fail("wl_seat was removed");
+        } else if app.viewporter_name == Some(name) {
+            proxy_destroy(app.fractional_scale.cast());
+            app.fractional_scale = ptr::null_mut();
+            app.viewport = ptr::null_mut();
+            proxy_destroy(app.viewporter.cast());
+            app.viewporter = ptr::null_mut();
+            app.apply_buffer_scale();
+        } else if app.fractional_scale_manager_name == Some(name) {
+            proxy_destroy(app.viewport.cast());
+            app.viewport = ptr::null_mut();
+            app.fractional_scale = ptr::null_mut();
+            proxy_destroy(app.fractional_scale_manager.cast());
+            app.fractional_scale_manager = ptr::null_mut();
+            app.apply_buffer_scale();
+        } else if let Some(index) = app.outputs.iter().position(|output| output.name == name) {
+            let output = app.outputs.swap_remove(index);
+            app.entered_outputs.retain(|entry| *entry != name);
+            proxy_destroy(output.proxy.cast());
+            app.apply_buffer_scale();
+        }
+    }
+}
+
+unsafe extern "C" fn layer_configure<F: OverlayFeature>(
+    data: *mut c_void,
+    _: *mut zwlr_layer_surface_v1,
+    serial: u32,
+    width: u32,
+    height: u32,
+) {
+    if let Some(app) = unsafe { app_from_data::<F>(data) } {
+        unsafe { app.configure(serial, width, height) };
+    }
+}
+
+unsafe extern "C" fn layer_closed<F: OverlayFeature>(
+    data: *mut c_void,
+    _: *mut zwlr_layer_surface_v1,
+) {
+    if let Some(app) = unsafe { app_from_data::<F>(data) } {
+        app.running = false;
+    }
+}
+
+unsafe extern "C" fn surface_enter<F: OverlayFeature>(
+    data: *mut c_void,
+    _: *mut wl_surface,
+    output: *mut wl_output,
+) {
+    let Some(app) = (unsafe { app_from_data::<F>(data) }) else {
+        return;
+    };
+    if let Some(name) = app
+        .outputs
+        .iter()
+        .find(|entry| entry.proxy == output)
+        .map(|entry| entry.name)
+        && !app.entered_outputs.contains(&name)
+    {
+        app.entered_outputs.push(name);
+    }
+    unsafe { app.apply_buffer_scale() };
+}
+
+unsafe extern "C" fn surface_leave<F: OverlayFeature>(
+    data: *mut c_void,
+    _: *mut wl_surface,
+    output: *mut wl_output,
+) {
+    let Some(app) = (unsafe { app_from_data::<F>(data) }) else {
+        return;
+    };
+    if let Some(name) = app
+        .outputs
+        .iter()
+        .find(|entry| entry.proxy == output)
+        .map(|entry| entry.name)
+    {
+        app.entered_outputs.retain(|entry| *entry != name);
+    }
+    unsafe { app.apply_buffer_scale() };
+}
+
+unsafe extern "C" fn frame_done<F: OverlayFeature>(
+    data: *mut c_void,
+    callback: *mut wl_callback,
+    _: u32,
+) {
+    let Some(app) = (unsafe { app_from_data::<F>(data) }) else {
+        return;
+    };
+    unsafe { proxy_destroy(callback.cast()) };
+    if app.frame_callback == callback {
+        app.frame_callback = ptr::null_mut();
+        app.frame_ready = true;
+        app.try_render();
+    }
+}
+
+unsafe extern "C" fn fractional_scale_preferred_scale<F: OverlayFeature>(
+    data: *mut c_void,
+    object: *mut wp_fractional_scale_v1,
+    scale: u32,
+) {
+    if let Some(app) = unsafe { app_from_data::<F>(data) }
+        && app.fractional_scale == object
+    {
+        app.preferred_fractional_scale = scale.max(1);
+        unsafe { app.apply_buffer_scale() };
+    }
+}
+
+unsafe extern "C" fn seat_capabilities<F: OverlayFeature>(
+    data: *mut c_void,
+    seat: *mut wl_seat,
+    capabilities: u32,
+) {
+    let Some(app) = (unsafe { app_from_data::<F>(data) }) else {
+        return;
+    };
+    unsafe {
+        if capabilities & WL_SEAT_CAPABILITY_POINTER != 0 && app.pointer.is_null() {
+            app.pointer = seat_get_pointer(seat);
+            if app.pointer.is_null()
+                || add_listener(app.pointer.cast(), &app.pointer_listener, data).is_err()
+            {
+                app.fail("unable to register the wl_pointer listener");
+            }
+        } else if capabilities & WL_SEAT_CAPABILITY_POINTER == 0 && !app.pointer.is_null() {
+            proxy_destroy(app.pointer.cast());
+            app.pointer = ptr::null_mut();
+            app.pointer_x = -1;
+            app.pointer_y = -1;
+        }
+        if capabilities & WL_SEAT_CAPABILITY_KEYBOARD != 0 && app.keyboard.is_null() {
+            app.keyboard = seat_get_keyboard(seat);
+            if app.keyboard.is_null()
+                || add_listener(app.keyboard.cast(), &app.keyboard_listener, data).is_err()
+            {
+                app.fail("unable to register the wl_keyboard listener");
+            }
+        } else if capabilities & WL_SEAT_CAPABILITY_KEYBOARD == 0 && !app.keyboard.is_null() {
+            proxy_destroy(app.keyboard.cast());
+            app.keyboard = ptr::null_mut();
+            app.keyboard_focused = false;
+        }
+    }
+}
+
+unsafe extern "C" fn seat_name(_: *mut c_void, _: *mut wl_seat, _: *const c_char) {}
+
+unsafe extern "C" fn pointer_enter<F: OverlayFeature>(
+    data: *mut c_void,
+    _: *mut wl_pointer,
+    _: u32,
+    surface: *mut wl_surface,
+    x: i32,
+    y: i32,
+) {
+    if let Some(app) = unsafe { app_from_data::<F>(data) }
+        && surface == app.surface
+    {
+        app.pointer_x = x >> 8;
+        app.pointer_y = y >> 8;
+    }
+}
+unsafe extern "C" fn pointer_leave<F: OverlayFeature>(
+    data: *mut c_void,
+    _: *mut wl_pointer,
+    _: u32,
+    _: *mut wl_surface,
+) {
+    if let Some(app) = unsafe { app_from_data::<F>(data) } {
+        app.pointer_x = -1;
+        app.pointer_y = -1;
+    }
+}
+unsafe extern "C" fn pointer_motion<F: OverlayFeature>(
+    data: *mut c_void,
+    _: *mut wl_pointer,
+    _: u32,
+    x: i32,
+    y: i32,
+) {
+    if let Some(app) = unsafe { app_from_data::<F>(data) } {
+        app.pointer_x = x >> 8;
+        app.pointer_y = y >> 8;
+    }
+}
+unsafe extern "C" fn pointer_button<F: OverlayFeature>(
+    data: *mut c_void,
+    _: *mut wl_pointer,
+    _: u32,
+    _: u32,
+    button: u32,
+    state: u32,
+) {
+    if button == BTN_LEFT
+        && state == WL_POINTER_BUTTON_STATE_PRESSED
+        && let Some(app) = unsafe { app_from_data::<F>(data) }
+    {
+        let effect = app.feature.pointer_press(app.pointer_x, app.pointer_y);
+        app.apply_effect(effect);
+    }
+}
+unsafe extern "C" fn pointer_axis(_: *mut c_void, _: *mut wl_pointer, _: u32, _: u32, _: i32) {}
+unsafe extern "C" fn pointer_frame(_: *mut c_void, _: *mut wl_pointer) {}
+unsafe extern "C" fn pointer_axis_source(_: *mut c_void, _: *mut wl_pointer, _: u32) {}
+unsafe extern "C" fn pointer_axis_stop(_: *mut c_void, _: *mut wl_pointer, _: u32, _: u32) {}
+unsafe extern "C" fn pointer_axis_discrete(_: *mut c_void, _: *mut wl_pointer, _: u32, _: i32) {}
+
+unsafe extern "C" fn keyboard_keymap(_: *mut c_void, _: *mut wl_keyboard, _: u32, fd: i32, _: u32) {
+    Keyboard::close_keymap_fd(fd);
+}
+unsafe extern "C" fn keyboard_enter<F: OverlayFeature>(
+    data: *mut c_void,
+    _: *mut wl_keyboard,
+    _: u32,
+    surface: *mut wl_surface,
+    _: *mut c_void,
+) {
+    if let Some(app) = unsafe { app_from_data::<F>(data) } {
+        app.keyboard_focused = surface == app.surface;
+    }
+}
+unsafe extern "C" fn keyboard_leave<F: OverlayFeature>(
+    data: *mut c_void,
+    _: *mut wl_keyboard,
+    _: u32,
+    _: *mut wl_surface,
+) {
+    if let Some(app) = unsafe { app_from_data::<F>(data) } {
+        app.keyboard_focused = false;
+    }
+}
+unsafe extern "C" fn keyboard_key<F: OverlayFeature>(
+    data: *mut c_void,
+    _: *mut wl_keyboard,
+    _: u32,
+    _: u32,
+    key: u32,
+    state: u32,
+) {
+    // Linux evdev key 1 is Escape. No feature text editing is exposed by this narrow overlay contract.
+    if key == 1
+        && state == WL_KEYBOARD_KEY_STATE_PRESSED
+        && let Some(app) = unsafe { app_from_data::<F>(data) }
+        && app.keyboard_focused
+    {
+        let effect = app.feature.escape();
+        app.apply_effect(effect);
+    }
+}
+unsafe extern "C" fn keyboard_modifiers(
+    _: *mut c_void,
+    _: *mut wl_keyboard,
+    _: u32,
+    _: u32,
+    _: u32,
+    _: u32,
+    _: u32,
+) {
+}
+unsafe extern "C" fn keyboard_repeat_info(_: *mut c_void, _: *mut wl_keyboard, _: i32, _: i32) {}
+
+unsafe extern "C" fn output_geometry(
+    _: *mut c_void,
+    _: *mut wl_output,
+    _: i32,
+    _: i32,
+    _: i32,
+    _: i32,
+    _: i32,
+    _: *const c_char,
+    _: *const c_char,
+    _: i32,
+) {
+}
+unsafe extern "C" fn output_mode(
+    _: *mut c_void,
+    _: *mut wl_output,
+    _: u32,
+    _: i32,
+    _: i32,
+    _: i32,
+) {
+}
+unsafe extern "C" fn output_done(_: *mut c_void, _: *mut wl_output) {}
+unsafe extern "C" fn output_scale<F: OverlayFeature>(
+    data: *mut c_void,
+    output: *mut wl_output,
+    scale: i32,
+) {
+    if let Some(app) = unsafe { app_from_data::<F>(data) } {
+        if let Some(entry) = app.outputs.iter_mut().find(|entry| entry.proxy == output) {
+            entry.scale = scale.max(1);
+        }
+        unsafe { app.apply_buffer_scale() };
+    }
+}
+unsafe extern "C" fn output_name(_: *mut c_void, _: *mut wl_output, _: *const c_char) {}
+unsafe extern "C" fn output_description(_: *mut c_void, _: *mut wl_output, _: *const c_char) {}
+
+#[cfg(test)]
+mod tests {
+    use super::{OverlayEffect, OverlayFeature, OverlayScene, OverlaySession};
+
+    #[derive(Default)]
+    struct Feature {
+        size: (i32, i32),
+    }
+
+    impl OverlayFeature for Feature {
+        fn resized(&mut self, width: i32, height: i32) {
+            self.size = (width, height);
+        }
+
+        fn pointer_press(&mut self, _: i32, _: i32) -> OverlayEffect {
+            OverlayEffect::Redraw
+        }
+
+        fn escape(&mut self) -> OverlayEffect {
+            OverlayEffect::Dismiss
+        }
+
+        fn scene(&self, _: i32, _: i32) -> OverlayScene {
+            OverlayScene::default()
+        }
+    }
+
+    #[test]
+    fn feature_effects_only_request_session_owned_lifecycle_changes() {
+        let mut session = OverlaySession::new(Feature::default());
+        session.apply_effect(OverlayEffect::Redraw);
+        assert!(session.dirty);
+        assert!(session.running);
+        session.apply_effect(OverlayEffect::Dismiss);
+        assert!(!session.running);
+    }
+}
