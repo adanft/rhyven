@@ -1,6 +1,10 @@
 use super::TextCursorMap;
 use std::ops::Range;
 
+// The 16 px launcher query may occupy at most 128 scalar positions: at scale 2,
+// that reserves the 4096 px text-texture dimension for the widest glyph slots.
+const MAX_TEXT_INPUT_SCALARS: usize = 128;
+
 /// An edit command independent of platform keycodes and rendering.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum EditAction {
@@ -25,6 +29,18 @@ pub struct TextInput {
 impl TextInput {
     pub fn insert(&mut self, text: &str) -> bool {
         if text.is_empty() || text.chars().any(char::is_control) {
+            return false;
+        }
+        let replaced = self
+            .selection()
+            .map_or(0, |range| self.text[range].chars().count());
+        let new_len = self
+            .text
+            .chars()
+            .count()
+            .saturating_sub(replaced)
+            .saturating_add(text.chars().count());
+        if new_len > MAX_TEXT_INPUT_SCALARS {
             return false;
         }
         self.replace_selection(text);
@@ -367,5 +383,38 @@ mod tests {
         }));
         assert_eq!(input.cursor(), 3);
         assert_eq!(input.selection(), None);
+    }
+
+    #[test]
+    fn rejects_excess_typed_text_without_changing_the_query() {
+        let mut input = TextInput::default();
+        assert!(input.insert(&"x".repeat(MAX_TEXT_INPUT_SCALARS)));
+        assert!(input.apply(EditAction::MoveLeft {
+            extend: true,
+            by_word: false,
+        }));
+        let revision = input.revision();
+        let cursor = input.cursor();
+        let selection = input.selection();
+
+        assert!(!input.insert("yz"));
+
+        assert_eq!(input.text(), "x".repeat(MAX_TEXT_INPUT_SCALARS));
+        assert_eq!(input.cursor(), cursor);
+        assert_eq!(input.selection(), selection);
+        assert_eq!(input.revision(), revision);
+    }
+
+    #[test]
+    fn rejects_excess_unicode_insertions_without_splitting_a_grapheme() {
+        let mut input = TextInput::default();
+        assert!(input.insert(&"x".repeat(MAX_TEXT_INPUT_SCALARS - 1)));
+        let revision = input.revision();
+
+        assert!(!input.insert("e\u{301}"));
+
+        assert_eq!(input.text(), "x".repeat(MAX_TEXT_INPUT_SCALARS - 1));
+        assert!(input.text().is_char_boundary(input.cursor()));
+        assert_eq!(input.revision(), revision);
     }
 }

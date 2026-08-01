@@ -38,7 +38,7 @@ use wayland::{LAYER_LISTENER, Output, REGISTRY_LISTENER, SURFACE_LISTENER};
 #[cfg(test)]
 use crate::ui::AppGrid;
 #[cfg(test)]
-use clipboard::{MAX_CLIPBOARD_WRITES, preferred_clipboard_mime};
+use clipboard::{CLIPBOARD_LIMIT, MAX_CLIPBOARD_WRITES, preferred_clipboard_mime};
 #[cfg(test)]
 use icons::{prioritized_icon_indices, should_submit_icon_request};
 #[cfg(test)]
@@ -330,10 +330,11 @@ impl Drop for App {
 #[cfg(test)]
 mod tests {
     use super::{
-        App, AppGrid, ClipboardOffer, ClipboardSource, GridDirection, MAX_CLIPBOARD_WRITES, Output,
-        PointerClick, PointerDrag, PointerPressTarget, SelectionSerial, move_grid_selection,
-        next_click_count, pointer_press_target, pointer_text_boundary_for,
-        preferred_clipboard_mime, prioritized_icon_indices, should_submit_icon_request,
+        App, AppGrid, CLIPBOARD_LIMIT, ClipboardOffer, ClipboardSource, GridDirection,
+        MAX_CLIPBOARD_WRITES, Output, PointerClick, PointerDrag, PointerPressTarget,
+        SelectionSerial, move_grid_selection, next_click_count, pointer_press_target,
+        pointer_text_boundary_for, preferred_clipboard_mime, prioritized_icon_indices,
+        should_submit_icon_request,
     };
     use crate::platform::clipboard::{ClipboardRead, ClipboardWrite};
     use crate::platform::icon::IconPixels;
@@ -342,6 +343,8 @@ mod tests {
         EditAction, InputViewport, LauncherSearchField, LineMetrics, Rect, TextInput, TextMetrics,
     };
     use std::collections::{HashMap, HashSet};
+    use std::fs::File;
+    use std::io::Write;
     use std::ptr;
 
     #[test]
@@ -410,6 +413,22 @@ mod tests {
             ClipboardWrite::new(write, b"text".to_vec()).expect("configure clipboard writer")
         ));
         assert_eq!(app.clipboard_writes.len(), MAX_CLIPBOARD_WRITES);
+    }
+
+    #[test]
+    fn oversized_clipboard_paste_leaves_the_query_unchanged() {
+        let mut app = App::new();
+        assert!(app.query.insert("existing"));
+        let (read, write) = ClipboardRead::new(CLIPBOARD_LIMIT).expect("create clipboard pipe");
+        File::from(write)
+            .write_all("x".repeat(129).as_bytes())
+            .expect("write clipboard text");
+        app.clipboard_read = Some(read);
+
+        app.finish_clipboard_read();
+
+        assert_eq!(app.query.text(), "existing");
+        assert!(app.clipboard_read.is_none());
     }
 
     #[test]
