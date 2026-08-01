@@ -270,6 +270,7 @@ impl Renderer {
     /// the renderer's lifetime. `_surface` is intentionally not retained here;
     /// it is used only when the first frame creates a `wl_egl_window`.
     pub unsafe fn new(display: *mut wl_display, _surface: *mut wl_surface) -> Result<Self, String> {
+        // SAFETY: `display` is a live Wayland display for this renderer's lifetime.
         let egl_display = unsafe { eglGetDisplay(display.cast()) };
         if egl_display.is_null() {
             return Err("eglGetDisplay failed".into());
@@ -277,10 +278,14 @@ impl Renderer {
 
         let mut major = 0;
         let mut minor = 0;
+        // SAFETY: `egl_display` was returned by EGL and the version outputs are writable.
         if unsafe { eglInitialize(egl_display, &mut major, &mut minor) } == 0 {
             return Err("eglInitialize failed".into());
         }
+        // SAFETY: EGL was initialized above and this thread owns the renderer's EGL use.
         if unsafe { eglBindAPI(EGL_OPENGL_ES_API) } == 0 {
+            // SAFETY: Initialization succeeded, and no EGL children exist on this path.
+            unsafe { eglTerminate(egl_display) };
             return Err("eglBindAPI(OpenGL ES) failed".into());
         }
 
@@ -301,13 +306,17 @@ impl Renderer {
         ];
         let mut config = ptr::null_mut();
         let mut count = 0;
+        // SAFETY: EGL is initialized; `attributes` is EGL_NONE-terminated and the outputs are writable.
         if unsafe { eglChooseConfig(egl_display, attributes.as_ptr(), &mut config, 1, &mut count) }
             == 0
             || count == 0
         {
+            // SAFETY: EGL is initialized and has no child resources on this path.
+            unsafe { eglTerminate(egl_display) };
             return Err("no EGL config with alpha and OpenGL ES 2 support".into());
         }
         let context_attributes = [EGL_CONTEXT_CLIENT_VERSION, 2, EGL_NONE];
+        // SAFETY: EGL is initialized; `config` was selected above and attributes are EGL_NONE-terminated.
         let context = unsafe {
             eglCreateContext(
                 egl_display,
@@ -317,6 +326,8 @@ impl Renderer {
             )
         };
         if context.is_null() {
+            // SAFETY: EGL is initialized and context creation did not produce a child resource.
+            unsafe { eglTerminate(egl_display) };
             return Err("eglCreateContext(OpenGL ES 2) failed".into());
         }
 
@@ -1195,7 +1206,10 @@ unsafe fn upload_text_run_texture(text_run: RasterizedText) -> Result<TextRunTex
         return Err("text run raster data has an unexpected size".into());
     }
     let mut texture = 0;
+    // SAFETY: The caller has made this renderer's EGL context current. The raster data length was
+    // validated above, and `texture` is writable for GL to return one texture name.
     unsafe {
+        clear_gl_errors();
         glGenTextures(1, &mut texture);
         glBindTexture(GL_TEXTURE_2D, texture);
         glPixelStorei(GL_UNPACK_ALIGNMENT, 1);
@@ -1214,6 +1228,14 @@ unsafe fn upload_text_run_texture(text_run: RasterizedText) -> Result<TextRunTex
             GL_UNSIGNED_BYTE,
             text_run.pixels.as_ptr().cast(),
         );
+    }
+    // SAFETY: The caller's renderer context remains current after the texture upload.
+    if let Err(error) = unsafe { icon_gl_error("text texture upload") } {
+        if texture != 0 {
+            // SAFETY: The current renderer context owns the generated texture name.
+            unsafe { glDeleteTextures(1, &texture) };
+        }
+        return Err(error);
     }
     if texture == 0 {
         return Err("OpenGL ES could not create a text run texture".into());
@@ -1244,6 +1266,8 @@ unsafe fn upload_icon_texture(icon: &IconPixels) -> Result<IconTexture, String> 
         return Err("decoded icon data has an unexpected size".into());
     }
     let mut texture = 0;
+    // SAFETY: The caller has made this renderer's EGL context current. The pixel data length was
+    // validated above, and `texture` is writable for GL to return one texture name.
     unsafe {
         clear_gl_errors();
         glGenTextures(1, &mut texture);
@@ -1271,6 +1295,7 @@ unsafe fn upload_icon_texture(icon: &IconPixels) -> Result<IconTexture, String> 
         // SAFETY: level zero is defined above for the currently bound 2D icon texture.
         glGenerateMipmap(GL_TEXTURE_2D);
     }
+    // SAFETY: The caller's renderer context remains current after the texture upload.
     if let Err(error) = unsafe { icon_gl_error("texture upload") } {
         if texture != 0 {
             // SAFETY: The EGL context is current and owns the texture allocated above.
@@ -1358,29 +1383,52 @@ unsafe fn compile_shader(shader_type: u32, source: &[u8]) -> Result<u32, String>
 
 impl Drop for Renderer {
     fn drop(&mut self) {
+        let has_gl_objects = self.rounded_rect_program != 0
+            || self.text_program != 0
+            || self.image_program != 0
+            || self
+                .text_runs
+                .values()
+                .any(|text_run| text_run.texture != 0)
+            || self.icons.values().flatten().any(|icon| icon.texture != 0);
+        let gl_context_current = has_gl_objects
+            && !self.display.is_null()
+            && !self.surface.is_null()
+            && !self.context.is_null()
+            // SAFETY: These EGL handles are exclusively owned by this Renderer and remain live
+            // until the EGL destruction steps below.
+            && unsafe { eglMakeCurrent(self.display, self.surface, self.surface, self.context) } != 0;
+
+        if gl_context_current {
+            // SAFETY: This Renderer made its own EGL context current immediately above, so all
+            // program and texture names below belong to the current context.
+            unsafe {
+                if self.rounded_rect_program != 0 {
+                    glDeleteProgram(self.rounded_rect_program);
+                }
+                if self.text_program != 0 {
+                    glDeleteProgram(self.text_program);
+                }
+                if self.image_program != 0 {
+                    glDeleteProgram(self.image_program);
+                }
+                for text_run in self.text_runs.values() {
+                    if text_run.texture != 0 {
+                        glDeleteTextures(1, &text_run.texture);
+                    }
+                }
+                for icon in self.icons.values().flatten() {
+                    if icon.texture != 0 {
+                        glDeleteTextures(1, &icon.texture);
+                    }
+                }
+            }
+        }
+
+        // SAFETY: EGL and Wayland resources are exclusively owned by this Renderer. GL objects
+        // were deleted only while this Renderer context was current; EGL objects are then released
+        // from children to parents.
         unsafe {
-            if self.rounded_rect_program != 0 {
-                eglMakeCurrent(self.display, self.surface, self.surface, self.context);
-                glDeleteProgram(self.rounded_rect_program);
-            }
-            if self.text_program != 0 {
-                eglMakeCurrent(self.display, self.surface, self.surface, self.context);
-                glDeleteProgram(self.text_program);
-            }
-            if self.image_program != 0 {
-                eglMakeCurrent(self.display, self.surface, self.surface, self.context);
-                glDeleteProgram(self.image_program);
-            }
-            for text_run in self.text_runs.values() {
-                if text_run.texture != 0 {
-                    glDeleteTextures(1, &text_run.texture);
-                }
-            }
-            for icon in self.icons.values().flatten() {
-                if icon.texture != 0 {
-                    glDeleteTextures(1, &icon.texture);
-                }
-            }
             if !self.surface.is_null() {
                 eglDestroySurface(self.display, self.surface);
             }
