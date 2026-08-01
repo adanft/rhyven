@@ -2,9 +2,8 @@
 //!
 //! The worker owns all image-decoder FFI and file use. The
 //! Wayland event-loop thread owns scene state and GLES uploads. Jobs are capped
-//! at 16 and results at 8; a full job queue leaves the glyph fallback in place
-//! for a later nonblocking retry, while the worker waits to deliver accepted
-//! decoded results.
+//! at 16 and results at 8; full queues leave the glyph fallback in place for a
+//! later nonblocking retry. A full result queue discards the just-decoded icon.
 
 use crate::platform::icon::{IconPixels, decode, resolve};
 use std::os::fd::{AsRawFd, FromRawFd, OwnedFd, RawFd};
@@ -247,7 +246,7 @@ fn publish_result(
     result: DecodedIcon,
     cancelled: &AtomicBool,
 ) -> bool {
-    !cancelled.load(Ordering::Acquire) && results.send(result).is_ok()
+    !cancelled.load(Ordering::Acquire) && results.try_send(result).is_ok()
 }
 
 fn signal_wake(fd: RawFd) {
@@ -275,7 +274,6 @@ pub fn result_is_current(request: &IconRequest, generation: u64) -> bool {
 mod tests {
     use super::*;
     use std::sync::{Arc, mpsc};
-    use std::time::Duration;
 
     fn request(generation: u64) -> IconRequest {
         IconRequest {
@@ -358,69 +356,55 @@ mod tests {
     }
 
     #[test]
-    fn full_result_queue_eventually_delivers_accepted_completion() {
+    fn full_result_queue_discards_the_decoded_result_without_waiting() {
         let (sender, receiver) = mpsc::sync_channel(1);
         sender.send(failed_result(1)).unwrap();
         let cancelled = Arc::new(AtomicBool::new(false));
-        let (started_sender, started_receiver) = mpsc::channel();
-        let (done_sender, done_receiver) = mpsc::channel();
-        let publish_cancelled = Arc::clone(&cancelled);
-        let thread = thread::spawn(move || {
-            started_sender.send(()).unwrap();
-            done_sender
-                .send(publish_result(
-                    &sender,
-                    failed_result(2),
-                    &publish_cancelled,
-                ))
-                .unwrap();
-        });
 
-        started_receiver
-            .recv_timeout(Duration::from_secs(1))
-            .unwrap();
+        assert!(!publish_result(&sender, failed_result(2), &cancelled));
         assert_eq!(receiver.recv().unwrap().request.generation, 1);
-        assert!(done_receiver.recv_timeout(Duration::from_secs(1)).unwrap());
-        assert_eq!(receiver.recv().unwrap().request.generation, 2);
-        thread.join().unwrap();
+        assert!(matches!(receiver.try_recv(), Err(TryRecvError::Empty)));
     }
 
     #[test]
-    fn shutdown_releases_worker_waiting_for_result_delivery() {
-        let (jobs, _job_receiver) = mpsc::sync_channel(1);
+    fn only_accepted_results_signal_the_owner_loop() {
         let (sender, receiver) = mpsc::sync_channel(1);
-        sender.send(failed_result(1)).unwrap();
         let cancelled = Arc::new(AtomicBool::new(false));
-        let (started_sender, started_receiver) = mpsc::channel();
-        let (done_sender, done_receiver) = mpsc::channel();
-        let publish_cancelled = Arc::clone(&cancelled);
-        let thread = thread::spawn(move || {
-            started_sender.send(()).unwrap();
-            done_sender
-                .send(publish_result(
-                    &sender,
-                    failed_result(2),
-                    &publish_cancelled,
-                ))
-                .unwrap();
-        });
-
-        started_receiver
-            .recv_timeout(Duration::from_secs(1))
-            .unwrap();
 
         // SAFETY: eventfd has no pointer arguments and returns a newly owned descriptor.
         let wake = unsafe { eventfd(0, EFD_CLOEXEC | EFD_NONBLOCK) };
         assert!(wake >= 0);
-        let mut worker = IconWorker {
-            jobs: Some(jobs),
-            results: Some(receiver),
-            // SAFETY: `wake` is a non-negative descriptor newly returned above.
-            wake: Arc::new(unsafe { OwnedFd::from_raw_fd(wake) }),
-            cancelled,
-            thread: Some(thread),
+        // SAFETY: `wake` is a non-negative descriptor newly returned above.
+        let wake = unsafe { OwnedFd::from_raw_fd(wake) };
+
+        if publish_result(&sender, failed_result(1), &cancelled) {
+            signal_wake(wake.as_raw_fd());
+        }
+        if publish_result(&sender, failed_result(2), &cancelled) {
+            signal_wake(wake.as_raw_fd());
+        }
+        assert_eq!(receiver.recv().unwrap().request.generation, 1);
+        assert!(matches!(receiver.try_recv(), Err(TryRecvError::Empty)));
+
+        let mut wake_count = 0_u64;
+        // SAFETY: `wake_count` is eight writable bytes and the eventfd is nonblocking.
+        let read_count = unsafe {
+            read(
+                wake.as_raw_fd(),
+                (&raw mut wake_count).cast(),
+                std::mem::size_of::<u64>(),
+            )
         };
-        worker.shutdown();
-        assert!(!done_receiver.recv_timeout(Duration::from_secs(1)).unwrap());
+        assert_eq!(read_count, std::mem::size_of::<u64>() as isize);
+        assert_eq!(wake_count, 1);
+    }
+
+    #[test]
+    fn cancelled_result_is_not_published() {
+        let (sender, receiver) = mpsc::sync_channel(1);
+        let cancelled = AtomicBool::new(true);
+
+        assert!(!publish_result(&sender, failed_result(1), &cancelled));
+        assert!(matches!(receiver.try_recv(), Err(TryRecvError::Empty)));
     }
 }
