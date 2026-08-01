@@ -1,0 +1,16 @@
+//! Bounded system icon lookup and raster decoding.
+
+mod decode;
+mod theme;
+
+pub use decode::decode;
+pub use theme::{check_theme_changed, resolve};
+
+/// Straight-alpha RGBA8 pixels ready to upload for application icon rendering.
+///
+/// The application-image shader premultiplies sampled RGB by alpha before blending.
+pub struct IconPixels {
+    pub width: i32,
+    pub height: i32,
+    pub pixels: Vec<u8>,
+}
