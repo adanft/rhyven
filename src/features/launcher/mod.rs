@@ -1,4 +1,5 @@
 mod desktop_activation;
+mod feature;
 mod runtime;
 mod ui;
 

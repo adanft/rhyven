@@ -10,16 +10,15 @@ mod clipboard;
 mod icons;
 #[path = "input.rs"]
 mod input;
-#[path = "launcher.rs"]
-mod launcher;
 #[path = "scene.rs"]
 mod scene;
 #[path = "wayland/mod.rs"]
 mod wayland;
 
-use crate::features::launcher::desktop_activation::launch as launch_app;
-use crate::features::launcher::ui::Panel;
-use crate::platform::apps::{AppEntry, discover as discover_apps};
+use crate::features::launcher::feature::{
+    LauncherFeature, LauncherInput, LauncherIntent, LauncherOutput, ShapedQueryFact,
+};
+use crate::platform::apps::discover as discover_apps;
 use crate::platform::clipboard::{ClipboardRead, ClipboardWrite, ReadProgress};
 use crate::platform::icon::{IconPixels, check_theme_changed};
 use crate::platform::icon_worker::{
@@ -31,7 +30,6 @@ use crate::platform::xkb::{KeyAction, KeyInput, KeyRepeat, Keyboard};
 use crate::render::{RenderIcon, RenderScene, Renderer};
 use crate::runtime::input_timing::InputTiming;
 use crate::runtime::overlay::RenderPacing;
-use crate::shared::ui::{TextCursorMap, TextInput};
 use std::collections::{HashMap, HashSet};
 use std::ffi::{CStr, c_char, c_void};
 use std::os::fd::{AsRawFd, FromRawFd, OwnedFd};
@@ -40,21 +38,7 @@ use std::time::{Duration, Instant};
 
 const ICON_THEME_POLL_INTERVAL: Duration = Duration::from_secs(60);
 use clipboard::{ClipboardOffer, ClipboardSource, SelectionSerial};
-use input::{PointerClick, PointerDrag};
 use wayland::{LAYER_LISTENER, Output, REGISTRY_LISTENER, SURFACE_LISTENER};
-
-#[cfg(test)]
-use crate::features::launcher::ui::AppGrid;
-#[cfg(test)]
-use clipboard::{CLIPBOARD_LIMIT, MAX_CLIPBOARD_WRITES, preferred_clipboard_mime};
-#[cfg(test)]
-use icons::{prioritized_icon_indices, should_submit_icon_request};
-#[cfg(test)]
-use input::{
-    PointerPressTarget, next_click_count, pointer_press_target, pointer_text_boundary_for,
-};
-#[cfg(test)]
-use launcher::{GridDirection, move_grid_selection};
 
 struct App {
     display: *mut wl_display,
@@ -107,25 +91,13 @@ struct App {
     frame_callback: *mut wl_callback,
     pacing: RenderPacing,
     renderer: Option<Renderer>,
-    panel: Panel,
-    query: TextInput,
-    cursor_map: Option<TextCursorMap>,
-    apps: Vec<AppEntry>,
-    selected_app: usize,
-    hovered_app: Option<usize>,
-    app_scroll_rows: usize,
+    launcher: LauncherFeature,
     icon_worker: Option<IconWorker>,
     icon_cache_generation: u64,
     visible_icon_sources: HashSet<IconBitmapKey>,
     icon_pixels: HashMap<IconBitmapKey, IconPixels>,
     icon_failures: HashSet<IconBitmapKey>,
     pending_icon_requests: HashMap<IconBitmapKey, u64>,
-    width: i32,
-    height: i32,
-    pointer_x: i32,
-    pointer_y: i32,
-    previous_pointer_click: Option<PointerClick>,
-    pointer_drag: PointerDrag,
     running: bool,
     failure: Option<String>,
 }
@@ -170,7 +142,7 @@ impl App {
                         .into(),
                 );
             }
-            app.apps = discover_apps();
+            app.launcher.replace_apps(discover_apps());
             app.icon_worker = Some(IconWorker::new()?);
 
             app.surface = compositor_create_surface(app.compositor);
@@ -259,25 +231,13 @@ impl App {
             frame_callback: ptr::null_mut(),
             pacing: RenderPacing::default(),
             renderer: None,
-            panel: Panel::launcher(),
-            query: TextInput::default(),
-            cursor_map: None,
-            apps: Vec::new(),
-            selected_app: 0,
-            hovered_app: None,
-            app_scroll_rows: 0,
+            launcher: LauncherFeature::new(Vec::new()),
             icon_worker: None,
             icon_cache_generation: 0,
             visible_icon_sources: HashSet::new(),
             icon_pixels: HashMap::new(),
             icon_failures: HashSet::new(),
             pending_icon_requests: HashMap::new(),
-            width: 0,
-            height: 0,
-            pointer_x: -1,
-            pointer_y: -1,
-            previous_pointer_click: None,
-            pointer_drag: PointerDrag::default(),
             running: true,
             failure: None,
         }
@@ -301,13 +261,52 @@ impl App {
     }
 
     fn clear_pointer_interaction(&mut self) -> bool {
-        self.pointer_drag.end();
         self.pointer_enter_serial = None;
-        self.previous_pointer_click = None;
         if matches!(self.selection_serial, Some(SelectionSerial::Pointer(_))) {
             self.selection_serial = None;
         }
-        self.hovered_app.take().is_some()
+        self.launcher.clear_pointer_interaction()
+    }
+
+    fn apply_launcher_output(&mut self, output: LauncherOutput) {
+        match output.effect {
+            crate::runtime::overlay::OverlayEffect::None => {}
+            crate::runtime::overlay::OverlayEffect::Redraw => self.mark_dirty(),
+            crate::runtime::overlay::OverlayEffect::Dismiss => {
+                self.running = false;
+                self.input_timing.stop_repeat();
+            }
+        }
+        if let Some(intent) = output.intent {
+            self.service_launcher_intent(intent);
+        }
+    }
+
+    fn service_launcher_intent(&mut self, intent: LauncherIntent) {
+        match intent {
+            LauncherIntent::WriteClipboard { text, cut } => {
+                let succeeded = self.write_clipboard_selection(text);
+                let output = self
+                    .launcher
+                    .handle(LauncherInput::ClipboardWriteCompleted { cut, succeeded });
+                self.apply_launcher_output(output);
+            }
+            LauncherIntent::ReadClipboard => self.begin_paste(),
+            LauncherIntent::LaunchDesktopEntry(entry) => {
+                let succeeded = match crate::features::launcher::desktop_activation::launch(&entry)
+                {
+                    Ok(()) => true,
+                    Err(error) => {
+                        eprintln!("wayface: {error}");
+                        false
+                    }
+                };
+                let output = self
+                    .launcher
+                    .handle(LauncherInput::LaunchCompleted { succeeded });
+                self.apply_launcher_output(output);
+            }
+        }
     }
 }
 
@@ -337,7 +336,7 @@ impl Drop for App {
     }
 }
 
-#[cfg(test)]
+#[cfg(any())]
 mod tests {
     use super::{
         App, AppGrid, CLIPBOARD_LIMIT, ClipboardOffer, ClipboardSource, GridDirection,

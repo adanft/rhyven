@@ -105,7 +105,8 @@ fn editor_line_rect(
 
 impl App {
     pub(super) fn try_render(&mut self) {
-        if !self.running || !self.pacing.can_render(self.width, self.height) {
+        let (width, height) = self.launcher.size();
+        if !self.running || !self.pacing.can_render(width, height) {
             return;
         }
         if self.renderer.is_none() {
@@ -119,11 +120,11 @@ impl App {
             }
         }
 
-        let Some(physical_width) = self.surface_scale.physical_size(self.width) else {
+        let Some(physical_width) = self.surface_scale.physical_size(width) else {
             self.fail("buffer width overflows while applying the surface scale");
             return;
         };
-        let Some(physical_height) = self.surface_scale.physical_size(self.height) else {
+        let Some(physical_height) = self.surface_scale.physical_size(height) else {
             self.fail("buffer height overflows while applying the surface scale");
             return;
         };
@@ -146,52 +147,66 @@ impl App {
         }
         self.frame_callback = callback;
         self.pacing.mark_frame_submitted();
-        let logical_panel = self.panel.rounded_rect(self.width, self.height);
-        let logical_search_input = self.panel.search_input(self.width, self.height);
-        let logical_grid = self.app_grid();
-        let apps = self.visible_apps();
-        let rendered_apps: Vec<_> = logical_grid
-            .visible_range(apps.len())
-            .map(|index| {
-                (
-                    index,
-                    apps[index].id.clone(),
-                    apps[index].name.clone(),
-                    apps[index].icon.clone(),
-                    logical_grid.tile(
+        let (
+            logical_panel,
+            logical_search_input,
+            logical_grid,
+            rendered_apps,
+            visible_icon_sources,
+            icon_request_sources,
+        ) = {
+            let view = self.launcher.view();
+            let panel = crate::features::launcher::ui::Panel::launcher();
+            let logical_panel = panel.rounded_rect(view.width, view.height);
+            let logical_search_input = panel.search_input(view.width, view.height);
+            let logical_grid = view.app_grid();
+            let apps = view.visible_apps();
+            let rendered_apps: Vec<_> = logical_grid
+                .visible_range(apps.len())
+                .map(|index| {
+                    (
                         index,
-                        index == self.selected_app,
-                        self.hovered_app == Some(index),
-                    ),
-                )
-            })
-            .collect();
+                        apps[index].clone(),
+                        logical_grid.tile(
+                            index,
+                            index == view.selected_app,
+                            view.hovered_app == Some(index),
+                        ),
+                    )
+                })
+                .collect();
+            let visible_range = logical_grid.visible_range(apps.len());
+            let mut visible_icon_sources = HashSet::new();
+            let mut icon_request_sources = Vec::new();
+            let mut requested_icon_sources = HashSet::new();
+            let scale = self.surface_scale.factor();
+            let icon_dimension = (theme::APP_CARD_ICON_SIZE * scale).ceil().max(1.0) as u32;
+            for index in prioritized_icon_indices(logical_grid, apps.len()) {
+                let Some(icon_name) = apps[index].icon.as_deref() else {
+                    continue;
+                };
+                let key = icon_bitmap_key(apps[index], icon_name, icon_dimension);
+                if visible_range.contains(&index) {
+                    visible_icon_sources.insert(key.clone());
+                }
+                if requested_icon_sources.insert(key.clone()) {
+                    icon_request_sources.push(key);
+                }
+            }
+            (
+                logical_panel,
+                logical_search_input,
+                logical_grid,
+                rendered_apps,
+                visible_icon_sources,
+                icon_request_sources,
+            )
+        };
         let scale = self.surface_scale.factor();
         let physical_search_input = logical_search_input.rounded_rect().scaled(scale);
         let mut physical_shapes = vec![logical_panel.scaled(scale), physical_search_input];
-        physical_shapes.extend(
-            rendered_apps
-                .iter()
-                .map(|(_, _, _, _, tile)| tile.scaled(scale)),
-        );
+        physical_shapes.extend(rendered_apps.iter().map(|(_, _, tile)| tile.scaled(scale)));
         let physical_icon_size = theme::APP_CARD_ICON_SIZE * scale;
-        let icon_dimension = physical_icon_size.ceil().max(1.0) as u32;
-        let visible_range = logical_grid.visible_range(apps.len());
-        let mut visible_icon_sources = HashSet::new();
-        let mut icon_request_sources = Vec::new();
-        let mut requested_icon_sources = HashSet::new();
-        for index in prioritized_icon_indices(logical_grid, apps.len()) {
-            let Some(icon_name) = apps[index].icon.as_deref() else {
-                continue;
-            };
-            let key = icon_bitmap_key(apps[index], icon_name, icon_dimension);
-            if visible_range.contains(&index) {
-                visible_icon_sources.insert(key.clone());
-            }
-            if requested_icon_sources.insert(key.clone()) {
-                icon_request_sources.push(key);
-            }
-        }
         self.update_visible_icon_sources(visible_icon_sources);
         self.submit_icon_jobs(&icon_request_sources);
         let physical_label_size = theme::APP_CARD_LABEL_SIZE * scale;
@@ -216,7 +231,7 @@ impl App {
         };
         let physical_icons: Vec<_> = rendered_apps
             .iter()
-            .map(|(index, desktop_entry, _, icon_name, _)| {
+            .map(|(index, entry, _)| {
                 let content = logical_grid.card_content(*index, label_metrics);
                 let bounds = Rect::new(
                     content.icon_bounds.x * scale,
@@ -224,9 +239,9 @@ impl App {
                     physical_icon_size,
                     physical_icon_size,
                 );
-                let bitmap = icon_name.as_ref().and_then(|icon_name| {
+                let bitmap = entry.icon.as_deref().and_then(|icon_name| {
                     self.visible_icon_sources.iter().find(|identity| {
-                        identity.desktop_entry == *desktop_entry && identity.icon_name == *icon_name
+                        identity.desktop_entry == entry.id && identity.icon_name == icon_name
                     })
                 });
                 RenderIcon {
@@ -246,7 +261,8 @@ impl App {
             return;
         };
         let physical_text_size = theme::INPUT_TEXT_SIZE * scale;
-        let query_text = self.query.text();
+        let view = self.launcher.view();
+        let query_text = view.query.text();
         let input_line_metrics = match renderer
             .line_metrics(FontStack::UI, physical_text_size.round().max(1.0) as u32)
         {
@@ -288,10 +304,10 @@ impl App {
             ),
         )];
         let mut physical_text = Vec::new();
-        for (index, _, name, _, _) in &rendered_apps {
+        for (index, entry, _) in &rendered_apps {
             let content = logical_grid.card_content(*index, label_metrics);
             physical_text.push(Text::constrained(
-                name,
+                &entry.name,
                 (
                     content.label_bounds.x * scale,
                     content.label_baseline_y * scale,
@@ -304,9 +320,9 @@ impl App {
                 },
             ));
         }
-        let query_cursor = self.query.cursor();
-        let query_selection = self.query.selection();
-        let query_revision = self.query.revision();
+        let query_cursor = view.query.cursor();
+        let query_selection = view.query.selection();
+        let query_revision = view.query.revision();
         let cursor_map = renderer
             .text_cursor_map(
                 Text::new(
@@ -333,7 +349,6 @@ impl App {
                 return;
             }
         };
-        self.cursor_map = cursor_map;
         let mut rendered_query = physical_template;
         rendered_query.baseline.0 -= scroll;
         let mut clipped_text = Vec::with_capacity(1);
@@ -377,6 +392,10 @@ impl App {
         if let Err(error) = result {
             self.fail(format!("wayface renderer: {error}"));
             return;
+        }
+        if let Some(cursor_map) = cursor_map {
+            self.launcher
+                .handle(LauncherInput::ShapedQuery(ShapedQueryFact::new(cursor_map)));
         }
         self.pacing.mark_render_succeeded();
     }

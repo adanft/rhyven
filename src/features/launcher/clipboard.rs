@@ -3,7 +3,6 @@
 use super::wayland::DATA_SOURCE_LISTENER;
 use super::*;
 use crate::platform::wayland::{wl_data_offer, wl_data_source};
-use crate::shared::ui::EditAction;
 use std::ffi::CStr;
 
 pub(super) const CLIPBOARD_LIMIT: usize = 1_048_576;
@@ -46,11 +45,8 @@ pub(super) fn preferred_clipboard_mime(offer: &ClipboardOffer) -> Option<&'stati
 }
 
 impl App {
-    pub(super) fn copy_selection(&mut self, cut: bool) -> bool {
+    pub(super) fn write_clipboard_selection(&mut self, selected: String) -> bool {
         let Some(serial) = self.selection_serial.map(SelectionSerial::value) else {
-            return false;
-        };
-        let Some(selected) = self.query.selected_text() else {
             return false;
         };
         let end = selected.len().min(CLIPBOARD_LIMIT);
@@ -85,11 +81,7 @@ impl App {
             proxy: source,
             text: selected,
         });
-        if cut {
-            self.query.apply(EditAction::Delete { by_word: false })
-        } else {
-            false
-        }
+        true
     }
 }
 
@@ -102,11 +94,9 @@ impl App {
             ReadProgress::Pending => {}
             ReadProgress::Complete(bytes) => {
                 self.clipboard_read = None;
-                if let Ok(text) = String::from_utf8(bytes)
-                    && self.apply_key_input(KeyInput::Text(text), true)
-                {
-                    self.mark_dirty();
-                }
+                let text = String::from_utf8(bytes).ok();
+                let output = self.launcher.handle(LauncherInput::PasteCompleted(text));
+                self.apply_launcher_output(output);
             }
             ReadProgress::TooLarge | ReadProgress::Failed => self.clipboard_read = None,
         }

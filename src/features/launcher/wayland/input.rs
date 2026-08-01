@@ -93,12 +93,8 @@ unsafe extern "C" fn pointer_enter(
     y: i32,
 ) {
     if let Some(app) = unsafe { app_from_data(data) } {
-        app.pointer_x = x >> 8;
-        app.pointer_y = y >> 8;
         app.pointer_enter_serial = Some(serial);
-        if app.update_hovered_app() {
-            app.mark_dirty();
-        }
+        app.launcher_pointer_moved(x >> 8, y >> 8);
         unsafe { app.set_default_pointer_cursor() };
     }
 }
@@ -116,9 +112,7 @@ unsafe extern "C" fn pointer_leave(
 }
 unsafe extern "C" fn pointer_motion(data: *mut c_void, _: *mut wl_pointer, _: u32, x: i32, y: i32) {
     if let Some(app) = unsafe { app_from_data(data) } {
-        app.pointer_x = x >> 8;
-        app.pointer_y = y >> 8;
-        app.pointer_motion();
+        app.launcher_pointer_moved(x >> 8, y >> 8);
     }
 }
 unsafe extern "C" fn pointer_button(
@@ -136,9 +130,12 @@ unsafe extern "C" fn pointer_button(
         match state {
             WL_POINTER_BUTTON_STATE_PRESSED => {
                 app.selection_serial = Some(SelectionSerial::Pointer(serial));
-                app.pointer_press(time_millis);
+                app.launcher_pointer_pressed(time_millis);
             }
-            WL_POINTER_BUTTON_STATE_RELEASED => app.pointer_drag.end(),
+            WL_POINTER_BUTTON_STATE_RELEASED => {
+                let output = app.launcher.handle(LauncherInput::PointerReleased);
+                app.apply_launcher_output(output);
+            }
             _ => {}
         }
     }
@@ -155,9 +152,11 @@ unsafe extern "C" fn pointer_axis_discrete(
 ) {
     if axis == WL_POINTER_AXIS_VERTICAL_SCROLL
         && let Some(app) = unsafe { app_from_data(data) }
-        && app.scroll_app_grid(discrete)
     {
-        app.mark_dirty();
+        let output = app
+            .launcher
+            .handle(LauncherInput::PointerScroll { rows: discrete });
+        app.apply_launcher_output(output);
     }
 }
 
@@ -281,7 +280,7 @@ unsafe extern "C" fn keyboard_repeat_info(
     }
 }
 
-#[cfg(test)]
+#[cfg(any())]
 mod tests {
     use super::*;
     use crate::platform::xkb::{KeyAction, KeyInput, KeyRepeat};

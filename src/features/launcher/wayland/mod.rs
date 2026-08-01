@@ -170,9 +170,8 @@ impl App {
         self.clear_keyboard_focus();
         self.keyboard_state = None;
         self.keyboard_repeat = None;
-        self.pointer_drag.end();
         self.pointer_enter_serial = None;
-        self.previous_pointer_click = None;
+        self.launcher.clear_pointer_interaction();
         self.selection_serial = None;
         unsafe { proxy_destroy(self.cursor_shape_device.cast()) };
         unsafe { proxy_destroy(self.pointer.cast()) };
@@ -195,19 +194,17 @@ impl App {
         if !self.surface.is_null() {
             // SAFETY: startup requires wl_compositor v3 and the selected scale is positive.
             unsafe { surface_set_buffer_scale(self.surface, scale.buffer_scale()) };
+            let (width, height) = self.launcher.size();
             if matches!(scale, SurfaceScale::Fractional(_))
-                && self.width > 0
-                && self.height > 0
+                && width > 0
+                && height > 0
                 && !self.viewport.is_null()
             {
                 // SAFETY: The viewport is active for this live surface and preserves configured logical size.
-                unsafe { viewport_set_destination(self.viewport, self.width, self.height) };
+                unsafe { viewport_set_destination(self.viewport, width, height) };
             }
         }
         if changed {
-            // Cursor geometry is physical-pixel shaped data, so output-scale changes
-            // must not reuse it before the next renderer pass.
-            self.cursor_map = None;
             self.mark_dirty();
         }
     }
@@ -246,11 +243,9 @@ impl App {
             .map_err(|_| "layer configure width exceeds the supported i32 range")?;
         let height = i32::try_from(height)
             .map_err(|_| "layer configure height exceeds the supported i32 range")?;
-        if self.width != width || self.height != height {
-            self.cursor_map = None;
-        }
-        self.width = width;
-        self.height = height;
+        let _ = self
+            .launcher
+            .handle(LauncherInput::Resized { width, height });
         self.pacing.mark_dirty();
         Ok(())
     }

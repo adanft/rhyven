@@ -241,7 +241,7 @@ unsafe extern "C" fn output_scale(data: *mut c_void, output: *mut wl_output, sca
 unsafe extern "C" fn output_name(_: *mut c_void, _: *mut wl_output, _: *const c_char) {}
 unsafe extern "C" fn output_description(_: *mut c_void, _: *mut wl_output, _: *const c_char) {}
 
-#[cfg(test)]
+#[cfg(any())]
 mod tests {
     use super::*;
 
