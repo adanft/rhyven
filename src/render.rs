@@ -896,15 +896,22 @@ impl Renderer {
         let position = unsafe { glGetAttribLocation(program, c"a_position".as_ptr()) };
         let texcoord = unsafe { glGetAttribLocation(program, c"a_texcoord".as_ptr()) };
         let surface_size = unsafe { glGetUniformLocation(program, c"u_surface_size".as_ptr()) };
-        let icon_bounds = unsafe { glGetUniformLocation(program, c"u_icon_bounds".as_ptr()) };
+        let image_bounds = unsafe { glGetUniformLocation(program, c"u_image_bounds".as_ptr()) };
+        let corner_radius = unsafe { glGetUniformLocation(program, c"u_corner_radius".as_ptr()) };
         let image = unsafe { glGetUniformLocation(program, c"u_image".as_ptr()) };
-        if position < 0 || texcoord < 0 || surface_size < 0 || icon_bounds < 0 || image < 0 {
+        if position < 0
+            || texcoord < 0
+            || surface_size < 0
+            || image_bounds < 0
+            || corner_radius < 0
+            || image < 0
+        {
             return Err(
                 "image draw failure: shader is missing an expected attribute or uniform".into(),
             );
         }
         let bounds = contained_icon_bounds(icon.bounds, pixels.width, pixels.height);
-        let coverage_bounds = icon_coverage_bounds(bounds);
+        let (image_bounds_values, icon_corner_radius) = icon_image_parameters(bounds);
         let x = bounds.x;
         let y = bounds.y;
         let width = bounds.width;
@@ -930,12 +937,13 @@ impl Renderer {
             clear_gl_errors();
             glUniform2f(surface_size, surface_width as f32, surface_height as f32);
             glUniform4f(
-                icon_bounds,
-                coverage_bounds[0],
-                coverage_bounds[1],
-                coverage_bounds[2],
-                coverage_bounds[3],
+                image_bounds,
+                image_bounds_values[0],
+                image_bounds_values[1],
+                image_bounds_values[2],
+                image_bounds_values[3],
             );
+            glUniform1f(corner_radius, icon_corner_radius);
             glUniform1i(image, 0);
             glActiveTexture(GL_TEXTURE0);
             glBindTexture(GL_TEXTURE_2D, texture.texture);
@@ -1080,8 +1088,9 @@ fn icon_is_ready(icon: &RenderIcon<'_>) -> bool {
     icon.bitmap.is_some() && icon.pixels.is_some()
 }
 
-fn icon_coverage_bounds(bounds: Rect) -> [f32; 4] {
-    [bounds.x, bounds.y, bounds.width, bounds.height]
+fn icon_image_parameters(bounds: Rect) -> ([f32; 4], f32) {
+    // Launcher bitmaps retain their contained rectangular geometry.
+    ([bounds.x, bounds.y, bounds.width, bounds.height], 0.0)
 }
 
 unsafe fn set_scissor(clip: Rect, surface_width: i32, surface_height: i32) {
@@ -1801,10 +1810,10 @@ mod tests {
     }
 
     #[test]
-    fn icon_coverage_uniform_preserves_physical_bounds() {
+    fn icon_image_parameters_preserve_bounds_without_rounding() {
         assert_eq!(
-            icon_coverage_bounds(Rect::new(19.0, 20.0, 35.0, 52.0)),
-            [19.0, 20.0, 35.0, 52.0]
+            icon_image_parameters(Rect::new(19.0, 20.0, 35.0, 52.0)),
+            ([19.0, 20.0, 35.0, 52.0], 0.0)
         );
     }
 
