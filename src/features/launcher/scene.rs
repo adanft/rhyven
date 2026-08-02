@@ -88,11 +88,6 @@ pub(super) fn scene(view: LauncherView<'_>, caret_visible: bool) -> OverlayScene
             icon_requests.push(request);
         }
     }
-    let viewport = search_input.input_layout().viewport(LineMetrics {
-        ascender: theme::INPUT_TEXT_SIZE * 0.75,
-        descender: -theme::INPUT_TEXT_SIZE * 0.25,
-        line_height: theme::INPUT_TEXT_SIZE,
-    });
     let query = view.query.text();
     let cursor_map = view
         .cursor_map
@@ -101,52 +96,75 @@ pub(super) fn scene(view: LauncherView<'_>, caret_visible: bool) -> OverlayScene
         .and_then(|map| map.caret_x(view.query.cursor()))
         .unwrap_or(0.0);
     let caret_width = 1.5;
-    let scroll = (caret_x + caret_width - viewport.clip_bounds.width).max(0.0);
-    let mut underlays = Vec::new();
-    if let Some(selection) = view.query.selection()
-        && let Some(intervals) = cursor_map.and_then(|map| map.selection_intervals(selection))
-    {
-        for interval in intervals {
-            if interval.end > interval.start {
-                underlays.push(editor_line_rect(
-                    viewport,
-                    viewport.clip_bounds.x - scroll + interval.start,
-                    interval.end - interval.start,
-                    2.0,
-                    theme::INPUT_SELECTION,
-                ));
-            }
-        }
-    }
-    let overlays = caret_visible
-        .then(|| {
-            editor_line_rect(
-                viewport,
-                viewport.clip_bounds.x - scroll + caret_x,
-                caret_width,
-                0.0,
-                theme::INPUT_CARET,
-            )
-        })
-        .into_iter()
-        .collect();
-    let editor_text = OverlayText::new(
-        if query.is_empty() {
-            "Search Apps"
-        } else {
-            query
-        },
-        (viewport.clip_bounds.x - scroll, viewport.baseline_y),
-        TextStyle::new(
-            FontStack::UI,
-            theme::INPUT_TEXT_SIZE,
-            if query.is_empty() {
-                theme::INPUT_PLACEHOLDER
-            } else {
-                theme::INPUT_TEXT
+    let (editor_clip, clipped_text, underlays, overlays, text_cursor_map) =
+        view.search_viewport().map_or_else(
+            || (None, Vec::new(), Vec::new(), Vec::new(), None),
+            |viewport| {
+                let scroll = (caret_x + caret_width - viewport.clip_bounds.width).max(0.0);
+                let mut underlays = Vec::new();
+                if let Some(selection) = view.query.selection()
+                    && let Some(intervals) =
+                        cursor_map.and_then(|map| map.selection_intervals(selection))
+                {
+                    for interval in intervals {
+                        if interval.end > interval.start {
+                            underlays.push(editor_line_rect(
+                                viewport,
+                                viewport.clip_bounds.x - scroll + interval.start,
+                                interval.end - interval.start,
+                                2.0,
+                                theme::INPUT_SELECTION,
+                            ));
+                        }
+                    }
+                }
+                let overlays = caret_visible
+                    .then(|| {
+                        editor_line_rect(
+                            viewport,
+                            viewport.clip_bounds.x - scroll + caret_x,
+                            caret_width,
+                            0.0,
+                            theme::INPUT_CARET,
+                        )
+                    })
+                    .into_iter()
+                    .collect();
+                let editor_text = OverlayText::new(
+                    if query.is_empty() {
+                        "Search Apps"
+                    } else {
+                        query
+                    },
+                    (viewport.clip_bounds.x - scroll, viewport.baseline_y),
+                    TextStyle::new(
+                        FontStack::UI,
+                        theme::INPUT_TEXT_SIZE,
+                        if query.is_empty() {
+                            theme::INPUT_PLACEHOLDER
+                        } else {
+                            theme::INPUT_TEXT
+                        },
+                    ),
+                );
+                let text_cursor_map = (!query.is_empty()).then_some(TextCursorMapRequest {
+                    text: OverlayText::new(
+                        query,
+                        (viewport.clip_bounds.x, viewport.baseline_y),
+                        TextStyle::new(FontStack::UI, theme::INPUT_TEXT_SIZE, theme::INPUT_TEXT),
+                    ),
+                    revision: view.query.revision(),
+                    selection: view.query.selection(),
+                });
+                (
+                    Some(viewport.clip_bounds),
+                    vec![editor_text],
+                    underlays,
+                    overlays,
+                    text_cursor_map,
+                )
             },
-        ),
-    );
+        );
     OverlayScene {
         shapes,
         text,
@@ -166,19 +184,11 @@ pub(super) fn scene(view: LauncherView<'_>, caret_visible: bool) -> OverlayScene
         }],
         icons,
         icon_requests,
-        editor_clip: Some(viewport.clip_bounds),
-        clipped_text: vec![editor_text.clone()],
+        editor_clip,
+        clipped_text,
         underlays,
         overlays,
-        text_cursor_map: (!query.is_empty()).then_some(TextCursorMapRequest {
-            text: OverlayText::new(
-                query,
-                (viewport.clip_bounds.x, viewport.baseline_y),
-                TextStyle::new(FontStack::UI, theme::INPUT_TEXT_SIZE, theme::INPUT_TEXT),
-            ),
-            revision: view.query.revision(),
-            selection: view.query.selection(),
-        }),
+        text_cursor_map,
     }
 }
 
@@ -205,11 +215,23 @@ fn editor_line_rect(
 mod tests {
     use super::*;
     use crate::features::launcher::feature::LauncherFeature;
+    use crate::runtime::overlay::{OverlayFeature, TextLineMetricsFeedback};
     use crate::shared::ui::{CursorStop, TextCursorMap};
+
+    fn supply_search_line_metrics(feature: &mut LauncherFeature) {
+        feature.text_line_metrics_feedback(TextLineMetricsFeedback {
+            metrics: crate::shared::ui::LineMetrics {
+                ascender: 15.0,
+                descender: -4.0,
+                line_height: 19.0,
+            },
+        });
+    }
 
     #[test]
     fn scene_keeps_icon_requests_declarative_and_bounded_to_the_visible_window() {
-        let feature = LauncherFeature::new(Vec::new());
+        let mut feature = LauncherFeature::new(Vec::new());
+        supply_search_line_metrics(&mut feature);
         let scene = scene(feature.view(), true);
         assert!(scene.icons.is_empty());
         assert_eq!(scene.icon_requests.len(), 0);
@@ -222,6 +244,7 @@ mod tests {
             width: 1280,
             height: 720,
         });
+        supply_search_line_metrics(&mut feature);
         feature.handle(super::super::feature::LauncherInput::Key(
             crate::platform::xkb::KeyInput::Text("abcdef".into()),
         ));
@@ -256,5 +279,22 @@ mod tests {
         assert_eq!(scene.overlays.len(), 1);
         assert!(scene.overlays[0].bounds.x > scene.editor_clip.unwrap().x);
         assert!(scene.clipped_text[0].baseline.0 < scene.editor_clip.unwrap().x);
+    }
+
+    #[test]
+    fn scene_uses_the_feature_search_viewport() {
+        let mut feature = LauncherFeature::new(Vec::new());
+        feature.handle(super::super::feature::LauncherInput::Resized {
+            width: 1280,
+            height: 720,
+        });
+        supply_search_line_metrics(&mut feature);
+
+        let viewport = feature.view().search_viewport().unwrap();
+        let scene = scene(feature.view(), true);
+
+        assert_eq!(scene.editor_clip, Some(viewport.clip_bounds));
+        assert_eq!(scene.clipped_text[0].baseline.1, viewport.baseline_y);
+        assert_eq!(scene.overlays[0].bounds.y, viewport.line_bounds.y);
     }
 }

@@ -1,6 +1,6 @@
 use super::{AppGrid, theme};
 use crate::shared::ui::input::{InputInsets, InputLayout};
-use crate::shared::ui::{Border, CornerRadii, Rect, RoundedRect};
+use crate::shared::ui::{Border, CornerRadii, InputViewport, LineMetrics, Rect, RoundedRect};
 
 /// Launcher-owned visual composition around the reusable editable text core.
 #[derive(Debug, Clone, Copy, PartialEq)]
@@ -35,6 +35,11 @@ impl LauncherSearchField {
             self.bounds,
             InputInsets::new(theme::INPUT_TEXT_INSET, 0.0, theme::INPUT_ICON_INSET, 0.0),
         )
+    }
+
+    /// The single source of editable search geometry for rendering and input mapping.
+    pub(crate) fn viewport(self, metrics: LineMetrics) -> InputViewport {
+        self.input_layout().viewport(metrics)
     }
 }
 
@@ -196,6 +201,37 @@ mod tests {
                 })
                 .clip_bounds,
             Rect::new(70.0, 302.0, 372.0, 42.0)
+        );
+    }
+
+    #[test]
+    fn supplied_line_metrics_keep_icon_and_text_centered_with_the_existing_gap() {
+        let field = LauncherSearchField::new(Rect::new(32.0, 302.0, 424.0, 42.0));
+        let viewport = field.viewport(LineMetrics {
+            ascender: 15.0,
+            descender: -4.0,
+            line_height: 19.0,
+        });
+        let icon_bounds = Rect::new(
+            field.bounds.x + theme::INPUT_ICON_INSET,
+            field.bounds.y + (field.bounds.height - theme::INPUT_ICON_SIZE) * 0.5,
+            theme::INPUT_ICON_SIZE,
+            theme::INPUT_ICON_SIZE,
+        );
+
+        assert!(
+            (viewport.line_bounds.y + viewport.line_bounds.height * 0.5
+                - (field.bounds.y + field.bounds.height * 0.5))
+                .abs()
+                <= 0.5
+        );
+        assert_eq!(
+            icon_bounds.y + icon_bounds.height * 0.5,
+            field.bounds.y + field.bounds.height * 0.5
+        );
+        assert_eq!(
+            viewport.clip_bounds.x - (icon_bounds.x + icon_bounds.width),
+            theme::INPUT_TEXT_GAP_AFTER_ICON
         );
     }
 }

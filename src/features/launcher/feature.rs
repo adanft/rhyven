@@ -5,9 +5,9 @@ use crate::platform::apps::AppEntry;
 use crate::platform::xkb::{KeyAction, KeyInput};
 use crate::runtime::overlay::{
     OverlayClipboardCompletion, OverlayClipboardIntent, OverlayEffect, OverlayFeature,
-    OverlayScene, SessionInputEvent, TextCursorMapFeedback,
+    OverlayScene, SessionInputEvent, TextCursorMapFeedback, TextLineMetricsFeedback,
 };
-use crate::shared::ui::{EditAction, TextCursorMap, TextInput};
+use crate::shared::ui::{EditAction, InputViewport, LineMetrics, TextCursorMap, TextInput};
 
 const DOUBLE_CLICK_INTERVAL_MILLIS: u32 = 400;
 const DOUBLE_CLICK_DISTANCE: i32 = 4;
@@ -107,6 +107,7 @@ pub(super) struct LauncherView<'a> {
     pub(super) app_scroll_rows: usize,
     pub(super) width: i32,
     pub(super) height: i32,
+    search_line_metrics: Option<LineMetrics>,
 }
 
 impl LauncherView<'_> {
@@ -120,6 +121,14 @@ impl LauncherView<'_> {
             .filter(|app| app.matches(self.query.text()))
             .collect()
     }
+
+    pub(super) fn search_viewport(&self) -> Option<InputViewport> {
+        self.search_line_metrics.map(|metrics| {
+            Panel::launcher()
+                .search_input(self.width, self.height)
+                .viewport(metrics)
+        })
+    }
 }
 
 /// Launcher UI state without compositor, renderer, timer, clipboard, or process ownership.
@@ -132,6 +141,7 @@ pub(super) struct LauncherFeature {
     app_scroll_rows: usize,
     width: i32,
     height: i32,
+    search_line_metrics: Option<LineMetrics>,
     pointer_x: i32,
     pointer_y: i32,
     previous_pointer_click: Option<PointerClick>,
@@ -150,6 +160,7 @@ impl LauncherFeature {
             app_scroll_rows: 0,
             width: 0,
             height: 0,
+            search_line_metrics: None,
             pointer_x: -1,
             pointer_y: -1,
             previous_pointer_click: None,
@@ -168,6 +179,7 @@ impl LauncherFeature {
             app_scroll_rows: self.app_scroll_rows,
             width: self.width,
             height: self.height,
+            search_line_metrics: self.search_line_metrics,
         }
     }
 
@@ -504,13 +516,7 @@ impl LauncherFeature {
             .as_ref()
             .filter(|map| map.valid_for(self.query.text(), self.query.revision()))
             .and_then(|map| {
-                let viewport = input
-                    .input_layout()
-                    .viewport(crate::shared::ui::LineMetrics {
-                        ascender: super::ui::theme::INPUT_TEXT_SIZE * 0.75,
-                        descender: -super::ui::theme::INPUT_TEXT_SIZE * 0.25,
-                        line_height: super::ui::theme::INPUT_TEXT_SIZE,
-                    });
+                let viewport = self.view().search_viewport()?;
                 let scroll = (map.caret_x(self.query.cursor()).unwrap_or(0.0) + 1.5
                     - viewport.clip_bounds.width)
                     .max(0.0);
@@ -559,6 +565,10 @@ impl OverlayFeature for LauncherFeature {
         let _ = self.handle(LauncherInput::ShapedQuery(ShapedQueryFact::from_session(
             feedback,
         )));
+    }
+
+    fn text_line_metrics_feedback(&mut self, feedback: TextLineMetricsFeedback) {
+        self.search_line_metrics = feedback.metrics.is_valid().then_some(feedback.metrics);
     }
 
     fn scene(&self, _: i32, _: i32, caret_visible: bool) -> OverlayScene {
@@ -769,6 +779,16 @@ mod tests {
         )
     }
 
+    fn supply_search_line_metrics(feature: &mut LauncherFeature) {
+        feature.text_line_metrics_feedback(TextLineMetricsFeedback {
+            metrics: LineMetrics {
+                ascender: 15.0,
+                descender: -4.0,
+                line_height: 19.0,
+            },
+        });
+    }
+
     #[test]
     fn rejects_stale_shaped_cursor_maps() {
         let mut feature = LauncherFeature::new(Vec::new());
@@ -788,6 +808,7 @@ mod tests {
             width: 1280,
             height: 720,
         });
+        supply_search_line_metrics(&mut feature);
         feature.handle(LauncherInput::Key(KeyInput::Text("abc".into())));
         feature.handle(LauncherInput::ShapedQuery(ShapedQueryFact {
             cursor_map: map(
@@ -821,9 +842,10 @@ mod tests {
             ),
         }));
         let input = Panel::launcher().search_input(1280, 720);
+        let viewport = feature.view().search_viewport().unwrap();
         feature.pointer_y = input.bounds.y as i32 + 1;
         assert_eq!(
-            feature.pointer_text_boundary(input.input_layout().text_bounds().x as i32 + 95),
+            feature.pointer_text_boundary(viewport.clip_bounds.x as i32 + 95),
             Some(2)
         );
     }

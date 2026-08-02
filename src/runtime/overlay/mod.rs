@@ -13,5 +13,5 @@ pub(crate) use scene::{
 };
 pub(crate) use session::{
     OverlayClipboardCompletion, OverlayClipboardIntent, OverlayEffect, OverlayFeature,
-    OverlaySession, TextCursorMapFeedback,
+    OverlaySession, TextCursorMapFeedback, TextLineMetricsFeedback,
 };

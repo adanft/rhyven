@@ -10,7 +10,9 @@ use super::cairo::{
     cairo_image_surface_get_data, cairo_image_surface_get_stride, cairo_status,
     cairo_surface_destroy, cairo_surface_flush, cairo_surface_status,
 };
-use crate::shared::ui::{CursorStop, FontStack, TextAlignment, TextCursorMap, TextOverflow};
+use crate::shared::ui::{
+    CursorStop, FontStack, LineMetrics, TextAlignment, TextCursorMap, TextOverflow,
+};
 use std::ffi::{c_char, c_double, c_int, c_void};
 use std::ops::Range;
 
@@ -229,6 +231,26 @@ impl FontRasterizer {
     ) -> Result<TextCursorMap, String> {
         let layout = self.create_layout(request)?;
         layout.cursor_map(request.content, revision, selection)
+    }
+
+    /// Returns Pango's logical single-line metrics for the requested font.
+    pub fn line_metrics(&mut self, request: TextRunRequest<'_>) -> Result<LineMetrics, String> {
+        let layout = self.create_layout(request)?;
+        let (_, logical) = layout.pixel_extents();
+        let baseline = layout.baseline_pixels()?;
+        let logical_bottom = logical
+            .y
+            .checked_add(logical.height)
+            .ok_or("Pango returned overflowing line metrics")?;
+        let metrics = LineMetrics {
+            ascender: (baseline - logical.y) as f32,
+            descender: (baseline - logical_bottom) as f32,
+            line_height: logical.height as f32,
+        };
+        metrics
+            .is_valid()
+            .then_some(metrics)
+            .ok_or("Pango returned invalid line metrics".into())
     }
 
     fn create_layout(&self, request: TextRunRequest<'_>) -> Result<LayoutOwner, String> {
@@ -640,5 +662,22 @@ mod tests {
             .rasterize(request)
             .expect("local stack should rasterize shaped text");
         assert!(!raster.pixels.is_empty());
+    }
+
+    #[test]
+    fn pango_reports_valid_ui_line_metrics_at_16px() {
+        let mut fonts = FontRasterizer::new().expect("font rasterizer should initialize");
+        let metrics = fonts
+            .line_metrics(TextRunRequest {
+                content: "Ag",
+                font_stack: FontStack::UI,
+                pixel_size: 16,
+                maximum_width: None,
+                alignment: TextAlignment::Start,
+                overflow: TextOverflow::Clip,
+            })
+            .expect("UI font metrics should be available");
+
+        assert!(metrics.is_valid());
     }
 }

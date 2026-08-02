@@ -52,6 +52,26 @@ pub struct LineMetrics {
     pub line_height: f32,
 }
 
+impl LineMetrics {
+    pub fn is_valid(self) -> bool {
+        self.ascender.is_finite()
+            && self.descender.is_finite()
+            && self.line_height.is_finite()
+            && self.ascender > 0.0
+            && self.descender < 0.0
+            && self.line_height >= self.ascender - self.descender
+    }
+
+    pub fn scaled(self, factor: f32) -> Option<Self> {
+        let metrics = Self {
+            ascender: self.ascender * factor,
+            descender: self.descender * factor,
+            line_height: self.line_height * factor,
+        };
+        metrics.is_valid().then_some(metrics)
+    }
+}
+
 /// Returns a stable baseline by centering logical line metrics in a caller-owned box.
 pub fn stable_baseline_in_box(bounds: Rect, metrics: LineMetrics) -> f32 {
     bounds.y + (bounds.height - metrics.line_height.max(0.0)) * 0.5 + metrics.ascender

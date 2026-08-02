@@ -11,7 +11,9 @@ use crate::platform::wayland::*;
 use crate::render::{RenderIcon, RenderScene, Renderer};
 use crate::runtime::overlay::SessionInputEvent;
 use crate::runtime::surface_scale::{SurfaceScale, select_surface_scale};
-use crate::shared::ui::{IconGlyph, Rect, Text, TextConstraint, TextCursorMap};
+use crate::shared::ui::{
+    FontStack, IconGlyph, LineMetrics, Rect, Text, TextConstraint, TextCursorMap, TextStyle,
+};
 use std::collections::{HashMap, HashSet};
 use std::ffi::{CStr, c_char, c_void};
 use std::os::fd::{AsRawFd, FromRawFd, OwnedFd};
@@ -57,6 +59,12 @@ pub(crate) struct TextCursorMapFeedback {
     cursor_map: TextCursorMap,
 }
 
+/// Immutable renderer-derived line measurements returned to an overlay feature.
+#[derive(Debug, Clone, Copy)]
+pub(crate) struct TextLineMetricsFeedback {
+    pub(crate) metrics: LineMetrics,
+}
+
 impl TextCursorMapFeedback {
     pub(crate) fn into_cursor_map(self) -> TextCursorMap {
         self.cursor_map
@@ -70,6 +78,8 @@ pub(crate) trait OverlayFeature: 'static {
     fn scene(&self, width: i32, height: i32, caret_visible: bool) -> OverlayScene;
 
     fn text_cursor_map_feedback(&mut self, _: TextCursorMapFeedback) {}
+
+    fn text_line_metrics_feedback(&mut self, _: TextLineMetricsFeedback) {}
 
     fn take_clipboard_intent(&mut self) -> Option<OverlayClipboardIntent> {
         None
@@ -529,6 +539,9 @@ impl<F: OverlayFeature> OverlaySession<F> {
         }
         self.frame_callback = callback;
         self.pacing.mark_frame_submitted();
+        if let Some(feedback) = self.text_line_metrics() {
+            self.feature.text_line_metrics_feedback(feedback);
+        }
         let mut scene = self
             .feature
             .scene(self.width, self.height, self.input.caret_is_visible());
@@ -569,6 +582,20 @@ impl<F: OverlayFeature> OverlaySession<F> {
             .map(|cursor_map| TextCursorMapFeedback {
                 cursor_map: cursor_map.scaled(scale.recip()),
             })
+    }
+
+    fn text_line_metrics(&mut self) -> Option<TextLineMetricsFeedback> {
+        let scale = self.surface_scale.factor();
+        let renderer = self.renderer.as_mut()?;
+        renderer
+            .line_metrics(TextStyle::new(
+                FontStack::UI,
+                16.0 * scale,
+                crate::shared::ui::Color::TRANSPARENT,
+            ))
+            .ok()
+            .and_then(|metrics| metrics.scaled(scale.recip()))
+            .map(|metrics| TextLineMetricsFeedback { metrics })
     }
 
     /// Materializes a value-only feature scene at the session's active buffer scale.

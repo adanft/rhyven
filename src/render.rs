@@ -9,8 +9,8 @@ use crate::platform::icon::IconPixels;
 use crate::platform::icon_worker::IconBitmapKey;
 use crate::platform::wayland::{wl_display, wl_surface};
 use crate::shared::ui::{
-    Border, Color, FontStack, IconGlyph, Rect, RoundedRect, Text, TextAlignment, TextCursorMap,
-    TextOverflow,
+    Border, Color, FontStack, IconGlyph, LineMetrics, Rect, RoundedRect, Text, TextAlignment,
+    TextCursorMap, TextOverflow, TextStyle,
 };
 use std::collections::HashMap;
 use std::ffi::c_void;
@@ -465,6 +465,28 @@ impl Renderer {
             revision,
             selection,
         )
+    }
+
+    /// Returns renderer-owned Pango line metrics for a physical text style.
+    pub fn line_metrics(&mut self, style: TextStyle) -> Result<LineMetrics, String> {
+        if style.size <= 0.0 || !style.size.is_finite() {
+            return Err("text size must be positive".into());
+        }
+        let pixel_size = style.size.round().max(1.0) as u32;
+        if self.fonts.is_none() {
+            self.fonts = Some(FontRasterizer::new()?);
+        }
+        let Some(fonts) = self.fonts.as_mut() else {
+            return Err("font rasterizer could not be initialized".into());
+        };
+        fonts.line_metrics(TextRunRequest {
+            content: "Ag",
+            font_stack: style.font_stack,
+            pixel_size,
+            maximum_width: None,
+            alignment: TextAlignment::Start,
+            overflow: TextOverflow::Clip,
+        })
     }
 
     /// Defers texture deletion until the renderer has made its EGL context current.
