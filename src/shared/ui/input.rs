@@ -63,42 +63,6 @@ pub struct InputViewport {
     pub baseline_y: f32,
 }
 
-impl InputViewport {
-    pub fn scroll_offset(self, caret_offset: f32, caret_width: f32) -> f32 {
-        let visible_width = (self.clip_bounds.width - caret_width.max(0.0)).max(0.0);
-        (caret_offset - visible_width).max(0.0)
-    }
-
-    pub fn caret_width(text_size: f32) -> f32 {
-        (text_size * 0.08).max(1.0)
-    }
-}
-
-/// Chooses the UTF-8 scalar boundary nearest to a horizontal text offset.
-pub fn nearest_text_boundary(text: &str, x: f32, mut advance: impl FnMut(char) -> f32) -> usize {
-    if !x.is_finite() || x <= 0.0 {
-        return 0;
-    }
-    let mut boundary = 0;
-    let mut offset = 0.0;
-    for character in text.chars() {
-        let next_boundary = boundary + character.len_utf8();
-        let advance = advance(character);
-        let next_offset = offset
-            + if advance.is_finite() {
-                advance.max(0.0)
-            } else {
-                0.0
-            };
-        if x < offset + (next_offset - offset) * 0.5 {
-            return boundary;
-        }
-        boundary = next_boundary;
-        offset = next_offset;
-    }
-    boundary
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -117,12 +81,5 @@ mod tests {
         assert_eq!(viewport.clip_bounds, Rect::new(52.0, 308.0, 372.0, 30.0));
         assert_eq!(viewport.line_bounds, Rect::new(52.0, 314.0, 372.0, 18.0));
         assert_eq!(viewport.baseline_y, 325.0);
-    }
-
-    #[test]
-    fn nearest_boundary_uses_utf8_scalar_offsets() {
-        let text = "a\u{e9}z";
-        assert_eq!(nearest_text_boundary(text, 2.0, |_| 4.0), 1);
-        assert_eq!(nearest_text_boundary(text, 100.0, |_| 4.0), text.len());
     }
 }

@@ -3,24 +3,14 @@
 use crate::features::launcher::ui::{AppGrid, Panel};
 use crate::platform::apps::AppEntry;
 use crate::platform::xkb::{KeyAction, KeyInput};
-use crate::runtime::overlay::{OverlayEffect, TextCursorMapFeedback};
-use crate::shared::ui::{EditAction, TextCursorMap, TextInput};
+use crate::runtime::overlay::{
+    OverlayClipboardCompletion, OverlayClipboardIntent, OverlayEffect, OverlayFeature,
+    OverlayScene, SessionInputEvent,
+};
+use crate::shared::ui::{EditAction, TextInput};
 
 const DOUBLE_CLICK_INTERVAL_MILLIS: u32 = 400;
 const DOUBLE_CLICK_DISTANCE: i32 = 4;
-
-#[derive(Debug)]
-pub(super) struct ShapedQueryFact {
-    cursor_map: TextCursorMap,
-}
-
-impl ShapedQueryFact {
-    pub(super) fn from_renderer(feedback: TextCursorMapFeedback) -> Self {
-        Self {
-            cursor_map: feedback.into_cursor_map(),
-        }
-    }
-}
 
 #[derive(Debug)]
 pub(super) enum LauncherInput {
@@ -42,7 +32,6 @@ pub(super) enum LauncherInput {
         rows: i32,
     },
     Key(KeyInput),
-    ShapedQuery(ShapedQueryFact),
     PasteCompleted(Option<String>),
     ClipboardWriteCompleted {
         cut: bool,
@@ -93,7 +82,6 @@ struct PointerClick {
 /// Read-only launcher state consumed by the scene adapter.
 pub(super) struct LauncherView<'a> {
     pub(super) query: &'a TextInput,
-    pub(super) cursor_map: Option<&'a TextCursorMap>,
     pub(super) apps: &'a [AppEntry],
     pub(super) selected_app: usize,
     pub(super) hovered_app: Option<usize>,
@@ -119,7 +107,6 @@ impl LauncherView<'_> {
 pub(super) struct LauncherFeature {
     apps: Vec<AppEntry>,
     query: TextInput,
-    cursor_map: Option<TextCursorMap>,
     selected_app: usize,
     hovered_app: Option<usize>,
     app_scroll_rows: usize,
@@ -129,6 +116,7 @@ pub(super) struct LauncherFeature {
     pointer_y: i32,
     previous_pointer_click: Option<PointerClick>,
     pointer_drag_active: bool,
+    pending_clipboard: Option<OverlayClipboardIntent>,
 }
 
 impl LauncherFeature {
@@ -136,7 +124,6 @@ impl LauncherFeature {
         Self {
             apps,
             query: TextInput::default(),
-            cursor_map: None,
             selected_app: 0,
             hovered_app: None,
             app_scroll_rows: 0,
@@ -146,13 +133,13 @@ impl LauncherFeature {
             pointer_y: -1,
             previous_pointer_click: None,
             pointer_drag_active: false,
+            pending_clipboard: None,
         }
     }
 
     pub(super) fn view(&self) -> LauncherView<'_> {
         LauncherView {
             query: &self.query,
-            cursor_map: self.cursor_map.as_ref(),
             apps: &self.apps,
             selected_app: self.selected_app,
             hovered_app: self.hovered_app,
@@ -162,24 +149,10 @@ impl LauncherFeature {
         }
     }
 
-    pub(super) fn replace_apps(&mut self, apps: Vec<AppEntry>) {
-        self.apps = apps;
-        self.reset_app_selection();
-        self.update_hovered_app();
-    }
-
     pub(super) fn clear_pointer_interaction(&mut self) -> bool {
         self.pointer_drag_active = false;
         self.previous_pointer_click = None;
         self.hovered_app.take().is_some()
-    }
-
-    pub(super) fn pointer_position(&self) -> (i32, i32) {
-        (self.pointer_x, self.pointer_y)
-    }
-
-    pub(super) fn size(&self) -> (i32, i32) {
-        (self.width, self.height)
     }
 
     pub(super) fn handle(&mut self, input: LauncherInput) -> LauncherOutput {
@@ -187,7 +160,6 @@ impl LauncherFeature {
             LauncherInput::Resized { width, height } => {
                 self.width = width;
                 self.height = height;
-                self.cursor_map = None;
                 self.update_hovered_app();
                 LauncherOutput::redraw()
             }
@@ -231,15 +203,6 @@ impl LauncherFeature {
                 }
             }
             LauncherInput::Key(input) => self.key(input),
-            LauncherInput::ShapedQuery(fact) => {
-                if fact
-                    .cursor_map
-                    .valid_for(self.query.text(), self.query.revision())
-                {
-                    self.cursor_map = Some(fact.cursor_map);
-                }
-                LauncherOutput::none()
-            }
             LauncherInput::PasteCompleted(text) => {
                 if text.is_some_and(|text| self.query.insert(&text)) {
                     self.reset_app_selection();
@@ -320,8 +283,7 @@ impl LauncherFeature {
             1 => self.query.place_caret(boundary),
             2 => {
                 self.pointer_drag_active = false;
-                self.query
-                    .select_word_at_with_cursor_map(boundary, self.cursor_map.as_ref())
+                self.query.select_word_at(boundary)
             }
             3 => {
                 self.pointer_drag_active = false;
@@ -357,23 +319,15 @@ impl LauncherFeature {
                     intent: None,
                 };
             }
-            KeyAction::Backspace { by_word } => self
-                .query
-                .apply_with_cursor_map(EditAction::Backspace { by_word }, self.cursor_map.as_ref()),
-            KeyAction::Delete { by_word } => self
-                .query
-                .apply_with_cursor_map(EditAction::Delete { by_word }, self.cursor_map.as_ref()),
+            KeyAction::Backspace { by_word } => self.query.apply(EditAction::Backspace { by_word }),
+            KeyAction::Delete { by_word } => self.query.apply(EditAction::Delete { by_word }),
             KeyAction::Left { extend, by_word } => {
-                self.query.apply_with_cursor_map(
-                    EditAction::MoveLeft { extend, by_word },
-                    self.cursor_map.as_ref(),
-                ) || self.move_selected(GridDirection::Left)
+                self.query.apply(EditAction::MoveLeft { extend, by_word })
+                    || self.move_selected(GridDirection::Left)
             }
             KeyAction::Right { extend, by_word } => {
-                self.query.apply_with_cursor_map(
-                    EditAction::MoveRight { extend, by_word },
-                    self.cursor_map.as_ref(),
-                ) || self.move_selected(GridDirection::Right)
+                self.query.apply(EditAction::MoveRight { extend, by_word })
+                    || self.move_selected(GridDirection::Right)
             }
             KeyAction::Up => self.move_selected(GridDirection::Up),
             KeyAction::Down => self.move_selected(GridDirection::Down),
@@ -472,6 +426,103 @@ impl LauncherFeature {
         }
         true
     }
+
+    fn apply_output(&mut self, output: LauncherOutput) -> OverlayEffect {
+        let effect = output.effect;
+        if let Some(intent) = output.intent {
+            match intent {
+                LauncherIntent::WriteClipboard { text, cut } => {
+                    self.pending_clipboard = Some(OverlayClipboardIntent::Write { text, cut });
+                }
+                LauncherIntent::ReadClipboard => {
+                    self.pending_clipboard = Some(OverlayClipboardIntent::Read)
+                }
+                LauncherIntent::LaunchDesktopEntry(entry) => {
+                    let succeeded =
+                        crate::features::launcher::desktop_activation::launch(&entry).is_ok();
+                    let output = self.handle(LauncherInput::LaunchCompleted { succeeded });
+                    return self.apply_output(output);
+                }
+            }
+        }
+        effect
+    }
+
+    fn pointer_text_boundary(&self, pointer_x: i32) -> Option<usize> {
+        let input = Panel::launcher().search_input(self.width, self.height);
+        if !input
+            .bounds
+            .contains(pointer_x as f32, self.pointer_y as f32)
+        {
+            return None;
+        }
+        let text = self.query.text();
+        let target = ((pointer_x as f32 - input.bounds.x) / input.bounds.width.max(1.0))
+            .clamp(0.0, 1.0)
+            * text.chars().count() as f32;
+        Some(
+            text.char_indices()
+                .nth(target.round() as usize)
+                .map_or(text.len(), |(byte, _)| byte),
+        )
+    }
+}
+
+impl OverlayFeature for LauncherFeature {
+    fn resized(&mut self, width: i32, height: i32) {
+        let _ = self.handle(LauncherInput::Resized { width, height });
+    }
+
+    fn handle_input(&mut self, event: SessionInputEvent) -> OverlayEffect {
+        let output = match event {
+            SessionInputEvent::PointerMoved { x, y } => self.handle(LauncherInput::PointerMoved {
+                x,
+                y,
+                text_boundary: self.pointer_text_boundary(x),
+            }),
+            SessionInputEvent::PointerLeft => {
+                self.clear_pointer_interaction();
+                LauncherOutput::redraw()
+            }
+            SessionInputEvent::PointerPressed { time_millis, x, .. } => {
+                self.handle(LauncherInput::PointerPressed {
+                    time_millis,
+                    text_boundary: self.pointer_text_boundary(x),
+                })
+            }
+            SessionInputEvent::PointerReleased { .. } => {
+                self.handle(LauncherInput::PointerReleased)
+            }
+            SessionInputEvent::PointerScrolled { rows } => {
+                self.handle(LauncherInput::PointerScroll { rows })
+            }
+            SessionInputEvent::Key { input, .. } => self.handle(LauncherInput::Key(input)),
+            SessionInputEvent::CaretVisibilityChanged
+            | SessionInputEvent::KeyboardFocused { .. }
+            | SessionInputEvent::KeyboardUnfocused => LauncherOutput::redraw(),
+        };
+        self.apply_output(output)
+    }
+
+    fn scene(&self, _: i32, _: i32, caret_visible: bool) -> OverlayScene {
+        super::scene::scene(self.view(), caret_visible)
+    }
+
+    fn take_clipboard_intent(&mut self) -> Option<OverlayClipboardIntent> {
+        self.pending_clipboard.take()
+    }
+
+    fn clipboard_completed(&mut self, completion: OverlayClipboardCompletion) -> OverlayEffect {
+        let output = match completion {
+            OverlayClipboardCompletion::Write { cut, succeeded } => {
+                self.handle(LauncherInput::ClipboardWriteCompleted { cut, succeeded })
+            }
+            OverlayClipboardCompletion::Read(text) => {
+                self.handle(LauncherInput::PasteCompleted(text))
+            }
+        };
+        self.apply_output(output)
+    }
 }
 
 #[derive(Clone, Copy)]
@@ -519,7 +570,6 @@ fn next_click_count(previous: Option<PointerClick>, time_millis: u32, x: i32, y:
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::shared::ui::{CursorStop, TextCursorMap};
     use std::path::PathBuf;
 
     fn app() -> AppEntry {
@@ -573,6 +623,39 @@ mod tests {
     }
 
     #[test]
+    fn clipboard_requests_are_consumed_by_the_overlay_session_contract() {
+        let mut feature = LauncherFeature::new(Vec::new());
+        feature.handle(LauncherInput::Key(KeyInput::Text("term".into())));
+        feature.handle(LauncherInput::Key(KeyInput::Action(KeyAction::SelectAll)));
+
+        let effect = OverlayFeature::handle_input(
+            &mut feature,
+            SessionInputEvent::Key {
+                serial: 7,
+                input: KeyInput::Action(KeyAction::Cut),
+                reset_caret: false,
+            },
+        );
+
+        assert_eq!(effect, OverlayEffect::None);
+        assert!(matches!(
+            feature.take_clipboard_intent(),
+            Some(OverlayClipboardIntent::Write { cut: true, .. })
+        ));
+        assert_eq!(
+            OverlayFeature::clipboard_completed(
+                &mut feature,
+                OverlayClipboardCompletion::Write {
+                    cut: true,
+                    succeeded: true,
+                },
+            ),
+            OverlayEffect::Redraw
+        );
+        assert!(feature.view().query.text().is_empty());
+    }
+
+    #[test]
     fn activation_dismisses_only_after_a_successful_completion() {
         let mut feature = LauncherFeature::new(vec![app()]);
         let output = feature.handle(LauncherInput::Key(KeyInput::Action(KeyAction::Activate)));
@@ -615,78 +698,5 @@ mod tests {
                 .effect,
             OverlayEffect::Dismiss
         );
-    }
-
-    #[test]
-    fn stale_shaped_query_is_rejected_after_the_query_revision_changes() {
-        let mut feature = LauncherFeature::new(Vec::new());
-        feature.handle(LauncherInput::Key(KeyInput::Text("term".into())));
-        let stale = TextCursorMap::from_shaped(
-            feature.view().query.revision(),
-            feature.view().query.text().len(),
-            vec![CursorStop {
-                byte: 0,
-                strong_x: 0.0,
-                visual_left: 0,
-                visual_right: 4,
-            }],
-            vec![0, 4],
-            None,
-            Vec::new(),
-        );
-        feature.handle(LauncherInput::Key(KeyInput::Text("inal".into())));
-        feature.handle(LauncherInput::ShapedQuery(ShapedQueryFact {
-            cursor_map: stale,
-        }));
-
-        assert!(feature.view().cursor_map.is_none());
-    }
-
-    #[test]
-    fn current_revision_shaped_query_is_retained_for_utf8_editing() {
-        let mut feature = LauncherFeature::new(Vec::new());
-        feature.handle(LauncherInput::Key(KeyInput::Text("aé文".into())));
-        let revision = feature.view().query.revision();
-        let cursor_map = TextCursorMap::from_shaped(
-            revision,
-            feature.view().query.text().len(),
-            vec![
-                CursorStop {
-                    byte: 0,
-                    strong_x: 0.0,
-                    visual_left: 0,
-                    visual_right: 1,
-                },
-                CursorStop {
-                    byte: 1,
-                    strong_x: 8.0,
-                    visual_left: 1,
-                    visual_right: 3,
-                },
-                CursorStop {
-                    byte: 3,
-                    strong_x: 16.0,
-                    visual_left: 3,
-                    visual_right: 6,
-                },
-                CursorStop {
-                    byte: 6,
-                    strong_x: 24.0,
-                    visual_left: 3,
-                    visual_right: 6,
-                },
-            ],
-            vec![0, 1, 3, 6],
-            None,
-            Vec::new(),
-        );
-
-        feature.handle(LauncherInput::ShapedQuery(ShapedQueryFact { cursor_map }));
-        feature.handle(LauncherInput::Key(KeyInput::Action(KeyAction::Left {
-            extend: false,
-            by_word: false,
-        })));
-
-        assert_eq!(feature.view().query.cursor(), 3);
     }
 }

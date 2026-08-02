@@ -10,11 +10,8 @@ use super::cairo::{
     cairo_image_surface_get_data, cairo_image_surface_get_stride, cairo_status,
     cairo_surface_destroy, cairo_surface_flush, cairo_surface_status,
 };
-use crate::shared::ui::{
-    CursorStop, FontStack, LineMetrics, TextAlignment, TextCursorMap, TextMetrics, TextOverflow,
-};
+use crate::shared::ui::{FontStack, TextAlignment, TextOverflow};
 use std::ffi::{c_char, c_double, c_int, c_void};
-use std::ops::Range;
 
 const PANGO_SCALE: i32 = 1024;
 const PANGO_WEIGHT_MEDIUM: c_int = 500;
@@ -47,29 +44,6 @@ struct PangoFontDescription {
     _private: [u8; 0],
 }
 
-#[repr(C)]
-struct PangoLayoutLine {
-    _private: [u8; 0],
-}
-
-#[repr(transparent)]
-struct PangoLogAttr(u32);
-
-impl PangoLogAttr {
-    // Linux Pango exposes these guint bitfields in pango-break.h. This adapter
-    // intentionally reads only the documented low-order flags on this target.
-    const CURSOR_POSITION: u32 = 1 << 4;
-    const WORD_START: u32 = 1 << 5;
-    const WORD_END: u32 = 1 << 6;
-
-    fn cursor_position(&self) -> bool {
-        self.0 & Self::CURSOR_POSITION != 0
-    }
-    fn word_boundary(&self) -> bool {
-        self.0 & (Self::WORD_START | Self::WORD_END) != 0
-    }
-}
-
 unsafe extern "C" {
     fn g_object_unref(object: *mut c_void);
 
@@ -91,37 +65,6 @@ unsafe extern "C" {
         logical_rect: *mut PangoRectangle,
     );
     fn pango_layout_get_baseline(layout: *mut PangoLayout) -> c_int;
-    fn pango_layout_get_log_attrs_readonly(
-        layout: *mut PangoLayout,
-        n_attrs: *mut c_int,
-    ) -> *const PangoLogAttr;
-    fn pango_layout_get_cursor_pos(
-        layout: *mut PangoLayout,
-        index: c_int,
-        strong_pos: *mut PangoRectangle,
-        weak_pos: *mut PangoRectangle,
-    );
-    fn pango_layout_move_cursor_visually(
-        layout: *mut PangoLayout,
-        strong: c_int,
-        old_index: c_int,
-        old_trailing: c_int,
-        direction: c_int,
-        new_index: *mut c_int,
-        new_trailing: *mut c_int,
-    );
-    fn pango_layout_get_line_readonly(
-        layout: *mut PangoLayout,
-        line: c_int,
-    ) -> *mut PangoLayoutLine;
-    fn pango_layout_line_get_x_ranges(
-        line: *mut PangoLayoutLine,
-        start_index: c_int,
-        end_index: c_int,
-        ranges: *mut *mut c_int,
-        n_ranges: *mut c_int,
-    );
-    fn g_free(memory: *mut c_void);
 
     fn pango_font_description_from_string(description: *const c_char) -> *mut PangoFontDescription;
     fn pango_font_description_free(description: *mut PangoFontDescription);
@@ -166,13 +109,6 @@ pub struct TextRunRequest<'a> {
     pub overflow: TextOverflow,
 }
 
-/// Metrics from the shaped first line, in physical pixels.
-#[derive(Debug, Clone, Copy, PartialEq)]
-pub struct TextRunMetrics {
-    pub advance: f32,
-    pub text_metrics: TextMetrics,
-}
-
 /// A cropped grayscale-alpha text bitmap and its placement relative to its baseline.
 pub struct RasterizedText {
     pub width: i32,
@@ -189,14 +125,6 @@ impl FontRasterizer {
     /// Creates the renderer-local Pango adapter.
     pub fn new() -> Result<Self, String> {
         Ok(Self)
-    }
-
-    /// Shapes a complete UTF-8 run and returns its logical advance and line metrics.
-    pub fn measure(&mut self, request: TextRunRequest<'_>) -> Result<TextRunMetrics, String> {
-        let layout = self.create_layout(request)?;
-        let result = layout.metrics();
-        drop(layout);
-        result
     }
 
     /// Shapes and rasterizes a complete UTF-8 run into a bounded grayscale-alpha bitmap.
@@ -235,17 +163,6 @@ impl FontRasterizer {
             offset_y: ink.y - baseline,
             pixels,
         })
-    }
-
-    /// Produces renderer-owned shaped cursor data for one unconstrained editable line.
-    pub fn cursor_map(
-        &mut self,
-        request: TextRunRequest<'_>,
-        revision: u64,
-        selection: Option<Range<usize>>,
-    ) -> Result<TextCursorMap, String> {
-        let layout = self.create_layout(request)?;
-        layout.cursor_map(request.content, revision, selection)
     }
 
     fn create_layout(&self, request: TextRunRequest<'_>) -> Result<LayoutOwner, String> {
@@ -371,127 +288,6 @@ struct LayoutOwner {
 }
 
 impl LayoutOwner {
-    fn cursor_map(
-        &self,
-        text: &str,
-        revision: u64,
-        selection: Option<Range<usize>>,
-    ) -> Result<TextCursorMap, String> {
-        let mut byte_offsets: Vec<usize> = text.char_indices().map(|(index, _)| index).collect();
-        byte_offsets.push(text.len());
-        let mut attr_count = 0;
-        // SAFETY: `raw` is live; Pango retains ownership of the readonly attributes.
-        let attrs = unsafe { pango_layout_get_log_attrs_readonly(self.raw, &mut attr_count) };
-        let attr_count =
-            usize::try_from(attr_count).map_err(|_| "Pango returned invalid log attributes")?;
-        if attrs.is_null() || attr_count < byte_offsets.len() {
-            return Err("Pango returned incomplete log attributes".into());
-        }
-        // SAFETY: Pango reports `attr_count` live entries for this unchanged layout.
-        let attrs = unsafe { std::slice::from_raw_parts(attrs, attr_count) };
-        let mut stops = Vec::with_capacity(byte_offsets.len());
-        let mut words = Vec::with_capacity(byte_offsets.len());
-        for (character, &byte) in byte_offsets.iter().enumerate() {
-            let attr = &attrs[character];
-            if character == 0 || byte == text.len() || attr.cursor_position() {
-                let x = self.strong_cursor_x(byte)?;
-                let (visual_left, visual_right) = self.visual_moves(text, byte)?;
-                stops.push(CursorStop {
-                    byte,
-                    strong_x: x,
-                    visual_left,
-                    visual_right,
-                });
-            }
-            if character == 0 || byte == text.len() || attr.word_boundary() {
-                words.push(byte);
-            }
-        }
-        stops.sort_by_key(|stop| stop.byte);
-        stops.dedup_by_key(|stop| stop.byte);
-        words.sort_unstable();
-        words.dedup();
-        let selection_intervals = selection
-            .as_ref()
-            .map(|range| self.selection_intervals(range.clone()))
-            .transpose()?
-            .unwrap_or_default();
-        Ok(TextCursorMap::from_shaped(
-            revision,
-            text.len(),
-            stops,
-            words,
-            selection,
-            selection_intervals,
-        ))
-    }
-
-    fn strong_cursor_x(&self, byte: usize) -> Result<f32, String> {
-        let mut strong = PangoRectangle {
-            x: 0,
-            y: 0,
-            width: 0,
-            height: 0,
-        };
-        let index = c_int::try_from(byte).map_err(|_| "text index exceeds Pango limits")?;
-        // SAFETY: `raw` is live and `strong` is writable.
-        unsafe { pango_layout_get_cursor_pos(self.raw, index, &mut strong, std::ptr::null_mut()) };
-        Ok(strong.x as f32 / PANGO_SCALE as f32)
-    }
-
-    fn visual_moves(&self, text: &str, byte: usize) -> Result<(usize, usize), String> {
-        let index = c_int::try_from(byte).map_err(|_| "text index exceeds Pango limits")?;
-        let move_one = |direction| {
-            let mut next = index;
-            let mut trailing = 0;
-            // SAFETY: `raw` is live and both output pointers are writable.
-            unsafe {
-                pango_layout_move_cursor_visually(
-                    self.raw,
-                    1,
-                    index,
-                    0,
-                    direction,
-                    &mut next,
-                    &mut trailing,
-                )
-            };
-            normalize_pango_index(text, next, trailing).unwrap_or(byte)
-        };
-        Ok((move_one(-1), move_one(1)))
-    }
-
-    fn selection_intervals(&self, selection: Range<usize>) -> Result<Vec<Range<f32>>, String> {
-        let line = unsafe { pango_layout_get_line_readonly(self.raw, 0) };
-        if line.is_null() {
-            return Ok(Vec::new());
-        }
-        let start =
-            c_int::try_from(selection.start).map_err(|_| "selection exceeds Pango limits")?;
-        let end = c_int::try_from(selection.end).map_err(|_| "selection exceeds Pango limits")?;
-        let mut ranges = std::ptr::null_mut();
-        let mut count = 0;
-        // SAFETY: The line belongs to this unchanged layout and Pango allocates `ranges` for g_free.
-        unsafe { pango_layout_line_get_x_ranges(line, start, end, &mut ranges, &mut count) };
-        let count =
-            usize::try_from(count).map_err(|_| "Pango returned invalid selection ranges")?;
-        if ranges.is_null() || count == 0 {
-            return Ok(Vec::new());
-        }
-        // SAFETY: Pango returned `count * 2` integer endpoints in its allocated result.
-        let endpoints = unsafe { std::slice::from_raw_parts(ranges, count.saturating_mul(2)) };
-        let result = endpoints
-            .chunks_exact(2)
-            .map(|pair| {
-                let start = pair[0] as f32 / PANGO_SCALE as f32;
-                let end = pair[1] as f32 / PANGO_SCALE as f32;
-                start.min(end)..start.max(end)
-            })
-            .collect();
-        // SAFETY: `ranges` was allocated by Pango/GLib for this call.
-        unsafe { g_free(ranges.cast()) };
-        Ok(result)
-    }
     fn pixel_extents(&self) -> (PangoRectangle, PangoRectangle) {
         let mut ink = PangoRectangle {
             x: 0,
@@ -517,55 +313,6 @@ impl LayoutOwner {
             .checked_div(PANGO_SCALE)
             .ok_or("Pango returned an invalid baseline".to_string())
     }
-
-    fn metrics(&self) -> Result<TextRunMetrics, String> {
-        let (ink, logical) = self.pixel_extents();
-        let baseline = self.baseline_pixels()?;
-        Ok(TextRunMetrics {
-            advance: logical.width.max(0) as f32,
-            text_metrics: TextMetrics {
-                line: line_metrics_from_logical_extents(baseline, logical)?,
-                ink_top: (ink.y - baseline) as f32,
-                ink_height: ink.height.max(0) as f32,
-            },
-        })
-    }
-}
-
-fn line_metrics_from_logical_extents(
-    baseline: i32,
-    logical: PangoRectangle,
-) -> Result<LineMetrics, String> {
-    let baseline = baseline as f32;
-    let logical_y = logical.y as f32;
-    let line_height = logical.height as f32;
-    if line_height <= 0.0 {
-        return Err("Pango returned invalid text line metrics".into());
-    }
-    Ok(LineMetrics {
-        ascender: baseline - logical_y,
-        descender: baseline - (logical_y + line_height),
-        line_height,
-    })
-}
-
-fn normalize_pango_index(text: &str, index: c_int, trailing: c_int) -> Option<usize> {
-    let index = usize::try_from(index).ok()?;
-    if index > text.len() || !text.is_char_boundary(index) {
-        return None;
-    }
-    let mut byte = index;
-    for _ in 0..trailing.max(0) {
-        byte = next_char_boundary(text, byte)?;
-    }
-    Some(byte)
-}
-
-fn next_char_boundary(text: &str, byte: usize) -> Option<usize> {
-    text.get(byte..)?
-        .chars()
-        .next()
-        .map(|character| byte + character.len_utf8())
 }
 
 impl Drop for LayoutOwner {
@@ -658,10 +405,7 @@ fn validate_bitmap_bounds(width: i32, height: i32) -> Result<(), String> {
 
 #[cfg(test)]
 mod tests {
-    use super::{
-        FontRasterizer, PangoRectangle, TextRunRequest, line_metrics_from_logical_extents,
-        pango_width,
-    };
+    use super::{FontRasterizer, TextRunRequest, pango_width};
     use crate::shared::ui::{FontStack, TextAlignment, TextOverflow};
 
     #[test]
@@ -672,7 +416,7 @@ mod tests {
     }
 
     #[test]
-    fn pango_shapes_rasterizes_and_maps_a_mixed_unicode_run_with_one_stack() {
+    fn pango_rasterizes_a_mixed_unicode_run_with_one_stack() {
         let Ok(mut fonts) = FontRasterizer::new() else {
             return;
         };
@@ -684,66 +428,9 @@ mod tests {
             alignment: TextAlignment::Start,
             overflow: TextOverflow::EndEllipsis,
         };
-        let Ok(metrics) = fonts.measure(request) else {
-            return;
-        };
-        assert!(metrics.advance > 0.0);
-        assert!(metrics.text_metrics.line.line_height > 0.0);
         let raster = fonts
             .rasterize(request)
             .expect("local stack should rasterize shaped text");
         assert!(!raster.pixels.is_empty());
-        let map = fonts
-            .cursor_map(request, 3, Some(0..request.content.len()))
-            .expect("cursor map uses the same request");
-        assert!(map.valid_for(request.content, 3));
-    }
-
-    #[test]
-    fn logical_metrics_account_for_a_nonzero_logical_y() {
-        let metrics = line_metrics_from_logical_extents(
-            18,
-            PangoRectangle {
-                x: 0,
-                y: -3,
-                width: 24,
-                height: 20,
-            },
-        )
-        .unwrap();
-
-        assert_eq!(metrics.ascender, 21.0);
-        assert_eq!(metrics.descender, 1.0);
-        assert_eq!(metrics.line_height, 20.0);
-    }
-
-    #[test]
-    fn pango_cursor_map_keeps_cluster_stops_and_visual_bidi_moves() {
-        let Ok(mut fonts) = FontRasterizer::new() else {
-            return;
-        };
-        let text = "e\u{301} abc \u{05d0}\u{05d1}";
-        let Ok(map) = fonts.cursor_map(
-            TextRunRequest {
-                content: text,
-                font_stack: FontStack::UI,
-                pixel_size: 16,
-                maximum_width: None,
-                alignment: TextAlignment::Start,
-                overflow: TextOverflow::Clip,
-            },
-            3,
-            Some(0..text.len()),
-        ) else {
-            return;
-        };
-        assert!(map.valid_for(text, 3));
-        assert_eq!(map.cluster_after(0), Some("e\u{301}".len()));
-        assert!(map.visual_move("e\u{301} abc ".len(), true).is_some());
-        assert!(
-            !map.selection_intervals(0..text.len())
-                .unwrap_or_default()
-                .is_empty()
-        );
     }
 }

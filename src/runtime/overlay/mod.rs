@@ -6,13 +6,11 @@ mod pump;
 mod scene;
 mod session;
 
-pub(crate) use input::{SessionInput, SessionInputEvent};
-pub(crate) use pacing::RenderPacing;
-pub(crate) use pump::{PumpSource, SessionPump};
+pub(crate) use input::SessionInputEvent;
 pub(crate) use scene::{
-    BitmapIconRequest, BitmapIconSlot, OverlayIconGlyph, OverlayScene, OverlayText,
+    BitmapIconRequest, BitmapIconSlot, OverlayIcon, OverlayIconGlyph, OverlayScene, OverlayText,
 };
 pub(crate) use session::{
-    OverlayEffect, OverlayFeature, OverlaySession, TextCursorMapFeedback, line_metrics,
-    measure_text, text_cursor_map, text_metrics,
+    OverlayClipboardCompletion, OverlayClipboardIntent, OverlayEffect, OverlayFeature,
+    OverlaySession,
 };

@@ -36,7 +36,7 @@ impl OverlayFeature for ScreenshotFeature {
         }
     }
 
-    fn scene(&self, width: i32, height: i32) -> OverlayScene {
+    fn scene(&self, width: i32, height: i32, _: bool) -> OverlayScene {
         scene::scene(self.model, width, height)
     }
 }

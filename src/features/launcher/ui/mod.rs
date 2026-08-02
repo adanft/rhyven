@@ -3,4 +3,4 @@ mod panel;
 pub(crate) mod theme;
 
 pub(crate) use app_grid::AppGrid;
-pub(crate) use panel::{LauncherSearchField, Panel};
+pub(crate) use panel::Panel;

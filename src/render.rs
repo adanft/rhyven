@@ -9,12 +9,10 @@ use crate::platform::icon::IconPixels;
 use crate::platform::icon_worker::IconBitmapKey;
 use crate::platform::wayland::{wl_display, wl_surface};
 use crate::shared::ui::{
-    Border, Color, FontStack, IconGlyph, LineMetrics, Rect, RoundedRect, Text, TextAlignment,
-    TextCursorMap, TextMetrics, TextOverflow,
+    Border, Color, FontStack, IconGlyph, Rect, RoundedRect, Text, TextAlignment, TextOverflow,
 };
 use std::collections::HashMap;
 use std::ffi::c_void;
-use std::ops::Range;
 use std::ptr;
 
 const EGL_NONE: i32 = 0x3038;
@@ -434,102 +432,6 @@ impl Renderer {
             }
         }
         Ok(())
-    }
-
-    /// Measures a shaped text run in the same physical-pixel settings used to draw it.
-    pub fn measure_text(&mut self, text: Text<'_>) -> Result<f32, String> {
-        if text.style.size <= 0.0 || !text.style.size.is_finite() {
-            return Ok(0.0);
-        }
-        let pixel_size = text.style.size.round().max(1.0) as u32;
-        if self.fonts.is_none() {
-            self.fonts = Some(FontRasterizer::new()?);
-        }
-        let Some(fonts) = self.fonts.as_mut() else {
-            return Err("font rasterizer could not be initialized".into());
-        };
-        Ok(fonts.measure(text_run_request(text, pixel_size)?)?.advance)
-    }
-
-    /// Shapes the unconstrained, start-aligned editor line into immutable cursor data.
-    pub fn text_cursor_map(
-        &mut self,
-        text: Text<'_>,
-        revision: u64,
-        selection: Option<Range<usize>>,
-    ) -> Result<TextCursorMap, String> {
-        if text.style.size <= 0.0 || !text.style.size.is_finite() {
-            return Err("text size must be positive".into());
-        }
-        let pixel_size = text.style.size.round().max(1.0) as u32;
-        if self.fonts.is_none() {
-            self.fonts = Some(FontRasterizer::new()?);
-        }
-        let Some(fonts) = self.fonts.as_mut() else {
-            return Err("font rasterizer could not be initialized".into());
-        };
-        fonts.cursor_map(
-            TextRunRequest {
-                content: text.content,
-                font_stack: text.style.font_stack,
-                pixel_size,
-                maximum_width: None,
-                alignment: TextAlignment::Start,
-                overflow: TextOverflow::Clip,
-            },
-            revision,
-            selection,
-        )
-    }
-
-    /// Returns Pango line metrics from a stable reference run at `pixel_size`.
-    pub fn line_metrics(
-        &mut self,
-        font_stack: FontStack,
-        pixel_size: u32,
-    ) -> Result<LineMetrics, String> {
-        if self.fonts.is_none() {
-            self.fonts = Some(FontRasterizer::new()?);
-        }
-        let Some(fonts) = self.fonts.as_mut() else {
-            return Err("font rasterizer could not be initialized".into());
-        };
-        Ok(fonts
-            .measure(TextRunRequest {
-                content: " ",
-                font_stack,
-                pixel_size,
-                maximum_width: None,
-                alignment: TextAlignment::Start,
-                overflow: TextOverflow::Clip,
-            })?
-            .text_metrics
-            .line)
-    }
-
-    /// Returns Pango logical and ink metrics for the exact text run that will be drawn.
-    pub fn text_metrics(&mut self, text: Text<'_>) -> Result<TextMetrics, String> {
-        if text.style.size <= 0.0 || !text.style.size.is_finite() {
-            return Ok(TextMetrics {
-                line: LineMetrics {
-                    ascender: 0.0,
-                    descender: 0.0,
-                    line_height: 0.0,
-                },
-                ink_top: 0.0,
-                ink_height: 0.0,
-            });
-        }
-        let pixel_size = text.style.size.round().max(1.0) as u32;
-        if self.fonts.is_none() {
-            self.fonts = Some(FontRasterizer::new()?);
-        }
-        let Some(fonts) = self.fonts.as_mut() else {
-            return Err("font rasterizer could not be initialized".into());
-        };
-        Ok(fonts
-            .measure(text_run_request(text, pixel_size)?)?
-            .text_metrics)
     }
 
     /// Defers texture deletion until the renderer has made its EGL context current.
@@ -1617,28 +1519,30 @@ mod tests {
 
     #[test]
     fn text_run_cache_key_keeps_shaping_constraints_distinct() {
-        let base = Text::new(
-            "office",
-            (0.0, 0.0),
-            TextStyle::new(FontStack::UI, 16.0, Color::TRANSPARENT),
-        );
-        let centered = Text::constrained(
-            "office",
-            (0.0, 0.0),
-            TextStyle::new(FontStack::UI, 16.0, Color::TRANSPARENT),
-            TextConstraint {
+        let base = Text {
+            content: "office",
+            baseline: (0.0, 0.0),
+            style: TextStyle::new(FontStack::UI, 16.0, Color::TRANSPARENT),
+            constraint: None,
+        };
+        let centered = Text {
+            content: "office",
+            baseline: (0.0, 0.0),
+            style: TextStyle::new(FontStack::UI, 16.0, Color::TRANSPARENT),
+            constraint: Some(TextConstraint {
                 maximum_width: 88.0,
                 alignment: TextAlignment::Center,
                 overflow: TextOverflow::EndEllipsis,
-            },
-        );
+            }),
+        };
 
         assert_ne!(TextRunKey::new(base, 16), TextRunKey::new(centered, 16));
-        let symbols = Text::new(
-            "office",
-            (0.0, 0.0),
-            TextStyle::new(FontStack::SYMBOLS, 16.0, Color::TRANSPARENT),
-        );
+        let symbols = Text {
+            content: "office",
+            baseline: (0.0, 0.0),
+            style: TextStyle::new(FontStack::SYMBOLS, 16.0, Color::TRANSPARENT),
+            constraint: None,
+        };
         assert_ne!(TextRunKey::new(base, 16), TextRunKey::new(symbols, 16));
     }
 

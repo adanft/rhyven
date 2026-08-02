@@ -1,29 +1,33 @@
+use super::input::SessionInput;
+use super::pacing::RenderPacing;
+use super::pump::{PumpSource, SessionPump};
+use super::scene::{OverlayIconGlyph, OverlayScene, OverlayText};
+use crate::platform::clipboard::{ClipboardRead, ClipboardWrite, ReadProgress};
 use crate::platform::icon::{IconPixels, check_theme_changed};
 use crate::platform::icon_worker::{
     Admission, DecodedIcon, IconBitmapKey, IconRequest, IconWorker, result_is_current,
 };
 use crate::platform::wayland::*;
 use crate::render::{RenderIcon, RenderScene, Renderer};
-use crate::runtime::overlay::{
-    OverlayIconGlyph, OverlayScene, OverlayText, RenderPacing, SessionInput, SessionInputEvent,
-    SessionPump,
-};
+use crate::runtime::overlay::SessionInputEvent;
 use crate::runtime::surface_scale::{SurfaceScale, select_surface_scale};
-use crate::shared::ui::{
-    FontStack, IconGlyph, LineMetrics, Rect, Text, TextConstraint, TextCursorMap, TextMetrics,
-};
+use crate::shared::ui::{IconGlyph, Rect, Text, TextConstraint};
 use std::collections::{HashMap, HashSet};
 use std::ffi::{CStr, c_char, c_void};
-use std::ops::Range;
+use std::os::fd::{AsRawFd, FromRawFd, OwnedFd};
 use std::ptr;
 use std::time::Duration;
 
 const WL_SEAT_CAPABILITY_POINTER: u32 = 1;
 const WL_SEAT_CAPABILITY_KEYBOARD: u32 = 2;
 const WL_POINTER_BUTTON_STATE_PRESSED: u32 = 1;
+const WL_POINTER_AXIS_VERTICAL_SCROLL: u32 = 0;
 const WL_KEYBOARD_KEY_STATE_PRESSED: u32 = 1;
 const BTN_LEFT: u32 = 0x110;
 const ICON_THEME_POLL_INTERVAL: Duration = Duration::from_secs(60);
+const CLIPBOARD_LIMIT: usize = 1_048_576;
+const MAX_RETIRED_CLIPBOARD_SOURCES: usize = 8;
+const MAX_CLIPBOARD_WRITES: usize = 8;
 
 /// The only interaction results an overlay feature may request from its session.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -33,61 +37,44 @@ pub(crate) enum OverlayEffect {
     Dismiss,
 }
 
-/// Immutable shaped editor data returned by the session-owned renderer boundary.
-///
-/// Features can validate this against their authoritative input revision before
-/// adopting it, so a frame never overwrites newer editing state with stale data.
+/// A clipboard operation requested by an overlay feature and performed by its session.
+#[derive(Debug, Clone)]
+pub(crate) enum OverlayClipboardIntent {
+    Write { text: String, cut: bool },
+    Read,
+}
+
+/// Completion reported only for clipboard work requested by the active feature.
 #[derive(Debug)]
-pub(crate) struct TextCursorMapFeedback {
-    cursor_map: TextCursorMap,
-}
-
-impl TextCursorMapFeedback {
-    pub(crate) fn cursor_map(&self) -> &TextCursorMap {
-        &self.cursor_map
-    }
-
-    pub(crate) fn into_cursor_map(self) -> TextCursorMap {
-        self.cursor_map
-    }
-}
-
-/// Measures a shaped run through the session-owned renderer boundary.
-pub(crate) fn measure_text(renderer: &mut Renderer, text: Text<'_>) -> Result<f32, String> {
-    renderer.measure_text(text)
-}
-
-/// Returns the line metrics used by the session renderer.
-pub(crate) fn line_metrics(
-    renderer: &mut Renderer,
-    font_stack: FontStack,
-    pixel_size: u32,
-) -> Result<LineMetrics, String> {
-    renderer.line_metrics(font_stack, pixel_size)
-}
-
-/// Returns the text metrics used by the session renderer.
-pub(crate) fn text_metrics(renderer: &mut Renderer, text: Text<'_>) -> Result<TextMetrics, String> {
-    renderer.text_metrics(text)
-}
-
-/// Shapes an editor line through the session renderer and returns revision-bound feedback.
-pub(crate) fn text_cursor_map(
-    renderer: &mut Renderer,
-    text: Text<'_>,
-    revision: u64,
-    selection: Option<Range<usize>>,
-) -> Result<TextCursorMapFeedback, String> {
-    renderer
-        .text_cursor_map(text, revision, selection)
-        .map(|cursor_map| TextCursorMapFeedback { cursor_map })
+pub(crate) enum OverlayClipboardCompletion {
+    Write { cut: bool, succeeded: bool },
+    Read(Option<String>),
 }
 
 /// Narrow feature contract. It deliberately exposes no Wayland, EGL, file descriptor, or renderer handle.
 pub(crate) trait OverlayFeature: 'static {
     fn resized(&mut self, width: i32, height: i32);
     fn handle_input(&mut self, event: SessionInputEvent) -> OverlayEffect;
-    fn scene(&self, width: i32, height: i32) -> OverlayScene;
+    fn scene(&self, width: i32, height: i32, caret_visible: bool) -> OverlayScene;
+
+    fn take_clipboard_intent(&mut self) -> Option<OverlayClipboardIntent> {
+        None
+    }
+
+    fn clipboard_completed(&mut self, _: OverlayClipboardCompletion) -> OverlayEffect {
+        OverlayEffect::None
+    }
+}
+
+struct ClipboardOffer {
+    proxy: *mut wl_data_offer,
+    utf8: bool,
+    plain: bool,
+}
+
+struct ClipboardSource {
+    proxy: *mut wl_data_source,
+    text: Vec<u8>,
 }
 
 struct Output {
@@ -113,6 +100,17 @@ pub(crate) struct OverlaySession<F> {
     seat_name: Option<u32>,
     pointer: *mut wl_pointer,
     keyboard: *mut wl_keyboard,
+    selection_serial: Option<u32>,
+    data_device_manager: *mut wl_data_device_manager,
+    data_device_manager_name: Option<u32>,
+    data_device: *mut wl_data_device,
+    clipboard_source: Option<ClipboardSource>,
+    retired_clipboard_sources: Vec<ClipboardSource>,
+    clipboard_offers: Vec<ClipboardOffer>,
+    selection_offer: *mut wl_data_offer,
+    drag_offer: *mut wl_data_offer,
+    clipboard_read: Option<ClipboardRead>,
+    clipboard_writes: Vec<ClipboardWrite>,
     viewporter: *mut wp_viewporter,
     viewporter_name: Option<u32>,
     fractional_scale_manager: *mut wp_fractional_scale_manager_v1,
@@ -147,6 +145,9 @@ pub(crate) struct OverlaySession<F> {
     output_listener: OutputListener,
     frame_listener: CallbackListener,
     fractional_scale_listener: FractionalScaleListener,
+    data_device_listener: DataDeviceListener,
+    data_offer_listener: DataOfferListener,
+    data_source_listener: DataSourceListener,
 }
 
 impl<F: OverlayFeature> OverlaySession<F> {
@@ -167,6 +168,17 @@ impl<F: OverlayFeature> OverlaySession<F> {
             seat_name: None,
             pointer: ptr::null_mut(),
             keyboard: ptr::null_mut(),
+            selection_serial: None,
+            data_device_manager: ptr::null_mut(),
+            data_device_manager_name: None,
+            data_device: ptr::null_mut(),
+            clipboard_source: None,
+            retired_clipboard_sources: Vec::new(),
+            clipboard_offers: Vec::new(),
+            selection_offer: ptr::null_mut(),
+            drag_offer: ptr::null_mut(),
+            clipboard_read: None,
+            clipboard_writes: Vec::new(),
             viewporter: ptr::null_mut(),
             viewporter_name: None,
             fractional_scale_manager: ptr::null_mut(),
@@ -217,7 +229,7 @@ impl<F: OverlayFeature> OverlaySession<F> {
                 frame: pointer_frame,
                 axis_source: pointer_axis_source,
                 axis_stop: pointer_axis_stop,
-                axis_discrete: pointer_axis_discrete,
+                axis_discrete: pointer_axis_discrete::<F>,
             },
             keyboard_listener: KeyboardListener {
                 keymap: keyboard_keymap::<F>,
@@ -240,6 +252,22 @@ impl<F: OverlayFeature> OverlaySession<F> {
             },
             fractional_scale_listener: FractionalScaleListener {
                 preferred_scale: fractional_scale_preferred_scale::<F>,
+            },
+            data_device_listener: DataDeviceListener {
+                data_offer: data_device_offer::<F>,
+                enter: data_device_enter::<F>,
+                leave: data_device_leave::<F>,
+                motion: data_device_motion,
+                drop: data_device_drop,
+                selection: data_device_selection::<F>,
+            },
+            data_offer_listener: DataOfferListener {
+                offer: data_offer_mime::<F>,
+            },
+            data_source_listener: DataSourceListener {
+                target: data_source_target,
+                send: data_source_send::<F>,
+                cancelled: data_source_cancelled::<F>,
             },
         }
     }
@@ -324,8 +352,22 @@ impl<F: OverlayFeature> OverlaySession<F> {
     }
 
     fn handle_input(&mut self, event: SessionInputEvent) {
+        match &event {
+            SessionInputEvent::PointerPressed { serial, .. }
+            | SessionInputEvent::KeyboardFocused { serial }
+            | SessionInputEvent::Key { serial, .. }
+                if *serial != 0 =>
+            {
+                self.selection_serial = Some(*serial);
+            }
+            SessionInputEvent::PointerLeft | SessionInputEvent::KeyboardUnfocused => {
+                self.selection_serial = None;
+            }
+            _ => {}
+        }
         let effect = self.feature.handle_input(event);
         self.apply_effect(effect);
+        self.service_clipboard_intents();
     }
 
     unsafe fn event_loop(&mut self) {
@@ -344,15 +386,39 @@ impl<F: OverlayFeature> OverlaySession<F> {
                 self.fail(error);
                 continue;
             }
-            let mut sources = Vec::with_capacity(1);
+            let mut sources = Vec::with_capacity(1 + self.clipboard_writes.len() + 1);
             let icon_worker_index = self.icon_worker.as_ref().map(|worker| {
                 let index = sources.len();
-                sources.push(crate::runtime::overlay::PumpSource {
+                sources.push(PumpSource {
                     fd: worker.fd(),
                     events: crate::platform::timer::POLLIN,
                 });
                 index
             });
+            let clipboard_read_index = self.clipboard_read.as_ref().map(|read| {
+                let index = sources.len();
+                sources.push(PumpSource {
+                    fd: read.fd(),
+                    events: crate::platform::timer::POLLIN,
+                });
+                index
+            });
+            let clipboard_write_fds: Vec<_> = self
+                .clipboard_writes
+                .iter()
+                .map(ClipboardWrite::fd)
+                .collect();
+            let clipboard_write_indices: Vec<_> = clipboard_write_fds
+                .iter()
+                .map(|fd| {
+                    let index = sources.len();
+                    sources.push(PumpSource {
+                        fd: *fd,
+                        events: crate::platform::timer::POLLOUT,
+                    });
+                    index
+                })
+                .collect();
             match unsafe { pump.wait(self.display, &sources) } {
                 Ok(ready) if ready.timer => {
                     for event in self.input.on_timer() {
@@ -369,11 +435,27 @@ impl<F: OverlayFeature> OverlaySession<F> {
                     if let Some(index) = icon_worker_index {
                         self.handle_icon_worker_ready(ready.sources[index]);
                     }
+                    if let Some(index) = clipboard_read_index {
+                        self.handle_clipboard_read_ready(ready.sources[index]);
+                    }
+                    self.handle_clipboard_writes(
+                        &clipboard_write_fds,
+                        &clipboard_write_indices,
+                        &ready.sources,
+                    );
                 }
                 Ok(ready) => {
                     if let Some(index) = icon_worker_index {
                         self.handle_icon_worker_ready(ready.sources[index]);
                     }
+                    if let Some(index) = clipboard_read_index {
+                        self.handle_clipboard_read_ready(ready.sources[index]);
+                    }
+                    self.handle_clipboard_writes(
+                        &clipboard_write_fds,
+                        &clipboard_write_indices,
+                        &ready.sources,
+                    );
                 }
                 Err(error) => self.fail(error),
             }
@@ -431,7 +513,9 @@ impl<F: OverlayFeature> OverlaySession<F> {
         }
         self.frame_callback = callback;
         self.pacing.mark_frame_submitted();
-        let scene = self.feature.scene(self.width, self.height);
+        let scene = self
+            .feature
+            .scene(self.width, self.height, self.input.caret_is_visible());
         match self.render_scene(scene, physical_width, physical_height) {
             Ok(()) => self.pacing.mark_render_succeeded(),
             Err(error) => self.fail(format!("wayface renderer: {error}")),
@@ -535,6 +619,135 @@ impl<F: OverlayFeature> OverlaySession<F> {
                     overlays: &overlays,
                 },
             )
+        }
+    }
+
+    fn service_clipboard_intents(&mut self) {
+        while let Some(intent) = self.feature.take_clipboard_intent() {
+            match intent {
+                OverlayClipboardIntent::Write { text, cut } => {
+                    let succeeded = self.write_clipboard_selection(text);
+                    let effect = self
+                        .feature
+                        .clipboard_completed(OverlayClipboardCompletion::Write { cut, succeeded });
+                    self.apply_effect(effect);
+                }
+                OverlayClipboardIntent::Read => self.begin_clipboard_read(),
+            }
+        }
+    }
+
+    fn write_clipboard_selection(&mut self, text: String) -> bool {
+        let Some(serial) = self.selection_serial else {
+            return false;
+        };
+        let end = text.len().min(CLIPBOARD_LIMIT);
+        let end = text.floor_char_boundary(end);
+        if end == 0
+            || self.data_device_manager.is_null()
+            || self.data_device.is_null()
+            || (self.clipboard_source.is_some()
+                && self.retired_clipboard_sources.len() >= MAX_RETIRED_CLIPBOARD_SOURCES)
+        {
+            return false;
+        }
+        // SAFETY: the manager and data device belong to the active seat for this session.
+        let source = unsafe { data_device_manager_create_data_source(self.data_device_manager) };
+        let data = (self as *mut Self).cast();
+        if source.is_null()
+            || unsafe { add_listener(source.cast(), &self.data_source_listener, data) }.is_err()
+        {
+            // SAFETY: a listener-less source is locally owned.
+            unsafe { proxy_destroy(source.cast()) };
+            return false;
+        }
+        // SAFETY: the source is live and only offers MIME types served below.
+        unsafe {
+            data_source_offer(source, c"text/plain;charset=utf-8".as_ptr());
+            data_source_offer(source, c"text/plain".as_ptr());
+            data_device_set_selection(self.data_device, source, serial);
+        }
+        let source = ClipboardSource {
+            proxy: source,
+            text: text.as_bytes()[..end].to_vec(),
+        };
+        if let Some(previous) = self.clipboard_source.replace(source) {
+            self.retired_clipboard_sources.push(previous);
+        }
+        true
+    }
+
+    fn begin_clipboard_read(&mut self) {
+        if self.clipboard_read.is_some() || self.selection_offer.is_null() {
+            return;
+        }
+        let Some(offer) = self
+            .clipboard_offers
+            .iter()
+            .find(|offer| offer.proxy == self.selection_offer)
+        else {
+            return;
+        };
+        let mime = if offer.utf8 {
+            c"text/plain;charset=utf-8"
+        } else if offer.plain {
+            c"text/plain"
+        } else {
+            return;
+        };
+        let Ok((read, write)) = ClipboardRead::new(CLIPBOARD_LIMIT) else {
+            return;
+        };
+        // SAFETY: Wayland duplicates the descriptor; dropping our copy closes it locally.
+        unsafe { data_offer_receive(self.selection_offer, mime.as_ptr(), write.as_raw_fd()) };
+        drop(write);
+        self.clipboard_read = Some(read);
+    }
+
+    fn handle_clipboard_read_ready(&mut self, events: i16) {
+        if events
+            & (crate::platform::timer::POLLIN
+                | crate::platform::timer::POLLERR
+                | crate::platform::timer::POLLHUP
+                | crate::platform::timer::POLLNVAL)
+            == 0
+        {
+            return;
+        }
+        let Some(read) = self.clipboard_read.as_mut() else {
+            return;
+        };
+        match read.consume() {
+            ReadProgress::Pending => {}
+            ReadProgress::Complete(bytes) => {
+                self.clipboard_read = None;
+                let effect = self
+                    .feature
+                    .clipboard_completed(OverlayClipboardCompletion::Read(
+                        String::from_utf8(bytes).ok(),
+                    ));
+                self.apply_effect(effect);
+            }
+            ReadProgress::TooLarge | ReadProgress::Failed => self.clipboard_read = None,
+        }
+    }
+
+    fn handle_clipboard_writes(&mut self, fds: &[i32], indices: &[usize], ready: &[i16]) {
+        for (write_index, source_index) in indices.iter().copied().enumerate().rev() {
+            let events = ready[source_index];
+            if events
+                & (crate::platform::timer::POLLOUT
+                    | crate::platform::timer::POLLERR
+                    | crate::platform::timer::POLLHUP
+                    | crate::platform::timer::POLLNVAL)
+                != 0
+                && self
+                    .clipboard_writes
+                    .get_mut(write_index)
+                    .is_some_and(|write| write.fd() == fds[write_index] && write.consume())
+            {
+                self.clipboard_writes.swap_remove(write_index);
+            }
         }
     }
 
@@ -703,6 +916,47 @@ impl<F> OverlaySession<F> {
     }
 }
 
+impl<F> OverlaySession<F> {
+    unsafe fn ensure_data_device(&mut self, data: *mut c_void) {
+        if self.seat.is_null() || self.data_device_manager.is_null() || !self.data_device.is_null()
+        {
+            return;
+        }
+        let device =
+            unsafe { data_device_manager_get_data_device(self.data_device_manager, self.seat) };
+        if device.is_null()
+            || unsafe { add_listener(device.cast(), &self.data_device_listener, data) }.is_err()
+        {
+            unsafe { proxy_destroy(device.cast()) };
+            if self.failure.is_none() {
+                self.failure = Some("unable to register the wl_data_device listener".into());
+            }
+            self.running = false;
+            return;
+        }
+        self.data_device = device;
+    }
+
+    unsafe fn destroy_clipboard(&mut self) {
+        self.clipboard_read = None;
+        self.clipboard_writes.clear();
+        if let Some(source) = self.clipboard_source.take() {
+            unsafe { proxy_destroy(source.proxy.cast()) };
+        }
+        for source in self.retired_clipboard_sources.drain(..) {
+            unsafe { proxy_destroy(source.proxy.cast()) };
+        }
+        unsafe { proxy_destroy(self.data_device.cast()) };
+        for offer in self.clipboard_offers.drain(..) {
+            unsafe { proxy_destroy(offer.proxy.cast()) };
+        }
+        self.data_device = ptr::null_mut();
+        self.selection_offer = ptr::null_mut();
+        self.drag_offer = ptr::null_mut();
+        self.selection_serial = None;
+    }
+}
+
 fn icon_bitmap_key(desktop_entry: &str, icon_name: &str, width: f32, height: f32) -> IconBitmapKey {
     IconBitmapKey {
         desktop_entry: desktop_entry.into(),
@@ -766,6 +1020,7 @@ impl<F> Drop for OverlaySession<F> {
         // SAFETY: all proxies are owned by this client; local destruction sends no requests.
         unsafe {
             self.renderer.take();
+            self.destroy_clipboard();
             proxy_destroy(self.frame_callback.cast());
             proxy_destroy(self.fractional_scale.cast());
             proxy_destroy(self.viewport.cast());
@@ -777,6 +1032,7 @@ impl<F> Drop for OverlaySession<F> {
                 proxy_destroy(output.proxy.cast());
             }
             proxy_destroy(self.seat.cast());
+            proxy_destroy(self.data_device_manager.cast());
             proxy_destroy(self.fractional_scale_manager.cast());
             proxy_destroy(self.viewporter.cast());
             proxy_destroy(self.layer_shell.cast());
@@ -847,6 +1103,23 @@ unsafe extern "C" fn registry_global<F: OverlayFeature>(
                 || add_listener(app.seat.cast(), &app.seat_listener, data).is_err()
             {
                 app.fail("unable to register the wl_seat listener");
+            } else {
+                app.ensure_data_device(data);
+            }
+        } else if interface == b"wl_data_device_manager" && app.data_device_manager.is_null() {
+            app.data_device_manager = registry_bind(
+                registry,
+                name,
+                c"wl_data_device_manager".as_ptr(),
+                version.min(1),
+                &raw const wl_data_device_manager_interface,
+            )
+            .cast();
+            if app.data_device_manager.is_null() {
+                app.fail("unable to bind wl_data_device_manager");
+            } else {
+                app.data_device_manager_name = Some(name);
+                app.ensure_data_device(data);
             }
         } else if interface == b"wl_output" {
             let output: *mut wl_output = registry_bind(
@@ -922,6 +1195,7 @@ unsafe extern "C" fn registry_remove<F: OverlayFeature>(
             app.layer_shell = ptr::null_mut();
             app.fail("wlr-layer-shell was removed");
         } else if app.seat_name == Some(name) {
+            app.destroy_clipboard();
             proxy_destroy(app.pointer.cast());
             proxy_destroy(app.keyboard.cast());
             proxy_destroy(app.seat.cast());
@@ -929,6 +1203,11 @@ unsafe extern "C" fn registry_remove<F: OverlayFeature>(
             app.keyboard = ptr::null_mut();
             app.seat = ptr::null_mut();
             app.fail("wl_seat was removed");
+        } else if app.data_device_manager_name == Some(name) {
+            app.destroy_clipboard();
+            proxy_destroy(app.data_device_manager.cast());
+            app.data_device_manager = ptr::null_mut();
+            app.data_device_manager_name = None;
         } else if app.viewporter_name == Some(name) {
             proxy_destroy(app.fractional_scale.cast());
             app.fractional_scale = ptr::null_mut();
@@ -1060,7 +1339,9 @@ unsafe extern "C" fn seat_capabilities<F: OverlayFeature>(
         } else if capabilities & WL_SEAT_CAPABILITY_POINTER == 0 && !app.pointer.is_null() {
             proxy_destroy(app.pointer.cast());
             app.pointer = ptr::null_mut();
-            app.input.pointer_leave();
+            app.selection_serial = None;
+            let event = app.input.pointer_leave();
+            app.handle_input(event);
         }
         if capabilities & WL_SEAT_CAPABILITY_KEYBOARD != 0 && app.keyboard.is_null() {
             app.keyboard = seat_get_keyboard(seat);
@@ -1077,6 +1358,7 @@ unsafe extern "C" fn seat_capabilities<F: OverlayFeature>(
             if let Some(event) = app.input.release_keyboard() {
                 app.handle_input(event);
             }
+            app.selection_serial = None;
         }
     }
 }
@@ -1144,7 +1426,18 @@ unsafe extern "C" fn pointer_axis(_: *mut c_void, _: *mut wl_pointer, _: u32, _:
 unsafe extern "C" fn pointer_frame(_: *mut c_void, _: *mut wl_pointer) {}
 unsafe extern "C" fn pointer_axis_source(_: *mut c_void, _: *mut wl_pointer, _: u32) {}
 unsafe extern "C" fn pointer_axis_stop(_: *mut c_void, _: *mut wl_pointer, _: u32, _: u32) {}
-unsafe extern "C" fn pointer_axis_discrete(_: *mut c_void, _: *mut wl_pointer, _: u32, _: i32) {}
+unsafe extern "C" fn pointer_axis_discrete<F: OverlayFeature>(
+    data: *mut c_void,
+    _: *mut wl_pointer,
+    axis: u32,
+    discrete: i32,
+) {
+    if axis == WL_POINTER_AXIS_VERTICAL_SCROLL
+        && let Some(app) = unsafe { app_from_data::<F>(data) }
+    {
+        app.handle_input(app.input.pointer_scroll(discrete));
+    }
+}
 
 unsafe extern "C" fn keyboard_keymap<F: OverlayFeature>(
     data: *mut c_void,
@@ -1265,6 +1558,180 @@ unsafe extern "C" fn output_scale<F: OverlayFeature>(
 unsafe extern "C" fn output_name(_: *mut c_void, _: *mut wl_output, _: *const c_char) {}
 unsafe extern "C" fn output_description(_: *mut c_void, _: *mut wl_output, _: *const c_char) {}
 
+unsafe extern "C" fn data_device_offer<F: OverlayFeature>(
+    data: *mut c_void,
+    _: *mut wl_data_device,
+    offer: *mut wl_data_offer,
+) {
+    let Some(session) = (unsafe { app_from_data::<F>(data) }) else {
+        return;
+    };
+    if offer.is_null()
+        || unsafe { add_listener(offer.cast(), &session.data_offer_listener, data) }.is_err()
+    {
+        unsafe { proxy_destroy(offer.cast()) };
+        return;
+    }
+    session.clipboard_offers.push(ClipboardOffer {
+        proxy: offer,
+        utf8: false,
+        plain: false,
+    });
+}
+
+unsafe extern "C" fn data_offer_mime<F: OverlayFeature>(
+    data: *mut c_void,
+    offer: *mut wl_data_offer,
+    mime: *const c_char,
+) {
+    let Some(session) = (unsafe { app_from_data::<F>(data) }) else {
+        return;
+    };
+    if mime.is_null() {
+        return;
+    }
+    let mime = unsafe { CStr::from_ptr(mime) }.to_bytes();
+    if let Some(entry) = session
+        .clipboard_offers
+        .iter_mut()
+        .find(|entry| entry.proxy == offer)
+    {
+        entry.utf8 |= mime == b"text/plain;charset=utf-8";
+        entry.plain |= mime == b"text/plain";
+    }
+}
+
+unsafe extern "C" fn data_device_enter<F: OverlayFeature>(
+    data: *mut c_void,
+    _: *mut wl_data_device,
+    _: u32,
+    _: *mut wl_surface,
+    _: i32,
+    _: i32,
+    offer: *mut wl_data_offer,
+) {
+    if let Some(session) = unsafe { app_from_data::<F>(data) } {
+        session.drag_offer = offer;
+    }
+}
+
+unsafe extern "C" fn data_device_leave<F: OverlayFeature>(
+    data: *mut c_void,
+    _: *mut wl_data_device,
+) {
+    let Some(session) = (unsafe { app_from_data::<F>(data) }) else {
+        return;
+    };
+    let offer = std::mem::replace(&mut session.drag_offer, ptr::null_mut());
+    if offer.is_null() || offer == session.selection_offer {
+        return;
+    }
+    if let Some(index) = session
+        .clipboard_offers
+        .iter()
+        .position(|entry| entry.proxy == offer)
+    {
+        let offer = session.clipboard_offers.swap_remove(index);
+        unsafe { proxy_destroy(offer.proxy.cast()) };
+    }
+}
+
+unsafe extern "C" fn data_device_motion(
+    _: *mut c_void,
+    _: *mut wl_data_device,
+    _: u32,
+    _: i32,
+    _: i32,
+) {
+}
+unsafe extern "C" fn data_device_drop(_: *mut c_void, _: *mut wl_data_device) {}
+
+unsafe extern "C" fn data_device_selection<F: OverlayFeature>(
+    data: *mut c_void,
+    _: *mut wl_data_device,
+    offer: *mut wl_data_offer,
+) {
+    let Some(session) = (unsafe { app_from_data::<F>(data) }) else {
+        return;
+    };
+    let old = std::mem::replace(&mut session.selection_offer, offer);
+    if old.is_null() || old == offer || old == session.drag_offer {
+        return;
+    }
+    if let Some(index) = session
+        .clipboard_offers
+        .iter()
+        .position(|entry| entry.proxy == old)
+    {
+        let old = session.clipboard_offers.swap_remove(index);
+        unsafe { proxy_destroy(old.proxy.cast()) };
+    }
+}
+
+unsafe extern "C" fn data_source_target(_: *mut c_void, _: *mut wl_data_source, _: *const c_char) {}
+
+unsafe extern "C" fn data_source_send<F: OverlayFeature>(
+    data: *mut c_void,
+    source: *mut wl_data_source,
+    mime: *const c_char,
+    fd: i32,
+) {
+    if fd < 0 {
+        return;
+    }
+    let fd = unsafe { OwnedFd::from_raw_fd(fd) };
+    let Some(session) = (unsafe { app_from_data::<F>(data) }) else {
+        return;
+    };
+    if mime.is_null() {
+        return;
+    }
+    let mime = unsafe { CStr::from_ptr(mime) }.to_bytes();
+    if mime != b"text/plain;charset=utf-8" && mime != b"text/plain" {
+        return;
+    }
+    let Some(text) = session
+        .clipboard_source
+        .iter()
+        .chain(session.retired_clipboard_sources.iter())
+        .find(|entry| entry.proxy == source)
+        .map(|entry| entry.text.clone())
+    else {
+        return;
+    };
+    if session.clipboard_writes.len() >= MAX_CLIPBOARD_WRITES {
+        return;
+    }
+    if let Ok(write) = ClipboardWrite::new(fd, text) {
+        session.clipboard_writes.push(write);
+    }
+}
+
+unsafe extern "C" fn data_source_cancelled<F: OverlayFeature>(
+    data: *mut c_void,
+    source: *mut wl_data_source,
+) {
+    let Some(session) = (unsafe { app_from_data::<F>(data) }) else {
+        return;
+    };
+    let source = if session
+        .clipboard_source
+        .as_ref()
+        .is_some_and(|entry| entry.proxy == source)
+    {
+        session.clipboard_source.take()
+    } else {
+        session
+            .retired_clipboard_sources
+            .iter()
+            .position(|entry| entry.proxy == source)
+            .map(|index| session.retired_clipboard_sources.swap_remove(index))
+    };
+    if let Some(source) = source {
+        unsafe { proxy_destroy(source.proxy.cast()) };
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::{OverlayEffect, OverlayFeature, OverlayScene, OverlaySession};
@@ -1288,7 +1755,7 @@ mod tests {
             }
         }
 
-        fn scene(&self, _: i32, _: i32) -> OverlayScene {
+        fn scene(&self, _: i32, _: i32, _: bool) -> OverlayScene {
             OverlayScene::default()
         }
     }

@@ -36,23 +36,6 @@ impl LauncherSearchField {
             InputInsets::new(theme::INPUT_TEXT_INSET, 0.0, theme::INPUT_ICON_INSET, 0.0),
         )
     }
-
-    /// Converts launcher visual bounds to physical buffer coordinates.
-    pub fn scaled(mut self, scale: f32) -> Self {
-        let scale = if scale.is_finite() {
-            scale.max(0.0)
-        } else {
-            0.0
-        };
-        self.bounds = Rect::new(
-            self.bounds.x * scale,
-            self.bounds.y * scale,
-            self.bounds.width * scale,
-            self.bounds.height * scale,
-        );
-        self.radius *= scale;
-        self
-    }
 }
 
 /// Launcher-specific layout. It produces a generic UI primitive rather than renderer state.
@@ -126,7 +109,7 @@ impl Panel {
 #[cfg(test)]
 mod tests {
     use super::{Border, CornerRadii, LauncherSearchField, Panel, Rect, theme};
-    use crate::shared::ui::{LineMetrics, TextMetrics};
+    use crate::shared::ui::LineMetrics;
 
     #[test]
     fn launcher_is_centered_and_excludes_its_right_edge() {
@@ -206,18 +189,11 @@ mod tests {
         assert_eq!(
             field
                 .input_layout()
-                .viewport(
-                    TextMetrics {
-                        line: LineMetrics {
-                            ascender: 11.0,
-                            descender: -3.0,
-                            line_height: 18.0,
-                        },
-                        ink_top: -9.0,
-                        ink_height: 12.0,
-                    }
-                    .line
-                )
+                .viewport(LineMetrics {
+                    ascender: 11.0,
+                    descender: -3.0,
+                    line_height: 18.0,
+                })
                 .clip_bounds,
             Rect::new(70.0, 302.0, 372.0, 42.0)
         );

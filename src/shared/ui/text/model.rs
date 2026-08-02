@@ -52,14 +52,6 @@ pub struct LineMetrics {
     pub line_height: f32,
 }
 
-/// Logical line and visible ink measurements for a shaped text run.
-#[derive(Debug, Clone, Copy, PartialEq)]
-pub struct TextMetrics {
-    pub line: LineMetrics,
-    pub ink_top: f32,
-    pub ink_height: f32,
-}
-
 /// Returns a stable baseline by centering logical line metrics in a caller-owned box.
 pub fn stable_baseline_in_box(bounds: Rect, metrics: LineMetrics) -> f32 {
     bounds.y + (bounds.height - metrics.line_height.max(0.0)) * 0.5 + metrics.ascender
@@ -94,31 +86,6 @@ pub struct Text<'a> {
     pub baseline: (f32, f32),
     pub style: TextStyle,
     pub constraint: Option<TextConstraint>,
-}
-
-impl<'a> Text<'a> {
-    pub const fn new(content: &'a str, baseline: (f32, f32), style: TextStyle) -> Self {
-        Self {
-            content,
-            baseline,
-            style,
-            constraint: None,
-        }
-    }
-
-    pub const fn constrained(
-        content: &'a str,
-        baseline: (f32, f32),
-        style: TextStyle,
-        constraint: TextConstraint,
-    ) -> Self {
-        Self {
-            content,
-            baseline,
-            style,
-            constraint: Some(constraint),
-        }
-    }
 }
 
 /// An icon glyph whose ink is composed inside a requested visual box.
@@ -160,16 +127,16 @@ mod tests {
     #[test]
     fn text_style_and_constraint_preserve_visual_contract() {
         let style = TextStyle::new(FontStack::UI, 16.0, Color::TRANSPARENT);
-        let text = Text::constrained(
-            "normal \u{f002} \u{1f642} e\u{301} \u{05e9}\u{05dc}\u{05d5}\u{05dd}",
-            (10.0, 20.0),
+        let text = Text {
+            content: "normal \u{f002} \u{1f642} e\u{301} \u{05e9}\u{05dc}\u{05d5}\u{05dd}",
+            baseline: (10.0, 20.0),
             style,
-            TextConstraint {
+            constraint: Some(TextConstraint {
                 maximum_width: 88.0,
                 alignment: TextAlignment::Center,
                 overflow: TextOverflow::EndEllipsis,
-            },
-        );
+            }),
+        };
 
         assert_eq!(text.style, style);
         assert_eq!(text.constraint.unwrap().maximum_width, 88.0);

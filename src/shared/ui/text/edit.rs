@@ -1,4 +1,3 @@
-use super::TextCursorMap;
 use std::ops::Range;
 
 // The 16 px launcher query may occupy at most 128 scalar positions: at scale 2,
@@ -23,7 +22,6 @@ pub struct TextInput {
     text: String,
     cursor: usize,
     anchor: Option<usize>,
-    revision: u64,
 }
 
 impl TextInput {
@@ -48,39 +46,22 @@ impl TextInput {
     }
 
     pub fn apply(&mut self, action: EditAction) -> bool {
-        self.apply_with_cursor_map(action, None)
-    }
-
-    pub fn apply_with_cursor_map(
-        &mut self,
-        action: EditAction,
-        cursor_map: Option<&TextCursorMap>,
-    ) -> bool {
-        let cursor_map = cursor_map.filter(|map| map.valid_for(&self.text, self.revision));
         match action {
-            EditAction::Backspace { by_word } => self.delete_before(by_word, cursor_map),
-            EditAction::Delete { by_word } => self.delete_after(by_word, cursor_map),
+            EditAction::Backspace { by_word } => self.delete_before(by_word),
+            EditAction::Delete { by_word } => self.delete_after(by_word),
             EditAction::MoveLeft { extend, by_word } => {
                 let destination = if by_word {
-                    cursor_map
-                        .and_then(|map| map.word_before(self.cursor))
-                        .unwrap_or_else(|| self.previous_boundary(true))
+                    self.previous_boundary(true)
                 } else {
-                    cursor_map
-                        .and_then(|map| map.visual_move(self.cursor, true))
-                        .unwrap_or_else(|| self.previous_boundary(false))
+                    self.previous_boundary(false)
                 };
                 self.move_for_keyboard(destination, extend, true)
             }
             EditAction::MoveRight { extend, by_word } => {
                 let destination = if by_word {
-                    cursor_map
-                        .and_then(|map| map.word_after(self.cursor))
-                        .unwrap_or_else(|| self.next_boundary(true))
+                    self.next_boundary(true)
                 } else {
-                    cursor_map
-                        .and_then(|map| map.visual_move(self.cursor, false))
-                        .unwrap_or_else(|| self.next_boundary(false))
+                    self.next_boundary(false)
                 };
                 self.move_for_keyboard(destination, extend, false)
             }
@@ -103,13 +84,10 @@ impl TextInput {
     pub fn text(&self) -> &str {
         &self.text
     }
+    #[cfg(test)]
     pub fn cursor(&self) -> usize {
         self.cursor
     }
-    pub fn revision(&self) -> u64 {
-        self.revision
-    }
-
     pub fn selection(&self) -> Option<Range<usize>> {
         self.anchor.and_then(|anchor| {
             let range = anchor.min(self.cursor)..anchor.max(self.cursor);
@@ -138,15 +116,8 @@ impl TextInput {
         changed
     }
 
-    pub fn select_word_at_with_cursor_map(
-        &mut self,
-        position: usize,
-        cursor_map: Option<&TextCursorMap>,
-    ) -> bool {
-        let range = cursor_map
-            .filter(|map| map.valid_for(&self.text, self.revision))
-            .and_then(|map| map.word_range_at(position))
-            .or_else(|| word_range_at(&self.text, position));
+    pub fn select_word_at(&mut self, position: usize) -> bool {
+        let range = word_range_at(&self.text, position);
         let Some(range) = range else {
             return false;
         };
@@ -158,18 +129,12 @@ impl TextInput {
         true
     }
 
-    fn delete_before(&mut self, by_word: bool, map: Option<&TextCursorMap>) -> bool {
+    fn delete_before(&mut self, by_word: bool) -> bool {
         if let Some(range) = self.selection() {
             self.delete_range(range);
             return true;
         }
-        let start = if by_word {
-            map.and_then(|map| map.word_before(self.cursor))
-                .unwrap_or_else(|| self.previous_boundary(true))
-        } else {
-            map.and_then(|map| map.cluster_before(self.cursor))
-                .unwrap_or_else(|| self.previous_boundary(false))
-        };
+        let start = self.previous_boundary(by_word);
         if start == self.cursor {
             return false;
         }
@@ -177,18 +142,12 @@ impl TextInput {
         true
     }
 
-    fn delete_after(&mut self, by_word: bool, map: Option<&TextCursorMap>) -> bool {
+    fn delete_after(&mut self, by_word: bool) -> bool {
         if let Some(range) = self.selection() {
             self.delete_range(range);
             return true;
         }
-        let end = if by_word {
-            map.and_then(|map| map.word_after(self.cursor))
-                .unwrap_or_else(|| self.next_boundary(true))
-        } else {
-            map.and_then(|map| map.cluster_after(self.cursor))
-                .unwrap_or_else(|| self.next_boundary(false))
-        };
+        let end = self.next_boundary(by_word);
         if end == self.cursor {
             return false;
         }
@@ -200,7 +159,6 @@ impl TextInput {
         self.text.replace_range(range.clone(), "");
         self.cursor = range.start;
         self.anchor = None;
-        self.revision = self.revision.wrapping_add(1);
     }
 
     fn replace_selection(&mut self, replacement: &str) {
@@ -208,7 +166,6 @@ impl TextInput {
         self.text.replace_range(range.clone(), replacement);
         self.cursor = range.start + replacement.len();
         self.anchor = None;
-        self.revision = self.revision.wrapping_add(1);
     }
 
     fn move_cursor(&mut self, destination: usize, extend: bool) -> bool {
@@ -351,17 +308,15 @@ mod tests {
     use super::*;
 
     #[test]
-    fn edits_utf8_selection_and_revision_without_splitting_scalars() {
+    fn edits_utf8_selection_without_splitting_scalars() {
         let mut input = TextInput::default();
         assert!(input.insert("cafe\u{301} \u{1f4bb}"));
-        assert_eq!(input.revision(), 1);
         assert!(input.apply(EditAction::MoveLeft {
             extend: true,
             by_word: false
         }));
         assert!(input.insert("x"));
         assert_eq!(input.text(), "cafe\u{301} x");
-        assert_eq!(input.revision(), 2);
     }
 
     #[test]
@@ -393,7 +348,6 @@ mod tests {
             extend: true,
             by_word: false,
         }));
-        let revision = input.revision();
         let cursor = input.cursor();
         let selection = input.selection();
 
@@ -402,19 +356,15 @@ mod tests {
         assert_eq!(input.text(), "x".repeat(MAX_TEXT_INPUT_SCALARS));
         assert_eq!(input.cursor(), cursor);
         assert_eq!(input.selection(), selection);
-        assert_eq!(input.revision(), revision);
     }
 
     #[test]
     fn rejects_excess_unicode_insertions_without_splitting_a_grapheme() {
         let mut input = TextInput::default();
         assert!(input.insert(&"x".repeat(MAX_TEXT_INPUT_SCALARS - 1)));
-        let revision = input.revision();
-
         assert!(!input.insert("e\u{301}"));
 
         assert_eq!(input.text(), "x".repeat(MAX_TEXT_INPUT_SCALARS - 1));
         assert!(input.text().is_char_boundary(input.cursor()));
-        assert_eq!(input.revision(), revision);
     }
 }
