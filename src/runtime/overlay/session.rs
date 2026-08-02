@@ -6,8 +6,11 @@ use crate::runtime::overlay::{
     SessionPump,
 };
 use crate::runtime::surface_scale::{SurfaceScale, select_surface_scale};
-use crate::shared::ui::{IconGlyph, Rect, Text, TextConstraint};
+use crate::shared::ui::{
+    FontStack, IconGlyph, LineMetrics, Rect, Text, TextConstraint, TextCursorMap, TextMetrics,
+};
 use std::ffi::{CStr, c_char, c_void};
+use std::ops::Range;
 use std::ptr;
 
 const WL_SEAT_CAPABILITY_POINTER: u32 = 1;
@@ -22,6 +25,56 @@ pub(crate) enum OverlayEffect {
     None,
     Redraw,
     Dismiss,
+}
+
+/// Immutable shaped editor data returned by the session-owned renderer boundary.
+///
+/// Features can validate this against their authoritative input revision before
+/// adopting it, so a frame never overwrites newer editing state with stale data.
+#[derive(Debug)]
+pub(crate) struct TextCursorMapFeedback {
+    cursor_map: TextCursorMap,
+}
+
+impl TextCursorMapFeedback {
+    pub(crate) fn cursor_map(&self) -> &TextCursorMap {
+        &self.cursor_map
+    }
+
+    pub(crate) fn into_cursor_map(self) -> TextCursorMap {
+        self.cursor_map
+    }
+}
+
+/// Measures a shaped run through the session-owned renderer boundary.
+pub(crate) fn measure_text(renderer: &mut Renderer, text: Text<'_>) -> Result<f32, String> {
+    renderer.measure_text(text)
+}
+
+/// Returns the line metrics used by the session renderer.
+pub(crate) fn line_metrics(
+    renderer: &mut Renderer,
+    font_stack: FontStack,
+    pixel_size: u32,
+) -> Result<LineMetrics, String> {
+    renderer.line_metrics(font_stack, pixel_size)
+}
+
+/// Returns the text metrics used by the session renderer.
+pub(crate) fn text_metrics(renderer: &mut Renderer, text: Text<'_>) -> Result<TextMetrics, String> {
+    renderer.text_metrics(text)
+}
+
+/// Shapes an editor line through the session renderer and returns revision-bound feedback.
+pub(crate) fn text_cursor_map(
+    renderer: &mut Renderer,
+    text: Text<'_>,
+    revision: u64,
+    selection: Option<Range<usize>>,
+) -> Result<TextCursorMapFeedback, String> {
+    renderer
+        .text_cursor_map(text, revision, selection)
+        .map(|cursor_map| TextCursorMapFeedback { cursor_map })
 }
 
 /// Narrow feature contract. It deliberately exposes no Wayland, EGL, file descriptor, or renderer handle.

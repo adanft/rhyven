@@ -3,7 +3,7 @@
 use crate::features::launcher::ui::{AppGrid, Panel};
 use crate::platform::apps::AppEntry;
 use crate::platform::xkb::{KeyAction, KeyInput};
-use crate::runtime::overlay::OverlayEffect;
+use crate::runtime::overlay::{OverlayEffect, TextCursorMapFeedback};
 use crate::shared::ui::{EditAction, TextCursorMap, TextInput};
 
 const DOUBLE_CLICK_INTERVAL_MILLIS: u32 = 400;
@@ -15,8 +15,10 @@ pub(super) struct ShapedQueryFact {
 }
 
 impl ShapedQueryFact {
-    pub(super) fn new(cursor_map: TextCursorMap) -> Self {
-        Self { cursor_map }
+    pub(super) fn from_renderer(feedback: TextCursorMapFeedback) -> Self {
+        Self {
+            cursor_map: feedback.into_cursor_map(),
+        }
     }
 }
 
@@ -633,8 +635,58 @@ mod tests {
             Vec::new(),
         );
         feature.handle(LauncherInput::Key(KeyInput::Text("inal".into())));
-        feature.handle(LauncherInput::ShapedQuery(ShapedQueryFact::new(stale)));
+        feature.handle(LauncherInput::ShapedQuery(ShapedQueryFact {
+            cursor_map: stale,
+        }));
 
         assert!(feature.view().cursor_map.is_none());
+    }
+
+    #[test]
+    fn current_revision_shaped_query_is_retained_for_utf8_editing() {
+        let mut feature = LauncherFeature::new(Vec::new());
+        feature.handle(LauncherInput::Key(KeyInput::Text("aé文".into())));
+        let revision = feature.view().query.revision();
+        let cursor_map = TextCursorMap::from_shaped(
+            revision,
+            feature.view().query.text().len(),
+            vec![
+                CursorStop {
+                    byte: 0,
+                    strong_x: 0.0,
+                    visual_left: 0,
+                    visual_right: 1,
+                },
+                CursorStop {
+                    byte: 1,
+                    strong_x: 8.0,
+                    visual_left: 1,
+                    visual_right: 3,
+                },
+                CursorStop {
+                    byte: 3,
+                    strong_x: 16.0,
+                    visual_left: 3,
+                    visual_right: 6,
+                },
+                CursorStop {
+                    byte: 6,
+                    strong_x: 24.0,
+                    visual_left: 3,
+                    visual_right: 6,
+                },
+            ],
+            vec![0, 1, 3, 6],
+            None,
+            Vec::new(),
+        );
+
+        feature.handle(LauncherInput::ShapedQuery(ShapedQueryFact { cursor_map }));
+        feature.handle(LauncherInput::Key(KeyInput::Action(KeyAction::Left {
+            extend: false,
+            by_word: false,
+        })));
+
+        assert_eq!(feature.view().query.cursor(), 3);
     }
 }

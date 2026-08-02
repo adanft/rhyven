@@ -2,7 +2,7 @@
 
 use super::*;
 use crate::features::launcher::ui::{LauncherSearchField, theme};
-use crate::runtime::overlay::SessionInputEvent;
+use crate::runtime::overlay::{SessionInputEvent, measure_text, text_metrics};
 use crate::shared::ui::{
     FontStack, InputViewport, Text, TextCursorMap, TextMetrics, TextStyle, nearest_text_boundary,
 };
@@ -64,11 +64,14 @@ impl App {
         } else {
             view.query.text()
         };
-        let metrics = match renderer.text_metrics(Text::new(
-            metric_text,
-            (0.0, 0.0),
-            TextStyle::new(FontStack::UI, text_size, theme::INPUT_TEXT),
-        )) {
+        let metrics = match text_metrics(
+            renderer,
+            Text::new(
+                metric_text,
+                (0.0, 0.0),
+                TextStyle::new(FontStack::UI, text_size, theme::INPUT_TEXT),
+            ),
+        ) {
             Ok(metrics) => metrics,
             Err(error) => {
                 self.fail(format!("input text measurement failed: {error}"));
@@ -87,8 +90,10 @@ impl App {
         let caret_offset = match map_caret {
             Some(offset) => offset,
             None => {
-                match renderer.measure_text(Text::new(text, text_style.baseline, text_style.style))
-                {
+                match measure_text(
+                    renderer,
+                    Text::new(text, text_style.baseline, text_style.style),
+                ) {
                     Ok(width) => width,
                     Err(error) => {
                         self.fail(format!("text measurement failed: {error}"));
@@ -111,11 +116,14 @@ impl App {
             .chars()
             .map(|character| {
                 let mut utf8 = [0; 4];
-                renderer.measure_text(Text::new(
-                    character.encode_utf8(&mut utf8),
-                    text_style.baseline,
-                    text_style.style,
-                ))
+                measure_text(
+                    renderer,
+                    Text::new(
+                        character.encode_utf8(&mut utf8),
+                        text_style.baseline,
+                        text_style.style,
+                    ),
+                )
             })
             .collect::<Result<Vec<_>, _>>()
         {

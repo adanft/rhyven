@@ -9,8 +9,9 @@ use super::wayland::FRAME_LISTENER;
 use super::*;
 use crate::features::launcher::ui::theme;
 use crate::platform::apps::AppEntry;
-use crate::render::Renderer;
-use crate::runtime::overlay::BitmapIconSlot;
+use crate::runtime::overlay::{
+    BitmapIconSlot, TextCursorMapFeedback, line_metrics, measure_text, text_cursor_map,
+};
 use crate::shared::ui::{
     Color, CornerRadii, FontStack, IconGlyph, InputViewport, LineMetrics, Rect, RoundedRect, Text,
     TextAlignment, TextConstraint, TextCursorMap, TextOverflow, TextStyle,
@@ -128,7 +129,7 @@ pub(super) fn editor_overlays(
     text: &str,
     cursor: usize,
     selection: Option<Range<usize>>,
-    renderer: &mut Renderer,
+    renderer: &mut crate::render::Renderer,
     viewport: InputViewport,
     physical_text: Text<'_>,
     cursor_map: Option<&TextCursorMap>,
@@ -136,11 +137,10 @@ pub(super) fn editor_overlays(
     let caret_width = InputViewport::caret_width(physical_text.style.size);
     let caret_offset = match cursor_map.and_then(|map| map.caret_x(cursor)) {
         Some(offset) => offset,
-        None => renderer.measure_text(Text::new(
-            &text[..cursor],
-            physical_text.baseline,
-            physical_text.style,
-        ))?,
+        None => measure_text(
+            renderer,
+            Text::new(&text[..cursor], physical_text.baseline, physical_text.style),
+        )?,
     };
     let scroll = viewport.scroll_offset(caret_offset, caret_width);
     let mut underlays = Vec::with_capacity(3);
@@ -161,16 +161,22 @@ pub(super) fn editor_overlays(
                 ));
             }
         } else {
-            let selected_end = renderer.measure_text(Text::new(
-                &text[..selection.end],
-                physical_text.baseline,
-                physical_text.style,
-            ))?;
-            let selected_start = renderer.measure_text(Text::new(
-                &text[..selection.start],
-                physical_text.baseline,
-                physical_text.style,
-            ))?;
+            let selected_end = measure_text(
+                renderer,
+                Text::new(
+                    &text[..selection.end],
+                    physical_text.baseline,
+                    physical_text.style,
+                ),
+            )?;
+            let selected_start = measure_text(
+                renderer,
+                Text::new(
+                    &text[..selection.start],
+                    physical_text.baseline,
+                    physical_text.style,
+                ),
+            )?;
             let selected_width = (selected_end - selected_start).max(0.0);
             if selected_width > 0.0 {
                 underlays.push(editor_line_rect(
@@ -282,7 +288,7 @@ impl App {
         let physical_label_size = theme::APP_CARD_LABEL_SIZE * scale;
         let label_pixel_size = physical_label_size.round().max(1.0) as u32;
         let physical_label_metrics = match self.renderer.as_mut() {
-            Some(renderer) => match renderer.line_metrics(FontStack::UI, label_pixel_size) {
+            Some(renderer) => match line_metrics(renderer, FontStack::UI, label_pixel_size) {
                 Ok(metrics) => metrics,
                 Err(error) => {
                     self.fail(format!("app label line measurement failed: {error}"));
@@ -332,9 +338,11 @@ impl App {
             return;
         };
         let physical_text_size = theme::INPUT_TEXT_SIZE * scale;
-        let input_line_metrics = match renderer
-            .line_metrics(FontStack::UI, physical_text_size.round().max(1.0) as u32)
-        {
+        let input_line_metrics = match line_metrics(
+            renderer,
+            FontStack::UI,
+            physical_text_size.round().max(1.0) as u32,
+        ) {
             Ok(metrics) => metrics,
             Err(error) => {
                 self.fail(format!("input line measurement failed: {error}"));
@@ -391,17 +399,17 @@ impl App {
             ));
         }
         let query_text = &plan.query;
-        let cursor_map = renderer
-            .text_cursor_map(
-                Text::new(
-                    query_text,
-                    physical_template.baseline,
-                    physical_template.style,
-                ),
-                plan.query_revision,
-                plan.selection.clone(),
-            )
-            .ok();
+        let cursor_map = text_cursor_map(
+            renderer,
+            Text::new(
+                query_text,
+                physical_template.baseline,
+                physical_template.style,
+            ),
+            plan.query_revision,
+            plan.selection.clone(),
+        )
+        .ok();
         let (underlays, mut caret, scroll) = match editor_overlays(
             query_text,
             plan.cursor,
@@ -409,7 +417,7 @@ impl App {
             renderer,
             physical_viewport,
             physical_template,
-            cursor_map.as_ref(),
+            cursor_map.as_ref().map(TextCursorMapFeedback::cursor_map),
         ) {
             Ok(overlays) => overlays,
             Err(error) => {
@@ -465,7 +473,9 @@ impl App {
         }
         if let Some(cursor_map) = cursor_map {
             self.launcher
-                .handle(LauncherInput::ShapedQuery(ShapedQueryFact::new(cursor_map)));
+                .handle(LauncherInput::ShapedQuery(ShapedQueryFact::from_renderer(
+                    cursor_map,
+                )));
         }
         self.pacing.mark_render_succeeded();
     }
