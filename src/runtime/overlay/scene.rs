@@ -1,6 +1,7 @@
 //! Value-only overlay layers in logical coordinates.
 
 use crate::shared::ui::{Rect, RoundedRect, TextConstraint, TextStyle};
+use std::hash::{Hash, Hasher};
 
 /// Renderer-independent text owned by an overlay feature scene.
 #[derive(Debug, Clone)]
@@ -37,6 +38,33 @@ pub(crate) struct BitmapIconSlot {
     pub(crate) icon_name: String,
 }
 
+/// Requests a bitmap at the logical size needed by a feature, without exposing
+/// worker or renderer resources.
+#[derive(Debug, Clone)]
+pub(crate) struct BitmapIconRequest {
+    pub(crate) bitmap: BitmapIconSlot,
+    pub(crate) width: f32,
+    pub(crate) height: f32,
+}
+
+impl PartialEq for BitmapIconRequest {
+    fn eq(&self, other: &Self) -> bool {
+        self.bitmap == other.bitmap
+            && self.width.to_bits() == other.width.to_bits()
+            && self.height.to_bits() == other.height.to_bits()
+    }
+}
+
+impl Eq for BitmapIconRequest {}
+
+impl Hash for BitmapIconRequest {
+    fn hash<H: Hasher>(&self, state: &mut H) {
+        self.bitmap.hash(state);
+        self.width.to_bits().hash(state);
+        self.height.to_bits().hash(state);
+    }
+}
+
 /// A bitmap icon slot with a glyph fallback while pixels are unavailable.
 #[derive(Debug, Clone)]
 pub(crate) struct OverlayIcon {
@@ -52,6 +80,7 @@ pub(crate) struct OverlayScene {
     pub(crate) text: Vec<OverlayText>,
     pub(crate) icon_glyphs: Vec<OverlayIconGlyph>,
     pub(crate) icons: Vec<OverlayIcon>,
+    pub(crate) icon_requests: Vec<BitmapIconRequest>,
     pub(crate) editor_clip: Option<Rect>,
     pub(crate) underlays: Vec<RoundedRect>,
     pub(crate) clipped_text: Vec<OverlayText>,
@@ -80,6 +109,14 @@ mod tests {
                 bounds: fallback.visual_bounds,
                 fallback: fallback.clone(),
             }],
+            icon_requests: vec![BitmapIconRequest {
+                bitmap: BitmapIconSlot {
+                    desktop_entry: "org.example.App.desktop".into(),
+                    icon_name: "example".into(),
+                },
+                width: 32.0,
+                height: 32.0,
+            }],
             editor_clip: Some(Rect::new(10.0, 20.0, 30.0, 40.0)),
             underlays: vec![],
             clipped_text: vec![OverlayText::new("query", (12.0, 28.0), style)],
@@ -89,6 +126,7 @@ mod tests {
 
         assert_eq!(scene.icons[0].fallback.content, "?");
         assert_eq!(scene.icons[0].bitmap.as_ref().unwrap().icon_name, "example");
+        assert_eq!(scene.icon_requests[0].width, 32.0);
         assert_eq!(scene.editor_clip.unwrap().width, 30.0);
         assert_eq!(scene.clipped_text[0].content, "query");
     }

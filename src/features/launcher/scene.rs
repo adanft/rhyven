@@ -10,7 +10,8 @@ use super::*;
 use crate::features::launcher::ui::theme;
 use crate::platform::apps::AppEntry;
 use crate::runtime::overlay::{
-    BitmapIconSlot, TextCursorMapFeedback, line_metrics, measure_text, text_cursor_map,
+    BitmapIconRequest, BitmapIconSlot, TextCursorMapFeedback, line_metrics, measure_text,
+    text_cursor_map,
 };
 use crate::shared::ui::{
     Color, CornerRadii, FontStack, IconGlyph, InputViewport, LineMetrics, Rect, RoundedRect, Text,
@@ -19,7 +20,7 @@ use crate::shared::ui::{
 use std::ops::Range;
 
 /// A launcher-owned bitmap-icon request without worker or renderer ownership.
-pub(super) type IconRequestIntent = BitmapIconSlot;
+pub(super) type IconRequestIntent = BitmapIconRequest;
 
 #[derive(Debug, Clone)]
 pub(super) struct LauncherCard {
@@ -82,8 +83,12 @@ pub(super) fn render_plan(view: LauncherView<'_>) -> LauncherRenderPlan {
         .map(|index| {
             let entry = apps[index].clone();
             let icon = entry.icon.as_ref().map(|icon_name| IconRequestIntent {
-                desktop_entry: entry.id.clone(),
-                icon_name: icon_name.clone(),
+                bitmap: BitmapIconSlot {
+                    desktop_entry: entry.id.clone(),
+                    icon_name: icon_name.clone(),
+                },
+                width: theme::APP_CARD_ICON_SIZE,
+                height: theme::APP_CARD_ICON_SIZE,
             });
             LauncherCard {
                 index,
@@ -104,8 +109,12 @@ pub(super) fn render_plan(view: LauncherView<'_>) -> LauncherRenderPlan {
             continue;
         };
         let intent = IconRequestIntent {
-            desktop_entry: apps[index].id.clone(),
-            icon_name: icon_name.clone(),
+            bitmap: BitmapIconSlot {
+                desktop_entry: apps[index].id.clone(),
+                icon_name: icon_name.clone(),
+            },
+            width: theme::APP_CARD_ICON_SIZE,
+            height: theme::APP_CARD_ICON_SIZE,
         };
         if requested.insert(intent.clone()) {
             icon_requests.push(intent);
@@ -275,13 +284,25 @@ impl App {
         let icon_request_sources: Vec<_> = plan
             .icon_requests
             .iter()
-            .map(|intent| icon_bitmap_key(&intent.desktop_entry, &intent.icon_name, icon_dimension))
+            .map(|intent| {
+                icon_bitmap_key(
+                    &intent.bitmap.desktop_entry,
+                    &intent.bitmap.icon_name,
+                    icon_dimension,
+                )
+            })
             .collect();
         let visible_icon_sources: HashSet<_> = plan
             .cards
             .iter()
             .filter_map(|card| card.icon.as_ref())
-            .map(|intent| icon_bitmap_key(&intent.desktop_entry, &intent.icon_name, icon_dimension))
+            .map(|intent| {
+                icon_bitmap_key(
+                    &intent.bitmap.desktop_entry,
+                    &intent.bitmap.icon_name,
+                    icon_dimension,
+                )
+            })
             .collect();
         self.update_visible_icon_sources(visible_icon_sources);
         self.submit_icon_jobs(&icon_request_sources);
@@ -317,8 +338,11 @@ impl App {
                     physical_icon_size,
                 );
                 let bitmap = card.icon.as_ref().and_then(|intent| {
-                    let key =
-                        icon_bitmap_key(&intent.desktop_entry, &intent.icon_name, icon_dimension);
+                    let key = icon_bitmap_key(
+                        &intent.bitmap.desktop_entry,
+                        &intent.bitmap.icon_name,
+                        icon_dimension,
+                    );
                     self.visible_icon_sources.get(&key)
                 });
                 RenderIcon {

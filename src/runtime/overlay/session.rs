@@ -1,4 +1,7 @@
-use crate::platform::icon_worker::IconBitmapKey;
+use crate::platform::icon::{IconPixels, check_theme_changed};
+use crate::platform::icon_worker::{
+    Admission, DecodedIcon, IconBitmapKey, IconRequest, IconWorker, result_is_current,
+};
 use crate::platform::wayland::*;
 use crate::render::{RenderIcon, RenderScene, Renderer};
 use crate::runtime::overlay::{
@@ -9,15 +12,18 @@ use crate::runtime::surface_scale::{SurfaceScale, select_surface_scale};
 use crate::shared::ui::{
     FontStack, IconGlyph, LineMetrics, Rect, Text, TextConstraint, TextCursorMap, TextMetrics,
 };
+use std::collections::{HashMap, HashSet};
 use std::ffi::{CStr, c_char, c_void};
 use std::ops::Range;
 use std::ptr;
+use std::time::Duration;
 
 const WL_SEAT_CAPABILITY_POINTER: u32 = 1;
 const WL_SEAT_CAPABILITY_KEYBOARD: u32 = 2;
 const WL_POINTER_BUTTON_STATE_PRESSED: u32 = 1;
 const WL_KEYBOARD_KEY_STATE_PRESSED: u32 = 1;
 const BTN_LEFT: u32 = 0x110;
+const ICON_THEME_POLL_INTERVAL: Duration = Duration::from_secs(60);
 
 /// The only interaction results an overlay feature may request from its session.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -123,6 +129,12 @@ pub(crate) struct OverlaySession<F> {
     frame_callback: *mut wl_callback,
     pacing: RenderPacing,
     renderer: Option<Renderer>,
+    icon_worker: Option<IconWorker>,
+    next_icon_theme_check: Duration,
+    icon_cache_generation: u64,
+    icon_pixels: HashMap<IconBitmapKey, IconPixels>,
+    icon_failures: HashSet<IconBitmapKey>,
+    pending_icon_requests: HashMap<IconBitmapKey, u64>,
     pump: Option<SessionPump>,
     running: bool,
     failure: Option<String>,
@@ -171,6 +183,12 @@ impl<F: OverlayFeature> OverlaySession<F> {
             frame_callback: ptr::null_mut(),
             pacing: RenderPacing::default(),
             renderer: None,
+            icon_worker: None,
+            next_icon_theme_check: ICON_THEME_POLL_INTERVAL,
+            icon_cache_generation: 0,
+            icon_pixels: HashMap::new(),
+            icon_failures: HashSet::new(),
+            pending_icon_requests: HashMap::new(),
             pump: None,
             running: true,
             failure: None,
@@ -256,6 +274,7 @@ impl<F: OverlayFeature> OverlaySession<F> {
                         .into(),
                 );
             }
+            self.icon_worker = Some(IconWorker::new()?);
             self.surface = compositor_create_surface(self.compositor);
             if self.surface.is_null() {
                 return Err("unable to create the layer-shell surface".into());
@@ -278,6 +297,7 @@ impl<F: OverlayFeature> OverlaySession<F> {
             surface_commit(self.surface);
             self.event_loop();
         }
+        self.shutdown_icon_worker();
         self.failure.take().map_or(Ok(()), Err)
     }
 
@@ -314,21 +334,47 @@ impl<F: OverlayFeature> OverlaySession<F> {
                 self.fail("input pump is unavailable");
                 break;
             };
-            if let Some(deadline) = self.input.next_deadline() {
-                if let Err(error) = pump.arm_after(deadline.saturating_sub(self.input.now())) {
-                    self.fail(error);
-                    continue;
-                }
-            } else {
-                pump.disarm();
+            let deadline = self
+                .input
+                .next_deadline()
+                .map_or(self.next_icon_theme_check, |input| {
+                    input.min(self.next_icon_theme_check)
+                });
+            if let Err(error) = pump.arm_after(deadline.saturating_sub(self.input.now())) {
+                self.fail(error);
+                continue;
             }
-            match unsafe { pump.wait(self.display, &[]) } {
+            let mut sources = Vec::with_capacity(1);
+            let icon_worker_index = self.icon_worker.as_ref().map(|worker| {
+                let index = sources.len();
+                sources.push(crate::runtime::overlay::PumpSource {
+                    fd: worker.fd(),
+                    events: crate::platform::timer::POLLIN,
+                });
+                index
+            });
+            match unsafe { pump.wait(self.display, &sources) } {
                 Ok(ready) if ready.timer => {
                     for event in self.input.on_timer() {
                         self.handle_input(event);
                     }
+                    if self.input.now() >= self.next_icon_theme_check {
+                        self.next_icon_theme_check = self.input.now() + ICON_THEME_POLL_INTERVAL;
+                        if check_theme_changed() {
+                            self.invalidate_icon_cache();
+                            self.pacing.mark_dirty();
+                            self.try_render();
+                        }
+                    }
+                    if let Some(index) = icon_worker_index {
+                        self.handle_icon_worker_ready(ready.sources[index]);
+                    }
                 }
-                Ok(_) => {}
+                Ok(ready) => {
+                    if let Some(index) = icon_worker_index {
+                        self.handle_icon_worker_ready(ready.sources[index]);
+                    }
+                }
                 Err(error) => self.fail(error),
             }
         }
@@ -419,6 +465,19 @@ impl<F: OverlayFeature> OverlaySession<F> {
                 })
             })
             .collect();
+        let icon_request_sources: Vec<_> = scene
+            .icon_requests
+            .iter()
+            .map(|request| {
+                icon_bitmap_key(
+                    &request.bitmap.desktop_entry,
+                    &request.bitmap.icon_name,
+                    request.width * scale,
+                    request.height * scale,
+                )
+            })
+            .collect();
+        self.submit_icon_jobs(&icon_request_sources);
         let icon_bounds: Vec<_> = scene
             .icons
             .iter()
@@ -436,7 +495,9 @@ impl<F: OverlayFeature> OverlaySession<F> {
             .zip(icon_fallbacks.iter())
             .map(|((bitmap, bounds), fallback)| RenderIcon {
                 bitmap: bitmap.as_ref(),
-                pixels: None,
+                pixels: bitmap
+                    .as_ref()
+                    .and_then(|bitmap| self.icon_pixels.get(bitmap)),
                 bounds: *bounds,
                 fallback: *fallback,
             })
@@ -474,6 +535,83 @@ impl<F: OverlayFeature> OverlaySession<F> {
                     overlays: &overlays,
                 },
             )
+        }
+    }
+
+    fn handle_icon_worker_ready(&mut self, events: i16) {
+        if events
+            & (crate::platform::timer::POLLERR
+                | crate::platform::timer::POLLHUP
+                | crate::platform::timer::POLLNVAL)
+            != 0
+        {
+            self.fail("icon worker eventfd became unavailable");
+        } else if events & crate::platform::timer::POLLIN != 0 {
+            self.drain_icon_results();
+        }
+    }
+
+    fn drain_icon_results(&mut self) {
+        let Some(worker) = &self.icon_worker else {
+            return;
+        };
+        let results = worker.drain();
+        let mut changed = false;
+        for result in results {
+            changed |= self.apply_icon_result(result);
+        }
+        if changed {
+            self.pacing.mark_dirty();
+            self.try_render();
+        }
+    }
+
+    fn apply_icon_result(&mut self, result: DecodedIcon) -> bool {
+        if self.pending_icon_requests.get(&result.request.key) == Some(&result.request.generation) {
+            self.pending_icon_requests.remove(&result.request.key);
+        }
+        if !result_is_current(&result.request, self.icon_cache_generation) {
+            return false;
+        }
+        match result.pixels {
+            Ok(pixels) => {
+                self.icon_pixels.insert(result.request.key, pixels);
+                true
+            }
+            Err(_) => self.icon_failures.insert(result.request.key),
+        }
+    }
+
+    fn submit_icon_jobs(&mut self, sources: &[IconBitmapKey]) {
+        let Some(worker) = &self.icon_worker else {
+            return;
+        };
+        for key in sources {
+            if self.icon_pixels.contains_key(key)
+                || self.icon_failures.contains(key)
+                || self.pending_icon_requests.contains_key(key)
+            {
+                continue;
+            }
+            self.pending_icon_requests
+                .insert(key.clone(), self.icon_cache_generation);
+            let request = IconRequest {
+                key: key.clone(),
+                generation: self.icon_cache_generation,
+            };
+            if !matches!(worker.submit(request), Admission::Accepted) {
+                self.pending_icon_requests.remove(key);
+            }
+        }
+    }
+
+    fn invalidate_icon_cache(&mut self) {
+        self.icon_cache_generation = self.icon_cache_generation.saturating_add(1);
+        self.icon_pixels.clear();
+        self.icon_failures.clear();
+        self.pending_icon_requests.clear();
+        if let Some(renderer) = self.renderer.as_mut() {
+            renderer.invalidate_icon_cache();
         }
     }
 
@@ -557,6 +695,23 @@ impl<F: OverlayFeature> OverlaySession<F> {
     }
 }
 
+impl<F> OverlaySession<F> {
+    fn shutdown_icon_worker(&mut self) {
+        if let Some(mut worker) = self.icon_worker.take() {
+            worker.shutdown();
+        }
+    }
+}
+
+fn icon_bitmap_key(desktop_entry: &str, icon_name: &str, width: f32, height: f32) -> IconBitmapKey {
+    IconBitmapKey {
+        desktop_entry: desktop_entry.into(),
+        icon_name: icon_name.into(),
+        width: icon_dimension(width),
+        height: icon_dimension(height),
+    }
+}
+
 fn physical_text(entries: &[OverlayText], scale: f32) -> Vec<Text<'_>> {
     entries
         .iter()
@@ -607,6 +762,7 @@ fn icon_dimension(value: f32) -> u32 {
 
 impl<F> Drop for OverlaySession<F> {
     fn drop(&mut self) {
+        self.shutdown_icon_worker();
         // SAFETY: all proxies are owned by this client; local destruction sends no requests.
         unsafe {
             self.renderer.take();
