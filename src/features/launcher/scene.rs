@@ -183,6 +183,7 @@ pub(super) fn scene(view: LauncherView<'_>, caret_visible: bool) -> OverlayScene
             ),
         }],
         icons,
+        images: Vec::new(),
         icon_requests,
         editor_clip,
         clipped_text,

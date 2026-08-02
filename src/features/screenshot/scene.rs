@@ -1,7 +1,10 @@
 use super::model::{ScreenshotModel, Target};
 use super::ui::{layout::Layout, theme};
-use crate::runtime::overlay::{OverlayScene, OverlayText};
+use crate::runtime::overlay::{OverlayImage, OverlayScene, OverlayText};
 use crate::shared::ui::{Border, CornerRadii, FontStack, RoundedRect, TextStyle};
+use std::path::PathBuf;
+
+const SCREENSHOT_IMAGE: &str = "/home/dioby/Wallpapers/570424.png";
 
 pub(crate) fn scene(model: ScreenshotModel, width: i32, height: i32) -> OverlayScene {
     let layout = Layout::centered(width, height);
@@ -77,17 +80,22 @@ pub(crate) fn scene(model: ScreenshotModel, width: i32, height: i32) -> OverlayS
     OverlayScene {
         shapes,
         text,
+        images: vec![OverlayImage {
+            source: PathBuf::from(SCREENSHOT_IMAGE),
+            bounds: layout.image,
+        }],
         ..OverlayScene::default()
     }
 }
 
 #[cfg(test)]
 mod tests {
-    use super::scene;
+    use super::{SCREENSHOT_IMAGE, scene};
     use crate::{
         features::{launcher::PANEL_BORDER, screenshot::model::ScreenshotModel},
         shared::ui::Border,
     };
+    use std::path::PathBuf;
 
     #[test]
     fn scene_uses_launcher_border_without_header_copy() {
@@ -115,5 +123,7 @@ mod tests {
         ] {
             assert!(scene.text.iter().any(|text| text.content == label));
         }
+        assert_eq!(scene.images.len(), 1);
+        assert_eq!(scene.images[0].source, PathBuf::from(SCREENSHOT_IMAGE));
     }
 }

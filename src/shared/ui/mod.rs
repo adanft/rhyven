@@ -1,7 +1,9 @@
+mod image;
 pub(crate) mod input;
 mod rounded_rect;
 mod text;
 
+pub(crate) use image::cover_placement;
 pub(crate) use input::InputViewport;
 pub(crate) use rounded_rect::{Border, Color, CornerRadii, Rect, RoundedRect};
 pub(crate) use text::{

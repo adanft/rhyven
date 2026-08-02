@@ -3,6 +3,7 @@
 use crate::shared::ui::{Rect, RoundedRect, TextConstraint, TextStyle};
 use std::hash::{Hash, Hasher};
 use std::ops::Range;
+use std::path::PathBuf;
 
 /// Renderer-independent text owned by an overlay feature scene.
 #[derive(Debug, Clone)]
@@ -82,6 +83,13 @@ pub(crate) struct OverlayIcon {
     pub(crate) fallback: OverlayIconGlyph,
 }
 
+/// A local image request with value-only source and layout data.
+#[derive(Debug, Clone)]
+pub(crate) struct OverlayImage {
+    pub(crate) source: PathBuf,
+    pub(crate) bounds: Rect,
+}
+
 /// Ordered value-only layers passed from a feature to its overlay session.
 #[derive(Debug, Default)]
 pub(crate) struct OverlayScene {
@@ -89,6 +97,7 @@ pub(crate) struct OverlayScene {
     pub(crate) text: Vec<OverlayText>,
     pub(crate) icon_glyphs: Vec<OverlayIconGlyph>,
     pub(crate) icons: Vec<OverlayIcon>,
+    pub(crate) images: Vec<OverlayImage>,
     pub(crate) icon_requests: Vec<BitmapIconRequest>,
     pub(crate) editor_clip: Option<Rect>,
     pub(crate) underlays: Vec<RoundedRect>,

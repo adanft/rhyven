@@ -8,8 +8,8 @@ mod session;
 
 pub(crate) use input::SessionInputEvent;
 pub(crate) use scene::{
-    BitmapIconRequest, BitmapIconSlot, OverlayIcon, OverlayIconGlyph, OverlayScene, OverlayText,
-    TextCursorMapRequest,
+    BitmapIconRequest, BitmapIconSlot, OverlayIcon, OverlayIconGlyph, OverlayImage, OverlayScene,
+    OverlayText, TextCursorMapRequest,
 };
 pub(crate) use session::{
     OverlayClipboardCompletion, OverlayClipboardIntent, OverlayEffect, OverlayFeature,

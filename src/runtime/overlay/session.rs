@@ -8,7 +8,7 @@ use crate::platform::icon_worker::{
     Admission, DecodedIcon, IconBitmapKey, IconRequest, IconWorker, result_is_current,
 };
 use crate::platform::wayland::*;
-use crate::render::{RenderIcon, RenderScene, Renderer};
+use crate::render::{RenderIcon, RenderImage, RenderScene, Renderer};
 use crate::runtime::overlay::SessionInputEvent;
 use crate::runtime::surface_scale::{SurfaceScale, select_surface_scale};
 use crate::shared::ui::{
@@ -662,6 +662,20 @@ impl<F: OverlayFeature> OverlaySession<F> {
                 fallback: *fallback,
             })
             .collect();
+        let image_bounds: Vec<_> = scene
+            .images
+            .iter()
+            .map(|image| scale_rect(image.bounds, scale))
+            .collect();
+        let images: Vec<_> = scene
+            .images
+            .iter()
+            .zip(image_bounds.iter())
+            .map(|(image, bounds)| RenderImage {
+                source: &image.source,
+                bounds: *bounds,
+            })
+            .collect();
         let editor_clip = scene.editor_clip.map(|clip| scale_rect(clip, scale));
         let underlays: Vec<_> = scene
             .underlays
@@ -689,6 +703,7 @@ impl<F: OverlayFeature> OverlaySession<F> {
                     text: &text,
                     icon_glyphs: &icon_glyphs,
                     icons: &icons,
+                    images: &images,
                     editor_clip,
                     underlays: &underlays,
                     clipped_text: &clipped_text,

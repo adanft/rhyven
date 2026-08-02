@@ -99,6 +99,21 @@ pub fn decode(
     }
 }
 
+/// Decodes one bounded regular local PNG at its source dimensions.
+pub fn decode_local_png(path: &Path) -> Result<IconPixels, String> {
+    if !regular_icon_file(path) {
+        return Err("image path is not a regular file".into());
+    }
+    if !path
+        .extension()
+        .is_some_and(|extension| extension.eq_ignore_ascii_case("png"))
+    {
+        return Err("image format is not PNG".into());
+    }
+    let bytes = read_bounded(path)?;
+    decode_png_source(&bytes)
+}
+
 fn validate_requested_size(width: u32, height: u32) -> Result<(), String> {
     let pixels = width
         .checked_mul(height)
@@ -193,6 +208,27 @@ fn decode_png(
     requested_width: u32,
     requested_height: u32,
 ) -> Result<IconPixels, String> {
+    let source = decode_png_source(bytes)?;
+    let (width, height) = raster_target_size(
+        source.width as u32,
+        source.height as u32,
+        requested_width,
+        requested_height,
+    )?;
+    if (width, height) == (source.width as u32, source.height as u32) {
+        return Ok(source);
+    }
+    let pixels = downscale_straight_rgba(
+        &source.pixels,
+        source.width as u32,
+        source.height as u32,
+        width,
+        height,
+    )?;
+    icon_from_straight_rgba(width, height, pixels)
+}
+
+fn decode_png_source(bytes: &[u8]) -> Result<IconPixels, String> {
     let mut image = PngImage::new();
     // SAFETY: `image` has the required initialization and `bytes` remains readable during this synchronous call.
     if unsafe {
@@ -218,16 +254,7 @@ fn decode_png(
     {
         return Err("libpng could not decode icon image".into());
     }
-    let (width, height) = raster_target_size(
-        source_width,
-        source_height,
-        requested_width,
-        requested_height,
-    )?;
-    if (width, height) != (source_width, source_height) {
-        pixels = downscale_straight_rgba(&pixels, source_width, source_height, width, height)?;
-    }
-    icon_from_straight_rgba(width, height, pixels)
+    icon_from_straight_rgba(source_width, source_height, pixels)
 }
 
 fn contain_size(

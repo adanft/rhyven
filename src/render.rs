@@ -5,16 +5,17 @@
 //! destructor releases them before the associated `wl_surface` is destroyed.
 
 use crate::platform::font::{FontRasterizer, RasterizedText, TextRunRequest};
-use crate::platform::icon::IconPixels;
+use crate::platform::icon::{IconPixels, decode_local_png};
 use crate::platform::icon_worker::IconBitmapKey;
 use crate::platform::wayland::{wl_display, wl_surface};
 use crate::shared::ui::{
     Border, Color, FontStack, IconGlyph, LineMetrics, Rect, RoundedRect, Text, TextAlignment,
-    TextCursorMap, TextOverflow, TextStyle,
+    TextCursorMap, TextOverflow, TextStyle, cover_placement,
 };
 use std::collections::HashMap;
 use std::ffi::c_void;
 use std::ops::Range;
+use std::path::{Path, PathBuf};
 use std::ptr;
 
 const EGL_NONE: i32 = 0x3038;
@@ -224,12 +225,24 @@ struct IconTexture {
     texture: u32,
 }
 
+struct ImageTexture {
+    texture: u32,
+    width: i32,
+    height: i32,
+}
+
 /// A physical application icon and its glyph fallback.
 pub struct RenderIcon<'a> {
     pub bitmap: Option<&'a IconBitmapKey>,
     pub pixels: Option<&'a IconPixels>,
     pub bounds: Rect,
     pub fallback: IconGlyph<'a>,
+}
+
+/// A physical local image request with caller-owned bounds and aspect-ratio policy.
+pub struct RenderImage<'a> {
+    pub source: &'a Path,
+    pub bounds: Rect,
 }
 
 pub struct Renderer {
@@ -246,6 +259,7 @@ pub struct Renderer {
     fonts: Option<FontRasterizer>,
     text_runs: HashMap<TextRunKey, TextRunTexture>,
     icons: HashMap<IconTextureKey, Option<IconTexture>>,
+    images: HashMap<PathBuf, Option<ImageTexture>>,
     icon_cache_invalidated: bool,
 }
 
@@ -255,6 +269,7 @@ pub struct RenderScene<'a> {
     pub text: &'a [Text<'a>],
     pub icon_glyphs: &'a [IconGlyph<'a>],
     pub icons: &'a [RenderIcon<'a>],
+    pub images: &'a [RenderImage<'a>],
     /// Physical buffer bounds for editable text and its affordances.
     pub editor_clip: Option<Rect>,
     pub underlays: &'a [RoundedRect],
@@ -345,6 +360,7 @@ impl Renderer {
             fonts: None,
             text_runs: HashMap::new(),
             icons: HashMap::new(),
+            images: HashMap::new(),
             icon_cache_invalidated: false,
         })
     }
@@ -413,6 +429,9 @@ impl Renderer {
                     Ok(false) => self.draw_icon_glyph(width, height, icon.fallback)?,
                     Err(_) => self.draw_icon_glyph(width, height, icon.fallback)?,
                 }
+            }
+            for image in scene.images {
+                let _ = self.draw_image(width, height, image);
             }
             if let Some(clip) = scene.editor_clip {
                 set_scissor(clip, width, height);
@@ -943,6 +962,102 @@ impl Renderer {
         unsafe { icon_gl_error("image draw")? };
         Ok(true)
     }
+
+    unsafe fn draw_image(
+        &mut self,
+        surface_width: i32,
+        surface_height: i32,
+        image: &RenderImage<'_>,
+    ) -> Result<(), String> {
+        let key = image.source.to_path_buf();
+        if !self.images.contains_key(&key) {
+            let texture = decode_local_png(image.source)
+                .and_then(|pixels| unsafe { upload_image_texture(&pixels) });
+            self.images.insert(key.clone(), texture.ok());
+        }
+        let Some(texture) = self.images.get(&key).and_then(Option::as_ref) else {
+            return Ok(());
+        };
+        let Some(placement) = cover_placement(image.bounds, texture.width, texture.height) else {
+            return Ok(());
+        };
+        if self.image_program == 0 {
+            self.image_program = unsafe { create_image_program() }
+                .map_err(|error| format!("image program failure: {error}"))?;
+        }
+        let program = self.image_program;
+        unsafe { glUseProgram(program) };
+        let position = unsafe { glGetAttribLocation(program, c"a_position".as_ptr()) };
+        let texcoord = unsafe { glGetAttribLocation(program, c"a_texcoord".as_ptr()) };
+        let surface_size = unsafe { glGetUniformLocation(program, c"u_surface_size".as_ptr()) };
+        let icon_bounds = unsafe { glGetUniformLocation(program, c"u_icon_bounds".as_ptr()) };
+        let sampler = unsafe { glGetUniformLocation(program, c"u_image".as_ptr()) };
+        if position < 0 || texcoord < 0 || surface_size < 0 || icon_bounds < 0 || sampler < 0 {
+            return Err(
+                "image draw failure: shader is missing an expected attribute or uniform".into(),
+            );
+        }
+        let bounds = placement.bounds;
+        let [source_x, source_y, source_width, source_height] = placement.source;
+        let positions = [
+            bounds.x,
+            bounds.y,
+            bounds.x + bounds.width,
+            bounds.y,
+            bounds.x,
+            bounds.y + bounds.height,
+            bounds.x,
+            bounds.y + bounds.height,
+            bounds.x + bounds.width,
+            bounds.y,
+            bounds.x + bounds.width,
+            bounds.y + bounds.height,
+        ];
+        let texcoords = [
+            source_x,
+            source_y,
+            source_x + source_width,
+            source_y,
+            source_x,
+            source_y + source_height,
+            source_x,
+            source_y + source_height,
+            source_x + source_width,
+            source_y,
+            source_x + source_width,
+            source_y + source_height,
+        ];
+        unsafe {
+            clear_gl_errors();
+            glUniform2f(surface_size, surface_width as f32, surface_height as f32);
+            glUniform4f(icon_bounds, bounds.x, bounds.y, bounds.width, bounds.height);
+            glUniform1i(sampler, 0);
+            glActiveTexture(GL_TEXTURE0);
+            glBindTexture(GL_TEXTURE_2D, texture.texture);
+            glVertexAttribPointer(
+                position as u32,
+                2,
+                GL_FLOAT,
+                0,
+                0,
+                positions.as_ptr().cast(),
+            );
+            glVertexAttribPointer(
+                texcoord as u32,
+                2,
+                GL_FLOAT,
+                0,
+                0,
+                texcoords.as_ptr().cast(),
+            );
+            glEnableVertexAttribArray(position as u32);
+            glEnableVertexAttribArray(texcoord as u32);
+            glDrawArrays(GL_TRIANGLES, 0, 6);
+            glDisableVertexAttribArray(position as u32);
+            glDisableVertexAttribArray(texcoord as u32);
+        }
+        unsafe { icon_gl_error("image draw") }
+    }
 }
 
 fn icon_is_ready(icon: &RenderIcon<'_>) -> bool {
@@ -1207,6 +1322,20 @@ unsafe fn upload_text_run_texture(text_run: RasterizedText) -> Result<TextRunTex
 }
 
 unsafe fn upload_icon_texture(icon: &IconPixels) -> Result<IconTexture, String> {
+    Ok(IconTexture {
+        texture: unsafe { upload_rgba_texture(icon)? },
+    })
+}
+
+unsafe fn upload_image_texture(image: &IconPixels) -> Result<ImageTexture, String> {
+    Ok(ImageTexture {
+        texture: unsafe { upload_rgba_texture(image)? },
+        width: image.width,
+        height: image.height,
+    })
+}
+
+unsafe fn upload_rgba_texture(icon: &IconPixels) -> Result<u32, String> {
     if icon.width <= 0 || icon.height <= 0 {
         return Err("decoded icon has invalid dimensions".into());
     }
@@ -1263,7 +1392,7 @@ unsafe fn upload_icon_texture(icon: &IconPixels) -> Result<IconTexture, String> 
     if texture == 0 {
         return Err("texture upload failure: OpenGL ES did not create an icon texture".into());
     }
-    Ok(IconTexture { texture })
+    Ok(texture)
 }
 
 unsafe fn clear_gl_errors() {
@@ -1347,7 +1476,12 @@ impl Drop for Renderer {
                 .text_runs
                 .values()
                 .any(|text_run| text_run.texture != 0)
-            || self.icons.values().flatten().any(|icon| icon.texture != 0);
+            || self.icons.values().flatten().any(|icon| icon.texture != 0)
+            || self
+                .images
+                .values()
+                .flatten()
+                .any(|image| image.texture != 0);
         let gl_context_current = has_gl_objects
             && !self.display.is_null()
             && !self.surface.is_null()
@@ -1377,6 +1511,11 @@ impl Drop for Renderer {
                 for icon in self.icons.values().flatten() {
                     if icon.texture != 0 {
                         glDeleteTextures(1, &icon.texture);
+                    }
+                }
+                for image in self.images.values().flatten() {
+                    if image.texture != 0 {
+                        glDeleteTextures(1, &image.texture);
                     }
                 }
             }
