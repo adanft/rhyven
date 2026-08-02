@@ -5,9 +5,9 @@ use crate::platform::apps::AppEntry;
 use crate::platform::xkb::{KeyAction, KeyInput};
 use crate::runtime::overlay::{
     OverlayClipboardCompletion, OverlayClipboardIntent, OverlayEffect, OverlayFeature,
-    OverlayScene, SessionInputEvent,
+    OverlayScene, SessionInputEvent, TextCursorMapFeedback,
 };
-use crate::shared::ui::{EditAction, TextInput};
+use crate::shared::ui::{EditAction, TextCursorMap, TextInput};
 
 const DOUBLE_CLICK_INTERVAL_MILLIS: u32 = 400;
 const DOUBLE_CLICK_DISTANCE: i32 = 4;
@@ -32,6 +32,7 @@ pub(super) enum LauncherInput {
         rows: i32,
     },
     Key(KeyInput),
+    ShapedQuery(ShapedQueryFact),
     PasteCompleted(Option<String>),
     ClipboardWriteCompleted {
         cut: bool,
@@ -40,6 +41,23 @@ pub(super) enum LauncherInput {
     LaunchCompleted {
         succeeded: bool,
     },
+}
+
+#[derive(Debug)]
+pub(super) struct ShapedQueryFact {
+    cursor_map: TextCursorMap,
+}
+
+impl ShapedQueryFact {
+    pub(super) fn from_session(feedback: TextCursorMapFeedback) -> Self {
+        Self {
+            cursor_map: feedback.into_cursor_map(),
+        }
+    }
+    #[cfg(test)]
+    pub(super) fn from_cursor_map(cursor_map: TextCursorMap) -> Self {
+        Self { cursor_map }
+    }
 }
 
 #[derive(Debug, Clone)]
@@ -82,6 +100,7 @@ struct PointerClick {
 /// Read-only launcher state consumed by the scene adapter.
 pub(super) struct LauncherView<'a> {
     pub(super) query: &'a TextInput,
+    pub(super) cursor_map: Option<&'a TextCursorMap>,
     pub(super) apps: &'a [AppEntry],
     pub(super) selected_app: usize,
     pub(super) hovered_app: Option<usize>,
@@ -107,6 +126,7 @@ impl LauncherView<'_> {
 pub(super) struct LauncherFeature {
     apps: Vec<AppEntry>,
     query: TextInput,
+    cursor_map: Option<TextCursorMap>,
     selected_app: usize,
     hovered_app: Option<usize>,
     app_scroll_rows: usize,
@@ -124,6 +144,7 @@ impl LauncherFeature {
         Self {
             apps,
             query: TextInput::default(),
+            cursor_map: None,
             selected_app: 0,
             hovered_app: None,
             app_scroll_rows: 0,
@@ -140,6 +161,7 @@ impl LauncherFeature {
     pub(super) fn view(&self) -> LauncherView<'_> {
         LauncherView {
             query: &self.query,
+            cursor_map: self.cursor_map.as_ref(),
             apps: &self.apps,
             selected_app: self.selected_app,
             hovered_app: self.hovered_app,
@@ -160,6 +182,7 @@ impl LauncherFeature {
             LauncherInput::Resized { width, height } => {
                 self.width = width;
                 self.height = height;
+                self.cursor_map = None;
                 self.update_hovered_app();
                 LauncherOutput::redraw()
             }
@@ -203,6 +226,15 @@ impl LauncherFeature {
                 }
             }
             LauncherInput::Key(input) => self.key(input),
+            LauncherInput::ShapedQuery(fact) => {
+                if fact
+                    .cursor_map
+                    .valid_for(self.query.text(), self.query.revision())
+                {
+                    self.cursor_map = Some(fact.cursor_map);
+                }
+                LauncherOutput::none()
+            }
             LauncherInput::PasteCompleted(text) => {
                 if text.is_some_and(|text| self.query.insert(&text)) {
                     self.reset_app_selection();
@@ -283,7 +315,8 @@ impl LauncherFeature {
             1 => self.query.place_caret(boundary),
             2 => {
                 self.pointer_drag_active = false;
-                self.query.select_word_at(boundary)
+                self.query
+                    .select_word_at_with_cursor_map(boundary, self.cursor_map.as_ref())
             }
             3 => {
                 self.pointer_drag_active = false;
@@ -319,15 +352,23 @@ impl LauncherFeature {
                     intent: None,
                 };
             }
-            KeyAction::Backspace { by_word } => self.query.apply(EditAction::Backspace { by_word }),
-            KeyAction::Delete { by_word } => self.query.apply(EditAction::Delete { by_word }),
+            KeyAction::Backspace { by_word } => self
+                .query
+                .apply_with_cursor_map(EditAction::Backspace { by_word }, self.cursor_map.as_ref()),
+            KeyAction::Delete { by_word } => self
+                .query
+                .apply_with_cursor_map(EditAction::Delete { by_word }, self.cursor_map.as_ref()),
             KeyAction::Left { extend, by_word } => {
-                self.query.apply(EditAction::MoveLeft { extend, by_word })
-                    || self.move_selected(GridDirection::Left)
+                self.query.apply_with_cursor_map(
+                    EditAction::MoveLeft { extend, by_word },
+                    self.cursor_map.as_ref(),
+                ) || self.move_selected(GridDirection::Left)
             }
             KeyAction::Right { extend, by_word } => {
-                self.query.apply(EditAction::MoveRight { extend, by_word })
-                    || self.move_selected(GridDirection::Right)
+                self.query.apply_with_cursor_map(
+                    EditAction::MoveRight { extend, by_word },
+                    self.cursor_map.as_ref(),
+                ) || self.move_selected(GridDirection::Right)
             }
             KeyAction::Up => self.move_selected(GridDirection::Up),
             KeyAction::Down => self.move_selected(GridDirection::Down),
@@ -456,15 +497,25 @@ impl LauncherFeature {
         {
             return None;
         }
-        let text = self.query.text();
-        let target = ((pointer_x as f32 - input.bounds.x) / input.bounds.width.max(1.0))
-            .clamp(0.0, 1.0)
-            * text.chars().count() as f32;
-        Some(
-            text.char_indices()
-                .nth(target.round() as usize)
-                .map_or(text.len(), |(byte, _)| byte),
-        )
+        if self.query.text().is_empty() {
+            return Some(0);
+        }
+        self.cursor_map
+            .as_ref()
+            .filter(|map| map.valid_for(self.query.text(), self.query.revision()))
+            .and_then(|map| {
+                let viewport = input
+                    .input_layout()
+                    .viewport(crate::shared::ui::LineMetrics {
+                        ascender: super::ui::theme::INPUT_TEXT_SIZE * 0.75,
+                        descender: -super::ui::theme::INPUT_TEXT_SIZE * 0.25,
+                        line_height: super::ui::theme::INPUT_TEXT_SIZE,
+                    });
+                let scroll = (map.caret_x(self.query.cursor()).unwrap_or(0.0) + 1.5
+                    - viewport.clip_bounds.width)
+                    .max(0.0);
+                map.pointer_stop(pointer_x as f32 - viewport.clip_bounds.x + scroll)
+            })
     }
 }
 
@@ -502,6 +553,12 @@ impl OverlayFeature for LauncherFeature {
             | SessionInputEvent::KeyboardUnfocused => LauncherOutput::redraw(),
         };
         self.apply_output(output)
+    }
+
+    fn text_cursor_map_feedback(&mut self, feedback: TextCursorMapFeedback) {
+        let _ = self.handle(LauncherInput::ShapedQuery(ShapedQueryFact::from_session(
+            feedback,
+        )));
     }
 
     fn scene(&self, _: i32, _: i32, caret_visible: bool) -> OverlayScene {
@@ -570,6 +627,7 @@ fn next_click_count(previous: Option<PointerClick>, time_millis: u32, x: i32, y:
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::shared::ui::CursorStop;
     use std::path::PathBuf;
 
     fn app() -> AppEntry {
@@ -697,6 +755,76 @@ mod tests {
                 })
                 .effect,
             OverlayEffect::Dismiss
+        );
+    }
+
+    fn map(feature: &LauncherFeature, stops: Vec<CursorStop>) -> TextCursorMap {
+        TextCursorMap::from_shaped(
+            feature.query.revision(),
+            feature.query.text().len(),
+            stops,
+            vec![0, feature.query.text().len()],
+            None,
+            Vec::new(),
+        )
+    }
+
+    #[test]
+    fn rejects_stale_shaped_cursor_maps() {
+        let mut feature = LauncherFeature::new(Vec::new());
+        feature.handle(LauncherInput::Key(KeyInput::Text("term".into())));
+        let stale = map(&feature, vec![]);
+        feature.handle(LauncherInput::Key(KeyInput::Text("inal".into())));
+        feature.handle(LauncherInput::ShapedQuery(ShapedQueryFact {
+            cursor_map: stale,
+        }));
+        assert!(feature.view().cursor_map.is_none());
+    }
+
+    #[test]
+    fn pointer_uses_the_shaped_cursor_stops() {
+        let mut feature = LauncherFeature::new(Vec::new());
+        feature.handle(LauncherInput::Resized {
+            width: 1280,
+            height: 720,
+        });
+        feature.handle(LauncherInput::Key(KeyInput::Text("abc".into())));
+        feature.handle(LauncherInput::ShapedQuery(ShapedQueryFact {
+            cursor_map: map(
+                &feature,
+                vec![
+                    CursorStop {
+                        byte: 0,
+                        strong_x: 0.0,
+                        visual_left: 0,
+                        visual_right: 1,
+                    },
+                    CursorStop {
+                        byte: 1,
+                        strong_x: 80.0,
+                        visual_left: 0,
+                        visual_right: 2,
+                    },
+                    CursorStop {
+                        byte: 2,
+                        strong_x: 100.0,
+                        visual_left: 1,
+                        visual_right: 3,
+                    },
+                    CursorStop {
+                        byte: 3,
+                        strong_x: 120.0,
+                        visual_left: 2,
+                        visual_right: 3,
+                    },
+                ],
+            ),
+        }));
+        let input = Panel::launcher().search_input(1280, 720);
+        feature.pointer_y = input.bounds.y as i32 + 1;
+        assert_eq!(
+            feature.pointer_text_boundary(input.input_layout().text_bounds().x as i32 + 95),
+            Some(2)
         );
     }
 }

@@ -1,7 +1,7 @@
 use super::input::SessionInput;
 use super::pacing::RenderPacing;
 use super::pump::{PumpSource, SessionPump};
-use super::scene::{OverlayIconGlyph, OverlayScene, OverlayText};
+use super::scene::{OverlayIconGlyph, OverlayScene, OverlayText, TextCursorMapRequest};
 use crate::platform::clipboard::{ClipboardRead, ClipboardWrite, ReadProgress};
 use crate::platform::icon::{IconPixels, check_theme_changed};
 use crate::platform::icon_worker::{
@@ -11,7 +11,7 @@ use crate::platform::wayland::*;
 use crate::render::{RenderIcon, RenderScene, Renderer};
 use crate::runtime::overlay::SessionInputEvent;
 use crate::runtime::surface_scale::{SurfaceScale, select_surface_scale};
-use crate::shared::ui::{IconGlyph, Rect, Text, TextConstraint};
+use crate::shared::ui::{IconGlyph, Rect, Text, TextConstraint, TextCursorMap};
 use std::collections::{HashMap, HashSet};
 use std::ffi::{CStr, c_char, c_void};
 use std::os::fd::{AsRawFd, FromRawFd, OwnedFd};
@@ -51,11 +51,25 @@ pub(crate) enum OverlayClipboardCompletion {
     Read(Option<String>),
 }
 
+/// Immutable renderer feedback for a revision-bound shaped editor line.
+#[derive(Debug)]
+pub(crate) struct TextCursorMapFeedback {
+    cursor_map: TextCursorMap,
+}
+
+impl TextCursorMapFeedback {
+    pub(crate) fn into_cursor_map(self) -> TextCursorMap {
+        self.cursor_map
+    }
+}
+
 /// Narrow feature contract. It deliberately exposes no Wayland, EGL, file descriptor, or renderer handle.
 pub(crate) trait OverlayFeature: 'static {
     fn resized(&mut self, width: i32, height: i32);
     fn handle_input(&mut self, event: SessionInputEvent) -> OverlayEffect;
     fn scene(&self, width: i32, height: i32, caret_visible: bool) -> OverlayScene;
+
+    fn text_cursor_map_feedback(&mut self, _: TextCursorMapFeedback) {}
 
     fn take_clipboard_intent(&mut self) -> Option<OverlayClipboardIntent> {
         None
@@ -124,6 +138,7 @@ pub(crate) struct OverlaySession<F> {
     width: i32,
     height: i32,
     input: SessionInput,
+    pending_pointer_axis: i32,
     frame_callback: *mut wl_callback,
     pacing: RenderPacing,
     renderer: Option<Renderer>,
@@ -192,6 +207,7 @@ impl<F: OverlayFeature> OverlaySession<F> {
             width: 0,
             height: 0,
             input: SessionInput::default(),
+            pending_pointer_axis: 0,
             frame_callback: ptr::null_mut(),
             pacing: RenderPacing::default(),
             renderer: None,
@@ -225,8 +241,8 @@ impl<F: OverlayFeature> OverlaySession<F> {
                 leave: pointer_leave::<F>,
                 motion: pointer_motion::<F>,
                 button: pointer_button::<F>,
-                axis: pointer_axis,
-                frame: pointer_frame,
+                axis: pointer_axis::<F>,
+                frame: pointer_frame::<F>,
                 axis_source: pointer_axis_source,
                 axis_stop: pointer_axis_stop,
                 axis_discrete: pointer_axis_discrete::<F>,
@@ -513,13 +529,46 @@ impl<F: OverlayFeature> OverlaySession<F> {
         }
         self.frame_callback = callback;
         self.pacing.mark_frame_submitted();
-        let scene = self
+        let mut scene = self
             .feature
             .scene(self.width, self.height, self.input.caret_is_visible());
+        if let Some(request) = scene.text_cursor_map.as_ref()
+            && let Some(feedback) = self.text_cursor_map(request)
+        {
+            self.feature.text_cursor_map_feedback(feedback);
+            scene = self
+                .feature
+                .scene(self.width, self.height, self.input.caret_is_visible());
+        }
         match self.render_scene(scene, physical_width, physical_height) {
             Ok(()) => self.pacing.mark_render_succeeded(),
             Err(error) => self.fail(format!("wayface renderer: {error}")),
         }
+    }
+
+    fn text_cursor_map(&mut self, request: &TextCursorMapRequest) -> Option<TextCursorMapFeedback> {
+        let scale = self.surface_scale.factor();
+        let mut style = request.text.style;
+        style.size *= scale;
+        let renderer = self.renderer.as_mut()?;
+        renderer
+            .text_cursor_map(
+                Text {
+                    content: &request.text.content,
+                    baseline: (
+                        request.text.baseline.0 * scale,
+                        request.text.baseline.1 * scale,
+                    ),
+                    style,
+                    constraint: None,
+                },
+                request.revision,
+                request.selection.clone(),
+            )
+            .ok()
+            .map(|cursor_map| TextCursorMapFeedback {
+                cursor_map: cursor_map.scaled(scale.recip()),
+            })
     }
 
     /// Materializes a value-only feature scene at the session's active buffer scale.
@@ -1422,8 +1471,27 @@ unsafe extern "C" fn pointer_button<F: OverlayFeature>(
         app.handle_input(event);
     }
 }
-unsafe extern "C" fn pointer_axis(_: *mut c_void, _: *mut wl_pointer, _: u32, _: u32, _: i32) {}
-unsafe extern "C" fn pointer_frame(_: *mut c_void, _: *mut wl_pointer) {}
+unsafe extern "C" fn pointer_axis<F: OverlayFeature>(
+    data: *mut c_void,
+    _: *mut wl_pointer,
+    _: u32,
+    axis: u32,
+    value: i32,
+) {
+    if axis == WL_POINTER_AXIS_VERTICAL_SCROLL
+        && let Some(app) = unsafe { app_from_data::<F>(data) }
+    {
+        app.pending_pointer_axis = value;
+    }
+}
+unsafe extern "C" fn pointer_frame<F: OverlayFeature>(data: *mut c_void, _: *mut wl_pointer) {
+    if let Some(app) = unsafe { app_from_data::<F>(data) } {
+        let value = std::mem::take(&mut app.pending_pointer_axis);
+        if value != 0 {
+            app.handle_input(app.input.pointer_scroll(continuous_scroll_rows(value)));
+        }
+    }
+}
 unsafe extern "C" fn pointer_axis_source(_: *mut c_void, _: *mut wl_pointer, _: u32) {}
 unsafe extern "C" fn pointer_axis_stop(_: *mut c_void, _: *mut wl_pointer, _: u32, _: u32) {}
 unsafe extern "C" fn pointer_axis_discrete<F: OverlayFeature>(
@@ -1435,8 +1503,16 @@ unsafe extern "C" fn pointer_axis_discrete<F: OverlayFeature>(
     if axis == WL_POINTER_AXIS_VERTICAL_SCROLL
         && let Some(app) = unsafe { app_from_data::<F>(data) }
     {
+        app.pending_pointer_axis = 0;
         app.handle_input(app.input.pointer_scroll(discrete));
     }
+}
+
+fn continuous_scroll_rows(value: i32) -> i32 {
+    value
+        .checked_div(256)
+        .filter(|rows| *rows != 0)
+        .unwrap_or_else(|| value.signum())
 }
 
 unsafe extern "C" fn keyboard_keymap<F: OverlayFeature>(
@@ -1734,7 +1810,9 @@ unsafe extern "C" fn data_source_cancelled<F: OverlayFeature>(
 
 #[cfg(test)]
 mod tests {
-    use super::{OverlayEffect, OverlayFeature, OverlayScene, OverlaySession};
+    use super::{
+        OverlayEffect, OverlayFeature, OverlayScene, OverlaySession, continuous_scroll_rows,
+    };
     use crate::runtime::overlay::SessionInputEvent;
 
     #[derive(Default)]
@@ -1768,5 +1846,12 @@ mod tests {
         assert!(session.running);
         session.apply_effect(OverlayEffect::Dismiss);
         assert!(!session.running);
+    }
+
+    #[test]
+    fn continuous_scroll_is_normalized_to_row_steps() {
+        assert_eq!(continuous_scroll_rows(128), 1);
+        assert_eq!(continuous_scroll_rows(-128), -1);
+        assert_eq!(continuous_scroll_rows(512), 2);
     }
 }

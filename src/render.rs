@@ -9,10 +9,12 @@ use crate::platform::icon::IconPixels;
 use crate::platform::icon_worker::IconBitmapKey;
 use crate::platform::wayland::{wl_display, wl_surface};
 use crate::shared::ui::{
-    Border, Color, FontStack, IconGlyph, Rect, RoundedRect, Text, TextAlignment, TextOverflow,
+    Border, Color, FontStack, IconGlyph, Rect, RoundedRect, Text, TextAlignment, TextCursorMap,
+    TextOverflow,
 };
 use std::collections::HashMap;
 use std::ffi::c_void;
+use std::ops::Range;
 use std::ptr;
 
 const EGL_NONE: i32 = 0x3038;
@@ -432,6 +434,37 @@ impl Renderer {
             }
         }
         Ok(())
+    }
+
+    /// Shapes the unconstrained, start-aligned editor line into immutable cursor data.
+    pub fn text_cursor_map(
+        &mut self,
+        text: Text<'_>,
+        revision: u64,
+        selection: Option<Range<usize>>,
+    ) -> Result<TextCursorMap, String> {
+        if text.style.size <= 0.0 || !text.style.size.is_finite() {
+            return Err("text size must be positive".into());
+        }
+        let pixel_size = text.style.size.round().max(1.0) as u32;
+        if self.fonts.is_none() {
+            self.fonts = Some(FontRasterizer::new()?);
+        }
+        let Some(fonts) = self.fonts.as_mut() else {
+            return Err("font rasterizer could not be initialized".into());
+        };
+        fonts.cursor_map(
+            TextRunRequest {
+                content: text.content,
+                font_stack: text.style.font_stack,
+                pixel_size,
+                maximum_width: None,
+                alignment: TextAlignment::Start,
+                overflow: TextOverflow::Clip,
+            },
+            revision,
+            selection,
+        )
     }
 
     /// Defers texture deletion until the renderer has made its EGL context current.

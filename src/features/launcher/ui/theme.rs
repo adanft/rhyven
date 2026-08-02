@@ -15,6 +15,12 @@ pub const INPUT_BACKGROUND: Color = Color::srgb8(0x31, 0x32, 0x44);
 pub const INPUT_BORDER: Color = Color::srgb8(0xcb, 0xa6, 0xf7);
 pub const INPUT_PLACEHOLDER: Color = Color::srgb8(0x7f, 0x84, 0x9c);
 pub const INPUT_TEXT: Color = Color::srgb8(0xcd, 0xd6, 0xf4);
+pub const INPUT_SELECTION: Color = Color::rgba(
+    0xcb as f32 / 255.0,
+    0xa6 as f32 / 255.0,
+    0xf7 as f32 / 255.0,
+    0.35,
+);
 pub const INPUT_CARET: Color = Color::srgb8(0xcd, 0xd6, 0xf4);
 pub const INPUT_HEIGHT: f32 = 42.0;
 pub const INPUT_RADIUS: f32 = 999.0;

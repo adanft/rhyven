@@ -2,6 +2,7 @@
 
 use crate::shared::ui::{Rect, RoundedRect, TextConstraint, TextStyle};
 use std::hash::{Hash, Hasher};
+use std::ops::Range;
 
 /// Renderer-independent text owned by an overlay feature scene.
 #[derive(Debug, Clone)]
@@ -10,6 +11,14 @@ pub(crate) struct OverlayText {
     pub(crate) baseline: (f32, f32),
     pub(crate) style: TextStyle,
     pub(crate) constraint: Option<TextConstraint>,
+}
+
+/// A revision-bound shaped-text request consumed only by the overlay session.
+#[derive(Debug, Clone)]
+pub(crate) struct TextCursorMapRequest {
+    pub(crate) text: OverlayText,
+    pub(crate) revision: u64,
+    pub(crate) selection: Option<Range<usize>>,
 }
 
 impl OverlayText {
@@ -85,6 +94,7 @@ pub(crate) struct OverlayScene {
     pub(crate) underlays: Vec<RoundedRect>,
     pub(crate) clipped_text: Vec<OverlayText>,
     pub(crate) overlays: Vec<RoundedRect>,
+    pub(crate) text_cursor_map: Option<TextCursorMapRequest>,
 }
 
 #[cfg(test)]
@@ -118,9 +128,7 @@ mod tests {
                 height: 32.0,
             }],
             editor_clip: Some(Rect::new(10.0, 20.0, 30.0, 40.0)),
-            underlays: vec![],
             clipped_text: vec![OverlayText::new("query", (12.0, 28.0), style)],
-            overlays: vec![],
             ..OverlayScene::default()
         };
 

@@ -10,8 +10,9 @@ use super::cairo::{
     cairo_image_surface_get_data, cairo_image_surface_get_stride, cairo_status,
     cairo_surface_destroy, cairo_surface_flush, cairo_surface_status,
 };
-use crate::shared::ui::{FontStack, TextAlignment, TextOverflow};
+use crate::shared::ui::{CursorStop, FontStack, TextAlignment, TextCursorMap, TextOverflow};
 use std::ffi::{c_char, c_double, c_int, c_void};
+use std::ops::Range;
 
 const PANGO_SCALE: i32 = 1024;
 const PANGO_WEIGHT_MEDIUM: c_int = 500;
@@ -44,6 +45,29 @@ struct PangoFontDescription {
     _private: [u8; 0],
 }
 
+#[repr(C)]
+struct PangoLayoutLine {
+    _private: [u8; 0],
+}
+
+#[repr(transparent)]
+struct PangoLogAttr(u32);
+
+impl PangoLogAttr {
+    // Linux Pango exposes these guint bitfields in pango-break.h.
+    const CURSOR_POSITION: u32 = 1 << 4;
+    const WORD_START: u32 = 1 << 5;
+    const WORD_END: u32 = 1 << 6;
+
+    fn cursor_position(&self) -> bool {
+        self.0 & Self::CURSOR_POSITION != 0
+    }
+
+    fn word_boundary(&self) -> bool {
+        self.0 & (Self::WORD_START | Self::WORD_END) != 0
+    }
+}
+
 unsafe extern "C" {
     fn g_object_unref(object: *mut c_void);
 
@@ -65,6 +89,37 @@ unsafe extern "C" {
         logical_rect: *mut PangoRectangle,
     );
     fn pango_layout_get_baseline(layout: *mut PangoLayout) -> c_int;
+    fn pango_layout_get_log_attrs_readonly(
+        layout: *mut PangoLayout,
+        n_attrs: *mut c_int,
+    ) -> *const PangoLogAttr;
+    fn pango_layout_get_cursor_pos(
+        layout: *mut PangoLayout,
+        index: c_int,
+        strong_pos: *mut PangoRectangle,
+        weak_pos: *mut PangoRectangle,
+    );
+    fn pango_layout_move_cursor_visually(
+        layout: *mut PangoLayout,
+        strong: c_int,
+        old_index: c_int,
+        old_trailing: c_int,
+        direction: c_int,
+        new_index: *mut c_int,
+        new_trailing: *mut c_int,
+    );
+    fn pango_layout_get_line_readonly(
+        layout: *mut PangoLayout,
+        line: c_int,
+    ) -> *mut PangoLayoutLine;
+    fn pango_layout_line_get_x_ranges(
+        line: *mut PangoLayoutLine,
+        start_index: c_int,
+        end_index: c_int,
+        ranges: *mut *mut c_int,
+        n_ranges: *mut c_int,
+    );
+    fn g_free(memory: *mut c_void);
 
     fn pango_font_description_from_string(description: *const c_char) -> *mut PangoFontDescription;
     fn pango_font_description_free(description: *mut PangoFontDescription);
@@ -163,6 +218,17 @@ impl FontRasterizer {
             offset_y: ink.y - baseline,
             pixels,
         })
+    }
+
+    /// Produces renderer-owned shaped cursor data for one unconstrained editable line.
+    pub fn cursor_map(
+        &mut self,
+        request: TextRunRequest<'_>,
+        revision: u64,
+        selection: Option<Range<usize>>,
+    ) -> Result<TextCursorMap, String> {
+        let layout = self.create_layout(request)?;
+        layout.cursor_map(request.content, revision, selection)
     }
 
     fn create_layout(&self, request: TextRunRequest<'_>) -> Result<LayoutOwner, String> {
@@ -288,6 +354,129 @@ struct LayoutOwner {
 }
 
 impl LayoutOwner {
+    fn cursor_map(
+        &self,
+        text: &str,
+        revision: u64,
+        selection: Option<Range<usize>>,
+    ) -> Result<TextCursorMap, String> {
+        let mut byte_offsets: Vec<usize> = text.char_indices().map(|(index, _)| index).collect();
+        byte_offsets.push(text.len());
+        let mut attr_count = 0;
+        // SAFETY: `raw` is live; Pango retains ownership of the readonly attributes.
+        let attrs = unsafe { pango_layout_get_log_attrs_readonly(self.raw, &mut attr_count) };
+        let attr_count =
+            usize::try_from(attr_count).map_err(|_| "Pango returned invalid log attributes")?;
+        if attrs.is_null() || attr_count < byte_offsets.len() {
+            return Err("Pango returned incomplete log attributes".into());
+        }
+        // SAFETY: Pango reports `attr_count` live entries for this unchanged layout.
+        let attrs = unsafe { std::slice::from_raw_parts(attrs, attr_count) };
+        let mut stops = Vec::with_capacity(byte_offsets.len());
+        let mut words = Vec::with_capacity(byte_offsets.len());
+        for (character, &byte) in byte_offsets.iter().enumerate() {
+            let attr = &attrs[character];
+            if character == 0 || byte == text.len() || attr.cursor_position() {
+                let x = self.strong_cursor_x(byte)?;
+                let (visual_left, visual_right) = self.visual_moves(text, byte)?;
+                stops.push(CursorStop {
+                    byte,
+                    strong_x: x,
+                    visual_left,
+                    visual_right,
+                });
+            }
+            if character == 0 || byte == text.len() || attr.word_boundary() {
+                words.push(byte);
+            }
+        }
+        stops.sort_by_key(|stop| stop.byte);
+        stops.dedup_by_key(|stop| stop.byte);
+        words.sort_unstable();
+        words.dedup();
+        let selection_intervals = selection
+            .as_ref()
+            .map(|range| self.selection_intervals(range.clone()))
+            .transpose()?
+            .unwrap_or_default();
+        Ok(TextCursorMap::from_shaped(
+            revision,
+            text.len(),
+            stops,
+            words,
+            selection,
+            selection_intervals,
+        ))
+    }
+
+    fn strong_cursor_x(&self, byte: usize) -> Result<f32, String> {
+        let mut strong = PangoRectangle {
+            x: 0,
+            y: 0,
+            width: 0,
+            height: 0,
+        };
+        let index = c_int::try_from(byte).map_err(|_| "text index exceeds Pango limits")?;
+        // SAFETY: `raw` is live and `strong` is writable.
+        unsafe { pango_layout_get_cursor_pos(self.raw, index, &mut strong, std::ptr::null_mut()) };
+        Ok(strong.x as f32 / PANGO_SCALE as f32)
+    }
+
+    fn visual_moves(&self, text: &str, byte: usize) -> Result<(usize, usize), String> {
+        let index = c_int::try_from(byte).map_err(|_| "text index exceeds Pango limits")?;
+        let move_one = |direction| {
+            let mut next = index;
+            let mut trailing = 0;
+            // SAFETY: `raw` is live and both output pointers are writable.
+            unsafe {
+                pango_layout_move_cursor_visually(
+                    self.raw,
+                    1,
+                    index,
+                    0,
+                    direction,
+                    &mut next,
+                    &mut trailing,
+                )
+            };
+            normalize_pango_index(text, next, trailing).unwrap_or(byte)
+        };
+        Ok((move_one(-1), move_one(1)))
+    }
+
+    fn selection_intervals(&self, selection: Range<usize>) -> Result<Vec<Range<f32>>, String> {
+        // SAFETY: `raw` is a live layout whose first line remains valid for this query.
+        let line = unsafe { pango_layout_get_line_readonly(self.raw, 0) };
+        if line.is_null() {
+            return Ok(Vec::new());
+        }
+        let start =
+            c_int::try_from(selection.start).map_err(|_| "selection exceeds Pango limits")?;
+        let end = c_int::try_from(selection.end).map_err(|_| "selection exceeds Pango limits")?;
+        let mut ranges = std::ptr::null_mut();
+        let mut count = 0;
+        // SAFETY: The line belongs to this unchanged layout and Pango allocates `ranges` for g_free.
+        unsafe { pango_layout_line_get_x_ranges(line, start, end, &mut ranges, &mut count) };
+        let count =
+            usize::try_from(count).map_err(|_| "Pango returned invalid selection ranges")?;
+        if ranges.is_null() || count == 0 {
+            return Ok(Vec::new());
+        }
+        // SAFETY: Pango returned `count * 2` integer endpoints in its allocated result.
+        let endpoints = unsafe { std::slice::from_raw_parts(ranges, count.saturating_mul(2)) };
+        let result = endpoints
+            .chunks_exact(2)
+            .map(|pair| {
+                let start = pair[0] as f32 / PANGO_SCALE as f32;
+                let end = pair[1] as f32 / PANGO_SCALE as f32;
+                start.min(end)..start.max(end)
+            })
+            .collect();
+        // SAFETY: `ranges` was allocated by Pango/GLib for this call.
+        unsafe { g_free(ranges.cast()) };
+        Ok(result)
+    }
+
     fn pixel_extents(&self) -> (PangoRectangle, PangoRectangle) {
         let mut ink = PangoRectangle {
             x: 0,
@@ -313,6 +502,25 @@ impl LayoutOwner {
             .checked_div(PANGO_SCALE)
             .ok_or("Pango returned an invalid baseline".to_string())
     }
+}
+
+fn normalize_pango_index(text: &str, index: c_int, trailing: c_int) -> Option<usize> {
+    let index = usize::try_from(index).ok()?;
+    if index > text.len() || !text.is_char_boundary(index) {
+        return None;
+    }
+    let mut byte = index;
+    for _ in 0..trailing.max(0) {
+        byte = next_char_boundary(text, byte)?;
+    }
+    Some(byte)
+}
+
+fn next_char_boundary(text: &str, byte: usize) -> Option<usize> {
+    text.get(byte..)?
+        .chars()
+        .next()
+        .map(|character| byte + character.len_utf8())
 }
 
 impl Drop for LayoutOwner {
