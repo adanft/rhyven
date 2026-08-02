@@ -8,7 +8,11 @@ const SCREENSHOT_IMAGE: &str = "/home/dioby/Wallpapers/570424.png";
 
 pub(crate) fn scene(model: ScreenshotModel, width: i32, height: i32) -> OverlayScene {
     let layout = Layout::centered(width, height);
-    let mut panel = RoundedRect::new(layout.modal, CornerRadii::all(18.0), theme::PANEL);
+    let mut panel = RoundedRect::new(
+        layout.modal,
+        CornerRadii::all(theme::PANEL_RADIUS),
+        theme::PANEL,
+    );
     panel.border = Some(Border {
         width: 2.0,
         color: theme::BORDER,
@@ -80,10 +84,10 @@ pub(crate) fn scene(model: ScreenshotModel, width: i32, height: i32) -> OverlayS
     OverlayScene {
         shapes,
         text,
-        images: vec![OverlayImage {
-            source: PathBuf::from(SCREENSHOT_IMAGE),
-            bounds: layout.image,
-        }],
+        images: vec![
+            OverlayImage::new(PathBuf::from(SCREENSHOT_IMAGE), layout.image)
+                .with_corner_radius(theme::PANEL_RADIUS),
+        ],
         ..OverlayScene::default()
     }
 }
@@ -93,7 +97,7 @@ mod tests {
     use super::{SCREENSHOT_IMAGE, scene};
     use crate::{
         features::{launcher::PANEL_BORDER, screenshot::model::ScreenshotModel},
-        shared::ui::Border,
+        shared::ui::{Border, CornerRadii},
     };
     use std::path::PathBuf;
 
@@ -125,5 +129,10 @@ mod tests {
         }
         assert_eq!(scene.images.len(), 1);
         assert_eq!(scene.images[0].source, PathBuf::from(SCREENSHOT_IMAGE));
+        assert_eq!(
+            scene.shapes[0].radii,
+            CornerRadii::all(super::theme::PANEL_RADIUS)
+        );
+        assert_eq!(scene.images[0].corner_radius, super::theme::PANEL_RADIUS);
     }
 }

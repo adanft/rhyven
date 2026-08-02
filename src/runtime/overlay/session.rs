@@ -1,7 +1,9 @@
 use super::input::SessionInput;
 use super::pacing::RenderPacing;
 use super::pump::{PumpSource, SessionPump};
-use super::scene::{OverlayIconGlyph, OverlayScene, OverlayText, TextCursorMapRequest};
+use super::scene::{
+    OverlayIconGlyph, OverlayImage, OverlayScene, OverlayText, TextCursorMapRequest,
+};
 use crate::platform::clipboard::{ClipboardRead, ClipboardWrite, ReadProgress};
 use crate::platform::icon::{IconPixels, check_theme_changed};
 use crate::platform::icon_worker::{
@@ -662,20 +664,7 @@ impl<F: OverlayFeature> OverlaySession<F> {
                 fallback: *fallback,
             })
             .collect();
-        let image_bounds: Vec<_> = scene
-            .images
-            .iter()
-            .map(|image| scale_rect(image.bounds, scale))
-            .collect();
-        let images: Vec<_> = scene
-            .images
-            .iter()
-            .zip(image_bounds.iter())
-            .map(|(image, bounds)| RenderImage {
-                source: &image.source,
-                bounds: *bounds,
-            })
-            .collect();
+        let images = physical_images(&scene.images, scale);
         let editor_clip = scene.editor_clip.map(|clip| scale_rect(clip, scale));
         let underlays: Vec<_> = scene
             .underlays
@@ -1088,6 +1077,17 @@ fn physical_icon_glyphs(entries: &[OverlayIconGlyph], scale: f32) -> Vec<IconGly
                 scale_rect(entry.visual_bounds, scale),
                 style,
             )
+        })
+        .collect()
+}
+
+fn physical_images(entries: &[OverlayImage], scale: f32) -> Vec<RenderImage<'_>> {
+    entries
+        .iter()
+        .map(|image| RenderImage {
+            source: &image.source,
+            bounds: scale_rect(image.bounds, scale),
+            corner_radius: image.corner_radius * scale,
         })
         .collect()
 }
@@ -1854,8 +1854,12 @@ unsafe extern "C" fn data_source_cancelled<F: OverlayFeature>(
 mod tests {
     use super::{
         OverlayEffect, OverlayFeature, OverlayScene, OverlaySession, continuous_scroll_rows,
+        physical_images,
     };
-    use crate::runtime::overlay::SessionInputEvent;
+    use crate::{
+        runtime::overlay::{OverlayImage, SessionInputEvent},
+        shared::ui::Rect,
+    };
 
     #[derive(Default)]
     struct Feature {
@@ -1895,5 +1899,17 @@ mod tests {
         assert_eq!(continuous_scroll_rows(128), 1);
         assert_eq!(continuous_scroll_rows(-128), -1);
         assert_eq!(continuous_scroll_rows(512), 2);
+    }
+
+    #[test]
+    fn physical_images_scale_the_propagated_corner_radius() {
+        let source = [
+            OverlayImage::new("preview.png", Rect::new(1.0, 2.0, 30.0, 40.0))
+                .with_corner_radius(6.0),
+        ];
+        let images = physical_images(&source, 2.0);
+
+        assert_eq!(images[0].bounds, Rect::new(2.0, 4.0, 60.0, 80.0));
+        assert_eq!(images[0].corner_radius, 12.0);
     }
 }

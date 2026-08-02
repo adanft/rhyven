@@ -243,6 +243,8 @@ pub struct RenderIcon<'a> {
 pub struct RenderImage<'a> {
     pub source: &'a Path,
     pub bounds: Rect,
+    /// Physical radius used by the image shader's antialiased clip.
+    pub corner_radius: f32,
 }
 
 pub struct Renderer {
@@ -990,9 +992,16 @@ impl Renderer {
         let position = unsafe { glGetAttribLocation(program, c"a_position".as_ptr()) };
         let texcoord = unsafe { glGetAttribLocation(program, c"a_texcoord".as_ptr()) };
         let surface_size = unsafe { glGetUniformLocation(program, c"u_surface_size".as_ptr()) };
-        let icon_bounds = unsafe { glGetUniformLocation(program, c"u_icon_bounds".as_ptr()) };
+        let image_bounds = unsafe { glGetUniformLocation(program, c"u_image_bounds".as_ptr()) };
+        let corner_radius = unsafe { glGetUniformLocation(program, c"u_corner_radius".as_ptr()) };
         let sampler = unsafe { glGetUniformLocation(program, c"u_image".as_ptr()) };
-        if position < 0 || texcoord < 0 || surface_size < 0 || icon_bounds < 0 || sampler < 0 {
+        if position < 0
+            || texcoord < 0
+            || surface_size < 0
+            || image_bounds < 0
+            || corner_radius < 0
+            || sampler < 0
+        {
             return Err(
                 "image draw failure: shader is missing an expected attribute or uniform".into(),
             );
@@ -1030,7 +1039,14 @@ impl Renderer {
         unsafe {
             clear_gl_errors();
             glUniform2f(surface_size, surface_width as f32, surface_height as f32);
-            glUniform4f(icon_bounds, bounds.x, bounds.y, bounds.width, bounds.height);
+            glUniform4f(
+                image_bounds,
+                bounds.x,
+                bounds.y,
+                bounds.width,
+                bounds.height,
+            );
+            glUniform1f(corner_radius, image.corner_radius);
             glUniform1i(sampler, 0);
             glActiveTexture(GL_TEXTURE0);
             glBindTexture(GL_TEXTURE_2D, texture.texture);
@@ -1205,19 +1221,20 @@ unsafe fn create_image_program() -> Result<u32, String> {
     const VERTEX: &[u8] = br#"attribute vec2 a_position;
 attribute vec2 a_texcoord;
 uniform vec2 u_surface_size;
-uniform vec4 u_icon_bounds;
+    uniform vec4 u_image_bounds;
 varying vec2 v_texcoord;
 varying vec2 v_local;
 
 void main() {
     v_texcoord = a_texcoord;
-    v_local = a_position - u_icon_bounds.xy;
+    v_local = a_position - u_image_bounds.xy;
     vec2 ndc = (a_position / u_surface_size) * 2.0 - 1.0;
     gl_Position = vec4(ndc.x, -ndc.y, 0.0, 1.0);
 }"#;
     const FRAGMENT: &[u8] = br#"precision mediump float;
 uniform sampler2D u_image;
-uniform vec4 u_icon_bounds;
+    uniform vec4 u_image_bounds;
+    uniform float u_corner_radius;
 varying vec2 v_texcoord;
 varying vec2 v_local;
 
@@ -1228,8 +1245,9 @@ float rounded_rect_distance(vec2 centered, vec2 half_size) {
 
 void main() {
     vec4 sample = texture2D(u_image, v_texcoord);
-    vec2 size = u_icon_bounds.zw;
-    float outer_distance = rounded_rect_distance(v_local - size * 0.5, size * 0.5);
+    vec2 size = u_image_bounds.zw;
+    float radius = min(max(u_corner_radius, 0.0), min(size.x, size.y) * 0.5);
+    float outer_distance = rounded_rect_distance(v_local - size * 0.5, size * 0.5 - vec2(radius)) - radius;
     float coverage = 1.0 - smoothstep(-0.85, 0.85, outer_distance);
     if (coverage <= 0.0) {
         discard;

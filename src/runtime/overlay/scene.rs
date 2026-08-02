@@ -88,6 +88,29 @@ pub(crate) struct OverlayIcon {
 pub(crate) struct OverlayImage {
     pub(crate) source: PathBuf,
     pub(crate) bounds: Rect,
+    pub(crate) corner_radius: f32,
+}
+
+impl OverlayImage {
+    /// Creates a square-cornered image request.
+    pub(crate) fn new(source: impl Into<PathBuf>, bounds: Rect) -> Self {
+        Self {
+            source: source.into(),
+            bounds,
+            corner_radius: 0.0,
+        }
+    }
+
+    /// Sets a logical corner radius for the renderer to scale with the image bounds.
+    #[must_use]
+    pub(crate) fn with_corner_radius(mut self, corner_radius: f32) -> Self {
+        self.corner_radius = if corner_radius.is_finite() {
+            corner_radius.max(0.0)
+        } else {
+            0.0
+        };
+        self
+    }
 }
 
 /// Ordered value-only layers passed from a feature to its overlay session.
@@ -146,5 +169,14 @@ mod tests {
         assert_eq!(scene.icon_requests[0].width, 32.0);
         assert_eq!(scene.editor_clip.unwrap().width, 30.0);
         assert_eq!(scene.clipped_text[0].content, "query");
+    }
+
+    #[test]
+    fn image_defaults_to_square_corners_and_accepts_a_radius() {
+        let image = OverlayImage::new("preview.png", Rect::new(1.0, 2.0, 3.0, 4.0));
+        assert_eq!(image.corner_radius, 0.0);
+
+        let rounded = image.with_corner_radius(12.0);
+        assert_eq!(rounded.corner_radius, 12.0);
     }
 }
