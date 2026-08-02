@@ -37,16 +37,6 @@ pub(crate) fn scene(model: ScreenshotModel, width: i32, height: i32) -> OverlayS
     };
     let mut text = vec![
         OverlayText::new(
-            "Screenshot options",
-            (layout.modal.x + 24.0, layout.modal.y + 42.0),
-            style(22.0, theme::TEXT),
-        ),
-        OverlayText::new(
-            "Choose local intent only. No capture will start.",
-            (layout.modal.x + 24.0, layout.modal.y + 70.0),
-            style(15.0, theme::MUTED),
-        ),
-        OverlayText::new(
             "Include cursor",
             (layout.cursor.x + 14.0, layout.cursor.y + 30.0),
             style(16.0, theme::TEXT),
@@ -94,22 +84,36 @@ pub(crate) fn scene(model: ScreenshotModel, width: i32, height: i32) -> OverlayS
 #[cfg(test)]
 mod tests {
     use super::scene;
-    use crate::features::screenshot::model::ScreenshotModel;
+    use crate::{
+        features::{launcher::PANEL_BORDER, screenshot::model::ScreenshotModel},
+        shared::ui::Border,
+    };
 
     #[test]
-    fn scene_describes_local_intent_without_an_action_control() {
+    fn scene_uses_launcher_border_without_header_copy() {
         let scene = scene(ScreenshotModel::default(), 1920, 1080);
-        assert!(
-            scene
-                .text
-                .iter()
-                .any(|text| text.content.contains("No capture"))
-        );
-        assert!(
-            !scene
-                .text
-                .iter()
-                .any(|text| text.content.contains("Capture"))
-        );
+        assert!(scene.shapes.first().is_some_and(|shape| shape.border
+            == Some(Border {
+                width: 2.0,
+                color: PANEL_BORDER,
+            })));
+        assert!(!scene.text.iter().any(|text| matches!(
+            text.content.as_str(),
+            "Screenshot options" | "Choose local intent only. No capture will start."
+        )));
+        for label in [
+            "All",
+            "Monitor",
+            "Window",
+            "Area",
+            "Include cursor",
+            "On",
+            "Delay",
+            "0 s",
+            "-",
+            "+",
+        ] {
+            assert!(scene.text.iter().any(|text| text.content == label));
+        }
     }
 }
