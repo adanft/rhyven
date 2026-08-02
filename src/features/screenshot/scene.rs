@@ -36,55 +36,59 @@ pub(crate) fn scene(model: ScreenshotModel, width: i32, height: i32) -> OverlayS
         Target::Area => "Area",
     };
     let mut text = vec![
-        OverlayText {
-            content: "Screenshot options".into(),
-            baseline: (layout.modal.x + 24.0, layout.modal.y + 42.0),
-            style: style(22.0, theme::TEXT),
-        },
-        OverlayText {
-            content: "Choose local intent only. No capture will start.".into(),
-            baseline: (layout.modal.x + 24.0, layout.modal.y + 70.0),
-            style: style(15.0, theme::MUTED),
-        },
-        OverlayText {
-            content: "Include cursor".into(),
-            baseline: (layout.cursor.x + 14.0, layout.cursor.y + 30.0),
-            style: style(16.0, theme::TEXT),
-        },
-        OverlayText {
-            content: if model.include_cursor { "On" } else { "Off" }.into(),
-            baseline: (layout.cursor.x + 172.0, layout.cursor.y + 30.0),
-            style: style(16.0, theme::BORDER),
-        },
-        OverlayText {
-            content: "Delay".into(),
-            baseline: (layout.modal.x + 24.0, layout.decrement.y + 30.0),
-            style: style(16.0, theme::TEXT),
-        },
-        OverlayText {
-            content: "-".into(),
-            baseline: (layout.decrement.x + 20.0, layout.decrement.y + 30.0),
-            style: style(20.0, theme::TEXT),
-        },
-        OverlayText {
-            content: format!("{} s", model.delay_seconds),
-            baseline: (layout.decrement.x + 70.0, layout.decrement.y + 30.0),
-            style: style(16.0, theme::TEXT),
-        },
-        OverlayText {
-            content: "+".into(),
-            baseline: (layout.increment.x + 19.0, layout.increment.y + 30.0),
-            style: style(20.0, theme::TEXT),
-        },
+        OverlayText::new(
+            "Screenshot options",
+            (layout.modal.x + 24.0, layout.modal.y + 42.0),
+            style(22.0, theme::TEXT),
+        ),
+        OverlayText::new(
+            "Choose local intent only. No capture will start.",
+            (layout.modal.x + 24.0, layout.modal.y + 70.0),
+            style(15.0, theme::MUTED),
+        ),
+        OverlayText::new(
+            "Include cursor",
+            (layout.cursor.x + 14.0, layout.cursor.y + 30.0),
+            style(16.0, theme::TEXT),
+        ),
+        OverlayText::new(
+            if model.include_cursor { "On" } else { "Off" },
+            (layout.cursor.x + 172.0, layout.cursor.y + 30.0),
+            style(16.0, theme::BORDER),
+        ),
+        OverlayText::new(
+            "Delay",
+            (layout.modal.x + 24.0, layout.decrement.y + 30.0),
+            style(16.0, theme::TEXT),
+        ),
+        OverlayText::new(
+            "-",
+            (layout.decrement.x + 20.0, layout.decrement.y + 30.0),
+            style(20.0, theme::TEXT),
+        ),
+        OverlayText::new(
+            format!("{} s", model.delay_seconds),
+            (layout.decrement.x + 70.0, layout.decrement.y + 30.0),
+            style(16.0, theme::TEXT),
+        ),
+        OverlayText::new(
+            "+",
+            (layout.increment.x + 19.0, layout.increment.y + 30.0),
+            style(20.0, theme::TEXT),
+        ),
     ];
     for (target, bounds) in layout.targets {
-        text.push(OverlayText {
-            content: target_label(target).into(),
-            baseline: (bounds.x + 12.0, bounds.y + 31.0),
-            style: style(15.0, theme::TEXT),
-        });
+        text.push(OverlayText::new(
+            target_label(target),
+            (bounds.x + 12.0, bounds.y + 31.0),
+            style(15.0, theme::TEXT),
+        ));
     }
-    OverlayScene { shapes, text }
+    OverlayScene {
+        shapes,
+        text,
+        ..OverlayScene::default()
+    }
 }
 
 #[cfg(test)]

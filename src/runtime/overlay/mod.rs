@@ -3,11 +3,11 @@
 mod input;
 mod pacing;
 mod pump;
+mod scene;
 mod session;
 
 pub(crate) use input::{SessionInput, SessionInputEvent};
 pub(crate) use pacing::RenderPacing;
 pub(crate) use pump::{PumpSource, SessionPump};
-pub(crate) use session::{
-    OverlayEffect, OverlayFeature, OverlayScene, OverlaySession, OverlayText,
-};
+pub(crate) use scene::{BitmapIconSlot, OverlayIconGlyph, OverlayScene, OverlayText};
+pub(crate) use session::{OverlayEffect, OverlayFeature, OverlaySession};

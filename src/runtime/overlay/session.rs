@@ -1,8 +1,12 @@
+use crate::platform::icon_worker::IconBitmapKey;
 use crate::platform::wayland::*;
-use crate::render::{RenderScene, Renderer};
-use crate::runtime::overlay::{RenderPacing, SessionInput, SessionInputEvent, SessionPump};
+use crate::render::{RenderIcon, RenderScene, Renderer};
+use crate::runtime::overlay::{
+    OverlayIconGlyph, OverlayScene, OverlayText, RenderPacing, SessionInput, SessionInputEvent,
+    SessionPump,
+};
 use crate::runtime::surface_scale::{SurfaceScale, select_surface_scale};
-use crate::shared::ui::{RoundedRect, Text, TextStyle};
+use crate::shared::ui::{IconGlyph, Rect, Text, TextConstraint};
 use std::ffi::{CStr, c_char, c_void};
 use std::ptr;
 
@@ -18,21 +22,6 @@ pub(crate) enum OverlayEffect {
     None,
     Redraw,
     Dismiss,
-}
-
-/// Renderer-independent text owned by a feature scene.
-#[derive(Debug, Clone)]
-pub(crate) struct OverlayText {
-    pub(crate) content: String,
-    pub(crate) baseline: (f32, f32),
-    pub(crate) style: TextStyle,
-}
-
-/// Value-only scene passed from a feature to the session-owned renderer boundary.
-#[derive(Debug, Default)]
-pub(crate) struct OverlayScene {
-    pub(crate) shapes: Vec<RoundedRect>,
-    pub(crate) text: Vec<OverlayText>,
 }
 
 /// Narrow feature contract. It deliberately exposes no Wayland, EGL, file descriptor, or renderer handle.
@@ -363,18 +352,53 @@ impl<F: OverlayFeature> OverlaySession<F> {
             .iter()
             .map(|shape| shape.scaled(scale))
             .collect();
-        let text: Vec<_> = scene
-            .text
+        let text = physical_text(&scene.text, scale);
+        let icon_glyphs = physical_icon_glyphs(&scene.icon_glyphs, scale);
+        let icon_keys: Vec<_> = scene
+            .icons
             .iter()
-            .map(|entry| {
-                let mut style = entry.style;
-                style.size *= scale;
-                Text::new(
-                    &entry.content,
-                    (entry.baseline.0 * scale, entry.baseline.1 * scale),
-                    style,
-                )
+            .map(|icon| {
+                icon.bitmap.as_ref().map(|bitmap| IconBitmapKey {
+                    desktop_entry: bitmap.desktop_entry.clone(),
+                    icon_name: bitmap.icon_name.clone(),
+                    width: icon_dimension(icon.bounds.width * scale),
+                    height: icon_dimension(icon.bounds.height * scale),
+                })
             })
+            .collect();
+        let icon_bounds: Vec<_> = scene
+            .icons
+            .iter()
+            .map(|icon| scale_rect(icon.bounds, scale))
+            .collect();
+        let icon_fallbacks: Vec<_> = scene
+            .icons
+            .iter()
+            .map(|icon| icon.fallback.clone())
+            .collect();
+        let icon_fallbacks = physical_icon_glyphs(&icon_fallbacks, scale);
+        let icons: Vec<_> = icon_keys
+            .iter()
+            .zip(icon_bounds.iter())
+            .zip(icon_fallbacks.iter())
+            .map(|((bitmap, bounds), fallback)| RenderIcon {
+                bitmap: bitmap.as_ref(),
+                pixels: None,
+                bounds: *bounds,
+                fallback: *fallback,
+            })
+            .collect();
+        let editor_clip = scene.editor_clip.map(|clip| scale_rect(clip, scale));
+        let underlays: Vec<_> = scene
+            .underlays
+            .iter()
+            .map(|shape| shape.scaled(scale))
+            .collect();
+        let clipped_text = physical_text(&scene.clipped_text, scale);
+        let overlays: Vec<_> = scene
+            .overlays
+            .iter()
+            .map(|shape| shape.scaled(scale))
             .collect();
         let renderer = self
             .renderer
@@ -389,12 +413,12 @@ impl<F: OverlayFeature> OverlaySession<F> {
                 RenderScene {
                     shapes: &shapes,
                     text: &text,
-                    icon_glyphs: &[],
-                    icons: &[],
-                    editor_clip: None,
-                    underlays: &[],
-                    clipped_text: &[],
-                    overlays: &[],
+                    icon_glyphs: &icon_glyphs,
+                    icons: &icons,
+                    editor_clip,
+                    underlays: &underlays,
+                    clipped_text: &clipped_text,
+                    overlays: &overlays,
                 },
             )
         }
@@ -478,6 +502,54 @@ impl<F: OverlayFeature> OverlaySession<F> {
         self.layer = ptr::null_mut();
         self.surface = ptr::null_mut();
     }
+}
+
+fn physical_text(entries: &[OverlayText], scale: f32) -> Vec<Text<'_>> {
+    entries
+        .iter()
+        .map(|entry| {
+            let mut style = entry.style;
+            style.size *= scale;
+            let constraint = entry.constraint.map(|constraint| TextConstraint {
+                maximum_width: constraint.maximum_width * scale,
+                ..constraint
+            });
+            Text {
+                content: &entry.content,
+                baseline: (entry.baseline.0 * scale, entry.baseline.1 * scale),
+                style,
+                constraint,
+            }
+        })
+        .collect()
+}
+
+fn physical_icon_glyphs(entries: &[OverlayIconGlyph], scale: f32) -> Vec<IconGlyph<'_>> {
+    entries
+        .iter()
+        .map(|entry| {
+            let mut style = entry.style;
+            style.size *= scale;
+            IconGlyph::new(
+                &entry.content,
+                scale_rect(entry.visual_bounds, scale),
+                style,
+            )
+        })
+        .collect()
+}
+
+fn scale_rect(rect: Rect, scale: f32) -> Rect {
+    Rect::new(
+        rect.x * scale,
+        rect.y * scale,
+        rect.width * scale,
+        rect.height * scale,
+    )
+}
+
+fn icon_dimension(value: f32) -> u32 {
+    value.ceil().max(1.0) as u32
 }
 
 impl<F> Drop for OverlaySession<F> {

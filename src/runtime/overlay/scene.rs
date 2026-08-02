@@ -1,0 +1,95 @@
+//! Value-only overlay layers in logical coordinates.
+
+use crate::shared::ui::{Rect, RoundedRect, TextConstraint, TextStyle};
+
+/// Renderer-independent text owned by an overlay feature scene.
+#[derive(Debug, Clone)]
+pub(crate) struct OverlayText {
+    pub(crate) content: String,
+    pub(crate) baseline: (f32, f32),
+    pub(crate) style: TextStyle,
+    pub(crate) constraint: Option<TextConstraint>,
+}
+
+impl OverlayText {
+    pub(crate) fn new(content: impl Into<String>, baseline: (f32, f32), style: TextStyle) -> Self {
+        Self {
+            content: content.into(),
+            baseline,
+            style,
+            constraint: None,
+        }
+    }
+}
+
+/// A glyph composed inside a logical visual box.
+#[derive(Debug, Clone)]
+pub(crate) struct OverlayIconGlyph {
+    pub(crate) content: String,
+    pub(crate) visual_bounds: Rect,
+    pub(crate) style: TextStyle,
+}
+
+/// Identifies a bitmap icon without transferring renderer or worker ownership.
+#[derive(Debug, Clone, PartialEq, Eq, Hash)]
+pub(crate) struct BitmapIconSlot {
+    pub(crate) desktop_entry: String,
+    pub(crate) icon_name: String,
+}
+
+/// A bitmap icon slot with a glyph fallback while pixels are unavailable.
+#[derive(Debug, Clone)]
+pub(crate) struct OverlayIcon {
+    pub(crate) bitmap: Option<BitmapIconSlot>,
+    pub(crate) bounds: Rect,
+    pub(crate) fallback: OverlayIconGlyph,
+}
+
+/// Ordered value-only layers passed from a feature to its overlay session.
+#[derive(Debug, Default)]
+pub(crate) struct OverlayScene {
+    pub(crate) shapes: Vec<RoundedRect>,
+    pub(crate) text: Vec<OverlayText>,
+    pub(crate) icon_glyphs: Vec<OverlayIconGlyph>,
+    pub(crate) icons: Vec<OverlayIcon>,
+    pub(crate) editor_clip: Option<Rect>,
+    pub(crate) underlays: Vec<RoundedRect>,
+    pub(crate) clipped_text: Vec<OverlayText>,
+    pub(crate) overlays: Vec<RoundedRect>,
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::shared::ui::{Color, FontStack};
+
+    #[test]
+    fn scene_preserves_the_editor_layer_order_and_bitmap_fallback() {
+        let style = TextStyle::new(FontStack::UI, 16.0, Color::TRANSPARENT);
+        let fallback = OverlayIconGlyph {
+            content: "?".into(),
+            visual_bounds: Rect::new(1.0, 2.0, 3.0, 4.0),
+            style,
+        };
+        let scene = OverlayScene {
+            icons: vec![OverlayIcon {
+                bitmap: Some(BitmapIconSlot {
+                    desktop_entry: "org.example.App.desktop".into(),
+                    icon_name: "example".into(),
+                }),
+                bounds: fallback.visual_bounds,
+                fallback: fallback.clone(),
+            }],
+            editor_clip: Some(Rect::new(10.0, 20.0, 30.0, 40.0)),
+            underlays: vec![],
+            clipped_text: vec![OverlayText::new("query", (12.0, 28.0), style)],
+            overlays: vec![],
+            ..OverlayScene::default()
+        };
+
+        assert_eq!(scene.icons[0].fallback.content, "?");
+        assert_eq!(scene.icons[0].bitmap.as_ref().unwrap().icon_name, "example");
+        assert_eq!(scene.editor_clip.unwrap().width, 30.0);
+        assert_eq!(scene.clipped_text[0].content, "query");
+    }
+}

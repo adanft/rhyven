@@ -10,18 +10,15 @@ use super::*;
 use crate::features::launcher::ui::theme;
 use crate::platform::apps::AppEntry;
 use crate::render::Renderer;
+use crate::runtime::overlay::BitmapIconSlot;
 use crate::shared::ui::{
     Color, CornerRadii, FontStack, IconGlyph, InputViewport, LineMetrics, Rect, RoundedRect, Text,
     TextAlignment, TextConstraint, TextCursorMap, TextOverflow, TextStyle,
 };
 use std::ops::Range;
 
-/// A launcher-owned icon lookup request without worker or renderer ownership.
-#[derive(Debug, Clone, PartialEq, Eq, Hash)]
-pub(super) struct IconRequestIntent {
-    desktop_entry: String,
-    icon_name: String,
-}
+/// A launcher-owned bitmap-icon request without worker or renderer ownership.
+pub(super) type IconRequestIntent = BitmapIconSlot;
 
 #[derive(Debug, Clone)]
 pub(super) struct LauncherCard {
@@ -46,6 +43,15 @@ pub(super) struct LauncherRenderPlan {
     pub(super) cursor: usize,
     pub(super) selection: Option<Range<usize>>,
     pub(super) query_revision: u64,
+}
+
+impl LauncherRenderPlan {
+    /// Returns the stable background-to-card layer before text and icons.
+    fn shape_layer(&self) -> Vec<RoundedRect> {
+        let mut shapes = vec![self.panel, self.search_input.rounded_rect()];
+        shapes.extend(self.cards.iter().map(|card| card.tile));
+        shapes
+    }
 }
 
 fn physical_icon_dimension(scale: f32) -> u32 {
@@ -253,8 +259,11 @@ impl App {
         let plan = render_plan(self.launcher.view());
         let scale = self.surface_scale.factor();
         let physical_search_input = plan.search_input.rounded_rect().scaled(scale);
-        let mut physical_shapes = vec![plan.panel.scaled(scale), physical_search_input];
-        physical_shapes.extend(plan.cards.iter().map(|card| card.tile.scaled(scale)));
+        let mut physical_shapes: Vec<_> = plan
+            .shape_layer()
+            .into_iter()
+            .map(|shape| shape.scaled(scale))
+            .collect();
         let physical_icon_size = theme::APP_CARD_ICON_SIZE * scale;
         let icon_dimension = physical_icon_dimension(scale);
         let icon_request_sources: Vec<_> = plan
