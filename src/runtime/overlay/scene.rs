@@ -127,6 +127,7 @@ pub(crate) struct OverlayScene {
     pub(crate) editor_clip: Option<Rect>,
     pub(crate) underlays: Vec<RoundedRect>,
     pub(crate) clipped_text: Vec<OverlayText>,
+    pub(crate) editor_overlays: Vec<RoundedRect>,
     pub(crate) overlays: Vec<RoundedRect>,
     pub(crate) text_cursor_map: Option<TextCursorMapRequest>,
 }

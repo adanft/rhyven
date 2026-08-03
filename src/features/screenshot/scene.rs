@@ -195,7 +195,7 @@ pub(super) fn scene_with_delay_value_metrics(
             style: TextStyle::new(FontStack::SYMBOLS, 20.0, theme::TEXT),
         },
     ]);
-    let (editor_clip, clipped_text, underlays, mut overlays, text_cursor_map) = delay_editor(
+    let (editor_clip, clipped_text, underlays, editor_overlays, text_cursor_map) = delay_editor(
         model,
         delay_input,
         delay_cursor_map,
@@ -203,7 +203,6 @@ pub(super) fn scene_with_delay_value_metrics(
         delay_value_metrics,
         caret_visible,
     );
-    overlays.extend(crop_overlay(layout.crop_frame()));
     OverlayScene {
         shapes,
         images,
@@ -212,7 +211,8 @@ pub(super) fn scene_with_delay_value_metrics(
         editor_clip,
         clipped_text,
         underlays,
-        overlays,
+        editor_overlays,
+        overlays: crop_overlay(layout.crop_frame()),
         text_cursor_map,
         ..OverlayScene::default()
     }
@@ -608,7 +608,14 @@ mod tests {
             scene.clipped_text[0].constraint.as_ref().unwrap().alignment,
             crate::shared::ui::TextAlignment::Center
         );
-        assert_eq!(scene.overlays.len(), 14);
+        assert_eq!(scene.editor_overlays.len(), 1);
+        assert_eq!(scene.overlays.len(), 13);
+        assert!(
+            scene
+                .overlays
+                .iter()
+                .any(|shape| shape.bounds == layout.crop_frame().bounds)
+        );
         assert!(scene.text.iter().all(|text| text.content != "0"));
         assert!(scene.text_cursor_map.is_some());
     }
@@ -673,8 +680,11 @@ mod tests {
             TextAlignment::Center
         );
         assert_eq!(valid.underlays[0].bounds.x, viewport.clip_bounds.x + 7.0);
-        assert_eq!(valid.overlays[0].bounds.x, viewport.clip_bounds.x + 17.0);
-        assert_eq!(invalid.overlays[0].bounds.x, viewport.clip_bounds.x);
+        assert_eq!(
+            valid.editor_overlays[0].bounds.x,
+            viewport.clip_bounds.x + 17.0
+        );
+        assert_eq!(invalid.editor_overlays[0].bounds.x, viewport.clip_bounds.x);
     }
 
     #[test]

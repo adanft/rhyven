@@ -672,6 +672,11 @@ impl<F: OverlayFeature> OverlaySession<F> {
             .map(|shape| shape.scaled(scale))
             .collect();
         let clipped_text = physical_text(&scene.clipped_text, scale);
+        let editor_overlays: Vec<_> = scene
+            .editor_overlays
+            .iter()
+            .map(|shape| shape.scaled(scale))
+            .collect();
         let overlays: Vec<_> = scene
             .overlays
             .iter()
@@ -696,6 +701,7 @@ impl<F: OverlayFeature> OverlaySession<F> {
                     editor_clip,
                     underlays: &underlays,
                     clipped_text: &clipped_text,
+                    editor_overlays: &editor_overlays,
                     overlays: &overlays,
                 },
             )

@@ -276,6 +276,8 @@ pub struct RenderScene<'a> {
     pub editor_clip: Option<Rect>,
     pub underlays: &'a [RoundedRect],
     pub clipped_text: &'a [Text<'a>],
+    /// Editor affordances drawn within `editor_clip`.
+    pub editor_overlays: &'a [RoundedRect],
     pub overlays: &'a [RoundedRect],
 }
 
@@ -444,11 +446,14 @@ impl Renderer {
             for text_run in scene.clipped_text {
                 self.draw_text(width, height, *text_run)?;
             }
-            for overlay in scene.overlays {
+            for overlay in scene.editor_overlays {
                 self.draw_rounded_rect(width, height, *overlay)?;
             }
             if scene.editor_clip.is_some() {
                 glDisable(GL_SCISSOR_TEST);
+            }
+            for overlay in scene.overlays {
+                self.draw_rounded_rect(width, height, *overlay)?;
             }
             if eglSwapBuffers(self.display, self.surface) == 0 {
                 return Err("eglSwapBuffers failed".into());

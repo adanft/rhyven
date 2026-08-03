@@ -96,7 +96,7 @@ pub(super) fn scene(view: LauncherView<'_>, caret_visible: bool) -> OverlayScene
         .and_then(|map| map.caret_x(view.query.cursor()))
         .unwrap_or(0.0);
     let caret_width = 1.5;
-    let (editor_clip, clipped_text, underlays, overlays, text_cursor_map) =
+    let (editor_clip, clipped_text, underlays, editor_overlays, text_cursor_map) =
         view.search_viewport().map_or_else(
             || (None, Vec::new(), Vec::new(), Vec::new(), None),
             |viewport| {
@@ -188,7 +188,8 @@ pub(super) fn scene(view: LauncherView<'_>, caret_visible: bool) -> OverlayScene
         editor_clip,
         clipped_text,
         underlays,
-        overlays,
+        editor_overlays,
+        overlays: Vec::new(),
         text_cursor_map,
     }
 }
@@ -277,8 +278,8 @@ mod tests {
         ));
         let scene = scene(feature.view(), true);
         assert_eq!(scene.underlays.len(), 1);
-        assert_eq!(scene.overlays.len(), 1);
-        assert!(scene.overlays[0].bounds.x > scene.editor_clip.unwrap().x);
+        assert_eq!(scene.editor_overlays.len(), 1);
+        assert!(scene.editor_overlays[0].bounds.x > scene.editor_clip.unwrap().x);
         assert!(scene.clipped_text[0].baseline.0 < scene.editor_clip.unwrap().x);
     }
 
@@ -296,6 +297,6 @@ mod tests {
 
         assert_eq!(scene.editor_clip, Some(viewport.clip_bounds));
         assert_eq!(scene.clipped_text[0].baseline.1, viewport.baseline_y);
-        assert_eq!(scene.overlays[0].bounds.y, viewport.line_bounds.y);
+        assert_eq!(scene.editor_overlays[0].bounds.y, viewport.line_bounds.y);
     }
 }
