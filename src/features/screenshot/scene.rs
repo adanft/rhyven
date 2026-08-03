@@ -1,6 +1,11 @@
 use super::model::{DelayAction, ScreenshotFocus, ScreenshotModel, Target};
-use super::ui::{layout::Layout, theme};
-use crate::runtime::overlay::{OverlayIconGlyph, OverlayScene, OverlayText, TextCursorMapRequest};
+use super::ui::{
+    layout::{CropFrame, Layout},
+    theme,
+};
+use crate::runtime::overlay::{
+    OverlayIconGlyph, OverlayImage, OverlayScene, OverlayText, TextCursorMapRequest,
+};
 use crate::shared::ui::{
     Border, Color, CornerRadii, FontStack, InputViewport, LineMetrics, Rect, RoundedRect,
     TextAlignment, TextConstraint, TextCursorMap, TextInput, TextOverflow, TextStyle, ToggleSwitch,
@@ -19,6 +24,8 @@ type DelayEditor = (
     Vec<RoundedRect>,
     Option<TextCursorMapRequest>,
 );
+
+const CROP_SCRIM: Color = Color::rgba(0.0, 0.0, 0.0, 0.56);
 
 #[cfg(test)]
 pub(crate) fn scene(model: ScreenshotModel, width: i32, height: i32) -> OverlayScene {
@@ -52,6 +59,11 @@ pub(super) fn scene_with_delay_value_metrics(
         theme::FIELD,
     );
     let mut shapes = vec![panel, preview];
+    let images = vec![OverlayImage {
+        source: "/home/dioby/Wallpapers/570424.png".into(),
+        bounds: layout.image,
+        corner_radius: theme::PREVIEW_RADIUS,
+    }];
     for card in layout.targets {
         let selected = model.target == card.target;
         let mut choice = RoundedRect::new(
@@ -109,8 +121,8 @@ pub(super) fn scene_with_delay_value_metrics(
     let target_content = |target| match target {
         Target::All => ("󰍺", "All"),
         Target::Monitor => ("󰍹", "Monitor"),
-        Target::Window => ("", "Window"),
-        Target::Area => ("", "Area"),
+        Target::Window => ("󰙀", "Window"),
+        Target::Area => ("󰆞", "Area"),
     };
     let mut text = vec![
         OverlayText::new(
@@ -183,7 +195,7 @@ pub(super) fn scene_with_delay_value_metrics(
             style: TextStyle::new(FontStack::SYMBOLS, 20.0, theme::TEXT),
         },
     ]);
-    let (editor_clip, clipped_text, underlays, overlays, text_cursor_map) = delay_editor(
+    let (editor_clip, clipped_text, underlays, mut overlays, text_cursor_map) = delay_editor(
         model,
         delay_input,
         delay_cursor_map,
@@ -191,8 +203,10 @@ pub(super) fn scene_with_delay_value_metrics(
         delay_value_metrics,
         caret_visible,
     );
+    overlays.extend(crop_overlay(layout.crop_frame()));
     OverlayScene {
         shapes,
+        images,
         text,
         icon_glyphs,
         editor_clip,
@@ -202,6 +216,42 @@ pub(super) fn scene_with_delay_value_metrics(
         text_cursor_map,
         ..OverlayScene::default()
     }
+}
+
+fn crop_overlay(crop: CropFrame) -> Vec<RoundedRect> {
+    let mut shapes = Vec::with_capacity(13);
+    for (index, bounds) in crop.scrims.into_iter().enumerate() {
+        let radii = match index {
+            0 => CornerRadii {
+                top_left: theme::PREVIEW_RADIUS,
+                top_right: theme::PREVIEW_RADIUS,
+                bottom_right: 0.0,
+                bottom_left: 0.0,
+            },
+            2 => CornerRadii {
+                top_left: 0.0,
+                top_right: 0.0,
+                bottom_right: theme::PREVIEW_RADIUS,
+                bottom_left: theme::PREVIEW_RADIUS,
+            },
+            _ => CornerRadii::all(0.0),
+        };
+        shapes.push(RoundedRect::new(bounds, radii, CROP_SCRIM));
+    }
+    let mut selection = RoundedRect::new(crop.bounds, CornerRadii::all(0.0), Color::TRANSPARENT);
+    selection.border = Some(Border {
+        width: 1.0,
+        color: theme::BORDER,
+    });
+    shapes.push(selection);
+    for handle in crop.handles {
+        shapes.push(RoundedRect::new(
+            handle,
+            CornerRadii::all(handle.width * 0.5),
+            theme::FIELD_BORDER_FOCUSED,
+        ));
+    }
+    shapes
 }
 
 fn delay_editor(
@@ -337,9 +387,23 @@ fn delay_hover_circle(delay: Rect, action: DelayAction) -> Rect {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn scene_renders_the_local_preview_image_with_its_own_radius() {
+        let layout = Layout::centered(1280, 720);
+        let scene = scene(ScreenshotModel::default(), 1280, 720);
+
+        assert_eq!(scene.images.len(), 1);
+        assert_eq!(
+            scene.images[0].source,
+            std::path::PathBuf::from("/home/dioby/Wallpapers/570424.png")
+        );
+        assert_eq!(scene.images[0].bounds, layout.image);
+        assert_eq!(scene.images[0].corner_radius, 18.0);
+    }
+
     use super::{FALLBACK_TEXT_METRICS, scene, scene_with_delay_value_metrics};
     use crate::{
-        features::screenshot::model::{ScreenshotFocus, ScreenshotModel},
+        features::screenshot::model::{ScreenshotFocus, ScreenshotModel, Target},
         features::screenshot::ui::layout::Layout,
         runtime::overlay::OverlayScene,
         shared::ui::{
@@ -362,7 +426,7 @@ mod tests {
         for label in ["All", "Monitor", "Window", "Area", "Cursor", "Delay", "0"] {
             assert!(scene.text.iter().any(|text| text.content == label));
         }
-        assert!(scene.images.is_empty());
+        assert_eq!(scene.images.len(), 1);
         assert_eq!(scene.shapes[1].fill, super::theme::FIELD);
         assert_eq!(
             scene.shapes[0].radii,
@@ -373,6 +437,51 @@ mod tests {
             CornerRadii::all(super::theme::PREVIEW_RADIUS)
         );
         assert_ne!(scene.shapes[0].radii, scene.shapes[1].radii);
+    }
+
+    #[test]
+    fn crop_overlay_is_present_for_every_target() {
+        let layout = Layout::centered(1280, 720);
+        let crop = layout.crop_frame();
+        for target in [Target::All, Target::Monitor, Target::Window, Target::Area] {
+            let scene = scene(
+                ScreenshotModel {
+                    target,
+                    ..ScreenshotModel::default()
+                },
+                1280,
+                720,
+            );
+
+            assert_eq!(scene.overlays.len(), 13);
+            assert_eq!(scene.images.len(), 1);
+            assert_eq!(scene.images[0].bounds, layout.image);
+            assert!(
+                crop.scrims
+                    .iter()
+                    .all(|scrim| { scene.overlays.iter().any(|shape| shape.bounds == *scrim) })
+            );
+            assert!(scene.overlays.iter().any(|shape| {
+                shape.bounds == crop.bounds
+                    && shape.border
+                        == Some(Border {
+                            width: 1.0,
+                            color: super::theme::BORDER,
+                        })
+            }));
+            assert!(crop.handles.iter().all(|handle| {
+                scene.overlays.iter().any(|shape| {
+                    shape.bounds == *handle
+                        && shape.fill == super::theme::FIELD_BORDER_FOCUSED
+                        && shape.border.is_none()
+                })
+            }));
+            assert!(scene.shapes.iter().all(|shape| {
+                shape.bounds != crop.bounds
+                    && !crop.scrims.contains(&shape.bounds)
+                    && !crop.handles.contains(&shape.bounds)
+            }));
+        }
     }
 
     #[test]
@@ -499,7 +608,7 @@ mod tests {
             scene.clipped_text[0].constraint.as_ref().unwrap().alignment,
             crate::shared::ui::TextAlignment::Center
         );
-        assert_eq!(scene.overlays.len(), 1);
+        assert_eq!(scene.overlays.len(), 14);
         assert!(scene.text.iter().all(|text| text.content != "0"));
         assert!(scene.text_cursor_map.is_some());
     }
@@ -645,7 +754,7 @@ mod tests {
                 .take(4)
                 .map(|glyph| glyph.content.as_str())
                 .collect::<Vec<_>>(),
-            ["󰍺", "󰍹", "", ""]
+            ["󰍺", "󰍹", "󰙀", "󰆞"]
         );
         assert!(scene.icon_glyphs.iter().take(4).all(|glyph| {
             glyph.style.font_stack == crate::shared::ui::FontStack::SYMBOLS

@@ -31,6 +31,8 @@ const DELAY_ACTION_WIDTH: f32 = 52.0;
 const DELAY_VALUE_WIDTH: f32 = 24.0;
 const DELAY_FIELD_WIDTH: f32 = 128.0;
 const IMAGE_RATIO: f32 = 16.0 / 9.0;
+const CROP_INSET_RATIO: f32 = 0.18;
+const CROP_HANDLE_DIAMETER: f32 = 12.0;
 
 #[derive(Debug, Clone, Copy)]
 pub(crate) struct TargetCard {
@@ -38,6 +40,14 @@ pub(crate) struct TargetCard {
     pub(crate) bounds: Rect,
     pub(crate) icon_bounds: Rect,
     pub(crate) label_bounds: Rect,
+}
+
+/// Fixed visual geometry for the Area target's preview crop frame.
+#[derive(Debug, Clone, Copy)]
+pub(crate) struct CropFrame {
+    pub(crate) bounds: Rect,
+    pub(crate) scrims: [Rect; 4],
+    pub(crate) handles: [Rect; 8],
 }
 
 #[derive(Debug, Clone, Copy)]
@@ -61,6 +71,58 @@ impl Layout {
     /// Returns the editable geometry reserved for the numeric delay value.
     pub(crate) const fn delay_input(self) -> InputLayout {
         InputLayout::new(self.delay_value, InputInsets::new(0.0, 0.0, 0.0, 0.0))
+    }
+
+    /// Derives a centered, proportional crop frame that remains within the preview image.
+    pub(crate) fn crop_frame(self) -> CropFrame {
+        let handle_diameter = CROP_HANDLE_DIAMETER
+            .min(self.image.width * 0.25)
+            .min(self.image.height * 0.25);
+        let handle_radius = handle_diameter * 0.5;
+        let inset_x = (self.image.width * CROP_INSET_RATIO)
+            .max(handle_radius)
+            .min(self.image.width * 0.5);
+        let inset_y = (self.image.height * CROP_INSET_RATIO)
+            .max(handle_radius)
+            .min(self.image.height * 0.5);
+        let bounds = Rect::new(
+            self.image.x + inset_x,
+            self.image.y + inset_y,
+            self.image.width - inset_x * 2.0,
+            self.image.height - inset_y * 2.0,
+        );
+        let right = bounds.x + bounds.width;
+        let bottom = bounds.y + bounds.height;
+        let center_x = bounds.x + bounds.width * 0.5;
+        let center_y = bounds.y + bounds.height * 0.5;
+        let handle = |center_x, center_y| {
+            Rect::new(
+                center_x - handle_radius,
+                center_y - handle_radius,
+                handle_diameter,
+                handle_diameter,
+            )
+        };
+
+        CropFrame {
+            bounds,
+            scrims: [
+                Rect::new(self.image.x, self.image.y, self.image.width, inset_y),
+                Rect::new(right, bounds.y, inset_x, bounds.height),
+                Rect::new(self.image.x, bottom, self.image.width, inset_y),
+                Rect::new(self.image.x, bounds.y, inset_x, bounds.height),
+            ],
+            handles: [
+                handle(bounds.x, bounds.y),
+                handle(center_x, bounds.y),
+                handle(right, bounds.y),
+                handle(right, center_y),
+                handle(right, bottom),
+                handle(center_x, bottom),
+                handle(bounds.x, bottom),
+                handle(bounds.x, center_y),
+            ],
+        }
     }
 
     pub(crate) fn centered(width: i32, height: i32) -> Self {
@@ -243,6 +305,14 @@ mod tests {
         CONTENT_INSET, DELAY_VALUE_WIDTH, Layout, OPTION_GAP, SECTION_GAP, TARGET_CARD_SIZE,
         TARGET_GAP,
     };
+    use crate::shared::ui::Rect;
+
+    fn contains_rect(container: Rect, rect: Rect) -> bool {
+        rect.x >= container.x
+            && rect.y >= container.y
+            && rect.x + rect.width <= container.x + container.width
+            && rect.y + rect.height <= container.y + container.height
+    }
 
     #[test]
     fn full_layout_uses_the_css_box_model_and_source_order() {
@@ -314,5 +384,23 @@ mod tests {
         );
         assert_eq!(layout.targets[0].bounds.width, TARGET_CARD_SIZE);
         assert_eq!(TARGET_GAP, 6.0);
+    }
+
+    #[test]
+    fn crop_frame_is_contained_and_has_eight_preview_handles() {
+        let layout = Layout::centered(1280, 720);
+        let crop = layout.crop_frame();
+
+        assert!(contains_rect(layout.image, crop.bounds));
+        assert!(
+            crop.handles
+                .iter()
+                .all(|handle| contains_rect(layout.image, *handle))
+        );
+        assert_eq!(crop.handles.len(), 8);
+        assert_eq!(crop.handles[0].y, crop.handles[1].y);
+        assert_eq!(crop.handles[2].x, crop.handles[3].x);
+        assert_eq!(crop.handles[4].y, crop.handles[5].y);
+        assert_eq!(crop.handles[6].x, crop.handles[7].x);
     }
 }

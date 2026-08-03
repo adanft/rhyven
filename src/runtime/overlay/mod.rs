@@ -7,7 +7,6 @@ mod scene;
 mod session;
 
 pub(crate) use input::SessionInputEvent;
-#[cfg(test)]
 pub(crate) use scene::OverlayImage;
 pub(crate) use scene::{
     BitmapIconRequest, BitmapIconSlot, OverlayIcon, OverlayIconGlyph, OverlayScene, OverlayText,
