@@ -1,3 +1,7 @@
+use super::clipboard_state::{
+    CLIPBOARD_LIMIT, ClipboardSerialTransition, ClipboardState, bounded_clipboard_text,
+    can_replace_clipboard_source, can_start_clipboard_write,
+};
 use super::icon_cache::IconCache;
 use super::input::SessionInput;
 use super::pacing::RenderPacing;
@@ -30,9 +34,6 @@ const WL_POINTER_AXIS_VERTICAL_SCROLL: u32 = 0;
 const WL_KEYBOARD_KEY_STATE_PRESSED: u32 = 1;
 const BTN_LEFT: u32 = 0x110;
 const ICON_THEME_POLL_INTERVAL: Duration = Duration::from_secs(60);
-const CLIPBOARD_LIMIT: usize = 1_048_576;
-const MAX_RETIRED_CLIPBOARD_SOURCES: usize = 8;
-const MAX_CLIPBOARD_WRITES: usize = 8;
 const MAX_ICON_DIMENSION: u32 = 512;
 /// The only interaction results an overlay feature may request from its session.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -193,7 +194,7 @@ pub(crate) struct OverlaySession<F> {
     seat_name: Option<u32>,
     pointer: *mut wl_pointer,
     keyboard: *mut wl_keyboard,
-    selection_serial: Option<u32>,
+    clipboard: ClipboardState,
     data_device_manager: *mut wl_data_device_manager,
     data_device_manager_name: Option<u32>,
     data_device: *mut wl_data_device,
@@ -272,7 +273,7 @@ impl<F: OverlayFeature> OverlaySession<F> {
             seat_name: None,
             pointer: ptr::null_mut(),
             keyboard: ptr::null_mut(),
-            selection_serial: None,
+            clipboard: ClipboardState::new(),
             data_device_manager: ptr::null_mut(),
             data_device_manager_name: None,
             data_device: ptr::null_mut(),
@@ -474,10 +475,12 @@ impl<F: OverlayFeature> OverlaySession<F> {
             | SessionInputEvent::Key { serial, .. }
                 if *serial != 0 =>
             {
-                self.selection_serial = Some(*serial);
+                self.clipboard
+                    .transition_serial(ClipboardSerialTransition::Authorized(*serial))
             }
             SessionInputEvent::PointerLeft | SessionInputEvent::KeyboardUnfocused => {
-                self.selection_serial = None;
+                self.clipboard
+                    .transition_serial(ClipboardSerialTransition::FocusLost);
             }
             _ => {}
         }
@@ -948,16 +951,18 @@ impl<F: OverlayFeature> OverlaySession<F> {
     }
 
     fn write_clipboard_selection(&mut self, text: String) -> bool {
-        let Some(serial) = self.selection_serial else {
+        let Some(serial) = self.clipboard.selection_serial() else {
             return false;
         };
-        let end = text.len().min(CLIPBOARD_LIMIT);
-        let end = text.floor_char_boundary(end);
-        if end == 0
-            || self.data_device_manager.is_null()
+        let Some(text) = bounded_clipboard_text(&text) else {
+            return false;
+        };
+        if self.data_device_manager.is_null()
             || self.data_device.is_null()
-            || (self.clipboard_source.is_some()
-                && self.retired_clipboard_sources.len() >= MAX_RETIRED_CLIPBOARD_SOURCES)
+            || !can_replace_clipboard_source(
+                self.clipboard_source.is_some(),
+                self.retired_clipboard_sources.len(),
+            )
         {
             return false;
         }
@@ -979,7 +984,7 @@ impl<F: OverlayFeature> OverlaySession<F> {
         }
         let source = ClipboardSource {
             proxy: source,
-            text: text.as_bytes()[..end].to_vec(),
+            text,
         };
         if let Some(previous) = self.clipboard_source.replace(source) {
             self.retired_clipboard_sources.push(previous);
@@ -1287,7 +1292,7 @@ impl<F> OverlaySession<F> {
         self.data_device = device;
     }
 
-    unsafe fn destroy_clipboard(&mut self) {
+    unsafe fn destroy_clipboard(&mut self, transition: ClipboardSerialTransition) {
         self.clipboard_read = None;
         self.clipboard_writes.clear();
         if let Some(source) = self.clipboard_source.take() {
@@ -1300,10 +1305,33 @@ impl<F> OverlaySession<F> {
         for offer in self.clipboard_offers.drain(..) {
             unsafe { proxy_destroy(offer.proxy.cast()) };
         }
+        self.clear_clipboard_bookkeeping(transition);
+    }
+
+    /// Clears only local bookkeeping after every owned clipboard proxy was destroyed.
+    fn clear_clipboard_bookkeeping(&mut self, transition: ClipboardSerialTransition) {
         self.data_device = ptr::null_mut();
         self.selection_offer = ptr::null_mut();
         self.drag_offer = ptr::null_mut();
-        self.selection_serial = None;
+        self.clipboard.transition_serial(transition);
+    }
+
+    fn take_cancelled_clipboard_source(
+        &mut self,
+        source: *mut wl_data_source,
+    ) -> Option<ClipboardSource> {
+        if self
+            .clipboard_source
+            .as_ref()
+            .is_some_and(|entry| entry.proxy == source)
+        {
+            self.clipboard_source.take()
+        } else {
+            self.retired_clipboard_sources
+                .iter()
+                .position(|entry| entry.proxy == source)
+                .map(|index| self.retired_clipboard_sources.swap_remove(index))
+        }
     }
 }
 
@@ -1384,7 +1412,7 @@ impl<F> Drop for OverlaySession<F> {
         // SAFETY: all proxies are owned by this client; local destruction sends no requests.
         unsafe {
             self.renderer.take();
-            self.destroy_clipboard();
+            self.destroy_clipboard(ClipboardSerialTransition::SeatLost);
             proxy_destroy(self.frame_callback.cast());
             proxy_destroy(self.unmap_callback.cast());
             proxy_destroy(self.fractional_scale.cast());
@@ -1576,7 +1604,7 @@ unsafe extern "C" fn registry_remove<F: OverlayFeature>(
             app.layer_shell = ptr::null_mut();
             app.fail("wlr-layer-shell was removed");
         } else if app.seat_name == Some(name) {
-            app.destroy_clipboard();
+            app.destroy_clipboard(ClipboardSerialTransition::SeatLost);
             proxy_destroy(app.cursor_shape_device.cast());
             proxy_destroy(app.pointer.cast());
             proxy_destroy(app.keyboard.cast());
@@ -1587,7 +1615,7 @@ unsafe extern "C" fn registry_remove<F: OverlayFeature>(
             app.seat = ptr::null_mut();
             app.fail("wl_seat was removed");
         } else if app.data_device_manager_name == Some(name) {
-            app.destroy_clipboard();
+            app.destroy_clipboard(ClipboardSerialTransition::ManagerRemoved);
             proxy_destroy(app.data_device_manager.cast());
             app.data_device_manager = ptr::null_mut();
             app.data_device_manager_name = None;
@@ -1743,7 +1771,8 @@ unsafe extern "C" fn seat_capabilities<F: OverlayFeature>(
             app.destroy_cursor_shape_device();
             proxy_destroy(app.pointer.cast());
             app.pointer = ptr::null_mut();
-            app.selection_serial = None;
+            app.clipboard
+                .transition_serial(ClipboardSerialTransition::CapabilityLost);
             let event = app.input.pointer_leave();
             app.handle_input(event);
         }
@@ -1762,7 +1791,8 @@ unsafe extern "C" fn seat_capabilities<F: OverlayFeature>(
             if let Some(event) = app.input.release_keyboard() {
                 app.handle_input(event);
             }
-            app.selection_serial = None;
+            app.clipboard
+                .transition_serial(ClipboardSerialTransition::CapabilityLost);
         }
     }
 }
@@ -2149,7 +2179,7 @@ unsafe extern "C" fn data_source_send<F: OverlayFeature>(
     else {
         return;
     };
-    if session.clipboard_writes.len() >= MAX_CLIPBOARD_WRITES {
+    if !can_start_clipboard_write(session.clipboard_writes.len()) {
         return;
     }
     if let Ok(write) = ClipboardWrite::new(fd, text) {
@@ -2164,19 +2194,7 @@ unsafe extern "C" fn data_source_cancelled<F: OverlayFeature>(
     let Some(session) = (unsafe { app_from_data::<F>(data) }) else {
         return;
     };
-    let source = if session
-        .clipboard_source
-        .as_ref()
-        .is_some_and(|entry| entry.proxy == source)
-    {
-        session.clipboard_source.take()
-    } else {
-        session
-            .retired_clipboard_sources
-            .iter()
-            .position(|entry| entry.proxy == source)
-            .map(|index| session.retired_clipboard_sources.swap_remove(index))
-    };
+    let source = session.take_cancelled_clipboard_source(source);
     if let Some(source) = source {
         unsafe { proxy_destroy(source.proxy.cast()) };
     }
@@ -2185,8 +2203,9 @@ unsafe extern "C" fn data_source_cancelled<F: OverlayFeature>(
 #[cfg(test)]
 mod tests {
     use super::{
-        OverlayEffect, OverlayFeature, OverlayScene, OverlaySession, SurfaceMapping,
-        continuous_scroll_rows, icon_dimension, physical_images, wl_callback,
+        ClipboardOffer, ClipboardSerialTransition, ClipboardSource, OverlayEffect, OverlayFeature,
+        OverlayScene, OverlaySession, SurfaceMapping, continuous_scroll_rows, icon_dimension,
+        physical_images, registry_remove, wl_callback,
     };
     use crate::{
         runtime::overlay::{OverlayImage, SessionInputEvent},
@@ -2301,5 +2320,104 @@ mod tests {
         assert_eq!(icon_dimension(f32::INFINITY), 1);
         assert_eq!(icon_dimension(48.1), 49);
         assert_eq!(icon_dimension(10_000.0), 512);
+    }
+
+    #[test]
+    fn focus_loss_discards_the_selection_serial() {
+        let mut session = OverlaySession::with_optional_control(Feature::default(), None);
+        session.handle_input(SessionInputEvent::KeyboardFocused { serial: 17 });
+        assert_eq!(session.clipboard.selection_serial(), Some(17));
+
+        session.handle_input(SessionInputEvent::KeyboardUnfocused);
+        assert_eq!(session.clipboard.selection_serial(), None);
+    }
+
+    #[test]
+    fn clipboard_teardown_clears_bookkeeping_idempotently() {
+        let mut session = OverlaySession::with_optional_control(Feature::default(), None);
+        session
+            .clipboard
+            .transition_serial(ClipboardSerialTransition::Authorized(17));
+        session.clipboard_source = Some(ClipboardSource {
+            proxy: ptr::null_mut(),
+            text: b"active".to_vec(),
+        });
+        session.retired_clipboard_sources.push(ClipboardSource {
+            proxy: ptr::null_mut(),
+            text: b"retired".to_vec(),
+        });
+        session.clipboard_offers.push(ClipboardOffer {
+            proxy: ptr::null_mut(),
+            utf8: true,
+            plain: true,
+        });
+
+        // SAFETY: this test gives teardown only null proxy values, which `proxy_destroy` ignores.
+        unsafe { session.destroy_clipboard(ClipboardSerialTransition::ManagerRemoved) };
+        assert!(session.clipboard_source.is_none());
+        assert!(session.retired_clipboard_sources.is_empty());
+        assert!(session.clipboard_offers.is_empty());
+        assert!(session.selection_offer.is_null());
+        assert!(session.drag_offer.is_null());
+        assert!(session.data_device.is_null());
+        assert_eq!(session.clipboard.selection_serial(), None);
+
+        // SAFETY: the first teardown left only null proxy values behind.
+        unsafe { session.destroy_clipboard(ClipboardSerialTransition::ManagerRemoved) };
+        assert!(session.clipboard_source.is_none());
+        assert!(session.clipboard_offers.is_empty());
+    }
+
+    #[test]
+    fn data_device_manager_removal_tears_down_clipboard_state() {
+        let mut session = OverlaySession::with_optional_control(Feature::default(), None);
+        session.data_device_manager_name = Some(29);
+        session
+            .clipboard
+            .transition_serial(ClipboardSerialTransition::Authorized(17));
+        session.clipboard_source = Some(ClipboardSource {
+            proxy: ptr::null_mut(),
+            text: b"active".to_vec(),
+        });
+
+        // SAFETY: this invokes the callback with a valid session pointer and no Wayland proxies.
+        unsafe {
+            registry_remove::<Feature>(
+                (&mut session as *mut OverlaySession<Feature>).cast(),
+                ptr::null_mut(),
+                29,
+            )
+        };
+
+        assert!(session.data_device_manager.is_null());
+        assert_eq!(session.data_device_manager_name, None);
+        assert!(session.clipboard_source.is_none());
+        assert_eq!(session.clipboard.selection_serial(), None);
+    }
+
+    #[test]
+    fn cancelled_sources_are_removed_before_they_can_be_reused() {
+        let mut session = OverlaySession::with_optional_control(Feature::default(), None);
+        session.clipboard_source = Some(ClipboardSource {
+            proxy: ptr::null_mut(),
+            text: b"active".to_vec(),
+        });
+        assert!(
+            session
+                .take_cancelled_clipboard_source(ptr::null_mut())
+                .is_some()
+        );
+        assert!(session.clipboard_source.is_none());
+
+        session.retired_clipboard_sources.push(ClipboardSource {
+            proxy: ptr::null_mut(),
+            text: b"retired".to_vec(),
+        });
+        assert!(
+            session
+                .take_cancelled_clipboard_source(ptr::null_mut())
+                .is_some()
+        );
+        assert!(session.retired_clipboard_sources.is_empty());
     }
 }

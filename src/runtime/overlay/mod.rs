@@ -1,5 +1,6 @@
 //! Shared ownership boundary for transient layer-shell overlays.
 
+mod clipboard_state;
 mod icon_cache;
 mod input;
 mod pacing;
