@@ -5,7 +5,7 @@ use super::scene::{
     OverlayIconGlyph, OverlayImage, OverlayScene, OverlayText, TextCursorMapRequest,
 };
 use crate::platform::clipboard::{ClipboardRead, ClipboardWrite, ReadProgress};
-use crate::platform::control::Server as ControlServer;
+use crate::platform::control::{Response as ControlResponse, Server as ControlServer};
 use crate::platform::icon::{IconPixels, check_theme_changed};
 use crate::platform::icon_worker::{
     Admission, DecodedIcon, IconBitmapKey, IconRequest, IconWorker, result_is_current,
@@ -409,7 +409,7 @@ pub(crate) struct OverlaySession<F> {
     icon_cache: IconCache,
     pump: Option<SessionPump>,
     control: Option<ControlServer>,
-    control_shutdown_requested: bool,
+    control_shutdown_response: Option<ControlResponse>,
     running: bool,
     failure: Option<String>,
     registry_listener: RegistryListener,
@@ -488,7 +488,7 @@ impl<F: OverlayFeature> OverlaySession<F> {
             icon_cache: IconCache::new(),
             pump: None,
             control,
-            control_shutdown_requested: false,
+            control_shutdown_response: None,
             running: true,
             failure: None,
             registry_listener: RegistryListener {
@@ -637,7 +637,7 @@ impl<F: OverlayFeature> OverlaySession<F> {
                 self.pacing.mark_dirty();
                 self.try_render();
             }
-            OverlayEffect::Dismiss if self.control_shutdown_requested => {
+            OverlayEffect::Dismiss if self.control_shutdown_response.is_some() => {
                 self.advance_control_shutdown()
             }
             OverlayEffect::Dismiss => self.running = false,
@@ -715,23 +715,26 @@ impl<F: OverlayFeature> OverlaySession<F> {
     }
 
     fn handle_control_ready(&mut self, revents: i16) {
-        let command = self
+        let response = self
             .control
             .as_mut()
             .and_then(|control| control.receive(revents));
-        let Some(_command) = command else {
-            if self.control_shutdown_requested {
+        let Some(response) = response else {
+            if self.control_shutdown_response.is_some() {
                 self.advance_control_shutdown();
             }
             return;
         };
-        self.control_shutdown_requested = true;
+        self.control_shutdown_response = Some(response);
         self.feature.cancel_background();
         self.advance_control_shutdown();
     }
 
     fn advance_control_shutdown(&mut self) {
-        if !self.control_shutdown_requested || self.feature.background_active() {
+        let Some(response) = self.control_shutdown_response else {
+            return;
+        };
+        if self.feature.background_active() {
             return;
         }
         if !self.unmap_callback.is_null() {
@@ -745,7 +748,7 @@ impl<F: OverlayFeature> OverlaySession<F> {
         if self
             .control
             .as_mut()
-            .is_some_and(ControlServer::acknowledge)
+            .is_some_and(|control| control.acknowledge(response))
         {
             self.running = false;
         }
