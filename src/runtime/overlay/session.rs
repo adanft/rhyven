@@ -374,6 +374,9 @@ pub(crate) struct OverlaySession<F> {
     data_device_manager: *mut wl_data_device_manager,
     data_device_manager_name: Option<u32>,
     data_device: *mut wl_data_device,
+    cursor_shape_manager: *mut wp_cursor_shape_manager_v1,
+    cursor_shape_manager_name: Option<u32>,
+    cursor_shape_device: *mut wp_cursor_shape_device_v1,
     clipboard_source: Option<ClipboardSource>,
     retired_clipboard_sources: Vec<ClipboardSource>,
     clipboard_offers: Vec<ClipboardOffer>,
@@ -450,6 +453,9 @@ impl<F: OverlayFeature> OverlaySession<F> {
             data_device_manager: ptr::null_mut(),
             data_device_manager_name: None,
             data_device: ptr::null_mut(),
+            cursor_shape_manager: ptr::null_mut(),
+            cursor_shape_manager_name: None,
+            cursor_shape_device: ptr::null_mut(),
             clipboard_source: None,
             retired_clipboard_sources: Vec::new(),
             clipboard_offers: Vec::new(),
@@ -1371,6 +1377,42 @@ impl<F: OverlayFeature> OverlaySession<F> {
         self.fractional_scale = scale;
     }
 
+    unsafe fn sync_cursor_shape_device(&mut self) {
+        if self.cursor_shape_manager.is_null()
+            || self.pointer.is_null()
+            || !self.cursor_shape_device.is_null()
+        {
+            return;
+        }
+        let device =
+            unsafe { cursor_shape_manager_get_pointer(self.cursor_shape_manager, self.pointer) };
+        if !device.is_null() {
+            self.cursor_shape_device = device;
+        }
+    }
+
+    unsafe fn set_default_cursor(&self, serial: u32) {
+        if !self.cursor_shape_device.is_null() {
+            unsafe {
+                cursor_shape_device_set_shape(
+                    self.cursor_shape_device,
+                    serial,
+                    WP_CURSOR_SHAPE_DEVICE_V1_SHAPE_DEFAULT,
+                )
+            };
+        }
+    }
+
+    unsafe fn destroy_cursor_shape_device(&mut self) {
+        if !self.cursor_shape_device.is_null() {
+            unsafe {
+                cursor_shape_device_destroy(self.cursor_shape_device);
+                proxy_destroy(self.cursor_shape_device.cast());
+            }
+            self.cursor_shape_device = ptr::null_mut();
+        }
+    }
+
     unsafe fn destroy_surface(&mut self) {
         self.renderer.take();
         unsafe {
@@ -1523,6 +1565,7 @@ impl<F> Drop for OverlaySession<F> {
             proxy_destroy(self.viewport.cast());
             proxy_destroy(self.layer.cast());
             proxy_destroy(self.surface.cast());
+            proxy_destroy(self.cursor_shape_device.cast());
             proxy_destroy(self.pointer.cast());
             proxy_destroy(self.keyboard.cast());
             for output in &self.outputs {
@@ -1530,6 +1573,7 @@ impl<F> Drop for OverlaySession<F> {
             }
             proxy_destroy(self.seat.cast());
             proxy_destroy(self.data_device_manager.cast());
+            proxy_destroy(self.cursor_shape_manager.cast());
             proxy_destroy(self.fractional_scale_manager.cast());
             proxy_destroy(self.viewporter.cast());
             proxy_destroy(self.layer_shell.cast());
@@ -1669,6 +1713,19 @@ unsafe extern "C" fn registry_global<F: OverlayFeature>(
                 app.sync_fractional_surface(data);
                 app.apply_buffer_scale();
             }
+        } else if interface == b"wp_cursor_shape_manager_v1" && app.cursor_shape_manager.is_null() {
+            app.cursor_shape_manager = registry_bind(
+                registry,
+                name,
+                c"wp_cursor_shape_manager_v1".as_ptr(),
+                version.min(1),
+                &raw const WP_CURSOR_SHAPE_MANAGER_V1_INTERFACE,
+            )
+            .cast();
+            if !app.cursor_shape_manager.is_null() {
+                app.cursor_shape_manager_name = Some(name);
+                app.sync_cursor_shape_device();
+            }
         }
     }
 }
@@ -1694,10 +1751,12 @@ unsafe extern "C" fn registry_remove<F: OverlayFeature>(
             app.fail("wlr-layer-shell was removed");
         } else if app.seat_name == Some(name) {
             app.destroy_clipboard();
+            proxy_destroy(app.cursor_shape_device.cast());
             proxy_destroy(app.pointer.cast());
             proxy_destroy(app.keyboard.cast());
             proxy_destroy(app.seat.cast());
             app.pointer = ptr::null_mut();
+            app.cursor_shape_device = ptr::null_mut();
             app.keyboard = ptr::null_mut();
             app.seat = ptr::null_mut();
             app.fail("wl_seat was removed");
@@ -1706,6 +1765,12 @@ unsafe extern "C" fn registry_remove<F: OverlayFeature>(
             proxy_destroy(app.data_device_manager.cast());
             app.data_device_manager = ptr::null_mut();
             app.data_device_manager_name = None;
+        } else if app.cursor_shape_manager_name == Some(name) {
+            proxy_destroy(app.cursor_shape_device.cast());
+            app.cursor_shape_device = ptr::null_mut();
+            proxy_destroy(app.cursor_shape_manager.cast());
+            app.cursor_shape_manager = ptr::null_mut();
+            app.cursor_shape_manager_name = None;
         } else if app.viewporter_name == Some(name) {
             proxy_destroy(app.fractional_scale.cast());
             app.fractional_scale = ptr::null_mut();
@@ -1845,8 +1910,11 @@ unsafe extern "C" fn seat_capabilities<F: OverlayFeature>(
                 || add_listener(app.pointer.cast(), &app.pointer_listener, data).is_err()
             {
                 app.fail("unable to register the wl_pointer listener");
+            } else {
+                app.sync_cursor_shape_device();
             }
         } else if capabilities & WL_SEAT_CAPABILITY_POINTER == 0 && !app.pointer.is_null() {
+            app.destroy_cursor_shape_device();
             proxy_destroy(app.pointer.cast());
             app.pointer = ptr::null_mut();
             app.selection_serial = None;
@@ -1878,7 +1946,7 @@ unsafe extern "C" fn seat_name(_: *mut c_void, _: *mut wl_seat, _: *const c_char
 unsafe extern "C" fn pointer_enter<F: OverlayFeature>(
     data: *mut c_void,
     _: *mut wl_pointer,
-    _: u32,
+    serial: u32,
     surface: *mut wl_surface,
     x: i32,
     y: i32,
@@ -1886,6 +1954,7 @@ unsafe extern "C" fn pointer_enter<F: OverlayFeature>(
     if let Some(app) = unsafe { app_from_data::<F>(data) }
         && surface == app.surface
     {
+        unsafe { app.set_default_cursor(serial) };
         let event = app.input.pointer_enter(x >> 8, y >> 8);
         app.handle_input(event);
     }

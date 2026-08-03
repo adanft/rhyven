@@ -1,6 +1,6 @@
 //! Minimal, generated-code-free bindings for the Wayland objects used by Wayface.
 //! Protocol opcodes come from wayland.xml, wlr-layer-shell-unstable-v1.xml,
-//! fractional-scale-v1.xml, and viewporter.xml.
+//! fractional-scale-v1.xml, viewporter.xml, and cursor-shape-v1.xml.
 
 use std::ffi::{c_char, c_void};
 use std::ptr;
@@ -75,6 +75,14 @@ pub struct wp_fractional_scale_manager_v1 {
 }
 #[repr(C)]
 pub struct wp_fractional_scale_v1 {
+    _private: [u8; 0],
+}
+#[repr(C)]
+pub struct wp_cursor_shape_manager_v1 {
+    _private: [u8; 0],
+}
+#[repr(C)]
+pub struct wp_cursor_shape_device_v1 {
     _private: [u8; 0],
 }
 #[repr(C)]
@@ -246,6 +254,32 @@ pub static WP_FRACTIONAL_SCALE_V1_INTERFACE: wl_interface = wl_interface {
     event_count: 1,
     events: WP_FRACTIONAL_SCALE_V1_EVENTS.as_ptr(),
 };
+static WP_CURSOR_SHAPE_MANAGER_V1_METHODS: [wl_message; 2] = [
+    message(b"destroy\0", b"\0"),
+    message(b"get_pointer\0", b"no\0"),
+];
+static WP_CURSOR_SHAPE_DEVICE_V1_METHODS: [wl_message; 2] = [
+    message(b"destroy\0", b"\0"),
+    message(b"set_shape\0", b"uu\0"),
+];
+pub static WP_CURSOR_SHAPE_MANAGER_V1_INTERFACE: wl_interface = wl_interface {
+    name: c"wp_cursor_shape_manager_v1".as_ptr(),
+    version: 1,
+    method_count: 2,
+    methods: WP_CURSOR_SHAPE_MANAGER_V1_METHODS.as_ptr(),
+    event_count: 0,
+    events: ptr::null(),
+};
+pub static WP_CURSOR_SHAPE_DEVICE_V1_INTERFACE: wl_interface = wl_interface {
+    name: c"wp_cursor_shape_device_v1".as_ptr(),
+    version: 1,
+    method_count: 2,
+    methods: WP_CURSOR_SHAPE_DEVICE_V1_METHODS.as_ptr(),
+    event_count: 0,
+    events: ptr::null(),
+};
+
+pub const WP_CURSOR_SHAPE_DEVICE_V1_SHAPE_DEFAULT: u32 = 1;
 
 unsafe fn marshal(
     proxy: *mut c_void,
@@ -532,6 +566,57 @@ pub unsafe fn fractional_scale_manager_get_fractional_scale(
         .cast()
     }
 }
+/// Creates cursor-shape state for a live pointer.
+///
+/// # Safety
+/// `manager` and `pointer` must be live proxies owned by this client.
+pub unsafe fn cursor_shape_manager_get_pointer(
+    manager: *mut wp_cursor_shape_manager_v1,
+    pointer: *mut wl_pointer,
+) -> *mut wp_cursor_shape_device_v1 {
+    unsafe {
+        marshal(
+            manager.cast(),
+            1,
+            &raw const WP_CURSOR_SHAPE_DEVICE_V1_INTERFACE,
+            1,
+            &mut [
+                wl_argument { o: ptr::null_mut() },
+                wl_argument { o: pointer.cast() },
+            ],
+        )
+        .cast()
+    }
+}
+/// Destroys cursor-shape state while its manager global is still available.
+///
+/// # Safety
+/// `device` must be a live cursor-shape device owned by this client.
+pub unsafe fn cursor_shape_device_destroy(device: *mut wp_cursor_shape_device_v1) {
+    unsafe {
+        marshal(device.cast(), 0, ptr::null(), 1, &mut []);
+    }
+}
+/// Requests a cursor shape for a pointer-enter serial.
+///
+/// # Safety
+/// `device` must be a live cursor-shape device owned by this client. `serial`
+/// must come from the current pointer-enter event for that device's pointer.
+pub unsafe fn cursor_shape_device_set_shape(
+    device: *mut wp_cursor_shape_device_v1,
+    serial: u32,
+    shape: u32,
+) {
+    unsafe {
+        marshal(
+            device.cast(),
+            1,
+            ptr::null(),
+            1,
+            &mut [wl_argument { u: serial }, wl_argument { u: shape }],
+        );
+    }
+}
 pub unsafe fn seat_get_pointer(seat: *mut wl_seat) -> *mut wl_pointer {
     unsafe {
         marshal(
@@ -734,5 +819,61 @@ pub unsafe fn add_listener<T>(
         Ok(())
     } else {
         Err("wl_proxy_add_listener failed".into())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::ffi::CStr;
+
+    #[test]
+    fn cursor_shape_protocol_metadata_matches_version_one() {
+        // SAFETY: interface names are static NUL-terminated protocol strings.
+        let manager_name = unsafe { CStr::from_ptr(WP_CURSOR_SHAPE_MANAGER_V1_INTERFACE.name) };
+        // SAFETY: interface names are static NUL-terminated protocol strings.
+        let device_name = unsafe { CStr::from_ptr(WP_CURSOR_SHAPE_DEVICE_V1_INTERFACE.name) };
+
+        assert_eq!(manager_name.to_bytes(), b"wp_cursor_shape_manager_v1");
+        assert_eq!(WP_CURSOR_SHAPE_MANAGER_V1_INTERFACE.version, 1);
+        assert_eq!(WP_CURSOR_SHAPE_MANAGER_V1_INTERFACE.method_count, 2);
+        assert_eq!(device_name.to_bytes(), b"wp_cursor_shape_device_v1");
+        assert_eq!(WP_CURSOR_SHAPE_DEVICE_V1_INTERFACE.version, 1);
+        assert_eq!(WP_CURSOR_SHAPE_DEVICE_V1_INTERFACE.method_count, 2);
+
+        // SAFETY: each interface owns exactly `method_count` static messages.
+        let manager_methods = unsafe {
+            std::slice::from_raw_parts(
+                WP_CURSOR_SHAPE_MANAGER_V1_INTERFACE.methods,
+                WP_CURSOR_SHAPE_MANAGER_V1_INTERFACE.method_count as usize,
+            )
+        };
+        // SAFETY: each interface owns exactly `method_count` static messages.
+        let device_methods = unsafe {
+            std::slice::from_raw_parts(
+                WP_CURSOR_SHAPE_DEVICE_V1_INTERFACE.methods,
+                WP_CURSOR_SHAPE_DEVICE_V1_INTERFACE.method_count as usize,
+            )
+        };
+        // SAFETY: protocol method metadata uses static NUL-terminated strings.
+        let manager_request = unsafe { CStr::from_ptr(manager_methods[1].name) };
+        // SAFETY: protocol method metadata uses static NUL-terminated strings.
+        let manager_signature = unsafe { CStr::from_ptr(manager_methods[1].signature) };
+        // SAFETY: protocol method metadata uses static NUL-terminated strings.
+        let device_request = unsafe { CStr::from_ptr(device_methods[1].name) };
+        // SAFETY: protocol method metadata uses static NUL-terminated strings.
+        let device_signature = unsafe { CStr::from_ptr(device_methods[1].signature) };
+        assert_eq!(manager_request.to_bytes(), b"get_pointer");
+        assert_eq!(manager_signature.to_bytes(), b"no");
+        // SAFETY: protocol method metadata uses static NUL-terminated strings.
+        let device_destroy = unsafe { CStr::from_ptr(device_methods[0].name) };
+        assert_eq!(device_request.to_bytes(), b"set_shape");
+        assert_eq!(device_signature.to_bytes(), b"uu");
+        assert_eq!(device_destroy.to_bytes(), b"destroy");
+    }
+
+    #[test]
+    fn cursor_shape_default_is_protocol_default_arrow() {
+        assert_eq!(WP_CURSOR_SHAPE_DEVICE_V1_SHAPE_DEFAULT, 1);
     }
 }
