@@ -12,9 +12,8 @@ use std::os::unix::process::CommandExt;
 use std::path::{Component, Path, PathBuf};
 use std::process::{Child, ChildStdin, Command, Stdio};
 use std::sync::Arc;
-use std::sync::OnceLock;
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::mpsc::{self, Receiver, SyncSender};
+use std::sync::mpsc::{self, Receiver};
 use std::thread::{self, JoinHandle};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
@@ -38,12 +37,6 @@ const O_DIRECTORY: i32 = 0o200_000;
 const O_NOFOLLOW: i32 = 0o400_000;
 const O_CLOEXEC: i32 = 0o2_000_000;
 const OUTPUT_PATH_ATTEMPTS: u8 = 32;
-const NOTIFICATION_CAPACITY: usize = 4;
-const NOTIFICATION_TIMEOUT: Duration = Duration::from_secs(35);
-const OPEN_TIMEOUT: Duration = Duration::from_secs(10);
-
-static NOTIFICATIONS: OnceLock<SyncSender<Notification>> = OnceLock::new();
-
 #[repr(C)]
 struct PollFd {
     fd: i32,
@@ -163,149 +156,7 @@ impl Drop for Worker {
 }
 
 pub(crate) fn notify(summary: &str, body: &str, image: Option<&Path>) {
-    let notification = Notification {
-        summary: summary.into(),
-        body: body.into(),
-        image: image.map(Path::to_path_buf),
-    };
-    let sender = NOTIFICATIONS.get_or_init(start_notification_manager);
-    let _ = sender.try_send(notification);
-}
-
-#[derive(Debug)]
-struct Notification {
-    summary: String,
-    body: String,
-    image: Option<PathBuf>,
-}
-
-fn start_notification_manager() -> SyncSender<Notification> {
-    let (sender, receiver) = mpsc::sync_channel(NOTIFICATION_CAPACITY);
-    // The manager owns and reaps every notification and opener child. It is intentionally
-    // detached because it must remain available after the overlay closes for an action click.
-    let _ = thread::Builder::new()
-        .name("wayface-notify".into())
-        .spawn(move || {
-            while let Ok(notification) = receiver.recv() {
-                show_notification(notification);
-            }
-        });
-    sender
-}
-
-fn show_notification(notification: Notification) {
-    let action = match run_notification(&notification) {
-        NotificationResult::Completed(action) => action,
-        // Older notify-send implementations and servers can reject image/action hints. A plain
-        // notification still reports capture success without retrying a timed-out request.
-        NotificationResult::Failed if notification.image.is_some() => {
-            run_notification(&Notification {
-                summary: notification.summary.clone(),
-                body: notification.body.clone(),
-                image: None,
-            })
-            .into_action()
-        }
-        NotificationResult::Failed => None,
-    };
-    if let Some(path) = notification.image {
-        match action.as_deref() {
-            Some("open") => open_capture(&path),
-            Some("folder") => open_capture_location(&path),
-            _ => {}
-        }
-    }
-}
-
-enum NotificationResult {
-    Completed(Option<String>),
-    Failed,
-}
-
-impl NotificationResult {
-    fn into_action(self) -> Option<String> {
-        match self {
-            Self::Completed(action) => action,
-            Self::Failed => None,
-        }
-    }
-}
-
-fn run_notification(notification: &Notification) -> NotificationResult {
-    let Ok(mut child) = notification_command(notification).spawn() else {
-        return NotificationResult::Failed;
-    };
-    wait_notification(&mut child)
-}
-
-fn notification_command(notification: &Notification) -> Command {
-    let mut command = Command::new("notify-send");
-    command
-        .arg("-a")
-        .arg("Wayface")
-        .stdin(Stdio::null())
-        .stdout(Stdio::piped())
-        .stderr(Stdio::null());
-    if notification.image.is_some() {
-        command
-            .arg("--icon=image")
-            .arg("--action=open=Open image")
-            .arg("--action=folder=Show in Files");
-    }
-    command.arg(&notification.summary).arg(&notification.body);
-    command
-}
-
-fn wait_notification(child: &mut Child) -> NotificationResult {
-    let deadline = Instant::now() + NOTIFICATION_TIMEOUT;
-    loop {
-        match child.try_wait() {
-            Ok(Some(status)) if status.success() => {
-                let mut output = String::new();
-                let _ = child
-                    .stdout
-                    .take()
-                    .and_then(|mut stdout| stdout.read_to_string(&mut output).ok());
-                return NotificationResult::Completed(output.lines().next().map(str::to_owned));
-            }
-            Ok(Some(_)) | Err(_) => return NotificationResult::Failed,
-            Ok(None) if Instant::now() >= deadline => {
-                terminate_and_wait(child);
-                return NotificationResult::Completed(None);
-            }
-            Ok(None) => thread::sleep(Duration::from_millis(10)),
-        }
-    }
-}
-
-fn open_capture(path: &Path) {
-    let Ok(mut child) = Command::new("xdg-open")
-        .arg(path)
-        .stdin(Stdio::null())
-        .stdout(Stdio::null())
-        .stderr(Stdio::null())
-        .spawn()
-    else {
-        return;
-    };
-    let deadline = Instant::now() + OPEN_TIMEOUT;
-    loop {
-        match child.try_wait() {
-            Ok(Some(_)) | Err(_) => return,
-            Ok(None) if Instant::now() >= deadline => {
-                terminate_and_wait(&mut child);
-                return;
-            }
-            Ok(None) => thread::sleep(Duration::from_millis(10)),
-        }
-    }
-}
-
-fn open_capture_location(path: &Path) {
-    let Some(parent) = path.parent() else {
-        return;
-    };
-    open_capture(parent);
+    super::screenshot_notification::notify(summary, body, image);
 }
 
 fn capture(request: Request, cancelled: &AtomicBool) -> Completion {
@@ -939,14 +790,12 @@ enum HelperError {
 #[cfg(test)]
 mod tests {
     use super::{
-        CaptureStep, Completion, HelperError, LocalTimestamp, Notification,
-        absolute_path_components, area_geometry, capture_plan, check_copy_deadline,
-        copy_completion, finish_capture, grim_arguments, helper_process_group, hyprland_geometry,
-        notification_command, output_file_name, output_path, poll_timeout_millis,
-        reserve_output_path, slurp_error_is_cancellation,
+        CaptureStep, Completion, HelperError, LocalTimestamp, absolute_path_components,
+        area_geometry, capture_plan, check_copy_deadline, copy_completion, finish_capture,
+        grim_arguments, helper_process_group, hyprland_geometry, output_file_name, output_path,
+        poll_timeout_millis, reserve_output_path, slurp_error_is_cancellation,
     };
     use crate::features::screenshot::model::Target;
-    use std::ffi::OsString;
     use std::fs;
     use std::path::Path;
     use std::sync::atomic::AtomicBool;
@@ -961,34 +810,6 @@ mod tests {
         assert_eq!(
             grim_arguments(Path::new("/tmp/capture.png"), false, None, Some("1,2 3x4")),
             ["-g", "1,2 3x4", "/tmp/capture.png"]
-        );
-    }
-
-    #[test]
-    fn saved_capture_notification_uses_literal_image_and_open_action_arguments() {
-        let path = Path::new("/tmp/capture;$(ignored).png");
-        let notification = Notification {
-            summary: "Saved".into(),
-            body: "Saved capture".into(),
-            image: Some(path.into()),
-        };
-
-        let arguments: Vec<_> = notification_command(&notification)
-            .get_args()
-            .map(OsString::from)
-            .collect();
-
-        assert_eq!(
-            arguments,
-            [
-                OsString::from("-a"),
-                OsString::from("Wayface"),
-                OsString::from("--icon=image"),
-                OsString::from("--action=open=Open image"),
-                OsString::from("--action=folder=Show in Files"),
-                OsString::from("Saved"),
-                OsString::from("Saved capture"),
-            ]
         );
     }
 

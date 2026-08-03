@@ -8,6 +8,7 @@ pub mod icon;
 pub mod icon_worker;
 pub mod process;
 pub mod screenshot;
+mod screenshot_notification;
 mod settings;
 pub mod timer;
 pub mod wayland;
