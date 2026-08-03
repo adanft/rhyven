@@ -1,16 +1,38 @@
 use super::model::{DelayAction, ScreenshotFocus, ScreenshotModel};
 use super::ui::layout::Layout;
-use crate::platform::xkb::KeyAction;
+use crate::platform::xkb::{KeyAction, KeyInput};
 use crate::runtime::overlay::OverlayEffect;
+use crate::shared::ui::{EditAction, TextCursorMap, TextInput};
 
+#[cfg(test)]
 pub(crate) fn pointer_press(
     model: &mut ScreenshotModel,
     layout: Layout,
     x: i32,
     y: i32,
 ) -> OverlayEffect {
+    let mut delay_input = TextInput::default();
+    let _ = delay_input.insert(&model.delay_seconds.to_string());
+    pointer_press_with_delay(model, &mut delay_input, None, layout, 0.0, x, y)
+}
+
+pub(crate) fn pointer_press_with_delay(
+    model: &mut ScreenshotModel,
+    delay_input: &mut TextInput,
+    delay_cursor_map: Option<&TextCursorMap>,
+    layout: Layout,
+    delay_text_offset: f32,
+    x: i32,
+    y: i32,
+) -> OverlayEffect {
     let x = x as f32;
     let y = y as f32;
+    let delay_value_pressed = layout.delay_value.contains(x, y);
+    let finalized = if model.focus == ScreenshotFocus::Delay && !delay_value_pressed {
+        finalize_delay(model, delay_input)
+    } else {
+        false
+    };
     if !layout.modal.contains(x, y) {
         model.dismissed = true;
         return OverlayEffect::Dismiss;
@@ -21,20 +43,35 @@ pub(crate) fn pointer_press(
                 model.target = card.target;
                 return OverlayEffect::Redraw;
             }
-            return OverlayEffect::None;
+            return redraw_if(finalized);
         }
     }
     if layout.cursor.contains(x, y) {
         model.include_cursor = !model.include_cursor;
         return OverlayEffect::Redraw;
     }
-    if layout.delay_decrement.contains(x, y) && model.decrement_delay() {
-        return OverlayEffect::Redraw;
+    if layout.delay_decrement.contains(x, y) {
+        let changed = model.decrement_delay();
+        let synchronized = sync_delay_draft(model, delay_input);
+        return redraw_if(changed || finalized || synchronized);
     }
-    if layout.delay_increment.contains(x, y) && model.increment_delay() {
-        return OverlayEffect::Redraw;
+    if layout.delay_increment.contains(x, y) {
+        let changed = model.increment_delay();
+        let synchronized = sync_delay_draft(model, delay_input);
+        return redraw_if(changed || finalized || synchronized);
     }
-    OverlayEffect::None
+    if delay_value_pressed {
+        let focused = model.focus != ScreenshotFocus::Delay;
+        model.focus = ScreenshotFocus::Delay;
+        let boundary = delay_cursor_map
+            .filter(|map| map.valid_for(delay_input.text(), delay_input.revision()))
+            .and_then(|map| {
+                map.pointer_stop(x - layout.delay_input().text_bounds().x - delay_text_offset)
+            });
+        let placed = boundary.is_some_and(|boundary| delay_input.place_caret(boundary));
+        return redraw_if(finalized || focused || placed);
+    }
+    redraw_if(finalized)
 }
 
 pub(crate) fn pointer_motion(
@@ -79,31 +116,171 @@ pub(crate) fn escape(model: &mut ScreenshotModel) -> OverlayEffect {
     OverlayEffect::Dismiss
 }
 
+pub(crate) fn key_input(
+    model: &mut ScreenshotModel,
+    delay_input: &mut TextInput,
+    delay_cursor_map: Option<&TextCursorMap>,
+    input: KeyInput,
+) -> OverlayEffect {
+    match input {
+        KeyInput::Text(text) if model.focus == ScreenshotFocus::Delay => {
+            redraw_if(insert_delay_text(model, delay_input, &text))
+        }
+        KeyInput::ComposedText(_) | KeyInput::Text(_) => OverlayEffect::None,
+        KeyInput::Action(action) => {
+            key_action_with_delay(model, delay_input, delay_cursor_map, action)
+        }
+    }
+}
+
+#[cfg(test)]
 pub(crate) fn key_action(model: &mut ScreenshotModel, action: KeyAction) -> OverlayEffect {
-    let changed = match action {
+    let mut delay_input = TextInput::default();
+    let _ = delay_input.insert(&model.delay_seconds.to_string());
+    key_action_with_delay(model, &mut delay_input, None, action)
+}
+
+fn key_action_with_delay(
+    model: &mut ScreenshotModel,
+    delay_input: &mut TextInput,
+    delay_cursor_map: Option<&TextCursorMap>,
+    action: KeyAction,
+) -> OverlayEffect {
+    match action {
         KeyAction::Dismiss => return escape(model),
         KeyAction::Tab => {
-            model.focus = model.focus.next();
-            true
+            if model.focus == ScreenshotFocus::Delay {
+                return OverlayEffect::None;
+            }
+            model.focus = ScreenshotFocus::Delay;
+            return OverlayEffect::Redraw;
         }
-        KeyAction::Left { .. } if model.focus == ScreenshotFocus::Targets => {
-            model.select_previous_target();
-            true
+        KeyAction::Left { .. } => {
+            let finalized = leave_delay(model, delay_input);
+            let focused = set_focus(model, ScreenshotFocus::Targets);
+            let selected = model.select_previous_target();
+            return redraw_if(finalized || focused || selected);
         }
-        KeyAction::Right { .. } if model.focus == ScreenshotFocus::Targets => {
-            model.select_next_target();
-            true
+        KeyAction::Right { .. } => {
+            let finalized = leave_delay(model, delay_input);
+            let focused = set_focus(model, ScreenshotFocus::Targets);
+            let selected = model.select_next_target();
+            return redraw_if(finalized || focused || selected);
         }
-        KeyAction::Up if model.focus == ScreenshotFocus::Cursor && !model.include_cursor => {
+        KeyAction::Up => {
+            let finalized = leave_delay(model, delay_input);
+            let focused = set_focus(model, ScreenshotFocus::Cursor);
+            let changed = !model.include_cursor;
             model.include_cursor = true;
-            true
+            return redraw_if(finalized || focused || changed);
         }
-        KeyAction::Down if model.focus == ScreenshotFocus::Cursor && model.include_cursor => {
+        KeyAction::Down => {
+            let finalized = leave_delay(model, delay_input);
+            let focused = set_focus(model, ScreenshotFocus::Cursor);
+            let changed = model.include_cursor;
             model.include_cursor = false;
-            true
+            return redraw_if(finalized || focused || changed);
         }
-        _ => false,
-    };
+        _ => {}
+    }
+    if model.focus == ScreenshotFocus::Delay {
+        match action {
+            KeyAction::Activate => {
+                let _ = finalize_delay(model, delay_input);
+                return OverlayEffect::Redraw;
+            }
+            KeyAction::Backspace { .. }
+            | KeyAction::Delete { .. }
+            | KeyAction::Home { .. }
+            | KeyAction::End { .. }
+            | KeyAction::SelectAll => {
+                let changed = match action {
+                    KeyAction::Backspace { by_word } => delay_input
+                        .apply_with_cursor_map(EditAction::Backspace { by_word }, delay_cursor_map),
+                    KeyAction::Delete { by_word } => delay_input
+                        .apply_with_cursor_map(EditAction::Delete { by_word }, delay_cursor_map),
+                    KeyAction::Home { extend } => delay_input.apply(EditAction::Home { extend }),
+                    KeyAction::End { extend } => delay_input.apply(EditAction::End { extend }),
+                    KeyAction::SelectAll => delay_input.apply(EditAction::SelectAll),
+                    _ => false,
+                };
+                if changed && !delay_input.text().is_empty() {
+                    model.delay_seconds = delay_input.text().parse().unwrap_or(model.delay_seconds);
+                }
+                return redraw_if(changed);
+            }
+            _ => {}
+        }
+    }
+    OverlayEffect::None
+}
+
+fn leave_delay(model: &mut ScreenshotModel, delay_input: &mut TextInput) -> bool {
+    if model.focus == ScreenshotFocus::Delay {
+        finalize_delay(model, delay_input)
+    } else {
+        false
+    }
+}
+
+fn set_focus(model: &mut ScreenshotModel, focus: ScreenshotFocus) -> bool {
+    if model.focus == focus {
+        false
+    } else {
+        model.focus = focus;
+        true
+    }
+}
+
+fn insert_delay_text(model: &mut ScreenshotModel, delay_input: &mut TextInput, text: &str) -> bool {
+    if !text.is_ascii() || !text.bytes().all(|byte| byte.is_ascii_digit()) {
+        return false;
+    }
+    let selection = delay_input.selection();
+    let range = selection.unwrap_or(delay_input.cursor()..delay_input.cursor());
+    let mut candidate = String::with_capacity(delay_input.text().len().saturating_add(text.len()));
+    candidate.push_str(&delay_input.text()[..range.start]);
+    candidate.push_str(text);
+    candidate.push_str(&delay_input.text()[range.end..]);
+    if !(1..=2).contains(&candidate.len())
+        || candidate.parse::<u8>().map_or(true, |value| value > 99)
+    {
+        return false;
+    }
+    if delay_input.insert(text) {
+        model.delay_seconds = candidate.parse().unwrap_or(model.delay_seconds);
+        true
+    } else {
+        false
+    }
+}
+
+pub(crate) fn finalize_delay(model: &mut ScreenshotModel, delay_input: &mut TextInput) -> bool {
+    if delay_input.text().is_empty() {
+        return sync_delay_draft(model, delay_input);
+    }
+    let value = delay_input
+        .text()
+        .parse::<u8>()
+        .unwrap_or(model.delay_seconds);
+    model.delay_seconds = value;
+    sync_delay_draft(model, delay_input)
+}
+
+fn sync_delay_draft(model: &ScreenshotModel, delay_input: &mut TextInput) -> bool {
+    let canonical = model.delay_seconds.to_string();
+    if delay_input.text() == canonical {
+        return false;
+    }
+    if !delay_input.text().is_empty() {
+        let _ = delay_input.apply(EditAction::SelectAll);
+    }
+    let _ = delay_input.insert(&canonical);
+    let _ = delay_input.place_caret(delay_input.text().len());
+    true
+}
+
+const fn redraw_if(changed: bool) -> OverlayEffect {
     if changed {
         OverlayEffect::Redraw
     } else {
@@ -113,13 +290,23 @@ pub(crate) fn key_action(model: &mut ScreenshotModel, action: KeyAction) -> Over
 
 #[cfg(test)]
 mod tests {
-    use super::{escape, key_action, pointer_leave, pointer_motion, pointer_press};
+    use super::{
+        escape, finalize_delay, key_action, key_input, pointer_leave, pointer_motion,
+        pointer_press, pointer_press_with_delay,
+    };
     use crate::features::screenshot::model::{
         DelayAction, ScreenshotFocus, ScreenshotModel, Target,
     };
     use crate::features::screenshot::ui::layout::Layout;
-    use crate::platform::xkb::KeyAction;
+    use crate::platform::xkb::{KeyAction, KeyInput};
     use crate::runtime::overlay::OverlayEffect;
+    use crate::shared::ui::{CursorStop, EditAction, TextCursorMap, TextInput};
+
+    fn delay_input(text: &str) -> TextInput {
+        let mut input = TextInput::default();
+        let _ = input.insert(text);
+        input
+    }
 
     #[test]
     fn target_toggle_and_delay_controls_change_only_local_state() {
@@ -189,7 +376,7 @@ mod tests {
     }
 
     #[test]
-    fn clicking_the_delay_value_is_inert() {
+    fn clicking_the_delay_value_focuses_the_editor() {
         let layout = Layout::centered(1920, 1080);
         let mut model = ScreenshotModel {
             delay_seconds: 5,
@@ -201,11 +388,56 @@ mod tests {
                 &mut model,
                 layout,
                 (layout.delay.x + layout.delay.width * 0.5) as i32,
-                layout.delay.y as i32 + 1
+                layout.delay_value.y as i32 + 1
             ),
-            OverlayEffect::None
+            OverlayEffect::Redraw
         );
         assert_eq!(model.delay_seconds, 5);
+        assert_eq!(model.focus, ScreenshotFocus::Delay);
+    }
+
+    #[test]
+    fn delay_value_click_inverts_the_centered_cursor_map() {
+        let layout = Layout::centered(1920, 1080);
+        let mut model = ScreenshotModel::default();
+        let mut input = delay_input("12");
+        let _ = input.place_caret(0);
+        let map = TextCursorMap::from_shaped(
+            input.revision(),
+            input.text().len(),
+            vec![
+                CursorStop {
+                    byte: 0,
+                    strong_x: 0.0,
+                    visual_left: 0,
+                    visual_right: 2,
+                },
+                CursorStop {
+                    byte: 2,
+                    strong_x: 10.0,
+                    visual_left: 0,
+                    visual_right: 2,
+                },
+            ],
+            vec![0, 2],
+            None,
+            Vec::new(),
+        );
+
+        assert_eq!(
+            pointer_press_with_delay(
+                &mut model,
+                &mut input,
+                Some(&map),
+                layout,
+                7.0,
+                (layout.delay_value.x + 16.0) as i32,
+                layout.delay_value.y as i32 + 1,
+            ),
+            OverlayEffect::Redraw
+        );
+        assert_eq!(model.focus, ScreenshotFocus::Delay);
+        assert_eq!(input.cursor(), 2);
     }
 
     #[test]
@@ -241,24 +473,24 @@ mod tests {
     }
 
     #[test]
-    fn tab_cycles_screenshot_focus() {
+    fn tab_focuses_only_delay() {
         let mut model = ScreenshotModel::default();
-        for focus in [
-            ScreenshotFocus::Cursor,
-            ScreenshotFocus::Delay,
-            ScreenshotFocus::Targets,
-        ] {
-            assert_eq!(
-                key_action(&mut model, KeyAction::Tab),
-                OverlayEffect::Redraw
-            );
-            assert_eq!(model.focus, focus);
-        }
+        assert_eq!(
+            key_action(&mut model, KeyAction::Tab),
+            OverlayEffect::Redraw
+        );
+        assert_eq!(model.focus, ScreenshotFocus::Delay);
+        assert_eq!(key_action(&mut model, KeyAction::Tab), OverlayEffect::None);
+        assert_eq!(model.focus, ScreenshotFocus::Delay);
     }
 
     #[test]
-    fn left_and_right_change_the_focused_target_with_wraparound() {
-        let mut model = ScreenshotModel::default();
+    fn left_and_right_select_non_cyclic_targets_regardless_of_focus() {
+        let mut model = ScreenshotModel {
+            focus: ScreenshotFocus::Cursor,
+            target: Target::Monitor,
+            ..ScreenshotModel::default()
+        };
         assert_eq!(
             key_action(
                 &mut model,
@@ -269,7 +501,8 @@ mod tests {
             ),
             OverlayEffect::Redraw
         );
-        assert_eq!(model.target, Target::Area);
+        assert_eq!(model.target, Target::All);
+        assert_eq!(model.focus, ScreenshotFocus::Targets);
         assert_eq!(
             key_action(
                 &mut model,
@@ -280,16 +513,42 @@ mod tests {
             ),
             OverlayEffect::Redraw
         );
+        assert_eq!(model.target, Target::Monitor);
+        model.target = Target::Area;
+        assert_eq!(
+            key_action(
+                &mut model,
+                KeyAction::Right {
+                    extend: false,
+                    by_word: false
+                }
+            ),
+            OverlayEffect::None
+        );
+        assert_eq!(model.target, Target::Area);
+        model.target = Target::All;
+        assert_eq!(
+            key_action(
+                &mut model,
+                KeyAction::Left {
+                    extend: false,
+                    by_word: false
+                }
+            ),
+            OverlayEffect::None
+        );
         assert_eq!(model.target, Target::All);
     }
 
     #[test]
-    fn cursor_focus_up_and_down_set_the_switch_without_toggling() {
+    fn up_and_down_control_cursor_regardless_of_focus() {
         let mut model = ScreenshotModel {
-            focus: ScreenshotFocus::Cursor,
+            focus: ScreenshotFocus::Targets,
             ..ScreenshotModel::default()
         };
-        assert_eq!(key_action(&mut model, KeyAction::Up), OverlayEffect::None);
+        assert_eq!(key_action(&mut model, KeyAction::Up), OverlayEffect::Redraw);
+        assert_eq!(model.focus, ScreenshotFocus::Cursor);
+        assert!(model.include_cursor);
         assert_eq!(
             key_action(&mut model, KeyAction::Down),
             OverlayEffect::Redraw
@@ -324,5 +583,119 @@ mod tests {
         assert_eq!(model.hovered_delay_action, Some(DelayAction::Increment));
         assert_eq!(pointer_leave(&mut model), OverlayEffect::Redraw);
         assert_eq!(model.hovered_delay_action, None);
+    }
+
+    #[test]
+    fn delay_edits_accept_only_one_or_two_ascii_digits_within_range() {
+        let mut model = ScreenshotModel {
+            focus: ScreenshotFocus::Delay,
+            ..ScreenshotModel::default()
+        };
+        let mut input = delay_input("0");
+        let _ = input.apply(EditAction::SelectAll);
+
+        assert_eq!(
+            key_input(&mut model, &mut input, None, KeyInput::Text("05".into())),
+            OverlayEffect::Redraw
+        );
+        assert_eq!(input.text(), "05");
+        assert_eq!(model.delay_seconds, 5);
+        for rejected in [
+            KeyInput::Text("a".into()),
+            KeyInput::Text("0".into()),
+            KeyInput::Text("100".into()),
+            KeyInput::ComposedText("7".into()),
+        ] {
+            assert_eq!(
+                key_input(&mut model, &mut input, None, rejected),
+                OverlayEffect::None
+            );
+            assert_eq!(input.text(), "05");
+            assert_eq!(model.delay_seconds, 5);
+        }
+    }
+
+    #[test]
+    fn delay_finalization_canonicalizes_or_restores_the_committed_value() {
+        let mut model = ScreenshotModel {
+            delay_seconds: 5,
+            focus: ScreenshotFocus::Delay,
+            ..ScreenshotModel::default()
+        };
+        let mut input = delay_input("05");
+        assert!(finalize_delay(&mut model, &mut input));
+        assert_eq!(input.text(), "5");
+        let _ = input.apply(EditAction::Backspace { by_word: false });
+        assert!(finalize_delay(&mut model, &mut input));
+        assert_eq!(input.text(), "5");
+        assert_eq!(model.delay_seconds, 5);
+    }
+
+    #[test]
+    fn leaving_delay_for_global_actions_finalizes_without_moving_the_caret() {
+        let mut model = ScreenshotModel {
+            focus: ScreenshotFocus::Delay,
+            delay_seconds: 12,
+            ..ScreenshotModel::default()
+        };
+        let mut input = delay_input("12");
+        let _ = input.place_caret(1);
+
+        assert_eq!(
+            key_input(
+                &mut model,
+                &mut input,
+                None,
+                KeyInput::Action(KeyAction::Left {
+                    extend: false,
+                    by_word: false,
+                }),
+            ),
+            OverlayEffect::Redraw
+        );
+        assert_eq!(input.cursor(), 1);
+        assert_eq!(model.delay_seconds, 12);
+        assert_eq!(model.focus, ScreenshotFocus::Targets);
+
+        model.focus = ScreenshotFocus::Delay;
+        let _ = input.apply(EditAction::SelectAll);
+        let _ = input.insert("05");
+        assert_eq!(
+            key_input(
+                &mut model,
+                &mut input,
+                None,
+                KeyInput::Action(KeyAction::Down)
+            ),
+            OverlayEffect::Redraw
+        );
+        assert_eq!(model.delay_seconds, 5);
+        assert_eq!(input.text(), "5");
+        assert_eq!(model.focus, ScreenshotFocus::Cursor);
+        assert!(!model.include_cursor);
+    }
+
+    #[test]
+    fn stepper_finalizes_the_draft_then_replaces_it_with_the_new_value() {
+        let layout = Layout::centered(1920, 1080);
+        let mut model = ScreenshotModel {
+            focus: ScreenshotFocus::Delay,
+            ..ScreenshotModel::default()
+        };
+        let mut input = delay_input("05");
+        assert_eq!(
+            pointer_press_with_delay(
+                &mut model,
+                &mut input,
+                None,
+                layout,
+                0.0,
+                layout.delay_increment.x as i32 + 1,
+                layout.delay_increment.y as i32 + 1,
+            ),
+            OverlayEffect::Redraw
+        );
+        assert_eq!(model.delay_seconds, 6);
+        assert_eq!(input.text(), "6");
     }
 }

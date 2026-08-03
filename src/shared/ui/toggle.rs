@@ -20,9 +20,14 @@ impl ToggleSwitch {
         let height = finite_non_negative(bounds.height);
         let x = finite_or_zero(bounds.x);
         let y = finite_or_zero(bounds.y);
-        let thumb_diameter = width.min(height);
-        let thumb_x = if on { x + width - thumb_diameter } else { x };
-        let thumb_y = y + (height - thumb_diameter) * 0.5;
+        let thumb_clearance = 1.0;
+        let thumb_diameter = (width.min(height) - thumb_clearance * 2.0).max(0.0);
+        let thumb_x = if on {
+            x + width - thumb_clearance - thumb_diameter
+        } else {
+            x + thumb_clearance
+        };
+        let thumb_y = y + thumb_clearance + (height - thumb_diameter - thumb_clearance * 2.0) * 0.5;
 
         Self {
             track: RoundedRect::new(
@@ -66,10 +71,10 @@ mod tests {
         assert_eq!(on.track.fill, ON_TRACK);
         assert_eq!(off.thumb.fill, OFF_THUMB);
         assert_eq!(on.thumb.fill, ON_THUMB);
-        assert_eq!(off.thumb.bounds, Rect::new(10.0, 20.0, 24.0, 24.0));
-        assert_eq!(on.thumb.bounds, Rect::new(28.0, 20.0, 24.0, 24.0));
+        assert_eq!(off.thumb.bounds, Rect::new(11.0, 21.0, 22.0, 22.0));
+        assert_eq!(on.thumb.bounds, Rect::new(29.0, 21.0, 22.0, 22.0));
         assert_eq!(on.track.radii, CornerRadii::all(12.0));
-        assert_eq!(on.thumb.radii, CornerRadii::all(12.0));
+        assert_eq!(on.thumb.radii, CornerRadii::all(11.0));
     }
 
     #[test]
@@ -83,7 +88,7 @@ mod tests {
             OFF_THUMB,
         );
 
-        assert_eq!(switch.thumb.bounds, Rect::new(10.0, 26.0, 12.0, 12.0));
+        assert_eq!(switch.thumb.bounds, Rect::new(11.0, 27.0, 10.0, 10.0));
         assert!(switch.thumb.bounds.x >= switch.track.bounds.x);
         assert!(
             switch.thumb.bounds.x + switch.thumb.bounds.width
@@ -93,6 +98,25 @@ mod tests {
         assert!(
             switch.thumb.bounds.y + switch.thumb.bounds.height
                 <= switch.track.bounds.y + switch.track.bounds.height
+        );
+    }
+
+    #[test]
+    fn twenty_pixel_track_insets_the_eighteen_pixel_thumb_symmetrically() {
+        let bounds = Rect::new(100.0, 200.0, 36.0, 20.0);
+        let off = ToggleSwitch::new(bounds, false, ON_TRACK, OFF_TRACK, ON_THUMB, OFF_THUMB);
+        let on = ToggleSwitch::new(bounds, true, ON_TRACK, OFF_TRACK, ON_THUMB, OFF_THUMB);
+
+        assert_eq!(off.thumb.bounds, Rect::new(101.0, 201.0, 18.0, 18.0));
+        assert_eq!(on.thumb.bounds, Rect::new(117.0, 201.0, 18.0, 18.0));
+        for thumb in [off.thumb.bounds, on.thumb.bounds] {
+            assert_eq!(thumb.y - bounds.y, 1.0);
+            assert_eq!(bounds.y + bounds.height - (thumb.y + thumb.height), 1.0);
+        }
+        assert_eq!(off.thumb.bounds.x - bounds.x, 1.0);
+        assert_eq!(
+            bounds.x + bounds.width - (on.thumb.bounds.x + on.thumb.bounds.width),
+            1.0
         );
     }
 }

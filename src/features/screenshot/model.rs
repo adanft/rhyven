@@ -19,16 +19,6 @@ pub(crate) enum DelayAction {
     Increment,
 }
 
-impl ScreenshotFocus {
-    pub(crate) const fn next(self) -> Self {
-        match self {
-            Self::Targets => Self::Cursor,
-            Self::Cursor => Self::Delay,
-            Self::Delay => Self::Targets,
-        }
-    }
-}
-
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) struct ScreenshotModel {
     pub(crate) target: Target,
@@ -69,22 +59,26 @@ impl ScreenshotModel {
         changed
     }
 
-    pub(crate) fn select_previous_target(&mut self) {
-        self.target = match self.target {
-            Target::All => Target::Area,
+    pub(crate) fn select_previous_target(&mut self) -> bool {
+        let previous = match self.target {
+            Target::All => return false,
             Target::Monitor => Target::All,
             Target::Window => Target::Monitor,
             Target::Area => Target::Window,
         };
+        self.target = previous;
+        true
     }
 
-    pub(crate) fn select_next_target(&mut self) {
-        self.target = match self.target {
+    pub(crate) fn select_next_target(&mut self) -> bool {
+        let next = match self.target {
             Target::All => Target::Monitor,
             Target::Monitor => Target::Window,
             Target::Window => Target::Area,
-            Target::Area => Target::All,
+            Target::Area => return false,
         };
+        self.target = next;
+        true
     }
 }
 
@@ -120,12 +114,15 @@ mod tests {
     }
 
     #[test]
-    fn target_selection_wraps_in_both_directions() {
+    fn target_selection_stops_at_each_end() {
         let mut model = ScreenshotModel::default();
-        model.select_previous_target();
-        assert_eq!(model.target, Target::Area);
-        model.select_next_target();
+        assert!(!model.select_previous_target());
         assert_eq!(model.target, Target::All);
+        assert!(model.select_next_target());
+        assert_eq!(model.target, Target::Monitor);
+        model.target = Target::Area;
+        assert!(!model.select_next_target());
+        assert_eq!(model.target, Target::Area);
     }
 
     #[test]

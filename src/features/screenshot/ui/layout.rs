@@ -1,5 +1,8 @@
 use crate::features::screenshot::model::Target;
-use crate::shared::ui::Rect;
+use crate::shared::ui::{
+    Rect,
+    input::{InputInsets, InputLayout},
+};
 
 const MODAL_MARGIN: f32 = 16.0;
 const MODAL_WIDTH: f32 = 486.0;
@@ -55,6 +58,11 @@ pub(crate) struct Layout {
 }
 
 impl Layout {
+    /// Returns the editable geometry reserved for the numeric delay value.
+    pub(crate) const fn delay_input(self) -> InputLayout {
+        InputLayout::new(self.delay_value, InputInsets::new(0.0, 0.0, 0.0, 0.0))
+    }
+
     pub(crate) fn centered(width: i32, height: i32) -> Self {
         let surface_width = width.max(0) as f32;
         let surface_height = height.max(0) as f32;
@@ -253,6 +261,7 @@ mod tests {
         assert_eq!(layout.delay_decrement.width, 52.0);
         assert_eq!(layout.delay_value.width, DELAY_VALUE_WIDTH);
         assert_eq!(layout.delay_increment.width, 52.0);
+        assert_eq!(layout.delay_input().bounds, layout.delay_value);
         assert_eq!(
             layout.delay.x + layout.delay.width,
             layout.delay_label.x + 205.0
