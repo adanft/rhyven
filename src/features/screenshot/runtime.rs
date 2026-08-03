@@ -183,6 +183,16 @@ impl OverlayFeature for ScreenshotFeature {
         self.model.dismissed = true;
         OverlayEffect::Dismiss
     }
+
+    fn cancel_background(&mut self) {
+        if self.pending_request.take().is_some() {
+            self.model.dismissed = true;
+        }
+        if let Some(worker) = &self.worker {
+            worker.cancel();
+            self.cancellation_requested = true;
+        }
+    }
 }
 
 impl ScreenshotFeature {
@@ -233,8 +243,8 @@ fn file_name(path: &std::path::Path) -> String {
         .into_owned()
 }
 
-pub(crate) fn run() -> Result<(), String> {
-    OverlaySession::new(ScreenshotFeature::default()).run()
+pub(crate) fn run(control: crate::platform::control::Server) -> Result<(), String> {
+    OverlaySession::with_control(ScreenshotFeature::default(), control).run()
 }
 
 #[cfg(test)]

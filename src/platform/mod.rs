@@ -1,6 +1,7 @@
 pub mod apps;
 mod cairo;
 pub mod clipboard;
+pub mod control;
 pub mod font;
 pub mod gio;
 pub mod icon;

@@ -5,9 +5,10 @@ mod ui;
 
 pub(crate) use ui::theme::PANEL_BORDER;
 
-pub(crate) fn run() -> Result<(), String> {
-    crate::runtime::overlay::OverlaySession::new(feature::LauncherFeature::new(
-        crate::platform::apps::discover(),
-    ))
+pub(crate) fn run(control: crate::platform::control::Server) -> Result<(), String> {
+    crate::runtime::overlay::OverlaySession::with_control(
+        feature::LauncherFeature::new(crate::platform::apps::discover()),
+        control,
+    )
     .run()
 }

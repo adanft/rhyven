@@ -7,7 +7,7 @@ use crate::platform::wayland::{
 };
 use std::time::Duration;
 
-pub(crate) const MAX_EXTRA_SOURCES: usize = 10;
+pub(crate) const MAX_EXTRA_SOURCES: usize = 11;
 
 #[derive(Debug, Clone, Copy)]
 pub(crate) struct PumpSource {
@@ -139,7 +139,7 @@ mod tests {
     use super::MAX_EXTRA_SOURCES;
 
     #[test]
-    fn extra_source_budget_matches_launcher_contract() {
-        assert_eq!(MAX_EXTRA_SOURCES, 10);
+    fn extra_source_budget_includes_runtime_control() {
+        assert_eq!(MAX_EXTRA_SOURCES, 11);
     }
 }

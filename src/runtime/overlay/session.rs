@@ -5,6 +5,7 @@ use super::scene::{
     OverlayIconGlyph, OverlayImage, OverlayScene, OverlayText, TextCursorMapRequest,
 };
 use crate::platform::clipboard::{ClipboardRead, ClipboardWrite, ReadProgress};
+use crate::platform::control::Server as ControlServer;
 use crate::platform::icon::{IconPixels, check_theme_changed};
 use crate::platform::icon_worker::{
     Admission, DecodedIcon, IconBitmapKey, IconRequest, IconWorker, result_is_current,
@@ -292,6 +293,9 @@ pub(crate) trait OverlayFeature: 'static {
     fn poll_background(&mut self) -> OverlayEffect {
         OverlayEffect::None
     }
+
+    /// Cancels feature-local work before a runtime control request dismisses this overlay.
+    fn cancel_background(&mut self) {}
 }
 
 struct ClipboardOffer {
@@ -401,6 +405,8 @@ pub(crate) struct OverlaySession<F> {
     icon_cache_generation: u64,
     icon_cache: IconCache,
     pump: Option<SessionPump>,
+    control: Option<ControlServer>,
+    control_shutdown_requested: bool,
     running: bool,
     failure: Option<String>,
     registry_listener: RegistryListener,
@@ -419,7 +425,11 @@ pub(crate) struct OverlaySession<F> {
 }
 
 impl<F: OverlayFeature> OverlaySession<F> {
-    pub(crate) fn new(feature: F) -> Self {
+    pub(crate) fn with_control(feature: F, control: ControlServer) -> Self {
+        Self::with_optional_control(feature, Some(control))
+    }
+
+    fn with_optional_control(feature: F, control: Option<ControlServer>) -> Self {
         Self {
             feature,
             display: ptr::null_mut(),
@@ -471,6 +481,8 @@ impl<F: OverlayFeature> OverlaySession<F> {
             icon_cache_generation: 0,
             icon_cache: IconCache::new(),
             pump: None,
+            control,
+            control_shutdown_requested: false,
             running: true,
             failure: None,
             registry_listener: RegistryListener {
@@ -619,6 +631,9 @@ impl<F: OverlayFeature> OverlaySession<F> {
                 self.pacing.mark_dirty();
                 self.try_render();
             }
+            OverlayEffect::Dismiss if self.control_shutdown_requested => {
+                self.advance_control_shutdown()
+            }
             OverlayEffect::Dismiss => self.running = false,
         }
     }
@@ -689,6 +704,44 @@ impl<F: OverlayFeature> OverlaySession<F> {
             self.mapping.finish_unmap();
             let effect = self.feature.overlay_unmapped();
             self.apply_effect(effect);
+            self.advance_control_shutdown();
+        }
+    }
+
+    fn handle_control_ready(&mut self, revents: i16) {
+        let command = self
+            .control
+            .as_mut()
+            .and_then(|control| control.receive(revents));
+        let Some(_command) = command else {
+            if self.control_shutdown_requested {
+                self.advance_control_shutdown();
+            }
+            return;
+        };
+        self.control_shutdown_requested = true;
+        self.feature.cancel_background();
+        self.advance_control_shutdown();
+    }
+
+    fn advance_control_shutdown(&mut self) {
+        if !self.control_shutdown_requested || self.feature.background_active() {
+            return;
+        }
+        if !self.unmap_callback.is_null() {
+            return;
+        }
+        if self.mapping == SurfaceMapping::Mapped {
+            // Confirm the NULL attach before allowing another overlay to map.
+            unsafe { self.begin_background_unmap() };
+            return;
+        }
+        if self
+            .control
+            .as_mut()
+            .is_some_and(ControlServer::acknowledge)
+        {
+            self.running = false;
         }
     }
 
@@ -723,7 +776,15 @@ impl<F: OverlayFeature> OverlaySession<F> {
                 self.fail(error);
                 continue;
             }
-            let mut sources = Vec::with_capacity(1 + self.clipboard_writes.len() + 1);
+            let mut sources = Vec::with_capacity(2 + self.clipboard_writes.len() + 1);
+            let control_index = self.control.as_ref().map(|control| {
+                let index = sources.len();
+                sources.push(PumpSource {
+                    fd: control.fd(),
+                    events: control.events(),
+                });
+                index
+            });
             let icon_worker_index = self.icon_worker.as_ref().map(|worker| {
                 let index = sources.len();
                 sources.push(PumpSource {
@@ -758,6 +819,9 @@ impl<F: OverlayFeature> OverlaySession<F> {
                 .collect();
             match unsafe { pump.wait(self.display, &sources) } {
                 Ok(ready) if ready.timer => {
+                    if let Some(index) = control_index {
+                        self.handle_control_ready(ready.sources[index]);
+                    }
                     for event in self.input.on_timer() {
                         self.handle_input(event);
                     }
@@ -784,6 +848,9 @@ impl<F: OverlayFeature> OverlaySession<F> {
                     self.apply_effect(effect);
                 }
                 Ok(ready) => {
+                    if let Some(index) = control_index {
+                        self.handle_control_ready(ready.sources[index]);
+                    }
                     if let Some(index) = icon_worker_index {
                         self.handle_icon_worker_ready(ready.sources[index]);
                     }
@@ -2290,7 +2357,7 @@ mod tests {
 
     #[test]
     fn feature_effects_only_request_session_owned_lifecycle_changes() {
-        let mut session = OverlaySession::new(Feature::default());
+        let mut session = OverlaySession::with_optional_control(Feature::default(), None);
         session.apply_effect(OverlayEffect::Redraw);
         assert!(session.pacing.can_render(1, 1));
         assert!(session.running);
@@ -2300,7 +2367,7 @@ mod tests {
 
     #[test]
     fn background_work_starts_only_after_its_unmap_callback() {
-        let mut session = OverlaySession::new(Feature::default());
+        let mut session = OverlaySession::with_optional_control(Feature::default(), None);
         let callback = std::ptr::dangling_mut::<wl_callback>();
         session.unmap_callback = callback;
 

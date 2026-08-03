@@ -17,13 +17,13 @@ fn main() {
     match command {
         cli::Command::Help => println!("{}", cli::USAGE),
         cli::Command::Launcher => {
-            if let Err(error) = features::launcher::run() {
+            if let Err(error) = run_overlay(platform::control::Command::Launcher) {
                 eprintln!("wayface: {error}");
                 std::process::exit(1);
             }
         }
         cli::Command::Screenshot => {
-            if let Err(error) = features::screenshot::run() {
+            if let Err(error) = run_overlay(platform::control::Command::Screenshot) {
                 eprintln!("wayface: {error}");
                 std::process::exit(1);
             }
@@ -48,5 +48,15 @@ fn main() {
                 println!("{}\t{}", app.id, app.name);
             }
         }
+    }
+}
+
+fn run_overlay(command: platform::control::Command) -> Result<(), String> {
+    match platform::control::acquire(command)? {
+        platform::control::Acquire::Existing => Ok(()),
+        platform::control::Acquire::Owner(control) => match command {
+            platform::control::Command::Launcher => features::launcher::run(control),
+            platform::control::Command::Screenshot => features::screenshot::run(control),
+        },
     }
 }
