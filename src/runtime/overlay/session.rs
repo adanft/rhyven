@@ -32,6 +32,183 @@ const ICON_THEME_POLL_INTERVAL: Duration = Duration::from_secs(60);
 const CLIPBOARD_LIMIT: usize = 1_048_576;
 const MAX_RETIRED_CLIPBOARD_SOURCES: usize = 8;
 const MAX_CLIPBOARD_WRITES: usize = 8;
+const MAX_ICON_DIMENSION: u32 = 512;
+const MAX_ICON_CACHE_ENTRIES: usize = 64;
+const MAX_ICON_CACHE_BYTES: usize = MAX_ICON_CACHE_ENTRIES * 512 * 512 * 4;
+const MAX_ICON_FAILURES: usize = MAX_ICON_CACHE_ENTRIES;
+// One worker can hold 16 queued jobs, one active decode, and 8 completed results.
+const MAX_PENDING_ICON_REQUESTS: usize = 25;
+
+#[derive(Clone, Copy)]
+struct IconCacheLimits {
+    entries: usize,
+    bytes: usize,
+    failures: usize,
+    pending: usize,
+}
+
+const ICON_CACHE_LIMITS: IconCacheLimits = IconCacheLimits {
+    entries: MAX_ICON_CACHE_ENTRIES,
+    bytes: MAX_ICON_CACHE_BYTES,
+    failures: MAX_ICON_FAILURES,
+    pending: MAX_PENDING_ICON_REQUESTS,
+};
+
+struct CachedIcon {
+    pixels: IconPixels,
+    last_used: u64,
+}
+
+/// CPU-side icon state. Visible, prefetched, and pending keys are never evicted.
+struct IconCache {
+    pixels: HashMap<IconBitmapKey, CachedIcon>,
+    pixel_bytes: usize,
+    failures: HashMap<IconBitmapKey, u64>,
+    pending: HashMap<IconBitmapKey, u64>,
+    protected: HashSet<IconBitmapKey>,
+    clock: u64,
+    limits: IconCacheLimits,
+}
+
+impl IconCache {
+    fn new() -> Self {
+        Self::with_limits(ICON_CACHE_LIMITS)
+    }
+
+    fn with_limits(limits: IconCacheLimits) -> Self {
+        Self {
+            pixels: HashMap::new(),
+            pixel_bytes: 0,
+            failures: HashMap::new(),
+            pending: HashMap::new(),
+            protected: HashSet::new(),
+            clock: 0,
+            limits,
+        }
+    }
+
+    fn set_protected(&mut self, visible: &[Option<IconBitmapKey>], prefetch: &[IconBitmapKey]) {
+        self.protected.clear();
+        self.protected.extend(visible.iter().flatten().cloned());
+        self.protected.extend(prefetch.iter().cloned());
+        self.trim();
+    }
+
+    fn touch(&mut self, key: &IconBitmapKey) {
+        let used = self.tick();
+        if let Some(cached) = self.pixels.get_mut(key) {
+            cached.last_used = used;
+        }
+    }
+
+    fn pixels(&self, key: &IconBitmapKey) -> Option<&IconPixels> {
+        self.pixels.get(key).map(|cached| &cached.pixels)
+    }
+
+    fn contains_pixels(&self, key: &IconBitmapKey) -> bool {
+        self.pixels.contains_key(key)
+    }
+
+    fn contains_failure(&self, key: &IconBitmapKey) -> bool {
+        self.failures.contains_key(key)
+    }
+
+    fn contains_pending(&self, key: &IconBitmapKey) -> bool {
+        self.pending.contains_key(key)
+    }
+
+    fn begin_request(&mut self, key: IconBitmapKey, generation: u64) -> bool {
+        if self.pending.len() >= self.limits.pending {
+            return false;
+        }
+        self.pending.insert(key, generation);
+        true
+    }
+
+    fn complete_request(&mut self, key: &IconBitmapKey, generation: u64) {
+        if self.pending.get(key) == Some(&generation) {
+            self.pending.remove(key);
+        }
+    }
+
+    fn insert_pixels(&mut self, key: IconBitmapKey, pixels: IconPixels) -> bool {
+        let bytes = pixels.pixels.len();
+        if bytes > self.limits.bytes {
+            self.insert_failure(key);
+            return false;
+        }
+        if let Some(previous) = self.pixels.remove(&key) {
+            self.pixel_bytes = self
+                .pixel_bytes
+                .saturating_sub(previous.pixels.pixels.len());
+        }
+        self.pixel_bytes = self.pixel_bytes.saturating_add(bytes);
+        let last_used = self.tick();
+        self.pixels.insert(key, CachedIcon { pixels, last_used });
+        self.trim_pixels();
+        true
+    }
+
+    fn insert_failure(&mut self, key: IconBitmapKey) {
+        let used = self.tick();
+        self.failures.insert(key, used);
+        self.trim_failures();
+    }
+
+    fn clear(&mut self) {
+        self.pixels.clear();
+        self.pixel_bytes = 0;
+        self.failures.clear();
+        self.pending.clear();
+        self.protected.clear();
+    }
+
+    fn tick(&mut self) -> u64 {
+        self.clock = self.clock.saturating_add(1);
+        self.clock
+    }
+
+    fn trim(&mut self) {
+        self.trim_pixels();
+        self.trim_failures();
+    }
+
+    fn trim_pixels(&mut self) {
+        while self.pixels.len() > self.limits.entries || self.pixel_bytes > self.limits.bytes {
+            let Some(key) = self
+                .pixels
+                .iter()
+                .filter(|(key, _)| {
+                    !self.protected.contains(*key) && !self.pending.contains_key(*key)
+                })
+                .min_by_key(|(_, cached)| cached.last_used)
+                .map(|(key, _)| key.clone())
+            else {
+                return;
+            };
+            if let Some(removed) = self.pixels.remove(&key) {
+                self.pixel_bytes = self.pixel_bytes.saturating_sub(removed.pixels.pixels.len());
+            }
+        }
+    }
+
+    fn trim_failures(&mut self) {
+        while self.failures.len() > self.limits.failures {
+            let Some(key) = self
+                .failures
+                .iter()
+                .filter(|(key, _)| {
+                    !self.protected.contains(*key) && !self.pending.contains_key(*key)
+                })
+                .min_by_key(|(_, used)| *used)
+                .map(|(key, _)| key.clone())
+            else {
+                return;
+            };
+            self.failures.remove(&key);
+        }
+    }
+}
 
 /// The only interaction results an overlay feature may request from its session.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -222,9 +399,7 @@ pub(crate) struct OverlaySession<F> {
     icon_worker: Option<IconWorker>,
     next_icon_theme_check: Duration,
     icon_cache_generation: u64,
-    icon_pixels: HashMap<IconBitmapKey, IconPixels>,
-    icon_failures: HashSet<IconBitmapKey>,
-    pending_icon_requests: HashMap<IconBitmapKey, u64>,
+    icon_cache: IconCache,
     pump: Option<SessionPump>,
     running: bool,
     failure: Option<String>,
@@ -294,9 +469,7 @@ impl<F: OverlayFeature> OverlaySession<F> {
             icon_worker: None,
             next_icon_theme_check: ICON_THEME_POLL_INTERVAL,
             icon_cache_generation: 0,
-            icon_pixels: HashMap::new(),
-            icon_failures: HashSet::new(),
-            pending_icon_requests: HashMap::new(),
+            icon_cache: IconCache::new(),
             pump: None,
             running: true,
             failure: None,
@@ -786,6 +959,11 @@ impl<F: OverlayFeature> OverlaySession<F> {
                 )
             })
             .collect();
+        self.icon_cache
+            .set_protected(&icon_keys, &icon_request_sources);
+        for key in icon_keys.iter().flatten() {
+            self.icon_cache.touch(key);
+        }
         self.submit_icon_jobs(&icon_request_sources);
         let icon_bounds: Vec<_> = scene
             .icons
@@ -806,7 +984,7 @@ impl<F: OverlayFeature> OverlaySession<F> {
                 bitmap: bitmap.as_ref(),
                 pixels: bitmap
                     .as_ref()
-                    .and_then(|bitmap| self.icon_pixels.get(bitmap)),
+                    .and_then(|bitmap| self.icon_cache.pixels(bitmap)),
                 bounds: *bounds,
                 fallback: *fallback,
             })
@@ -1013,18 +1191,17 @@ impl<F: OverlayFeature> OverlaySession<F> {
     }
 
     fn apply_icon_result(&mut self, result: DecodedIcon) -> bool {
-        if self.pending_icon_requests.get(&result.request.key) == Some(&result.request.generation) {
-            self.pending_icon_requests.remove(&result.request.key);
-        }
+        self.icon_cache
+            .complete_request(&result.request.key, result.request.generation);
         if !result_is_current(&result.request, self.icon_cache_generation) {
             return false;
         }
         match result.pixels {
-            Ok(pixels) => {
-                self.icon_pixels.insert(result.request.key, pixels);
+            Ok(pixels) => self.icon_cache.insert_pixels(result.request.key, pixels),
+            Err(_) => {
+                self.icon_cache.insert_failure(result.request.key);
                 true
             }
-            Err(_) => self.icon_failures.insert(result.request.key),
         }
     }
 
@@ -1033,29 +1210,32 @@ impl<F: OverlayFeature> OverlaySession<F> {
             return;
         };
         for key in sources {
-            if self.icon_pixels.contains_key(key)
-                || self.icon_failures.contains(key)
-                || self.pending_icon_requests.contains_key(key)
+            if self.icon_cache.contains_pixels(key)
+                || self.icon_cache.contains_failure(key)
+                || self.icon_cache.contains_pending(key)
             {
                 continue;
             }
-            self.pending_icon_requests
-                .insert(key.clone(), self.icon_cache_generation);
+            if !self
+                .icon_cache
+                .begin_request(key.clone(), self.icon_cache_generation)
+            {
+                return;
+            }
             let request = IconRequest {
                 key: key.clone(),
                 generation: self.icon_cache_generation,
             };
             if !matches!(worker.submit(request), Admission::Accepted) {
-                self.pending_icon_requests.remove(key);
+                self.icon_cache
+                    .complete_request(key, self.icon_cache_generation);
             }
         }
     }
 
     fn invalidate_icon_cache(&mut self) {
         self.icon_cache_generation = self.icon_cache_generation.saturating_add(1);
-        self.icon_pixels.clear();
-        self.icon_failures.clear();
-        self.pending_icon_requests.clear();
+        self.icon_cache.clear();
         if let Some(renderer) = self.renderer.as_mut() {
             renderer.invalidate_icon_cache();
         }
@@ -1257,7 +1437,10 @@ fn scale_rect(rect: Rect, scale: f32) -> Rect {
 }
 
 fn icon_dimension(value: f32) -> u32 {
-    value.ceil().max(1.0) as u32
+    if !value.is_finite() {
+        return 1;
+    }
+    value.ceil().clamp(1.0, MAX_ICON_DIMENSION as f32) as u32
 }
 
 impl<F> Drop for OverlaySession<F> {
@@ -2040,14 +2223,41 @@ unsafe extern "C" fn data_source_cancelled<F: OverlayFeature>(
 #[cfg(test)]
 mod tests {
     use super::{
-        OverlayEffect, OverlayFeature, OverlayScene, OverlaySession, SurfaceMapping,
-        continuous_scroll_rows, physical_images, wl_callback,
+        IconBitmapKey, IconCache, IconCacheLimits, IconPixels, OverlayEffect, OverlayFeature,
+        OverlayScene, OverlaySession, SurfaceMapping, continuous_scroll_rows, icon_dimension,
+        physical_images, wl_callback,
     };
     use crate::{
         runtime::overlay::{OverlayImage, SessionInputEvent},
         shared::ui::Rect,
     };
     use std::ptr;
+
+    fn icon_key(name: &str) -> IconBitmapKey {
+        IconBitmapKey {
+            desktop_entry: format!("{name}.desktop"),
+            icon_name: name.into(),
+            width: 48,
+            height: 48,
+        }
+    }
+
+    fn icon_pixels(bytes: usize) -> IconPixels {
+        IconPixels {
+            width: 1,
+            height: 1,
+            pixels: vec![0; bytes],
+        }
+    }
+
+    fn cache_limits(entries: usize, bytes: usize) -> IconCacheLimits {
+        IconCacheLimits {
+            entries,
+            bytes,
+            failures: entries,
+            pending: entries,
+        }
+    }
 
     #[derive(Default)]
     struct Feature {
@@ -2147,5 +2357,76 @@ mod tests {
 
         assert_eq!(images[0].bounds, Rect::new(2.0, 4.0, 60.0, 80.0));
         assert_eq!(images[0].corner_radius, 12.0);
+    }
+
+    #[test]
+    fn icon_cache_evicts_least_recent_pixels_for_entry_and_byte_limits() {
+        let mut cache = IconCache::with_limits(cache_limits(2, 6));
+        let first = icon_key("first");
+        let second = icon_key("second");
+        let third = icon_key("third");
+
+        assert!(cache.insert_pixels(first.clone(), icon_pixels(3)));
+        assert!(cache.insert_pixels(second.clone(), icon_pixels(3)));
+        assert!(cache.insert_pixels(third.clone(), icon_pixels(3)));
+
+        assert!(!cache.contains_pixels(&first));
+        assert!(cache.contains_pixels(&second));
+        assert!(cache.contains_pixels(&third));
+        assert_eq!(cache.pixel_bytes, 6);
+    }
+
+    #[test]
+    fn icon_cache_never_evicts_visible_or_prefetched_keys() {
+        let mut cache = IconCache::with_limits(cache_limits(1, 4));
+        let visible = icon_key("visible");
+        let prefetch = icon_key("prefetch");
+
+        assert!(cache.insert_pixels(visible.clone(), icon_pixels(4)));
+        cache.set_protected(&[Some(visible.clone())], std::slice::from_ref(&prefetch));
+        assert!(cache.insert_pixels(prefetch.clone(), icon_pixels(4)));
+
+        assert!(cache.contains_pixels(&visible));
+        assert!(cache.contains_pixels(&prefetch));
+    }
+
+    #[test]
+    fn icon_cache_never_evicts_pending_keys_or_exceeds_pending_limit() {
+        let mut cache = IconCache::with_limits(cache_limits(1, 4));
+        let pending = icon_key("pending");
+        let replacement = icon_key("replacement");
+
+        assert!(cache.insert_pixels(pending.clone(), icon_pixels(4)));
+        assert!(cache.begin_request(pending.clone(), 1));
+        assert!(!cache.begin_request(replacement.clone(), 1));
+        assert!(cache.insert_pixels(replacement.clone(), icon_pixels(4)));
+
+        assert!(cache.contains_pixels(&pending));
+        assert!(!cache.contains_pixels(&replacement));
+    }
+
+    #[test]
+    fn icon_failure_cache_evicts_oldest_unprotected_key() {
+        let mut cache = IconCache::with_limits(cache_limits(2, 8));
+        let first = icon_key("first");
+        let second = icon_key("second");
+        let third = icon_key("third");
+
+        cache.insert_failure(first.clone());
+        cache.insert_failure(second.clone());
+        cache.insert_failure(third.clone());
+
+        assert!(!cache.contains_failure(&first));
+        assert!(cache.contains_failure(&second));
+        assert!(cache.contains_failure(&third));
+    }
+
+    #[test]
+    fn icon_dimension_sanitizes_non_finite_and_oversized_physical_sizes() {
+        assert_eq!(icon_dimension(-1.0), 1);
+        assert_eq!(icon_dimension(f32::NAN), 1);
+        assert_eq!(icon_dimension(f32::INFINITY), 1);
+        assert_eq!(icon_dimension(48.1), 49);
+        assert_eq!(icon_dimension(10_000.0), 512);
     }
 }

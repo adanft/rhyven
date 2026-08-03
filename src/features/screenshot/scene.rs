@@ -61,7 +61,7 @@ pub(super) fn scene_with_delay_value_metrics(
     );
     let mut shapes = vec![panel, preview];
     let images = vec![OverlayImage {
-        source: "/home/dioby/Wallpapers/570424.png".into(),
+        source: "/home/dioby/Wallpapers/ign_megumin_dark.png".into(),
         bounds: layout.image,
         corner_radius: theme::PREVIEW_RADIUS,
     }];
@@ -396,7 +396,7 @@ mod tests {
         assert_eq!(scene.images.len(), 1);
         assert_eq!(
             scene.images[0].source,
-            std::path::PathBuf::from("/home/dioby/Wallpapers/570424.png")
+            std::path::PathBuf::from("/home/dioby/Wallpapers/ign_megumin_dark.png")
         );
         assert_eq!(scene.images[0].bounds, layout.image);
         assert_eq!(scene.images[0].corner_radius, 18.0);
