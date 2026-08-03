@@ -28,6 +28,17 @@ Wayface is a session-scoped Wayland shell client for an existing compositor. It 
 - `src/render.rs`: owns EGL/GLES resources and consumes UI primitives; it must not mutate application state.
 - `src/ui/`: pure reusable geometry and style values. Keep it independent of Wayland and OpenGL where practical.
 
+## Architecture principles
+
+- Give each module one current reason to change. Keep related responsibilities cohesive; extract only when a real responsibility or dependency boundary exists.
+- Keep dependencies directed toward stable owners and prevent cycles. Share behavior through a lower-level owner or a narrow contract, never through mutual imports.
+- Make module APIs explicit and keep visibility private by default. Use `pub(super)` or `pub(crate)` only for actual consumers; prefer local value types over leaking raw primitives when they protect invariants.
+- Compose concrete types by default. Introduce a small, caller-owned trait only at a volatile external boundary or a real test seam, never as speculative dependency-injection or service infrastructure.
+- Apply the Law of Demeter: pass narrow values or capabilities across boundaries instead of traversing nested platform or session state.
+- Keep functional core and imperative shell separate. Policy, layout, and cache helpers remain independent of Wayland, EGL, filesystem, processes, timers, and workers; their owning adapters perform effects.
+- Do not use mutable globals. Give authoritative state one owner; parse and validate configuration at the platform or startup boundary, then pass typed values instead of scattering environment lookups. Retain legitimate XDG and system-adapter reads at their boundaries.
+- Organize feature code by behavior while `platform`, runtime, and rendering remain technical ownership boundaries. Do not force DDD bounded contexts, a crate-per-module workspace, general Repository traits, third-party DI/config/error crates, or async frameworks without a current need: Wayface forbids third-party Rust crates and rejects premature architecture.
+
 ## Render contract
 
 - UI layout uses logical coordinates; `render` converts primitives to physical buffer coordinates using the active integer output scale.
