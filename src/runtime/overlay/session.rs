@@ -135,6 +135,43 @@ struct Output {
     output_name: Option<String>,
 }
 
+/// Whether a layer-surface configure currently authorizes buffer attachment.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+enum SurfaceMapping {
+    #[default]
+    AwaitingConfigure,
+    Mapped,
+    // Configures arriving here are acknowledged but discarded as render authorization because
+    // they could predate the committed NULL attach.
+    Unmapping,
+    AwaitingRemapConfigure,
+}
+
+impl SurfaceMapping {
+    fn can_attach_buffer(self, background_active: bool) -> bool {
+        self == Self::Mapped && !background_active
+    }
+
+    fn begin_unmap(&mut self) {
+        *self = Self::Unmapping;
+    }
+
+    fn acknowledge_configure(&mut self) -> bool {
+        match self {
+            Self::AwaitingConfigure | Self::AwaitingRemapConfigure => {
+                *self = Self::Mapped;
+                true
+            }
+            Self::Mapped => true,
+            Self::Unmapping => false,
+        }
+    }
+
+    fn finish_unmap(&mut self) {
+        *self = Self::AwaitingRemapConfigure;
+    }
+}
+
 /// Owns the complete transient layer-shell lifecycle for one pure overlay feature.
 pub(crate) struct OverlaySession<F> {
     feature: F,
@@ -179,6 +216,7 @@ pub(crate) struct OverlaySession<F> {
     pending_pointer_axis: i32,
     frame_callback: *mut wl_callback,
     unmap_callback: *mut wl_callback,
+    mapping: SurfaceMapping,
     pacing: RenderPacing,
     renderer: Option<Renderer>,
     icon_worker: Option<IconWorker>,
@@ -250,6 +288,7 @@ impl<F: OverlayFeature> OverlaySession<F> {
             pending_pointer_axis: 0,
             frame_callback: ptr::null_mut(),
             unmap_callback: ptr::null_mut(),
+            mapping: SurfaceMapping::default(),
             pacing: RenderPacing::default(),
             renderer: None,
             icon_worker: None,
@@ -443,6 +482,12 @@ impl<F: OverlayFeature> OverlaySession<F> {
             self.fail("unable to unmap the overlay before starting background work");
             return;
         }
+        self.mapping.begin_unmap();
+        // A callback from the old mapping can otherwise make a dirty renderer submit after
+        // the NULL attach. Destroy it before committing the unmap and clear its pacing state.
+        unsafe { proxy_destroy(self.frame_callback.cast()) };
+        self.frame_callback = ptr::null_mut();
+        self.pacing.reset();
         // A NULL attach becomes an unmap only when committed. Keep the surface alive until
         // `wl_display.sync` confirms the compositor processed that commit.
         unsafe {
@@ -468,6 +513,7 @@ impl<F: OverlayFeature> OverlaySession<F> {
     fn finish_background_unmap(&mut self, callback: *mut wl_callback) {
         if self.unmap_callback == callback {
             self.unmap_callback = ptr::null_mut();
+            self.mapping.finish_unmap();
             let effect = self.feature.overlay_unmapped();
             self.apply_effect(effect);
         }
@@ -594,12 +640,19 @@ impl<F: OverlayFeature> OverlaySession<F> {
         self.height = height;
         self.feature.resized(width, height);
         unsafe { self.apply_buffer_scale() };
-        self.pacing.mark_dirty();
-        self.try_render();
+        if self.mapping.acknowledge_configure() {
+            self.pacing.mark_dirty();
+            self.try_render();
+        }
     }
 
     fn try_render(&mut self) {
-        if !self.running || !self.pacing.can_render(self.width, self.height) {
+        if !self.running
+            || !self
+                .mapping
+                .can_attach_buffer(self.feature.background_active())
+            || !self.pacing.can_render(self.width, self.height)
+        {
             return;
         }
         if self.renderer.is_none() {
@@ -1987,8 +2040,8 @@ unsafe extern "C" fn data_source_cancelled<F: OverlayFeature>(
 #[cfg(test)]
 mod tests {
     use super::{
-        OverlayEffect, OverlayFeature, OverlayScene, OverlaySession, continuous_scroll_rows,
-        physical_images, wl_callback,
+        OverlayEffect, OverlayFeature, OverlayScene, OverlaySession, SurfaceMapping,
+        continuous_scroll_rows, physical_images, wl_callback,
     };
     use crate::{
         runtime::overlay::{OverlayImage, SessionInputEvent},
@@ -2047,6 +2100,34 @@ mod tests {
         session.finish_background_unmap(callback);
         assert_eq!(session.feature.unmap_completions, 1);
         assert!(session.unmap_callback.is_null());
+    }
+
+    #[test]
+    fn unmap_configure_does_not_authorize_rendering_before_sync() {
+        let mut mapping = SurfaceMapping::Mapped;
+        mapping.begin_unmap();
+
+        assert!(!mapping.acknowledge_configure());
+        assert!(!mapping.can_attach_buffer(false));
+
+        mapping.finish_unmap();
+        assert!(!mapping.can_attach_buffer(false));
+
+        assert!(mapping.acknowledge_configure());
+        assert!(mapping.can_attach_buffer(false));
+        assert!(!mapping.can_attach_buffer(true));
+    }
+
+    #[test]
+    fn remap_waits_for_configure_when_sync_arrives_first() {
+        let mut mapping = SurfaceMapping::Mapped;
+        mapping.begin_unmap();
+
+        mapping.finish_unmap();
+        assert!(!mapping.can_attach_buffer(false));
+
+        assert!(mapping.acknowledge_configure());
+        assert!(mapping.can_attach_buffer(false));
     }
 
     #[test]

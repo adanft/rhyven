@@ -31,6 +31,12 @@ impl RenderPacing {
         self.frame_ready = true;
     }
 
+    /// Discards render authorization carried by a frame callback that is being cancelled.
+    pub(crate) fn reset(&mut self) {
+        self.dirty = false;
+        self.frame_ready = true;
+    }
+
     pub(crate) fn mark_render_succeeded(&mut self) {
         self.dirty = false;
     }
@@ -76,5 +82,16 @@ mod tests {
         assert!(!pacing.can_render(0, 480));
         assert!(!pacing.can_render(640, 0));
         assert!(pacing.can_render(640, 480));
+    }
+
+    #[test]
+    fn reset_discards_dirty_work_and_a_pending_frame() {
+        let mut pacing = RenderPacing::default();
+        pacing.mark_dirty();
+        pacing.mark_frame_submitted();
+
+        pacing.reset();
+
+        assert!(!pacing.can_render(640, 480));
     }
 }

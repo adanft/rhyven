@@ -2,9 +2,10 @@
 
 use crate::features::screenshot::model::Target;
 use std::env;
-use std::ffi::{CString, OsStr, OsString};
+use std::ffi::{CString, OsStr, c_char, c_int, c_long};
 use std::fs::{self, File};
 use std::io::Read;
+use std::mem::MaybeUninit;
 use std::os::fd::{AsRawFd, FromRawFd};
 use std::os::unix::ffi::OsStrExt;
 use std::os::unix::process::CommandExt;
@@ -50,9 +51,36 @@ struct PollFd {
     revents: i16,
 }
 
+#[repr(C)]
+struct Tm {
+    tm_sec: c_int,
+    tm_min: c_int,
+    tm_hour: c_int,
+    tm_mday: c_int,
+    tm_mon: c_int,
+    tm_year: c_int,
+    tm_wday: c_int,
+    tm_yday: c_int,
+    tm_isdst: c_int,
+    tm_gmtoff: c_long,
+    tm_zone: *const c_char,
+}
+
+#[derive(Debug, Clone, Copy)]
+struct LocalTimestamp {
+    month: c_int,
+    day: c_int,
+    year: c_int,
+    hour: c_int,
+    minute: c_int,
+    second: c_int,
+    millisecond: u32,
+}
+
 unsafe extern "C" {
     fn fcntl(fd: i32, command: i32, ...) -> i32;
     fn kill(process_id: i32, signal: i32) -> i32;
+    fn localtime_r(time: *const i64, result: *mut Tm) -> *mut Tm;
     fn mkdirat(directory_fd: i32, path: *const i8, mode: u32) -> i32;
     fn open(path: *const i8, flags: i32, ...) -> i32;
     fn openat(directory_fd: i32, path: *const i8, flags: i32, ...) -> i32;
@@ -180,10 +208,12 @@ fn show_notification(notification: Notification) {
         }
         NotificationResult::Failed => None,
     };
-    if action.as_deref() == Some("open")
-        && let Some(path) = notification.image
-    {
-        open_capture(&path);
+    if let Some(path) = notification.image {
+        match action.as_deref() {
+            Some("open") => open_capture(&path),
+            Some("folder") => open_capture_location(&path),
+            _ => {}
+        }
     }
 }
 
@@ -216,17 +246,14 @@ fn notification_command(notification: &Notification) -> Command {
         .stdin(Stdio::null())
         .stdout(Stdio::piped())
         .stderr(Stdio::null());
-    if let Some(path) = &notification.image {
-        command.arg(icon_argument(path)).arg("--action=open=Open");
+    if notification.image.is_some() {
+        command
+            .arg("--icon=image")
+            .arg("--action=open=Open image")
+            .arg("--action=folder=Show in Files");
     }
     command.arg(&notification.summary).arg(&notification.body);
     command
-}
-
-fn icon_argument(path: &Path) -> OsString {
-    let mut argument = OsString::from("--icon=");
-    argument.push(path.as_os_str());
-    argument
 }
 
 fn wait_notification(child: &mut Child) -> NotificationResult {
@@ -274,8 +301,15 @@ fn open_capture(path: &Path) {
     }
 }
 
+fn open_capture_location(path: &Path) {
+    let Some(parent) = path.parent() else {
+        return;
+    };
+    open_capture(parent);
+}
+
 fn capture(request: Request, cancelled: &AtomicBool) -> Completion {
-    let output = match output_path() {
+    let output = match output_path(request.target) {
         Ok(path) => path,
         Err(error) => return Completion::Failed(error),
     };
@@ -683,23 +717,23 @@ fn wait_delay(seconds: u8, cancelled: &AtomicBool) -> bool {
     false
 }
 
-fn output_path() -> Result<PathBuf, String> {
+fn output_path(target: Target) -> Result<PathBuf, String> {
     let home = env::var_os("HOME")
         .map(PathBuf::from)
         .filter(|path| path.is_absolute())
         .ok_or("HOME is not an absolute path")?;
-    let stamp = SystemTime::now()
-        .duration_since(UNIX_EPOCH)
-        .map_err(|_| "system clock precedes the Unix epoch")?
-        .as_nanos();
-    reserve_output_path(&home, stamp, std::process::id())
+    reserve_output_path(&home, target, local_timestamp(SystemTime::now())?)
 }
 
-fn reserve_output_path(home: &Path, stamp: u128, process_id: u32) -> Result<PathBuf, String> {
+fn reserve_output_path(
+    home: &Path,
+    target: Target,
+    timestamp: LocalTimestamp,
+) -> Result<PathBuf, String> {
     let directory = home.join("Pictures").join("Screenshots");
     let directory_fd = open_screenshot_directory(home)?;
     for attempt in 0..OUTPUT_PATH_ATTEMPTS {
-        let file_name = output_file_name(stamp, process_id, attempt);
+        let file_name = output_file_name(target, timestamp, attempt);
         let name = c_path_component(OsStr::new(&file_name))?;
         // SAFETY: `directory_fd` is a live directory descriptor and `name` is NUL-terminated.
         // O_EXCL atomically reserves the file while O_NOFOLLOW rejects a swapped final symlink.
@@ -814,10 +848,59 @@ fn c_path_component(component: &OsStr) -> Result<CString, String> {
     CString::new(component.as_bytes()).map_err(|_| "screenshot path component contains NUL".into())
 }
 
-fn output_file_name(stamp: u128, process_id: u32, attempt: u8) -> String {
+fn local_timestamp(time: SystemTime) -> Result<LocalTimestamp, String> {
+    let duration = time
+        .duration_since(UNIX_EPOCH)
+        .map_err(|_| "system clock precedes the Unix epoch")?;
+    let seconds =
+        i64::try_from(duration.as_secs()).map_err(|_| "system clock exceeds local time range")?;
+    let mut local_tm = MaybeUninit::<Tm>::uninit();
+    // SAFETY: `seconds` and `local_tm` remain valid for this call. On Linux, `time_t` is a signed
+    // 64-bit integer and `localtime_r` initializes the supplied `Tm` on a non-null return.
+    let result = unsafe { localtime_r(&seconds, local_tm.as_mut_ptr()) };
+    if result.is_null() {
+        return Err(format!(
+            "unable to convert screenshot timestamp to local time: {}",
+            std::io::Error::last_os_error()
+        ));
+    }
+    // SAFETY: A non-null `localtime_r` return guarantees the `Tm` at `local` was initialized.
+    let local = unsafe { local_tm.assume_init() };
+    Ok(LocalTimestamp {
+        month: local.tm_mon + 1,
+        day: local.tm_mday,
+        year: local.tm_year + 1900,
+        hour: local.tm_hour,
+        minute: local.tm_min,
+        second: local.tm_sec,
+        millisecond: duration.subsec_millis(),
+    })
+}
+
+fn output_file_name(target: Target, timestamp: LocalTimestamp, attempt: u8) -> String {
+    let file_name = format!(
+        "{}_{}-{}-{}_{:02}-{:02}-{:02}-{:03}",
+        target_name(target),
+        timestamp.month,
+        timestamp.day,
+        timestamp.year,
+        timestamp.hour,
+        timestamp.minute,
+        timestamp.second,
+        timestamp.millisecond,
+    );
     match attempt {
-        0 => format!("wayface-{stamp}-{process_id}.png"),
-        _ => format!("wayface-{stamp}-{process_id}-{attempt}.png"),
+        0 => format!("{file_name}.png"),
+        _ => format!("{file_name}_{attempt}.png"),
+    }
+}
+
+fn target_name(target: Target) -> &'static str {
+    match target {
+        Target::All => "all",
+        Target::Monitor => "monitor",
+        Target::Window => "window",
+        Target::Area => "area",
     }
 }
 
@@ -856,10 +939,11 @@ enum HelperError {
 #[cfg(test)]
 mod tests {
     use super::{
-        CaptureStep, Completion, HelperError, Notification, absolute_path_components,
-        area_geometry, capture_plan, check_copy_deadline, copy_completion, finish_capture,
-        grim_arguments, helper_process_group, hyprland_geometry, notification_command, output_path,
-        poll_timeout_millis, reserve_output_path, slurp_error_is_cancellation,
+        CaptureStep, Completion, HelperError, LocalTimestamp, Notification,
+        absolute_path_components, area_geometry, capture_plan, check_copy_deadline,
+        copy_completion, finish_capture, grim_arguments, helper_process_group, hyprland_geometry,
+        notification_command, output_file_name, output_path, poll_timeout_millis,
+        reserve_output_path, slurp_error_is_cancellation,
     };
     use crate::features::screenshot::model::Target;
     use std::ffi::OsString;
@@ -899,8 +983,9 @@ mod tests {
             [
                 OsString::from("-a"),
                 OsString::from("Wayface"),
-                OsString::from("--icon=/tmp/capture;$(ignored).png"),
-                OsString::from("--action=open=Open"),
+                OsString::from("--icon=image"),
+                OsString::from("--action=open=Open image"),
+                OsString::from("--action=folder=Show in Files"),
                 OsString::from("Saved"),
                 OsString::from("Saved capture"),
             ]
@@ -962,7 +1047,7 @@ mod tests {
     }
     #[test]
     fn output_path_has_png_file_name() {
-        let path = output_path().unwrap();
+        let path = output_path(Target::All).unwrap();
         assert_eq!(
             path.extension().and_then(|value| value.to_str()),
             Some("png")
@@ -971,18 +1056,57 @@ mod tests {
     }
 
     #[test]
-    fn output_path_retries_timestamp_and_process_id_collisions() {
+    fn output_file_names_use_target_and_local_timestamp_format() {
+        let timestamp = LocalTimestamp {
+            month: 8,
+            day: 3,
+            year: 2026,
+            hour: 1,
+            minute: 2,
+            second: 3,
+            millisecond: 4,
+        };
+
+        assert_eq!(
+            output_file_name(Target::All, timestamp, 0),
+            "all_8-3-2026_01-02-03-004.png"
+        );
+        assert_eq!(
+            output_file_name(Target::Monitor, timestamp, 0),
+            "monitor_8-3-2026_01-02-03-004.png"
+        );
+        assert_eq!(
+            output_file_name(Target::Window, timestamp, 0),
+            "window_8-3-2026_01-02-03-004.png"
+        );
+        assert_eq!(
+            output_file_name(Target::Area, timestamp, 0),
+            "area_8-3-2026_01-02-03-004.png"
+        );
+    }
+
+    #[test]
+    fn output_path_adds_a_bounded_suffix_only_after_a_collision() {
         let home = temporary_directory("collision");
-        let first = reserve_output_path(&home, 1, 2).unwrap();
-        let second = reserve_output_path(&home, 1, 2).unwrap();
+        let timestamp = LocalTimestamp {
+            month: 8,
+            day: 3,
+            year: 2026,
+            hour: 1,
+            minute: 2,
+            second: 3,
+            millisecond: 4,
+        };
+        let first = reserve_output_path(&home, Target::All, timestamp).unwrap();
+        let second = reserve_output_path(&home, Target::All, timestamp).unwrap();
 
         assert_eq!(
             first.file_name().and_then(|name| name.to_str()),
-            Some("wayface-1-2.png")
+            Some("all_8-3-2026_01-02-03-004.png")
         );
         assert_eq!(
             second.file_name().and_then(|name| name.to_str()),
-            Some("wayface-1-2-1.png")
+            Some("all_8-3-2026_01-02-03-004_1.png")
         );
 
         fs::remove_dir_all(home).unwrap();
@@ -1008,7 +1132,22 @@ mod tests {
         fs::create_dir(home.join("Pictures")).unwrap();
         symlink("/tmp", home.join("Pictures").join("Screenshots")).unwrap();
 
-        assert!(reserve_output_path(&home, 1, 2).is_err());
+        assert!(
+            reserve_output_path(
+                &home,
+                Target::All,
+                LocalTimestamp {
+                    month: 8,
+                    day: 3,
+                    year: 2026,
+                    hour: 1,
+                    minute: 2,
+                    second: 3,
+                    millisecond: 4,
+                }
+            )
+            .is_err()
+        );
 
         fs::remove_dir_all(home).unwrap();
     }

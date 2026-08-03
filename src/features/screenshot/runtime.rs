@@ -206,15 +206,12 @@ fn completion_is_current(generation: u64, current_generation: u64, dismissed: bo
 
 fn completion_notification(completion: &Completion) -> (&'static str, String) {
     match completion {
-        Completion::Saved(path) => (
-            "Saved",
-            format!("Saved and copied {}", display_path(path, None)),
-        ),
+        Completion::Saved(path) => ("Screenshot captured", file_name(path)),
         Completion::SavedButNotCopied { path, error } => (
-            "Saved, not copied",
+            "Screenshot captured",
             format!(
-                "Saved {} but could not copy it: {error}",
-                display_path(path, None)
+                "{}\nSaved, but could not copy to clipboard: {error}",
+                file_name(path)
             ),
         ),
         Completion::Cancelled => ("Cancelled", "No screenshot was captured".into()),
@@ -229,19 +226,11 @@ fn completion_path(completion: &Completion) -> Option<&std::path::Path> {
     }
 }
 
-fn display_path(path: &std::path::Path, home: Option<&std::path::Path>) -> String {
-    let home = home
-        .map(std::path::Path::to_path_buf)
-        .or_else(|| std::env::var_os("HOME").map(std::path::PathBuf::from));
-    match home.and_then(|home| {
-        path.strip_prefix(home)
-            .ok()
-            .map(std::path::Path::to_path_buf)
-    }) {
-        Some(relative) if relative.as_os_str().is_empty() => "~".into(),
-        Some(relative) => format!("~/{}", relative.display()),
-        None => path.display().to_string(),
-    }
+fn file_name(path: &std::path::Path) -> String {
+    path.file_name()
+        .unwrap_or_else(|| std::ffi::OsStr::new("screenshot.png"))
+        .to_string_lossy()
+        .into_owned()
 }
 
 pub(crate) fn run() -> Result<(), String> {
@@ -374,44 +363,37 @@ mod tests {
     }
 
     #[test]
-    fn completion_notification_reports_saved_but_not_copied_path() {
+    fn completion_notification_reports_clipboard_failure_without_a_path() {
         let (summary, body) = completion_notification(&Completion::SavedButNotCopied {
-            path: Path::new("/tmp/capture.png").to_owned(),
+            path: Path::new("/tmp/screenshots/capture.png").to_owned(),
             error: "wl-copy failed".into(),
         });
 
-        assert_eq!(summary, "Saved, not copied");
+        assert_eq!(summary, "Screenshot captured");
         assert_eq!(
             body,
-            "Saved /tmp/capture.png but could not copy it: wl-copy failed"
+            "capture.png\nSaved, but could not copy to clipboard: wl-copy failed"
         );
     }
 
     #[test]
-    fn completion_notification_preserves_saved_and_cancelled_semantics() {
+    fn completion_notification_reports_only_the_filename_for_saved_captures() {
         assert_eq!(
-            completion_notification(&Completion::Saved(Path::new("/tmp/capture.png").to_owned())),
-            ("Saved", "Saved and copied /tmp/capture.png".into())
+            completion_notification(&Completion::Saved(
+                Path::new("/tmp/screenshots/all_8-3-2026_01-02-03-004.png").to_owned()
+            )),
+            (
+                "Screenshot captured",
+                "all_8-3-2026_01-02-03-004.png".into()
+            )
         );
+    }
+
+    #[test]
+    fn completion_notification_preserves_cancelled_semantics() {
         assert_eq!(
             completion_notification(&Completion::Cancelled),
             ("Cancelled", "No screenshot was captured".into())
-        );
-    }
-
-    #[test]
-    fn completion_notification_abbreviates_paths_under_home() {
-        let path = Path::new("/home/dioby/Pictures/Screenshots/capture.png");
-        assert_eq!(
-            display_path(path, Some(Path::new("/home/dioby"))),
-            "~/Pictures/Screenshots/capture.png"
-        );
-        assert_eq!(
-            display_path(
-                Path::new("/tmp/capture.png"),
-                Some(Path::new("/home/dioby"))
-            ),
-            "/tmp/capture.png"
         );
     }
 }

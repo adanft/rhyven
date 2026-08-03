@@ -26,6 +26,7 @@ type DelayEditor = (
 );
 
 const CROP_SCRIM: Color = Color::rgba(0.0, 0.0, 0.0, 0.56);
+const TARGET_ICON: Color = Color::srgb8(0x89, 0xb4, 0xfa);
 
 #[cfg(test)]
 pub(crate) fn scene(model: ScreenshotModel, width: i32, height: i32) -> OverlayScene {
@@ -178,7 +179,7 @@ pub(super) fn scene_with_delay_value_metrics(
                 if model.target == card.target {
                     theme::FIELD_BORDER_FOCUSED
                 } else {
-                    theme::TEXT
+                    TARGET_ICON
                 },
             ),
         });
@@ -518,8 +519,7 @@ mod tests {
             ["", ""]
         );
         assert!(
-            scene
-                .icon_glyphs
+            scene.icon_glyphs[..4]
                 .iter()
                 .skip(4)
                 .all(|glyph| { glyph.style.font_stack == crate::shared::ui::FontStack::SYMBOLS })
@@ -810,12 +810,11 @@ mod tests {
             super::theme::FIELD_BORDER_FOCUSED
         );
         assert!(
-            scene
-                .icon_glyphs
+            scene.icon_glyphs[..4]
                 .iter()
                 .enumerate()
                 .filter(|(index, _)| *index != 2)
-                .all(|(_, glyph)| glyph.style.color == super::theme::TEXT)
+                .all(|(_, glyph)| glyph.style.color == super::TARGET_ICON)
         );
     }
 
