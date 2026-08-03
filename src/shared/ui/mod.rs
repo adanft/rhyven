@@ -2,6 +2,7 @@ mod image;
 pub(crate) mod input;
 mod rounded_rect;
 mod text;
+mod toggle;
 
 pub(crate) use image::cover_placement;
 pub(crate) use input::InputViewport;
@@ -10,3 +11,4 @@ pub(crate) use text::{
     CursorStop, EditAction, FontStack, IconGlyph, LineMetrics, Text, TextAlignment, TextConstraint,
     TextCursorMap, TextInput, TextOverflow, TextStyle, stable_baseline_in_box,
 };
+pub(crate) use toggle::ToggleSwitch;

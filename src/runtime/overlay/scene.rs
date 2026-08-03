@@ -93,6 +93,7 @@ pub(crate) struct OverlayImage {
 
 impl OverlayImage {
     /// Creates a square-cornered image request.
+    #[cfg(test)]
     pub(crate) fn new(source: impl Into<PathBuf>, bounds: Rect) -> Self {
         Self {
             source: source.into(),
@@ -103,6 +104,7 @@ impl OverlayImage {
 
     /// Sets a logical corner radius for the renderer to scale with the image bounds.
     #[must_use]
+    #[cfg(test)]
     pub(crate) fn with_corner_radius(mut self, corner_radius: f32) -> Self {
         self.corner_radius = if corner_radius.is_finite() {
             corner_radius.max(0.0)
