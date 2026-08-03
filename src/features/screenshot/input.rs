@@ -155,13 +155,29 @@ fn key_action_with_delay(
             model.focus = ScreenshotFocus::Delay;
             return OverlayEffect::Redraw;
         }
-        KeyAction::Left { .. } => {
+        KeyAction::Left { extend, by_word } => {
+            if model.focus == ScreenshotFocus::Delay
+                && delay_input.apply_with_cursor_map(
+                    EditAction::MoveLeft { extend, by_word },
+                    delay_cursor_map,
+                )
+            {
+                return OverlayEffect::Redraw;
+            }
             let finalized = leave_delay(model, delay_input);
             let focused = set_focus(model, ScreenshotFocus::Targets);
             let selected = model.select_previous_target();
             return redraw_if(finalized || focused || selected);
         }
-        KeyAction::Right { .. } => {
+        KeyAction::Right { extend, by_word } => {
+            if model.focus == ScreenshotFocus::Delay
+                && delay_input.apply_with_cursor_map(
+                    EditAction::MoveRight { extend, by_word },
+                    delay_cursor_map,
+                )
+            {
+                return OverlayEffect::Redraw;
+            }
             let finalized = leave_delay(model, delay_input);
             let focused = set_focus(model, ScreenshotFocus::Targets);
             let selected = model.select_next_target();
@@ -485,7 +501,7 @@ mod tests {
     }
 
     #[test]
-    fn left_and_right_select_non_cyclic_targets_regardless_of_focus() {
+    fn left_and_right_select_non_cyclic_targets_when_delay_is_inactive() {
         let mut model = ScreenshotModel {
             focus: ScreenshotFocus::Cursor,
             target: Target::Monitor,
@@ -538,6 +554,97 @@ mod tests {
             OverlayEffect::None
         );
         assert_eq!(model.target, Target::All);
+    }
+
+    #[test]
+    fn left_and_right_move_the_delay_caret_before_navigating_cards() {
+        let mut model = ScreenshotModel {
+            focus: ScreenshotFocus::Delay,
+            target: Target::Monitor,
+            delay_seconds: 12,
+            ..ScreenshotModel::default()
+        };
+        let mut input = delay_input("12");
+        let _ = input.place_caret(1);
+
+        assert_eq!(
+            key_input(
+                &mut model,
+                &mut input,
+                None,
+                KeyInput::Action(KeyAction::Left {
+                    extend: false,
+                    by_word: false,
+                }),
+            ),
+            OverlayEffect::Redraw
+        );
+        assert_eq!(input.cursor(), 0);
+        assert_eq!(model.focus, ScreenshotFocus::Delay);
+        assert_eq!(model.target, Target::Monitor);
+
+        assert_eq!(
+            key_input(
+                &mut model,
+                &mut input,
+                None,
+                KeyInput::Action(KeyAction::Right {
+                    extend: false,
+                    by_word: false,
+                }),
+            ),
+            OverlayEffect::Redraw
+        );
+        assert_eq!(input.cursor(), 1);
+        assert_eq!(model.focus, ScreenshotFocus::Delay);
+        assert_eq!(model.target, Target::Monitor);
+    }
+
+    #[test]
+    fn delay_caret_boundaries_delegate_left_and_right_to_card_navigation() {
+        let mut model = ScreenshotModel {
+            focus: ScreenshotFocus::Delay,
+            target: Target::Monitor,
+            delay_seconds: 12,
+            ..ScreenshotModel::default()
+        };
+        let mut input = delay_input("12");
+        let _ = input.place_caret(0);
+
+        assert_eq!(
+            key_input(
+                &mut model,
+                &mut input,
+                None,
+                KeyInput::Action(KeyAction::Left {
+                    extend: false,
+                    by_word: false,
+                }),
+            ),
+            OverlayEffect::Redraw
+        );
+        assert_eq!(input.cursor(), 0);
+        assert_eq!(model.focus, ScreenshotFocus::Targets);
+        assert_eq!(model.target, Target::All);
+
+        model.focus = ScreenshotFocus::Delay;
+        model.target = Target::Monitor;
+        let _ = input.place_caret(input.text().len());
+        assert_eq!(
+            key_input(
+                &mut model,
+                &mut input,
+                None,
+                KeyInput::Action(KeyAction::Right {
+                    extend: false,
+                    by_word: false,
+                }),
+            ),
+            OverlayEffect::Redraw
+        );
+        assert_eq!(input.cursor(), input.text().len());
+        assert_eq!(model.focus, ScreenshotFocus::Targets);
+        assert_eq!(model.target, Target::Window);
     }
 
     #[test]
@@ -632,7 +739,7 @@ mod tests {
     }
 
     #[test]
-    fn leaving_delay_for_global_actions_finalizes_without_moving_the_caret() {
+    fn leaving_delay_for_vertical_actions_finalizes_without_moving_the_caret() {
         let mut model = ScreenshotModel {
             focus: ScreenshotFocus::Delay,
             delay_seconds: 12,
@@ -641,23 +748,6 @@ mod tests {
         let mut input = delay_input("12");
         let _ = input.place_caret(1);
 
-        assert_eq!(
-            key_input(
-                &mut model,
-                &mut input,
-                None,
-                KeyInput::Action(KeyAction::Left {
-                    extend: false,
-                    by_word: false,
-                }),
-            ),
-            OverlayEffect::Redraw
-        );
-        assert_eq!(input.cursor(), 1);
-        assert_eq!(model.delay_seconds, 12);
-        assert_eq!(model.focus, ScreenshotFocus::Targets);
-
-        model.focus = ScreenshotFocus::Delay;
         let _ = input.apply(EditAction::SelectAll);
         let _ = input.insert("05");
         assert_eq!(
