@@ -1,7 +1,7 @@
-//! Local-only screenshot intent UI. It does not capture or persist anything.
+//! Screenshot UI and feature-local capture orchestration.
 
 mod input;
-mod model;
+pub(crate) mod model;
 mod runtime;
 mod scene;
 pub(crate) mod ui;

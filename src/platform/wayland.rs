@@ -292,6 +292,23 @@ pub unsafe fn display_get_registry(display: *mut wl_display) -> *mut wl_registry
         .cast()
     }
 }
+/// Queues a server-ordering barrier for requests already sent to `display`.
+///
+/// # Safety
+/// `display` must be a live display owned by this client. The returned callback
+/// must have a listener installed and be locally destroyed after its `done` event.
+pub unsafe fn display_sync(display: *mut wl_display) -> *mut wl_callback {
+    unsafe {
+        marshal(
+            display.cast(),
+            0,
+            &raw const wl_callback_interface,
+            1,
+            &mut [wl_argument { o: ptr::null_mut() }],
+        )
+        .cast()
+    }
+}
 pub unsafe fn registry_bind(
     registry: *mut wl_registry,
     name: u32,
@@ -402,6 +419,25 @@ pub unsafe fn layer_ack_configure(surface: *mut zwlr_layer_surface_v1, serial: u
 pub unsafe fn surface_commit(surface: *mut wl_surface) {
     unsafe {
         marshal(surface.cast(), 6, ptr::null(), 1, &mut []);
+    }
+}
+/// Queues removal of the current buffer from `surface`'s pending state.
+///
+/// # Safety
+/// `surface` must be a live surface owned by this client.
+pub unsafe fn surface_attach_null(surface: *mut wl_surface) {
+    unsafe {
+        marshal(
+            surface.cast(),
+            1,
+            ptr::null(),
+            1,
+            &mut [
+                wl_argument { o: ptr::null_mut() },
+                wl_argument { i: 0 },
+                wl_argument { i: 0 },
+            ],
+        );
     }
 }
 /// Requests the next presentation opportunity for `surface`.

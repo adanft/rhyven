@@ -28,6 +28,7 @@ pub(crate) struct ScreenshotModel {
     pub(crate) hovered_target: Option<Target>,
     pub(crate) hovered_delay_action: Option<DelayAction>,
     pub(crate) dismissed: bool,
+    pub(crate) capture_requested: bool,
 }
 
 impl Default for ScreenshotModel {
@@ -40,6 +41,7 @@ impl Default for ScreenshotModel {
             hovered_target: None,
             hovered_delay_action: None,
             dismissed: false,
+            capture_requested: false,
         }
     }
 }
@@ -57,6 +59,10 @@ impl ScreenshotModel {
         let changed = next != self.delay_seconds;
         self.delay_seconds = next;
         changed
+    }
+
+    pub(crate) fn request_capture(&mut self) {
+        self.capture_requested = true;
     }
 
     pub(crate) fn select_previous_target(&mut self) -> bool {
@@ -97,7 +103,8 @@ mod tests {
                 focus: ScreenshotFocus::Targets,
                 hovered_target: None,
                 hovered_delay_action: None,
-                dismissed: false
+                dismissed: false,
+                capture_requested: false,
             }
         );
     }

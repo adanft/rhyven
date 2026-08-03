@@ -43,7 +43,8 @@ pub(crate) fn pointer_press_with_delay(
                 model.target = card.target;
                 return OverlayEffect::Redraw;
             }
-            return redraw_if(finalized);
+            model.request_capture();
+            return OverlayEffect::Redraw;
         }
     }
     if layout.cursor.contains(x, y) {
@@ -227,6 +228,10 @@ fn key_action_with_delay(
             }
             _ => {}
         }
+    }
+    if matches!(action, KeyAction::Activate) && model.focus == ScreenshotFocus::Targets {
+        model.request_capture();
+        return OverlayEffect::Redraw;
     }
     OverlayEffect::None
 }
@@ -486,6 +491,16 @@ mod tests {
         let mut model = ScreenshotModel::default();
         assert_eq!(escape(&mut model), OverlayEffect::Dismiss);
         assert!(model.dismissed);
+    }
+
+    #[test]
+    fn activating_the_selected_target_requests_capture() {
+        let mut model = ScreenshotModel::default();
+        assert_eq!(
+            key_action(&mut model, KeyAction::Activate),
+            OverlayEffect::Redraw
+        );
+        assert!(model.capture_requested);
     }
 
     #[test]

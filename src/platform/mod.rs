@@ -6,6 +6,7 @@ pub mod gio;
 pub mod icon;
 pub mod icon_worker;
 pub mod process;
+pub mod screenshot;
 mod settings;
 pub mod timer;
 pub mod wayland;

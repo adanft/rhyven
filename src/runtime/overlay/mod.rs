@@ -13,6 +13,6 @@ pub(crate) use scene::{
     TextCursorMapRequest,
 };
 pub(crate) use session::{
-    OverlayClipboardCompletion, OverlayClipboardIntent, OverlayEffect, OverlayFeature,
-    OverlaySession, TextCursorMapFeedback, TextLineMetricsFeedback,
+    OverlayBackgroundStart, OverlayClipboardCompletion, OverlayClipboardIntent, OverlayEffect,
+    OverlayFeature, OverlaySession, TextCursorMapFeedback, TextLineMetricsFeedback,
 };

@@ -41,6 +41,12 @@ pub(crate) enum OverlayEffect {
     Dismiss,
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum OverlayBackgroundStart {
+    None,
+    Hide,
+}
+
 /// A clipboard operation requested by an overlay feature and performed by its session.
 #[derive(Debug, Clone)]
 pub(crate) enum OverlayClipboardIntent {
@@ -90,6 +96,25 @@ pub(crate) trait OverlayFeature: 'static {
     fn clipboard_completed(&mut self, _: OverlayClipboardCompletion) -> OverlayEffect {
         OverlayEffect::None
     }
+
+    /// Stages feature-local work after the input handler has requested it.
+    /// Returning `Hide` waits for the committed unmap synchronization barrier.
+    fn start_background(&mut self, _: Option<&str>) -> OverlayBackgroundStart {
+        OverlayBackgroundStart::None
+    }
+
+    /// Starts staged work only after the session's null-buffer unmap is acknowledged.
+    fn overlay_unmapped(&mut self) -> OverlayEffect {
+        OverlayEffect::None
+    }
+
+    fn background_active(&self) -> bool {
+        false
+    }
+
+    fn poll_background(&mut self) -> OverlayEffect {
+        OverlayEffect::None
+    }
 }
 
 struct ClipboardOffer {
@@ -107,6 +132,7 @@ struct Output {
     name: u32,
     proxy: *mut wl_output,
     scale: i32,
+    output_name: Option<String>,
 }
 
 /// Owns the complete transient layer-shell lifecycle for one pure overlay feature.
@@ -152,6 +178,7 @@ pub(crate) struct OverlaySession<F> {
     input: SessionInput,
     pending_pointer_axis: i32,
     frame_callback: *mut wl_callback,
+    unmap_callback: *mut wl_callback,
     pacing: RenderPacing,
     renderer: Option<Renderer>,
     icon_worker: Option<IconWorker>,
@@ -171,6 +198,7 @@ pub(crate) struct OverlaySession<F> {
     keyboard_listener: KeyboardListener,
     output_listener: OutputListener,
     frame_listener: CallbackListener,
+    unmap_listener: CallbackListener,
     fractional_scale_listener: FractionalScaleListener,
     data_device_listener: DataDeviceListener,
     data_offer_listener: DataOfferListener,
@@ -221,6 +249,7 @@ impl<F: OverlayFeature> OverlaySession<F> {
             input: SessionInput::default(),
             pending_pointer_axis: 0,
             frame_callback: ptr::null_mut(),
+            unmap_callback: ptr::null_mut(),
             pacing: RenderPacing::default(),
             renderer: None,
             icon_worker: None,
@@ -272,11 +301,14 @@ impl<F: OverlayFeature> OverlaySession<F> {
                 mode: output_mode,
                 done: output_done,
                 scale: output_scale::<F>,
-                name: output_name,
+                name: output_name::<F>,
                 description: output_description,
             },
             frame_listener: CallbackListener {
                 done: frame_done::<F>,
+            },
+            unmap_listener: CallbackListener {
+                done: unmap_done::<F>,
             },
             fractional_scale_listener: FractionalScaleListener {
                 preferred_scale: fractional_scale_preferred_scale::<F>,
@@ -396,6 +428,59 @@ impl<F: OverlayFeature> OverlaySession<F> {
         let effect = self.feature.handle_input(event);
         self.apply_effect(effect);
         self.service_clipboard_intents();
+        let output_name = self.active_output_name().map(str::to_owned);
+        match self.feature.start_background(output_name.as_deref()) {
+            OverlayBackgroundStart::None => {}
+            OverlayBackgroundStart::Hide => {
+                // The worker remains unstarted until this committed unmap reaches the compositor.
+                unsafe { self.begin_background_unmap() };
+            }
+        }
+    }
+
+    unsafe fn begin_background_unmap(&mut self) {
+        if self.surface.is_null() || !self.unmap_callback.is_null() {
+            self.fail("unable to unmap the overlay before starting background work");
+            return;
+        }
+        // A NULL attach becomes an unmap only when committed. Keep the surface alive until
+        // `wl_display.sync` confirms the compositor processed that commit.
+        unsafe {
+            surface_attach_null(self.surface);
+            surface_commit(self.surface);
+        }
+        let callback = unsafe { display_sync(self.display) };
+        if callback.is_null() {
+            self.fail("unable to synchronize the overlay unmap with the compositor");
+            return;
+        }
+        let data = (self as *mut Self).cast();
+        let listener = &self.unmap_listener;
+        if unsafe { add_listener(callback.cast(), listener, data) }.is_err() {
+            unsafe { proxy_destroy(callback.cast()) };
+            self.fail("unable to register the overlay unmap synchronization listener");
+            return;
+        }
+        self.unmap_callback = callback;
+        self.renderer.take();
+    }
+
+    fn finish_background_unmap(&mut self, callback: *mut wl_callback) {
+        if self.unmap_callback == callback {
+            self.unmap_callback = ptr::null_mut();
+            let effect = self.feature.overlay_unmapped();
+            self.apply_effect(effect);
+        }
+    }
+
+    fn active_output_name(&self) -> Option<&str> {
+        self.entered_outputs.iter().find_map(|registry_name| {
+            self.outputs
+                .iter()
+                .find(|output| output.name == *registry_name)?
+                .output_name
+                .as_deref()
+        })
     }
 
     unsafe fn event_loop(&mut self) {
@@ -409,6 +494,11 @@ impl<F: OverlayFeature> OverlaySession<F> {
                 .next_deadline()
                 .map_or(self.next_icon_theme_check, |input| {
                     input.min(self.next_icon_theme_check)
+                })
+                .min(if self.feature.background_active() {
+                    self.input.now() + Duration::from_millis(25)
+                } else {
+                    self.next_icon_theme_check
                 });
             if let Err(error) = pump.arm_after(deadline.saturating_sub(self.input.now())) {
                 self.fail(error);
@@ -471,6 +561,8 @@ impl<F: OverlayFeature> OverlaySession<F> {
                         &clipboard_write_indices,
                         &ready.sources,
                     );
+                    let effect = self.feature.poll_background();
+                    self.apply_effect(effect);
                 }
                 Ok(ready) => {
                     if let Some(index) = icon_worker_index {
@@ -484,6 +576,8 @@ impl<F: OverlayFeature> OverlaySession<F> {
                         &clipboard_write_indices,
                         &ready.sources,
                     );
+                    let effect = self.feature.poll_background();
+                    self.apply_effect(effect);
                 }
                 Err(error) => self.fail(error),
             }
@@ -981,12 +1075,14 @@ impl<F: OverlayFeature> OverlaySession<F> {
         self.renderer.take();
         unsafe {
             proxy_destroy(self.frame_callback.cast());
+            proxy_destroy(self.unmap_callback.cast());
             proxy_destroy(self.fractional_scale.cast());
             proxy_destroy(self.viewport.cast());
             proxy_destroy(self.layer.cast());
             proxy_destroy(self.surface.cast());
         }
         self.frame_callback = ptr::null_mut();
+        self.unmap_callback = ptr::null_mut();
         self.fractional_scale = ptr::null_mut();
         self.viewport = ptr::null_mut();
         self.layer = ptr::null_mut();
@@ -1119,6 +1215,7 @@ impl<F> Drop for OverlaySession<F> {
             self.renderer.take();
             self.destroy_clipboard();
             proxy_destroy(self.frame_callback.cast());
+            proxy_destroy(self.unmap_callback.cast());
             proxy_destroy(self.fractional_scale.cast());
             proxy_destroy(self.viewport.cast());
             proxy_destroy(self.layer.cast());
@@ -1223,7 +1320,7 @@ unsafe extern "C" fn registry_global<F: OverlayFeature>(
                 registry,
                 name,
                 c"wl_output".as_ptr(),
-                version.min(2),
+                version.min(4),
                 &raw const wl_output_interface,
             )
             .cast();
@@ -1236,6 +1333,7 @@ unsafe extern "C" fn registry_global<F: OverlayFeature>(
                     name,
                     proxy: output,
                     scale: 1,
+                    output_name: None,
                 });
             }
         } else if interface == b"wp_viewporter" && app.viewporter.is_null() {
@@ -1402,6 +1500,18 @@ unsafe extern "C" fn frame_done<F: OverlayFeature>(
         app.pacing.accept_frame_completion();
         app.try_render();
     }
+}
+
+unsafe extern "C" fn unmap_done<F: OverlayFeature>(
+    data: *mut c_void,
+    callback: *mut wl_callback,
+    _: u32,
+) {
+    let Some(app) = (unsafe { app_from_data::<F>(data) }) else {
+        return;
+    };
+    unsafe { proxy_destroy(callback.cast()) };
+    app.finish_background_unmap(callback);
 }
 
 unsafe extern "C" fn fractional_scale_preferred_scale<F: OverlayFeature>(
@@ -1679,7 +1789,25 @@ unsafe extern "C" fn output_scale<F: OverlayFeature>(
         unsafe { app.apply_buffer_scale() };
     }
 }
-unsafe extern "C" fn output_name(_: *mut c_void, _: *mut wl_output, _: *const c_char) {}
+unsafe extern "C" fn output_name<F: OverlayFeature>(
+    data: *mut c_void,
+    output: *mut wl_output,
+    name: *const c_char,
+) {
+    let Some(app) = (unsafe { app_from_data::<F>(data) }) else {
+        return;
+    };
+    if name.is_null() {
+        return;
+    }
+    // SAFETY: Wayland owns this NUL-terminated event string for the callback duration.
+    let Ok(name) = (unsafe { CStr::from_ptr(name) }).to_str() else {
+        return;
+    };
+    if let Some(entry) = app.outputs.iter_mut().find(|entry| entry.proxy == output) {
+        entry.output_name = Some(name.into());
+    }
+}
 unsafe extern "C" fn output_description(_: *mut c_void, _: *mut wl_output, _: *const c_char) {}
 
 unsafe extern "C" fn data_device_offer<F: OverlayFeature>(
@@ -1860,16 +1988,18 @@ unsafe extern "C" fn data_source_cancelled<F: OverlayFeature>(
 mod tests {
     use super::{
         OverlayEffect, OverlayFeature, OverlayScene, OverlaySession, continuous_scroll_rows,
-        physical_images,
+        physical_images, wl_callback,
     };
     use crate::{
         runtime::overlay::{OverlayImage, SessionInputEvent},
         shared::ui::Rect,
     };
+    use std::ptr;
 
     #[derive(Default)]
     struct Feature {
         size: (i32, i32),
+        unmap_completions: usize,
     }
 
     impl OverlayFeature for Feature {
@@ -1888,6 +2018,11 @@ mod tests {
         fn scene(&self, _: i32, _: i32, _: bool) -> OverlayScene {
             OverlayScene::default()
         }
+
+        fn overlay_unmapped(&mut self) -> OverlayEffect {
+            self.unmap_completions += 1;
+            OverlayEffect::None
+        }
     }
 
     #[test]
@@ -1898,6 +2033,20 @@ mod tests {
         assert!(session.running);
         session.apply_effect(OverlayEffect::Dismiss);
         assert!(!session.running);
+    }
+
+    #[test]
+    fn background_work_starts_only_after_its_unmap_callback() {
+        let mut session = OverlaySession::new(Feature::default());
+        let callback = std::ptr::dangling_mut::<wl_callback>();
+        session.unmap_callback = callback;
+
+        session.finish_background_unmap(ptr::null_mut());
+        assert_eq!(session.feature.unmap_completions, 0);
+
+        session.finish_background_unmap(callback);
+        assert_eq!(session.feature.unmap_completions, 1);
+        assert!(session.unmap_callback.is_null());
     }
 
     #[test]
