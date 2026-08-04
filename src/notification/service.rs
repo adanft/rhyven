@@ -67,7 +67,9 @@ impl NotificationService {
                         );
                         continue;
                     };
-                    let outcome = self.state.close(lifecycle, CloseReason::Requested);
+                    let outcome = self
+                        .state
+                        .close(lifecycle, CloseReason::Requested, self.now());
                     self.dbus.return_empty(invocation);
                     self.emit_effects(outcome.effects)?;
                 }

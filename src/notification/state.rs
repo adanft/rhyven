@@ -3,6 +3,7 @@ use super::model::{
     NotificationRequest, Urgency,
 };
 use super::policy::normalize_timeout;
+use super::toast::ToastState;
 use std::time::Duration;
 
 const ACTIVE_CAPACITY: usize = 100;
@@ -25,6 +26,7 @@ pub(crate) struct ReducerOutcome {
 #[derive(Debug)]
 pub(crate) struct NotificationState {
     records: Vec<NotificationRecord>,
+    toasts: ToastState,
     next_id: u32,
     next_generation: u64,
 }
@@ -33,6 +35,7 @@ impl Default for NotificationState {
     fn default() -> Self {
         Self {
             records: Vec::new(),
+            toasts: ToastState::default(),
             next_id: 1,
             next_generation: 1,
         }
@@ -50,10 +53,12 @@ impl NotificationState {
                 .iter()
                 .position(|record| record.lifecycle.id == id)
         }) {
-            let id = self.records.remove(index).lifecycle.id;
+            let replaced = self.records.remove(index).lifecycle;
+            let id = replaced.id;
             let record = self.record_for(id, request, now);
             let lifecycle = record.lifecycle;
             self.records.push(record);
+            self.toasts.replace(replaced, lifecycle, &self.records, now);
             return ReducerOutcome {
                 accepted: Some(lifecycle),
                 effects: Vec::new(),
@@ -66,6 +71,7 @@ impl NotificationState {
                 return ReducerOutcome::default();
             };
             let record = self.records.remove(index);
+            self.toasts.remove(record.lifecycle, &self.records, now);
             effects.push(NotificationEffect::Close {
                 lifecycle: record.lifecycle,
                 reason: CloseReason::Undefined,
@@ -76,6 +82,7 @@ impl NotificationState {
         let record = self.record_for(id, request, now);
         let lifecycle = record.lifecycle;
         self.records.push(record);
+        self.toasts.admit(lifecycle, &self.records, now);
         ReducerOutcome {
             accepted: Some(lifecycle),
             effects,
@@ -86,6 +93,7 @@ impl NotificationState {
         &mut self,
         lifecycle: LifecycleToken,
         reason: CloseReason,
+        now: Duration,
     ) -> ReducerOutcome {
         let Some(index) = self
             .records
@@ -95,6 +103,7 @@ impl NotificationState {
             return ReducerOutcome::default();
         };
         self.records.remove(index);
+        self.toasts.remove(lifecycle, &self.records, now);
         ReducerOutcome {
             accepted: None,
             effects: vec![NotificationEffect::Close { lifecycle, reason }],
@@ -108,6 +117,7 @@ impl NotificationState {
             return ReducerOutcome::default();
         };
         self.records.remove(index);
+        self.toasts.remove(lifecycle, &self.records, now);
         ReducerOutcome {
             accepted: None,
             effects: vec![NotificationEffect::Close {
@@ -410,12 +420,15 @@ mod tests {
         ));
 
         assert_eq!(
-            state.close(lifecycle, CloseReason::Requested).effects.len(),
+            state
+                .close(lifecycle, CloseReason::Requested, Duration::ZERO)
+                .effects
+                .len(),
             1
         );
         assert!(
             state
-                .close(lifecycle, CloseReason::Requested)
+                .close(lifecycle, CloseReason::Requested, Duration::ZERO)
                 .effects
                 .is_empty()
         );
@@ -440,7 +453,7 @@ mod tests {
         );
         assert!(
             state
-                .close(original, CloseReason::Requested)
+                .close(original, CloseReason::Requested, Duration::ZERO)
                 .effects
                 .is_empty()
         );
@@ -464,7 +477,7 @@ mod tests {
         );
         assert!(
             state
-                .close(lifecycle, CloseReason::Requested)
+                .close(lifecycle, CloseReason::Requested, Duration::ZERO)
                 .effects
                 .is_empty()
         );
@@ -562,6 +575,62 @@ mod tests {
         );
 
         assert_eq!(state.next_deadline(), Some(Duration::from_secs(7)));
+    }
+
+    #[test]
+    fn removals_keep_toast_membership_free_of_stale_lifecycles() {
+        let mut state = NotificationState::default();
+        let mut lifecycles = Vec::new();
+        for _ in 0..7 {
+            lifecycles.push(accepted(state.receive(
+                request(Urgency::Normal, Timeout::SenderDefault),
+                Duration::ZERO,
+            )));
+        }
+
+        let _ = state.close(lifecycles[0], CloseReason::Requested, Duration::ZERO);
+        let _ = state.expire(lifecycles[5], Duration::from_secs(10));
+
+        assert!(!state.toasts.visible().contains(&lifecycles[0]));
+        assert!(!state.toasts.visible().contains(&lifecycles[5]));
+        assert!(!state.toasts.pending().contains(&lifecycles[5]));
+        assert!(state.toasts.visible().len() <= 5);
+        assert!(state.toasts.pending().len() <= 50);
+    }
+
+    #[test]
+    fn active_cap_eviction_removes_its_toast_token() {
+        let mut state = NotificationState::default();
+        let evicted = accepted(state.receive(
+            request(Urgency::Normal, Timeout::SenderDefault),
+            Duration::ZERO,
+        ));
+        for _ in 1..ACTIVE_CAPACITY {
+            let _ = state.receive(
+                request(Urgency::Critical, Timeout::SenderDefault),
+                Duration::ZERO,
+            );
+        }
+
+        let incoming = accepted(state.receive(
+            request(Urgency::Critical, Timeout::SenderDefault),
+            Duration::ZERO,
+        ));
+
+        assert!(!state.toasts.visible().contains(&evicted));
+        assert!(!state.toasts.pending().contains(&evicted));
+        let members: Vec<_> = state
+            .toasts
+            .visible()
+            .iter()
+            .chain(state.toasts.pending())
+            .collect();
+        assert_eq!(
+            members.iter().filter(|token| ***token == incoming).count(),
+            1
+        );
+        assert!(state.toasts.visible().len() <= 5);
+        assert!(state.toasts.pending().len() <= 50);
     }
 
     fn record(state: &NotificationState, lifecycle: LifecycleToken) -> &NotificationRecord {
