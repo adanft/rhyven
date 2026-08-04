@@ -1,0 +1,678 @@
+//! Bounded, same-thread GDBus adapter for the notification protocol.
+
+use super::model::{NotificationId, NotificationRequest, Timeout, Urgency};
+use crate::platform::timer::{POLLERR, POLLHUP, POLLIN, POLLNVAL, PollFd, TimerFd, poll};
+use std::cell::{Cell, RefCell};
+use std::collections::VecDeque;
+use std::ffi::{CStr, c_char, c_int, c_uint, c_void};
+use std::ptr;
+use std::rc::Rc;
+use std::time::Duration;
+
+const MAX_MAILBOX: usize = 64;
+const MAX_GLIB_POLLFDS: usize = 16;
+const MAX_NOTIFY_STRING_BYTES: usize = 8 * 1024;
+const MAX_NOTIFY_OPTIONAL_BYTES: usize = 8 * 1024;
+const SESSION_BUS: c_int = 2;
+const DO_NOT_QUEUE: c_uint = 1 << 2;
+
+const INTROSPECTION_XML: &CStr = c"<node><interface name='org.freedesktop.Notifications'><method name='Notify'><arg type='s' direction='in'/><arg type='u' direction='in'/><arg type='s' direction='in'/><arg type='s' direction='in'/><arg type='s' direction='in'/><arg type='as' direction='in'/><arg type='a{sv}' direction='in'/><arg type='i' direction='in'/><arg type='u' direction='out'/></method><method name='CloseNotification'><arg type='u' direction='in'/></method><method name='GetCapabilities'><arg type='as' direction='out'/></method><method name='GetServerInformation'><arg type='s' direction='out'/><arg type='s' direction='out'/><arg type='s' direction='out'/><arg type='s' direction='out'/></method><signal name='NotificationClosed'><arg type='u'/><arg type='u'/></signal></interface></node>";
+const BUS_NAME: &CStr = c"org.freedesktop.Notifications";
+const OBJECT_PATH: &CStr = c"/org/freedesktop/Notifications";
+const INTERFACE: &CStr = c"org.freedesktop.Notifications";
+
+#[repr(C)]
+#[derive(Clone, Copy)]
+struct GPollFd {
+    fd: c_int,
+    events: u16,
+    revents: u16,
+}
+
+#[repr(C)]
+struct GDbusInterfaceVTable {
+    method_call: Option<
+        unsafe extern "C" fn(
+            *mut c_void,
+            *const c_char,
+            *const c_char,
+            *const c_char,
+            *const c_char,
+            *mut c_void,
+            *mut c_void,
+            *mut c_void,
+        ),
+    >,
+    get_property: usize,
+    set_property: usize,
+    padding: [usize; 8],
+}
+
+static VTABLE: GDbusInterfaceVTable = GDbusInterfaceVTable {
+    method_call: Some(method_call),
+    get_property: 0,
+    set_property: 0,
+    padding: [0; 8],
+};
+
+unsafe extern "C" {
+    fn g_main_context_new_with_flags(flags: c_uint) -> *mut c_void;
+    fn g_main_context_unref(context: *mut c_void);
+    fn g_main_context_push_thread_default(context: *mut c_void);
+    fn g_main_context_pop_thread_default(context: *mut c_void);
+    fn g_main_context_acquire(context: *mut c_void) -> c_int;
+    fn g_main_context_release(context: *mut c_void);
+    fn g_main_context_prepare(context: *mut c_void, priority: *mut c_int) -> c_int;
+    fn g_main_context_query(
+        context: *mut c_void,
+        priority: c_int,
+        timeout: *mut c_int,
+        fds: *mut GPollFd,
+        n_fds: c_int,
+    ) -> c_int;
+    fn g_main_context_check(
+        context: *mut c_void,
+        priority: c_int,
+        fds: *mut GPollFd,
+        n_fds: c_int,
+    ) -> c_int;
+    fn g_main_context_dispatch(context: *mut c_void);
+    fn g_main_context_iteration(context: *mut c_void, may_block: c_int) -> c_int;
+    fn g_variant_unref(value: *mut c_void);
+    fn g_variant_n_children(value: *mut c_void) -> usize;
+    fn g_variant_get_child_value(value: *mut c_void, index: usize) -> *mut c_void;
+    fn g_variant_get_type_string(value: *mut c_void) -> *const c_char;
+    fn g_variant_get_string(value: *mut c_void, length: *mut usize) -> *const c_char;
+    fn g_variant_get_size(value: *mut c_void) -> usize;
+    fn g_variant_get_uint32(value: *mut c_void) -> u32;
+    fn g_variant_get_int32(value: *mut c_void) -> i32;
+    fn g_variant_new_uint32(value: u32) -> *mut c_void;
+    fn g_variant_new_string(value: *const c_char) -> *mut c_void;
+    fn g_variant_new_strv(value: *const *const c_char, length: isize) -> *mut c_void;
+    fn g_variant_new_tuple(children: *mut *mut c_void, n_children: usize) -> *mut c_void;
+    fn g_bus_own_name(
+        bus_type: c_int,
+        name: *const c_char,
+        flags: c_uint,
+        bus_acquired: Option<unsafe extern "C" fn(*mut c_void, *const c_char, *mut c_void)>,
+        name_acquired: Option<unsafe extern "C" fn(*mut c_void, *const c_char, *mut c_void)>,
+        name_lost: Option<unsafe extern "C" fn(*mut c_void, *const c_char, *mut c_void)>,
+        user_data: *mut c_void,
+        user_data_free: Option<unsafe extern "C" fn(*mut c_void)>,
+    ) -> c_uint;
+    fn g_bus_unown_name(owner_id: c_uint);
+    fn g_dbus_node_info_new_for_xml(xml: *const c_char, error: *mut *mut c_void) -> *mut c_void;
+    fn g_dbus_node_info_unref(info: *mut c_void);
+    fn g_dbus_node_info_lookup_interface(info: *mut c_void, name: *const c_char) -> *mut c_void;
+    fn g_dbus_connection_register_object(
+        connection: *mut c_void,
+        object_path: *const c_char,
+        interface_info: *mut c_void,
+        vtable: *const GDbusInterfaceVTable,
+        user_data: *mut c_void,
+        user_data_free: Option<unsafe extern "C" fn(*mut c_void)>,
+        error: *mut *mut c_void,
+    ) -> c_uint;
+    fn g_dbus_connection_unregister_object(
+        connection: *mut c_void,
+        registration_id: c_uint,
+    ) -> c_int;
+    fn g_dbus_connection_emit_signal(
+        connection: *mut c_void,
+        destination: *const c_char,
+        object_path: *const c_char,
+        interface_name: *const c_char,
+        signal_name: *const c_char,
+        parameters: *mut c_void,
+        error: *mut *mut c_void,
+    ) -> c_int;
+    fn g_dbus_method_invocation_return_value(invocation: *mut c_void, parameters: *mut c_void);
+    fn g_dbus_method_invocation_return_dbus_error(
+        invocation: *mut c_void,
+        error_name: *const c_char,
+        error_message: *const c_char,
+    );
+    fn g_object_ref(object: *mut c_void) -> *mut c_void;
+    fn g_object_unref(object: *mut c_void);
+}
+
+pub(super) enum DbusRequest {
+    Notify {
+        invocation: *mut c_void,
+        request: NotificationRequest,
+    },
+    Close {
+        invocation: *mut c_void,
+        id: u32,
+    },
+    Capabilities {
+        invocation: *mut c_void,
+    },
+    ServerInformation {
+        invocation: *mut c_void,
+    },
+    FeatureLost,
+}
+
+struct CallbackState {
+    mailbox: Rc<RefCell<VecDeque<DbusRequest>>>,
+    node: *mut c_void,
+    connection: Cell<*mut c_void>,
+    registration: Cell<c_uint>,
+    feature_lost: Cell<bool>,
+}
+
+impl Drop for CallbackState {
+    fn drop(&mut self) {
+        // SAFETY: The callback state owns the node-info reference and optional connection reference.
+        unsafe {
+            if self.registration.get() != 0 && !self.connection.get().is_null() {
+                g_dbus_connection_unregister_object(self.connection.get(), self.registration.get());
+            }
+            if !self.connection.get().is_null() {
+                g_object_unref(self.connection.get());
+            }
+            if !self.node.is_null() {
+                g_dbus_node_info_unref(self.node);
+            }
+        }
+    }
+}
+
+pub(super) struct NotificationDbus {
+    context: *mut c_void,
+    owner_id: c_uint,
+    state: Rc<CallbackState>,
+}
+
+impl NotificationDbus {
+    pub(super) fn new() -> Result<Self, String> {
+        // SAFETY: GLib allocates a private main context; it is released by Drop.
+        let context = unsafe { g_main_context_new_with_flags(1) };
+        if context.is_null() {
+            return Err("unable to create a GLib main context for notifications".into());
+        }
+        let mailbox = Rc::new(RefCell::new(VecDeque::with_capacity(MAX_MAILBOX)));
+        let mut error = ptr::null_mut();
+        // SAFETY: The XML is static and NUL-terminated; GLib returns an owned node-info on success.
+        let node = unsafe { g_dbus_node_info_new_for_xml(INTROSPECTION_XML.as_ptr(), &mut error) };
+        if node.is_null() {
+            // SAFETY: Context is owned above and no GBus callback was registered.
+            unsafe { g_main_context_unref(context) };
+            return Err("unable to initialize the notification D-Bus interface".into());
+        }
+        let state = Rc::new(CallbackState {
+            mailbox,
+            node,
+            connection: Cell::new(ptr::null_mut()),
+            registration: Cell::new(0),
+            feature_lost: Cell::new(false),
+        });
+        let callback_state = Rc::into_raw(state.clone()).cast_mut().cast();
+        // SAFETY: The context is pushed only while installing name ownership, so GBus attaches to it.
+        unsafe {
+            g_main_context_push_thread_default(context);
+            let owner_id = g_bus_own_name(
+                SESSION_BUS,
+                BUS_NAME.as_ptr(),
+                DO_NOT_QUEUE,
+                Some(bus_acquired),
+                None,
+                Some(name_lost),
+                callback_state,
+                Some(drop_callback_state),
+            );
+            g_main_context_pop_thread_default(context);
+            if owner_id == 0 {
+                drop_callback_state(callback_state);
+                g_main_context_unref(context);
+                return Err("unable to request the notification session-bus name".into());
+            }
+            Ok(Self {
+                context,
+                owner_id,
+                state,
+            })
+        }
+    }
+
+    pub(super) fn wait(&mut self, timer: &TimerFd) -> Result<bool, String> {
+        // SAFETY: This private context is only acquired and dispatched by this same thread.
+        if unsafe { g_main_context_acquire(self.context) } == 0 {
+            return Err("notification GLib context is owned unexpectedly".into());
+        }
+        let result = self.wait_acquired(timer);
+        // SAFETY: acquire succeeded above.
+        unsafe { g_main_context_release(self.context) };
+        result
+    }
+
+    fn wait_acquired(&mut self, timer: &TimerFd) -> Result<bool, String> {
+        let mut priority = 0;
+        // SAFETY: Context is acquired for this thread and priority is writable.
+        let ready = unsafe { g_main_context_prepare(self.context, &mut priority) } != 0;
+        let mut timeout = -1;
+        let mut glib_fds = vec![
+            GPollFd {
+                fd: -1,
+                events: 0,
+                revents: 0
+            };
+            MAX_GLIB_POLLFDS
+        ];
+        // SAFETY: The fixed buffer has room for MAX_GLIB_POLLFDS descriptors.
+        let count = unsafe {
+            g_main_context_query(
+                self.context,
+                priority,
+                &mut timeout,
+                glib_fds.as_mut_ptr(),
+                MAX_GLIB_POLLFDS as c_int,
+            )
+        };
+        let count = usize::try_from(count).map_err(|_| "GLib returned an invalid pollfd count")?;
+        if count > MAX_GLIB_POLLFDS {
+            return Err("notification GLib pollfd budget exceeded".into());
+        }
+        let mut fds = Vec::with_capacity(count + 1);
+        fds.push(PollFd {
+            fd: timer.fd(),
+            events: POLLIN,
+            revents: 0,
+        });
+        fds.extend(glib_fds[..count].iter().map(|fd| PollFd {
+            fd: fd.fd,
+            events: fd.events as i16,
+            revents: 0,
+        }));
+        // SAFETY: fds is a valid mutable pollfd array and `timeout` originated from GLib.
+        let polled = unsafe { poll(fds.as_mut_ptr(), fds.len(), if ready { 0 } else { timeout }) };
+        if polled < 0 {
+            if std::io::Error::last_os_error().kind() == std::io::ErrorKind::Interrupted {
+                return Ok(false);
+            }
+            return Err("unable to poll notification service file descriptors".into());
+        }
+        if fds[0].revents & (POLLERR | POLLHUP | POLLNVAL) != 0 {
+            return Err("notification expiry timer became unavailable".into());
+        }
+        let timer_ready = fds[0].revents & POLLIN != 0;
+        if timer_ready {
+            timer.consume()?;
+        }
+        for (source, polled) in glib_fds[..count].iter_mut().zip(&fds[1..]) {
+            source.revents = polled.revents as u16;
+        }
+        // SAFETY: The descriptors and priority came from this acquired context query.
+        if unsafe {
+            g_main_context_check(
+                self.context,
+                priority,
+                glib_fds.as_mut_ptr(),
+                count as c_int,
+            )
+        } != 0
+            || ready
+        {
+            // SAFETY: check/prepare reported ready work for this acquired context.
+            unsafe { g_main_context_dispatch(self.context) };
+        }
+        Ok(timer_ready)
+    }
+
+    pub(super) fn take_requests(&self) -> Vec<DbusRequest> {
+        let mut requests: Vec<_> = self.state.mailbox.borrow_mut().drain(..).collect();
+        if self.state.feature_lost.replace(false) {
+            requests.push(DbusRequest::FeatureLost);
+        }
+        requests
+    }
+
+    pub(super) fn return_notification_id(&self, invocation: *mut c_void, id: u32) {
+        let mut child = unsafe { g_variant_new_uint32(id) };
+        // SAFETY: The invocation is owned by the mailbox and return_value consumes the tuple variant.
+        unsafe {
+            g_dbus_method_invocation_return_value(invocation, g_variant_new_tuple(&mut child, 1))
+        };
+    }
+
+    pub(super) fn return_empty(&self, invocation: *mut c_void) {
+        // SAFETY: The invocation is owned by the mailbox and an empty tuple is the unit result.
+        unsafe {
+            g_dbus_method_invocation_return_value(
+                invocation,
+                g_variant_new_tuple(ptr::null_mut(), 0),
+            )
+        };
+    }
+
+    pub(super) fn return_capabilities(&self, invocation: *mut c_void) {
+        let mut child = unsafe { g_variant_new_strv(ptr::null(), 0) };
+        // SAFETY: The invocation is owned by the mailbox and the empty capability array is truthful.
+        unsafe {
+            g_dbus_method_invocation_return_value(invocation, g_variant_new_tuple(&mut child, 1))
+        };
+    }
+
+    pub(super) fn return_server_information(&self, invocation: *mut c_void) {
+        let mut children = [
+            unsafe { g_variant_new_string(c"Wayface".as_ptr()) },
+            unsafe { g_variant_new_string(c"Wayface".as_ptr()) },
+            unsafe { g_variant_new_string(c"0.1.0".as_ptr()) },
+            unsafe { g_variant_new_string(c"1.3".as_ptr()) },
+        ];
+        // SAFETY: The invocation is owned by the mailbox; GVariant consumes the floating child values.
+        unsafe {
+            g_dbus_method_invocation_return_value(
+                invocation,
+                g_variant_new_tuple(children.as_mut_ptr(), children.len()),
+            )
+        };
+    }
+
+    pub(super) fn return_error(&self, invocation: *mut c_void, name: &CStr, message: &CStr) {
+        // SAFETY: The invocation is owned by the mailbox and GDBus consumes it when returning the error.
+        unsafe {
+            g_dbus_method_invocation_return_dbus_error(invocation, name.as_ptr(), message.as_ptr())
+        };
+    }
+
+    pub(super) fn emit_closed(&self, id: u32, reason: u32) -> Result<(), String> {
+        let connection = self.state.connection.get();
+        if connection.is_null() {
+            return Err("notification service has no active D-Bus connection".into());
+        }
+        let mut children = [unsafe { g_variant_new_uint32(id) }, unsafe {
+            g_variant_new_uint32(reason)
+        }];
+        // SAFETY: Connection is retained by CallbackState and the tuple contains owned floating children.
+        let emitted = unsafe {
+            g_dbus_connection_emit_signal(
+                connection,
+                ptr::null(),
+                OBJECT_PATH.as_ptr(),
+                INTERFACE.as_ptr(),
+                c"NotificationClosed".as_ptr(),
+                g_variant_new_tuple(children.as_mut_ptr(), children.len()),
+                ptr::null_mut(),
+            )
+        } != 0;
+        emitted
+            .then_some(())
+            .ok_or_else(|| "unable to deliver NotificationClosed".into())
+    }
+}
+
+impl Drop for NotificationDbus {
+    fn drop(&mut self) {
+        // SAFETY: Name ownership is released once; the callback state remains retained by GBus until its destroy callback.
+        unsafe {
+            if self.owner_id != 0 {
+                g_bus_unown_name(self.owner_id);
+            }
+            while g_main_context_iteration(self.context, 0) != 0 {}
+            g_main_context_unref(self.context);
+        }
+    }
+}
+
+unsafe extern "C" fn drop_callback_state(data: *mut c_void) {
+    if !data.is_null() {
+        // SAFETY: This raw pointer was created exactly once by Rc::into_raw for GBus ownership.
+        unsafe {
+            drop(Rc::from_raw(data.cast::<CallbackState>()));
+        }
+    }
+}
+
+unsafe extern "C" fn bus_acquired(connection: *mut c_void, _: *const c_char, data: *mut c_void) {
+    let Some(state) = (unsafe { data.cast::<CallbackState>().as_ref() }) else {
+        return;
+    };
+    // SAFETY: Node-info is owned by CallbackState and remains alive while this callback is registered.
+    let interface = unsafe { g_dbus_node_info_lookup_interface(state.node, INTERFACE.as_ptr()) };
+    if interface.is_null() {
+        state.feature_lost.set(true);
+        return;
+    }
+    let mut error = ptr::null_mut();
+    // SAFETY: All pointers remain valid for registration; CallbackState remains alive through GBus destruction.
+    let registration = unsafe {
+        g_dbus_connection_register_object(
+            connection,
+            OBJECT_PATH.as_ptr(),
+            interface,
+            &VTABLE,
+            data,
+            None,
+            &mut error,
+        )
+    };
+    if registration == 0 {
+        state.feature_lost.set(true);
+        return;
+    }
+    // SAFETY: Keep one connection reference for ordered outgoing replies and signals.
+    state.connection.set(unsafe { g_object_ref(connection) });
+    state.registration.set(registration);
+}
+
+unsafe extern "C" fn name_lost(_: *mut c_void, _: *const c_char, data: *mut c_void) {
+    if let Some(state) = unsafe { data.cast::<CallbackState>().as_ref() } {
+        state.feature_lost.set(true);
+    }
+}
+
+unsafe extern "C" fn method_call(
+    _: *mut c_void,
+    _: *const c_char,
+    _: *const c_char,
+    _: *const c_char,
+    method: *const c_char,
+    parameters: *mut c_void,
+    invocation: *mut c_void,
+    data: *mut c_void,
+) {
+    let Some(state) = (unsafe { data.cast::<CallbackState>().as_ref() }) else {
+        return;
+    };
+    let method =
+        unsafe { method.as_ref() }.and_then(|_| unsafe { CStr::from_ptr(method).to_str().ok() });
+    let request = match method {
+        Some("Notify") => parse_notify(parameters).map(|request| DbusRequest::Notify {
+            invocation,
+            request,
+        }),
+        Some("CloseNotification") => {
+            parse_close(parameters).map(|id| DbusRequest::Close { invocation, id })
+        }
+        Some("GetCapabilities") => Ok(DbusRequest::Capabilities { invocation }),
+        Some("GetServerInformation") => Ok(DbusRequest::ServerInformation { invocation }),
+        _ => Err(()),
+    };
+    match request {
+        Ok(request) if state.mailbox.borrow().len() < MAX_MAILBOX => push(state, request),
+        _ => unsafe {
+            g_dbus_method_invocation_return_dbus_error(
+                invocation,
+                c"org.freedesktop.DBus.Error.Failed".as_ptr(),
+                c"".as_ptr(),
+            )
+        },
+    }
+}
+
+fn push(state: &CallbackState, request: DbusRequest) {
+    state.mailbox.borrow_mut().push_back(request);
+}
+
+fn parse_close(parameters: *mut c_void) -> Result<u32, ()> {
+    let value = child(parameters, 0)?;
+    let id = if type_is(value, c"u") {
+        unsafe { g_variant_get_uint32(value) }
+    } else {
+        0
+    };
+    // SAFETY: child() returned an owned GVariant reference.
+    unsafe { g_variant_unref(value) };
+    (child_count(parameters) == 1 && id != 0)
+        .then_some(id)
+        .ok_or(())
+}
+
+fn parse_notify(parameters: *mut c_void) -> Result<NotificationRequest, ()> {
+    if child_count(parameters) != 8 {
+        return Err(());
+    }
+    // Decode all bounded strings before retaining any other child reference. A rejected string
+    // therefore cannot leave a GVariant allocation behind on malformed ingress.
+    let app_name = bounded_string(parameters, 0)?;
+    let app_icon = bounded_string(parameters, 2)?;
+    let summary = bounded_string(parameters, 3)?;
+    let body = bounded_string(parameters, 4)?;
+    let replaces = child(parameters, 1)?;
+    let actions = child(parameters, 5)?;
+    let hints = child(parameters, 6)?;
+    let timeout_value = child(parameters, 7)?;
+    let valid = type_is(replaces, c"u")
+        && type_is(actions, c"as")
+        && type_is(hints, c"a{sv}")
+        && type_is(timeout_value, c"i")
+        // Actions and hints are standard Notify fields. This phase does not implement them,
+        // but bounds their serialized ingress before deliberately discarding them.
+        && unsafe { g_variant_get_size(actions) } <= MAX_NOTIFY_OPTIONAL_BYTES
+        && unsafe { g_variant_get_size(hints) } <= MAX_NOTIFY_OPTIONAL_BYTES;
+    let replaces_id = valid
+        .then(|| NotificationId::new(unsafe { g_variant_get_uint32(replaces) }))
+        .flatten();
+    let timeout = valid.then(|| unsafe { g_variant_get_int32(timeout_value) });
+    // SAFETY: Each child was returned with a new owned reference.
+    unsafe {
+        g_variant_unref(replaces);
+        g_variant_unref(actions);
+        g_variant_unref(hints);
+        g_variant_unref(timeout_value);
+    }
+    let _ = (app_name, app_icon);
+    let timeout = timeout.ok_or(())?;
+    Ok(NotificationRequest {
+        replaces_id,
+        summary,
+        body,
+        actions: Vec::new(),
+        urgency: Urgency::Normal,
+        timeout: timeout_from_wire(timeout),
+    })
+}
+
+fn timeout_from_wire(timeout: i32) -> Timeout {
+    match timeout {
+        -1 => Timeout::SenderDefault,
+        0 => Timeout::Explicit(Duration::ZERO),
+        milliseconds if milliseconds > 0 => {
+            Timeout::Explicit(Duration::from_millis(milliseconds as u64))
+        }
+        _ => Timeout::SenderDefault,
+    }
+}
+
+fn child(value: *mut c_void, index: usize) -> Result<*mut c_void, ()> {
+    // SAFETY: GVariant child access is valid after the caller checked its tuple child count.
+    let child = unsafe { g_variant_get_child_value(value, index) };
+    (!child.is_null()).then_some(child).ok_or(())
+}
+
+fn child_count(value: *mut c_void) -> usize {
+    unsafe { g_variant_n_children(value) }
+}
+
+fn type_is(value: *mut c_void, expected: &CStr) -> bool {
+    // SAFETY: GVariant returns a valid borrowed NUL-terminated type string.
+    unsafe { CStr::from_ptr(g_variant_get_type_string(value)) == expected }
+}
+
+fn bounded_string(parameters: *mut c_void, index: usize) -> Result<String, ()> {
+    let value = child(parameters, index)?;
+    let mut length = 0;
+    let string = if type_is(value, c"s") {
+        // SAFETY: The GVariant string is borrowed for the lifetime of `value`.
+        let raw = unsafe { g_variant_get_string(value, &mut length) };
+        (length <= MAX_NOTIFY_STRING_BYTES)
+            .then(|| unsafe { CStr::from_ptr(raw).to_str().ok().map(str::to_owned) })
+            .flatten()
+    } else {
+        None
+    };
+    // SAFETY: child() returned an owned GVariant reference.
+    unsafe { g_variant_unref(value) };
+    string.ok_or(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{
+        MAX_GLIB_POLLFDS, MAX_MAILBOX, MAX_NOTIFY_OPTIONAL_BYTES, MAX_NOTIFY_STRING_BYTES,
+        parse_notify, timeout_from_wire,
+    };
+    use crate::notification::model::{Timeout, Urgency};
+    use std::ffi::{c_char, c_void};
+    use std::ptr;
+    use std::time::Duration;
+
+    unsafe extern "C" {
+        fn g_variant_parse(
+            type_: *const c_void,
+            text: *const c_char,
+            limit: *const c_char,
+            endptr: *mut *const c_char,
+            error: *mut *mut c_void,
+        ) -> *mut c_void;
+        fn g_variant_unref(value: *mut c_void);
+    }
+
+    #[test]
+    fn notification_adapter_budgets_are_fixed() {
+        assert_eq!(MAX_MAILBOX, 64);
+        assert_eq!(MAX_GLIB_POLLFDS, 16);
+        assert_eq!(MAX_NOTIFY_STRING_BYTES, 8 * 1024);
+        assert_eq!(MAX_NOTIFY_OPTIONAL_BYTES, 8 * 1024);
+    }
+
+    #[test]
+    fn notify_timeout_mapping_preserves_default_and_persistent_protocol_values() {
+        assert_eq!(timeout_from_wire(-1), Timeout::SenderDefault);
+        assert_eq!(timeout_from_wire(0), Timeout::Explicit(Duration::ZERO));
+        assert_eq!(
+            timeout_from_wire(125),
+            Timeout::Explicit(Duration::from_millis(125))
+        );
+        assert_eq!(timeout_from_wire(-2), Timeout::SenderDefault);
+    }
+
+    #[test]
+    fn notify_accepts_bounded_optional_fields_without_exposing_them() {
+        // SAFETY: The static text is a complete valid GVariant expression; the returned variant
+        // is released below.
+        let parameters = unsafe {
+            g_variant_parse(
+                ptr::null(),
+                c"('app', uint32 0, 'icon', 'summary', 'body', ['open', 'Open'], {'urgency': <byte 2>}, int32 -1)"
+                    .as_ptr(),
+                ptr::null(),
+                ptr::null_mut(),
+                ptr::null_mut(),
+            )
+        };
+        assert!(!parameters.is_null());
+
+        let request = parse_notify(parameters);
+
+        // SAFETY: g_variant_parse returned this owned variant above.
+        unsafe { g_variant_unref(parameters) };
+        let request = request.expect("valid Notify parameters should parse");
+        assert_eq!(request.summary, "summary");
+        assert_eq!(request.body, "body");
+        assert!(request.actions.is_empty());
+        assert_eq!(request.urgency, Urgency::Normal);
+    }
+}

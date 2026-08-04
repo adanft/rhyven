@@ -16,7 +16,12 @@ fn main() {
     };
 
     match command {
-        cli::Command::Help => println!("{}", cli::USAGE),
+        cli::Command::Service => {
+            if let Err(error) = notification::service::run() {
+                eprintln!("wayface: {error}");
+                std::process::exit(1);
+            }
+        }
         cli::Command::Launcher => {
             if let Err(error) = run_overlay(platform::control::Command::Launcher) {
                 eprintln!("wayface: {error}");

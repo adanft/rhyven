@@ -1,10 +1,10 @@
 use std::path::PathBuf;
 
-pub(crate) const USAGE: &str = "Usage: wayface <command>\n\nCommands:\n  launcher              Show the application launcher\n  screenshot            Show local screenshot options\n  wallpaper             Show local wallpaper selection\n\nLegacy utility flags:\n  --resolve-icon=NAME   Print the resolved icon path\n  --decode-icon=PATH    Validate and decode an icon\n  --list-apps           List discovered applications";
+pub(crate) const USAGE: &str = "Usage: wayface [command]\n\nWithout a command, run the resident notification service.\n\nCommands:\n  launcher              Show the application launcher\n  screenshot            Show local screenshot options\n  wallpaper             Show local wallpaper selection\n\nLegacy utility flags:\n  --resolve-icon=NAME   Print the resolved icon path\n  --decode-icon=PATH    Validate and decode an icon\n  --list-apps           List discovered applications";
 
 #[derive(Debug, PartialEq, Eq)]
 pub(crate) enum Command {
-    Help,
+    Service,
     Launcher,
     Screenshot,
     Wallpaper,
@@ -58,7 +58,7 @@ pub(crate) fn parse(arguments: impl IntoIterator<Item = String>) -> Result<Comma
     }
 
     match arguments.as_slice() {
-        [] => Ok(Command::Help),
+        [] => Ok(Command::Service),
         [command] if command == "launcher" => Ok(Command::Launcher),
         [command] if command == "screenshot" => Ok(Command::Screenshot),
         [command] if command == "wallpaper" => Ok(Command::Wallpaper),
@@ -75,8 +75,8 @@ mod tests {
     use std::path::PathBuf;
 
     #[test]
-    fn no_arguments_show_help() {
-        assert_eq!(parse([]), Ok(Command::Help));
+    fn no_arguments_start_the_resident_service() {
+        assert_eq!(parse([]), Ok(Command::Service));
     }
 
     #[test]
