@@ -4,7 +4,7 @@ use super::super::cairo::{
     cairo_surface_destroy, cairo_surface_flush, cairo_surface_status,
 };
 use super::IconPixels;
-use std::ffi::{c_char, c_int, c_void};
+use std::ffi::{c_char, c_int, c_uchar, c_void};
 use std::fs::{self, File};
 use std::io::Read;
 use std::path::{Path, PathBuf};
@@ -77,6 +77,144 @@ unsafe extern "C" {
         error: *mut *mut c_void,
     ) -> c_int;
 }
+
+#[link(name = "turbojpeg")]
+unsafe extern "C" {
+    #[link_name = "tjInitDecompress"]
+    fn tj_init_decompress() -> *mut c_void;
+    #[link_name = "tjDestroy"]
+    fn tj_destroy(handle: *mut c_void) -> c_int;
+    #[link_name = "tjDecompressHeader2"]
+    fn tj_decompress_header2(
+        handle: *mut c_void,
+        jpeg: *const c_uchar,
+        jpeg_size: u64,
+        width: *mut c_int,
+        height: *mut c_int,
+        subsampling: *mut c_int,
+    ) -> c_int;
+    #[link_name = "tjDecompress2"]
+    fn tj_decompress2(
+        handle: *mut c_void,
+        jpeg: *const c_uchar,
+        jpeg_size: u64,
+        destination: *mut c_uchar,
+        width: c_int,
+        pitch: c_int,
+        height: c_int,
+        pixel_format: c_int,
+        flags: c_int,
+    ) -> c_int;
+    #[link_name = "tjGetScalingFactors"]
+    fn tj_get_scaling_factors(count: *mut c_int) -> *const TurboJpegScalingFactor;
+}
+
+#[link(name = "webp")]
+unsafe extern "C" {
+    #[link_name = "WebPGetInfo"]
+    fn webp_get_info(
+        data: *const c_uchar,
+        data_size: usize,
+        width: *mut c_int,
+        height: *mut c_int,
+    ) -> c_int;
+    #[link_name = "WebPInitDecoderConfigInternal"]
+    fn webp_init_decoder_config(config: *mut WebPDecoderConfig, abi_version: c_int) -> c_int;
+    #[link_name = "WebPDecode"]
+    fn webp_decode(data: *const c_uchar, data_size: usize, config: *mut WebPDecoderConfig)
+    -> c_int;
+}
+
+const TJPF_RGBA: c_int = 7;
+
+#[repr(C)]
+#[derive(Clone, Copy)]
+struct TurboJpegScalingFactor {
+    numerator: c_int,
+    denominator: c_int,
+}
+
+#[repr(C)]
+struct WebPBitstreamFeatures {
+    width: c_int,
+    height: c_int,
+    has_alpha: c_int,
+    has_animation: c_int,
+    format: c_int,
+    padding: [u32; 5],
+}
+
+#[repr(C)]
+#[derive(Clone, Copy)]
+struct WebPRgbaBuffer {
+    rgba: *mut c_uchar,
+    stride: c_int,
+    size: usize,
+}
+
+#[repr(C)]
+#[derive(Clone, Copy)]
+struct WebPYuvaBuffer {
+    y: *mut c_uchar,
+    u: *mut c_uchar,
+    v: *mut c_uchar,
+    a: *mut c_uchar,
+    y_stride: c_int,
+    u_stride: c_int,
+    v_stride: c_int,
+    a_stride: c_int,
+    y_size: usize,
+    u_size: usize,
+    v_size: usize,
+    a_size: usize,
+}
+
+#[repr(C)]
+union WebPBufferData {
+    rgba: WebPRgbaBuffer,
+    yuva: WebPYuvaBuffer,
+}
+
+#[repr(C)]
+struct WebPDecBuffer {
+    colorspace: c_int,
+    width: c_int,
+    height: c_int,
+    is_external_memory: c_int,
+    data: WebPBufferData,
+    padding: [u32; 4],
+    private_memory: *mut c_uchar,
+}
+
+#[repr(C)]
+struct WebPDecoderOptions {
+    bypass_filtering: c_int,
+    no_fancy_upsampling: c_int,
+    use_cropping: c_int,
+    crop_left: c_int,
+    crop_top: c_int,
+    crop_width: c_int,
+    crop_height: c_int,
+    use_scaling: c_int,
+    scaled_width: c_int,
+    scaled_height: c_int,
+    use_threads: c_int,
+    dithering_strength: c_int,
+    flip: c_int,
+    alpha_dithering_strength: c_int,
+    padding: [u32; 5],
+}
+
+#[repr(C)]
+struct WebPDecoderConfig {
+    input: WebPBitstreamFeatures,
+    output: WebPDecBuffer,
+    options: WebPDecoderOptions,
+}
+
+const WEBP_DECODER_ABI_VERSION: c_int = 0x0210;
+const WEBP_MODE_RGBA: c_int = 1;
+const WEBP_STATUS_OK: c_int = 0;
 /// Decodes an already-resolved regular PNG or SVG to the requested physical size.
 pub fn decode(
     path: &Path,
@@ -99,19 +237,39 @@ pub fn decode(
     }
 }
 
-/// Decodes one bounded regular local PNG at its source dimensions.
-pub fn decode_local_png(path: &Path) -> Result<IconPixels, String> {
+/// Decodes one bounded regular local image into a preview no larger than the requested size.
+pub fn decode_local_image(
+    path: &Path,
+    requested_width: u32,
+    requested_height: u32,
+) -> Result<IconPixels, String> {
+    validate_requested_size(requested_width, requested_height)?;
     if !regular_icon_file(path) {
         return Err("image path is not a regular file".into());
     }
-    if !path
-        .extension()
-        .is_some_and(|extension| extension.eq_ignore_ascii_case("png"))
-    {
-        return Err("image format is not PNG".into());
-    }
     let bytes = read_bounded(path)?;
-    decode_png_source(&bytes)
+    match path.extension().and_then(|extension| extension.to_str()) {
+        Some(extension) if extension.eq_ignore_ascii_case("png") => decode_raster_preview(
+            decode_png_source(&bytes)?,
+            requested_width,
+            requested_height,
+        ),
+        Some(extension)
+            if extension.eq_ignore_ascii_case("jpg") || extension.eq_ignore_ascii_case("jpeg") =>
+        {
+            decode_jpeg_preview(&bytes, requested_width, requested_height)
+        }
+        Some(extension) if extension.eq_ignore_ascii_case("webp") => {
+            decode_webp_preview(&bytes, requested_width, requested_height)
+        }
+        Some(extension) if extension.eq_ignore_ascii_case("svg") => {
+            decode_svg(&bytes, requested_width, requested_height)
+        }
+        Some(extension) if extension.eq_ignore_ascii_case("gif") => {
+            Err("GIF previews are not supported".into())
+        }
+        _ => Err("image format is unsupported".into()),
+    }
 }
 
 fn validate_requested_size(width: u32, height: u32) -> Result<(), String> {
@@ -255,6 +413,182 @@ fn decode_png_source(bytes: &[u8]) -> Result<IconPixels, String> {
         return Err("libpng could not decode icon image".into());
     }
     icon_from_straight_rgba(source_width, source_height, pixels)
+}
+
+fn decode_raster_preview(
+    source: IconPixels,
+    requested_width: u32,
+    requested_height: u32,
+) -> Result<IconPixels, String> {
+    let (width, height) = raster_target_size(
+        source.width as u32,
+        source.height as u32,
+        requested_width,
+        requested_height,
+    )?;
+    if (width, height) == (source.width as u32, source.height as u32) {
+        return Ok(source);
+    }
+    icon_from_straight_rgba(
+        width,
+        height,
+        downscale_straight_rgba(
+            &source.pixels,
+            source.width as u32,
+            source.height as u32,
+            width,
+            height,
+        )?,
+    )
+}
+
+struct TurboJpeg(*mut c_void);
+
+impl Drop for TurboJpeg {
+    fn drop(&mut self) {
+        // SAFETY: A non-null handle is exclusively owned by this wrapper.
+        if !self.0.is_null() {
+            unsafe { tj_destroy(self.0) };
+        }
+    }
+}
+
+fn decode_jpeg_preview(
+    bytes: &[u8],
+    requested_width: u32,
+    requested_height: u32,
+) -> Result<IconPixels, String> {
+    // SAFETY: TurboJPEG creates an opaque decompressor handle owned by this function.
+    let decoder = TurboJpeg(unsafe { tj_init_decompress() });
+    if decoder.0.is_null() {
+        return Err("libjpeg could not create a decoder".into());
+    }
+    let mut width = 0;
+    let mut height = 0;
+    let mut subsampling = 0;
+    // SAFETY: The decoder is live and `bytes` remains readable for this synchronous call.
+    if unsafe {
+        tj_decompress_header2(
+            decoder.0,
+            bytes.as_ptr(),
+            u64::try_from(bytes.len()).map_err(|_| "JPEG input is too large")?,
+            &raw mut width,
+            &raw mut height,
+            &raw mut subsampling,
+        )
+    } != 0
+    {
+        return Err("libjpeg could not read the image header".into());
+    }
+    let (width, height) = (
+        u32::try_from(width).map_err(|_| "JPEG image width is invalid")?,
+        u32::try_from(height).map_err(|_| "JPEG image height is invalid")?,
+    );
+    validate_source_size(width, height)?;
+    let (target_width, target_height) =
+        raster_target_size(width, height, requested_width, requested_height)?;
+    let (decode_width, decode_height) =
+        jpeg_decode_size(width, height, target_width, target_height)?;
+    let mut pixels = allocate_zeroed(rgba_byte_len(decode_width, decode_height)?)?;
+    let pitch = decode_width
+        .checked_mul(4)
+        .ok_or("JPEG row length overflows")?;
+    // SAFETY: `pixels` has exactly `height` rows of `pitch` RGBA bytes and the validated decoder handle is live.
+    if unsafe {
+        tj_decompress2(
+            decoder.0,
+            bytes.as_ptr(),
+            u64::try_from(bytes.len()).map_err(|_| "JPEG input is too large")?,
+            pixels.as_mut_ptr(),
+            c_int::try_from(decode_width).map_err(|_| "JPEG image width overflows")?,
+            c_int::try_from(pitch).map_err(|_| "JPEG row length overflows")?,
+            c_int::try_from(decode_height).map_err(|_| "JPEG image height overflows")?,
+            TJPF_RGBA,
+            0,
+        )
+    } != 0
+    {
+        return Err("libjpeg could not decode image".into());
+    }
+    let decoded = icon_from_straight_rgba(decode_width, decode_height, pixels)?;
+    decode_raster_preview(decoded, target_width, target_height)
+}
+
+fn jpeg_decode_size(
+    source_width: u32,
+    source_height: u32,
+    target_width: u32,
+    target_height: u32,
+) -> Result<(u32, u32), String> {
+    let mut count = 0;
+    // SAFETY: TurboJPEG owns the immutable scaling-factor array for the process lifetime.
+    let factors = unsafe { tj_get_scaling_factors(&raw mut count) };
+    let count = usize::try_from(count).map_err(|_| "JPEG scaling factor count is invalid")?;
+    if factors.is_null() || count == 0 {
+        return Err("libjpeg has no scaling factors".into());
+    }
+    // SAFETY: TurboJPEG returned `count` contiguous scaling factors as documented.
+    let factors = unsafe { std::slice::from_raw_parts(factors, count) };
+    factors
+        .iter()
+        .filter_map(|factor| {
+            let numerator = u32::try_from(factor.numerator).ok()?;
+            let denominator = u32::try_from(factor.denominator).ok()?;
+            (numerator > 0 && denominator > 0).then_some((numerator, denominator))
+        })
+        .filter_map(|(numerator, denominator)| {
+            let width = source_width.checked_mul(numerator)?.div_ceil(denominator);
+            let height = source_height.checked_mul(numerator)?.div_ceil(denominator);
+            (width >= target_width && height >= target_height).then_some((width, height))
+        })
+        .min_by_key(|(width, height)| u64::from(*width) * u64::from(*height))
+        .ok_or_else(|| "libjpeg has no usable scaling factor".into())
+}
+
+fn decode_webp_preview(
+    bytes: &[u8],
+    requested_width: u32,
+    requested_height: u32,
+) -> Result<IconPixels, String> {
+    let mut width = 0;
+    let mut height = 0;
+    // SAFETY: `bytes` remains readable for this synchronous header inspection.
+    if unsafe { webp_get_info(bytes.as_ptr(), bytes.len(), &raw mut width, &raw mut height) } == 0 {
+        return Err("libwebp could not read the image header".into());
+    }
+    let (width, height) = (
+        u32::try_from(width).map_err(|_| "WebP image width is invalid")?,
+        u32::try_from(height).map_err(|_| "WebP image height is invalid")?,
+    );
+    validate_source_size(width, height)?;
+    let (width, height) = raster_target_size(width, height, requested_width, requested_height)?;
+    let mut pixels = allocate_zeroed(rgba_byte_len(width, height)?)?;
+    let stride = width.checked_mul(4).ok_or("WebP row length overflows")?;
+    // SAFETY: Zeroed C fields are valid before the versioned initializer fills this ABI struct.
+    let mut config: WebPDecoderConfig = unsafe { std::mem::zeroed() };
+    // SAFETY: `config` is writable and the ABI version matches the installed decoder headers.
+    if unsafe { webp_init_decoder_config(&raw mut config, WEBP_DECODER_ABI_VERSION) } == 0 {
+        return Err("libwebp decoder ABI is incompatible".into());
+    }
+    config.output.colorspace = WEBP_MODE_RGBA;
+    config.output.width = c_int::try_from(width).map_err(|_| "WebP image width overflows")?;
+    config.output.height = c_int::try_from(height).map_err(|_| "WebP image height overflows")?;
+    config.output.is_external_memory = 1;
+    config.output.data = WebPBufferData {
+        rgba: WebPRgbaBuffer {
+            rgba: pixels.as_mut_ptr(),
+            stride: c_int::try_from(stride).map_err(|_| "WebP row length overflows")?,
+            size: pixels.len(),
+        },
+    };
+    config.options.use_scaling = 1;
+    config.options.scaled_width = config.output.width;
+    config.options.scaled_height = config.output.height;
+    // SAFETY: `pixels` supplies the validated RGBA output capacity and `bytes` remains readable.
+    if unsafe { webp_decode(bytes.as_ptr(), bytes.len(), &raw mut config) } != WEBP_STATUS_OK {
+        return Err("libwebp could not decode image".into());
+    }
+    icon_from_straight_rgba(width, height, pixels)
 }
 
 fn contain_size(

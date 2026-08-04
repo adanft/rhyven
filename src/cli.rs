@@ -1,12 +1,13 @@
 use std::path::PathBuf;
 
-pub(crate) const USAGE: &str = "Usage: wayface <command>\n\nCommands:\n  launcher              Show the application launcher\n  screenshot            Show local screenshot options\n\nLegacy utility flags:\n  --resolve-icon=NAME   Print the resolved icon path\n  --decode-icon=PATH    Validate and decode an icon\n  --list-apps           List discovered applications";
+pub(crate) const USAGE: &str = "Usage: wayface <command>\n\nCommands:\n  launcher              Show the application launcher\n  screenshot            Show local screenshot options\n  wallpaper             Show local wallpaper selection\n\nLegacy utility flags:\n  --resolve-icon=NAME   Print the resolved icon path\n  --decode-icon=PATH    Validate and decode an icon\n  --list-apps           List discovered applications";
 
 #[derive(Debug, PartialEq, Eq)]
 pub(crate) enum Command {
     Help,
     Launcher,
     Screenshot,
+    Wallpaper,
     ResolveIcon(String),
     DecodeIcon(PathBuf),
     ListApps,
@@ -60,7 +61,8 @@ pub(crate) fn parse(arguments: impl IntoIterator<Item = String>) -> Result<Comma
         [] => Ok(Command::Help),
         [command] if command == "launcher" => Ok(Command::Launcher),
         [command] if command == "screenshot" => Ok(Command::Screenshot),
-        [command, ..] if command == "launcher" || command == "screenshot" => {
+        [command] if command == "wallpaper" => Ok(Command::Wallpaper),
+        [command, ..] if matches!(command.as_str(), "launcher" | "screenshot" | "wallpaper") => {
             Err(ParseError::UnexpectedArguments(command.clone()))
         }
         [command, ..] => Err(ParseError::UnknownCommand(command.clone())),
@@ -85,6 +87,11 @@ mod tests {
     #[test]
     fn screenshot_command_is_recognized() {
         assert_eq!(parse(["screenshot".into()]), Ok(Command::Screenshot));
+    }
+
+    #[test]
+    fn wallpaper_command_is_recognized() {
+        assert_eq!(parse(["wallpaper".into()]), Ok(Command::Wallpaper));
     }
 
     #[test]

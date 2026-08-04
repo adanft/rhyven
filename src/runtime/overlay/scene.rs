@@ -1,9 +1,11 @@
 //! Value-only overlay layers in logical coordinates.
 
+use crate::platform::icon::IconPixels;
 use crate::shared::ui::{Rect, RoundedRect, TextConstraint, TextStyle};
 use std::hash::{Hash, Hasher};
 use std::ops::Range;
 use std::path::PathBuf;
+use std::sync::Arc;
 
 /// Renderer-independent text owned by an overlay feature scene.
 #[derive(Debug, Clone)]
@@ -87,6 +89,7 @@ pub(crate) struct OverlayIcon {
 #[derive(Debug, Clone)]
 pub(crate) struct OverlayImage {
     pub(crate) source: PathBuf,
+    pub(crate) pixels: Option<Arc<IconPixels>>,
     pub(crate) bounds: Rect,
     pub(crate) corner_radius: f32,
 }
@@ -97,6 +100,7 @@ impl OverlayImage {
     pub(crate) fn new(source: impl Into<PathBuf>, bounds: Rect) -> Self {
         Self {
             source: source.into(),
+            pixels: None,
             bounds,
             corner_radius: 0.0,
         }

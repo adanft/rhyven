@@ -62,6 +62,7 @@ pub(super) fn scene_with_delay_value_metrics(
     let mut shapes = vec![panel, preview];
     let images = vec![OverlayImage {
         source: "/home/dioby/Wallpapers/ign_megumin_dark.png".into(),
+        pixels: None,
         bounds: layout.image,
         corner_radius: theme::PREVIEW_RADIUS,
     }];

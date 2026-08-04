@@ -5,7 +5,7 @@
 //! destructor releases them before the associated `wl_surface` is destroyed.
 
 use crate::platform::font::{FontRasterizer, RasterizedText, TextRunRequest};
-use crate::platform::icon::{IconPixels, decode_local_png};
+use crate::platform::icon::{IconPixels, decode_local_image};
 use crate::platform::icon_worker::IconBitmapKey;
 use crate::platform::wayland::{wl_display, wl_surface};
 use crate::shared::ui::{
@@ -56,6 +56,8 @@ const GL_ONE_MINUS_SRC_ALPHA: u32 = 0x0303;
 const GL_NO_ERROR: u32 = 0;
 const GL_INVALID_ENUM: u32 = 0x0500;
 const GL_INVALID_VALUE: u32 = 0x0501;
+const MAX_PREVIEW_DIMENSION: u32 = 512;
+const MAX_PREVIEW_PIXELS: u32 = MAX_PREVIEW_DIMENSION * MAX_PREVIEW_DIMENSION;
 const GL_INVALID_OPERATION: u32 = 0x0502;
 const GL_OUT_OF_MEMORY: u32 = 0x0505;
 const TEXT_RUN_CACHE_LIMIT: usize = 128;
@@ -231,6 +233,13 @@ struct ImageTexture {
     height: i32,
 }
 
+#[derive(Debug, Clone, PartialEq, Eq, Hash)]
+struct ImageTextureKey {
+    source: PathBuf,
+    width: u32,
+    height: u32,
+}
+
 /// A physical application icon and its glyph fallback.
 pub struct RenderIcon<'a> {
     pub bitmap: Option<&'a IconBitmapKey>,
@@ -242,6 +251,7 @@ pub struct RenderIcon<'a> {
 /// A physical local image request with caller-owned bounds and aspect-ratio policy.
 pub struct RenderImage<'a> {
     pub source: &'a Path,
+    pub pixels: Option<&'a IconPixels>,
     pub bounds: Rect,
     /// Physical radius used by the image shader's antialiased clip.
     pub corner_radius: f32,
@@ -261,7 +271,7 @@ pub struct Renderer {
     fonts: Option<FontRasterizer>,
     text_runs: HashMap<TextRunKey, TextRunTexture>,
     icons: HashMap<IconTextureKey, Option<IconTexture>>,
-    images: HashMap<PathBuf, Option<ImageTexture>>,
+    images: HashMap<ImageTextureKey, Option<ImageTexture>>,
     icon_cache_invalidated: bool,
 }
 
@@ -407,6 +417,7 @@ impl Renderer {
             unsafe { self.clear_icon_textures() };
             self.icon_cache_invalidated = false;
         }
+        unsafe { self.retain_visible_image_textures(scene.images) };
 
         // The full-screen surface stays transparent; the shader writes only panel pixels.
         unsafe {
@@ -528,6 +539,20 @@ impl Renderer {
             }
         }
         self.icons.clear();
+    }
+
+    unsafe fn retain_visible_image_textures(&mut self, images: &[RenderImage<'_>]) {
+        let visible: Vec<_> = images.iter().filter_map(image_texture_key).collect();
+        self.images.retain(|key, texture| {
+            if visible.contains(key) {
+                return true;
+            }
+            if let Some(texture) = texture.as_ref().filter(|texture| texture.texture != 0) {
+                // SAFETY: The EGL context is current for this render call and owns these textures.
+                unsafe { glDeleteTextures(1, &texture.texture) };
+            }
+            false
+        });
     }
 
     unsafe fn clear_text_run_textures(&mut self) {
@@ -984,10 +1009,15 @@ impl Renderer {
         surface_height: i32,
         image: &RenderImage<'_>,
     ) -> Result<(), String> {
-        let key = image.source.to_path_buf();
+        let Some(key) = image_texture_key(image) else {
+            return Ok(());
+        };
         if !self.images.contains_key(&key) {
-            let texture = decode_local_png(image.source)
-                .and_then(|pixels| unsafe { upload_image_texture(&pixels) });
+            let texture = match image.pixels {
+                Some(pixels) => unsafe { upload_image_texture(pixels) },
+                None => decode_local_image(image.source, key.width, key.height)
+                    .and_then(|pixels| unsafe { upload_image_texture(&pixels) }),
+            };
             self.images.insert(key.clone(), texture.ok());
         }
         let Some(texture) = self.images.get(&key).and_then(Option::as_ref) else {
@@ -1091,6 +1121,46 @@ impl Renderer {
 
 fn icon_is_ready(icon: &RenderIcon<'_>) -> bool {
     icon.bitmap.is_some() && icon.pixels.is_some()
+}
+
+fn image_texture_key(image: &RenderImage<'_>) -> Option<ImageTextureKey> {
+    let (width, height) = match image.pixels {
+        Some(pixels) => (
+            u32::try_from(pixels.width).ok()?,
+            u32::try_from(pixels.height).ok()?,
+        ),
+        None => preview_dimensions(image.bounds)?,
+    };
+    Some(ImageTextureKey {
+        source: image.source.to_path_buf(),
+        width,
+        height,
+    })
+}
+
+/// Plans a bounded RGBA thumbnail from physical card bounds.
+///
+/// The renderer samples the image with cover placement, so preserving the card
+/// aspect ratio here keeps the existing crop behavior while limiting each GPU
+/// texture to one card's worth of detail.
+fn preview_dimensions(bounds: Rect) -> Option<(u32, u32)> {
+    if !bounds.width.is_finite()
+        || !bounds.height.is_finite()
+        || bounds.width <= 0.0
+        || bounds.height <= 0.0
+    {
+        return None;
+    }
+    let width = f64::from(bounds.width.ceil().max(1.0));
+    let height = f64::from(bounds.height.ceil().max(1.0));
+    let scale = (f64::from(MAX_PREVIEW_PIXELS) / (width * height))
+        .sqrt()
+        .min(f64::from(MAX_PREVIEW_DIMENSION) / width)
+        .min(f64::from(MAX_PREVIEW_DIMENSION) / height)
+        .min(1.0);
+    let width = (width * scale).floor().max(1.0);
+    let height = (height * scale).floor().max(1.0);
+    Some((width as u32, height as u32))
 }
 
 fn icon_image_parameters(bounds: Rect) -> ([f32; 4], f32) {
@@ -1819,6 +1889,33 @@ mod tests {
         assert_eq!(
             icon_image_parameters(Rect::new(19.0, 20.0, 35.0, 52.0)),
             ([19.0, 20.0, 35.0, 52.0], 0.0)
+        );
+    }
+
+    #[test]
+    fn preview_dimensions_match_a_physical_card_without_upscaling() {
+        assert_eq!(
+            preview_dimensions(Rect::new(0.0, 0.0, 404.25, 227.25)),
+            Some((405, 228))
+        );
+    }
+
+    #[test]
+    fn preview_dimensions_bound_large_cards_by_pixel_budget() {
+        let (width, height) = preview_dimensions(Rect::new(0.0, 0.0, 3840.0, 2160.0)).unwrap();
+
+        assert!(width <= MAX_PREVIEW_DIMENSION);
+        assert!(height <= MAX_PREVIEW_DIMENSION);
+        assert!(width * height <= MAX_PREVIEW_PIXELS);
+        assert_eq!((width, height), (512, 288));
+    }
+
+    #[test]
+    fn preview_dimensions_reject_non_positive_or_non_finite_bounds() {
+        assert_eq!(preview_dimensions(Rect::new(0.0, 0.0, 0.0, 100.0)), None);
+        assert_eq!(
+            preview_dimensions(Rect::new(0.0, 0.0, f32::NAN, 100.0)),
+            None
         );
     }
 

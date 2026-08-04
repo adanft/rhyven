@@ -5,7 +5,7 @@ Wayface is a session-scoped Wayland shell client for an existing compositor. It 
 ## Project constraints
 
 - Write Rust 2024 without third-party Rust crates.
-- System libraries are allowed through explicit FFI: `wayland-client`, `wayland-egl`, `EGL`, `GLESv2`, `Fontconfig`, `FreeType`, `Pango`, `PangoCairo`, `xkbcommon`, `glib-2.0`, `gio-2.0`, `gobject-2.0`, `librsvg-2.0`, `cairo`, and `libpng`. GLib/GIO provide schema-safe icon-theme policy access; `src/platform/font.rs` owns Fontconfig/FreeType/Pango/PangoCairo and text-specific Cairo FFI; `src/platform/cairo.rs` owns shared Cairo image-surface and context ABI details; librsvg/Cairo and libpng only perform bounded local icon decoding.
+- System libraries are allowed through explicit FFI: `wayland-client`, `wayland-egl`, `EGL`, `GLESv2`, `Fontconfig`, `FreeType`, `Pango`, `PangoCairo`, `xkbcommon`, `glib-2.0`, `gio-2.0`, `gobject-2.0`, `librsvg-2.0`, `cairo`, `libpng`, `libjpeg`, and `libwebp`. GLib/GIO provide schema-safe icon-theme policy access; `src/platform/font.rs` owns Fontconfig/FreeType/Pango/PangoCairo and text-specific Cairo FFI; `src/platform/cairo.rs` owns shared Cairo image-surface and context ABI details; librsvg/Cairo, libpng, libjpeg, and libwebp only perform bounded local image decoding.
 - `zwlr_layer_shell_v1` is required for the launcher. Report a clear unsupported error when it is absent; do not pretend that `xdg_toplevel` is equivalent.
 - Keep the initial architecture proportional. Do not add a toolkit, ECS, Tokio, plugins, or a scene graph until a concrete feature needs one.
 

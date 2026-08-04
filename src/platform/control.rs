@@ -19,6 +19,7 @@ const HANDOFF_RETRY_INTERVAL: Duration = Duration::from_millis(10);
 pub(crate) enum Command {
     Launcher,
     Screenshot,
+    Wallpaper,
 }
 
 impl Command {
@@ -26,6 +27,7 @@ impl Command {
         match self {
             Self::Launcher => b'L',
             Self::Screenshot => b'S',
+            Self::Wallpaper => b'W',
         }
     }
 
@@ -33,6 +35,7 @@ impl Command {
         match byte {
             b'L' => Some(Self::Launcher),
             b'S' => Some(Self::Screenshot),
+            b'W' => Some(Self::Wallpaper),
             _ => None,
         }
     }

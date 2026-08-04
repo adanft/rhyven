@@ -1,0 +1,578 @@
+//! Direct local wallpaper gallery.
+
+use crate::platform::icon::IconPixels;
+use crate::platform::wallpaper::{
+    Entry, GalleryUpdate, GalleryWorker, PAGE_COUNT, PAGE_SIZE, Worker,
+};
+use crate::platform::xkb::{KeyAction, KeyInput};
+use crate::runtime::overlay::{
+    OverlayEffect, OverlayFeature, OverlayImage, OverlayScene, OverlaySession, OverlayText,
+    SessionInputEvent,
+};
+use crate::shared::ui::{Border, Color, CornerRadii, FontStack, Rect, RoundedRect, TextStyle};
+use std::collections::HashMap;
+use std::sync::Arc;
+
+const PANEL_WIDTH: f32 = 680.0;
+const PANEL_PADDING: f32 = 24.0;
+const PANEL_RADIUS: f32 = 24.0;
+const CARD_RADIUS: f32 = 18.0;
+const GAP: f32 = 12.0;
+const DOT_SIZE: f32 = 8.0;
+const DOT_GAP: f32 = 8.0;
+const DOT_TOP_MARGIN: f32 = 12.0;
+const DOT_BOTTOM_PADDING: f32 = 12.0;
+const PANEL: Color = Color::srgb8(24, 24, 37);
+const BORDER: Color = Color::srgb8(69, 71, 90);
+const ACCENT: Color = Color::srgb8(203, 166, 247);
+const HOVER: Color = Color::srgb8(137, 180, 250);
+const CARD: Color = Color::srgb8(58, 62, 68);
+const TEXT: Color = Color::srgb8(205, 214, 244);
+
+pub(crate) fn run(control: crate::platform::control::Server) -> Result<(), String> {
+    OverlaySession::with_control(WallpaperFeature::new()?, control).run()
+}
+
+struct WallpaperFeature {
+    entries: Option<Result<Vec<Entry>, String>>,
+    selected: usize,
+    hovered: Option<usize>,
+    page: usize,
+    width: i32,
+    height: i32,
+    apply_worker: Option<Worker>,
+    gallery_worker: GalleryWorker,
+    thumbnails: HashMap<std::path::PathBuf, Arc<IconPixels>>,
+    thumbnail_generation: u64,
+    thumbnails_pending: usize,
+    discovery_pending: bool,
+    error: Option<String>,
+}
+
+impl WallpaperFeature {
+    fn new() -> Result<Self, String> {
+        Ok(Self {
+            entries: None,
+            selected: 0,
+            hovered: None,
+            page: 0,
+            width: 0,
+            height: 0,
+            apply_worker: None,
+            gallery_worker: GalleryWorker::start()?,
+            thumbnails: HashMap::new(),
+            thumbnail_generation: 0,
+            thumbnails_pending: 0,
+            discovery_pending: true,
+            error: None,
+        })
+    }
+
+    fn entries(&self) -> &[Entry] {
+        self.entries
+            .as_ref()
+            .and_then(|entries| entries.as_ref().ok())
+            .map_or(&[], Vec::as_slice)
+    }
+
+    fn layout(&self) -> GalleryLayout {
+        GalleryLayout::centered(self.width, self.height)
+    }
+
+    fn select(&mut self, index: usize) -> OverlayEffect {
+        let Some(path) = self.entries().get(index).map(|entry| entry.path.clone()) else {
+            return OverlayEffect::None;
+        };
+        if self.apply_worker.is_some() {
+            return OverlayEffect::None;
+        }
+        self.selected = index;
+        self.page = page_for_index(index);
+        self.error = None;
+        self.apply_worker = Some(Worker::start(path));
+        OverlayEffect::Redraw
+    }
+
+    fn move_selection(&mut self, direction: Direction) -> OverlayEffect {
+        let Some(selected) = move_grid_selection(self.selected, self.entries().len(), direction)
+        else {
+            return OverlayEffect::None;
+        };
+        self.selected = selected;
+        let page = page_for_index(selected);
+        if self.page != page {
+            self.page = page;
+            self.request_visible_thumbnails();
+        }
+        OverlayEffect::Redraw
+    }
+
+    fn set_page(&mut self, page: usize) -> OverlayEffect {
+        let page = page.min(PAGE_COUNT - 1);
+        if self.page == page {
+            return OverlayEffect::None;
+        }
+        self.page = page;
+        let first = page * PAGE_SIZE;
+        if first < self.entries().len() {
+            self.selected = first;
+        }
+        self.request_visible_thumbnails();
+        OverlayEffect::Redraw
+    }
+
+    fn request_visible_thumbnails(&mut self) {
+        let layout = self.layout();
+        let Some((width, height)) = thumbnail_dimensions(layout.card(0)) else {
+            return;
+        };
+        let paths: Vec<_> = layout
+            .visible_indices(self.entries().len(), self.page)
+            .filter_map(|index| {
+                let entry = &self.entries()[index];
+                entry.format.supports_preview().then(|| entry.path.clone())
+            })
+            .collect();
+        self.thumbnail_generation = self.thumbnail_generation.saturating_add(1);
+        self.thumbnails.clear();
+        self.thumbnails_pending = paths.len();
+        self.gallery_worker
+            .request_thumbnails(self.thumbnail_generation, paths, width, height);
+    }
+
+    fn update_hover(&mut self, x: i32, y: i32) -> OverlayEffect {
+        let hovered = self
+            .layout()
+            .card_hit(x as f32, y as f32, self.entries().len(), self.page);
+        if self.hovered == hovered {
+            OverlayEffect::None
+        } else {
+            self.hovered = hovered;
+            OverlayEffect::Redraw
+        }
+    }
+}
+
+impl OverlayFeature for WallpaperFeature {
+    fn resized(&mut self, width: i32, height: i32) {
+        if self.width == width && self.height == height {
+            return;
+        }
+        self.width = width;
+        self.height = height;
+        if self.entries.is_some() {
+            self.request_visible_thumbnails();
+        }
+    }
+
+    fn handle_input(&mut self, event: SessionInputEvent) -> OverlayEffect {
+        match event {
+            SessionInputEvent::PointerMoved { x, y } => self.update_hover(x, y),
+            SessionInputEvent::PointerLeft => {
+                if self.hovered.take().is_some() {
+                    OverlayEffect::Redraw
+                } else {
+                    OverlayEffect::None
+                }
+            }
+            SessionInputEvent::PointerPressed { x, y, .. } => {
+                let layout = self.layout();
+                if !layout.panel.contains(x as f32, y as f32) {
+                    return OverlayEffect::Dismiss;
+                }
+                if let Some(page) = layout.dot_hit(x as f32, y as f32) {
+                    return self.set_page(page);
+                }
+                layout
+                    .card_hit(x as f32, y as f32, self.entries().len(), self.page)
+                    .map_or(OverlayEffect::None, |index| self.select(index))
+            }
+            SessionInputEvent::PointerScrolled { rows } if rows != 0 => {
+                self.set_page(self.page.saturating_add_signed(rows.signum() as isize))
+            }
+            SessionInputEvent::Key { input, .. } => match input {
+                KeyInput::Action(KeyAction::Dismiss) => OverlayEffect::Dismiss,
+                KeyInput::Action(KeyAction::Activate) => self.select(self.selected),
+                KeyInput::Action(KeyAction::Left { .. }) => self.move_selection(Direction::Left),
+                KeyInput::Action(KeyAction::Right { .. } | KeyAction::Tab) => {
+                    self.move_selection(Direction::Right)
+                }
+                KeyInput::Action(KeyAction::Up) => self.move_selection(Direction::Up),
+                KeyInput::Action(KeyAction::Down) => self.move_selection(Direction::Down),
+                _ => OverlayEffect::None,
+            },
+            _ => OverlayEffect::None,
+        }
+    }
+
+    fn scene(&self, width: i32, height: i32, _: bool) -> OverlayScene {
+        let layout = GalleryLayout::centered(width, height);
+        let mut scene = OverlayScene {
+            shapes: vec![RoundedRect {
+                bounds: layout.panel,
+                radii: CornerRadii::all(PANEL_RADIUS),
+                fill: PANEL,
+                border: Some(Border {
+                    width: 2.0,
+                    color: BORDER,
+                }),
+                softness: 0.85,
+            }],
+            ..OverlayScene::default()
+        };
+        match &self.entries {
+            None => {
+                for slot in 0..PAGE_SIZE {
+                    append_card(&mut scene, layout.card(slot), false, false);
+                }
+                scene
+                    .text
+                    .push(message("Loading wallpapers...", layout.panel));
+            }
+            Some(Err(error)) => scene.text.push(message(error, layout.panel)),
+            Some(Ok(entries)) if entries.is_empty() => scene.text.push(message(
+                "No supported wallpapers in ~/Wallpapers",
+                layout.panel,
+            )),
+            Some(Ok(entries)) => {
+                for (slot, index) in layout.visible_indices(entries.len(), self.page).enumerate() {
+                    let bounds = layout.card(slot);
+                    let selected = index == self.selected;
+                    let hovered = self.hovered == Some(index);
+                    append_card(&mut scene, bounds, selected, hovered);
+                    let entry = &entries[index];
+                    if entry.format.supports_preview() {
+                        if let Some(pixels) = self.thumbnails.get(&entry.path) {
+                            scene.images.push(OverlayImage {
+                                source: entry.path.clone(),
+                                pixels: Some(Arc::clone(pixels)),
+                                bounds,
+                                corner_radius: CARD_RADIUS,
+                            });
+                        }
+                    } else {
+                        scene.text.push(OverlayText::new(
+                            "GIF",
+                            (bounds.x + 12.0, bounds.y + bounds.height * 0.58),
+                            TextStyle::new(FontStack::UI, 16.0, TEXT),
+                        ));
+                    }
+                }
+            }
+        }
+        for page in 0..PAGE_COUNT {
+            let active = page == self.page;
+            scene.shapes.push(RoundedRect {
+                bounds: layout.dot(page),
+                radii: CornerRadii::all(DOT_SIZE * 0.5),
+                fill: if active {
+                    ACCENT
+                } else {
+                    Color::srgb8(104, 109, 117)
+                },
+                border: active.then_some(Border {
+                    width: 2.0,
+                    color: ACCENT,
+                }),
+                softness: 0.85,
+            });
+        }
+        if self.apply_worker.is_some() {
+            scene
+                .text
+                .push(message("Applying wallpaper...", layout.panel));
+        } else if let Some(error) = &self.error {
+            scene.text.push(message(error, layout.panel));
+        }
+        scene
+    }
+
+    fn background_polling(&self) -> bool {
+        self.apply_worker.is_some() || self.discovery_pending || self.thumbnails_pending > 0
+    }
+
+    fn poll_background(&mut self) -> OverlayEffect {
+        let mut redraw = false;
+        for update in self.gallery_worker.drain() {
+            match update {
+                GalleryUpdate::Discovered(entries) => {
+                    self.discovery_pending = false;
+                    self.entries = Some(entries);
+                    self.request_visible_thumbnails();
+                    redraw = true;
+                }
+                GalleryUpdate::Thumbnail {
+                    generation,
+                    path,
+                    pixels,
+                } if thumbnail_result_is_current(generation, self.thumbnail_generation) => {
+                    self.thumbnails_pending = self.thumbnails_pending.saturating_sub(1);
+                    if let Ok(pixels) = pixels {
+                        self.thumbnails.insert(path, Arc::new(pixels));
+                    }
+                    redraw = true;
+                }
+                GalleryUpdate::Thumbnail { .. } => {}
+            }
+        }
+        if let Some(worker) = &self.apply_worker
+            && let Some(result) = worker.try_take()
+        {
+            self.apply_worker = None;
+            return match result {
+                Ok(()) => OverlayEffect::Dismiss,
+                Err(error) => {
+                    self.error = Some(error);
+                    OverlayEffect::Redraw
+                }
+            };
+        }
+        if redraw {
+            OverlayEffect::Redraw
+        } else {
+            OverlayEffect::None
+        }
+    }
+
+    fn cancel_background(&mut self) {
+        if let Some(worker) = self.apply_worker.take() {
+            worker.cancel();
+        }
+    }
+}
+
+fn append_card(scene: &mut OverlayScene, bounds: Rect, selected: bool, hovered: bool) {
+    scene.shapes.push(card_shape(bounds));
+    if let Some(outline) = card_outline(bounds, selected, hovered) {
+        scene.overlays.push(outline);
+    }
+}
+
+fn card_shape(bounds: Rect) -> RoundedRect {
+    RoundedRect {
+        bounds,
+        radii: CornerRadii::all(CARD_RADIUS),
+        fill: CARD,
+        border: None,
+        softness: 0.85,
+    }
+}
+
+fn card_outline(bounds: Rect, selected: bool, hovered: bool) -> Option<RoundedRect> {
+    let color = if selected {
+        ACCENT
+    } else if hovered {
+        HOVER
+    } else {
+        return None;
+    };
+    Some(RoundedRect {
+        bounds,
+        radii: CornerRadii::all(CARD_RADIUS),
+        fill: Color::TRANSPARENT,
+        border: Some(Border { width: 2.0, color }),
+        softness: 0.85,
+    })
+}
+
+fn thumbnail_dimensions(bounds: Rect) -> Option<(u32, u32)> {
+    if !bounds.width.is_finite()
+        || !bounds.height.is_finite()
+        || bounds.width <= 0.0
+        || bounds.height <= 0.0
+    {
+        return None;
+    }
+    Some((bounds.width.ceil() as u32, bounds.height.ceil() as u32))
+}
+
+fn thumbnail_result_is_current(result_generation: u64, generation: u64) -> bool {
+    result_generation == generation
+}
+
+fn message(content: &str, panel: Rect) -> OverlayText {
+    OverlayText::new(
+        content,
+        (panel.x + PANEL_PADDING, panel.y + panel.height - 18.0),
+        TextStyle::new(FontStack::UI, 14.0, TEXT),
+    )
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Direction {
+    Left,
+    Right,
+    Up,
+    Down,
+}
+
+fn move_grid_selection(selected: usize, count: usize, direction: Direction) -> Option<usize> {
+    if count == 0 {
+        return None;
+    }
+    let target = match direction {
+        Direction::Left => selected.saturating_sub(1),
+        Direction::Right => selected.saturating_add(1).min(count - 1),
+        Direction::Up => selected.saturating_sub(3),
+        Direction::Down => selected.saturating_add(3).min(count - 1),
+    };
+    (target != selected).then_some(target)
+}
+
+fn page_for_index(index: usize) -> usize {
+    (index / PAGE_SIZE).min(PAGE_COUNT - 1)
+}
+
+struct GalleryLayout {
+    panel: Rect,
+    cards: [Rect; PAGE_SIZE],
+    dots: [Rect; PAGE_COUNT],
+}
+
+impl GalleryLayout {
+    fn centered(width: i32, height: i32) -> Self {
+        let panel_width = (width.max(0) as f32 - 32.0).clamp(240.0, PANEL_WIDTH);
+        let inner_width = panel_width - PANEL_PADDING * 2.0;
+        let card_width = (inner_width - GAP * 2.0) / 3.0;
+        let card_height = card_width * 9.0 / 16.0;
+        let panel_height = PANEL_PADDING
+            + card_height * 3.0
+            + GAP * 2.0
+            + DOT_TOP_MARGIN
+            + DOT_SIZE
+            + DOT_BOTTOM_PADDING;
+        let panel = Rect::centered(
+            width.max(0) as f32,
+            height.max(0) as f32,
+            panel_width,
+            panel_height,
+        );
+        let cards = std::array::from_fn(|slot| {
+            let column = slot % 3;
+            let row = slot / 3;
+            Rect::new(
+                panel.x + PANEL_PADDING + column as f32 * (card_width + GAP),
+                panel.y + PANEL_PADDING + row as f32 * (card_height + GAP),
+                card_width,
+                card_height,
+            )
+        });
+        let dots_width = PAGE_COUNT as f32 * DOT_SIZE + (PAGE_COUNT - 1) as f32 * DOT_GAP;
+        let dots = std::array::from_fn(|index| {
+            Rect::new(
+                panel.x + (panel.width - dots_width) * 0.5 + index as f32 * (DOT_SIZE + DOT_GAP),
+                panel.y + panel.height - DOT_BOTTOM_PADDING - DOT_SIZE,
+                DOT_SIZE,
+                DOT_SIZE,
+            )
+        });
+        Self { panel, cards, dots }
+    }
+
+    fn card(&self, slot: usize) -> Rect {
+        self.cards[slot]
+    }
+
+    fn visible_indices(&self, count: usize, page: usize) -> impl Iterator<Item = usize> {
+        let start = page * PAGE_SIZE;
+        start..start.saturating_add(PAGE_SIZE).min(count)
+    }
+
+    fn card_hit(&self, x: f32, y: f32, count: usize, page: usize) -> Option<usize> {
+        self.visible_indices(count, page)
+            .enumerate()
+            .find_map(|(slot, index)| self.cards[slot].contains(x, y).then_some(index))
+    }
+
+    fn dot(&self, page: usize) -> Rect {
+        self.dots[page]
+    }
+
+    fn dot_hit(&self, x: f32, y: f32) -> Option<usize> {
+        self.dots.iter().position(|dot| dot.contains(x, y))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn pagination_is_fixed_to_three_bounded_pages() {
+        assert_eq!(page_for_index(0), 0);
+        assert_eq!(page_for_index(9), 1);
+        assert_eq!(page_for_index(99), 2);
+    }
+
+    #[test]
+    fn navigation_is_grid_shaped_and_stays_within_available_entries() {
+        assert_eq!(move_grid_selection(4, 10, Direction::Left), Some(3));
+        assert_eq!(move_grid_selection(4, 10, Direction::Up), Some(1));
+        assert_eq!(move_grid_selection(7, 10, Direction::Down), Some(9));
+        assert_eq!(move_grid_selection(0, 10, Direction::Left), None);
+    }
+
+    #[test]
+    fn selection_page_is_derived_from_the_selected_index() {
+        assert_eq!(page_for_index(9), 1);
+        assert_eq!(page_for_index(26), 2);
+    }
+
+    #[test]
+    fn layout_has_a_centered_three_by_three_grid_and_three_dots() {
+        let layout = GalleryLayout::centered(1920, 1080);
+        assert_eq!(layout.cards.len(), PAGE_SIZE);
+        assert_eq!(layout.dots.len(), PAGE_COUNT);
+        assert!(layout.panel.contains(960.0, 540.0));
+    }
+
+    #[test]
+    fn page_demand_contains_only_the_nine_visible_cards() {
+        let layout = GalleryLayout::centered(1920, 1080);
+        assert_eq!(
+            layout.visible_indices(27, 1).collect::<Vec<_>>(),
+            (9..18).collect::<Vec<_>>()
+        );
+    }
+
+    #[test]
+    fn stale_thumbnail_generation_is_rejected() {
+        assert!(thumbnail_result_is_current(3, 3));
+        assert!(!thumbnail_result_is_current(2, 3));
+    }
+
+    #[test]
+    fn selected_card_outline_wins_over_hover() {
+        let outline = card_outline(Rect::new(1.0, 2.0, 3.0, 4.0), true, true)
+            .expect("selected cards have an outline");
+
+        assert_eq!(outline.border.expect("outline has a border").color, ACCENT);
+    }
+
+    #[test]
+    fn inactive_card_has_no_outline() {
+        assert!(card_outline(Rect::new(1.0, 2.0, 3.0, 4.0), false, false).is_none());
+    }
+
+    #[test]
+    fn card_outline_is_placed_in_the_top_overlay_layer() {
+        let bounds = Rect::new(1.0, 2.0, 3.0, 4.0);
+        let mut scene = OverlayScene {
+            images: vec![OverlayImage::new("preview.png", bounds)],
+            ..OverlayScene::default()
+        };
+
+        append_card(&mut scene, bounds, false, true);
+
+        assert_eq!(scene.images.len(), 1);
+        assert_eq!(scene.shapes[0].border, None);
+        assert_eq!(scene.overlays.len(), 1);
+        assert_eq!(
+            scene.overlays[0]
+                .border
+                .expect("overlay outline has a border")
+                .color,
+            HOVER
+        );
+    }
+}

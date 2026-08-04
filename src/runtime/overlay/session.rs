@@ -114,6 +114,11 @@ pub(crate) trait OverlayFeature: 'static {
         false
     }
 
+    /// Requests timer-driven completion polling without hiding the overlay.
+    fn background_polling(&self) -> bool {
+        false
+    }
+
     fn poll_background(&mut self) -> OverlayEffect {
         OverlayEffect::None
     }
@@ -602,11 +607,13 @@ impl<F: OverlayFeature> OverlaySession<F> {
                 .map_or(self.next_icon_theme_check, |input| {
                     input.min(self.next_icon_theme_check)
                 })
-                .min(if self.feature.background_active() {
-                    self.input.now() + Duration::from_millis(25)
-                } else {
-                    self.next_icon_theme_check
-                });
+                .min(
+                    if self.feature.background_active() || self.feature.background_polling() {
+                        self.input.now() + Duration::from_millis(25)
+                    } else {
+                        self.next_icon_theme_check
+                    },
+                );
             if let Err(error) = pump.arm_after(deadline.saturating_sub(self.input.now())) {
                 self.fail(error);
                 continue;
@@ -1384,6 +1391,7 @@ fn physical_images(entries: &[OverlayImage], scale: f32) -> Vec<RenderImage<'_>>
         .iter()
         .map(|image| RenderImage {
             source: &image.source,
+            pixels: image.pixels.as_deref(),
             bounds: scale_rect(image.bounds, scale),
             corner_radius: image.corner_radius * scale,
         })

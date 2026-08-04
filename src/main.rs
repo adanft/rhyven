@@ -28,6 +28,12 @@ fn main() {
                 std::process::exit(1);
             }
         }
+        cli::Command::Wallpaper => {
+            if let Err(error) = run_overlay(platform::control::Command::Wallpaper) {
+                eprintln!("wayface: {error}");
+                std::process::exit(1);
+            }
+        }
         cli::Command::ResolveIcon(icon_name) => match platform::icon::resolve(&icon_name, 40) {
             Ok(Some(path)) => println!("{}", path.display()),
             Ok(None) => std::process::exit(2),
@@ -57,6 +63,7 @@ fn run_overlay(command: platform::control::Command) -> Result<(), String> {
         platform::control::Acquire::Owner(control) => match command {
             platform::control::Command::Launcher => features::launcher::run(control),
             platform::control::Command::Screenshot => features::screenshot::run(control),
+            platform::control::Command::Wallpaper => features::wallpaper::run(control),
         },
     }
 }

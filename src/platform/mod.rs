@@ -11,5 +11,6 @@ pub mod screenshot;
 mod screenshot_notification;
 mod settings;
 pub mod timer;
+pub mod wallpaper;
 pub mod wayland;
 pub mod xkb;
