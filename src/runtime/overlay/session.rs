@@ -23,7 +23,7 @@ use crate::shared::ui::{
     FontStack, IconGlyph, LineMetrics, Rect, Text, TextConstraint, TextCursorMap, TextStyle,
 };
 use std::ffi::{CStr, c_char, c_void};
-use std::os::fd::{AsRawFd, FromRawFd, OwnedFd};
+use std::os::fd::{AsRawFd, FromRawFd, OwnedFd, RawFd};
 use std::ptr;
 use std::time::Duration;
 
@@ -81,7 +81,7 @@ impl TextCursorMapFeedback {
     }
 }
 
-/// Narrow feature contract. It deliberately exposes no Wayland, EGL, file descriptor, or renderer handle.
+/// Narrow feature contract. It deliberately exposes no Wayland, EGL, or renderer handle.
 pub(crate) trait OverlayFeature: 'static {
     fn resized(&mut self, width: i32, height: i32);
     fn handle_input(&mut self, event: SessionInputEvent) -> OverlayEffect;
@@ -120,6 +120,16 @@ pub(crate) trait OverlayFeature: 'static {
     }
 
     fn poll_background(&mut self) -> OverlayEffect {
+        OverlayEffect::None
+    }
+
+    /// Returns the feature-local worker completion FD while that worker has active work.
+    fn background_fd(&self) -> Option<RawFd> {
+        None
+    }
+
+    /// Consumes feature-local worker completions after `background_fd` becomes readable.
+    fn background_ready(&mut self) -> OverlayEffect {
         OverlayEffect::None
     }
 
@@ -618,7 +628,7 @@ impl<F: OverlayFeature> OverlaySession<F> {
                 self.fail(error);
                 continue;
             }
-            let mut sources = Vec::with_capacity(2 + self.clipboard_writes.len() + 1);
+            let mut sources = Vec::with_capacity(3 + self.clipboard_writes.len() + 1);
             let control_index = self.control.as_ref().map(|control| {
                 let index = sources.len();
                 sources.push(PumpSource {
@@ -631,6 +641,14 @@ impl<F: OverlayFeature> OverlaySession<F> {
                 let index = sources.len();
                 sources.push(PumpSource {
                     fd: worker.fd(),
+                    events: crate::platform::timer::POLLIN,
+                });
+                index
+            });
+            let background_index = self.feature.background_fd().map(|fd| {
+                let index = sources.len();
+                sources.push(PumpSource {
+                    fd,
                     events: crate::platform::timer::POLLIN,
                 });
                 index
@@ -678,6 +696,9 @@ impl<F: OverlayFeature> OverlaySession<F> {
                     if let Some(index) = icon_worker_index {
                         self.handle_icon_worker_ready(ready.sources[index]);
                     }
+                    if let Some(index) = background_index {
+                        self.handle_background_ready(ready.sources[index]);
+                    }
                     if let Some(index) = clipboard_read_index {
                         self.handle_clipboard_read_ready(ready.sources[index]);
                     }
@@ -686,8 +707,10 @@ impl<F: OverlayFeature> OverlaySession<F> {
                         &clipboard_write_indices,
                         &ready.sources,
                     );
-                    let effect = self.feature.poll_background();
-                    self.apply_effect(effect);
+                    if self.feature.background_active() || self.feature.background_polling() {
+                        let effect = self.feature.poll_background();
+                        self.apply_effect(effect);
+                    }
                 }
                 Ok(ready) => {
                     if let Some(index) = control_index {
@@ -696,6 +719,9 @@ impl<F: OverlayFeature> OverlaySession<F> {
                     if let Some(index) = icon_worker_index {
                         self.handle_icon_worker_ready(ready.sources[index]);
                     }
+                    if let Some(index) = background_index {
+                        self.handle_background_ready(ready.sources[index]);
+                    }
                     if let Some(index) = clipboard_read_index {
                         self.handle_clipboard_read_ready(ready.sources[index]);
                     }
@@ -704,8 +730,10 @@ impl<F: OverlayFeature> OverlaySession<F> {
                         &clipboard_write_indices,
                         &ready.sources,
                     );
-                    let effect = self.feature.poll_background();
-                    self.apply_effect(effect);
+                    if self.feature.background_active() || self.feature.background_polling() {
+                        let effect = self.feature.poll_background();
+                        self.apply_effect(effect);
+                    }
                 }
                 Err(error) => self.fail(error),
             }
@@ -1083,6 +1111,20 @@ impl<F: OverlayFeature> OverlaySession<F> {
             self.fail("icon worker eventfd became unavailable");
         } else if events & crate::platform::timer::POLLIN != 0 {
             self.drain_icon_results();
+        }
+    }
+
+    fn handle_background_ready(&mut self, events: i16) {
+        if events
+            & (crate::platform::timer::POLLERR
+                | crate::platform::timer::POLLHUP
+                | crate::platform::timer::POLLNVAL)
+            != 0
+        {
+            self.fail("feature background eventfd became unavailable");
+        } else if events & crate::platform::timer::POLLIN != 0 {
+            let effect = self.feature.background_ready();
+            self.apply_effect(effect);
         }
     }
 

@@ -3,6 +3,7 @@
 use crate::platform::icon::{IconPixels, decode_local_image};
 use std::ffi::OsString;
 use std::fs;
+use std::os::fd::{AsRawFd, FromRawFd, OwnedFd, RawFd};
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
 use std::sync::{
@@ -18,6 +19,14 @@ pub(crate) const PAGE_COUNT: usize = 3;
 const MAX_WALLPAPERS: usize = PAGE_SIZE * PAGE_COUNT;
 const APPLY_TIMEOUT: Duration = Duration::from_secs(15);
 const THUMBNAIL_QUEUE_CAPACITY: usize = PAGE_SIZE;
+const EFD_CLOEXEC: i32 = 0o2000000;
+const EFD_NONBLOCK: i32 = 0o4000;
+
+unsafe extern "C" {
+    fn eventfd(initval: u32, flags: i32) -> i32;
+    fn read(fd: i32, buffer: *mut u8, count: usize) -> isize;
+    fn write(fd: i32, buffer: *const u8, count: usize) -> isize;
+}
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) enum ImageFormat {
@@ -111,11 +120,22 @@ impl ResultQueue {
 pub(crate) struct GalleryWorker {
     demand: Arc<(Mutex<DemandSlot>, Condvar)>,
     updates: Arc<Mutex<ResultQueue>>,
+    wake: Arc<OwnedFd>,
     thread: Option<JoinHandle<()>>,
 }
 
 impl GalleryWorker {
     pub(crate) fn start() -> Result<Self, String> {
+        // SAFETY: eventfd has no pointer arguments and returns a newly owned descriptor.
+        let wake = unsafe { eventfd(0, EFD_CLOEXEC | EFD_NONBLOCK) };
+        if wake < 0 {
+            return Err(format!(
+                "unable to create wallpaper worker eventfd: {}",
+                std::io::Error::last_os_error()
+            ));
+        }
+        // SAFETY: `wake` is a non-negative descriptor newly returned above.
+        let wake = Arc::new(unsafe { OwnedFd::from_raw_fd(wake) });
         let demand = Arc::new((
             Mutex::new(DemandSlot {
                 latest: None,
@@ -129,15 +149,21 @@ impl GalleryWorker {
         }));
         let worker_demand = Arc::clone(&demand);
         let worker_updates = Arc::clone(&updates);
+        let worker_wake = Arc::clone(&wake);
         let thread = thread::Builder::new()
             .name("wayface-wallpaper".into())
-            .spawn(move || run_gallery_worker(worker_demand, worker_updates))
+            .spawn(move || run_gallery_worker(worker_demand, worker_updates, worker_wake))
             .map_err(|error| format!("unable to start wallpaper worker: {error}"))?;
         Ok(Self {
             demand,
             updates,
+            wake,
             thread: Some(thread),
         })
+    }
+
+    pub(crate) fn fd(&self) -> RawFd {
+        self.wake.as_raw_fd()
     }
 
     /// Replaces any not-yet-started page with the newest visible card demand.
@@ -164,6 +190,7 @@ impl GalleryWorker {
     }
 
     pub(crate) fn drain(&self) -> Vec<GalleryUpdate> {
+        consume_wake(self.wake.as_raw_fd());
         let Ok(mut queue) = self.updates.lock() else {
             return Vec::new();
         };
@@ -192,8 +219,13 @@ impl Drop for GalleryWorker {
 fn run_gallery_worker(
     shared_demand: Arc<(Mutex<DemandSlot>, Condvar)>,
     updates: Arc<Mutex<ResultQueue>>,
+    wake: Arc<OwnedFd>,
 ) {
-    publish_gallery_update(&updates, GalleryUpdate::Discovered(discover()));
+    publish_gallery_update(
+        &updates,
+        wake.as_raw_fd(),
+        GalleryUpdate::Discovered(discover()),
+    );
     loop {
         let Some(demand) = take_latest_demand(&shared_demand) else {
             return;
@@ -208,6 +240,7 @@ fn run_gallery_worker(
             }
             publish_gallery_update(
                 &updates,
+                wake.as_raw_fd(),
                 GalleryUpdate::Thumbnail {
                     generation: demand.generation,
                     path,
@@ -238,9 +271,27 @@ fn take_latest_demand(demand: &Arc<(Mutex<DemandSlot>, Condvar)>) -> Option<Thum
     (!slot.stopped).then(|| slot.latest.take()).flatten()
 }
 
-fn publish_gallery_update(updates: &Arc<Mutex<ResultQueue>>, update: GalleryUpdate) {
+fn publish_gallery_update(updates: &Arc<Mutex<ResultQueue>>, wake: RawFd, update: GalleryUpdate) {
     if let Ok(mut updates) = updates.lock() {
         updates.push(update);
+        signal_wake(wake);
+    }
+}
+
+fn signal_wake(fd: RawFd) {
+    let value = 1_u64;
+    // SAFETY: `value` is eight initialized bytes and `fd` remains open through worker shutdown.
+    let _ = unsafe { write(fd, (&raw const value).cast(), std::mem::size_of::<u64>()) };
+}
+
+fn consume_wake(fd: RawFd) {
+    loop {
+        let mut value = 0_u64;
+        // SAFETY: `value` is eight writable bytes and the eventfd is nonblocking.
+        let read_count = unsafe { read(fd, (&raw mut value).cast(), std::mem::size_of::<u64>()) };
+        if read_count != std::mem::size_of::<u64>() as isize {
+            return;
+        }
     }
 }
 
@@ -317,6 +368,30 @@ mod gallery_worker_tests {
         assert!(
             matches!(updates.first(), Some(GalleryUpdate::Discovered(Ok(entries))) if entries.is_empty())
         );
+    }
+
+    #[test]
+    fn consuming_the_wake_drains_all_pending_signals() {
+        // SAFETY: eventfd has no pointer arguments and returns a newly owned descriptor.
+        let wake = unsafe { eventfd(0, EFD_CLOEXEC | EFD_NONBLOCK) };
+        assert!(wake >= 0);
+        // SAFETY: `wake` is a non-negative descriptor newly returned above.
+        let wake = unsafe { OwnedFd::from_raw_fd(wake) };
+
+        signal_wake(wake.as_raw_fd());
+        signal_wake(wake.as_raw_fd());
+        consume_wake(wake.as_raw_fd());
+
+        let mut value = 0_u64;
+        // SAFETY: `value` is eight writable bytes and the eventfd is nonblocking.
+        let read_count = unsafe {
+            read(
+                wake.as_raw_fd(),
+                (&raw mut value).cast(),
+                std::mem::size_of::<u64>(),
+            )
+        };
+        assert_ne!(read_count, std::mem::size_of::<u64>() as isize);
     }
 }
 

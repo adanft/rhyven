@@ -11,6 +11,7 @@ use crate::runtime::overlay::{
 };
 use crate::shared::ui::{Border, Color, CornerRadii, FontStack, Rect, RoundedRect, TextStyle};
 use std::collections::HashMap;
+use std::os::fd::RawFd;
 use std::sync::Arc;
 
 const PANEL_WIDTH: f32 = 680.0;
@@ -288,10 +289,30 @@ impl OverlayFeature for WallpaperFeature {
     }
 
     fn background_polling(&self) -> bool {
-        self.apply_worker.is_some() || self.discovery_pending || self.thumbnails_pending > 0
+        self.apply_worker.is_some()
     }
 
     fn poll_background(&mut self) -> OverlayEffect {
+        if let Some(worker) = &self.apply_worker
+            && let Some(result) = worker.try_take()
+        {
+            self.apply_worker = None;
+            return match result {
+                Ok(()) => OverlayEffect::Dismiss,
+                Err(error) => {
+                    self.error = Some(error);
+                    OverlayEffect::Redraw
+                }
+            };
+        }
+        OverlayEffect::None
+    }
+
+    fn background_fd(&self) -> Option<RawFd> {
+        (self.discovery_pending || self.thumbnails_pending > 0).then(|| self.gallery_worker.fd())
+    }
+
+    fn background_ready(&mut self) -> OverlayEffect {
         let mut redraw = false;
         for update in self.gallery_worker.drain() {
             match update {
@@ -314,18 +335,6 @@ impl OverlayFeature for WallpaperFeature {
                 }
                 GalleryUpdate::Thumbnail { .. } => {}
             }
-        }
-        if let Some(worker) = &self.apply_worker
-            && let Some(result) = worker.try_take()
-        {
-            self.apply_worker = None;
-            return match result {
-                Ok(()) => OverlayEffect::Dismiss,
-                Err(error) => {
-                    self.error = Some(error);
-                    OverlayEffect::Redraw
-                }
-            };
         }
         if redraw {
             OverlayEffect::Redraw
