@@ -18,8 +18,6 @@ use std::thread::JoinHandle;
 use std::time::{Duration, Instant};
 
 pub(crate) const PAGE_SIZE: usize = 9;
-pub(crate) const PAGE_COUNT: usize = 3;
-const MAX_WALLPAPERS: usize = PAGE_SIZE * PAGE_COUNT;
 const APPLY_TIMEOUT: Duration = Duration::from_secs(15);
 const THUMBNAIL_QUEUE_CAPACITY: usize = PAGE_SIZE;
 const THUMBNAIL_CACHE_DIRECTORY: &str = "wayface/wallpaper-thumbnails";
@@ -981,7 +979,7 @@ fn discover_in(directory: &Path) -> Result<Vec<Entry>, String> {
             directory.display()
         ));
     }
-    let mut entries = Vec::with_capacity(MAX_WALLPAPERS);
+    let mut entries = Vec::new();
     for entry in fs::read_dir(directory).map_err(|error| {
         format!(
             "cannot read wallpaper directory {}: {error}",
@@ -1003,7 +1001,6 @@ fn discover_in(directory: &Path) -> Result<Vec<Entry>, String> {
         }
     }
     entries.sort_by(|left, right| left.path.cmp(&right.path));
-    entries.truncate(MAX_WALLPAPERS);
     Ok(entries)
 }
 
@@ -1129,18 +1126,18 @@ mod tests {
     }
 
     #[test]
-    fn discovery_keeps_only_direct_regular_supported_files_in_stable_order_and_bound() {
+    fn discovery_keeps_all_direct_regular_supported_files_in_stable_order() {
         let root = temporary_directory("discover");
         fs::write(root.join("z.webp"), []).unwrap();
         fs::write(root.join("a.png"), []).unwrap();
         fs::write(root.join("skip.txt"), []).unwrap();
         fs::create_dir(root.join("nested.jpg")).unwrap();
-        for index in 0..MAX_WALLPAPERS {
-            fs::write(root.join(format!("bound-{index:02}.jpg")), []).unwrap();
+        for index in 0..30 {
+            fs::write(root.join(format!("wallpaper-{index:02}.jpg")), []).unwrap();
         }
 
         let entries = discover_in(&root).unwrap();
-        assert_eq!(entries.len(), MAX_WALLPAPERS);
+        assert_eq!(entries.len(), 32);
         assert!(entries.windows(2).all(|pair| pair[0].path <= pair[1].path));
         assert!(entries.iter().all(|entry| {
             entry

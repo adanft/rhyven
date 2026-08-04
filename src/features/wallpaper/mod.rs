@@ -1,9 +1,7 @@
 //! Direct local wallpaper gallery.
 
 use crate::platform::icon::IconPixels;
-use crate::platform::wallpaper::{
-    Entry, GalleryUpdate, GalleryWorker, PAGE_COUNT, PAGE_SIZE, Worker,
-};
+use crate::platform::wallpaper::{Entry, GalleryUpdate, GalleryWorker, PAGE_SIZE, Worker};
 use crate::platform::xkb::{KeyAction, KeyInput};
 use crate::runtime::overlay::{
     OverlayEffect, OverlayFeature, OverlayImage, OverlayScene, OverlaySession, OverlayText,
@@ -77,7 +75,7 @@ impl WallpaperFeature {
     }
 
     fn layout(&self) -> GalleryLayout {
-        GalleryLayout::centered(self.width, self.height)
+        GalleryLayout::centered(self.width, self.height, page_count(self.entries().len()))
     }
 
     fn select(&mut self, index: usize) -> OverlayEffect {
@@ -109,12 +107,12 @@ impl WallpaperFeature {
     }
 
     fn set_page(&mut self, page: usize) -> OverlayEffect {
-        let page = page.min(PAGE_COUNT - 1);
+        let page = clamp_page(page, self.entries().len());
         if self.page == page {
             return OverlayEffect::None;
         }
         self.page = page;
-        let first = page * PAGE_SIZE;
+        let first = page.saturating_mul(PAGE_SIZE);
         if first < self.entries().len() {
             self.selected = first;
         }
@@ -207,7 +205,7 @@ impl OverlayFeature for WallpaperFeature {
     }
 
     fn scene(&self, width: i32, height: i32, _: bool) -> OverlayScene {
-        let layout = GalleryLayout::centered(width, height);
+        let layout = GalleryLayout::centered(width, height, page_count(self.entries().len()));
         let mut scene = OverlayScene {
             shapes: vec![RoundedRect {
                 bounds: layout.panel,
@@ -255,22 +253,8 @@ impl OverlayFeature for WallpaperFeature {
                 }
             }
         }
-        for page in 0..PAGE_COUNT {
-            let active = page == self.page;
-            scene.shapes.push(RoundedRect {
-                bounds: layout.dot(page),
-                radii: CornerRadii::all(DOT_SIZE * 0.5),
-                fill: if active {
-                    ACCENT
-                } else {
-                    Color::srgb8(104, 109, 117)
-                },
-                border: active.then_some(Border {
-                    width: 2.0,
-                    color: ACCENT,
-                }),
-                softness: 0.85,
-            });
+        for (page, bounds) in layout.dots().enumerate() {
+            scene.shapes.push(page_dot(bounds, page == self.page));
         }
         if self.apply_worker.is_some() {
             scene
@@ -402,6 +386,23 @@ fn message(content: &str, panel: Rect) -> OverlayText {
     )
 }
 
+fn page_dot(bounds: Rect, active: bool) -> RoundedRect {
+    RoundedRect {
+        bounds,
+        radii: CornerRadii::all(DOT_SIZE * 0.5),
+        fill: if active {
+            ACCENT
+        } else {
+            Color::srgb8(104, 109, 117)
+        },
+        border: active.then_some(Border {
+            width: 2.0,
+            color: ACCENT,
+        }),
+        softness: 0.85,
+    }
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum Direction {
     Left,
@@ -424,27 +425,41 @@ fn move_grid_selection(selected: usize, count: usize, direction: Direction) -> O
 }
 
 fn page_for_index(index: usize) -> usize {
-    (index / PAGE_SIZE).min(PAGE_COUNT - 1)
+    index / PAGE_SIZE
+}
+
+fn page_count(count: usize) -> usize {
+    count.div_ceil(PAGE_SIZE)
+}
+
+fn clamp_page(page: usize, count: usize) -> usize {
+    page.min(page_count(count).saturating_sub(1))
 }
 
 struct GalleryLayout {
     panel: Rect,
     cards: [Rect; PAGE_SIZE],
-    dots: [Rect; PAGE_COUNT],
+    page_count: usize,
+    dots_per_row: usize,
 }
 
 impl GalleryLayout {
-    fn centered(width: i32, height: i32) -> Self {
+    fn centered(width: i32, height: i32, page_count: usize) -> Self {
         let panel_width = (width.max(0) as f32 - 32.0).clamp(240.0, PANEL_WIDTH);
         let inner_width = panel_width - PANEL_PADDING * 2.0;
         let card_width = (inner_width - GAP * 2.0) / 3.0;
         let card_height = card_width * 9.0 / 16.0;
-        let panel_height = PANEL_PADDING
-            + card_height * 3.0
-            + GAP * 2.0
-            + DOT_TOP_MARGIN
-            + DOT_SIZE
-            + DOT_BOTTOM_PADDING;
+        let dots_per_row = ((inner_width + DOT_GAP) / (DOT_SIZE + DOT_GAP)) as usize;
+        let dot_rows = page_count.div_ceil(dots_per_row);
+        let dots_height = if dot_rows == 0 {
+            0.0
+        } else {
+            DOT_TOP_MARGIN
+                + dot_rows as f32 * DOT_SIZE
+                + dot_rows.saturating_sub(1) as f32 * DOT_GAP
+                + DOT_BOTTOM_PADDING
+        };
+        let panel_height = PANEL_PADDING + card_height * 3.0 + GAP * 2.0 + dots_height;
         let panel = Rect::centered(
             width.max(0) as f32,
             height.max(0) as f32,
@@ -461,16 +476,12 @@ impl GalleryLayout {
                 card_height,
             )
         });
-        let dots_width = PAGE_COUNT as f32 * DOT_SIZE + (PAGE_COUNT - 1) as f32 * DOT_GAP;
-        let dots = std::array::from_fn(|index| {
-            Rect::new(
-                panel.x + (panel.width - dots_width) * 0.5 + index as f32 * (DOT_SIZE + DOT_GAP),
-                panel.y + panel.height - DOT_BOTTOM_PADDING - DOT_SIZE,
-                DOT_SIZE,
-                DOT_SIZE,
-            )
-        });
-        Self { panel, cards, dots }
+        Self {
+            panel,
+            cards,
+            page_count,
+            dots_per_row,
+        }
     }
 
     fn card(&self, slot: usize) -> Rect {
@@ -478,7 +489,7 @@ impl GalleryLayout {
     }
 
     fn visible_indices(&self, count: usize, page: usize) -> impl Iterator<Item = usize> {
-        let start = page * PAGE_SIZE;
+        let start = page.saturating_mul(PAGE_SIZE);
         start..start.saturating_add(PAGE_SIZE).min(count)
     }
 
@@ -488,12 +499,30 @@ impl GalleryLayout {
             .find_map(|(slot, index)| self.cards[slot].contains(x, y).then_some(index))
     }
 
-    fn dot(&self, page: usize) -> Rect {
-        self.dots[page]
+    fn dots(&self) -> impl Iterator<Item = Rect> + '_ {
+        (0..self.page_count).map(move |page| {
+            let row = page / self.dots_per_row;
+            let first = row * self.dots_per_row;
+            let count = (self.page_count - first).min(self.dots_per_row);
+            let column = page % self.dots_per_row;
+            let width = count as f32 * DOT_SIZE + count.saturating_sub(1) as f32 * DOT_GAP;
+            Rect::new(
+                self.panel.x
+                    + (self.panel.width - width) * 0.5
+                    + column as f32 * (DOT_SIZE + DOT_GAP),
+                self.panel.y + self.panel.height
+                    - DOT_BOTTOM_PADDING
+                    - DOT_SIZE
+                    - (self.page_count.div_ceil(self.dots_per_row) - row - 1) as f32
+                        * (DOT_SIZE + DOT_GAP),
+                DOT_SIZE,
+                DOT_SIZE,
+            )
+        })
     }
 
     fn dot_hit(&self, x: f32, y: f32) -> Option<usize> {
-        self.dots.iter().position(|dot| dot.contains(x, y))
+        self.dots().position(|dot| dot.contains(x, y))
     }
 }
 
@@ -502,10 +531,15 @@ mod tests {
     use super::*;
 
     #[test]
-    fn pagination_is_fixed_to_three_bounded_pages() {
+    fn page_count_is_derived_from_discovered_entries() {
+        assert_eq!(page_count(0), 0);
+        assert_eq!(page_count(1), 1);
+        assert_eq!(page_count(PAGE_SIZE), 1);
+        assert_eq!(page_count(PAGE_SIZE + 1), 2);
+        assert_eq!(page_count(108), 12);
         assert_eq!(page_for_index(0), 0);
         assert_eq!(page_for_index(9), 1);
-        assert_eq!(page_for_index(99), 2);
+        assert_eq!(page_for_index(99), 11);
     }
 
     #[test]
@@ -519,24 +553,106 @@ mod tests {
     #[test]
     fn selection_page_is_derived_from_the_selected_index() {
         assert_eq!(page_for_index(9), 1);
-        assert_eq!(page_for_index(26), 2);
+        assert_eq!(page_for_index(108), 12);
     }
 
     #[test]
-    fn layout_has_a_centered_three_by_three_grid_and_three_dots() {
-        let layout = GalleryLayout::centered(1920, 1080);
+    fn layout_has_a_centered_three_by_three_grid_and_dynamic_page_dots() {
+        let layout = GalleryLayout::centered(1920, 1080, 10);
         assert_eq!(layout.cards.len(), PAGE_SIZE);
-        assert_eq!(layout.dots.len(), PAGE_COUNT);
         assert!(layout.panel.contains(960.0, 540.0));
+        let dots = layout.dots().collect::<Vec<_>>();
+        assert_eq!(dots.len(), 10);
+        assert_eq!(
+            dots[0].x + dots[9].x + DOT_SIZE,
+            layout.panel.x * 2.0 + layout.panel.width
+        );
+    }
+
+    #[test]
+    fn page_dots_paint_only_the_active_page_with_accent() {
+        let layout = GalleryLayout::centered(1920, 1080, 44);
+        let active = page_dot(layout.dots().nth(43).expect("valid active page dot"), true);
+        let inactive = page_dot(
+            layout.dots().nth(42).expect("valid inactive page dot"),
+            false,
+        );
+
+        assert_eq!(active.fill, ACCENT);
+        assert_eq!(active.border.expect("active dot border").color, ACCENT);
+        assert_ne!(inactive.fill, ACCENT);
+        assert_eq!(inactive.border, None);
+    }
+
+    #[test]
+    fn clicking_a_page_dot_navigates_to_its_page() {
+        let layout = GalleryLayout::centered(1920, 1080, 10);
+        let dots = layout.dots().collect::<Vec<_>>();
+        let target = 7;
+        let dot = dots[target];
+
+        assert_eq!(
+            layout.dot_hit(dot.x + DOT_SIZE * 0.5, dot.y + DOT_SIZE * 0.5),
+            Some(target)
+        );
+        assert_eq!(clamp_page(target, 10 * PAGE_SIZE), target);
+    }
+
+    #[test]
+    fn empty_and_single_page_dot_layouts_are_safe() {
+        let layout = GalleryLayout::centered(1920, 1080, 0);
+
+        assert_eq!(layout.dots().count(), 0);
+        assert_eq!(layout.dot_hit(0.0, 0.0), None);
+        let single_page = GalleryLayout::centered(1920, 1080, 1);
+        assert_eq!(single_page.dots().count(), 1);
+        assert_eq!(clamp_page(99, 1), 0);
+    }
+
+    #[test]
+    fn wrapped_page_dots_stay_inside_the_panel_and_remain_clickable() {
+        let layout = GalleryLayout::centered(1920, 1080, 128);
+        let dots = layout.dots().collect::<Vec<_>>();
+
+        assert!(layout.panel.height > GalleryLayout::centered(1920, 1080, 40).panel.height);
+        assert_eq!(dots.len(), 128);
+        for (page, dot) in dots.iter().copied().enumerate() {
+            assert!(dot.x >= layout.panel.x);
+            assert!(dot.x + dot.width <= layout.panel.x + layout.panel.width);
+            assert!(dot.y >= layout.panel.y);
+            assert!(dot.y + dot.height <= layout.panel.y + layout.panel.height);
+            let x = dot.x + dot.width * 0.5;
+            let y = dot.y + dot.height * 0.5;
+            assert!(layout.panel.contains(x, y));
+            assert_eq!(layout.dot_hit(x, y), Some(page));
+        }
     }
 
     #[test]
     fn page_demand_contains_only_the_nine_visible_cards() {
-        let layout = GalleryLayout::centered(1920, 1080);
+        let layout = GalleryLayout::centered(1920, 1080, 3);
         assert_eq!(
             layout.visible_indices(27, 1).collect::<Vec<_>>(),
             (9..18).collect::<Vec<_>>()
         );
+    }
+
+    #[test]
+    fn last_page_contains_only_remaining_entries() {
+        let layout = GalleryLayout::centered(1920, 1080, 4);
+        assert_eq!(
+            layout.visible_indices(29, 3).collect::<Vec<_>>(),
+            (27..29).collect::<Vec<_>>()
+        );
+    }
+
+    #[test]
+    fn high_index_navigation_and_page_requests_clamp_to_discovered_entries() {
+        assert_eq!(move_grid_selection(104, 109, Direction::Right), Some(105));
+        assert_eq!(move_grid_selection(106, 109, Direction::Down), Some(108));
+        assert_eq!(page_for_index(108), 12);
+        assert_eq!(clamp_page(99, 109), 12);
+        assert_eq!(clamp_page(0, 0), 0);
     }
 
     #[test]
