@@ -9,16 +9,14 @@ use std::os::unix::ffi::OsStrExt;
 use std::os::unix::fs::{OpenOptionsExt, PermissionsExt};
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
-use std::sync::{
-    Arc, Condvar, Mutex,
-    atomic::{AtomicBool, Ordering},
-};
+use std::sync::{Arc, Condvar, Mutex};
 use std::thread;
 use std::thread::JoinHandle;
 use std::time::{Duration, Instant};
 
 pub(crate) const PAGE_SIZE: usize = 9;
 const APPLY_TIMEOUT: Duration = Duration::from_secs(15);
+const NOTIFICATION_TIMEOUT: Duration = Duration::from_secs(15);
 const THUMBNAIL_QUEUE_CAPACITY: usize = PAGE_SIZE;
 const THUMBNAIL_CACHE_DIRECTORY: &str = "wayface/wallpaper-thumbnails";
 const THUMBNAIL_CACHE_BUDGET: u64 = 16 * 1024 * 1024;
@@ -1024,36 +1022,23 @@ fn is_regular_file(path: &Path) -> bool {
     fs::symlink_metadata(path).is_ok_and(|metadata| metadata.file_type().is_file())
 }
 
-pub(crate) struct Worker {
-    cancelled: Arc<AtomicBool>,
-    result: Arc<Mutex<Option<Result<(), String>>>>,
-}
-
-impl Worker {
-    pub(crate) fn start(path: PathBuf) -> Self {
-        let cancelled = Arc::new(AtomicBool::new(false));
-        let result = Arc::new(Mutex::new(None));
-        let worker_cancelled = Arc::clone(&cancelled);
-        let worker_result = Arc::clone(&result);
-        let _ = thread::spawn(move || {
-            let completion = apply(path, &worker_cancelled);
-            if let Ok(mut result) = worker_result.lock() {
-                *result = Some(completion);
+/// Starts detached wallpaper application that remains alive after the overlay closes.
+pub(crate) fn apply_async(path: PathBuf) {
+    let task = thread::Builder::new()
+        .name("wayface-wallpaper-apply".into())
+        .spawn(move || {
+            if let Err(error) = apply(path) {
+                notify_failure(&error);
             }
         });
-        Self { cancelled, result }
-    }
-
-    pub(crate) fn cancel(&self) {
-        self.cancelled.store(true, Ordering::Release);
-    }
-
-    pub(crate) fn try_take(&self) -> Option<Result<(), String>> {
-        self.result.lock().ok()?.take()
+    if let Err(error) = task {
+        notify_failure(&format!(
+            "unable to start wallpaper application worker: {error}"
+        ));
     }
 }
 
-fn apply(path: PathBuf, cancelled: &AtomicBool) -> Result<(), String> {
+fn apply(path: PathBuf) -> Result<(), String> {
     let arguments = command_arguments(&path)?;
     let mut child = Command::new("awww")
         .args(arguments)
@@ -1061,27 +1046,84 @@ fn apply(path: PathBuf, cancelled: &AtomicBool) -> Result<(), String> {
         .stdout(Stdio::null())
         .stderr(Stdio::null())
         .spawn()
-        .map_err(|error| format!("cannot start awww: {error}"))?;
+        .map_err(|error| awww_start_error(&error))?;
     let started = Instant::now();
     loop {
-        if cancelled.load(Ordering::Acquire) || started.elapsed() >= APPLY_TIMEOUT {
-            let _ = child.kill();
-            let _ = child.wait();
-            return Err(if cancelled.load(Ordering::Acquire) {
-                "wallpaper application cancelled".into()
-            } else {
-                "wallpaper application timed out".into()
-            });
+        if started.elapsed() >= APPLY_TIMEOUT {
+            terminate_and_wait(&mut child);
+            return Err("wallpaper application timed out".into());
         }
-        match child
-            .try_wait()
-            .map_err(|error| format!("cannot wait for awww: {error}"))?
-        {
-            Some(status) if status.success() => return Ok(()),
-            Some(status) => return Err(format!("awww exited with status {status}")),
-            None => thread::sleep(Duration::from_millis(10)),
+        match child.try_wait() {
+            Ok(Some(status)) if status.success() => return Ok(()),
+            Ok(Some(status)) => return Err(format!("awww exited with status {status}")),
+            Ok(None) => thread::sleep(Duration::from_millis(10)),
+            Err(error) => {
+                terminate_and_wait(&mut child);
+                return Err(awww_wait_error(&error));
+            }
         }
     }
+}
+
+fn awww_start_error(detail: &impl std::fmt::Display) -> String {
+    format!("cannot start awww: {detail}")
+}
+
+fn awww_wait_error(detail: &impl std::fmt::Display) -> String {
+    format!("cannot wait for awww: {detail}")
+}
+
+fn notification_arguments(detail: &str) -> [OsString; 9] {
+    [
+        OsString::from("--app-name"),
+        OsString::from("Wayface"),
+        OsString::from("--icon"),
+        OsString::from("dialog-error"),
+        OsString::from("--urgency"),
+        OsString::from("critical"),
+        OsString::from("--transient"),
+        OsString::from("Image selector"),
+        OsString::from(detail),
+    ]
+}
+
+fn notify_failure(detail: &str) {
+    let detail = detail.to_owned();
+    let _ = thread::Builder::new()
+        .name("wayface-wallpaper-notify".into())
+        .spawn(move || run_notification(&detail));
+}
+
+fn run_notification(detail: &str) {
+    let Ok(mut child) = Command::new("notify-send")
+        .args(notification_arguments(detail))
+        .stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .spawn()
+    else {
+        return;
+    };
+    let started = Instant::now();
+    loop {
+        match child.try_wait() {
+            Ok(Some(_)) => return,
+            Ok(None) if started.elapsed() >= NOTIFICATION_TIMEOUT => {
+                terminate_and_wait(&mut child);
+                return;
+            }
+            Ok(None) => thread::sleep(Duration::from_millis(10)),
+            Err(_) => {
+                terminate_and_wait(&mut child);
+                return;
+            }
+        }
+    }
+}
+
+fn terminate_and_wait(child: &mut std::process::Child) {
+    let _ = child.kill();
+    let _ = child.wait();
 }
 
 #[cfg(test)]
@@ -1172,6 +1214,37 @@ mod tests {
             .map(OsString::from)
         );
         fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn failure_notification_uses_literal_notify_send_arguments() {
+        assert_eq!(
+            notification_arguments("cannot start awww: missing executable"),
+            [
+                "--app-name",
+                "Wayface",
+                "--icon",
+                "dialog-error",
+                "--urgency",
+                "critical",
+                "--transient",
+                "Image selector",
+                "cannot start awww: missing executable",
+            ]
+            .map(OsString::from)
+        );
+    }
+
+    #[test]
+    fn application_failures_include_the_underlying_error_detail() {
+        assert_eq!(
+            awww_start_error(&"missing executable"),
+            "cannot start awww: missing executable"
+        );
+        assert_eq!(
+            awww_wait_error(&"interrupted wait"),
+            "cannot wait for awww: interrupted wait"
+        );
     }
 
     fn signature(name: &str) -> SourceSignature {

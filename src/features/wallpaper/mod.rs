@@ -1,7 +1,7 @@
 //! Direct local wallpaper gallery.
 
 use crate::platform::icon::IconPixels;
-use crate::platform::wallpaper::{Entry, GalleryUpdate, GalleryWorker, PAGE_SIZE, Worker};
+use crate::platform::wallpaper::{Entry, GalleryUpdate, GalleryWorker, PAGE_SIZE, apply_async};
 use crate::platform::xkb::{KeyAction, KeyInput};
 use crate::runtime::overlay::{
     OverlayEffect, OverlayFeature, OverlayImage, OverlayScene, OverlaySession, OverlayText,
@@ -39,13 +39,12 @@ struct WallpaperFeature {
     page: usize,
     width: i32,
     height: i32,
-    apply_worker: Option<Worker>,
     gallery_worker: GalleryWorker,
     thumbnails: HashMap<std::path::PathBuf, Arc<IconPixels>>,
     thumbnail_generation: u64,
     thumbnails_pending: usize,
     discovery_pending: bool,
-    error: Option<String>,
+    selection_started: bool,
 }
 
 impl WallpaperFeature {
@@ -57,13 +56,12 @@ impl WallpaperFeature {
             page: 0,
             width: 0,
             height: 0,
-            apply_worker: None,
             gallery_worker: GalleryWorker::start()?,
             thumbnails: HashMap::new(),
             thumbnail_generation: 0,
             thumbnails_pending: 0,
             discovery_pending: true,
-            error: None,
+            selection_started: false,
         })
     }
 
@@ -79,17 +77,25 @@ impl WallpaperFeature {
     }
 
     fn select(&mut self, index: usize) -> OverlayEffect {
+        self.select_with(index, apply_async)
+    }
+
+    fn select_with(
+        &mut self,
+        index: usize,
+        launch: impl FnOnce(std::path::PathBuf),
+    ) -> OverlayEffect {
+        if self.selection_started {
+            return OverlayEffect::None;
+        }
         let Some(path) = self.entries().get(index).map(|entry| entry.path.clone()) else {
             return OverlayEffect::None;
         };
-        if self.apply_worker.is_some() {
-            return OverlayEffect::None;
-        }
         self.selected = index;
         self.page = page_for_index(index);
-        self.error = None;
-        self.apply_worker = Some(Worker::start(path));
-        OverlayEffect::Redraw
+        self.selection_started = true;
+        launch(path);
+        OverlayEffect::Dismiss
     }
 
     fn move_selection(&mut self, direction: Direction) -> OverlayEffect {
@@ -256,34 +262,7 @@ impl OverlayFeature for WallpaperFeature {
         for (page, bounds) in layout.dots().enumerate() {
             scene.shapes.push(page_dot(bounds, page == self.page));
         }
-        if self.apply_worker.is_some() {
-            scene
-                .text
-                .push(message("Applying wallpaper...", layout.panel));
-        } else if let Some(error) = &self.error {
-            scene.text.push(message(error, layout.panel));
-        }
         scene
-    }
-
-    fn background_polling(&self) -> bool {
-        self.apply_worker.is_some()
-    }
-
-    fn poll_background(&mut self) -> OverlayEffect {
-        if let Some(worker) = &self.apply_worker
-            && let Some(result) = worker.try_take()
-        {
-            self.apply_worker = None;
-            return match result {
-                Ok(()) => OverlayEffect::Dismiss,
-                Err(error) => {
-                    self.error = Some(error);
-                    OverlayEffect::Redraw
-                }
-            };
-        }
-        OverlayEffect::None
     }
 
     fn background_fd(&self) -> Option<RawFd> {
@@ -319,12 +298,6 @@ impl OverlayFeature for WallpaperFeature {
             OverlayEffect::Redraw
         } else {
             OverlayEffect::None
-        }
-    }
-
-    fn cancel_background(&mut self) {
-        if let Some(worker) = self.apply_worker.take() {
-            worker.cancel();
         }
     }
 }
@@ -529,6 +502,34 @@ impl GalleryLayout {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::platform::wallpaper::ImageFormat;
+
+    #[test]
+    fn selecting_valid_entry_launches_once_and_dismisses() {
+        let path = std::path::PathBuf::from("/wallpaper.png");
+        let mut feature = WallpaperFeature::new().expect("gallery worker starts");
+        feature.entries = Some(Ok(vec![Entry {
+            path: path.clone(),
+            format: ImageFormat::Png,
+        }]));
+        let mut launched = Vec::new();
+
+        assert_eq!(
+            feature.select_with(1, |path| launched.push(path)),
+            OverlayEffect::None
+        );
+        assert!(launched.is_empty());
+        assert_eq!(
+            feature.select_with(0, |path| launched.push(path)),
+            OverlayEffect::Dismiss
+        );
+        assert_eq!(launched, vec![path]);
+        assert_eq!(
+            feature.select_with(0, |path| launched.push(path)),
+            OverlayEffect::None
+        );
+        assert_eq!(launched.len(), 1);
+    }
 
     #[test]
     fn page_count_is_derived_from_discovered_entries() {
