@@ -18,6 +18,10 @@ const MAX_PNG_THUMBNAIL_ROW_BYTES: usize = 16 * 1024 * 1024;
 const MAX_PNG_THUMBNAIL_SOURCE_PIXELS: u64 = MAX_SOURCE_ICON_PIXELS as u64;
 const PNG_SIGNATURE: [u8; 8] = [137, 80, 78, 71, 13, 10, 26, 10];
 const JPEG_SIGNATURE: [u8; 3] = [255, 216, 255];
+const GIF87A_SIGNATURE: [u8; 6] = *b"GIF87a";
+const GIF89A_SIGNATURE: [u8; 6] = *b"GIF89a";
+const GIF_MAX_COLOR_MAP_ENTRIES: usize = 256;
+const GIF_MAX_LZW_CODE: u16 = 4095;
 
 type PngRowCallback = unsafe extern "C" fn(*mut c_void, u32, u32, u32, *const u8) -> c_int;
 
@@ -308,6 +312,9 @@ pub fn decode_wallpaper_thumbnail(
     }
     if is_webp(&bytes) {
         return decode_webp_thumbnail(&bytes, requested_width, requested_height);
+    }
+    if is_gif(&bytes) {
+        return decode_gif_thumbnail(&bytes, requested_width, requested_height);
     }
     decode_local_image(path, requested_width, requested_height)
 }
@@ -650,6 +657,367 @@ fn decode_raster_preview(
     )
 }
 
+fn decode_gif_thumbnail(
+    bytes: &[u8],
+    requested_width: u32,
+    requested_height: u32,
+) -> Result<IconPixels, String> {
+    let source = decode_gif_first_frame(bytes)?;
+    decode_raster_preview(source, requested_width, requested_height)
+}
+
+fn decode_gif_first_frame(bytes: &[u8]) -> Result<IconPixels, String> {
+    let mut input = GifInput::new(bytes);
+    let signature = input.take(6)?;
+    if signature != GIF87A_SIGNATURE && signature != GIF89A_SIGNATURE {
+        return Err("GIF signature is invalid".into());
+    }
+    let canvas_width = u32::from(input.u16()?);
+    let canvas_height = u32::from(input.u16()?);
+    validate_gif_thumbnail_source_size(canvas_width, canvas_height)?;
+    let packed = input.byte()?;
+    let has_global_color_map = packed & 0x80 != 0;
+    let global_color_map_size = color_map_entries(packed)?;
+    let _background_color = input.byte()?;
+    let _pixel_aspect_ratio = input.byte()?;
+    let global_color_map = has_global_color_map
+        .then(|| read_gif_color_map(&mut input, global_color_map_size))
+        .transpose()?;
+    let mut transparency = None;
+
+    loop {
+        match input.byte()? {
+            0x21 => match input.byte()? {
+                0xf9 => {
+                    if input.byte()? != 4 {
+                        return Err("GIF graphic control extension has an invalid size".into());
+                    }
+                    let packed = input.byte()?;
+                    input.take(2)?;
+                    let transparent_index = input.byte()?;
+                    if input.byte()? != 0 {
+                        return Err("GIF graphic control extension is unterminated".into());
+                    }
+                    transparency = (packed & 1 != 0).then_some(transparent_index);
+                }
+                _ => skip_gif_sub_blocks(&mut input)?,
+            },
+            0x2c => {
+                let left = u32::from(input.u16()?);
+                let top = u32::from(input.u16()?);
+                let width = u32::from(input.u16()?);
+                let height = u32::from(input.u16()?);
+                let packed = input.byte()?;
+                if width == 0
+                    || height == 0
+                    || left
+                        .checked_add(width)
+                        .is_none_or(|right| right > canvas_width)
+                    || top
+                        .checked_add(height)
+                        .is_none_or(|bottom| bottom > canvas_height)
+                {
+                    return Err("GIF image descriptor exceeds its canvas".into());
+                }
+                let local_color_map = (packed & 0x80 != 0)
+                    .then(|| read_gif_color_map(&mut input, color_map_entries(packed)?))
+                    .transpose()?;
+                let color_map = local_color_map
+                    .as_ref()
+                    .or(global_color_map.as_ref())
+                    .ok_or("GIF image has no color map")?;
+                let minimum_code_size = input.byte()?;
+                let indices = decode_gif_lzw(
+                    &mut input,
+                    minimum_code_size,
+                    gif_pixel_count(width, height)?,
+                )?;
+                let mut pixels = allocate_zeroed(rgba_byte_len(canvas_width, canvas_height)?)?;
+                let image_width =
+                    usize::try_from(width).map_err(|_| "GIF image width overflows")?;
+                for (position, index) in indices.into_iter().enumerate() {
+                    let source_x = u32::try_from(position % image_width)
+                        .map_err(|_| "GIF image column overflows")?;
+                    let source_row = u32::try_from(position / image_width)
+                        .map_err(|_| "GIF image row overflows")?;
+                    let target_row = if packed & 0x40 != 0 {
+                        gif_interlaced_row(source_row, height)?
+                    } else {
+                        source_row
+                    };
+                    let destination = gif_pixel_offset(
+                        canvas_width,
+                        left.checked_add(source_x)
+                            .ok_or("GIF image column offset overflows")?,
+                        top.checked_add(target_row)
+                            .ok_or("GIF image row offset overflows")?,
+                    )?;
+                    let color = color_map
+                        .get(usize::from(index))
+                        .ok_or("GIF pixel references a missing color map entry")?;
+                    if transparency != Some(index) {
+                        pixels[destination..destination + 3].copy_from_slice(color);
+                        pixels[destination + 3] = 255;
+                    }
+                }
+                return icon_from_straight_rgba(canvas_width, canvas_height, pixels);
+            }
+            0x3b => return Err("GIF contains no image frame".into()),
+            _ => return Err("GIF block introducer is invalid".into()),
+        }
+    }
+}
+
+fn color_map_entries(packed: u8) -> Result<usize, String> {
+    let entries = 1_usize
+        .checked_shl(u32::from((packed & 7) + 1))
+        .ok_or("GIF color map size overflows")?;
+    (entries <= GIF_MAX_COLOR_MAP_ENTRIES)
+        .then_some(entries)
+        .ok_or_else(|| "GIF color map exceeds the decoder limit".into())
+}
+
+fn read_gif_color_map(input: &mut GifInput<'_>, entries: usize) -> Result<Vec<[u8; 3]>, String> {
+    let byte_len = entries
+        .checked_mul(3)
+        .ok_or("GIF color map byte length overflows")?;
+    let bytes = input.take(byte_len)?;
+    let mut color_map = Vec::new();
+    color_map
+        .try_reserve_exact(entries)
+        .map_err(|_| "cannot allocate GIF color map")?;
+    for color in bytes.chunks_exact(3) {
+        color_map.push([color[0], color[1], color[2]]);
+    }
+    Ok(color_map)
+}
+
+fn skip_gif_sub_blocks(input: &mut GifInput<'_>) -> Result<(), String> {
+    loop {
+        let length = usize::from(input.byte()?);
+        if length == 0 {
+            return Ok(());
+        }
+        input.take(length)?;
+    }
+}
+
+fn decode_gif_lzw(
+    input: &mut GifInput<'_>,
+    minimum_code_size: u8,
+    output_length: usize,
+) -> Result<Vec<u8>, String> {
+    if !(2..=8).contains(&minimum_code_size) {
+        return Err("GIF LZW minimum code size is invalid".into());
+    }
+    let clear_code = 1_u16 << minimum_code_size;
+    let end_code = clear_code + 1;
+    let mut prefixes = [0_u16; GIF_MAX_LZW_CODE as usize + 1];
+    let mut suffixes = [0_u8; GIF_MAX_LZW_CODE as usize + 1];
+    let mut stack = [0_u8; GIF_MAX_LZW_CODE as usize + 1];
+    let mut reader = GifLzwReader::new(input);
+    let mut output = Vec::new();
+    output
+        .try_reserve_exact(output_length)
+        .map_err(|_| "cannot allocate GIF index buffer")?;
+    let mut code_size = minimum_code_size + 1;
+    let mut next_code = end_code + 1;
+    let mut previous = None;
+    let mut first = 0;
+    let mut saw_clear = false;
+
+    loop {
+        let code = reader.code(code_size)?;
+        if code == clear_code {
+            code_size = minimum_code_size + 1;
+            next_code = end_code + 1;
+            previous = None;
+            saw_clear = true;
+            continue;
+        }
+        if code == end_code {
+            reader.finish()?;
+            return (output.len() == output_length)
+                .then_some(output)
+                .ok_or_else(|| "GIF LZW output is truncated".into());
+        }
+        if !saw_clear {
+            return Err("GIF LZW stream is missing its clear code".into());
+        }
+        if code > next_code || (code == next_code && previous.is_none()) || code > GIF_MAX_LZW_CODE
+        {
+            return Err("GIF LZW code is invalid".into());
+        }
+        let input_code = code;
+        let mut code = code;
+        let mut stack_length = 0;
+        if code == next_code {
+            stack[stack_length] = first;
+            stack_length += 1;
+            code = previous.ok_or("GIF LZW code has no prefix")?;
+        }
+        while code >= clear_code {
+            if code >= next_code || stack_length == stack.len() {
+                return Err("GIF LZW dictionary is invalid".into());
+            }
+            stack[stack_length] = suffixes[usize::from(code)];
+            stack_length += 1;
+            code = prefixes[usize::from(code)];
+        }
+        if code >= clear_code {
+            return Err("GIF LZW literal is invalid".into());
+        }
+        first = u8::try_from(code).map_err(|_| "GIF LZW literal overflows")?;
+        if stack_length == stack.len() {
+            return Err("GIF LZW stack exceeds the decoder limit".into());
+        }
+        stack[stack_length] = first;
+        stack_length += 1;
+        if output
+            .len()
+            .checked_add(stack_length)
+            .is_none_or(|length| length > output_length)
+        {
+            return Err("GIF LZW output exceeds the image bounds".into());
+        }
+        output.extend(stack[..stack_length].iter().rev());
+        if let Some(previous) = previous
+            && next_code <= GIF_MAX_LZW_CODE
+        {
+            prefixes[usize::from(next_code)] = previous;
+            suffixes[usize::from(next_code)] = first;
+            next_code += 1;
+            if next_code == (1_u16 << code_size) && code_size < 12 {
+                code_size += 1;
+            }
+        }
+        previous = Some(input_code);
+    }
+}
+
+fn gif_pixel_count(width: u32, height: u32) -> Result<usize, String> {
+    usize::try_from(
+        u64::from(width)
+            .checked_mul(u64::from(height))
+            .ok_or("GIF image dimensions overflow")?,
+    )
+    .map_err(|_| "GIF image dimensions exceed memory size".into())
+}
+
+fn gif_interlaced_row(row: u32, height: u32) -> Result<u32, String> {
+    let mut remaining = row;
+    for (start, stride) in [(0, 8), (4, 8), (2, 4), (1, 2)] {
+        let rows = if height > start {
+            (height - start).div_ceil(stride)
+        } else {
+            0
+        };
+        if remaining < rows {
+            return Ok(start + remaining * stride);
+        }
+        remaining -= rows;
+    }
+    Err("GIF interlace row exceeds image bounds".into())
+}
+
+fn gif_pixel_offset(canvas_width: u32, x: u32, y: u32) -> Result<usize, String> {
+    usize::try_from(
+        (u64::from(y)
+            .checked_mul(u64::from(canvas_width))
+            .and_then(|offset| offset.checked_add(u64::from(x)))
+            .ok_or("GIF pixel offset overflows")?)
+        .checked_mul(4)
+        .ok_or("GIF pixel byte offset overflows")?,
+    )
+    .map_err(|_| "GIF pixel byte offset exceeds memory size".into())
+}
+
+struct GifInput<'a> {
+    bytes: &'a [u8],
+    position: usize,
+}
+
+impl<'a> GifInput<'a> {
+    fn new(bytes: &'a [u8]) -> Self {
+        Self { bytes, position: 0 }
+    }
+
+    fn byte(&mut self) -> Result<u8, String> {
+        let byte = *self
+            .bytes
+            .get(self.position)
+            .ok_or("GIF input is truncated")?;
+        self.position += 1;
+        Ok(byte)
+    }
+
+    fn u16(&mut self) -> Result<u16, String> {
+        Ok(u16::from(self.byte()?) | (u16::from(self.byte()?) << 8))
+    }
+
+    fn take(&mut self, length: usize) -> Result<&'a [u8], String> {
+        let end = self
+            .position
+            .checked_add(length)
+            .ok_or("GIF input offset overflows")?;
+        let bytes = self
+            .bytes
+            .get(self.position..end)
+            .ok_or("GIF input is truncated")?;
+        self.position = end;
+        Ok(bytes)
+    }
+}
+
+struct GifLzwReader<'a, 'b> {
+    input: &'a mut GifInput<'b>,
+    block_remaining: usize,
+    bits: u32,
+    bit_count: u8,
+}
+
+impl<'a, 'b> GifLzwReader<'a, 'b> {
+    fn new(input: &'a mut GifInput<'b>) -> Self {
+        Self {
+            input,
+            block_remaining: 0,
+            bits: 0,
+            bit_count: 0,
+        }
+    }
+
+    fn code(&mut self, width: u8) -> Result<u16, String> {
+        while self.bit_count < width {
+            self.bits |= u32::from(self.data_byte()?) << self.bit_count;
+            self.bit_count += 8;
+        }
+        let mask = (1_u32 << width) - 1;
+        let code = (self.bits & mask) as u16;
+        self.bits >>= width;
+        self.bit_count -= width;
+        Ok(code)
+    }
+
+    fn data_byte(&mut self) -> Result<u8, String> {
+        if self.block_remaining == 0 {
+            self.block_remaining = usize::from(self.input.byte()?);
+            if self.block_remaining == 0 {
+                return Err("GIF LZW data is truncated".into());
+            }
+        }
+        self.block_remaining -= 1;
+        self.input.byte()
+    }
+
+    fn finish(&mut self) -> Result<(), String> {
+        if self.block_remaining > 0 {
+            self.input.take(self.block_remaining)?;
+            self.block_remaining = 0;
+        }
+        skip_gif_sub_blocks(self.input)
+    }
+}
+
 struct TurboJpeg(*mut c_void);
 
 impl Drop for TurboJpeg {
@@ -930,8 +1298,23 @@ fn validate_png_thumbnail_source_size(width: u32, height: u32) -> Result<(), Str
     Ok(())
 }
 
+fn validate_gif_thumbnail_source_size(width: u32, height: u32) -> Result<(), String> {
+    validate_wallpaper_thumbnail_source_size(width, height)?;
+    let pixels = u64::from(width)
+        .checked_mul(u64::from(height))
+        .ok_or("GIF thumbnail dimensions overflow")?;
+    if pixels > MAX_PNG_THUMBNAIL_SOURCE_PIXELS {
+        return Err("GIF thumbnail exceeds the decoding work limit".into());
+    }
+    Ok(())
+}
+
 fn is_webp(bytes: &[u8]) -> bool {
     bytes.len() >= 12 && bytes.starts_with(b"RIFF") && bytes[8..].starts_with(b"WEBP")
+}
+
+fn is_gif(bytes: &[u8]) -> bool {
+    bytes.starts_with(&GIF87A_SIGNATURE) || bytes.starts_with(&GIF89A_SIGNATURE)
 }
 
 fn rgba_byte_len(width: u32, height: u32) -> Result<usize, String> {
@@ -1413,5 +1796,139 @@ mod tests {
                 .all(|pixel| pixel[3] == 255)
         );
         fs::remove_dir_all(root).unwrap();
+    }
+
+    fn gif_lzw_literals(indices: &[u8], end: bool) -> Vec<u8> {
+        let mut bits = 0_u32;
+        let mut bit_count = 0_u8;
+        let mut bytes = Vec::new();
+        for code in indices.iter().flat_map(|index| [4_u8, *index]) {
+            bits |= u32::from(code) << bit_count;
+            bit_count += 3;
+            while bit_count >= 8 {
+                bytes.push(bits as u8);
+                bits >>= 8;
+                bit_count -= 8;
+            }
+        }
+        if end {
+            bits |= 5_u32 << bit_count;
+            bit_count += 3;
+        }
+        if bit_count > 0 {
+            bytes.push(bits as u8);
+        }
+        bytes
+    }
+
+    fn gif_fixture(
+        width: u16,
+        height: u16,
+        palette: &[[u8; 3]],
+        indices: &[u8],
+        transparent_index: Option<u8>,
+        interlaced: bool,
+        lzw_end: bool,
+    ) -> Vec<u8> {
+        assert!(palette.len().is_power_of_two());
+        let size_bits = palette.len().trailing_zeros() - 1;
+        let mut bytes = Vec::from(&b"GIF89a"[..]);
+        bytes.extend_from_slice(&width.to_le_bytes());
+        bytes.extend_from_slice(&height.to_le_bytes());
+        bytes.extend([0x80 | u8::try_from(size_bits).unwrap(), 0, 0]);
+        for color in palette {
+            bytes.extend(color);
+        }
+        if let Some(index) = transparent_index {
+            bytes.extend([0x21, 0xf9, 4, 1, 0, 0, index, 0]);
+        }
+        bytes.push(0x2c);
+        bytes.extend([0, 0, 0, 0]);
+        bytes.extend_from_slice(&width.to_le_bytes());
+        bytes.extend_from_slice(&height.to_le_bytes());
+        bytes.push(if interlaced { 0x40 } else { 0 });
+        bytes.push(2);
+        let lzw = gif_lzw_literals(indices, lzw_end);
+        bytes.push(u8::try_from(lzw.len()).unwrap());
+        bytes.extend(lzw);
+        bytes.extend([0, 0x3b]);
+        bytes
+    }
+
+    #[test]
+    fn gif_first_frame_decodes_global_palette_pixels() {
+        let gif = gif_fixture(
+            2,
+            1,
+            &[[255, 0, 0], [0, 255, 0]],
+            &[0, 1],
+            None,
+            false,
+            true,
+        );
+
+        let image = decode_gif_first_frame(&gif).unwrap();
+
+        assert_eq!((image.width, image.height), (2, 1));
+        assert_eq!(image.pixels, vec![255, 0, 0, 255, 0, 255, 0, 255]);
+    }
+
+    #[test]
+    fn gif_first_frame_applies_graphic_control_transparency() {
+        let gif = gif_fixture(
+            2,
+            1,
+            &[[255, 0, 0], [0, 0, 255]],
+            &[0, 1],
+            Some(0),
+            false,
+            true,
+        );
+
+        let image = decode_gif_first_frame(&gif).unwrap();
+
+        assert_eq!(image.pixels, vec![0, 0, 0, 0, 0, 0, 255, 255]);
+    }
+
+    #[test]
+    fn gif_first_frame_maps_interlaced_rows() {
+        let gif = gif_fixture(
+            1,
+            4,
+            &[[255, 0, 0], [0, 255, 0], [0, 0, 255], [255, 255, 255]],
+            &[0, 2, 1, 3],
+            None,
+            true,
+            true,
+        );
+
+        let image = decode_gif_first_frame(&gif).unwrap();
+
+        assert_eq!(
+            image.pixels,
+            vec![
+                255, 0, 0, 255, 0, 255, 0, 255, 0, 0, 255, 255, 255, 255, 255, 255,
+            ]
+        );
+    }
+
+    #[test]
+    fn gif_first_frame_rejects_truncated_lzw_data_and_oversized_canvas() {
+        let truncated = gif_fixture(
+            1,
+            1,
+            &[[0, 0, 0], [255, 255, 255]],
+            &[0],
+            None,
+            false,
+            false,
+        );
+        let mut oversized = Vec::from(&b"GIF89a"[..]);
+        oversized.extend_from_slice(&u16::MAX.to_le_bytes());
+        oversized.extend_from_slice(&u16::MAX.to_le_bytes());
+        oversized.extend([0, 0, 0]);
+
+        assert!(decode_gif_first_frame(&truncated).is_err());
+        assert!(decode_gif_first_frame(&oversized).is_err());
     }
 }

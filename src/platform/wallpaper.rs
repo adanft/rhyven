@@ -69,7 +69,7 @@ impl ImageFormat {
     }
 
     pub(crate) const fn supports_preview(self) -> bool {
-        !matches!(self, Self::Gif)
+        true
     }
 }
 
@@ -1101,7 +1101,7 @@ mod tests {
     }
 
     #[test]
-    fn format_classification_accepts_supported_extensions_and_marks_gif_unpreviewable() {
+    fn all_discovered_image_formats_support_previews() {
         assert_eq!(
             ImageFormat::from_path(Path::new("one.JPEG")),
             Some(ImageFormat::Jpeg)
@@ -1110,8 +1110,22 @@ mod tests {
             ImageFormat::from_path(Path::new("one.webp")),
             Some(ImageFormat::Webp)
         );
+        assert_eq!(
+            ImageFormat::from_path(Path::new("one.gif")),
+            Some(ImageFormat::Gif)
+        );
         assert_eq!(ImageFormat::from_path(Path::new("one.txt")), None);
-        assert!(!ImageFormat::Gif.supports_preview());
+        assert!(
+            [
+                ImageFormat::Png,
+                ImageFormat::Jpeg,
+                ImageFormat::Webp,
+                ImageFormat::Gif,
+                ImageFormat::Svg,
+            ]
+            .into_iter()
+            .all(ImageFormat::supports_preview)
+        );
     }
 
     #[test]

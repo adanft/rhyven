@@ -242,21 +242,15 @@ impl OverlayFeature for WallpaperFeature {
                     let hovered = self.hovered == Some(index);
                     append_card(&mut scene, bounds, selected, hovered);
                     let entry = &entries[index];
-                    if entry.format.supports_preview() {
-                        if let Some(pixels) = self.thumbnails.get(&entry.path) {
-                            scene.images.push(OverlayImage {
-                                source: entry.path.clone(),
-                                pixels: Some(Arc::clone(pixels)),
-                                bounds,
-                                corner_radius: CARD_RADIUS,
-                            });
-                        }
-                    } else {
-                        scene.text.push(OverlayText::new(
-                            "GIF",
-                            (bounds.x + 12.0, bounds.y + bounds.height * 0.58),
-                            TextStyle::new(FontStack::UI, 16.0, TEXT),
-                        ));
+                    if entry.format.supports_preview()
+                        && let Some(pixels) = self.thumbnails.get(&entry.path)
+                    {
+                        scene.images.push(OverlayImage {
+                            source: entry.path.clone(),
+                            pixels: Some(Arc::clone(pixels)),
+                            bounds,
+                            corner_radius: CARD_RADIUS,
+                        });
                     }
                 }
             }
