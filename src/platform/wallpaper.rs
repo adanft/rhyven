@@ -1,6 +1,6 @@
 //! Bounded local wallpaper discovery and `awww` application.
 
-use crate::platform::icon::{IconPixels, decode_local_image};
+use crate::platform::icon::{IconPixels, decode_wallpaper_thumbnail};
 use std::ffi::OsString;
 use std::fs;
 use std::os::fd::{AsRawFd, FromRawFd, OwnedFd, RawFd};
@@ -234,7 +234,7 @@ fn run_gallery_worker(
             if !generation_is_current(&shared_demand, demand.generation) {
                 break;
             }
-            let pixels = decode_local_image(&path, demand.width, demand.height);
+            let pixels = decode_wallpaper_thumbnail(&path, demand.width, demand.height);
             if !generation_is_current(&shared_demand, demand.generation) {
                 break;
             }

@@ -15,6 +15,8 @@ const MAX_TARGET_PIXELS: u32 = 512 * 512;
 const MAX_SOURCE_ICON_DIMENSION: u32 = 4096;
 const MAX_SOURCE_ICON_PIXELS: u32 = MAX_SOURCE_ICON_DIMENSION * MAX_SOURCE_ICON_DIMENSION;
 
+type PngRowCallback = unsafe extern "C" fn(*mut c_void, u32, u32, u32, *const u8) -> c_int;
+
 #[link(name = "gobject-2.0")]
 unsafe extern "C" {
     fn g_object_unref(object: *mut c_void);
@@ -61,6 +63,17 @@ unsafe extern "C" {
         colormap: *mut c_void,
     ) -> c_int;
     fn png_image_free(image: *mut PngImage);
+}
+
+unsafe extern "C" {
+    fn wayface_png_read_rows(
+        bytes: *const u8,
+        length: usize,
+        max_dimension: u32,
+        max_pixels: u32,
+        callback: PngRowCallback,
+        context: *mut c_void,
+    ) -> c_int;
 }
 
 #[link(name = "rsvg-2")]
@@ -272,6 +285,26 @@ pub fn decode_local_image(
     }
 }
 
+/// Decodes a wallpaper preview, streaming PNG rows into the requested thumbnail.
+pub fn decode_wallpaper_thumbnail(
+    path: &Path,
+    requested_width: u32,
+    requested_height: u32,
+) -> Result<IconPixels, String> {
+    validate_requested_size(requested_width, requested_height)?;
+    if !regular_icon_file(path) {
+        return Err("image path is not a regular file".into());
+    }
+    if path
+        .extension()
+        .and_then(|extension| extension.to_str())
+        .is_some_and(|extension| extension.eq_ignore_ascii_case("png"))
+    {
+        return decode_png_thumbnail(&read_bounded(path)?, requested_width, requested_height);
+    }
+    decode_local_image(path, requested_width, requested_height)
+}
+
 fn validate_requested_size(width: u32, height: u32) -> Result<(), String> {
     let pixels = width
         .checked_mul(height)
@@ -413,6 +446,174 @@ fn decode_png_source(bytes: &[u8]) -> Result<IconPixels, String> {
         return Err("libpng could not decode icon image".into());
     }
     icon_from_straight_rgba(source_width, source_height, pixels)
+}
+
+fn decode_png_thumbnail(
+    bytes: &[u8],
+    requested_width: u32,
+    requested_height: u32,
+) -> Result<IconPixels, String> {
+    let mut thumbnail = PngThumbnail::new(requested_width, requested_height);
+    // SAFETY: the callback only borrows `thumbnail` for this synchronous call; the C shim validates
+    // libpng dimensions before allocating a row and never retains either pointer.
+    if unsafe {
+        wayface_png_read_rows(
+            bytes.as_ptr(),
+            bytes.len(),
+            MAX_SOURCE_ICON_DIMENSION,
+            MAX_SOURCE_ICON_PIXELS,
+            accumulate_png_thumbnail_row,
+            (&raw mut thumbnail).cast(),
+        )
+    } == 0
+    {
+        return Err("libpng could not decode icon image".into());
+    }
+    thumbnail.finish()
+}
+
+struct PngThumbnail {
+    requested_width: u32,
+    requested_height: u32,
+    source_width: u32,
+    source_height: u32,
+    target_width: u32,
+    target_height: u32,
+    accumulators: Vec<RgbaAccumulator>,
+}
+
+#[derive(Clone, Copy, Default)]
+struct RgbaAccumulator {
+    alpha: f64,
+    rgb: [f64; 3],
+}
+
+impl PngThumbnail {
+    fn new(requested_width: u32, requested_height: u32) -> Self {
+        Self {
+            requested_width,
+            requested_height,
+            source_width: 0,
+            source_height: 0,
+            target_width: 0,
+            target_height: 0,
+            accumulators: Vec::new(),
+        }
+    }
+
+    fn add_row(
+        &mut self,
+        source_width: u32,
+        source_height: u32,
+        y: u32,
+        row: &[u8],
+    ) -> Result<(), String> {
+        if self.source_width == 0 {
+            validate_source_size(source_width, source_height)?;
+            let (target_width, target_height) = raster_target_size(
+                source_width,
+                source_height,
+                self.requested_width,
+                self.requested_height,
+            )?;
+            self.source_width = source_width;
+            self.source_height = source_height;
+            self.target_width = target_width;
+            self.target_height = target_height;
+            let pixel_count = usize::try_from(u64::from(target_width) * u64::from(target_height))
+                .map_err(|_| "icon pixel buffer length overflows")?;
+            self.accumulators
+                .try_reserve_exact(pixel_count)
+                .map_err(|_| "cannot allocate PNG thumbnail accumulator")?;
+            self.accumulators
+                .resize(pixel_count, RgbaAccumulator::default());
+        }
+        if (source_width, source_height) != (self.source_width, self.source_height)
+            || y >= source_height
+            || row.len() != rgba_byte_len(source_width, 1)?
+        {
+            return Err("PNG row dimensions are invalid".into());
+        }
+
+        let x_scale = f64::from(source_width) / f64::from(self.target_width);
+        let y_scale = f64::from(source_height) / f64::from(self.target_height);
+        let source_y_start = f64::from(y);
+        let source_y_end = source_y_start + 1.0;
+        let target_y_start = (source_y_start / y_scale).floor() as u32;
+        let target_y_end = (source_y_end / y_scale).ceil() as u32;
+        for target_y in target_y_start..target_y_end.min(self.target_height) {
+            let y_start = f64::from(target_y) * y_scale;
+            let y_end = f64::from(target_y + 1) * y_scale;
+            let y_weight = (y_end.min(source_y_end) - y_start.max(source_y_start)).max(0.0);
+            for target_x in 0..self.target_width {
+                let x_start = f64::from(target_x) * x_scale;
+                let x_end = f64::from(target_x + 1) * x_scale;
+                let accumulator = &mut self.accumulators[usize::try_from(
+                    u64::from(target_y) * u64::from(self.target_width) + u64::from(target_x),
+                )
+                .map_err(|_| "icon accumulator offset overflows")?];
+                for source_x in (x_start.floor() as u32)..(x_end.ceil() as u32).min(source_width) {
+                    let weight = y_weight
+                        * (x_end.min(f64::from(source_x + 1)) - x_start.max(f64::from(source_x)))
+                            .max(0.0);
+                    let index = usize::try_from(u64::from(source_x) * 4)
+                        .map_err(|_| "PNG row offset overflows")?;
+                    let pixel = &row[index..index + 4];
+                    let alpha = f64::from(pixel[3]) / 255.0;
+                    accumulator.alpha += alpha * weight;
+                    for (channel, component) in accumulator.rgb.iter_mut().enumerate() {
+                        *component += srgb_to_linear(pixel[channel]) * alpha * weight;
+                    }
+                }
+            }
+        }
+        Ok(())
+    }
+
+    fn finish(self) -> Result<IconPixels, String> {
+        if self.source_width == 0 {
+            return Err("PNG did not contain image rows".into());
+        }
+        let area = f64::from(self.source_width) / f64::from(self.target_width)
+            * f64::from(self.source_height)
+            / f64::from(self.target_height);
+        let mut pixels = allocate_zeroed(rgba_byte_len(self.target_width, self.target_height)?)?;
+        for (index, accumulator) in self.accumulators.into_iter().enumerate() {
+            let alpha = accumulator.alpha / area;
+            let offset = index.checked_mul(4).ok_or("icon pixel offset overflows")?;
+            if alpha > 0.0 {
+                for channel in 0..3 {
+                    pixels[offset + channel] =
+                        linear_to_srgb(accumulator.rgb[channel] / (area * alpha));
+                }
+            }
+            pixels[offset + 3] = (alpha * 255.0).round().clamp(0.0, 255.0) as u8;
+        }
+        icon_from_straight_rgba(self.target_width, self.target_height, pixels)
+    }
+}
+
+unsafe extern "C" fn accumulate_png_thumbnail_row(
+    context: *mut c_void,
+    width: u32,
+    height: u32,
+    y: u32,
+    pixels: *const u8,
+) -> c_int {
+    let Ok(row_length) = rgba_byte_len(width, 1) else {
+        return 1;
+    };
+    if context.is_null() || pixels.is_null() {
+        return 1;
+    }
+    // SAFETY: the C shim provides a live `PngThumbnail` context and a row with exactly `row_length` bytes.
+    let thumbnail = unsafe { &mut *context.cast::<PngThumbnail>() };
+    // SAFETY: the C shim owns a row allocation of the supplied RGBA row length for the duration of this call.
+    let row = unsafe { std::slice::from_raw_parts(pixels, row_length) };
+    if thumbnail.add_row(width, height, y, row).is_err() {
+        return 1;
+    }
+    0
 }
 
 fn decode_raster_preview(
@@ -1000,6 +1201,32 @@ mod tests {
         assert!(decode_png(b"not a png", 48, 48).is_err());
         assert!(validate_source_size(MAX_SOURCE_ICON_DIMENSION + 1, 1).is_err());
         assert!(validate_source_size(4096, 4096).is_ok());
+    }
+
+    #[test]
+    fn png_thumbnail_rows_accumulate_into_contained_dimensions() {
+        let source = vec![
+            0, 0, 0, 255, 64, 64, 64, 255, 128, 128, 128, 255, 255, 255, 255, 255, 255, 0, 0, 255,
+            0, 255, 0, 128, 0, 0, 255, 128, 0, 0, 0, 0,
+        ];
+        let mut thumbnail = PngThumbnail::new(2, 1);
+        thumbnail.add_row(4, 2, 0, &source[..16]).unwrap();
+        thumbnail.add_row(4, 2, 1, &source[16..]).unwrap();
+
+        assert_eq!((thumbnail.target_width, thumbnail.target_height), (2, 1));
+        let icon = thumbnail.finish().unwrap();
+        assert_eq!(
+            icon.pixels,
+            downscale_straight_rgba(&source, 4, 2, 2, 1).unwrap()
+        );
+    }
+
+    #[test]
+    fn png_thumbnail_uses_contained_dimensions() {
+        let mut thumbnail = PngThumbnail::new(48, 48);
+        thumbnail.add_row(200, 100, 0, &vec![0; 200 * 4]).unwrap();
+
+        assert_eq!((thumbnail.target_width, thumbnail.target_height), (48, 24));
     }
 
     #[test]
