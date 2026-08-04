@@ -1,0 +1,88 @@
+use std::num::NonZeroU32;
+use std::time::Duration;
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, PartialOrd, Ord)]
+pub(crate) struct NotificationId(NonZeroU32);
+
+impl NotificationId {
+    pub(crate) const fn new(value: u32) -> Option<Self> {
+        match NonZeroU32::new(value) {
+            Some(value) => Some(Self(value)),
+            None => None,
+        }
+    }
+
+    pub(crate) const fn get(self) -> u32 {
+        self.0.get()
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub(crate) struct LifecycleGeneration(u64);
+
+impl LifecycleGeneration {
+    pub(super) const fn new(value: u64) -> Self {
+        Self(value)
+    }
+
+    pub(crate) const fn get(self) -> u64 {
+        self.0
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub(crate) struct LifecycleToken {
+    pub(crate) id: NotificationId,
+    pub(crate) generation: LifecycleGeneration,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum Urgency {
+    Low,
+    Normal,
+    Critical,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum CloseReason {
+    Expired,
+    Dismissed,
+    Requested,
+    /// Internal eviction has no sender-defined close reason.
+    Undefined,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct NotificationAction {
+    pub(crate) key: String,
+    pub(crate) label: String,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum Timeout {
+    SenderDefault,
+    /// Zero is persistent; a positive value is the sender's requested lifetime.
+    Explicit(Duration),
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct NotificationRequest {
+    pub(crate) replaces_id: Option<NotificationId>,
+    pub(crate) summary: String,
+    pub(crate) body: String,
+    pub(crate) actions: Vec<NotificationAction>,
+    pub(crate) urgency: Urgency,
+    pub(crate) timeout: Timeout,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct NotificationRecord {
+    pub(crate) lifecycle: LifecycleToken,
+    pub(crate) summary: String,
+    pub(crate) body: String,
+    pub(crate) actions: Vec<NotificationAction>,
+    pub(crate) urgency: Urgency,
+    pub(crate) received_at: Duration,
+    pub(crate) timeout: Option<Duration>,
+    pub(crate) deadline: Option<Duration>,
+}

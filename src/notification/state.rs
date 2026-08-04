@@ -1,0 +1,574 @@
+use super::model::{
+    CloseReason, LifecycleGeneration, LifecycleToken, NotificationId, NotificationRecord,
+    NotificationRequest, Urgency,
+};
+use super::policy::normalize_timeout;
+use std::time::Duration;
+
+const ACTIVE_CAPACITY: usize = 100;
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) enum NotificationEffect {
+    Close {
+        lifecycle: LifecycleToken,
+        reason: CloseReason,
+    },
+}
+
+#[derive(Debug, Default, PartialEq, Eq)]
+pub(crate) struct ReducerOutcome {
+    pub(crate) accepted: Option<LifecycleToken>,
+    pub(crate) effects: Vec<NotificationEffect>,
+}
+
+/// Pure active-notification state. Its caller supplies monotonic elapsed time.
+#[derive(Debug)]
+pub(crate) struct NotificationState {
+    records: Vec<NotificationRecord>,
+    next_id: u32,
+    next_generation: u64,
+}
+
+impl Default for NotificationState {
+    fn default() -> Self {
+        Self {
+            records: Vec::new(),
+            next_id: 1,
+            next_generation: 1,
+        }
+    }
+}
+
+impl NotificationState {
+    pub(crate) fn receive(
+        &mut self,
+        request: NotificationRequest,
+        now: Duration,
+    ) -> ReducerOutcome {
+        if let Some(index) = request.replaces_id.and_then(|id| {
+            self.records
+                .iter()
+                .position(|record| record.lifecycle.id == id)
+        }) {
+            let id = self.records.remove(index).lifecycle.id;
+            let record = self.record_for(id, request, now);
+            let lifecycle = record.lifecycle;
+            self.records.push(record);
+            return ReducerOutcome {
+                accepted: Some(lifecycle),
+                effects: Vec::new(),
+            };
+        }
+
+        let mut effects = Vec::new();
+        if self.records.len() == ACTIVE_CAPACITY {
+            let Some(index) = self.eviction_candidate(request.urgency) else {
+                return ReducerOutcome::default();
+            };
+            let record = self.records.remove(index);
+            effects.push(NotificationEffect::Close {
+                lifecycle: record.lifecycle,
+                reason: CloseReason::Undefined,
+            });
+        }
+
+        let id = self.allocate_id();
+        let record = self.record_for(id, request, now);
+        let lifecycle = record.lifecycle;
+        self.records.push(record);
+        ReducerOutcome {
+            accepted: Some(lifecycle),
+            effects,
+        }
+    }
+
+    pub(crate) fn close(
+        &mut self,
+        lifecycle: LifecycleToken,
+        reason: CloseReason,
+    ) -> ReducerOutcome {
+        let Some(index) = self
+            .records
+            .iter()
+            .position(|record| record.lifecycle == lifecycle)
+        else {
+            return ReducerOutcome::default();
+        };
+        self.records.remove(index);
+        ReducerOutcome {
+            accepted: None,
+            effects: vec![NotificationEffect::Close { lifecycle, reason }],
+        }
+    }
+
+    pub(crate) fn expire(&mut self, lifecycle: LifecycleToken, now: Duration) -> ReducerOutcome {
+        let Some(index) = self.records.iter().position(|record| {
+            record.lifecycle == lifecycle && record.deadline.is_some_and(|deadline| deadline <= now)
+        }) else {
+            return ReducerOutcome::default();
+        };
+        self.records.remove(index);
+        ReducerOutcome {
+            accepted: None,
+            effects: vec![NotificationEffect::Close {
+                lifecycle,
+                reason: CloseReason::Expired,
+            }],
+        }
+    }
+
+    pub(crate) fn records(&self) -> &[NotificationRecord] {
+        &self.records
+    }
+
+    pub(crate) fn next_deadline(&self) -> Option<Duration> {
+        self.records
+            .iter()
+            .filter_map(|record| record.deadline)
+            .min()
+    }
+
+    fn record_for(
+        &mut self,
+        id: NotificationId,
+        request: NotificationRequest,
+        now: Duration,
+    ) -> NotificationRecord {
+        let timeout = normalize_timeout(request.urgency, request.timeout);
+        NotificationRecord {
+            lifecycle: LifecycleToken {
+                id,
+                generation: self.allocate_generation(),
+            },
+            summary: request.summary,
+            body: request.body,
+            actions: request.actions,
+            urgency: request.urgency,
+            received_at: now,
+            timeout,
+            deadline: timeout.map(|timeout| now.saturating_add(timeout)),
+        }
+    }
+
+    fn allocate_id(&mut self) -> NotificationId {
+        loop {
+            let candidate =
+                NotificationId::new(self.next_id).expect("zero is skipped before allocation");
+            self.next_id = self.next_id.wrapping_add(1);
+            if self.next_id == 0 {
+                self.next_id = 1;
+            }
+            if self
+                .records
+                .iter()
+                .all(|record| record.lifecycle.id != candidate)
+            {
+                return candidate;
+            }
+        }
+    }
+
+    fn allocate_generation(&mut self) -> LifecycleGeneration {
+        let generation = LifecycleGeneration::new(self.next_generation);
+        self.next_generation = self.next_generation.wrapping_add(1);
+        if self.next_generation == 0 {
+            self.next_generation = 1;
+        }
+        generation
+    }
+
+    fn eviction_candidate(&self, incoming: Urgency) -> Option<usize> {
+        self.records
+            .iter()
+            .position(|record| record.urgency == Urgency::Normal)
+            .or_else(|| {
+                self.records
+                    .iter()
+                    .position(|record| record.urgency == Urgency::Low)
+            })
+            .or_else(|| {
+                (incoming == Urgency::Critical)
+                    .then(|| {
+                        self.records
+                            .iter()
+                            .position(|record| record.urgency == Urgency::Critical)
+                    })
+                    .flatten()
+            })
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::notification::model::{NotificationAction, Timeout};
+
+    #[derive(Default)]
+    struct FakeClock(Duration);
+
+    impl FakeClock {
+        fn now(&self) -> Duration {
+            self.0
+        }
+
+        fn advance(&mut self, duration: Duration) {
+            self.0 = self.0.saturating_add(duration);
+        }
+    }
+
+    fn request(urgency: Urgency, timeout: Timeout) -> NotificationRequest {
+        NotificationRequest {
+            replaces_id: None,
+            summary: "summary".into(),
+            body: "body".into(),
+            actions: Vec::new(),
+            urgency,
+            timeout,
+        }
+    }
+
+    fn accepted(outcome: ReducerOutcome) -> LifecycleToken {
+        outcome.accepted.expect("notification should be accepted")
+    }
+
+    #[test]
+    fn allocation_is_nonzero() {
+        let mut state = NotificationState::default();
+        let lifecycle = accepted(state.receive(
+            request(Urgency::Normal, Timeout::SenderDefault),
+            Duration::ZERO,
+        ));
+        assert_ne!(lifecycle.id.get(), 0);
+    }
+
+    #[test]
+    fn allocation_skips_collisions_across_wrap() {
+        let mut state = NotificationState::default();
+        let first = accepted(state.receive(
+            request(Urgency::Normal, Timeout::SenderDefault),
+            Duration::ZERO,
+        ));
+        state.next_id = u32::MAX;
+        let maximum = accepted(state.receive(
+            request(Urgency::Normal, Timeout::SenderDefault),
+            Duration::ZERO,
+        ));
+        state.next_id = u32::MAX;
+        let wrapped = accepted(state.receive(
+            request(Urgency::Normal, Timeout::SenderDefault),
+            Duration::ZERO,
+        ));
+
+        assert_eq!(first.id.get(), 1);
+        assert_eq!(maximum.id.get(), u32::MAX);
+        assert_eq!(wrapped.id.get(), 2);
+    }
+
+    #[test]
+    fn valid_replacement_keeps_id_renews_lifecycle_and_promotes_order() {
+        let mut state = NotificationState::default();
+        let first = accepted(state.receive(
+            request(Urgency::Normal, Timeout::SenderDefault),
+            Duration::ZERO,
+        ));
+        let second = accepted(state.receive(
+            request(Urgency::Normal, Timeout::SenderDefault),
+            Duration::ZERO,
+        ));
+        let mut replacement = request(Urgency::Low, Timeout::Explicit(Duration::from_secs(3)));
+        replacement.replaces_id = Some(first.id);
+        replacement.actions = vec![NotificationAction {
+            key: "open".into(),
+            label: "Open".into(),
+        }];
+
+        let replaced = accepted(state.receive(replacement, Duration::from_secs(7)));
+
+        assert_eq!(replaced.id, first.id);
+        assert_ne!(replaced.generation, first.generation);
+        assert_eq!(state.records()[0].lifecycle, second);
+        assert_eq!(state.records()[1].lifecycle, replaced);
+        assert_eq!(state.records()[1].actions.len(), 1);
+        assert_eq!(state.records()[1].deadline, Some(Duration::from_secs(10)));
+    }
+
+    #[test]
+    fn unknown_replacement_allocates_a_new_notification() {
+        let mut state = NotificationState::default();
+        let known = accepted(state.receive(
+            request(Urgency::Normal, Timeout::SenderDefault),
+            Duration::ZERO,
+        ));
+        let mut replacement = request(Urgency::Normal, Timeout::SenderDefault);
+        replacement.replaces_id = NotificationId::new(99);
+
+        let received = accepted(state.receive(replacement, Duration::ZERO));
+
+        assert_ne!(received.id, known.id);
+        assert_eq!(state.records().len(), 2);
+    }
+
+    #[test]
+    fn replacement_resolves_before_cap_admission() {
+        let mut state = NotificationState::default();
+        let first = accepted(state.receive(
+            request(Urgency::Normal, Timeout::SenderDefault),
+            Duration::ZERO,
+        ));
+        for _ in 1..ACTIVE_CAPACITY {
+            let _ = state.receive(
+                request(Urgency::Normal, Timeout::SenderDefault),
+                Duration::ZERO,
+            );
+        }
+        let mut replacement = request(Urgency::Critical, Timeout::SenderDefault);
+        replacement.replaces_id = Some(first.id);
+
+        let outcome = state.receive(replacement, Duration::from_secs(1));
+
+        assert!(outcome.accepted.is_some());
+        assert!(outcome.effects.is_empty());
+        assert_eq!(state.records().len(), ACTIVE_CAPACITY);
+    }
+
+    #[test]
+    fn defaults_and_explicit_timeouts_are_normalized() {
+        let mut state = NotificationState::default();
+        let low = accepted(state.receive(
+            request(Urgency::Low, Timeout::SenderDefault),
+            Duration::ZERO,
+        ));
+        let normal = accepted(state.receive(
+            request(Urgency::Normal, Timeout::SenderDefault),
+            Duration::ZERO,
+        ));
+        let critical = accepted(state.receive(
+            request(Urgency::Critical, Timeout::SenderDefault),
+            Duration::ZERO,
+        ));
+        let explicit = accepted(state.receive(
+            request(Urgency::Critical, Timeout::Explicit(Duration::from_secs(2))),
+            Duration::ZERO,
+        ));
+
+        assert_eq!(record(&state, low).timeout, Some(Duration::from_secs(5)));
+        assert_eq!(
+            record(&state, normal).timeout,
+            Some(Duration::from_secs(10))
+        );
+        assert_eq!(record(&state, critical).timeout, None);
+        assert_eq!(
+            record(&state, explicit).timeout,
+            Some(Duration::from_secs(2))
+        );
+    }
+
+    #[test]
+    fn expiry_uses_the_receipt_deadline() {
+        let mut clock = FakeClock::default();
+        let mut state = NotificationState::default();
+        clock.advance(Duration::from_secs(4));
+        let lifecycle = accepted(state.receive(
+            request(Urgency::Normal, Timeout::Explicit(Duration::from_secs(3))),
+            clock.now(),
+        ));
+
+        assert!(
+            state
+                .expire(lifecycle, Duration::from_secs(6))
+                .effects
+                .is_empty()
+        );
+        let outcome = state.expire(lifecycle, Duration::from_secs(7));
+        assert_eq!(outcome.effects.len(), 1);
+        assert!(state.records().is_empty());
+    }
+
+    #[test]
+    fn explicit_zero_is_persistent_without_a_deadline() {
+        let mut state = NotificationState::default();
+        let lifecycle = accepted(state.receive(
+            request(Urgency::Normal, Timeout::Explicit(Duration::ZERO)),
+            Duration::ZERO,
+        ));
+
+        assert_eq!(record(&state, lifecycle).deadline, None);
+        assert!(
+            state
+                .expire(lifecycle, Duration::from_secs(1))
+                .effects
+                .is_empty()
+        );
+    }
+
+    #[test]
+    fn close_is_idempotent() {
+        let mut state = NotificationState::default();
+        let lifecycle = accepted(state.receive(
+            request(Urgency::Normal, Timeout::SenderDefault),
+            Duration::ZERO,
+        ));
+
+        assert_eq!(
+            state.close(lifecycle, CloseReason::Requested).effects.len(),
+            1
+        );
+        assert!(
+            state
+                .close(lifecycle, CloseReason::Requested)
+                .effects
+                .is_empty()
+        );
+    }
+
+    #[test]
+    fn stale_generation_cannot_close_a_replacement() {
+        let mut state = NotificationState::default();
+        let original = accepted(state.receive(
+            request(Urgency::Normal, Timeout::SenderDefault),
+            Duration::ZERO,
+        ));
+        let mut replacement = request(Urgency::Normal, Timeout::SenderDefault);
+        replacement.replaces_id = Some(original.id);
+        let current = accepted(state.receive(replacement, Duration::ZERO));
+
+        assert!(
+            state
+                .expire(original, Duration::from_secs(20))
+                .effects
+                .is_empty()
+        );
+        assert!(
+            state
+                .close(original, CloseReason::Requested)
+                .effects
+                .is_empty()
+        );
+        assert_eq!(state.records()[0].lifecycle, current);
+    }
+
+    #[test]
+    fn each_lifecycle_emits_at_most_one_close_effect() {
+        let mut state = NotificationState::default();
+        let lifecycle = accepted(state.receive(
+            request(Urgency::Normal, Timeout::Explicit(Duration::from_secs(1))),
+            Duration::ZERO,
+        ));
+
+        assert_eq!(
+            state
+                .expire(lifecycle, Duration::from_secs(1))
+                .effects
+                .len(),
+            1
+        );
+        assert!(
+            state
+                .close(lifecycle, CloseReason::Requested)
+                .effects
+                .is_empty()
+        );
+    }
+
+    #[test]
+    fn cap_evicts_the_oldest_normal_before_low() {
+        let mut state = NotificationState::default();
+        let low = accepted(state.receive(
+            request(Urgency::Low, Timeout::SenderDefault),
+            Duration::ZERO,
+        ));
+        let oldest_normal = accepted(state.receive(
+            request(Urgency::Normal, Timeout::SenderDefault),
+            Duration::ZERO,
+        ));
+        for _ in 2..ACTIVE_CAPACITY {
+            let _ = state.receive(
+                request(Urgency::Critical, Timeout::SenderDefault),
+                Duration::ZERO,
+            );
+        }
+
+        let outcome = state.receive(
+            request(Urgency::Critical, Timeout::SenderDefault),
+            Duration::ZERO,
+        );
+
+        assert_eq!(state.records().len(), ACTIVE_CAPACITY);
+        assert!(state.records().iter().any(|record| record.lifecycle == low));
+        assert!(
+            !state
+                .records()
+                .iter()
+                .any(|record| record.lifecycle == oldest_normal)
+        );
+        assert_eq!(
+            outcome.effects,
+            vec![NotificationEffect::Close {
+                lifecycle: oldest_normal,
+                reason: CloseReason::Undefined,
+            }]
+        );
+    }
+
+    #[test]
+    fn all_critical_cap_evicts_oldest_critical_only_for_critical_arrivals() {
+        let mut state = NotificationState::default();
+        let oldest = accepted(state.receive(
+            request(Urgency::Critical, Timeout::SenderDefault),
+            Duration::ZERO,
+        ));
+        for _ in 1..ACTIVE_CAPACITY {
+            let _ = state.receive(
+                request(Urgency::Critical, Timeout::SenderDefault),
+                Duration::ZERO,
+            );
+        }
+
+        let rejected = state.receive(
+            request(Urgency::Normal, Timeout::SenderDefault),
+            Duration::ZERO,
+        );
+        let admitted = state.receive(
+            request(Urgency::Critical, Timeout::SenderDefault),
+            Duration::ZERO,
+        );
+
+        assert!(rejected.accepted.is_none());
+        assert!(rejected.effects.is_empty());
+        assert_eq!(admitted.effects.len(), 1);
+        assert_eq!(
+            admitted.effects[0],
+            NotificationEffect::Close {
+                lifecycle: oldest,
+                reason: CloseReason::Undefined,
+            }
+        );
+    }
+
+    #[test]
+    fn next_deadline_selects_the_earliest_active_timeout() {
+        let mut state = NotificationState::default();
+        let _ = state.receive(
+            request(Urgency::Normal, Timeout::Explicit(Duration::from_secs(8))),
+            Duration::from_secs(2),
+        );
+        let _ = state.receive(
+            request(Urgency::Normal, Timeout::Explicit(Duration::from_secs(3))),
+            Duration::from_secs(4),
+        );
+        let _ = state.receive(
+            request(Urgency::Critical, Timeout::SenderDefault),
+            Duration::ZERO,
+        );
+
+        assert_eq!(state.next_deadline(), Some(Duration::from_secs(7)));
+    }
+
+    fn record(state: &NotificationState, lifecycle: LifecycleToken) -> &NotificationRecord {
+        state
+            .records()
+            .iter()
+            .find(|record| record.lifecycle == lifecycle)
+            .expect("accepted lifecycle should remain active")
+    }
+}

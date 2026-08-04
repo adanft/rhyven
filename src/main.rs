@@ -1,5 +1,6 @@
 mod cli;
 mod features;
+mod notification;
 mod platform;
 mod render;
 mod runtime;
