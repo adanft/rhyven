@@ -15,7 +15,7 @@ const MAX_TARGET_PIXELS: u32 = 512 * 512;
 const MAX_SOURCE_ICON_DIMENSION: u32 = 4096;
 const MAX_SOURCE_ICON_PIXELS: u32 = MAX_SOURCE_ICON_DIMENSION * MAX_SOURCE_ICON_DIMENSION;
 const MAX_PNG_THUMBNAIL_ROW_BYTES: usize = 16 * 1024 * 1024;
-const MAX_PNG_THUMBNAIL_SOURCE_PIXELS: u64 = MAX_SOURCE_ICON_PIXELS as u64;
+const MAX_WALLPAPER_THUMBNAIL_SOURCE_PIXELS: u64 = MAX_SOURCE_ICON_PIXELS as u64;
 const PNG_SIGNATURE: [u8; 8] = [137, 80, 78, 71, 13, 10, 26, 10];
 const JPEG_SIGNATURE: [u8; 3] = [255, 216, 255];
 const GIF87A_SIGNATURE: [u8; 6] = *b"GIF87a";
@@ -475,7 +475,7 @@ fn decode_png_thumbnail(
             bytes.as_ptr(),
             bytes.len(),
             MAX_PNG_THUMBNAIL_ROW_BYTES,
-            MAX_PNG_THUMBNAIL_SOURCE_PIXELS,
+            MAX_WALLPAPER_THUMBNAIL_SOURCE_PIXELS,
             accumulate_png_thumbnail_row,
             (&raw mut thumbnail).cast(),
         )
@@ -1284,6 +1284,12 @@ fn validate_wallpaper_thumbnail_source_size(width: u32, height: u32) -> Result<(
     if width == 0 || height == 0 {
         return Err("wallpaper dimensions must be positive".into());
     }
+    let pixels = u64::from(width)
+        .checked_mul(u64::from(height))
+        .ok_or("wallpaper thumbnail dimensions overflow")?;
+    if pixels > MAX_WALLPAPER_THUMBNAIL_SOURCE_PIXELS {
+        return Err("wallpaper thumbnail exceeds the source work limit".into());
+    }
     Ok(())
 }
 
@@ -1292,7 +1298,7 @@ fn validate_png_thumbnail_source_size(width: u32, height: u32) -> Result<(), Str
     let pixels = u64::from(width)
         .checked_mul(u64::from(height))
         .ok_or("PNG thumbnail dimensions overflow")?;
-    if pixels > MAX_PNG_THUMBNAIL_SOURCE_PIXELS {
+    if pixels > MAX_WALLPAPER_THUMBNAIL_SOURCE_PIXELS {
         return Err("PNG thumbnail exceeds the streaming work limit".into());
     }
     Ok(())
@@ -1303,7 +1309,7 @@ fn validate_gif_thumbnail_source_size(width: u32, height: u32) -> Result<(), Str
     let pixels = u64::from(width)
         .checked_mul(u64::from(height))
         .ok_or("GIF thumbnail dimensions overflow")?;
-    if pixels > MAX_PNG_THUMBNAIL_SOURCE_PIXELS {
+    if pixels > MAX_WALLPAPER_THUMBNAIL_SOURCE_PIXELS {
         return Err("GIF thumbnail exceeds the decoding work limit".into());
     }
     Ok(())
@@ -1708,9 +1714,15 @@ mod tests {
     }
 
     #[test]
-    fn wallpaper_jpeg_dimensions_are_not_limited_to_icon_axes() {
+    fn wallpaper_jpeg_and_webp_source_work_limit_allows_large_valid_sources() {
         assert!(validate_wallpaper_thumbnail_source_size(4800, 2450).is_ok());
+        assert!(validate_wallpaper_thumbnail_source_size(4096, 4096).is_ok());
         assert_eq!(raster_target_size(4800, 2450, 512, 512), Ok((512, 261)));
+    }
+
+    #[test]
+    fn wallpaper_jpeg_and_webp_source_work_limit_rejects_before_decoding() {
+        assert!(validate_wallpaper_thumbnail_source_size(4097, 4096).is_err());
     }
 
     #[test]
