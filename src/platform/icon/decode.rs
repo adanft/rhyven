@@ -14,6 +14,10 @@ const MAX_ICON_DIMENSION: u32 = 512;
 const MAX_TARGET_PIXELS: u32 = 512 * 512;
 const MAX_SOURCE_ICON_DIMENSION: u32 = 4096;
 const MAX_SOURCE_ICON_PIXELS: u32 = MAX_SOURCE_ICON_DIMENSION * MAX_SOURCE_ICON_DIMENSION;
+const MAX_PNG_THUMBNAIL_ROW_BYTES: usize = 16 * 1024 * 1024;
+const MAX_PNG_THUMBNAIL_SOURCE_PIXELS: u64 = MAX_SOURCE_ICON_PIXELS as u64;
+const PNG_SIGNATURE: [u8; 8] = [137, 80, 78, 71, 13, 10, 26, 10];
+const JPEG_SIGNATURE: [u8; 3] = [255, 216, 255];
 
 type PngRowCallback = unsafe extern "C" fn(*mut c_void, u32, u32, u32, *const u8) -> c_int;
 
@@ -69,8 +73,8 @@ unsafe extern "C" {
     fn wayface_png_read_rows(
         bytes: *const u8,
         length: usize,
-        max_dimension: u32,
-        max_pixels: u32,
+        max_row_bytes: usize,
+        max_pixels: u64,
         callback: PngRowCallback,
         context: *mut c_void,
     ) -> c_int;
@@ -295,12 +299,15 @@ pub fn decode_wallpaper_thumbnail(
     if !regular_icon_file(path) {
         return Err("image path is not a regular file".into());
     }
-    if path
-        .extension()
-        .and_then(|extension| extension.to_str())
-        .is_some_and(|extension| extension.eq_ignore_ascii_case("png"))
-    {
-        return decode_png_thumbnail(&read_bounded(path)?, requested_width, requested_height);
+    let bytes = read_bounded(path)?;
+    if bytes.starts_with(&PNG_SIGNATURE) {
+        return decode_png_thumbnail(&bytes, requested_width, requested_height);
+    }
+    if bytes.starts_with(&JPEG_SIGNATURE) {
+        return decode_jpeg_thumbnail(&bytes, requested_width, requested_height);
+    }
+    if is_webp(&bytes) {
+        return decode_webp_thumbnail(&bytes, requested_width, requested_height);
     }
     decode_local_image(path, requested_width, requested_height)
 }
@@ -460,8 +467,8 @@ fn decode_png_thumbnail(
         wayface_png_read_rows(
             bytes.as_ptr(),
             bytes.len(),
-            MAX_SOURCE_ICON_DIMENSION,
-            MAX_SOURCE_ICON_PIXELS,
+            MAX_PNG_THUMBNAIL_ROW_BYTES,
+            MAX_PNG_THUMBNAIL_SOURCE_PIXELS,
             accumulate_png_thumbnail_row,
             (&raw mut thumbnail).cast(),
         )
@@ -509,7 +516,7 @@ impl PngThumbnail {
         row: &[u8],
     ) -> Result<(), String> {
         if self.source_width == 0 {
-            validate_source_size(source_width, source_height)?;
+            validate_png_thumbnail_source_size(source_width, source_height)?;
             let (target_width, target_height) = raster_target_size(
                 source_width,
                 source_height,
@@ -659,6 +666,33 @@ fn decode_jpeg_preview(
     requested_width: u32,
     requested_height: u32,
 ) -> Result<IconPixels, String> {
+    decode_jpeg(
+        bytes,
+        requested_width,
+        requested_height,
+        validate_source_size,
+    )
+}
+
+fn decode_jpeg_thumbnail(
+    bytes: &[u8],
+    requested_width: u32,
+    requested_height: u32,
+) -> Result<IconPixels, String> {
+    decode_jpeg(
+        bytes,
+        requested_width,
+        requested_height,
+        validate_wallpaper_thumbnail_source_size,
+    )
+}
+
+fn decode_jpeg(
+    bytes: &[u8],
+    requested_width: u32,
+    requested_height: u32,
+    validate_source: fn(u32, u32) -> Result<(), String>,
+) -> Result<IconPixels, String> {
     // SAFETY: TurboJPEG creates an opaque decompressor handle owned by this function.
     let decoder = TurboJpeg(unsafe { tj_init_decompress() });
     if decoder.0.is_null() {
@@ -685,7 +719,7 @@ fn decode_jpeg_preview(
         u32::try_from(width).map_err(|_| "JPEG image width is invalid")?,
         u32::try_from(height).map_err(|_| "JPEG image height is invalid")?,
     );
-    validate_source_size(width, height)?;
+    validate_source(width, height)?;
     let (target_width, target_height) =
         raster_target_size(width, height, requested_width, requested_height)?;
     let (decode_width, decode_height) =
@@ -751,6 +785,33 @@ fn decode_webp_preview(
     requested_width: u32,
     requested_height: u32,
 ) -> Result<IconPixels, String> {
+    decode_webp(
+        bytes,
+        requested_width,
+        requested_height,
+        validate_source_size,
+    )
+}
+
+fn decode_webp_thumbnail(
+    bytes: &[u8],
+    requested_width: u32,
+    requested_height: u32,
+) -> Result<IconPixels, String> {
+    decode_webp(
+        bytes,
+        requested_width,
+        requested_height,
+        validate_wallpaper_thumbnail_source_size,
+    )
+}
+
+fn decode_webp(
+    bytes: &[u8],
+    requested_width: u32,
+    requested_height: u32,
+    validate_source: fn(u32, u32) -> Result<(), String>,
+) -> Result<IconPixels, String> {
     let mut width = 0;
     let mut height = 0;
     // SAFETY: `bytes` remains readable for this synchronous header inspection.
@@ -761,7 +822,7 @@ fn decode_webp_preview(
         u32::try_from(width).map_err(|_| "WebP image width is invalid")?,
         u32::try_from(height).map_err(|_| "WebP image height is invalid")?,
     );
-    validate_source_size(width, height)?;
+    validate_source(width, height)?;
     let (width, height) = raster_target_size(width, height, requested_width, requested_height)?;
     let mut pixels = allocate_zeroed(rgba_byte_len(width, height)?)?;
     let stride = width.checked_mul(4).ok_or("WebP row length overflows")?;
@@ -849,6 +910,28 @@ fn validate_source_size(width: u32, height: u32) -> Result<(), String> {
         return Err("source icon dimensions exceed the decoder limit".into());
     }
     Ok(())
+}
+
+fn validate_wallpaper_thumbnail_source_size(width: u32, height: u32) -> Result<(), String> {
+    if width == 0 || height == 0 {
+        return Err("wallpaper dimensions must be positive".into());
+    }
+    Ok(())
+}
+
+fn validate_png_thumbnail_source_size(width: u32, height: u32) -> Result<(), String> {
+    validate_wallpaper_thumbnail_source_size(width, height)?;
+    let pixels = u64::from(width)
+        .checked_mul(u64::from(height))
+        .ok_or("PNG thumbnail dimensions overflow")?;
+    if pixels > MAX_PNG_THUMBNAIL_SOURCE_PIXELS {
+        return Err("PNG thumbnail exceeds the streaming work limit".into());
+    }
+    Ok(())
+}
+
+fn is_webp(bytes: &[u8]) -> bool {
+    bytes.len() >= 12 && bytes.starts_with(b"RIFF") && bytes[8..].starts_with(b"WEBP")
 }
 
 fn rgba_byte_len(width: u32, height: u32) -> Result<usize, String> {
@@ -1114,6 +1197,44 @@ mod tests {
     use super::*;
     use std::time::{SystemTime, UNIX_EPOCH};
 
+    const GENERATED_JPEG: &str = concat!(
+        "/9j/4AAQSkZJRgABAQAAAQABAAD/2wBDAAEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQH/",
+        "2wBDAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQH/wAARCAABAAIDAREAAhEBAxEB/",
+        "8QAFAABAAAAAAAAAAAAAAAAAAAAB//EABoQAAEFAQAAAAAAAAAAAAAAAAcABQY3d7b/xAAUAQEAAAAAAAAAAAAAAAAAAAAK/8QAHxEAAAMJAAAAAAAA",
+        "AAAAAAAAAAYJBAcINjl2eLW3/9oADAMBAAIRAxEAPwBmDFPCjNYLy7UjEHmdjhdJg2zWDIqi1MlE86ouO/vBH//Z"
+    );
+
+    fn base64_fixture(encoded: &str) -> Vec<u8> {
+        fn value(byte: u8) -> u8 {
+            match byte {
+                b'A'..=b'Z' => byte - b'A',
+                b'a'..=b'z' => byte - b'a' + 26,
+                b'0'..=b'9' => byte - b'0' + 52,
+                b'+' => 62,
+                b'/' => 63,
+                b'=' => 0,
+                _ => panic!("invalid base64 fixture"),
+            }
+        }
+
+        let bytes = encoded.as_bytes();
+        let mut decoded = Vec::with_capacity(bytes.len() / 4 * 3);
+        for chunk in bytes.chunks_exact(4) {
+            let group = (u32::from(value(chunk[0])) << 18)
+                | (u32::from(value(chunk[1])) << 12)
+                | (u32::from(value(chunk[2])) << 6)
+                | u32::from(value(chunk[3]));
+            decoded.push((group >> 16) as u8);
+            if chunk[2] != b'=' {
+                decoded.push((group >> 8) as u8);
+            }
+            if chunk[3] != b'=' {
+                decoded.push(group as u8);
+            }
+        }
+        decoded
+    }
+
     fn temporary_directory(name: &str) -> PathBuf {
         let path = std::env::temp_dir().join(format!(
             "wayface-icon-{name}-{}",
@@ -1204,6 +1325,19 @@ mod tests {
     }
 
     #[test]
+    fn wallpaper_jpeg_dimensions_are_not_limited_to_icon_axes() {
+        assert!(validate_wallpaper_thumbnail_source_size(4800, 2450).is_ok());
+        assert_eq!(raster_target_size(4800, 2450, 512, 512), Ok((512, 261)));
+    }
+
+    #[test]
+    fn png_thumbnail_rejects_only_unsafe_streaming_work_or_buffer_sizes() {
+        assert!(validate_png_thumbnail_source_size(4800, 2450).is_ok());
+        assert!(validate_png_thumbnail_source_size(u32::MAX, 1).is_err());
+        assert!(rgba_byte_len(u32::MAX, u32::MAX).is_err());
+    }
+
+    #[test]
     fn png_thumbnail_rows_accumulate_into_contained_dimensions() {
         let source = vec![
             0, 0, 0, 255, 64, 64, 64, 255, 128, 128, 128, 255, 255, 255, 255, 255, 255, 0, 0, 255,
@@ -1240,6 +1374,44 @@ mod tests {
         .unwrap();
 
         assert!(read_bounded(&file).is_err());
+        fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn wallpaper_thumbnail_decodes_generated_jpeg_as_opaque_rgba() {
+        let root = temporary_directory("jpeg-thumbnail");
+        let file = root.join("fixture.jpg");
+        fs::write(&file, base64_fixture(GENERATED_JPEG)).unwrap();
+
+        let thumbnail = decode_wallpaper_thumbnail(&file, 2, 1).unwrap();
+
+        assert_eq!((thumbnail.width, thumbnail.height), (2, 1));
+        assert_eq!(thumbnail.pixels.len(), 8);
+        assert!(
+            thumbnail
+                .pixels
+                .chunks_exact(4)
+                .all(|pixel| pixel[3] == 255)
+        );
+        assert!(thumbnail.pixels[0] > thumbnail.pixels[2]);
+        fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn wallpaper_thumbnail_uses_jpeg_signature_despite_png_extension() {
+        let root = temporary_directory("jpeg-with-png-extension");
+        let file = root.join("fixture.png");
+        fs::write(&file, base64_fixture(GENERATED_JPEG)).unwrap();
+
+        let thumbnail = decode_wallpaper_thumbnail(&file, 2, 1).unwrap();
+
+        assert_eq!((thumbnail.width, thumbnail.height), (2, 1));
+        assert!(
+            thumbnail
+                .pixels
+                .chunks_exact(4)
+                .all(|pixel| pixel[3] == 255)
+        );
         fs::remove_dir_all(root).unwrap();
     }
 }

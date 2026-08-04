@@ -24,7 +24,7 @@ static void read_from_memory(png_structp png, png_bytep destination,
 }
 
 int wayface_png_read_rows(const uint8_t *bytes, size_t length,
-    uint32_t max_dimension, uint32_t max_pixels,
+    size_t max_row_bytes, uint64_t max_pixels,
     wayface_png_row_callback callback, void *context) {
     png_structp png = NULL;
     png_infop info = NULL;
@@ -52,8 +52,8 @@ int wayface_png_read_rows(const uint8_t *bytes, size_t length,
     png_read_info(png, info);
     png_uint_32 width = png_get_image_width(png, info);
     png_uint_32 height = png_get_image_height(png, info);
-    if (width == 0 || height == 0 || width > max_dimension ||
-        height > max_dimension || height > max_pixels / width) {
+    if (width == 0 || height == 0 ||
+        (uint64_t)height > max_pixels / (uint64_t)width) {
         goto cleanup;
     }
 
@@ -82,7 +82,8 @@ int wayface_png_read_rows(const uint8_t *bytes, size_t length,
     png_read_update_info(png, info);
 
     png_size_t row_bytes = png_get_rowbytes(png, info);
-    if (row_bytes != (png_size_t)width * 4) {
+    if ((uint64_t)width > max_row_bytes / 4 ||
+        row_bytes != (png_size_t)width * 4 || row_bytes > max_row_bytes) {
         goto cleanup;
     }
     row = calloc(1, row_bytes);
