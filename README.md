@@ -50,3 +50,13 @@ cargo run
 ```
 
 Run it inside an active Wayland session, not from a plain TTY.
+
+### Wallpaper thumbnail timing probe
+
+Set `WAYFACE_WALLPAPER_THUMBNAIL_TIMING=1` when launching `wayface wallpaper` to emit bounded, parseable thumbnail timing records to stderr. Records contain only event names, counts, and microsecond durations; they never include image paths or wallpaper content. The probe is disabled by default.
+
+```sh
+WAYFACE_WALLPAPER_THUMBNAIL_TIMING=1 cargo run -- wallpaper
+```
+
+Wallpaper previews persist only bounded RGBA thumbnails in `$XDG_CACHE_HOME/wayface/wallpaper-thumbnails` (or a validated `$HOME/.cache` fallback). Source images are never cached; stale or invalid entries are discarded and the cache is capped at 16 MiB.

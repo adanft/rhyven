@@ -2,8 +2,11 @@
 
 use crate::platform::icon::{IconPixels, decode_wallpaper_thumbnail};
 use std::ffi::OsString;
-use std::fs;
+use std::fs::{self, File, OpenOptions};
+use std::io::{Read, Write};
 use std::os::fd::{AsRawFd, FromRawFd, OwnedFd, RawFd};
+use std::os::unix::ffi::OsStrExt;
+use std::os::unix::fs::{OpenOptionsExt, PermissionsExt};
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
 use std::sync::{
@@ -19,6 +22,16 @@ pub(crate) const PAGE_COUNT: usize = 3;
 const MAX_WALLPAPERS: usize = PAGE_SIZE * PAGE_COUNT;
 const APPLY_TIMEOUT: Duration = Duration::from_secs(15);
 const THUMBNAIL_QUEUE_CAPACITY: usize = PAGE_SIZE;
+const THUMBNAIL_CACHE_DIRECTORY: &str = "wayface/wallpaper-thumbnails";
+const THUMBNAIL_CACHE_BUDGET: u64 = 16 * 1024 * 1024;
+const THUMBNAIL_CACHE_MAX_DIMENSION: u32 = 512;
+const THUMBNAIL_CACHE_MAX_PIXELS: u32 = 262_144;
+const THUMBNAIL_CACHE_MAX_BYTES: usize = THUMBNAIL_CACHE_MAX_PIXELS as usize * 4;
+const THUMBNAIL_CACHE_MAGIC: [u8; 8] = *b"WFTHMB01";
+const THUMBNAIL_CACHE_VERSION: u32 = 1;
+const THUMBNAIL_CACHE_HEADER_BYTES: usize = 72;
+/// Set to `1` to emit bounded wallpaper thumbnail timing records to stderr.
+const THUMBNAIL_TIMING_ENV: &str = "WAYFACE_WALLPAPER_THUMBNAIL_TIMING";
 const EFD_CLOEXEC: i32 = 0o2000000;
 const EFD_NONBLOCK: i32 = 0o4000;
 
@@ -116,11 +129,499 @@ impl ResultQueue {
     }
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct SourceSignature {
+    size: u64,
+    modified_seconds: i64,
+    modified_nanos: u32,
+    path_hash: [u64; 2],
+}
+
+impl SourceSignature {
+    fn for_path(path: &Path) -> Option<Self> {
+        let metadata = fs::symlink_metadata(path).ok()?;
+        if !metadata.file_type().is_file() {
+            return None;
+        }
+        let modified = metadata
+            .modified()
+            .ok()?
+            .duration_since(std::time::UNIX_EPOCH)
+            .ok()?;
+        Some(Self {
+            size: metadata.len(),
+            modified_seconds: i64::try_from(modified.as_secs()).ok()?,
+            modified_nanos: modified.subsec_nanos(),
+            path_hash: path_hash(path),
+        })
+    }
+}
+
+struct ThumbnailCache {
+    directory: PathBuf,
+}
+
+impl ThumbnailCache {
+    fn open() -> Option<Self> {
+        let base = cache_base_directory()?;
+        Self::open_in(&base)
+    }
+
+    fn open_in(base: &Path) -> Option<Self> {
+        let wayface = base.join("wayface");
+        let directory = base.join(THUMBNAIL_CACHE_DIRECTORY);
+        ensure_cache_directory(&wayface).ok()?;
+        ensure_cache_directory(&directory).ok()?;
+        let cache = Self { directory };
+        cache.trim();
+        Some(cache)
+    }
+
+    fn load(
+        &self,
+        signature: SourceSignature,
+        target_width: u32,
+        target_height: u32,
+    ) -> Option<IconPixels> {
+        let path = self.entry_path(signature, target_width, target_height)?;
+        let pixels = self.read_entry(&path, signature, target_width, target_height);
+        if pixels.is_none() {
+            let _ = fs::remove_file(path);
+        }
+        pixels
+    }
+
+    fn store(
+        &self,
+        signature: SourceSignature,
+        target_width: u32,
+        target_height: u32,
+        pixels: &IconPixels,
+    ) {
+        if !valid_thumbnail_pixels(pixels) {
+            return;
+        }
+        let Some(path) = self.entry_path(signature, target_width, target_height) else {
+            return;
+        };
+        let header = cache_header(signature, target_width, target_height, pixels);
+        let temporary = self.directory.join(format!(
+            ".{}-{}-{}.tmp",
+            path.file_name()
+                .and_then(|name| name.to_str())
+                .unwrap_or("thumbnail"),
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap_or_default()
+                .as_nanos(),
+        ));
+        let write_result = (|| -> std::io::Result<()> {
+            let mut file = OpenOptions::new()
+                .write(true)
+                .create_new(true)
+                .mode(0o600)
+                .open(&temporary)?;
+            file.write_all(&header)?;
+            file.write_all(&pixels.pixels)?;
+            file.sync_all()?;
+            fs::rename(&temporary, &path)
+        })();
+        if write_result.is_err() {
+            let _ = fs::remove_file(&temporary);
+            return;
+        }
+        self.trim();
+    }
+
+    fn entry_path(
+        &self,
+        signature: SourceSignature,
+        target_width: u32,
+        target_height: u32,
+    ) -> Option<PathBuf> {
+        valid_target_dimensions(target_width, target_height).then(|| {
+            self.directory.join(format!(
+                "{}.rgba",
+                cache_key(signature, target_width, target_height)
+            ))
+        })
+    }
+
+    fn read_entry(
+        &self,
+        path: &Path,
+        signature: SourceSignature,
+        target_width: u32,
+        target_height: u32,
+    ) -> Option<IconPixels> {
+        let metadata = fs::symlink_metadata(path).ok()?;
+        if !metadata.file_type().is_file()
+            || metadata.len() < THUMBNAIL_CACHE_HEADER_BYTES as u64
+            || metadata.len()
+                > THUMBNAIL_CACHE_HEADER_BYTES as u64 + THUMBNAIL_CACHE_MAX_BYTES as u64
+        {
+            return None;
+        }
+        let mut file = File::open(path).ok()?;
+        let mut bytes = [0_u8; THUMBNAIL_CACHE_HEADER_BYTES];
+        file.read_exact(&mut bytes).ok()?;
+        let header = parse_cache_header(&bytes)?;
+        if header.signature != signature
+            || header.target_width != target_width
+            || header.target_height != target_height
+            || !valid_pixel_dimensions(header.width, header.height)
+        {
+            return None;
+        }
+        let payload_bytes = thumbnail_byte_len(header.width, header.height)?;
+        if header.payload_bytes != payload_bytes as u64
+            || metadata.len() != THUMBNAIL_CACHE_HEADER_BYTES as u64 + header.payload_bytes
+        {
+            return None;
+        }
+        let mut pixels = vec![0; payload_bytes];
+        file.read_exact(&mut pixels).ok()?;
+        Some(IconPixels {
+            width: i32::try_from(header.width).ok()?,
+            height: i32::try_from(header.height).ok()?,
+            pixels,
+        })
+    }
+
+    fn trim(&self) {
+        self.trim_to(THUMBNAIL_CACHE_BUDGET);
+    }
+
+    fn trim_to(&self, budget: u64) {
+        let Ok(entries) = fs::read_dir(&self.directory) else {
+            return;
+        };
+        let mut entries: Vec<_> = entries
+            .flatten()
+            .filter_map(|entry| {
+                let name = entry.file_name();
+                name.to_str()?.ends_with(".rgba").then_some(())?;
+                let metadata = fs::symlink_metadata(entry.path()).ok()?;
+                metadata.file_type().is_file().then_some((
+                    metadata.len(),
+                    metadata.modified().unwrap_or(std::time::UNIX_EPOCH),
+                    name,
+                    entry.path(),
+                ))
+            })
+            .collect();
+        entries.sort_by(|left, right| left.1.cmp(&right.1).then_with(|| left.2.cmp(&right.2)));
+        let mut total: u64 = entries.iter().map(|entry| entry.0).sum();
+        for (bytes, _, _, path) in entries {
+            if total <= budget {
+                break;
+            }
+            if fs::remove_file(path).is_ok() {
+                total = total.saturating_sub(bytes);
+            }
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct CacheHeader {
+    signature: SourceSignature,
+    target_width: u32,
+    target_height: u32,
+    width: u32,
+    height: u32,
+    payload_bytes: u64,
+}
+
+fn cache_base_directory() -> Option<PathBuf> {
+    let path = std::env::var_os("XDG_CACHE_HOME")
+        .map(PathBuf::from)
+        .filter(|path| path.is_absolute())
+        .or_else(|| {
+            std::env::var_os("HOME")
+                .map(PathBuf::from)
+                .filter(|path| path.is_absolute())
+                .map(|home| home.join(".cache"))
+        })?;
+    let metadata = fs::symlink_metadata(&path).ok()?;
+    (!metadata.file_type().is_symlink() && metadata.is_dir()).then_some(path)
+}
+
+fn ensure_cache_directory(path: &Path) -> Result<(), ()> {
+    match fs::symlink_metadata(path) {
+        Ok(metadata) if !metadata.file_type().is_symlink() && metadata.is_dir() => {}
+        Ok(_) => return Err(()),
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
+            fs::create_dir(path).map_err(|_| ())?
+        }
+        Err(_) => return Err(()),
+    }
+    fs::set_permissions(path, fs::Permissions::from_mode(0o700)).map_err(|_| ())
+}
+
+fn thumbnail_from_cache_or_decode(
+    cache: Option<&ThumbnailCache>,
+    path: &Path,
+    target_width: u32,
+    target_height: u32,
+) -> Result<IconPixels, String> {
+    let signature = SourceSignature::for_path(path);
+    if let (Some(cache), Some(signature)) = (cache, signature)
+        && let Some(pixels) = cache.load(signature, target_width, target_height)
+    {
+        return Ok(pixels);
+    }
+    let pixels = decode_wallpaper_thumbnail(path, target_width, target_height)?;
+    if let (Some(cache), Some(signature)) = (cache, signature)
+        && SourceSignature::for_path(path) == Some(signature)
+    {
+        cache.store(signature, target_width, target_height, &pixels);
+    }
+    Ok(pixels)
+}
+
+fn valid_target_dimensions(width: u32, height: u32) -> bool {
+    width > 0
+        && height > 0
+        && width <= THUMBNAIL_CACHE_MAX_DIMENSION
+        && height <= THUMBNAIL_CACHE_MAX_DIMENSION
+        && thumbnail_byte_len(width, height).is_some()
+}
+
+fn valid_pixel_dimensions(width: u32, height: u32) -> bool {
+    width > 0 && height > 0 && valid_target_dimensions(width, height)
+}
+
+fn valid_thumbnail_pixels(pixels: &IconPixels) -> bool {
+    let (Ok(width), Ok(height)) = (u32::try_from(pixels.width), u32::try_from(pixels.height))
+    else {
+        return false;
+    };
+    valid_pixel_dimensions(width, height)
+        && thumbnail_byte_len(width, height).is_some_and(|bytes| bytes == pixels.pixels.len())
+}
+
+fn thumbnail_byte_len(width: u32, height: u32) -> Option<usize> {
+    let pixels = width.checked_mul(height)?;
+    (pixels <= THUMBNAIL_CACHE_MAX_PIXELS)
+        .then_some(pixels as usize)
+        .and_then(|pixels| pixels.checked_mul(4))
+}
+
+fn path_hash(path: &Path) -> [u64; 2] {
+    [
+        stable_hash(0xcbf2_9ce4_8422_2325, path.as_os_str().as_bytes()),
+        stable_hash(0x9e37_79b9_7f4a_7c15, path.as_os_str().as_bytes()),
+    ]
+}
+
+fn stable_hash(mut hash: u64, bytes: &[u8]) -> u64 {
+    for byte in bytes {
+        hash ^= u64::from(*byte);
+        hash = hash.wrapping_mul(0x100_0000_01b3);
+    }
+    hash
+}
+
+fn cache_key(signature: SourceSignature, target_width: u32, target_height: u32) -> String {
+    let mut first = signature.path_hash[0];
+    let mut second = signature.path_hash[1];
+    for value in [
+        signature.size,
+        signature.modified_seconds as u64,
+        u64::from(signature.modified_nanos),
+        u64::from(target_width),
+        u64::from(target_height),
+    ] {
+        first = stable_hash(first, &value.to_le_bytes());
+        second = stable_hash(second, &value.to_le_bytes());
+    }
+    format!("{first:016x}{second:016x}")
+}
+
+fn cache_header(
+    signature: SourceSignature,
+    target_width: u32,
+    target_height: u32,
+    pixels: &IconPixels,
+) -> [u8; THUMBNAIL_CACHE_HEADER_BYTES] {
+    let mut bytes = [0_u8; THUMBNAIL_CACHE_HEADER_BYTES];
+    bytes[..8].copy_from_slice(&THUMBNAIL_CACHE_MAGIC);
+    write_u32(&mut bytes, 8, THUMBNAIL_CACHE_VERSION);
+    write_u32(&mut bytes, 12, target_width);
+    write_u32(&mut bytes, 16, target_height);
+    write_u32(&mut bytes, 20, pixels.width as u32);
+    write_u32(&mut bytes, 24, pixels.height as u32);
+    write_u64(&mut bytes, 28, signature.size);
+    write_u64(&mut bytes, 36, signature.modified_seconds as u64);
+    write_u32(&mut bytes, 44, signature.modified_nanos);
+    write_u64(&mut bytes, 48, signature.path_hash[0]);
+    write_u64(&mut bytes, 56, signature.path_hash[1]);
+    write_u64(&mut bytes, 64, pixels.pixels.len() as u64);
+    bytes
+}
+
+fn parse_cache_header(bytes: &[u8; THUMBNAIL_CACHE_HEADER_BYTES]) -> Option<CacheHeader> {
+    (bytes[..8] == THUMBNAIL_CACHE_MAGIC && read_u32(bytes, 8)? == THUMBNAIL_CACHE_VERSION)
+        .then_some(())?;
+    Some(CacheHeader {
+        target_width: read_u32(bytes, 12)?,
+        target_height: read_u32(bytes, 16)?,
+        width: read_u32(bytes, 20)?,
+        height: read_u32(bytes, 24)?,
+        signature: SourceSignature {
+            size: read_u64(bytes, 28)?,
+            modified_seconds: read_u64(bytes, 36)? as i64,
+            modified_nanos: read_u32(bytes, 44)?,
+            path_hash: [read_u64(bytes, 48)?, read_u64(bytes, 56)?],
+        },
+        payload_bytes: read_u64(bytes, 64)?,
+    })
+}
+
+fn write_u32(bytes: &mut [u8], offset: usize, value: u32) {
+    bytes[offset..offset + 4].copy_from_slice(&value.to_le_bytes());
+}
+
+fn write_u64(bytes: &mut [u8], offset: usize, value: u64) {
+    bytes[offset..offset + 8].copy_from_slice(&value.to_le_bytes());
+}
+
+fn read_u32(bytes: &[u8], offset: usize) -> Option<u32> {
+    Some(u32::from_le_bytes(
+        bytes.get(offset..offset + 4)?.try_into().ok()?,
+    ))
+}
+
+fn read_u64(bytes: &[u8], offset: usize) -> Option<u64> {
+    Some(u64::from_le_bytes(
+        bytes.get(offset..offset + 8)?.try_into().ok()?,
+    ))
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct TimingSnapshot {
+    expected: usize,
+    delivered: usize,
+    decoded: usize,
+    decode_failed: usize,
+    decode_total: Duration,
+    decode_max: Duration,
+}
+
+struct TimedPage {
+    generation: u64,
+    started: Instant,
+    snapshot: TimingSnapshot,
+}
+
+struct ThumbnailTiming {
+    page: Option<TimedPage>,
+}
+
+impl ThumbnailTiming {
+    fn begin_page(&mut self, generation: u64, expected: usize) {
+        let started = Instant::now();
+        self.page = Some(TimedPage {
+            generation,
+            started,
+            snapshot: TimingSnapshot {
+                expected,
+                delivered: 0,
+                decoded: 0,
+                decode_failed: 0,
+                decode_total: Duration::ZERO,
+                decode_max: Duration::ZERO,
+            },
+        });
+        if expected == 0
+            && let Some(page) = &self.page
+        {
+            report_page_complete(started.elapsed(), &page.snapshot);
+        }
+    }
+
+    fn record_decode(&mut self, generation: u64, elapsed: Duration, succeeded: bool) {
+        let Some(page) = self
+            .page
+            .as_mut()
+            .filter(|page| page.generation == generation)
+        else {
+            return;
+        };
+        page.snapshot.decoded += 1;
+        page.snapshot.decode_failed += usize::from(!succeeded);
+        page.snapshot.decode_total += elapsed;
+        page.snapshot.decode_max = page.snapshot.decode_max.max(elapsed);
+        eprintln!(
+            "wayface_wallpaper_thumbnail_timing event=thumbnail_decode duration_us={} decoded={} decode_failed={}",
+            elapsed.as_micros(),
+            page.snapshot.decoded,
+            page.snapshot.decode_failed,
+        );
+    }
+
+    fn record_delivery(&mut self, generation: u64) {
+        let Some(page) = self
+            .page
+            .as_mut()
+            .filter(|page| page.generation == generation)
+        else {
+            return;
+        };
+        page.snapshot.delivered += 1;
+        let elapsed = page.started.elapsed();
+        if page.snapshot.delivered == 1 {
+            eprintln!(
+                "wayface_wallpaper_thumbnail_timing event=first_thumbnail_delivered duration_us={} delivered={} expected={}",
+                elapsed.as_micros(),
+                page.snapshot.delivered,
+                page.snapshot.expected,
+            );
+        }
+        if page.snapshot.delivered == page.snapshot.expected {
+            report_page_complete(elapsed, &page.snapshot);
+        }
+    }
+}
+
+fn thumbnail_timing(enabled: bool) -> Option<ThumbnailTiming> {
+    enabled.then_some(ThumbnailTiming { page: None })
+}
+
+fn thumbnail_timing_enabled() -> bool {
+    std::env::var_os(THUMBNAIL_TIMING_ENV).is_some_and(|value| value.to_str() == Some("1"))
+}
+
+fn report_discovery(elapsed: Duration, entries: usize, failed: bool) {
+    eprintln!(
+        "wayface_wallpaper_thumbnail_timing event=discovery duration_us={} entries={} failed={}",
+        elapsed.as_micros(),
+        entries,
+        usize::from(failed),
+    );
+}
+
+fn report_page_complete(elapsed: Duration, snapshot: &TimingSnapshot) {
+    eprintln!(
+        "wayface_wallpaper_thumbnail_timing event=visible_page_complete duration_us={} delivered={} expected={} decoded={} decode_failed={} decode_total_us={} decode_max_us={}",
+        elapsed.as_micros(),
+        snapshot.delivered,
+        snapshot.expected,
+        snapshot.decoded,
+        snapshot.decode_failed,
+        snapshot.decode_total.as_micros(),
+        snapshot.decode_max.as_micros(),
+    );
+}
+
 /// Owns the single gallery worker. It never accesses Wayland, UI, or renderer state.
 pub(crate) struct GalleryWorker {
     demand: Arc<(Mutex<DemandSlot>, Condvar)>,
     updates: Arc<Mutex<ResultQueue>>,
     wake: Arc<OwnedFd>,
+    timing: Option<Arc<Mutex<ThumbnailTiming>>>,
     thread: Option<JoinHandle<()>>,
 }
 
@@ -147,17 +648,23 @@ impl GalleryWorker {
             discovery: None,
             updates: std::collections::VecDeque::with_capacity(THUMBNAIL_QUEUE_CAPACITY),
         }));
+        let timing =
+            thumbnail_timing(thumbnail_timing_enabled()).map(|timing| Arc::new(Mutex::new(timing)));
         let worker_demand = Arc::clone(&demand);
         let worker_updates = Arc::clone(&updates);
         let worker_wake = Arc::clone(&wake);
+        let worker_timing = timing.clone();
         let thread = thread::Builder::new()
             .name("wayface-wallpaper".into())
-            .spawn(move || run_gallery_worker(worker_demand, worker_updates, worker_wake))
+            .spawn(move || {
+                run_gallery_worker(worker_demand, worker_updates, worker_wake, worker_timing)
+            })
             .map_err(|error| format!("unable to start wallpaper worker: {error}"))?;
         Ok(Self {
             demand,
             updates,
             wake,
+            timing,
             thread: Some(thread),
         })
     }
@@ -175,6 +682,7 @@ impl GalleryWorker {
         height: u32,
     ) {
         let entries: Vec<_> = entries.into_iter().take(PAGE_SIZE).collect();
+        let expected = entries.len();
         let (slot, ready) = &*self.demand;
         if let Ok(mut slot) = slot.lock()
             && !slot.stopped
@@ -185,7 +693,22 @@ impl GalleryWorker {
                 width,
                 height,
             });
+            if let Some(timing) = &self.timing
+                && let Ok(mut timing) = timing.lock()
+            {
+                // Start before waking the worker so its first decode belongs to this page.
+                timing.begin_page(generation, expected);
+            }
             ready.notify_one();
+        }
+    }
+
+    /// Records delivery only after the owner loop accepts a current thumbnail update.
+    pub(crate) fn thumbnail_delivered(&self, generation: u64) {
+        if let Some(timing) = &self.timing
+            && let Ok(mut timing) = timing.lock()
+        {
+            timing.record_delivery(generation);
         }
     }
 
@@ -220,11 +743,22 @@ fn run_gallery_worker(
     shared_demand: Arc<(Mutex<DemandSlot>, Condvar)>,
     updates: Arc<Mutex<ResultQueue>>,
     wake: Arc<OwnedFd>,
+    timing: Option<Arc<Mutex<ThumbnailTiming>>>,
 ) {
+    let discovery_started = timing.as_ref().map(|_| Instant::now());
+    let discovery = discover();
+    let cache = ThumbnailCache::open();
+    if let Some(started) = discovery_started {
+        report_discovery(
+            started.elapsed(),
+            discovery.as_ref().map_or(0, Vec::len),
+            discovery.is_err(),
+        );
+    }
     publish_gallery_update(
         &updates,
         wake.as_raw_fd(),
-        GalleryUpdate::Discovered(discover()),
+        GalleryUpdate::Discovered(discovery),
     );
     loop {
         let Some(demand) = take_latest_demand(&shared_demand) else {
@@ -234,7 +768,14 @@ fn run_gallery_worker(
             if !generation_is_current(&shared_demand, demand.generation) {
                 break;
             }
-            let pixels = decode_wallpaper_thumbnail(&path, demand.width, demand.height);
+            let decode_started = timing.as_ref().map(|_| Instant::now());
+            let pixels =
+                thumbnail_from_cache_or_decode(cache.as_ref(), &path, demand.width, demand.height);
+            if let (Some(started), Some(timing)) = (decode_started, &timing)
+                && let Ok(mut timing) = timing.lock()
+            {
+                timing.record_decode(demand.generation, started.elapsed(), pixels.is_ok());
+            }
             if !generation_is_current(&shared_demand, demand.generation) {
                 break;
             }
@@ -298,6 +839,29 @@ fn consume_wake(fd: RawFd) {
 #[cfg(test)]
 mod gallery_worker_tests {
     use super::*;
+
+    #[test]
+    fn disabled_thumbnail_timing_has_no_probe() {
+        assert!(thumbnail_timing(false).is_none());
+    }
+
+    #[test]
+    fn enabled_thumbnail_timing_aggregates_current_page_results() {
+        let mut timing = thumbnail_timing(true).expect("enabled timing probe");
+        timing.begin_page(4, 2);
+        timing.record_decode(4, Duration::from_micros(10), true);
+        timing.record_decode(4, Duration::from_micros(15), false);
+        timing.record_decode(3, Duration::from_micros(30), true);
+        timing.record_delivery(4);
+
+        let page = timing.page.as_ref().expect("current page timing");
+        assert_eq!(page.snapshot.expected, 2);
+        assert_eq!(page.snapshot.delivered, 1);
+        assert_eq!(page.snapshot.decoded, 2);
+        assert_eq!(page.snapshot.decode_failed, 1);
+        assert_eq!(page.snapshot.decode_total, Duration::from_micros(25));
+        assert_eq!(page.snapshot.decode_max, Duration::from_micros(15));
+    }
 
     #[test]
     fn latest_thumbnail_demand_replaces_the_previous_page() {
@@ -583,5 +1147,106 @@ mod tests {
             ["img", path.to_str().unwrap(), "--transition-type", "random"].map(OsString::from)
         );
         fs::remove_dir_all(root).unwrap();
+    }
+
+    fn signature(name: &str) -> SourceSignature {
+        SourceSignature {
+            size: 42,
+            modified_seconds: 12,
+            modified_nanos: 34,
+            path_hash: path_hash(Path::new(name)),
+        }
+    }
+
+    fn pixels() -> IconPixels {
+        IconPixels {
+            width: 2,
+            height: 2,
+            pixels: vec![7; 16],
+        }
+    }
+
+    #[test]
+    fn cache_key_changes_with_source_freshness_and_target_dimensions() {
+        let original = signature("/wallpapers/one.png");
+        let changed = SourceSignature {
+            size: original.size + 1,
+            ..original
+        };
+        assert_ne!(cache_key(original, 32, 32), cache_key(changed, 32, 32));
+        assert_ne!(cache_key(original, 32, 32), cache_key(original, 64, 32));
+        assert!(
+            cache_key(original, 32, 32)
+                .bytes()
+                .all(|byte| byte.is_ascii_hexdigit())
+        );
+    }
+
+    #[test]
+    fn cache_rejects_stale_and_corrupt_headers() {
+        let directory = temporary_directory("cache-header");
+        let cache = ThumbnailCache {
+            directory: directory.clone(),
+        };
+        let current = signature("/wallpapers/one.png");
+        let stale = SourceSignature {
+            modified_seconds: current.modified_seconds + 1,
+            ..current
+        };
+        let path = cache.entry_path(stale, 32, 32).unwrap();
+        let thumbnail = pixels();
+        fs::write(&path, cache_header(current, 32, 32, &thumbnail)).unwrap();
+        assert!(cache.load(stale, 32, 32).is_none());
+
+        let path = cache.entry_path(current, 32, 32).unwrap();
+        fs::write(&path, [0_u8; THUMBNAIL_CACHE_HEADER_BYTES]).unwrap();
+        assert!(cache.load(current, 32, 32).is_none());
+        fs::remove_dir_all(directory).unwrap();
+    }
+
+    #[test]
+    fn cache_evicts_oldest_entries_until_within_budget() {
+        let directory = temporary_directory("cache-budget");
+        let cache = ThumbnailCache {
+            directory: directory.clone(),
+        };
+        let thumbnail = pixels();
+        for name in [
+            "/wallpapers/a.png",
+            "/wallpapers/b.png",
+            "/wallpapers/c.png",
+        ] {
+            cache.store(signature(name), 32, 32, &thumbnail);
+        }
+        cache.trim_to((THUMBNAIL_CACHE_HEADER_BYTES + thumbnail.pixels.len()) as u64 * 2);
+        let retained: Vec<_> = fs::read_dir(&directory)
+            .unwrap()
+            .flatten()
+            .filter(|entry| entry.file_name().to_string_lossy().ends_with(".rgba"))
+            .collect();
+        assert_eq!(retained.len(), 2);
+        fs::remove_dir_all(directory).unwrap();
+    }
+
+    #[test]
+    fn cache_open_trims_an_existing_cache_to_its_budget() {
+        let base = temporary_directory("cache-open-budget");
+        let directory = base.join(THUMBNAIL_CACHE_DIRECTORY);
+        fs::create_dir_all(&directory).unwrap();
+        for name in ["old.rgba", "new.rgba"] {
+            fs::write(directory.join(name), vec![0; 9 * 1024 * 1024]).unwrap();
+        }
+
+        let cache = ThumbnailCache::open_in(&base).expect("cache opens");
+        let total = fs::read_dir(cache.directory)
+            .unwrap()
+            .flatten()
+            .filter(|entry| entry.file_name().to_string_lossy().ends_with(".rgba"))
+            .fold(0_u64, |total, entry| {
+                total.saturating_add(entry.metadata().map_or(0, |metadata| metadata.len()))
+            });
+
+        assert!(total <= THUMBNAIL_CACHE_BUDGET);
+        fs::remove_dir_all(base).unwrap();
     }
 }

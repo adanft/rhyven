@@ -331,6 +331,7 @@ impl OverlayFeature for WallpaperFeature {
                     if let Ok(pixels) = pixels {
                         self.thumbnails.insert(path, Arc::new(pixels));
                     }
+                    self.gallery_worker.thumbnail_delivered(generation);
                     redraw = true;
                 }
                 GalleryUpdate::Thumbnail { .. } => {}
