@@ -1004,7 +1004,7 @@ fn discover_in(directory: &Path) -> Result<Vec<Entry>, String> {
     Ok(entries)
 }
 
-pub(crate) fn command_arguments(path: &Path) -> Result<[OsString; 4], String> {
+pub(crate) fn command_arguments(path: &Path) -> Result<[OsString; 8], String> {
     if !path.is_absolute() || !is_regular_file(path) {
         return Err("selected wallpaper is no longer a regular local file".into());
     }
@@ -1013,6 +1013,10 @@ pub(crate) fn command_arguments(path: &Path) -> Result<[OsString; 4], String> {
         path.as_os_str().to_owned(),
         OsString::from("--transition-type"),
         OsString::from("random"),
+        OsString::from("--transition-duration"),
+        OsString::from("1"),
+        OsString::from("--transition-fps"),
+        OsString::from("60"),
     ])
 }
 
@@ -1155,7 +1159,17 @@ mod tests {
         fs::write(&path, []).unwrap();
         assert_eq!(
             command_arguments(&path).unwrap(),
-            ["img", path.to_str().unwrap(), "--transition-type", "random"].map(OsString::from)
+            [
+                "img",
+                path.to_str().unwrap(),
+                "--transition-type",
+                "random",
+                "--transition-duration",
+                "1",
+                "--transition-fps",
+                "60",
+            ]
+            .map(OsString::from)
         );
         fs::remove_dir_all(root).unwrap();
     }
