@@ -36,13 +36,15 @@ const BORDER_WIDTH: f32 = 1.0;
 /// what makes its ends follow the corner curve, so the strip itself needs no rounding and no
 /// arithmetic about where the curve begins.
 const ACCENT_WIDTH: f32 = 4.0;
-/// Padding inside the border, on the top and right edges.
-const CONTENT_INSET: f32 = 9.0;
+/// The right margin, and the only edge the close control is measured from.
+const RIGHT_INSET: f32 = 9.0;
+/// The top margin. It matches the bottom one so the block of content sits centred between the
+/// card's two horizontal edges rather than riding high in it.
+const TOP_INSET: f32 = BOTTOM_INSET;
 /// The left margin. The urgency strip lives inside it, so content clears the strip and the
 /// border together rather than each being measured from a different edge.
 const LEFT_INSET: f32 = 12.0;
-/// The bottom margin. Deliberately deeper than the top one: the last thing on a card is a row of
-/// controls, and a control sitting as close to the edge as a line of text does reads as cramped.
+/// The bottom margin.
 const BOTTOM_INSET: f32 = 12.0;
 /// The icon slot is reserved whether or not an icon resolves, and the icon is centred inside it.
 /// A card that shifted its text depending on icon availability would jitter as bitmaps arrive.
@@ -57,7 +59,7 @@ const DISMISS_BASELINE: f32 = 17.0;
 /// Sender name and age. Small and quiet: it says who and when, and never competes with the
 /// summary for attention.
 pub(crate) const HEADER_SIZE: f32 = 12.0;
-const HEADER_TOP: f32 = CONTENT_INSET;
+const HEADER_TOP: f32 = TOP_INSET;
 /// The header is a row, not a line of text: the sender, the age and the close control share it
 /// and share a centre. Its height is the tallest thing in it, which is the control.
 const HEADER_HEIGHT: f32 = DISMISS_SIZE;
@@ -322,8 +324,8 @@ impl Card {
                 ICON_SIZE,
             ),
             dismiss: Rect::new(
-                x + CARD_WIDTH - CONTENT_INSET - DISMISS_SIZE,
-                y + CONTENT_INSET,
+                x + CARD_WIDTH - RIGHT_INSET - DISMISS_SIZE,
+                y + TOP_INSET,
                 DISMISS_SIZE,
                 DISMISS_SIZE,
             ),
@@ -407,7 +409,7 @@ impl Card {
         // design does it. The sender's drawn width arrives with the record because a card cannot
         // shape text itself, and it is clamped so a long name can never push the age off the
         // card; past the clamp the name ellipsizes instead.
-        let header_width = body_width() - self.dismiss.width - ROW_GAP;
+        let header_width = body_width();
         let name_slot = record
             .app_name_width
             .clamp(0.0, (header_width - SEPARATOR_SPAN - AGE_WIDTH).max(0.0));
@@ -562,8 +564,19 @@ impl Card {
 
 /// The width the body line is constrained to. Measurement and drawing must agree on it, so the
 /// runtime reuses this exact value when it shapes the same line to hit-test a hyperlink.
+/// The width every run in the text column is laid out to.
+///
+/// The close control sets it, even for the lines that sit well below the control itself: a
+/// summary allowed to run the full width while the header stops short of it leaves the column
+/// with a ragged right edge, and the eye reads that as a mistake rather than as more room.
 pub(crate) const fn body_width() -> f32 {
-    CARD_WIDTH - TEXT_INSET - CONTENT_INSET
+    content_width() - DISMISS_SIZE - ROW_GAP
+}
+
+/// The full width between the text column and the card's right margin. Only the action row uses
+/// it, because it is the one band with nothing above it to clear.
+const fn content_width() -> f32 {
+    CARD_WIDTH - TEXT_INSET - RIGHT_INSET
 }
 
 pub(crate) const fn accent_color(urgency: Urgency) -> Color {
@@ -813,7 +826,7 @@ mod tests {
         // Buttons align with the text, past the icon slot, and still clear the card's edge.
         let last = card.actions[VISIBLE_ACTIONS - 1].bounds;
         assert_eq!(card.actions[0].bounds.x, card.bounds.x + TEXT_INSET);
-        assert!(last.x + last.width <= card.bounds.x + card.bounds.width - CONTENT_INSET);
+        assert!(last.x + last.width <= card.bounds.x + card.bounds.width - RIGHT_INSET);
     }
 
     #[test]
@@ -994,6 +1007,36 @@ mod tests {
     }
 
     #[test]
+    fn every_run_in_the_text_column_ends_at_the_same_edge() {
+        let actions = [action("a"), action("b"), action("c")];
+        let subject = record(&actions, &[]);
+        let card = Card::new(16.0, 92.0, &subject);
+        let mut text = Vec::new();
+        card.compose(&subject, 1.0, &mut Vec::new(), &mut text);
+        let right = |content: &str| {
+            text.iter()
+                .find(|item| item.content == content)
+                .map(|item| item.baseline.0 + item.constraint.expect("constrained").maximum_width)
+                .expect("the run was composed")
+        };
+
+        // Sender, summary and body share one right edge. A summary running the full width while
+        // the header stops short of the close control leaves the column visibly ragged.
+        let edge = card.bounds.x + TEXT_INSET + body_width();
+        assert_eq!(right("summary"), edge);
+        assert_eq!(right(subject.body), edge);
+        // And that edge is the one the close control dictates, clear of it by a full gap.
+        assert_eq!(edge + ROW_GAP, card.dismiss.x);
+        assert!(edge < card.bounds.x + CARD_WIDTH - RIGHT_INSET);
+
+        // The action row is the one band with nothing above it to clear, so it keeps the card's
+        // full width instead of paying for a control it never meets.
+        let last = card.actions[VISIBLE_ACTIONS - 1].bounds;
+        assert!(last.x + last.width > edge);
+        assert!(last.x + last.width <= card.bounds.x + TEXT_INSET + content_width());
+    }
+
+    #[test]
     fn the_vertical_bands_stack_without_overlapping_or_overflowing() {
         let actions = [action("a")];
         let subject = record(&actions, &[]);
@@ -1012,12 +1055,13 @@ mod tests {
             button.y + button.height + BOTTOM_INSET,
             card.bounds.y + card.bounds.height
         );
-        // The bottom margin is its own value, deeper than the top one.
-        assert!(BOTTOM_INSET > CONTENT_INSET);
-        assert_eq!(card.dismiss.y - card.bounds.y, CONTENT_INSET);
+        // Content sits centred between the card's horizontal edges: the gap above the first run
+        // is the gap below the last one.
+        assert_eq!(TOP_INSET, BOTTOM_INSET);
+        assert_eq!(card.dismiss.y - card.bounds.y, TOP_INSET);
         // The dismiss control and the buttons stay inside the padding on every side.
-        assert!(card.dismiss.y >= card.bounds.y + CONTENT_INSET);
-        assert!(card.dismiss.x + card.dismiss.width <= card.bounds.x + CARD_WIDTH - CONTENT_INSET);
+        assert!(card.dismiss.y >= card.bounds.y + TOP_INSET);
+        assert!(card.dismiss.x + card.dismiss.width <= card.bounds.x + CARD_WIDTH - RIGHT_INSET);
         // Text clears the accent strip, and the icon is centred against the whole card.
         assert!(TEXT_INSET > ACCENT_WIDTH);
         assert_eq!(
