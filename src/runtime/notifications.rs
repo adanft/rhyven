@@ -730,6 +730,14 @@ impl ToastRuntime {
             layer_set_margin(self.toast.layer, TOP_MARGIN, 0, 0, 0);
             layer_set_exclusive_zone(self.toast.layer, 0);
             layer_set_keyboard_interactivity(self.toast.layer, 0);
+            // Toasts draw no control yet, so the whole column must stay click-through instead
+            // of swallowing input over its mostly empty rectangle. When toast dismissal lands,
+            // this becomes the union of the visible cards rather than an empty region.
+            let region = compositor_create_region(self.compositor);
+            if !region.is_null() {
+                surface_set_input_region(self.toast.surface, region);
+                proxy_destroy(region.cast());
+            }
             surface_set_buffer_scale(self.toast.surface, self.toast.scale.buffer_scale());
             surface_commit(self.toast.surface);
         }

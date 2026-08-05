@@ -26,6 +26,10 @@ pub struct wl_surface {
     _private: [u8; 0],
 }
 #[repr(C)]
+pub struct wl_region {
+    _private: [u8; 0],
+}
+#[repr(C)]
 pub struct wl_seat {
     _private: [u8; 0],
 }
@@ -155,6 +159,7 @@ unsafe extern "C" {
     pub static wl_registry_interface: wl_interface;
     pub static wl_compositor_interface: wl_interface;
     pub static wl_surface_interface: wl_interface;
+    pub static wl_region_interface: wl_interface;
     pub static wl_seat_interface: wl_interface;
     pub static wl_pointer_interface: wl_interface;
     pub static wl_keyboard_interface: wl_interface;
@@ -368,6 +373,42 @@ pub unsafe fn compositor_create_surface(compositor: *mut wl_compositor) -> *mut 
             &mut [wl_argument { o: ptr::null_mut() }],
         )
         .cast()
+    }
+}
+/// Creates an empty region. A region the client never adds to stays empty.
+///
+/// # Safety
+/// `compositor` must be a live `wl_compositor`; the returned region is owned by
+/// the caller and must be destroyed once the compositor has copied it.
+pub unsafe fn compositor_create_region(compositor: *mut wl_compositor) -> *mut wl_region {
+    unsafe {
+        marshal(
+            compositor.cast(),
+            1,
+            &raw const wl_region_interface,
+            1,
+            &mut [wl_argument { o: ptr::null_mut() }],
+        )
+        .cast()
+    }
+}
+/// Restricts which part of `surface` accepts pointer and touch input.
+///
+/// A surface defaults to an infinite input region, so it swallows input across its whole
+/// rectangle even where it draws nothing. Passing an empty region makes it click-through.
+/// The compositor copies the region, so it may be destroyed immediately afterwards.
+///
+/// # Safety
+/// `surface` must be live, and `region` must be null or a live `wl_region`.
+pub unsafe fn surface_set_input_region(surface: *mut wl_surface, region: *mut wl_region) {
+    unsafe {
+        marshal(
+            surface.cast(),
+            5,
+            ptr::null(),
+            1,
+            &mut [wl_argument { o: region.cast() }],
+        );
     }
 }
 pub unsafe fn layer_shell_get_surface(
