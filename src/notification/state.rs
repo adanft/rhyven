@@ -13,6 +13,11 @@ const HISTORY_CAPACITY: usize = 500;
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) enum NotificationEffect {
+    /// Always emitted before the close of the same lifecycle, never on its own.
+    ActionInvoked {
+        lifecycle: LifecycleToken,
+        key: String,
+    },
     Close {
         lifecycle: LifecycleToken,
         reason: CloseReason,
@@ -181,6 +186,36 @@ impl NotificationState {
         ReducerOutcome {
             accepted: None,
             effects: vec![NotificationEffect::Close { lifecycle, reason }],
+        }
+    }
+
+    /// Invokes an action that is still on the current record. Anything else is inert: a stale
+    /// generation, an unknown key, or an action the sender replaced away invokes nothing.
+    pub(crate) fn invoke_action(
+        &mut self,
+        lifecycle: LifecycleToken,
+        key: &str,
+        now: Duration,
+    ) -> ReducerOutcome {
+        let Some(index) = self.records.iter().position(|record| {
+            record.lifecycle == lifecycle && record.actions.iter().any(|action| action.key == key)
+        }) else {
+            return ReducerOutcome::default();
+        };
+        self.records.remove(index);
+        self.toasts.remove(lifecycle, &self.records, now);
+        ReducerOutcome {
+            accepted: None,
+            effects: vec![
+                NotificationEffect::ActionInvoked {
+                    lifecycle,
+                    key: key.to_owned(),
+                },
+                NotificationEffect::Close {
+                    lifecycle,
+                    reason: CloseReason::Dismissed,
+                },
+            ],
         }
     }
 
@@ -437,7 +472,7 @@ mod tests {
             !outcome
                 .effects
                 .iter()
-                .any(|NotificationEffect::Close { lifecycle, .. }| lifecycle.id == oldest.id)
+                .any(|effect| matches!(effect, NotificationEffect::Close { lifecycle, .. } if lifecycle.id == oldest.id))
         );
     }
 
@@ -471,6 +506,130 @@ mod tests {
                 .into_iter()
                 .collect::<std::collections::BTreeSet<_>>()
         );
+    }
+
+    fn with_actions(keys: &[&str]) -> NotificationRequest {
+        let mut request = request(Urgency::Normal, Timeout::SenderDefault);
+        request.actions = keys
+            .iter()
+            .map(|key| NotificationAction {
+                key: (*key).into(),
+                label: format!("Label for {key}"),
+            })
+            .collect();
+        request
+    }
+
+    #[test]
+    fn a_valid_action_signals_before_exactly_one_close() {
+        let mut state = NotificationState::default();
+        let lifecycle =
+            accepted(state.receive(with_actions(&["default", "archive"]), Duration::ZERO));
+
+        let outcome = state.invoke_action(lifecycle, "archive", Duration::ZERO);
+
+        assert_eq!(
+            outcome.effects,
+            vec![
+                NotificationEffect::ActionInvoked {
+                    lifecycle,
+                    key: "archive".into(),
+                },
+                NotificationEffect::Close {
+                    lifecycle,
+                    reason: CloseReason::Dismissed,
+                },
+            ]
+        );
+        assert!(state.records().is_empty());
+        assert!(!state.visible_toasts().contains(&lifecycle));
+        // The lifecycle is spent: nothing can emit a second close for it.
+        assert!(
+            state
+                .close(lifecycle, CloseReason::Requested, Duration::ZERO)
+                .effects
+                .is_empty()
+        );
+        assert!(
+            state
+                .invoke_action(lifecycle, "archive", Duration::ZERO)
+                .effects
+                .is_empty()
+        );
+    }
+
+    #[test]
+    fn only_an_action_on_the_current_record_invokes() {
+        let mut state = NotificationState::default();
+        let original = accepted(state.receive(with_actions(&["archive"]), Duration::ZERO));
+        let mut replacement = with_actions(&["open"]);
+        replacement.replaces_id = Some(original.id);
+        let current = accepted(state.receive(replacement, Duration::ZERO));
+
+        // A key the sender replaced away, a key that never existed, and a stale generation are
+        // all inert rather than closing the live record.
+        assert!(
+            state
+                .invoke_action(current, "archive", Duration::ZERO)
+                .effects
+                .is_empty()
+        );
+        assert!(
+            state
+                .invoke_action(current, "unknown", Duration::ZERO)
+                .effects
+                .is_empty()
+        );
+        assert!(
+            state
+                .invoke_action(original, "open", Duration::ZERO)
+                .effects
+                .is_empty()
+        );
+        assert_eq!(state.records().len(), 1);
+
+        assert_eq!(
+            state.invoke_action(current, "open", Duration::ZERO).effects,
+            vec![
+                NotificationEffect::ActionInvoked {
+                    lifecycle: current,
+                    key: "open".into(),
+                },
+                NotificationEffect::Close {
+                    lifecycle: current,
+                    reason: CloseReason::Dismissed,
+                },
+            ]
+        );
+    }
+
+    #[test]
+    fn an_actionless_notification_invokes_nothing() {
+        let mut state = NotificationState::default();
+        let lifecycle = accepted(state.receive(
+            request(Urgency::Normal, Timeout::SenderDefault),
+            Duration::ZERO,
+        ));
+
+        assert!(
+            state
+                .invoke_action(lifecycle, "default", Duration::ZERO)
+                .effects
+                .is_empty()
+        );
+        assert_eq!(state.records().len(), 1);
+    }
+
+    #[test]
+    fn invoked_actions_stay_in_history() {
+        let mut state = NotificationState::default();
+        let lifecycle = accepted(state.receive(with_actions(&["open"]), Duration::ZERO));
+
+        let _ = state.invoke_action(lifecycle, "open", Duration::ZERO);
+
+        assert_eq!(state.history().len(), 1);
+        assert_eq!(state.history()[0].id, lifecycle.id);
+        assert_eq!(state.history()[0].actions.len(), 1);
     }
 
     #[test]

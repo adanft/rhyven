@@ -1189,9 +1189,16 @@ impl ToastRuntime {
         Ok(())
     }
     fn emit_effects(&self, effects: Vec<NotificationEffect>) -> Result<(), String> {
-        for NotificationEffect::Close { lifecycle, reason } in effects {
-            self.dbus
-                .emit_closed(lifecycle.id.get(), close_reason_code(reason))?;
+        for effect in effects {
+            match effect {
+                NotificationEffect::ActionInvoked { lifecycle, key } => {
+                    self.dbus.emit_action_invoked(lifecycle.id.get(), &key)?;
+                }
+                NotificationEffect::Close { lifecycle, reason } => {
+                    self.dbus
+                        .emit_closed(lifecycle.id.get(), close_reason_code(reason))?;
+                }
+            }
         }
         Ok(())
     }

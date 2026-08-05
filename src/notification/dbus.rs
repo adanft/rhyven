@@ -1,9 +1,9 @@
 //! Bounded, same-thread GDBus adapter for the notification protocol.
 
-use super::model::{NotificationId, NotificationRequest, Timeout, Urgency};
+use super::model::{NotificationAction, NotificationId, NotificationRequest, Timeout, Urgency};
 use std::cell::{Cell, RefCell};
 use std::collections::VecDeque;
-use std::ffi::{CStr, c_char, c_int, c_uint, c_void};
+use std::ffi::{CStr, CString, c_char, c_int, c_uint, c_void};
 use std::ptr;
 use std::rc::Rc;
 use std::time::Duration;
@@ -12,6 +12,7 @@ const MAX_MAILBOX: usize = 64;
 const MAX_GLIB_POLLFDS: usize = 16;
 const MAX_NOTIFY_STRING_BYTES: usize = 8 * 1024;
 const MAX_NOTIFY_OPTIONAL_BYTES: usize = 8 * 1024;
+const MAX_ACTION_PAIRS: usize = 8;
 const SESSION_BUS: c_int = 2;
 const DO_NOT_QUEUE: c_uint = 1 << 2;
 
@@ -405,6 +406,32 @@ impl NotificationDbus {
         };
     }
 
+    pub(crate) fn emit_action_invoked(&self, id: u32, key: &str) -> Result<(), String> {
+        let connection = self.state.connection.get();
+        if connection.is_null() {
+            return Err("notification service has no active D-Bus connection".into());
+        }
+        let key = CString::new(key).map_err(|_| "action key contains a NUL byte")?;
+        let mut children = [unsafe { g_variant_new_uint32(id) }, unsafe {
+            g_variant_new_string(key.as_ptr())
+        }];
+        // SAFETY: Connection is retained by CallbackState and the tuple contains owned floating children.
+        let emitted = unsafe {
+            g_dbus_connection_emit_signal(
+                connection,
+                ptr::null(),
+                OBJECT_PATH.as_ptr(),
+                INTERFACE.as_ptr(),
+                c"ActionInvoked".as_ptr(),
+                g_variant_new_tuple(children.as_mut_ptr(), children.len()),
+                ptr::null_mut(),
+            )
+        } != 0;
+        emitted
+            .then_some(())
+            .ok_or_else(|| "unable to deliver ActionInvoked".into())
+    }
+
     pub(crate) fn emit_closed(&self, id: u32, reason: u32) -> Result<(), String> {
         let connection = self.state.connection.get();
         if connection.is_null() {
@@ -575,8 +602,6 @@ fn parse_notify(parameters: *mut c_void) -> Result<NotificationRequest, ()> {
         && type_is(actions, c"as")
         && type_is(hints, c"a{sv}")
         && type_is(timeout_value, c"i")
-        // Actions are a standard Notify field this phase does not implement yet, so its
-        // serialized ingress is bounded before being deliberately discarded.
         && unsafe { g_variant_get_size(actions) } <= MAX_NOTIFY_OPTIONAL_BYTES
         && unsafe { g_variant_get_size(hints) } <= MAX_NOTIFY_OPTIONAL_BYTES;
     let replaces_id = valid
@@ -588,6 +613,11 @@ fn parse_notify(parameters: *mut c_void) -> Result<NotificationRequest, ()> {
         unsafe { parse_urgency(hints) }
     } else {
         Urgency::Normal
+    };
+    let parsed_actions = if valid {
+        parse_actions(actions)
+    } else {
+        Vec::new()
     };
     // SAFETY: Each child was returned with a new owned reference.
     unsafe {
@@ -602,10 +632,36 @@ fn parse_notify(parameters: *mut c_void) -> Result<NotificationRequest, ()> {
         replaces_id,
         summary,
         body,
-        actions: Vec::new(),
+        actions: parsed_actions,
         urgency,
         timeout: timeout_from_wire(timeout),
     })
+}
+
+/// Decodes the flat `[key, label, key, label, ...]` action array into validated pairs.
+///
+/// A trailing unpaired entry, an over-long string, or more than the capped number of pairs
+/// drops only the offending actions. Rejecting the whole notification would cost the user the
+/// summary and body too, and losing one button is the smaller failure.
+fn parse_actions(actions: *mut c_void) -> Vec<NotificationAction> {
+    let count = child_count(actions);
+    let mut parsed = Vec::new();
+    let mut index = 0;
+    while index + 1 < count && parsed.len() < MAX_ACTION_PAIRS {
+        let (Ok(key), Ok(label)) = (
+            bounded_string(actions, index),
+            bounded_string(actions, index + 1),
+        ) else {
+            break;
+        };
+        // An empty key can never be matched by an invocation, so it would only render a button
+        // that does nothing.
+        if !key.is_empty() {
+            parsed.push(NotificationAction { key, label });
+        }
+        index += 2;
+    }
+    parsed
 }
 
 /// Reads the only hint the enabled features need. Every other hint stays ignored, and an
@@ -680,10 +736,10 @@ fn bounded_string(parameters: *mut c_void, index: usize) -> Result<String, ()> {
 #[cfg(test)]
 mod tests {
     use super::{
-        MAX_GLIB_POLLFDS, MAX_MAILBOX, MAX_NOTIFY_OPTIONAL_BYTES, MAX_NOTIFY_STRING_BYTES,
-        parse_notify, timeout_from_wire,
+        MAX_ACTION_PAIRS, MAX_GLIB_POLLFDS, MAX_MAILBOX, MAX_NOTIFY_OPTIONAL_BYTES,
+        MAX_NOTIFY_STRING_BYTES, parse_notify, timeout_from_wire,
     };
-    use crate::notification::model::{NotificationRequest, Timeout, Urgency};
+    use crate::notification::model::{NotificationAction, NotificationRequest, Timeout, Urgency};
     use std::ffi::{CStr, CString, c_char, c_void};
     use std::ptr;
     use std::time::Duration;
@@ -738,7 +794,7 @@ mod tests {
     }
 
     #[test]
-    fn notify_accepts_bounded_optional_fields_without_exposing_actions() {
+    fn notify_accepts_every_bounded_optional_field() {
         let request = parsed(
             c"('app', uint32 0, 'icon', 'summary', 'body', ['open', 'Open'], {'urgency': <byte 2>}, int32 -1)",
         )
@@ -746,7 +802,68 @@ mod tests {
 
         assert_eq!(request.summary, "summary");
         assert_eq!(request.body, "body");
-        assert!(request.actions.is_empty());
+        assert_eq!(request.actions.len(), 1);
+    }
+
+    fn actions_of(array: &str) -> Vec<NotificationAction> {
+        let expression = format!(
+            "('app', uint32 0, 'icon', 'summary', 'body', {array}, @a{{sv}} {{}}, int32 -1)"
+        );
+        parsed(&CString::new(expression).expect("action literal has no NUL"))
+            .expect("valid Notify parameters should parse")
+            .actions
+    }
+
+    fn keys(array: &str) -> Vec<String> {
+        actions_of(array)
+            .into_iter()
+            .map(|action| action.key)
+            .collect()
+    }
+
+    #[test]
+    fn actions_decode_as_key_and_label_pairs() {
+        let actions = actions_of("['default', 'Open', 'archive', 'Archive it']");
+
+        assert_eq!(
+            actions,
+            vec![
+                NotificationAction {
+                    key: "default".into(),
+                    label: "Open".into(),
+                },
+                NotificationAction {
+                    key: "archive".into(),
+                    label: "Archive it".into(),
+                },
+            ]
+        );
+        assert!(actions_of("@as []").is_empty());
+    }
+
+    #[test]
+    fn a_malformed_action_array_costs_only_its_own_buttons() {
+        // A trailing unpaired key is dropped; the notification itself still arrives.
+        assert_eq!(keys("['default', 'Open', 'orphan']"), vec!["default"]);
+        assert!(keys("['orphan']").is_empty());
+        // An empty key could never be matched by an invocation.
+        assert_eq!(keys("['', 'Nameless', 'real', 'Real']"), vec!["real"]);
+    }
+
+    #[test]
+    fn the_action_pair_count_is_capped() {
+        let pairs: Vec<_> = (0..MAX_ACTION_PAIRS + 5)
+            .map(|index| format!("'key{index}', 'Label {index}'"))
+            .collect();
+
+        let keys = keys(&format!("[{}]", pairs.join(", ")));
+
+        assert_eq!(keys.len(), MAX_ACTION_PAIRS);
+        assert_eq!(keys[0], "key0");
+        assert_eq!(
+            keys[MAX_ACTION_PAIRS - 1],
+            format!("key{}", MAX_ACTION_PAIRS - 1)
+        );
     }
 
     #[test]
