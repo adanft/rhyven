@@ -31,7 +31,7 @@ const BORDER_WIDTH: f32 = 1.0;
 /// It is a plain square-edged bar spanning the whole height, clipped to the card. The clip is
 /// what makes its ends follow the corner curve, so the strip itself needs no rounding and no
 /// arithmetic about where the curve begins.
-const ACCENT_WIDTH: f32 = 3.0;
+const ACCENT_WIDTH: f32 = 4.0;
 /// Padding inside the border. The strip sits in the left one, so content starts past both.
 const CONTENT_INSET: f32 = 9.0;
 const LEFT_INSET: f32 = ACCENT_WIDTH + CONTENT_INSET;
