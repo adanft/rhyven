@@ -83,6 +83,12 @@ unsafe extern "C" {
     fn g_variant_get_type_string(value: *mut c_void) -> *const c_char;
     fn g_variant_get_string(value: *mut c_void, length: *mut usize) -> *const c_char;
     fn g_variant_get_size(value: *mut c_void) -> usize;
+    fn g_variant_get_byte(value: *mut c_void) -> u8;
+    fn g_variant_lookup_value(
+        dictionary: *mut c_void,
+        key: *const c_char,
+        expected: *const c_void,
+    ) -> *mut c_void;
     fn g_variant_get_uint32(value: *mut c_void) -> u32;
     fn g_variant_get_int32(value: *mut c_void) -> i32;
     fn g_variant_new_uint32(value: u32) -> *mut c_void;
@@ -569,14 +575,20 @@ fn parse_notify(parameters: *mut c_void) -> Result<NotificationRequest, ()> {
         && type_is(actions, c"as")
         && type_is(hints, c"a{sv}")
         && type_is(timeout_value, c"i")
-        // Actions and hints are standard Notify fields. This phase does not implement them,
-        // but bounds their serialized ingress before deliberately discarding them.
+        // Actions are a standard Notify field this phase does not implement yet, so its
+        // serialized ingress is bounded before being deliberately discarded.
         && unsafe { g_variant_get_size(actions) } <= MAX_NOTIFY_OPTIONAL_BYTES
         && unsafe { g_variant_get_size(hints) } <= MAX_NOTIFY_OPTIONAL_BYTES;
     let replaces_id = valid
         .then(|| NotificationId::new(unsafe { g_variant_get_uint32(replaces) }))
         .flatten();
     let timeout = valid.then(|| unsafe { g_variant_get_int32(timeout_value) });
+    // SAFETY: `hints` is a live a{sv} dictionary for the rest of this scope.
+    let urgency = if valid {
+        unsafe { parse_urgency(hints) }
+    } else {
+        Urgency::Normal
+    };
     // SAFETY: Each child was returned with a new owned reference.
     unsafe {
         g_variant_unref(replaces);
@@ -591,9 +603,35 @@ fn parse_notify(parameters: *mut c_void) -> Result<NotificationRequest, ()> {
         summary,
         body,
         actions: Vec::new(),
-        urgency: Urgency::Normal,
+        urgency,
         timeout: timeout_from_wire(timeout),
     })
+}
+
+/// Reads the only hint the enabled features need. Every other hint stays ignored, and an
+/// absent, mistyped, or unknown urgency falls back to normal rather than guessing.
+///
+/// # Safety
+/// `hints` must be a live `a{sv}` dictionary.
+unsafe fn parse_urgency(hints: *mut c_void) -> Urgency {
+    // SAFETY: the caller guarantees a live dictionary; lookup returns an owned value or null.
+    let value = unsafe { g_variant_lookup_value(hints, c"urgency".as_ptr(), ptr::null()) };
+    if value.is_null() {
+        return Urgency::Normal;
+    }
+    let urgency = if type_is(value, c"y") {
+        // SAFETY: the value was just confirmed to be a byte.
+        match unsafe { g_variant_get_byte(value) } {
+            0 => Urgency::Low,
+            2 => Urgency::Critical,
+            _ => Urgency::Normal,
+        }
+    } else {
+        Urgency::Normal
+    };
+    // SAFETY: g_variant_lookup_value returned an owned reference.
+    unsafe { g_variant_unref(value) };
+    urgency
 }
 
 fn timeout_from_wire(timeout: i32) -> Timeout {
@@ -645,8 +683,8 @@ mod tests {
         MAX_GLIB_POLLFDS, MAX_MAILBOX, MAX_NOTIFY_OPTIONAL_BYTES, MAX_NOTIFY_STRING_BYTES,
         parse_notify, timeout_from_wire,
     };
-    use crate::notification::model::{Timeout, Urgency};
-    use std::ffi::{c_char, c_void};
+    use crate::notification::model::{NotificationRequest, Timeout, Urgency};
+    use std::ffi::{CStr, CString, c_char, c_void};
     use std::ptr;
     use std::time::Duration;
 
@@ -680,30 +718,70 @@ mod tests {
         assert_eq!(timeout_from_wire(-2), Timeout::SenderDefault);
     }
 
-    #[test]
-    fn notify_accepts_bounded_optional_fields_without_exposing_them() {
-        // SAFETY: The static text is a complete valid GVariant expression; the returned variant
-        // is released below.
+    fn parsed(expression: &CStr) -> Result<NotificationRequest, ()> {
+        // SAFETY: each expression is a complete valid GVariant literal; the parsed variant is
+        // released before returning.
         let parameters = unsafe {
             g_variant_parse(
                 ptr::null(),
-                c"('app', uint32 0, 'icon', 'summary', 'body', ['open', 'Open'], {'urgency': <byte 2>}, int32 -1)"
-                    .as_ptr(),
+                expression.as_ptr(),
                 ptr::null(),
                 ptr::null_mut(),
                 ptr::null_mut(),
             )
         };
         assert!(!parameters.is_null());
-
         let request = parse_notify(parameters);
-
         // SAFETY: g_variant_parse returned this owned variant above.
         unsafe { g_variant_unref(parameters) };
-        let request = request.expect("valid Notify parameters should parse");
+        request
+    }
+
+    #[test]
+    fn notify_accepts_bounded_optional_fields_without_exposing_actions() {
+        let request = parsed(
+            c"('app', uint32 0, 'icon', 'summary', 'body', ['open', 'Open'], {'urgency': <byte 2>}, int32 -1)",
+        )
+        .expect("valid Notify parameters should parse");
+
         assert_eq!(request.summary, "summary");
         assert_eq!(request.body, "body");
         assert!(request.actions.is_empty());
-        assert_eq!(request.urgency, Urgency::Normal);
+    }
+
+    #[test]
+    fn the_urgency_hint_reaches_the_reducer() {
+        let urgency = |hints: &CStr| {
+            let expression = format!(
+                "('app', uint32 0, 'icon', 'summary', 'body', @as [], {}, int32 -1)",
+                hints.to_str().expect("utf-8 hint literal")
+            );
+            parsed(&CString::new(expression).expect("hint literal has no NUL"))
+                .expect("valid Notify parameters should parse")
+                .urgency
+        };
+
+        assert_eq!(urgency(c"{'urgency': <byte 0>}"), Urgency::Low);
+        assert_eq!(urgency(c"{'urgency': <byte 1>}"), Urgency::Normal);
+        assert_eq!(urgency(c"{'urgency': <byte 2>}"), Urgency::Critical);
+    }
+
+    #[test]
+    fn an_absent_unknown_or_mistyped_urgency_falls_back_to_normal() {
+        let urgency = |hints: &CStr| {
+            let expression = format!(
+                "('app', uint32 0, 'icon', 'summary', 'body', @as [], {}, int32 -1)",
+                hints.to_str().expect("utf-8 hint literal")
+            );
+            parsed(&CString::new(expression).expect("hint literal has no NUL"))
+                .expect("valid Notify parameters should parse")
+                .urgency
+        };
+
+        assert_eq!(urgency(c"@a{sv} {}"), Urgency::Normal);
+        // Out-of-range and non-byte urgencies are guesses waiting to happen.
+        assert_eq!(urgency(c"{'urgency': <byte 9>}"), Urgency::Normal);
+        assert_eq!(urgency(c"{'urgency': <uint32 2>}"), Urgency::Normal);
+        assert_eq!(urgency(c"{'category': <'im.received'>}"), Urgency::Normal);
     }
 }
