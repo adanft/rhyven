@@ -1,5 +1,6 @@
 //! Bounded, same-thread GDBus adapter for the notification protocol.
 
+use super::markup;
 use super::model::{NotificationAction, NotificationId, NotificationRequest, Timeout, Urgency};
 use std::cell::{Cell, RefCell};
 use std::collections::VecDeque;
@@ -601,7 +602,10 @@ fn parse_notify(parameters: *mut c_void) -> Result<NotificationRequest, ()> {
     let app_name = bounded_string(parameters, 0)?;
     let app_icon = bounded_string(parameters, 2)?;
     let summary = bounded_string(parameters, 3)?;
-    let body = bounded_string(parameters, 4)?;
+    // Sanitizing happens once, here at the trust boundary. Nothing downstream — state,
+    // presentation, or durable storage — ever holds raw sender markup. The summary is a
+    // single line of plain text by specification and carries no markup to strip.
+    let body = markup::sanitize(&bounded_string(parameters, 4)?).text;
     let replaces = child(parameters, 1)?;
     let actions = child(parameters, 5)?;
     let hints = child(parameters, 6)?;
@@ -906,6 +910,24 @@ mod tests {
             format!("('app', uint32 0, 'icon', 'summary', 'body', @as [], {hints}, int32 -1)");
         parsed(&CString::new(expression).expect("hint literal has no NUL"))
             .expect("valid Notify parameters should parse")
+    }
+
+    #[test]
+    fn the_body_is_sanitized_before_it_leaves_the_adapter() {
+        let body = |raw: &str| {
+            let expression = format!(
+                "('app', uint32 0, 'icon', 'summary', '{raw}', @as [], @a{{sv}} {{}}, int32 -1)"
+            );
+            parsed(&CString::new(expression).expect("body literal has no NUL"))
+                .expect("valid Notify parameters should parse")
+                .body
+        };
+
+        assert_eq!(body("<b>bold</b> plain"), "bold plain");
+        assert_eq!(body("Rock &amp; Roll"), "Rock & Roll");
+        assert_eq!(body("<span foreground=\"red\">colored</span>"), "colored");
+        // No downstream consumer ever sees a raw tag.
+        assert!(!body("<script>x</script>").contains('<'));
     }
 
     #[test]

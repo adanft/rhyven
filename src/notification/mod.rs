@@ -2,6 +2,7 @@
 
 pub(crate) mod center;
 pub(crate) mod dbus;
+pub(crate) mod markup;
 pub(crate) mod model;
 mod policy;
 pub(crate) mod service;

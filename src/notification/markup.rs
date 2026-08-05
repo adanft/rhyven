@@ -1,0 +1,461 @@
+//! Pure body-markup sanitizing.
+//!
+//! Body text is untrusted sender input, so this module removes structure rather than trusting
+//! it. Senders emit markup whether or not `body-markup` is advertised, so sanitizing is
+//! unconditional: raw markup must never reach the renderer, where it would either display
+//! literally or be reinterpreted.
+//!
+//! Styling is deliberately dropped rather than preserved. The renderer draws one style per text
+//! run, so there is nothing that could apply bold or italic today; keeping the text and losing
+//! the emphasis is strictly better than showing `<b>` to the user.
+
+use std::ops::Range;
+
+/// The whitelist is the specification's own, and nothing wider. Pango-only tags such as `s`,
+/// `tt`, `small`, `big`, `br`, and `span` buy no real compatibility and only widen what this
+/// parser has to reason about.
+const STYLE_TAGS: [&str; 3] = ["b", "i", "u"];
+const LINK_TAG: &str = "a";
+const IMAGE_TAG: &str = "img";
+/// Only schemes that cannot name a local resource or hand arbitrary input to a handler.
+const ALLOWED_SCHEMES: [&str; 3] = ["http://", "https://", "mailto:"];
+const MAX_LINKS: usize = 16;
+const MAX_TARGET_BYTES: usize = 2 * 1024;
+
+/// One hyperlink resolved to a byte range of the sanitized text.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct BodyLink {
+    pub range: Range<usize>,
+    pub target: String,
+}
+
+/// Body text with every tag removed and every supported entity decoded.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub(crate) struct SanitizedBody {
+    pub text: String,
+    pub links: Vec<BodyLink>,
+}
+
+/// Removes markup from `raw`, keeping its text and any usable hyperlink targets.
+pub(crate) fn sanitize(raw: &str) -> SanitizedBody {
+    let mut text = String::with_capacity(raw.len());
+    let mut links = Vec::new();
+    let mut open_link: Option<(usize, String)> = None;
+    let bytes = raw.as_bytes();
+    let mut index = 0;
+
+    while index < raw.len() {
+        match bytes[index] {
+            b'<' => match parse_tag(raw, index) {
+                Some((tag, next)) => {
+                    apply_tag(&tag, &mut text, &mut links, &mut open_link);
+                    index = next;
+                }
+                // A `<` that starts no well-formed tag is ordinary text, not a parse failure.
+                None => {
+                    text.push('<');
+                    index += 1;
+                }
+            },
+            b'&' => {
+                let (decoded, next) = decode_entity(raw, index);
+                text.push_str(decoded);
+                index = next;
+            }
+            _ => {
+                let character = raw[index..]
+                    .chars()
+                    .next()
+                    .expect("index is a char boundary");
+                text.push(character);
+                index += character.len_utf8();
+            }
+        }
+    }
+
+    // An unclosed link still covers the text it opened over.
+    if let Some((start, target)) = open_link {
+        push_link(&mut links, start..text.len(), target);
+    }
+    SanitizedBody { text, links }
+}
+
+#[derive(Debug, PartialEq, Eq)]
+enum Tag {
+    StyleOpen,
+    StyleClose,
+    LinkOpen(Option<String>),
+    LinkClose,
+    Image(String),
+    /// Any tag outside the whitelist. Its markers vanish and its text survives.
+    Unknown,
+}
+
+fn apply_tag(
+    tag: &Tag,
+    text: &mut String,
+    links: &mut Vec<BodyLink>,
+    open_link: &mut Option<(usize, String)>,
+) {
+    match tag {
+        Tag::StyleOpen | Tag::StyleClose | Tag::Unknown => {}
+        Tag::LinkOpen(target) => {
+            // A nested link cannot be represented as one range, so the outer one wins.
+            if open_link.is_none()
+                && let Some(target) = target
+            {
+                *open_link = Some((text.len(), target.clone()));
+            }
+        }
+        Tag::LinkClose => {
+            if let Some((start, target)) = open_link.take() {
+                push_link(links, start..text.len(), target);
+            }
+        }
+        Tag::Image(alt) => text.push_str(alt),
+    }
+}
+
+/// A link with no text cannot be hit-tested, so it would only be an invisible target.
+fn push_link(links: &mut Vec<BodyLink>, range: Range<usize>, target: String) {
+    if range.start < range.end && links.len() < MAX_LINKS {
+        links.push(BodyLink { range, target });
+    }
+}
+
+/// Parses one tag starting at `<`, returning it and the index just past its `>`.
+fn parse_tag(raw: &str, start: usize) -> Option<(Tag, usize)> {
+    let end = tag_end(raw, start)?;
+    let inner = raw.get(start + 1..end)?.trim();
+    let (closing, inner) = match inner.strip_prefix('/') {
+        Some(rest) => (true, rest.trim_start()),
+        None => (false, inner),
+    };
+    let inner = inner.strip_suffix('/').unwrap_or(inner);
+    let name_length = inner
+        .find(|character: char| !character.is_ascii_alphanumeric())
+        .unwrap_or(inner.len());
+    let name = inner[..name_length].to_ascii_lowercase();
+    if name.is_empty() {
+        return None;
+    }
+    let attributes = &inner[name_length..];
+    let tag = match name.as_str() {
+        _ if STYLE_TAGS.contains(&name.as_str()) => {
+            if closing {
+                Tag::StyleClose
+            } else {
+                Tag::StyleOpen
+            }
+        }
+        LINK_TAG if closing => Tag::LinkClose,
+        LINK_TAG => Tag::LinkOpen(link_target(attributes)),
+        IMAGE_TAG if !closing => Tag::Image(attribute(attributes, "alt").unwrap_or_default()),
+        _ => Tag::Unknown,
+    };
+    Some((tag, end + 1))
+}
+
+/// Finds the `>` that closes a tag, ignoring one inside a quoted attribute value.
+fn tag_end(raw: &str, start: usize) -> Option<usize> {
+    let mut quote = None;
+    for (offset, byte) in raw.as_bytes()[start + 1..].iter().enumerate() {
+        match (quote, byte) {
+            (Some(open), byte) if *byte == open => quote = None,
+            (Some(_), _) => {}
+            (None, byte @ (b'"' | b'\'')) => quote = Some(*byte),
+            (None, b'>') => return Some(start + 1 + offset),
+            (None, b'<') => return None,
+            (None, _) => {}
+        }
+    }
+    None
+}
+
+/// Accepts a target only when it names a remote resource or a mail address. Everything else,
+/// `file://` and any handler-specific scheme included, resolves to no link at all.
+fn link_target(attributes: &str) -> Option<String> {
+    let target = attribute(attributes, "href")?;
+    let lowered = target.to_ascii_lowercase();
+    (target.len() <= MAX_TARGET_BYTES
+        && ALLOWED_SCHEMES
+            .iter()
+            .any(|scheme| lowered.starts_with(scheme))
+        && !target.contains(char::is_whitespace)
+        && !target.contains('\0'))
+    .then_some(target)
+}
+
+/// Reads one attribute value, decoding entities inside it. Query strings routinely arrive with
+/// `&amp;` separators, so a raw value would be the wrong target.
+fn attribute(attributes: &str, name: &str) -> Option<String> {
+    let mut rest = attributes;
+    loop {
+        let position = rest.to_ascii_lowercase().find(name)?;
+        let after = rest[position + name.len()..].trim_start();
+        let boundary_before = position == 0
+            || rest[..position]
+                .chars()
+                .next_back()
+                .is_some_and(char::is_whitespace);
+        if let Some(value) = after.strip_prefix('=')
+            && boundary_before
+        {
+            return Some(read_value(value.trim_start()));
+        }
+        rest = &rest[position + name.len()..];
+    }
+}
+
+fn read_value(value: &str) -> String {
+    let raw = match value.chars().next() {
+        Some(quote @ ('"' | '\'')) => {
+            let rest = &value[quote.len_utf8()..];
+            &rest[..rest.find(quote).unwrap_or(rest.len())]
+        }
+        _ => {
+            let end = value.find(char::is_whitespace).unwrap_or(value.len());
+            &value[..end]
+        }
+    };
+    decode_entities(raw)
+}
+
+fn decode_entities(raw: &str) -> String {
+    let mut decoded = String::with_capacity(raw.len());
+    let mut index = 0;
+    while index < raw.len() {
+        if raw.as_bytes()[index] == b'&' {
+            let (text, next) = decode_entity(raw, index);
+            decoded.push_str(text);
+            index = next;
+        } else {
+            let character = raw[index..]
+                .chars()
+                .next()
+                .expect("index is a char boundary");
+            decoded.push(character);
+            index += character.len_utf8();
+        }
+    }
+    decoded
+}
+
+/// Decodes the specification's five entities. An unknown or unterminated `&` survives as a
+/// literal ampersand, because a bare `&` in a title is far more common than a real entity and
+/// swallowing it would silently truncate the text.
+fn decode_entity(raw: &str, start: usize) -> (&'static str, usize) {
+    const ENTITIES: [(&str, &str); 5] = [
+        ("&amp;", "&"),
+        ("&lt;", "<"),
+        ("&gt;", ">"),
+        ("&quot;", "\""),
+        ("&apos;", "'"),
+    ];
+    for (entity, decoded) in ENTITIES {
+        if raw[start..].starts_with(entity) {
+            return (decoded, start + entity.len());
+        }
+    }
+    ("&", start + 1)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn text(raw: &str) -> String {
+        sanitize(raw).text
+    }
+
+    fn links(raw: &str) -> Vec<(String, String)> {
+        let body = sanitize(raw);
+        body.links
+            .iter()
+            .map(|link| {
+                (
+                    body.text[link.range.clone()].to_owned(),
+                    link.target.clone(),
+                )
+            })
+            .collect()
+    }
+
+    #[test]
+    fn whitelisted_styling_keeps_its_text_and_drops_its_markers() {
+        assert_eq!(text("<b>bold</b> and <i>italic</i>"), "bold and italic");
+        assert_eq!(text("<u>underlined</u>"), "underlined");
+        assert_eq!(text("<B>upper</B> <I>case</I>"), "upper case");
+        assert_eq!(text("plain body"), "plain body");
+    }
+
+    #[test]
+    fn tags_outside_the_whitelist_vanish_without_taking_their_text() {
+        for raw in [
+            "<s>struck</s>",
+            "<tt>typed</tt>",
+            "<small>small</small>",
+            "<big>big</big>",
+            "<span foreground='red'>colored</span>",
+            "<script>alert(1)</script>",
+            "<marquee>scrolling</marquee>",
+        ] {
+            let sanitized = text(raw);
+            assert!(!sanitized.contains('<'), "{raw} left a tag behind");
+            assert!(!sanitized.contains('>'), "{raw} left a tag behind");
+        }
+        assert_eq!(text("<span foreground='red'>colored</span>"), "colored");
+        assert_eq!(text("<script>alert(1)</script>"), "alert(1)");
+    }
+
+    #[test]
+    fn a_bare_ampersand_survives_instead_of_truncating_the_body() {
+        // The single most common real-world case: an unescaped `&` in a title.
+        assert_eq!(text("Rock & Roll"), "Rock & Roll");
+        assert_eq!(text("Sales & Marketing & More"), "Sales & Marketing & More");
+        assert_eq!(text("trailing &"), "trailing &");
+        // An unknown or numeric entity is left alone rather than guessed at.
+        assert_eq!(text("&nbsp;"), "&nbsp;");
+        assert_eq!(text("&#38;"), "&#38;");
+        assert_eq!(text("&amp"), "&amp");
+    }
+
+    #[test]
+    fn the_five_specified_entities_decode() {
+        assert_eq!(text("&amp;"), "&");
+        assert_eq!(text("&lt;b&gt;"), "<b>");
+        assert_eq!(text("&quot;quoted&quot;"), "\"quoted\"");
+        assert_eq!(text("&apos;"), "'");
+        // A decoded `<` is text, never markup: the renderer draws it literally.
+        assert_eq!(text("&lt;script&gt;"), "<script>");
+    }
+
+    #[test]
+    fn malformed_markup_degrades_to_text() {
+        assert_eq!(text("1 < 2"), "1 < 2");
+        assert_eq!(text("a > b"), "a > b");
+        assert_eq!(text("unclosed <b tag"), "unclosed <b tag");
+        assert_eq!(text("<>empty"), "<>empty");
+        assert_eq!(text("<b>never closed"), "never closed");
+        assert_eq!(text("stray </b> close"), "stray  close");
+        assert_eq!(text("<<b>>nested"), "<>nested");
+    }
+
+    #[test]
+    fn only_remote_and_mail_schemes_become_links() {
+        assert_eq!(
+            links("<a href='https://example.com'>site</a>"),
+            vec![("site".to_owned(), "https://example.com".to_owned())]
+        );
+        assert_eq!(
+            links("<a href=\"http://example.com/x\">x</a>"),
+            vec![("x".to_owned(), "http://example.com/x".to_owned())]
+        );
+        assert_eq!(
+            links("<a href='mailto:someone@example.com'>mail</a>"),
+            vec![("mail".to_owned(), "mailto:someone@example.com".to_owned())]
+        );
+
+        // A rejected scheme still keeps its text; it simply cannot be opened.
+        for raw in [
+            "<a href='file:///etc/passwd'>local</a>",
+            "<a href='javascript:alert(1)'>script</a>",
+            "<a href='ftp://example.com'>ftp</a>",
+            "<a href='/relative/path'>relative</a>",
+            "<a>no target</a>",
+        ] {
+            assert!(links(raw).is_empty(), "{raw} produced a link");
+            assert!(!text(raw).is_empty());
+        }
+    }
+
+    #[test]
+    fn link_ranges_address_the_sanitized_text() {
+        let body = sanitize("see <a href='https://example.com'><b>the site</b></a> now");
+
+        assert_eq!(body.text, "see the site now");
+        assert_eq!(body.links.len(), 1);
+        assert_eq!(&body.text[body.links[0].range.clone()], "the site");
+        assert_eq!(body.links[0].target, "https://example.com");
+    }
+
+    #[test]
+    fn link_targets_decode_their_query_separators() {
+        assert_eq!(
+            links("<a href='https://example.com/?a=1&amp;b=2'>q</a>"),
+            vec![("q".to_owned(), "https://example.com/?a=1&b=2".to_owned())]
+        );
+        // A `>` inside a quoted value must not end the tag early.
+        assert_eq!(
+            links("<a href='https://example.com/?a=>'>q</a>"),
+            vec![("q".to_owned(), "https://example.com/?a=>".to_owned())]
+        );
+    }
+
+    #[test]
+    fn hostile_link_shapes_produce_no_target() {
+        for raw in [
+            "<a href='https://exa mple.com'>spaced</a>",
+            "<a data-href='https://example.com'>decoy</a>",
+            "<a hrefx='https://example.com'>decoy</a>",
+        ] {
+            assert!(links(raw).is_empty(), "{raw} produced a link");
+        }
+        // An over-long target is refused whole rather than truncated into a different address.
+        let long = format!(
+            "<a href='https://example.com/{}'>x</a>",
+            "a".repeat(MAX_TARGET_BYTES)
+        );
+        assert!(links(&long).is_empty());
+    }
+
+    #[test]
+    fn links_are_bounded_and_never_empty() {
+        assert!(links("<a href='https://example.com'></a>").is_empty());
+
+        let many: String = (0..MAX_LINKS + 5)
+            .map(|index| format!("<a href='https://example.com/{index}'>l</a>"))
+            .collect();
+
+        assert_eq!(links(&many).len(), MAX_LINKS);
+    }
+
+    #[test]
+    fn a_nested_link_keeps_the_outer_target() {
+        let body = sanitize(
+            "<a href='https://outer.example'>out <a href='https://inner.example'>in</a></a>",
+        );
+
+        assert_eq!(body.text, "out in");
+        assert_eq!(body.links.len(), 1);
+        assert_eq!(body.links[0].target, "https://outer.example");
+    }
+
+    #[test]
+    fn an_unclosed_link_still_covers_the_text_it_opened() {
+        let body = sanitize("before <a href='https://example.com'>tail");
+
+        assert_eq!(body.text, "before tail");
+        assert_eq!(&body.text[body.links[0].range.clone()], "tail");
+    }
+
+    #[test]
+    fn images_degrade_to_their_alt_text() {
+        assert_eq!(
+            text("<img src='/home/user/secret.png' alt='a photo'/>"),
+            "a photo"
+        );
+        assert_eq!(text("<img src='https://example.com/x.png'/>"), "");
+        // The source is never shown: it is often a local path.
+        assert!(!text("<img src='/home/user/secret.png' alt='ok'/>").contains("secret"));
+    }
+
+    #[test]
+    fn multibyte_text_keeps_its_characters_and_ranges() {
+        let body = sanitize("ñandú <a href='https://example.com'>enlace ✓</a>");
+
+        assert_eq!(body.text, "ñandú enlace ✓");
+        assert_eq!(&body.text[body.links[0].range.clone()], "enlace ✓");
+        assert_eq!(text("<b>日本語</b>"), "日本語");
+    }
+}
