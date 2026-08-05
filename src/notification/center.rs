@@ -11,6 +11,10 @@ use super::model::NotificationId;
 use crate::shared::ui::{
     Border, Color, CornerRadii, Rect, RoundedRect, Text, TextAlignment, ToggleSwitch,
 };
+use crate::theme::{Palette, Theme};
+
+/// Every color below names a role; the shades themselves live in [`crate::theme`].
+const PALETTE: Palette = Theme::DEFAULT.palette;
 
 pub(crate) const PANEL_WIDTH: u32 = 420;
 pub(crate) const PANEL_HEIGHT: u32 = 640;
@@ -26,12 +30,12 @@ const TOGGLE_WIDTH: f32 = 36.0;
 const TOGGLE_HEIGHT: f32 = 20.0;
 const PANEL_BORDER_WIDTH: f32 = 1.0;
 
-const PANEL_BACKGROUND: Color = Color::srgb8(24, 24, 32);
-const PANEL_BORDER: Color = Color::srgb8(58, 58, 72);
-const TOGGLE_ON_TRACK: Color = Color::srgb8(137, 180, 250);
-const TOGGLE_OFF_TRACK: Color = Color::srgb8(49, 50, 68);
-const TOGGLE_ON_THUMB: Color = Color::srgb8(24, 24, 37);
-const TOGGLE_OFF_THUMB: Color = Color::srgb8(186, 194, 222);
+const PANEL_BACKGROUND: Color = PALETTE.background;
+const PANEL_BORDER: Color = PALETTE.border;
+const TOGGLE_ON_TRACK: Color = PALETTE.info;
+const TOGGLE_OFF_TRACK: Color = PALETTE.surface;
+const TOGGLE_ON_THUMB: Color = PALETTE.background;
+const TOGGLE_OFF_THUMB: Color = PALETTE.text_muted;
 
 const TITLE_SIZE: f32 = 17.0;
 const TITLE_BASELINE: f32 = 20.0;

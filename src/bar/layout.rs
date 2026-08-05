@@ -4,6 +4,11 @@
 //! already-formatted time, and the indicator state, and it returns primitives and hit targets.
 
 use super::model::{IndicatorState, Workspace};
+use crate::theme::{Palette, Theme};
+
+/// Every color below names a role; the shades themselves live in [`crate::theme`].
+const PALETTE: Palette = Theme::DEFAULT.palette;
+
 use crate::shared::ui::{
     Color, CornerRadii, FontStack, Rect, RoundedRect, Text, TextAlignment, TextConstraint,
     TextOverflow, TextStyle,
@@ -24,14 +29,14 @@ const CLOCK_SIZE: f32 = 13.0;
 const CLOCK_WIDTH: f32 = 56.0;
 const BASELINE: f32 = 21.0;
 
-const BACKGROUND: Color = Color::srgb8(24, 24, 32);
-const PILL_IDLE: Color = Color::srgb8(40, 40, 52);
-const PILL_FOCUSED: Color = Color::srgb8(137, 180, 250);
-const TEXT_PRIMARY: Color = Color::srgb8(245, 245, 250);
-const TEXT_ON_FOCUS: Color = Color::srgb8(24, 24, 37);
-const TEXT_MUTED: Color = Color::srgb8(166, 173, 200);
-const INDICATOR_UNREAD: Color = Color::srgb8(137, 180, 250);
-const INDICATOR_SILENCED: Color = Color::srgb8(243, 139, 168);
+const BACKGROUND: Color = PALETTE.background;
+const PILL_IDLE: Color = PALETTE.surface;
+const PILL_FOCUSED: Color = PALETTE.info;
+const TEXT_PRIMARY: Color = PALETTE.text;
+const TEXT_ON_FOCUS: Color = PALETTE.on_accent;
+const TEXT_MUTED: Color = PALETTE.text_muted;
+const INDICATOR_UNREAD: Color = PALETTE.info;
+const INDICATOR_SILENCED: Color = PALETTE.danger;
 
 const INDICATOR_GLYPH: &str = "\u{f0f3}";
 

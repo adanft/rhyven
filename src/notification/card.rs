@@ -6,6 +6,11 @@
 
 use super::markup::BodyLink;
 use super::model::{NotificationAction, NotificationId, Urgency};
+use crate::theme::{Palette, Theme};
+
+/// Every color below names a role; the shades themselves live in [`crate::theme`].
+const PALETTE: Palette = Theme::DEFAULT.palette;
+
 use crate::shared::ui::{
     Border, Color, CornerRadii, FontStack, Rect, RoundedRect, Text, TextAlignment, TextConstraint,
     TextOverflow, TextStyle,
@@ -51,14 +56,14 @@ pub(crate) const LABEL_SIZE: f32 = 13.0;
 pub(crate) const UNDERLINE_OFFSET: f32 = 18.0;
 pub(crate) const UNDERLINE_HEIGHT: f32 = 1.0;
 
-pub(crate) const CARD_BACKGROUND: Color = Color::srgb8(30, 30, 38);
-pub(crate) const CONTROL_BACKGROUND: Color = Color::srgb8(40, 40, 52);
-pub(crate) const ACTION_BACKGROUND: Color = Color::srgb8(49, 50, 68);
-pub(crate) const TEXT_PRIMARY: Color = Color::srgb8(245, 245, 250);
-pub(crate) const TEXT_MUTED: Color = Color::srgb8(166, 173, 200);
-pub(crate) const ACCENT_LOW: Color = Color::srgb8(166, 173, 200);
-pub(crate) const ACCENT_NORMAL: Color = Color::srgb8(137, 180, 250);
-pub(crate) const ACCENT_CRITICAL: Color = Color::srgb8(243, 139, 168);
+pub(crate) const CARD_BACKGROUND: Color = PALETTE.surface_raised;
+pub(crate) const CONTROL_BACKGROUND: Color = PALETTE.surface;
+pub(crate) const ACTION_BACKGROUND: Color = PALETTE.surface;
+pub(crate) const TEXT_PRIMARY: Color = PALETTE.text;
+pub(crate) const TEXT_MUTED: Color = PALETTE.text_muted;
+pub(crate) const ACCENT_LOW: Color = PALETTE.text_muted;
+pub(crate) const ACCENT_NORMAL: Color = PALETTE.info;
+pub(crate) const ACCENT_CRITICAL: Color = PALETTE.danger;
 
 /// How many action buttons fit on one card. Cards are a fixed height so that hosts can place
 /// them without measuring, which means a record with more actions shows only the first few.

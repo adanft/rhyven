@@ -25,8 +25,13 @@ type DelayEditor = (
     Option<TextCursorMapRequest>,
 );
 
-const CROP_SCRIM: Color = Color::rgba(0.0, 0.0, 0.0, 0.56);
-const TARGET_ICON: Color = Color::srgb8(0x89, 0xb4, 0xfa);
+use crate::theme::{Palette, Theme};
+
+/// Every color below names a role; the shades themselves live in [`crate::theme`].
+const PALETTE: Palette = Theme::DEFAULT.palette;
+
+const CROP_SCRIM: Color = PALETTE.scrim;
+const TARGET_ICON: Color = PALETTE.info;
 
 #[cfg(test)]
 pub(crate) fn scene(model: ScreenshotModel, width: i32, height: i32) -> OverlayScene {

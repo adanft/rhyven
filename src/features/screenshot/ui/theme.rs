@@ -13,9 +13,7 @@ pub(crate) const CARD_RADIUS: f32 = METRICS.radius.lg;
 // Reaching into the launcher for a border was a feature depending on another feature's taste.
 pub(crate) const BORDER: Color = PALETTE.border;
 pub(crate) const FIELD: Color = PALETTE.surface;
-// The one shade with no role of its own: it sits between `border` and `border_strong`. Left
-// literal rather than bent onto a role, so migrating it stays a visible decision.
-pub(crate) const FIELD_BORDER: Color = Color::srgb8(0x58, 0x5b, 0x70);
+pub(crate) const FIELD_BORDER: Color = PALETTE.border_strong;
 pub(crate) const FIELD_BORDER_FOCUSED: Color = PALETTE.primary;
 pub(crate) const CURSOR_SWITCH_THUMB_OFF: Color = PALETTE.text_muted;
 pub(crate) const FIELD_RADIUS: f32 = METRICS.radius.full;
@@ -27,18 +25,29 @@ mod tests {
     use super::*;
 
     #[test]
-    fn reference_tokens_match_the_screenshot_design() {
-        assert_eq!(PANEL, Color::srgb8(0x18, 0x18, 0x25));
+    fn every_color_names_a_role_rather_than_a_shade() {
+        // Asserting hexes here would pin the panel to one palette and defeat theming; what must
+        // hold is that each token points at the role that describes its job.
+        assert_eq!(PANEL, PALETTE.background);
         assert_eq!(BORDER, PALETTE.border);
-        assert_eq!(FIELD, Color::srgb8(0x31, 0x32, 0x44));
-        assert_eq!(FIELD_BORDER, Color::srgb8(0x58, 0x5b, 0x70));
-        assert_eq!(FIELD_BORDER_FOCUSED, Color::srgb8(0xcb, 0xa6, 0xf7));
-        assert_eq!(CURSOR_SWITCH_THUMB_OFF, Color::srgb8(0xba, 0xc2, 0xde));
-        assert_eq!(TEXT, Color::srgb8(0xcd, 0xd6, 0xf4));
+        assert_eq!(FIELD, PALETTE.surface);
+        assert_eq!(FIELD_BORDER, PALETTE.border_strong);
+        assert_eq!(FIELD_BORDER_FOCUSED, PALETTE.primary);
+        assert_eq!(CURSOR_SWITCH_THUMB_OFF, PALETTE.text_muted);
+        assert_eq!(TEXT, PALETTE.text);
+        // A focused field has to be tellable from an idle one.
+        assert_ne!(FIELD_BORDER, FIELD_BORDER_FOCUSED);
+    }
+
+    #[test]
+    fn the_panel_geometry_matches_the_screenshot_design() {
+        assert_eq!(PANEL_RADIUS, METRICS.radius.xxl);
+        assert_eq!(PREVIEW_RADIUS, METRICS.radius.xl);
+        assert_eq!(CARD_RADIUS, METRICS.radius.lg);
+        assert_eq!(FIELD_RADIUS, METRICS.radius.full);
+        assert_eq!(FIELD_BORDER_WIDTH, METRICS.border.medium);
         assert_eq!(PANEL_RADIUS, 24.0);
         assert_eq!(PREVIEW_RADIUS, 18.0);
         assert_eq!(CARD_RADIUS, 12.0);
-        assert_eq!(FIELD_RADIUS, 999.0);
-        assert_eq!(FIELD_BORDER_WIDTH, 2.0);
     }
 }

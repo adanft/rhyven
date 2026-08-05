@@ -21,12 +21,17 @@ const DOT_SIZE: f32 = 8.0;
 const DOT_GAP: f32 = 8.0;
 const DOT_TOP_MARGIN: f32 = 12.0;
 const DOT_BOTTOM_PADDING: f32 = 12.0;
-const PANEL: Color = Color::srgb8(24, 24, 37);
-const BORDER: Color = Color::srgb8(69, 71, 90);
-const ACCENT: Color = Color::srgb8(203, 166, 247);
-const HOVER: Color = Color::srgb8(137, 180, 250);
-const CARD: Color = Color::srgb8(58, 62, 68);
-const TEXT: Color = Color::srgb8(205, 214, 244);
+use crate::theme::{Palette, Theme};
+
+/// Every color below names a role; the shades themselves live in [`crate::theme`].
+const PALETTE: Palette = Theme::DEFAULT.palette;
+
+const PANEL: Color = PALETTE.background;
+const BORDER: Color = PALETTE.border;
+const ACCENT: Color = PALETTE.primary;
+const HOVER: Color = PALETTE.info;
+const CARD: Color = PALETTE.surface;
+const TEXT: Color = PALETTE.text;
 
 pub(crate) fn run(control: crate::platform::control::Server) -> Result<(), String> {
     OverlaySession::with_control(WallpaperFeature::new()?, control).run()
@@ -363,11 +368,7 @@ fn page_dot(bounds: Rect, active: bool) -> RoundedRect {
     RoundedRect {
         bounds,
         radii: CornerRadii::all(DOT_SIZE * 0.5),
-        fill: if active {
-            ACCENT
-        } else {
-            Color::srgb8(104, 109, 117)
-        },
+        fill: if active { ACCENT } else { PALETTE.text_subtle },
         border: active.then_some(Border {
             width: 2.0,
             color: ACCENT,
