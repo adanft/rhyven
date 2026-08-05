@@ -121,8 +121,9 @@ enum PointerFocus {
     None,
     Toast,
     Center,
-    /// The index of the bar under the pointer, so a press resolves against its own output.
-    Bar(usize),
+    /// The bar's own surface, not its index. An index captured on enter goes stale the moment a
+    /// bar is added or removed, and a stale one silently sends the press to the wrong place.
+    Bar(*mut wl_surface),
 }
 
 struct ToastRuntime {
@@ -848,8 +849,14 @@ impl ToastRuntime {
     /// Resolves a press on one bar. Workspace activation lands with the compositor socket; for
     /// now the indicator is the control that matters, since reaching the center is why the bar
     /// exists at all.
-    fn press_bar(&mut self, index: usize, x: f32, y: f32) {
-        let Some(bar) = self.bars.bars().get(index) else {
+    fn press_bar(&mut self, surface: *mut wl_surface, x: f32, y: f32) {
+        // Resolved here rather than on enter, so a bar that appeared or disappeared in between
+        // cannot redirect the press.
+        let Some(bar) = self
+            .bars
+            .find_surface(surface)
+            .and_then(|index| self.bars.bars().get(index))
+        else {
             return;
         };
         let layout = BarLayout::new(bar.surface.width as f32);
@@ -2000,6 +2007,12 @@ unsafe extern "C" fn layer_closed(data: *mut c_void, layer: *mut zwlr_layer_surf
             app.close_center_presentation();
             return;
         }
+        // A bar that the compositor closes takes only its own output's bar with it. Falling
+        // through here would disable every notification surface instead.
+        if let Some(global) = app.bars.find_layer(layer).map(|bar| bar.output_global) {
+            app.destroy_bar(global);
+            return;
+        }
         app.destroy_surface();
         app.target = None;
         app.presentation_disabled = true;
@@ -2057,8 +2070,8 @@ unsafe extern "C" fn pointer_enter(
             PointerFocus::Center
         } else if surface == app.toast.surface {
             PointerFocus::Toast
-        } else if let Some(index) = app.bars.find_surface(surface) {
-            PointerFocus::Bar(index)
+        } else if app.bars.find_surface(surface).is_some() {
+            PointerFocus::Bar(surface)
         } else {
             PointerFocus::None
         };
@@ -2097,7 +2110,7 @@ unsafe extern "C" fn pointer_button(
         match app.pointer_focus {
             PointerFocus::Center => app.press_center(x, y),
             PointerFocus::Toast => app.press_toast(x, y),
-            PointerFocus::Bar(index) => app.press_bar(index, x, y),
+            PointerFocus::Bar(surface) => app.press_bar(surface, x, y),
             PointerFocus::None => {}
         }
     }
