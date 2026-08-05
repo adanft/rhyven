@@ -330,6 +330,7 @@ struct ToastRuntime {
     outputs: Vec<NamedOutput>,
     toast: LayerSurface,
     center: LayerSurface,
+    center_scroll: usize,
     target: Option<String>,
     hypr: Option<HyprQuery>,
     hypr_json: Option<String>,
@@ -367,6 +368,7 @@ impl ToastRuntime {
             outputs: Vec::new(),
             toast: LayerSurface::default(),
             center: LayerSurface::default(),
+            center_scroll: 0,
             target: None,
             hypr: None,
             hypr_json: None,
@@ -739,6 +741,8 @@ impl ToastRuntime {
         if self.state.center_open() {
             self.state.close_center();
         } else {
+            // A reopened center always starts at the newest record.
+            self.center_scroll = 0;
             self.state.open_center();
         }
         self.resolve_center();
@@ -909,11 +913,15 @@ impl ToastRuntime {
             }
             FramePrep::Ready { width, height } => (width, height),
         };
-        let factor = self.center.scale.factor();
-        let shapes = [CenterLayout::new().panel().scaled(factor)];
+        let composed = CenterLayout::new().scene(
+            self.state.history(),
+            self.state.dnd_enabled(),
+            self.center_scroll,
+            self.center.scale.factor(),
+        );
         let scene = RenderScene {
-            shapes: &shapes,
-            text: &[],
+            shapes: &composed.shapes,
+            text: &composed.text,
             icon_glyphs: &[],
             icons: &[],
             images: &[],

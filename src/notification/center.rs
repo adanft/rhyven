@@ -2,7 +2,10 @@
 //! It owns no storage, D-Bus signal, timer, or Wayland resource.
 
 use super::model::{HistoryRecord, NotificationId, Urgency};
-use crate::shared::ui::{Border, Color, CornerRadii, Rect, RoundedRect, ToggleSwitch};
+use crate::shared::ui::{
+    Border, Color, CornerRadii, FontStack, Rect, RoundedRect, Text, TextAlignment, TextConstraint,
+    TextOverflow, TextStyle, ToggleSwitch,
+};
 
 pub(crate) const PANEL_WIDTH: u32 = 420;
 pub(crate) const PANEL_HEIGHT: u32 = 640;
@@ -38,6 +41,32 @@ const TOGGLE_ON_THUMB: Color = Color::srgb8(24, 24, 37);
 const TOGGLE_OFF_THUMB: Color = Color::srgb8(186, 194, 222);
 const PANEL_BORDER_WIDTH: f32 = 1.0;
 const UNREAD_BORDER_WIDTH: f32 = 1.0;
+
+/// Baselines are measured down from the top of the box that owns each label, matching the
+/// fixed-metric approach the toast stack already uses.
+const TITLE_SIZE: f32 = 17.0;
+const TITLE_BASELINE: f32 = 20.0;
+const LABEL_SIZE: f32 = 13.0;
+const LABEL_BASELINE: f32 = 18.0;
+const EMPTY_BASELINE: f32 = 40.0;
+const SUMMARY_SIZE: f32 = 15.0;
+const SUMMARY_BASELINE: f32 = 30.0;
+const BODY_BASELINE: f32 = 54.0;
+const DISMISS_BASELINE: f32 = 17.0;
+const ROW_TEXT_INSET: f32 = 16.0;
+const TITLE_LABEL: &str = "Notifications";
+const CLEAR_LABEL: &str = "Clear";
+const DND_LABEL: &str = "Do Not Disturb";
+const EMPTY_LABEL: &str = "No notifications";
+const DISMISS_LABEL: &str = "\u{00d7}";
+
+/// Everything the center draws for one frame, already scaled to physical pixels.
+/// Borrowing the history keeps record text out of this owned composition.
+#[derive(Debug, Default, PartialEq)]
+pub(crate) struct CenterScene<'a> {
+    pub shapes: Vec<RoundedRect>,
+    pub text: Vec<Text<'a>>,
+}
 
 /// What a pointer press on the center means. The reducer decides the effect.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -219,6 +248,111 @@ impl CenterLayout {
             .collect()
     }
 
+    /// Composes one frame. It reads state and produces primitives; it decides no policy.
+    pub(crate) fn scene<'a>(
+        self,
+        history: &'a [HistoryRecord],
+        dnd_enabled: bool,
+        scroll_rows: usize,
+        factor: f32,
+    ) -> CenterScene<'a> {
+        let rows = self.rows(history, scroll_rows);
+        let switch = self.dnd_switch(dnd_enabled);
+        let mut shapes = Vec::with_capacity(4 + rows.len() * 3);
+        shapes.push(self.panel().scaled(factor));
+        shapes.push(self.clear_button().scaled(factor));
+        shapes.push(switch.track.scaled(factor));
+        shapes.push(switch.thumb.scaled(factor));
+
+        let title = self.title();
+        let clear = self.clear_button().bounds;
+        let dnd = self.dnd_label();
+        let viewport = self.viewport();
+        let mut text = Vec::with_capacity(4 + rows.len() * 3);
+        text.push(label(
+            TITLE_LABEL,
+            (title.x, title.y + TITLE_BASELINE),
+            TITLE_SIZE,
+            TEXT_PRIMARY,
+            title.width,
+            TextAlignment::Start,
+            factor,
+        ));
+        text.push(label(
+            CLEAR_LABEL,
+            (clear.x, clear.y + LABEL_BASELINE),
+            LABEL_SIZE,
+            TEXT_PRIMARY,
+            clear.width,
+            TextAlignment::Center,
+            factor,
+        ));
+        text.push(label(
+            DND_LABEL,
+            (dnd.x, dnd.y + LABEL_BASELINE),
+            LABEL_SIZE,
+            TEXT_MUTED,
+            dnd.width,
+            TextAlignment::Start,
+            factor,
+        ));
+        if rows.is_empty() {
+            text.push(label(
+                EMPTY_LABEL,
+                (viewport.x, viewport.y + EMPTY_BASELINE),
+                LABEL_SIZE,
+                TEXT_MUTED,
+                viewport.width,
+                TextAlignment::Center,
+                factor,
+            ));
+        }
+
+        for row in &rows {
+            let record = &history[row.index];
+            let bounds = row.card.bounds;
+            shapes.push(row.card.scaled(factor));
+            shapes.push(row.accent.scaled(factor));
+            shapes.push(
+                RoundedRect::new(
+                    row.dismiss,
+                    CornerRadii::all(row.dismiss.width * 0.5),
+                    CLEAR_BACKGROUND,
+                )
+                .scaled(factor),
+            );
+            text.push(label(
+                record.summary.as_str(),
+                (bounds.x + ROW_TEXT_INSET, bounds.y + SUMMARY_BASELINE),
+                SUMMARY_SIZE,
+                TEXT_PRIMARY,
+                bounds.width - ROW_TEXT_INSET * 2.0 - row.dismiss.width,
+                TextAlignment::Start,
+                factor,
+            ));
+            text.push(label(
+                record.body.as_str(),
+                (bounds.x + ROW_TEXT_INSET, bounds.y + BODY_BASELINE),
+                LABEL_SIZE,
+                TEXT_MUTED,
+                bounds.width - ROW_TEXT_INSET * 2.0,
+                TextAlignment::Start,
+                factor,
+            ));
+            text.push(label(
+                DISMISS_LABEL,
+                (row.dismiss.x, row.dismiss.y + DISMISS_BASELINE),
+                LABEL_SIZE,
+                TEXT_MUTED,
+                row.dismiss.width,
+                TextAlignment::Center,
+                factor,
+            ));
+        }
+
+        CenterScene { shapes, text }
+    }
+
     /// Resolves a pointer press. A card body without a dismiss target is intentionally inert.
     pub(crate) fn hit(
         self,
@@ -240,6 +374,28 @@ impl CenterLayout {
     }
 
     const DND_ROW_TOP: f32 = OUTER_PADDING + HEADER_HEIGHT + SECTION_GAP;
+}
+
+/// One scaled single-line label positioned by its logical baseline.
+fn label(
+    content: &str,
+    baseline: (f32, f32),
+    size: f32,
+    color: Color,
+    maximum_width: f32,
+    alignment: TextAlignment,
+    factor: f32,
+) -> Text<'_> {
+    Text {
+        content,
+        baseline: (baseline.0 * factor, baseline.1 * factor),
+        style: TextStyle::new(FontStack::UI, size * factor, color),
+        constraint: Some(TextConstraint {
+            maximum_width: (maximum_width * factor).max(0.0),
+            alignment,
+            overflow: TextOverflow::EndEllipsis,
+        }),
+    }
 }
 
 const fn accent_color(urgency: Urgency) -> Color {
@@ -387,6 +543,75 @@ mod tests {
             layout.hit(clear.x + 1.0, clear.y + 1.0, &[], 0),
             Some(CenterIntent::ClearHistory)
         );
+    }
+
+    fn contents<'a>(scene: &CenterScene<'a>) -> Vec<&'a str> {
+        scene.text.iter().map(|text| text.content).collect()
+    }
+
+    #[test]
+    fn an_empty_center_draws_its_header_and_an_empty_state_instead_of_rows() {
+        let scene = CenterLayout::new().scene(&[], false, 0, 1.0);
+
+        assert_eq!(
+            contents(&scene),
+            vec![TITLE_LABEL, CLEAR_LABEL, DND_LABEL, EMPTY_LABEL]
+        );
+        assert_eq!(scene.shapes.len(), 4);
+    }
+
+    #[test]
+    fn each_row_contributes_its_own_shapes_and_record_text() {
+        let history = history(2);
+
+        let scene = CenterLayout::new().scene(&history, false, 0, 1.0);
+
+        assert_eq!(
+            contents(&scene),
+            vec![
+                TITLE_LABEL,
+                CLEAR_LABEL,
+                DND_LABEL,
+                "summary 2",
+                "body 2",
+                DISMISS_LABEL,
+                "summary 1",
+                "body 1",
+                DISMISS_LABEL,
+            ]
+        );
+        assert_eq!(scene.shapes.len(), 4 + 2 * 3);
+        assert!(!contents(&scene).contains(&EMPTY_LABEL));
+    }
+
+    #[test]
+    fn the_scene_shows_only_the_scrolled_window_of_a_long_history() {
+        let history = history(40);
+        let layout = CenterLayout::new();
+
+        let scene = layout.scene(&history, false, 10, 1.0);
+
+        assert_eq!(scene.shapes.len(), 4 + layout.visible_row_capacity() * 3);
+        assert!(contents(&scene).contains(&"summary 30"));
+        assert!(!contents(&scene).contains(&"summary 40"));
+    }
+
+    #[test]
+    fn the_dnd_switch_reflects_state_and_the_scene_follows_the_scale_factor() {
+        let layout = CenterLayout::new();
+
+        let off = layout.scene(&[], false, 0, 1.0);
+        let on = layout.scene(&[], true, 0, 1.0);
+        let scaled = layout.scene(&[], false, 0, 2.0);
+
+        assert_ne!(off.shapes[2].fill, on.shapes[2].fill);
+        assert_ne!(off.shapes[3].bounds.x, on.shapes[3].bounds.x);
+        assert_eq!(
+            scaled.shapes[0].bounds.width,
+            off.shapes[0].bounds.width * 2.0
+        );
+        assert_eq!(scaled.text[0].baseline.1, off.text[0].baseline.1 * 2.0);
+        assert_eq!(scaled.text[0].style.size, off.text[0].style.size * 2.0);
     }
 
     #[test]
