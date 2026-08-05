@@ -73,6 +73,10 @@ pub(crate) struct NotificationRequest {
     pub(crate) actions: Vec<NotificationAction>,
     pub(crate) urgency: Urgency,
     pub(crate) timeout: Timeout,
+    /// The sender keeps this record alive across its own action invocations.
+    pub(crate) resident: bool,
+    /// The sender considers this record not worth retaining.
+    pub(crate) transient: bool,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -82,6 +86,7 @@ pub(crate) struct NotificationRecord {
     pub(crate) body: String,
     pub(crate) actions: Vec<NotificationAction>,
     pub(crate) urgency: Urgency,
+    pub(crate) resident: bool,
     pub(crate) received_at: Duration,
     pub(crate) timeout: Option<Duration>,
     pub(crate) deadline: Option<Duration>,

@@ -124,10 +124,11 @@ impl NotificationState {
         }) {
             let replaced = self.records.remove(index).lifecycle;
             let id = replaced.id;
+            let transient = request.transient;
             let record = self.record_for(id, request, now);
             let lifecycle = record.lifecycle;
             let urgency = record.urgency;
-            self.history.record(&record);
+            self.retain(&record, transient);
             self.records.push(record);
             if self.toast_eligible(urgency) {
                 self.toasts.replace(replaced, lifecycle, &self.records, now);
@@ -154,10 +155,11 @@ impl NotificationState {
         }
 
         let id = self.allocate_id();
+        let transient = request.transient;
         let record = self.record_for(id, request, now);
         let lifecycle = record.lifecycle;
         let urgency = record.urgency;
-        self.history.record(&record);
+        self.retain(&record, transient);
         self.records.push(record);
         if self.toast_eligible(urgency) {
             self.toasts.admit(lifecycle, &self.records, now);
@@ -202,15 +204,24 @@ impl NotificationState {
         }) else {
             return ReducerOutcome::default();
         };
+        let invoked = NotificationEffect::ActionInvoked {
+            lifecycle,
+            key: key.to_owned(),
+        };
+        // A resident record survives its own actions, so a transport control cannot dismiss the
+        // notification that carries the rest of the controls.
+        if self.records[index].resident {
+            return ReducerOutcome {
+                accepted: None,
+                effects: vec![invoked],
+            };
+        }
         self.records.remove(index);
         self.toasts.remove(lifecycle, &self.records, now);
         ReducerOutcome {
             accepted: None,
             effects: vec![
-                NotificationEffect::ActionInvoked {
-                    lifecycle,
-                    key: key.to_owned(),
-                },
+                invoked,
                 NotificationEffect::Close {
                     lifecycle,
                     reason: CloseReason::Dismissed,
@@ -302,6 +313,16 @@ impl NotificationState {
             .min()
     }
 
+    /// A transient record is presented but never retained. Replacing a retained record with a
+    /// transient one also drops the stale entry, so history never holds a transient record.
+    fn retain(&mut self, record: &NotificationRecord, transient: bool) {
+        if transient {
+            self.history.dismiss(record.lifecycle.id);
+        } else {
+            self.history.record(record);
+        }
+    }
+
     fn record_for(
         &mut self,
         id: NotificationId,
@@ -318,6 +339,7 @@ impl NotificationState {
             body: request.body,
             actions: request.actions,
             urgency: request.urgency,
+            resident: request.resident,
             received_at: now,
             timeout,
             deadline: timeout.map(|timeout| now.saturating_add(timeout)),
@@ -402,6 +424,8 @@ mod tests {
             actions: Vec::new(),
             urgency,
             timeout,
+            resident: false,
+            transient: false,
         }
     }
 
@@ -601,6 +625,78 @@ mod tests {
                 },
             ]
         );
+    }
+
+    #[test]
+    fn a_resident_record_survives_its_own_actions() {
+        let mut state = NotificationState::default();
+        let mut request = with_actions(&["play", "next"]);
+        request.resident = true;
+        let lifecycle = accepted(state.receive(request, Duration::ZERO));
+
+        let first = state.invoke_action(lifecycle, "play", Duration::ZERO);
+
+        // The signal is emitted, but no close: the remaining controls stay on screen.
+        assert_eq!(
+            first.effects,
+            vec![NotificationEffect::ActionInvoked {
+                lifecycle,
+                key: "play".into(),
+            }]
+        );
+        assert_eq!(state.records().len(), 1);
+        assert!(state.visible_toasts().contains(&lifecycle));
+
+        // A transport control can be pressed repeatedly.
+        assert_eq!(
+            state
+                .invoke_action(lifecycle, "next", Duration::ZERO)
+                .effects,
+            vec![NotificationEffect::ActionInvoked {
+                lifecycle,
+                key: "next".into(),
+            }]
+        );
+        // Residency changes nothing about explicit closing or expiry.
+        assert_eq!(
+            state
+                .close(lifecycle, CloseReason::Requested, Duration::ZERO)
+                .effects
+                .len(),
+            1
+        );
+    }
+
+    #[test]
+    fn a_transient_record_is_presented_but_never_retained() {
+        let mut state = NotificationState::default();
+        let mut request = request(Urgency::Normal, Timeout::SenderDefault);
+        request.transient = true;
+
+        let lifecycle = accepted(state.receive(request, Duration::ZERO));
+
+        assert!(state.history().is_empty());
+        assert_eq!(state.records().len(), 1);
+        assert!(state.visible_toasts().contains(&lifecycle));
+    }
+
+    #[test]
+    fn a_transient_replacement_drops_the_entry_it_replaces() {
+        let mut state = NotificationState::default();
+        let retained = accepted(state.receive(
+            request(Urgency::Normal, Timeout::SenderDefault),
+            Duration::ZERO,
+        ));
+        assert_eq!(state.history().len(), 1);
+
+        let mut replacement = request(Urgency::Normal, Timeout::SenderDefault);
+        replacement.replaces_id = Some(retained.id);
+        replacement.transient = true;
+        let _ = state.receive(replacement, Duration::ZERO);
+
+        // History never holds a transient record, not even a stale one it replaced.
+        assert!(state.history().is_empty());
+        assert_eq!(state.records().len(), 1);
     }
 
     #[test]

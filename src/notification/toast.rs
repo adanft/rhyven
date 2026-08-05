@@ -159,6 +159,7 @@ mod tests {
             body: String::new(),
             actions: Vec::new(),
             urgency,
+            resident: false,
             received_at: Duration::ZERO,
             timeout: deadline,
             deadline,

@@ -1783,6 +1783,8 @@ mod tests {
                 actions: Vec::new(),
                 urgency: Urgency::Normal,
                 timeout: Timeout::SenderDefault,
+                resident: false,
+                transient: false,
             },
             Duration::ZERO,
         );
@@ -2055,6 +2057,8 @@ mod tests {
                     actions: Vec::new(),
                     urgency: Urgency::Normal,
                     timeout: Timeout::SenderDefault,
+                    resident: false,
+                    transient: false,
                 },
                 Duration::ZERO,
             )
@@ -2135,6 +2139,8 @@ mod tests {
                     }],
                     urgency: Urgency::Normal,
                     timeout: Timeout::SenderDefault,
+                    resident: false,
+                    transient: false,
                 },
                 Duration::ZERO,
             )

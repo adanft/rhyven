@@ -85,6 +85,7 @@ unsafe extern "C" {
     fn g_variant_get_string(value: *mut c_void, length: *mut usize) -> *const c_char;
     fn g_variant_get_size(value: *mut c_void) -> usize;
     fn g_variant_get_byte(value: *mut c_void) -> u8;
+    fn g_variant_get_boolean(value: *mut c_void) -> c_int;
     fn g_variant_lookup_value(
         dictionary: *mut c_void,
         key: *const c_char,
@@ -616,10 +617,17 @@ fn parse_notify(parameters: *mut c_void) -> Result<NotificationRequest, ()> {
         .flatten();
     let timeout = valid.then(|| unsafe { g_variant_get_int32(timeout_value) });
     // SAFETY: `hints` is a live a{sv} dictionary for the rest of this scope.
-    let urgency = if valid {
-        unsafe { parse_urgency(hints) }
+    // SAFETY: `hints` is a live a{sv} dictionary for the rest of this scope.
+    let (urgency, resident, transient) = if valid {
+        unsafe {
+            (
+                parse_urgency(hints),
+                parse_flag(hints, c"resident"),
+                parse_flag(hints, c"transient"),
+            )
+        }
     } else {
-        Urgency::Normal
+        (Urgency::Normal, false, false)
     };
     let parsed_actions = if valid {
         parse_actions(actions)
@@ -642,6 +650,8 @@ fn parse_notify(parameters: *mut c_void) -> Result<NotificationRequest, ()> {
         actions: parsed_actions,
         urgency,
         timeout: timeout_from_wire(timeout),
+        resident,
+        transient,
     })
 }
 
@@ -671,30 +681,48 @@ fn parse_actions(actions: *mut c_void) -> Vec<NotificationAction> {
     parsed
 }
 
-/// Reads the only hint the enabled features need. Every other hint stays ignored, and an
-/// absent, mistyped, or unknown urgency falls back to normal rather than guessing.
+/// Reads one allowlisted hint. Every other hint stays ignored, and an absent or mistyped value
+/// yields `None` so callers fall back to a documented default rather than guessing.
 ///
 /// # Safety
 /// `hints` must be a live `a{sv}` dictionary.
-unsafe fn parse_urgency(hints: *mut c_void) -> Urgency {
+unsafe fn hint<T>(
+    hints: *mut c_void,
+    key: &CStr,
+    expected: &CStr,
+    read: unsafe fn(*mut c_void) -> T,
+) -> Option<T> {
     // SAFETY: the caller guarantees a live dictionary; lookup returns an owned value or null.
-    let value = unsafe { g_variant_lookup_value(hints, c"urgency".as_ptr(), ptr::null()) };
+    let value = unsafe { g_variant_lookup_value(hints, key.as_ptr(), ptr::null()) };
     if value.is_null() {
-        return Urgency::Normal;
+        return None;
     }
-    let urgency = if type_is(value, c"y") {
-        // SAFETY: the value was just confirmed to be a byte.
-        match unsafe { g_variant_get_byte(value) } {
-            0 => Urgency::Low,
-            2 => Urgency::Critical,
-            _ => Urgency::Normal,
-        }
-    } else {
-        Urgency::Normal
-    };
+    // SAFETY: the reader runs only after the value matched its expected type.
+    let parsed = type_is(value, expected).then(|| unsafe { read(value) });
     // SAFETY: g_variant_lookup_value returned an owned reference.
     unsafe { g_variant_unref(value) };
-    urgency
+    parsed
+}
+
+/// # Safety
+/// `hints` must be a live `a{sv}` dictionary.
+unsafe fn parse_urgency(hints: *mut c_void) -> Urgency {
+    // SAFETY: the caller guarantees a live dictionary, and the reader only runs after the
+    // value has been confirmed to be a byte.
+    let level = unsafe { hint(hints, c"urgency", c"y", |value| g_variant_get_byte(value)) };
+    match level {
+        Some(0) => Urgency::Low,
+        Some(2) => Urgency::Critical,
+        _ => Urgency::Normal,
+    }
+}
+
+/// # Safety
+/// `hints` must be a live `a{sv}` dictionary.
+unsafe fn parse_flag(hints: *mut c_void, key: &CStr) -> bool {
+    // SAFETY: the caller guarantees a live dictionary, and the reader only runs after the
+    // value has been confirmed to be a boolean.
+    unsafe { hint(hints, key, c"b", |value| g_variant_get_boolean(value) != 0) }.unwrap_or(false)
 }
 
 fn timeout_from_wire(timeout: i32) -> Timeout {
@@ -871,6 +899,33 @@ mod tests {
             keys[MAX_ACTION_PAIRS - 1],
             format!("key{}", MAX_ACTION_PAIRS - 1)
         );
+    }
+
+    fn with_hints(hints: &str) -> NotificationRequest {
+        let expression =
+            format!("('app', uint32 0, 'icon', 'summary', 'body', @as [], {hints}, int32 -1)");
+        parsed(&CString::new(expression).expect("hint literal has no NUL"))
+            .expect("valid Notify parameters should parse")
+    }
+
+    #[test]
+    fn the_resident_and_transient_hints_reach_the_reducer() {
+        let plain = with_hints("@a{sv} {}");
+        assert!(!plain.resident);
+        assert!(!plain.transient);
+
+        let resident = with_hints("{'resident': <true>}");
+        assert!(resident.resident);
+        assert!(!resident.transient);
+
+        let both = with_hints("{'resident': <true>, 'transient': <true>}");
+        assert!(both.resident);
+        assert!(both.transient);
+
+        assert!(!with_hints("{'transient': <false>}").transient);
+        // A mistyped flag is a guess waiting to happen, so it stays false.
+        assert!(!with_hints("{'resident': <uint32 1>}").resident);
+        assert!(!with_hints("{'transient': <'yes'>}").transient);
     }
 
     #[test]
