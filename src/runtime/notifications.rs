@@ -157,6 +157,11 @@ struct ToastRuntime {
     layer_shell: *mut zwlr_layer_shell_v1,
     layer_shell_version: u32,
     layer_shell_global: Option<u32>,
+    /// Present only on compositors that implement it. Without it the indicator keeps toggling,
+    /// which is usable but not the intended gesture.
+    focus_grab_manager: *mut hyprland_focus_grab_manager_v1,
+    focus_grab: *mut hyprland_focus_grab_v1,
+    focus_grab_listener: FocusGrabListener,
     outputs: Vec<NamedOutput>,
     toast: LayerSurface,
     center: LayerSurface,
@@ -229,6 +234,11 @@ impl ToastRuntime {
             layer_shell: ptr::null_mut(),
             layer_shell_version: 0,
             layer_shell_global: None,
+            focus_grab_manager: ptr::null_mut(),
+            focus_grab: ptr::null_mut(),
+            focus_grab_listener: FocusGrabListener {
+                cleared: focus_grab_cleared,
+            },
             outputs: Vec::new(),
             toast: LayerSurface::default(),
             center: LayerSurface::default(),
@@ -1274,6 +1284,44 @@ impl ToastRuntime {
             surface_set_buffer_scale(self.center.surface, self.center.scale.buffer_scale());
             surface_commit(self.center.surface);
         }
+        self.grab_focus_for_center();
+    }
+
+    /// Limits input focus to the center while it is open, so a press anywhere else dismisses it
+    /// instead of reaching whatever is underneath. The indicator then only ever opens: while the
+    /// center is up, its own press is consumed as an outside click.
+    fn grab_focus_for_center(&mut self) {
+        if self.focus_grab_manager.is_null()
+            || !self.focus_grab.is_null()
+            || self.center.surface.is_null()
+        {
+            return;
+        }
+        // SAFETY: the manager and the center surface are live proxies owned by this runtime.
+        unsafe {
+            self.focus_grab = focus_grab_create(self.focus_grab_manager);
+            if self.focus_grab.is_null() {
+                return;
+            }
+            let data = (self as *mut Self).cast();
+            let listener = &self.focus_grab_listener;
+            if add_listener(self.focus_grab.cast(), listener, data).is_err() {
+                focus_grab_destroy(self.focus_grab);
+                self.focus_grab = ptr::null_mut();
+                return;
+            }
+            focus_grab_add_surface(self.focus_grab, self.center.surface);
+            focus_grab_commit(self.focus_grab);
+        }
+    }
+
+    fn release_focus_grab(&mut self) {
+        let grab = std::mem::replace(&mut self.focus_grab, ptr::null_mut());
+        if self.uses_synthetic_proxies() {
+            return;
+        }
+        // SAFETY: the runtime owns this grab.
+        unsafe { focus_grab_destroy(grab) };
     }
 
     fn output_proxy(&self, global: u32) -> *mut wl_output {
@@ -1507,6 +1555,7 @@ impl ToastRuntime {
         unsafe { self.toast.destroy(synthetic) };
     }
     fn destroy_center(&mut self) {
+        self.release_focus_grab();
         let synthetic = self.uses_synthetic_proxies();
         if self.pointer_focus == PointerFocus::Center {
             self.pointer_focus = PointerFocus::None;
@@ -1858,6 +1907,16 @@ unsafe extern "C" fn registry_global(
                 .cast();
                 app.layer_shell_global = Some(global);
             }
+            "hyprland_focus_grab_manager_v1" if app.focus_grab_manager.is_null() => {
+                app.focus_grab_manager = registry_bind(
+                    registry,
+                    global,
+                    c"hyprland_focus_grab_manager_v1".as_ptr(),
+                    1,
+                    &raw const HYPRLAND_FOCUS_GRAB_MANAGER_V1_INTERFACE,
+                )
+                .cast();
+            }
             "wl_seat" if app.seat.is_null() => {
                 let bound = version.min(5);
                 app.seat = registry_bind(
@@ -2156,6 +2215,16 @@ unsafe extern "C" fn pointer_axis_discrete(
         // A discrete step supersedes the accumulated continuous value for this frame.
         app.pending_axis = 0;
         app.scroll_center(discrete);
+    }
+}
+/// The compositor reports that a press landed outside every whitelisted surface. That gesture
+/// means dismiss, and it is the only way the center closes by pointer.
+unsafe extern "C" fn focus_grab_cleared(data: *mut c_void, _: *mut hyprland_focus_grab_v1) {
+    if let Some(app) = unsafe { app(data) }
+        && app.state.center_open()
+    {
+        app.close_center_presentation();
+        app.try_render();
     }
 }
 unsafe extern "C" fn keyboard_keymap(
@@ -2852,6 +2921,34 @@ mod tests {
         assert!(!runtime.keyboard_on_center);
         assert_eq!(runtime.pending_axis, 0);
         assert_center_torn_down(&runtime);
+    }
+
+    #[test]
+    fn closing_the_center_always_releases_its_focus_grab() {
+        let mut runtime = runtime_with_notification();
+        arm_center_surface(&mut runtime);
+        runtime.focus_grab = (&raw mut CENTER_LAYER_PLACEHOLDER).cast();
+
+        runtime.destroy_center();
+
+        // A grab that outlived its surface would keep swallowing every click on the desktop.
+        assert!(runtime.focus_grab.is_null());
+        assert_center_torn_down(&runtime);
+    }
+
+    #[test]
+    fn without_the_protocol_the_center_still_opens_and_closes() {
+        let mut runtime = runtime_with_notification();
+        assert!(runtime.focus_grab_manager.is_null());
+
+        runtime.toggle_center();
+        assert!(runtime.state.center_open());
+        // No manager means no grab, and the indicator keeps toggling rather than becoming inert.
+        assert!(runtime.focus_grab.is_null());
+
+        runtime.toggle_center();
+        assert!(!runtime.state.center_open());
+        assert_notification_runtime_remains_alive(&mut runtime);
     }
 
     #[test]

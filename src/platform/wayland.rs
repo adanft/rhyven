@@ -90,6 +90,14 @@ pub struct wp_cursor_shape_device_v1 {
     _private: [u8; 0],
 }
 #[repr(C)]
+pub struct hyprland_focus_grab_manager_v1 {
+    _private: [u8; 0],
+}
+#[repr(C)]
+pub struct hyprland_focus_grab_v1 {
+    _private: [u8; 0],
+}
+#[repr(C)]
 pub struct zwlr_layer_shell_v1 {
     _private: [u8; 0],
 }
@@ -212,6 +220,87 @@ pub static ZWLR_LAYER_SURFACE_V1_INTERFACE: wl_interface = wl_interface {
     event_count: 2,
     events: LAYER_SURFACE_EVENTS.as_ptr(),
 };
+static FOCUS_GRAB_MANAGER_METHODS: [wl_message; 2] = [
+    message(b"create_grab\0", b"n\0"),
+    message(b"destroy\0", b"\0"),
+];
+static FOCUS_GRAB_METHODS: [wl_message; 4] = [
+    message(b"add_surface\0", b"o\0"),
+    message(b"remove_surface\0", b"o\0"),
+    message(b"commit\0", b"\0"),
+    message(b"destroy\0", b"\0"),
+];
+static FOCUS_GRAB_EVENTS: [wl_message; 1] = [message(b"cleared\0", b"\0")];
+pub static HYPRLAND_FOCUS_GRAB_MANAGER_V1_INTERFACE: wl_interface = wl_interface {
+    name: c"hyprland_focus_grab_manager_v1".as_ptr(),
+    version: 1,
+    method_count: 2,
+    methods: FOCUS_GRAB_MANAGER_METHODS.as_ptr(),
+    event_count: 0,
+    events: ptr::null(),
+};
+pub static HYPRLAND_FOCUS_GRAB_V1_INTERFACE: wl_interface = wl_interface {
+    name: c"hyprland_focus_grab_v1".as_ptr(),
+    version: 1,
+    method_count: 4,
+    methods: FOCUS_GRAB_METHODS.as_ptr(),
+    event_count: 1,
+    events: FOCUS_GRAB_EVENTS.as_ptr(),
+};
+
+/// Restricts input focus to a whitelist of surfaces. Clicks inside them behave normally; a click
+/// anywhere else is consumed and the grab reports `cleared`.
+///
+/// # Safety
+/// `manager` must be a live focus-grab manager owned by this client.
+pub unsafe fn focus_grab_create(
+    manager: *mut hyprland_focus_grab_manager_v1,
+) -> *mut hyprland_focus_grab_v1 {
+    unsafe {
+        marshal(
+            manager.cast(),
+            0,
+            &raw const HYPRLAND_FOCUS_GRAB_V1_INTERFACE,
+            1,
+            &mut [wl_argument { o: ptr::null_mut() }],
+        )
+        .cast()
+    }
+}
+/// # Safety
+/// Both proxies must be live and owned by this client.
+pub unsafe fn focus_grab_add_surface(grab: *mut hyprland_focus_grab_v1, surface: *mut wl_surface) {
+    unsafe {
+        marshal(
+            grab.cast(),
+            0,
+            ptr::null(),
+            1,
+            &mut [wl_argument { o: surface.cast() }],
+        );
+    }
+}
+/// The whitelist only takes effect once committed.
+///
+/// # Safety
+/// `grab` must be a live focus grab owned by this client.
+pub unsafe fn focus_grab_commit(grab: *mut hyprland_focus_grab_v1) {
+    unsafe { marshal(grab.cast(), 2, ptr::null(), 1, &mut []) };
+}
+/// # Safety
+/// `grab` must be null or a live focus grab owned by this client.
+pub unsafe fn focus_grab_destroy(grab: *mut hyprland_focus_grab_v1) {
+    if !grab.is_null() {
+        // SAFETY: opcode 3 is `destroy` in the focus-grab interface.
+        unsafe { marshal_destroy(grab.cast(), 3, 1) };
+    }
+}
+
+#[repr(C)]
+pub struct FocusGrabListener {
+    pub cleared: unsafe extern "C" fn(*mut c_void, *mut hyprland_focus_grab_v1),
+}
+
 static WP_VIEWPORTER_METHODS: [wl_message; 2] = [
     message(b"destroy\0", b"\0"),
     message(b"get_viewport\0", b"no\0"),
