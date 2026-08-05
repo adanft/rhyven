@@ -3,10 +3,13 @@
 //! This adapter deliberately does not share the overlay control socket: it owns its
 //! descriptor-relative runtime directory policy and only accepts one fixed request.
 
+use crate::platform::secure_dir::{
+    O_CREAT, O_DIRECTORY, O_RDONLY, O_RDWR, effective_uid, literal_name, open_child,
+    open_or_create_directory, open_root, validate_directory_fd,
+};
 use crate::platform::timer::{POLLERR, POLLHUP, POLLIN, POLLNVAL, POLLOUT, PollFd, poll};
-use std::env;
-use std::ffi::{CString, c_char, c_int, c_long, c_uint, c_void};
-use std::fs::{self, File, Metadata};
+use std::ffi::{c_char, c_int, c_uint, c_void};
+use std::fs::{self, Metadata};
 use std::io;
 use std::os::fd::{AsRawFd, FromRawFd, OwnedFd, RawFd};
 use std::os::unix::fs::{FileTypeExt, MetadataExt};
@@ -23,16 +26,6 @@ const EINPROGRESS: c_int = 115;
 const F_SETLK: c_int = 6;
 const F_WRLCK: i16 = 1;
 const SEEK_SET: i16 = 0;
-const AT_FDCWD: c_int = -100;
-const O_RDONLY: u64 = 0;
-const O_RDWR: u64 = 2;
-const O_CREAT: u64 = 0o100;
-const O_CLOEXEC: u64 = 0o2000000;
-const O_DIRECTORY: u64 = 0o200000;
-const RESOLVE_NO_MAGICLINKS: u64 = 0x02;
-const RESOLVE_NO_SYMLINKS: u64 = 0x04;
-const RESOLVE_BENEATH: u64 = 0x08;
-const SYS_OPENAT2: c_long = 437;
 const MAX_PEERS: usize = 8;
 const MAX_ACCEPTS_PER_TURN: usize = 4;
 const MAX_PACKET: usize = 32;
@@ -45,13 +38,6 @@ const OPEN_CENTER_V1: &[u8] = b"OPEN_CENTER_V1";
 const OK: &[u8] = b"OK";
 const UNAVAILABLE: &[u8] = b"UNAVAILABLE";
 const INVALID: &[u8] = b"INVALID";
-
-#[repr(C)]
-struct OpenHow {
-    flags: u64,
-    mode: u64,
-    resolve: u64,
-}
 
 #[repr(C)]
 struct SockAddrUn {
@@ -76,8 +62,6 @@ struct Flock {
 }
 
 unsafe extern "C" {
-    fn syscall(number: c_long, ...) -> c_long;
-    fn mkdirat(dirfd: c_int, pathname: *const c_char, mode: c_uint) -> c_int;
     fn unlinkat(dirfd: c_int, pathname: *const c_char, flags: c_int) -> c_int;
     fn socket(domain: c_int, type_: c_int, protocol: c_int) -> c_int;
     fn bind(fd: c_int, addr: *const c_void, len: u32) -> c_int;
@@ -94,7 +78,6 @@ unsafe extern "C" {
         len: *mut u32,
     ) -> c_int;
     fn fcntl(fd: c_int, command: c_int, ...) -> c_int;
-    fn geteuid() -> u32;
 }
 
 pub(crate) struct Server {
@@ -262,38 +245,13 @@ struct RuntimeDirectory {
 
 impl RuntimeDirectory {
     fn open_for_server() -> Result<Self, String> {
-        let root = open_runtime_root()?;
-        let directory = match open_child(
-            root.as_raw_fd(),
-            APPLICATION_DIRECTORY,
-            O_RDONLY | O_DIRECTORY,
-            0,
-        ) {
-            Ok(fd) => fd,
-            Err(error) if error.kind() == io::ErrorKind::NotFound => {
-                create_directory(root.as_raw_fd(), APPLICATION_DIRECTORY)?;
-                open_child(
-                    root.as_raw_fd(),
-                    APPLICATION_DIRECTORY,
-                    O_RDONLY | O_DIRECTORY,
-                    0,
-                )
-                .map_err(|error| {
-                    format!("unable to open notification runtime directory: {error}")
-                })?
-            }
-            Err(error) => {
-                return Err(format!(
-                    "unable to open notification runtime directory: {error}"
-                ));
-            }
-        };
-        validate_directory_fd(&directory, effective_uid())?;
+        let root = open_root("XDG_RUNTIME_DIR")?;
+        let directory = open_or_create_directory(root.as_raw_fd(), APPLICATION_DIRECTORY)?;
         Ok(Self { root, directory })
     }
 
     fn open_for_client() -> Result<Self, String> {
-        let root = open_runtime_root()?;
+        let root = open_root("XDG_RUNTIME_DIR")?;
         let directory = open_child(
             root.as_raw_fd(),
             APPLICATION_DIRECTORY,
@@ -306,101 +264,8 @@ impl RuntimeDirectory {
     }
 }
 
-fn open_runtime_root() -> Result<OwnedFd, String> {
-    let value =
-        env::var_os("XDG_RUNTIME_DIR").ok_or("XDG_RUNTIME_DIR is required for notifications")?;
-    let path = value
-        .into_string()
-        .map_err(|_| "XDG_RUNTIME_DIR is not valid UTF-8")?;
-    if !runtime_path_is_absolute(&path) {
-        return Err("XDG_RUNTIME_DIR must be an absolute path".into());
-    }
-    let path = CString::new(path).map_err(|_| "XDG_RUNTIME_DIR contains a NUL byte")?;
-    let fd = openat2(
-        AT_FDCWD,
-        &path,
-        O_RDONLY | O_DIRECTORY | O_CLOEXEC,
-        0,
-        RESOLVE_NO_MAGICLINKS | RESOLVE_NO_SYMLINKS,
-    )
-    .map_err(|error| format!("unable to open XDG_RUNTIME_DIR: {error}"))?;
-    validate_directory_fd(&fd, effective_uid())?;
-    Ok(fd)
-}
-
-fn open_child(dirfd: RawFd, name: &str, flags: u64, mode: u64) -> Result<OwnedFd, io::Error> {
-    let name = literal_name(name)?;
-    openat2(
-        dirfd,
-        &name,
-        flags | O_CLOEXEC,
-        mode,
-        RESOLVE_BENEATH | RESOLVE_NO_MAGICLINKS | RESOLVE_NO_SYMLINKS,
-    )
-}
-
-fn openat2(
-    dirfd: RawFd,
-    path: &CString,
-    flags: u64,
-    mode: u64,
-    resolve: u64,
-) -> Result<OwnedFd, io::Error> {
-    let how = OpenHow {
-        flags,
-        mode,
-        resolve,
-    };
-    let fd = unsafe {
-        // SAFETY: `path` and `how` remain valid through the syscall; openat2 returns an owned fd.
-        syscall(
-            SYS_OPENAT2,
-            dirfd,
-            path.as_ptr(),
-            &how,
-            std::mem::size_of::<OpenHow>(),
-        )
-    };
-    if fd < 0 {
-        return Err(io::Error::last_os_error());
-    }
-    // SAFETY: openat2 returned an exclusively owned descriptor.
-    Ok(unsafe { OwnedFd::from_raw_fd(fd as RawFd) })
-}
-
-fn validate_directory_fd(fd: &OwnedFd, uid: u32) -> Result<(), String> {
-    // SAFETY: temporary File ownership is returned intact with into_raw_fd before this function exits.
-    let file = unsafe { File::from_raw_fd(fd.as_raw_fd()) };
-    let metadata = file
-        .metadata()
-        .map_err(|error| format!("unable to inspect runtime directory: {error}"))?;
-    let _ = std::mem::ManuallyDrop::new(file);
-    is_safe_directory_metadata(&metadata, uid)
-        .then_some(())
-        .ok_or_else(|| "runtime directory must be effective-UID-owned and mode 0700".into())
-}
-
-fn is_safe_directory_metadata(metadata: &Metadata, uid: u32) -> bool {
-    metadata.is_dir() && metadata.uid() == uid && metadata.mode() & 0o077 == 0
-}
-
 fn is_safe_socket_metadata(metadata: &Metadata, uid: u32) -> bool {
     metadata.file_type().is_socket() && metadata.uid() == uid && metadata.mode() & 0o077 == 0
-}
-
-fn create_directory(dirfd: RawFd, name: &str) -> Result<(), String> {
-    let name = literal_name(name).map_err(|error| error.to_string())?;
-    let result = unsafe {
-        // SAFETY: dirfd is a retained trusted directory and name is a literal single component.
-        mkdirat(dirfd, name.as_ptr(), 0o700)
-    };
-    if result < 0 && io::Error::last_os_error().kind() != io::ErrorKind::AlreadyExists {
-        return Err(format!(
-            "unable to create notification runtime directory: {}",
-            io::Error::last_os_error()
-        ));
-    }
-    Ok(())
 }
 
 fn bind_listener(dirfd: RawFd) -> Result<OwnedFd, String> {
@@ -543,10 +408,6 @@ fn should_recover_stale_socket(
     lock_held && safe_socket && connection_refused
 }
 
-fn runtime_path_is_absolute(path: &str) -> bool {
-    path.starts_with('/')
-}
-
 fn receive_request(fd: RawFd) -> RequestResult {
     let mut packet = [0_u8; MAX_PACKET];
     let result = unsafe { recv(fd, packet.as_mut_ptr().cast(), packet.len(), 0) };
@@ -646,21 +507,6 @@ fn unlink_child(dirfd: RawFd, name: &str) -> Result<(), String> {
     Ok(())
 }
 
-fn literal_name(name: &str) -> Result<CString, io::Error> {
-    if name.is_empty() || name.contains(['/', '\0']) || matches!(name, "." | "..") {
-        return Err(io::Error::new(
-            io::ErrorKind::InvalidInput,
-            "invalid runtime child name",
-        ));
-    }
-    CString::new(name).map_err(|_| {
-        io::Error::new(
-            io::ErrorKind::InvalidInput,
-            "runtime child name contains NUL",
-        )
-    })
-}
-
 fn child_proc_path(dirfd: RawFd, name: &str) -> Result<String, String> {
     literal_name(name).map_err(|error| error.to_string())?;
     Ok(format!("/proc/self/fd/{dirfd}/{name}"))
@@ -681,10 +527,6 @@ fn socket_address(path: &str) -> Result<SockAddrUn, String> {
     Ok(address)
 }
 
-fn effective_uid() -> u32 {
-    unsafe { geteuid() }
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -699,38 +541,13 @@ mod tests {
     }
 
     #[test]
-    fn literal_names_reject_traversal_and_separators() {
-        assert!(literal_name("../socket").is_err());
-        assert!(literal_name("socket/name").is_err());
-        assert!(literal_name(".").is_err());
-    }
-
-    #[test]
-    fn malformed_runtime_paths_are_rejected_before_opening() {
-        assert!(!runtime_path_is_absolute("relative/runtime"));
-        assert!(!runtime_path_is_absolute(""));
-        assert!(runtime_path_is_absolute("/run/user/1000"));
-    }
-
-    #[test]
-    fn ownership_mode_and_type_helpers_reject_unsafe_objects() {
+    fn socket_type_and_mode_helpers_reject_unsafe_objects() {
         let root = std::env::temp_dir().join(format!("wayface-ipc-test-{}", std::process::id()));
         let _ = fs::remove_dir_all(&root);
         fs::create_dir(&root).expect("test directory should be created");
         fs::set_permissions(&root, fs::Permissions::from_mode(0o700))
             .expect("test directory mode should be set");
         let uid = effective_uid();
-        assert!(is_safe_directory_metadata(
-            &fs::metadata(&root).expect("directory metadata should exist"),
-            uid
-        ));
-        fs::set_permissions(&root, fs::Permissions::from_mode(0o755))
-            .expect("test directory mode should be changed");
-        assert!(!is_safe_directory_metadata(
-            &fs::metadata(&root).expect("directory metadata should exist"),
-            uid
-        ));
-
         let regular = root.join("regular");
         fs::write(&regular, b"not a socket").expect("regular test file should be created");
         assert!(!is_safe_socket_metadata(

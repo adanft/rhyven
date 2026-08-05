@@ -1,0 +1,244 @@
+//! Descriptor-relative directory containment shared by the notification IPC and store.
+//!
+//! Every resolution goes through `openat2` with `RESOLVE_BENEATH`, `RESOLVE_NO_SYMLINKS`, and
+//! `RESOLVE_NO_MAGICLINKS`, so a name can never escape its trusted root through a symlink,
+//! `..`, a bind mount, or a `/proc` magic link. Callers hold the root descriptor open for the
+//! lifetime of the resource, which also makes the checks immune to path-swap races: the
+//! validated object is the one every later syscall uses.
+
+use std::env;
+use std::ffi::{CString, c_char, c_int, c_long, c_uint};
+use std::fs::{File, Metadata};
+use std::io;
+use std::os::fd::{AsRawFd, FromRawFd, OwnedFd, RawFd};
+use std::os::unix::fs::MetadataExt;
+
+pub(crate) const AT_FDCWD: c_int = -100;
+pub(crate) const O_RDONLY: u64 = 0;
+pub(crate) const O_RDWR: u64 = 2;
+pub(crate) const O_CREAT: u64 = 0o100;
+pub(crate) const O_CLOEXEC: u64 = 0o2000000;
+pub(crate) const O_DIRECTORY: u64 = 0o200000;
+
+const RESOLVE_NO_MAGICLINKS: u64 = 0x02;
+const RESOLVE_NO_SYMLINKS: u64 = 0x04;
+const RESOLVE_BENEATH: u64 = 0x08;
+const SYS_OPENAT2: c_long = 437;
+
+#[repr(C)]
+struct OpenHow {
+    flags: u64,
+    mode: u64,
+    resolve: u64,
+}
+
+unsafe extern "C" {
+    fn syscall(number: c_long, ...) -> c_long;
+    fn mkdirat(dirfd: c_int, pathname: *const c_char, mode: c_uint) -> c_int;
+    fn geteuid() -> u32;
+}
+
+pub(crate) fn effective_uid() -> u32 {
+    // SAFETY: geteuid takes no arguments and cannot violate Rust memory safety.
+    unsafe { geteuid() }
+}
+
+pub(crate) fn path_is_absolute(path: &str) -> bool {
+    path.starts_with('/')
+}
+
+/// Rejects anything that is not a single literal component. `openat2` would already refuse to
+/// escape, but a rejected name fails with a clear reason instead of an opaque errno.
+pub(crate) fn literal_name(name: &str) -> Result<CString, io::Error> {
+    if name.is_empty() || name.contains(['/', '\0']) || matches!(name, "." | "..") {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidInput,
+            "invalid directory child name",
+        ));
+    }
+    CString::new(name)
+        .map_err(|_| io::Error::new(io::ErrorKind::InvalidInput, "child name contains NUL"))
+}
+
+/// Opens an absolute trusted root named by `variable`, refusing symlinked components.
+pub(crate) fn open_root(variable: &str) -> Result<OwnedFd, String> {
+    let value = env::var_os(variable).ok_or_else(|| format!("{variable} is required"))?;
+    let path = value
+        .into_string()
+        .map_err(|_| format!("{variable} is not valid UTF-8"))?;
+    if !path_is_absolute(&path) {
+        return Err(format!("{variable} must be an absolute path"));
+    }
+    let path = CString::new(path).map_err(|_| format!("{variable} contains a NUL byte"))?;
+    let fd = openat2(
+        AT_FDCWD,
+        &path,
+        O_RDONLY | O_DIRECTORY | O_CLOEXEC,
+        0,
+        RESOLVE_NO_MAGICLINKS | RESOLVE_NO_SYMLINKS,
+    )
+    .map_err(|error| format!("unable to open {variable}: {error}"))?;
+    validate_directory_fd(&fd, effective_uid()).map_err(|error| format!("{variable}: {error}"))?;
+    Ok(fd)
+}
+
+pub(crate) fn open_child(
+    dirfd: RawFd,
+    name: &str,
+    flags: u64,
+    mode: u64,
+) -> Result<OwnedFd, io::Error> {
+    let name = literal_name(name)?;
+    openat2(
+        dirfd,
+        &name,
+        flags | O_CLOEXEC,
+        mode,
+        RESOLVE_BENEATH | RESOLVE_NO_MAGICLINKS | RESOLVE_NO_SYMLINKS,
+    )
+}
+
+/// Opens a private child directory, creating it with mode `0700` when absent.
+pub(crate) fn open_or_create_directory(dirfd: RawFd, name: &str) -> Result<OwnedFd, String> {
+    let directory = match open_child(dirfd, name, O_RDONLY | O_DIRECTORY, 0) {
+        Ok(fd) => fd,
+        Err(error) if error.kind() == io::ErrorKind::NotFound => {
+            create_directory(dirfd, name)?;
+            open_child(dirfd, name, O_RDONLY | O_DIRECTORY, 0)
+                .map_err(|error| format!("unable to open the {name} directory: {error}"))?
+        }
+        Err(error) => return Err(format!("unable to open the {name} directory: {error}")),
+    };
+    validate_directory_fd(&directory, effective_uid())?;
+    Ok(directory)
+}
+
+pub(crate) fn create_directory(dirfd: RawFd, name: &str) -> Result<(), String> {
+    let name = literal_name(name).map_err(|error| error.to_string())?;
+    // SAFETY: dirfd is a retained trusted directory and name is a literal single component.
+    let result = unsafe { mkdirat(dirfd, name.as_ptr(), 0o700) };
+    if result < 0 && io::Error::last_os_error().kind() != io::ErrorKind::AlreadyExists {
+        return Err(format!(
+            "unable to create directory: {}",
+            io::Error::last_os_error()
+        ));
+    }
+    Ok(())
+}
+
+pub(crate) fn openat2(
+    dirfd: RawFd,
+    path: &CString,
+    flags: u64,
+    mode: u64,
+    resolve: u64,
+) -> Result<OwnedFd, io::Error> {
+    let how = OpenHow {
+        flags,
+        mode,
+        resolve,
+    };
+    let fd = unsafe {
+        // SAFETY: `path` and `how` remain valid through the syscall; openat2 returns an owned fd.
+        syscall(
+            SYS_OPENAT2,
+            dirfd,
+            path.as_ptr(),
+            &how,
+            std::mem::size_of::<OpenHow>(),
+        )
+    };
+    if fd < 0 {
+        return Err(io::Error::last_os_error());
+    }
+    // SAFETY: openat2 returned an exclusively owned descriptor.
+    Ok(unsafe { OwnedFd::from_raw_fd(fd as RawFd) })
+}
+
+/// Inspects an already-open descriptor, so the validated object is the one callers keep using.
+fn metadata_for(fd: &OwnedFd) -> Result<Metadata, io::Error> {
+    // SAFETY: the temporary File is leaked with ManuallyDrop, so `fd` keeps owning the descriptor.
+    let file = unsafe { File::from_raw_fd(fd.as_raw_fd()) };
+    let metadata = file.metadata();
+    let _ = std::mem::ManuallyDrop::new(file);
+    metadata
+}
+
+pub(crate) fn validate_directory_fd(fd: &OwnedFd, uid: u32) -> Result<(), String> {
+    let metadata =
+        metadata_for(fd).map_err(|error| format!("unable to inspect directory: {error}"))?;
+    is_safe_directory_metadata(&metadata, uid)
+        .then_some(())
+        .ok_or_else(|| "directory must be effective-UID-owned and mode 0700".into())
+}
+
+pub(crate) fn is_safe_directory_metadata(metadata: &Metadata, uid: u32) -> bool {
+    metadata.is_dir() && metadata.uid() == uid && metadata.mode() & 0o077 == 0
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::fs;
+    use std::os::unix::fs::PermissionsExt;
+
+    #[test]
+    fn directory_metadata_must_be_owned_and_private() {
+        let root = std::env::temp_dir().join(format!("wayface-secure-dir-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&root);
+        fs::create_dir(&root).expect("test directory should be created");
+        fs::set_permissions(&root, fs::Permissions::from_mode(0o700))
+            .expect("test directory mode should be set");
+        let uid = effective_uid();
+
+        assert!(is_safe_directory_metadata(
+            &fs::metadata(&root).expect("directory metadata should exist"),
+            uid
+        ));
+        assert!(!is_safe_directory_metadata(
+            &fs::metadata(&root).expect("directory metadata should exist"),
+            uid.wrapping_add(1)
+        ));
+
+        fs::set_permissions(&root, fs::Permissions::from_mode(0o755))
+            .expect("test directory mode should be changed");
+        assert!(!is_safe_directory_metadata(
+            &fs::metadata(&root).expect("directory metadata should exist"),
+            uid
+        ));
+
+        fs::set_permissions(&root, fs::Permissions::from_mode(0o700))
+            .expect("test directory mode should be restored");
+        let regular = root.join("regular");
+        fs::write(&regular, b"not a directory").expect("test file should be created");
+        assert!(!is_safe_directory_metadata(
+            &fs::metadata(&regular).expect("file metadata should exist"),
+            uid
+        ));
+
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn literal_names_reject_traversal_and_separators() {
+        assert!(literal_name("../socket").is_err());
+        assert!(literal_name("socket/name").is_err());
+        assert!(literal_name(".").is_err());
+        assert!(literal_name("..").is_err());
+        assert!(literal_name("").is_err());
+        assert!(literal_name("history.v1").is_ok());
+    }
+
+    #[test]
+    fn malformed_roots_are_rejected_before_opening() {
+        assert!(!path_is_absolute("relative/state"));
+        assert!(!path_is_absolute(""));
+        assert!(path_is_absolute("/run/user/1000"));
+    }
+
+    #[test]
+    fn a_missing_variable_reports_its_own_name() {
+        let error = open_root("WAYFACE_TEST_ABSENT_ROOT").expect_err("variable is unset");
+        assert!(error.contains("WAYFACE_TEST_ABSENT_ROOT"));
+    }
+}
