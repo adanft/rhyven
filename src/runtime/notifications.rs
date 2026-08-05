@@ -1,9 +1,12 @@
 //! Resident notification runtime: one bounded GLib/Wayland/timerfd poll loop.
 
 use crate::notification::center::{
-    CenterIntent, CenterLayout, PANEL_HEIGHT as CENTER_HEIGHT, PANEL_WIDTH as CENTER_WIDTH,
+    BODY_UNDERLINE_HEIGHT, BODY_UNDERLINE_OFFSET, CenterIntent, CenterLayout,
+    LABEL_SIZE as BODY_SIZE, PANEL_HEIGHT as CENTER_HEIGHT, PANEL_WIDTH as CENTER_WIDTH,
+    TEXT_MUTED,
 };
 use crate::notification::dbus::{DbusRequest, NotificationDbus};
+use crate::notification::markup::BodyLink;
 use crate::notification::model::{CloseReason, LifecycleToken};
 use crate::notification::state::{NotificationEffect, NotificationState};
 use crate::platform::notification_ipc::{
@@ -17,8 +20,8 @@ use crate::render::{RenderScene, Renderer};
 use crate::runtime::overlay::pacing::RenderPacing;
 use crate::runtime::surface_scale::SurfaceScale;
 use crate::shared::ui::{
-    Color, CornerRadii, FontStack, RoundedRect, Text, TextAlignment, TextConstraint, TextOverflow,
-    TextStyle,
+    Color, CornerRadii, FontStack, Rect, RoundedRect, Text, TextAlignment, TextConstraint,
+    TextCursorMap, TextOverflow, TextStyle,
 };
 use std::ffi::{CStr, c_char, c_int, c_void};
 use std::io::Read;
@@ -940,6 +943,7 @@ impl ToastRuntime {
                 self.center_scroll =
                     layout.clamp_scroll_rows(self.center_scroll, self.state.history().len());
             }
+            CenterIntent::PressBody { index, offset } => self.open_body_link(index, offset),
             // A history entry whose record already closed or expired has nothing to invoke.
             CenterIntent::InvokeAction { id, key } => {
                 let Some(lifecycle) = self.lifecycle_for(id.get()) else {
@@ -955,6 +959,35 @@ impl ToastRuntime {
         self.center.pacing.mark_dirty();
         self.history_dirty = true;
         self.try_render();
+    }
+
+    /// Resolves a body press to a hyperlink and opens it.
+    ///
+    /// The line is shaped under the same constraint it is drawn with, so the byte the pointer
+    /// lands on is the byte the user sees. A press that lands outside every link range opens
+    /// nothing: the body is otherwise inert.
+    fn open_body_link(&mut self, index: usize, offset: f32) {
+        let Some(record) = self.state.history().get(index) else {
+            return;
+        };
+        let Some(renderer) = self.center.renderer.as_mut() else {
+            return;
+        };
+        let Ok(map) = renderer.constrained_cursor_map(body_text(&record.body)) else {
+            return;
+        };
+        let Some(byte) = map.pointer_stop(offset) else {
+            return;
+        };
+        let Some(target) = record
+            .body_links
+            .iter()
+            .find(|link| link.range.contains(&byte))
+            .map(|link| link.target.clone())
+        else {
+            return;
+        };
+        open_target(&target);
     }
 
     fn scroll_center(&mut self, delta_rows: i32) {
@@ -1060,7 +1093,7 @@ impl ToastRuntime {
             .enumerate()
             .map(|(index, _)| {
                 RoundedRect::new(
-                    crate::shared::ui::Rect::new(12.0, 12.0 + index as f32 * 106.0, 396.0, 94.0),
+                    Rect::new(12.0, 12.0 + index as f32 * 106.0, 396.0, 94.0),
                     CornerRadii::all(14.0),
                     Color::srgb8(30, 30, 38),
                 )
@@ -1140,8 +1173,26 @@ impl ToastRuntime {
             self.center_scroll,
             self.center.scale.factor(),
         );
+        let mut shapes = composed.shapes;
+        // Underlines are the only part of the center that needs measurement, so they are added
+        // here rather than in the pure layout.
+        let layout = CenterLayout::new();
+        let factor = self.center.scale.factor();
+        for row in layout.rows(self.state.history(), self.center_scroll) {
+            let record = &self.state.history()[row.index];
+            if record.body_links.is_empty() {
+                continue;
+            }
+            let Some(renderer) = self.center.renderer.as_mut() else {
+                break;
+            };
+            let Ok(map) = renderer.constrained_cursor_map(body_text(&record.body)) else {
+                continue;
+            };
+            shapes.extend(underlines(&map, &record.body_links, row.body, factor));
+        }
         let scene = RenderScene {
-            shapes: &composed.shapes,
+            shapes: &shapes,
             text: &composed.text,
             icon_glyphs: &[],
             icons: &[],
@@ -1292,6 +1343,65 @@ impl ToastRuntime {
         }
         // SAFETY: the runtime owns this seat proxy.
         unsafe { proxy_destroy(seat.cast()) };
+    }
+}
+
+/// The exact `Text` the center draws for a body line. Measurement and drawing must agree, so
+/// both go through this one description.
+fn body_text(body: &str) -> Text<'_> {
+    Text {
+        content: body,
+        baseline: (0.0, 0.0),
+        style: TextStyle::new(FontStack::UI, BODY_SIZE, TEXT_MUTED),
+        constraint: Some(TextConstraint {
+            maximum_width: CenterLayout::new().body_width(),
+            alignment: TextAlignment::Start,
+            overflow: TextOverflow::EndEllipsis,
+        }),
+    }
+}
+
+/// Marks each link with a rule under the glyphs it actually covers. A link scrolled past the
+/// ellipsis has no caret positions and is silently skipped, because it is not on screen.
+fn underlines(
+    map: &TextCursorMap,
+    links: &[BodyLink],
+    body: Rect,
+    factor: f32,
+) -> Vec<RoundedRect> {
+    links
+        .iter()
+        .filter_map(|link| {
+            let start = map.caret_x(link.range.start)?;
+            let end = map.caret_x(link.range.end)?;
+            (end > start).then(|| {
+                RoundedRect::new(
+                    Rect::new(
+                        body.x + start,
+                        body.y + BODY_UNDERLINE_OFFSET,
+                        end - start,
+                        BODY_UNDERLINE_HEIGHT,
+                    ),
+                    CornerRadii::all(0.0),
+                    TEXT_MUTED,
+                )
+                .scaled(factor)
+            })
+        })
+        .collect()
+}
+
+/// Hands a validated target to the desktop handler with literal arguments and no shell. The
+/// scheme was restricted when the body was sanitized; this is only the delivery.
+fn open_target(target: &str) {
+    let argv = [String::from("xdg-open"), target.to_owned()];
+    match crate::platform::process::command_for(&argv, false, None) {
+        Ok(command) => {
+            if let Err(error) = crate::platform::process::spawn(command) {
+                eprintln!("wayface: unable to open a notification link: {error}");
+            }
+        }
+        Err(error) => eprintln!("wayface: unable to open a notification link: {error}"),
     }
 }
 

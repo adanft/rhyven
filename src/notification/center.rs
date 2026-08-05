@@ -55,7 +55,7 @@ const UNREAD_BORDER_WIDTH: f32 = 1.0;
 /// fixed-metric approach the toast stack already uses.
 const TITLE_SIZE: f32 = 17.0;
 const TITLE_BASELINE: f32 = 20.0;
-const LABEL_SIZE: f32 = 13.0;
+pub(crate) const LABEL_SIZE: f32 = 13.0;
 const LABEL_BASELINE: f32 = 18.0;
 const EMPTY_BASELINE: f32 = 40.0;
 const SUMMARY_SIZE: f32 = 15.0;
@@ -63,6 +63,11 @@ const SUMMARY_BASELINE: f32 = 30.0;
 const BODY_BASELINE: f32 = 54.0;
 const DISMISS_BASELINE: f32 = 17.0;
 const ACTION_LABEL_BASELINE: f32 = 16.0;
+/// The band the body line occupies, used to hit-test hyperlinks inside it.
+const BODY_TOP: f32 = 40.0;
+const BODY_HEIGHT: f32 = 20.0;
+pub(crate) const BODY_UNDERLINE_OFFSET: f32 = 18.0;
+pub(crate) const BODY_UNDERLINE_HEIGHT: f32 = 1.0;
 const ROW_TEXT_INSET: f32 = 16.0;
 const TITLE_LABEL: &str = "Notifications";
 const CLEAR_LABEL: &str = "Clear";
@@ -79,7 +84,7 @@ pub(crate) struct CenterScene<'a> {
 }
 
 /// What a pointer press on the center means. The reducer decides the effect.
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq)]
 pub(crate) enum CenterIntent {
     ToggleDoNotDisturb,
     ClearHistory,
@@ -88,6 +93,12 @@ pub(crate) enum CenterIntent {
     InvokeAction {
         id: NotificationId,
         key: String,
+    },
+    /// A press inside a body line that carries hyperlinks. Resolving it to a target needs font
+    /// metrics, so the runtime finishes what the layout can only locate.
+    PressBody {
+        index: usize,
+        offset: f32,
     },
 }
 
@@ -108,6 +119,9 @@ pub(crate) struct CenterRow {
     pub accent: RoundedRect,
     pub dismiss: Rect,
     pub actions: Vec<CenterAction>,
+    /// The box the body line is laid out in. The runtime owns fonts, so only it can resolve a
+    /// position inside this box to a byte offset.
+    pub body: Rect,
 }
 
 /// Fixed-size center geometry in logical surface coordinates.
@@ -266,6 +280,12 @@ impl CenterLayout {
                         DISMISS_SIZE,
                         DISMISS_SIZE,
                     ),
+                    body: Rect::new(
+                        bounds.x + ROW_TEXT_INSET,
+                        bounds.y + BODY_TOP,
+                        body_width(bounds.width),
+                        BODY_HEIGHT,
+                    ),
                     actions: (0..record.actions.len().min(VISIBLE_ACTIONS))
                         .map(|slot| CenterAction {
                             index: slot,
@@ -371,7 +391,7 @@ impl CenterLayout {
                 (bounds.x + ROW_TEXT_INSET, bounds.y + BODY_BASELINE),
                 LABEL_SIZE,
                 TEXT_MUTED,
-                bounds.width - ROW_TEXT_INSET * 2.0,
+                body_width(bounds.width),
                 TextAlignment::Start,
                 factor,
             ));
@@ -434,11 +454,27 @@ impl CenterLayout {
                     });
                 }
             }
+            if row.body.contains(x, y) && !history[row.index].body_links.is_empty() {
+                return Some(CenterIntent::PressBody {
+                    index: row.index,
+                    offset: x - row.body.x,
+                });
+            }
         }
         None
     }
 
+    /// The width the body line is constrained to, which the runtime must reuse when it shapes
+    /// the same line for measurement.
+    pub(crate) fn body_width(self) -> f32 {
+        body_width(self.viewport().width)
+    }
+
     const DND_ROW_TOP: f32 = OUTER_PADDING + HEADER_HEIGHT + SECTION_GAP;
+}
+
+const fn body_width(row_width: f32) -> f32 {
+    row_width - ROW_TEXT_INSET * 2.0
 }
 
 /// One scaled single-line label positioned by its logical baseline.
@@ -628,6 +664,59 @@ mod tests {
         let last = row.actions[VISIBLE_ACTIONS - 1].bounds;
         assert!(last.x + last.width <= row.card.bounds.x + row.card.bounds.width);
         assert!(layout.rows(&with_actions(1, &[]), 0)[0].actions.is_empty());
+    }
+
+    fn with_link(text: &str, target: &str) -> Vec<HistoryRecord> {
+        let mut records = history(1);
+        let start = records[0]
+            .body
+            .find(text)
+            .expect("link text is in the body");
+        records[0].body_links = vec![crate::notification::markup::BodyLink {
+            range: start..start + text.len(),
+            target: target.to_owned(),
+        }];
+        records
+    }
+
+    #[test]
+    fn a_body_press_is_located_but_left_for_the_runtime_to_resolve() {
+        let layout = CenterLayout::new();
+        let history = with_link("body", "https://example.com");
+        let row = layout.rows(&history, 0).remove(0);
+        let body = row.body;
+
+        // The layout reports where inside the line the press landed; only the runtime owns the
+        // font metrics that turn that into a byte offset.
+        assert_eq!(
+            layout.hit(body.x + 12.0, body.y + 1.0, &history, 0),
+            Some(CenterIntent::PressBody {
+                index: 0,
+                offset: 12.0,
+            })
+        );
+        assert_eq!(row.body.x, row.card.bounds.x + ROW_TEXT_INSET);
+        assert_eq!(row.body.width, layout.body_width());
+    }
+
+    #[test]
+    fn a_body_without_links_stays_inert() {
+        let layout = CenterLayout::new();
+        let plain = history(1);
+        let body = layout.rows(&plain, 0)[0].body;
+
+        assert_eq!(layout.hit(body.x + 12.0, body.y + 1.0, &plain, 0), None);
+    }
+
+    #[test]
+    fn the_body_band_never_reaches_the_action_row_or_the_summary() {
+        let layout = CenterLayout::new();
+        let history = with_link("body", "https://example.com");
+        let row = layout.rows(&history, 0).remove(0);
+        let card = row.card.bounds;
+
+        assert!(row.body.y > card.y + SUMMARY_BASELINE);
+        assert!(row.body.y + row.body.height <= card.y + ACTION_TOP);
     }
 
     #[test]

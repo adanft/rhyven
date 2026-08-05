@@ -383,7 +383,14 @@ impl NotificationDbus {
         // `actions` earns its place because the center renders the buttons, invocation reaches
         // the reducer, and the reducer emits ActionInvoked before exactly one close. `body`
         // earns its place because toast and center both display body text.
-        let capabilities = [c"actions".as_ptr(), c"body".as_ptr()];
+        // `body-hyperlinks` joins them now that links are parsed, underlined, hit-tested, and
+        // handed to xdg-open. `body-markup` still stays out: markup is stripped, not rendered,
+        // because the renderer draws one style per run.
+        let capabilities = [
+            c"actions".as_ptr(),
+            c"body".as_ptr(),
+            c"body-hyperlinks".as_ptr(),
+        ];
         let mut child =
             unsafe { g_variant_new_strv(capabilities.as_ptr(), capabilities.len() as isize) };
         // SAFETY: The invocation is owned by the mailbox and every advertised capability is supported.

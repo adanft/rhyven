@@ -504,6 +504,36 @@ impl Renderer {
         )
     }
 
+    /// Shapes a display line under its own constraint, so cursor positions match the glyphs the
+    /// user actually sees. Mapping a pointer against an unconstrained shaping would drift as
+    /// soon as the line ellipsizes.
+    pub fn constrained_cursor_map(&mut self, text: Text<'_>) -> Result<TextCursorMap, String> {
+        if text.style.size <= 0.0 || !text.style.size.is_finite() {
+            return Err("text size must be positive".into());
+        }
+        let pixel_size = text.style.size.round().max(1.0) as u32;
+        if self.fonts.is_none() {
+            self.fonts = Some(FontRasterizer::new()?);
+        }
+        let Some(fonts) = self.fonts.as_mut() else {
+            return Err("font rasterizer could not be initialized".into());
+        };
+        let constraint = text.constraint;
+        fonts.cursor_map(
+            TextRunRequest {
+                content: text.content,
+                font_stack: text.style.font_stack,
+                pixel_size,
+                maximum_width: constraint.map(|constraint| constraint.maximum_width as i32),
+                alignment: constraint
+                    .map_or(TextAlignment::Start, |constraint| constraint.alignment),
+                overflow: constraint.map_or(TextOverflow::Clip, |constraint| constraint.overflow),
+            },
+            0,
+            None,
+        )
+    }
+
     /// Returns renderer-owned Pango line metrics for a physical text style.
     pub fn line_metrics(&mut self, style: TextStyle) -> Result<LineMetrics, String> {
         if style.size <= 0.0 || !style.size.is_finite() {
