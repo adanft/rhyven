@@ -1,0 +1,413 @@
+//! Pure notification-center layout, hit testing, and interaction intents.
+//! It owns no storage, D-Bus signal, timer, or Wayland resource.
+
+use super::model::{HistoryRecord, NotificationId, Urgency};
+use crate::shared::ui::{Border, Color, CornerRadii, Rect, RoundedRect, ToggleSwitch};
+
+pub(crate) const PANEL_WIDTH: u32 = 420;
+pub(crate) const PANEL_HEIGHT: u32 = 640;
+
+const PANEL_RADIUS: f32 = 16.0;
+const OUTER_PADDING: f32 = 16.0;
+const SECTION_GAP: f32 = 12.0;
+const HEADER_HEIGHT: f32 = 28.0;
+const CLEAR_WIDTH: f32 = 72.0;
+const CLEAR_RADIUS: f32 = 8.0;
+const DND_ROW_HEIGHT: f32 = 24.0;
+const TOGGLE_WIDTH: f32 = 36.0;
+const TOGGLE_HEIGHT: f32 = 20.0;
+const ROW_HEIGHT: f32 = 96.0;
+const ROW_GAP: f32 = 8.0;
+const ROW_RADIUS: f32 = 12.0;
+const ACCENT_WIDTH: f32 = 3.0;
+const DISMISS_SIZE: f32 = 24.0;
+const DISMISS_INSET: f32 = 10.0;
+
+pub(crate) const PANEL_BACKGROUND: Color = Color::srgb8(24, 24, 32);
+pub(crate) const PANEL_BORDER: Color = Color::srgb8(58, 58, 72);
+pub(crate) const ROW_BACKGROUND: Color = Color::srgb8(30, 30, 38);
+pub(crate) const CLEAR_BACKGROUND: Color = Color::srgb8(40, 40, 52);
+pub(crate) const TEXT_PRIMARY: Color = Color::srgb8(245, 245, 250);
+pub(crate) const TEXT_MUTED: Color = Color::srgb8(166, 173, 200);
+pub(crate) const ACCENT_LOW: Color = Color::srgb8(166, 173, 200);
+pub(crate) const ACCENT_NORMAL: Color = Color::srgb8(137, 180, 250);
+pub(crate) const ACCENT_CRITICAL: Color = Color::srgb8(243, 139, 168);
+const TOGGLE_ON_TRACK: Color = ACCENT_NORMAL;
+const TOGGLE_OFF_TRACK: Color = Color::srgb8(49, 50, 68);
+const TOGGLE_ON_THUMB: Color = Color::srgb8(24, 24, 37);
+const TOGGLE_OFF_THUMB: Color = Color::srgb8(186, 194, 222);
+const PANEL_BORDER_WIDTH: f32 = 1.0;
+const UNREAD_BORDER_WIDTH: f32 = 1.0;
+
+/// What a pointer press on the center means. The reducer decides the effect.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum CenterIntent {
+    ToggleDoNotDisturb,
+    ClearHistory,
+    Dismiss(NotificationId),
+}
+
+/// One fully visible history card. Partial rows never exist, so no clipping is required.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub(crate) struct CenterRow {
+    pub index: usize,
+    pub id: NotificationId,
+    pub unread: bool,
+    pub card: RoundedRect,
+    pub accent: RoundedRect,
+    pub dismiss: Rect,
+}
+
+/// Fixed-size center geometry in logical surface coordinates.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub(crate) struct CenterLayout;
+
+impl CenterLayout {
+    pub(crate) const fn new() -> Self {
+        Self
+    }
+
+    pub(crate) fn panel(self) -> RoundedRect {
+        let mut panel = RoundedRect::new(
+            Rect::new(0.0, 0.0, PANEL_WIDTH as f32, PANEL_HEIGHT as f32),
+            CornerRadii::all(PANEL_RADIUS),
+            PANEL_BACKGROUND,
+        );
+        panel.border = Some(Border {
+            width: PANEL_BORDER_WIDTH,
+            color: PANEL_BORDER,
+        });
+        panel
+    }
+
+    pub(crate) const fn title(self) -> Rect {
+        Rect::new(
+            OUTER_PADDING,
+            OUTER_PADDING,
+            PANEL_WIDTH as f32 - OUTER_PADDING * 2.0 - CLEAR_WIDTH - SECTION_GAP,
+            HEADER_HEIGHT,
+        )
+    }
+
+    pub(crate) fn clear_button(self) -> RoundedRect {
+        RoundedRect::new(
+            Rect::new(
+                PANEL_WIDTH as f32 - OUTER_PADDING - CLEAR_WIDTH,
+                OUTER_PADDING,
+                CLEAR_WIDTH,
+                HEADER_HEIGHT,
+            ),
+            CornerRadii::all(CLEAR_RADIUS),
+            CLEAR_BACKGROUND,
+        )
+    }
+
+    pub(crate) const fn dnd_label(self) -> Rect {
+        Rect::new(
+            OUTER_PADDING,
+            Self::DND_ROW_TOP,
+            PANEL_WIDTH as f32 - OUTER_PADDING * 2.0 - TOGGLE_WIDTH - SECTION_GAP,
+            DND_ROW_HEIGHT,
+        )
+    }
+
+    pub(crate) const fn dnd_bounds(self) -> Rect {
+        Rect::new(
+            PANEL_WIDTH as f32 - OUTER_PADDING - TOGGLE_WIDTH,
+            Self::DND_ROW_TOP + (DND_ROW_HEIGHT - TOGGLE_HEIGHT) * 0.5,
+            TOGGLE_WIDTH,
+            TOGGLE_HEIGHT,
+        )
+    }
+
+    pub(crate) fn dnd_switch(self, enabled: bool) -> ToggleSwitch {
+        ToggleSwitch::new(
+            self.dnd_bounds(),
+            enabled,
+            TOGGLE_ON_TRACK,
+            TOGGLE_OFF_TRACK,
+            TOGGLE_ON_THUMB,
+            TOGGLE_OFF_THUMB,
+        )
+    }
+
+    /// The scrolling history region. Rows are laid out from its top edge.
+    pub(crate) const fn viewport(self) -> Rect {
+        let top = Self::DND_ROW_TOP + DND_ROW_HEIGHT + SECTION_GAP;
+        Rect::new(
+            OUTER_PADDING,
+            top,
+            PANEL_WIDTH as f32 - OUTER_PADDING * 2.0,
+            PANEL_HEIGHT as f32 - top - OUTER_PADDING,
+        )
+    }
+
+    /// Scrolling advances by whole rows, so every laid-out row is fully inside the viewport.
+    pub(crate) const fn visible_row_capacity(self) -> usize {
+        ((self.viewport().height + ROW_GAP) / (ROW_HEIGHT + ROW_GAP)) as usize
+    }
+
+    pub(crate) const fn max_scroll_rows(self, history_len: usize) -> usize {
+        history_len.saturating_sub(self.visible_row_capacity())
+    }
+
+    pub(crate) const fn clamp_scroll_rows(self, scroll_rows: usize, history_len: usize) -> usize {
+        let maximum = self.max_scroll_rows(history_len);
+        if scroll_rows > maximum {
+            maximum
+        } else {
+            scroll_rows
+        }
+    }
+
+    pub(crate) fn scroll_by(
+        self,
+        scroll_rows: usize,
+        delta_rows: i32,
+        history_len: usize,
+    ) -> usize {
+        let moved = if delta_rows < 0 {
+            scroll_rows.saturating_sub(delta_rows.unsigned_abs() as usize)
+        } else {
+            scroll_rows.saturating_add(delta_rows as usize)
+        };
+        self.clamp_scroll_rows(moved, history_len)
+    }
+
+    /// Builds only the visible window, so a full 500-record history stays bounded work.
+    pub(crate) fn rows(self, history: &[HistoryRecord], scroll_rows: usize) -> Vec<CenterRow> {
+        let viewport = self.viewport();
+        let first = self.clamp_scroll_rows(scroll_rows, history.len());
+        history
+            .iter()
+            .enumerate()
+            .skip(first)
+            .take(self.visible_row_capacity())
+            .map(|(index, record)| {
+                let bounds = Rect::new(
+                    viewport.x,
+                    viewport.y + (index - first) as f32 * (ROW_HEIGHT + ROW_GAP),
+                    viewport.width,
+                    ROW_HEIGHT,
+                );
+                let mut card =
+                    RoundedRect::new(bounds, CornerRadii::all(ROW_RADIUS), ROW_BACKGROUND);
+                if record.unread {
+                    card.border = Some(Border {
+                        width: UNREAD_BORDER_WIDTH,
+                        color: accent_color(record.urgency),
+                    });
+                }
+                CenterRow {
+                    index,
+                    id: record.id,
+                    unread: record.unread,
+                    card,
+                    accent: RoundedRect::new(
+                        Rect::new(bounds.x, bounds.y, ACCENT_WIDTH, ROW_HEIGHT),
+                        CornerRadii::all(ACCENT_WIDTH * 0.5),
+                        accent_color(record.urgency),
+                    ),
+                    dismiss: Rect::new(
+                        bounds.x + bounds.width - DISMISS_INSET - DISMISS_SIZE,
+                        bounds.y + DISMISS_INSET,
+                        DISMISS_SIZE,
+                        DISMISS_SIZE,
+                    ),
+                }
+            })
+            .collect()
+    }
+
+    /// Resolves a pointer press. A card body without a dismiss target is intentionally inert.
+    pub(crate) fn hit(
+        self,
+        x: f32,
+        y: f32,
+        history: &[HistoryRecord],
+        scroll_rows: usize,
+    ) -> Option<CenterIntent> {
+        if self.clear_button().bounds.contains(x, y) {
+            return Some(CenterIntent::ClearHistory);
+        }
+        if self.dnd_bounds().contains(x, y) {
+            return Some(CenterIntent::ToggleDoNotDisturb);
+        }
+        self.rows(history, scroll_rows)
+            .into_iter()
+            .find(|row| row.dismiss.contains(x, y))
+            .map(|row| CenterIntent::Dismiss(row.id))
+    }
+
+    const DND_ROW_TOP: f32 = OUTER_PADDING + HEADER_HEIGHT + SECTION_GAP;
+}
+
+const fn accent_color(urgency: Urgency) -> Color {
+    match urgency {
+        Urgency::Low => ACCENT_LOW,
+        Urgency::Normal => ACCENT_NORMAL,
+        Urgency::Critical => ACCENT_CRITICAL,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn history(count: usize) -> Vec<HistoryRecord> {
+        (1..=count)
+            .rev()
+            .map(|index| HistoryRecord {
+                id: NotificationId::new(index as u32).expect("nonzero identifier"),
+                summary: format!("summary {index}"),
+                body: format!("body {index}"),
+                actions: Vec::new(),
+                urgency: Urgency::Normal,
+                unread: true,
+            })
+            .collect()
+    }
+
+    #[test]
+    fn panel_uses_the_decided_center_size_and_stacked_header() {
+        let layout = CenterLayout::new();
+
+        assert_eq!(layout.panel().bounds, Rect::new(0.0, 0.0, 420.0, 640.0));
+        assert_eq!(layout.title(), Rect::new(16.0, 16.0, 304.0, 28.0));
+        assert_eq!(
+            layout.clear_button().bounds,
+            Rect::new(332.0, 16.0, 72.0, 28.0)
+        );
+        assert_eq!(layout.dnd_label(), Rect::new(16.0, 56.0, 340.0, 24.0));
+        assert_eq!(layout.dnd_bounds(), Rect::new(368.0, 58.0, 36.0, 20.0));
+        assert_eq!(layout.viewport(), Rect::new(16.0, 92.0, 388.0, 532.0));
+    }
+
+    #[test]
+    fn every_laid_out_row_stays_fully_inside_the_viewport() {
+        let layout = CenterLayout::new();
+        let viewport = layout.viewport();
+        let rows = layout.rows(&history(40), 0);
+
+        assert_eq!(rows.len(), layout.visible_row_capacity());
+        assert_eq!(rows.len(), 5);
+        for row in &rows {
+            assert!(row.card.bounds.y >= viewport.y);
+            assert!(row.card.bounds.y + row.card.bounds.height <= viewport.y + viewport.height);
+            assert!(viewport.contains(row.dismiss.x, row.dismiss.y));
+        }
+        assert_eq!(
+            rows[1].card.bounds.y - (rows[0].card.bounds.y + rows[0].card.bounds.height),
+            ROW_GAP
+        );
+    }
+
+    #[test]
+    fn rows_follow_the_newest_first_history_order_from_the_scroll_offset() {
+        let layout = CenterLayout::new();
+        let history = history(8);
+
+        let rows = layout.rows(&history, 2);
+
+        assert_eq!(
+            rows.iter().map(|row| row.id).collect::<Vec<_>>(),
+            history[2..7]
+                .iter()
+                .map(|record| record.id)
+                .collect::<Vec<_>>()
+        );
+        assert_eq!(rows[0].index, 2);
+        assert_eq!(rows[0].card.bounds.y, layout.viewport().y);
+    }
+
+    #[test]
+    fn scrolling_is_bounded_by_the_last_full_page() {
+        let layout = CenterLayout::new();
+
+        assert_eq!(layout.max_scroll_rows(3), 0);
+        assert_eq!(layout.max_scroll_rows(8), 3);
+        assert_eq!(layout.scroll_by(0, -4, 8), 0);
+        assert_eq!(layout.scroll_by(1, 9, 8), 3);
+        assert_eq!(layout.scroll_by(3, 1, 8), 3);
+        assert_eq!(layout.rows(&history(8), 99).len(), 5);
+        assert_eq!(layout.rows(&history(8), 99)[0].index, 3);
+    }
+
+    #[test]
+    fn header_controls_resolve_their_own_intents() {
+        let layout = CenterLayout::new();
+        let history = history(3);
+        let clear = layout.clear_button().bounds;
+        let toggle = layout.dnd_bounds();
+
+        assert_eq!(
+            layout.hit(clear.x + 1.0, clear.y + 1.0, &history, 0),
+            Some(CenterIntent::ClearHistory)
+        );
+        assert_eq!(
+            layout.hit(toggle.x + 1.0, toggle.y + 1.0, &history, 0),
+            Some(CenterIntent::ToggleDoNotDisturb)
+        );
+        assert_eq!(
+            layout.hit(layout.title().x, layout.title().y, &history, 0),
+            None
+        );
+    }
+
+    #[test]
+    fn only_the_dismiss_control_closes_its_own_row() {
+        let layout = CenterLayout::new();
+        let history = history(3);
+        let rows = layout.rows(&history, 0);
+        let dismiss = rows[1].dismiss;
+
+        assert_eq!(
+            layout.hit(dismiss.x + 1.0, dismiss.y + 1.0, &history, 0),
+            Some(CenterIntent::Dismiss(rows[1].id))
+        );
+        assert_eq!(
+            layout.hit(
+                rows[1].card.bounds.x + 1.0,
+                rows[1].card.bounds.y + 1.0,
+                &history,
+                0
+            ),
+            None
+        );
+    }
+
+    #[test]
+    fn empty_history_lays_out_no_rows_and_keeps_its_header_controls() {
+        let layout = CenterLayout::new();
+        let clear = layout.clear_button().bounds;
+
+        assert!(layout.rows(&[], 0).is_empty());
+        assert_eq!(layout.max_scroll_rows(0), 0);
+        assert_eq!(
+            layout.hit(clear.x + 1.0, clear.y + 1.0, &[], 0),
+            Some(CenterIntent::ClearHistory)
+        );
+    }
+
+    #[test]
+    fn urgency_and_unread_state_drive_the_card_accent() {
+        let layout = CenterLayout::new();
+        let mut history = history(2);
+        history[0].urgency = Urgency::Critical;
+        history[1].urgency = Urgency::Low;
+        history[1].unread = false;
+
+        let rows = layout.rows(&history, 0);
+
+        assert_eq!(rows[0].accent.fill, ACCENT_CRITICAL);
+        assert_eq!(
+            rows[0].card.border,
+            Some(Border {
+                width: UNREAD_BORDER_WIDTH,
+                color: ACCENT_CRITICAL,
+            })
+        );
+        assert_eq!(rows[1].accent.fill, ACCENT_LOW);
+        assert_eq!(rows[1].card.border, None);
+    }
+}

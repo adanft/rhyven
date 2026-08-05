@@ -58,6 +58,10 @@ impl HistoryState {
         }
     }
 
+    fn dismiss(&mut self, id: NotificationId) {
+        self.records.retain(|record| record.id != id);
+    }
+
     fn clear(&mut self) {
         self.records.clear();
     }
@@ -214,12 +218,21 @@ impl NotificationState {
         self.history.mark_all_read();
     }
 
+    pub(crate) fn close_center(&mut self) {
+        self.center_open = false;
+    }
+
     pub(crate) fn center_open(&self) -> bool {
         self.center_open
     }
 
     pub(crate) fn clear_history(&mut self) {
         self.history.clear();
+    }
+
+    /// Removes one stored record. Like clearing, it never closes an active notification.
+    pub(crate) fn dismiss_history(&mut self, id: NotificationId) {
+        self.history.dismiss(id);
     }
 
     /// The bounded, current presentation membership. Records remain authoritative.
@@ -366,6 +379,39 @@ mod tests {
 
         assert!(state.center_open());
         assert!(state.history().iter().all(|entry| !entry.unread));
+
+        state.close_center();
+        state.close_center();
+
+        assert!(!state.center_open());
+        assert_eq!(state.history().len(), 1);
+    }
+
+    #[test]
+    fn dismissing_history_keeps_the_active_record_and_its_lifecycle() {
+        let mut state = NotificationState::default();
+        let dismissed = accepted(state.receive(
+            request(Urgency::Normal, Timeout::SenderDefault),
+            Duration::ZERO,
+        ));
+        let kept = accepted(state.receive(
+            request(Urgency::Normal, Timeout::SenderDefault),
+            Duration::ZERO,
+        ));
+
+        state.dismiss_history(dismissed.id);
+        state.dismiss_history(dismissed.id);
+
+        assert_eq!(
+            state
+                .history()
+                .iter()
+                .map(|entry| entry.id)
+                .collect::<Vec<_>>(),
+            vec![kept.id]
+        );
+        assert_eq!(state.records().len(), 2);
+        assert!(state.visible_toasts().contains(&dismissed));
     }
 
     #[test]

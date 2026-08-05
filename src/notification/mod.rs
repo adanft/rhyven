@@ -1,5 +1,6 @@
 #![allow(dead_code)]
 
+pub(crate) mod center;
 pub(crate) mod dbus;
 pub(crate) mod model;
 mod policy;
