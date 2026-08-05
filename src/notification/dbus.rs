@@ -376,10 +376,12 @@ impl NotificationDbus {
     }
 
     pub(crate) fn return_capabilities(&self, invocation: *mut c_void) {
-        // Only capabilities with a complete end-to-end path belong here. `actions` earns its
-        // place because the center renders the buttons, invocation reaches the reducer, and the
-        // reducer emits ActionInvoked before exactly one close.
-        let capabilities = [c"actions".as_ptr()];
+        // Only capabilities with a complete end-to-end path belong here, and every one of them
+        // must be here: under-advertising makes senders downgrade content Wayface does render.
+        // `actions` earns its place because the center renders the buttons, invocation reaches
+        // the reducer, and the reducer emits ActionInvoked before exactly one close. `body`
+        // earns its place because toast and center both display body text.
+        let capabilities = [c"actions".as_ptr(), c"body".as_ptr()];
         let mut child =
             unsafe { g_variant_new_strv(capabilities.as_ptr(), capabilities.len() as isize) };
         // SAFETY: The invocation is owned by the mailbox and every advertised capability is supported.
