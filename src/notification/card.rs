@@ -21,13 +21,17 @@ pub(crate) const CARD_WIDTH: f32 = 388.0;
 /// without measuring them: a toast stack that had to shape text before deciding where the next
 /// card goes could not build its scene in one pass, and the center's scroll extent would change
 /// as bodies arrived.
-pub(crate) const CARD_HEIGHT: f32 = 144.0;
+pub(crate) const CARD_HEIGHT: f32 = 150.0;
 pub(crate) const CARD_GAP: f32 = 6.0;
 
 const CARD_RADIUS: f32 = 16.0;
 const BORDER_WIDTH: f32 = 1.0;
 /// The urgency strip. It is the one thing Wayface keeps that the reference design does not have.
 const ACCENT_WIDTH: f32 = 3.0;
+/// The strip sits inside the border, and stops clear of both corners. Wayface draws rounded
+/// rectangles without a clip, so a full-height strip would run straight through the curve and
+/// stick out past the card it belongs to.
+const ACCENT_MARGIN: f32 = CARD_RADIUS;
 /// Padding inside the border. The strip sits in the left one, so content starts past both.
 const CONTENT_INSET: f32 = 9.0;
 const LEFT_INSET: f32 = ACCENT_WIDTH + CONTENT_INSET;
@@ -45,8 +49,10 @@ const DISMISS_BASELINE: f32 = 17.0;
 /// summary for attention.
 pub(crate) const HEADER_SIZE: f32 = 12.0;
 const HEADER_TOP: f32 = CONTENT_INSET;
-const HEADER_HEIGHT: f32 = 17.0;
-const HEADER_BASELINE: f32 = HEADER_TOP + 13.0;
+/// The header is a row, not a line of text: the sender, the age and the close control share it
+/// and share a centre. Its height is the tallest thing in it, which is the control.
+const HEADER_HEIGHT: f32 = DISMISS_SIZE;
+const HEADER_BASELINE: f32 = HEADER_TOP + 16.0;
 /// The age reads at a glance without being read: its color is the urgency.
 /// The narrowest the age may be squeezed before the sender's name has to give way instead.
 const AGE_WIDTH: f32 = 44.0;
@@ -203,7 +209,12 @@ impl Card {
             bounds,
             surface,
             accent: RoundedRect::new(
-                Rect::new(x, y, ACCENT_WIDTH, CARD_HEIGHT),
+                Rect::new(
+                    x + BORDER_WIDTH,
+                    y + ACCENT_MARGIN,
+                    ACCENT_WIDTH,
+                    CARD_HEIGHT - ACCENT_MARGIN * 2.0,
+                ),
                 CornerRadii::all(ACCENT_WIDTH * 0.5),
                 accent,
             ),
@@ -665,6 +676,47 @@ mod tests {
         let (_, absent, without_name) = compose("", 0.0);
         assert_eq!(absent, None);
         assert_eq!(without_name, with_name - 1);
+    }
+
+    #[test]
+    fn the_accent_strip_stays_inside_the_card_and_clear_of_its_corners() {
+        let card = Card::new(16.0, 92.0, &record(&[], &[]));
+        let strip = card.accent.bounds;
+        let bounds = card.bounds;
+
+        // Rounded rectangles are drawn without a clip, so a strip that ran the full height would
+        // cross the corner curve and hang off the card.
+        assert!(strip.x >= bounds.x + BORDER_WIDTH);
+        assert!(strip.x + strip.width <= bounds.x + bounds.width);
+        assert!(strip.y >= bounds.y + CARD_RADIUS);
+        assert!(strip.y + strip.height <= bounds.y + bounds.height - CARD_RADIUS);
+        // It still has to read as a strip, not a dot.
+        assert!(strip.height > bounds.height * 0.5);
+        // Text never runs into it.
+        assert!(TEXT_INSET > strip.x - bounds.x + strip.width);
+    }
+
+    #[test]
+    fn the_header_row_shares_one_centre() {
+        let subject = record(&[], &[]);
+        let card = Card::new(16.0, 92.0, &subject);
+        let mut text = Vec::new();
+        card.compose(&subject, 1.0, &mut Vec::new(), &mut text);
+        let row_centre = card.bounds.y + HEADER_TOP + HEADER_HEIGHT * 0.5;
+
+        // The close control fills the row, so the row is exactly as tall as it is.
+        assert_eq!(card.dismiss.height, HEADER_HEIGHT);
+        assert_eq!(card.dismiss.y + card.dismiss.height * 0.5, row_centre);
+        // Sender, age and control read as one line rather than three things at three heights.
+        for content in ["Example App", HEADER_SEPARATOR, "2m"] {
+            let baseline = text
+                .iter()
+                .find(|item| item.content == content)
+                .map(|item| item.baseline.1)
+                .expect("the run was composed");
+            // A baseline sits below the optical centre by roughly a third of the size.
+            assert!((baseline - row_centre - HEADER_SIZE * 0.33).abs() < 2.0);
+        }
     }
 
     #[test]
