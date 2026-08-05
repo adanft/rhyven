@@ -7,6 +7,9 @@ use super::toast::ToastState;
 use std::time::Duration;
 
 const ACTIVE_CAPACITY: usize = 100;
+/// The record half of the plan's 500-records-or-64-MiB retention bound. The byte half applies
+/// to durable storage and its sidecars, so it lands with the store.
+const HISTORY_CAPACITY: usize = 500;
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) enum NotificationEffect {
@@ -22,7 +25,8 @@ pub(crate) struct ReducerOutcome {
     pub(crate) effects: Vec<NotificationEffect>,
 }
 
-/// Pure, in-memory notification-center history. Durable storage is intentionally deferred.
+/// Pure, in-memory notification-center history, bounded so a resident session cannot grow it
+/// without limit. Durable storage is intentionally deferred.
 #[derive(Debug, Default)]
 struct HistoryState {
     records: Vec<HistoryRecord>,
@@ -46,6 +50,10 @@ impl HistoryState {
             self.records.remove(index);
         }
         self.records.insert(0, snapshot);
+        // Newest-first ordering puts the oldest retained records last, so the overflow to drop
+        // is always the tail. History eviction is silent: it closes no lifecycle and emits no
+        // signal, unlike the active-record cap.
+        self.records.truncate(HISTORY_CAPACITY);
     }
 
     fn records(&self) -> &[HistoryRecord] {
@@ -385,6 +393,72 @@ mod tests {
 
         assert!(!state.center_open());
         assert_eq!(state.history().len(), 1);
+    }
+
+    #[test]
+    fn history_is_bounded_and_evicts_its_oldest_record_silently() {
+        let mut state = NotificationState::default();
+        let oldest = accepted(state.receive(
+            request(Urgency::Normal, Timeout::SenderDefault),
+            Duration::ZERO,
+        ));
+        for _ in 1..HISTORY_CAPACITY {
+            let _ = state.receive(
+                request(Urgency::Normal, Timeout::SenderDefault),
+                Duration::ZERO,
+            );
+        }
+
+        assert_eq!(state.history().len(), HISTORY_CAPACITY);
+        assert_eq!(state.history().last().expect("full history").id, oldest.id);
+
+        let outcome = state.receive(
+            request(Urgency::Normal, Timeout::SenderDefault),
+            Duration::ZERO,
+        );
+        let newest = outcome.accepted.expect("notification should be accepted");
+
+        assert_eq!(state.history().len(), HISTORY_CAPACITY);
+        assert_eq!(state.history()[0].id, newest.id);
+        assert!(!state.history().iter().any(|entry| entry.id == oldest.id));
+        assert!(
+            !outcome
+                .effects
+                .iter()
+                .any(|NotificationEffect::Close { lifecycle, .. }| lifecycle.id == oldest.id)
+        );
+    }
+
+    #[test]
+    fn a_replacement_at_a_full_history_promotes_without_evicting() {
+        let mut state = NotificationState::default();
+        let mut lifecycles = Vec::new();
+        for _ in 0..HISTORY_CAPACITY {
+            lifecycles.push(accepted(state.receive(
+                request(Urgency::Normal, Timeout::SenderDefault),
+                Duration::ZERO,
+            )));
+        }
+        let oldest = lifecycles[0];
+        let retained: Vec<_> = state.history().iter().map(|entry| entry.id).collect();
+
+        let mut replacement = request(Urgency::Normal, Timeout::SenderDefault);
+        replacement.replaces_id = Some(lifecycles[HISTORY_CAPACITY - 1].id);
+        let promoted = accepted(state.receive(replacement, Duration::from_secs(1)));
+
+        assert_eq!(state.history().len(), HISTORY_CAPACITY);
+        assert_eq!(state.history()[0].id, promoted.id);
+        assert!(state.history().iter().any(|entry| entry.id == oldest.id));
+        assert_eq!(
+            state
+                .history()
+                .iter()
+                .map(|entry| entry.id)
+                .collect::<std::collections::BTreeSet<_>>(),
+            retained
+                .into_iter()
+                .collect::<std::collections::BTreeSet<_>>()
+        );
     }
 
     #[test]
