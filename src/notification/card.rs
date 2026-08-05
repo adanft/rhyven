@@ -259,6 +259,7 @@ pub(crate) fn label(
         style: TextStyle::new(FontStack::UI, size * factor, color),
         constraint: Some(TextConstraint {
             maximum_width: (maximum_width * factor).max(0.0),
+            maximum_lines: 1,
             alignment,
             overflow: TextOverflow::EndEllipsis,
         }),

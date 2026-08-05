@@ -179,6 +179,9 @@ struct TextRunKey {
     pixel_size: u32,
     content: String,
     maximum_width: Option<i32>,
+    /// Part of the key: the same text shaped onto a different number of lines is a different
+    /// run, and sharing one cache entry between them would draw the wrong one.
+    maximum_lines: u16,
     alignment: TextAlignment,
     overflow: TextOverflow,
 }
@@ -192,6 +195,9 @@ impl TextRunKey {
             maximum_width: text_width_constraint(
                 text.constraint.map(|constraint| constraint.maximum_width),
             )?,
+            maximum_lines: text
+                .constraint
+                .map_or(1, |constraint| constraint.maximum_lines),
             alignment: text
                 .constraint
                 .map_or(TextAlignment::Start, |constraint| constraint.alignment),
@@ -496,6 +502,7 @@ impl Renderer {
                 font_stack: text.style.font_stack,
                 pixel_size,
                 maximum_width: None,
+                maximum_lines: 1,
                 alignment: TextAlignment::Start,
                 overflow: TextOverflow::Clip,
             },
@@ -525,6 +532,7 @@ impl Renderer {
                 font_stack: text.style.font_stack,
                 pixel_size,
                 maximum_width: constraint.map(|constraint| constraint.maximum_width as i32),
+                maximum_lines: constraint.map_or(1, |constraint| constraint.maximum_lines),
                 alignment: constraint
                     .map_or(TextAlignment::Start, |constraint| constraint.alignment),
                 overflow: constraint.map_or(TextOverflow::Clip, |constraint| constraint.overflow),
@@ -551,6 +559,7 @@ impl Renderer {
             font_stack: style.font_stack,
             pixel_size,
             maximum_width: None,
+            maximum_lines: 1,
             alignment: TextAlignment::Start,
             overflow: TextOverflow::Clip,
         })
@@ -1694,6 +1703,9 @@ fn text_run_request<'a>(text: Text<'a>, pixel_size: u32) -> Result<TextRunReques
         maximum_width: text_width_constraint(
             text.constraint.map(|constraint| constraint.maximum_width),
         )?,
+        maximum_lines: text
+            .constraint
+            .map_or(1, |constraint| constraint.maximum_lines),
         alignment: text
             .constraint
             .map_or(TextAlignment::Start, |constraint| constraint.alignment),
@@ -1709,6 +1721,7 @@ fn icon_glyph_run_key(icon_glyph: IconGlyph<'_>, pixel_size: u32) -> TextRunKey 
         pixel_size,
         content: icon_glyph.content.into(),
         maximum_width: None,
+        maximum_lines: 1,
         alignment: TextAlignment::Start,
         overflow: TextOverflow::Clip,
     }
@@ -1720,6 +1733,7 @@ fn icon_glyph_run_request<'a>(icon_glyph: IconGlyph<'a>, pixel_size: u32) -> Tex
         font_stack: icon_glyph.style.font_stack,
         pixel_size,
         maximum_width: None,
+        maximum_lines: 1,
         alignment: TextAlignment::Start,
         overflow: TextOverflow::Clip,
     }
@@ -1857,6 +1871,7 @@ mod tests {
             style: TextStyle::new(FontStack::UI, 16.0, Color::TRANSPARENT),
             constraint: Some(TextConstraint {
                 maximum_width: 88.0,
+                maximum_lines: 1,
                 alignment: TextAlignment::Center,
                 overflow: TextOverflow::EndEllipsis,
             }),

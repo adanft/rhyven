@@ -1493,6 +1493,7 @@ fn body_text(body: &str) -> Text<'_> {
         style: TextStyle::new(FontStack::UI, BODY_SIZE, TEXT_MUTED),
         constraint: Some(TextConstraint {
             maximum_width: body_width(),
+            maximum_lines: 1,
             alignment: TextAlignment::Start,
             overflow: TextOverflow::EndEllipsis,
         }),

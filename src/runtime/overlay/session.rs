@@ -1406,6 +1406,7 @@ fn physical_text(entries: &[OverlayText], scale: f32) -> Vec<Text<'_>> {
             style.size *= scale;
             let constraint = entry.constraint.map(|constraint| TextConstraint {
                 maximum_width: constraint.maximum_width * scale,
+                maximum_lines: 1,
                 ..constraint
             });
             Text {

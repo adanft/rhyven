@@ -145,6 +145,7 @@ pub(super) fn scene_with_delay_value_metrics(
     ];
     text[1].constraint = Some(TextConstraint {
         maximum_width: layout.delay_label.width,
+        maximum_lines: 1,
         alignment: TextAlignment::Start,
         overflow: TextOverflow::Clip,
     });
@@ -153,6 +154,7 @@ pub(super) fn scene_with_delay_value_metrics(
     } else {
         text[2].constraint = Some(TextConstraint {
             maximum_width: delay_viewport.clip_bounds.width,
+            maximum_lines: 1,
             alignment: TextAlignment::Center,
             overflow: TextOverflow::Clip,
         });
@@ -167,6 +169,7 @@ pub(super) fn scene_with_delay_value_metrics(
         );
         label_text.constraint = Some(TextConstraint {
             maximum_width: card.label_bounds.width,
+            maximum_lines: 1,
             alignment: TextAlignment::Center,
             overflow: TextOverflow::Clip,
         });
@@ -312,6 +315,7 @@ fn delay_editor(
     );
     editor_text.constraint = Some(TextConstraint {
         maximum_width: viewport.clip_bounds.width,
+        maximum_lines: 1,
         alignment: TextAlignment::Center,
         overflow: TextOverflow::Clip,
     });

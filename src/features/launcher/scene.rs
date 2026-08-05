@@ -48,6 +48,7 @@ pub(super) fn scene(view: LauncherView<'_>, caret_visible: bool) -> OverlayScene
             style: TextStyle::new(FontStack::UI, theme::APP_CARD_LABEL_SIZE, theme::INPUT_TEXT),
             constraint: Some(TextConstraint {
                 maximum_width: content.label_bounds.width,
+                maximum_lines: 1,
                 alignment: TextAlignment::Center,
                 overflow: TextOverflow::EndEllipsis,
             }),

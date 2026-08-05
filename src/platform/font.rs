@@ -85,6 +85,7 @@ unsafe extern "C" {
     fn pango_layout_set_alignment(layout: *mut PangoLayout, alignment: c_int);
     fn pango_layout_set_ellipsize(layout: *mut PangoLayout, ellipsize: c_int);
     fn pango_layout_set_single_paragraph_mode(layout: *mut PangoLayout, setting: c_int);
+    fn pango_layout_set_height(layout: *mut PangoLayout, height: c_int);
     fn pango_layout_get_pixel_extents(
         layout: *mut PangoLayout,
         ink_rect: *mut PangoRectangle,
@@ -162,6 +163,8 @@ pub struct TextRunRequest<'a> {
     pub font_stack: FontStack,
     pub pixel_size: u32,
     pub maximum_width: Option<i32>,
+    /// How many lines the run may occupy. One is the historical single-line behaviour.
+    pub maximum_lines: u16,
     pub alignment: TextAlignment,
     pub overflow: TextOverflow,
 }
@@ -276,6 +279,9 @@ impl FontRasterizer {
             pango_layout_set_alignment(layout.raw, pango_alignment(request.alignment));
             pango_layout_set_ellipsize(layout.raw, pango_ellipsize(request.overflow));
             pango_layout_set_width(layout.raw, pango_width(request.maximum_width)?);
+            // A negative height is a line count to Pango: the run wraps onto at most that many
+            // lines and the overflow policy applies to the last one.
+            pango_layout_set_height(layout.raw, -pango_lines(request.maximum_lines));
         }
         Ok(layout)
     }
@@ -609,6 +615,15 @@ const fn pango_alignment(alignment: TextAlignment) -> c_int {
     }
 }
 
+/// Zero would mean "no height limit" to Pango, so an unset budget still means one line.
+const fn pango_lines(maximum_lines: u16) -> c_int {
+    if maximum_lines < 1 {
+        1
+    } else {
+        maximum_lines as c_int
+    }
+}
+
 const fn pango_ellipsize(overflow: TextOverflow) -> c_int {
     match overflow {
         TextOverflow::Clip => PANGO_ELLIPSIZE_NONE,
@@ -635,7 +650,7 @@ fn validate_bitmap_bounds(width: i32, height: i32) -> Result<(), String> {
 
 #[cfg(test)]
 mod tests {
-    use super::{FontRasterizer, TextRunRequest, pango_width};
+    use super::{FontRasterizer, TextRunRequest, pango_lines, pango_width};
     use crate::shared::ui::{FontStack, TextAlignment, TextOverflow};
 
     #[test]
@@ -655,6 +670,7 @@ mod tests {
             font_stack: FontStack::UI,
             pixel_size: 16,
             maximum_width: Some(240),
+            maximum_lines: 1,
             alignment: TextAlignment::Start,
             overflow: TextOverflow::EndEllipsis,
         };
@@ -662,6 +678,40 @@ mod tests {
             .rasterize(request)
             .expect("local stack should rasterize shaped text");
         assert!(!raster.pixels.is_empty());
+    }
+
+    #[test]
+    fn a_line_budget_wraps_the_run_instead_of_ellipsizing_it() {
+        let Ok(mut fonts) = FontRasterizer::new() else {
+            return;
+        };
+        let run = |maximum_lines: u16| TextRunRequest {
+            content: "a paragraph long enough that it cannot possibly fit on one narrow line",
+            font_stack: FontStack::UI,
+            pixel_size: 16,
+            maximum_width: Some(120),
+            maximum_lines,
+            alignment: TextAlignment::Start,
+            overflow: TextOverflow::EndEllipsis,
+        };
+
+        let single = fonts.rasterize(run(1)).expect("one line rasterizes");
+        let double = fonts.rasterize(run(2)).expect("two lines rasterize");
+        let quadruple = fonts.rasterize(run(4)).expect("four lines rasterize");
+
+        // A taller bitmap is the observable proof that the budget reached Pango: the same text
+        // at the same width now occupies more lines rather than being cut at the first.
+        assert!(double.height > single.height);
+        assert!(quadruple.height > double.height);
+        assert!(single.width <= 120 && double.width <= 120);
+    }
+
+    #[test]
+    fn a_zero_line_budget_still_means_one_line() {
+        // Zero would tell Pango "no height limit", which is the opposite of a tight budget.
+        assert_eq!(pango_lines(0), 1);
+        assert_eq!(pango_lines(1), 1);
+        assert_eq!(pango_lines(3), 3);
     }
 
     #[test]
@@ -673,6 +723,7 @@ mod tests {
                 font_stack: FontStack::UI,
                 pixel_size: 16,
                 maximum_width: None,
+                maximum_lines: 1,
                 alignment: TextAlignment::Start,
                 overflow: TextOverflow::Clip,
             })

@@ -91,10 +91,13 @@ pub enum TextOverflow {
     EndEllipsis,
 }
 
-/// Single-line display constraints applied during shaping.
+/// Display constraints applied during shaping.
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub struct TextConstraint {
     pub maximum_width: f32,
+    /// How many lines the run may wrap onto before its overflow policy applies. One keeps the
+    /// historical single-line behaviour; more lets a paragraph body stay readable.
+    pub maximum_lines: u16,
     pub alignment: TextAlignment,
     pub overflow: TextOverflow,
 }
@@ -153,6 +156,7 @@ mod tests {
             style,
             constraint: Some(TextConstraint {
                 maximum_width: 88.0,
+                maximum_lines: 1,
                 alignment: TextAlignment::Center,
                 overflow: TextOverflow::EndEllipsis,
             }),
