@@ -349,6 +349,8 @@ mod tests {
         entries
             .iter()
             .map(|entry| CardRecord {
+                app_name: "Example App",
+                age: "2m",
                 id: entry.id,
                 icon_name: "example",
                 desktop_entry: "org.example.App",

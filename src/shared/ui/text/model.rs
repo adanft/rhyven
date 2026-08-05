@@ -110,6 +110,9 @@ pub fn stable_baseline_in_box(bounds: Rect, metrics: LineMetrics) -> f32 {
 pub enum TextAlignment {
     Start,
     Center,
+    /// Anchored to the far edge of the constraint box. A right-aligned run needs no measurement
+    /// to sit flush, which is how a fixed-width field can hold text of unknown length.
+    End,
 }
 
 /// Display-only overflow policy. The original content remains available to UI state.

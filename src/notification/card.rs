@@ -12,41 +12,63 @@ use crate::theme::{Palette, Theme};
 const PALETTE: Palette = Theme::DEFAULT.palette;
 
 use crate::shared::ui::{
-    Border, Color, CornerRadii, FontStack, Rect, RoundedRect, Text, TextAlignment, TextConstraint,
-    TextOverflow, TextStyle,
+    Border, Color, CornerRadii, FontStack, FontWeight, Rect, RoundedRect, Text, TextAlignment,
+    TextConstraint, TextOverflow, TextStyle,
 };
 
 pub(crate) const CARD_WIDTH: f32 = 388.0;
-pub(crate) const CARD_HEIGHT: f32 = 120.0;
-pub(crate) const CARD_GAP: f32 = 8.0;
+/// Fixed, and tall enough for the whole layout with three action buttons. Hosts place cards
+/// without measuring them: a toast stack that had to shape text before deciding where the next
+/// card goes could not build its scene in one pass, and the center's scroll extent would change
+/// as bodies arrived.
+pub(crate) const CARD_HEIGHT: f32 = 144.0;
+pub(crate) const CARD_GAP: f32 = 6.0;
 
-const CARD_RADIUS: f32 = 12.0;
+const CARD_RADIUS: f32 = 16.0;
+const BORDER_WIDTH: f32 = 1.0;
+/// The urgency strip. It is the one thing Wayface keeps that the reference design does not have.
 const ACCENT_WIDTH: f32 = 3.0;
-const ICON_SIZE: f32 = 32.0;
-const ICON_INSET: f32 = 14.0;
-const ICON_GAP: f32 = 12.0;
-/// Text starts past the icon, so the slot is reserved whether or not one resolves. A card that
-/// shifted its text depending on icon availability would jitter as bitmaps arrive.
-const TEXT_INSET: f32 = ICON_INSET + ICON_SIZE + ICON_GAP;
+/// Padding inside the border. The strip sits in the left one, so content starts past both.
+const CONTENT_INSET: f32 = 9.0;
+const LEFT_INSET: f32 = ACCENT_WIDTH + CONTENT_INSET;
+/// The icon slot is reserved whether or not an icon resolves, and the icon is centred inside it.
+/// A card that shifted its text depending on icon availability would jitter as bitmaps arrive.
+const ICON_SLOT: f32 = 32.0;
+const ICON_SIZE: f32 = 24.0;
+const ROW_GAP: f32 = 8.0;
+const TEXT_INSET: f32 = LEFT_INSET + ICON_SLOT + ROW_GAP;
+
 const DISMISS_SIZE: f32 = 24.0;
-const DISMISS_INSET: f32 = 10.0;
-const SUMMARY_SIZE: f32 = 15.0;
-const SUMMARY_BASELINE: f32 = 30.0;
-const BODY_TOP: f32 = 40.0;
-/// Two lines of body text. Mail and chat clients send paragraphs, and a single ellipsized line
-/// hides most of them. The height stays fixed so hosts can still place cards without measuring.
-const BODY_LINES: u16 = 2;
-const BODY_LINE_HEIGHT: f32 = 18.0;
-const BODY_HEIGHT: f32 = BODY_LINE_HEIGHT * BODY_LINES as f32;
-const BODY_BASELINE: f32 = 54.0;
 const DISMISS_BASELINE: f32 = 17.0;
-const ACTION_TOP: f32 = BODY_TOP + BODY_HEIGHT + 8.0;
+
+/// Sender name and age. Small and quiet: it says who and when, and never competes with the
+/// summary for attention.
+const HEADER_SIZE: f32 = 12.0;
+const HEADER_TOP: f32 = CONTENT_INSET;
+const HEADER_HEIGHT: f32 = 17.0;
+const HEADER_BASELINE: f32 = HEADER_TOP + 13.0;
+/// The age reads at a glance without being read: its color is the urgency.
+const AGE_WIDTH: f32 = 44.0;
+
+const SUMMARY_SIZE: f32 = 16.0;
+const SUMMARY_TOP: f32 = HEADER_TOP + HEADER_HEIGHT + ROW_GAP;
+const SUMMARY_HEIGHT: f32 = 22.0;
+const SUMMARY_BASELINE: f32 = SUMMARY_TOP + 17.0;
+
+/// Two lines of body text. Mail and chat clients send paragraphs, and a single ellipsized line
+/// hides most of them.
+const BODY_LINES: u16 = 2;
+const BODY_SIZE: f32 = 14.0;
+const BODY_LINE_HEIGHT: f32 = 19.0;
+const BODY_HEIGHT: f32 = BODY_LINE_HEIGHT * BODY_LINES as f32;
+const BODY_TOP: f32 = SUMMARY_TOP + SUMMARY_HEIGHT + ROW_GAP;
+const BODY_BASELINE: f32 = BODY_TOP + 15.0;
+
+const ACTION_TOP: f32 = BODY_TOP + BODY_HEIGHT + ROW_GAP;
 const ACTION_HEIGHT: f32 = 24.0;
 const ACTION_WIDTH: f32 = 96.0;
 const ACTION_GAP: f32 = 6.0;
-const ACTION_RADIUS: f32 = 6.0;
 const ACTION_LABEL_BASELINE: f32 = 16.0;
-const UNREAD_BORDER_WIDTH: f32 = 1.0;
 const DISMISS_LABEL: &str = "\u{00d7}";
 /// The specification's name for the action a click on the notification itself invokes. It is
 /// never drawn as a button: the card *is* its button.
@@ -57,6 +79,10 @@ pub(crate) const UNDERLINE_OFFSET: f32 = 18.0;
 pub(crate) const UNDERLINE_HEIGHT: f32 = 1.0;
 
 pub(crate) const CARD_BACKGROUND: Color = PALETTE.surface_raised;
+/// The border a read card carries. An unread one swaps it for its urgency color, so the state
+/// stays visible after the strip alone stops being enough to tell two stacked cards apart.
+pub(crate) const CARD_BORDER: Color = PALETTE.border_strong;
+pub(crate) const HEADER_TEXT: Color = PALETTE.text_subtle;
 pub(crate) const CONTROL_BACKGROUND: Color = PALETTE.surface;
 pub(crate) const ACTION_BACKGROUND: Color = PALETTE.surface;
 pub(crate) const TEXT_PRIMARY: Color = PALETTE.text;
@@ -74,6 +100,10 @@ pub(crate) const VISIBLE_ACTIONS: usize = 3;
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) struct CardRecord<'a> {
     pub id: NotificationId,
+    /// The sending application, shown in the header. Empty when the sender gave no name.
+    pub app_name: &'a str,
+    /// How long ago the notification arrived, already formatted by the host.
+    pub age: &'a str,
     /// Identifies the sending application's icon. Either half may be empty.
     pub icon_name: &'a str,
     pub desktop_entry: &'a str,
@@ -146,12 +176,10 @@ impl Card {
         let bounds = Rect::new(x, y, CARD_WIDTH, CARD_HEIGHT);
         let accent = accent_color(record.urgency);
         let mut surface = RoundedRect::new(bounds, CornerRadii::all(CARD_RADIUS), CARD_BACKGROUND);
-        if record.unread {
-            surface.border = Some(Border {
-                width: UNREAD_BORDER_WIDTH,
-                color: accent,
-            });
-        }
+        surface.border = Some(Border {
+            width: BORDER_WIDTH,
+            color: if record.unread { accent } else { CARD_BORDER },
+        });
         let buttons = record.button_actions();
         let visible_actions = if record.actionable {
             buttons.len().min(VISIBLE_ACTIONS)
@@ -166,10 +194,17 @@ impl Card {
                 CornerRadii::all(ACCENT_WIDTH * 0.5),
                 accent,
             ),
-            icon: Rect::new(x + ICON_INSET, y + ICON_INSET, ICON_SIZE, ICON_SIZE),
+            // Centred in its slot, and the slot centred against the card, so a tall card does
+            // not leave the icon stranded at the top.
+            icon: Rect::new(
+                x + LEFT_INSET + (ICON_SLOT - ICON_SIZE) * 0.5,
+                y + (CARD_HEIGHT - ICON_SIZE) * 0.5,
+                ICON_SIZE,
+                ICON_SIZE,
+            ),
             dismiss: Rect::new(
-                x + CARD_WIDTH - DISMISS_INSET - DISMISS_SIZE,
-                y + DISMISS_INSET,
+                x + CARD_WIDTH - CONTENT_INSET - DISMISS_SIZE,
+                y + CONTENT_INSET,
                 DISMISS_SIZE,
                 DISMISS_SIZE,
             ),
@@ -235,19 +270,45 @@ impl Card {
             )
             .scaled(factor),
         );
+        // Header: who sent it on the left, how long ago on the right. The reference design sets
+        // them adjacent with a bullet between, which needs the sender's drawn width; a pure
+        // layout cannot shape text, so the age is anchored to the right edge instead.
+        let header_width = body_width() - self.dismiss.width - ROW_GAP;
         text.push(label(
+            record.app_name,
+            (self.bounds.x + TEXT_INSET, self.bounds.y + HEADER_BASELINE),
+            HEADER_SIZE,
+            HEADER_TEXT,
+            (header_width - AGE_WIDTH - ROW_GAP).max(0.0),
+            TextAlignment::Start,
+            factor,
+        ));
+        text.push(label(
+            record.age,
+            (
+                self.bounds.x + TEXT_INSET + header_width - AGE_WIDTH,
+                self.bounds.y + HEADER_BASELINE,
+            ),
+            HEADER_SIZE,
+            accent_color(record.urgency),
+            AGE_WIDTH,
+            TextAlignment::End,
+            factor,
+        ));
+        text.push(weighted_label(
             record.summary,
             (self.bounds.x + TEXT_INSET, self.bounds.y + SUMMARY_BASELINE),
             SUMMARY_SIZE,
             TEXT_PRIMARY,
-            body_width() - self.dismiss.width,
+            body_width(),
             TextAlignment::Start,
             factor,
+            FontWeight::Semibold,
         ));
         text.push(lines_label(
             record.body,
             (self.bounds.x + TEXT_INSET, self.bounds.y + BODY_BASELINE),
-            LABEL_SIZE,
+            BODY_SIZE,
             TEXT_MUTED,
             body_width(),
             TextAlignment::Start,
@@ -265,9 +326,11 @@ impl Card {
         ));
         for action in &self.actions {
             shapes.push(
+                // A pill, like every other control on the card: the radius is half the height,
+                // so it stays a capsule whatever the button measures.
                 RoundedRect::new(
                     action.bounds,
-                    CornerRadii::all(ACTION_RADIUS),
+                    CornerRadii::all(action.bounds.height * 0.5),
                     ACTION_BACKGROUND,
                 )
                 .scaled(factor),
@@ -288,7 +351,7 @@ impl Card {
 /// The width the body line is constrained to. Measurement and drawing must agree on it, so the
 /// runtime reuses this exact value when it shapes the same line to hit-test a hyperlink.
 pub(crate) const fn body_width() -> f32 {
-    CARD_WIDTH - TEXT_INSET * 2.0
+    CARD_WIDTH - TEXT_INSET - CONTENT_INSET
 }
 
 pub(crate) const fn accent_color(urgency: Urgency) -> Color {
@@ -334,10 +397,61 @@ pub(crate) fn lines_label(
     factor: f32,
     maximum_lines: u16,
 ) -> Text<'_> {
+    weighted_lines_label(
+        content,
+        baseline,
+        size,
+        color,
+        maximum_width,
+        alignment,
+        factor,
+        maximum_lines,
+        FontWeight::Medium,
+    )
+}
+
+/// One line drawn at a chosen weight. Only the summary asks for one: it is the subject of the
+/// card, and everything else is context around it.
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn weighted_label(
+    content: &str,
+    baseline: (f32, f32),
+    size: f32,
+    color: Color,
+    maximum_width: f32,
+    alignment: TextAlignment,
+    factor: f32,
+    weight: FontWeight,
+) -> Text<'_> {
+    weighted_lines_label(
+        content,
+        baseline,
+        size,
+        color,
+        maximum_width,
+        alignment,
+        factor,
+        1,
+        weight,
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+fn weighted_lines_label(
+    content: &str,
+    baseline: (f32, f32),
+    size: f32,
+    color: Color,
+    maximum_width: f32,
+    alignment: TextAlignment,
+    factor: f32,
+    maximum_lines: u16,
+    weight: FontWeight,
+) -> Text<'_> {
     Text {
         content,
         baseline: (baseline.0 * factor, baseline.1 * factor),
-        style: TextStyle::new(FontStack::UI, size * factor, color),
+        style: TextStyle::new(FontStack::UI, size * factor, color).with_weight(weight),
         constraint: Some(TextConstraint {
             maximum_width: (maximum_width * factor).max(0.0),
             maximum_lines,
@@ -360,6 +474,8 @@ mod tests {
 
     fn record<'a>(actions: &'a [NotificationAction], links: &'a [BodyLink]) -> CardRecord<'a> {
         CardRecord {
+            app_name: "Example App",
+            age: "2m",
             id: NotificationId::new(1).expect("nonzero identifier"),
             icon_name: "example",
             desktop_entry: "org.example.App",
@@ -477,7 +593,33 @@ mod tests {
         // Buttons align with the text, past the icon slot, and still clear the card's edge.
         let last = card.actions[VISIBLE_ACTIONS - 1].bounds;
         assert_eq!(card.actions[0].bounds.x, card.bounds.x + TEXT_INSET);
-        assert!(last.x + last.width <= card.bounds.x + card.bounds.width - ICON_INSET);
+        assert!(last.x + last.width <= card.bounds.x + card.bounds.width - CONTENT_INSET);
+    }
+
+    #[test]
+    fn the_vertical_bands_stack_without_overlapping_or_overflowing() {
+        let actions = [action("a")];
+        let subject = record(&actions, &[]);
+        let card = Card::new(16.0, 92.0, &subject);
+        let button = card.actions[0].bounds;
+
+        // Header, summary, body and buttons are laid out one after another; if any two met, the
+        // card would draw text on top of text with no way to tell from a screenshot which ran
+        // over which.
+        assert!(HEADER_TOP + HEADER_HEIGHT <= SUMMARY_TOP);
+        assert!(SUMMARY_TOP + SUMMARY_HEIGHT <= BODY_TOP);
+        assert!(BODY_TOP + BODY_HEIGHT <= ACTION_TOP);
+        assert!(ACTION_TOP + ACTION_HEIGHT + CONTENT_INSET <= CARD_HEIGHT);
+        // The dismiss control and the buttons stay inside the padding on every side.
+        assert!(card.dismiss.y >= card.bounds.y + CONTENT_INSET);
+        assert!(card.dismiss.x + card.dismiss.width <= card.bounds.x + CARD_WIDTH - CONTENT_INSET);
+        assert!(button.y + button.height <= card.bounds.y + CARD_HEIGHT - CONTENT_INSET);
+        // Text clears the accent strip, and the icon is centred against the whole card.
+        assert!(TEXT_INSET > ACCENT_WIDTH);
+        assert_eq!(
+            card.icon.y + card.icon.height * 0.5,
+            card.bounds.y + CARD_HEIGHT * 0.5
+        );
     }
 
     #[test]
@@ -492,11 +634,19 @@ mod tests {
         assert_eq!(
             unread.surface.border,
             Some(Border {
-                width: UNREAD_BORDER_WIDTH,
+                width: BORDER_WIDTH,
                 color: ACCENT_CRITICAL,
             })
         );
-        assert_eq!(read.surface.border, None);
+        // A read card keeps its border but drops back to the neutral one, so the strip alone no
+        // longer has to carry the distinction between two stacked cards.
+        assert_eq!(
+            read.surface.border,
+            Some(Border {
+                width: BORDER_WIDTH,
+                color: CARD_BORDER,
+            })
+        );
         assert_eq!(read.accent.fill, ACCENT_CRITICAL);
     }
 
@@ -555,8 +705,26 @@ mod tests {
         let contents: Vec<_> = text.iter().map(|item| item.content).collect();
         assert_eq!(
             contents,
-            vec!["summary", "body", DISMISS_LABEL, "Label open"]
+            vec![
+                "Example App",
+                "2m",
+                "summary",
+                "body",
+                DISMISS_LABEL,
+                "Label open"
+            ]
         );
+        // The age carries the urgency, and the summary is the only run drawn heavier.
+        let styled = |content: &str| {
+            text.iter()
+                .find(|item| item.content == content)
+                .map(|item| (item.style.color, item.style.weight))
+                .expect("the run was composed")
+        };
+        assert_eq!(styled("2m").0, accent_color(subject.urgency));
+        assert_eq!(styled("summary").1, FontWeight::Semibold);
+        assert_eq!(styled("body").1, FontWeight::Medium);
+        assert_eq!(styled("Example App").0, HEADER_TEXT);
     }
 
     #[test]
