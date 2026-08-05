@@ -138,9 +138,35 @@ impl RoundedRect {
     }
 
     /// The same shape, confined to `clip`.
-    pub const fn clipped(mut self, bounds: Rect, radii: CornerRadii) -> Self {
-        self.clip = Some(Clip { bounds, radii });
+    pub const fn clipped(mut self, clip: Clip) -> Self {
+        self.clip = Some(clip);
         self
+    }
+
+    /// The region inside this shape's border: what CSS calls the padding box, and what
+    /// `overflow: hidden` confines children to.
+    ///
+    /// Derived from the border rather than restated, because the shader draws the border inside
+    /// the bounds by exactly this much. A child clipped to the bounds instead would paint over
+    /// the outline it is supposed to sit within.
+    pub fn content_clip(self) -> Clip {
+        let inset = self
+            .border
+            .map_or(0.0, |border| non_negative_finite(border.width));
+        Clip {
+            bounds: Rect::new(
+                self.bounds.x + inset,
+                self.bounds.y + inset,
+                (self.bounds.width - inset * 2.0).max(0.0),
+                (self.bounds.height - inset * 2.0).max(0.0),
+            ),
+            radii: CornerRadii {
+                top_left: (self.radii.top_left - inset).max(0.0),
+                top_right: (self.radii.top_right - inset).max(0.0),
+                bottom_right: (self.radii.bottom_right - inset).max(0.0),
+                bottom_left: (self.radii.bottom_left - inset).max(0.0),
+            },
+        }
     }
 
     /// Converts logical layout coordinates into physical buffer coordinates.
@@ -274,7 +300,87 @@ fn inside_corner(x: f32, y: f32, center_x: f32, center_y: f32, radius: f32) -> b
 
 #[cfg(test)]
 mod tests {
-    use super::{Color, CornerRadii, Rect, RoundedRect};
+    use super::{Border, Clip, Color, CornerRadii, Rect, RoundedRect};
+
+    /// The strip pattern the notification card uses: a child positioned at its parent's content
+    /// box, cut by the parent's shape.
+    fn strip(parent: RoundedRect, width: f32) -> RoundedRect {
+        let content = parent.content_clip();
+        RoundedRect::new(
+            Rect::new(
+                content.bounds.x,
+                content.bounds.y,
+                width,
+                content.bounds.height,
+            ),
+            CornerRadii::all(0.0),
+            Color::srgb8(255, 0, 0),
+        )
+        .clipped(content)
+    }
+
+    #[test]
+    fn a_content_clip_keeps_children_inside_the_border() {
+        let card = RoundedRect {
+            border: Some(Border {
+                width: 1.0,
+                color: Color::srgb8(0, 0, 0),
+            }),
+            ..RoundedRect::new(
+                Rect::new(10.0, 20.0, 388.0, 150.0),
+                CornerRadii::all(16.0),
+                Color::TRANSPARENT,
+            )
+        };
+
+        // The shader draws a border inside the bounds, so a child clipped to the bounds would
+        // paint over the outline it is meant to sit within. CSS calls this the padding box.
+        let content = card.content_clip();
+        assert_eq!(content.bounds, Rect::new(11.0, 21.0, 386.0, 148.0));
+        assert_eq!(content.radii, CornerRadii::all(15.0));
+
+        // The strip starts where the outline ends and never reaches the card's own edge.
+        let bar = strip(card, 4.0);
+        assert_eq!(bar.bounds, Rect::new(11.0, 21.0, 4.0, 148.0));
+        assert!(bar.bounds.x > card.bounds.x);
+        assert!(bar.bounds.y + bar.bounds.height < card.bounds.y + card.bounds.height);
+        assert_eq!(bar.clip, Some(content));
+    }
+
+    #[test]
+    fn a_borderless_shape_clips_children_to_itself() {
+        let plain = RoundedRect::new(
+            Rect::new(0.0, 0.0, 100.0, 40.0),
+            CornerRadii::all(8.0),
+            Color::TRANSPARENT,
+        );
+
+        // With no outline to sit inside of, the content box is the shape.
+        assert_eq!(plain.content_clip().bounds, plain.bounds);
+        assert_eq!(plain.content_clip().radii, plain.radii);
+    }
+
+    #[test]
+    fn a_border_thicker_than_the_shape_leaves_no_content_at_all() {
+        let swallowed = RoundedRect {
+            border: Some(Border {
+                width: 60.0,
+                color: Color::TRANSPARENT,
+            }),
+            ..RoundedRect::new(
+                Rect::new(0.0, 0.0, 20.0, 20.0),
+                CornerRadii::all(4.0),
+                Color::TRANSPARENT,
+            )
+        };
+
+        // A negative content box would invert the clip and show the child everywhere except
+        // where it belongs, so it collapses to nothing instead.
+        let content = swallowed.content_clip();
+        assert_eq!(content.bounds.width, 0.0);
+        assert_eq!(content.bounds.height, 0.0);
+        assert_eq!(content.radii, CornerRadii::all(0.0));
+    }
 
     #[test]
     fn scaling_preserves_logical_shape_in_physical_pixels() {
@@ -298,7 +404,10 @@ mod tests {
             CornerRadii::all(0.0),
             Color::srgb8(255, 0, 0),
         )
-        .clipped(Rect::new(10.0, 20.0, 388.0, 150.0), CornerRadii::all(16.0));
+        .clipped(Clip {
+            bounds: Rect::new(10.0, 20.0, 388.0, 150.0),
+            radii: CornerRadii::all(16.0),
+        });
 
         // A clip left in logical units while its shape moved to physical ones would cut the
         // wrong region, so it has to travel with it.
@@ -315,7 +424,10 @@ mod tests {
                 CornerRadii::all(0.0),
                 Color::TRANSPARENT,
             )
-            .clipped(Rect::new(0.0, 0.0, 20.0, 8.0), CornerRadii::all(radius))
+            .clipped(Clip {
+                bounds: Rect::new(0.0, 0.0, 20.0, 8.0),
+                radii: CornerRadii::all(radius),
+            })
             .sanitized()
             .clip
             .expect("the clip survived sanitizing")

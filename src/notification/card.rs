@@ -198,13 +198,21 @@ impl Card {
             width: BORDER_WIDTH,
             color: CARD_BORDER,
         });
-        // Square edges, full height, cut to the card's shape.
+        // Square edges, cut to the card. The strip is a child of the card's content box, so it
+        // starts where the outline ends and spans exactly what that box spans — nothing here
+        // restates the card's radius or the width of its border.
+        let content = surface.content_clip();
         let edge = RoundedRect::new(
-            Rect::new(x, y, ACCENT_WIDTH, CARD_HEIGHT),
+            Rect::new(
+                content.bounds.x,
+                content.bounds.y,
+                ACCENT_WIDTH,
+                content.bounds.height,
+            ),
             CornerRadii::all(0.0),
             accent,
         )
-        .clipped(bounds, CornerRadii::all(CARD_RADIUS));
+        .clipped(content);
         let buttons = record.button_actions();
         let visible_actions = if record.actionable {
             buttons.len().min(VISIBLE_ACTIONS)
@@ -676,29 +684,29 @@ mod tests {
     }
 
     #[test]
-    fn the_strip_runs_the_full_height_and_is_cut_by_the_card() {
+    fn the_strip_fills_the_cards_content_box_and_never_covers_its_outline() {
         let card = Card::new(16.0, 92.0, &record(&[], &[]));
+        let content = card.surface.content_clip();
         let strip = card.accent;
 
-        // A plain bar, edge to edge, with no rounding of its own.
-        assert_eq!(
-            strip.bounds,
-            Rect::new(16.0, 92.0, ACCENT_WIDTH, CARD_HEIGHT)
-        );
+        // A plain bar with no rounding of its own: the clip is what makes its ends follow the
+        // corner, so nothing here restates the card's radius.
         assert_eq!(strip.radii, CornerRadii::all(0.0));
-        // The clip is what makes its ends follow the corner curve, so the strip needs no
-        // arithmetic of its own about where that curve begins.
-        assert_eq!(
-            strip.clip,
-            Some(Clip {
-                bounds: card.bounds,
-                radii: CornerRadii::all(CARD_RADIUS),
-            })
-        );
-        // The card itself is one plain shape again.
+        assert_eq!(strip.clip, Some(content));
+
+        // It is a child of the content box — it starts where the outline ends and spans exactly
+        // what that box spans, so the border stays visible all the way around.
+        assert_eq!(strip.bounds.x, content.bounds.x);
+        assert_eq!(strip.bounds.y, content.bounds.y);
+        assert_eq!(strip.bounds.height, content.bounds.height);
+        assert_eq!(strip.bounds.width, ACCENT_WIDTH);
+        assert!(strip.bounds.x > card.bounds.x);
+        assert!(strip.bounds.y > card.bounds.y);
+        assert!(strip.bounds.y + strip.bounds.height < card.bounds.y + CARD_HEIGHT);
+
+        // The card itself is one plain shape, and the text clears the strip.
         assert_eq!(card.surface.bounds, card.bounds);
         assert_eq!(card.surface.clip, None);
-        // Text and icon clear the strip.
         assert!(LEFT_INSET > ACCENT_WIDTH);
     }
 
