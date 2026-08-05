@@ -16,6 +16,7 @@ use crate::notification::state::{NotificationEffect, NotificationState};
 use crate::notification::toast_stack::{
     SURFACE_HEIGHT as TOAST_HEIGHT, SURFACE_WIDTH as TOAST_WIDTH, ToastStack,
 };
+use crate::platform::hyprland_ipc::{self, EventStream, SocketPaths};
 use crate::platform::icon_worker::{IconBitmapKey, IconRequest, IconWorker};
 use crate::platform::notification_ipc::{
     Action as NotificationIpcAction, Server as NotificationIpc,
@@ -35,10 +36,7 @@ use crate::shared::ui::{
     CornerRadii, FontStack, IconGlyph, Rect, RoundedRect, Text, TextAlignment, TextConstraint,
     TextCursorMap, TextOverflow, TextStyle,
 };
-use std::ffi::{CStr, c_char, c_int, c_void};
-use std::io::Read;
-use std::os::fd::{AsRawFd, RawFd};
-use std::process::{Child, ChildStdout, Command, Stdio};
+use std::ffi::{CStr, c_char, c_void};
 use std::ptr;
 use std::time::{Duration, Instant};
 
@@ -65,9 +63,6 @@ const BTN_LEFT: u32 = 0x110;
 /// Wayland delivers pointer coordinates as 24.8 fixed point in surface-local logical pixels,
 /// which is the same space the center layout uses.
 const WL_FIXED_FRACTION_BITS: i32 = 8;
-const HYPR_QUERY_TIMEOUT: Duration = Duration::from_secs(1);
-const HYPR_QUERY_INTERVAL: Duration = Duration::from_secs(2);
-const HYPR_REAP_INTERVAL: Duration = Duration::from_millis(10);
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 struct NamedOutput {
@@ -121,140 +116,6 @@ fn target_changed(current: Option<&str>, next: Option<&str>) -> bool {
     current != next
 }
 
-fn bounded_poll_timeout(timeout: i32, now: Instant, deadline: Instant) -> i32 {
-    let remaining = deadline.saturating_duration_since(now).as_millis();
-    let deadline_timeout = i32::try_from(remaining).unwrap_or(i32::MAX);
-    if timeout < 0 {
-        deadline_timeout
-    } else {
-        timeout.min(deadline_timeout)
-    }
-}
-
-struct HyprQuery {
-    child: Child,
-    stdout: ChildStdout,
-    bytes: Vec<u8>,
-    deadline: Instant,
-    terminated: bool,
-}
-
-enum HyprQueryStatus {
-    Pending,
-    Finished(Option<String>),
-}
-
-impl HyprQuery {
-    fn start(now: Instant) -> Result<Self, String> {
-        let mut child = Command::new("/usr/bin/hyprctl")
-            .args(["-j", "monitors"])
-            .stdin(Stdio::null())
-            .stdout(Stdio::piped())
-            .stderr(Stdio::null())
-            .spawn()
-            .map_err(|error| format!("unable to start Hyprland monitor query: {error}"))?;
-        let stdout = child
-            .stdout
-            .take()
-            .ok_or("Hyprland monitor query has no stdout")?;
-        set_nonblocking(stdout.as_raw_fd())?;
-        Ok(Self {
-            child,
-            stdout,
-            bytes: Vec::with_capacity(4096),
-            deadline: now + HYPR_QUERY_TIMEOUT,
-            terminated: false,
-        })
-    }
-
-    fn fd(&self) -> RawFd {
-        self.stdout.as_raw_fd()
-    }
-
-    fn read_ready(&mut self, now: Instant) -> HyprQueryStatus {
-        if now >= self.deadline {
-            self.discard_output(now);
-        }
-        if self.terminated {
-            return self.reap(now);
-        }
-        let mut chunk = [0_u8; 4096];
-        loop {
-            match self.stdout.read(&mut chunk) {
-                Ok(0) => break,
-                Ok(count) => {
-                    if self.bytes.len().saturating_add(count) > 64 * 1024 {
-                        self.discard_output(now);
-                        return self.reap(now);
-                    }
-                    self.bytes.extend_from_slice(&chunk[..count]);
-                }
-                Err(error) if error.kind() == std::io::ErrorKind::WouldBlock => break,
-                Err(_) => {
-                    self.discard_output(now);
-                    return self.reap(now);
-                }
-            }
-        }
-        match self.child.try_wait() {
-            Ok(Some(_)) => {
-                HyprQueryStatus::Finished(std::str::from_utf8(&self.bytes).ok().map(str::to_owned))
-            }
-            Ok(None) => HyprQueryStatus::Pending,
-            Err(_) => {
-                self.discard_output(now);
-                self.reap(now)
-            }
-        }
-    }
-
-    fn discard_output(&mut self, now: Instant) {
-        if !self.terminated {
-            let _ = self.child.kill();
-            self.terminated = true;
-        }
-        // SIGKILL is asynchronous. Keep this query in the poll loop until try_wait reaps it.
-        self.deadline = now + HYPR_REAP_INTERVAL;
-    }
-
-    fn reap(&mut self, now: Instant) -> HyprQueryStatus {
-        match self.child.try_wait() {
-            Ok(Some(_)) => HyprQueryStatus::Finished(None),
-            Ok(None) | Err(_) => {
-                self.deadline = now + HYPR_REAP_INTERVAL;
-                HyprQueryStatus::Pending
-            }
-        }
-    }
-}
-
-impl Drop for HyprQuery {
-    fn drop(&mut self) {
-        if !self.terminated {
-            let _ = self.child.kill();
-        }
-        let _ = self.child.try_wait();
-    }
-}
-
-unsafe extern "C" {
-    fn fcntl(fd: c_int, command: c_int, ...) -> c_int;
-}
-fn set_nonblocking(fd: RawFd) -> Result<(), String> {
-    const F_GETFL: c_int = 3;
-    const F_SETFL: c_int = 4;
-    const O_NONBLOCK: c_int = 0o4000;
-    // SAFETY: `fd` is a live child stdout descriptor owned by HyprQuery.
-    let flags = unsafe { fcntl(fd, F_GETFL, 0) };
-    if flags < 0 || unsafe { fcntl(fd, F_SETFL, flags | O_NONBLOCK) } < 0 {
-        return Err(format!(
-            "unable to make Hyprland monitor stdout nonblocking: {}",
-            std::io::Error::last_os_error()
-        ));
-    }
-    Ok(())
-}
-
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum PointerFocus {
     None,
@@ -271,6 +132,8 @@ struct ToastRuntime {
     /// Absent when the state path is unusable, in which case history lives only in memory.
     store: Option<StoreRoot>,
     bars: Bars,
+    hypr_sockets: Option<SocketPaths>,
+    hypr_events: Option<EventStream>,
     /// The clock is the only timed redraw source in the process, and it wakes once a minute.
     clock: TimerFd,
     diagnostics: Diagnostics,
@@ -306,9 +169,7 @@ struct ToastRuntime {
     /// Absent when xkb is unavailable: keys are then ignored rather than guessed.
     xkb: Option<XkbKeyboard>,
     target: Option<String>,
-    hypr: Option<HyprQuery>,
     hypr_json: Option<String>,
-    next_hypr_query: Instant,
     diagnostic_emitted: bool,
     presentation_disabled: bool,
     registry_listener: RegistryListener,
@@ -346,6 +207,8 @@ impl ToastRuntime {
             notification_ipc: None,
             store: open_store(),
             bars: Bars::default(),
+            hypr_sockets: hyprland_ipc::socket_paths(),
+            hypr_events: None,
             clock: TimerFd::new()?,
             diagnostics: Diagnostics::default(),
             icons: IconWorker::new().ok(),
@@ -375,9 +238,7 @@ impl ToastRuntime {
             keyboard_on_center: false,
             xkb: None,
             target: None,
-            hypr: None,
             hypr_json: None,
-            next_hypr_query: Instant::now(),
             diagnostic_emitted: false,
             presentation_disabled: false,
             registry_listener: RegistryListener {
@@ -428,6 +289,7 @@ impl ToastRuntime {
     fn run(&mut self) -> Result<(), String> {
         self.restore_history();
         self.advance_clock()?;
+        self.connect_compositor();
         self.connect_wayland();
         loop {
             self.rearm_expiry()?;
@@ -470,6 +332,15 @@ impl ToastRuntime {
                 let start = server.append_poll_fds(&mut fds);
                 (start, server.poll_fd_count())
             });
+            let hypr_index = self.hypr_events.as_ref().map(|events| {
+                let index = fds.len();
+                fds.push(PollFd {
+                    fd: events.fd(),
+                    events: POLLIN,
+                    revents: 0,
+                });
+                index
+            });
             let icon_index = self.icons.as_ref().map(|icons| {
                 let index = fds.len();
                 fds.push(PollFd {
@@ -479,23 +350,7 @@ impl ToastRuntime {
                 });
                 index
             });
-            if let Some(query) = self.hypr.as_ref() {
-                fds.push(PollFd {
-                    fd: query.fd(),
-                    events: POLLIN,
-                    revents: 0,
-                });
-            }
-            let timeout = self.hypr_deadline().map_or_else(
-                || NotificationDbus::poll_timeout(&plan),
-                |deadline| {
-                    bounded_poll_timeout(
-                        NotificationDbus::poll_timeout(&plan),
-                        Instant::now(),
-                        deadline,
-                    )
-                },
-            );
+            let timeout = NotificationDbus::poll_timeout(&plan);
             // SAFETY: all descriptors are live for this one poll transaction.
             let result = unsafe { poll(fds.as_mut_ptr(), fds.len(), timeout) };
             if result < 0 {
@@ -536,10 +391,12 @@ impl ToastRuntime {
                 self.clock.consume()?;
                 self.advance_clock()?;
             }
+            if hypr_index.is_some_and(|index| fds[index].revents != 0) {
+                self.drain_compositor_events();
+            }
             if icon_index.is_some_and(|index| fds[index].revents & POLLIN != 0) {
                 self.drain_icons();
             }
-            self.finish_hypr()?;
             self.reduce_mailbox()?;
             self.resolve_presentation();
             self.persist_history();
@@ -590,6 +447,65 @@ impl ToastRuntime {
         }
     }
 
+    /// Opens the event stream and takes an initial reading. Without a compositor this leaves the
+    /// workspace module empty and touches nothing else.
+    fn connect_compositor(&mut self) {
+        let Some(paths) = self.hypr_sockets.clone() else {
+            return;
+        };
+        self.hypr_events = EventStream::connect(&paths);
+        if self.hypr_events.is_some() {
+            self.refresh_workspaces();
+        }
+    }
+
+    /// Events are only a trigger. The state itself always comes from a request, because the
+    /// event payloads do not say which output a workspace belongs to.
+    fn drain_compositor_events(&mut self) {
+        let drained = self
+            .hypr_events
+            .as_mut()
+            .map(EventStream::drain)
+            .unwrap_or(None);
+        match drained {
+            Some(events) if events.is_empty() => {}
+            Some(_) => self.refresh_workspaces(),
+            // The stream ended, most likely because the compositor restarted. Drop it and let
+            // the next reconnect attempt bring the workspaces back.
+            None => {
+                self.hypr_events = None;
+                if self.bars.clear_workspaces() {
+                    self.bars.mark_all_dirty();
+                    self.try_render();
+                }
+            }
+        }
+    }
+
+    fn refresh_workspaces(&mut self) {
+        let Some(paths) = self.hypr_sockets.as_ref() else {
+            return;
+        };
+        let (Some(workspaces), Some(monitors)) = (
+            hyprland_ipc::request(paths, "j/workspaces"),
+            hyprland_ipc::request(paths, "j/monitors"),
+        ) else {
+            return;
+        };
+        let changed = self.bars.adopt_workspaces(&workspaces, &monitors);
+        // The same reply that names each monitor's active workspace also names the focused one,
+        // which is exactly what toast placement needs. One request, two consumers.
+        let focus_changed = self.hypr_json.as_deref() != Some(monitors.as_str());
+        if focus_changed {
+            self.hypr_json = Some(monitors);
+            self.resolve_presentation();
+        }
+        if changed {
+            self.bars.mark_all_dirty();
+            self.try_render();
+        }
+    }
+
     /// Redraws the bars only when the displayed minute actually changed, then rearms for the
     /// next boundary. A wake that lands inside the same minute costs one comparison.
     fn advance_clock(&mut self) -> Result<(), String> {
@@ -627,11 +543,7 @@ impl ToastRuntime {
                 return;
             }
         }
-        self.next_hypr_query = Instant::now() + HYPR_QUERY_INTERVAL;
-        self.hypr = HyprQuery::start(Instant::now()).ok();
-        if self.hypr.is_none() {
-            self.resolve_presentation();
-        }
+        self.resolve_presentation();
     }
 
     fn prepare_wayland(&mut self) -> Result<(), String> {
@@ -680,32 +592,6 @@ impl ToastRuntime {
             unsafe { wl_display_cancel_read(self.display) };
         }
         Ok(())
-    }
-
-    fn finish_hypr(&mut self) -> Result<(), String> {
-        let now = Instant::now();
-        if let Some(query) = self.hypr.as_mut() {
-            match query.read_ready(now) {
-                HyprQueryStatus::Pending => {}
-                HyprQueryStatus::Finished(json) => {
-                    self.hypr_json = json;
-                    self.hypr = None;
-                    self.resolve_presentation();
-                }
-            }
-        }
-        if self.hypr.is_none() && now >= self.next_hypr_query {
-            self.hypr = HyprQuery::start(now).ok();
-            self.next_hypr_query = now + HYPR_QUERY_INTERVAL;
-        }
-        Ok(())
-    }
-
-    fn hypr_deadline(&self) -> Option<Instant> {
-        self.hypr
-            .as_ref()
-            .map(|query| query.deadline)
-            .or((!self.display.is_null()).then_some(self.next_hypr_query))
     }
 
     fn reduce_mailbox(&mut self) -> Result<(), String> {
@@ -777,7 +663,6 @@ impl ToastRuntime {
 
     fn resolve_presentation(&mut self) {
         if self.presentation_disabled
-            || self.hypr.is_some()
             || self.display.is_null()
             || self.compositor.is_null()
             || self.compositor_version < 3
@@ -968,10 +853,31 @@ impl ToastRuntime {
             return;
         };
         let layout = BarLayout::new(bar.surface.width as f32);
-        match layout.hit(x, y, &[]) {
+        let workspaces = self
+            .bars
+            .workspaces_for(&self.output_name(bar.output_global));
+        match layout.hit(x, y, &workspaces) {
             Some(BarIntent::ToggleNotificationCenter) => self.toggle_center(),
-            Some(BarIntent::ActivateWorkspace(_)) | None => {}
+            Some(BarIntent::ActivateWorkspace(id)) => self.activate_workspace(id),
+            None => {}
         }
+    }
+
+    /// Switching workspaces is the only thing the bar ever asks the compositor to do. It never
+    /// manipulates windows.
+    fn activate_workspace(&mut self, id: i32) {
+        let Some(paths) = self.hypr_sockets.as_ref() else {
+            return;
+        };
+        let _ = hyprland_ipc::request(paths, &format!("dispatch workspace {id}"));
+    }
+
+    fn output_name(&self, output_global: u32) -> String {
+        self.outputs
+            .iter()
+            .find(|output| output.global == output_global)
+            .map(|output| output.name.clone())
+            .unwrap_or_default()
     }
 
     /// Resolves a press on a toast card. Its dismiss control ends a presentation rather than
@@ -1267,10 +1173,12 @@ impl ToastRuntime {
             };
         let factor = bar.surface.scale.factor();
         let layout = BarLayout::new(bar.surface.width as f32);
+        let output_name = self.output_name(self.bars.bars()[index].output_global);
         // The clock is cloned for this frame so the scene's borrow does not outlive the
         // mutable renderer borrow taken immediately after it.
         let clock = self.bars.clock().to_owned();
-        let composed = layout.scene(&[], &clock, indicator, factor);
+        let workspaces = self.bars.workspaces_for(&output_name);
+        let composed = layout.scene(&workspaces, &clock, indicator, factor);
         let scene = RenderScene {
             shapes: &composed.shapes,
             text: &composed.text,
@@ -2463,77 +2371,6 @@ mod tests {
         pacing.mark_dirty();
         assert!(!pacing.can_render(0, 0));
         assert_eq!(SurfaceScale::Integer(2).buffer_scale(), 2);
-    }
-
-    #[test]
-    fn focused_monitor_deadline_bounds_poll_and_requery_schedule() {
-        let now = Instant::now();
-        assert_eq!(
-            bounded_poll_timeout(-1, now, now + Duration::from_millis(7)),
-            7
-        );
-        assert_eq!(
-            bounded_poll_timeout(3, now, now + Duration::from_millis(7)),
-            3
-        );
-        assert_eq!(
-            bounded_poll_timeout(9, now, now + Duration::from_millis(7)),
-            7
-        );
-    }
-
-    #[test]
-    fn output_limit_keeps_the_child_until_the_poll_loop_reaps_it() {
-        let now = Instant::now();
-        let mut child = Command::new("sh")
-            .args(["-c", "printf x; exec sleep 30"])
-            .stdin(Stdio::null())
-            .stdout(Stdio::piped())
-            .stderr(Stdio::null())
-            .spawn()
-            .expect("test child should start");
-        let stdout = child.stdout.take().expect("test child should have stdout");
-        set_nonblocking(stdout.as_raw_fd()).expect("test stdout should become nonblocking");
-        let mut query = HyprQuery {
-            child,
-            stdout,
-            bytes: vec![0; 64 * 1024],
-            deadline: now + Duration::from_secs(30),
-            terminated: false,
-        };
-
-        let mut fds = [PollFd {
-            fd: query.fd(),
-            events: POLLIN,
-            revents: 0,
-        }];
-        // SAFETY: the query owns its stdout descriptor for this bounded test poll.
-        assert_eq!(unsafe { poll(fds.as_mut_ptr(), fds.len(), 1_000) }, 1);
-        assert!(matches!(
-            query.read_ready(now),
-            HyprQueryStatus::Pending | HyprQueryStatus::Finished(None)
-        ));
-
-        assert!(query.terminated);
-        assert_eq!(query.deadline, now + HYPR_REAP_INTERVAL);
-        for _ in 0..100 {
-            let timeout = bounded_poll_timeout(1_000, Instant::now(), query.deadline);
-            let mut fds = [PollFd {
-                fd: query.fd(),
-                events: POLLIN,
-                revents: 0,
-            }];
-            // SAFETY: the query owns its stdout descriptor for this bounded test poll.
-            assert!(unsafe { poll(fds.as_mut_ptr(), fds.len(), timeout) } >= 0);
-            if matches!(
-                query.read_ready(Instant::now()),
-                HyprQueryStatus::Finished(None)
-            ) {
-                return;
-            }
-            assert!(query.deadline > Instant::now());
-        }
-        panic!("poll-driven reap did not observe the killed test child");
     }
 
     #[test]

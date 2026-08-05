@@ -4,6 +4,8 @@
 //! outputs have a bar and what the clock currently reads; the runtime owns the Wayland calls.
 
 use crate::bar::layout::BAR_HEIGHT;
+use crate::bar::model::Workspace;
+use crate::platform::hyprland_ipc::{parse_active_workspaces, parse_workspaces};
 use crate::platform::local_time::{local_time, seconds_to_next_minute};
 use crate::platform::wayland::*;
 use crate::runtime::layer_surface::LayerSurface;
@@ -28,6 +30,7 @@ pub(crate) struct Bar {
 pub(crate) struct Bars {
     bars: Vec<Bar>,
     clock: String,
+    workspaces: Vec<Workspace>,
 }
 
 impl Bars {
@@ -104,6 +107,47 @@ impl Bars {
         Duration::from_secs(seconds_to_next_minute(unix_seconds))
     }
 
+    /// The workspaces of one output, in ascending id order.
+    pub(crate) fn workspaces_for(&self, output: &str) -> Vec<Workspace> {
+        let mut owned: Vec<_> = self
+            .workspaces
+            .iter()
+            .filter(|workspace| workspace.output == output)
+            .cloned()
+            .collect();
+        owned.sort_by_key(|workspace| workspace.id);
+        owned
+    }
+
+    /// Replaces workspace state from a pair of replies. Focus comes from the monitors reply
+    /// because that is the only place the compositor states it per output.
+    pub(crate) fn adopt_workspaces(&mut self, workspaces: &str, monitors: &str) -> bool {
+        let active = parse_active_workspaces(monitors);
+        let next: Vec<_> = parse_workspaces(workspaces)
+            .into_iter()
+            .map(|(id, name, output)| Workspace {
+                focused: active
+                    .iter()
+                    .any(|(monitor, active_id)| *monitor == output && *active_id == id),
+                id,
+                name,
+                output,
+            })
+            .collect();
+        if next == self.workspaces {
+            return false;
+        }
+        self.workspaces = next;
+        true
+    }
+
+    /// Forgets compositor-sourced state without touching the clock or the surfaces.
+    pub(crate) fn clear_workspaces(&mut self) -> bool {
+        let had = !self.workspaces.is_empty();
+        self.workspaces.clear();
+        had
+    }
+
     pub(crate) fn mark_all_dirty(&mut self) {
         for bar in &mut self.bars {
             bar.surface.pacing.mark_dirty();
@@ -170,6 +214,47 @@ mod tests {
         assert!(bars.has_output(9));
         assert_eq!(bars.take_all().len(), 1);
         assert!(bars.bars().is_empty());
+    }
+
+    const WORKSPACES: &str = r#"[{"id": 1, "name": "1", "monitor": "DP-1"},
+        {"id": 5, "name": "5", "monitor": "HDMI-A-1"},
+        {"id": 2, "name": "two", "monitor": "DP-1"}]"#;
+    const MONITORS: &str = r#"[{"name": "DP-1", "activeWorkspace": {"id": 2}},
+        {"name": "HDMI-A-1", "activeWorkspace": {"id": 5}}]"#;
+
+    #[test]
+    fn each_bar_gets_its_own_output_in_id_order() {
+        let mut bars = Bars::default();
+
+        assert!(bars.adopt_workspaces(WORKSPACES, MONITORS));
+
+        let first = bars.workspaces_for("DP-1");
+        assert_eq!(
+            first
+                .iter()
+                .map(|workspace| workspace.id)
+                .collect::<Vec<_>>(),
+            vec![1, 2]
+        );
+        // Exactly one workspace is focused per output, and it is the one the monitor reports.
+        assert_eq!(
+            first.iter().filter(|workspace| workspace.focused).count(),
+            1
+        );
+        assert!(first[1].focused);
+        assert_eq!(bars.workspaces_for("HDMI-A-1").len(), 1);
+        assert!(bars.workspaces_for("absent").is_empty());
+    }
+
+    #[test]
+    fn unchanged_state_reports_no_change_so_nothing_redraws() {
+        let mut bars = Bars::default();
+        assert!(bars.adopt_workspaces(WORKSPACES, MONITORS));
+
+        // Events fire far more often than the state behind them actually differs.
+        assert!(!bars.adopt_workspaces(WORKSPACES, MONITORS));
+        assert!(bars.clear_workspaces());
+        assert!(!bars.clear_workspaces());
     }
 
     #[test]

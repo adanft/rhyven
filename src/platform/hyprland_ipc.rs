@@ -1,0 +1,417 @@
+//! Hyprland's request and event sockets.
+//!
+//! The event stream says *that* something changed; a request says *what* the state now is. That
+//! split is deliberate: the v2 workspace events carry an id and a name but not the output a
+//! workspace belongs to, and a mapping rebuilt from event history drifts the moment one event is
+//! missed. Events trigger, requests resolve.
+//!
+//! Everything here is feature-local. Without the compositor, without its sockets, or with a
+//! stream that closes, the workspace module is empty and nothing else is affected.
+
+use std::env;
+use std::ffi::{c_char, c_int, c_void};
+use std::io::{self, Read, Write};
+use std::os::fd::{AsRawFd, FromRawFd, OwnedFd, RawFd};
+use std::os::unix::net::UnixStream;
+use std::path::PathBuf;
+
+const AF_UNIX: c_int = 1;
+const SOCK_STREAM: c_int = 1;
+const SOCK_NONBLOCK: c_int = 0o4000;
+const SOCK_CLOEXEC: c_int = 0o2000000;
+/// One event line cannot legitimately approach this. A longer one is discarded up to its
+/// terminator rather than grown, so a stuck writer cannot make the buffer the failure.
+const MAX_LINE_BYTES: usize = 4 * 1024;
+const MAX_BUFFER_BYTES: usize = 64 * 1024;
+/// A request reply lists every workspace and monitor. Bounded for the same reason.
+const MAX_REPLY_BYTES: usize = 1024 * 1024;
+
+#[repr(C)]
+struct SockAddrUn {
+    sun_family: u16,
+    sun_path: [c_char; 108],
+}
+
+unsafe extern "C" {
+    fn socket(domain: c_int, type_: c_int, protocol: c_int) -> c_int;
+    fn connect(fd: c_int, addr: *const c_void, len: u32) -> c_int;
+}
+
+/// Where the compositor's two sockets live for this session.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct SocketPaths {
+    pub request: PathBuf,
+    pub event: PathBuf,
+}
+
+/// The only events worth reacting to. Every one of them means the same thing — re-read the
+/// state — so they are not distinguished further.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum HyprEvent {
+    StateChanged,
+}
+
+/// Resolves the socket directory, preferring the runtime directory and falling back to `/tmp`
+/// exactly as Hyprland itself does.
+pub(crate) fn socket_paths() -> Option<SocketPaths> {
+    let signature = env::var_os("HYPRLAND_INSTANCE_SIGNATURE")?
+        .into_string()
+        .ok()?;
+    let runtime = env::var_os("XDG_RUNTIME_DIR").map(PathBuf::from);
+    resolve_paths(&signature, runtime.as_deref(), |path| path.is_dir())
+}
+
+/// The pure half of resolution. It takes the environment and the directory test as arguments so
+/// a test never has to mutate process-wide state to exercise it.
+pub(crate) fn resolve_paths(
+    signature: &str,
+    runtime_dir: Option<&std::path::Path>,
+    is_directory: impl Fn(&std::path::Path) -> bool,
+) -> Option<SocketPaths> {
+    if signature.is_empty() {
+        return None;
+    }
+    let directory = runtime_dir
+        .map(|base| base.join("hypr").join(signature))
+        .filter(|path| is_directory(path))
+        .or_else(|| {
+            let legacy = PathBuf::from("/tmp/hypr").join(signature);
+            is_directory(&legacy).then_some(legacy)
+        })?;
+    Some(SocketPaths {
+        request: directory.join(".socket.sock"),
+        event: directory.join(".socket2.sock"),
+    })
+}
+
+/// Classifies one event line. Unknown events are ignored without diagnostics: Hyprland emits
+/// many, and reporting each one would be its own log flood.
+pub(crate) fn classify(line: &str) -> Option<HyprEvent> {
+    const WATCHED: [&str; 8] = [
+        "workspacev2",
+        "createworkspacev2",
+        "destroyworkspacev2",
+        "moveworkspacev2",
+        "renameworkspace",
+        "focusedmonv2",
+        "monitoraddedv2",
+        "monitorremoved",
+    ];
+    let name = line.split(">>").next()?;
+    WATCHED.contains(&name).then_some(HyprEvent::StateChanged)
+}
+
+/// The event stream, read without blocking and parsed line by line.
+#[derive(Debug)]
+pub(crate) struct EventStream {
+    stream: UnixStream,
+    buffer: Vec<u8>,
+    /// Set while discarding an over-long line, so its tail is not mistaken for a new event.
+    skipping: bool,
+}
+
+impl EventStream {
+    pub(crate) fn connect(paths: &SocketPaths) -> Option<Self> {
+        Some(Self {
+            stream: connect_nonblocking(&paths.event)?,
+            buffer: Vec::with_capacity(MAX_LINE_BYTES),
+            skipping: false,
+        })
+    }
+
+    pub(crate) fn fd(&self) -> RawFd {
+        self.stream.as_raw_fd()
+    }
+
+    /// Reads whatever is ready and returns the events in it. `None` means the stream ended and
+    /// the caller should reconnect.
+    pub(crate) fn drain(&mut self) -> Option<Vec<HyprEvent>> {
+        let mut chunk = [0_u8; 4096];
+        loop {
+            match self.stream.read(&mut chunk) {
+                Ok(0) => return None,
+                Ok(count) => self.absorb(&chunk[..count]),
+                Err(error) if error.kind() == io::ErrorKind::WouldBlock => break,
+                Err(error) if error.kind() == io::ErrorKind::Interrupted => continue,
+                Err(_) => return None,
+            }
+        }
+        Some(self.take_events())
+    }
+
+    fn absorb(&mut self, bytes: &[u8]) {
+        if self.buffer.len().saturating_add(bytes.len()) > MAX_BUFFER_BYTES {
+            self.buffer.clear();
+            self.skipping = true;
+        }
+        self.buffer.extend_from_slice(bytes);
+    }
+
+    fn take_events(&mut self) -> Vec<HyprEvent> {
+        let mut events = Vec::new();
+        while let Some(position) = self.buffer.iter().position(|byte| *byte == b'\n') {
+            let line: Vec<u8> = self.buffer.drain(..=position).collect();
+            if std::mem::take(&mut self.skipping) {
+                continue;
+            }
+            if line.len() > MAX_LINE_BYTES {
+                continue;
+            }
+            if let Ok(text) = std::str::from_utf8(&line[..line.len() - 1])
+                && let Some(event) = classify(text)
+            {
+                events.push(event);
+            }
+        }
+        // A partial line longer than any legitimate event is dropped along with its remainder.
+        if self.buffer.len() > MAX_LINE_BYTES {
+            self.buffer.clear();
+            self.skipping = true;
+        }
+        events
+    }
+}
+
+/// Sends one request and returns its reply. Requests are short and infrequent — one per change,
+/// never on a timer — so a blocking round trip is acceptable where a poll loop stall would not be.
+pub(crate) fn request(paths: &SocketPaths, command: &str) -> Option<String> {
+    let mut stream = UnixStream::connect(&paths.request).ok()?;
+    stream.write_all(command.as_bytes()).ok()?;
+    stream.flush().ok()?;
+    let mut reply = Vec::new();
+    Read::by_ref(&mut stream)
+        .take(MAX_REPLY_BYTES as u64 + 1)
+        .read_to_end(&mut reply)
+        .ok()?;
+    (reply.len() <= MAX_REPLY_BYTES)
+        .then(|| String::from_utf8(reply).ok())
+        .flatten()
+}
+
+/// Extracts the workspaces of one output from a `j/workspaces` reply.
+///
+/// Parsed by splitting rather than through a JSON library, matching how the notification runtime
+/// already reads `j/monitors`. The reply comes from the compositor on a session-private socket,
+/// and every field is validated before use.
+pub(crate) fn parse_workspaces(reply: &str) -> Vec<(i32, String, String)> {
+    reply
+        .split('{')
+        .skip(1)
+        .filter_map(|object| {
+            let id = field(object, "\"id\":")?.trim().parse::<i32>().ok()?;
+            let name = quoted(object, "\"name\":")?;
+            let monitor = quoted(object, "\"monitor\":")?;
+            // A workspace with no output cannot be placed on any bar, and negative ids are
+            // Hyprland's special workspaces, which this bar deliberately never shows.
+            (id > 0 && !monitor.is_empty()).then_some((id, name, monitor))
+        })
+        .collect()
+}
+
+/// Extracts each monitor's active workspace id from a `j/monitors` reply.
+///
+/// `activeWorkspace` is a nested object, so splitting the reply on braces would separate a
+/// monitor's name from its own active id. Splitting on the key itself keeps them paired: the
+/// name is the last one before the key, and the id is the first one after it.
+pub(crate) fn parse_active_workspaces(reply: &str) -> Vec<(String, i32)> {
+    let mut segments = reply.split("\"activeWorkspace\"");
+    let mut preceding = segments.next().unwrap_or_default();
+    let mut active = Vec::new();
+    for segment in segments {
+        if let Some(monitor) = last_quoted(preceding, "\"name\":")
+            && let Some(id) = field(segment, "\"id\":").and_then(|id| id.trim().parse::<i32>().ok())
+            && !monitor.is_empty()
+        {
+            active.push((monitor, id));
+        }
+        preceding = segment;
+    }
+    active
+}
+
+fn field<'a>(object: &'a str, key: &str) -> Option<&'a str> {
+    object
+        .split(key)
+        .nth(1)?
+        .split([',', '}'])
+        .next()
+        .map(str::trim)
+}
+
+/// The last value for `key` in a segment, which is the one belonging to the object the segment
+/// ends inside.
+fn last_quoted(segment: &str, key: &str) -> Option<String> {
+    segment
+        .rsplit(key)
+        .next()
+        .filter(|_| segment.contains(key))?
+        .split('"')
+        .nth(1)
+        .map(str::to_owned)
+}
+
+fn quoted(object: &str, key: &str) -> Option<String> {
+    object
+        .split(key)
+        .nth(1)?
+        .split('"')
+        .nth(1)
+        .map(str::to_owned)
+}
+
+fn connect_nonblocking(path: &std::path::Path) -> Option<UnixStream> {
+    let path = path.to_str()?;
+    if path.len() >= 108 {
+        return None;
+    }
+    // SAFETY: the descriptor is owned from here and closed by UnixStream.
+    let fd = unsafe { socket(AF_UNIX, SOCK_STREAM | SOCK_NONBLOCK | SOCK_CLOEXEC, 0) };
+    if fd < 0 {
+        return None;
+    }
+    // SAFETY: socket() returned an exclusively owned descriptor.
+    let owned = unsafe { OwnedFd::from_raw_fd(fd) };
+    let mut address = SockAddrUn {
+        sun_family: AF_UNIX as u16,
+        sun_path: [0; 108],
+    };
+    for (slot, byte) in address.sun_path.iter_mut().zip(path.as_bytes()) {
+        *slot = *byte as c_char;
+    }
+    // SAFETY: the address is fully initialized for this call and the descriptor is live.
+    let result = unsafe {
+        connect(
+            owned.as_raw_fd(),
+            (&raw const address).cast(),
+            std::mem::size_of::<SockAddrUn>() as u32,
+        )
+    };
+    // The event socket accepts immediately; a pending connect here means something is wrong.
+    (result == 0).then(|| UnixStream::from(owned))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn only_state_changing_events_are_watched() {
+        for line in [
+            "workspacev2>>3,three",
+            "createworkspacev2>>4,four",
+            "destroyworkspacev2>>4,four",
+            "moveworkspacev2>>4,four,DP-1",
+            "renameworkspace>>4,renamed",
+            "focusedmonv2>>DP-1,3",
+            "monitoraddedv2>>1,DP-2,Example",
+            "monitorremoved>>DP-2",
+        ] {
+            assert_eq!(classify(line), Some(HyprEvent::StateChanged), "{line}");
+        }
+
+        // Hyprland emits many events a bar has no use for. Ignoring them silently is the point.
+        for line in [
+            "activewindow>>kitty,shell",
+            "openwindow>>abc,1,kitty,shell",
+            "submap>>resize",
+            "",
+            ">>orphan",
+            "workspace>>3",
+        ] {
+            assert_eq!(classify(line), None, "{line}");
+        }
+    }
+
+    #[test]
+    fn the_v1_workspace_event_is_not_mistaken_for_its_v2_form() {
+        // `workspace` and `workspacev2` differ only in suffix, and only the v2 form carries the
+        // id this bar needs.
+        assert_eq!(classify("workspace>>3"), None);
+        assert_eq!(
+            classify("workspacev2>>3,three"),
+            Some(HyprEvent::StateChanged)
+        );
+    }
+
+    const WORKSPACES: &str = r#"[{"id": 1, "name": "1", "monitor": "DP-1", "windows": 2},
+        {"id": 2, "name": "web", "monitor": "DP-1", "windows": 0},
+        {"id": 5, "name": "5", "monitor": "HDMI-A-1", "windows": 1},
+        {"id": -99, "name": "special:magic", "monitor": "DP-1", "windows": 1}]"#;
+
+    const MONITORS: &str = r#"[{"id": 0, "name": "DP-1", "focused": true,
+          "activeWorkspace": {"id": 2, "name": "web"}},
+        {"id": 1, "name": "HDMI-A-1", "focused": false,
+          "activeWorkspace": {"id": 5, "name": "5"}}]"#;
+
+    #[test]
+    fn workspaces_carry_their_output_and_skip_special_ones() {
+        let parsed = parse_workspaces(WORKSPACES);
+
+        assert_eq!(
+            parsed,
+            vec![
+                (1, "1".to_owned(), "DP-1".to_owned()),
+                (2, "web".to_owned(), "DP-1".to_owned()),
+                (5, "5".to_owned(), "HDMI-A-1".to_owned()),
+            ]
+        );
+        // A special workspace is a compositor mechanism, not somewhere a click should take you.
+        assert!(!parsed.iter().any(|(id, _, _)| *id < 0));
+    }
+
+    #[test]
+    fn each_monitor_reports_its_own_active_workspace() {
+        assert_eq!(
+            parse_active_workspaces(MONITORS),
+            vec![("DP-1".to_owned(), 2), ("HDMI-A-1".to_owned(), 5)]
+        );
+    }
+
+    #[test]
+    fn a_malformed_reply_yields_nothing_rather_than_guesses() {
+        for reply in [
+            "",
+            "[]",
+            "not json",
+            "[{}]",
+            r#"[{"id": "x", "name": "1"}]"#,
+        ] {
+            assert!(parse_workspaces(reply).is_empty(), "{reply}");
+            assert!(parse_active_workspaces(reply).is_empty(), "{reply}");
+        }
+        // A workspace with no monitor cannot be placed on any bar.
+        assert!(parse_workspaces(r#"[{"id": 1, "name": "1", "monitor": ""}]"#).is_empty());
+    }
+
+    #[test]
+    fn resolution_prefers_the_runtime_directory_and_falls_back_to_tmp() {
+        let runtime = std::path::Path::new("/run/user/1000");
+        let expected = runtime.join("hypr").join("abc");
+
+        let paths = resolve_paths("abc", Some(runtime), |path| path == expected)
+            .expect("the runtime directory resolves");
+        assert_eq!(paths.event, expected.join(".socket2.sock"));
+        assert_eq!(paths.request, expected.join(".socket.sock"));
+
+        // With no runtime directory present, Hyprland's own legacy location is used.
+        let legacy = PathBuf::from("/tmp/hypr/abc");
+        let fallen_back = resolve_paths("abc", Some(runtime), |path| path == legacy)
+            .expect("the legacy directory resolves");
+        assert_eq!(fallen_back.event, legacy.join(".socket2.sock"));
+    }
+
+    #[test]
+    fn without_a_compositor_there_is_nothing_to_connect_to() {
+        // An absent or empty signature is not an error: it means no Hyprland, and the bar keeps
+        // its clock and indicator.
+        assert_eq!(
+            resolve_paths("", Some(std::path::Path::new("/run")), |_| true),
+            None
+        );
+        assert_eq!(resolve_paths("abc", None, |_| false), None);
+        assert_eq!(
+            resolve_paths("abc", Some(std::path::Path::new("/run")), |_| false),
+            None
+        );
+    }
+}

@@ -4,6 +4,7 @@ pub mod clipboard;
 pub mod control;
 pub mod font;
 pub mod gio;
+pub mod hyprland_ipc;
 pub mod icon;
 pub mod icon_worker;
 pub mod local_time;
