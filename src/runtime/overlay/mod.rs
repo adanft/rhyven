@@ -3,7 +3,7 @@
 mod clipboard_state;
 mod icon_cache;
 mod input;
-mod pacing;
+pub(crate) mod pacing;
 mod pump;
 mod scene;
 mod session;

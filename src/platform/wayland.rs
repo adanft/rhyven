@@ -373,17 +373,11 @@ pub unsafe fn compositor_create_surface(compositor: *mut wl_compositor) -> *mut 
 pub unsafe fn layer_shell_get_surface(
     shell: *mut zwlr_layer_shell_v1,
     surface: *mut wl_surface,
+    output: *mut wl_output,
+    layer: u32,
     version: u32,
 ) -> *mut zwlr_layer_surface_v1 {
-    let mut args = [
-        wl_argument { o: ptr::null_mut() },
-        wl_argument { o: surface.cast() },
-        wl_argument { o: ptr::null_mut() },
-        wl_argument { u: 3 },
-        wl_argument {
-            s: c"wayface".as_ptr(),
-        },
-    ];
+    let mut args = layer_surface_request_args(surface, output, layer);
     unsafe {
         marshal(
             shell.cast(),
@@ -394,6 +388,23 @@ pub unsafe fn layer_shell_get_surface(
         )
         .cast()
     }
+}
+
+fn layer_surface_request_args(
+    surface: *mut wl_surface,
+    output: *mut wl_output,
+    layer: u32,
+) -> [wl_argument; 5] {
+    [
+        // `get_layer_surface` is `no?ous`: new_id, required surface, optional output.
+        wl_argument { o: ptr::null_mut() },
+        wl_argument { o: surface.cast() },
+        wl_argument { o: output.cast() },
+        wl_argument { u: layer },
+        wl_argument {
+            s: c"wayface".as_ptr(),
+        },
+    ]
 }
 pub unsafe fn layer_set_size(surface: *mut zwlr_layer_surface_v1, width: u32, height: u32) {
     unsafe {
@@ -425,6 +436,28 @@ pub unsafe fn layer_set_exclusive_zone(surface: *mut zwlr_layer_surface_v1, zone
             ptr::null(),
             4,
             &mut [wl_argument { i: zone }],
+        );
+    }
+}
+pub unsafe fn layer_set_margin(
+    surface: *mut zwlr_layer_surface_v1,
+    top: i32,
+    right: i32,
+    bottom: i32,
+    left: i32,
+) {
+    unsafe {
+        marshal(
+            surface.cast(),
+            3,
+            ptr::null(),
+            4,
+            &mut [
+                wl_argument { i: top },
+                wl_argument { i: right },
+                wl_argument { i: bottom },
+                wl_argument { i: left },
+            ],
         );
     }
 }
@@ -875,5 +908,21 @@ mod tests {
     #[test]
     fn cursor_shape_default_is_protocol_default_arrow() {
         assert_eq!(WP_CURSOR_SHAPE_DEVICE_V1_SHAPE_DEFAULT, 1);
+    }
+
+    #[test]
+    fn layer_surface_request_marshals_new_id_surface_output_layer_and_namespace() {
+        let surface = std::ptr::NonNull::<wl_surface>::dangling().as_ptr();
+        let output = std::ptr::NonNull::<wl_output>::dangling().as_ptr();
+        let args = layer_surface_request_args(surface, output, 2);
+
+        // SAFETY: Every union field was initialized by layer_surface_request_args.
+        unsafe {
+            assert!(args[0].o.is_null());
+            assert_eq!(args[1].o, surface.cast());
+            assert_eq!(args[2].o, output.cast());
+            assert_eq!(args[3].u, 2);
+            assert_eq!(CStr::from_ptr(args[4].s).to_bytes(), b"wayface");
+        }
     }
 }

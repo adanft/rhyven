@@ -436,8 +436,13 @@ impl<F: OverlayFeature> OverlaySession<F> {
             if self.surface.is_null() {
                 return Err("unable to create the layer-shell surface".into());
             }
-            self.layer =
-                layer_shell_get_surface(self.layer_shell, self.surface, self.layer_shell_version);
+            self.layer = layer_shell_get_surface(
+                self.layer_shell,
+                self.surface,
+                ptr::null_mut(),
+                3,
+                self.layer_shell_version,
+            );
             if self.layer.is_null() {
                 return Err("unable to create the layer-shell surface".into());
             }

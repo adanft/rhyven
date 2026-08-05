@@ -74,8 +74,7 @@ impl ToastState {
         self.promote(records, now);
     }
 
-    #[cfg(test)]
-    pub(crate) fn visible(&self) -> &[LifecycleToken] {
+    pub(super) fn visible(&self) -> &[LifecycleToken] {
         &self.visible
     }
 

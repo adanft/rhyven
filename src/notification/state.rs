@@ -131,6 +131,11 @@ impl NotificationState {
         &self.records
     }
 
+    /// The bounded, current presentation membership. Records remain authoritative.
+    pub(crate) fn visible_toasts(&self) -> &[LifecycleToken] {
+        self.toasts.visible()
+    }
+
     pub(crate) fn next_deadline(&self) -> Option<Duration> {
         self.records
             .iter()

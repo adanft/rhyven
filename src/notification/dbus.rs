@@ -1,7 +1,6 @@
 //! Bounded, same-thread GDBus adapter for the notification protocol.
 
 use super::model::{NotificationId, NotificationRequest, Timeout, Urgency};
-use crate::platform::timer::{POLLERR, POLLHUP, POLLIN, POLLNVAL, PollFd, TimerFd, poll};
 use std::cell::{Cell, RefCell};
 use std::collections::VecDeque;
 use std::ffi::{CStr, c_char, c_int, c_uint, c_void};
@@ -23,7 +22,7 @@ const INTERFACE: &CStr = c"org.freedesktop.Notifications";
 
 #[repr(C)]
 #[derive(Clone, Copy)]
-struct GPollFd {
+pub(super) struct GPollFd {
     fd: c_int,
     events: u16,
     revents: u16,
@@ -136,7 +135,7 @@ unsafe extern "C" {
     fn g_object_unref(object: *mut c_void);
 }
 
-pub(super) enum DbusRequest {
+pub(crate) enum DbusRequest {
     Notify {
         invocation: *mut c_void,
         request: NotificationRequest,
@@ -179,14 +178,23 @@ impl Drop for CallbackState {
     }
 }
 
-pub(super) struct NotificationDbus {
+pub(crate) struct NotificationDbus {
     context: *mut c_void,
     owner_id: c_uint,
     state: Rc<CallbackState>,
 }
 
+/// An acquired GLib prepare/query transaction. It must be completed or aborted once.
+pub(crate) struct GlibPoll {
+    priority: c_int,
+    ready: bool,
+    timeout: c_int,
+    fds: [GPollFd; MAX_GLIB_POLLFDS],
+    count: usize,
+}
+
 impl NotificationDbus {
-    pub(super) fn new() -> Result<Self, String> {
+    pub(crate) fn new() -> Result<Self, String> {
         // SAFETY: GLib allocates a private main context; it is released by Drop.
         let context = unsafe { g_main_context_new_with_flags(1) };
         if context.is_null() {
@@ -236,91 +244,99 @@ impl NotificationDbus {
         }
     }
 
-    pub(super) fn wait(&mut self, timer: &TimerFd) -> Result<bool, String> {
+    pub(crate) fn prepare_poll(&mut self) -> Result<GlibPoll, String> {
         // SAFETY: This private context is only acquired and dispatched by this same thread.
         if unsafe { g_main_context_acquire(self.context) } == 0 {
             return Err("notification GLib context is owned unexpectedly".into());
         }
-        let result = self.wait_acquired(timer);
-        // SAFETY: acquire succeeded above.
-        unsafe { g_main_context_release(self.context) };
-        result
-    }
-
-    fn wait_acquired(&mut self, timer: &TimerFd) -> Result<bool, String> {
         let mut priority = 0;
         // SAFETY: Context is acquired for this thread and priority is writable.
         let ready = unsafe { g_main_context_prepare(self.context, &mut priority) } != 0;
         let mut timeout = -1;
-        let mut glib_fds = vec![
-            GPollFd {
-                fd: -1,
-                events: 0,
-                revents: 0
-            };
-            MAX_GLIB_POLLFDS
-        ];
+        let mut fds = [GPollFd {
+            fd: -1,
+            events: 0,
+            revents: 0,
+        }; MAX_GLIB_POLLFDS];
         // SAFETY: The fixed buffer has room for MAX_GLIB_POLLFDS descriptors.
         let count = unsafe {
             g_main_context_query(
                 self.context,
                 priority,
                 &mut timeout,
-                glib_fds.as_mut_ptr(),
+                fds.as_mut_ptr(),
                 MAX_GLIB_POLLFDS as c_int,
             )
         };
-        let count = usize::try_from(count).map_err(|_| "GLib returned an invalid pollfd count")?;
+        let count = match usize::try_from(count) {
+            Ok(count) => count,
+            Err(_) => {
+                // SAFETY: This method acquired the context above.
+                unsafe { g_main_context_release(self.context) };
+                return Err("GLib returned an invalid pollfd count".into());
+            }
+        };
         if count > MAX_GLIB_POLLFDS {
+            // SAFETY: This method acquired the context above.
+            unsafe { g_main_context_release(self.context) };
             return Err("notification GLib pollfd budget exceeded".into());
         }
-        let mut fds = Vec::with_capacity(count + 1);
-        fds.push(PollFd {
-            fd: timer.fd(),
-            events: POLLIN,
-            revents: 0,
-        });
-        fds.extend(glib_fds[..count].iter().map(|fd| PollFd {
-            fd: fd.fd,
-            events: fd.events as i16,
-            revents: 0,
-        }));
-        // SAFETY: fds is a valid mutable pollfd array and `timeout` originated from GLib.
-        let polled = unsafe { poll(fds.as_mut_ptr(), fds.len(), if ready { 0 } else { timeout }) };
-        if polled < 0 {
-            if std::io::Error::last_os_error().kind() == std::io::ErrorKind::Interrupted {
-                return Ok(false);
-            }
-            return Err("unable to poll notification service file descriptors".into());
+        Ok(GlibPoll {
+            priority,
+            ready,
+            timeout,
+            fds,
+            count,
+        })
+    }
+
+    pub(crate) fn poll_fds(plan: &GlibPoll) -> impl Iterator<Item = (c_int, i16)> + '_ {
+        plan.fds[..plan.count]
+            .iter()
+            .map(|fd| (fd.fd, fd.events as i16))
+    }
+
+    pub(crate) fn poll_timeout(plan: &GlibPoll) -> c_int {
+        if plan.ready { 0 } else { plan.timeout }
+    }
+
+    pub(crate) fn complete_poll(
+        &mut self,
+        mut plan: GlibPoll,
+        revents: &[i16],
+    ) -> Result<(), String> {
+        if revents.len() != plan.count {
+            self.abort_poll();
+            return Err("notification GLib poll result count changed".into());
         }
-        if fds[0].revents & (POLLERR | POLLHUP | POLLNVAL) != 0 {
-            return Err("notification expiry timer became unavailable".into());
-        }
-        let timer_ready = fds[0].revents & POLLIN != 0;
-        if timer_ready {
-            timer.consume()?;
-        }
-        for (source, polled) in glib_fds[..count].iter_mut().zip(&fds[1..]) {
-            source.revents = polled.revents as u16;
+        for (source, revents) in plan.fds[..plan.count].iter_mut().zip(revents) {
+            source.revents = *revents as u16;
         }
         // SAFETY: The descriptors and priority came from this acquired context query.
         if unsafe {
             g_main_context_check(
                 self.context,
-                priority,
-                glib_fds.as_mut_ptr(),
-                count as c_int,
+                plan.priority,
+                plan.fds.as_mut_ptr(),
+                plan.count as c_int,
             )
         } != 0
-            || ready
+            || plan.ready
         {
             // SAFETY: check/prepare reported ready work for this acquired context.
             unsafe { g_main_context_dispatch(self.context) };
         }
-        Ok(timer_ready)
+        // SAFETY: prepare_poll acquired this private context.
+        unsafe { g_main_context_release(self.context) };
+        Ok(())
     }
 
-    pub(super) fn take_requests(&self) -> Vec<DbusRequest> {
+    pub(crate) fn abort_poll(&mut self) {
+        // SAFETY: This is called only after a successful prepare_poll acquisition.
+        unsafe { g_main_context_release(self.context) };
+    }
+
+    pub(crate) fn take_requests(&self) -> Vec<DbusRequest> {
         let mut requests: Vec<_> = self.state.mailbox.borrow_mut().drain(..).collect();
         if self.state.feature_lost.replace(false) {
             requests.push(DbusRequest::FeatureLost);
@@ -328,7 +344,7 @@ impl NotificationDbus {
         requests
     }
 
-    pub(super) fn return_notification_id(&self, invocation: *mut c_void, id: u32) {
+    pub(crate) fn return_notification_id(&self, invocation: *mut c_void, id: u32) {
         let mut child = unsafe { g_variant_new_uint32(id) };
         // SAFETY: The invocation is owned by the mailbox and return_value consumes the tuple variant.
         unsafe {
@@ -336,7 +352,7 @@ impl NotificationDbus {
         };
     }
 
-    pub(super) fn return_empty(&self, invocation: *mut c_void) {
+    pub(crate) fn return_empty(&self, invocation: *mut c_void) {
         // SAFETY: The invocation is owned by the mailbox and an empty tuple is the unit result.
         unsafe {
             g_dbus_method_invocation_return_value(
@@ -346,7 +362,7 @@ impl NotificationDbus {
         };
     }
 
-    pub(super) fn return_capabilities(&self, invocation: *mut c_void) {
+    pub(crate) fn return_capabilities(&self, invocation: *mut c_void) {
         let mut child = unsafe { g_variant_new_strv(ptr::null(), 0) };
         // SAFETY: The invocation is owned by the mailbox and the empty capability array is truthful.
         unsafe {
@@ -354,7 +370,7 @@ impl NotificationDbus {
         };
     }
 
-    pub(super) fn return_server_information(&self, invocation: *mut c_void) {
+    pub(crate) fn return_server_information(&self, invocation: *mut c_void) {
         let mut children = [
             unsafe { g_variant_new_string(c"Wayface".as_ptr()) },
             unsafe { g_variant_new_string(c"Wayface".as_ptr()) },
@@ -370,14 +386,14 @@ impl NotificationDbus {
         };
     }
 
-    pub(super) fn return_error(&self, invocation: *mut c_void, name: &CStr, message: &CStr) {
+    pub(crate) fn return_error(&self, invocation: *mut c_void, name: &CStr, message: &CStr) {
         // SAFETY: The invocation is owned by the mailbox and GDBus consumes it when returning the error.
         unsafe {
             g_dbus_method_invocation_return_dbus_error(invocation, name.as_ptr(), message.as_ptr())
         };
     }
 
-    pub(super) fn emit_closed(&self, id: u32, reason: u32) -> Result<(), String> {
+    pub(crate) fn emit_closed(&self, id: u32, reason: u32) -> Result<(), String> {
         let connection = self.state.connection.get();
         if connection.is_null() {
             return Err("notification service has no active D-Bus connection".into());
