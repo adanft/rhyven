@@ -17,6 +17,7 @@ use crate::notification::toast_stack::{
 use crate::platform::notification_ipc::{
     Action as NotificationIpcAction, Server as NotificationIpc,
 };
+use crate::platform::notification_sound::{self, DEFAULT_SOUND};
 use crate::platform::notification_store::{Snapshot, StoreRoot};
 use crate::platform::timer::{POLLERR, POLLHUP, POLLIN, POLLNVAL, PollFd, TimerFd, poll};
 use crate::platform::wayland::*;
@@ -742,6 +743,13 @@ impl ToastRuntime {
                     invocation,
                     request,
                 } => {
+                    // Read before the request is moved into the reducer, which owns it from here.
+                    let sound = (!request.suppress_sound).then(|| {
+                        request
+                            .sound_name
+                            .clone()
+                            .unwrap_or_else(|| DEFAULT_SOUND.to_owned())
+                    });
                     let outcome = self
                         .state
                         .receive(request, self.now(), wall_clock_seconds());
@@ -759,6 +767,11 @@ impl ToastRuntime {
                     self.toast.pacing.mark_dirty();
                     self.center.pacing.mark_dirty();
                     self.history_dirty = true;
+                    // Sound follows admission, not presentation: a record suppressed by
+                    // do-not-disturb is still delivered and still announced.
+                    if let Some(sound) = sound {
+                        notification_sound::play(&sound);
+                    }
                 }
                 DbusRequest::Close { invocation, id } => {
                     let Some(lifecycle) = self.lifecycle_for(id) else {
@@ -2060,6 +2073,8 @@ mod tests {
                 body_links: Vec::new(),
                 resident: false,
                 transient: false,
+                sound_name: None,
+                suppress_sound: false,
             },
             Duration::ZERO,
             TEST_WALL_CLOCK,
@@ -2337,6 +2352,8 @@ mod tests {
                     body_links: Vec::new(),
                     resident: false,
                     transient: false,
+                    sound_name: None,
+                    suppress_sound: false,
                 },
                 Duration::ZERO,
                 TEST_WALL_CLOCK,
@@ -2503,6 +2520,8 @@ mod tests {
                     body_links: Vec::new(),
                     resident: false,
                     transient: false,
+                    sound_name: None,
+                    suppress_sound: false,
                 },
                 Duration::ZERO,
                 TEST_WALL_CLOCK,

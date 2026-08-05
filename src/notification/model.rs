@@ -81,6 +81,10 @@ pub(crate) struct NotificationRequest {
     pub(crate) resident: bool,
     /// The sender considers this record not worth retaining.
     pub(crate) transient: bool,
+    /// A theme event name the sender asked for. It is never a path.
+    pub(crate) sound_name: Option<String>,
+    /// The sender asked for silence.
+    pub(crate) suppress_sound: bool,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]

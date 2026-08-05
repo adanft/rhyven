@@ -441,6 +441,8 @@ mod tests {
             body_links: Vec::new(),
             resident: false,
             transient: false,
+            sound_name: None,
+            suppress_sound: false,
         }
     }
 
