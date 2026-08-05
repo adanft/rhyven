@@ -599,9 +599,18 @@ impl ToastRuntime {
             dnd_enabled: self.state.dnd_enabled(),
             records: self.state.history().to_vec(),
         };
-        if let Err(error) = store.save(&snapshot) {
-            eprintln!("wayface: notification history is no longer persisted: {error}");
-            self.store = None;
+        match store.save(&snapshot) {
+            // Retention is never silent: a user who sees more records in the center than the
+            // store keeps deserves to know which number survives a restart.
+            Ok(persisted) if persisted < snapshot.records.len() => eprintln!(
+                "wayface: notification history kept {persisted} of {} records within its retention budget",
+                snapshot.records.len()
+            ),
+            Ok(_) => {}
+            Err(error) => {
+                eprintln!("wayface: notification history is no longer persisted: {error}");
+                self.store = None;
+            }
         }
     }
 

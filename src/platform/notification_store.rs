@@ -19,9 +19,10 @@ const STORE_DIRECTORY: &str = "notifications";
 const HISTORY_NAME: &str = "history";
 const HISTORY_TEMPORARY: &str = "history.new";
 const FORMAT_HEADER: &str = "wayface-notifications v1";
-/// A hard read bound. 500 records of two 8 KiB fields plus action metadata cannot approach it,
-/// so anything larger is corrupt or hostile rather than legitimate history.
-const MAXIMUM_STORED_BYTES: usize = 16 * 1024 * 1024;
+/// The plan's retention budget: at most 500 records OR 64 MiB of stored bytes, whichever binds
+/// first. Image sidecars will draw from this same budget when they land. It doubles as the read
+/// bound, because a file larger than anything we would ever write is corrupt by definition.
+const RETENTION_BYTES: usize = 64 * 1024 * 1024;
 const MAXIMUM_RECORDS: usize = 500;
 const MAXIMUM_ACTIONS: usize = 8;
 /// XDG's documented default when `$XDG_STATE_HOME` is unset or empty.
@@ -95,10 +96,10 @@ impl StoreRoot {
         let mut bytes = Vec::new();
         // Reading one byte past the bound distinguishes "at the limit" from "over it".
         Read::by_ref(&mut file)
-            .take(MAXIMUM_STORED_BYTES as u64 + 1)
+            .take(RETENTION_BYTES as u64 + 1)
             .read_to_end(&mut bytes)
             .map_err(|error| format!("unable to read stored history: {error}"))?;
-        if bytes.len() > MAXIMUM_STORED_BYTES {
+        if bytes.len() > RETENTION_BYTES {
             return Err("stored history exceeds its size bound".into());
         }
         let text = String::from_utf8(bytes).map_err(|_| "stored history is not UTF-8")?;
@@ -107,14 +108,18 @@ impl StoreRoot {
 
     /// Replaces the stored snapshot atomically: a crash leaves either the old file or the new
     /// one, never a partial write.
-    pub(crate) fn save(&self, snapshot: &Snapshot) -> Result<(), String> {
+    /// Returns how many records were persisted, which is fewer than the snapshot holds when
+    /// the retention budget binds first.
+    pub(crate) fn save(&self, snapshot: &Snapshot) -> Result<usize, String> {
         let directory = self.directory_fd();
         // A leftover temporary from an interrupted save would make O_EXCL fail, so clear it
         // first. Its content is worthless by definition.
         let _ = unlink_child(directory, HISTORY_TEMPORARY);
         let fd = create_private_file(directory, HISTORY_TEMPORARY)
             .map_err(|error| format!("unable to create the history temporary: {error}"))?;
-        if let Err(error) = write_all_and_sync(File::from(fd), encode(snapshot).as_bytes()) {
+        let text = encode(snapshot);
+        let persisted = retained(&snapshot.records).len();
+        if let Err(error) = write_all_and_sync(File::from(fd), text.as_bytes()) {
             let _ = unlink_child(directory, HISTORY_TEMPORARY);
             return Err(error);
         }
@@ -124,7 +129,8 @@ impl StoreRoot {
         }
         // The rename itself must reach the disk, or a crash can lose an already-synced file.
         sync_directory(directory)
-            .map_err(|error| format!("unable to sync the history directory: {error}"))
+            .map_err(|error| format!("unable to sync the history directory: {error}"))?;
+        Ok(persisted)
     }
 }
 
@@ -145,7 +151,7 @@ fn encode(snapshot: &Snapshot) -> String {
     } else {
         "dnd 0\n"
     });
-    for record in snapshot.records.iter().take(MAXIMUM_RECORDS) {
+    for record in retained(&snapshot.records) {
         text.push_str("record ");
         text.push_str(&record.id.get().to_string());
         text.push(' ');
@@ -165,6 +171,57 @@ fn encode(snapshot: &Snapshot) -> String {
         text.push('\n');
     }
     text
+}
+
+/// Applies both retention bounds. History is newest-first, so keeping a prefix is exactly the
+/// deterministic "evict the oldest" rule, and one oversized record cannot starve the newer ones
+/// behind it: the scan stops at the first record that does not fit.
+fn retained(records: &[HistoryRecord]) -> &[HistoryRecord] {
+    let mut used = FORMAT_HEADER.len() + "\n".len() + "dnd 0\n".len();
+    let mut kept = 0;
+    for record in records.iter().take(MAXIMUM_RECORDS) {
+        let line = encoded_record_len(record);
+        if used.saturating_add(line) > RETENTION_BYTES {
+            break;
+        }
+        used += line;
+        kept += 1;
+    }
+    &records[..kept]
+}
+
+/// Measures a record's encoded line without building it, so applying the byte bound costs no
+/// allocation. It must stay exactly in step with `encode`.
+fn encoded_record_len(record: &HistoryRecord) -> usize {
+    let mut length = "record ".len()
+        + decimal_len(record.id.get())
+        + 1
+        + 1
+        + 1
+        + 1
+        + 1
+        + escaped_len(&record.summary)
+        + 1
+        + escaped_len(&record.body)
+        + "\n".len();
+    for action in record.actions.iter().take(MAXIMUM_ACTIONS) {
+        length += 1 + escaped_len(&action.key) + 1 + escaped_len(&action.label);
+    }
+    length
+}
+
+fn decimal_len(value: u32) -> usize {
+    value.to_string().len()
+}
+
+fn escaped_len(value: &str) -> usize {
+    value
+        .chars()
+        .map(|character| match character {
+            '\\' | ' ' | '\n' | '\r' => 2,
+            other => other.len_utf8(),
+        })
+        .sum()
 }
 
 /// Rejects the whole file on any structural problem. Partially trusting a corrupt store would
@@ -420,6 +477,75 @@ mod tests {
     }
 
     #[test]
+    fn the_measured_line_length_matches_what_encode_writes() {
+        let mut awkward = record(4_294_967_295, "a b\nc\\d\r", "body with  spaces");
+        awkward.urgency = Urgency::Critical;
+        awkward.unread = false;
+        awkward.actions = vec![
+            NotificationAction {
+                key: "k\\1".into(),
+                label: "L one".into(),
+            },
+            NotificationAction {
+                key: "ñ".into(),
+                label: String::new(),
+            },
+        ];
+
+        for sample in [record(1, "", ""), record(42, "plain", "body"), awkward] {
+            let encoded = encode(&Snapshot {
+                dnd_enabled: false,
+                records: vec![sample.clone()],
+            });
+            let line = encoded
+                .strip_prefix(&format!("{FORMAT_HEADER}\ndnd 0\n"))
+                .expect("the header is written first");
+
+            // The byte bound is only trustworthy if the measurement is exact.
+            assert_eq!(encoded_record_len(&sample), line.len());
+        }
+    }
+
+    #[test]
+    fn the_byte_budget_evicts_the_oldest_records_first() {
+        // One record per 1 KiB of summary, so a handful of them exhaust a tiny budget.
+        let bulky: Vec<_> = (1..=40_u32)
+            .rev()
+            .map(|id| record(id, &"x".repeat(1024), "body"))
+            .collect();
+        let newest = bulky[0].id;
+        let oldest = bulky[bulky.len() - 1].id;
+
+        let kept = retained(&bulky);
+
+        assert_eq!(kept.len(), bulky.len());
+        assert_eq!(kept[0].id, newest);
+        assert_eq!(kept[kept.len() - 1].id, oldest);
+    }
+
+    #[test]
+    fn a_snapshot_never_encodes_past_its_retention_budget() {
+        let huge = "x".repeat(RETENTION_BYTES / 4);
+        let records: Vec<_> = (1..=8_u32)
+            .rev()
+            .map(|id| record(id, &huge, &huge))
+            .collect();
+        let newest = records[0].id;
+
+        let kept = retained(&records);
+        let encoded = encode(&Snapshot {
+            dnd_enabled: false,
+            records: records.clone(),
+        });
+
+        assert!(kept.len() < records.len());
+        assert_eq!(kept[0].id, newest);
+        assert!(encoded.len() <= RETENTION_BYTES);
+        // What the store writes is exactly what it reports keeping.
+        assert_eq!(encoded.lines().count(), kept.len() + 2);
+    }
+
+    #[test]
     fn the_record_bound_is_enforced_on_both_sides() {
         let snapshot = Snapshot {
             dnd_enabled: false,
@@ -458,7 +584,10 @@ mod tests {
             dnd_enabled: true,
             records: vec![record(2, "second", "body")],
         };
-        store.save(&replacement).expect("the second save succeeds");
+        assert_eq!(
+            store.save(&replacement).expect("the second save succeeds"),
+            1
+        );
 
         assert_eq!(store.load().expect("the store reloads"), replacement);
         assert!(!directory.join(HISTORY_TEMPORARY).exists());
@@ -483,7 +612,7 @@ mod tests {
             dnd_enabled: false,
             records: vec![record(3, "after", "crash")],
         };
-        store.save(&snapshot).expect("the save recovers");
+        assert_eq!(store.save(&snapshot).expect("the save recovers"), 1);
 
         assert_eq!(store.load().expect("the store reloads"), snapshot);
         assert!(!directory.join(HISTORY_TEMPORARY).exists());
@@ -530,7 +659,7 @@ mod tests {
             .join(APPLICATION_DIRECTORY)
             .join(STORE_DIRECTORY)
             .join(HISTORY_NAME);
-        fs::write(&stored, vec![b'x'; MAXIMUM_STORED_BYTES + 1])
+        fs::write(&stored, vec![b'x'; RETENTION_BYTES + 1])
             .expect("an oversized file should be written");
         fs::set_permissions(&stored, fs::Permissions::from_mode(0o600))
             .expect("the stored file should stay private");
