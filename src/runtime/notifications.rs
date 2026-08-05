@@ -1,7 +1,8 @@
 //! Resident notification runtime: one bounded GLib/Wayland/timerfd poll loop.
 
 use crate::notification::card::{
-    CardRecord, LABEL_SIZE as BODY_SIZE, TEXT_MUTED, UNDERLINE_HEIGHT, UNDERLINE_OFFSET, body_width,
+    CardIntent, CardRecord, LABEL_SIZE as BODY_SIZE, TEXT_MUTED, UNDERLINE_HEIGHT,
+    UNDERLINE_OFFSET, body_width,
 };
 use crate::notification::center::{
     CenterIntent, CenterLayout, PANEL_HEIGHT as CENTER_HEIGHT, PANEL_WIDTH as CENTER_WIDTH,
@@ -10,6 +11,9 @@ use crate::notification::dbus::{DbusRequest, NotificationDbus};
 use crate::notification::markup::BodyLink;
 use crate::notification::model::{CloseReason, LifecycleToken};
 use crate::notification::state::{NotificationEffect, NotificationState};
+use crate::notification::toast_stack::{
+    SURFACE_HEIGHT as TOAST_HEIGHT, SURFACE_WIDTH as TOAST_WIDTH, ToastStack,
+};
 use crate::platform::notification_ipc::{
     Action as NotificationIpcAction, Server as NotificationIpc,
 };
@@ -21,8 +25,8 @@ use crate::render::{RenderScene, Renderer};
 use crate::runtime::overlay::pacing::RenderPacing;
 use crate::runtime::surface_scale::SurfaceScale;
 use crate::shared::ui::{
-    Color, CornerRadii, FontStack, Rect, RoundedRect, Text, TextAlignment, TextConstraint,
-    TextCursorMap, TextOverflow, TextStyle,
+    CornerRadii, FontStack, Rect, RoundedRect, Text, TextAlignment, TextConstraint, TextCursorMap,
+    TextOverflow, TextStyle,
 };
 use std::ffi::{CStr, c_char, c_int, c_void};
 use std::io::Read;
@@ -31,8 +35,6 @@ use std::process::{Child, ChildStdout, Command, Stdio};
 use std::ptr;
 use std::time::{Duration, Instant};
 
-const TOAST_WIDTH: u32 = 420;
-const TOAST_HEIGHT: u32 = 600;
 const TOP_MARGIN: i32 = 24;
 const LAYER_TOP: u32 = 2;
 const ANCHOR_TOP: u32 = 1;
@@ -332,6 +334,13 @@ impl LayerSurface {
     }
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum PointerFocus {
+    None,
+    Toast,
+    Center,
+}
+
 struct ToastRuntime {
     state: NotificationState,
     dbus: NotificationDbus,
@@ -357,8 +366,9 @@ struct ToastRuntime {
     seat: *mut wl_seat,
     seat_global: Option<u32>,
     pointer: *mut wl_pointer,
-    /// Pointer state is tracked only while the center owns it; the toast is click-through.
-    pointer_on_center: bool,
+    /// Which surface currently owns the pointer. Both are interactive, and only the surface
+    /// under the pointer may resolve a press.
+    pointer_focus: PointerFocus,
     pointer_position: (f32, f32),
     pending_axis: i32,
     keyboard: *mut wl_keyboard,
@@ -423,7 +433,7 @@ impl ToastRuntime {
             seat: ptr::null_mut(),
             seat_global: None,
             pointer: ptr::null_mut(),
-            pointer_on_center: false,
+            pointer_focus: PointerFocus::None,
             pointer_position: (0.0, 0.0),
             pending_axis: 0,
             keyboard: ptr::null_mut(),
@@ -857,15 +867,11 @@ impl ToastRuntime {
             layer_set_margin(self.toast.layer, TOP_MARGIN, 0, 0, 0);
             layer_set_exclusive_zone(self.toast.layer, 0);
             layer_set_keyboard_interactivity(self.toast.layer, 0);
-            // Toasts draw no control yet, so the whole column must stay click-through instead
-            // of swallowing input over its mostly empty rectangle. When toast dismissal lands,
-            // this becomes the union of the visible cards rather than an empty region.
-            let region = compositor_create_region(self.compositor);
-            if !region.is_null() {
-                surface_set_input_region(self.toast.surface, region);
-                proxy_destroy(region.cast());
-            }
             surface_set_buffer_scale(self.toast.surface, self.toast.scale.buffer_scale());
+        }
+        self.apply_toast_input_region();
+        // SAFETY: the surface is live and owned by this runtime.
+        unsafe {
             surface_commit(self.toast.surface);
         }
         self.resolve_center();
@@ -915,6 +921,99 @@ impl ToastRuntime {
             KeyAction::Down => self.scroll_center(1),
             _ => {}
         }
+    }
+
+    /// Restricts toast input to the cards it draws. Empty space stays click-through, and the
+    /// default infinite region would swallow input across the whole column.
+    fn apply_toast_input_region(&mut self) {
+        if self.toast.surface.is_null() || self.compositor.is_null() {
+            return;
+        }
+        let region = ToastStack::new().input_region(&toast_records(&self.state));
+        // SAFETY: the compositor and surface are live, and the region is destroyed after the
+        // compositor has copied it.
+        unsafe {
+            let handle = compositor_create_region(self.compositor);
+            if handle.is_null() {
+                return;
+            }
+            for rect in region {
+                region_add(
+                    handle,
+                    rect.x as i32,
+                    rect.y as i32,
+                    rect.width as i32,
+                    rect.height as i32,
+                );
+            }
+            surface_set_input_region(self.toast.surface, handle);
+            proxy_destroy(handle.cast());
+        }
+    }
+
+    /// Resolves a press on a toast card. Its dismiss control ends a presentation rather than
+    /// deleting a record, which is the one place the two hosts differ in effect.
+    fn press_toast(&mut self, x: f32, y: f32) {
+        let records = toast_records(&self.state);
+        let hit = ToastStack::new().hit(x, y, &records);
+        drop(records);
+        let Some((index, intent)) = hit else {
+            return;
+        };
+        let Some(lifecycle) = self.state.visible_toasts().get(index).copied() else {
+            return;
+        };
+        let effects = match intent {
+            CardIntent::Dismiss => {
+                self.state
+                    .close(lifecycle, CloseReason::Dismissed, self.now())
+                    .effects
+            }
+            CardIntent::InvokeAction { key } => {
+                self.state
+                    .invoke_action(lifecycle, &key, self.now())
+                    .effects
+            }
+            CardIntent::PressBody { offset } => {
+                self.open_toast_link(lifecycle, offset);
+                return;
+            }
+        };
+        if let Err(error) = self.emit_effects(effects) {
+            eprintln!("wayface: unable to deliver a notification effect: {error}");
+        }
+        self.toast.pacing.mark_dirty();
+        self.center.pacing.mark_dirty();
+        self.try_render();
+    }
+
+    fn open_toast_link(&mut self, lifecycle: LifecycleToken, offset: f32) {
+        let Some(record) = self
+            .state
+            .records()
+            .iter()
+            .find(|record| record.lifecycle == lifecycle)
+        else {
+            return;
+        };
+        let Some(renderer) = self.toast.renderer.as_mut() else {
+            return;
+        };
+        let Ok(map) = renderer.constrained_cursor_map(body_text(&record.body)) else {
+            return;
+        };
+        let Some(byte) = map.pointer_stop(offset) else {
+            return;
+        };
+        let Some(target) = record
+            .body_links
+            .iter()
+            .find(|link| link.range.contains(&byte))
+            .map(|link| link.target.clone())
+        else {
+            return;
+        };
+        open_target(&target);
     }
 
     /// Resolves a press inside the center. A press that hits nothing is inert.
@@ -1099,55 +1198,28 @@ impl ToastRuntime {
             }
             FramePrep::Ready { width, height } => (width, height),
         };
-        let shapes: Vec<_> = self
-            .state
-            .visible_toasts()
-            .iter()
-            .enumerate()
-            .map(|(index, _)| {
-                RoundedRect::new(
-                    Rect::new(12.0, 12.0 + index as f32 * 106.0, 396.0, 94.0),
-                    CornerRadii::all(14.0),
-                    Color::srgb8(30, 30, 38),
-                )
-                .scaled(self.toast.scale.factor())
-            })
-            .collect();
-        let records: Vec<_> = self
-            .state
-            .visible_toasts()
-            .iter()
-            .filter_map(|token| {
-                self.state
-                    .records()
-                    .iter()
-                    .find(|record| record.lifecycle == *token)
-            })
-            .collect();
-        let text: Vec<_> = records
-            .iter()
-            .enumerate()
-            .map(|(index, record)| Text {
-                content: record.summary.as_str(),
-                baseline: (
-                    28.0 * self.toast.scale.factor(),
-                    (45.0 + index as f32 * 106.0) * self.toast.scale.factor(),
-                ),
-                style: TextStyle::new(
-                    FontStack::UI,
-                    16.0 * self.toast.scale.factor(),
-                    Color::srgb8(245, 245, 250),
-                ),
-                constraint: Some(TextConstraint {
-                    maximum_width: 360.0 * self.toast.scale.factor(),
-                    alignment: TextAlignment::Start,
-                    overflow: TextOverflow::EndEllipsis,
-                }),
-            })
-            .collect();
+        let records = toast_records(&self.state);
+        let stack = ToastStack::new();
+        let factor = self.toast.scale.factor();
+        let composed = stack.scene(&records, factor);
+        let mut shapes = composed.shapes;
+        // Underlines are the only part of a card that needs measurement, so both hosts add
+        // them after composing rather than inside the pure layout.
+        for (index, card) in stack.cards(&records).into_iter().enumerate() {
+            if records[index].links.is_empty() {
+                continue;
+            }
+            let Some(renderer) = self.toast.renderer.as_mut() else {
+                break;
+            };
+            let Ok(map) = renderer.constrained_cursor_map(body_text(records[index].body)) else {
+                continue;
+            };
+            shapes.extend(underlines(&map, records[index].links, card.body, factor));
+        }
         let scene = RenderScene {
             shapes: &shapes,
-            text: &text,
+            text: &composed.text,
             icon_glyphs: &[],
             icons: &[],
             images: &[],
@@ -1164,6 +1236,7 @@ impl ToastRuntime {
                 .expect("renderer exists")
                 .render(self.toast.surface, width, height, scene)
         };
+        self.apply_toast_input_region();
         self.finish_render(result);
     }
 
@@ -1315,7 +1388,9 @@ impl ToastRuntime {
     }
     fn destroy_center(&mut self) {
         let synthetic = self.uses_synthetic_proxies();
-        self.pointer_on_center = false;
+        if self.pointer_focus == PointerFocus::Center {
+            self.pointer_focus = PointerFocus::None;
+        }
         self.keyboard_on_center = false;
         self.pending_axis = 0;
         // SAFETY: the center surface owns every proxy it destroys here.
@@ -1328,7 +1403,7 @@ impl ToastRuntime {
         self.layer_shell = ptr::null_mut();
     }
     fn release_pointer(&mut self) {
-        self.pointer_on_center = false;
+        self.pointer_focus = PointerFocus::None;
         self.pending_axis = 0;
         let pointer = std::mem::replace(&mut self.pointer, ptr::null_mut());
         if self.uses_synthetic_proxies() {
@@ -1365,6 +1440,30 @@ impl ToastRuntime {
 ///
 /// A history entry is actionable only while its record is still active, so a closed one draws
 /// no buttons rather than dead ones.
+fn toast_records(state: &NotificationState) -> Vec<CardRecord<'_>> {
+    state
+        .visible_toasts()
+        .iter()
+        .filter_map(|token| {
+            state
+                .records()
+                .iter()
+                .find(|record| record.lifecycle == *token)
+        })
+        .map(|record| CardRecord {
+            id: record.lifecycle.id,
+            summary: record.summary.as_str(),
+            body: record.body.as_str(),
+            actions: record.actions.as_slice(),
+            links: record.body_links.as_slice(),
+            urgency: record.urgency,
+            // A toast is a live record by definition: always unread, always actionable.
+            unread: true,
+            actionable: true,
+        })
+        .collect()
+}
+
 fn card_records(state: &NotificationState) -> Vec<CardRecord<'_>> {
     state
         .history()
@@ -1754,7 +1853,15 @@ unsafe extern "C" fn pointer_enter(
     y: i32,
 ) {
     if let Some(app) = unsafe { app(data) } {
-        app.pointer_on_center = !surface.is_null() && surface == app.center.surface;
+        app.pointer_focus = if surface.is_null() {
+            PointerFocus::None
+        } else if surface == app.center.surface {
+            PointerFocus::Center
+        } else if surface == app.toast.surface {
+            PointerFocus::Toast
+        } else {
+            PointerFocus::None
+        };
         app.pointer_position = fixed_point(x, y);
     }
 }
@@ -1765,7 +1872,7 @@ unsafe extern "C" fn pointer_leave(
     _: *mut wl_surface,
 ) {
     if let Some(app) = unsafe { app(data) } {
-        app.pointer_on_center = false;
+        app.pointer_focus = PointerFocus::None;
         app.pending_axis = 0;
     }
 }
@@ -1785,10 +1892,13 @@ unsafe extern "C" fn pointer_button(
     if button == BTN_LEFT
         && state == WL_POINTER_BUTTON_STATE_PRESSED
         && let Some(app) = unsafe { app(data) }
-        && app.pointer_on_center
     {
         let (x, y) = app.pointer_position;
-        app.press_center(x, y);
+        match app.pointer_focus {
+            PointerFocus::Center => app.press_center(x, y),
+            PointerFocus::Toast => app.press_toast(x, y),
+            PointerFocus::None => {}
+        }
     }
 }
 unsafe extern "C" fn pointer_axis(
@@ -1800,7 +1910,7 @@ unsafe extern "C" fn pointer_axis(
 ) {
     if axis == WL_POINTER_AXIS_VERTICAL_SCROLL
         && let Some(app) = unsafe { app(data) }
-        && app.pointer_on_center
+        && app.pointer_focus == PointerFocus::Center
     {
         app.pending_axis = value;
     }
@@ -1808,7 +1918,7 @@ unsafe extern "C" fn pointer_axis(
 unsafe extern "C" fn pointer_frame(data: *mut c_void, _: *mut wl_pointer) {
     if let Some(app) = unsafe { app(data) } {
         let value = std::mem::take(&mut app.pending_axis);
-        if value != 0 && app.pointer_on_center {
+        if value != 0 && app.pointer_focus == PointerFocus::Center {
             app.scroll_center(continuous_scroll_rows(value));
         }
     }
@@ -1823,7 +1933,7 @@ unsafe extern "C" fn pointer_axis_discrete(
 ) {
     if axis == WL_POINTER_AXIS_VERTICAL_SCROLL
         && let Some(app) = unsafe { app(data) }
-        && app.pointer_on_center
+        && app.pointer_focus == PointerFocus::Center
     {
         // A discrete step supersedes the accumulated continuous value for this frame.
         app.pending_axis = 0;
@@ -2302,6 +2412,60 @@ mod tests {
     }
 
     #[test]
+    fn dismissing_a_toast_card_keeps_the_record_in_the_center() {
+        let mut runtime = runtime_with_notification();
+        let lifecycle = runtime.state.records()[0].lifecycle;
+        let records = toast_records(&runtime.state);
+        let dismiss = ToastStack::new().cards(&records)[0].dismiss;
+        drop(records);
+
+        runtime.press_toast(dismiss.x + 1.0, dismiss.y + 1.0);
+
+        // Closing a presentation is not deleting a record: the card moves to the center only.
+        assert!(
+            !runtime
+                .state
+                .records()
+                .iter()
+                .any(|record| record.lifecycle == lifecycle)
+        );
+        assert!(runtime.state.visible_toasts().is_empty());
+        assert_eq!(runtime.state.history().len(), 1);
+        assert_eq!(runtime.state.history()[0].id, lifecycle.id);
+    }
+
+    #[test]
+    fn a_toast_press_between_cards_changes_nothing() {
+        let mut runtime = runtime_with_notification();
+        let records = toast_records(&runtime.state);
+        let card = ToastStack::new().cards(&records)[0].bounds;
+        drop(records);
+
+        runtime.press_toast(1.0, 1.0);
+        runtime.press_toast(card.x + 1.0, card.y + 1.0);
+
+        assert_eq!(runtime.state.records().len(), 1);
+        assert_eq!(runtime.state.history().len(), 1);
+    }
+
+    #[test]
+    fn a_toast_card_carries_the_same_content_as_its_center_card() {
+        let mut runtime = runtime_with_notification();
+        let toast = toast_records(&runtime.state);
+        let center = card_records(&runtime.state);
+
+        // One card, two hosts: the record they draw is the same in everything that matters.
+        assert_eq!(toast.len(), 1);
+        assert_eq!(center.len(), 1);
+        assert_eq!(toast[0].id, center[0].id);
+        assert_eq!(toast[0].summary, center[0].summary);
+        assert_eq!(toast[0].body, center[0].body);
+        assert_eq!(toast[0].actions, center[0].actions);
+        assert!(toast[0].actionable && center[0].actionable);
+        assert_notification_runtime_remains_alive(&mut runtime);
+    }
+
+    #[test]
     fn pressing_an_action_button_closes_the_record_it_belongs_to() {
         let mut runtime = runtime_with_notification();
         let lifecycle = runtime
@@ -2446,13 +2610,13 @@ mod tests {
     fn destroying_the_center_drops_its_pointer_and_keyboard_focus() {
         let mut runtime = runtime_with_notification();
         arm_center_surface(&mut runtime);
-        runtime.pointer_on_center = true;
+        runtime.pointer_focus = PointerFocus::Center;
         runtime.keyboard_on_center = true;
         runtime.pending_axis = 400;
 
         runtime.destroy_center();
 
-        assert!(!runtime.pointer_on_center);
+        assert_eq!(runtime.pointer_focus, PointerFocus::None);
         assert!(!runtime.keyboard_on_center);
         assert_eq!(runtime.pending_axis, 0);
         assert_center_torn_down(&runtime);

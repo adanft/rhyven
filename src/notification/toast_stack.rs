@@ -1,0 +1,241 @@
+//! Pure placement of shared cards on the toast surface, and the input region that surface needs.
+//!
+//! The toast host differs from the center in exactly three ways: its cards leave on their own
+//! deadline, it shows a bounded stack with no scrolling, and its dismiss control ends a
+//! presentation rather than deleting a record. Everything a card draws is decided in
+//! [`super::card`], not here.
+
+use super::card::{CARD_GAP, CARD_HEIGHT, CARD_WIDTH, Card, CardIntent, CardRecord};
+use crate::shared::ui::{Rect, RoundedRect, Text};
+
+const OUTER_PADDING: f32 = 16.0;
+const TOP_PADDING: f32 = 12.0;
+/// The same five cards the admission policy keeps visible.
+pub(crate) const VISIBLE_CARDS: usize = 5;
+
+pub(crate) const SURFACE_WIDTH: u32 = (CARD_WIDTH + OUTER_PADDING * 2.0) as u32;
+pub(crate) const SURFACE_HEIGHT: u32 = (TOP_PADDING * 2.0
+    + CARD_HEIGHT * VISIBLE_CARDS as f32
+    + CARD_GAP * (VISIBLE_CARDS as f32 - 1.0)) as u32;
+
+/// Everything the toast surface draws for one frame, already scaled to physical pixels.
+#[derive(Debug, Default, PartialEq)]
+pub(crate) struct ToastScene<'a> {
+    pub shapes: Vec<RoundedRect>,
+    pub text: Vec<Text<'a>>,
+}
+
+/// Fixed toast-surface geometry in logical surface coordinates.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub(crate) struct ToastStack;
+
+impl ToastStack {
+    pub(crate) const fn new() -> Self {
+        Self
+    }
+
+    /// Places the visible cards top down. Anything past the visible bound is not drawn, because
+    /// the surface is sized for exactly this many.
+    pub(crate) fn cards(self, records: &[CardRecord<'_>]) -> Vec<Card> {
+        records
+            .iter()
+            .take(VISIBLE_CARDS)
+            .enumerate()
+            .map(|(index, record)| {
+                Card::new(
+                    OUTER_PADDING,
+                    TOP_PADDING + index as f32 * (CARD_HEIGHT + CARD_GAP),
+                    record,
+                )
+            })
+            .collect()
+    }
+
+    pub(crate) fn scene<'a>(self, records: &[CardRecord<'a>], factor: f32) -> ToastScene<'a> {
+        let cards = self.cards(records);
+        let mut shapes = Vec::with_capacity(cards.len() * 4);
+        let mut text = Vec::with_capacity(cards.len() * 4);
+        for (index, card) in cards.iter().enumerate() {
+            card.compose(&records[index], factor, &mut shapes, &mut text);
+        }
+        ToastScene { shapes, text }
+    }
+
+    /// Resolves a press to the card that owns it. The surface between cards stays inert.
+    pub(crate) fn hit(
+        self,
+        x: f32,
+        y: f32,
+        records: &[CardRecord<'_>],
+    ) -> Option<(usize, CardIntent)> {
+        self.cards(records)
+            .into_iter()
+            .enumerate()
+            .find_map(|(index, card)| {
+                card.hit(x, y, &records[index])
+                    .map(|intent| (index, intent))
+            })
+    }
+
+    /// The only part of the surface that may accept input.
+    ///
+    /// A layer surface defaults to an infinite input region, which would swallow every click
+    /// across the whole column even where nothing is drawn. Restricting it to the drawn cards
+    /// keeps the empty space click-through.
+    pub(crate) fn input_region(self, records: &[CardRecord<'_>]) -> Vec<Rect> {
+        self.cards(records)
+            .into_iter()
+            .map(|card| card.bounds)
+            .collect()
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::notification::markup::BodyLink;
+    use crate::notification::model::{NotificationAction, NotificationId, Urgency};
+
+    struct Entry {
+        id: NotificationId,
+        summary: String,
+        body: String,
+        actions: Vec<NotificationAction>,
+        links: Vec<BodyLink>,
+    }
+
+    fn entries(count: usize) -> Vec<Entry> {
+        (1..=count)
+            .map(|index| Entry {
+                id: NotificationId::new(index as u32).expect("nonzero identifier"),
+                summary: format!("summary {index}"),
+                body: format!("body {index}"),
+                actions: Vec::new(),
+                links: Vec::new(),
+            })
+            .collect()
+    }
+
+    fn records(entries: &[Entry]) -> Vec<CardRecord<'_>> {
+        entries
+            .iter()
+            .map(|entry| CardRecord {
+                id: entry.id,
+                summary: entry.summary.as_str(),
+                body: entry.body.as_str(),
+                actions: entry.actions.as_slice(),
+                links: entry.links.as_slice(),
+                urgency: Urgency::Normal,
+                unread: true,
+                actionable: true,
+            })
+            .collect()
+    }
+
+    #[test]
+    fn the_surface_is_sized_for_exactly_the_visible_stack() {
+        let entries = entries(VISIBLE_CARDS);
+        let cards = ToastStack::new().cards(&records(&entries));
+        let last = cards[VISIBLE_CARDS - 1].bounds;
+
+        assert_eq!(SURFACE_WIDTH, 420);
+        assert_eq!(cards.len(), VISIBLE_CARDS);
+        // Every card fits, with the same padding above the first and below the last.
+        assert_eq!(cards[0].bounds.y, TOP_PADDING);
+        assert_eq!(SURFACE_HEIGHT as f32 - (last.y + last.height), TOP_PADDING);
+        assert_eq!(cards[0].bounds.x, OUTER_PADDING);
+        assert_eq!(SURFACE_WIDTH as f32 - (last.x + last.width), OUTER_PADDING);
+    }
+
+    #[test]
+    fn cards_stack_downward_without_touching() {
+        let entries = entries(3);
+        let cards = ToastStack::new().cards(&records(&entries));
+
+        assert_eq!(
+            cards[1].bounds.y - (cards[0].bounds.y + cards[0].bounds.height),
+            CARD_GAP
+        );
+        assert_eq!(
+            cards[2].bounds.y - (cards[1].bounds.y + cards[1].bounds.height),
+            CARD_GAP
+        );
+        assert_eq!(cards[0].bounds.x, cards[2].bounds.x);
+    }
+
+    #[test]
+    fn the_stack_never_draws_past_its_visible_bound() {
+        let entries = entries(VISIBLE_CARDS + 4);
+
+        let cards = ToastStack::new().cards(&records(&entries));
+
+        assert_eq!(cards.len(), VISIBLE_CARDS);
+        let last = cards[VISIBLE_CARDS - 1].bounds;
+        assert!(last.y + last.height <= SURFACE_HEIGHT as f32);
+    }
+
+    #[test]
+    fn the_input_region_covers_the_cards_and_nothing_else() {
+        let entries = entries(2);
+        let stack = ToastStack::new();
+        let records = records(&entries);
+
+        let region = stack.input_region(&records);
+
+        assert_eq!(region.len(), 2);
+        assert_eq!(region[0], stack.cards(&records)[0].bounds);
+        // The gap between cards and the padding around them stay outside the region, so those
+        // clicks reach whatever is underneath.
+        let gap_y = region[0].y + region[0].height + CARD_GAP * 0.5;
+        assert!(!region.iter().any(|rect| rect.contains(region[0].x, gap_y)));
+        assert!(!region.iter().any(|rect| rect.contains(1.0, 1.0)));
+        assert!(ToastStack::new().input_region(&[]).is_empty());
+    }
+
+    #[test]
+    fn a_press_names_the_card_that_owns_it() {
+        let mut entries = entries(3);
+        entries[1].actions = vec![NotificationAction {
+            key: "open".into(),
+            label: "Open".into(),
+        }];
+        let stack = ToastStack::new();
+        let records = records(&entries);
+        let cards = stack.cards(&records);
+
+        let dismiss = cards[2].dismiss;
+        assert_eq!(
+            stack.hit(dismiss.x + 1.0, dismiss.y + 1.0, &records),
+            Some((2, CardIntent::Dismiss))
+        );
+        let button = cards[1].actions[0].bounds;
+        assert_eq!(
+            stack.hit(button.x + 1.0, button.y + 1.0, &records),
+            Some((1, CardIntent::InvokeAction { key: "open".into() }))
+        );
+        // Between two cards there is nothing to press.
+        assert_eq!(
+            stack.hit(
+                cards[0].bounds.x + 1.0,
+                cards[0].bounds.y + cards[0].bounds.height + CARD_GAP * 0.5,
+                &records
+            ),
+            None
+        );
+    }
+
+    #[test]
+    fn every_card_contributes_its_own_primitives() {
+        let entries = entries(2);
+        let records = records(&entries);
+
+        let scene = ToastStack::new().scene(&records, 1.0);
+
+        assert_eq!(scene.shapes.len(), 2 * 3);
+        let contents: Vec<_> = scene.text.iter().map(|item| item.content).collect();
+        assert!(contents.contains(&"summary 1"));
+        // The body reaches the toast, which is the whole point of sharing the card.
+        assert!(contents.contains(&"body 1"));
+        assert!(contents.contains(&"body 2"));
+    }
+}

@@ -392,6 +392,26 @@ pub unsafe fn compositor_create_region(compositor: *mut wl_compositor) -> *mut w
         .cast()
     }
 }
+/// Adds one rectangle to `region`, in surface-local logical coordinates.
+///
+/// # Safety
+/// `region` must be a live `wl_region` owned by this client.
+pub unsafe fn region_add(region: *mut wl_region, x: i32, y: i32, width: i32, height: i32) {
+    unsafe {
+        marshal(
+            region.cast(),
+            1,
+            ptr::null(),
+            1,
+            &mut [
+                wl_argument { i: x },
+                wl_argument { i: y },
+                wl_argument { i: width },
+                wl_argument { i: height },
+            ],
+        );
+    }
+}
 /// Restricts which part of `surface` accepts pointer and touch input.
 ///
 /// A surface defaults to an infinite input region, so it swallows input across its whole
