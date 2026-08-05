@@ -281,10 +281,6 @@ impl NotificationState {
         self.history.records()
     }
 
-    pub(crate) fn mark_history_read(&mut self) {
-        self.history.mark_all_read();
-    }
-
     /// Opens the future center presentation and consumes the unread-history indicator.
     /// Repeating this action is intentionally idempotent.
     pub(crate) fn open_center(&mut self) {
@@ -1374,7 +1370,9 @@ mod tests {
             Duration::ZERO,
             TEST_WALL_CLOCK,
         ));
-        state.mark_history_read();
+        // Opening the center is the only thing that marks history read, so the test uses it
+        // rather than a helper that exists for nobody else.
+        state.open_center();
         let mut replacement = request(Urgency::Critical, Timeout::SenderDefault);
         replacement.replaces_id = Some(first.id);
         replacement.summary = "updated".into();

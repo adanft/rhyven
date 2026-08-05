@@ -1,5 +1,3 @@
-#![allow(dead_code)]
-
 pub(crate) mod card;
 pub(crate) mod center;
 pub(crate) mod dbus;
