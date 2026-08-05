@@ -1,5 +1,8 @@
 //! Resident notification runtime: one bounded GLib/Wayland/timerfd poll loop.
 
+use crate::notification::center::{
+    CenterLayout, PANEL_HEIGHT as CENTER_HEIGHT, PANEL_WIDTH as CENTER_WIDTH,
+};
 use crate::notification::dbus::{DbusRequest, NotificationDbus};
 use crate::notification::model::{CloseReason, LifecycleToken};
 use crate::notification::state::{NotificationEffect, NotificationState};
@@ -27,6 +30,11 @@ const TOAST_HEIGHT: u32 = 600;
 const TOP_MARGIN: i32 = 24;
 const LAYER_TOP: u32 = 2;
 const ANCHOR_TOP: u32 = 1;
+const ANCHOR_RIGHT: u32 = 8;
+/// The center is anchored to two edges, so it sits in the corner instead of being centered
+/// along one edge like the toast column.
+const CENTER_ANCHOR: u32 = ANCHOR_TOP | ANCHOR_RIGHT;
+const CENTER_MARGIN: i32 = 24;
 const HYPR_QUERY_TIMEOUT: Duration = Duration::from_secs(1);
 const HYPR_QUERY_INTERVAL: Duration = Duration::from_secs(2);
 const HYPR_REAP_INTERVAL: Duration = Duration::from_millis(10);
@@ -321,6 +329,7 @@ struct ToastRuntime {
     layer_shell_global: Option<u32>,
     outputs: Vec<NamedOutput>,
     toast: LayerSurface,
+    center: LayerSurface,
     target: Option<String>,
     hypr: Option<HyprQuery>,
     hypr_json: Option<String>,
@@ -357,6 +366,7 @@ impl ToastRuntime {
             layer_shell_global: None,
             outputs: Vec::new(),
             toast: LayerSurface::default(),
+            center: LayerSurface::default(),
             target: None,
             hypr: None,
             hypr_json: None,
@@ -466,7 +476,7 @@ impl ToastRuntime {
                 && let Some(NotificationIpcAction::OpenCenter) =
                     server.process_poll(&revents, Instant::now())
             {
-                self.state.open_center();
+                self.toggle_center();
             }
             if fds[timer_index].revents & (POLLERR | POLLHUP | POLLNVAL) != 0 {
                 return Err("notification expiry timer became unavailable".into());
@@ -677,10 +687,12 @@ impl ToastRuntime {
                     self.toast.pacing.mark_dirty();
                 }
             }
+            self.resolve_center();
             self.try_render();
             return;
         }
         self.destroy_surface();
+        self.destroy_center();
         self.target = target;
         let Some(target) = self.target.as_deref() else {
             return;
@@ -719,6 +731,75 @@ impl ToastRuntime {
             surface_set_buffer_scale(self.toast.surface, self.toast.scale.buffer_scale());
             surface_commit(self.toast.surface);
         }
+        self.resolve_center();
+    }
+
+    /// A repeated center command closes the panel. Without seat input this is its only exit.
+    fn toggle_center(&mut self) {
+        if self.state.center_open() {
+            self.state.close_center();
+        } else {
+            self.state.open_center();
+        }
+        self.resolve_center();
+        self.try_render();
+    }
+
+    /// Creates or tears down the center surface to match the authoritative open state.
+    fn resolve_center(&mut self) {
+        if !self.state.center_open() {
+            self.destroy_center();
+            return;
+        }
+        if !self.center.surface.is_null()
+            || self.presentation_disabled
+            || self.display.is_null()
+            || self.compositor.is_null()
+            || self.compositor_version < 3
+            || self.layer_shell.is_null()
+        {
+            return;
+        }
+        let Some((global, scale)) = self.target.as_deref().and_then(|target| {
+            self.outputs
+                .iter()
+                .find(|output| output.name == target)
+                .map(|output| (output.global, output.scale))
+        }) else {
+            return;
+        };
+        self.center.scale = SurfaceScale::Integer(scale.max(1));
+        let output = self.output_proxy(global);
+        // SAFETY: compositor, layer shell and target output are live proxies.
+        unsafe {
+            self.center.surface = compositor_create_surface(self.compositor);
+            if self.center.surface.is_null() {
+                return;
+            }
+            self.center.layer = layer_shell_get_surface(
+                self.layer_shell,
+                self.center.surface,
+                output,
+                LAYER_TOP,
+                self.layer_shell_version,
+            );
+            let data = (self as *mut Self).cast();
+            let listener = &self.layer_listener;
+            if self.center.layer.is_null()
+                || add_listener(self.center.layer.cast(), listener, data).is_err()
+            {
+                self.destroy_center();
+                return;
+            }
+            layer_set_size(self.center.layer, CENTER_WIDTH, CENTER_HEIGHT);
+            layer_set_anchor(self.center.layer, CENTER_ANCHOR);
+            layer_set_margin(self.center.layer, CENTER_MARGIN, CENTER_MARGIN, 0, 0);
+            layer_set_exclusive_zone(self.center.layer, 0);
+            // Seat input arrives with the interaction work unit; the panel stays non-modal.
+            layer_set_keyboard_interactivity(self.center.layer, 0);
+            surface_set_buffer_scale(self.center.surface, self.center.scale.buffer_scale());
+            surface_commit(self.center.surface);
+        }
     }
 
     fn output_proxy(&self, global: u32) -> *mut wl_output {
@@ -730,28 +811,23 @@ impl ToastRuntime {
     }
 
     fn try_render(&mut self) {
-        if !self.toast.can_render() {
-            return;
-        }
-        if self.toast.renderer.is_none() {
-            self.toast.renderer = unsafe { Renderer::new(self.display, self.toast.surface) }.ok();
-            if self.toast.renderer.is_none() {
+        self.render_toast();
+        self.render_center();
+    }
+
+    fn render_toast(&mut self) {
+        let data = (self as *mut Self).cast();
+        // SAFETY: the display owns this surface and the runtime outlives its frame listener.
+        let (width, height) = match unsafe {
+            prepare_frame(&mut self.toast, self.display, &self.frame_listener, data)
+        } {
+            FramePrep::Skip => return,
+            FramePrep::RendererLost => {
                 self.destroy_surface();
                 return;
             }
-        }
-        let Some((width, height)) = self.toast.physical_size() else {
-            return;
+            FramePrep::Ready { width, height } => (width, height),
         };
-        let callback = unsafe { surface_frame(self.toast.surface) };
-        let data = (self as *mut Self).cast();
-        let listener = &self.frame_listener;
-        if callback.is_null() || unsafe { add_listener(callback.cast(), listener, data) }.is_err() {
-            unsafe { proxy_destroy(callback.cast()) };
-            return;
-        }
-        self.toast.frame = callback;
-        self.toast.pacing.mark_frame_submitted();
         let shapes: Vec<_> = self
             .state
             .visible_toasts()
@@ -820,6 +896,55 @@ impl ToastRuntime {
         self.finish_render(result);
     }
 
+    fn render_center(&mut self) {
+        let data = (self as *mut Self).cast();
+        // SAFETY: the display owns this surface and the runtime outlives its frame listener.
+        let (width, height) = match unsafe {
+            prepare_frame(&mut self.center, self.display, &self.frame_listener, data)
+        } {
+            FramePrep::Skip => return,
+            FramePrep::RendererLost => {
+                self.close_center_presentation();
+                return;
+            }
+            FramePrep::Ready { width, height } => (width, height),
+        };
+        let factor = self.center.scale.factor();
+        let shapes = [CenterLayout::new().panel().scaled(factor)];
+        let scene = RenderScene {
+            shapes: &shapes,
+            text: &[],
+            icon_glyphs: &[],
+            icons: &[],
+            images: &[],
+            editor_clip: None,
+            underlays: &[],
+            clipped_text: &[],
+            editor_overlays: &[],
+            overlays: &[],
+        };
+        // SAFETY: the center renderer and surface were prepared for exactly this frame.
+        let result = unsafe {
+            self.center
+                .renderer
+                .as_mut()
+                .expect("renderer exists")
+                .render(self.center.surface, width, height, scene)
+        };
+        if result.is_ok() {
+            self.center.pacing.mark_render_succeeded();
+        } else {
+            self.close_center_presentation();
+        }
+    }
+
+    /// A center that cannot present is closed rather than retried, so a failing surface is
+    /// never recreated on the next loop turn. Toasts and the D-Bus service are unaffected.
+    fn close_center_presentation(&mut self) {
+        self.destroy_center();
+        self.state.close_center();
+    }
+
     fn finish_render(&mut self, result: Result<(), String>) {
         if result.is_ok() {
             self.toast.pacing.mark_render_succeeded();
@@ -874,19 +999,71 @@ impl ToastRuntime {
     fn now(&self) -> Duration {
         self.started.elapsed()
     }
+    #[cfg(test)]
+    fn uses_synthetic_proxies(&self) -> bool {
+        self.synthetic_proxies
+    }
+    #[cfg(not(test))]
+    fn uses_synthetic_proxies(&self) -> bool {
+        false
+    }
     fn destroy_surface(&mut self) {
-        #[cfg(test)]
-        let synthetic = self.synthetic_proxies;
-        #[cfg(not(test))]
-        let synthetic = false;
+        let synthetic = self.uses_synthetic_proxies();
         // SAFETY: the toast surface owns every proxy it destroys here.
         unsafe { self.toast.destroy(synthetic) };
     }
+    fn destroy_center(&mut self) {
+        let synthetic = self.uses_synthetic_proxies();
+        // SAFETY: the center surface owns every proxy it destroys here.
+        unsafe { self.center.destroy(synthetic) };
+    }
     fn disable_presentation(&mut self) {
         self.destroy_surface();
+        self.destroy_center();
         self.target = None;
         self.layer_shell = ptr::null_mut();
     }
+}
+
+/// Whether one surface is ready to receive a frame, and at what physical size.
+enum FramePrep {
+    Skip,
+    RendererLost,
+    Ready { width: i32, height: i32 },
+}
+
+/// Arms one surface's renderer and frame callback for a single render.
+///
+/// # Safety
+/// `display` must own `surface`, and `data` must point to the runtime that outlives the
+/// frame listener registration.
+unsafe fn prepare_frame(
+    surface: &mut LayerSurface,
+    display: *mut wl_display,
+    listener: &CallbackListener,
+    data: *mut c_void,
+) -> FramePrep {
+    if !surface.can_render() {
+        return FramePrep::Skip;
+    }
+    if surface.renderer.is_none() {
+        surface.renderer = unsafe { Renderer::new(display, surface.surface) }.ok();
+        if surface.renderer.is_none() {
+            return FramePrep::RendererLost;
+        }
+    }
+    let Some((width, height)) = surface.physical_size() else {
+        return FramePrep::Skip;
+    };
+    // SAFETY: the surface is live and this client owns the returned callback.
+    let callback = unsafe { surface_frame(surface.surface) };
+    if callback.is_null() || unsafe { add_listener(callback.cast(), listener, data) }.is_err() {
+        unsafe { proxy_destroy(callback.cast()) };
+        return FramePrep::Skip;
+    }
+    surface.frame = callback;
+    surface.pacing.mark_frame_submitted();
+    FramePrep::Ready { width, height }
 }
 
 fn close_reason_code(reason: CloseReason) -> u32 {
@@ -993,6 +1170,7 @@ unsafe extern "C" fn registry_remove(data: *mut c_void, _: *mut wl_registry, glo
             .is_some_and(|target| !app.outputs.iter().any(|output| &output.name == target))
         {
             app.destroy_surface();
+            app.destroy_center();
             app.target = None;
         }
         app.resolve_presentation();
@@ -1050,15 +1228,25 @@ unsafe extern "C" fn layer_configure(
     width: u32,
     height: u32,
 ) {
-    if let Some(app) = unsafe { app(data) }
-        && app.toast.owns_layer(layer)
-    {
-        // SAFETY: the acknowledged proxy is the live layer surface that sent this configure.
-        unsafe { app.toast.configure(serial, width, height) };
+    let Some(app) = (unsafe { app(data) }) else {
+        return;
+    };
+    // SAFETY: the acknowledged proxy is the live layer surface that sent this configure.
+    unsafe {
+        if app.toast.owns_layer(layer) {
+            app.toast.configure(serial, width, height);
+        } else if app.center.owns_layer(layer) {
+            app.center.configure(serial, width, height);
+        }
     }
 }
-unsafe extern "C" fn layer_closed(data: *mut c_void, _: *mut zwlr_layer_surface_v1) {
+unsafe extern "C" fn layer_closed(data: *mut c_void, layer: *mut zwlr_layer_surface_v1) {
     if let Some(app) = unsafe { app(data) } {
+        // A closed center is a feature-local dismissal, not a presentation failure.
+        if app.center.owns_layer(layer) {
+            app.close_center_presentation();
+            return;
+        }
         app.destroy_surface();
         app.target = None;
         app.presentation_disabled = true;
@@ -1067,7 +1255,7 @@ unsafe extern "C" fn layer_closed(data: *mut c_void, _: *mut zwlr_layer_surface_
 unsafe extern "C" fn frame_done(data: *mut c_void, callback: *mut wl_callback, _: u32) {
     if let Some(app) = unsafe { app(data) } {
         unsafe { proxy_destroy(callback.cast()) };
-        if app.toast.retire_frame(callback) {
+        if app.toast.retire_frame(callback) || app.center.retire_frame(callback) {
             app.try_render();
         }
     }
@@ -1106,6 +1294,29 @@ mod tests {
         assert!(runtime.toast.frame.is_null());
         assert!(runtime.toast.renderer.is_none());
         assert!(!runtime.toast.configured);
+    }
+
+    fn arm_center_surface(runtime: &mut ToastRuntime) {
+        runtime.state.open_center();
+        runtime.center.surface = std::ptr::NonNull::<wl_surface>::dangling().as_ptr();
+        runtime.center.layer = (&raw mut CENTER_LAYER_PLACEHOLDER).cast::<zwlr_layer_surface_v1>();
+        runtime.center.configured = true;
+    }
+
+    /// A distinct address, so the center layer proxy never aliases the toast placeholder.
+    static mut CENTER_LAYER_PLACEHOLDER: u8 = 0;
+
+    fn assert_center_torn_down(runtime: &ToastRuntime) {
+        assert!(runtime.center.surface.is_null());
+        assert!(runtime.center.layer.is_null());
+        assert!(runtime.center.renderer.is_none());
+        assert!(!runtime.center.configured);
+    }
+
+    fn assert_toast_presentation_intact(runtime: &ToastRuntime) {
+        assert!(!runtime.toast.surface.is_null());
+        assert!(!runtime.toast.layer.is_null());
+        assert!(runtime.toast.configured);
     }
 
     fn assert_notification_runtime_remains_alive(runtime: &mut ToastRuntime) {
@@ -1328,6 +1539,69 @@ mod tests {
         assert!(runtime.presentation_disabled);
         assert!(runtime.target.is_none());
         assert_presentation_torn_down(&runtime);
+        assert_notification_runtime_remains_alive(&mut runtime);
+    }
+
+    #[test]
+    fn a_repeated_center_command_toggles_the_panel_and_marks_history_read() {
+        let mut runtime = runtime_with_notification();
+        assert!(!runtime.state.center_open());
+        assert!(runtime.state.history()[0].unread);
+
+        runtime.toggle_center();
+
+        assert!(runtime.state.center_open());
+        assert!(runtime.state.history().iter().all(|entry| !entry.unread));
+
+        runtime.toggle_center();
+
+        assert!(!runtime.state.center_open());
+        assert_center_torn_down(&runtime);
+        assert_toast_presentation_intact(&runtime);
+        assert_notification_runtime_remains_alive(&mut runtime);
+    }
+
+    #[test]
+    fn a_closed_center_layer_leaves_toast_presentation_alive() {
+        let mut runtime = runtime_with_notification();
+        runtime.target = Some("DP-1".into());
+        arm_center_surface(&mut runtime);
+        let center_layer = runtime.center.layer;
+
+        // SAFETY: The callback receives a valid, exclusively borrowed test runtime whose
+        // synthetic proxies are never destroyed or dereferenced.
+        unsafe {
+            layer_closed((&mut runtime as *mut ToastRuntime).cast(), center_layer);
+        }
+
+        assert!(!runtime.state.center_open());
+        assert_center_torn_down(&runtime);
+        assert!(!runtime.presentation_disabled);
+        assert_eq!(runtime.target.as_deref(), Some("DP-1"));
+        assert_toast_presentation_intact(&runtime);
+        assert_notification_runtime_remains_alive(&mut runtime);
+    }
+
+    #[test]
+    fn target_output_removal_tears_down_the_center_with_the_toast() {
+        let mut runtime = runtime_with_notification();
+        runtime.outputs = outputs();
+        runtime.target = Some("DP-1".into());
+        arm_center_surface(&mut runtime);
+
+        // SAFETY: The callback receives a valid, exclusively borrowed test runtime. All proxy
+        // fields are synthetic, so the lifecycle path performs no Wayland request.
+        unsafe {
+            registry_remove(
+                (&mut runtime as *mut ToastRuntime).cast(),
+                ptr::null_mut(),
+                1,
+            );
+        }
+
+        assert!(runtime.target.is_none());
+        assert_presentation_torn_down(&runtime);
+        assert_center_torn_down(&runtime);
         assert_notification_runtime_remains_alive(&mut runtime);
     }
 
