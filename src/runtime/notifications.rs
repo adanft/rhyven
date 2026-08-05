@@ -11,6 +11,7 @@ use crate::platform::notification_ipc::{
 };
 use crate::platform::timer::{POLLERR, POLLHUP, POLLIN, POLLNVAL, PollFd, TimerFd, poll};
 use crate::platform::wayland::*;
+use crate::platform::xkb::{KeyAction, KeyInput, Keyboard as XkbKeyboard};
 use crate::render::{RenderScene, Renderer};
 use crate::runtime::overlay::pacing::RenderPacing;
 use crate::runtime::surface_scale::SurfaceScale;
@@ -36,6 +37,12 @@ const ANCHOR_RIGHT: u32 = 8;
 const CENTER_ANCHOR: u32 = ANCHOR_TOP | ANCHOR_RIGHT;
 const CENTER_MARGIN: i32 = 24;
 const WL_SEAT_CAPABILITY_POINTER: u32 = 1;
+const WL_SEAT_CAPABILITY_KEYBOARD: u32 = 2;
+const WL_KEY_STATE_PRESSED: u32 = 1;
+/// Layer-shell on-demand keyboard focus. It needs version 4; below that the only alternative
+/// is exclusive focus, which a non-modal panel must not take.
+const KEYBOARD_ON_DEMAND: u32 = 2;
+const KEYBOARD_NONE: u32 = 0;
 const WL_POINTER_BUTTON_STATE_PRESSED: u32 = 1;
 const WL_POINTER_AXIS_VERTICAL_SCROLL: u32 = 0;
 const BTN_LEFT: u32 = 0x110;
@@ -345,6 +352,10 @@ struct ToastRuntime {
     pointer_on_center: bool,
     pointer_position: (f32, f32),
     pending_axis: i32,
+    keyboard: *mut wl_keyboard,
+    keyboard_on_center: bool,
+    /// Absent when xkb is unavailable: keys are then ignored rather than guessed.
+    xkb: Option<XkbKeyboard>,
     target: Option<String>,
     hypr: Option<HyprQuery>,
     hypr_json: Option<String>,
@@ -357,6 +368,7 @@ struct ToastRuntime {
     frame_listener: CallbackListener,
     seat_listener: SeatListener,
     pointer_listener: PointerListener,
+    keyboard_listener: KeyboardListener,
     #[cfg(test)]
     synthetic_proxies: bool,
 }
@@ -391,6 +403,9 @@ impl ToastRuntime {
             pointer_on_center: false,
             pointer_position: (0.0, 0.0),
             pending_axis: 0,
+            keyboard: ptr::null_mut(),
+            keyboard_on_center: false,
+            xkb: None,
             target: None,
             hypr: None,
             hypr_json: None,
@@ -428,6 +443,14 @@ impl ToastRuntime {
                 axis_source: pointer_axis_source,
                 axis_stop: pointer_axis_stop,
                 axis_discrete: pointer_axis_discrete,
+            },
+            keyboard_listener: KeyboardListener {
+                keymap: keyboard_keymap,
+                enter: keyboard_enter,
+                leave: keyboard_leave,
+                key: keyboard_key,
+                modifiers: keyboard_modifiers,
+                repeat_info: keyboard_repeat_info,
             },
             #[cfg(test)]
             synthetic_proxies: false,
@@ -794,6 +817,37 @@ impl ToastRuntime {
         self.try_render();
     }
 
+    /// Below layer-shell version 4 the panel takes no keyboard focus at all: losing the escape
+    /// key is a smaller cost than a non-modal panel holding exclusive focus.
+    fn center_keyboard_mode(&self) -> u32 {
+        if self.layer_shell_version >= 4 {
+            KEYBOARD_ON_DEMAND
+        } else {
+            KEYBOARD_NONE
+        }
+    }
+
+    /// Applies one translated key. Only the center consumes keys; toasts take no focus.
+    fn press_center_key(&mut self, evdev_key: u32) {
+        let Some(action) = self
+            .xkb
+            .as_mut()
+            .and_then(|keyboard| keyboard.input_for_key(evdev_key))
+            .and_then(|input| match input {
+                KeyInput::Action(action) => Some(action),
+                KeyInput::Text(_) | KeyInput::ComposedText(_) => None,
+            })
+        else {
+            return;
+        };
+        match action {
+            KeyAction::Dismiss => self.close_center_presentation(),
+            KeyAction::Up => self.scroll_center(-1),
+            KeyAction::Down => self.scroll_center(1),
+            _ => {}
+        }
+    }
+
     /// Resolves a press inside the center. A press that hits nothing is inert.
     fn press_center(&mut self, x: f32, y: f32) {
         if let Some(intent) =
@@ -890,8 +944,7 @@ impl ToastRuntime {
             layer_set_anchor(self.center.layer, CENTER_ANCHOR);
             layer_set_margin(self.center.layer, CENTER_MARGIN, CENTER_MARGIN, 0, 0);
             layer_set_exclusive_zone(self.center.layer, 0);
-            // Seat input arrives with the interaction work unit; the panel stays non-modal.
-            layer_set_keyboard_interactivity(self.center.layer, 0);
+            layer_set_keyboard_interactivity(self.center.layer, self.center_keyboard_mode());
             surface_set_buffer_scale(self.center.surface, self.center.scale.buffer_scale());
             surface_commit(self.center.surface);
         }
@@ -1113,6 +1166,9 @@ impl ToastRuntime {
     }
     fn destroy_center(&mut self) {
         let synthetic = self.uses_synthetic_proxies();
+        self.pointer_on_center = false;
+        self.keyboard_on_center = false;
+        self.pending_axis = 0;
         // SAFETY: the center surface owns every proxy it destroys here.
         unsafe { self.center.destroy(synthetic) };
     }
@@ -1132,8 +1188,19 @@ impl ToastRuntime {
         // SAFETY: the runtime owns this pointer proxy.
         unsafe { proxy_destroy(pointer.cast()) };
     }
+    fn release_keyboard(&mut self) {
+        self.keyboard_on_center = false;
+        self.xkb = None;
+        let keyboard = std::mem::replace(&mut self.keyboard, ptr::null_mut());
+        if self.uses_synthetic_proxies() {
+            return;
+        }
+        // SAFETY: the runtime owns this keyboard proxy.
+        unsafe { proxy_destroy(keyboard.cast()) };
+    }
     fn release_seat(&mut self) {
         self.release_pointer();
+        self.release_keyboard();
         self.seat_global = None;
         let seat = std::mem::replace(&mut self.seat, ptr::null_mut());
         if self.uses_synthetic_proxies() {
@@ -1425,6 +1492,24 @@ unsafe extern "C" fn seat_capabilities(data: *mut c_void, seat: *mut wl_seat, ca
     } else if !has_pointer && !app.pointer.is_null() {
         app.release_pointer();
     }
+    let has_keyboard = capabilities & WL_SEAT_CAPABILITY_KEYBOARD != 0;
+    if has_keyboard && app.keyboard.is_null() {
+        // SAFETY: the seat is live and this client owns the returned keyboard proxy.
+        app.keyboard = unsafe { seat_get_keyboard(seat) };
+        let listener = &app.keyboard_listener;
+        if app.keyboard.is_null()
+            || unsafe { add_listener(app.keyboard.cast(), listener, data) }.is_err()
+        {
+            app.release_keyboard();
+            return;
+        }
+        match XkbKeyboard::new() {
+            Ok(keyboard) => app.xkb = Some(keyboard),
+            Err(error) => eprintln!("wayface: notification center keyboard unavailable: {error}"),
+        }
+    } else if !has_keyboard && !app.keyboard.is_null() {
+        app.release_keyboard();
+    }
 }
 unsafe extern "C" fn seat_name(_: *mut c_void, _: *mut wl_seat, _: *const c_char) {}
 unsafe extern "C" fn pointer_enter(
@@ -1512,6 +1597,79 @@ unsafe extern "C" fn pointer_axis_discrete(
         app.scroll_center(discrete);
     }
 }
+unsafe extern "C" fn keyboard_keymap(
+    data: *mut c_void,
+    _: *mut wl_keyboard,
+    format: u32,
+    fd: i32,
+    size: u32,
+) {
+    let Some(app) = (unsafe { app(data) }) else {
+        XkbKeyboard::close_keymap_fd(fd);
+        return;
+    };
+    let Some(keyboard) = app.xkb.as_mut() else {
+        // Nothing can consume the keymap, so its descriptor must still be released.
+        XkbKeyboard::close_keymap_fd(fd);
+        return;
+    };
+    if let Err(error) = keyboard.install_keymap(format, fd, size) {
+        eprintln!("wayface: notification center keymap unavailable: {error}");
+        app.xkb = None;
+    }
+}
+unsafe extern "C" fn keyboard_enter(
+    data: *mut c_void,
+    _: *mut wl_keyboard,
+    _: u32,
+    surface: *mut wl_surface,
+    _: *mut c_void,
+) {
+    if let Some(app) = unsafe { app(data) } {
+        app.keyboard_on_center = !surface.is_null() && surface == app.center.surface;
+    }
+}
+unsafe extern "C" fn keyboard_leave(
+    data: *mut c_void,
+    _: *mut wl_keyboard,
+    _: u32,
+    _: *mut wl_surface,
+) {
+    if let Some(app) = unsafe { app(data) } {
+        app.keyboard_on_center = false;
+    }
+}
+unsafe extern "C" fn keyboard_key(
+    data: *mut c_void,
+    _: *mut wl_keyboard,
+    _: u32,
+    _: u32,
+    key: u32,
+    state: u32,
+) {
+    if state == WL_KEY_STATE_PRESSED
+        && let Some(app) = unsafe { app(data) }
+        && app.keyboard_on_center
+    {
+        app.press_center_key(key);
+    }
+}
+unsafe extern "C" fn keyboard_modifiers(
+    data: *mut c_void,
+    _: *mut wl_keyboard,
+    _: u32,
+    depressed: u32,
+    latched: u32,
+    locked: u32,
+    group: u32,
+) {
+    if let Some(app) = unsafe { app(data) }
+        && let Some(keyboard) = app.xkb.as_mut()
+    {
+        keyboard.update_modifiers(depressed, latched, locked, group);
+    }
+}
+unsafe extern "C" fn keyboard_repeat_info(_: *mut c_void, _: *mut wl_keyboard, _: i32, _: i32) {}
 unsafe extern "C" fn frame_done(data: *mut c_void, callback: *mut wl_callback, _: u32) {
     if let Some(app) = unsafe { app(data) } {
         unsafe { proxy_destroy(callback.cast()) };
@@ -1935,6 +2093,46 @@ mod tests {
         assert_eq!(continuous_scroll_rows(-10), -1);
         assert_eq!(continuous_scroll_rows(512), 2);
         assert_eq!(fixed_point(256, -512), (1.0, -2.0));
+    }
+
+    #[test]
+    fn the_center_takes_on_demand_focus_only_where_layer_shell_supports_it() {
+        let mut runtime = runtime_with_notification();
+
+        runtime.layer_shell_version = 4;
+        assert_eq!(runtime.center_keyboard_mode(), KEYBOARD_ON_DEMAND);
+
+        runtime.layer_shell_version = 3;
+        assert_eq!(runtime.center_keyboard_mode(), KEYBOARD_NONE);
+    }
+
+    #[test]
+    fn keys_are_ignored_while_xkb_is_unavailable() {
+        let mut runtime = runtime_with_notification();
+        runtime.toggle_center();
+        assert!(runtime.xkb.is_none());
+
+        runtime.press_center_key(1);
+
+        assert!(runtime.state.center_open());
+        assert_eq!(runtime.center_scroll, 0);
+        assert_notification_runtime_remains_alive(&mut runtime);
+    }
+
+    #[test]
+    fn destroying_the_center_drops_its_pointer_and_keyboard_focus() {
+        let mut runtime = runtime_with_notification();
+        arm_center_surface(&mut runtime);
+        runtime.pointer_on_center = true;
+        runtime.keyboard_on_center = true;
+        runtime.pending_axis = 400;
+
+        runtime.destroy_center();
+
+        assert!(!runtime.pointer_on_center);
+        assert!(!runtime.keyboard_on_center);
+        assert_eq!(runtime.pending_axis, 0);
+        assert_center_torn_down(&runtime);
     }
 
     #[test]
