@@ -227,6 +227,7 @@ impl OverlayFeature for WallpaperFeature {
                     color: BORDER,
                 }),
                 softness: 0.85,
+                clip: None,
             }],
             ..OverlayScene::default()
         };
@@ -321,6 +322,7 @@ fn card_shape(bounds: Rect) -> RoundedRect {
         fill: CARD,
         border: None,
         softness: 0.85,
+        clip: None,
     }
 }
 
@@ -338,6 +340,7 @@ fn card_outline(bounds: Rect, selected: bool, hovered: bool) -> Option<RoundedRe
         fill: Color::TRANSPARENT,
         border: Some(Border { width: 2.0, color }),
         softness: 0.85,
+        clip: None,
     })
 }
 
@@ -374,6 +377,7 @@ fn page_dot(bounds: Rect, active: bool) -> RoundedRect {
             color: ACCENT,
         }),
         softness: 0.85,
+        clip: None,
     }
 }
 

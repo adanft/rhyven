@@ -103,6 +103,15 @@ pub struct Border {
     pub color: Color,
 }
 
+/// Another rounded rectangle a shape is confined to, the way `overflow: hidden` confines a
+/// child to its parent. Only what falls inside is drawn, so a square-edged shape can end flush
+/// against a curve without having to be given that curve itself.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct Clip {
+    pub bounds: Rect,
+    pub radii: CornerRadii,
+}
+
 /// Reusable primitive for cards, buttons, inputs, menus, and panels.
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub struct RoundedRect {
@@ -112,6 +121,8 @@ pub struct RoundedRect {
     pub border: Option<Border>,
     /// Width in physical pixels of the shader's anti-aliased transition.
     pub softness: f32,
+    /// Confines the shape to another rounded rectangle. `None` draws it whole.
+    pub clip: Option<Clip>,
 }
 
 impl RoundedRect {
@@ -122,7 +133,14 @@ impl RoundedRect {
             fill,
             border: None,
             softness: 0.85,
+            clip: None,
         }
+    }
+
+    /// The same shape, confined to `clip`.
+    pub const fn clipped(mut self, bounds: Rect, radii: CornerRadii) -> Self {
+        self.clip = Some(Clip { bounds, radii });
+        self
     }
 
     /// Converts logical layout coordinates into physical buffer coordinates.
@@ -140,6 +158,16 @@ impl RoundedRect {
             border.width *= scale;
         }
         self.softness *= scale;
+        if let Some(clip) = &mut self.clip {
+            clip.bounds.x *= scale;
+            clip.bounds.y *= scale;
+            clip.bounds.width *= scale;
+            clip.bounds.height *= scale;
+            clip.radii.top_left *= scale;
+            clip.radii.top_right *= scale;
+            clip.radii.bottom_right *= scale;
+            clip.radii.bottom_left *= scale;
+        }
         self
     }
 
@@ -159,6 +187,17 @@ impl RoundedRect {
         if let Some(border) = &mut self.border {
             border.width = non_negative_finite(border.width);
             border.color = border.color.sanitized();
+        }
+        if let Some(clip) = &mut self.clip {
+            clip.bounds.x = finite_or_zero(clip.bounds.x);
+            clip.bounds.y = finite_or_zero(clip.bounds.y);
+            clip.bounds.width = non_negative_finite(clip.bounds.width);
+            clip.bounds.height = non_negative_finite(clip.bounds.height);
+            let maximum = clip.bounds.width.min(clip.bounds.height) * 0.5;
+            clip.radii.top_left = non_negative_finite(clip.radii.top_left).min(maximum);
+            clip.radii.top_right = non_negative_finite(clip.radii.top_right).min(maximum);
+            clip.radii.bottom_right = non_negative_finite(clip.radii.bottom_right).min(maximum);
+            clip.radii.bottom_left = non_negative_finite(clip.radii.bottom_left).min(maximum);
         }
         self
     }
@@ -250,6 +289,41 @@ mod tests {
         assert_eq!(scaled.bounds, Rect::new(20.0, 40.0, 60.0, 80.0));
         assert_eq!(scaled.radii, CornerRadii::all(10.0));
         assert_eq!(scaled.softness, 2.0);
+    }
+
+    #[test]
+    fn a_clip_scales_and_sanitizes_with_the_shape_it_confines() {
+        let shape = RoundedRect::new(
+            Rect::new(10.0, 20.0, 3.0, 150.0),
+            CornerRadii::all(0.0),
+            Color::srgb8(255, 0, 0),
+        )
+        .clipped(Rect::new(10.0, 20.0, 388.0, 150.0), CornerRadii::all(16.0));
+
+        // A clip left in logical units while its shape moved to physical ones would cut the
+        // wrong region, so it has to travel with it.
+        let scaled = shape.scaled(2.0);
+        let clip = scaled.clip.expect("the clip survived scaling");
+        assert_eq!(clip.bounds, Rect::new(20.0, 40.0, 776.0, 300.0));
+        assert_eq!(clip.radii, CornerRadii::all(32.0));
+
+        // And it is clamped like any other rounded rectangle, so an oversized radius cannot
+        // invert the region it is meant to keep.
+        let clamped = |radius| {
+            RoundedRect::new(
+                Rect::new(0.0, 0.0, 10.0, 10.0),
+                CornerRadii::all(0.0),
+                Color::TRANSPARENT,
+            )
+            .clipped(Rect::new(0.0, 0.0, 20.0, 8.0), CornerRadii::all(radius))
+            .sanitized()
+            .clip
+            .expect("the clip survived sanitizing")
+            .radii
+        };
+        assert_eq!(clamped(999.0), CornerRadii::all(4.0));
+        // A non-finite radius is refused outright, the same as on the shape itself.
+        assert_eq!(clamped(f32::INFINITY), CornerRadii::all(0.0));
     }
 
     #[test]

@@ -6,7 +6,7 @@ mod toggle;
 
 pub(crate) use image::cover_placement;
 pub(crate) use input::InputViewport;
-pub(crate) use rounded_rect::{Border, Color, CornerRadii, Rect, RoundedRect};
+pub(crate) use rounded_rect::{Border, Clip, Color, CornerRadii, Rect, RoundedRect};
 pub(crate) use text::{
     CursorStop, EditAction, FontStack, FontWeight, IconGlyph, LineMetrics, Text, TextAlignment,
     TextConstraint, TextCursorMap, TextInput, TextOverflow, TextStyle, stable_baseline_in_box,

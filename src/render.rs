@@ -9,8 +9,8 @@ use crate::platform::icon::{IconPixels, decode_local_image};
 use crate::platform::icon_worker::IconBitmapKey;
 use crate::platform::wayland::{wl_display, wl_surface};
 use crate::shared::ui::{
-    Border, Color, FontStack, FontWeight, IconGlyph, LineMetrics, Rect, RoundedRect, Text,
-    TextAlignment, TextCursorMap, TextOverflow, TextStyle, cover_placement,
+    Border, Clip, Color, CornerRadii, FontStack, FontWeight, IconGlyph, LineMetrics, Rect,
+    RoundedRect, Text, TextAlignment, TextCursorMap, TextOverflow, TextStyle, cover_placement,
 };
 use std::collections::HashMap;
 use std::ffi::c_void;
@@ -630,6 +630,9 @@ impl Renderer {
         let border_color = unsafe { glGetUniformLocation(program, c"u_border_color".as_ptr()) };
         let border_width = unsafe { glGetUniformLocation(program, c"u_border_width".as_ptr()) };
         let softness = unsafe { glGetUniformLocation(program, c"u_softness".as_ptr()) };
+        let clip_origin = unsafe { glGetUniformLocation(program, c"u_clip_origin".as_ptr()) };
+        let clip_size = unsafe { glGetUniformLocation(program, c"u_clip_size".as_ptr()) };
+        let clip_radii = unsafe { glGetUniformLocation(program, c"u_clip_radii".as_ptr()) };
         if position < 0
             || surface_size < 0
             || origin < 0
@@ -639,6 +642,9 @@ impl Renderer {
             || border_color < 0
             || border_width < 0
             || softness < 0
+            || clip_origin < 0
+            || clip_size < 0
+            || clip_radii < 0
         {
             return Err("rounded-rect shader is missing an expected attribute or uniform".into());
         }
@@ -689,6 +695,24 @@ impl Renderer {
                 border.color.alpha,
             );
             glUniform1f(border_width, border.width);
+            // A zero-sized clip is how the shader is told there is none.
+            let clip = rounded_rect.clip.unwrap_or(Clip {
+                bounds: Rect::new(0.0, 0.0, 0.0, 0.0),
+                radii: CornerRadii::all(0.0),
+            });
+            glUniform2f(
+                clip_origin,
+                clip.bounds.x - rounded_rect.bounds.x,
+                clip.bounds.y - rounded_rect.bounds.y,
+            );
+            glUniform2f(clip_size, clip.bounds.width, clip.bounds.height);
+            glUniform4f(
+                clip_radii,
+                clip.radii.top_left,
+                clip.radii.top_right,
+                clip.radii.bottom_right,
+                clip.radii.bottom_left,
+            );
             glUniform1f(softness, rounded_rect.softness);
             glVertexAttribPointer(position as u32, 2, GL_FLOAT, 0, 0, vertices.as_ptr().cast());
             glEnableVertexAttribArray(position as u32);
@@ -1247,6 +1271,9 @@ uniform vec4 u_fill;
 uniform vec4 u_border_color;
 uniform float u_border_width;
 uniform float u_softness;
+uniform vec2 u_clip_origin;
+uniform vec2 u_clip_size;
+uniform vec4 u_clip_radii;
 varying vec2 v_local_position;
 
 float rounded_rect_distance(vec2 point, vec2 size, vec4 radii) {
@@ -1278,9 +1305,20 @@ void main() {
     vec3 border_pm = u_border_color.rgb * u_border_color.a;
     vec3 interior_rgb = mix(border_pm, fill_pm, inner_coverage);
     float interior_alpha = mix(u_border_color.a, u_fill.a, inner_coverage);
-    float alpha = interior_alpha * outer_coverage;
+    // A zero-sized clip means none. Otherwise the shape is confined to another rounded
+    // rectangle, so a square edge can end flush against a curved one.
+    float clip_coverage = 1.0;
+    if (u_clip_size.x > 0.0 && u_clip_size.y > 0.0) {
+        float clip_maximum = min(u_clip_size.x, u_clip_size.y) * 0.5;
+        vec4 clip_radii = clamp(u_clip_radii, vec4(0.0), vec4(clip_maximum));
+        float clip_distance = rounded_rect_distance(
+            v_local_position - u_clip_origin, u_clip_size, clip_radii
+        );
+        clip_coverage = 1.0 - smoothstep(-u_softness, u_softness, clip_distance);
+    }
+    float alpha = interior_alpha * outer_coverage * clip_coverage;
     if (alpha <= 0.0) discard;
-    gl_FragColor = vec4(interior_rgb * outer_coverage, alpha);
+    gl_FragColor = vec4(interior_rgb * outer_coverage * clip_coverage, alpha);
 }"#;
 
     let vertex = unsafe { compile_shader(GL_VERTEX_SHADER, VERTEX)? };

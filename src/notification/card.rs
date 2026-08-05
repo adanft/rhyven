@@ -28,11 +28,9 @@ const CARD_RADIUS: f32 = 16.0;
 const BORDER_WIDTH: f32 = 1.0;
 /// The urgency strip. It is the one thing Wayface keeps that the reference design does not have.
 ///
-/// It is not drawn as a bar. Wayface has no clip, so a 3px rectangle could never follow a 16px
-/// corner: at the top of the card the left edge is a curve, not a straight line, and a bar would
-/// either stop short of it or hang off it. Instead the whole card is filled with the urgency
-/// colour and the background is laid over it, shifted right by this much. What is left showing
-/// is a strip that runs the full height and turns both corners with the card.
+/// It is a plain square-edged bar spanning the whole height, clipped to the card. The clip is
+/// what makes its ends follow the corner curve, so the strip itself needs no rounding and no
+/// arithmetic about where the curve begins.
 const ACCENT_WIDTH: f32 = 3.0;
 /// Padding inside the border. The strip sits in the left one, so content starts past both.
 const CONTENT_INSET: f32 = 9.0;
@@ -195,18 +193,18 @@ impl Card {
     pub(crate) fn new(x: f32, y: f32, record: &CardRecord<'_>) -> Self {
         let bounds = Rect::new(x, y, CARD_WIDTH, CARD_HEIGHT);
         let accent = accent_color(record.urgency);
-        // The outer shape carries the urgency colour and the outline; the inner one covers all
-        // of it but the leading strip.
-        let mut edge = RoundedRect::new(bounds, CornerRadii::all(CARD_RADIUS), accent);
-        edge.border = Some(Border {
+        let mut surface = RoundedRect::new(bounds, CornerRadii::all(CARD_RADIUS), CARD_BACKGROUND);
+        surface.border = Some(Border {
             width: BORDER_WIDTH,
             color: CARD_BORDER,
         });
-        let surface = RoundedRect::new(
-            Rect::new(x + ACCENT_WIDTH, y, CARD_WIDTH - ACCENT_WIDTH, CARD_HEIGHT),
-            CornerRadii::all(CARD_RADIUS),
-            CARD_BACKGROUND,
-        );
+        // Square edges, full height, cut to the card's shape.
+        let edge = RoundedRect::new(
+            Rect::new(x, y, ACCENT_WIDTH, CARD_HEIGHT),
+            CornerRadii::all(0.0),
+            accent,
+        )
+        .clipped(bounds, CornerRadii::all(CARD_RADIUS));
         let buttons = record.button_actions();
         let visible_actions = if record.actionable {
             buttons.len().min(VISIBLE_ACTIONS)
@@ -283,9 +281,8 @@ impl Card {
         shapes: &mut Vec<RoundedRect>,
         text: &mut Vec<Text<'a>>,
     ) {
-        // The urgency fill goes down first and the background covers everything but the strip.
-        shapes.push(self.accent.scaled(factor));
         shapes.push(self.surface.scaled(factor));
+        shapes.push(self.accent.scaled(factor));
         shapes.push(
             RoundedRect::new(
                 self.dismiss,
@@ -510,6 +507,7 @@ fn weighted_lines_label(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::shared::ui::Clip;
 
     fn action(key: &str) -> NotificationAction {
         NotificationAction {
@@ -678,22 +676,28 @@ mod tests {
     }
 
     #[test]
-    fn the_strip_runs_the_full_height_and_turns_both_corners() {
+    fn the_strip_runs_the_full_height_and_is_cut_by_the_card() {
         let card = Card::new(16.0, 92.0, &record(&[], &[]));
+        let strip = card.accent;
 
-        // The urgency fill is the card's own shape, so the strip it leaves showing reaches both
-        // ends and follows the same curve instead of stopping short of it.
-        assert_eq!(card.accent.bounds, card.bounds);
-        assert_eq!(card.accent.radii, CornerRadii::all(CARD_RADIUS));
-        // The background covers all of it but the leading strip, and nothing else.
-        assert_eq!(card.surface.bounds.x - card.bounds.x, ACCENT_WIDTH);
-        assert_eq!(card.surface.bounds.y, card.bounds.y);
-        assert_eq!(card.surface.bounds.height, card.bounds.height);
+        // A plain bar, edge to edge, with no rounding of its own.
         assert_eq!(
-            card.surface.bounds.x + card.surface.bounds.width,
-            card.bounds.x + card.bounds.width
+            strip.bounds,
+            Rect::new(16.0, 92.0, ACCENT_WIDTH, CARD_HEIGHT)
         );
-        assert_eq!(card.surface.radii, card.accent.radii);
+        assert_eq!(strip.radii, CornerRadii::all(0.0));
+        // The clip is what makes its ends follow the corner curve, so the strip needs no
+        // arithmetic of its own about where that curve begins.
+        assert_eq!(
+            strip.clip,
+            Some(Clip {
+                bounds: card.bounds,
+                radii: CornerRadii::all(CARD_RADIUS),
+            })
+        );
+        // The card itself is one plain shape again.
+        assert_eq!(card.surface.bounds, card.bounds);
+        assert_eq!(card.surface.clip, None);
         // Text and icon clear the strip.
         assert!(LEFT_INSET > ACCENT_WIDTH);
     }
@@ -763,11 +767,12 @@ mod tests {
             width: BORDER_WIDTH,
             color: CARD_BORDER,
         });
-        assert_eq!(critical.accent.border, outline);
-        assert_eq!(normal.accent.border, outline);
-        // And the background never carries it either.
+        assert_eq!(critical.surface.border, outline);
+        assert_eq!(normal.surface.border, outline);
+        // And the card's own fill never carries it either.
         assert_eq!(critical.surface.fill, CARD_BACKGROUND);
-        assert_eq!(critical.surface.border, None);
+        assert_eq!(normal.surface.fill, CARD_BACKGROUND);
+        assert_eq!(critical.accent.border, None);
     }
 
     #[test]
