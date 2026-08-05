@@ -217,6 +217,94 @@ fn set_nonblocking(fd: RawFd) -> Result<(), String> {
     Ok(())
 }
 
+/// One layer-shell surface with its renderer, configure gate, and frame pacing.
+/// The runtime owns every surface; listener callbacks match them by proxy identity.
+struct LayerSurface {
+    surface: *mut wl_surface,
+    layer: *mut zwlr_layer_surface_v1,
+    renderer: Option<Renderer>,
+    width: i32,
+    height: i32,
+    scale: SurfaceScale,
+    configured: bool,
+    pacing: RenderPacing,
+    frame: *mut wl_callback,
+}
+
+impl Default for LayerSurface {
+    fn default() -> Self {
+        Self {
+            surface: ptr::null_mut(),
+            layer: ptr::null_mut(),
+            renderer: None,
+            width: 0,
+            height: 0,
+            scale: SurfaceScale::Integer(1),
+            configured: false,
+            pacing: RenderPacing::default(),
+            frame: ptr::null_mut(),
+        }
+    }
+}
+
+impl LayerSurface {
+    fn can_render(&self) -> bool {
+        !self.surface.is_null()
+            && self.configured
+            && self.pacing.can_render(self.width, self.height)
+    }
+
+    fn physical_size(&self) -> Option<(i32, i32)> {
+        Some((
+            self.scale.physical_size(self.width)?,
+            self.scale.physical_size(self.height)?,
+        ))
+    }
+
+    fn owns_layer(&self, layer: *mut zwlr_layer_surface_v1) -> bool {
+        !self.layer.is_null() && self.layer == layer
+    }
+
+    /// # Safety
+    /// `self.layer` must be a live layer-surface proxy owned by this client.
+    unsafe fn configure(&mut self, serial: u32, width: u32, height: u32) {
+        unsafe { layer_ack_configure(self.layer, serial) };
+        self.width = i32::try_from(width).unwrap_or(0);
+        self.height = i32::try_from(height).unwrap_or(0);
+        self.configured = true;
+        self.pacing.mark_dirty();
+    }
+
+    /// Retires this surface's own frame callback. A foreign callback leaves pacing untouched.
+    fn retire_frame(&mut self, callback: *mut wl_callback) -> bool {
+        if callback.is_null() || self.frame != callback {
+            return false;
+        }
+        self.frame = ptr::null_mut();
+        self.pacing.accept_frame_completion();
+        true
+    }
+
+    /// # Safety
+    /// Every owned proxy must be live unless `synthetic` marks them as test placeholders.
+    unsafe fn destroy(&mut self, synthetic: bool) {
+        self.renderer.take();
+        let frame = std::mem::replace(&mut self.frame, ptr::null_mut());
+        let layer = std::mem::replace(&mut self.layer, ptr::null_mut());
+        let surface = std::mem::replace(&mut self.surface, ptr::null_mut());
+        self.configured = false;
+        self.pacing.reset();
+        if synthetic {
+            return;
+        }
+        unsafe {
+            proxy_destroy(frame.cast());
+            proxy_destroy(layer.cast());
+            proxy_destroy(surface.cast());
+        }
+    }
+}
+
 struct ToastRuntime {
     state: NotificationState,
     dbus: NotificationDbus,
@@ -232,16 +320,8 @@ struct ToastRuntime {
     layer_shell_version: u32,
     layer_shell_global: Option<u32>,
     outputs: Vec<NamedOutput>,
-    surface: *mut wl_surface,
-    layer: *mut zwlr_layer_surface_v1,
-    renderer: Option<Renderer>,
+    toast: LayerSurface,
     target: Option<String>,
-    width: i32,
-    height: i32,
-    scale: SurfaceScale,
-    configured: bool,
-    pacing: RenderPacing,
-    frame: *mut wl_callback,
     hypr: Option<HyprQuery>,
     hypr_json: Option<String>,
     next_hypr_query: Instant,
@@ -276,16 +356,8 @@ impl ToastRuntime {
             layer_shell_version: 0,
             layer_shell_global: None,
             outputs: Vec::new(),
-            surface: ptr::null_mut(),
-            layer: ptr::null_mut(),
-            renderer: None,
+            toast: LayerSurface::default(),
             target: None,
-            width: 0,
-            height: 0,
-            scale: SurfaceScale::Integer(1),
-            configured: false,
-            pacing: RenderPacing::default(),
-            frame: ptr::null_mut(),
             hypr: None,
             hypr_json: None,
             next_hypr_query: Instant::now(),
@@ -535,7 +607,7 @@ impl ToastRuntime {
                     self.dbus
                         .return_notification_id(invocation, lifecycle.id.get());
                     self.emit_effects(outcome.effects)?;
-                    self.pacing.mark_dirty();
+                    self.toast.pacing.mark_dirty();
                 }
                 DbusRequest::Close { invocation, id } => {
                     let Some(lifecycle) = self.lifecycle_for(id) else {
@@ -551,7 +623,7 @@ impl ToastRuntime {
                         .close(lifecycle, CloseReason::Requested, self.now());
                     self.dbus.return_empty(invocation);
                     self.emit_effects(outcome.effects)?;
-                    self.pacing.mark_dirty();
+                    self.toast.pacing.mark_dirty();
                 }
                 DbusRequest::Capabilities { invocation } => {
                     self.dbus.return_capabilities(invocation)
@@ -593,11 +665,16 @@ impl ToastRuntime {
                 && let Some(output) = self.outputs.iter().find(|output| output.name == target)
             {
                 let scale = SurfaceScale::Integer(output.scale.max(1));
-                if scale != self.scale {
-                    self.scale = scale;
+                if scale != self.toast.scale {
+                    self.toast.scale = scale;
                     // SAFETY: the target surface is live and uses compositor v3.
-                    unsafe { surface_set_buffer_scale(self.surface, self.scale.buffer_scale()) };
-                    self.pacing.mark_dirty();
+                    unsafe {
+                        surface_set_buffer_scale(
+                            self.toast.surface,
+                            self.toast.scale.buffer_scale(),
+                        )
+                    };
+                    self.toast.pacing.mark_dirty();
                 }
             }
             self.try_render();
@@ -611,34 +688,36 @@ impl ToastRuntime {
         let Some(output) = self.outputs.iter().find(|output| output.name == target) else {
             return;
         };
-        self.scale = SurfaceScale::Integer(output.scale.max(1));
+        self.toast.scale = SurfaceScale::Integer(output.scale.max(1));
         // SAFETY: compositor, layer shell and target output are live proxies.
         unsafe {
-            self.surface = compositor_create_surface(self.compositor);
-            if self.surface.is_null() {
+            self.toast.surface = compositor_create_surface(self.compositor);
+            if self.toast.surface.is_null() {
                 self.disable_presentation();
                 return;
             }
-            self.layer = layer_shell_get_surface(
+            self.toast.layer = layer_shell_get_surface(
                 self.layer_shell,
-                self.surface,
+                self.toast.surface,
                 self.output_proxy(output.global),
                 LAYER_TOP,
                 self.layer_shell_version,
             );
             let data = (self as *mut Self).cast();
             let listener = &self.layer_listener;
-            if self.layer.is_null() || add_listener(self.layer.cast(), listener, data).is_err() {
+            if self.toast.layer.is_null()
+                || add_listener(self.toast.layer.cast(), listener, data).is_err()
+            {
                 self.destroy_surface();
                 return;
             }
-            layer_set_size(self.layer, TOAST_WIDTH, TOAST_HEIGHT);
-            layer_set_anchor(self.layer, ANCHOR_TOP);
-            layer_set_margin(self.layer, TOP_MARGIN, 0, 0, 0);
-            layer_set_exclusive_zone(self.layer, 0);
-            layer_set_keyboard_interactivity(self.layer, 0);
-            surface_set_buffer_scale(self.surface, self.scale.buffer_scale());
-            surface_commit(self.surface);
+            layer_set_size(self.toast.layer, TOAST_WIDTH, TOAST_HEIGHT);
+            layer_set_anchor(self.toast.layer, ANCHOR_TOP);
+            layer_set_margin(self.toast.layer, TOP_MARGIN, 0, 0, 0);
+            layer_set_exclusive_zone(self.toast.layer, 0);
+            layer_set_keyboard_interactivity(self.toast.layer, 0);
+            surface_set_buffer_scale(self.toast.surface, self.toast.scale.buffer_scale());
+            surface_commit(self.toast.surface);
         }
     }
 
@@ -651,34 +730,28 @@ impl ToastRuntime {
     }
 
     fn try_render(&mut self) {
-        if self.surface.is_null()
-            || !self.configured
-            || !self.pacing.can_render(self.width, self.height)
-        {
+        if !self.toast.can_render() {
             return;
         }
-        if self.renderer.is_none() {
-            self.renderer = unsafe { Renderer::new(self.display, self.surface) }.ok();
-            if self.renderer.is_none() {
+        if self.toast.renderer.is_none() {
+            self.toast.renderer = unsafe { Renderer::new(self.display, self.toast.surface) }.ok();
+            if self.toast.renderer.is_none() {
                 self.destroy_surface();
                 return;
             }
         }
-        let Some(width) = self.scale.physical_size(self.width) else {
+        let Some((width, height)) = self.toast.physical_size() else {
             return;
         };
-        let Some(height) = self.scale.physical_size(self.height) else {
-            return;
-        };
-        let callback = unsafe { surface_frame(self.surface) };
+        let callback = unsafe { surface_frame(self.toast.surface) };
         let data = (self as *mut Self).cast();
         let listener = &self.frame_listener;
         if callback.is_null() || unsafe { add_listener(callback.cast(), listener, data) }.is_err() {
             unsafe { proxy_destroy(callback.cast()) };
             return;
         }
-        self.frame = callback;
-        self.pacing.mark_frame_submitted();
+        self.toast.frame = callback;
+        self.toast.pacing.mark_frame_submitted();
         let shapes: Vec<_> = self
             .state
             .visible_toasts()
@@ -690,7 +763,7 @@ impl ToastRuntime {
                     CornerRadii::all(14.0),
                     Color::srgb8(30, 30, 38),
                 )
-                .scaled(self.scale.factor())
+                .scaled(self.toast.scale.factor())
             })
             .collect();
         let records: Vec<_> = self
@@ -710,16 +783,16 @@ impl ToastRuntime {
             .map(|(index, record)| Text {
                 content: record.summary.as_str(),
                 baseline: (
-                    28.0 * self.scale.factor(),
-                    (45.0 + index as f32 * 106.0) * self.scale.factor(),
+                    28.0 * self.toast.scale.factor(),
+                    (45.0 + index as f32 * 106.0) * self.toast.scale.factor(),
                 ),
                 style: TextStyle::new(
                     FontStack::UI,
-                    16.0 * self.scale.factor(),
+                    16.0 * self.toast.scale.factor(),
                     Color::srgb8(245, 245, 250),
                 ),
                 constraint: Some(TextConstraint {
-                    maximum_width: 360.0 * self.scale.factor(),
+                    maximum_width: 360.0 * self.toast.scale.factor(),
                     alignment: TextAlignment::Start,
                     overflow: TextOverflow::EndEllipsis,
                 }),
@@ -738,19 +811,18 @@ impl ToastRuntime {
             overlays: &[],
         };
         let result = unsafe {
-            self.renderer.as_mut().expect("renderer exists").render(
-                self.surface,
-                width,
-                height,
-                scene,
-            )
+            self.toast
+                .renderer
+                .as_mut()
+                .expect("renderer exists")
+                .render(self.toast.surface, width, height, scene)
         };
         self.finish_render(result);
     }
 
     fn finish_render(&mut self, result: Result<(), String>) {
         if result.is_ok() {
-            self.pacing.mark_render_succeeded();
+            self.toast.pacing.mark_render_succeeded();
         } else {
             self.presentation_disabled = true;
             self.disable_presentation();
@@ -770,7 +842,7 @@ impl ToastRuntime {
             let effects = self.state.expire(lifecycle, now).effects;
             self.emit_effects(effects)?;
         }
-        self.pacing.mark_dirty();
+        self.toast.pacing.mark_dirty();
         Ok(())
     }
     fn emit_effects(&self, effects: Vec<NotificationEffect>) -> Result<(), String> {
@@ -803,21 +875,12 @@ impl ToastRuntime {
         self.started.elapsed()
     }
     fn destroy_surface(&mut self) {
-        self.renderer.take();
-        let frame = std::mem::replace(&mut self.frame, ptr::null_mut());
-        let layer = std::mem::replace(&mut self.layer, ptr::null_mut());
-        let surface = std::mem::replace(&mut self.surface, ptr::null_mut());
-        self.configured = false;
-        self.pacing.reset();
         #[cfg(test)]
-        if self.synthetic_proxies {
-            return;
-        }
-        unsafe {
-            proxy_destroy(frame.cast());
-            proxy_destroy(layer.cast());
-            proxy_destroy(surface.cast());
-        }
+        let synthetic = self.synthetic_proxies;
+        #[cfg(not(test))]
+        let synthetic = false;
+        // SAFETY: the toast surface owns every proxy it destroys here.
+        unsafe { self.toast.destroy(synthetic) };
     }
     fn disable_presentation(&mut self) {
         self.destroy_surface();
@@ -982,17 +1045,16 @@ unsafe extern "C" fn output_name(data: *mut c_void, output: *mut wl_output, name
 unsafe extern "C" fn output_description(_: *mut c_void, _: *mut wl_output, _: *const c_char) {}
 unsafe extern "C" fn layer_configure(
     data: *mut c_void,
-    _: *mut zwlr_layer_surface_v1,
+    layer: *mut zwlr_layer_surface_v1,
     serial: u32,
     width: u32,
     height: u32,
 ) {
-    if let Some(app) = unsafe { app(data) } {
-        unsafe { layer_ack_configure(app.layer, serial) };
-        app.width = i32::try_from(width).unwrap_or(0);
-        app.height = i32::try_from(height).unwrap_or(0);
-        app.configured = true;
-        app.pacing.mark_dirty();
+    if let Some(app) = unsafe { app(data) }
+        && app.toast.owns_layer(layer)
+    {
+        // SAFETY: the acknowledged proxy is the live layer surface that sent this configure.
+        unsafe { app.toast.configure(serial, width, height) };
     }
 }
 unsafe extern "C" fn layer_closed(data: *mut c_void, _: *mut zwlr_layer_surface_v1) {
@@ -1005,9 +1067,7 @@ unsafe extern "C" fn layer_closed(data: *mut c_void, _: *mut zwlr_layer_surface_
 unsafe extern "C" fn frame_done(data: *mut c_void, callback: *mut wl_callback, _: u32) {
     if let Some(app) = unsafe { app(data) } {
         unsafe { proxy_destroy(callback.cast()) };
-        if app.frame == callback {
-            app.frame = ptr::null_mut();
-            app.pacing.accept_frame_completion();
+        if app.toast.retire_frame(callback) {
             app.try_render();
         }
     }
@@ -1021,10 +1081,10 @@ mod tests {
     fn runtime_with_notification() -> ToastRuntime {
         let mut runtime = ToastRuntime::new().expect("test runtime should initialize");
         runtime.synthetic_proxies = true;
-        runtime.surface = std::ptr::NonNull::<wl_surface>::dangling().as_ptr();
-        runtime.layer = std::ptr::NonNull::<zwlr_layer_surface_v1>::dangling().as_ptr();
-        runtime.frame = std::ptr::NonNull::<wl_callback>::dangling().as_ptr();
-        runtime.configured = true;
+        runtime.toast.surface = std::ptr::NonNull::<wl_surface>::dangling().as_ptr();
+        runtime.toast.layer = std::ptr::NonNull::<zwlr_layer_surface_v1>::dangling().as_ptr();
+        runtime.toast.frame = std::ptr::NonNull::<wl_callback>::dangling().as_ptr();
+        runtime.toast.configured = true;
         let outcome = runtime.state.receive(
             NotificationRequest {
                 replaces_id: None,
@@ -1041,11 +1101,11 @@ mod tests {
     }
 
     fn assert_presentation_torn_down(runtime: &ToastRuntime) {
-        assert!(runtime.surface.is_null());
-        assert!(runtime.layer.is_null());
-        assert!(runtime.frame.is_null());
-        assert!(runtime.renderer.is_none());
-        assert!(!runtime.configured);
+        assert!(runtime.toast.surface.is_null());
+        assert!(runtime.toast.layer.is_null());
+        assert!(runtime.toast.frame.is_null());
+        assert!(runtime.toast.renderer.is_none());
+        assert!(!runtime.toast.configured);
     }
 
     fn assert_notification_runtime_remains_alive(runtime: &mut ToastRuntime) {
@@ -1269,6 +1329,27 @@ mod tests {
         assert!(runtime.target.is_none());
         assert_presentation_torn_down(&runtime);
         assert_notification_runtime_remains_alive(&mut runtime);
+    }
+
+    #[test]
+    fn a_surface_claims_only_its_own_layer_and_frame_proxies() {
+        let mut surface = LayerSurface::default();
+        let layer = std::ptr::NonNull::<zwlr_layer_surface_v1>::dangling().as_ptr();
+        let owned_frame = std::ptr::NonNull::<wl_callback>::dangling().as_ptr();
+        let mut foreign = 0_u8;
+        let foreign_frame = (&raw mut foreign).cast::<wl_callback>();
+
+        assert!(!surface.owns_layer(ptr::null_mut()));
+        surface.layer = layer;
+        surface.frame = owned_frame;
+
+        assert!(surface.owns_layer(layer));
+        assert!(!surface.owns_layer(ptr::null_mut()));
+        assert!(!surface.retire_frame(foreign_frame));
+        assert_eq!(surface.frame, owned_frame);
+        assert!(surface.retire_frame(owned_frame));
+        assert!(surface.frame.is_null());
+        assert!(!surface.retire_frame(ptr::null_mut()));
     }
 
     #[test]
