@@ -1,5 +1,7 @@
 //! Resident notification runtime: one bounded GLib/Wayland/timerfd poll loop.
 
+use crate::bar::layout::{BarIntent, BarLayout};
+use crate::bar::model::IndicatorState;
 use crate::notification::card::{
     CardIntent, CardRecord, LABEL_SIZE as BODY_SIZE, TEXT_MUTED, UNDERLINE_HEIGHT,
     UNDERLINE_OFFSET, body_width,
@@ -25,6 +27,7 @@ use crate::platform::wayland::*;
 use crate::platform::xkb::{KeyAction, KeyInput, Keyboard as XkbKeyboard};
 use crate::render::RenderIcon;
 use crate::render::RenderScene;
+use crate::runtime::bar::{BAR_ANCHOR, BAR_EXCLUSIVE_ZONE, BAR_SIZE, Bar, Bars};
 use crate::runtime::icon_cache::IconCache;
 use crate::runtime::layer_surface::{FramePrep, LayerSurface, prepare_frame};
 use crate::runtime::surface_scale::SurfaceScale;
@@ -257,6 +260,8 @@ enum PointerFocus {
     None,
     Toast,
     Center,
+    /// The index of the bar under the pointer, so a press resolves against its own output.
+    Bar(usize),
 }
 
 struct ToastRuntime {
@@ -265,6 +270,9 @@ struct ToastRuntime {
     notification_ipc: Option<NotificationIpc>,
     /// Absent when the state path is unusable, in which case history lives only in memory.
     store: Option<StoreRoot>,
+    bars: Bars,
+    /// The clock is the only timed redraw source in the process, and it wakes once a minute.
+    clock: TimerFd,
     diagnostics: Diagnostics,
     /// Icon decoding runs off the event loop; its descriptor joins the poll set.
     icons: Option<IconWorker>,
@@ -337,6 +345,8 @@ impl ToastRuntime {
             dbus: NotificationDbus::new()?,
             notification_ipc: None,
             store: open_store(),
+            bars: Bars::default(),
+            clock: TimerFd::new()?,
             diagnostics: Diagnostics::default(),
             icons: IconWorker::new().ok(),
             icon_cache: IconCache::new(),
@@ -417,6 +427,7 @@ impl ToastRuntime {
 
     fn run(&mut self) -> Result<(), String> {
         self.restore_history();
+        self.advance_clock()?;
         self.connect_wayland();
         loop {
             self.rearm_expiry()?;
@@ -438,6 +449,12 @@ impl ToastRuntime {
             let timer_index = fds.len();
             fds.push(PollFd {
                 fd: self.timer.fd(),
+                events: POLLIN,
+                revents: 0,
+            });
+            let clock_index = fds.len();
+            fds.push(PollFd {
+                fd: self.clock.fd(),
                 events: POLLIN,
                 revents: 0,
             });
@@ -515,6 +532,10 @@ impl ToastRuntime {
                 self.timer.consume()?;
                 self.expire_due()?;
             }
+            if fds[clock_index].revents & POLLIN != 0 {
+                self.clock.consume()?;
+                self.advance_clock()?;
+            }
             if icon_index.is_some_and(|index| fds[index].revents & POLLIN != 0) {
                 self.drain_icons();
             }
@@ -567,6 +588,17 @@ impl ToastRuntime {
                 self.store = None;
             }
         }
+    }
+
+    /// Redraws the bars only when the displayed minute actually changed, then rearms for the
+    /// next boundary. A wake that lands inside the same minute costs one comparison.
+    fn advance_clock(&mut self) -> Result<(), String> {
+        let now = wall_clock_seconds();
+        if self.bars.tick_clock(now) {
+            self.bars.mark_all_dirty();
+            self.try_render();
+        }
+        self.clock.arm_after(Bars::next_clock_wait(now))
     }
 
     fn ensure_notification_ipc(&mut self) -> Result<(), String> {
@@ -782,6 +814,7 @@ impl ToastRuntime {
                 }
             }
             self.resolve_center();
+            self.resolve_bars();
             self.try_render();
             return;
         }
@@ -924,6 +957,20 @@ impl ToastRuntime {
             }
             surface_set_input_region(self.toast.surface, handle);
             proxy_destroy(handle.cast());
+        }
+    }
+
+    /// Resolves a press on one bar. Workspace activation lands with the compositor socket; for
+    /// now the indicator is the control that matters, since reaching the center is why the bar
+    /// exists at all.
+    fn press_bar(&mut self, index: usize, x: f32, y: f32) {
+        let Some(bar) = self.bars.bars().get(index) else {
+            return;
+        };
+        let layout = BarLayout::new(bar.surface.width as f32);
+        match layout.hit(x, y, &[]) {
+            Some(BarIntent::ToggleNotificationCenter) => self.toggle_center(),
+            Some(BarIntent::ActivateWorkspace(_)) | None => {}
         }
     }
 
@@ -1104,6 +1151,156 @@ impl ToastRuntime {
         self.try_render();
     }
 
+    /// Gives every live output a bar and takes the bar from every output that left.
+    fn resolve_bars(&mut self) {
+        if self.presentation_disabled || self.display.is_null() || self.layer_shell.is_null() {
+            return;
+        }
+        let live: Vec<_> = self
+            .outputs
+            .iter()
+            .map(|output| (output.global, output.scale.max(1)))
+            .collect();
+        for bar in self
+            .bars
+            .bars()
+            .iter()
+            .map(|bar| bar.output_global)
+            .filter(|global| !live.iter().any(|(live, _)| live == global))
+            .collect::<Vec<_>>()
+        {
+            self.destroy_bar(bar);
+        }
+        for (global, scale) in live {
+            if !self.bars.has_output(global) {
+                self.create_bar(global, scale);
+            }
+        }
+    }
+
+    fn create_bar(&mut self, output_global: u32, scale: i32) {
+        let output = self.output_proxy(output_global);
+        let mut surface = LayerSurface {
+            scale: SurfaceScale::Integer(scale),
+            ..LayerSurface::default()
+        };
+        // SAFETY: compositor, layer shell and output are live proxies owned by this runtime.
+        unsafe {
+            surface.surface = compositor_create_surface(self.compositor);
+            if surface.surface.is_null() {
+                return;
+            }
+            surface.layer = layer_shell_get_surface(
+                self.layer_shell,
+                surface.surface,
+                output,
+                LAYER_TOP,
+                self.layer_shell_version,
+            );
+            let data = (self as *mut Self).cast();
+            let listener = &self.layer_listener;
+            if surface.layer.is_null()
+                || add_listener(surface.layer.cast(), listener, data).is_err()
+            {
+                let synthetic = self.uses_synthetic_proxies();
+                surface.destroy(synthetic);
+                return;
+            }
+            layer_set_size(surface.layer, BAR_SIZE.0, BAR_SIZE.1);
+            layer_set_anchor(surface.layer, BAR_ANCHOR);
+            layer_set_margin(surface.layer, 0, 0, 0, 0);
+            // Reserving the bar's height is what keeps maximized windows out from under it.
+            layer_set_exclusive_zone(surface.layer, BAR_EXCLUSIVE_ZONE);
+            layer_set_keyboard_interactivity(surface.layer, 0);
+            surface_set_buffer_scale(surface.surface, surface.scale.buffer_scale());
+            surface_commit(surface.surface);
+        }
+        self.bars.push(Bar {
+            output_global,
+            surface,
+        });
+    }
+
+    fn destroy_bar(&mut self, output_global: u32) {
+        let synthetic = self.uses_synthetic_proxies();
+        if let Some(mut surface) = self.bars.take_output(output_global) {
+            // SAFETY: the bar owns every proxy it destroys here.
+            unsafe { surface.destroy(synthetic) };
+        }
+    }
+
+    fn destroy_bars(&mut self) {
+        let synthetic = self.uses_synthetic_proxies();
+        for mut surface in self.bars.take_all() {
+            // SAFETY: the bar owns every proxy it destroys here.
+            unsafe { surface.destroy(synthetic) };
+        }
+    }
+
+    fn render_bars(&mut self) {
+        let indicator = IndicatorState::resolve(
+            self.state.dnd_enabled(),
+            self.state.history().iter().any(|entry| entry.unread),
+        );
+        for index in 0..self.bars.bars().len() {
+            self.render_bar(index, indicator);
+        }
+    }
+
+    fn render_bar(&mut self, index: usize, indicator: IndicatorState) {
+        let data = (self as *mut Self).cast();
+        let listener = &self.frame_listener;
+        let display = self.display;
+        let Some(bar) = self.bars.bars_mut().get_mut(index) else {
+            return;
+        };
+        // SAFETY: the display owns this surface and the runtime outlives its frame listener.
+        let (width, height) =
+            match unsafe { prepare_frame(&mut bar.surface, display, listener, data) } {
+                FramePrep::Skip => return,
+                FramePrep::RendererLost => {
+                    let global = bar.output_global;
+                    self.destroy_bar(global);
+                    return;
+                }
+                FramePrep::Ready { width, height } => (width, height),
+            };
+        let factor = bar.surface.scale.factor();
+        let layout = BarLayout::new(bar.surface.width as f32);
+        // The clock is cloned for this frame so the scene's borrow does not outlive the
+        // mutable renderer borrow taken immediately after it.
+        let clock = self.bars.clock().to_owned();
+        let composed = layout.scene(&[], &clock, indicator, factor);
+        let scene = RenderScene {
+            shapes: &composed.shapes,
+            text: &composed.text,
+            icon_glyphs: &[],
+            icons: &[],
+            images: &[],
+            editor_clip: None,
+            underlays: &[],
+            clipped_text: &[],
+            editor_overlays: &[],
+            overlays: &[],
+        };
+        let bar = &mut self.bars.bars_mut()[index];
+        let target = bar.surface.surface;
+        // SAFETY: the bar renderer and surface were prepared for exactly this frame.
+        let result = unsafe {
+            bar.surface
+                .renderer
+                .as_mut()
+                .expect("renderer exists")
+                .render(target, width, height, scene)
+        };
+        if result.is_ok() {
+            bar.surface.pacing.mark_render_succeeded();
+        } else {
+            let global = bar.output_global;
+            self.destroy_bar(global);
+        }
+    }
+
     /// Creates or tears down the center surface to match the authoritative open state.
     fn resolve_center(&mut self) {
         if !self.state.center_open() {
@@ -1171,6 +1368,7 @@ impl ToastRuntime {
     fn try_render(&mut self) {
         self.render_toast();
         self.render_center();
+        self.render_bars();
     }
 
     fn render_toast(&mut self) {
@@ -1402,6 +1600,7 @@ impl ToastRuntime {
     fn disable_presentation(&mut self) {
         self.destroy_surface();
         self.destroy_center();
+        self.destroy_bars();
         self.target = None;
         self.layer_shell = ptr::null_mut();
     }
@@ -1816,6 +2015,7 @@ unsafe extern "C" fn registry_remove(data: *mut c_void, _: *mut wl_registry, glo
             app.destroy_center();
             app.target = None;
         }
+        app.destroy_bar(global);
         app.resolve_presentation();
     }
 }
@@ -1880,6 +2080,8 @@ unsafe extern "C" fn layer_configure(
             app.toast.configure(serial, width, height);
         } else if app.center.owns_layer(layer) {
             app.center.configure(serial, width, height);
+        } else if let Some(bar) = app.bars.find_layer(layer) {
+            bar.surface.configure(serial, width, height);
         }
     }
 }
@@ -1947,6 +2149,8 @@ unsafe extern "C" fn pointer_enter(
             PointerFocus::Center
         } else if surface == app.toast.surface {
             PointerFocus::Toast
+        } else if let Some(index) = app.bars.find_surface(surface) {
+            PointerFocus::Bar(index)
         } else {
             PointerFocus::None
         };
@@ -1985,6 +2189,7 @@ unsafe extern "C" fn pointer_button(
         match app.pointer_focus {
             PointerFocus::Center => app.press_center(x, y),
             PointerFocus::Toast => app.press_toast(x, y),
+            PointerFocus::Bar(index) => app.press_bar(index, x, y),
             PointerFocus::None => {}
         }
     }
@@ -2104,7 +2309,10 @@ unsafe extern "C" fn keyboard_repeat_info(_: *mut c_void, _: *mut wl_keyboard, _
 unsafe extern "C" fn frame_done(data: *mut c_void, callback: *mut wl_callback, _: u32) {
     if let Some(app) = unsafe { app(data) } {
         unsafe { proxy_destroy(callback.cast()) };
-        if app.toast.retire_frame(callback) || app.center.retire_frame(callback) {
+        if app.toast.retire_frame(callback)
+            || app.center.retire_frame(callback)
+            || app.bars.retire_frame(callback)
+        {
             app.try_render();
         }
     }

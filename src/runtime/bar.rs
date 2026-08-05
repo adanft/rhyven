@@ -1,0 +1,188 @@
+//! One status-bar surface per live output, and the clock that drives their only timed redraw.
+//!
+//! The bars share the runtime's poll cycle, renderer, and layer shell. This module owns which
+//! outputs have a bar and what the clock currently reads; the runtime owns the Wayland calls.
+
+use crate::bar::layout::BAR_HEIGHT;
+use crate::platform::local_time::{local_time, seconds_to_next_minute};
+use crate::platform::wayland::*;
+use crate::runtime::layer_surface::LayerSurface;
+use std::time::Duration;
+
+/// Anchoring to three edges makes the compositor stretch the surface across the output, so the
+/// bar never has to learn the output's width to fill it.
+pub(crate) const BAR_ANCHOR: u32 = 1 | 4 | 8;
+/// Zero width means "as wide as the anchors imply".
+pub(crate) const BAR_SIZE: (u32, u32) = (0, BAR_HEIGHT);
+/// Reserving the bar's own height keeps maximized windows from sitting underneath it.
+pub(crate) const BAR_EXCLUSIVE_ZONE: i32 = BAR_HEIGHT as i32;
+
+/// One bar, bound to the output it belongs to.
+pub(crate) struct Bar {
+    pub output_global: u32,
+    pub surface: LayerSurface,
+}
+
+/// Every bar, plus the single clock they all display.
+#[derive(Default)]
+pub(crate) struct Bars {
+    bars: Vec<Bar>,
+    clock: String,
+}
+
+impl Bars {
+    pub(crate) fn clock(&self) -> &str {
+        &self.clock
+    }
+
+    pub(crate) fn bars(&self) -> &[Bar] {
+        &self.bars
+    }
+
+    pub(crate) fn bars_mut(&mut self) -> &mut [Bar] {
+        &mut self.bars
+    }
+
+    pub(crate) fn push(&mut self, bar: Bar) {
+        self.bars.push(bar);
+    }
+
+    pub(crate) fn has_output(&self, output_global: u32) -> bool {
+        self.bars
+            .iter()
+            .any(|bar| bar.output_global == output_global)
+    }
+
+    /// Returns the bar owning a layer proxy, so one listener can serve every surface.
+    pub(crate) fn find_layer(&mut self, layer: *mut zwlr_layer_surface_v1) -> Option<&mut Bar> {
+        self.bars
+            .iter_mut()
+            .find(|bar| bar.surface.owns_layer(layer))
+    }
+
+    pub(crate) fn retire_frame(&mut self, callback: *mut wl_callback) -> bool {
+        self.bars
+            .iter_mut()
+            .any(|bar| bar.surface.retire_frame(callback))
+    }
+
+    pub(crate) fn find_surface(&self, surface: *mut wl_surface) -> Option<usize> {
+        self.bars
+            .iter()
+            .position(|bar| !surface.is_null() && bar.surface.surface == surface)
+    }
+
+    /// Removes the bar for an output, handing its surface back so the caller can destroy it.
+    pub(crate) fn take_output(&mut self, output_global: u32) -> Option<LayerSurface> {
+        let index = self
+            .bars
+            .iter()
+            .position(|bar| bar.output_global == output_global)?;
+        Some(self.bars.remove(index).surface)
+    }
+
+    pub(crate) fn take_all(&mut self) -> Vec<LayerSurface> {
+        std::mem::take(&mut self.bars)
+            .into_iter()
+            .map(|bar| bar.surface)
+            .collect()
+    }
+
+    /// Updates the displayed time. Returns whether the text actually changed, so a wake that
+    /// lands on the same minute costs nothing.
+    pub(crate) fn tick_clock(&mut self, unix_seconds: u64) -> bool {
+        let next = local_time(unix_seconds).map_or_else(String::new, |time| time.to_hhmm());
+        if next == self.clock {
+            return false;
+        }
+        self.clock = next;
+        true
+    }
+
+    /// How long until the clock's next redraw is due.
+    pub(crate) fn next_clock_wait(unix_seconds: u64) -> Duration {
+        Duration::from_secs(seconds_to_next_minute(unix_seconds))
+    }
+
+    pub(crate) fn mark_all_dirty(&mut self) {
+        for bar in &mut self.bars {
+            bar.surface.pacing.mark_dirty();
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn the_bar_stretches_across_its_output_and_reserves_its_height() {
+        // Three anchored edges plus a zero width is how a layer surface is told to span the
+        // output without the client ever measuring it.
+        assert_eq!(BAR_ANCHOR, 13);
+        assert_eq!(BAR_SIZE, (0, BAR_HEIGHT));
+        assert_eq!(BAR_EXCLUSIVE_ZONE, BAR_HEIGHT as i32);
+    }
+
+    #[test]
+    fn the_clock_only_reports_a_change_when_the_minute_changes() {
+        let mut bars = Bars::default();
+
+        assert!(bars.tick_clock(1_700_000_000));
+        let shown = bars.clock().to_owned();
+        assert_eq!(shown.len(), 5);
+
+        // A wake landing inside the same minute must not dirty every bar.
+        assert!(!bars.tick_clock(1_700_000_000));
+        assert!(!bars.tick_clock(1_700_000_000 + 30));
+        assert!(bars.tick_clock(1_700_000_000 + 60));
+        assert_ne!(bars.clock(), shown);
+    }
+
+    #[test]
+    fn the_clock_wait_lands_on_the_boundary() {
+        assert_eq!(Bars::next_clock_wait(0), Duration::from_secs(60));
+        // Never zero, never past a minute, and always landing exactly on a boundary.
+        for seconds in [0_u64, 1, 59, 60, 1_700_000_000, 1_700_000_030] {
+            let wait = Bars::next_clock_wait(seconds).as_secs();
+            assert!((1..=60).contains(&wait));
+            assert_eq!((seconds + wait) % 60, 0);
+        }
+    }
+
+    #[test]
+    fn bars_are_addressed_by_the_output_they_belong_to() {
+        let mut bars = Bars::default();
+        bars.push(Bar {
+            output_global: 7,
+            surface: LayerSurface::default(),
+        });
+        bars.push(Bar {
+            output_global: 9,
+            surface: LayerSurface::default(),
+        });
+
+        assert!(bars.has_output(7));
+        assert!(!bars.has_output(8));
+        assert!(bars.take_output(7).is_some());
+        assert!(!bars.has_output(7));
+        // Removing one output leaves the other bar untouched.
+        assert!(bars.has_output(9));
+        assert_eq!(bars.take_all().len(), 1);
+        assert!(bars.bars().is_empty());
+    }
+
+    #[test]
+    fn a_null_proxy_never_matches_a_bar() {
+        let mut bars = Bars::default();
+        bars.push(Bar {
+            output_global: 1,
+            surface: LayerSurface::default(),
+        });
+
+        // Default surfaces hold null proxies, and a null must never be mistaken for a match.
+        assert!(bars.find_surface(std::ptr::null_mut()).is_none());
+        assert!(bars.find_layer(std::ptr::null_mut()).is_none());
+        assert!(!bars.retire_frame(std::ptr::null_mut()));
+    }
+}

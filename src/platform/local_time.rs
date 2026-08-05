@@ -1,6 +1,3 @@
-// Construction scaffolding: consumed by the bar's clock module, which lands next.
-#![allow(dead_code)]
-
 //! Wall-clock seconds converted to local calendar fields.
 //!
 //! Rust's standard library has no timezone support, so the conversion goes through the system's
