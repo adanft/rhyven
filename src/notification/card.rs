@@ -17,11 +17,16 @@ use crate::shared::ui::{
 };
 
 pub(crate) const CARD_WIDTH: f32 = 388.0;
-/// Fixed, and tall enough for the whole layout with three action buttons. Hosts place cards
-/// without measuring them: a toast stack that had to shape text before deciding where the next
-/// card goes could not build its scene in one pass, and the center's scroll extent would change
-/// as bodies arrived.
-pub(crate) const CARD_HEIGHT: f32 = 150.0;
+/// The tallest a card can be: a fully expanded body with a disclosure and a row of buttons.
+///
+/// No card is drawn at this height unless its message earns it. It exists so a surface can be
+/// allocated once, up front, for the worst case it may have to show.
+pub(crate) const MAX_CARD_HEIGHT: f32 = BODY_TOP
+    + BODY_LINE_HEIGHT * EXPANDED_BODY_LINES as f32
+    + DISCLOSURE_HEIGHT
+    + ROW_GAP
+    + ACTION_HEIGHT
+    + CONTENT_INSET;
 pub(crate) const CARD_GAP: f32 = 6.0;
 
 const CARD_RADIUS: f32 = 16.0;
@@ -68,16 +73,30 @@ const SUMMARY_TOP: f32 = HEADER_TOP + HEADER_HEIGHT + ROW_GAP;
 const SUMMARY_HEIGHT: f32 = 22.0;
 const SUMMARY_BASELINE: f32 = SUMMARY_TOP + 17.0;
 
-/// Two lines of body text. Mail and chat clients send paragraphs, and a single ellipsized line
-/// hides most of them.
-const BODY_LINES: u16 = 2;
+/// What a collapsed card shows. Mail and chat clients send paragraphs, and one ellipsized line
+/// hides almost all of them; two is enough to recognise the message without letting one sender
+/// take over the screen.
+pub(crate) const COLLAPSED_BODY_LINES: u16 = 2;
+/// What an expanded card shows at most. Past this the body is ellipsized and stays ellipsized:
+/// a notification is a summary of something, and a card taller than the output it is drawn on
+/// could not be dismissed without scrolling to find its own close control.
+pub(crate) const EXPANDED_BODY_LINES: u16 = 16;
+/// One more than the cap, so a measurement that comes back full also answers "and there is more
+/// past this" without a second pass.
+pub(crate) const MEASURED_BODY_LINES: u16 = EXPANDED_BODY_LINES + 1;
 pub(crate) const BODY_SIZE: f32 = 14.0;
 const BODY_LINE_HEIGHT: f32 = 19.0;
-const BODY_HEIGHT: f32 = BODY_LINE_HEIGHT * BODY_LINES as f32;
 const BODY_TOP: f32 = SUMMARY_TOP + SUMMARY_HEIGHT + ROW_GAP;
-const BODY_BASELINE: f32 = BODY_TOP + 15.0;
+/// The first line's baseline, measured from the top of the body band.
+const BODY_FIRST_BASELINE: f32 = 15.0;
 
-const ACTION_TOP: f32 = BODY_TOP + BODY_HEIGHT + ROW_GAP;
+/// The control that reveals the rest of a body, drawn only when there is a rest to reveal.
+const DISCLOSURE_HEIGHT: f32 = 18.0;
+const DISCLOSURE_SIZE: f32 = 13.0;
+const DISCLOSURE_BASELINE: f32 = 13.0;
+const DISCLOSURE_WIDTH: f32 = 84.0;
+const EXPAND_LABEL: &str = "Show more";
+const COLLAPSE_LABEL: &str = "Show less";
 const ACTION_HEIGHT: f32 = 24.0;
 const ACTION_WIDTH: f32 = 96.0;
 const ACTION_GAP: f32 = 6.0;
@@ -135,6 +154,11 @@ pub(crate) struct CardRecord<'a> {
     /// invoke one without emitting `ActionInvoked` after `NotificationClosed`, so its buttons
     /// are not drawn at all rather than drawn dead.
     pub actionable: bool,
+    /// How many lines the body wraps onto at [`body_width`], measured by the host and capped at
+    /// [`MEASURED_BODY_LINES`]. Zero for a body that draws nothing.
+    pub body_lines: u16,
+    /// Whether the reader asked to see the rest of the body.
+    pub expanded: bool,
 }
 
 impl CardRecord<'_> {
@@ -153,6 +177,49 @@ impl CardRecord<'_> {
         self.actions
             .iter()
             .any(|action| action.key == DEFAULT_ACTION)
+    }
+
+    /// How many body lines this card draws right now.
+    pub(crate) fn visible_body_lines(&self) -> u16 {
+        let budget = if self.expanded {
+            EXPANDED_BODY_LINES
+        } else {
+            COLLAPSED_BODY_LINES
+        };
+        self.body_lines.min(budget)
+    }
+
+    /// Whether the body has more to show than the collapsed view fits. A card whose whole body
+    /// already fits offers nothing to press: a control that only ever collapses what was never
+    /// truncated is noise.
+    pub(crate) fn is_truncated(&self) -> bool {
+        self.body_lines > COLLAPSED_BODY_LINES
+    }
+
+    /// How many action buttons this card draws.
+    pub(crate) fn visible_action_count(&self) -> usize {
+        if self.actionable {
+            self.button_actions().len().min(VISIBLE_ACTIONS)
+        } else {
+            0
+        }
+    }
+
+    /// The height this card needs. Every host asks before placing it, which is what lets a card
+    /// grow with its message instead of reserving room for the longest one it might hold.
+    pub(crate) fn height(&self) -> f32 {
+        let body = f32::from(self.visible_body_lines()) * BODY_LINE_HEIGHT;
+        let disclosure = if self.is_truncated() {
+            DISCLOSURE_HEIGHT
+        } else {
+            0.0
+        };
+        let actions = if self.visible_action_count() > 0 {
+            ROW_GAP + ACTION_HEIGHT
+        } else {
+            0.0
+        };
+        BODY_TOP + body + disclosure + actions + CONTENT_INSET
     }
 }
 
@@ -174,6 +241,8 @@ pub(crate) enum CardIntent {
     PressBody {
         offset: f32,
     },
+    /// Reveal the rest of the body, or fold it back.
+    ToggleExpanded,
 }
 
 /// One placed card. Hosts choose the origin; everything inside it is decided here.
@@ -186,12 +255,15 @@ pub(crate) struct Card {
     pub icon: Rect,
     pub dismiss: Rect,
     pub body: Rect,
+    /// The show-more control, absent when the whole body already fits.
+    pub disclosure: Option<Rect>,
     pub actions: Vec<CardAction>,
 }
 
 impl Card {
     pub(crate) fn new(x: f32, y: f32, record: &CardRecord<'_>) -> Self {
-        let bounds = Rect::new(x, y, CARD_WIDTH, CARD_HEIGHT);
+        let height = record.height();
+        let bounds = Rect::new(x, y, CARD_WIDTH, height);
         let accent = accent_color(record.urgency);
         let mut surface = RoundedRect::new(bounds, CornerRadii::all(CARD_RADIUS), CARD_BACKGROUND);
         surface.border = Some(Border {
@@ -214,11 +286,16 @@ impl Card {
         )
         .clipped(content);
         let buttons = record.button_actions();
-        let visible_actions = if record.actionable {
-            buttons.len().min(VISIBLE_ACTIONS)
-        } else {
-            0
-        };
+        let visible_actions = record.visible_action_count();
+        let body_height = f32::from(record.visible_body_lines()) * BODY_LINE_HEIGHT;
+        let disclosure_top = y + BODY_TOP + body_height;
+        let action_top = disclosure_top
+            + if record.is_truncated() {
+                DISCLOSURE_HEIGHT
+            } else {
+                0.0
+            }
+            + ROW_GAP;
         Self {
             bounds,
             surface,
@@ -227,7 +304,7 @@ impl Card {
             // not leave the icon stranded at the top.
             icon: Rect::new(
                 x + LEFT_INSET + (ICON_SLOT - ICON_SIZE) * 0.5,
-                y + (CARD_HEIGHT - ICON_SIZE) * 0.5,
+                y + (height - ICON_SIZE) * 0.5,
                 ICON_SIZE,
                 ICON_SIZE,
             ),
@@ -237,7 +314,15 @@ impl Card {
                 DISMISS_SIZE,
                 DISMISS_SIZE,
             ),
-            body: Rect::new(x + TEXT_INSET, y + BODY_TOP, body_width(), BODY_HEIGHT),
+            body: Rect::new(x + TEXT_INSET, y + BODY_TOP, body_width(), body_height),
+            disclosure: record.is_truncated().then(|| {
+                Rect::new(
+                    x + TEXT_INSET,
+                    disclosure_top,
+                    DISCLOSURE_WIDTH,
+                    DISCLOSURE_HEIGHT,
+                )
+            }),
             actions: buttons
                 .into_iter()
                 .take(visible_actions)
@@ -246,7 +331,7 @@ impl Card {
                     index,
                     bounds: Rect::new(
                         x + TEXT_INSET + slot as f32 * (ACTION_WIDTH + ACTION_GAP),
-                        y + ACTION_TOP,
+                        action_top,
                         ACTION_WIDTH,
                         ACTION_HEIGHT,
                     ),
@@ -266,6 +351,12 @@ impl Card {
                     key: record.actions[action.index].key.clone(),
                 });
             }
+        }
+        if self
+            .disclosure
+            .is_some_and(|disclosure| disclosure.contains(x, y))
+        {
+            return Some(CardIntent::ToggleExpanded);
         }
         if self.body.contains(x, y) && !record.links.is_empty() {
             return Some(CardIntent::PressBody {
@@ -358,13 +449,16 @@ impl Card {
         ));
         text.push(lines_label(
             record.body,
-            (self.bounds.x + TEXT_INSET, self.bounds.y + BODY_BASELINE),
+            (
+                self.bounds.x + TEXT_INSET,
+                self.bounds.y + BODY_TOP + BODY_FIRST_BASELINE,
+            ),
             BODY_SIZE,
             TEXT_MUTED,
             body_width(),
             TextAlignment::Start,
             factor,
-            BODY_LINES,
+            record.visible_body_lines(),
         ));
         text.push(label(
             DISMISS_LABEL,
@@ -375,6 +469,23 @@ impl Card {
             TextAlignment::Center,
             factor,
         ));
+        // The disclosure sits directly under the body it belongs to and says what pressing it
+        // will do, not what the body currently is.
+        if let Some(disclosure) = self.disclosure {
+            text.push(label(
+                if record.expanded {
+                    COLLAPSE_LABEL
+                } else {
+                    EXPAND_LABEL
+                },
+                (disclosure.x, disclosure.y + DISCLOSURE_BASELINE),
+                DISCLOSURE_SIZE,
+                PALETTE.primary,
+                disclosure.width,
+                TextAlignment::Start,
+                factor,
+            ));
+        }
         for action in &self.actions {
             shapes.push(
                 // A pill, like every other control on the card: the radius is half the height,
@@ -529,6 +640,8 @@ mod tests {
             app_name: "Example App",
             age: "2m",
             app_name_width: 64.0,
+            body_lines: COLLAPSED_BODY_LINES,
+            expanded: false,
             id: NotificationId::new(1).expect("nonzero identifier"),
             icon_name: "example",
             desktop_entry: "org.example.App",
@@ -559,7 +672,7 @@ mod tests {
         }
         // The body band must not overlap the summary above it or the buttons below it.
         assert!(card.body.y > bounds.y + SUMMARY_BASELINE);
-        assert!(card.body.y + card.body.height <= bounds.y + ACTION_TOP);
+        assert!(card.body.y + card.body.height <= card.actions[0].bounds.y);
     }
 
     #[test]
@@ -579,7 +692,7 @@ mod tests {
                 .map(|constraint| constraint.maximum_lines)
         };
         // Only the body may wrap: anything else would change a height hosts rely on being fixed.
-        assert_eq!(lines("body"), Some(BODY_LINES));
+        assert_eq!(lines("body"), Some(COLLAPSED_BODY_LINES));
         assert_eq!(lines("summary"), Some(1));
         assert_eq!(lines("Label a"), Some(1));
         assert_eq!(lines(DISMISS_LABEL), Some(1));
@@ -604,7 +717,11 @@ mod tests {
     #[test]
     fn a_card_is_placed_entirely_by_its_origin() {
         let here = Card::new(16.0, 92.0, &record(&[], &[]));
-        let there = Card::new(16.0, 92.0 + CARD_HEIGHT + CARD_GAP, &record(&[], &[]));
+        let there = Card::new(
+            16.0,
+            92.0 + here.bounds.height + CARD_GAP,
+            &record(&[], &[]),
+        );
 
         // Both hosts place the same card; only the origin differs.
         assert_eq!(there.bounds.width, here.bounds.width);
@@ -702,7 +819,7 @@ mod tests {
         assert_eq!(strip.bounds.width, ACCENT_WIDTH);
         assert!(strip.bounds.x > card.bounds.x);
         assert!(strip.bounds.y > card.bounds.y);
-        assert!(strip.bounds.y + strip.bounds.height < card.bounds.y + CARD_HEIGHT);
+        assert!(strip.bounds.y + strip.bounds.height < card.bounds.y + card.bounds.height);
 
         // The card itself is one plain shape, and the text clears the strip.
         assert_eq!(card.surface.bounds, card.bounds);
@@ -734,6 +851,50 @@ mod tests {
     }
 
     #[test]
+    fn a_card_grows_with_its_message_and_stops_at_the_ceiling() {
+        let actions = [action("a")];
+        let sized = |lines, expanded| {
+            let mut subject = record(&actions, &[]);
+            subject.body_lines = lines;
+            subject.expanded = expanded;
+            subject
+        };
+
+        // A body that fits shows all of it and offers nothing to press.
+        let short = sized(1, false);
+        assert_eq!(short.visible_body_lines(), 1);
+        assert!(!short.is_truncated());
+        assert!(Card::new(0.0, 0.0, &short).disclosure.is_none());
+
+        // A longer one is folded to the collapsed budget, and says so.
+        let long = sized(9, false);
+        assert_eq!(long.visible_body_lines(), COLLAPSED_BODY_LINES);
+        assert!(long.is_truncated());
+        assert!(Card::new(0.0, 0.0, &long).disclosure.is_some());
+        assert!(long.height() > short.height());
+
+        // Unfolding it shows the rest and makes the card taller by exactly those lines.
+        let unfolded = sized(9, true);
+        assert_eq!(unfolded.visible_body_lines(), 9);
+        assert_eq!(
+            unfolded.height() - long.height(),
+            f32::from(9 - COLLAPSED_BODY_LINES) * BODY_LINE_HEIGHT
+        );
+
+        // Past the cap the body stops growing: a card taller than the output it is drawn on
+        // could not be dismissed without scrolling to find its own close control.
+        let huge = sized(MEASURED_BODY_LINES, true);
+        assert_eq!(huge.visible_body_lines(), EXPANDED_BODY_LINES);
+        assert_eq!(huge.height(), MAX_CARD_HEIGHT);
+        assert!(huge.height() <= MAX_CARD_HEIGHT);
+
+        // And the ceiling really is the worst case: nothing a record can say exceeds it.
+        let mut every = sized(u16::MAX, true);
+        every.actions = &actions;
+        assert!(every.height() <= MAX_CARD_HEIGHT);
+    }
+
+    #[test]
     fn the_vertical_bands_stack_without_overlapping_or_overflowing() {
         let actions = [action("a")];
         let subject = record(&actions, &[]);
@@ -745,17 +906,21 @@ mod tests {
         // over which.
         assert!(HEADER_TOP + HEADER_HEIGHT <= SUMMARY_TOP);
         assert!(SUMMARY_TOP + SUMMARY_HEIGHT <= BODY_TOP);
-        assert!(BODY_TOP + BODY_HEIGHT <= ACTION_TOP);
-        assert!(ACTION_TOP + ACTION_HEIGHT + CONTENT_INSET <= CARD_HEIGHT);
+        assert!(card.body.y + card.body.height <= button.y);
+        // The card is exactly as tall as what it holds — no reserved slack, no overflow.
+        assert_eq!(card.bounds.height, subject.height());
+        assert_eq!(
+            button.y + button.height + CONTENT_INSET,
+            card.bounds.y + card.bounds.height
+        );
         // The dismiss control and the buttons stay inside the padding on every side.
         assert!(card.dismiss.y >= card.bounds.y + CONTENT_INSET);
         assert!(card.dismiss.x + card.dismiss.width <= card.bounds.x + CARD_WIDTH - CONTENT_INSET);
-        assert!(button.y + button.height <= card.bounds.y + CARD_HEIGHT - CONTENT_INSET);
         // Text clears the accent strip, and the icon is centred against the whole card.
         assert!(TEXT_INSET > ACCENT_WIDTH);
         assert_eq!(
             card.icon.y + card.icon.height * 0.5,
-            card.bounds.y + CARD_HEIGHT * 0.5
+            card.bounds.y + card.bounds.height * 0.5
         );
     }
 

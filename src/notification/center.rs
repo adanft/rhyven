@@ -4,8 +4,8 @@
 //! the controls that belong to the center itself rather than to any one notification.
 
 use super::card::{
-    ACTION_BACKGROUND, CARD_GAP, CARD_HEIGHT, CARD_WIDTH, Card, CardIntent, CardRecord, LABEL_SIZE,
-    TEXT_MUTED, TEXT_PRIMARY, label,
+    ACTION_BACKGROUND, CARD_GAP, CARD_WIDTH, Card, CardIntent, CardRecord, LABEL_SIZE, TEXT_MUTED,
+    TEXT_PRIMARY, label,
 };
 use super::model::NotificationId;
 use crate::shared::ui::{
@@ -64,6 +64,8 @@ pub(crate) enum CenterIntent {
         id: NotificationId,
         key: String,
     },
+    /// Reveal the rest of a body, or fold it back.
+    ToggleExpanded(NotificationId),
     /// A press inside a body line that carries hyperlinks. Resolving it to a target needs font
     /// metrics, so the runtime finishes what the layout can only locate.
     PressBody {
@@ -164,56 +166,80 @@ impl CenterLayout {
         )
     }
 
-    /// Scrolling advances by whole cards, so every placed card is fully inside the viewport and
-    /// nothing has to be clipped.
-    pub(crate) const fn visible_card_capacity(self) -> usize {
-        ((self.viewport().height + CARD_GAP) / (CARD_HEIGHT + CARD_GAP)) as usize
-    }
-
-    pub(crate) const fn max_scroll_rows(self, history_len: usize) -> usize {
-        history_len.saturating_sub(self.visible_card_capacity())
-    }
-
-    pub(crate) const fn clamp_scroll_rows(self, scroll_rows: usize, history_len: usize) -> usize {
-        let maximum = self.max_scroll_rows(history_len);
-        if scroll_rows > maximum {
-            maximum
-        } else {
-            scroll_rows
+    /// How many cards fit starting at `first`. Cards no longer share a height, so this counts
+    /// the ones that actually fit rather than dividing the viewport by a constant.
+    ///
+    /// At least one is always placed. A card taller than the viewport would otherwise report a
+    /// capacity of zero and leave the reader looking at an empty panel with no way to fold it
+    /// back — the panel is sized so a fully expanded card fits, and this keeps that assumption
+    /// from becoming a blank screen if it ever stops holding.
+    pub(crate) fn capacity_from(self, records: &[CardRecord<'_>], first: usize) -> usize {
+        let available = self.viewport().height;
+        let mut used = 0.0;
+        let mut fitted = 0;
+        for record in records.iter().skip(first) {
+            let next = used + record.height() + if fitted > 0 { CARD_GAP } else { 0.0 };
+            if next > available && fitted > 0 {
+                break;
+            }
+            used = next;
+            fitted += 1;
         }
+        fitted.max(1)
+    }
+
+    /// The furthest the list can scroll: everything that does not fit once the newest card the
+    /// viewport can end on is in view.
+    pub(crate) fn max_scroll_rows(self, records: &[CardRecord<'_>]) -> usize {
+        let available = self.viewport().height;
+        let mut used = 0.0;
+        let mut trailing = 0;
+        for record in records.iter().rev() {
+            let next = used + record.height() + if trailing > 0 { CARD_GAP } else { 0.0 };
+            if next > available && trailing > 0 {
+                break;
+            }
+            used = next;
+            trailing += 1;
+        }
+        records.len().saturating_sub(trailing.max(1))
+    }
+
+    pub(crate) fn clamp_scroll_rows(self, scroll_rows: usize, records: &[CardRecord<'_>]) -> usize {
+        scroll_rows.min(self.max_scroll_rows(records))
     }
 
     pub(crate) fn scroll_by(
         self,
         scroll_rows: usize,
         delta_rows: i32,
-        history_len: usize,
+        records: &[CardRecord<'_>],
     ) -> usize {
         let moved = if delta_rows < 0 {
             scroll_rows.saturating_sub(delta_rows.unsigned_abs() as usize)
         } else {
             scroll_rows.saturating_add(delta_rows as usize)
         };
-        self.clamp_scroll_rows(moved, history_len)
+        self.clamp_scroll_rows(moved, records)
     }
 
     /// Places only the visible window, so a full 500-record history stays bounded work.
     pub(crate) fn rows(self, records: &[CardRecord<'_>], scroll_rows: usize) -> Vec<CenterRow> {
         let viewport = self.viewport();
-        let first = self.clamp_scroll_rows(scroll_rows, records.len());
+        let first = self.clamp_scroll_rows(scroll_rows, records);
         records
             .iter()
             .enumerate()
             .skip(first)
-            .take(self.visible_card_capacity())
-            .map(|(index, record)| CenterRow {
-                index,
-                id: record.id,
-                card: Card::new(
-                    viewport.x,
-                    viewport.y + (index - first) as f32 * (CARD_HEIGHT + CARD_GAP),
-                    record,
-                ),
+            .take(self.capacity_from(records, first))
+            .scan(viewport.y, |top, (index, record)| {
+                let card = Card::new(viewport.x, *top, record);
+                *top += card.bounds.height + CARD_GAP;
+                Some(CenterRow {
+                    index,
+                    id: record.id,
+                    card,
+                })
             })
             .collect()
     }
@@ -309,6 +335,7 @@ impl CenterLayout {
                     index: row.index,
                     offset,
                 },
+                CardIntent::ToggleExpanded => CenterIntent::ToggleExpanded(row.id),
             });
         }
         None
@@ -320,6 +347,7 @@ impl CenterLayout {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::notification::card::COLLAPSED_BODY_LINES;
     use crate::notification::markup::BodyLink;
     use crate::notification::model::{NotificationAction, Urgency};
 
@@ -352,6 +380,8 @@ mod tests {
                 app_name: "Example App",
                 age: "2m",
                 app_name_width: 64.0,
+                body_lines: COLLAPSED_BODY_LINES,
+                expanded: false,
                 id: entry.id,
                 icon_name: "example",
                 desktop_entry: "org.example.App",
@@ -390,10 +420,11 @@ mod tests {
         let layout = CenterLayout::new();
         let viewport = layout.viewport();
         let entries = entries(40);
-        let rows = layout.rows(&records(&entries), 0);
+        let records = records(&entries);
+        let rows = layout.rows(&records, 0);
 
-        // Capacity follows the card height rather than a number written down here.
-        assert_eq!(rows.len(), layout.visible_card_capacity());
+        // Capacity follows what the cards actually measure rather than a number written here.
+        assert_eq!(rows.len(), layout.capacity_from(&records, 0));
         assert!(rows.len() >= 3, "a usable center shows several cards");
         for row in &rows {
             assert!(row.card.bounds.y >= viewport.y);
@@ -413,7 +444,7 @@ mod tests {
 
         let rows = layout.rows(&records, 2);
 
-        let window = 2..2 + layout.visible_card_capacity();
+        let window = 2..2 + layout.capacity_from(&records, 0);
         assert_eq!(
             rows.iter().map(|row| row.id).collect::<Vec<_>>(),
             records[window]
@@ -431,14 +462,15 @@ mod tests {
         let entries = entries(8);
         let records = records(&entries);
 
-        let capacity = layout.visible_card_capacity();
+        let capacity = layout.capacity_from(&records, 0);
         let last_page = 8 - capacity;
 
-        assert_eq!(layout.max_scroll_rows(capacity - 1), 0);
-        assert_eq!(layout.max_scroll_rows(8), last_page);
-        assert_eq!(layout.scroll_by(0, -4, 8), 0);
-        assert_eq!(layout.scroll_by(1, 99, 8), last_page);
-        assert_eq!(layout.scroll_by(last_page, 1, 8), last_page);
+        // A list that fits entirely cannot scroll at all.
+        assert_eq!(layout.max_scroll_rows(&records[..capacity - 1]), 0);
+        assert_eq!(layout.max_scroll_rows(&records), last_page);
+        assert_eq!(layout.scroll_by(0, -4, &records), 0);
+        assert_eq!(layout.scroll_by(1, 99, &records), last_page);
+        assert_eq!(layout.scroll_by(last_page, 1, &records), last_page);
         assert_eq!(layout.rows(&records, 99).len(), capacity);
         assert_eq!(layout.rows(&records, 99)[0].index, last_page);
     }
@@ -549,7 +581,10 @@ mod tests {
 
         let scene = layout.scene(&records, false, 10, 1.0);
 
-        assert_eq!(scene.shapes.len(), 4 + layout.visible_card_capacity() * 3);
+        assert_eq!(
+            scene.shapes.len(),
+            4 + layout.capacity_from(&records, 0) * 3
+        );
         assert!(contents(&scene).contains(&"summary 30"));
         assert!(!contents(&scene).contains(&"summary 40"));
     }

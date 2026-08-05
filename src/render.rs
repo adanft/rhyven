@@ -545,6 +545,22 @@ impl Renderer {
         )
     }
 
+    /// How many lines a run wraps onto at its own constraint, capped by that constraint's line
+    /// budget. Layout asks this before it can know how tall a card is.
+    pub fn wrapped_line_count(&mut self, text: Text<'_>) -> Result<u16, String> {
+        if text.style.size <= 0.0 || !text.style.size.is_finite() {
+            return Err("text size must be positive".into());
+        }
+        let pixel_size = text.style.size.round().max(1.0) as u32;
+        if self.fonts.is_none() {
+            self.fonts = Some(FontRasterizer::new()?);
+        }
+        let Some(fonts) = self.fonts.as_mut() else {
+            return Err("font rasterizer could not be initialized".into());
+        };
+        fonts.line_count(text_run_request(text, pixel_size)?)
+    }
+
     /// Returns renderer-owned Pango line metrics for a physical text style.
     pub fn line_metrics(&mut self, style: TextStyle) -> Result<LineMetrics, String> {
         if style.size <= 0.0 || !style.size.is_finite() {

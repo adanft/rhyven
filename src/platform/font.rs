@@ -91,6 +91,7 @@ unsafe extern "C" {
         logical_rect: *mut PangoRectangle,
     );
     fn pango_layout_get_baseline(layout: *mut PangoLayout) -> c_int;
+    fn pango_layout_get_line_count(layout: *mut PangoLayout) -> c_int;
     fn pango_layout_get_log_attrs_readonly(
         layout: *mut PangoLayout,
         n_attrs: *mut c_int,
@@ -225,6 +226,18 @@ impl FontRasterizer {
         })
     }
 
+    /// How many lines the run wraps onto, never more than its own line budget.
+    ///
+    /// The budget is what makes this answerable: asking an unbounded layout how tall a hostile
+    /// body would be invites an arbitrarily large answer, so the caller asks "up to how many"
+    /// and a run that fills the budget is simply reported as full.
+    pub fn line_count(&mut self, request: TextRunRequest<'_>) -> Result<u16, String> {
+        let layout = self.create_layout(request)?;
+        // SAFETY: the layout is live and Pango only reads it.
+        let lines = unsafe { pango_layout_get_line_count(layout.raw) };
+        u16::try_from(lines.max(1)).map_err(|_| "Pango returned an unusable line count".into())
+    }
+
     /// Produces renderer-owned shaped cursor data for one unconstrained editable line.
     pub fn cursor_map(
         &mut self,
@@ -276,7 +289,10 @@ impl FontRasterizer {
         unsafe {
             pango_layout_set_text(layout.raw, text.as_ptr(), -1);
             pango_layout_set_font_description(layout.raw, description.raw);
-            pango_layout_set_single_paragraph_mode(layout.raw, 1);
+            pango_layout_set_single_paragraph_mode(
+                layout.raw,
+                single_paragraph(request.maximum_lines),
+            );
             pango_layout_set_alignment(layout.raw, pango_alignment(request.alignment));
             pango_layout_set_ellipsize(layout.raw, pango_ellipsize(request.overflow));
             pango_layout_set_width(layout.raw, pango_width(request.maximum_width)?);
@@ -617,6 +633,13 @@ const fn pango_alignment(alignment: TextAlignment) -> c_int {
 }
 
 /// Zero would mean "no height limit" to Pango, so an unset budget still means one line.
+/// Whether the run is forced onto one paragraph. A single-line run must be, so that an embedded
+/// newline cannot silently make it taller than its caller reserved space for. A run allowed to
+/// wrap must not be, or the paragraph break it was given would be ignored.
+const fn single_paragraph(maximum_lines: u16) -> c_int {
+    if maximum_lines <= 1 { 1 } else { 0 }
+}
+
 const fn pango_lines(maximum_lines: u16) -> c_int {
     if maximum_lines < 1 {
         1

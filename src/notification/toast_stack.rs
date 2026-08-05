@@ -5,7 +5,7 @@
 //! presentation rather than deleting a record. Everything a card draws is decided in
 //! [`super::card`], not here.
 
-use super::card::{CARD_GAP, CARD_HEIGHT, CARD_WIDTH, Card, CardIntent, CardRecord};
+use super::card::{CARD_GAP, CARD_WIDTH, Card, CardIntent, CardRecord, MAX_CARD_HEIGHT};
 use crate::shared::ui::{Rect, RoundedRect, Text};
 
 const OUTER_PADDING: f32 = 16.0;
@@ -15,7 +15,7 @@ pub(crate) const VISIBLE_CARDS: usize = 5;
 
 pub(crate) const SURFACE_WIDTH: u32 = (CARD_WIDTH + OUTER_PADDING * 2.0) as u32;
 pub(crate) const SURFACE_HEIGHT: u32 = (TOP_PADDING * 2.0
-    + CARD_HEIGHT * VISIBLE_CARDS as f32
+    + MAX_CARD_HEIGHT * VISIBLE_CARDS as f32
     + CARD_GAP * (VISIBLE_CARDS as f32 - 1.0)) as u32;
 
 /// Everything the toast surface draws for one frame, already scaled to physical pixels.
@@ -40,13 +40,10 @@ impl ToastStack {
         records
             .iter()
             .take(VISIBLE_CARDS)
-            .enumerate()
-            .map(|(index, record)| {
-                Card::new(
-                    OUTER_PADDING,
-                    TOP_PADDING + index as f32 * (CARD_HEIGHT + CARD_GAP),
-                    record,
-                )
+            .scan(TOP_PADDING, |top, record| {
+                let card = Card::new(OUTER_PADDING, *top, record);
+                *top += card.bounds.height + CARD_GAP;
+                Some(card)
             })
             .collect()
     }
@@ -93,6 +90,7 @@ impl ToastStack {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::notification::card::{COLLAPSED_BODY_LINES, MEASURED_BODY_LINES};
     use crate::notification::markup::BodyLink;
     use crate::notification::model::{NotificationAction, NotificationId, Urgency};
 
@@ -123,6 +121,8 @@ mod tests {
                 app_name: "Example App",
                 age: "2m",
                 app_name_width: 64.0,
+                body_lines: COLLAPSED_BODY_LINES,
+                expanded: false,
                 id: entry.id,
                 icon_name: "example",
                 desktop_entry: "org.example.App",
@@ -137,18 +137,30 @@ mod tests {
     }
 
     #[test]
-    fn the_surface_is_sized_for_exactly_the_visible_stack() {
+    fn the_surface_holds_a_full_stack_of_the_tallest_cards() {
         let entries = entries(VISIBLE_CARDS);
-        let cards = ToastStack::new().cards(&records(&entries));
+        let mut records = records(&entries);
+        let cards = ToastStack::new().cards(&records);
         let last = cards[VISIBLE_CARDS - 1].bounds;
 
         assert_eq!(SURFACE_WIDTH, 420);
         assert_eq!(cards.len(), VISIBLE_CARDS);
-        // Every card fits, with the same padding above the first and below the last.
         assert_eq!(cards[0].bounds.y, TOP_PADDING);
-        assert_eq!(SURFACE_HEIGHT as f32 - (last.y + last.height), TOP_PADDING);
         assert_eq!(cards[0].bounds.x, OUTER_PADDING);
         assert_eq!(SURFACE_WIDTH as f32 - (last.x + last.width), OUTER_PADDING);
+        // Ordinary cards leave the surface with room to spare — it is allocated once for the
+        // worst case rather than resized every time a body grows.
+        assert!(last.y + last.height < SURFACE_HEIGHT as f32 - TOP_PADDING);
+
+        // And the worst case is a full stack of fully expanded cards, which still fits with the
+        // same padding below the last as above the first.
+        for record in &mut records {
+            record.body_lines = MEASURED_BODY_LINES;
+            record.expanded = true;
+        }
+        let tallest = ToastStack::new().cards(&records);
+        let bottom = tallest[VISIBLE_CARDS - 1].bounds;
+        assert!(bottom.y + bottom.height <= SURFACE_HEIGHT as f32 - TOP_PADDING);
     }
 
     #[test]
