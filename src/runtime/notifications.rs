@@ -353,6 +353,7 @@ struct ToastRuntime {
     notification_ipc: Option<NotificationIpc>,
     /// Absent when the state path is unusable, in which case history lives only in memory.
     store: Option<StoreRoot>,
+    diagnostics: Diagnostics,
     /// Icon decoding runs off the event loop; its descriptor joins the poll set.
     icons: Option<IconWorker>,
     icon_cache: IconCache,
@@ -424,6 +425,7 @@ impl ToastRuntime {
             dbus: NotificationDbus::new()?,
             notification_ipc: None,
             store: open_store(),
+            diagnostics: Diagnostics::default(),
             icons: IconWorker::new().ok(),
             icon_cache: IconCache::new(),
             history_dirty: false,
@@ -639,9 +641,13 @@ impl ToastRuntime {
         match store.save(&snapshot) {
             // Retention is never silent: a user who sees more records in the center than the
             // store keeps deserves to know which number survives a restart.
-            Ok(persisted) if persisted < snapshot.records.len() => eprintln!(
-                "wayface: notification history kept {persisted} of {} records within its retention budget",
-                snapshot.records.len()
+            Ok(persisted) if persisted < snapshot.records.len() => self.diagnostics.report(
+                "retention",
+                &format!(
+                    "notification history kept {persisted} of {} records within its retention budget",
+                    snapshot.records.len()
+                ),
+                Instant::now(),
             ),
             Ok(_) => {}
             Err(error) => {
@@ -1038,7 +1044,11 @@ impl ToastRuntime {
             }
         };
         if let Err(error) = self.emit_effects(effects) {
-            eprintln!("wayface: unable to deliver a notification effect: {error}");
+            self.diagnostics.report(
+                "toast-effect",
+                &format!("unable to deliver a notification effect: {error}"),
+                Instant::now(),
+            );
         }
         self.toast.pacing.mark_dirty();
         self.center.pacing.mark_dirty();
@@ -1106,7 +1116,11 @@ impl ToastRuntime {
                         .state
                         .close(lifecycle, CloseReason::Dismissed, self.now());
                     if let Err(error) = self.emit_effects(outcome.effects) {
-                        eprintln!("wayface: unable to deliver a notification close: {error}");
+                        self.diagnostics.report(
+                            "close-signal",
+                            &format!("unable to deliver a notification close: {error}"),
+                            Instant::now(),
+                        );
                     }
                     self.toast.pacing.mark_dirty();
                 }
@@ -1121,7 +1135,11 @@ impl ToastRuntime {
                 };
                 let outcome = self.state.invoke_action(lifecycle, &key, self.now());
                 if let Err(error) = self.emit_effects(outcome.effects) {
-                    eprintln!("wayface: unable to deliver a notification action: {error}");
+                    self.diagnostics.report(
+                        "action-signal",
+                        &format!("unable to deliver a notification action: {error}"),
+                        Instant::now(),
+                    );
                 }
                 self.toast.pacing.mark_dirty();
             }
@@ -1693,6 +1711,45 @@ fn render_icons<'a>(
             },
         })
         .collect()
+}
+
+/// Bounded operational diagnostics.
+///
+/// Every message here reports a condition that can recur on each loop turn — a failing save, a
+/// link that will not open, a fallback output. Printing them unconditionally turns one broken
+/// dependency into an unbounded log, so each key speaks at most once per interval and the table
+/// itself is capped.
+#[derive(Debug, Default)]
+struct Diagnostics {
+    recent: Vec<(&'static str, Instant)>,
+}
+
+impl Diagnostics {
+    /// The plan's rate: one message per key per five seconds.
+    const INTERVAL: Duration = Duration::from_secs(5);
+    /// More distinct keys than this means something is very wrong; the oldest entry is dropped
+    /// rather than letting the table grow with the failure.
+    const CAPACITY: usize = 16;
+
+    fn report(&mut self, key: &'static str, message: &str, now: Instant) {
+        if !self.admit(key, now) {
+            return;
+        }
+        eprintln!("wayface: {message}");
+    }
+
+    fn admit(&mut self, key: &'static str, now: Instant) -> bool {
+        self.recent
+            .retain(|(_, last)| now.saturating_duration_since(*last) < Self::INTERVAL);
+        if self.recent.iter().any(|(seen, _)| *seen == key) {
+            return false;
+        }
+        if self.recent.len() == Self::CAPACITY {
+            self.recent.remove(0);
+        }
+        self.recent.push((key, now));
+        true
+    }
 }
 
 /// Wall-clock seconds since the epoch, used only to describe how old a record is. A clock that
@@ -2752,6 +2809,43 @@ mod tests {
             runtime.center_scroll,
             layout.max_scroll_rows(runtime.state.history().len())
         );
+    }
+
+    #[test]
+    fn a_repeating_condition_reports_once_per_interval() {
+        let mut diagnostics = Diagnostics::default();
+        let start = Instant::now();
+
+        assert!(diagnostics.admit("retention", start));
+        // The same condition on the next loop turn stays quiet.
+        assert!(!diagnostics.admit("retention", start));
+        assert!(!diagnostics.admit(
+            "retention",
+            start + Diagnostics::INTERVAL - Duration::from_millis(1)
+        ));
+        // A different condition is never muted by an unrelated one.
+        assert!(diagnostics.admit("close-signal", start));
+        // Once the interval passes it may speak again.
+        assert!(diagnostics.admit("retention", start + Diagnostics::INTERVAL));
+    }
+
+    #[test]
+    fn the_diagnostic_table_is_bounded() {
+        let mut diagnostics = Diagnostics::default();
+        let start = Instant::now();
+        const KEYS: [&str; 18] = [
+            "a", "b", "c", "d", "e", "f", "g", "h", "i", "j", "k", "l", "m", "n", "o", "p", "q",
+            "r",
+        ];
+
+        for key in KEYS {
+            assert!(diagnostics.admit(key, start));
+        }
+
+        // A failure that invents new keys cannot grow the table without bound.
+        assert_eq!(diagnostics.recent.len(), Diagnostics::CAPACITY);
+        // The oldest keys were dropped, so they are allowed to speak again.
+        assert!(diagnostics.admit("a", start));
     }
 
     #[test]
