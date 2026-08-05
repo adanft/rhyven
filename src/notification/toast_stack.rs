@@ -131,7 +131,6 @@ mod tests {
                 actions: entry.actions.as_slice(),
                 links: entry.links.as_slice(),
                 urgency: Urgency::Normal,
-                unread: true,
                 actionable: true,
             })
             .collect()

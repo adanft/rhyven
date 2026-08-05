@@ -1862,8 +1862,7 @@ fn toast_records<'a>(
             actions: record.actions.as_slice(),
             links: record.body_links.as_slice(),
             urgency: record.urgency,
-            // A toast is a live record by definition: always unread, always actionable.
-            unread: true,
+            // A toast is a live record by definition: always actionable.
             actionable: true,
         })
         .collect()
@@ -1890,7 +1889,6 @@ fn card_records<'a>(
             actions: entry.actions.as_slice(),
             links: entry.body_links.as_slice(),
             urgency: entry.urgency,
-            unread: entry.unread,
             actionable: state
                 .records()
                 .iter()

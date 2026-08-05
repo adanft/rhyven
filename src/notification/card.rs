@@ -1,7 +1,7 @@
 //! The one notification card, shared by the toast stack and the center.
 //!
 //! A card is placed by its host and composed here, so there is no second notification interface
-//! to style or keep in sync. It varies only by record state — unread, actionable, resident —
+//! to style or keep in sync. It varies only by record state — urgency, actionable, resident —
 //! never by which surface is drawing it.
 
 use super::markup::BodyLink;
@@ -27,11 +27,13 @@ pub(crate) const CARD_GAP: f32 = 6.0;
 const CARD_RADIUS: f32 = 16.0;
 const BORDER_WIDTH: f32 = 1.0;
 /// The urgency strip. It is the one thing Wayface keeps that the reference design does not have.
+///
+/// It is not drawn as a bar. Wayface has no clip, so a 3px rectangle could never follow a 16px
+/// corner: at the top of the card the left edge is a curve, not a straight line, and a bar would
+/// either stop short of it or hang off it. Instead the whole card is filled with the urgency
+/// colour and the background is laid over it, shifted right by this much. What is left showing
+/// is a strip that runs the full height and turns both corners with the card.
 const ACCENT_WIDTH: f32 = 3.0;
-/// The strip sits inside the border, and stops clear of both corners. Wayface draws rounded
-/// rectangles without a clip, so a full-height strip would run straight through the curve and
-/// stick out past the card it belongs to.
-const ACCENT_MARGIN: f32 = CARD_RADIUS;
 /// Padding inside the border. The strip sits in the left one, so content starts past both.
 const CONTENT_INSET: f32 = 9.0;
 const LEFT_INSET: f32 = ACCENT_WIDTH + CONTENT_INSET;
@@ -92,8 +94,8 @@ pub(crate) const UNDERLINE_OFFSET: f32 = 18.0;
 pub(crate) const UNDERLINE_HEIGHT: f32 = 1.0;
 
 pub(crate) const CARD_BACKGROUND: Color = PALETTE.surface_raised;
-/// The border a read card carries. An unread one swaps it for its urgency color, so the state
-/// stays visible after the strip alone stops being enough to tell two stacked cards apart.
+/// The card's outline. It never varies: urgency is the strip's job and the age's, and an outline
+/// that also changed would say the same thing a third time while looking like its own state.
 pub(crate) const CARD_BORDER: Color = PALETTE.border_strong;
 pub(crate) const HEADER_TEXT: Color = PALETTE.text_subtle;
 pub(crate) const CONTROL_BACKGROUND: Color = PALETTE.surface;
@@ -131,7 +133,6 @@ pub(crate) struct CardRecord<'a> {
     pub actions: &'a [NotificationAction],
     pub links: &'a [BodyLink],
     pub urgency: Urgency,
-    pub unread: bool,
     /// Whether an action can still be invoked. A closed, expired, or restored record cannot
     /// invoke one without emitting `ActionInvoked` after `NotificationClosed`, so its buttons
     /// are not drawn at all rather than drawn dead.
@@ -194,11 +195,18 @@ impl Card {
     pub(crate) fn new(x: f32, y: f32, record: &CardRecord<'_>) -> Self {
         let bounds = Rect::new(x, y, CARD_WIDTH, CARD_HEIGHT);
         let accent = accent_color(record.urgency);
-        let mut surface = RoundedRect::new(bounds, CornerRadii::all(CARD_RADIUS), CARD_BACKGROUND);
-        surface.border = Some(Border {
+        // The outer shape carries the urgency colour and the outline; the inner one covers all
+        // of it but the leading strip.
+        let mut edge = RoundedRect::new(bounds, CornerRadii::all(CARD_RADIUS), accent);
+        edge.border = Some(Border {
             width: BORDER_WIDTH,
-            color: if record.unread { accent } else { CARD_BORDER },
+            color: CARD_BORDER,
         });
+        let surface = RoundedRect::new(
+            Rect::new(x + ACCENT_WIDTH, y, CARD_WIDTH - ACCENT_WIDTH, CARD_HEIGHT),
+            CornerRadii::all(CARD_RADIUS),
+            CARD_BACKGROUND,
+        );
         let buttons = record.button_actions();
         let visible_actions = if record.actionable {
             buttons.len().min(VISIBLE_ACTIONS)
@@ -208,16 +216,7 @@ impl Card {
         Self {
             bounds,
             surface,
-            accent: RoundedRect::new(
-                Rect::new(
-                    x + BORDER_WIDTH,
-                    y + ACCENT_MARGIN,
-                    ACCENT_WIDTH,
-                    CARD_HEIGHT - ACCENT_MARGIN * 2.0,
-                ),
-                CornerRadii::all(ACCENT_WIDTH * 0.5),
-                accent,
-            ),
+            accent: edge,
             // Centred in its slot, and the slot centred against the card, so a tall card does
             // not leave the icon stranded at the top.
             icon: Rect::new(
@@ -284,8 +283,9 @@ impl Card {
         shapes: &mut Vec<RoundedRect>,
         text: &mut Vec<Text<'a>>,
     ) {
-        shapes.push(self.surface.scaled(factor));
+        // The urgency fill goes down first and the background covers everything but the strip.
         shapes.push(self.accent.scaled(factor));
+        shapes.push(self.surface.scaled(factor));
         shapes.push(
             RoundedRect::new(
                 self.dismiss,
@@ -531,7 +531,6 @@ mod tests {
             actions,
             links,
             urgency: Urgency::Normal,
-            unread: true,
             actionable: true,
         }
     }
@@ -679,21 +678,24 @@ mod tests {
     }
 
     #[test]
-    fn the_accent_strip_stays_inside_the_card_and_clear_of_its_corners() {
+    fn the_strip_runs_the_full_height_and_turns_both_corners() {
         let card = Card::new(16.0, 92.0, &record(&[], &[]));
-        let strip = card.accent.bounds;
-        let bounds = card.bounds;
 
-        // Rounded rectangles are drawn without a clip, so a strip that ran the full height would
-        // cross the corner curve and hang off the card.
-        assert!(strip.x >= bounds.x + BORDER_WIDTH);
-        assert!(strip.x + strip.width <= bounds.x + bounds.width);
-        assert!(strip.y >= bounds.y + CARD_RADIUS);
-        assert!(strip.y + strip.height <= bounds.y + bounds.height - CARD_RADIUS);
-        // It still has to read as a strip, not a dot.
-        assert!(strip.height > bounds.height * 0.5);
-        // Text never runs into it.
-        assert!(TEXT_INSET > strip.x - bounds.x + strip.width);
+        // The urgency fill is the card's own shape, so the strip it leaves showing reaches both
+        // ends and follows the same curve instead of stopping short of it.
+        assert_eq!(card.accent.bounds, card.bounds);
+        assert_eq!(card.accent.radii, CornerRadii::all(CARD_RADIUS));
+        // The background covers all of it but the leading strip, and nothing else.
+        assert_eq!(card.surface.bounds.x - card.bounds.x, ACCENT_WIDTH);
+        assert_eq!(card.surface.bounds.y, card.bounds.y);
+        assert_eq!(card.surface.bounds.height, card.bounds.height);
+        assert_eq!(
+            card.surface.bounds.x + card.surface.bounds.width,
+            card.bounds.x + card.bounds.width
+        );
+        assert_eq!(card.surface.radii, card.accent.radii);
+        // Text and icon clear the strip.
+        assert!(LEFT_INSET > ACCENT_WIDTH);
     }
 
     #[test]
@@ -746,31 +748,26 @@ mod tests {
     }
 
     #[test]
-    fn unread_state_and_urgency_drive_the_accent() {
-        let mut critical = record(&[], &[]);
-        critical.urgency = Urgency::Critical;
-        let unread = Card::new(16.0, 92.0, &critical);
-        critical.unread = false;
-        let read = Card::new(16.0, 92.0, &critical);
+    fn only_the_strip_and_the_age_carry_the_urgency() {
+        let mut subject = record(&[], &[]);
+        subject.urgency = Urgency::Critical;
+        let critical = Card::new(16.0, 92.0, &subject);
+        subject.urgency = Urgency::Normal;
+        let normal = Card::new(16.0, 92.0, &subject);
 
-        assert_eq!(unread.accent.fill, ACCENT_CRITICAL);
-        assert_eq!(
-            unread.surface.border,
-            Some(Border {
-                width: BORDER_WIDTH,
-                color: ACCENT_CRITICAL,
-            })
-        );
-        // A read card keeps its border but drops back to the neutral one, so the strip alone no
-        // longer has to carry the distinction between two stacked cards.
-        assert_eq!(
-            read.surface.border,
-            Some(Border {
-                width: BORDER_WIDTH,
-                color: CARD_BORDER,
-            })
-        );
-        assert_eq!(read.accent.fill, ACCENT_CRITICAL);
+        assert_eq!(critical.accent.fill, ACCENT_CRITICAL);
+        assert_eq!(normal.accent.fill, ACCENT_NORMAL);
+        // The outline says the same thing for every notification. One that also changed would
+        // repeat the urgency a third time while reading like a state of its own.
+        let outline = Some(Border {
+            width: BORDER_WIDTH,
+            color: CARD_BORDER,
+        });
+        assert_eq!(critical.accent.border, outline);
+        assert_eq!(normal.accent.border, outline);
+        // And the background never carries it either.
+        assert_eq!(critical.surface.fill, CARD_BACKGROUND);
+        assert_eq!(critical.surface.border, None);
     }
 
     #[test]
