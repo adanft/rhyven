@@ -92,9 +92,11 @@ impl LayerSurface {
             return;
         }
         unsafe {
+            // A frame callback has no destructor request; the other two do, and skipping them
+            // would leave the surface mapped on screen with the compositor none the wiser.
             proxy_destroy(frame.cast());
-            proxy_destroy(layer.cast());
-            proxy_destroy(surface.cast());
+            layer_surface_destroy(layer);
+            surface_destroy(surface);
         }
     }
 }

@@ -79,8 +79,12 @@ enum TargetResolution {
     Unavailable,
 }
 
+/// Hyprland replies are pretty-printed, so every key is followed by a space. Matching the
+/// compact form silently found nothing and fell back to the first output by name, which is why
+/// toasts appeared on a fixed screen rather than the focused one.
 fn focused_connector_name(json: &str) -> Option<String> {
-    let names: Vec<_> = json
+    let compact: String = json.chars().filter(|c| !c.is_whitespace()).collect();
+    let names: Vec<_> = compact
         .split('{')
         .filter(|object| object.contains("\"focused\":true"))
         .filter_map(|object| object.split("\"name\":\"").nth(1))
@@ -2336,6 +2340,29 @@ mod tests {
             },
         ]
     }
+    /// Exactly how Hyprland replies: pretty-printed, with a space after every key.
+    const PRETTY_MONITORS: &str = r#"[{
+    "id": 1,
+    "name": "HDMI-A-1",
+    "focused": false,
+    "activeWorkspace": {"id": 6}
+}, {
+    "id": 0,
+    "name": "DP-1",
+    "focused": true,
+    "activeWorkspace": {"id": 2}
+}]"#;
+
+    #[test]
+    fn the_focused_monitor_is_found_in_a_pretty_printed_reply() {
+        // Matching the compact form found nothing and silently fell back to the first output by
+        // name, which put every toast on a fixed screen regardless of focus.
+        assert_eq!(
+            resolve_target(&outputs(), Some(PRETTY_MONITORS)),
+            TargetResolution::Focused("DP-1".into())
+        );
+    }
+
     #[test]
     fn resolver_uses_one_focused_matching_connector() {
         assert_eq!(

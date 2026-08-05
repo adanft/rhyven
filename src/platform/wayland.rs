@@ -305,6 +305,47 @@ unsafe fn marshal(
         .cast()
     }
 }
+/// Sends a request that destroys its object, then frees the proxy.
+///
+/// # Safety
+/// `proxy` must be a live proxy owned by this client whose interface defines `opcode` as a
+/// destructor.
+unsafe fn marshal_destroy(proxy: *mut c_void, opcode: u32, version: u32) {
+    const WL_MARSHAL_FLAG_DESTROY: u32 = 1;
+    unsafe {
+        wl_proxy_marshal_array_flags(
+            proxy.cast(),
+            opcode,
+            ptr::null(),
+            version,
+            WL_MARSHAL_FLAG_DESTROY,
+            ptr::null_mut(),
+        );
+    }
+}
+/// Unmaps and destroys a layer surface.
+///
+/// The compositor only learns a surface is gone when this request reaches it. Freeing the proxy
+/// alone leaves the surface mapped on screen forever.
+///
+/// # Safety
+/// `surface` must be null or a live layer surface owned by this client.
+pub unsafe fn layer_surface_destroy(surface: *mut zwlr_layer_surface_v1) {
+    if !surface.is_null() {
+        // SAFETY: opcode 7 is `destroy` in the layer-surface interface.
+        unsafe { marshal_destroy(surface.cast(), 7, 4) };
+    }
+}
+/// Destroys a surface. See [`layer_surface_destroy`] for why the request matters.
+///
+/// # Safety
+/// `surface` must be null or a live `wl_surface` owned by this client.
+pub unsafe fn surface_destroy(surface: *mut wl_surface) {
+    if !surface.is_null() {
+        // SAFETY: opcode 0 is `destroy` in the surface interface.
+        unsafe { marshal_destroy(surface.cast(), 0, 1) };
+    }
+}
 /// Destroys only the client's local proxy state.
 ///
 /// # Safety
