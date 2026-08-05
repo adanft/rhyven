@@ -1,7 +1,7 @@
 //! Resident notification runtime: one bounded GLib/Wayland/timerfd poll loop.
 
 use crate::notification::center::{
-    CenterLayout, PANEL_HEIGHT as CENTER_HEIGHT, PANEL_WIDTH as CENTER_WIDTH,
+    CenterIntent, CenterLayout, PANEL_HEIGHT as CENTER_HEIGHT, PANEL_WIDTH as CENTER_WIDTH,
 };
 use crate::notification::dbus::{DbusRequest, NotificationDbus};
 use crate::notification::model::{CloseReason, LifecycleToken};
@@ -35,6 +35,13 @@ const ANCHOR_RIGHT: u32 = 8;
 /// along one edge like the toast column.
 const CENTER_ANCHOR: u32 = ANCHOR_TOP | ANCHOR_RIGHT;
 const CENTER_MARGIN: i32 = 24;
+const WL_SEAT_CAPABILITY_POINTER: u32 = 1;
+const WL_POINTER_BUTTON_STATE_PRESSED: u32 = 1;
+const WL_POINTER_AXIS_VERTICAL_SCROLL: u32 = 0;
+const BTN_LEFT: u32 = 0x110;
+/// Wayland delivers pointer coordinates as 24.8 fixed point in surface-local logical pixels,
+/// which is the same space the center layout uses.
+const WL_FIXED_FRACTION_BITS: i32 = 8;
 const HYPR_QUERY_TIMEOUT: Duration = Duration::from_secs(1);
 const HYPR_QUERY_INTERVAL: Duration = Duration::from_secs(2);
 const HYPR_REAP_INTERVAL: Duration = Duration::from_millis(10);
@@ -331,6 +338,13 @@ struct ToastRuntime {
     toast: LayerSurface,
     center: LayerSurface,
     center_scroll: usize,
+    seat: *mut wl_seat,
+    seat_global: Option<u32>,
+    pointer: *mut wl_pointer,
+    /// Pointer state is tracked only while the center owns it; the toast is click-through.
+    pointer_on_center: bool,
+    pointer_position: (f32, f32),
+    pending_axis: i32,
     target: Option<String>,
     hypr: Option<HyprQuery>,
     hypr_json: Option<String>,
@@ -341,6 +355,8 @@ struct ToastRuntime {
     output_listener: OutputListener,
     layer_listener: LayerListener,
     frame_listener: CallbackListener,
+    seat_listener: SeatListener,
+    pointer_listener: PointerListener,
     #[cfg(test)]
     synthetic_proxies: bool,
 }
@@ -369,6 +385,12 @@ impl ToastRuntime {
             toast: LayerSurface::default(),
             center: LayerSurface::default(),
             center_scroll: 0,
+            seat: ptr::null_mut(),
+            seat_global: None,
+            pointer: ptr::null_mut(),
+            pointer_on_center: false,
+            pointer_position: (0.0, 0.0),
+            pending_axis: 0,
             target: None,
             hypr: None,
             hypr_json: None,
@@ -392,6 +414,21 @@ impl ToastRuntime {
                 closed: layer_closed,
             },
             frame_listener: CallbackListener { done: frame_done },
+            seat_listener: SeatListener {
+                capabilities: seat_capabilities,
+                name: seat_name,
+            },
+            pointer_listener: PointerListener {
+                enter: pointer_enter,
+                leave: pointer_leave,
+                motion: pointer_motion,
+                button: pointer_button,
+                axis: pointer_axis,
+                frame: pointer_frame,
+                axis_source: pointer_axis_source,
+                axis_stop: pointer_axis_stop,
+                axis_discrete: pointer_axis_discrete,
+            },
             #[cfg(test)]
             synthetic_proxies: false,
         })
@@ -757,6 +794,52 @@ impl ToastRuntime {
         self.try_render();
     }
 
+    /// Resolves a press inside the center. A press that hits nothing is inert.
+    fn press_center(&mut self, x: f32, y: f32) {
+        if let Some(intent) =
+            CenterLayout::new().hit(x, y, self.state.history(), self.center_scroll)
+        {
+            self.apply_center_intent(intent);
+        }
+    }
+
+    fn apply_center_intent(&mut self, intent: CenterIntent) {
+        let layout = CenterLayout::new();
+        match intent {
+            CenterIntent::ToggleDoNotDisturb => {
+                let enabled = !self.state.dnd_enabled();
+                self.state.set_dnd_enabled(enabled, self.now());
+                // DND changes toast admission, so the toast column is stale too.
+                self.toast.pacing.mark_dirty();
+            }
+            CenterIntent::ClearHistory => {
+                self.state.clear_history();
+                self.center_scroll = 0;
+            }
+            CenterIntent::Dismiss(id) => {
+                self.state.dismiss_history(id);
+                self.center_scroll =
+                    layout.clamp_scroll_rows(self.center_scroll, self.state.history().len());
+            }
+        }
+        self.center.pacing.mark_dirty();
+        self.try_render();
+    }
+
+    fn scroll_center(&mut self, delta_rows: i32) {
+        let next = CenterLayout::new().scroll_by(
+            self.center_scroll,
+            delta_rows,
+            self.state.history().len(),
+        );
+        if next == self.center_scroll {
+            return;
+        }
+        self.center_scroll = next;
+        self.center.pacing.mark_dirty();
+        self.try_render();
+    }
+
     /// Creates or tears down the center surface to match the authoritative open state.
     fn resolve_center(&mut self) {
         if !self.state.center_open() {
@@ -1039,6 +1122,42 @@ impl ToastRuntime {
         self.target = None;
         self.layer_shell = ptr::null_mut();
     }
+    fn release_pointer(&mut self) {
+        self.pointer_on_center = false;
+        self.pending_axis = 0;
+        let pointer = std::mem::replace(&mut self.pointer, ptr::null_mut());
+        if self.uses_synthetic_proxies() {
+            return;
+        }
+        // SAFETY: the runtime owns this pointer proxy.
+        unsafe { proxy_destroy(pointer.cast()) };
+    }
+    fn release_seat(&mut self) {
+        self.release_pointer();
+        self.seat_global = None;
+        let seat = std::mem::replace(&mut self.seat, ptr::null_mut());
+        if self.uses_synthetic_proxies() {
+            return;
+        }
+        // SAFETY: the runtime owns this seat proxy.
+        unsafe { proxy_destroy(seat.cast()) };
+    }
+}
+
+fn fixed_point(x: i32, y: i32) -> (f32, f32) {
+    (
+        (x >> WL_FIXED_FRACTION_BITS) as f32,
+        (y >> WL_FIXED_FRACTION_BITS) as f32,
+    )
+}
+
+/// Converts an accumulated continuous axis value into whole rows, keeping a small flick
+/// worth exactly one row instead of nothing.
+fn continuous_scroll_rows(value: i32) -> i32 {
+    value
+        .checked_div(256)
+        .filter(|rows| *rows != 0)
+        .unwrap_or_else(|| value.signum())
 }
 
 /// Whether one surface is ready to receive a frame, and at what physical size.
@@ -1134,6 +1253,23 @@ unsafe extern "C" fn registry_global(
                 .cast();
                 app.layer_shell_global = Some(global);
             }
+            "wl_seat" if app.seat.is_null() => {
+                let bound = version.min(5);
+                app.seat = registry_bind(
+                    registry,
+                    global,
+                    c"wl_seat".as_ptr(),
+                    bound,
+                    &raw const wl_seat_interface,
+                )
+                .cast();
+                let listener = &app.seat_listener;
+                if app.seat.is_null() || add_listener(app.seat.cast(), listener, data).is_err() {
+                    app.release_seat();
+                } else {
+                    app.seat_global = Some(global);
+                }
+            }
             "wl_output" if version >= 4 => {
                 let proxy: *mut wl_output = registry_bind(
                     registry,
@@ -1159,6 +1295,10 @@ unsafe extern "C" fn registry_global(
 }
 unsafe extern "C" fn registry_remove(data: *mut c_void, _: *mut wl_registry, global: u32) {
     if let Some(app) = unsafe { app(data) } {
+        if app.seat_global == Some(global) {
+            app.release_seat();
+            return;
+        }
         if app.compositor_global == Some(global) || app.layer_shell_global == Some(global) {
             if app.compositor_global == Some(global) {
                 unsafe { proxy_destroy(app.compositor.cast()) };
@@ -1266,6 +1406,110 @@ unsafe extern "C" fn layer_closed(data: *mut c_void, layer: *mut zwlr_layer_surf
         app.destroy_surface();
         app.target = None;
         app.presentation_disabled = true;
+    }
+}
+unsafe extern "C" fn seat_capabilities(data: *mut c_void, seat: *mut wl_seat, capabilities: u32) {
+    let Some(app) = (unsafe { app(data) }) else {
+        return;
+    };
+    let has_pointer = capabilities & WL_SEAT_CAPABILITY_POINTER != 0;
+    if has_pointer && app.pointer.is_null() {
+        // SAFETY: the seat is live and this client owns the returned pointer proxy.
+        app.pointer = unsafe { seat_get_pointer(seat) };
+        let listener = &app.pointer_listener;
+        if app.pointer.is_null()
+            || unsafe { add_listener(app.pointer.cast(), listener, data) }.is_err()
+        {
+            app.release_pointer();
+        }
+    } else if !has_pointer && !app.pointer.is_null() {
+        app.release_pointer();
+    }
+}
+unsafe extern "C" fn seat_name(_: *mut c_void, _: *mut wl_seat, _: *const c_char) {}
+unsafe extern "C" fn pointer_enter(
+    data: *mut c_void,
+    _: *mut wl_pointer,
+    _: u32,
+    surface: *mut wl_surface,
+    x: i32,
+    y: i32,
+) {
+    if let Some(app) = unsafe { app(data) } {
+        app.pointer_on_center = !surface.is_null() && surface == app.center.surface;
+        app.pointer_position = fixed_point(x, y);
+    }
+}
+unsafe extern "C" fn pointer_leave(
+    data: *mut c_void,
+    _: *mut wl_pointer,
+    _: u32,
+    _: *mut wl_surface,
+) {
+    if let Some(app) = unsafe { app(data) } {
+        app.pointer_on_center = false;
+        app.pending_axis = 0;
+    }
+}
+unsafe extern "C" fn pointer_motion(data: *mut c_void, _: *mut wl_pointer, _: u32, x: i32, y: i32) {
+    if let Some(app) = unsafe { app(data) } {
+        app.pointer_position = fixed_point(x, y);
+    }
+}
+unsafe extern "C" fn pointer_button(
+    data: *mut c_void,
+    _: *mut wl_pointer,
+    _: u32,
+    _: u32,
+    button: u32,
+    state: u32,
+) {
+    if button == BTN_LEFT
+        && state == WL_POINTER_BUTTON_STATE_PRESSED
+        && let Some(app) = unsafe { app(data) }
+        && app.pointer_on_center
+    {
+        let (x, y) = app.pointer_position;
+        app.press_center(x, y);
+    }
+}
+unsafe extern "C" fn pointer_axis(
+    data: *mut c_void,
+    _: *mut wl_pointer,
+    _: u32,
+    axis: u32,
+    value: i32,
+) {
+    if axis == WL_POINTER_AXIS_VERTICAL_SCROLL
+        && let Some(app) = unsafe { app(data) }
+        && app.pointer_on_center
+    {
+        app.pending_axis = value;
+    }
+}
+unsafe extern "C" fn pointer_frame(data: *mut c_void, _: *mut wl_pointer) {
+    if let Some(app) = unsafe { app(data) } {
+        let value = std::mem::take(&mut app.pending_axis);
+        if value != 0 && app.pointer_on_center {
+            app.scroll_center(continuous_scroll_rows(value));
+        }
+    }
+}
+unsafe extern "C" fn pointer_axis_source(_: *mut c_void, _: *mut wl_pointer, _: u32) {}
+unsafe extern "C" fn pointer_axis_stop(_: *mut c_void, _: *mut wl_pointer, _: u32, _: u32) {}
+unsafe extern "C" fn pointer_axis_discrete(
+    data: *mut c_void,
+    _: *mut wl_pointer,
+    axis: u32,
+    discrete: i32,
+) {
+    if axis == WL_POINTER_AXIS_VERTICAL_SCROLL
+        && let Some(app) = unsafe { app(data) }
+        && app.pointer_on_center
+    {
+        // A discrete step supersedes the accumulated continuous value for this frame.
+        app.pending_axis = 0;
+        app.scroll_center(discrete);
     }
 }
 unsafe extern "C" fn frame_done(data: *mut c_void, callback: *mut wl_callback, _: u32) {
@@ -1556,6 +1800,141 @@ mod tests {
         assert!(runtime.target.is_none());
         assert_presentation_torn_down(&runtime);
         assert_notification_runtime_remains_alive(&mut runtime);
+    }
+
+    fn receive(runtime: &mut ToastRuntime, summary: &str) -> LifecycleToken {
+        runtime
+            .state
+            .receive(
+                NotificationRequest {
+                    replaces_id: None,
+                    summary: summary.into(),
+                    body: "body".into(),
+                    actions: Vec::new(),
+                    urgency: Urgency::Normal,
+                    timeout: Timeout::SenderDefault,
+                },
+                Duration::ZERO,
+            )
+            .accepted
+            .expect("notification should be accepted")
+    }
+
+    #[test]
+    fn pressing_the_switch_toggles_do_not_disturb_and_redraws_both_surfaces() {
+        let mut runtime = runtime_with_notification();
+        let toggle = CenterLayout::new().dnd_bounds();
+
+        runtime.press_center(toggle.x + 1.0, toggle.y + 1.0);
+        assert!(runtime.state.dnd_enabled());
+
+        runtime.press_center(toggle.x + 1.0, toggle.y + 1.0);
+        assert!(!runtime.state.dnd_enabled());
+        assert_notification_runtime_remains_alive(&mut runtime);
+    }
+
+    #[test]
+    fn pressing_clear_empties_history_without_closing_active_records() {
+        let mut runtime = runtime_with_notification();
+        receive(&mut runtime, "second");
+        let clear = CenterLayout::new().clear_button().bounds;
+        runtime.center_scroll = 0;
+
+        runtime.press_center(clear.x + 1.0, clear.y + 1.0);
+
+        assert!(runtime.state.history().is_empty());
+        assert_eq!(runtime.state.records().len(), 2);
+        assert_eq!(runtime.center_scroll, 0);
+    }
+
+    #[test]
+    fn pressing_a_dismiss_control_removes_only_its_own_entry() {
+        let mut runtime = runtime_with_notification();
+        receive(&mut runtime, "second");
+        let layout = CenterLayout::new();
+        let rows = layout.rows(runtime.state.history(), 0);
+        let (dismissed, kept) = (rows[0].id, rows[1].id);
+        let dismiss = rows[0].dismiss;
+
+        runtime.press_center(dismiss.x + 1.0, dismiss.y + 1.0);
+
+        assert_eq!(
+            runtime
+                .state
+                .history()
+                .iter()
+                .map(|entry| entry.id)
+                .collect::<Vec<_>>(),
+            vec![kept]
+        );
+        assert!(
+            runtime
+                .state
+                .records()
+                .iter()
+                .any(|record| record.lifecycle.id == dismissed)
+        );
+        assert_eq!(runtime.state.records().len(), 2);
+    }
+
+    #[test]
+    fn a_press_on_empty_center_space_changes_nothing() {
+        let mut runtime = runtime_with_notification();
+        let layout = CenterLayout::new();
+        let title = layout.title();
+        let card = layout.rows(runtime.state.history(), 0)[0].card.bounds;
+
+        runtime.press_center(title.x + 1.0, title.y + 1.0);
+        runtime.press_center(card.x + 1.0, card.y + 1.0);
+
+        assert_eq!(runtime.state.history().len(), 1);
+        assert!(!runtime.state.dnd_enabled());
+        assert_eq!(runtime.center_scroll, 0);
+    }
+
+    #[test]
+    fn scrolling_the_center_is_bounded_by_its_history() {
+        let mut runtime = runtime_with_notification();
+        for index in 1..12 {
+            receive(&mut runtime, &format!("entry {index}"));
+        }
+        let maximum = CenterLayout::new().max_scroll_rows(runtime.state.history().len());
+
+        runtime.scroll_center(3);
+        assert_eq!(runtime.center_scroll, 3);
+
+        runtime.scroll_center(99);
+        assert_eq!(runtime.center_scroll, maximum);
+
+        runtime.scroll_center(-99);
+        assert_eq!(runtime.center_scroll, 0);
+    }
+
+    #[test]
+    fn a_dismissal_pulls_the_scroll_back_inside_the_shortened_history() {
+        let mut runtime = runtime_with_notification();
+        for index in 1..12 {
+            receive(&mut runtime, &format!("entry {index}"));
+        }
+        let layout = CenterLayout::new();
+        runtime.center_scroll = layout.max_scroll_rows(runtime.state.history().len());
+        let last = runtime.state.history()[runtime.state.history().len() - 1].id;
+
+        runtime.apply_center_intent(CenterIntent::Dismiss(last));
+
+        assert_eq!(
+            runtime.center_scroll,
+            layout.max_scroll_rows(runtime.state.history().len())
+        );
+    }
+
+    #[test]
+    fn a_continuous_flick_still_scrolls_exactly_one_row() {
+        assert_eq!(continuous_scroll_rows(0), 0);
+        assert_eq!(continuous_scroll_rows(10), 1);
+        assert_eq!(continuous_scroll_rows(-10), -1);
+        assert_eq!(continuous_scroll_rows(512), 2);
+        assert_eq!(fixed_point(256, -512), (1.0, -2.0));
     }
 
     #[test]
