@@ -561,6 +561,25 @@ impl Renderer {
         fonts.line_count(text_run_request(text, pixel_size)?)
     }
 
+    /// Where a wrapped line begins, as a byte offset into the run's own content.
+    pub fn wrapped_line_start(
+        &mut self,
+        text: Text<'_>,
+        line: u16,
+    ) -> Result<Option<usize>, String> {
+        if text.style.size <= 0.0 || !text.style.size.is_finite() {
+            return Err("text size must be positive".into());
+        }
+        let pixel_size = text.style.size.round().max(1.0) as u32;
+        if self.fonts.is_none() {
+            self.fonts = Some(FontRasterizer::new()?);
+        }
+        let Some(fonts) = self.fonts.as_mut() else {
+            return Err("font rasterizer could not be initialized".into());
+        };
+        fonts.line_start(text_run_request(text, pixel_size)?, line)
+    }
+
     /// Returns renderer-owned Pango line metrics for a physical text style.
     pub fn line_metrics(&mut self, style: TextStyle) -> Result<LineMetrics, String> {
         if style.size <= 0.0 || !style.size.is_finite() {

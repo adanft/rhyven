@@ -23,7 +23,6 @@ pub(crate) const CARD_WIDTH: f32 = 388.0;
 /// allocated once, up front, for the worst case it may have to show.
 pub(crate) const MAX_CARD_HEIGHT: f32 = BODY_TOP
     + BODY_LINE_HEIGHT * EXPANDED_BODY_LINES as f32
-    + DISCLOSURE_HEIGHT
     + ROW_GAP
     + ACTION_HEIGHT
     + CONTENT_INSET;
@@ -91,10 +90,15 @@ const BODY_TOP: f32 = SUMMARY_TOP + SUMMARY_HEIGHT + ROW_GAP;
 const BODY_FIRST_BASELINE: f32 = 15.0;
 
 /// The control that reveals the rest of a body, drawn only when there is a rest to reveal.
-const DISCLOSURE_HEIGHT: f32 = 18.0;
+///
+/// It sits at the end of the last visible line rather than on a row of its own, which is where
+/// every reader has learnt to look for it. That is why the last line is drawn separately from
+/// the ones above it: only that line gives up the width the control needs.
 const DISCLOSURE_SIZE: f32 = 13.0;
-const DISCLOSURE_BASELINE: f32 = 13.0;
-const DISCLOSURE_WIDTH: f32 = 84.0;
+const DISCLOSURE_WIDTH: f32 = 72.0;
+/// Space between the truncated line and the control, so the ellipsis does not touch it.
+const DISCLOSURE_GAP: f32 = 6.0;
+const DISCLOSURE_SPAN: f32 = DISCLOSURE_WIDTH + DISCLOSURE_GAP;
 const EXPAND_LABEL: &str = "Show more";
 const COLLAPSE_LABEL: &str = "Show less";
 const ACTION_HEIGHT: f32 = 24.0;
@@ -159,9 +163,14 @@ pub(crate) struct CardRecord<'a> {
     pub body_lines: u16,
     /// Whether the reader asked to see the rest of the body.
     pub expanded: bool,
+    /// Byte offset where the last visible body line begins, measured by the host.
+    ///
+    /// The card draws that line by itself so it can give up width to the control beside it, and
+    /// only the font engine knows where a wrapped line starts.
+    pub body_tail: usize,
 }
 
-impl CardRecord<'_> {
+impl<'a> CardRecord<'a> {
     /// The actions that get a button. `default` is excluded because pressing the card is how it
     /// is invoked; drawing it too would offer the same thing twice, often with an empty label.
     pub(crate) fn button_actions(&self) -> Vec<usize> {
@@ -177,6 +186,13 @@ impl CardRecord<'_> {
         self.actions
             .iter()
             .any(|action| action.key == DEFAULT_ACTION)
+    }
+
+    /// The last visible body line, as the text that begins it. Out-of-range or non-boundary
+    /// offsets fall back to the whole body: a card that refused to draw because a measurement
+    /// disagreed with the string would lose the message over a cosmetic detail.
+    pub(crate) fn body_tail(&self) -> &'a str {
+        self.body.get(self.body_tail..).unwrap_or(self.body)
     }
 
     /// How many body lines this card draws right now.
@@ -209,17 +225,12 @@ impl CardRecord<'_> {
     /// grow with its message instead of reserving room for the longest one it might hold.
     pub(crate) fn height(&self) -> f32 {
         let body = f32::from(self.visible_body_lines()) * BODY_LINE_HEIGHT;
-        let disclosure = if self.is_truncated() {
-            DISCLOSURE_HEIGHT
-        } else {
-            0.0
-        };
         let actions = if self.visible_action_count() > 0 {
             ROW_GAP + ACTION_HEIGHT
         } else {
             0.0
         };
-        BODY_TOP + body + disclosure + actions + CONTENT_INSET
+        BODY_TOP + body + actions + CONTENT_INSET
     }
 }
 
@@ -287,15 +298,12 @@ impl Card {
         .clipped(content);
         let buttons = record.button_actions();
         let visible_actions = record.visible_action_count();
-        let body_height = f32::from(record.visible_body_lines()) * BODY_LINE_HEIGHT;
-        let disclosure_top = y + BODY_TOP + body_height;
-        let action_top = disclosure_top
-            + if record.is_truncated() {
-                DISCLOSURE_HEIGHT
-            } else {
-                0.0
-            }
-            + ROW_GAP;
+        let visible_lines = record.visible_body_lines();
+        let body_height = f32::from(visible_lines) * BODY_LINE_HEIGHT;
+        // The control shares the last visible line, at its far end.
+        let last_line_top =
+            y + BODY_TOP + f32::from(visible_lines.saturating_sub(1)) * BODY_LINE_HEIGHT;
+        let action_top = y + BODY_TOP + body_height + ROW_GAP;
         Self {
             bounds,
             surface,
@@ -317,10 +325,10 @@ impl Card {
             body: Rect::new(x + TEXT_INSET, y + BODY_TOP, body_width(), body_height),
             disclosure: record.is_truncated().then(|| {
                 Rect::new(
-                    x + TEXT_INSET,
-                    disclosure_top,
+                    x + TEXT_INSET + body_width() - DISCLOSURE_WIDTH,
+                    last_line_top,
                     DISCLOSURE_WIDTH,
-                    DISCLOSURE_HEIGHT,
+                    BODY_LINE_HEIGHT,
                 )
             }),
             actions: buttons
@@ -447,19 +455,57 @@ impl Card {
             factor,
             FontWeight::Semibold,
         ));
-        text.push(lines_label(
-            record.body,
-            (
-                self.bounds.x + TEXT_INSET,
-                self.bounds.y + BODY_TOP + BODY_FIRST_BASELINE,
-            ),
-            BODY_SIZE,
-            TEXT_MUTED,
-            body_width(),
-            TextAlignment::Start,
-            factor,
-            record.visible_body_lines(),
-        ));
+        // With nothing to disclose the body is one run. With something, its last line is drawn
+        // on its own and narrowed, because that is the only line that has to give up width for
+        // the control sharing it — the lines above it stay full width.
+        let visible_lines = record.visible_body_lines();
+        let body_origin = (
+            self.bounds.x + TEXT_INSET,
+            self.bounds.y + BODY_TOP + BODY_FIRST_BASELINE,
+        );
+        if self.disclosure.is_none() {
+            text.push(lines_label(
+                record.body,
+                body_origin,
+                BODY_SIZE,
+                TEXT_MUTED,
+                body_width(),
+                TextAlignment::Start,
+                factor,
+                visible_lines,
+            ));
+        } else {
+            let head_lines = visible_lines.saturating_sub(1);
+            if head_lines > 0 {
+                text.push(lines_label(
+                    record.body,
+                    body_origin,
+                    BODY_SIZE,
+                    TEXT_MUTED,
+                    body_width(),
+                    TextAlignment::Start,
+                    factor,
+                    head_lines,
+                ));
+            }
+            // The tail is the rest of the message from where that line begins, cut to one line
+            // so it ellipsizes exactly where the control starts.
+            text.push(label(
+                record.body_tail(),
+                (
+                    body_origin.0,
+                    self.bounds.y
+                        + BODY_TOP
+                        + f32::from(head_lines) * BODY_LINE_HEIGHT
+                        + BODY_FIRST_BASELINE,
+                ),
+                BODY_SIZE,
+                TEXT_MUTED,
+                body_width() - DISCLOSURE_SPAN,
+                TextAlignment::Start,
+                factor,
+            ));
+        }
         text.push(label(
             DISMISS_LABEL,
             (self.dismiss.x, self.dismiss.y + DISMISS_BASELINE),
@@ -469,8 +515,7 @@ impl Card {
             TextAlignment::Center,
             factor,
         ));
-        // The disclosure sits directly under the body it belongs to and says what pressing it
-        // will do, not what the body currently is.
+        // The control says what pressing it will do, not what the body currently is.
         if let Some(disclosure) = self.disclosure {
             text.push(label(
                 if record.expanded {
@@ -478,7 +523,7 @@ impl Card {
                 } else {
                     EXPAND_LABEL
                 },
-                (disclosure.x, disclosure.y + DISCLOSURE_BASELINE),
+                (disclosure.x, disclosure.y + BODY_FIRST_BASELINE),
                 DISCLOSURE_SIZE,
                 PALETTE.primary,
                 disclosure.width,
@@ -641,6 +686,7 @@ mod tests {
             age: "2m",
             app_name_width: 64.0,
             body_lines: COLLAPSED_BODY_LINES,
+            body_tail: 0,
             expanded: false,
             id: NotificationId::new(1).expect("nonzero identifier"),
             icon_name: "example",
@@ -892,6 +938,54 @@ mod tests {
         let mut every = sized(u16::MAX, true);
         every.actions = &actions;
         assert!(every.height() <= MAX_CARD_HEIGHT);
+    }
+
+    #[test]
+    fn the_disclosure_shares_the_last_visible_line_instead_of_taking_a_row() {
+        let mut subject = record(&[], &[]);
+        subject.body = "one two three four five six seven eight nine ten";
+        subject.body_lines = 6;
+        subject.body_tail = 8;
+        let card = Card::new(16.0, 92.0, &subject);
+        let control = card.disclosure.expect("a truncated body discloses");
+
+        // Same line as the body's last one, at its far end.
+        let last_line_top =
+            card.body.y + f32::from(subject.visible_body_lines() - 1) * BODY_LINE_HEIGHT;
+        assert_eq!(control.y, last_line_top);
+        assert_eq!(control.height, BODY_LINE_HEIGHT);
+        assert_eq!(
+            control.x + control.width,
+            card.bounds.x + TEXT_INSET + body_width()
+        );
+        // It costs the card no height at all: the row it used to occupy is gone.
+        let mut untruncated = subject;
+        untruncated.body_lines = COLLAPSED_BODY_LINES;
+        assert_eq!(subject.height(), untruncated.height());
+
+        let mut text = Vec::new();
+        card.compose(&subject, 1.0, &mut Vec::new(), &mut text);
+        let run = |content: &str| {
+            text.iter()
+                .find(|item| item.content == content)
+                .expect("the run was composed")
+        };
+
+        // The body is drawn in two parts so only the last line gives up width. The lines above
+        // it stay full width, and the tail starts where that line begins.
+        let head = run(subject.body);
+        let tail = run(subject.body_tail());
+        assert_eq!(tail.content, "three four five six seven eight nine ten");
+        assert_eq!(head.constraint.expect("constrained").maximum_lines, 1);
+        assert_eq!(
+            head.constraint.expect("constrained").maximum_width,
+            body_width()
+        );
+        let tail_width = tail.constraint.expect("constrained").maximum_width;
+        assert!(tail_width < body_width());
+        // And the narrowed line stops before the control rather than under it.
+        assert_eq!(tail.baseline.0 + tail_width + DISCLOSURE_GAP, control.x);
+        assert_eq!(tail.baseline.1, run(EXPAND_LABEL).baseline.1);
     }
 
     #[test]

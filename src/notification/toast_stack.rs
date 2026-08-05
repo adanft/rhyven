@@ -122,6 +122,7 @@ mod tests {
                 age: "2m",
                 app_name_width: 64.0,
                 body_lines: COLLAPSED_BODY_LINES,
+                body_tail: 0,
                 expanded: false,
                 id: entry.id,
                 icon_name: "example",
