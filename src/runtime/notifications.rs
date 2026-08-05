@@ -940,6 +940,17 @@ impl ToastRuntime {
             }
             CenterIntent::Dismiss(id) => {
                 self.state.dismiss_history(id);
+                // Deleting the record must also end its presentation: a card the user deleted
+                // cannot keep sitting on screen as a toast.
+                if let Some(lifecycle) = self.lifecycle_for(id.get()) {
+                    let outcome = self
+                        .state
+                        .close(lifecycle, CloseReason::Dismissed, self.now());
+                    if let Err(error) = self.emit_effects(outcome.effects) {
+                        eprintln!("wayface: unable to deliver a notification close: {error}");
+                    }
+                    self.toast.pacing.mark_dirty();
+                }
                 self.center_scroll =
                     layout.clamp_scroll_rows(self.center_scroll, self.state.history().len());
             }
@@ -2206,7 +2217,7 @@ mod tests {
     }
 
     #[test]
-    fn pressing_a_dismiss_control_removes_only_its_own_entry() {
+    fn dismissing_a_center_card_deletes_the_record_and_ends_its_presentation() {
         let mut runtime = runtime_with_notification();
         receive(&mut runtime, "second");
         let layout = CenterLayout::new();
@@ -2216,6 +2227,7 @@ mod tests {
 
         runtime.press_center(dismiss.x + 1.0, dismiss.y + 1.0);
 
+        // Gone from history, and gone from the screen: a deleted record cannot keep toasting.
         assert_eq!(
             runtime
                 .state
@@ -2226,13 +2238,38 @@ mod tests {
             vec![kept]
         );
         assert!(
-            runtime
+            !runtime
                 .state
                 .records()
                 .iter()
                 .any(|record| record.lifecycle.id == dismissed)
         );
-        assert_eq!(runtime.state.records().len(), 2);
+        assert!(
+            !runtime
+                .state
+                .visible_toasts()
+                .iter()
+                .any(|token| token.id == dismissed)
+        );
+        // The untouched notification keeps both its record and its card.
+        assert_eq!(runtime.state.records().len(), 1);
+        assert_eq!(runtime.state.history().len(), 1);
+        assert_eq!(runtime.state.history()[0].id, kept);
+    }
+
+    #[test]
+    fn dismissing_an_already_closed_center_card_only_deletes_it() {
+        let mut runtime = runtime_with_notification();
+        let id = runtime.state.history()[0].id;
+        let lifecycle = runtime.state.records()[0].lifecycle;
+        let _ = runtime
+            .state
+            .close(lifecycle, CloseReason::Expired, Duration::ZERO);
+
+        runtime.apply_center_intent(CenterIntent::Dismiss(id));
+
+        assert!(runtime.state.history().is_empty());
+        assert!(runtime.state.records().is_empty());
     }
 
     #[test]
