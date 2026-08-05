@@ -1,9 +1,10 @@
 //! Resident notification runtime: one bounded GLib/Wayland/timerfd poll loop.
 
+use crate::notification::card::{
+    CardRecord, LABEL_SIZE as BODY_SIZE, TEXT_MUTED, UNDERLINE_HEIGHT, UNDERLINE_OFFSET, body_width,
+};
 use crate::notification::center::{
-    BODY_UNDERLINE_HEIGHT, BODY_UNDERLINE_OFFSET, CenterIntent, CenterLayout,
-    LABEL_SIZE as BODY_SIZE, PANEL_HEIGHT as CENTER_HEIGHT, PANEL_WIDTH as CENTER_WIDTH,
-    TEXT_MUTED,
+    CenterIntent, CenterLayout, PANEL_HEIGHT as CENTER_HEIGHT, PANEL_WIDTH as CENTER_WIDTH,
 };
 use crate::notification::dbus::{DbusRequest, NotificationDbus};
 use crate::notification::markup::BodyLink;
@@ -918,9 +919,10 @@ impl ToastRuntime {
 
     /// Resolves a press inside the center. A press that hits nothing is inert.
     fn press_center(&mut self, x: f32, y: f32) {
-        if let Some(intent) =
-            CenterLayout::new().hit(x, y, self.state.history(), self.center_scroll)
-        {
+        let records = card_records(&self.state);
+        let intent = CenterLayout::new().hit(x, y, &records, self.center_scroll);
+        drop(records);
+        if let Some(intent) = intent {
             self.apply_center_intent(intent);
         }
     }
@@ -1178,8 +1180,9 @@ impl ToastRuntime {
             }
             FramePrep::Ready { width, height } => (width, height),
         };
+        let records = card_records(&self.state);
         let composed = CenterLayout::new().scene(
-            self.state.history(),
+            &records,
             self.state.dnd_enabled(),
             self.center_scroll,
             self.center.scale.factor(),
@@ -1189,18 +1192,18 @@ impl ToastRuntime {
         // here rather than in the pure layout.
         let layout = CenterLayout::new();
         let factor = self.center.scale.factor();
-        for row in layout.rows(self.state.history(), self.center_scroll) {
-            let record = &self.state.history()[row.index];
-            if record.body_links.is_empty() {
+        for row in layout.rows(&records, self.center_scroll) {
+            let record = &records[row.index];
+            if record.links.is_empty() {
                 continue;
             }
             let Some(renderer) = self.center.renderer.as_mut() else {
                 break;
             };
-            let Ok(map) = renderer.constrained_cursor_map(body_text(&record.body)) else {
+            let Ok(map) = renderer.constrained_cursor_map(body_text(record.body)) else {
                 continue;
             };
-            shapes.extend(underlines(&map, &record.body_links, row.body, factor));
+            shapes.extend(underlines(&map, record.links, row.card.body, factor));
         }
         let scene = RenderScene {
             shapes: &shapes,
@@ -1357,6 +1360,31 @@ impl ToastRuntime {
     }
 }
 
+/// Maps authoritative state onto the shared card view. Taking the state alone rather than the
+/// whole runtime keeps the borrow narrow enough for the renderer to stay reachable.
+///
+/// A history entry is actionable only while its record is still active, so a closed one draws
+/// no buttons rather than dead ones.
+fn card_records(state: &NotificationState) -> Vec<CardRecord<'_>> {
+    state
+        .history()
+        .iter()
+        .map(|entry| CardRecord {
+            id: entry.id,
+            summary: entry.summary.as_str(),
+            body: entry.body.as_str(),
+            actions: entry.actions.as_slice(),
+            links: entry.body_links.as_slice(),
+            urgency: entry.urgency,
+            unread: entry.unread,
+            actionable: state
+                .records()
+                .iter()
+                .any(|record| record.lifecycle.id == entry.id),
+        })
+        .collect()
+}
+
 /// The exact `Text` the center draws for a body line. Measurement and drawing must agree, so
 /// both go through this one description.
 fn body_text(body: &str) -> Text<'_> {
@@ -1365,7 +1393,7 @@ fn body_text(body: &str) -> Text<'_> {
         baseline: (0.0, 0.0),
         style: TextStyle::new(FontStack::UI, BODY_SIZE, TEXT_MUTED),
         constraint: Some(TextConstraint {
-            maximum_width: CenterLayout::new().body_width(),
+            maximum_width: body_width(),
             alignment: TextAlignment::Start,
             overflow: TextOverflow::EndEllipsis,
         }),
@@ -1389,9 +1417,9 @@ fn underlines(
                 RoundedRect::new(
                     Rect::new(
                         body.x + start,
-                        body.y + BODY_UNDERLINE_OFFSET,
+                        body.y + UNDERLINE_OFFSET,
                         end - start,
-                        BODY_UNDERLINE_HEIGHT,
+                        UNDERLINE_HEIGHT,
                     ),
                     CornerRadii::all(0.0),
                     TEXT_MUTED,
@@ -2221,9 +2249,10 @@ mod tests {
         let mut runtime = runtime_with_notification();
         receive(&mut runtime, "second");
         let layout = CenterLayout::new();
-        let rows = layout.rows(runtime.state.history(), 0);
+        let records = card_records(&runtime.state);
+        let rows = layout.rows(&records, 0);
         let (dismissed, kept) = (rows[0].id, rows[1].id);
-        let dismiss = rows[0].dismiss;
+        let dismiss = rows[0].card.dismiss;
 
         runtime.press_center(dismiss.x + 1.0, dismiss.y + 1.0);
 
@@ -2297,7 +2326,8 @@ mod tests {
             .accepted
             .expect("notification should be accepted");
         let layout = CenterLayout::new();
-        let button = layout.rows(runtime.state.history(), 0)[0].actions[0].bounds;
+        let records = card_records(&runtime.state);
+        let button = layout.rows(&records, 0)[0].card.actions[0].bounds;
 
         runtime.press_center(button.x + 1.0, button.y + 1.0);
 
@@ -2332,7 +2362,8 @@ mod tests {
         let mut runtime = runtime_with_notification();
         let layout = CenterLayout::new();
         let title = layout.title();
-        let card = layout.rows(runtime.state.history(), 0)[0].card.bounds;
+        let records = card_records(&runtime.state);
+        let card = layout.rows(&records, 0)[0].card.bounds;
 
         runtime.press_center(title.x + 1.0, title.y + 1.0);
         runtime.press_center(card.x + 1.0, card.y + 1.0);
