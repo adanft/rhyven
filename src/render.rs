@@ -9,8 +9,8 @@ use crate::platform::icon::{IconPixels, decode_local_image};
 use crate::platform::icon_worker::IconBitmapKey;
 use crate::platform::wayland::{wl_display, wl_surface};
 use crate::shared::ui::{
-    Border, Color, FontStack, IconGlyph, LineMetrics, Rect, RoundedRect, Text, TextAlignment,
-    TextCursorMap, TextOverflow, TextStyle, cover_placement,
+    Border, Color, FontStack, FontWeight, IconGlyph, LineMetrics, Rect, RoundedRect, Text,
+    TextAlignment, TextCursorMap, TextOverflow, TextStyle, cover_placement,
 };
 use std::collections::HashMap;
 use std::ffi::c_void;
@@ -183,6 +183,9 @@ struct TextRunKey {
     maximum_lines: u16,
     alignment: TextAlignment,
     overflow: TextOverflow,
+    /// Part of the key for the same reason line count is: two weights of one string are two
+    /// different bitmaps, and sharing an entry would draw whichever was rasterized first.
+    weight: FontWeight,
 }
 
 impl TextRunKey {
@@ -190,6 +193,7 @@ impl TextRunKey {
         Ok(Self {
             font_stack: text.style.font_stack,
             pixel_size,
+            weight: text.style.weight,
             content: text.content.into(),
             maximum_width: text_width_constraint(
                 text.constraint.map(|constraint| constraint.maximum_width),
@@ -495,6 +499,7 @@ impl Renderer {
         };
         fonts.cursor_map(
             TextRunRequest {
+                weight: text.style.weight,
                 content: text.content,
                 font_stack: text.style.font_stack,
                 pixel_size,
@@ -525,6 +530,7 @@ impl Renderer {
         let constraint = text.constraint;
         fonts.cursor_map(
             TextRunRequest {
+                weight: text.style.weight,
                 content: text.content,
                 font_stack: text.style.font_stack,
                 pixel_size,
@@ -552,6 +558,7 @@ impl Renderer {
             return Err("font rasterizer could not be initialized".into());
         };
         fonts.line_metrics(TextRunRequest {
+            weight: style.weight,
             content: "Ag",
             font_stack: style.font_stack,
             pixel_size,
@@ -1699,6 +1706,7 @@ fn text_run_request<'a>(text: Text<'a>, pixel_size: u32) -> Result<TextRunReques
         content: text.content,
         font_stack: text.style.font_stack,
         pixel_size,
+        weight: text.style.weight,
         maximum_width: text_width_constraint(
             text.constraint.map(|constraint| constraint.maximum_width),
         )?,
@@ -1718,6 +1726,7 @@ fn icon_glyph_run_key(icon_glyph: IconGlyph<'_>, pixel_size: u32) -> TextRunKey 
     TextRunKey {
         font_stack: icon_glyph.style.font_stack,
         pixel_size,
+        weight: icon_glyph.style.weight,
         content: icon_glyph.content.into(),
         maximum_width: None,
         maximum_lines: 1,
@@ -1728,6 +1737,7 @@ fn icon_glyph_run_key(icon_glyph: IconGlyph<'_>, pixel_size: u32) -> TextRunKey 
 
 fn icon_glyph_run_request<'a>(icon_glyph: IconGlyph<'a>, pixel_size: u32) -> TextRunRequest<'a> {
     TextRunRequest {
+        weight: icon_glyph.style.weight,
         content: icon_glyph.content,
         font_stack: icon_glyph.style.font_stack,
         pixel_size,

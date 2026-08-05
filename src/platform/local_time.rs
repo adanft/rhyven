@@ -10,6 +10,9 @@ use std::sync::Once;
 
 /// Seconds in a minute, and the only period the clock ever needs to schedule against.
 const MINUTE: u64 = 60;
+const HOUR: u64 = MINUTE * 60;
+const DAY: u64 = HOUR * 24;
+const WEEK: u64 = DAY * 7;
 
 #[repr(C)]
 #[derive(Default)]
@@ -77,6 +80,23 @@ pub(crate) fn local_time(unix_seconds: u64) -> Option<LocalTime> {
     })
 }
 
+/// How long ago something happened, in the compact form a notification header shows.
+///
+/// The slot is fixed width, so the answer is one unit and never a phrase: a card whose header
+/// grew from `now` to `about 3 minutes ago` would reflow every minute. A receipt stamped in the
+/// future — a clock correction, a record restored from disk — reads as `now` rather than a
+/// negative age, because the alternative is showing the user a lie with a minus sign.
+pub(crate) fn relative_age(now_unix: u64, received_unix: u64) -> String {
+    let elapsed = now_unix.saturating_sub(received_unix);
+    match elapsed {
+        0..MINUTE => "now".to_owned(),
+        MINUTE..HOUR => format!("{}m", elapsed / MINUTE),
+        HOUR..DAY => format!("{}h", elapsed / HOUR),
+        DAY..WEEK => format!("{}d", elapsed / DAY),
+        _ => format!("{}w", elapsed / WEEK),
+    }
+}
+
 /// Seconds until the next minute boundary, never zero.
 ///
 /// Every real timezone offset is a whole number of minutes, so the boundary is the same instant
@@ -126,6 +146,35 @@ mod tests {
         }
         // A value past what the platform's time_t can hold is refused rather than wrapped.
         assert_eq!(local_time(u64::MAX), None);
+    }
+
+    #[test]
+    fn an_age_reports_one_unit_and_never_a_phrase() {
+        let at = |seconds: u64| relative_age(1_000_000 + seconds, 1_000_000);
+
+        assert_eq!(at(0), "now");
+        assert_eq!(at(59), "now");
+        assert_eq!(at(60), "1m");
+        assert_eq!(at(90), "1m");
+        assert_eq!(at(59 * 60), "59m");
+        assert_eq!(at(60 * 60), "1h");
+        assert_eq!(at(23 * 3600), "23h");
+        assert_eq!(at(24 * 3600), "1d");
+        assert_eq!(at(6 * 86_400), "6d");
+        assert_eq!(at(7 * 86_400), "1w");
+        assert_eq!(at(52 * 7 * 86_400), "52w");
+        // A fixed-width slot cannot afford a header that reflows as the wording grows.
+        for seconds in [0_u64, 61, 3_601, 90_000, 700_000, 40_000_000] {
+            assert!(relative_age(1_000_000 + seconds, 1_000_000).len() <= 4);
+        }
+    }
+
+    #[test]
+    fn a_receipt_stamped_in_the_future_reads_as_now() {
+        // Clock corrections and restored records both produce one; a negative age would be a lie
+        // with a minus sign in front of it.
+        assert_eq!(relative_age(1_000, 2_000), "now");
+        assert_eq!(relative_age(0, u64::MAX), "now");
     }
 
     #[test]

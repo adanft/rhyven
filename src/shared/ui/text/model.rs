@@ -26,12 +26,34 @@ impl FontStack {
     }
 }
 
+/// How heavy a run is drawn. Pango takes a numeric weight; naming the few Wayface uses keeps
+/// call sites from carrying magic numbers and keeps the set small enough to stay consistent.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Default)]
+pub enum FontWeight {
+    /// The weight every run used before weights existed, and still the default.
+    #[default]
+    Medium,
+    /// One step up, for a line that must read as the subject of what it labels.
+    Semibold,
+}
+
+impl FontWeight {
+    /// The numeric weight Pango expects.
+    pub const fn pango_weight(self) -> i32 {
+        match self {
+            Self::Medium => 500,
+            Self::Semibold => 600,
+        }
+    }
+}
+
 /// Visual style applied to a single complete Unicode text run.
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub struct TextStyle {
     pub font_stack: FontStack,
     pub size: f32,
     pub color: Color,
+    pub weight: FontWeight,
 }
 
 impl TextStyle {
@@ -40,7 +62,13 @@ impl TextStyle {
             font_stack,
             size,
             color,
+            weight: FontWeight::Medium,
         }
+    }
+
+    /// The same style drawn heavier.
+    pub const fn with_weight(self, weight: FontWeight) -> Self {
+        Self { weight, ..self }
     }
 }
 

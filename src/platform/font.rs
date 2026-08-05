@@ -11,13 +11,12 @@ use super::cairo::{
     cairo_surface_destroy, cairo_surface_flush, cairo_surface_status,
 };
 use crate::shared::ui::{
-    CursorStop, FontStack, LineMetrics, TextAlignment, TextCursorMap, TextOverflow,
+    CursorStop, FontStack, FontWeight, LineMetrics, TextAlignment, TextCursorMap, TextOverflow,
 };
 use std::ffi::{c_char, c_double, c_int, c_void};
 use std::ops::Range;
 
 const PANGO_SCALE: i32 = 1024;
-const PANGO_WEIGHT_MEDIUM: c_int = 500;
 const PANGO_ALIGN_LEFT: c_int = 0;
 const PANGO_ALIGN_CENTER: c_int = 1;
 const PANGO_ELLIPSIZE_NONE: c_int = 0;
@@ -167,6 +166,7 @@ pub struct TextRunRequest<'a> {
     pub maximum_lines: u16,
     pub alignment: TextAlignment,
     pub overflow: TextOverflow,
+    pub weight: FontWeight,
 }
 
 /// A cropped grayscale-alpha text bitmap and its placement relative to its baseline.
@@ -270,7 +270,8 @@ impl FontRasterizer {
             return Err("Pango could not create a text layout".into());
         }
         let layout = LayoutOwner { raw };
-        let description = FontDescription::new(request.font_stack, request.pixel_size)?;
+        let description =
+            FontDescription::new(request.font_stack, request.pixel_size, request.weight)?;
         // SAFETY: All pointers remain valid for these calls; Pango copies text and font description values.
         unsafe {
             pango_layout_set_text(layout.raw, text.as_ptr(), -1);
@@ -565,7 +566,7 @@ struct FontDescription {
 }
 
 impl FontDescription {
-    fn new(font_stack: FontStack, pixel_size: u32) -> Result<Self, String> {
+    fn new(font_stack: FontStack, pixel_size: u32, weight: FontWeight) -> Result<Self, String> {
         let description = font_stack.families().join(", ");
         let description =
             std::ffi::CString::new(description).map_err(|_| "font stack contains a NUL byte")?;
@@ -580,7 +581,7 @@ impl FontDescription {
         let size = c_double::from(i32::try_from(size).map_err(|_| "font size is too large")?);
         // SAFETY: `raw` is live and Pango updates only this owned description.
         unsafe {
-            pango_font_description_set_weight(raw, PANGO_WEIGHT_MEDIUM);
+            pango_font_description_set_weight(raw, weight.pango_weight() as c_int);
             pango_font_description_set_absolute_size(raw, size);
         }
         Ok(Self { raw })
@@ -651,7 +652,7 @@ fn validate_bitmap_bounds(width: i32, height: i32) -> Result<(), String> {
 #[cfg(test)]
 mod tests {
     use super::{FontRasterizer, TextRunRequest, pango_lines, pango_width};
-    use crate::shared::ui::{FontStack, TextAlignment, TextOverflow};
+    use crate::shared::ui::{FontStack, FontWeight, TextAlignment, TextOverflow};
 
     #[test]
     fn converts_a_pixel_constraint_to_pango_units() {
@@ -666,6 +667,7 @@ mod tests {
             return;
         };
         let request = TextRunRequest {
+            weight: FontWeight::default(),
             content: "office \u{f002} e\u{301} \u{1f642} \u{0644}\u{0627}",
             font_stack: FontStack::UI,
             pixel_size: 16,
@@ -686,6 +688,7 @@ mod tests {
             return;
         };
         let run = |maximum_lines: u16| TextRunRequest {
+            weight: FontWeight::default(),
             content: "a paragraph long enough that it cannot possibly fit on one narrow line",
             font_stack: FontStack::UI,
             pixel_size: 16,
@@ -719,6 +722,7 @@ mod tests {
         let mut fonts = FontRasterizer::new().expect("font rasterizer should initialize");
         let metrics = fonts
             .line_metrics(TextRunRequest {
+                weight: FontWeight::default(),
                 content: "Ag",
                 font_stack: FontStack::UI,
                 pixel_size: 16,
