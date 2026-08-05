@@ -9,7 +9,7 @@ use crate::notification::state::{NotificationEffect, NotificationState};
 use crate::platform::notification_ipc::{
     Action as NotificationIpcAction, Server as NotificationIpc,
 };
-use crate::platform::notification_store::StoreRoot;
+use crate::platform::notification_store::{Snapshot, StoreRoot};
 use crate::platform::timer::{POLLERR, POLLHUP, POLLIN, POLLNVAL, PollFd, TimerFd, poll};
 use crate::platform::wayland::*;
 use crate::platform::xkb::{KeyAction, KeyInput, Keyboard as XkbKeyboard};
@@ -332,9 +332,10 @@ struct ToastRuntime {
     state: NotificationState,
     dbus: NotificationDbus,
     notification_ipc: Option<NotificationIpc>,
-    /// Held open so the validated directories stay the ones later writes use. Absent when the
-    /// state path is unusable, in which case history lives only in memory.
-    _store: Option<StoreRoot>,
+    /// Absent when the state path is unusable, in which case history lives only in memory.
+    store: Option<StoreRoot>,
+    /// Persistence is coalescible: many changes in one loop turn produce one write.
+    history_dirty: bool,
     timer: TimerFd,
     started: Instant,
     display: *mut wl_display,
@@ -399,7 +400,8 @@ impl ToastRuntime {
             state: NotificationState::default(),
             dbus: NotificationDbus::new()?,
             notification_ipc: None,
-            _store: open_store(),
+            store: open_store(),
+            history_dirty: false,
             timer: TimerFd::new()?,
             started: Instant::now(),
             display: ptr::null_mut(),
@@ -475,6 +477,7 @@ impl ToastRuntime {
     }
 
     fn run(&mut self) -> Result<(), String> {
+        self.restore_history();
         self.connect_wayland();
         loop {
             self.rearm_expiry()?;
@@ -567,6 +570,38 @@ impl ToastRuntime {
             self.finish_hypr()?;
             self.reduce_mailbox()?;
             self.resolve_presentation();
+            self.persist_history();
+        }
+    }
+
+    /// Loads stored history once at startup. A corrupt or unreadable store degrades to an
+    /// empty center rather than stopping the service.
+    fn restore_history(&mut self) {
+        let Some(store) = self.store.as_ref() else {
+            return;
+        };
+        match store.load() {
+            Ok(snapshot) => self.state.restore(snapshot.records, snapshot.dnd_enabled),
+            Err(error) => eprintln!("wayface: stored notification history was discarded: {error}"),
+        }
+    }
+
+    /// Writes at most one snapshot per loop turn, and disables persistence on the first
+    /// failure so a broken store cannot retry on every turn.
+    fn persist_history(&mut self) {
+        if !std::mem::take(&mut self.history_dirty) {
+            return;
+        }
+        let Some(store) = self.store.as_ref() else {
+            return;
+        };
+        let snapshot = Snapshot {
+            dnd_enabled: self.state.dnd_enabled(),
+            records: self.state.history().to_vec(),
+        };
+        if let Err(error) = store.save(&snapshot) {
+            eprintln!("wayface: notification history is no longer persisted: {error}");
+            self.store = None;
         }
     }
 
@@ -697,6 +732,8 @@ impl ToastRuntime {
                         .return_notification_id(invocation, lifecycle.id.get());
                     self.emit_effects(outcome.effects)?;
                     self.toast.pacing.mark_dirty();
+                    self.center.pacing.mark_dirty();
+                    self.history_dirty = true;
                 }
                 DbusRequest::Close { invocation, id } => {
                     let Some(lifecycle) = self.lifecycle_for(id) else {
@@ -829,6 +866,8 @@ impl ToastRuntime {
             // A reopened center always starts at the newest record.
             self.center_scroll = 0;
             self.state.open_center();
+            // Opening consumes the unread markers, which are part of the stored snapshot.
+            self.history_dirty = true;
         }
         self.resolve_center();
         self.try_render();
@@ -894,6 +933,7 @@ impl ToastRuntime {
             }
         }
         self.center.pacing.mark_dirty();
+        self.history_dirty = true;
         self.try_render();
     }
 

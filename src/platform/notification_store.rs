@@ -4,12 +4,26 @@
 //! leaves notification delivery untouched. There is deliberately no `/tmp` fallback, because a
 //! world-writable directory cannot hold private notification content.
 
-use crate::platform::secure_dir::{DirectoryAccess, open_or_create_directory, open_root_path};
+use crate::notification::model::{HistoryRecord, NotificationAction, NotificationId, Urgency};
+use crate::platform::secure_dir::{
+    DirectoryAccess, create_private_file, open_or_create_directory, open_private_file,
+    open_root_path, rename_child, sync_directory, unlink_child,
+};
 use std::env;
+use std::fs::File;
+use std::io::{Read, Write};
 use std::os::fd::{AsRawFd, OwnedFd};
 
 const APPLICATION_DIRECTORY: &str = "wayface";
 const STORE_DIRECTORY: &str = "notifications";
+const HISTORY_NAME: &str = "history";
+const HISTORY_TEMPORARY: &str = "history.new";
+const FORMAT_HEADER: &str = "wayface-notifications v1";
+/// A hard read bound. 500 records of two 8 KiB fields plus action metadata cannot approach it,
+/// so anything larger is corrupt or hostile rather than legitimate history.
+const MAXIMUM_STORED_BYTES: usize = 16 * 1024 * 1024;
+const MAXIMUM_RECORDS: usize = 500;
+const MAXIMUM_ACTIONS: usize = 8;
 /// XDG's documented default when `$XDG_STATE_HOME` is unset or empty.
 const STATE_HOME_FALLBACK: [&str; 2] = [".local", "state"];
 
@@ -29,6 +43,13 @@ pub(crate) struct StoreRoot {
     _state: OwnedFd,
     _application: OwnedFd,
     _directory: OwnedFd,
+}
+
+/// The persisted notification-center state.
+#[derive(Debug, Default, Clone, PartialEq, Eq)]
+pub(crate) struct Snapshot {
+    pub(crate) dnd_enabled: bool,
+    pub(crate) records: Vec<HistoryRecord>,
 }
 
 impl StoreRoot {
@@ -56,6 +77,211 @@ impl StoreRoot {
             _directory: directory,
         })
     }
+
+    fn directory_fd(&self) -> std::os::fd::RawFd {
+        self._directory.as_raw_fd()
+    }
+
+    /// Reads the stored snapshot. A missing file is an empty history, not a failure.
+    pub(crate) fn load(&self) -> Result<Snapshot, String> {
+        let fd = match open_private_file(self.directory_fd(), HISTORY_NAME) {
+            Ok(fd) => fd,
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
+                return Ok(Snapshot::default());
+            }
+            Err(error) => return Err(format!("unable to open stored history: {error}")),
+        };
+        let mut file = File::from(fd);
+        let mut bytes = Vec::new();
+        // Reading one byte past the bound distinguishes "at the limit" from "over it".
+        Read::by_ref(&mut file)
+            .take(MAXIMUM_STORED_BYTES as u64 + 1)
+            .read_to_end(&mut bytes)
+            .map_err(|error| format!("unable to read stored history: {error}"))?;
+        if bytes.len() > MAXIMUM_STORED_BYTES {
+            return Err("stored history exceeds its size bound".into());
+        }
+        let text = String::from_utf8(bytes).map_err(|_| "stored history is not UTF-8")?;
+        decode(&text)
+    }
+
+    /// Replaces the stored snapshot atomically: a crash leaves either the old file or the new
+    /// one, never a partial write.
+    pub(crate) fn save(&self, snapshot: &Snapshot) -> Result<(), String> {
+        let directory = self.directory_fd();
+        // A leftover temporary from an interrupted save would make O_EXCL fail, so clear it
+        // first. Its content is worthless by definition.
+        let _ = unlink_child(directory, HISTORY_TEMPORARY);
+        let fd = create_private_file(directory, HISTORY_TEMPORARY)
+            .map_err(|error| format!("unable to create the history temporary: {error}"))?;
+        if let Err(error) = write_all_and_sync(File::from(fd), encode(snapshot).as_bytes()) {
+            let _ = unlink_child(directory, HISTORY_TEMPORARY);
+            return Err(error);
+        }
+        if let Err(error) = rename_child(directory, HISTORY_TEMPORARY, HISTORY_NAME) {
+            let _ = unlink_child(directory, HISTORY_TEMPORARY);
+            return Err(format!("unable to replace stored history: {error}"));
+        }
+        // The rename itself must reach the disk, or a crash can lose an already-synced file.
+        sync_directory(directory)
+            .map_err(|error| format!("unable to sync the history directory: {error}"))
+    }
+}
+
+fn write_all_and_sync(mut file: File, bytes: &[u8]) -> Result<(), String> {
+    file.write_all(bytes)
+        .map_err(|error| format!("unable to write stored history: {error}"))?;
+    file.sync_all()
+        .map_err(|error| format!("unable to sync stored history: {error}"))
+}
+
+/// Serializes one record per line. Every text field is escaped so it can contain neither a
+/// space nor a newline, which keeps the parser a plain split with no quoting rules.
+fn encode(snapshot: &Snapshot) -> String {
+    let mut text = String::from(FORMAT_HEADER);
+    text.push('\n');
+    text.push_str(if snapshot.dnd_enabled {
+        "dnd 1\n"
+    } else {
+        "dnd 0\n"
+    });
+    for record in snapshot.records.iter().take(MAXIMUM_RECORDS) {
+        text.push_str("record ");
+        text.push_str(&record.id.get().to_string());
+        text.push(' ');
+        text.push_str(urgency_code(record.urgency));
+        text.push(' ');
+        text.push_str(if record.unread { "1" } else { "0" });
+        text.push(' ');
+        text.push_str(&escape(&record.summary));
+        text.push(' ');
+        text.push_str(&escape(&record.body));
+        for action in record.actions.iter().take(MAXIMUM_ACTIONS) {
+            text.push(' ');
+            text.push_str(&escape(&action.key));
+            text.push(' ');
+            text.push_str(&escape(&action.label));
+        }
+        text.push('\n');
+    }
+    text
+}
+
+/// Rejects the whole file on any structural problem. Partially trusting a corrupt store would
+/// silently resurrect a subset of history with no way to tell which part survived.
+fn decode(text: &str) -> Result<Snapshot, String> {
+    let mut lines = text.lines();
+    if lines.next() != Some(FORMAT_HEADER) {
+        return Err("stored history has an unsupported format".into());
+    }
+    let dnd_enabled = match lines.next() {
+        Some("dnd 0") => false,
+        Some("dnd 1") => true,
+        _ => return Err("stored history has no do-not-disturb state".into()),
+    };
+    let mut records = Vec::new();
+    for line in lines {
+        if records.len() == MAXIMUM_RECORDS {
+            return Err("stored history exceeds its record bound".into());
+        }
+        records.push(decode_record(line)?);
+    }
+    Ok(Snapshot {
+        dnd_enabled,
+        records,
+    })
+}
+
+fn decode_record(line: &str) -> Result<HistoryRecord, String> {
+    let mut fields = line.split(' ');
+    if fields.next() != Some("record") {
+        return Err("stored history has an unknown entry".into());
+    }
+    let mut next = || fields.next().ok_or("stored history entry is truncated");
+    let id = next()?
+        .parse::<u32>()
+        .ok()
+        .and_then(NotificationId::new)
+        .ok_or("stored history entry has an invalid identifier")?;
+    let urgency = urgency_from_code(next()?)?;
+    let unread = match next()? {
+        "0" => false,
+        "1" => true,
+        _ => return Err("stored history entry has an invalid read state".into()),
+    };
+    let summary = unescape(next()?)?;
+    let body = unescape(next()?)?;
+    let mut actions = Vec::new();
+    while let Some(key) = fields.next() {
+        let label = fields
+            .next()
+            .ok_or("stored history entry has an unpaired action")?;
+        if actions.len() == MAXIMUM_ACTIONS {
+            return Err("stored history entry exceeds its action bound".into());
+        }
+        actions.push(NotificationAction {
+            key: unescape(key)?,
+            label: unescape(label)?,
+        });
+    }
+    Ok(HistoryRecord {
+        id,
+        summary,
+        body,
+        actions,
+        urgency,
+        unread,
+    })
+}
+
+const fn urgency_code(urgency: Urgency) -> &'static str {
+    match urgency {
+        Urgency::Low => "0",
+        Urgency::Normal => "1",
+        Urgency::Critical => "2",
+    }
+}
+
+fn urgency_from_code(code: &str) -> Result<Urgency, String> {
+    match code {
+        "0" => Ok(Urgency::Low),
+        "1" => Ok(Urgency::Normal),
+        "2" => Ok(Urgency::Critical),
+        _ => Err("stored history entry has an invalid urgency".into()),
+    }
+}
+
+fn escape(value: &str) -> String {
+    let mut escaped = String::with_capacity(value.len());
+    for character in value.chars() {
+        match character {
+            '\\' => escaped.push_str("\\\\"),
+            ' ' => escaped.push_str("\\s"),
+            '\n' => escaped.push_str("\\n"),
+            '\r' => escaped.push_str("\\r"),
+            other => escaped.push(other),
+        }
+    }
+    escaped
+}
+
+fn unescape(value: &str) -> Result<String, String> {
+    let mut unescaped = String::with_capacity(value.len());
+    let mut characters = value.chars();
+    while let Some(character) = characters.next() {
+        if character != '\\' {
+            unescaped.push(character);
+            continue;
+        }
+        match characters.next() {
+            Some('\\') => unescaped.push('\\'),
+            Some('s') => unescaped.push(' '),
+            Some('n') => unescaped.push('\n'),
+            Some('r') => unescaped.push('\r'),
+            _ => return Err("stored history entry has an invalid escape".into()),
+        }
+    }
+    Ok(unescaped)
 }
 
 /// The one place that reads the environment.
@@ -120,6 +346,199 @@ mod tests {
 
     fn explicit(path: &std::path::Path) -> StateRoot {
         StateRoot::Explicit(path.to_str().expect("utf-8 test path").to_owned())
+    }
+
+    fn record(id: u32, summary: &str, body: &str) -> HistoryRecord {
+        HistoryRecord {
+            id: NotificationId::new(id).expect("nonzero identifier"),
+            summary: summary.to_owned(),
+            body: body.to_owned(),
+            actions: Vec::new(),
+            urgency: Urgency::Normal,
+            unread: true,
+        }
+    }
+
+    #[test]
+    fn a_snapshot_survives_a_round_trip_with_hostile_text() {
+        let mut awkward = record(7, "line\nbreak", "tabs\tand  spaces \\ backslash\r");
+        awkward.urgency = Urgency::Critical;
+        awkward.unread = false;
+        awkward.actions = vec![
+            NotificationAction {
+                key: "open url".into(),
+                label: "Open\nnow".into(),
+            },
+            NotificationAction {
+                key: String::new(),
+                label: String::new(),
+            },
+        ];
+        let snapshot = Snapshot {
+            dnd_enabled: true,
+            records: vec![awkward, record(1, "plain", "body")],
+        };
+
+        let encoded = encode(&snapshot);
+
+        // Escaping must keep every record on exactly one line: header, dnd, two records.
+        assert_eq!(encoded.lines().count(), 4);
+        assert_eq!(decode(&encoded), Ok(snapshot));
+    }
+
+    #[test]
+    fn an_empty_history_round_trips_and_keeps_its_dnd_state() {
+        for dnd_enabled in [false, true] {
+            let snapshot = Snapshot {
+                dnd_enabled,
+                records: Vec::new(),
+            };
+            assert_eq!(decode(&encode(&snapshot)), Ok(snapshot));
+        }
+    }
+
+    #[test]
+    fn a_corrupt_store_is_rejected_whole_rather_than_partially_trusted() {
+        let valid = encode(&Snapshot {
+            dnd_enabled: false,
+            records: vec![record(1, "kept", "body")],
+        });
+
+        assert!(decode("").is_err());
+        assert!(decode("wayface-notifications v2\ndnd 0\n").is_err());
+        assert!(decode("wayface-notifications v1\n").is_err());
+        assert!(decode("wayface-notifications v1\ndnd maybe\n").is_err());
+        // One bad entry invalidates the file: a partial restore would silently lose records
+        // with no way to tell which ones.
+        assert!(decode(&format!("{valid}record 0 1 1 zero body\n")).is_err());
+        assert!(decode(&format!("{valid}record 2 9 1 bad urgency\n")).is_err());
+        assert!(decode(&format!("{valid}record 2 1 2 bad read\n")).is_err());
+        assert!(decode(&format!("{valid}record 2 1 1 truncated\n")).is_err());
+        assert!(decode(&format!("{valid}record 2 1 1 s b key\n")).is_err());
+        assert!(decode(&format!("{valid}note 2 1 1 s b\n")).is_err());
+        assert!(decode(&format!("{valid}record 2 1 1 bad\\x b\n")).is_err());
+    }
+
+    #[test]
+    fn the_record_bound_is_enforced_on_both_sides() {
+        let snapshot = Snapshot {
+            dnd_enabled: false,
+            records: (1..=MAXIMUM_RECORDS as u32 + 10)
+                .map(|id| record(id, "summary", "body"))
+                .collect(),
+        };
+
+        let encoded = encode(&snapshot);
+
+        assert_eq!(encoded.lines().count(), MAXIMUM_RECORDS + 2);
+        assert_eq!(
+            decode(&encoded)
+                .expect("a bounded file decodes")
+                .records
+                .len(),
+            MAXIMUM_RECORDS
+        );
+        let overflowing = format!("{encoded}record 9999 1 1 extra body\n");
+        assert!(decode(&overflowing).is_err());
+    }
+
+    #[test]
+    fn saving_replaces_the_previous_snapshot_and_leaves_no_temporary() {
+        let root = temporary_root("save");
+        let store = StoreRoot::open_at(explicit(&root)).expect("the store opens");
+        let directory = root.join(APPLICATION_DIRECTORY).join(STORE_DIRECTORY);
+
+        store
+            .save(&Snapshot {
+                dnd_enabled: false,
+                records: vec![record(1, "first", "body")],
+            })
+            .expect("the first save succeeds");
+        let replacement = Snapshot {
+            dnd_enabled: true,
+            records: vec![record(2, "second", "body")],
+        };
+        store.save(&replacement).expect("the second save succeeds");
+
+        assert_eq!(store.load().expect("the store reloads"), replacement);
+        assert!(!directory.join(HISTORY_TEMPORARY).exists());
+        let mode = fs::metadata(directory.join(HISTORY_NAME))
+            .expect("the stored file exists")
+            .permissions()
+            .mode();
+        assert_eq!(mode & 0o777, 0o600);
+
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn a_leftover_temporary_never_blocks_the_next_save() {
+        let root = temporary_root("leftover");
+        let store = StoreRoot::open_at(explicit(&root)).expect("the store opens");
+        let directory = root.join(APPLICATION_DIRECTORY).join(STORE_DIRECTORY);
+        fs::write(directory.join(HISTORY_TEMPORARY), b"interrupted save")
+            .expect("a leftover temporary should exist");
+
+        let snapshot = Snapshot {
+            dnd_enabled: false,
+            records: vec![record(3, "after", "crash")],
+        };
+        store.save(&snapshot).expect("the save recovers");
+
+        assert_eq!(store.load().expect("the store reloads"), snapshot);
+        assert!(!directory.join(HISTORY_TEMPORARY).exists());
+
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn a_missing_store_reads_as_an_empty_history() {
+        let root = temporary_root("missing");
+        let store = StoreRoot::open_at(explicit(&root)).expect("the store opens");
+
+        assert_eq!(
+            store.load().expect("a missing file is not an error"),
+            Snapshot::default()
+        );
+
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn a_world_readable_stored_file_is_refused() {
+        let root = temporary_root("exposed");
+        let store = StoreRoot::open_at(explicit(&root)).expect("the store opens");
+        store.save(&Snapshot::default()).expect("the save succeeds");
+        let stored = root
+            .join(APPLICATION_DIRECTORY)
+            .join(STORE_DIRECTORY)
+            .join(HISTORY_NAME);
+        fs::set_permissions(&stored, fs::Permissions::from_mode(0o644))
+            .expect("the stored file should be relaxed");
+
+        let error = store.load().expect_err("an exposed file is unusable");
+
+        assert!(error.contains("unable to open stored history"));
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn an_oversized_store_is_refused_without_being_parsed() {
+        let root = temporary_root("oversized");
+        let store = StoreRoot::open_at(explicit(&root)).expect("the store opens");
+        let stored = root
+            .join(APPLICATION_DIRECTORY)
+            .join(STORE_DIRECTORY)
+            .join(HISTORY_NAME);
+        fs::write(&stored, vec![b'x'; MAXIMUM_STORED_BYTES + 1])
+            .expect("an oversized file should be written");
+        fs::set_permissions(&stored, fs::Permissions::from_mode(0o600))
+            .expect("the stored file should stay private");
+
+        let error = store.load().expect_err("an oversized file is unusable");
+
+        assert!(error.contains("size bound"));
+        let _ = fs::remove_dir_all(&root);
     }
 
     #[test]

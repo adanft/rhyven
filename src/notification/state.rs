@@ -73,6 +73,11 @@ impl HistoryState {
     fn clear(&mut self) {
         self.records.clear();
     }
+
+    fn replace(&mut self, mut records: Vec<HistoryRecord>) {
+        records.truncate(HISTORY_CAPACITY);
+        self.records = records;
+    }
 }
 
 /// Pure active-notification state. Its caller supplies monotonic elapsed time.
@@ -209,6 +214,13 @@ impl NotificationState {
 
     pub(crate) fn dnd_enabled(&self) -> bool {
         self.dnd_enabled
+    }
+
+    /// Restores center-only history. Restored records never become active or toast-eligible,
+    /// and they emit no retroactive signal, so a restart cannot replay past notifications.
+    pub(crate) fn restore(&mut self, records: Vec<HistoryRecord>, dnd_enabled: bool) {
+        self.history.replace(records);
+        self.dnd_enabled = dnd_enabled;
     }
 
     pub(crate) fn history(&self) -> &[HistoryRecord] {
@@ -459,6 +471,54 @@ mod tests {
                 .into_iter()
                 .collect::<std::collections::BTreeSet<_>>()
         );
+    }
+
+    #[test]
+    fn restored_history_is_center_only_and_emits_nothing() {
+        let mut state = NotificationState::default();
+        let live = accepted(state.receive(
+            request(Urgency::Critical, Timeout::SenderDefault),
+            Duration::ZERO,
+        ));
+        let restored = HistoryRecord {
+            id: NotificationId::new(4242).expect("nonzero identifier"),
+            summary: "from a previous session".into(),
+            body: "body".into(),
+            actions: Vec::new(),
+            urgency: Urgency::Critical,
+            unread: true,
+        };
+
+        state.restore(vec![restored.clone()], true);
+
+        assert_eq!(state.history(), &[restored]);
+        assert!(state.dnd_enabled());
+        // A restored record is never active, never toast-eligible, and has no deadline, so a
+        // restart can neither replay a toast nor emit a retroactive close.
+        assert_eq!(state.records().len(), 1);
+        assert_eq!(state.records()[0].lifecycle, live);
+        assert_eq!(state.visible_toasts(), &[live]);
+        assert_eq!(state.next_deadline(), None);
+    }
+
+    #[test]
+    fn a_restored_history_is_truncated_to_its_bound() {
+        let mut state = NotificationState::default();
+        let records: Vec<_> = (1..=HISTORY_CAPACITY as u32 + 25)
+            .map(|id| HistoryRecord {
+                id: NotificationId::new(id).expect("nonzero identifier"),
+                summary: "summary".into(),
+                body: "body".into(),
+                actions: Vec::new(),
+                urgency: Urgency::Normal,
+                unread: false,
+            })
+            .collect();
+
+        state.restore(records, false);
+
+        assert_eq!(state.history().len(), HISTORY_CAPACITY);
+        assert_eq!(state.history()[0].id.get(), 1);
     }
 
     #[test]

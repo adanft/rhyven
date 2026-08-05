@@ -15,7 +15,9 @@ use std::os::unix::fs::MetadataExt;
 
 pub(crate) const AT_FDCWD: c_int = -100;
 pub(crate) const O_RDONLY: u64 = 0;
+pub(crate) const O_WRONLY: u64 = 1;
 pub(crate) const O_RDWR: u64 = 2;
+pub(crate) const O_EXCL: u64 = 0o200;
 pub(crate) const O_CREAT: u64 = 0o100;
 pub(crate) const O_CLOEXEC: u64 = 0o2000000;
 pub(crate) const O_DIRECTORY: u64 = 0o200000;
@@ -35,6 +37,14 @@ struct OpenHow {
 unsafe extern "C" {
     fn syscall(number: c_long, ...) -> c_long;
     fn mkdirat(dirfd: c_int, pathname: *const c_char, mode: c_uint) -> c_int;
+    fn unlinkat(dirfd: c_int, pathname: *const c_char, flags: c_int) -> c_int;
+    fn renameat(
+        olddirfd: c_int,
+        oldpath: *const c_char,
+        newdirfd: c_int,
+        newpath: *const c_char,
+    ) -> c_int;
+    fn fsync(fd: c_int) -> c_int;
     fn geteuid() -> u32;
 }
 
@@ -152,6 +162,61 @@ pub(crate) fn create_directory(dirfd: RawFd, name: &str) -> Result<(), String> {
         ));
     }
     Ok(())
+}
+
+/// Creates a new private file, failing if the name already exists. `O_EXCL` keeps a stale or
+/// planted temporary file from being written through.
+pub(crate) fn create_private_file(dirfd: RawFd, name: &str) -> Result<OwnedFd, io::Error> {
+    open_child(dirfd, name, O_WRONLY | O_CREAT | O_EXCL, 0o600)
+}
+
+/// Opens an existing file for reading and refuses anything that is not a private regular file.
+pub(crate) fn open_private_file(dirfd: RawFd, name: &str) -> Result<OwnedFd, io::Error> {
+    let fd = open_child(dirfd, name, O_RDONLY, 0)?;
+    let metadata = metadata_for(&fd)?;
+    if !is_safe_regular_metadata(&metadata, effective_uid()) {
+        return Err(io::Error::new(
+            io::ErrorKind::PermissionDenied,
+            "stored file must be an effective-UID-owned regular file with mode 0600",
+        ));
+    }
+    Ok(fd)
+}
+
+/// Atomically replaces `to` with `from` inside one trusted directory.
+pub(crate) fn rename_child(dirfd: RawFd, from: &str, to: &str) -> Result<(), io::Error> {
+    let from = literal_name(from)?;
+    let to = literal_name(to)?;
+    // SAFETY: dirfd is a retained trusted directory and both names are literal components.
+    let result = unsafe { renameat(dirfd, from.as_ptr(), dirfd, to.as_ptr()) };
+    if result < 0 {
+        return Err(io::Error::last_os_error());
+    }
+    Ok(())
+}
+
+pub(crate) fn unlink_child(dirfd: RawFd, name: &str) -> Result<(), io::Error> {
+    let name = literal_name(name)?;
+    // SAFETY: dirfd is a retained trusted directory and name is a literal component.
+    if unsafe { unlinkat(dirfd, name.as_ptr(), 0) } < 0 {
+        return Err(io::Error::last_os_error());
+    }
+    Ok(())
+}
+
+/// Durably records a rename. Without this a crash can leave the directory entry unwritten even
+/// though the replacement file's own contents were already synced.
+pub(crate) fn sync_directory(dirfd: RawFd) -> Result<(), io::Error> {
+    // SAFETY: dirfd is a retained trusted directory descriptor.
+    if unsafe { fsync(dirfd) } < 0 {
+        return Err(io::Error::last_os_error());
+    }
+    Ok(())
+}
+
+/// A stored file must be a plain regular file owned by this user with no group or other access.
+pub(crate) fn is_safe_regular_metadata(metadata: &Metadata, uid: u32) -> bool {
+    metadata.is_file() && metadata.uid() == uid && metadata.mode() & 0o077 == 0
 }
 
 pub(crate) fn openat2(
