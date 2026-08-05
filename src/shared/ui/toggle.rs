@@ -55,11 +55,15 @@ fn finite_non_negative(value: f32) -> f32 {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::theme::Theme;
 
-    const ON_TRACK: Color = Color::srgb8(0x89, 0xb4, 0xfa);
-    const OFF_TRACK: Color = Color::srgb8(0x31, 0x32, 0x44);
-    const ON_THUMB: Color = Color::srgb8(0x18, 0x18, 0x25);
-    const OFF_THUMB: Color = Color::srgb8(0xba, 0xc2, 0xde);
+    // Fixtures drawn from the real theme, so a test never asserts against a shade the shell
+    // stopped using.
+    const PALETTE: crate::theme::Palette = Theme::DEFAULT.palette;
+    const ON_TRACK: Color = PALETTE.info;
+    const OFF_TRACK: Color = PALETTE.surface;
+    const ON_THUMB: Color = PALETTE.background;
+    const OFF_THUMB: Color = PALETTE.text_muted;
 
     #[test]
     fn switch_moves_the_thumb_and_changes_the_track_for_each_state() {

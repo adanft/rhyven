@@ -1,17 +1,26 @@
-use crate::shared::ui::Color;
+//! The screenshot panel's geometry, named against the shared theme.
 
-pub(crate) const PANEL: Color = Color::srgb8(0x18, 0x18, 0x25);
-pub(crate) const PANEL_RADIUS: f32 = 24.0;
-pub(crate) const PREVIEW_RADIUS: f32 = 18.0;
-pub(crate) const CARD_RADIUS: f32 = 12.0;
-pub(crate) const BORDER: Color = crate::features::launcher::PANEL_BORDER;
-pub(crate) const FIELD: Color = Color::srgb8(0x31, 0x32, 0x44);
+use crate::shared::ui::Color;
+use crate::theme::{Metrics, Palette, Theme};
+
+const PALETTE: Palette = Theme::DEFAULT.palette;
+const METRICS: Metrics = Theme::DEFAULT.metrics;
+
+pub(crate) const PANEL: Color = PALETTE.background;
+pub(crate) const PANEL_RADIUS: f32 = METRICS.radius.xxl;
+pub(crate) const PREVIEW_RADIUS: f32 = METRICS.radius.xl;
+pub(crate) const CARD_RADIUS: f32 = METRICS.radius.lg;
+// Reaching into the launcher for a border was a feature depending on another feature's taste.
+pub(crate) const BORDER: Color = PALETTE.border;
+pub(crate) const FIELD: Color = PALETTE.surface;
+// The one shade with no role of its own: it sits between `border` and `border_strong`. Left
+// literal rather than bent onto a role, so migrating it stays a visible decision.
 pub(crate) const FIELD_BORDER: Color = Color::srgb8(0x58, 0x5b, 0x70);
-pub(crate) const FIELD_BORDER_FOCUSED: Color = Color::srgb8(0xcb, 0xa6, 0xf7);
-pub(crate) const CURSOR_SWITCH_THUMB_OFF: Color = Color::srgb8(0xba, 0xc2, 0xde);
-pub(crate) const FIELD_RADIUS: f32 = 999.0;
-pub(crate) const FIELD_BORDER_WIDTH: f32 = 2.0;
-pub(crate) const TEXT: Color = Color::srgb8(0xcd, 0xd6, 0xf4);
+pub(crate) const FIELD_BORDER_FOCUSED: Color = PALETTE.primary;
+pub(crate) const CURSOR_SWITCH_THUMB_OFF: Color = PALETTE.text_muted;
+pub(crate) const FIELD_RADIUS: f32 = METRICS.radius.full;
+pub(crate) const FIELD_BORDER_WIDTH: f32 = METRICS.border.medium;
+pub(crate) const TEXT: Color = PALETTE.text;
 
 #[cfg(test)]
 mod tests {
@@ -20,7 +29,7 @@ mod tests {
     #[test]
     fn reference_tokens_match_the_screenshot_design() {
         assert_eq!(PANEL, Color::srgb8(0x18, 0x18, 0x25));
-        assert_eq!(BORDER, crate::features::launcher::PANEL_BORDER);
+        assert_eq!(BORDER, PALETTE.border);
         assert_eq!(FIELD, Color::srgb8(0x31, 0x32, 0x44));
         assert_eq!(FIELD_BORDER, Color::srgb8(0x58, 0x5b, 0x70));
         assert_eq!(FIELD_BORDER_FOCUSED, Color::srgb8(0xcb, 0xa6, 0xf7));

@@ -6,6 +6,7 @@ mod platform;
 mod render;
 mod runtime;
 mod shared;
+mod theme;
 
 fn main() {
     let command = match cli::parse(std::env::args().skip(1)) {

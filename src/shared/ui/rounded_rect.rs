@@ -61,6 +61,12 @@ impl Color {
         }
     }
 
+    /// The same color at a different opacity. Selection fills and scrims are the same role as
+    /// the thing they tint, so re-typing the hex just to change alpha invites the two to drift.
+    pub const fn with_alpha(self, alpha: f32) -> Self {
+        Self { alpha, ..self }
+    }
+
     fn sanitized(self) -> Self {
         Self::rgba(
             unit_component(self.red),
