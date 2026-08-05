@@ -386,8 +386,9 @@ mod tests {
         let entries = entries(40);
         let rows = layout.rows(&records(&entries), 0);
 
+        // Capacity follows the card height rather than a number written down here.
         assert_eq!(rows.len(), layout.visible_card_capacity());
-        assert_eq!(rows.len(), 5);
+        assert!(rows.len() >= 3, "a usable center shows several cards");
         for row in &rows {
             assert!(row.card.bounds.y >= viewport.y);
             assert!(row.card.bounds.y + row.card.bounds.height <= viewport.y + viewport.height);
@@ -406,9 +407,10 @@ mod tests {
 
         let rows = layout.rows(&records, 2);
 
+        let window = 2..2 + layout.visible_card_capacity();
         assert_eq!(
             rows.iter().map(|row| row.id).collect::<Vec<_>>(),
-            records[2..7]
+            records[window]
                 .iter()
                 .map(|record| record.id)
                 .collect::<Vec<_>>()
@@ -423,13 +425,16 @@ mod tests {
         let entries = entries(8);
         let records = records(&entries);
 
-        assert_eq!(layout.max_scroll_rows(3), 0);
-        assert_eq!(layout.max_scroll_rows(8), 3);
+        let capacity = layout.visible_card_capacity();
+        let last_page = 8 - capacity;
+
+        assert_eq!(layout.max_scroll_rows(capacity - 1), 0);
+        assert_eq!(layout.max_scroll_rows(8), last_page);
         assert_eq!(layout.scroll_by(0, -4, 8), 0);
-        assert_eq!(layout.scroll_by(1, 9, 8), 3);
-        assert_eq!(layout.scroll_by(3, 1, 8), 3);
-        assert_eq!(layout.rows(&records, 99).len(), 5);
-        assert_eq!(layout.rows(&records, 99)[0].index, 3);
+        assert_eq!(layout.scroll_by(1, 99, 8), last_page);
+        assert_eq!(layout.scroll_by(last_page, 1, 8), last_page);
+        assert_eq!(layout.rows(&records, 99).len(), capacity);
+        assert_eq!(layout.rows(&records, 99)[0].index, last_page);
     }
 
     #[test]

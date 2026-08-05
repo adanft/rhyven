@@ -12,7 +12,7 @@ use crate::shared::ui::{
 };
 
 pub(crate) const CARD_WIDTH: f32 = 388.0;
-pub(crate) const CARD_HEIGHT: f32 = 96.0;
+pub(crate) const CARD_HEIGHT: f32 = 120.0;
 pub(crate) const CARD_GAP: f32 = 8.0;
 
 const CARD_RADIUS: f32 = 12.0;
@@ -28,10 +28,14 @@ const DISMISS_INSET: f32 = 10.0;
 const SUMMARY_SIZE: f32 = 15.0;
 const SUMMARY_BASELINE: f32 = 30.0;
 const BODY_TOP: f32 = 40.0;
-const BODY_HEIGHT: f32 = 20.0;
+/// Two lines of body text. Mail and chat clients send paragraphs, and a single ellipsized line
+/// hides most of them. The height stays fixed so hosts can still place cards without measuring.
+const BODY_LINES: u16 = 2;
+const BODY_LINE_HEIGHT: f32 = 18.0;
+const BODY_HEIGHT: f32 = BODY_LINE_HEIGHT * BODY_LINES as f32;
 const BODY_BASELINE: f32 = 54.0;
 const DISMISS_BASELINE: f32 = 17.0;
-const ACTION_TOP: f32 = 62.0;
+const ACTION_TOP: f32 = BODY_TOP + BODY_HEIGHT + 8.0;
 const ACTION_HEIGHT: f32 = 24.0;
 const ACTION_WIDTH: f32 = 96.0;
 const ACTION_GAP: f32 = 6.0;
@@ -200,7 +204,7 @@ impl Card {
             TextAlignment::Start,
             factor,
         ));
-        text.push(label(
+        text.push(lines_label(
             record.body,
             (self.bounds.x + TEXT_INSET, self.bounds.y + BODY_BASELINE),
             LABEL_SIZE,
@@ -208,6 +212,7 @@ impl Card {
             body_width(),
             TextAlignment::Start,
             factor,
+            BODY_LINES,
         ));
         text.push(label(
             DISMISS_LABEL,
@@ -264,13 +269,38 @@ pub(crate) fn label(
     alignment: TextAlignment,
     factor: f32,
 ) -> Text<'_> {
+    lines_label(
+        content,
+        baseline,
+        size,
+        color,
+        maximum_width,
+        alignment,
+        factor,
+        1,
+    )
+}
+
+/// A label that may wrap. Everything but the body is one line by design: a wrapping summary or
+/// button would change the card's height, which hosts rely on being fixed.
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn lines_label(
+    content: &str,
+    baseline: (f32, f32),
+    size: f32,
+    color: Color,
+    maximum_width: f32,
+    alignment: TextAlignment,
+    factor: f32,
+    maximum_lines: u16,
+) -> Text<'_> {
     Text {
         content,
         baseline: (baseline.0 * factor, baseline.1 * factor),
         style: TextStyle::new(FontStack::UI, size * factor, color),
         constraint: Some(TextConstraint {
             maximum_width: (maximum_width * factor).max(0.0),
-            maximum_lines: 1,
+            maximum_lines,
             alignment,
             overflow: TextOverflow::EndEllipsis,
         }),
@@ -322,6 +352,29 @@ mod tests {
         // The body band must not overlap the summary above it or the buttons below it.
         assert!(card.body.y > bounds.y + SUMMARY_BASELINE);
         assert!(card.body.y + card.body.height <= bounds.y + ACTION_TOP);
+    }
+
+    #[test]
+    fn the_body_gets_two_lines_and_everything_else_stays_on_one() {
+        let actions = [action("a")];
+        let subject = record(&actions, &[]);
+        let card = Card::new(16.0, 92.0, &subject);
+        let mut shapes = Vec::new();
+        let mut text = Vec::new();
+
+        card.compose(&subject, 1.0, &mut shapes, &mut text);
+
+        let lines = |content: &str| {
+            text.iter()
+                .find(|item| item.content == content)
+                .and_then(|item| item.constraint)
+                .map(|constraint| constraint.maximum_lines)
+        };
+        // Only the body may wrap: anything else would change a height hosts rely on being fixed.
+        assert_eq!(lines("body"), Some(BODY_LINES));
+        assert_eq!(lines("summary"), Some(1));
+        assert_eq!(lines("Label a"), Some(1));
+        assert_eq!(lines(DISMISS_LABEL), Some(1));
     }
 
     #[test]
