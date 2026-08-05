@@ -22,6 +22,12 @@ fn main() {
                 std::process::exit(1);
             }
         }
+        cli::Command::Notifications => {
+            if let Err(error) = platform::notification_ipc::request_open_center() {
+                eprintln!("wayface: {error}");
+                std::process::exit(1);
+            }
+        }
         cli::Command::Launcher => {
             if let Err(error) = run_overlay(platform::control::Command::Launcher) {
                 eprintln!("wayface: {error}");

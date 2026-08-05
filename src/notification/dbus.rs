@@ -159,6 +159,7 @@ struct CallbackState {
     connection: Cell<*mut c_void>,
     registration: Cell<c_uint>,
     feature_lost: Cell<bool>,
+    owned: Cell<bool>,
 }
 
 impl Drop for CallbackState {
@@ -215,6 +216,7 @@ impl NotificationDbus {
             connection: Cell::new(ptr::null_mut()),
             registration: Cell::new(0),
             feature_lost: Cell::new(false),
+            owned: Cell::new(false),
         });
         let callback_state = Rc::into_raw(state.clone()).cast_mut().cast();
         // SAFETY: The context is pushed only while installing name ownership, so GBus attaches to it.
@@ -225,7 +227,7 @@ impl NotificationDbus {
                 BUS_NAME.as_ptr(),
                 DO_NOT_QUEUE,
                 Some(bus_acquired),
-                None,
+                Some(name_acquired),
                 Some(name_lost),
                 callback_state,
                 Some(drop_callback_state),
@@ -342,6 +344,10 @@ impl NotificationDbus {
             requests.push(DbusRequest::FeatureLost);
         }
         requests
+    }
+
+    pub(crate) fn owns_name(&self) -> bool {
+        self.state.owned.get() && !self.state.feature_lost.get()
     }
 
     pub(crate) fn return_notification_id(&self, invocation: *mut c_void, id: u32) {
@@ -473,8 +479,17 @@ unsafe extern "C" fn bus_acquired(connection: *mut c_void, _: *const c_char, dat
     state.registration.set(registration);
 }
 
+unsafe extern "C" fn name_acquired(_: *mut c_void, _: *const c_char, data: *mut c_void) {
+    if let Some(state) = unsafe { data.cast::<CallbackState>().as_ref() }
+        && state.registration.get() != 0
+    {
+        state.owned.set(true);
+    }
+}
+
 unsafe extern "C" fn name_lost(_: *mut c_void, _: *const c_char, data: *mut c_void) {
     if let Some(state) = unsafe { data.cast::<CallbackState>().as_ref() } {
+        state.owned.set(false);
         state.feature_lost.set(true);
     }
 }

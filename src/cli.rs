@@ -1,10 +1,11 @@
 use std::path::PathBuf;
 
-pub(crate) const USAGE: &str = "Usage: wayface [command]\n\nWithout a command, run the resident notification service.\n\nCommands:\n  launcher              Show the application launcher\n  screenshot            Show local screenshot options\n  wallpaper             Show local wallpaper selection\n\nLegacy utility flags:\n  --resolve-icon=NAME   Print the resolved icon path\n  --decode-icon=PATH    Validate and decode an icon\n  --list-apps           List discovered applications";
+pub(crate) const USAGE: &str = "Usage: wayface [command]\n\nWithout a command, run the resident notification service.\n\nCommands:\n  notifications         Open the resident notification center\n  launcher              Show the application launcher\n  screenshot            Show local screenshot options\n  wallpaper             Show local wallpaper selection\n\nLegacy utility flags:\n  --resolve-icon=NAME   Print the resolved icon path\n  --decode-icon=PATH    Validate and decode an icon\n  --list-apps           List discovered applications";
 
 #[derive(Debug, PartialEq, Eq)]
 pub(crate) enum Command {
     Service,
+    Notifications,
     Launcher,
     Screenshot,
     Wallpaper,
@@ -59,10 +60,16 @@ pub(crate) fn parse(arguments: impl IntoIterator<Item = String>) -> Result<Comma
 
     match arguments.as_slice() {
         [] => Ok(Command::Service),
+        [command] if command == "notifications" => Ok(Command::Notifications),
         [command] if command == "launcher" => Ok(Command::Launcher),
         [command] if command == "screenshot" => Ok(Command::Screenshot),
         [command] if command == "wallpaper" => Ok(Command::Wallpaper),
-        [command, ..] if matches!(command.as_str(), "launcher" | "screenshot" | "wallpaper") => {
+        [command, ..]
+            if matches!(
+                command.as_str(),
+                "notifications" | "launcher" | "screenshot" | "wallpaper"
+            ) =>
+        {
             Err(ParseError::UnexpectedArguments(command.clone()))
         }
         [command, ..] => Err(ParseError::UnknownCommand(command.clone())),
@@ -82,6 +89,11 @@ mod tests {
     #[test]
     fn launcher_command_selects_the_launcher() {
         assert_eq!(parse(["launcher".into()]), Ok(Command::Launcher));
+    }
+
+    #[test]
+    fn notifications_command_is_recognized() {
+        assert_eq!(parse(["notifications".into()]), Ok(Command::Notifications));
     }
 
     #[test]

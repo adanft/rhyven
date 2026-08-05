@@ -70,6 +70,7 @@ pub(crate) struct NotificationState {
     toasts: ToastState,
     history: HistoryState,
     dnd_enabled: bool,
+    center_open: bool,
     next_id: u32,
     next_generation: u64,
 }
@@ -81,6 +82,7 @@ impl Default for NotificationState {
             toasts: ToastState::default(),
             history: HistoryState::default(),
             dnd_enabled: false,
+            center_open: false,
             next_id: 1,
             next_generation: 1,
         }
@@ -203,6 +205,17 @@ impl NotificationState {
 
     pub(crate) fn mark_history_read(&mut self) {
         self.history.mark_all_read();
+    }
+
+    /// Opens the future center presentation and consumes the unread-history indicator.
+    /// Repeating this action is intentionally idempotent.
+    pub(crate) fn open_center(&mut self) {
+        self.center_open = true;
+        self.history.mark_all_read();
+    }
+
+    pub(crate) fn center_open(&self) -> bool {
+        self.center_open
     }
 
     pub(crate) fn clear_history(&mut self) {
@@ -336,6 +349,23 @@ mod tests {
             Duration::ZERO,
         ));
         assert_ne!(lifecycle.id.get(), 0);
+    }
+
+    #[test]
+    fn opening_center_is_idempotent_and_marks_history_read() {
+        let mut state = NotificationState::default();
+        let lifecycle = accepted(state.receive(
+            request(Urgency::Normal, Timeout::SenderDefault),
+            Duration::ZERO,
+        ));
+        assert_eq!(state.history()[0].id, lifecycle.id);
+        assert!(state.history()[0].unread);
+
+        state.open_center();
+        state.open_center();
+
+        assert!(state.center_open());
+        assert!(state.history().iter().all(|entry| !entry.unread));
     }
 
     #[test]

@@ -3,6 +3,9 @@
 use crate::notification::dbus::{DbusRequest, NotificationDbus};
 use crate::notification::model::{CloseReason, LifecycleToken};
 use crate::notification::state::{NotificationEffect, NotificationState};
+use crate::platform::notification_ipc::{
+    Action as NotificationIpcAction, Server as NotificationIpc,
+};
 use crate::platform::timer::{POLLERR, POLLHUP, POLLIN, POLLNVAL, PollFd, TimerFd, poll};
 use crate::platform::wayland::*;
 use crate::render::{RenderScene, Renderer};
@@ -217,6 +220,7 @@ fn set_nonblocking(fd: RawFd) -> Result<(), String> {
 struct ToastRuntime {
     state: NotificationState,
     dbus: NotificationDbus,
+    notification_ipc: Option<NotificationIpc>,
     timer: TimerFd,
     started: Instant,
     display: *mut wl_display,
@@ -260,6 +264,7 @@ impl ToastRuntime {
         Ok(Self {
             state: NotificationState::default(),
             dbus: NotificationDbus::new()?,
+            notification_ipc: None,
             timer: TimerFd::new()?,
             started: Instant::now(),
             display: ptr::null_mut(),
@@ -313,7 +318,7 @@ impl ToastRuntime {
         loop {
             self.rearm_expiry()?;
             let plan = self.dbus.prepare_poll()?;
-            let mut fds = Vec::with_capacity(19);
+            let mut fds = Vec::with_capacity(28);
             let wayland_index = if self.display.is_null() {
                 None
             } else {
@@ -341,6 +346,10 @@ impl ToastRuntime {
                     revents: 0,
                 }),
             );
+            let ipc_start = self.notification_ipc.as_ref().map(|server| {
+                let start = server.append_poll_fds(&mut fds);
+                (start, server.poll_fd_count())
+            });
             if let Some(query) = self.hypr.as_ref() {
                 fds.push(PollFd {
                     fd: query.fd(),
@@ -374,6 +383,19 @@ impl ToastRuntime {
                 .map(|fd| fd.revents)
                 .collect();
             self.dbus.complete_poll(plan, &glib_revents)?;
+            self.ensure_notification_ipc()?;
+            let ipc_revents: Option<Vec<_>> = ipc_start.map(|(start, count)| {
+                fds[start..start + count]
+                    .iter()
+                    .map(|fd| fd.revents)
+                    .collect()
+            });
+            if let (Some(revents), Some(server)) = (ipc_revents, self.notification_ipc.as_mut())
+                && let Some(NotificationIpcAction::OpenCenter) =
+                    server.process_poll(&revents, Instant::now())
+            {
+                self.state.open_center();
+            }
             if fds[timer_index].revents & (POLLERR | POLLHUP | POLLNVAL) != 0 {
                 return Err("notification expiry timer became unavailable".into());
             }
@@ -385,6 +407,13 @@ impl ToastRuntime {
             self.reduce_mailbox()?;
             self.resolve_presentation();
         }
+    }
+
+    fn ensure_notification_ipc(&mut self) -> Result<(), String> {
+        if self.notification_ipc.is_none() && self.dbus.owns_name() {
+            self.notification_ipc = Some(NotificationIpc::start()?);
+        }
+        Ok(())
     }
 
     fn connect_wayland(&mut self) {
