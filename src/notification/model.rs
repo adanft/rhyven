@@ -1,3 +1,4 @@
+use super::markup::BodyLink;
 use std::num::NonZeroU32;
 use std::time::Duration;
 
@@ -73,6 +74,8 @@ pub(crate) struct NotificationRequest {
     pub(crate) actions: Vec<NotificationAction>,
     pub(crate) urgency: Urgency,
     pub(crate) timeout: Timeout,
+    /// Hyperlinks resolved against the sanitized body, as byte ranges into it.
+    pub(crate) body_links: Vec<BodyLink>,
     /// The sender keeps this record alive across its own action invocations.
     pub(crate) resident: bool,
     /// The sender considers this record not worth retaining.
@@ -86,6 +89,7 @@ pub(crate) struct NotificationRecord {
     pub(crate) body: String,
     pub(crate) actions: Vec<NotificationAction>,
     pub(crate) urgency: Urgency,
+    pub(crate) body_links: Vec<BodyLink>,
     pub(crate) resident: bool,
     pub(crate) received_at: Duration,
     pub(crate) timeout: Option<Duration>,
@@ -99,6 +103,9 @@ pub(crate) struct HistoryRecord {
     pub(crate) summary: String,
     pub(crate) body: String,
     pub(crate) actions: Vec<NotificationAction>,
+    /// Not persisted: the durable format has no link section yet, so restored records keep
+    /// their text and lose their targets rather than storing a half-trusted range.
+    pub(crate) body_links: Vec<BodyLink>,
     pub(crate) urgency: Urgency,
     pub(crate) unread: bool,
 }

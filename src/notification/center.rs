@@ -498,6 +498,7 @@ mod tests {
                 summary: format!("summary {index}"),
                 body: format!("body {index}"),
                 actions: Vec::new(),
+                body_links: Vec::new(),
                 urgency: Urgency::Normal,
                 unread: true,
             })

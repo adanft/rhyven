@@ -286,6 +286,9 @@ fn decode_record(line: &str) -> Result<HistoryRecord, String> {
         summary,
         body,
         actions,
+        // The v1 format has no link section, so a restored record keeps its text and loses its
+        // targets. Storing a range without the text it was measured against would be worse.
+        body_links: Vec::new(),
         urgency,
         unread,
     })
@@ -411,6 +414,7 @@ mod tests {
             summary: summary.to_owned(),
             body: body.to_owned(),
             actions: Vec::new(),
+            body_links: Vec::new(),
             urgency: Urgency::Normal,
             unread: true,
         }

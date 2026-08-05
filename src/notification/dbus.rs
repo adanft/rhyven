@@ -605,7 +605,7 @@ fn parse_notify(parameters: *mut c_void) -> Result<NotificationRequest, ()> {
     // Sanitizing happens once, here at the trust boundary. Nothing downstream — state,
     // presentation, or durable storage — ever holds raw sender markup. The summary is a
     // single line of plain text by specification and carries no markup to strip.
-    let body = markup::sanitize(&bounded_string(parameters, 4)?).text;
+    let sanitized = markup::sanitize(&bounded_string(parameters, 4)?);
     let replaces = child(parameters, 1)?;
     let actions = child(parameters, 5)?;
     let hints = child(parameters, 6)?;
@@ -650,7 +650,8 @@ fn parse_notify(parameters: *mut c_void) -> Result<NotificationRequest, ()> {
     Ok(NotificationRequest {
         replaces_id,
         summary,
-        body,
+        body: sanitized.text,
+        body_links: sanitized.links,
         actions: parsed_actions,
         urgency,
         timeout: timeout_from_wire(timeout),
@@ -928,6 +929,22 @@ mod tests {
         assert_eq!(body("<span foreground=\"red\">colored</span>"), "colored");
         // No downstream consumer ever sees a raw tag.
         assert!(!body("<script>x</script>").contains('<'));
+    }
+
+    #[test]
+    fn body_links_reach_the_reducer_with_ranges_into_the_sanitized_text() {
+        let expression = "('app', uint32 0, 'icon', 'summary', \
+            'see <a href=\"https://example.com\">the site</a> now', @as [], @a{sv} {}, int32 -1)";
+        let request = parsed(&CString::new(expression).expect("body literal has no NUL"))
+            .expect("valid Notify parameters should parse");
+
+        assert_eq!(request.body, "see the site now");
+        assert_eq!(request.body_links.len(), 1);
+        assert_eq!(
+            &request.body[request.body_links[0].range.clone()],
+            "the site"
+        );
+        assert_eq!(request.body_links[0].target, "https://example.com");
     }
 
     #[test]

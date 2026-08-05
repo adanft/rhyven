@@ -44,6 +44,7 @@ impl HistoryState {
             summary: record.summary.clone(),
             body: record.body.clone(),
             actions: record.actions.clone(),
+            body_links: record.body_links.clone(),
             urgency: record.urgency,
             unread: true,
         };
@@ -339,6 +340,7 @@ impl NotificationState {
             body: request.body,
             actions: request.actions,
             urgency: request.urgency,
+            body_links: request.body_links,
             resident: request.resident,
             received_at: now,
             timeout,
@@ -424,6 +426,7 @@ mod tests {
             actions: Vec::new(),
             urgency,
             timeout,
+            body_links: Vec::new(),
             resident: false,
             transient: false,
         }
@@ -740,6 +743,7 @@ mod tests {
             summary: "from a previous session".into(),
             body: "body".into(),
             actions: Vec::new(),
+            body_links: Vec::new(),
             urgency: Urgency::Critical,
             unread: true,
         };
@@ -765,6 +769,7 @@ mod tests {
                 summary: "summary".into(),
                 body: "body".into(),
                 actions: Vec::new(),
+                body_links: Vec::new(),
                 urgency: Urgency::Normal,
                 unread: false,
             })
