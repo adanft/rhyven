@@ -351,6 +351,7 @@ mod tests {
             .map(|entry| CardRecord {
                 app_name: "Example App",
                 age: "2m",
+                app_name_width: 64.0,
                 id: entry.id,
                 icon_name: "example",
                 desktop_entry: "org.example.App",

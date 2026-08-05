@@ -43,12 +43,19 @@ const DISMISS_BASELINE: f32 = 17.0;
 
 /// Sender name and age. Small and quiet: it says who and when, and never competes with the
 /// summary for attention.
-const HEADER_SIZE: f32 = 12.0;
+pub(crate) const HEADER_SIZE: f32 = 12.0;
 const HEADER_TOP: f32 = CONTENT_INSET;
 const HEADER_HEIGHT: f32 = 17.0;
 const HEADER_BASELINE: f32 = HEADER_TOP + 13.0;
 /// The age reads at a glance without being read: its color is the urgency.
+/// The narrowest the age may be squeezed before the sender's name has to give way instead.
 const AGE_WIDTH: f32 = 44.0;
+/// Between the sender and the age, drawn only when there is something on both sides of it.
+const HEADER_SEPARATOR: &str = "\u{00b7}";
+const SEPARATOR_WIDTH: f32 = 4.0;
+const SEPARATOR_GAP: f32 = 5.0;
+/// Gap, glyph, gap: what the separator costs the sender's slot.
+const SEPARATOR_SPAN: f32 = SEPARATOR_GAP * 2.0 + SEPARATOR_WIDTH;
 
 const SUMMARY_SIZE: f32 = 16.0;
 const SUMMARY_TOP: f32 = HEADER_TOP + HEADER_HEIGHT + ROW_GAP;
@@ -58,7 +65,7 @@ const SUMMARY_BASELINE: f32 = SUMMARY_TOP + 17.0;
 /// Two lines of body text. Mail and chat clients send paragraphs, and a single ellipsized line
 /// hides most of them.
 const BODY_LINES: u16 = 2;
-const BODY_SIZE: f32 = 14.0;
+pub(crate) const BODY_SIZE: f32 = 14.0;
 const BODY_LINE_HEIGHT: f32 = 19.0;
 const BODY_HEIGHT: f32 = BODY_LINE_HEIGHT * BODY_LINES as f32;
 const BODY_TOP: f32 = SUMMARY_TOP + SUMMARY_HEIGHT + ROW_GAP;
@@ -97,13 +104,19 @@ pub(crate) const VISIBLE_ACTIONS: usize = 3;
 
 /// Everything a card draws, borrowed from whichever record its host holds. The center reads it
 /// from history and the toast from the active records; the card cannot tell them apart.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq)]
 pub(crate) struct CardRecord<'a> {
     pub id: NotificationId,
     /// The sending application, shown in the header. Empty when the sender gave no name.
     pub app_name: &'a str,
     /// How long ago the notification arrived, already formatted by the host.
     pub age: &'a str,
+    /// How wide `app_name` draws at the header size, measured by the host.
+    ///
+    /// The card cannot shape text, and the age has to sit immediately after the sender rather
+    /// than at a fixed column, so the one number the layout is missing comes in with the record.
+    /// Zero is a safe answer: the age simply starts where the name would have.
+    pub app_name_width: f32,
     /// Identifies the sending application's icon. Either half may be empty.
     pub icon_name: &'a str,
     pub desktop_entry: &'a str,
@@ -270,29 +283,51 @@ impl Card {
             )
             .scaled(factor),
         );
-        // Header: who sent it on the left, how long ago on the right. The reference design sets
-        // them adjacent with a bullet between, which needs the sender's drawn width; a pure
-        // layout cannot shape text, so the age is anchored to the right edge instead.
+        // Header: sender, a separator, then the age — set adjacently, the way the reference
+        // design does it. The sender's drawn width arrives with the record because a card cannot
+        // shape text itself, and it is clamped so a long name can never push the age off the
+        // card; past the clamp the name ellipsizes instead.
         let header_width = body_width() - self.dismiss.width - ROW_GAP;
+        let name_slot = record
+            .app_name_width
+            .clamp(0.0, (header_width - SEPARATOR_SPAN - AGE_WIDTH).max(0.0));
         text.push(label(
             record.app_name,
             (self.bounds.x + TEXT_INSET, self.bounds.y + HEADER_BASELINE),
             HEADER_SIZE,
             HEADER_TEXT,
-            (header_width - AGE_WIDTH - ROW_GAP).max(0.0),
+            name_slot,
             TextAlignment::Start,
             factor,
         ));
+        // A separator with nothing on one side of it is punctuation floating on its own.
+        let separated = !record.app_name.is_empty() && !record.age.is_empty();
+        let age_x = if separated {
+            self.bounds.x + TEXT_INSET + name_slot + SEPARATOR_SPAN
+        } else {
+            self.bounds.x + TEXT_INSET + name_slot
+        };
+        if separated {
+            text.push(label(
+                HEADER_SEPARATOR,
+                (
+                    self.bounds.x + TEXT_INSET + name_slot + SEPARATOR_GAP,
+                    self.bounds.y + HEADER_BASELINE,
+                ),
+                HEADER_SIZE,
+                HEADER_TEXT,
+                SEPARATOR_WIDTH,
+                TextAlignment::Start,
+                factor,
+            ));
+        }
         text.push(label(
             record.age,
-            (
-                self.bounds.x + TEXT_INSET + header_width - AGE_WIDTH,
-                self.bounds.y + HEADER_BASELINE,
-            ),
+            (age_x, self.bounds.y + HEADER_BASELINE),
             HEADER_SIZE,
             accent_color(record.urgency),
-            AGE_WIDTH,
-            TextAlignment::End,
+            (self.bounds.x + TEXT_INSET + header_width - age_x).max(0.0),
+            TextAlignment::Start,
             factor,
         ));
         text.push(weighted_label(
@@ -476,6 +511,7 @@ mod tests {
         CardRecord {
             app_name: "Example App",
             age: "2m",
+            app_name_width: 64.0,
             id: NotificationId::new(1).expect("nonzero identifier"),
             icon_name: "example",
             desktop_entry: "org.example.App",
@@ -597,6 +633,41 @@ mod tests {
     }
 
     #[test]
+    fn the_age_follows_the_sender_instead_of_sitting_at_a_fixed_column() {
+        let compose = |app_name, width| {
+            let mut subject = record(&[], &[]);
+            subject.app_name = app_name;
+            subject.app_name_width = width;
+            let card = Card::new(16.0, 92.0, &subject);
+            let mut text = Vec::new();
+            card.compose(&subject, 1.0, &mut Vec::new(), &mut text);
+            let at = |content: &str| {
+                text.iter()
+                    .find(|item| item.content == content)
+                    .map(|item| item.baseline.0)
+            };
+            (at("2m"), at(HEADER_SEPARATOR), text.len())
+        };
+
+        // A wider sender pushes the age further right; that is the whole point of measuring it.
+        let (narrow, _, _) = compose("Mail", 30.0);
+        let (wide, _, _) = compose("A Much Longer Sender", 150.0);
+        assert!(wide.expect("an age") > narrow.expect("an age") + 100.0);
+
+        // A name too long to fit cannot push the age off the card: past the clamp it ellipsizes.
+        let (clamped, _, _) = compose("Endless", 10_000.0);
+        let card = Card::new(16.0, 92.0, &record(&[], &[]));
+        assert!(clamped.expect("an age") + AGE_WIDTH <= card.bounds.x + CARD_WIDTH);
+
+        // A separator with nothing on one side of it is punctuation floating on its own.
+        let (_, separator, with_name) = compose("Mail", 30.0);
+        assert!(separator.is_some());
+        let (_, absent, without_name) = compose("", 0.0);
+        assert_eq!(absent, None);
+        assert_eq!(without_name, with_name - 1);
+    }
+
+    #[test]
     fn the_vertical_bands_stack_without_overlapping_or_overflowing() {
         let actions = [action("a")];
         let subject = record(&actions, &[]);
@@ -707,6 +778,7 @@ mod tests {
             contents,
             vec![
                 "Example App",
+                HEADER_SEPARATOR,
                 "2m",
                 "summary",
                 "body",

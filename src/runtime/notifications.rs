@@ -3,8 +3,8 @@
 use crate::bar::layout::{BarIntent, BarLayout};
 use crate::bar::model::IndicatorState;
 use crate::notification::card::{
-    CardIntent, CardRecord, LABEL_SIZE as BODY_SIZE, TEXT_MUTED, UNDERLINE_HEIGHT,
-    UNDERLINE_OFFSET, body_width,
+    BODY_SIZE, CARD_WIDTH, CardIntent, CardRecord, HEADER_SIZE, HEADER_TEXT, TEXT_MUTED,
+    UNDERLINE_HEIGHT, UNDERLINE_OFFSET, body_width,
 };
 use crate::notification::center::{
     CenterIntent, CenterLayout, PANEL_HEIGHT as CENTER_HEIGHT, PANEL_WIDTH as CENTER_WIDTH,
@@ -30,6 +30,7 @@ use crate::platform::wayland::*;
 use crate::platform::xkb::{KeyAction, KeyInput, Keyboard as XkbKeyboard};
 use crate::render::RenderIcon;
 use crate::render::RenderScene;
+use crate::render::Renderer;
 use crate::runtime::bar::{BAR_ANCHOR, BAR_EXCLUSIVE_ZONE, BAR_SIZE, Bar, Bars};
 use crate::runtime::icon_cache::IconCache;
 use crate::runtime::layer_surface::{FramePrep, LayerSurface, prepare_frame};
@@ -932,7 +933,7 @@ impl ToastRuntime {
             return;
         }
         let ages = toast_ages(&self.state, wall_clock_seconds());
-        let region = ToastStack::new().input_region(&toast_records(&self.state, &ages));
+        let region = ToastStack::new().input_region(&toast_records(&self.state, &ages, &[]));
         // SAFETY: the compositor and surface are live, and the region is destroyed after the
         // compositor has copied it.
         unsafe {
@@ -1004,7 +1005,7 @@ impl ToastRuntime {
     /// deleting a record, which is the one place the two hosts differ in effect.
     fn press_toast(&mut self, x: f32, y: f32) {
         let ages = toast_ages(&self.state, wall_clock_seconds());
-        let records = toast_records(&self.state, &ages);
+        let records = toast_records(&self.state, &ages, &[]);
         let hit = ToastStack::new().hit(x, y, &records);
         drop(records);
         let Some((index, intent)) = hit else {
@@ -1072,7 +1073,7 @@ impl ToastRuntime {
     /// Resolves a press inside the center. A press that hits nothing is inert.
     fn press_center(&mut self, x: f32, y: f32) {
         let ages = card_ages(&self.state, wall_clock_seconds());
-        let records = card_records(&self.state, &ages);
+        let records = card_records(&self.state, &ages, &[]);
         let intent = CenterLayout::new().hit(x, y, &records, self.center_scroll);
         drop(records);
         if let Some(intent) = intent {
@@ -1458,7 +1459,11 @@ impl ToastRuntime {
             FramePrep::Ready { width, height } => (width, height),
         };
         let ages = toast_ages(&self.state, wall_clock_seconds());
-        let records = toast_records(&self.state, &ages);
+        let widths = match self.toast.renderer.as_mut() {
+            Some(renderer) => app_name_widths(renderer, &toast_names(&self.state)),
+            None => Vec::new(),
+        };
+        let records = toast_records(&self.state, &ages, &widths);
         let stack = ToastStack::new();
         let factor = self.toast.scale.factor();
         let composed = stack.scene(&records, factor);
@@ -1522,7 +1527,11 @@ impl ToastRuntime {
             FramePrep::Ready { width, height } => (width, height),
         };
         let ages = card_ages(&self.state, wall_clock_seconds());
-        let records = card_records(&self.state, &ages);
+        let widths = match self.center.renderer.as_mut() {
+            Some(renderer) => app_name_widths(renderer, &card_names(&self.state)),
+            None => Vec::new(),
+        };
+        let records = card_records(&self.state, &ages, &widths);
         let composed = CenterLayout::new().scene(
             &records,
             self.state.dnd_enabled(),
@@ -1735,6 +1744,70 @@ fn age_at(ages: &[String], index: usize) -> &str {
     ages.get(index).map_or("", String::as_str)
 }
 
+/// The sender names of the visible toasts, index-parallel to [`toast_records`].
+fn toast_names(state: &NotificationState) -> Vec<&str> {
+    state
+        .visible_toasts()
+        .iter()
+        .filter_map(|token| {
+            state
+                .records()
+                .iter()
+                .find(|record| record.lifecycle == *token)
+        })
+        .map(|record| record.app_name.as_str())
+        .collect()
+}
+
+/// The sender names of the history entries, index-parallel to [`card_records`].
+fn card_names(state: &NotificationState) -> Vec<&str> {
+    state
+        .history()
+        .iter()
+        .map(|entry| entry.app_name.as_str())
+        .collect()
+}
+
+/// The sender's drawn width for one card, or zero when it was not measured. Zero only moves the
+/// age left; nothing about the card stops working, so a measurement failure never costs a frame.
+fn width_at(widths: &[f32], index: usize) -> f32 {
+    widths.get(index).copied().unwrap_or(0.0)
+}
+
+/// One header-sized run, used only to ask how wide a sender's name draws.
+fn app_name_text(app_name: &str) -> Text<'_> {
+    Text {
+        content: app_name,
+        baseline: (0.0, 0.0),
+        style: TextStyle::new(FontStack::UI, HEADER_SIZE, HEADER_TEXT),
+        constraint: Some(TextConstraint {
+            maximum_width: CARD_WIDTH,
+            maximum_lines: 1,
+            alignment: TextAlignment::Start,
+            overflow: TextOverflow::Clip,
+        }),
+    }
+}
+
+/// Measures each sender name at the header size, in logical units so the card can scale it like
+/// every other coordinate it holds.
+///
+/// This is a Pango pass per card, on a surface that only redraws when something changed. An
+/// unmeasurable name yields zero rather than dropping the frame.
+fn app_name_widths(renderer: &mut Renderer, names: &[&str]) -> Vec<f32> {
+    names
+        .iter()
+        .map(|name| {
+            if name.is_empty() {
+                return 0.0;
+            }
+            renderer
+                .constrained_cursor_map(app_name_text(name))
+                .map_or(0.0, |map| map.advance())
+        })
+        .collect()
+}
+
 /// The ages of the visible toasts, newest-first, index-parallel to [`toast_records`].
 ///
 /// Formatting happens here rather than inside the card because a card borrows every string it
@@ -1762,7 +1835,11 @@ fn card_ages(state: &NotificationState, now_unix: u64) -> Vec<String> {
         .collect()
 }
 
-fn toast_records<'a>(state: &'a NotificationState, ages: &'a [String]) -> Vec<CardRecord<'a>> {
+fn toast_records<'a>(
+    state: &'a NotificationState,
+    ages: &'a [String],
+    widths: &[f32],
+) -> Vec<CardRecord<'a>> {
     state
         .visible_toasts()
         .iter()
@@ -1777,6 +1854,7 @@ fn toast_records<'a>(state: &'a NotificationState, ages: &'a [String]) -> Vec<Ca
             id: record.lifecycle.id,
             app_name: record.app_name.as_str(),
             age: age_at(ages, index),
+            app_name_width: width_at(widths, index),
             icon_name: record.app_icon.as_str(),
             desktop_entry: record.desktop_entry.as_str(),
             summary: record.summary.as_str(),
@@ -1791,7 +1869,11 @@ fn toast_records<'a>(state: &'a NotificationState, ages: &'a [String]) -> Vec<Ca
         .collect()
 }
 
-fn card_records<'a>(state: &'a NotificationState, ages: &'a [String]) -> Vec<CardRecord<'a>> {
+fn card_records<'a>(
+    state: &'a NotificationState,
+    ages: &'a [String],
+    widths: &[f32],
+) -> Vec<CardRecord<'a>> {
     state
         .history()
         .iter()
@@ -1800,6 +1882,7 @@ fn card_records<'a>(state: &'a NotificationState, ages: &'a [String]) -> Vec<Car
             id: entry.id,
             app_name: entry.app_name.as_str(),
             age: age_at(ages, index),
+            app_name_width: width_at(widths, index),
             icon_name: entry.app_icon.as_str(),
             desktop_entry: entry.desktop_entry.as_str(),
             summary: entry.summary.as_str(),
@@ -2770,7 +2853,7 @@ mod tests {
         receive(&mut runtime, "second");
         let layout = CenterLayout::new();
         let ages = card_ages(&runtime.state, wall_clock_seconds());
-        let records = card_records(&runtime.state, &ages);
+        let records = card_records(&runtime.state, &ages, &[]);
         let rows = layout.rows(&records, 0);
         let (dismissed, kept) = (rows[0].id, rows[1].id);
         let dismiss = rows[0].card.dismiss;
@@ -2827,7 +2910,7 @@ mod tests {
         let mut runtime = runtime_with_notification();
         let lifecycle = runtime.state.records()[0].lifecycle;
         let ages = toast_ages(&runtime.state, wall_clock_seconds());
-        let records = toast_records(&runtime.state, &ages);
+        let records = toast_records(&runtime.state, &ages, &[]);
         let dismiss = ToastStack::new().cards(&records)[0].dismiss;
         drop(records);
 
@@ -2850,7 +2933,7 @@ mod tests {
     fn a_toast_press_between_cards_changes_nothing() {
         let mut runtime = runtime_with_notification();
         let ages = toast_ages(&runtime.state, wall_clock_seconds());
-        let records = toast_records(&runtime.state, &ages);
+        let records = toast_records(&runtime.state, &ages, &[]);
         let card = ToastStack::new().cards(&records)[0].bounds;
         drop(records);
 
@@ -2866,8 +2949,8 @@ mod tests {
         let mut runtime = runtime_with_notification();
         let toast_age = toast_ages(&runtime.state, wall_clock_seconds());
         let center_age = card_ages(&runtime.state, wall_clock_seconds());
-        let toast = toast_records(&runtime.state, &toast_age);
-        let center = card_records(&runtime.state, &center_age);
+        let toast = toast_records(&runtime.state, &toast_age, &[]);
+        let center = card_records(&runtime.state, &center_age, &[]);
 
         // One card, two hosts: the record they draw is the same in everything that matters.
         assert_eq!(toast.len(), 1);
@@ -2912,7 +2995,7 @@ mod tests {
             .expect("notification should be accepted");
         let layout = CenterLayout::new();
         let ages = card_ages(&runtime.state, wall_clock_seconds());
-        let records = card_records(&runtime.state, &ages);
+        let records = card_records(&runtime.state, &ages, &[]);
         let button = layout.rows(&records, 0)[0].card.actions[0].bounds;
 
         runtime.press_center(button.x + 1.0, button.y + 1.0);
@@ -2949,7 +3032,7 @@ mod tests {
         let layout = CenterLayout::new();
         let title = layout.title();
         let ages = card_ages(&runtime.state, wall_clock_seconds());
-        let records = card_records(&runtime.state, &ages);
+        let records = card_records(&runtime.state, &ages, &[]);
         let card = layout.rows(&records, 0)[0].card.bounds;
 
         runtime.press_center(title.x + 1.0, title.y + 1.0);

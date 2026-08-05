@@ -41,6 +41,12 @@ impl TextCursorMap {
     pub fn valid_for(&self, text: &str, revision: u64) -> bool {
         self.revision == revision && self.text_len == text.len()
     }
+    /// How wide the run drew, in the units it was shaped at. The last cursor stop sits after the
+    /// final glyph, which is exactly where the next run would have to start.
+    pub fn advance(&self) -> f32 {
+        self.stops.last().map_or(0.0, |stop| stop.strong_x)
+    }
+
     pub fn caret_x(&self, byte: usize) -> Option<f32> {
         self.stops
             .iter()
