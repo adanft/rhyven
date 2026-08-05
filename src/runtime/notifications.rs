@@ -82,19 +82,55 @@ enum TargetResolution {
     Unavailable,
 }
 
-/// Hyprland replies are pretty-printed, so every key is followed by a space. Matching the
-/// compact form silently found nothing and fell back to the first output by name, which is why
-/// toasts appeared on a fixed screen rather than the focused one.
+/// Names the focused monitor, or nothing when the compositor reports no single one.
+///
+/// A monitor object contains nested objects — `activeWorkspace`, `specialWorkspace` — that carry
+/// their own `name` and sit between the monitor's own fields. Reading the reply as flat text
+/// pairs `"focused":true` with a nested workspace name instead of the connector, so every field
+/// here is read at the object's own depth.
 fn focused_connector_name(json: &str) -> Option<String> {
-    let compact: String = json.chars().filter(|c| !c.is_whitespace()).collect();
-    let names: Vec<_> = compact
-        .split('{')
-        .filter(|object| object.contains("\"focused\":true"))
-        .filter_map(|object| object.split("\"name\":\"").nth(1))
-        .filter_map(|tail| tail.split('"').next())
+    let names: Vec<_> = monitor_objects(json)
+        .into_iter()
+        .filter(|monitor| monitor.contains("\"focused\":true"))
+        .filter_map(|monitor| {
+            monitor
+                .split("\"name\":\"")
+                .nth(1)?
+                .split('"')
+                .next()
+                .map(str::to_owned)
+        })
         .filter(|name| connector_name(name))
         .collect();
-    (names.len() == 1).then(|| names[0].to_owned())
+    (names.len() == 1).then(|| names[0].clone())
+}
+
+/// Splits the reply into one string per monitor, keeping only each monitor's own fields and
+/// dropping the contents of anything nested inside it.
+fn monitor_objects(json: &str) -> Vec<String> {
+    let compact: String = json.chars().filter(|c| !c.is_whitespace()).collect();
+    let mut monitors = Vec::new();
+    let mut current = String::new();
+    let mut depth = 0_i32;
+    for character in compact.chars() {
+        match character {
+            '{' => {
+                depth += 1;
+                if depth == 1 {
+                    current.clear();
+                }
+            }
+            '}' => {
+                depth -= 1;
+                if depth == 0 {
+                    monitors.push(std::mem::take(&mut current));
+                }
+            }
+            _ if depth == 1 => current.push(character),
+            _ => {}
+        }
+    }
+    monitors
 }
 
 fn connector_name(name: &str) -> bool {
@@ -2461,27 +2497,46 @@ mod tests {
             },
         ]
     }
-    /// Exactly how Hyprland replies: pretty-printed, with a space after every key.
+    /// Exactly how Hyprland replies: pretty-printed, and with nested objects that carry their
+    /// own `name` between the monitor's own fields.
     const PRETTY_MONITORS: &str = r#"[{
     "id": 1,
     "name": "HDMI-A-1",
-    "focused": false,
-    "activeWorkspace": {"id": 6}
+    "activeWorkspace": {"id": 6, "name": "6"},
+    "specialWorkspace": {"id": 0, "name": ""},
+    "scale": 1.00,
+    "focused": false
 }, {
     "id": 0,
     "name": "DP-1",
-    "focused": true,
-    "activeWorkspace": {"id": 2}
+    "activeWorkspace": {"id": 2, "name": "web"},
+    "specialWorkspace": {"id": 0, "name": ""},
+    "scale": 1.00,
+    "focused": true
 }]"#;
 
     #[test]
-    fn the_focused_monitor_is_found_in_a_pretty_printed_reply() {
-        // Matching the compact form found nothing and silently fell back to the first output by
-        // name, which put every toast on a fixed screen regardless of focus.
+    fn the_focused_monitor_is_read_past_its_nested_objects() {
+        // Read as flat text, `"focused":true` pairs with the empty name of a nested
+        // specialWorkspace, so nothing resolved and every toast landed on a fixed screen.
         assert_eq!(
             resolve_target(&outputs(), Some(PRETTY_MONITORS)),
             TargetResolution::Focused("DP-1".into())
         );
+    }
+
+    #[test]
+    fn each_monitor_is_split_at_its_own_depth() {
+        let monitors = monitor_objects(PRETTY_MONITORS);
+
+        assert_eq!(monitors.len(), 2);
+        // A monitor's own fields survive; the contents of anything nested inside it do not.
+        assert!(monitors[0].contains("\"name\":\"HDMI-A-1\""));
+        assert!(monitors[0].contains("\"focused\":false"));
+        assert!(!monitors[0].contains("\"name\":\"6\""));
+        assert!(!monitors[0].contains("\"name\":\"\""));
+        assert!(monitor_objects("").is_empty());
+        assert!(monitor_objects("[]").is_empty());
     }
 
     #[test]

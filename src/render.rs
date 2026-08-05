@@ -105,7 +105,6 @@ unsafe extern "C" {
     fn eglSwapBuffers(display: EglDisplay, surface: EglSurface) -> u32;
     fn eglDestroySurface(display: EglDisplay, surface: EglSurface) -> u32;
     fn eglDestroyContext(display: EglDisplay, context: EglContext) -> u32;
-    fn eglTerminate(display: EglDisplay) -> u32;
 }
 
 #[link(name = "wayland-egl")]
@@ -320,7 +319,6 @@ impl Renderer {
         // SAFETY: EGL was initialized above and this thread owns the renderer's EGL use.
         if unsafe { eglBindAPI(EGL_OPENGL_ES_API) } == 0 {
             // SAFETY: Initialization succeeded, and no EGL children exist on this path.
-            unsafe { eglTerminate(egl_display) };
             return Err("eglBindAPI(OpenGL ES) failed".into());
         }
 
@@ -346,8 +344,8 @@ impl Renderer {
             == 0
             || count == 0
         {
-            // SAFETY: EGL is initialized and has no child resources on this path.
-            unsafe { eglTerminate(egl_display) };
+            // The display is shared with every other renderer, so a failure here reports and
+            // leaves it alone rather than tearing down surfaces that are working.
             return Err("no EGL config with alpha and OpenGL ES 2 support".into());
         }
         let context_attributes = [EGL_CONTEXT_CLIENT_VERSION, 2, EGL_NONE];
@@ -362,7 +360,6 @@ impl Renderer {
         };
         if context.is_null() {
             // SAFETY: EGL is initialized and context creation did not produce a child resource.
-            unsafe { eglTerminate(egl_display) };
             return Err("eglCreateContext(OpenGL ES 2) failed".into());
         }
 
@@ -1675,9 +1672,11 @@ impl Drop for Renderer {
             if !self.context.is_null() {
                 eglDestroyContext(self.display, self.context);
             }
-            if !self.display.is_null() {
-                eglTerminate(self.display);
-            }
+            // The EGL display is shared by every Renderer in this process, because
+            // eglGetDisplay returns the same handle for one wl_display. Terminating it here
+            // would release the contexts and surfaces of every OTHER renderer too, which is
+            // exactly how one closed panel used to disable all visual output. It is released
+            // when the process exits.
         }
     }
 }
