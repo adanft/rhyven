@@ -12,7 +12,6 @@ use std::time::Duration;
 const MAX_MAILBOX: usize = 64;
 const MAX_GLIB_POLLFDS: usize = 16;
 const MAX_NOTIFY_STRING_BYTES: usize = 8 * 1024;
-const MAX_NOTIFY_OPTIONAL_BYTES: usize = 8 * 1024;
 const MAX_ACTION_PAIRS: usize = 8;
 const SESSION_BUS: c_int = 2;
 const DO_NOT_QUEUE: c_uint = 1 << 2;
@@ -84,7 +83,6 @@ unsafe extern "C" {
     fn g_variant_get_child_value(value: *mut c_void, index: usize) -> *mut c_void;
     fn g_variant_get_type_string(value: *mut c_void) -> *const c_char;
     fn g_variant_get_string(value: *mut c_void, length: *mut usize) -> *const c_char;
-    fn g_variant_get_size(value: *mut c_void) -> usize;
     fn g_variant_get_byte(value: *mut c_void) -> u8;
     fn g_variant_get_boolean(value: *mut c_void) -> c_int;
     fn g_variant_lookup_value(
@@ -171,6 +169,24 @@ struct CallbackState {
     registration: Cell<c_uint>,
     feature_lost: Cell<bool>,
     owned: Cell<bool>,
+    /// When a refusal was last reported. A client that retries a malformed call in a loop must
+    /// not be able to turn the diagnostic into the flood it is describing.
+    refused_at: Cell<Option<std::time::Instant>>,
+}
+
+impl CallbackState {
+    /// Whether a refusal may be reported now, at the same one-per-interval rate every other
+    /// recurring diagnostic uses.
+    fn admit_refusal(&self, now: std::time::Instant) -> bool {
+        let quiet = self.refused_at.get().is_some_and(|last| {
+            now.saturating_duration_since(last) < crate::platform::log::Log::INTERVAL
+        });
+        if quiet {
+            return false;
+        }
+        self.refused_at.set(Some(now));
+        true
+    }
 }
 
 impl Drop for CallbackState {
@@ -222,6 +238,7 @@ impl NotificationDbus {
             return Err("unable to initialize the notification D-Bus interface".into());
         }
         let state = Rc::new(CallbackState {
+            refused_at: Cell::new(None),
             mailbox,
             node,
             connection: Cell::new(ptr::null_mut()),
@@ -575,6 +592,16 @@ unsafe extern "C" fn method_call(
     match request {
         Ok(request) if state.mailbox.borrow().len() < MAX_MAILBOX => push(state, request),
         _ => unsafe {
+            if state.admit_refusal(std::time::Instant::now()) {
+                crate::platform::log::line(
+                    crate::platform::log::Level::Error,
+                    "notifications.ingress",
+                    &format!(
+                        "refused a {} call: its arguments did not match the specification",
+                        method.unwrap_or("unnamed")
+                    ),
+                );
+            }
             g_dbus_method_invocation_return_dbus_error(
                 invocation,
                 c"org.freedesktop.DBus.Error.Failed".as_ptr(),
@@ -619,12 +646,18 @@ fn parse_notify(parameters: *mut c_void) -> Result<NotificationRequest, ()> {
     let actions = child(parameters, 5)?;
     let hints = child(parameters, 6)?;
     let timeout_value = child(parameters, 7)?;
+    // Only the wire types are checked here, never the encoded size of the dictionary or the
+    // action array. What has to stay bounded is what Wayface *retains*, and each of those is
+    // capped where it is read: every string by MAX_NOTIFY_STRING_BYTES and the actions by
+    // MAX_ACTION_PAIRS. Gating on the encoded size instead rejected whole notifications for
+    // bytes that are then never copied — a sender that attaches an avatar through `image-data`
+    // sends tens of kilobytes of bitmap Wayface deliberately ignores, and the notification
+    // itself was thrown away with them. GDBus has already decoded and bounded the message by
+    // the time this runs, so refusing it here frees nothing.
     let valid = type_is(replaces, c"u")
         && type_is(actions, c"as")
         && type_is(hints, c"a{sv}")
-        && type_is(timeout_value, c"i")
-        && unsafe { g_variant_get_size(actions) } <= MAX_NOTIFY_OPTIONAL_BYTES
-        && unsafe { g_variant_get_size(hints) } <= MAX_NOTIFY_OPTIONAL_BYTES;
+        && type_is(timeout_value, c"i");
     let replaces_id = valid
         .then(|| NotificationId::new(unsafe { g_variant_get_uint32(replaces) }))
         .flatten();
@@ -821,7 +854,7 @@ fn bounded_string(parameters: *mut c_void, index: usize) -> Result<String, ()> {
 #[cfg(test)]
 mod tests {
     use super::{
-        MAX_ACTION_PAIRS, MAX_GLIB_POLLFDS, MAX_MAILBOX, MAX_NOTIFY_OPTIONAL_BYTES,
+        CallbackState, Cell, MAX_ACTION_PAIRS, MAX_GLIB_POLLFDS, MAX_MAILBOX,
         MAX_NOTIFY_STRING_BYTES, parse_notify, timeout_from_wire,
     };
     use crate::notification::model::{NotificationAction, NotificationRequest, Timeout, Urgency};
@@ -845,7 +878,6 @@ mod tests {
         assert_eq!(MAX_MAILBOX, 64);
         assert_eq!(MAX_GLIB_POLLFDS, 16);
         assert_eq!(MAX_NOTIFY_STRING_BYTES, 8 * 1024);
-        assert_eq!(MAX_NOTIFY_OPTIONAL_BYTES, 8 * 1024);
     }
 
     #[test]
@@ -1011,6 +1043,53 @@ mod tests {
             with_hints("{'desktop-entry': <uint32 1>}").desktop_entry,
             ""
         );
+    }
+
+    #[test]
+    fn a_client_retrying_a_malformed_call_cannot_flood_the_log() {
+        let state = CallbackState {
+            mailbox: std::rc::Rc::new(std::cell::RefCell::new(std::collections::VecDeque::new())),
+            node: ptr::null_mut(),
+            connection: Cell::new(ptr::null_mut()),
+            registration: Cell::new(0),
+            feature_lost: Cell::new(false),
+            owned: Cell::new(false),
+            refused_at: Cell::new(None),
+        };
+        let start = std::time::Instant::now();
+
+        assert!(state.admit_refusal(start));
+        // A client in a retry loop would otherwise turn the diagnostic into its own flood.
+        assert!(!state.admit_refusal(start));
+        assert!(!state.admit_refusal(start + crate::platform::log::Log::INTERVAL / 2));
+        assert!(state.admit_refusal(start + crate::platform::log::Log::INTERVAL));
+    }
+
+    #[test]
+    fn an_attached_image_no_longer_costs_the_user_the_notification() {
+        // Senders that show an avatar attach it as `image-data`: tens of kilobytes of raw
+        // bitmap. Wayface ignores the pixels by design, but it used to weigh the whole hints
+        // dictionary against a byte budget first and refuse the entire call — the user simply
+        // never saw the notification, and nothing said why.
+        let pixels: String = std::iter::repeat_n('A', 64 * 1024).collect();
+        let heavy = with_hints(&format!(
+            "@a{{sv}} {{'image-data': <'{pixels}'>, 'urgency': <byte 2>}}"
+        ));
+
+        assert_eq!(heavy.summary, "summary");
+        assert_eq!(heavy.body, "body");
+        // The hints that matter are still read out of a dictionary that large.
+        assert_eq!(heavy.urgency, Urgency::Critical);
+    }
+
+    #[test]
+    fn a_hint_value_too_long_to_retain_is_dropped_without_the_notification() {
+        // Bounding what Wayface *keeps* is still the rule; it just cannot cost the record.
+        let overlong: String = std::iter::repeat_n('n', MAX_NOTIFY_STRING_BYTES + 1).collect();
+        let request = with_hints(&format!("@a{{sv}} {{'desktop-entry': <'{overlong}'>}}"));
+
+        assert_eq!(request.desktop_entry, "");
+        assert_eq!(request.summary, "summary");
     }
 
     #[test]
