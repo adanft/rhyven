@@ -25,7 +25,7 @@ pub(crate) const MAX_CARD_HEIGHT: f32 = BODY_TOP
     + BODY_LINE_HEIGHT * EXPANDED_BODY_LINES as f32
     + ROW_GAP
     + ACTION_HEIGHT
-    + CONTENT_INSET;
+    + BOTTOM_INSET;
 pub(crate) const CARD_GAP: f32 = 6.0;
 
 const CARD_RADIUS: f32 = 16.0;
@@ -36,9 +36,14 @@ const BORDER_WIDTH: f32 = 1.0;
 /// what makes its ends follow the corner curve, so the strip itself needs no rounding and no
 /// arithmetic about where the curve begins.
 const ACCENT_WIDTH: f32 = 4.0;
-/// Padding inside the border. The strip sits in the left one, so content starts past both.
+/// Padding inside the border, on the top and right edges.
 const CONTENT_INSET: f32 = 9.0;
-const LEFT_INSET: f32 = ACCENT_WIDTH + CONTENT_INSET;
+/// The left margin. The urgency strip lives inside it, so content clears the strip and the
+/// border together rather than each being measured from a different edge.
+const LEFT_INSET: f32 = 12.0;
+/// The bottom margin. Deliberately deeper than the top one: the last thing on a card is a row of
+/// controls, and a control sitting as close to the edge as a line of text does reads as cramped.
+const BOTTOM_INSET: f32 = 12.0;
 /// The icon slot is reserved whether or not an icon resolves, and the icon is centred inside it.
 /// A card that shifted its text depending on icon availability would jitter as bitmaps arrive.
 const ICON_SLOT: f32 = 32.0;
@@ -230,7 +235,7 @@ impl<'a> CardRecord<'a> {
         } else {
             0.0
         };
-        BODY_TOP + body + actions + CONTENT_INSET
+        BODY_TOP + body + actions + BOTTOM_INSET
     }
 }
 
@@ -1004,9 +1009,12 @@ mod tests {
         // The card is exactly as tall as what it holds — no reserved slack, no overflow.
         assert_eq!(card.bounds.height, subject.height());
         assert_eq!(
-            button.y + button.height + CONTENT_INSET,
+            button.y + button.height + BOTTOM_INSET,
             card.bounds.y + card.bounds.height
         );
+        // The bottom margin is its own value, deeper than the top one.
+        assert!(BOTTOM_INSET > CONTENT_INSET);
+        assert_eq!(card.dismiss.y - card.bounds.y, CONTENT_INSET);
         // The dismiss control and the buttons stay inside the padding on every side.
         assert!(card.dismiss.y >= card.bounds.y + CONTENT_INSET);
         assert!(card.dismiss.x + card.dismiss.width <= card.bounds.x + CARD_WIDTH - CONTENT_INSET);
