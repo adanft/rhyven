@@ -43,6 +43,9 @@ const ACTION_RADIUS: f32 = 6.0;
 const ACTION_LABEL_BASELINE: f32 = 16.0;
 const UNREAD_BORDER_WIDTH: f32 = 1.0;
 const DISMISS_LABEL: &str = "\u{00d7}";
+/// The specification's name for the action a click on the notification itself invokes. It is
+/// never drawn as a button: the card *is* its button.
+pub(crate) const DEFAULT_ACTION: &str = "default";
 
 pub(crate) const LABEL_SIZE: f32 = 13.0;
 pub(crate) const UNDERLINE_OFFSET: f32 = 18.0;
@@ -79,6 +82,25 @@ pub(crate) struct CardRecord<'a> {
     /// invoke one without emitting `ActionInvoked` after `NotificationClosed`, so its buttons
     /// are not drawn at all rather than drawn dead.
     pub actionable: bool,
+}
+
+impl CardRecord<'_> {
+    /// The actions that get a button. `default` is excluded because pressing the card is how it
+    /// is invoked; drawing it too would offer the same thing twice, often with an empty label.
+    pub(crate) fn button_actions(&self) -> Vec<usize> {
+        self.actions
+            .iter()
+            .enumerate()
+            .filter(|(_, action)| action.key != DEFAULT_ACTION)
+            .map(|(index, _)| index)
+            .collect()
+    }
+
+    fn has_default_action(&self) -> bool {
+        self.actions
+            .iter()
+            .any(|action| action.key == DEFAULT_ACTION)
+    }
 }
 
 /// One action button. `index` addresses the record's own action list.
@@ -125,8 +147,9 @@ impl Card {
                 color: accent,
             });
         }
+        let buttons = record.button_actions();
         let visible_actions = if record.actionable {
-            record.actions.len().min(VISIBLE_ACTIONS)
+            buttons.len().min(VISIBLE_ACTIONS)
         } else {
             0
         };
@@ -146,9 +169,12 @@ impl Card {
                 DISMISS_SIZE,
             ),
             body: Rect::new(x + TEXT_INSET, y + BODY_TOP, body_width(), BODY_HEIGHT),
-            actions: (0..visible_actions)
-                .map(|slot| CardAction {
-                    index: slot,
+            actions: buttons
+                .into_iter()
+                .take(visible_actions)
+                .enumerate()
+                .map(|(slot, index)| CardAction {
+                    index,
                     bounds: Rect::new(
                         x + TEXT_INSET + slot as f32 * (ACTION_WIDTH + ACTION_GAP),
                         y + ACTION_TOP,
@@ -172,9 +198,18 @@ impl Card {
                 });
             }
         }
-        (self.body.contains(x, y) && !record.links.is_empty()).then_some(CardIntent::PressBody {
-            offset: x - self.body.x,
-        })
+        if self.body.contains(x, y) && !record.links.is_empty() {
+            return Some(CardIntent::PressBody {
+                offset: x - self.body.x,
+            });
+        }
+        // Pressing the card itself invokes the default action, which is how the specification
+        // says a notification is activated. Without one, the card stays inert.
+        (self.bounds.contains(x, y) && record.actionable && record.has_default_action()).then(
+            || CardIntent::InvokeAction {
+                key: DEFAULT_ACTION.to_owned(),
+            },
+        )
     }
 
     /// Appends this card's primitives, already scaled to physical pixels.
@@ -532,5 +567,89 @@ mod tests {
         assert_eq!(scaled.0[0].bounds.width, plain.0[0].bounds.width * 2.0);
         assert_eq!(scaled.1[0].baseline.1, plain.1[0].baseline.1 * 2.0);
         assert_eq!(scaled.1[0].style.size, plain.1[0].style.size * 2.0);
+    }
+
+    #[test]
+    fn the_default_action_is_the_card_itself_and_never_a_button() {
+        let actions = [action(DEFAULT_ACTION), action("archive")];
+        let subject = record(&actions, &[]);
+        let card = Card::new(16.0, 92.0, &subject);
+
+        // Drawing `default` would offer the same thing twice, and its label is often empty.
+        assert_eq!(card.actions.len(), 1);
+        assert_eq!(subject.actions[card.actions[0].index].key, "archive");
+
+        // Pressing the card where no control sits activates it, which is how the specification
+        // says a notification is invoked.
+        let intent = card.hit(card.bounds.x + 4.0, card.bounds.y + 4.0, &subject);
+        assert_eq!(
+            intent,
+            Some(CardIntent::InvokeAction {
+                key: DEFAULT_ACTION.to_owned()
+            })
+        );
+    }
+
+    #[test]
+    fn a_card_without_a_default_action_stays_inert() {
+        let actions = [action("archive")];
+        let subject = record(&actions, &[]);
+        let card = Card::new(16.0, 92.0, &subject);
+
+        assert_eq!(card.actions.len(), 1);
+        // Every other press still resolves, so inertness is about the card, not the controls.
+        assert!(
+            card.hit(card.bounds.x + 4.0, card.bounds.y + 4.0, &subject)
+                .is_none()
+        );
+        assert_eq!(
+            card.hit(card.dismiss.x + 1.0, card.dismiss.y + 1.0, &subject),
+            Some(CardIntent::Dismiss)
+        );
+    }
+
+    #[test]
+    fn nearer_controls_win_over_the_card_press() {
+        let actions = [action(DEFAULT_ACTION), action("archive")];
+        let links = [BodyLink {
+            range: 0..4,
+            target: "https://example.invalid".to_owned(),
+        }];
+        let subject = record(&actions, &links);
+        let card = Card::new(16.0, 92.0, &subject);
+
+        // A press on the close control dismisses rather than activating the notification.
+        assert_eq!(
+            card.hit(card.dismiss.x + 1.0, card.dismiss.y + 1.0, &subject),
+            Some(CardIntent::Dismiss)
+        );
+        // An explicit button invokes its own action.
+        let button = card.actions[0].bounds;
+        assert_eq!(
+            card.hit(button.x + 1.0, button.y + 1.0, &subject),
+            Some(CardIntent::InvokeAction {
+                key: "archive".to_owned()
+            })
+        );
+        // The body resolves to its links, so a hyperlink is never swallowed by the card.
+        assert!(matches!(
+            card.hit(card.body.x + 1.0, card.body.y + 1.0, &subject),
+            Some(CardIntent::PressBody { .. })
+        ));
+    }
+
+    #[test]
+    fn a_card_that_cannot_act_ignores_its_default_action() {
+        let actions = [action(DEFAULT_ACTION)];
+        let mut subject = record(&actions, &[]);
+        subject.actionable = false;
+        let card = Card::new(16.0, 92.0, &subject);
+
+        // A sender that never asked for actions gets none, whatever keys it happened to send.
+        assert!(card.actions.is_empty());
+        assert!(
+            card.hit(card.bounds.x + 4.0, card.bounds.y + 4.0, &subject)
+                .is_none()
+        );
     }
 }
