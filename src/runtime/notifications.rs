@@ -742,7 +742,9 @@ impl ToastRuntime {
                     invocation,
                     request,
                 } => {
-                    let outcome = self.state.receive(request, self.now());
+                    let outcome = self
+                        .state
+                        .receive(request, self.now(), wall_clock_seconds());
                     let Some(lifecycle) = outcome.accepted else {
                         self.dbus.return_error(
                             invocation,
@@ -1544,6 +1546,14 @@ fn open_target(target: &str) {
     }
 }
 
+/// Wall-clock seconds since the epoch, used only to describe how old a record is. A clock that
+/// is unset or before the epoch yields zero rather than a wrapped age.
+fn wall_clock_seconds() -> u64 {
+    std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map_or(0, |elapsed| elapsed.as_secs())
+}
+
 fn fixed_point(x: i32, y: i32) -> (f32, f32) {
     (
         (x >> WL_FIXED_FRACTION_BITS) as f32,
@@ -2028,6 +2038,9 @@ mod tests {
     use super::*;
     use crate::notification::model::{NotificationAction, NotificationRequest, Timeout, Urgency};
 
+    /// Fixtures pin the wall clock so an assertion never depends on when the suite ran.
+    const TEST_WALL_CLOCK: u64 = 1_700_000_000;
+
     fn runtime_with_notification() -> ToastRuntime {
         let mut runtime = ToastRuntime::new().expect("test runtime should initialize");
         runtime.synthetic_proxies = true;
@@ -2038,6 +2051,7 @@ mod tests {
         let outcome = runtime.state.receive(
             NotificationRequest {
                 replaces_id: None,
+                app_name: "test app".into(),
                 summary: "summary".into(),
                 body: "body".into(),
                 actions: Vec::new(),
@@ -2048,6 +2062,7 @@ mod tests {
                 transient: false,
             },
             Duration::ZERO,
+            TEST_WALL_CLOCK,
         );
         assert!(outcome.accepted.is_some());
         runtime
@@ -2313,6 +2328,7 @@ mod tests {
             .receive(
                 NotificationRequest {
                     replaces_id: None,
+                    app_name: "test app".into(),
                     summary: summary.into(),
                     body: "body".into(),
                     actions: Vec::new(),
@@ -2323,6 +2339,7 @@ mod tests {
                     transient: false,
                 },
                 Duration::ZERO,
+                TEST_WALL_CLOCK,
             )
             .accepted
             .expect("notification should be accepted")
@@ -2474,6 +2491,7 @@ mod tests {
             .receive(
                 NotificationRequest {
                     replaces_id: None,
+                    app_name: "test app".into(),
                     summary: "actionable".into(),
                     body: "body".into(),
                     actions: vec![NotificationAction {
@@ -2487,6 +2505,7 @@ mod tests {
                     transient: false,
                 },
                 Duration::ZERO,
+                TEST_WALL_CLOCK,
             )
             .accepted
             .expect("notification should be accepted");

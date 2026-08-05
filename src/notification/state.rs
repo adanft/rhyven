@@ -41,12 +41,14 @@ impl HistoryState {
     fn record(&mut self, record: &NotificationRecord) {
         let snapshot = HistoryRecord {
             id: record.lifecycle.id,
+            app_name: record.app_name.clone(),
             summary: record.summary.clone(),
             body: record.body.clone(),
             actions: record.actions.clone(),
             body_links: record.body_links.clone(),
             urgency: record.urgency,
             unread: true,
+            received_unix: record.received_unix,
         };
         if let Some(index) = self
             .records
@@ -113,10 +115,13 @@ impl Default for NotificationState {
 }
 
 impl NotificationState {
+    /// Takes both clocks explicitly: `now` is monotonic and drives expiry, `received_unix` is
+    /// wall-clock and only ever describes how old a record is.
     pub(crate) fn receive(
         &mut self,
         request: NotificationRequest,
         now: Duration,
+        received_unix: u64,
     ) -> ReducerOutcome {
         if let Some(index) = request.replaces_id.and_then(|id| {
             self.records
@@ -126,7 +131,7 @@ impl NotificationState {
             let replaced = self.records.remove(index).lifecycle;
             let id = replaced.id;
             let transient = request.transient;
-            let record = self.record_for(id, request, now);
+            let record = self.record_for(id, request, now, received_unix);
             let lifecycle = record.lifecycle;
             let urgency = record.urgency;
             self.retain(&record, transient);
@@ -157,7 +162,7 @@ impl NotificationState {
 
         let id = self.allocate_id();
         let transient = request.transient;
-        let record = self.record_for(id, request, now);
+        let record = self.record_for(id, request, now, received_unix);
         let lifecycle = record.lifecycle;
         let urgency = record.urgency;
         self.retain(&record, transient);
@@ -329,6 +334,7 @@ impl NotificationState {
         id: NotificationId,
         request: NotificationRequest,
         now: Duration,
+        received_unix: u64,
     ) -> NotificationRecord {
         let timeout = normalize_timeout(request.urgency, request.timeout);
         NotificationRecord {
@@ -336,6 +342,7 @@ impl NotificationState {
                 id,
                 generation: self.allocate_generation(),
             },
+            app_name: request.app_name,
             summary: request.summary,
             body: request.body,
             actions: request.actions,
@@ -343,6 +350,7 @@ impl NotificationState {
             body_links: request.body_links,
             resident: request.resident,
             received_at: now,
+            received_unix,
             timeout,
             deadline: timeout.map(|timeout| now.saturating_add(timeout)),
         }
@@ -403,6 +411,9 @@ impl NotificationState {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// Fixtures pin the wall clock so an assertion never depends on when the suite ran.
+    const TEST_WALL_CLOCK: u64 = 1_700_000_000;
     use crate::notification::model::{NotificationAction, Timeout};
 
     #[derive(Default)]
@@ -421,6 +432,7 @@ mod tests {
     fn request(urgency: Urgency, timeout: Timeout) -> NotificationRequest {
         NotificationRequest {
             replaces_id: None,
+            app_name: "test app".into(),
             summary: "summary".into(),
             body: "body".into(),
             actions: Vec::new(),
@@ -442,6 +454,7 @@ mod tests {
         let lifecycle = accepted(state.receive(
             request(Urgency::Normal, Timeout::SenderDefault),
             Duration::ZERO,
+            TEST_WALL_CLOCK,
         ));
         assert_ne!(lifecycle.id.get(), 0);
     }
@@ -452,6 +465,7 @@ mod tests {
         let lifecycle = accepted(state.receive(
             request(Urgency::Normal, Timeout::SenderDefault),
             Duration::ZERO,
+            TEST_WALL_CLOCK,
         ));
         assert_eq!(state.history()[0].id, lifecycle.id);
         assert!(state.history()[0].unread);
@@ -475,11 +489,13 @@ mod tests {
         let oldest = accepted(state.receive(
             request(Urgency::Normal, Timeout::SenderDefault),
             Duration::ZERO,
+            TEST_WALL_CLOCK,
         ));
         for _ in 1..HISTORY_CAPACITY {
             let _ = state.receive(
                 request(Urgency::Normal, Timeout::SenderDefault),
                 Duration::ZERO,
+                TEST_WALL_CLOCK,
             );
         }
 
@@ -489,6 +505,7 @@ mod tests {
         let outcome = state.receive(
             request(Urgency::Normal, Timeout::SenderDefault),
             Duration::ZERO,
+            TEST_WALL_CLOCK,
         );
         let newest = outcome.accepted.expect("notification should be accepted");
 
@@ -511,6 +528,7 @@ mod tests {
             lifecycles.push(accepted(state.receive(
                 request(Urgency::Normal, Timeout::SenderDefault),
                 Duration::ZERO,
+                TEST_WALL_CLOCK,
             )));
         }
         let oldest = lifecycles[0];
@@ -518,7 +536,8 @@ mod tests {
 
         let mut replacement = request(Urgency::Normal, Timeout::SenderDefault);
         replacement.replaces_id = Some(lifecycles[HISTORY_CAPACITY - 1].id);
-        let promoted = accepted(state.receive(replacement, Duration::from_secs(1)));
+        let promoted =
+            accepted(state.receive(replacement, Duration::from_secs(1), TEST_WALL_CLOCK));
 
         assert_eq!(state.history().len(), HISTORY_CAPACITY);
         assert_eq!(state.history()[0].id, promoted.id);
@@ -550,8 +569,11 @@ mod tests {
     #[test]
     fn a_valid_action_signals_before_exactly_one_close() {
         let mut state = NotificationState::default();
-        let lifecycle =
-            accepted(state.receive(with_actions(&["default", "archive"]), Duration::ZERO));
+        let lifecycle = accepted(state.receive(
+            with_actions(&["default", "archive"]),
+            Duration::ZERO,
+            TEST_WALL_CLOCK,
+        ));
 
         let outcome = state.invoke_action(lifecycle, "archive", Duration::ZERO);
 
@@ -588,10 +610,11 @@ mod tests {
     #[test]
     fn only_an_action_on_the_current_record_invokes() {
         let mut state = NotificationState::default();
-        let original = accepted(state.receive(with_actions(&["archive"]), Duration::ZERO));
+        let original =
+            accepted(state.receive(with_actions(&["archive"]), Duration::ZERO, TEST_WALL_CLOCK));
         let mut replacement = with_actions(&["open"]);
         replacement.replaces_id = Some(original.id);
-        let current = accepted(state.receive(replacement, Duration::ZERO));
+        let current = accepted(state.receive(replacement, Duration::ZERO, TEST_WALL_CLOCK));
 
         // A key the sender replaced away, a key that never existed, and a stale generation are
         // all inert rather than closing the live record.
@@ -635,7 +658,7 @@ mod tests {
         let mut state = NotificationState::default();
         let mut request = with_actions(&["play", "next"]);
         request.resident = true;
-        let lifecycle = accepted(state.receive(request, Duration::ZERO));
+        let lifecycle = accepted(state.receive(request, Duration::ZERO, TEST_WALL_CLOCK));
 
         let first = state.invoke_action(lifecycle, "play", Duration::ZERO);
 
@@ -676,7 +699,7 @@ mod tests {
         let mut request = request(Urgency::Normal, Timeout::SenderDefault);
         request.transient = true;
 
-        let lifecycle = accepted(state.receive(request, Duration::ZERO));
+        let lifecycle = accepted(state.receive(request, Duration::ZERO, TEST_WALL_CLOCK));
 
         assert!(state.history().is_empty());
         assert_eq!(state.records().len(), 1);
@@ -689,13 +712,14 @@ mod tests {
         let retained = accepted(state.receive(
             request(Urgency::Normal, Timeout::SenderDefault),
             Duration::ZERO,
+            TEST_WALL_CLOCK,
         ));
         assert_eq!(state.history().len(), 1);
 
         let mut replacement = request(Urgency::Normal, Timeout::SenderDefault);
         replacement.replaces_id = Some(retained.id);
         replacement.transient = true;
-        let _ = state.receive(replacement, Duration::ZERO);
+        let _ = state.receive(replacement, Duration::ZERO, TEST_WALL_CLOCK);
 
         // History never holds a transient record, not even a stale one it replaced.
         assert!(state.history().is_empty());
@@ -708,6 +732,7 @@ mod tests {
         let lifecycle = accepted(state.receive(
             request(Urgency::Normal, Timeout::SenderDefault),
             Duration::ZERO,
+            TEST_WALL_CLOCK,
         ));
 
         assert!(
@@ -722,7 +747,8 @@ mod tests {
     #[test]
     fn invoked_actions_stay_in_history() {
         let mut state = NotificationState::default();
-        let lifecycle = accepted(state.receive(with_actions(&["open"]), Duration::ZERO));
+        let lifecycle =
+            accepted(state.receive(with_actions(&["open"]), Duration::ZERO, TEST_WALL_CLOCK));
 
         let _ = state.invoke_action(lifecycle, "open", Duration::ZERO);
 
@@ -732,20 +758,50 @@ mod tests {
     }
 
     #[test]
+    fn the_two_clocks_stay_independent() {
+        let mut state = NotificationState::default();
+
+        let lifecycle = accepted(state.receive(
+            request(Urgency::Normal, Timeout::Explicit(Duration::from_secs(3))),
+            Duration::from_secs(40),
+            TEST_WALL_CLOCK,
+        ));
+        let stored = &state.records()[0];
+
+        // Expiry follows monotonic elapsed time, which says nothing about the wall clock, while
+        // the displayed age follows the wall clock, which says nothing about expiry.
+        assert_eq!(stored.received_at, Duration::from_secs(40));
+        assert_eq!(stored.deadline, Some(Duration::from_secs(43)));
+        assert_eq!(stored.received_unix, TEST_WALL_CLOCK);
+        assert_eq!(state.history()[0].received_unix, TEST_WALL_CLOCK);
+        assert_eq!(state.history()[0].app_name, "test app");
+        assert!(
+            state
+                .expire(lifecycle, Duration::from_secs(43))
+                .effects
+                .len()
+                == 1
+        );
+    }
+
+    #[test]
     fn restored_history_is_center_only_and_emits_nothing() {
         let mut state = NotificationState::default();
         let live = accepted(state.receive(
             request(Urgency::Critical, Timeout::SenderDefault),
             Duration::ZERO,
+            TEST_WALL_CLOCK,
         ));
         let restored = HistoryRecord {
             id: NotificationId::new(4242).expect("nonzero identifier"),
+            app_name: "previous".into(),
             summary: "from a previous session".into(),
             body: "body".into(),
             actions: Vec::new(),
             body_links: Vec::new(),
             urgency: Urgency::Critical,
             unread: true,
+            received_unix: 0,
         };
 
         state.restore(vec![restored.clone()], true);
@@ -766,12 +822,14 @@ mod tests {
         let records: Vec<_> = (1..=HISTORY_CAPACITY as u32 + 25)
             .map(|id| HistoryRecord {
                 id: NotificationId::new(id).expect("nonzero identifier"),
+                app_name: "app".into(),
                 summary: "summary".into(),
                 body: "body".into(),
                 actions: Vec::new(),
                 body_links: Vec::new(),
                 urgency: Urgency::Normal,
                 unread: false,
+                received_unix: 0,
             })
             .collect();
 
@@ -787,10 +845,12 @@ mod tests {
         let dismissed = accepted(state.receive(
             request(Urgency::Normal, Timeout::SenderDefault),
             Duration::ZERO,
+            TEST_WALL_CLOCK,
         ));
         let kept = accepted(state.receive(
             request(Urgency::Normal, Timeout::SenderDefault),
             Duration::ZERO,
+            TEST_WALL_CLOCK,
         ));
 
         state.dismiss_history(dismissed.id);
@@ -814,16 +874,19 @@ mod tests {
         let first = accepted(state.receive(
             request(Urgency::Normal, Timeout::SenderDefault),
             Duration::ZERO,
+            TEST_WALL_CLOCK,
         ));
         state.next_id = u32::MAX;
         let maximum = accepted(state.receive(
             request(Urgency::Normal, Timeout::SenderDefault),
             Duration::ZERO,
+            TEST_WALL_CLOCK,
         ));
         state.next_id = u32::MAX;
         let wrapped = accepted(state.receive(
             request(Urgency::Normal, Timeout::SenderDefault),
             Duration::ZERO,
+            TEST_WALL_CLOCK,
         ));
 
         assert_eq!(first.id.get(), 1);
@@ -837,10 +900,12 @@ mod tests {
         let first = accepted(state.receive(
             request(Urgency::Normal, Timeout::SenderDefault),
             Duration::ZERO,
+            TEST_WALL_CLOCK,
         ));
         let second = accepted(state.receive(
             request(Urgency::Normal, Timeout::SenderDefault),
             Duration::ZERO,
+            TEST_WALL_CLOCK,
         ));
         let mut replacement = request(Urgency::Low, Timeout::Explicit(Duration::from_secs(3)));
         replacement.replaces_id = Some(first.id);
@@ -849,7 +914,8 @@ mod tests {
             label: "Open".into(),
         }];
 
-        let replaced = accepted(state.receive(replacement, Duration::from_secs(7)));
+        let replaced =
+            accepted(state.receive(replacement, Duration::from_secs(7), TEST_WALL_CLOCK));
 
         assert_eq!(replaced.id, first.id);
         assert_ne!(replaced.generation, first.generation);
@@ -865,11 +931,12 @@ mod tests {
         let known = accepted(state.receive(
             request(Urgency::Normal, Timeout::SenderDefault),
             Duration::ZERO,
+            TEST_WALL_CLOCK,
         ));
         let mut replacement = request(Urgency::Normal, Timeout::SenderDefault);
         replacement.replaces_id = NotificationId::new(99);
 
-        let received = accepted(state.receive(replacement, Duration::ZERO));
+        let received = accepted(state.receive(replacement, Duration::ZERO, TEST_WALL_CLOCK));
 
         assert_ne!(received.id, known.id);
         assert_eq!(state.records().len(), 2);
@@ -881,17 +948,19 @@ mod tests {
         let first = accepted(state.receive(
             request(Urgency::Normal, Timeout::SenderDefault),
             Duration::ZERO,
+            TEST_WALL_CLOCK,
         ));
         for _ in 1..ACTIVE_CAPACITY {
             let _ = state.receive(
                 request(Urgency::Normal, Timeout::SenderDefault),
                 Duration::ZERO,
+                TEST_WALL_CLOCK,
             );
         }
         let mut replacement = request(Urgency::Critical, Timeout::SenderDefault);
         replacement.replaces_id = Some(first.id);
 
-        let outcome = state.receive(replacement, Duration::from_secs(1));
+        let outcome = state.receive(replacement, Duration::from_secs(1), TEST_WALL_CLOCK);
 
         assert!(outcome.accepted.is_some());
         assert!(outcome.effects.is_empty());
@@ -904,18 +973,22 @@ mod tests {
         let low = accepted(state.receive(
             request(Urgency::Low, Timeout::SenderDefault),
             Duration::ZERO,
+            TEST_WALL_CLOCK,
         ));
         let normal = accepted(state.receive(
             request(Urgency::Normal, Timeout::SenderDefault),
             Duration::ZERO,
+            TEST_WALL_CLOCK,
         ));
         let critical = accepted(state.receive(
             request(Urgency::Critical, Timeout::SenderDefault),
             Duration::ZERO,
+            TEST_WALL_CLOCK,
         ));
         let explicit = accepted(state.receive(
             request(Urgency::Critical, Timeout::Explicit(Duration::from_secs(2))),
             Duration::ZERO,
+            TEST_WALL_CLOCK,
         ));
 
         assert_eq!(record(&state, low).timeout, Some(Duration::from_secs(5)));
@@ -938,6 +1011,7 @@ mod tests {
         let lifecycle = accepted(state.receive(
             request(Urgency::Normal, Timeout::Explicit(Duration::from_secs(3))),
             clock.now(),
+            TEST_WALL_CLOCK,
         ));
 
         assert!(
@@ -957,6 +1031,7 @@ mod tests {
         let lifecycle = accepted(state.receive(
             request(Urgency::Normal, Timeout::Explicit(Duration::ZERO)),
             Duration::ZERO,
+            TEST_WALL_CLOCK,
         ));
 
         assert_eq!(record(&state, lifecycle).deadline, None);
@@ -974,6 +1049,7 @@ mod tests {
         let lifecycle = accepted(state.receive(
             request(Urgency::Normal, Timeout::SenderDefault),
             Duration::ZERO,
+            TEST_WALL_CLOCK,
         ));
 
         assert_eq!(
@@ -997,10 +1073,11 @@ mod tests {
         let original = accepted(state.receive(
             request(Urgency::Normal, Timeout::SenderDefault),
             Duration::ZERO,
+            TEST_WALL_CLOCK,
         ));
         let mut replacement = request(Urgency::Normal, Timeout::SenderDefault);
         replacement.replaces_id = Some(original.id);
-        let current = accepted(state.receive(replacement, Duration::ZERO));
+        let current = accepted(state.receive(replacement, Duration::ZERO, TEST_WALL_CLOCK));
 
         assert!(
             state
@@ -1023,6 +1100,7 @@ mod tests {
         let lifecycle = accepted(state.receive(
             request(Urgency::Normal, Timeout::Explicit(Duration::from_secs(1))),
             Duration::ZERO,
+            TEST_WALL_CLOCK,
         ));
 
         assert_eq!(
@@ -1046,21 +1124,25 @@ mod tests {
         let low = accepted(state.receive(
             request(Urgency::Low, Timeout::SenderDefault),
             Duration::ZERO,
+            TEST_WALL_CLOCK,
         ));
         let oldest_normal = accepted(state.receive(
             request(Urgency::Normal, Timeout::SenderDefault),
             Duration::ZERO,
+            TEST_WALL_CLOCK,
         ));
         for _ in 2..ACTIVE_CAPACITY {
             let _ = state.receive(
                 request(Urgency::Critical, Timeout::SenderDefault),
                 Duration::ZERO,
+                TEST_WALL_CLOCK,
             );
         }
 
         let outcome = state.receive(
             request(Urgency::Critical, Timeout::SenderDefault),
             Duration::ZERO,
+            TEST_WALL_CLOCK,
         );
 
         assert_eq!(state.records().len(), ACTIVE_CAPACITY);
@@ -1086,21 +1168,25 @@ mod tests {
         let oldest = accepted(state.receive(
             request(Urgency::Critical, Timeout::SenderDefault),
             Duration::ZERO,
+            TEST_WALL_CLOCK,
         ));
         for _ in 1..ACTIVE_CAPACITY {
             let _ = state.receive(
                 request(Urgency::Critical, Timeout::SenderDefault),
                 Duration::ZERO,
+                TEST_WALL_CLOCK,
             );
         }
 
         let rejected = state.receive(
             request(Urgency::Normal, Timeout::SenderDefault),
             Duration::ZERO,
+            TEST_WALL_CLOCK,
         );
         let admitted = state.receive(
             request(Urgency::Critical, Timeout::SenderDefault),
             Duration::ZERO,
+            TEST_WALL_CLOCK,
         );
 
         assert!(rejected.accepted.is_none());
@@ -1121,14 +1207,17 @@ mod tests {
         let _ = state.receive(
             request(Urgency::Normal, Timeout::Explicit(Duration::from_secs(8))),
             Duration::from_secs(2),
+            TEST_WALL_CLOCK,
         );
         let _ = state.receive(
             request(Urgency::Normal, Timeout::Explicit(Duration::from_secs(3))),
             Duration::from_secs(4),
+            TEST_WALL_CLOCK,
         );
         let _ = state.receive(
             request(Urgency::Critical, Timeout::SenderDefault),
             Duration::ZERO,
+            TEST_WALL_CLOCK,
         );
 
         assert_eq!(state.next_deadline(), Some(Duration::from_secs(7)));
@@ -1142,6 +1231,7 @@ mod tests {
             lifecycles.push(accepted(state.receive(
                 request(Urgency::Normal, Timeout::SenderDefault),
                 Duration::ZERO,
+                TEST_WALL_CLOCK,
             )));
         }
 
@@ -1161,17 +1251,20 @@ mod tests {
         let evicted = accepted(state.receive(
             request(Urgency::Normal, Timeout::SenderDefault),
             Duration::ZERO,
+            TEST_WALL_CLOCK,
         ));
         for _ in 1..ACTIVE_CAPACITY {
             let _ = state.receive(
                 request(Urgency::Critical, Timeout::SenderDefault),
                 Duration::ZERO,
+                TEST_WALL_CLOCK,
             );
         }
 
         let incoming = accepted(state.receive(
             request(Urgency::Critical, Timeout::SenderDefault),
             Duration::ZERO,
+            TEST_WALL_CLOCK,
         ));
 
         assert!(!state.toasts.visible().contains(&evicted));
@@ -1198,14 +1291,17 @@ mod tests {
         let low = accepted(state.receive(
             request(Urgency::Low, Timeout::SenderDefault),
             Duration::ZERO,
+            TEST_WALL_CLOCK,
         ));
         let normal = accepted(state.receive(
             request(Urgency::Normal, Timeout::SenderDefault),
             Duration::ZERO,
+            TEST_WALL_CLOCK,
         ));
         let critical = accepted(state.receive(
             request(Urgency::Critical, Timeout::SenderDefault),
             Duration::ZERO,
+            TEST_WALL_CLOCK,
         ));
         state.set_dnd_enabled(false, Duration::ZERO);
 
@@ -1231,16 +1327,19 @@ mod tests {
                 accepted(state.receive(
                     request(Urgency::Normal, Timeout::SenderDefault),
                     Duration::ZERO,
+                    TEST_WALL_CLOCK,
                 ))
             })
             .collect();
         let pending_normal = accepted(state.receive(
             request(Urgency::Normal, Timeout::SenderDefault),
             Duration::ZERO,
+            TEST_WALL_CLOCK,
         ));
         let pending_critical = accepted(state.receive(
             request(Urgency::Critical, Timeout::SenderDefault),
             Duration::ZERO,
+            TEST_WALL_CLOCK,
         ));
 
         state.set_dnd_enabled(true, Duration::ZERO);
@@ -1256,17 +1355,20 @@ mod tests {
         let first = accepted(state.receive(
             request(Urgency::Normal, Timeout::SenderDefault),
             Duration::ZERO,
+            TEST_WALL_CLOCK,
         ));
         let second = accepted(state.receive(
             request(Urgency::Low, Timeout::SenderDefault),
             Duration::ZERO,
+            TEST_WALL_CLOCK,
         ));
         state.mark_history_read();
         let mut replacement = request(Urgency::Critical, Timeout::SenderDefault);
         replacement.replaces_id = Some(first.id);
         replacement.summary = "updated".into();
 
-        let replaced = accepted(state.receive(replacement, Duration::from_secs(1)));
+        let replaced =
+            accepted(state.receive(replacement, Duration::from_secs(1), TEST_WALL_CLOCK));
 
         assert_eq!(state.history().len(), 2);
         assert_eq!(state.history()[0].id, first.id);
@@ -1283,13 +1385,15 @@ mod tests {
         let original = accepted(state.receive(
             request(Urgency::Normal, Timeout::SenderDefault),
             Duration::ZERO,
+            TEST_WALL_CLOCK,
         ));
         state.set_dnd_enabled(true, Duration::ZERO);
         let mut replacement = request(Urgency::Low, Timeout::SenderDefault);
         replacement.replaces_id = Some(original.id);
         replacement.summary = "quiet update".into();
 
-        let replaced = accepted(state.receive(replacement, Duration::from_secs(1)));
+        let replaced =
+            accepted(state.receive(replacement, Duration::from_secs(1), TEST_WALL_CLOCK));
 
         assert_eq!(replaced.id, original.id);
         assert!(state.visible_toasts().is_empty());
@@ -1305,10 +1409,12 @@ mod tests {
         let first = accepted(state.receive(
             request(Urgency::Normal, Timeout::Explicit(Duration::from_secs(3))),
             Duration::ZERO,
+            TEST_WALL_CLOCK,
         ));
         let second = accepted(state.receive(
             request(Urgency::Normal, Timeout::SenderDefault),
             Duration::ZERO,
+            TEST_WALL_CLOCK,
         ));
         let visible = state.visible_toasts().to_vec();
         let pending = state.toasts.pending().to_vec();
@@ -1342,10 +1448,12 @@ mod tests {
         let dismissed = accepted(state.receive(
             request(Urgency::Normal, Timeout::SenderDefault),
             Duration::ZERO,
+            TEST_WALL_CLOCK,
         ));
         let expired = accepted(state.receive(
             request(Urgency::Normal, Timeout::Explicit(Duration::from_secs(1))),
             Duration::ZERO,
+            TEST_WALL_CLOCK,
         ));
         let _ = state.close(dismissed, CloseReason::Dismissed, Duration::ZERO);
         let _ = state.expire(expired, Duration::from_secs(1));
@@ -1354,6 +1462,7 @@ mod tests {
             let lifecycle = accepted(state.receive(
                 request(Urgency::Normal, Timeout::SenderDefault),
                 Duration::ZERO,
+                TEST_WALL_CLOCK,
             ));
             evicted.get_or_insert(lifecycle);
         }
@@ -1361,6 +1470,7 @@ mod tests {
         let _ = state.receive(
             request(Urgency::Critical, Timeout::SenderDefault),
             Duration::ZERO,
+            TEST_WALL_CLOCK,
         );
 
         assert!(

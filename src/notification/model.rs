@@ -69,6 +69,7 @@ pub(crate) enum Timeout {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) struct NotificationRequest {
     pub(crate) replaces_id: Option<NotificationId>,
+    pub(crate) app_name: String,
     pub(crate) summary: String,
     pub(crate) body: String,
     pub(crate) actions: Vec<NotificationAction>,
@@ -85,13 +86,18 @@ pub(crate) struct NotificationRequest {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) struct NotificationRecord {
     pub(crate) lifecycle: LifecycleToken,
+    pub(crate) app_name: String,
     pub(crate) summary: String,
     pub(crate) body: String,
     pub(crate) actions: Vec<NotificationAction>,
     pub(crate) urgency: Urgency,
     pub(crate) body_links: Vec<BodyLink>,
     pub(crate) resident: bool,
+    /// Monotonic elapsed time, used for expiry. It is immune to clock changes and meaningless
+    /// across a restart, which is exactly why it cannot also drive the displayed age.
     pub(crate) received_at: Duration,
+    /// Wall-clock seconds since the epoch, used only to display how old a record is.
+    pub(crate) received_unix: u64,
     pub(crate) timeout: Option<Duration>,
     pub(crate) deadline: Option<Duration>,
 }
@@ -100,6 +106,7 @@ pub(crate) struct NotificationRecord {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) struct HistoryRecord {
     pub(crate) id: NotificationId,
+    pub(crate) app_name: String,
     pub(crate) summary: String,
     pub(crate) body: String,
     pub(crate) actions: Vec<NotificationAction>,
@@ -108,4 +115,6 @@ pub(crate) struct HistoryRecord {
     pub(crate) body_links: Vec<BodyLink>,
     pub(crate) urgency: Urgency,
     pub(crate) unread: bool,
+    /// Wall-clock seconds since the epoch. Survives a restart, unlike monotonic elapsed time.
+    pub(crate) received_unix: u64,
 }

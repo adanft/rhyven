@@ -155,6 +155,7 @@ mod tests {
     fn record(id: u32, urgency: Urgency, deadline: Option<Duration>) -> NotificationRecord {
         NotificationRecord {
             lifecycle: token(id, 1),
+            app_name: String::new(),
             summary: String::new(),
             body: String::new(),
             actions: Vec::new(),
@@ -162,6 +163,7 @@ mod tests {
             body_links: Vec::new(),
             resident: false,
             received_at: Duration::ZERO,
+            received_unix: 0,
             timeout: deadline,
             deadline,
         }

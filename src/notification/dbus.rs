@@ -652,10 +652,11 @@ fn parse_notify(parameters: *mut c_void) -> Result<NotificationRequest, ()> {
         g_variant_unref(hints);
         g_variant_unref(timeout_value);
     }
-    let _ = (app_name, app_icon);
+    let _ = app_icon;
     let timeout = timeout.ok_or(())?;
     Ok(NotificationRequest {
         replaces_id,
+        app_name,
         summary,
         body: sanitized.text,
         body_links: sanitized.links,
