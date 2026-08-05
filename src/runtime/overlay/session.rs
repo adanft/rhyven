@@ -2,7 +2,6 @@ use super::clipboard_state::{
     CLIPBOARD_LIMIT, ClipboardSerialTransition, ClipboardState, bounded_clipboard_text,
     can_replace_clipboard_source, can_start_clipboard_write,
 };
-use super::icon_cache::IconCache;
 use super::input::SessionInput;
 use super::pacing::RenderPacing;
 use super::pump::{PumpSource, SessionPump};
@@ -17,6 +16,7 @@ use crate::platform::icon_worker::{
 };
 use crate::platform::wayland::*;
 use crate::render::{RenderIcon, RenderImage, RenderScene, Renderer};
+use crate::runtime::icon_cache::IconCache;
 use crate::runtime::overlay::SessionInputEvent;
 use crate::runtime::surface_scale::{SurfaceScale, select_surface_scale};
 use crate::shared::ui::{

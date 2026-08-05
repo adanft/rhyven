@@ -29,7 +29,7 @@ struct CachedIcon {
 }
 
 /// CPU-side icon state. Visible, prefetched, and pending keys are never evicted.
-pub(super) struct IconCache {
+pub(crate) struct IconCache {
     pixels: HashMap<IconBitmapKey, CachedIcon>,
     pixel_bytes: usize,
     failures: HashMap<IconBitmapKey, u64>,
@@ -40,7 +40,7 @@ pub(super) struct IconCache {
 }
 
 impl IconCache {
-    pub(super) fn new() -> Self {
+    pub(crate) fn new() -> Self {
         Self::with_limits(ICON_CACHE_LIMITS)
     }
 
@@ -56,7 +56,7 @@ impl IconCache {
         }
     }
 
-    pub(super) fn set_protected(
+    pub(crate) fn set_protected(
         &mut self,
         visible: &[Option<IconBitmapKey>],
         prefetch: &[IconBitmapKey],
@@ -67,30 +67,30 @@ impl IconCache {
         self.trim();
     }
 
-    pub(super) fn touch(&mut self, key: &IconBitmapKey) {
+    pub(crate) fn touch(&mut self, key: &IconBitmapKey) {
         let used = self.tick();
         if let Some(cached) = self.pixels.get_mut(key) {
             cached.last_used = used;
         }
     }
 
-    pub(super) fn pixels(&self, key: &IconBitmapKey) -> Option<&IconPixels> {
+    pub(crate) fn pixels(&self, key: &IconBitmapKey) -> Option<&IconPixels> {
         self.pixels.get(key).map(|cached| &cached.pixels)
     }
 
-    pub(super) fn contains_pixels(&self, key: &IconBitmapKey) -> bool {
+    pub(crate) fn contains_pixels(&self, key: &IconBitmapKey) -> bool {
         self.pixels.contains_key(key)
     }
 
-    pub(super) fn contains_failure(&self, key: &IconBitmapKey) -> bool {
+    pub(crate) fn contains_failure(&self, key: &IconBitmapKey) -> bool {
         self.failures.contains_key(key)
     }
 
-    pub(super) fn contains_pending(&self, key: &IconBitmapKey) -> bool {
+    pub(crate) fn contains_pending(&self, key: &IconBitmapKey) -> bool {
         self.pending.contains_key(key)
     }
 
-    pub(super) fn begin_request(&mut self, key: IconBitmapKey, generation: u64) -> bool {
+    pub(crate) fn begin_request(&mut self, key: IconBitmapKey, generation: u64) -> bool {
         if self.pending.len() >= self.limits.pending {
             return false;
         }
@@ -98,13 +98,13 @@ impl IconCache {
         true
     }
 
-    pub(super) fn complete_request(&mut self, key: &IconBitmapKey, generation: u64) {
+    pub(crate) fn complete_request(&mut self, key: &IconBitmapKey, generation: u64) {
         if self.pending.get(key) == Some(&generation) {
             self.pending.remove(key);
         }
     }
 
-    pub(super) fn insert_pixels(&mut self, key: IconBitmapKey, pixels: IconPixels) -> bool {
+    pub(crate) fn insert_pixels(&mut self, key: IconBitmapKey, pixels: IconPixels) -> bool {
         let bytes = pixels.pixels.len();
         if bytes > self.limits.bytes {
             self.insert_failure(key);
@@ -122,13 +122,13 @@ impl IconCache {
         true
     }
 
-    pub(super) fn insert_failure(&mut self, key: IconBitmapKey) {
+    pub(crate) fn insert_failure(&mut self, key: IconBitmapKey) {
         let used = self.tick();
         self.failures.insert(key, used);
         self.trim_failures();
     }
 
-    pub(super) fn clear(&mut self) {
+    pub(crate) fn clear(&mut self) {
         self.pixels.clear();
         self.pixel_bytes = 0;
         self.failures.clear();

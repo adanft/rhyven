@@ -14,6 +14,7 @@ use crate::notification::state::{NotificationEffect, NotificationState};
 use crate::notification::toast_stack::{
     SURFACE_HEIGHT as TOAST_HEIGHT, SURFACE_WIDTH as TOAST_WIDTH, ToastStack,
 };
+use crate::platform::icon_worker::{IconBitmapKey, IconRequest, IconWorker};
 use crate::platform::notification_ipc::{
     Action as NotificationIpcAction, Server as NotificationIpc,
 };
@@ -22,12 +23,14 @@ use crate::platform::notification_store::{Snapshot, StoreRoot};
 use crate::platform::timer::{POLLERR, POLLHUP, POLLIN, POLLNVAL, PollFd, TimerFd, poll};
 use crate::platform::wayland::*;
 use crate::platform::xkb::{KeyAction, KeyInput, Keyboard as XkbKeyboard};
+use crate::render::RenderIcon;
 use crate::render::{RenderScene, Renderer};
+use crate::runtime::icon_cache::IconCache;
 use crate::runtime::overlay::pacing::RenderPacing;
 use crate::runtime::surface_scale::SurfaceScale;
 use crate::shared::ui::{
-    CornerRadii, FontStack, Rect, RoundedRect, Text, TextAlignment, TextConstraint, TextCursorMap,
-    TextOverflow, TextStyle,
+    CornerRadii, FontStack, IconGlyph, Rect, RoundedRect, Text, TextAlignment, TextConstraint,
+    TextCursorMap, TextOverflow, TextStyle,
 };
 use std::ffi::{CStr, c_char, c_int, c_void};
 use std::io::Read;
@@ -44,6 +47,8 @@ const ANCHOR_RIGHT: u32 = 8;
 /// along one edge like the toast column.
 const CENTER_ANCHOR: u32 = ANCHOR_TOP | ANCHOR_RIGHT;
 const CENTER_MARGIN: i32 = 24;
+/// Drawn while a bitmap is decoding and kept when none resolves, so the slot is never blank.
+const ICON_FALLBACK: &str = "\u{f0f3}";
 const WL_SEAT_CAPABILITY_POINTER: u32 = 1;
 const WL_SEAT_CAPABILITY_KEYBOARD: u32 = 2;
 const WL_KEY_STATE_PRESSED: u32 = 1;
@@ -348,6 +353,9 @@ struct ToastRuntime {
     notification_ipc: Option<NotificationIpc>,
     /// Absent when the state path is unusable, in which case history lives only in memory.
     store: Option<StoreRoot>,
+    /// Icon decoding runs off the event loop; its descriptor joins the poll set.
+    icons: Option<IconWorker>,
+    icon_cache: IconCache,
     /// Persistence is coalescible: many changes in one loop turn produce one write.
     history_dirty: bool,
     timer: TimerFd,
@@ -416,6 +424,8 @@ impl ToastRuntime {
             dbus: NotificationDbus::new()?,
             notification_ipc: None,
             store: open_store(),
+            icons: IconWorker::new().ok(),
+            icon_cache: IconCache::new(),
             history_dirty: false,
             timer: TimerFd::new()?,
             started: Instant::now(),
@@ -529,6 +539,15 @@ impl ToastRuntime {
                 let start = server.append_poll_fds(&mut fds);
                 (start, server.poll_fd_count())
             });
+            let icon_index = self.icons.as_ref().map(|icons| {
+                let index = fds.len();
+                fds.push(PollFd {
+                    fd: icons.fd(),
+                    events: POLLIN,
+                    revents: 0,
+                });
+                index
+            });
             if let Some(query) = self.hypr.as_ref() {
                 fds.push(PollFd {
                     fd: query.fd(),
@@ -581,6 +600,9 @@ impl ToastRuntime {
             if fds[timer_index].revents & POLLIN != 0 {
                 self.timer.consume()?;
                 self.expire_due()?;
+            }
+            if icon_index.is_some_and(|index| fds[index].revents & POLLIN != 0) {
+                self.drain_icons();
             }
             self.finish_hypr()?;
             self.reduce_mailbox()?;
@@ -752,7 +774,7 @@ impl ToastRuntime {
                     });
                     let outcome = self
                         .state
-                        .receive(request, self.now(), wall_clock_seconds());
+                        .receive(*request, self.now(), wall_clock_seconds());
                     let Some(lifecycle) = outcome.accepted else {
                         self.dbus.return_error(
                             invocation,
@@ -936,6 +958,27 @@ impl ToastRuntime {
             KeyAction::Down => self.scroll_center(1),
             _ => {}
         }
+    }
+
+    /// Publishes finished bitmaps into the cache. Results for a cleared generation are stale by
+    /// definition and only mark their request complete.
+    fn drain_icons(&mut self) {
+        let Some(icons) = self.icons.as_ref() else {
+            return;
+        };
+        for decoded in icons.drain() {
+            let key = decoded.request.key.clone();
+            self.icon_cache
+                .complete_request(&key, decoded.request.generation);
+            match decoded.pixels {
+                Ok(pixels) => {
+                    self.icon_cache.insert_pixels(key, pixels);
+                }
+                Err(_) => self.icon_cache.insert_failure(key),
+            }
+        }
+        self.toast.pacing.mark_dirty();
+        self.center.pacing.mark_dirty();
     }
 
     /// Restricts toast input to the cards it draws. Empty space stays click-through, and the
@@ -1232,11 +1275,19 @@ impl ToastRuntime {
             };
             shapes.extend(underlines(&map, records[index].links, card.body, factor));
         }
+        let slots: Vec<_> = stack
+            .cards(&records)
+            .into_iter()
+            .zip(records.iter().copied())
+            .map(|(card, record)| (card.icon, record))
+            .collect();
+        let keys = card_icons(&mut self.icon_cache, self.icons.as_ref(), &slots, factor);
+        let icons = render_icons(&slots, &keys, &self.icon_cache, factor);
         let scene = RenderScene {
             shapes: &shapes,
             text: &composed.text,
             icon_glyphs: &[],
-            icons: &[],
+            icons: &icons,
             images: &[],
             editor_clip: None,
             underlays: &[],
@@ -1293,11 +1344,18 @@ impl ToastRuntime {
             };
             shapes.extend(underlines(&map, record.links, row.card.body, factor));
         }
+        let slots: Vec<_> = layout
+            .rows(&records, self.center_scroll)
+            .into_iter()
+            .map(|row| (row.card.icon, records[row.index]))
+            .collect();
+        let keys = card_icons(&mut self.icon_cache, self.icons.as_ref(), &slots, factor);
+        let icons = render_icons(&slots, &keys, &self.icon_cache, factor);
         let scene = RenderScene {
             shapes: &shapes,
             text: &composed.text,
             icon_glyphs: &[],
-            icons: &[],
+            icons: &icons,
             images: &[],
             editor_clip: None,
             underlays: &[],
@@ -1467,6 +1525,8 @@ fn toast_records(state: &NotificationState) -> Vec<CardRecord<'_>> {
         })
         .map(|record| CardRecord {
             id: record.lifecycle.id,
+            icon_name: record.app_icon.as_str(),
+            desktop_entry: record.desktop_entry.as_str(),
             summary: record.summary.as_str(),
             body: record.body.as_str(),
             actions: record.actions.as_slice(),
@@ -1485,6 +1545,8 @@ fn card_records(state: &NotificationState) -> Vec<CardRecord<'_>> {
         .iter()
         .map(|entry| CardRecord {
             id: entry.id,
+            icon_name: entry.app_icon.as_str(),
+            desktop_entry: entry.desktop_entry.as_str(),
             summary: entry.summary.as_str(),
             body: entry.body.as_str(),
             actions: entry.actions.as_slice(),
@@ -1557,6 +1619,80 @@ fn open_target(target: &str) {
         }
         Err(error) => eprintln!("wayface: unable to open a notification link: {error}"),
     }
+}
+
+/// Builds the icon key for each placed card, submitting a decode when the cache has none.
+///
+/// It takes the cache and worker rather than the whole runtime so the caller can keep holding
+/// the borrowed records it is drawing.
+fn card_icons(
+    cache: &mut IconCache,
+    worker: Option<&IconWorker>,
+    slots: &[(Rect, CardRecord<'_>)],
+    factor: f32,
+) -> Vec<Option<IconBitmapKey>> {
+    slots
+        .iter()
+        .map(|(bounds, record)| {
+            if record.icon_name.is_empty() && record.desktop_entry.is_empty() {
+                return None;
+            }
+            let size = (bounds.width * factor).round().max(1.0) as u32;
+            let key = IconBitmapKey {
+                desktop_entry: record.desktop_entry.to_owned(),
+                icon_name: record.icon_name.to_owned(),
+                width: size,
+                height: size,
+            };
+            if cache.contains_pixels(&key) {
+                cache.touch(&key);
+            } else if !cache.contains_failure(&key)
+                && !cache.contains_pending(&key)
+                && let Some(worker) = worker
+                && cache.begin_request(key.clone(), 0)
+            {
+                // One decode per key. A full queue simply leaves the fallback glyph in place.
+                let _ = worker.submit(IconRequest {
+                    key: key.clone(),
+                    generation: 0,
+                });
+            }
+            Some(key)
+        })
+        .collect()
+}
+
+fn scaled_rect(rect: Rect, factor: f32) -> Rect {
+    Rect::new(
+        rect.x * factor,
+        rect.y * factor,
+        rect.width * factor,
+        rect.height * factor,
+    )
+}
+
+/// Pairs each reserved slot with whatever the cache has for it. A missing bitmap is normal:
+/// the glyph fallback covers both "still decoding" and "no icon exists".
+fn render_icons<'a>(
+    slots: &'a [(Rect, CardRecord<'a>)],
+    keys: &'a [Option<IconBitmapKey>],
+    cache: &'a IconCache,
+    factor: f32,
+) -> Vec<RenderIcon<'a>> {
+    slots
+        .iter()
+        .zip(keys)
+        .map(|((bounds, _), key)| RenderIcon {
+            bitmap: key.as_ref(),
+            pixels: key.as_ref().and_then(|key| cache.pixels(key)),
+            bounds: scaled_rect(*bounds, factor),
+            fallback: IconGlyph {
+                content: ICON_FALLBACK,
+                visual_bounds: scaled_rect(*bounds, factor),
+                style: TextStyle::new(FontStack::SYMBOLS, bounds.height * factor, TEXT_MUTED),
+            },
+        })
+        .collect()
 }
 
 /// Wall-clock seconds since the epoch, used only to describe how old a record is. A clock that
@@ -2065,6 +2201,8 @@ mod tests {
             NotificationRequest {
                 replaces_id: None,
                 app_name: "test app".into(),
+                app_icon: "example".into(),
+                desktop_entry: "org.example.App".into(),
                 summary: "summary".into(),
                 body: "body".into(),
                 actions: Vec::new(),
@@ -2344,6 +2482,8 @@ mod tests {
                 NotificationRequest {
                     replaces_id: None,
                     app_name: "test app".into(),
+                    app_icon: "example".into(),
+                    desktop_entry: "org.example.App".into(),
                     summary: summary.into(),
                     body: "body".into(),
                     actions: Vec::new(),
@@ -2509,6 +2649,8 @@ mod tests {
                 NotificationRequest {
                     replaces_id: None,
                     app_name: "test app".into(),
+                    app_icon: "example".into(),
+                    desktop_entry: "org.example.App".into(),
                     summary: "actionable".into(),
                     body: "body".into(),
                     actions: vec![NotificationAction {

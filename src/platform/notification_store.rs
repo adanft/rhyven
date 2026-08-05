@@ -18,10 +18,10 @@ const APPLICATION_DIRECTORY: &str = "wayface";
 const STORE_DIRECTORY: &str = "notifications";
 const HISTORY_NAME: &str = "history";
 const HISTORY_TEMPORARY: &str = "history.new";
-/// v2 added the application name and the wall-clock receipt time. A v1 file is refused whole
+/// v3 added the icon identity, v2 the application name and wall-clock receipt time. A v1 file is refused whole
 /// rather than half-restored: the store predates any release, so there is no history worth a
 /// compatibility path that would then be carried forever.
-const FORMAT_HEADER: &str = "wayface-notifications v2";
+const FORMAT_HEADER: &str = "wayface-notifications v3";
 /// The plan's retention budget: at most 500 records OR 64 MiB of stored bytes, whichever binds
 /// first. Image sidecars will draw from this same budget when they land. It doubles as the read
 /// bound, because a file larger than anything we would ever write is corrupt by definition.
@@ -166,6 +166,10 @@ fn encode(snapshot: &Snapshot) -> String {
         text.push(' ');
         text.push_str(&escape(&record.app_name));
         text.push(' ');
+        text.push_str(&escape(&record.app_icon));
+        text.push(' ');
+        text.push_str(&escape(&record.desktop_entry));
+        text.push(' ');
         text.push_str(&escape(&record.summary));
         text.push(' ');
         text.push_str(&escape(&record.body));
@@ -210,6 +214,10 @@ fn encoded_record_len(record: &HistoryRecord) -> usize {
         + record.received_unix.to_string().len()
         + 1
         + escaped_len(&record.app_name)
+        + 1
+        + escaped_len(&record.app_icon)
+        + 1
+        + escaped_len(&record.desktop_entry)
         + 1
         + escaped_len(&record.summary)
         + 1
@@ -281,6 +289,8 @@ fn decode_record(line: &str) -> Result<HistoryRecord, String> {
         .parse::<u64>()
         .map_err(|_| "stored history entry has an invalid receipt time")?;
     let app_name = unescape(next()?)?;
+    let app_icon = unescape(next()?)?;
+    let desktop_entry = unescape(next()?)?;
     let summary = unescape(next()?)?;
     let body = unescape(next()?)?;
     let mut actions = Vec::new();
@@ -299,6 +309,8 @@ fn decode_record(line: &str) -> Result<HistoryRecord, String> {
     Ok(HistoryRecord {
         id,
         app_name,
+        app_icon,
+        desktop_entry,
         summary,
         body,
         actions,
@@ -429,6 +441,8 @@ mod tests {
         HistoryRecord {
             id: NotificationId::new(id).expect("nonzero identifier"),
             app_name: "notify-send".to_owned(),
+            app_icon: "dialog-information".to_owned(),
+            desktop_entry: "notify-send".to_owned(),
             summary: summary.to_owned(),
             body: body.to_owned(),
             actions: Vec::new(),
@@ -486,19 +500,49 @@ mod tests {
 
         assert!(decode("").is_err());
         // Neither an older nor a newer format is half-trusted: only this exact one is read.
-        assert!(decode("wayface-notifications v1\ndnd 0\n").is_err());
-        assert!(decode("wayface-notifications v3\ndnd 0\n").is_err());
-        assert!(decode("wayface-notifications v2\n").is_err());
-        assert!(decode("wayface-notifications v2\ndnd maybe\n").is_err());
+        assert!(decode("wayface-notifications v2\ndnd 0\n").is_err());
+        assert!(decode("wayface-notifications v4\ndnd 0\n").is_err());
+        assert!(decode("wayface-notifications v3\n").is_err());
+        assert!(decode("wayface-notifications v3\ndnd maybe\n").is_err());
         // One bad entry invalidates the file: a partial restore would silently lose records
         // with no way to tell which ones.
-        assert!(decode(&format!("{valid}record 0 1 1 1700000000 app zero body\n")).is_err());
-        assert!(decode(&format!("{valid}record 2 9 1 1700000000 app bad urgency\n")).is_err());
-        assert!(decode(&format!("{valid}record 2 1 2 1700000000 app bad read\n")).is_err());
+        assert!(
+            decode(&format!(
+                "{valid}record 0 1 1 1700000000 app icon entry zero body\n"
+            ))
+            .is_err()
+        );
+        assert!(
+            decode(&format!(
+                "{valid}record 2 9 1 1700000000 app icon entry bad urgency\n"
+            ))
+            .is_err()
+        );
+        assert!(
+            decode(&format!(
+                "{valid}record 2 1 2 1700000000 app icon entry bad read\n"
+            ))
+            .is_err()
+        );
         assert!(decode(&format!("{valid}record 2 1 1 1700000000\n")).is_err());
-        assert!(decode(&format!("{valid}record 2 1 1 1700000000 app s b key\n")).is_err());
-        assert!(decode(&format!("{valid}note 2 1 1 1700000000 app s b\n")).is_err());
-        assert!(decode(&format!("{valid}record 2 1 1 1700000000 app bad\\x b\n")).is_err());
+        assert!(
+            decode(&format!(
+                "{valid}record 2 1 1 1700000000 app icon entry s b key\n"
+            ))
+            .is_err()
+        );
+        assert!(
+            decode(&format!(
+                "{valid}note 2 1 1 1700000000 app icon entry s b\n"
+            ))
+            .is_err()
+        );
+        assert!(
+            decode(&format!(
+                "{valid}record 2 1 1 1700000000 app icon entry bad\\x b\n"
+            ))
+            .is_err()
+        );
     }
 
     #[test]
@@ -589,7 +633,8 @@ mod tests {
                 .len(),
             MAXIMUM_RECORDS
         );
-        let overflowing = format!("{encoded}record 9999 1 1 1700000000 app extra body\n");
+        let overflowing =
+            format!("{encoded}record 9999 1 1 1700000000 app icon entry extra body\n");
         assert!(decode(&overflowing).is_err());
     }
 

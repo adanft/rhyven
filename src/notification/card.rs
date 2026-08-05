@@ -17,7 +17,12 @@ pub(crate) const CARD_GAP: f32 = 8.0;
 
 const CARD_RADIUS: f32 = 12.0;
 const ACCENT_WIDTH: f32 = 3.0;
-const TEXT_INSET: f32 = 16.0;
+const ICON_SIZE: f32 = 32.0;
+const ICON_INSET: f32 = 14.0;
+const ICON_GAP: f32 = 12.0;
+/// Text starts past the icon, so the slot is reserved whether or not one resolves. A card that
+/// shifted its text depending on icon availability would jitter as bitmaps arrive.
+const TEXT_INSET: f32 = ICON_INSET + ICON_SIZE + ICON_GAP;
 const DISMISS_SIZE: f32 = 24.0;
 const DISMISS_INSET: f32 = 10.0;
 const SUMMARY_SIZE: f32 = 15.0;
@@ -57,6 +62,9 @@ pub(crate) const VISIBLE_ACTIONS: usize = 3;
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) struct CardRecord<'a> {
     pub id: NotificationId,
+    /// Identifies the sending application's icon. Either half may be empty.
+    pub icon_name: &'a str,
+    pub desktop_entry: &'a str,
     pub summary: &'a str,
     pub body: &'a str,
     pub actions: &'a [NotificationAction],
@@ -95,6 +103,8 @@ pub(crate) struct Card {
     pub bounds: Rect,
     pub surface: RoundedRect,
     pub accent: RoundedRect,
+    /// Always reserved. The host fills it with a bitmap or a glyph fallback.
+    pub icon: Rect,
     pub dismiss: Rect,
     pub body: Rect,
     pub actions: Vec<CardAction>,
@@ -124,6 +134,7 @@ impl Card {
                 CornerRadii::all(ACCENT_WIDTH * 0.5),
                 accent,
             ),
+            icon: Rect::new(x + ICON_INSET, y + ICON_INSET, ICON_SIZE, ICON_SIZE),
             dismiss: Rect::new(
                 x + CARD_WIDTH - DISMISS_INSET - DISMISS_SIZE,
                 y + DISMISS_INSET,
@@ -280,6 +291,8 @@ mod tests {
     fn record<'a>(actions: &'a [NotificationAction], links: &'a [BodyLink]) -> CardRecord<'a> {
         CardRecord {
             id: NotificationId::new(1).expect("nonzero identifier"),
+            icon_name: "example",
+            desktop_entry: "org.example.App",
             summary: "summary",
             body: "body",
             actions,
@@ -296,7 +309,7 @@ mod tests {
         let card = Card::new(16.0, 92.0, &record(&actions, &[]));
         let bounds = card.bounds;
 
-        for control in [card.dismiss, card.body] {
+        for control in [card.dismiss, card.body, card.icon] {
             assert!(control.x >= bounds.x);
             assert!(control.x + control.width <= bounds.x + bounds.width);
             assert!(control.y >= bounds.y);
@@ -309,6 +322,22 @@ mod tests {
         // The body band must not overlap the summary above it or the buttons below it.
         assert!(card.body.y > bounds.y + SUMMARY_BASELINE);
         assert!(card.body.y + card.body.height <= bounds.y + ACTION_TOP);
+    }
+
+    #[test]
+    fn the_icon_slot_is_reserved_whether_or_not_one_resolves() {
+        let with_icon = record(&[], &[]);
+        let mut without = with_icon;
+        without.icon_name = "";
+        without.desktop_entry = "";
+
+        let placed = Card::new(16.0, 92.0, &with_icon);
+        let bare = Card::new(16.0, 92.0, &without);
+
+        // Text must not shift as bitmaps arrive or fail, so the slot never depends on state.
+        assert_eq!(placed.icon, bare.icon);
+        assert_eq!(placed.body.x, bare.body.x);
+        assert!(placed.body.x >= placed.icon.x + placed.icon.width);
     }
 
     #[test]
@@ -352,8 +381,10 @@ mod tests {
         let card = Card::new(16.0, 92.0, &record(&actions, &[]));
 
         assert_eq!(card.actions.len(), VISIBLE_ACTIONS);
+        // Buttons align with the text, past the icon slot, and still clear the card's edge.
         let last = card.actions[VISIBLE_ACTIONS - 1].bounds;
-        assert!(last.x + last.width <= card.bounds.x + card.bounds.width - TEXT_INSET);
+        assert_eq!(card.actions[0].bounds.x, card.bounds.x + TEXT_INSET);
+        assert!(last.x + last.width <= card.bounds.x + card.bounds.width - ICON_INSET);
     }
 
     #[test]

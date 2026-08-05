@@ -147,7 +147,9 @@ unsafe extern "C" {
 pub(crate) enum DbusRequest {
     Notify {
         invocation: *mut c_void,
-        request: NotificationRequest,
+        /// Boxed so one large variant does not set the size of every mailbox slot: the queue
+        /// holds up to MAX_MAILBOX of these at once.
+        request: Box<NotificationRequest>,
     },
     Close {
         invocation: *mut c_void,
@@ -561,7 +563,7 @@ unsafe extern "C" fn method_call(
     let request = match method {
         Some("Notify") => parse_notify(parameters).map(|request| DbusRequest::Notify {
             invocation,
-            request,
+            request: Box::new(request),
         }),
         Some("CloseNotification") => {
             parse_close(parameters).map(|id| DbusRequest::Close { invocation, id })
@@ -629,7 +631,7 @@ fn parse_notify(parameters: *mut c_void) -> Result<NotificationRequest, ()> {
     let timeout = valid.then(|| unsafe { g_variant_get_int32(timeout_value) });
     // SAFETY: `hints` is a live a{sv} dictionary for the rest of this scope.
     // SAFETY: `hints` is a live a{sv} dictionary for the rest of this scope.
-    let (urgency, resident, transient, sound_name, suppress_sound) = if valid {
+    let (urgency, resident, transient, sound_name, suppress_sound, desktop_entry) = if valid {
         unsafe {
             (
                 parse_urgency(hints),
@@ -637,10 +639,11 @@ fn parse_notify(parameters: *mut c_void) -> Result<NotificationRequest, ()> {
                 parse_flag(hints, c"transient"),
                 parse_sound_name(hints),
                 parse_flag(hints, c"suppress-sound"),
+                parse_text_hint(hints, c"desktop-entry").unwrap_or_default(),
             )
         }
     } else {
-        (Urgency::Normal, false, false, None, false)
+        (Urgency::Normal, false, false, None, false, String::new())
     };
     let parsed_actions = if valid {
         parse_actions(actions)
@@ -654,11 +657,12 @@ fn parse_notify(parameters: *mut c_void) -> Result<NotificationRequest, ()> {
         g_variant_unref(hints);
         g_variant_unref(timeout_value);
     }
-    let _ = app_icon;
     let timeout = timeout.ok_or(())?;
     Ok(NotificationRequest {
         replaces_id,
         app_name,
+        app_icon,
+        desktop_entry,
         summary,
         body: sanitized.text,
         body_links: sanitized.links,
@@ -740,10 +744,19 @@ unsafe fn parse_urgency(hints: *mut c_void) -> Urgency {
 /// # Safety
 /// `hints` must be a live `a{sv}` dictionary.
 unsafe fn parse_sound_name(hints: *mut c_void) -> Option<String> {
+    // SAFETY: the caller guarantees a live dictionary.
+    unsafe { parse_text_hint(hints, c"sound-name") }
+}
+
+/// Reads one bounded string hint, treating an empty value as absent.
+///
+/// # Safety
+/// `hints` must be a live `a{sv}` dictionary.
+unsafe fn parse_text_hint(hints: *mut c_void, key: &CStr) -> Option<String> {
     // SAFETY: the caller guarantees a live dictionary, and the reader only runs after the value
     // has been confirmed to be a string.
-    let name = unsafe {
-        hint(hints, c"sound-name", c"s", |value| {
+    let value = unsafe {
+        hint(hints, key, c"s", |value| {
             let mut length = 0;
             let raw = g_variant_get_string(value, &mut length);
             (length <= MAX_NOTIFY_STRING_BYTES)
@@ -751,7 +764,7 @@ unsafe fn parse_sound_name(hints: *mut c_void) -> Option<String> {
                 .flatten()
         })
     }??;
-    (!name.is_empty()).then_some(name)
+    (!value.is_empty()).then_some(value)
 }
 
 /// # Safety
@@ -977,6 +990,27 @@ mod tests {
             "the site"
         );
         assert_eq!(request.body_links[0].target, "https://example.com");
+    }
+
+    #[test]
+    fn the_icon_identity_reaches_the_reducer() {
+        let request = parsed(
+            c"('spotify', uint32 0, 'audio-x-generic', 'summary', 'body', @as [], \
+              {'desktop-entry': <'spotify'>}, int32 -1)",
+        )
+        .expect("valid Notify parameters should parse");
+
+        assert_eq!(request.app_name, "spotify");
+        assert_eq!(request.app_icon, "audio-x-generic");
+        assert_eq!(request.desktop_entry, "spotify");
+
+        // Both halves are optional, and an absent desktop entry is not a guess worth making.
+        let bare = with_hints("@a{sv} {}");
+        assert_eq!(bare.desktop_entry, "");
+        assert_eq!(
+            with_hints("{'desktop-entry': <uint32 1>}").desktop_entry,
+            ""
+        );
     }
 
     #[test]

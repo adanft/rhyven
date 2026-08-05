@@ -156,6 +156,8 @@ mod tests {
         NotificationRecord {
             lifecycle: token(id, 1),
             app_name: String::new(),
+            app_icon: String::new(),
+            desktop_entry: String::new(),
             summary: String::new(),
             body: String::new(),
             actions: Vec::new(),

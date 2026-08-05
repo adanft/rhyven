@@ -70,6 +70,10 @@ pub(crate) enum Timeout {
 pub(crate) struct NotificationRequest {
     pub(crate) replaces_id: Option<NotificationId>,
     pub(crate) app_name: String,
+    /// The themeable icon name the sender supplied, if any.
+    pub(crate) app_icon: String,
+    /// The sender's desktop-entry basename, which identifies its application icon.
+    pub(crate) desktop_entry: String,
     pub(crate) summary: String,
     pub(crate) body: String,
     pub(crate) actions: Vec<NotificationAction>,
@@ -91,6 +95,8 @@ pub(crate) struct NotificationRequest {
 pub(crate) struct NotificationRecord {
     pub(crate) lifecycle: LifecycleToken,
     pub(crate) app_name: String,
+    pub(crate) app_icon: String,
+    pub(crate) desktop_entry: String,
     pub(crate) summary: String,
     pub(crate) body: String,
     pub(crate) actions: Vec<NotificationAction>,
@@ -111,6 +117,8 @@ pub(crate) struct NotificationRecord {
 pub(crate) struct HistoryRecord {
     pub(crate) id: NotificationId,
     pub(crate) app_name: String,
+    pub(crate) app_icon: String,
+    pub(crate) desktop_entry: String,
     pub(crate) summary: String,
     pub(crate) body: String,
     pub(crate) actions: Vec<NotificationAction>,

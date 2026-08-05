@@ -42,6 +42,8 @@ impl HistoryState {
         let snapshot = HistoryRecord {
             id: record.lifecycle.id,
             app_name: record.app_name.clone(),
+            app_icon: record.app_icon.clone(),
+            desktop_entry: record.desktop_entry.clone(),
             summary: record.summary.clone(),
             body: record.body.clone(),
             actions: record.actions.clone(),
@@ -343,6 +345,8 @@ impl NotificationState {
                 generation: self.allocate_generation(),
             },
             app_name: request.app_name,
+            app_icon: request.app_icon,
+            desktop_entry: request.desktop_entry,
             summary: request.summary,
             body: request.body,
             actions: request.actions,
@@ -433,6 +437,8 @@ mod tests {
         NotificationRequest {
             replaces_id: None,
             app_name: "test app".into(),
+            app_icon: "example".into(),
+            desktop_entry: "org.example.App".into(),
             summary: "summary".into(),
             body: "body".into(),
             actions: Vec::new(),
@@ -797,6 +803,8 @@ mod tests {
         let restored = HistoryRecord {
             id: NotificationId::new(4242).expect("nonzero identifier"),
             app_name: "previous".into(),
+            app_icon: String::new(),
+            desktop_entry: String::new(),
             summary: "from a previous session".into(),
             body: "body".into(),
             actions: Vec::new(),
@@ -825,6 +833,8 @@ mod tests {
             .map(|id| HistoryRecord {
                 id: NotificationId::new(id).expect("nonzero identifier"),
                 app_name: "app".into(),
+                app_icon: String::new(),
+                desktop_entry: String::new(),
                 summary: "summary".into(),
                 body: "body".into(),
                 actions: Vec::new(),
