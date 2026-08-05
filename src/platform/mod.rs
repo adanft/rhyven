@@ -6,6 +6,7 @@ pub mod font;
 pub mod gio;
 pub mod icon;
 pub mod icon_worker;
+pub mod local_time;
 pub mod notification_ipc;
 pub mod notification_sound;
 pub mod notification_store;
