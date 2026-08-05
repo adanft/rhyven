@@ -1,6 +1,6 @@
 use super::model::{
-    CloseReason, LifecycleGeneration, LifecycleToken, NotificationId, NotificationRecord,
-    NotificationRequest, Urgency,
+    CloseReason, HistoryRecord, LifecycleGeneration, LifecycleToken, NotificationId,
+    NotificationRecord, NotificationRequest, Urgency,
 };
 use super::policy::normalize_timeout;
 use super::toast::ToastState;
@@ -22,11 +22,54 @@ pub(crate) struct ReducerOutcome {
     pub(crate) effects: Vec<NotificationEffect>,
 }
 
+/// Pure, in-memory notification-center history. Durable storage is intentionally deferred.
+#[derive(Debug, Default)]
+struct HistoryState {
+    records: Vec<HistoryRecord>,
+}
+
+impl HistoryState {
+    fn record(&mut self, record: &NotificationRecord) {
+        let snapshot = HistoryRecord {
+            id: record.lifecycle.id,
+            summary: record.summary.clone(),
+            body: record.body.clone(),
+            actions: record.actions.clone(),
+            urgency: record.urgency,
+            unread: true,
+        };
+        if let Some(index) = self
+            .records
+            .iter()
+            .position(|entry| entry.id == snapshot.id)
+        {
+            self.records.remove(index);
+        }
+        self.records.insert(0, snapshot);
+    }
+
+    fn records(&self) -> &[HistoryRecord] {
+        &self.records
+    }
+
+    fn mark_all_read(&mut self) {
+        for record in &mut self.records {
+            record.unread = false;
+        }
+    }
+
+    fn clear(&mut self) {
+        self.records.clear();
+    }
+}
+
 /// Pure active-notification state. Its caller supplies monotonic elapsed time.
 #[derive(Debug)]
 pub(crate) struct NotificationState {
     records: Vec<NotificationRecord>,
     toasts: ToastState,
+    history: HistoryState,
+    dnd_enabled: bool,
     next_id: u32,
     next_generation: u64,
 }
@@ -36,6 +79,8 @@ impl Default for NotificationState {
         Self {
             records: Vec::new(),
             toasts: ToastState::default(),
+            history: HistoryState::default(),
+            dnd_enabled: false,
             next_id: 1,
             next_generation: 1,
         }
@@ -57,8 +102,14 @@ impl NotificationState {
             let id = replaced.id;
             let record = self.record_for(id, request, now);
             let lifecycle = record.lifecycle;
+            let urgency = record.urgency;
+            self.history.record(&record);
             self.records.push(record);
-            self.toasts.replace(replaced, lifecycle, &self.records, now);
+            if self.toast_eligible(urgency) {
+                self.toasts.replace(replaced, lifecycle, &self.records, now);
+            } else {
+                self.toasts.remove(replaced, &self.records, now);
+            }
             return ReducerOutcome {
                 accepted: Some(lifecycle),
                 effects: Vec::new(),
@@ -81,8 +132,12 @@ impl NotificationState {
         let id = self.allocate_id();
         let record = self.record_for(id, request, now);
         let lifecycle = record.lifecycle;
+        let urgency = record.urgency;
+        self.history.record(&record);
         self.records.push(record);
-        self.toasts.admit(lifecycle, &self.records, now);
+        if self.toast_eligible(urgency) {
+            self.toasts.admit(lifecycle, &self.records, now);
+        }
         ReducerOutcome {
             accepted: Some(lifecycle),
             effects,
@@ -131,6 +186,29 @@ impl NotificationState {
         &self.records
     }
 
+    pub(crate) fn set_dnd_enabled(&mut self, enabled: bool, now: Duration) {
+        self.dnd_enabled = enabled;
+        if enabled {
+            self.toasts.suppress_pending_noncritical(&self.records, now);
+        }
+    }
+
+    pub(crate) fn dnd_enabled(&self) -> bool {
+        self.dnd_enabled
+    }
+
+    pub(crate) fn history(&self) -> &[HistoryRecord] {
+        self.history.records()
+    }
+
+    pub(crate) fn mark_history_read(&mut self) {
+        self.history.mark_all_read();
+    }
+
+    pub(crate) fn clear_history(&mut self) {
+        self.history.clear();
+    }
+
     /// The bounded, current presentation membership. Records remain authoritative.
     pub(crate) fn visible_toasts(&self) -> &[LifecycleToken] {
         self.toasts.visible()
@@ -163,6 +241,10 @@ impl NotificationState {
             timeout,
             deadline: timeout.map(|timeout| now.saturating_add(timeout)),
         }
+    }
+
+    fn toast_eligible(&self, urgency: Urgency) -> bool {
+        !self.dnd_enabled || urgency == Urgency::Critical
     }
 
     fn allocate_id(&mut self) -> NotificationId {
@@ -636,6 +718,195 @@ mod tests {
         );
         assert!(state.toasts.visible().len() <= 5);
         assert!(state.toasts.pending().len() <= 50);
+    }
+
+    #[test]
+    fn dnd_suppresses_new_noncritical_toasts_without_backfill() {
+        let mut state = NotificationState::default();
+        state.set_dnd_enabled(true, Duration::ZERO);
+
+        let low = accepted(state.receive(
+            request(Urgency::Low, Timeout::SenderDefault),
+            Duration::ZERO,
+        ));
+        let normal = accepted(state.receive(
+            request(Urgency::Normal, Timeout::SenderDefault),
+            Duration::ZERO,
+        ));
+        let critical = accepted(state.receive(
+            request(Urgency::Critical, Timeout::SenderDefault),
+            Duration::ZERO,
+        ));
+        state.set_dnd_enabled(false, Duration::ZERO);
+
+        assert!(!state.dnd_enabled());
+        assert_eq!(state.visible_toasts(), &[critical]);
+        assert!(!state.toasts.pending().contains(&low));
+        assert!(!state.toasts.pending().contains(&normal));
+        assert_eq!(
+            state
+                .history()
+                .iter()
+                .map(|record| record.id)
+                .collect::<Vec<_>>(),
+            vec![critical.id, normal.id, low.id]
+        );
+    }
+
+    #[test]
+    fn enabling_dnd_drops_pending_noncritical_toasts_but_keeps_visible_cards() {
+        let mut state = NotificationState::default();
+        let visible: Vec<_> = (0..5)
+            .map(|_| {
+                accepted(state.receive(
+                    request(Urgency::Normal, Timeout::SenderDefault),
+                    Duration::ZERO,
+                ))
+            })
+            .collect();
+        let pending_normal = accepted(state.receive(
+            request(Urgency::Normal, Timeout::SenderDefault),
+            Duration::ZERO,
+        ));
+        let pending_critical = accepted(state.receive(
+            request(Urgency::Critical, Timeout::SenderDefault),
+            Duration::ZERO,
+        ));
+
+        state.set_dnd_enabled(true, Duration::ZERO);
+
+        assert_eq!(state.visible_toasts(), visible);
+        assert!(!state.toasts.pending().contains(&pending_normal));
+        assert_eq!(state.toasts.pending(), &[pending_critical]);
+    }
+
+    #[test]
+    fn replacement_promotes_one_history_entry_and_makes_it_unread() {
+        let mut state = NotificationState::default();
+        let first = accepted(state.receive(
+            request(Urgency::Normal, Timeout::SenderDefault),
+            Duration::ZERO,
+        ));
+        let second = accepted(state.receive(
+            request(Urgency::Low, Timeout::SenderDefault),
+            Duration::ZERO,
+        ));
+        state.mark_history_read();
+        let mut replacement = request(Urgency::Critical, Timeout::SenderDefault);
+        replacement.replaces_id = Some(first.id);
+        replacement.summary = "updated".into();
+
+        let replaced = accepted(state.receive(replacement, Duration::from_secs(1)));
+
+        assert_eq!(state.history().len(), 2);
+        assert_eq!(state.history()[0].id, first.id);
+        assert_eq!(state.history()[0].summary, "updated");
+        assert!(state.history()[0].unread);
+        assert_eq!(state.history()[1].id, second.id);
+        assert!(!state.history()[1].unread);
+        assert_eq!(replaced.id, first.id);
+    }
+
+    #[test]
+    fn dnd_replacement_updates_history_without_admitting_a_noncritical_toast() {
+        let mut state = NotificationState::default();
+        let original = accepted(state.receive(
+            request(Urgency::Normal, Timeout::SenderDefault),
+            Duration::ZERO,
+        ));
+        state.set_dnd_enabled(true, Duration::ZERO);
+        let mut replacement = request(Urgency::Low, Timeout::SenderDefault);
+        replacement.replaces_id = Some(original.id);
+        replacement.summary = "quiet update".into();
+
+        let replaced = accepted(state.receive(replacement, Duration::from_secs(1)));
+
+        assert_eq!(replaced.id, original.id);
+        assert!(state.visible_toasts().is_empty());
+        assert!(state.toasts.pending().is_empty());
+        assert_eq!(state.history().len(), 1);
+        assert_eq!(state.history()[0].summary, "quiet update");
+        assert!(state.history()[0].unread);
+    }
+
+    #[test]
+    fn clearing_history_does_not_change_active_toasts_deadlines_or_close_effects() {
+        let mut state = NotificationState::default();
+        let first = accepted(state.receive(
+            request(Urgency::Normal, Timeout::Explicit(Duration::from_secs(3))),
+            Duration::ZERO,
+        ));
+        let second = accepted(state.receive(
+            request(Urgency::Normal, Timeout::SenderDefault),
+            Duration::ZERO,
+        ));
+        let visible = state.visible_toasts().to_vec();
+        let pending = state.toasts.pending().to_vec();
+        let deadline = state.next_deadline();
+
+        state.clear_history();
+
+        assert!(state.history().is_empty());
+        assert_eq!(state.records().len(), 2);
+        assert_eq!(state.visible_toasts(), visible);
+        assert_eq!(state.toasts.pending(), pending);
+        assert_eq!(state.next_deadline(), deadline);
+        assert_eq!(
+            state.expire(first, Duration::from_secs(3)).effects,
+            vec![NotificationEffect::Close {
+                lifecycle: first,
+                reason: CloseReason::Expired,
+            }]
+        );
+        assert!(
+            state
+                .records()
+                .iter()
+                .any(|record| record.lifecycle == second)
+        );
+    }
+
+    #[test]
+    fn history_retains_expired_dismissed_and_evicted_notifications() {
+        let mut state = NotificationState::default();
+        let dismissed = accepted(state.receive(
+            request(Urgency::Normal, Timeout::SenderDefault),
+            Duration::ZERO,
+        ));
+        let expired = accepted(state.receive(
+            request(Urgency::Normal, Timeout::Explicit(Duration::from_secs(1))),
+            Duration::ZERO,
+        ));
+        let _ = state.close(dismissed, CloseReason::Dismissed, Duration::ZERO);
+        let _ = state.expire(expired, Duration::from_secs(1));
+        let mut evicted = None;
+        for _ in 0..ACTIVE_CAPACITY {
+            let lifecycle = accepted(state.receive(
+                request(Urgency::Normal, Timeout::SenderDefault),
+                Duration::ZERO,
+            ));
+            evicted.get_or_insert(lifecycle);
+        }
+        let evicted = evicted.expect("active capacity loop always receives a notification");
+        let _ = state.receive(
+            request(Urgency::Critical, Timeout::SenderDefault),
+            Duration::ZERO,
+        );
+
+        assert!(
+            state
+                .history()
+                .iter()
+                .any(|record| record.id == dismissed.id)
+        );
+        assert!(state.history().iter().any(|record| record.id == expired.id));
+        assert!(state.history().iter().any(|record| record.id == evicted.id));
+        assert!(
+            !state
+                .records()
+                .iter()
+                .any(|record| record.lifecycle == evicted)
+        );
     }
 
     fn record(state: &NotificationState, lifecycle: LifecycleToken) -> &NotificationRecord {

@@ -86,3 +86,14 @@ pub(crate) struct NotificationRecord {
     pub(crate) timeout: Option<Duration>,
     pub(crate) deadline: Option<Duration>,
 }
+
+/// Snapshot retained for the notification center independently of active delivery.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct HistoryRecord {
+    pub(crate) id: NotificationId,
+    pub(crate) summary: String,
+    pub(crate) body: String,
+    pub(crate) actions: Vec<NotificationAction>,
+    pub(crate) urgency: Urgency,
+    pub(crate) unread: bool,
+}

@@ -74,6 +74,17 @@ impl ToastState {
         self.promote(records, now);
     }
 
+    pub(super) fn suppress_pending_noncritical(
+        &mut self,
+        records: &[NotificationRecord],
+        now: Duration,
+    ) {
+        self.remove_stale(records, now);
+        self.pending
+            .retain(|token| urgency_for(*token, records) == Urgency::Critical);
+        self.promote(records, now);
+    }
+
     pub(super) fn visible(&self) -> &[LifecycleToken] {
         &self.visible
     }
