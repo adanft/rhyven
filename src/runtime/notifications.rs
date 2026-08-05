@@ -940,6 +940,17 @@ impl ToastRuntime {
                 self.center_scroll =
                     layout.clamp_scroll_rows(self.center_scroll, self.state.history().len());
             }
+            // A history entry whose record already closed or expired has nothing to invoke.
+            CenterIntent::InvokeAction { id, key } => {
+                let Some(lifecycle) = self.lifecycle_for(id.get()) else {
+                    return;
+                };
+                let outcome = self.state.invoke_action(lifecycle, &key, self.now());
+                if let Err(error) = self.emit_effects(outcome.effects) {
+                    eprintln!("wayface: unable to deliver a notification action: {error}");
+                }
+                self.toast.pacing.mark_dirty();
+            }
         }
         self.center.pacing.mark_dirty();
         self.history_dirty = true;
@@ -1755,7 +1766,7 @@ unsafe extern "C" fn frame_done(data: *mut c_void, callback: *mut wl_callback, _
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::notification::model::{NotificationRequest, Timeout, Urgency};
+    use crate::notification::model::{NotificationAction, NotificationRequest, Timeout, Urgency};
 
     fn runtime_with_notification() -> ToastRuntime {
         let mut runtime = ToastRuntime::new().expect("test runtime should initialize");
@@ -2106,6 +2117,58 @@ mod tests {
                 .any(|record| record.lifecycle.id == dismissed)
         );
         assert_eq!(runtime.state.records().len(), 2);
+    }
+
+    #[test]
+    fn pressing_an_action_button_closes_the_record_it_belongs_to() {
+        let mut runtime = runtime_with_notification();
+        let lifecycle = runtime
+            .state
+            .receive(
+                NotificationRequest {
+                    replaces_id: None,
+                    summary: "actionable".into(),
+                    body: "body".into(),
+                    actions: vec![NotificationAction {
+                        key: "open".into(),
+                        label: "Open".into(),
+                    }],
+                    urgency: Urgency::Normal,
+                    timeout: Timeout::SenderDefault,
+                },
+                Duration::ZERO,
+            )
+            .accepted
+            .expect("notification should be accepted");
+        let layout = CenterLayout::new();
+        let button = layout.rows(runtime.state.history(), 0)[0].actions[0].bounds;
+
+        runtime.press_center(button.x + 1.0, button.y + 1.0);
+
+        // The active record is gone, while the untouched one and the whole history remain.
+        assert!(
+            !runtime
+                .state
+                .records()
+                .iter()
+                .any(|record| record.lifecycle == lifecycle)
+        );
+        assert_eq!(runtime.state.records().len(), 1);
+        assert_eq!(runtime.state.history().len(), 2);
+    }
+
+    #[test]
+    fn an_action_on_an_already_closed_record_is_inert() {
+        let mut runtime = runtime_with_notification();
+
+        // The seeded notification carries no action, so nothing on it can be invoked.
+        runtime.apply_center_intent(CenterIntent::InvokeAction {
+            id: runtime.state.history()[0].id,
+            key: "open".into(),
+        });
+
+        assert_eq!(runtime.state.records().len(), 1);
+        assert_notification_runtime_remains_alive(&mut runtime);
     }
 
     #[test]

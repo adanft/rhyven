@@ -376,8 +376,13 @@ impl NotificationDbus {
     }
 
     pub(crate) fn return_capabilities(&self, invocation: *mut c_void) {
-        let mut child = unsafe { g_variant_new_strv(ptr::null(), 0) };
-        // SAFETY: The invocation is owned by the mailbox and the empty capability array is truthful.
+        // Only capabilities with a complete end-to-end path belong here. `actions` earns its
+        // place because the center renders the buttons, invocation reaches the reducer, and the
+        // reducer emits ActionInvoked before exactly one close.
+        let capabilities = [c"actions".as_ptr()];
+        let mut child =
+            unsafe { g_variant_new_strv(capabilities.as_ptr(), capabilities.len() as isize) };
+        // SAFETY: The invocation is owned by the mailbox and every advertised capability is supported.
         unsafe {
             g_dbus_method_invocation_return_value(invocation, g_variant_new_tuple(&mut child, 1))
         };

@@ -25,11 +25,20 @@ const ROW_RADIUS: f32 = 12.0;
 const ACCENT_WIDTH: f32 = 3.0;
 const DISMISS_SIZE: f32 = 24.0;
 const DISMISS_INSET: f32 = 10.0;
+const ACTION_TOP: f32 = 62.0;
+const ACTION_HEIGHT: f32 = 24.0;
+const ACTION_WIDTH: f32 = 96.0;
+const ACTION_GAP: f32 = 6.0;
+const ACTION_RADIUS: f32 = 6.0;
+/// How many action buttons fit on one fixed-height row. Rows cannot grow without breaking
+/// row-granular scrolling, so a record with more actions than this shows only the first few.
+const VISIBLE_ACTIONS: usize = 3;
 
 pub(crate) const PANEL_BACKGROUND: Color = Color::srgb8(24, 24, 32);
 pub(crate) const PANEL_BORDER: Color = Color::srgb8(58, 58, 72);
 pub(crate) const ROW_BACKGROUND: Color = Color::srgb8(30, 30, 38);
 pub(crate) const CLEAR_BACKGROUND: Color = Color::srgb8(40, 40, 52);
+pub(crate) const ACTION_BACKGROUND: Color = Color::srgb8(49, 50, 68);
 pub(crate) const TEXT_PRIMARY: Color = Color::srgb8(245, 245, 250);
 pub(crate) const TEXT_MUTED: Color = Color::srgb8(166, 173, 200);
 pub(crate) const ACCENT_LOW: Color = Color::srgb8(166, 173, 200);
@@ -53,6 +62,7 @@ const SUMMARY_SIZE: f32 = 15.0;
 const SUMMARY_BASELINE: f32 = 30.0;
 const BODY_BASELINE: f32 = 54.0;
 const DISMISS_BASELINE: f32 = 17.0;
+const ACTION_LABEL_BASELINE: f32 = 16.0;
 const ROW_TEXT_INSET: f32 = 16.0;
 const TITLE_LABEL: &str = "Notifications";
 const CLEAR_LABEL: &str = "Clear";
@@ -69,15 +79,27 @@ pub(crate) struct CenterScene<'a> {
 }
 
 /// What a pointer press on the center means. The reducer decides the effect.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) enum CenterIntent {
     ToggleDoNotDisturb,
     ClearHistory,
     Dismiss(NotificationId),
+    /// The key identifies the action, so the reducer can refuse one the sender replaced away.
+    InvokeAction {
+        id: NotificationId,
+        key: String,
+    },
+}
+
+/// One action button placed on its row. `index` addresses the record's own action list.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub(crate) struct CenterAction {
+    pub index: usize,
+    pub bounds: Rect,
 }
 
 /// One fully visible history card. Partial rows never exist, so no clipping is required.
-#[derive(Debug, Clone, Copy, PartialEq)]
+#[derive(Debug, Clone, PartialEq)]
 pub(crate) struct CenterRow {
     pub index: usize,
     pub id: NotificationId,
@@ -85,6 +107,7 @@ pub(crate) struct CenterRow {
     pub card: RoundedRect,
     pub accent: RoundedRect,
     pub dismiss: Rect,
+    pub actions: Vec<CenterAction>,
 }
 
 /// Fixed-size center geometry in logical surface coordinates.
@@ -243,6 +266,19 @@ impl CenterLayout {
                         DISMISS_SIZE,
                         DISMISS_SIZE,
                     ),
+                    actions: (0..record.actions.len().min(VISIBLE_ACTIONS))
+                        .map(|slot| CenterAction {
+                            index: slot,
+                            bounds: Rect::new(
+                                bounds.x
+                                    + ROW_TEXT_INSET
+                                    + slot as f32 * (ACTION_WIDTH + ACTION_GAP),
+                                bounds.y + ACTION_TOP,
+                                ACTION_WIDTH,
+                                ACTION_HEIGHT,
+                            ),
+                        })
+                        .collect(),
                 }
             })
             .collect()
@@ -339,6 +375,25 @@ impl CenterLayout {
                 TextAlignment::Start,
                 factor,
             ));
+            for action in &row.actions {
+                shapes.push(
+                    RoundedRect::new(
+                        action.bounds,
+                        CornerRadii::all(ACTION_RADIUS),
+                        ACTION_BACKGROUND,
+                    )
+                    .scaled(factor),
+                );
+                text.push(label(
+                    record.actions[action.index].label.as_str(),
+                    (action.bounds.x, action.bounds.y + ACTION_LABEL_BASELINE),
+                    LABEL_SIZE,
+                    TEXT_PRIMARY,
+                    action.bounds.width,
+                    TextAlignment::Center,
+                    factor,
+                ));
+            }
             text.push(label(
                 DISMISS_LABEL,
                 (row.dismiss.x, row.dismiss.y + DISMISS_BASELINE),
@@ -367,10 +422,20 @@ impl CenterLayout {
         if self.dnd_bounds().contains(x, y) {
             return Some(CenterIntent::ToggleDoNotDisturb);
         }
-        self.rows(history, scroll_rows)
-            .into_iter()
-            .find(|row| row.dismiss.contains(x, y))
-            .map(|row| CenterIntent::Dismiss(row.id))
+        for row in self.rows(history, scroll_rows) {
+            if row.dismiss.contains(x, y) {
+                return Some(CenterIntent::Dismiss(row.id));
+            }
+            for action in &row.actions {
+                if action.bounds.contains(x, y) {
+                    return Some(CenterIntent::InvokeAction {
+                        id: row.id,
+                        key: history[row.index].actions[action.index].key.clone(),
+                    });
+                }
+            }
+        }
+        None
     }
 
     const DND_ROW_TOP: f32 = OUTER_PADDING + HEADER_HEIGHT + SECTION_GAP;
@@ -409,6 +474,21 @@ const fn accent_color(urgency: Urgency) -> Color {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::notification::model::NotificationAction;
+
+    fn with_actions(count: usize, labels: &[&str]) -> Vec<HistoryRecord> {
+        let mut records = history(count);
+        for record in &mut records {
+            record.actions = labels
+                .iter()
+                .map(|label| NotificationAction {
+                    key: label.to_lowercase(),
+                    label: (*label).to_owned(),
+                })
+                .collect();
+        }
+        records
+    }
 
     fn history(count: usize) -> Vec<HistoryRecord> {
         (1..=count)
@@ -508,6 +588,76 @@ mod tests {
             layout.hit(layout.title().x, layout.title().y, &history, 0),
             None
         );
+    }
+
+    #[test]
+    fn action_buttons_sit_below_the_body_aligned_to_the_left_edge() {
+        let layout = CenterLayout::new();
+        let history = with_actions(1, &["Open", "Archive"]);
+
+        let row = layout.rows(&history, 0).remove(0);
+        let card = row.card.bounds;
+
+        assert_eq!(row.actions.len(), 2);
+        // Below the body baseline, inside the card, and flush with the text inset.
+        assert_eq!(row.actions[0].bounds.x, card.x + ROW_TEXT_INSET);
+        assert!(row.actions[0].bounds.y > card.y + BODY_BASELINE);
+        assert!(row.actions[1].bounds.y + row.actions[1].bounds.height <= card.y + card.height);
+        assert_eq!(row.actions[0].bounds.y, row.actions[1].bounds.y);
+        assert_eq!(
+            row.actions[1].bounds.x - (row.actions[0].bounds.x + row.actions[0].bounds.width),
+            ACTION_GAP
+        );
+        // Buttons must not run under the dismiss control.
+        assert!(
+            row.actions[row.actions.len() - 1].bounds.x
+                + row.actions[row.actions.len() - 1].bounds.width
+                <= card.x + card.width - ROW_TEXT_INSET
+        );
+    }
+
+    #[test]
+    fn a_row_shows_only_the_actions_that_fit_on_it() {
+        let layout = CenterLayout::new();
+        let history = with_actions(1, &["A", "B", "C", "D", "E"]);
+
+        let row = layout.rows(&history, 0).remove(0);
+
+        assert_eq!(row.actions.len(), VISIBLE_ACTIONS);
+        let last = row.actions[VISIBLE_ACTIONS - 1].bounds;
+        assert!(last.x + last.width <= row.card.bounds.x + row.card.bounds.width);
+        assert!(layout.rows(&with_actions(1, &[]), 0)[0].actions.is_empty());
+    }
+
+    #[test]
+    fn pressing_an_action_button_names_the_action_it_invokes() {
+        let layout = CenterLayout::new();
+        let history = with_actions(1, &["Open", "Archive"]);
+        let row = layout.rows(&history, 0).remove(0);
+        let second = row.actions[1].bounds;
+
+        assert_eq!(
+            layout.hit(second.x + 1.0, second.y + 1.0, &history, 0),
+            Some(CenterIntent::InvokeAction {
+                id: row.id,
+                key: "archive".into(),
+            })
+        );
+        // The space beside the buttons stays inert.
+        let beside = row.actions[1].bounds.x + row.actions[1].bounds.width + 2.0;
+        assert_eq!(layout.hit(beside, second.y + 1.0, &history, 0), None);
+    }
+
+    #[test]
+    fn each_action_adds_its_own_button_and_label_to_the_scene() {
+        let layout = CenterLayout::new();
+        let history = with_actions(1, &["Open", "Archive"]);
+
+        let scene = layout.scene(&history, false, 0, 1.0);
+
+        assert_eq!(scene.shapes.len(), 4 + 3 + 2);
+        assert!(contents(&scene).contains(&"Open"));
+        assert!(contents(&scene).contains(&"Archive"));
     }
 
     #[test]
