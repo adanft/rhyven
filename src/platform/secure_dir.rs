@@ -43,6 +43,19 @@ pub(crate) fn effective_uid() -> u32 {
     unsafe { geteuid() }
 }
 
+/// How strict a directory's permissions must be.
+///
+/// Shared XDG roots such as `~/.local/state` are conventionally group- and world-readable, so
+/// demanding `0700` of them would disable storage on ordinary systems. Only the directories
+/// Wayface itself creates are required to be private.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum DirectoryAccess {
+    /// Owned by the effective UID. Group and other access is tolerated.
+    Owned,
+    /// Owned by the effective UID with no group or other access at all.
+    Private,
+}
+
 pub(crate) fn path_is_absolute(path: &str) -> bool {
     path.starts_with('/')
 }
@@ -61,15 +74,24 @@ pub(crate) fn literal_name(name: &str) -> Result<CString, io::Error> {
 }
 
 /// Opens an absolute trusted root named by `variable`, refusing symlinked components.
-pub(crate) fn open_root(variable: &str) -> Result<OwnedFd, String> {
+pub(crate) fn open_root(variable: &str, access: DirectoryAccess) -> Result<OwnedFd, String> {
     let value = env::var_os(variable).ok_or_else(|| format!("{variable} is required"))?;
     let path = value
         .into_string()
         .map_err(|_| format!("{variable} is not valid UTF-8"))?;
-    if !path_is_absolute(&path) {
-        return Err(format!("{variable} must be an absolute path"));
+    open_root_path(variable, &path, access)
+}
+
+/// Opens an already-resolved absolute root. `label` only names it in diagnostics.
+pub(crate) fn open_root_path(
+    label: &str,
+    path: &str,
+    access: DirectoryAccess,
+) -> Result<OwnedFd, String> {
+    if !path_is_absolute(path) {
+        return Err(format!("{label} must be an absolute path"));
     }
-    let path = CString::new(path).map_err(|_| format!("{variable} contains a NUL byte"))?;
+    let path = CString::new(path).map_err(|_| format!("{label} contains a NUL byte"))?;
     let fd = openat2(
         AT_FDCWD,
         &path,
@@ -77,8 +99,9 @@ pub(crate) fn open_root(variable: &str) -> Result<OwnedFd, String> {
         0,
         RESOLVE_NO_MAGICLINKS | RESOLVE_NO_SYMLINKS,
     )
-    .map_err(|error| format!("unable to open {variable}: {error}"))?;
-    validate_directory_fd(&fd, effective_uid()).map_err(|error| format!("{variable}: {error}"))?;
+    .map_err(|error| format!("unable to open {label}: {error}"))?;
+    validate_directory_fd(&fd, effective_uid(), access)
+        .map_err(|error| format!("{label}: {error}"))?;
     Ok(fd)
 }
 
@@ -98,8 +121,12 @@ pub(crate) fn open_child(
     )
 }
 
-/// Opens a private child directory, creating it with mode `0700` when absent.
-pub(crate) fn open_or_create_directory(dirfd: RawFd, name: &str) -> Result<OwnedFd, String> {
+/// Opens a child directory, creating it with mode `0700` when absent.
+pub(crate) fn open_or_create_directory(
+    dirfd: RawFd,
+    name: &str,
+    access: DirectoryAccess,
+) -> Result<OwnedFd, String> {
     let directory = match open_child(dirfd, name, O_RDONLY | O_DIRECTORY, 0) {
         Ok(fd) => fd,
         Err(error) if error.kind() == io::ErrorKind::NotFound => {
@@ -109,7 +136,8 @@ pub(crate) fn open_or_create_directory(dirfd: RawFd, name: &str) -> Result<Owned
         }
         Err(error) => return Err(format!("unable to open the {name} directory: {error}")),
     };
-    validate_directory_fd(&directory, effective_uid())?;
+    validate_directory_fd(&directory, effective_uid(), access)
+        .map_err(|error| format!("the {name} directory: {error}"))?;
     Ok(directory)
 }
 
@@ -164,16 +192,30 @@ fn metadata_for(fd: &OwnedFd) -> Result<Metadata, io::Error> {
     metadata
 }
 
-pub(crate) fn validate_directory_fd(fd: &OwnedFd, uid: u32) -> Result<(), String> {
+pub(crate) fn validate_directory_fd(
+    fd: &OwnedFd,
+    uid: u32,
+    access: DirectoryAccess,
+) -> Result<(), String> {
     let metadata =
         metadata_for(fd).map_err(|error| format!("unable to inspect directory: {error}"))?;
-    is_safe_directory_metadata(&metadata, uid)
-        .then_some(())
-        .ok_or_else(|| "directory must be effective-UID-owned and mode 0700".into())
+    if is_safe_directory_metadata(&metadata, uid, access) {
+        return Ok(());
+    }
+    Err(match access {
+        DirectoryAccess::Owned => "directory must be effective-UID-owned".into(),
+        DirectoryAccess::Private => "directory must be effective-UID-owned and mode 0700".into(),
+    })
 }
 
-pub(crate) fn is_safe_directory_metadata(metadata: &Metadata, uid: u32) -> bool {
-    metadata.is_dir() && metadata.uid() == uid && metadata.mode() & 0o077 == 0
+pub(crate) fn is_safe_directory_metadata(
+    metadata: &Metadata,
+    uid: u32,
+    access: DirectoryAccess,
+) -> bool {
+    metadata.is_dir()
+        && metadata.uid() == uid
+        && (access == DirectoryAccess::Owned || metadata.mode() & 0o077 == 0)
 }
 
 #[cfg(test)]
@@ -182,39 +224,48 @@ mod tests {
     use std::fs;
     use std::os::unix::fs::PermissionsExt;
 
+    fn directory_is_safe(path: &std::path::Path, uid: u32, access: DirectoryAccess) -> bool {
+        is_safe_directory_metadata(
+            &fs::metadata(path).expect("test metadata should exist"),
+            uid,
+            access,
+        )
+    }
+
     #[test]
-    fn directory_metadata_must_be_owned_and_private() {
+    fn every_access_level_requires_ownership_and_a_real_directory() {
         let root = std::env::temp_dir().join(format!("wayface-secure-dir-{}", std::process::id()));
         let _ = fs::remove_dir_all(&root);
         fs::create_dir(&root).expect("test directory should be created");
         fs::set_permissions(&root, fs::Permissions::from_mode(0o700))
             .expect("test directory mode should be set");
         let uid = effective_uid();
-
-        assert!(is_safe_directory_metadata(
-            &fs::metadata(&root).expect("directory metadata should exist"),
-            uid
-        ));
-        assert!(!is_safe_directory_metadata(
-            &fs::metadata(&root).expect("directory metadata should exist"),
-            uid.wrapping_add(1)
-        ));
-
-        fs::set_permissions(&root, fs::Permissions::from_mode(0o755))
-            .expect("test directory mode should be changed");
-        assert!(!is_safe_directory_metadata(
-            &fs::metadata(&root).expect("directory metadata should exist"),
-            uid
-        ));
-
-        fs::set_permissions(&root, fs::Permissions::from_mode(0o700))
-            .expect("test directory mode should be restored");
         let regular = root.join("regular");
         fs::write(&regular, b"not a directory").expect("test file should be created");
-        assert!(!is_safe_directory_metadata(
-            &fs::metadata(&regular).expect("file metadata should exist"),
-            uid
-        ));
+
+        for access in [DirectoryAccess::Owned, DirectoryAccess::Private] {
+            assert!(directory_is_safe(&root, uid, access));
+            assert!(!directory_is_safe(&root, uid.wrapping_add(1), access));
+            assert!(!directory_is_safe(&regular, uid, access));
+        }
+
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn a_group_readable_directory_is_owned_but_never_private() {
+        let root =
+            std::env::temp_dir().join(format!("wayface-secure-dir-shared-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&root);
+        fs::create_dir(&root).expect("test directory should be created");
+        fs::set_permissions(&root, fs::Permissions::from_mode(0o755))
+            .expect("test directory mode should be set");
+        let uid = effective_uid();
+
+        // A shared XDG root such as ~/.local/state is normally 0755, so demanding 0700 of it
+        // would disable storage on ordinary systems.
+        assert!(directory_is_safe(&root, uid, DirectoryAccess::Owned));
+        assert!(!directory_is_safe(&root, uid, DirectoryAccess::Private));
 
         let _ = fs::remove_dir_all(&root);
     }
@@ -238,7 +289,8 @@ mod tests {
 
     #[test]
     fn a_missing_variable_reports_its_own_name() {
-        let error = open_root("WAYFACE_TEST_ABSENT_ROOT").expect_err("variable is unset");
+        let error = open_root("WAYFACE_TEST_ABSENT_ROOT", DirectoryAccess::Owned)
+            .expect_err("variable is unset");
         assert!(error.contains("WAYFACE_TEST_ABSENT_ROOT"));
     }
 }

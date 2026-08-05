@@ -9,6 +9,7 @@ use crate::notification::state::{NotificationEffect, NotificationState};
 use crate::platform::notification_ipc::{
     Action as NotificationIpcAction, Server as NotificationIpc,
 };
+use crate::platform::notification_store::StoreRoot;
 use crate::platform::timer::{POLLERR, POLLHUP, POLLIN, POLLNVAL, PollFd, TimerFd, poll};
 use crate::platform::wayland::*;
 use crate::platform::xkb::{KeyAction, KeyInput, Keyboard as XkbKeyboard};
@@ -331,6 +332,9 @@ struct ToastRuntime {
     state: NotificationState,
     dbus: NotificationDbus,
     notification_ipc: Option<NotificationIpc>,
+    /// Held open so the validated directories stay the ones later writes use. Absent when the
+    /// state path is unusable, in which case history lives only in memory.
+    _store: Option<StoreRoot>,
     timer: TimerFd,
     started: Instant,
     display: *mut wl_display,
@@ -377,12 +381,25 @@ pub(crate) fn run() -> Result<(), String> {
     ToastRuntime::new()?.run()
 }
 
+/// Storage is feature-local: an unusable state path degrades to in-memory history and never
+/// stops notification delivery.
+fn open_store() -> Option<StoreRoot> {
+    match StoreRoot::open() {
+        Ok(root) => Some(root),
+        Err(error) => {
+            eprintln!("wayface: notification history is not persisted: {error}");
+            None
+        }
+    }
+}
+
 impl ToastRuntime {
     fn new() -> Result<Self, String> {
         Ok(Self {
             state: NotificationState::default(),
             dbus: NotificationDbus::new()?,
             notification_ipc: None,
+            _store: open_store(),
             timer: TimerFd::new()?,
             started: Instant::now(),
             display: ptr::null_mut(),

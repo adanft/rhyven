@@ -7,6 +7,7 @@ pub mod gio;
 pub mod icon;
 pub mod icon_worker;
 pub mod notification_ipc;
+pub mod notification_store;
 pub mod process;
 pub mod screenshot;
 mod screenshot_notification;

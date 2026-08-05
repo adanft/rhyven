@@ -4,8 +4,8 @@
 //! descriptor-relative runtime directory policy and only accepts one fixed request.
 
 use crate::platform::secure_dir::{
-    O_CREAT, O_DIRECTORY, O_RDONLY, O_RDWR, effective_uid, literal_name, open_child,
-    open_or_create_directory, open_root, validate_directory_fd,
+    DirectoryAccess, O_CREAT, O_DIRECTORY, O_RDONLY, O_RDWR, effective_uid, literal_name,
+    open_child, open_or_create_directory, open_root, validate_directory_fd,
 };
 use crate::platform::timer::{POLLERR, POLLHUP, POLLIN, POLLNVAL, POLLOUT, PollFd, poll};
 use std::ffi::{c_char, c_int, c_uint, c_void};
@@ -245,13 +245,17 @@ struct RuntimeDirectory {
 
 impl RuntimeDirectory {
     fn open_for_server() -> Result<Self, String> {
-        let root = open_root("XDG_RUNTIME_DIR")?;
-        let directory = open_or_create_directory(root.as_raw_fd(), APPLICATION_DIRECTORY)?;
+        let root = open_root("XDG_RUNTIME_DIR", DirectoryAccess::Private)?;
+        let directory = open_or_create_directory(
+            root.as_raw_fd(),
+            APPLICATION_DIRECTORY,
+            DirectoryAccess::Private,
+        )?;
         Ok(Self { root, directory })
     }
 
     fn open_for_client() -> Result<Self, String> {
-        let root = open_root("XDG_RUNTIME_DIR")?;
+        let root = open_root("XDG_RUNTIME_DIR", DirectoryAccess::Private)?;
         let directory = open_child(
             root.as_raw_fd(),
             APPLICATION_DIRECTORY,
@@ -259,7 +263,7 @@ impl RuntimeDirectory {
             0,
         )
         .map_err(|_| "notification runtime directory is unavailable".to_string())?;
-        validate_directory_fd(&directory, effective_uid())?;
+        validate_directory_fd(&directory, effective_uid(), DirectoryAccess::Private)?;
         Ok(Self { root, directory })
     }
 }
