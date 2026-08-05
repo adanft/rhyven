@@ -7,6 +7,7 @@
 //! Playback is feature-local: a missing theme entry, an absent player, or a failed launch is
 //! silent degradation. Notification delivery never depends on any of it.
 
+use crate::platform::log::{self, Level};
 use crate::platform::process::{self, DirectCommand};
 use crate::platform::secure_dir::literal_name;
 use std::env;
@@ -26,13 +27,29 @@ const PLAYER_CANDIDATES: [&str; 2] = ["pw-play", "paplay"];
 /// Plays the named theme sound, or nothing at all when anything is missing.
 pub(crate) fn play(name: &str) {
     let Some(path) = resolve(name, &data_directories()) else {
+        log::line(
+            Level::State,
+            "notifications.sound",
+            &format!("no theme entry named {name}; this notification is silent"),
+        );
         return;
     };
     let Some(command) = player_command(&path) else {
+        log::line(
+            Level::State,
+            "notifications.sound",
+            "no system audio player is installed; notifications are silent",
+        );
         return;
     };
     // A detached process can neither block the event loop nor fail the notification.
-    let _ = process::spawn(command);
+    if let Err(error) = process::spawn(command) {
+        log::line(
+            Level::Error,
+            "notifications.sound",
+            &format!("unable to play a notification sound: {error}"),
+        );
+    }
 }
 
 /// Finds a theme entry for `name`. The name is rejected unless it is one literal component, so

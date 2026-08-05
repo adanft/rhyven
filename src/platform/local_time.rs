@@ -37,12 +37,19 @@ unsafe extern "C" {
 pub(crate) struct LocalTime {
     pub hour: u8,
     pub minute: u8,
+    pub second: u8,
 }
 
 impl LocalTime {
     /// Renders the one format the bar uses: zero-padded 24-hour `HH:MM`.
     pub(crate) fn to_hhmm(self) -> String {
         format!("{:02}:{:02}", self.hour, self.minute)
+    }
+
+    /// The same clock with seconds, which only diagnostics need: a log line without a time is
+    /// almost impossible to correlate with what the user was doing.
+    pub(crate) fn to_hhmmss(self) -> String {
+        format!("{:02}:{:02}:{:02}", self.hour, self.minute, self.second)
     }
 }
 
@@ -65,6 +72,8 @@ pub(crate) fn local_time(unix_seconds: u64) -> Option<LocalTime> {
     Some(LocalTime {
         hour: u8::try_from(fields.hour).ok()?,
         minute: u8::try_from(fields.min).ok()?,
+        // A leap second reports 60, which is valid and must not throw the whole conversion away.
+        second: u8::try_from(fields.sec).ok()?,
     })
 }
 
@@ -121,20 +130,21 @@ mod tests {
 
     #[test]
     fn the_display_format_is_always_five_characters() {
-        assert_eq!(LocalTime { hour: 0, minute: 0 }.to_hhmm(), "00:00");
-        assert_eq!(LocalTime { hour: 9, minute: 5 }.to_hhmm(), "09:05");
-        assert_eq!(
-            LocalTime {
-                hour: 23,
-                minute: 59
-            }
-            .to_hhmm(),
-            "23:59"
-        );
-        // A fixed width keeps the centered module from shifting as the hour changes.
+        let at = |hour, minute, second| LocalTime {
+            hour,
+            minute,
+            second,
+        };
+
+        assert_eq!(at(0, 0, 0).to_hhmm(), "00:00");
+        assert_eq!(at(9, 5, 0).to_hhmm(), "09:05");
+        assert_eq!(at(23, 59, 0).to_hhmm(), "23:59");
+        assert_eq!(at(9, 5, 7).to_hhmmss(), "09:05:07");
+        // Fixed widths keep the centered clock from shifting and log lines aligned.
         for hour in 0..24_u8 {
             for minute in [0_u8, 9, 10, 59] {
-                assert_eq!(LocalTime { hour, minute }.to_hhmm().len(), 5);
+                assert_eq!(at(hour, minute, 0).to_hhmm().len(), 5);
+                assert_eq!(at(hour, minute, 59).to_hhmmss().len(), 8);
             }
         }
     }

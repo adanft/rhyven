@@ -18,6 +18,7 @@ use crate::notification::toast_stack::{
 };
 use crate::platform::hyprland_ipc::{self, EventStream, SocketPaths};
 use crate::platform::icon_worker::{IconBitmapKey, IconRequest, IconWorker};
+use crate::platform::log::{self, Level, Log};
 use crate::platform::notification_ipc::{
     Action as NotificationIpcAction, Server as NotificationIpc,
 };
@@ -48,6 +49,8 @@ const ANCHOR_RIGHT: u32 = 8;
 /// along one edge like the toast column.
 const CENTER_ANCHOR: u32 = ANCHOR_TOP | ANCHOR_RIGHT;
 const CENTER_MARGIN: i32 = 24;
+/// How long to wait before retrying a dropped compositor stream.
+const HYPR_RETRY_INTERVAL: Duration = Duration::from_secs(2);
 /// Drawn while a bitmap is decoding and kept when none resolves, so the slot is never blank.
 const ICON_FALLBACK: &str = "\u{f0f3}";
 const WL_SEAT_CAPABILITY_POINTER: u32 = 1;
@@ -139,9 +142,12 @@ struct ToastRuntime {
     bars: Bars,
     hypr_sockets: Option<SocketPaths>,
     hypr_events: Option<EventStream>,
+    /// When a dropped stream may be retried. Without a deadline the poll would block forever and
+    /// the workspaces would never come back.
+    hypr_retry_at: Instant,
     /// The clock is the only timed redraw source in the process, and it wakes once a minute.
     clock: TimerFd,
-    diagnostics: Diagnostics,
+    log: Log,
     /// Icon decoding runs off the event loop; its descriptor joins the poll set.
     icons: Option<IconWorker>,
     icon_cache: IconCache,
@@ -180,7 +186,6 @@ struct ToastRuntime {
     xkb: Option<XkbKeyboard>,
     target: Option<String>,
     hypr_json: Option<String>,
-    diagnostic_emitted: bool,
     presentation_disabled: bool,
     registry_listener: RegistryListener,
     output_listener: OutputListener,
@@ -203,7 +208,11 @@ fn open_store() -> Option<StoreRoot> {
     match StoreRoot::open() {
         Ok(root) => Some(root),
         Err(error) => {
-            eprintln!("wayface: notification history is not persisted: {error}");
+            log::line(
+                Level::State,
+                "notifications.storage",
+                &format!("history is not persisted: {error}"),
+            );
             None
         }
     }
@@ -219,8 +228,9 @@ impl ToastRuntime {
             bars: Bars::default(),
             hypr_sockets: hyprland_ipc::socket_paths(),
             hypr_events: None,
+            hypr_retry_at: Instant::now(),
             clock: TimerFd::new()?,
-            diagnostics: Diagnostics::default(),
+            log: Log::default(),
             icons: IconWorker::new().ok(),
             icon_cache: IconCache::new(),
             history_dirty: false,
@@ -254,7 +264,6 @@ impl ToastRuntime {
             xkb: None,
             target: None,
             hypr_json: None,
-            diagnostic_emitted: false,
             presentation_disabled: false,
             registry_listener: RegistryListener {
                 global: registry_global,
@@ -365,7 +374,7 @@ impl ToastRuntime {
                 });
                 index
             });
-            let timeout = NotificationDbus::poll_timeout(&plan);
+            let timeout = self.bounded_timeout(NotificationDbus::poll_timeout(&plan));
             // SAFETY: all descriptors are live for this one poll transaction.
             let result = unsafe { poll(fds.as_mut_ptr(), fds.len(), timeout) };
             if result < 0 {
@@ -412,6 +421,7 @@ impl ToastRuntime {
             if icon_index.is_some_and(|index| fds[index].revents & POLLIN != 0) {
                 self.drain_icons();
             }
+            self.retry_compositor();
             self.reduce_mailbox()?;
             self.resolve_presentation();
             self.persist_history();
@@ -426,7 +436,10 @@ impl ToastRuntime {
         };
         match store.load() {
             Ok(snapshot) => self.state.restore(snapshot.records, snapshot.dnd_enabled),
-            Err(error) => eprintln!("wayface: stored notification history was discarded: {error}"),
+            Err(error) => self.log.state(
+                "notifications.storage",
+                &format!("stored history was discarded: {error}"),
+            ),
         }
     }
 
@@ -446,17 +459,19 @@ impl ToastRuntime {
         match store.save(&snapshot) {
             // Retention is never silent: a user who sees more records in the center than the
             // store keeps deserves to know which number survives a restart.
-            Ok(persisted) if persisted < snapshot.records.len() => self.diagnostics.report(
-                "retention",
+            Ok(persisted) if persisted < snapshot.records.len() => self.log.state(
+                "notifications.retention",
                 &format!(
                     "notification history kept {persisted} of {} records within its retention budget",
                     snapshot.records.len()
                 ),
-                Instant::now(),
             ),
             Ok(_) => {}
             Err(error) => {
-                eprintln!("wayface: notification history is no longer persisted: {error}");
+                self.log.error(
+                    "notifications.storage",
+                    &format!("history is no longer persisted: {error}"),
+                );
                 self.store = None;
             }
         }
@@ -466,12 +481,49 @@ impl ToastRuntime {
     /// workspace module empty and touches nothing else.
     fn connect_compositor(&mut self) {
         let Some(paths) = self.hypr_sockets.clone() else {
+            self.log.state(
+                "bar.compositor",
+                "no compositor socket; the bar keeps its clock and indicator",
+            );
             return;
         };
+        self.hypr_retry_at = Instant::now() + HYPR_RETRY_INTERVAL;
         self.hypr_events = EventStream::connect(&paths);
         if self.hypr_events.is_some() {
+            self.log
+                .state("bar.compositor", "connected to the compositor event stream");
             self.refresh_workspaces();
         }
+    }
+
+    /// Caps the poll so a pending reconnection actually gets a turn. With no deadline the loop
+    /// would sleep until unrelated traffic woke it.
+    fn bounded_timeout(&self, timeout: i32) -> i32 {
+        if self.hypr_events.is_some() || self.hypr_sockets.is_none() {
+            return timeout;
+        }
+        let remaining = self
+            .hypr_retry_at
+            .saturating_duration_since(Instant::now())
+            .as_millis();
+        let deadline = i32::try_from(remaining).unwrap_or(i32::MAX);
+        if timeout < 0 {
+            deadline
+        } else {
+            timeout.min(deadline)
+        }
+    }
+
+    /// Retries a dropped stream on a bounded interval, so a compositor restart brings the
+    /// workspaces back without restarting Wayface.
+    fn retry_compositor(&mut self) {
+        if self.hypr_events.is_some() || self.hypr_sockets.is_none() {
+            return;
+        }
+        if Instant::now() < self.hypr_retry_at {
+            return;
+        }
+        self.connect_compositor();
     }
 
     /// Events are only a trigger. The state itself always comes from a request, because the
@@ -485,10 +537,14 @@ impl ToastRuntime {
         match drained {
             Some(events) if events.is_empty() => {}
             Some(_) => self.refresh_workspaces(),
-            // The stream ended, most likely because the compositor restarted. Drop it and let
-            // the next reconnect attempt bring the workspaces back.
+            // The stream ended, most likely because the compositor restarted.
             None => {
                 self.hypr_events = None;
+                self.hypr_retry_at = Instant::now() + HYPR_RETRY_INTERVAL;
+                self.log.state(
+                    "bar.compositor",
+                    "lost the compositor event stream; workspaces are empty until it returns",
+                );
                 if self.bars.clear_workspaces() {
                     self.bars.mark_all_dirty();
                     self.try_render();
@@ -688,10 +744,10 @@ impl ToastRuntime {
         let target = match resolve_target(&self.outputs, self.hypr_json.as_deref()) {
             TargetResolution::Focused(name) => Some(name),
             TargetResolution::Fallback(name) => {
-                if !self.diagnostic_emitted {
-                    eprintln!("wayface: notification toasts falling back to named Wayland output");
-                    self.diagnostic_emitted = true;
-                }
+                self.log.state(
+                    "notifications.output",
+                    "no focused monitor reported; falling back to the first named output",
+                );
                 Some(name)
             }
             TargetResolution::Unavailable => None,
@@ -890,7 +946,12 @@ impl ToastRuntime {
         let Some(paths) = self.hypr_sockets.as_ref() else {
             return;
         };
-        let _ = hyprland_ipc::request(paths, &format!("dispatch workspace {id}"));
+        if hyprland_ipc::request(paths, &format!("dispatch workspace {id}")).is_none() {
+            self.log.error(
+                "bar.workspace-switch",
+                &format!("the compositor did not accept a switch to workspace {id}"),
+            );
+        }
     }
 
     fn output_name(&self, output_global: u32) -> String {
@@ -930,10 +991,9 @@ impl ToastRuntime {
             }
         };
         if let Err(error) = self.emit_effects(effects) {
-            self.diagnostics.report(
-                "toast-effect",
+            self.log.error(
+                "notifications.toast-effect",
                 &format!("unable to deliver a notification effect: {error}"),
-                Instant::now(),
             );
         }
         self.toast.pacing.mark_dirty();
@@ -1002,10 +1062,9 @@ impl ToastRuntime {
                         .state
                         .close(lifecycle, CloseReason::Dismissed, self.now());
                     if let Err(error) = self.emit_effects(outcome.effects) {
-                        self.diagnostics.report(
-                            "close-signal",
+                        self.log.error(
+                            "notifications.close-signal",
                             &format!("unable to deliver a notification close: {error}"),
-                            Instant::now(),
                         );
                     }
                     self.toast.pacing.mark_dirty();
@@ -1021,10 +1080,9 @@ impl ToastRuntime {
                 };
                 let outcome = self.state.invoke_action(lifecycle, &key, self.now());
                 if let Err(error) = self.emit_effects(outcome.effects) {
-                    self.diagnostics.report(
-                        "action-signal",
+                    self.log.error(
+                        "notifications.action-signal",
                         &format!("unable to deliver a notification action: {error}"),
-                        Instant::now(),
                     );
                 }
                 self.toast.pacing.mark_dirty();
@@ -1187,6 +1245,10 @@ impl ToastRuntime {
                 FramePrep::Skip => return,
                 FramePrep::RendererLost => {
                     let global = bar.output_global;
+                    self.log.error(
+                        "bar.render",
+                        "a status bar lost its renderer and was removed",
+                    );
                     self.destroy_bar(global);
                     return;
                 }
@@ -1226,6 +1288,10 @@ impl ToastRuntime {
             bar.surface.pacing.mark_render_succeeded();
         } else {
             let global = bar.output_global;
+            self.log.error(
+                "bar.render",
+                "a status bar could not be drawn and was removed",
+            );
             self.destroy_bar(global);
         }
     }
@@ -1469,6 +1535,10 @@ impl ToastRuntime {
         if result.is_ok() {
             self.center.pacing.mark_render_succeeded();
         } else {
+            self.log.error(
+                "notifications.center",
+                "the notification center could not be drawn",
+            );
             self.close_center_presentation();
         }
     }
@@ -1481,11 +1551,18 @@ impl ToastRuntime {
     }
 
     fn finish_render(&mut self, result: Result<(), String>) {
-        if result.is_ok() {
-            self.toast.pacing.mark_render_succeeded();
-        } else {
-            self.presentation_disabled = true;
-            self.disable_presentation();
+        match result {
+            Ok(()) => self.toast.pacing.mark_render_succeeded(),
+            Err(error) => {
+                // This turns off every notification surface for the rest of the session, so it
+                // is the one failure that must never be silent.
+                self.log.error(
+                    "notifications.render",
+                    &format!("visual notifications are disabled for this session: {error}"),
+                );
+                self.presentation_disabled = true;
+                self.disable_presentation();
+            }
         }
     }
 
@@ -1711,10 +1788,18 @@ fn open_target(target: &str) {
     match crate::platform::process::command_for(&argv, false, None) {
         Ok(command) => {
             if let Err(error) = crate::platform::process::spawn(command) {
-                eprintln!("wayface: unable to open a notification link: {error}");
+                log::line(
+                    Level::Error,
+                    "notifications.link",
+                    &format!("unable to open a link: {error}"),
+                );
             }
         }
-        Err(error) => eprintln!("wayface: unable to open a notification link: {error}"),
+        Err(error) => log::line(
+            Level::Error,
+            "notifications.link",
+            &format!("unable to open a link: {error}"),
+        ),
     }
 }
 
@@ -1790,45 +1875,6 @@ fn render_icons<'a>(
             },
         })
         .collect()
-}
-
-/// Bounded operational diagnostics.
-///
-/// Every message here reports a condition that can recur on each loop turn — a failing save, a
-/// link that will not open, a fallback output. Printing them unconditionally turns one broken
-/// dependency into an unbounded log, so each key speaks at most once per interval and the table
-/// itself is capped.
-#[derive(Debug, Default)]
-struct Diagnostics {
-    recent: Vec<(&'static str, Instant)>,
-}
-
-impl Diagnostics {
-    /// The plan's rate: one message per key per five seconds.
-    const INTERVAL: Duration = Duration::from_secs(5);
-    /// More distinct keys than this means something is very wrong; the oldest entry is dropped
-    /// rather than letting the table grow with the failure.
-    const CAPACITY: usize = 16;
-
-    fn report(&mut self, key: &'static str, message: &str, now: Instant) {
-        if !self.admit(key, now) {
-            return;
-        }
-        eprintln!("wayface: {message}");
-    }
-
-    fn admit(&mut self, key: &'static str, now: Instant) -> bool {
-        self.recent
-            .retain(|(_, last)| now.saturating_duration_since(*last) < Self::INTERVAL);
-        if self.recent.iter().any(|(seen, _)| *seen == key) {
-            return false;
-        }
-        if self.recent.len() == Self::CAPACITY {
-            self.recent.remove(0);
-        }
-        self.recent.push((key, now));
-        true
-    }
 }
 
 /// Wall-clock seconds since the epoch, used only to describe how old a record is. A clock that
@@ -2111,7 +2157,10 @@ unsafe extern "C" fn seat_capabilities(data: *mut c_void, seat: *mut wl_seat, ca
         }
         match XkbKeyboard::new() {
             Ok(keyboard) => app.xkb = Some(keyboard),
-            Err(error) => eprintln!("wayface: notification center keyboard unavailable: {error}"),
+            Err(error) => app.log.error(
+                "notifications.keyboard",
+                &format!("the center has no keyboard: {error}"),
+            ),
         }
     } else if !has_keyboard && !app.keyboard.is_null() {
         app.release_keyboard();
@@ -2244,7 +2293,10 @@ unsafe extern "C" fn keyboard_keymap(
         return;
     };
     if let Err(error) = keyboard.install_keymap(format, fd, size) {
-        eprintln!("wayface: notification center keymap unavailable: {error}");
+        app.log.error(
+            "notifications.keyboard",
+            &format!("the center keymap is unusable: {error}"),
+        );
         app.xkb = None;
     }
 }
@@ -2838,40 +2890,24 @@ mod tests {
     }
 
     #[test]
-    fn a_repeating_condition_reports_once_per_interval() {
-        let mut diagnostics = Diagnostics::default();
-        let start = Instant::now();
+    fn a_dropped_compositor_stream_bounds_the_poll_so_it_can_retry() {
+        let mut runtime = runtime_with_notification();
+        runtime.hypr_sockets = Some(crate::platform::hyprland_ipc::SocketPaths {
+            request: "/nonexistent/.socket.sock".into(),
+            event: "/nonexistent/.socket2.sock".into(),
+        });
+        runtime.hypr_events = None;
+        runtime.hypr_retry_at = Instant::now() + Duration::from_millis(500);
 
-        assert!(diagnostics.admit("retention", start));
-        // The same condition on the next loop turn stays quiet.
-        assert!(!diagnostics.admit("retention", start));
-        assert!(!diagnostics.admit(
-            "retention",
-            start + Diagnostics::INTERVAL - Duration::from_millis(1)
-        ));
-        // A different condition is never muted by an unrelated one.
-        assert!(diagnostics.admit("close-signal", start));
-        // Once the interval passes it may speak again.
-        assert!(diagnostics.admit("retention", start + Diagnostics::INTERVAL));
-    }
+        // Without a bound the loop would sleep on unrelated traffic and never retry, leaving the
+        // workspaces empty for the rest of the session.
+        assert!(runtime.bounded_timeout(-1) <= 500);
+        assert!(runtime.bounded_timeout(10_000) <= 500);
+        assert_eq!(runtime.bounded_timeout(10), 10);
 
-    #[test]
-    fn the_diagnostic_table_is_bounded() {
-        let mut diagnostics = Diagnostics::default();
-        let start = Instant::now();
-        const KEYS: [&str; 18] = [
-            "a", "b", "c", "d", "e", "f", "g", "h", "i", "j", "k", "l", "m", "n", "o", "p", "q",
-            "r",
-        ];
-
-        for key in KEYS {
-            assert!(diagnostics.admit(key, start));
-        }
-
-        // A failure that invents new keys cannot grow the table without bound.
-        assert_eq!(diagnostics.recent.len(), Diagnostics::CAPACITY);
-        // The oldest keys were dropped, so they are allowed to speak again.
-        assert!(diagnostics.admit("a", start));
+        // With no compositor configured at all there is nothing to wait for.
+        runtime.hypr_sockets = None;
+        assert_eq!(runtime.bounded_timeout(-1), -1);
     }
 
     #[test]
