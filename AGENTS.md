@@ -24,9 +24,12 @@ Wayface is a session-scoped Wayland shell client for an existing compositor. It 
 - `src/platform/cairo.rs`: the only module that knows shared Cairo image-surface and context C ABI details used by text and icon rasterization.
 - `src/platform/xkb.rs`: the only module that knows the xkbcommon C ABI details.
 - `src/platform/timer.rs`: the only module that knows Linux `timerfd`/`poll` C ABI details.
-- `src/app.rs`: owns Wayland lifecycle, authoritative state, input policy, output state, and render pacing.
+- `src/runtime/notifications.rs`: the resident `wayface` service (started once, no autostart), `NotificationRuntime`. Notifications are its reason to exist: D-Bus, storage, and the toast/center surfaces. The status bar has no logic in common with notifications; it lives here as a passenger because it shares this runtime's Wayland connection, Hyprland sockets, and one listener table with the toast/center surfaces.
+- `src/runtime/overlay/session.rs`: the short-lived overlay session (`wayface launcher|screenshot|wallpaper`), one process per invocation acquired through `platform::control`. Owns its own Wayland lifecycle, input, and render pacing; shares no runtime state with the resident service.
+- `src/notification/`, `src/bar/`: feature-local model, policy, and pure layout for the resident service's two features.
+- `src/features/`: model, policy, and pure layout for each overlay feature (`launcher`, `screenshot`, `wallpaper`).
 - `src/render.rs`: owns EGL/GLES resources and consumes UI primitives; it must not mutate application state.
-- `src/ui/`: pure reusable geometry and style values. Keep it independent of Wayland and OpenGL where practical.
+- `src/shared/ui/`: pure reusable geometry and style values shared across features. Keep it independent of Wayland and OpenGL where practical.
 
 ## Architecture principles
 
@@ -44,7 +47,7 @@ Wayface is a session-scoped Wayland shell client for an existing compositor. It 
 - UI layout uses logical coordinates; `render` converts primitives to physical buffer coordinates using the active integer output scale.
 - Output premultiplied alpha from GLES shaders so anti-aliased edges composite without halos.
 - EGL/GLES is the visual backend. Do not introduce `wl_shm` as a parallel rendering path without a concrete fallback requirement.
-- Typography layout stays logical in `src/ui/`; the renderer scales text to physical pixels, shapes and rasterizes complete Pango/Cairo runs, and owns/deletes their GLES textures. Use grayscale alpha textures with premultiplied shader output.
+- Typography layout stays logical in `src/shared/ui/`; the renderer scales text to physical pixels, shapes and rasterizes complete Pango/Cairo runs, and owns/deletes their GLES textures. Use grayscale alpha textures with premultiplied shader output.
 
 ## Wayland lifecycle rules
 
@@ -99,4 +102,4 @@ Exit code `124` is success only because `timeout` stopped a still-running launch
 
 ## Current scope
 
-The launcher is a centered layer-shell overlay with outside-click and Escape dismissal. Preserve this behavior while adding components. Add focused unit tests for pure UI/layout behavior; add nested-compositor tests before relying on hotplug, global-removal, or scaling behavior in releases.
+Bare `wayface` is a resident notification-and-bar service; it has no systemd unit or autostart in the current scope. `wayface launcher`, `wayface screenshot`, and `wayface wallpaper` are short-lived overlay sessions, one process per invocation, each a centered or full-output layer-shell overlay with outside-click and Escape dismissal. `wayface notifications` is a short-lived client that asks the resident service to open or focus the notification center. Preserve each surface's existing dismissal and lifecycle behavior while adding components. Add focused unit tests for pure UI/layout behavior; add nested-compositor tests before relying on hotplug, global-removal, or scaling behavior in releases.
