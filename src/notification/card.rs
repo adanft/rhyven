@@ -905,7 +905,7 @@ mod tests {
         // The card itself is one plain shape, and the text clears the strip.
         assert_eq!(card.surface.bounds, card.layout.bounds);
         assert_eq!(card.surface.clip, None);
-        assert!(LEFT_INSET > ACCENT_WIDTH);
+        const { assert!(LEFT_INSET > ACCENT_WIDTH) };
     }
 
     #[test]
@@ -1136,8 +1136,8 @@ mod tests {
         // Header, summary, body and buttons are laid out one after another; if any two met, the
         // card would draw text on top of text with no way to tell from a screenshot which ran
         // over which.
-        assert!(HEADER_TOP + HEADER_HEIGHT <= SUMMARY_TOP);
-        assert!(SUMMARY_TOP + SUMMARY_HEIGHT <= BODY_TOP);
+        const { assert!(HEADER_TOP + HEADER_HEIGHT <= SUMMARY_TOP) };
+        const { assert!(SUMMARY_TOP + SUMMARY_HEIGHT <= BODY_TOP) };
         assert!(card.layout.body_row.y + card.layout.body_row.height <= button.y);
         // The card is exactly as tall as what it holds — no reserved slack, no overflow.
         assert_eq!(card.layout.bounds.height, subject.height());
@@ -1154,7 +1154,7 @@ mod tests {
             card.dismiss.x + card.dismiss.width <= card.layout.bounds.x + CARD_WIDTH - RIGHT_INSET
         );
         // Text clears the accent strip, and the icon is centred against the whole card.
-        assert!(TEXT_INSET > ACCENT_WIDTH);
+        const { assert!(TEXT_INSET > ACCENT_WIDTH) };
         assert_eq!(
             card.icon.y + card.icon.height * 0.5,
             card.layout.bounds.y + card.layout.bounds.height * 0.5

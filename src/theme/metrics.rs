@@ -134,7 +134,7 @@ mod tests {
     fn the_full_radius_capsules_any_control_wayface_draws() {
         // Rounding is clamped to half the shorter side, so one value pills every control height
         // instead of each one carrying its own arithmetic.
-        assert!(Metrics::DEFAULT.radius.full >= 999.0);
+        const { assert!(Metrics::DEFAULT.radius.full >= 999.0) };
     }
 
     #[test]
