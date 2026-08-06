@@ -3,7 +3,7 @@
 //! The bar owns no state and reads no clock. It is handed the workspaces of its own output, the
 //! already-formatted time, and the indicator state, and it returns primitives and hit targets.
 
-use super::model::{IndicatorState, Workspace};
+use super::model::{IndicatorState, Workspace, WorkspaceState};
 use crate::theme::{Palette, Theme};
 
 /// Every color below names a role; the shades themselves live in [`crate::theme`].
@@ -17,9 +17,12 @@ use crate::shared::ui::{
 pub(crate) const BAR_HEIGHT: u32 = 32;
 
 const EDGE_PADDING: f32 = 8.0;
-const PILL_SIZE: f32 = 22.0;
+const PILL_HEIGHT: f32 = 22.0;
 const PILL_GAP: f32 = 4.0;
-const PILL_RADIUS: f32 = 6.0;
+/// The active workspace's pill grows rather than merely recoloring, so it reads as the one
+/// you're on even at a glance. Capsule radius is always half the pill's own height — there is
+/// no separate radius to keep in sync with it.
+const PILL_ACTIVE_WIDTH_FACTOR: f32 = 2.2;
 const INDICATOR_SIZE: f32 = 22.0;
 const INDICATOR_RADIUS: f32 = 6.0;
 const LABEL_SIZE: f32 = 13.0;
@@ -28,10 +31,16 @@ const CLOCK_SIZE: f32 = 13.0;
 /// resizes as the digits change.
 const CLOCK_WIDTH: f32 = 56.0;
 const BASELINE: f32 = 21.0;
+/// How much an empty workspace's fill dims relative to an occupied one — the two share a role
+/// and are told apart only by this, matching the reference design's own ratio.
+const PILL_EMPTY_ALPHA: f32 = 0.55;
 
 const BACKGROUND: Color = PALETTE.background;
 const PILL_IDLE: Color = PALETTE.surface;
 const PILL_FOCUSED: Color = PALETTE.info;
+/// An unoccupied workspace shares [`PILL_IDLE`]'s role, dimmed — not a color of its own, so it
+/// can never drift from what "idle" already means everywhere else this role is used.
+const PILL_EMPTY: Color = PILL_IDLE.multiplied_alpha(PILL_EMPTY_ALPHA);
 const TEXT_PRIMARY: Color = PALETTE.text;
 const TEXT_ON_FOCUS: Color = PALETTE.on_accent;
 const TEXT_MUTED: Color = PALETTE.text_muted;
@@ -82,16 +91,6 @@ impl BarLayout {
         )
     }
 
-    /// Workspace pills run from the left edge in the order they are given.
-    pub(crate) fn pill(self, index: usize) -> Rect {
-        Rect::new(
-            EDGE_PADDING + index as f32 * (PILL_SIZE + PILL_GAP),
-            (BAR_HEIGHT as f32 - PILL_SIZE) * 0.5,
-            PILL_SIZE,
-            PILL_SIZE,
-        )
-    }
-
     /// The clock is centered on the bar itself, not on the space left over by its neighbours, so
     /// it stays put as workspaces appear and disappear.
     pub(crate) fn clock(self) -> Rect {
@@ -112,19 +111,41 @@ impl BarLayout {
         )
     }
 
-    /// How many pills fit before they would reach the clock. A bar narrow enough to run out
-    /// simply shows fewer, rather than drawing workspaces underneath the time.
-    pub(crate) fn visible_pills(self) -> usize {
-        let available = self.clock().x - EDGE_PADDING - PILL_GAP;
-        if available < PILL_SIZE {
-            return 0;
+    /// Pills that fit before the clock, left to right, in the order they are given. A bar narrow
+    /// enough to run out simply shows fewer, rather than drawing workspaces underneath the time.
+    /// The active pill is wider than the rest, so — unlike a fixed grid — a pill's position can
+    /// no longer be derived from its index alone; `scene`, `hit`, and `hover` all call this once
+    /// and share the result, so the three can never disagree about where a pill actually sits.
+    fn visible_pills<'a>(self, workspaces: &'a [Workspace]) -> Vec<PillGeometry<'a>> {
+        let limit = self.clock().x - EDGE_PADDING;
+        let mut x = EDGE_PADDING;
+        let mut pills = Vec::new();
+        for workspace in workspaces {
+            let width = pill_width(workspace);
+            if x + width > limit {
+                break;
+            }
+            pills.push(PillGeometry {
+                bounds: Rect::new(
+                    x,
+                    (BAR_HEIGHT as f32 - PILL_HEIGHT) * 0.5,
+                    width,
+                    PILL_HEIGHT,
+                ),
+                workspace,
+            });
+            x += width + PILL_GAP;
         }
-        (((available + PILL_GAP) / (PILL_SIZE + PILL_GAP)) as usize).max(1)
+        pills
     }
 
-    /// `hover` names at most one control, [`Self::hover`]'s own result. A focused pill keeps its
-    /// accent color even when hovered: it already stands out, and losing that color while the
-    /// pointer sits over it would read as losing focus rather than gaining hover.
+    /// `hover` names at most one control, [`Self::hover`]'s own result. Every pill tints on
+    /// hover, the active one included — it already reads as active from its size and color, so
+    /// nothing is lost by also acknowledging the pointer sitting over it.
+    ///
+    /// `labels` is caller-owned scratch storage for this frame's pill text: an owned `id`
+    /// formats into a `String` with nothing long-lived enough to borrow from, so every visible
+    /// label is written here first and the scene's own text borrows from this buffer instead.
     pub(crate) fn scene<'a>(
         self,
         workspaces: &'a [Workspace],
@@ -132,38 +153,43 @@ impl BarLayout {
         indicator: IndicatorState,
         hover: Option<BarZone>,
         factor: f32,
+        labels: &'a mut Vec<String>,
     ) -> BarScene<'a> {
-        let shown = workspaces.len().min(self.visible_pills());
-        let mut shapes = Vec::with_capacity(2 + shown);
-        let mut text = Vec::with_capacity(1 + shown);
+        let pills = self.visible_pills(workspaces);
+        labels.clear();
+        labels.extend(pills.iter().map(|pill| pill.workspace.id.to_string()));
+
+        let mut shapes = Vec::with_capacity(2 + pills.len());
+        let mut text = Vec::with_capacity(1 + pills.len());
         shapes.push(self.background().scaled(factor));
 
-        for (index, workspace) in workspaces.iter().take(shown).enumerate() {
-            let bounds = self.pill(index);
+        for (index, pill) in pills.iter().enumerate() {
+            let fill = if hover == Some(BarZone::WorkspacePill(index)) {
+                PALETTE.surface_hover
+            } else {
+                match WorkspaceState::resolve(pill.workspace.focused, pill.workspace.windows) {
+                    WorkspaceState::Active => PILL_FOCUSED,
+                    WorkspaceState::Occupied => PILL_IDLE,
+                    WorkspaceState::Empty => PILL_EMPTY,
+                }
+            };
             shapes.push(
-                RoundedRect::new(
-                    bounds,
-                    CornerRadii::all(PILL_RADIUS),
-                    if workspace.focused {
-                        PILL_FOCUSED
-                    } else if hover == Some(BarZone::WorkspacePill(index)) {
-                        PALETTE.surface_hover
-                    } else {
-                        PILL_IDLE
-                    },
-                )
-                .scaled(factor),
+                RoundedRect::new(pill.bounds, CornerRadii::all(PILL_HEIGHT * 0.5), fill)
+                    .scaled(factor),
             );
             text.push(label(
-                workspace.name.as_str(),
-                (bounds.x, bounds.y + PILL_SIZE * 0.5 + LABEL_SIZE * 0.35),
+                &labels[index],
+                (
+                    pill.bounds.x,
+                    pill.bounds.y + PILL_HEIGHT * 0.5 + LABEL_SIZE * 0.35,
+                ),
                 LABEL_SIZE,
-                if workspace.focused {
+                if pill.workspace.focused {
                     TEXT_ON_FOCUS
                 } else {
                     TEXT_MUTED
                 },
-                bounds.width,
+                pill.bounds.width,
                 TextAlignment::Center,
                 factor,
             ));
@@ -218,12 +244,10 @@ impl BarLayout {
         if self.indicator().contains(x, y) {
             return Some(BarIntent::ToggleNotificationCenter);
         }
-        workspaces
+        self.visible_pills(workspaces)
             .iter()
-            .take(workspaces.len().min(self.visible_pills()))
-            .enumerate()
-            .find(|(index, _)| self.pill(*index).contains(x, y))
-            .map(|(_, workspace)| BarIntent::ActivateWorkspace(workspace.id))
+            .find(|pill| pill.bounds.contains(x, y))
+            .map(|pill| BarIntent::ActivateWorkspace(pill.workspace.id))
     }
 
     /// The control under a point, mirroring [`Self::hit`] exactly. Bar space that is not a
@@ -232,13 +256,28 @@ impl BarLayout {
         if self.indicator().contains(x, y) {
             return Some(BarZone::Indicator);
         }
-        workspaces
+        self.visible_pills(workspaces)
             .iter()
-            .take(workspaces.len().min(self.visible_pills()))
             .enumerate()
-            .find(|(index, _)| self.pill(*index).contains(x, y))
+            .find(|(_, pill)| pill.bounds.contains(x, y))
             .map(|(index, _)| BarZone::WorkspacePill(index))
     }
+}
+
+/// One pill's own drawn bounds and the workspace behind it, computed together so the scene,
+/// hit-test, and hover paths can never disagree about where a pill actually sits.
+struct PillGeometry<'a> {
+    bounds: Rect,
+    workspace: &'a Workspace,
+}
+
+fn pill_width(workspace: &Workspace) -> f32 {
+    PILL_HEIGHT
+        * if workspace.focused {
+            PILL_ACTIVE_WIDTH_FACTOR
+        } else {
+            1.0
+        }
 }
 
 fn label(
@@ -267,6 +306,8 @@ fn label(
 mod tests {
     use super::*;
 
+    /// Every non-focused workspace defaults to one window, so it reads as occupied — matching
+    /// what most tests here actually want to hold constant while they vary focus.
     fn workspaces(count: usize, focused: usize) -> Vec<Workspace> {
         (0..count)
             .map(|index| Workspace {
@@ -274,8 +315,13 @@ mod tests {
                 name: format!("{}", index + 1),
                 output: "DP-1".into(),
                 focused: index == focused,
+                windows: 1,
             })
             .collect()
+    }
+
+    fn nth_pill(layout: BarLayout, workspaces: &[Workspace], index: usize) -> Rect {
+        layout.visible_pills(workspaces)[index].bounds
     }
 
     #[test]
@@ -283,7 +329,8 @@ mod tests {
         let layout = BarLayout::new(1920.0);
         let clock = layout.clock();
         let indicator = layout.indicator();
-        let first = layout.pill(0);
+        let list = workspaces(1, 0);
+        let first = nth_pill(layout, &list, 0);
 
         assert_eq!(layout.background().bounds.height, BAR_HEIGHT as f32);
         assert_eq!(first.x, EDGE_PADDING);
@@ -302,37 +349,55 @@ mod tests {
     #[test]
     fn the_clock_stays_put_as_workspaces_come_and_go() {
         let layout = BarLayout::new(1920.0);
+        let mut labels = Vec::new();
+
+        let one = layout
+            .scene(
+                &workspaces(1, 0),
+                "14:32",
+                IndicatorState::Idle,
+                None,
+                1.0,
+                &mut labels,
+            )
+            .text[1]
+            .baseline;
+        let mut labels = Vec::new();
+        let six = layout
+            .scene(
+                &workspaces(6, 2),
+                "14:32",
+                IndicatorState::Idle,
+                None,
+                1.0,
+                &mut labels,
+            )
+            .text[6]
+            .baseline;
 
         // A centered clock that moved with its neighbours would twitch on every workspace change.
-        assert_eq!(
-            layout
-                .scene(&workspaces(1, 0), "14:32", IndicatorState::Idle, None, 1.0)
-                .text[1]
-                .baseline,
-            layout
-                .scene(&workspaces(6, 2), "14:32", IndicatorState::Idle, None, 1.0)
-                .text[6]
-                .baseline
-        );
+        assert_eq!(one, six);
     }
 
     #[test]
     fn a_narrow_bar_drops_pills_rather_than_drawing_under_the_clock() {
         let wide = BarLayout::new(1920.0);
         let narrow = BarLayout::new(200.0);
-
-        assert!(wide.visible_pills() > narrow.visible_pills());
         let many = workspaces(20, 0);
-        let shown = narrow.scene(&many, "14:32", IndicatorState::Idle, None, 1.0);
+
+        assert!(wide.visible_pills(&many).len() > narrow.visible_pills(&many).len());
+        let mut labels = Vec::new();
+        let shown = narrow.scene(&many, "14:32", IndicatorState::Idle, None, 1.0, &mut labels);
         let last = shown.shapes[shown.shapes.len() - 2].bounds;
         assert!(last.x + last.width <= narrow.clock().x);
         // Even an absurdly narrow bar still draws its clock and indicator.
         let sliver = BarLayout::new(64.0);
-        assert_eq!(sliver.visible_pills(), 0);
         let few = workspaces(4, 0);
+        assert_eq!(sliver.visible_pills(&few).len(), 0);
+        let mut labels = Vec::new();
         assert_eq!(
             sliver
-                .scene(&few, "14:32", IndicatorState::Idle, None, 1.0)
+                .scene(&few, "14:32", IndicatorState::Idle, None, 1.0, &mut labels)
                 .text
                 .len(),
             2
@@ -342,21 +407,81 @@ mod tests {
     #[test]
     fn exactly_one_pill_is_focused_and_it_reads_differently() {
         let layout = BarLayout::new(1920.0);
-
         let list = workspaces(3, 1);
-        let scene = layout.scene(&list, "14:32", IndicatorState::Idle, None, 1.0);
+        let mut labels = Vec::new();
+
+        let scene = layout.scene(&list, "14:32", IndicatorState::Idle, None, 1.0, &mut labels);
 
         let pills: Vec<_> = scene.shapes[1..4].iter().map(|pill| pill.fill).collect();
         assert_eq!(pills, vec![PILL_IDLE, PILL_FOCUSED, PILL_IDLE]);
         assert_eq!(scene.text[1].style.color, TEXT_ON_FOCUS);
         assert_eq!(scene.text[0].style.color, TEXT_MUTED);
+        // The active pill grows rather than only recoloring — that is how it reads as "the one
+        // you're on" even at a glance, without needing to notice a color at all.
+        let focused_width = scene.shapes[2].bounds.width;
+        let idle_width = scene.shapes[1].bounds.width;
+        assert_eq!(focused_width, idle_width * PILL_ACTIVE_WIDTH_FACTOR);
+    }
+
+    #[test]
+    fn a_workspace_shows_its_numeric_id_even_when_renamed() {
+        let layout = BarLayout::new(1920.0);
+        let mut list = workspaces(1, 0);
+        list[0].name = "web".into();
+        let mut labels = Vec::new();
+
+        let scene = layout.scene(&list, "14:32", IndicatorState::Idle, None, 1.0, &mut labels);
+
+        assert_eq!(scene.text[0].content, "1");
+    }
+
+    #[test]
+    fn occupied_and_empty_workspaces_share_a_role_but_not_an_alpha() {
+        let layout = BarLayout::new(1920.0);
+        let list = vec![
+            Workspace {
+                id: 1,
+                name: "1".into(),
+                output: "DP-1".into(),
+                focused: true,
+                windows: 0,
+            },
+            Workspace {
+                id: 2,
+                name: "2".into(),
+                output: "DP-1".into(),
+                focused: false,
+                windows: 2,
+            },
+            Workspace {
+                id: 3,
+                name: "3".into(),
+                output: "DP-1".into(),
+                focused: false,
+                windows: 0,
+            },
+        ];
+        let mut labels = Vec::new();
+
+        let scene = layout.scene(&list, "14:32", IndicatorState::Idle, None, 1.0, &mut labels);
+
+        assert_eq!(scene.shapes[1].fill, PILL_FOCUSED);
+        assert_eq!(scene.shapes[2].fill, PILL_IDLE);
+        assert_eq!(scene.shapes[3].fill, PILL_EMPTY);
+        // Empty shares occupied's color, dimmed — not a hue of its own.
+        assert_eq!(scene.shapes[3].fill.red, scene.shapes[2].fill.red);
+        assert_eq!(
+            scene.shapes[3].fill.alpha,
+            PILL_IDLE.alpha * PILL_EMPTY_ALPHA
+        );
     }
 
     #[test]
     fn the_indicator_reads_differently_in_each_state() {
         let layout = BarLayout::new(1920.0);
         let colour = |state| {
-            let scene = layout.scene(&[], "14:32", state, None, 1.0);
+            let mut labels = Vec::new();
+            let scene = layout.scene(&[], "14:32", state, None, 1.0, &mut labels);
             scene.text[scene.text.len() - 1].style.color
         };
 
@@ -372,7 +497,7 @@ mod tests {
         let layout = BarLayout::new(1920.0);
         let list = workspaces(3, 0);
         let indicator = layout.indicator();
-        let second = layout.pill(1);
+        let second = nth_pill(layout, &list, 1);
 
         assert_eq!(
             layout.hit(indicator.x + 1.0, indicator.y + 1.0, &list),
@@ -382,10 +507,10 @@ mod tests {
             layout.hit(second.x + 1.0, second.y + 1.0, &list),
             Some(BarIntent::ActivateWorkspace(2))
         );
-        // The gap between pills, the empty middle, and a pill with no workspace behind it.
+        // The gap between pills, the empty middle, and a point with no pill behind it at all.
         assert_eq!(layout.hit(second.x - 2.0, second.y + 1.0, &list), None);
         assert_eq!(layout.hit(900.0, 16.0, &list), None);
-        assert_eq!(layout.hit(layout.pill(5).x + 1.0, 16.0, &list), None);
+        assert_eq!(layout.hit(2000.0, 16.0, &list), None);
     }
 
     #[test]
@@ -393,7 +518,7 @@ mod tests {
         let layout = BarLayout::new(1920.0);
         let list = workspaces(3, 0);
         let indicator = layout.indicator();
-        let second = layout.pill(1);
+        let second = nth_pill(layout, &list, 1);
 
         assert_eq!(
             layout.hover(indicator.x + 1.0, indicator.y + 1.0, &list),
@@ -407,38 +532,46 @@ mod tests {
     }
 
     #[test]
-    fn hovering_an_idle_pill_or_the_indicator_tints_it_but_a_focused_pill_keeps_its_accent() {
+    fn hovering_any_pill_or_the_indicator_tints_it_the_active_pill_included() {
         let layout = BarLayout::new(1920.0);
         let list = workspaces(3, 1);
 
-        let unhovered = layout.scene(&list, "14:32", IndicatorState::Idle, None, 1.0);
+        let mut labels = Vec::new();
+        let unhovered = layout.scene(&list, "14:32", IndicatorState::Idle, None, 1.0, &mut labels);
+        let mut labels = Vec::new();
         let idle_hovered = layout.scene(
             &list,
             "14:32",
             IndicatorState::Idle,
             Some(BarZone::WorkspacePill(0)),
             1.0,
+            &mut labels,
         );
+        let mut labels = Vec::new();
         let focused_hovered = layout.scene(
             &list,
             "14:32",
             IndicatorState::Idle,
             Some(BarZone::WorkspacePill(1)),
             1.0,
+            &mut labels,
         );
+        let mut labels = Vec::new();
         let indicator_hovered = layout.scene(
             &list,
             "14:32",
             IndicatorState::Idle,
             Some(BarZone::Indicator),
             1.0,
+            &mut labels,
         );
 
         assert_eq!(unhovered.shapes[1].fill, PILL_IDLE);
         assert_eq!(idle_hovered.shapes[1].fill, PALETTE.surface_hover);
-        // Hovering the focused pill changes nothing: it already reads as distinct.
-        assert_eq!(focused_hovered.shapes[2].fill, PILL_FOCUSED);
-        assert_eq!(focused_hovered.shapes[2].fill, unhovered.shapes[2].fill);
+        // The active pill tints too: it already reads as active from its size, so nothing is
+        // lost by also acknowledging the pointer sitting over it.
+        assert_eq!(unhovered.shapes[2].fill, PILL_FOCUSED);
+        assert_eq!(focused_hovered.shapes[2].fill, PALETTE.surface_hover);
         // No hover leaves every other shape exactly as it was.
         assert_eq!(idle_hovered.shapes[2..], unhovered.shapes[2..]);
 
@@ -451,12 +584,49 @@ mod tests {
     }
 
     #[test]
+    fn the_pill_after_the_active_one_starts_past_its_wider_width() {
+        let layout = BarLayout::new(1920.0);
+        // The focused workspace sits first, so its neighbour's position depends on the wider
+        // width rather than a fixed grid slot.
+        let list = workspaces(3, 0);
+
+        let first = nth_pill(layout, &list, 0);
+        let second = nth_pill(layout, &list, 1);
+
+        assert_eq!(first.width, PILL_HEIGHT * PILL_ACTIVE_WIDTH_FACTOR);
+        assert_eq!(second.x, first.x + first.width + PILL_GAP);
+        // The gap the wider pill opens up stays click-through, same as any other gap.
+        assert_eq!(
+            layout.hit(first.x + first.width + PILL_GAP * 0.5, first.y + 1.0, &list),
+            None
+        );
+    }
+
+    #[test]
+    fn a_wide_active_pill_near_the_boundary_fits_wholly_or_is_dropped_wholly() {
+        // Just wide enough for the clock and indicator alone; every workspace pill must either
+        // land fully before the clock or not be drawn at all.
+        let narrow = BarLayout::new(200.0);
+        let list = workspaces(6, 5);
+
+        let pills = narrow.visible_pills(&list);
+
+        assert!(
+            pills
+                .iter()
+                .all(|pill| pill.bounds.x + pill.bounds.width <= narrow.clock().x)
+        );
+    }
+
+    #[test]
     fn the_scene_follows_the_scale_factor() {
         let layout = BarLayout::new(1920.0);
-
         let list = workspaces(2, 0);
-        let plain = layout.scene(&list, "14:32", IndicatorState::Idle, None, 1.0);
-        let scaled = layout.scene(&list, "14:32", IndicatorState::Idle, None, 2.0);
+
+        let mut labels = Vec::new();
+        let plain = layout.scene(&list, "14:32", IndicatorState::Idle, None, 1.0, &mut labels);
+        let mut labels = Vec::new();
+        let scaled = layout.scene(&list, "14:32", IndicatorState::Idle, None, 2.0, &mut labels);
 
         assert_eq!(
             scaled.shapes[0].bounds.height,

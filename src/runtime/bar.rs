@@ -134,13 +134,14 @@ impl Bars {
         let active = parse_active_workspaces(monitors);
         let next: Vec<_> = parse_workspaces(workspaces)
             .into_iter()
-            .map(|(id, name, output)| Workspace {
+            .map(|(id, name, output, windows)| Workspace {
                 focused: active
                     .iter()
                     .any(|(monitor, active_id)| *monitor == output && *active_id == id),
                 id,
                 name,
                 output,
+                windows,
             })
             .collect();
         if next == self.workspaces {

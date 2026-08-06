@@ -193,7 +193,7 @@ pub(crate) fn request(paths: &SocketPaths, command: &str) -> Option<String> {
 /// Parsed by splitting rather than through a JSON library, matching how the notification runtime
 /// already reads `j/monitors`. The reply comes from the compositor on a session-private socket,
 /// and every field is validated before use.
-pub(crate) fn parse_workspaces(reply: &str) -> Vec<(i32, String, String)> {
+pub(crate) fn parse_workspaces(reply: &str) -> Vec<(i32, String, String, u32)> {
     reply
         .split('{')
         .skip(1)
@@ -201,9 +201,15 @@ pub(crate) fn parse_workspaces(reply: &str) -> Vec<(i32, String, String)> {
             let id = field(object, "\"id\":")?.trim().parse::<i32>().ok()?;
             let name = quoted(object, "\"name\":")?;
             let monitor = quoted(object, "\"monitor\":")?;
+            // Unlike id/monitor above, a missing or malformed window count is not fatal: it is
+            // only a display hint, and defaulting to zero renders as an empty workspace rather
+            // than dropping the workspace's pill from the bar entirely.
+            let windows = field(object, "\"windows\":")
+                .and_then(|value| value.parse::<u32>().ok())
+                .unwrap_or(0);
             // A workspace with no output cannot be placed on any bar, and negative ids are
             // Hyprland's special workspaces, which this bar deliberately never shows.
-            (id > 0 && !monitor.is_empty()).then_some((id, name, monitor))
+            (id > 0 && !monitor.is_empty()).then_some((id, name, monitor, windows))
         })
         .collect()
 }
@@ -350,13 +356,25 @@ mod tests {
         assert_eq!(
             parsed,
             vec![
-                (1, "1".to_owned(), "DP-1".to_owned()),
-                (2, "web".to_owned(), "DP-1".to_owned()),
-                (5, "5".to_owned(), "HDMI-A-1".to_owned()),
+                (1, "1".to_owned(), "DP-1".to_owned(), 2),
+                (2, "web".to_owned(), "DP-1".to_owned(), 0),
+                (5, "5".to_owned(), "HDMI-A-1".to_owned(), 1),
             ]
         );
         // A special workspace is a compositor mechanism, not somewhere a click should take you.
-        assert!(!parsed.iter().any(|(id, _, _)| *id < 0));
+        assert!(!parsed.iter().any(|(id, _, _, _)| *id < 0));
+    }
+
+    #[test]
+    fn a_missing_or_malformed_window_count_defaults_to_zero_rather_than_dropping_the_workspace() {
+        assert_eq!(
+            parse_workspaces(r#"[{"id": 1, "name": "1", "monitor": "DP-1"}]"#),
+            vec![(1, "1".to_owned(), "DP-1".to_owned(), 0)]
+        );
+        assert_eq!(
+            parse_workspaces(r#"[{"id": 1, "name": "1", "monitor": "DP-1", "windows": "many"}]"#),
+            vec![(1, "1".to_owned(), "DP-1".to_owned(), 0)]
+        );
     }
 
     #[test]

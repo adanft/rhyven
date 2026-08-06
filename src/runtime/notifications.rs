@@ -1658,7 +1658,8 @@ impl NotificationRuntime {
         let clock = self.bars.clock().to_owned();
         let workspaces = self.bars.workspaces_for(&output_name);
         let hover = self.bars.hover_for(output_global);
-        let composed = layout.scene(&workspaces, &clock, indicator, hover, factor);
+        let mut labels = Vec::new();
+        let composed = layout.scene(&workspaces, &clock, indicator, hover, factor, &mut labels);
         let scene = RenderScene {
             shapes: &composed.shapes,
             text: &composed.text,
