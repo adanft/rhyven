@@ -262,9 +262,15 @@ fn capture_plan(target: Target) -> &'static [CaptureStep] {
             CaptureStep::SelectWindow,
             CaptureStep::Grim,
         ],
+        // Area is the one target the delay makes sense to run *after*: the picker UI is
+        // already gone by the time this plan runs (`overlay_unmapped` starts the worker only
+        // once the surface is unmapped), so a delay before the crosshair appeared was a silent
+        // wait with nothing on screen to show for it. Cropping first means the delay counts
+        // down against a region the user already committed to, exactly the part `Grim` goes on
+        // to capture.
         Target::Area => &[
-            CaptureStep::Delay,
             CaptureStep::SelectArea,
+            CaptureStep::Delay,
             CaptureStep::Grim,
         ],
     }
@@ -814,12 +820,15 @@ mod tests {
     }
 
     #[test]
-    fn area_plan_delays_before_selection_and_capture() {
+    fn area_plan_crops_before_the_delay_and_capture() {
+        // The delay is only meaningful once a region is already committed to — it counts down
+        // against the part `Grim` goes on to capture, not against a picker the user hasn't seen
+        // yet.
         assert_eq!(
             capture_plan(Target::Area),
             [
-                CaptureStep::Delay,
                 CaptureStep::SelectArea,
+                CaptureStep::Delay,
                 CaptureStep::Grim,
             ]
         );
