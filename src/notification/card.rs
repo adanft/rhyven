@@ -484,13 +484,15 @@ impl Card {
         } else {
             let head_lines = visible_lines.saturating_sub(1);
             if head_lines > 0 {
-                text.push(lines_label(
+                // These lines are not truncating anything — the message continues on the line
+                // below them. Ellipsizing here would cut a word short and then repeat it, which
+                // reads as corruption rather than as more text.
+                text.push(wrapped_lines_label(
                     record.body,
                     body_origin,
                     BODY_SIZE,
                     TEXT_MUTED,
                     body_width(),
-                    TextAlignment::Start,
                     factor,
                     head_lines,
                 ));
@@ -635,6 +637,34 @@ pub(crate) fn lines_label(
     )
 }
 
+/// Several lines that wrap without ever ellipsizing, for a run whose remainder is drawn by
+/// somebody else. Only the run that actually ends the message may show an ellipsis.
+fn wrapped_lines_label(
+    content: &str,
+    baseline: (f32, f32),
+    size: f32,
+    color: Color,
+    maximum_width: f32,
+    factor: f32,
+    maximum_lines: u16,
+) -> Text<'_> {
+    let mut label = weighted_lines_label(
+        content,
+        baseline,
+        size,
+        color,
+        maximum_width,
+        TextAlignment::Start,
+        factor,
+        maximum_lines,
+        FontWeight::Medium,
+    );
+    if let Some(constraint) = &mut label.constraint {
+        constraint.overflow = TextOverflow::Clip;
+    }
+    label
+}
+
 /// One line drawn at a chosen weight. Only the summary asks for one: it is the subject of the
 /// card, and everything else is context around it.
 #[allow(clippy::too_many_arguments)]
@@ -689,7 +719,7 @@ fn weighted_lines_label(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::shared::ui::Clip;
+    use crate::shared::ui::{Clip, TextOverflow};
 
     fn action(key: &str) -> NotificationAction {
         NotificationAction {
@@ -993,6 +1023,16 @@ mod tests {
         // it stay full width, and the tail starts where that line begins.
         let head = run(subject.body);
         let tail = run(subject.body_tail());
+        // Only the run that ends the message may ellipsize. A head line that cut a word short
+        // and then repeated it on the next line reads as corruption, not as more text.
+        assert_eq!(
+            head.constraint.expect("constrained").overflow,
+            TextOverflow::Clip
+        );
+        assert_eq!(
+            tail.constraint.expect("constrained").overflow,
+            TextOverflow::EndEllipsis
+        );
         assert_eq!(tail.content, "three four five six seven eight nine ten");
         assert_eq!(head.constraint.expect("constrained").maximum_lines, 1);
         assert_eq!(
