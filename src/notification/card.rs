@@ -36,16 +36,25 @@ const BORDER_WIDTH: f32 = 1.0;
 /// what makes its ends follow the corner curve, so the strip itself needs no rounding and no
 /// arithmetic about where the curve begins.
 const ACCENT_WIDTH: f32 = 4.0;
-/// The right margin, and the only edge the close control is measured from.
-const RIGHT_INSET: f32 = 9.0;
+/// The right margin. It matches the top one so the close control sits as far from the card's
+/// right edge as it does from its top edge.
+const RIGHT_INSET: f32 = TOP_INSET;
 /// The top margin. It matches the bottom one so the block of content sits centred between the
 /// card's two horizontal edges rather than riding high in it.
 const TOP_INSET: f32 = BOTTOM_INSET;
 /// The left margin. The urgency strip lives inside it, so content clears the strip and the
 /// border together rather than each being measured from a different edge.
 const LEFT_INSET: f32 = 12.0;
-/// The bottom margin.
+/// The bottom margin under a row of controls: the same as the top, so an action pill sits as
+/// far from its edge as the close control does from its own.
 const BOTTOM_INSET: f32 = 12.0;
+/// The bottom margin under text.
+///
+/// Deeper than the top by exactly the half-leading the header row puts above its own text. The
+/// sender is a 12 px run optically centred in a 24 px row, so the white space the eye reads
+/// above it is the margin plus that leading; matching only the margins would leave the card
+/// looking top-heavy even though the numbers agreed.
+const TEXT_BOTTOM_INSET: f32 = BOTTOM_INSET + (HEADER_HEIGHT - HEADER_SIZE) * 0.5;
 /// The icon slot is reserved whether or not an icon resolves, and the icon is centred inside it.
 /// A card that shifted its text depending on icon availability would jitter as bitmaps arrive.
 const ICON_SLOT: f32 = 32.0;
@@ -244,12 +253,14 @@ impl<'a> CardRecord<'a> {
     /// grow with its message instead of reserving room for the longest one it might hold.
     pub(crate) fn height(&self) -> f32 {
         let body = f32::from(self.visible_body_lines()) * BODY_LINE_HEIGHT;
-        let actions = if self.visible_action_count() > 0 {
-            ROW_GAP + ACTION_HEIGHT
+        // The bottom margin answers to whatever the last band is: a control matches the control
+        // at the top, text matches the text at the top.
+        let (actions, bottom) = if self.visible_action_count() > 0 {
+            (ROW_GAP + ACTION_HEIGHT, BOTTOM_INSET)
         } else {
-            0.0
+            (0.0, TEXT_BOTTOM_INSET)
         };
-        BODY_TOP + body + actions + BOTTOM_INSET
+        BODY_TOP + body + actions + bottom
     }
 }
 
@@ -1129,6 +1140,49 @@ mod tests {
     }
 
     #[test]
+    fn the_space_above_the_sender_matches_the_space_below_the_last_line() {
+        let bare = record(&[], &[]);
+        let card = Card::new(16.0, 92.0, &bare);
+
+        // The sender is a 12 px run centred in a 24 px row, so the white space the eye reads
+        // above it is the margin plus that half-leading. The bottom pays the same amount back.
+        let leading = (HEADER_HEIGHT - HEADER_SIZE) * 0.5;
+        let above = TOP_INSET + leading;
+        let below = card.bounds.y + card.bounds.height - (card.body.y + card.body.height);
+        assert_eq!(above, below);
+        assert_eq!(below, TEXT_BOTTOM_INSET);
+        assert!(TEXT_BOTTOM_INSET > BOTTOM_INSET);
+
+        // With a row of controls at the bottom the comparison changes: a pill answers to the
+        // close control above it, not to a line of text, so it takes the plain margin.
+        let actions = [action("a")];
+        let acting = record(&actions, &[]);
+        let with_actions = Card::new(16.0, 92.0, &acting);
+        let pill = with_actions.actions[0].bounds;
+        assert_eq!(
+            with_actions.bounds.y + with_actions.bounds.height - (pill.y + pill.height),
+            with_actions.dismiss.y - with_actions.bounds.y
+        );
+    }
+
+    #[test]
+    fn the_close_control_is_inset_equally_from_both_edges_it_touches() {
+        let card = Card::new(16.0, 92.0, &record(&[], &[]));
+        let close = card.dismiss;
+
+        // Square in its corner: the same gap above it as beside it.
+        assert_eq!(close.y - card.bounds.y, TOP_INSET);
+        assert_eq!(
+            card.bounds.x + CARD_WIDTH - (close.x + close.width),
+            RIGHT_INSET
+        );
+        assert_eq!(TOP_INSET, RIGHT_INSET);
+        // And the text column stops one gap short of it, so the run reads as
+        // text · gap · control · margin rather than crowding the corner.
+        assert_eq!(card.bounds.x + TEXT_INSET + body_width() + ROW_GAP, close.x);
+    }
+
+    #[test]
     fn the_vertical_bands_stack_without_overlapping_or_overflowing() {
         let actions = [action("a")];
         let subject = record(&actions, &[]);
@@ -1147,8 +1201,7 @@ mod tests {
             button.y + button.height + BOTTOM_INSET,
             card.bounds.y + card.bounds.height
         );
-        // Content sits centred between the card's horizontal edges: the gap above the first run
-        // is the gap below the last one.
+        // A control at the bottom matches the control at the top, edge for edge.
         assert_eq!(TOP_INSET, BOTTOM_INSET);
         assert_eq!(card.dismiss.y - card.bounds.y, TOP_INSET);
         // The dismiss control and the buttons stay inside the padding on every side.
