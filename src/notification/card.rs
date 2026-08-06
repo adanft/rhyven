@@ -17,15 +17,12 @@ use crate::shared::ui::{
 };
 
 pub(crate) const CARD_WIDTH: f32 = 388.0;
-/// The tallest a card can be: a fully expanded body with a disclosure and a row of buttons.
+/// The tallest a card can be: a body at its line cap with a row of buttons under it.
 ///
 /// No card is drawn at this height unless its message earns it. It exists so a surface can be
 /// allocated once, up front, for the worst case it may have to show.
-pub(crate) const MAX_CARD_HEIGHT: f32 = BODY_TOP
-    + BODY_LINE_HEIGHT * EXPANDED_BODY_LINES as f32
-    + ROW_GAP
-    + ACTION_HEIGHT
-    + BOTTOM_INSET;
+pub(crate) const MAX_CARD_HEIGHT: f32 =
+    BODY_TOP + BODY_LINE_HEIGHT * BODY_LINES as f32 + ROW_GAP + ACTION_HEIGHT + BOTTOM_INSET;
 pub(crate) const CARD_GAP: f32 = 6.0;
 
 const CARD_RADIUS: f32 = 16.0;
@@ -88,35 +85,19 @@ const SUMMARY_TOP: f32 = HEADER_TOP + HEADER_HEIGHT + ROW_GAP;
 const SUMMARY_HEIGHT: f32 = 22.0;
 const SUMMARY_BASELINE: f32 = SUMMARY_TOP + 17.0;
 
-/// What a collapsed card shows. Mail and chat clients send paragraphs, and one ellipsized line
-/// hides almost all of them; two is enough to recognise the message without letting one sender
-/// take over the screen.
-pub(crate) const COLLAPSED_BODY_LINES: u16 = 2;
-/// What an expanded card shows at most. Past this the body is ellipsized and stays ellipsized:
-/// a notification is a summary of something, and a card taller than the output it is drawn on
-/// could not be dismissed without scrolling to find its own close control.
-pub(crate) const EXPANDED_BODY_LINES: u16 = 16;
-/// One more than the cap, so a measurement that comes back full also answers "and there is more
-/// past this" without a second pass.
-pub(crate) const MEASURED_BODY_LINES: u16 = EXPANDED_BODY_LINES + 1;
+/// What a card shows of a body, at most. Past this it is ellipsized and stays that way.
+///
+/// A notification is a summary of something, not the thing itself: whoever needs the rest opens
+/// the application that sent it. Three lines is enough to recognise a message without letting
+/// one sender take over the screen — and a fixed cap means no card can be taller than the four
+/// above it put together.
+pub(crate) const BODY_LINES: u16 = 3;
 pub(crate) const BODY_SIZE: f32 = 14.0;
 const BODY_LINE_HEIGHT: f32 = 19.0;
 const BODY_TOP: f32 = SUMMARY_TOP + SUMMARY_HEIGHT + ROW_GAP;
 /// The first line's baseline, measured from the top of the body band.
 const BODY_FIRST_BASELINE: f32 = 15.0;
 
-/// The control that reveals the rest of a body, drawn only when there is a rest to reveal.
-///
-/// It sits at the end of the last visible line rather than on a row of its own, which is where
-/// every reader has learnt to look for it. That is why the last line is drawn separately from
-/// the ones above it: only that line gives up the width the control needs.
-const DISCLOSURE_SIZE: f32 = 13.0;
-const DISCLOSURE_WIDTH: f32 = 72.0;
-/// Space between the truncated line and the control, so the ellipsis does not touch it.
-const DISCLOSURE_GAP: f32 = 6.0;
-const DISCLOSURE_SPAN: f32 = DISCLOSURE_WIDTH + DISCLOSURE_GAP;
-const EXPAND_LABEL: &str = "Show more";
-const COLLAPSE_LABEL: &str = "Show less";
 const ACTION_HEIGHT: f32 = 24.0;
 const ACTION_WIDTH: f32 = 96.0;
 const ACTION_GAP: f32 = 6.0;
@@ -182,13 +163,8 @@ pub(crate) struct CardRecord<'a> {
     /// are not drawn at all rather than drawn dead.
     pub actionable: bool,
     /// How many lines the body wraps onto at [`body_width`], measured by the host and capped at
-    /// [`MEASURED_BODY_LINES`]. Zero for a body that draws nothing.
+    /// [`BODY_LINES`]. Zero for a body that draws nothing.
     pub body_lines: u16,
-    /// Whether the reader asked to see the rest of the body.
-    pub expanded: bool,
-    /// Where the body's last drawn line ends, measured by the host at the card's own layout
-    /// width. Zero means it was not measured, or that the line runs the full width anyway.
-    pub body_end: f32,
 }
 
 impl<'a> CardRecord<'a> {
@@ -209,35 +185,9 @@ impl<'a> CardRecord<'a> {
             .any(|action| action.key == DEFAULT_ACTION)
     }
 
-    /// The width the body is laid out to, for its whole height.
-    ///
-    /// A truncated body gives up the control's room on *every* line, not only the last. Taking
-    /// it from the last line alone would re-wrap that line at a different width from the ones
-    /// above it, and the reader sees a line that changed shape for no reason they can name —
-    /// and sees it change again every time the card is folded or unfolded.
-    pub(crate) fn body_layout_width(&self) -> f32 {
-        if self.is_truncated() {
-            narrow_body_width()
-        } else {
-            body_width()
-        }
-    }
-
-    /// How many body lines this card draws right now.
+    /// How many body lines this card draws.
     pub(crate) fn visible_body_lines(&self) -> u16 {
-        let budget = if self.expanded {
-            EXPANDED_BODY_LINES
-        } else {
-            COLLAPSED_BODY_LINES
-        };
-        self.body_lines.min(budget)
-    }
-
-    /// Whether the body has more to show than the collapsed view fits. A card whose whole body
-    /// already fits offers nothing to press: a control that only ever collapses what was never
-    /// truncated is noise.
-    pub(crate) fn is_truncated(&self) -> bool {
-        self.body_lines > COLLAPSED_BODY_LINES
+        self.body_lines.min(BODY_LINES)
     }
 
     /// How many action buttons this card draws.
@@ -282,8 +232,6 @@ pub(crate) enum CardIntent {
     PressBody {
         offset: f32,
     },
-    /// Reveal the rest of the body, or fold it back.
-    ToggleExpanded,
 }
 
 /// Where everything on a card sits.
@@ -384,8 +332,6 @@ pub(crate) struct Card {
     /// The host fills it with a bitmap or a glyph fallback.
     pub icon: Rect,
     pub dismiss: Rect,
-    /// The show-more control, absent when the whole body already fits.
-    pub disclosure: Option<Rect>,
     actions: [CardAction; VISIBLE_ACTIONS],
     action_count: usize,
 }
@@ -460,23 +406,6 @@ impl Card {
                 ),
                 DISMISS_SIZE,
             ),
-            disclosure: record.is_truncated().then(|| {
-                // The control follows the text it belongs to, wherever that line happened to
-                // end — cut with an ellipsis or simply run out, it is measured the same way.
-                let ends = if record.body_end > 0.0 {
-                    record.body_end
-                } else {
-                    record.body_layout_width()
-                };
-                let after = layout.text_column.x + ends + DISCLOSURE_GAP;
-                let furthest = layout.text_column.x + layout.text_column.width - DISCLOSURE_WIDTH;
-                Rect::new(
-                    after.min(furthest),
-                    layout.body_row.y + layout.body_row.height - BODY_LINE_HEIGHT,
-                    DISCLOSURE_WIDTH,
-                    BODY_LINE_HEIGHT,
-                )
-            }),
             actions,
             action_count,
             layout,
@@ -499,12 +428,6 @@ impl Card {
                     key: record.actions[action.index].key.clone(),
                 });
             }
-        }
-        if self
-            .disclosure
-            .is_some_and(|disclosure| disclosure.contains(x, y))
-        {
-            return Some(CardIntent::ToggleExpanded);
         }
         if self.layout.body_row.contains(x, y) && !record.links.is_empty() {
             return Some(CardIntent::PressBody {
@@ -608,7 +531,7 @@ impl Card {
             ),
             BODY_SIZE,
             TEXT_MUTED,
-            record.body_layout_width(),
+            body_width(),
             TextAlignment::Start,
             factor,
             record.visible_body_lines(),
@@ -622,22 +545,6 @@ impl Card {
             TextAlignment::Center,
             factor,
         ));
-        // The control says what pressing it will do, not what the body currently is.
-        if let Some(disclosure) = self.disclosure {
-            text.push(label(
-                if record.expanded {
-                    COLLAPSE_LABEL
-                } else {
-                    EXPAND_LABEL
-                },
-                (disclosure.x, disclosure.y + BODY_FIRST_BASELINE),
-                DISCLOSURE_SIZE,
-                PALETTE.primary,
-                disclosure.width,
-                TextAlignment::Start,
-                factor,
-            ));
-        }
         for action in self.actions() {
             shapes.push(
                 // A pill, like every other control on the card: the radius is half the height,
@@ -671,13 +578,6 @@ impl Card {
 /// with a ragged right edge, and the eye reads that as a mistake rather than as more room.
 pub(crate) const fn body_width() -> f32 {
     content_width() - DISMISS_SIZE - ROW_GAP
-}
-
-/// The width a truncated body is laid out to: the column less the room its control needs.
-/// Measurement and drawing must both use it, or the count would describe a paragraph that is
-/// never rendered.
-pub(crate) const fn narrow_body_width() -> f32 {
-    body_width() - DISCLOSURE_SPAN
 }
 
 /// The card's full inner width, before the close control takes its share. Nothing is laid out
@@ -810,9 +710,7 @@ mod tests {
             app_name: "Example App",
             age: "2m",
             app_name_width: 64.0,
-            body_lines: COLLAPSED_BODY_LINES,
-            expanded: false,
-            body_end: 0.0,
+            body_lines: BODY_LINES,
             id: NotificationId::new(1).expect("nonzero identifier"),
             icon_name: "example",
             desktop_entry: "org.example.App",
@@ -863,7 +761,7 @@ mod tests {
                 .map(|constraint| constraint.maximum_lines)
         };
         // Only the body may wrap: anything else would change a height hosts rely on being fixed.
-        assert_eq!(lines("body"), Some(COLLAPSED_BODY_LINES));
+        assert_eq!(lines("body"), Some(BODY_LINES));
         assert_eq!(lines("summary"), Some(1));
         assert_eq!(lines("Label a"), Some(1));
         assert_eq!(lines(DISMISS_LABEL), Some(1));
@@ -1034,103 +932,31 @@ mod tests {
     }
 
     #[test]
-    fn a_card_grows_with_its_message_and_stops_at_the_ceiling() {
+    fn a_card_grows_with_its_message_and_stops_at_the_cap() {
         let actions = [action("a")];
-        let sized = |lines, expanded| {
+        let sized = |lines| {
             let mut subject = record(&actions, &[]);
             subject.body_lines = lines;
-            subject.expanded = expanded;
             subject
         };
 
-        // A body that fits shows all of it and offers nothing to press.
-        let short = sized(1, false);
-        assert_eq!(short.visible_body_lines(), 1);
-        assert!(!short.is_truncated());
-        assert!(Card::new(0.0, 0.0, &short).disclosure.is_none());
+        // A short body takes only the room it needs; nothing is reserved for lines it does not
+        // have.
+        let one = sized(1);
+        let two = sized(2);
+        assert_eq!(one.visible_body_lines(), 1);
+        assert_eq!(two.height() - one.height(), BODY_LINE_HEIGHT);
 
-        // A longer one is folded to the collapsed budget, and says so.
-        let long = sized(9, false);
-        assert_eq!(long.visible_body_lines(), COLLAPSED_BODY_LINES);
-        assert!(long.is_truncated());
-        assert!(Card::new(0.0, 0.0, &long).disclosure.is_some());
-        assert!(long.height() > short.height());
+        // Past the cap the body stops growing and is ellipsized instead. A notification is a
+        // summary of something; whoever needs the rest opens the application that sent it.
+        let capped = sized(BODY_LINES);
+        let flood = sized(u16::MAX);
+        assert_eq!(flood.visible_body_lines(), BODY_LINES);
+        assert_eq!(flood.height(), capped.height());
+        assert_eq!(flood.height(), MAX_CARD_HEIGHT);
 
-        // Unfolding it shows the rest and makes the card taller by exactly those lines.
-        let unfolded = sized(9, true);
-        assert_eq!(unfolded.visible_body_lines(), 9);
-        assert_eq!(
-            unfolded.height() - long.height(),
-            f32::from(9 - COLLAPSED_BODY_LINES) * BODY_LINE_HEIGHT
-        );
-
-        // Past the cap the body stops growing: a card taller than the output it is drawn on
-        // could not be dismissed without scrolling to find its own close control.
-        let huge = sized(MEASURED_BODY_LINES, true);
-        assert_eq!(huge.visible_body_lines(), EXPANDED_BODY_LINES);
-        assert_eq!(huge.height(), MAX_CARD_HEIGHT);
-        assert!(huge.height() <= MAX_CARD_HEIGHT);
-
-        // And the ceiling really is the worst case: nothing a record can say exceeds it.
-        let mut every = sized(u16::MAX, true);
-        every.actions = &actions;
-        assert!(every.height() <= MAX_CARD_HEIGHT);
-    }
-
-    #[test]
-    fn the_disclosure_shares_the_last_line_without_reflowing_it() {
-        let mut subject = record(&[], &[]);
-        subject.body = "one two three four five six seven eight nine ten";
-        subject.body_lines = 6;
-        let card = Card::new(16.0, 92.0, &subject);
-        let control = card.disclosure.expect("a truncated body discloses");
-
-        // Same line as the body's last one, at the far end of the full column.
-        let last_line_top =
-            card.layout.body_row.y + f32::from(subject.visible_body_lines() - 1) * BODY_LINE_HEIGHT;
-        assert_eq!(control.y, last_line_top);
-        assert_eq!(control.height, BODY_LINE_HEIGHT);
-        assert_eq!(
-            control.x + control.width,
-            card.layout.bounds.x + TEXT_INSET + body_width()
-        );
-        // It costs the card no height at all.
-        let mut untruncated = subject;
-        untruncated.body_lines = COLLAPSED_BODY_LINES;
-        assert_eq!(subject.height(), untruncated.height());
-
-        let mut text = Vec::new();
-        card.compose(&subject, 1.0, &mut Vec::new(), &mut text);
-        let body = text
-            .iter()
-            .find(|item| item.content == subject.body)
-            .expect("the body was composed");
-        let constraint = body.constraint.expect("constrained");
-
-        // One run, one width, for the body's whole height. Taking the control's room from the
-        // last line alone would re-wrap that line narrower than the ones above it — a line that
-        // visibly changes shape, and changes again on every fold and unfold.
-        assert_eq!(constraint.maximum_width, narrow_body_width());
-        assert_eq!(constraint.maximum_width, subject.body_layout_width());
-        assert_eq!(constraint.maximum_lines, subject.visible_body_lines());
-        assert_eq!(
-            text.iter()
-                .filter(|item| item.content == subject.body)
-                .count(),
-            1
-        );
-        // And the body stops a gap short of the control rather than under it.
-        assert_eq!(
-            card.layout.bounds.x + TEXT_INSET + constraint.maximum_width + DISCLOSURE_GAP,
-            control.x
-        );
-
-        // Unfolding changes how many lines are drawn, never how wide they are, so nothing above
-        // the last line moves.
-        let mut open = subject;
-        open.expanded = true;
-        assert_eq!(open.body_layout_width(), subject.body_layout_width());
-        assert!(open.visible_body_lines() > subject.visible_body_lines());
+        // And no record can name a height above the ceiling the surfaces are sized for.
+        assert!(flood.height() <= MAX_CARD_HEIGHT);
     }
 
     #[test]
@@ -1298,43 +1124,6 @@ mod tests {
         assert_eq!(copied.actions().len(), 2);
         assert_eq!(copied.layout, card.layout);
         assert_eq!(card.actions().len(), 2);
-    }
-
-    #[test]
-    fn the_disclosure_follows_the_text_it_belongs_to() {
-        let placed = |lines, expanded, end| {
-            let mut subject = record(&[], &[]);
-            subject.body = "one two three four five six seven eight";
-            subject.body_lines = lines;
-            subject.expanded = expanded;
-            subject.body_end = end;
-            let card = Card::new(16.0, 92.0, &subject);
-            let control = card.disclosure.expect("a truncated body discloses");
-            (
-                control.x - (card.layout.text_column.x),
-                card.layout.text_column.width,
-            )
-        };
-
-        // Something still hidden means the last line was ellipsized, so it fills the column and
-        // the control sits at the far end of it.
-        let (folded, width) = placed(9, false, 0.0);
-        assert_eq!(folded, width - DISCLOSURE_WIDTH);
-
-        // Unfolded and complete, the last line simply ran out. The control follows it a gap
-        // later instead of floating at a column edge the text never reached.
-        let (after_short, _) = placed(4, true, 60.0);
-        assert_eq!(after_short, 60.0 + DISCLOSURE_GAP);
-        let (after_long, _) = placed(4, true, 150.0);
-        assert!(after_long > after_short);
-
-        // However long that line runs, the control never leaves the column.
-        let (clamped, width) = placed(4, true, 10_000.0);
-        assert_eq!(clamped, width - DISCLOSURE_WIDTH);
-
-        // An unmeasured end falls back to the column, which is where it used to sit.
-        let (unmeasured, width) = placed(4, true, 0.0);
-        assert_eq!(unmeasured, width - DISCLOSURE_WIDTH);
     }
 
     #[test]

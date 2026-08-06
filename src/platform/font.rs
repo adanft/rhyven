@@ -115,11 +115,6 @@ unsafe extern "C" {
         layout: *mut PangoLayout,
         line: c_int,
     ) -> *mut PangoLayoutLine;
-    fn pango_layout_line_get_pixel_extents(
-        line: *mut PangoLayoutLine,
-        ink: *mut PangoRectangle,
-        logical: *mut PangoRectangle,
-    );
     fn pango_layout_line_get_x_ranges(
         line: *mut PangoLayoutLine,
         start_index: c_int,
@@ -241,36 +236,6 @@ impl FontRasterizer {
         // SAFETY: the layout is live and Pango only reads it.
         let lines = unsafe { pango_layout_get_line_count(layout.raw) };
         u16::try_from(lines.max(1)).map_err(|_| "Pango returned an unusable line count".into())
-    }
-
-    /// How wide the run's last drawn line is.
-    ///
-    /// Measured from the line itself rather than from a caret, so it answers the same for a line
-    /// that ran out of text and one that was cut with an ellipsis — the caret past an ellipsis
-    /// sits where nothing was drawn, and that difference is what puts a control adrift.
-    ///
-    /// The request must carry the line budget the run will be drawn with, or this reports a line
-    /// the reader never sees.
-    pub fn last_line_width(&mut self, request: TextRunRequest<'_>) -> Result<f32, String> {
-        let layout = self.create_layout(request)?;
-        // SAFETY: the layout is live and Pango only reads it.
-        let count = unsafe { pango_layout_get_line_count(layout.raw) };
-        let last = count.max(1) - 1;
-        // SAFETY: the index is within the layout's own line count, and the line it returns is
-        // borrowed from that live layout.
-        let line = unsafe { pango_layout_get_line_readonly(layout.raw, last) };
-        if line.is_null() {
-            return Err("Pango returned no line to measure".into());
-        }
-        let mut logical = PangoRectangle {
-            x: 0,
-            y: 0,
-            width: 0,
-            height: 0,
-        };
-        // SAFETY: the line is live and both rectangles are writable.
-        unsafe { pango_layout_line_get_pixel_extents(line, std::ptr::null_mut(), &mut logical) };
-        Ok((logical.x + logical.width).max(0) as f32)
     }
 
     /// Produces renderer-owned shaped cursor data for one unconstrained editable line.
@@ -716,47 +681,6 @@ fn validate_bitmap_bounds(width: i32, height: i32) -> Result<(), String> {
 mod tests {
     use super::{FontRasterizer, TextRunRequest, pango_lines, pango_width};
     use crate::shared::ui::{FontStack, FontWeight, TextAlignment, TextOverflow};
-
-    fn measured(content: &str, maximum_lines: u16) -> (u16, f32) {
-        let mut fonts = FontRasterizer::new().expect("a font rasterizer");
-        let request = TextRunRequest {
-            weight: FontWeight::Medium,
-            content,
-            font_stack: FontStack::UI,
-            pixel_size: 14,
-            maximum_width: Some(214),
-            maximum_lines,
-            alignment: TextAlignment::Start,
-            overflow: TextOverflow::EndEllipsis,
-        };
-        (
-            fonts.line_count(request).expect("a line count"),
-            fonts.last_line_width(request).expect("a line width"),
-        )
-    }
-
-    #[test]
-    fn the_last_line_is_measured_whether_it_ran_out_or_was_cut() {
-        let long = "una linea larga que seguro se envuelve en varias lineas porque tiene mucho texto adentro y sigue";
-
-        // A line that simply ended is narrower than the column it sits in. This is the number a
-        // control has to follow; a fixed column edge would leave it adrift by the difference.
-        let (lines, width) = measured("que te guie", 8);
-        assert_eq!(lines, 1);
-        assert!(width > 0.0 && width < 120.0);
-
-        // Wrapped text reports its *last* line, not its widest.
-        let (lines, wrapped) = measured(long, 8);
-        assert!(lines >= 3);
-        assert!(wrapped < 214.0);
-
-        // And the same run cut short reports the cut line, because the measurement follows the
-        // budget it is given rather than the text's full length.
-        let (clamped, cut) = measured(long, 2);
-        assert_eq!(clamped, 2);
-        assert!(cut > 0.0 && cut <= 214.0);
-        assert_ne!(cut, wrapped);
-    }
 
     #[test]
     fn converts_a_pixel_constraint_to_pango_units() {

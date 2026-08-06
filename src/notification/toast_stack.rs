@@ -90,7 +90,7 @@ impl ToastStack {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::notification::card::{COLLAPSED_BODY_LINES, MEASURED_BODY_LINES};
+    use crate::notification::card::BODY_LINES;
     use crate::notification::markup::BodyLink;
     use crate::notification::model::{NotificationAction, NotificationId, Urgency};
 
@@ -121,9 +121,7 @@ mod tests {
                 app_name: "Example App",
                 age: "2m",
                 app_name_width: 64.0,
-                body_lines: COLLAPSED_BODY_LINES,
-                expanded: false,
-                body_end: 0.0,
+                body_lines: BODY_LINES,
                 id: entry.id,
                 icon_name: "example",
                 desktop_entry: "org.example.App",
@@ -153,11 +151,9 @@ mod tests {
         // worst case rather than resized every time a body grows.
         assert!(last.y + last.height < SURFACE_HEIGHT as f32 - TOP_PADDING);
 
-        // And the worst case is a full stack of fully expanded cards, which still fits with the
-        // same padding below the last as above the first.
+        // And the worst case is a full stack of cards at the body cap, which still fits.
         for record in &mut records {
-            record.body_lines = MEASURED_BODY_LINES;
-            record.expanded = true;
+            record.body_lines = u16::MAX;
         }
         let tallest = ToastStack::new().cards(&records);
         let bottom = tallest[VISIBLE_CARDS - 1].layout.bounds;

@@ -64,8 +64,6 @@ pub(crate) enum CenterIntent {
         id: NotificationId,
         key: String,
     },
-    /// Reveal the rest of a body, or fold it back.
-    ToggleExpanded(NotificationId),
     /// A press inside a body line that carries hyperlinks. Resolving it to a target needs font
     /// metrics, so the runtime finishes what the layout can only locate.
     PressBody {
@@ -171,8 +169,8 @@ impl CenterLayout {
     ///
     /// At least one is always placed. A card taller than the viewport would otherwise report a
     /// capacity of zero and leave the reader looking at an empty panel with no way to fold it
-    /// back — the panel is sized so a fully expanded card fits, and this keeps that assumption
-    /// from becoming a blank screen if it ever stops holding.
+    /// back at all. The panel is sized so the tallest a card can be still fits, and this keeps
+    /// that assumption from becoming a blank screen if it ever stops holding.
     pub(crate) fn capacity_from(self, records: &[CardRecord<'_>], first: usize) -> usize {
         let available = self.viewport().height;
         let mut used = 0.0;
@@ -335,7 +333,6 @@ impl CenterLayout {
                     index: row.index,
                     offset,
                 },
-                CardIntent::ToggleExpanded => CenterIntent::ToggleExpanded(row.id),
             });
         }
         None
@@ -347,7 +344,7 @@ impl CenterLayout {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::notification::card::COLLAPSED_BODY_LINES;
+    use crate::notification::card::BODY_LINES;
     use crate::notification::markup::BodyLink;
     use crate::notification::model::{NotificationAction, Urgency};
 
@@ -380,9 +377,7 @@ mod tests {
                 app_name: "Example App",
                 age: "2m",
                 app_name_width: 64.0,
-                body_lines: COLLAPSED_BODY_LINES,
-                expanded: false,
-                body_end: 0.0,
+                body_lines: BODY_LINES,
                 id: entry.id,
                 icon_name: "example",
                 desktop_entry: "org.example.App",
