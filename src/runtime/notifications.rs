@@ -1529,7 +1529,7 @@ impl ToastRuntime {
         let lines = body_line_counts(self.toast.renderer.as_mut(), &bodies);
         let visible = visible_line_counts(&lines, &toast_ids(&self.state), &self.expanded);
         let measure = CardMeasure {
-            ends: body_line_ends(self.toast.renderer.as_mut(), &bodies, &lines, &visible),
+            ends: body_line_ends(self.toast.renderer.as_mut(), &bodies, &visible),
             lines,
             expanded: &self.expanded,
         };
@@ -1610,7 +1610,7 @@ impl ToastRuntime {
         let lines = body_line_counts(self.center.renderer.as_mut(), &bodies);
         let visible = visible_line_counts(&lines, &card_ids(&self.state), &self.expanded);
         let measure = CardMeasure {
-            ends: body_line_ends(self.center.renderer.as_mut(), &bodies, &lines, &visible),
+            ends: body_line_ends(self.center.renderer.as_mut(), &bodies, &visible),
             lines,
             expanded: &self.expanded,
         };
@@ -1844,17 +1844,13 @@ struct CardMeasure<'a> {
     expanded: &'a [NotificationId],
 }
 
-/// Where each fully visible body's last line ends, so the disclosure can sit right after the
-/// text instead of at a fixed column.
+/// How wide each body's last drawn line is, so the disclosure can sit right after the text
+/// rather than at a fixed column.
 ///
-/// Only measured for bodies with nothing left hidden: an ellipsized last line fills the column
-/// by definition, and the caret past its visible end no longer marks anything that was drawn.
-fn body_line_ends(
-    renderer: Option<&mut Renderer>,
-    bodies: &[&str],
-    lines: &[u16],
-    visible: &[u16],
-) -> Vec<f32> {
+/// Measured with the same line budget the card will draw, which is what makes the answer hold
+/// whether that line ran out of text or was cut with an ellipsis. Measuring at the full budget
+/// instead would report a line the reader never sees.
+fn body_line_ends(renderer: Option<&mut Renderer>, bodies: &[&str], visible: &[u16]) -> Vec<f32> {
     let Some(renderer) = renderer else {
         return Vec::new();
     };
@@ -1863,12 +1859,14 @@ fn body_line_ends(
         .enumerate()
         .map(|(index, body)| {
             let shown = visible.get(index).copied().unwrap_or(0);
-            if body.is_empty() || shown == 0 || lines_at(lines, index) > shown {
+            if body.is_empty() || shown == 0 {
                 return 0.0;
             }
-            renderer
-                .wrapped_text_end(measured_body_text(body, narrow_body_width()))
-                .unwrap_or(0.0)
+            let mut text = measured_body_text(body, narrow_body_width());
+            if let Some(constraint) = &mut text.constraint {
+                constraint.maximum_lines = shown;
+            }
+            renderer.wrapped_text_end(text).unwrap_or(0.0)
         })
         .collect()
 }

@@ -561,8 +561,8 @@ impl Renderer {
         fonts.line_count(text_run_request(text, pixel_size)?)
     }
 
-    /// Where the run's last drawn line ends. Layout needs it to set a control immediately after
-    /// text whose length it cannot know.
+    /// How wide the run's last drawn line is. Layout needs it to set a control immediately after
+    /// text whose length it cannot know. The text's own line budget decides which line that is.
     pub fn wrapped_text_end(&mut self, text: Text<'_>) -> Result<f32, String> {
         if text.style.size <= 0.0 || !text.style.size.is_finite() {
             return Err("text size must be positive".into());
@@ -574,7 +574,7 @@ impl Renderer {
         let Some(fonts) = self.fonts.as_mut() else {
             return Err("font rasterizer could not be initialized".into());
         };
-        fonts.last_line_end(text_run_request(text, pixel_size)?)
+        fonts.last_line_width(text_run_request(text, pixel_size)?)
     }
 
     /// Returns renderer-owned Pango line metrics for a physical text style.

@@ -223,12 +223,6 @@ impl<'a> CardRecord<'a> {
         }
     }
 
-    /// Whether every line of the body is on screen. When something is still hidden the last
-    /// line is ellipsized and therefore fills the column, so where it ends is already known.
-    pub(crate) fn shows_whole_body(&self) -> bool {
-        self.body_lines <= self.visible_body_lines()
-    }
-
     /// How many body lines this card draws right now.
     pub(crate) fn visible_body_lines(&self) -> u16 {
         let budget = if self.expanded {
@@ -467,10 +461,9 @@ impl Card {
                 DISMISS_SIZE,
             ),
             disclosure: record.is_truncated().then(|| {
-                // The control follows the text it belongs to. An ellipsized last line fills the
-                // column, so its end is the column's end; a line that simply ran out is measured
-                // and the control sits a gap past it, never further right than the column.
-                let ends = if record.shows_whole_body() && record.body_end > 0.0 {
+                // The control follows the text it belongs to, wherever that line happened to
+                // end — cut with an ellipsis or simply run out, it is measured the same way.
+                let ends = if record.body_end > 0.0 {
                     record.body_end
                 } else {
                     record.body_layout_width()
