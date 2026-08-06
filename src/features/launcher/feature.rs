@@ -531,6 +531,10 @@ impl OverlayFeature for LauncherFeature {
         let _ = self.handle(LauncherInput::Resized { width, height });
     }
 
+    fn hovering_control(&self) -> bool {
+        self.hovered_app.is_some()
+    }
+
     fn handle_input(&mut self, event: SessionInputEvent) -> OverlayEffect {
         let output = match event {
             SessionInputEvent::PointerMoved { x, y } => self.handle(LauncherInput::PointerMoved {

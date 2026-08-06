@@ -175,6 +175,10 @@ impl OverlayFeature for WallpaperFeature {
         }
     }
 
+    fn hovering_control(&self) -> bool {
+        self.hovered.is_some()
+    }
+
     fn handle_input(&mut self, event: SessionInputEvent) -> OverlayEffect {
         match event {
             SessionInputEvent::PointerMoved { x, y } => self.update_hover(x, y),

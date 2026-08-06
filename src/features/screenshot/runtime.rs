@@ -48,6 +48,10 @@ impl OverlayFeature for ScreenshotFeature {
         self.height = height;
     }
 
+    fn hovering_control(&self) -> bool {
+        self.model.hovered_target.is_some() || self.model.hovered_delay_action.is_some()
+    }
+
     fn handle_input(&mut self, event: SessionInputEvent) -> OverlayEffect {
         if matches!(
             event,
