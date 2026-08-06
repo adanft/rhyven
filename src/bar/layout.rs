@@ -31,17 +31,21 @@ const CLOCK_SIZE: f32 = 13.0;
 /// resizes as the digits change.
 const CLOCK_WIDTH: f32 = 56.0;
 const BASELINE: f32 = 21.0;
-/// How much an empty workspace's fill dims relative to an occupied one — the two share a role
-/// and are told apart only by this, matching the reference design's own ratio.
-const PILL_EMPTY_ALPHA: f32 = 0.55;
 
 const BACKGROUND: Color = PALETTE.background;
-const PILL_IDLE: Color = PALETTE.surface;
-const PILL_FOCUSED: Color = PALETTE.info;
+const PILL_FOCUSED: Color = PALETTE.primary;
+const PILL_OCCUPIED: Color = PALETTE.border_strong;
+const PILL_EMPTY: Color = PALETTE.border;
 const PILL_URGENT: Color = PALETTE.danger;
-/// An unoccupied workspace shares [`PILL_IDLE`]'s role, dimmed — not a color of its own, so it
-/// can never drift from what "idle" already means everywhere else this role is used.
-const PILL_EMPTY: Color = PILL_IDLE.multiplied_alpha(PILL_EMPTY_ALPHA);
+/// Hovering a pill always wins visually, its own state notwithstanding — see [`BarLayout::scene`].
+/// Deliberately its own color, not [`PALETTE::surface_hover`] like every other hoverable control
+/// in the bar: a pill's fill already carries the state colors above, so reusing that shared
+/// neutral hover tone would read as duller than the states it is overriding.
+const PILL_HOVER: Color = PALETTE.secondary;
+/// The notification indicator's own idle fill. Kept apart from [`PILL_OCCUPIED`] even though the
+/// two once shared a value by coincidence — the indicator's idle look is not a workspace state
+/// and must not drift just because a pill color changes.
+const INDICATOR_IDLE: Color = PALETTE.surface;
 const TEXT_PRIMARY: Color = PALETTE.text;
 const TEXT_ON_FOCUS: Color = PALETTE.on_accent;
 const TEXT_MUTED: Color = PALETTE.text_muted;
@@ -171,12 +175,12 @@ impl BarLayout {
                 pill.workspace.windows,
             );
             let fill = if hover == Some(BarZone::WorkspacePill(index)) {
-                PALETTE.surface_hover
+                PILL_HOVER
             } else {
                 match state {
                     WorkspaceState::Active => PILL_FOCUSED,
                     WorkspaceState::Urgent => PILL_URGENT,
-                    WorkspaceState::Occupied => PILL_IDLE,
+                    WorkspaceState::Occupied => PILL_OCCUPIED,
                     WorkspaceState::Empty => PILL_EMPTY,
                 }
             };
@@ -220,7 +224,7 @@ impl BarLayout {
                 if hover == Some(BarZone::Indicator) {
                     PALETTE.surface_hover
                 } else {
-                    PILL_IDLE
+                    INDICATOR_IDLE
                 },
             )
             .scaled(factor),
@@ -420,7 +424,7 @@ mod tests {
         let scene = layout.scene(&list, "14:32", IndicatorState::Idle, None, 1.0, &mut labels);
 
         let pills: Vec<_> = scene.shapes[1..4].iter().map(|pill| pill.fill).collect();
-        assert_eq!(pills, vec![PILL_IDLE, PILL_FOCUSED, PILL_IDLE]);
+        assert_eq!(pills, vec![PILL_OCCUPIED, PILL_FOCUSED, PILL_OCCUPIED]);
         assert_eq!(scene.text[1].style.color, TEXT_ON_FOCUS);
         assert_eq!(scene.text[0].style.color, TEXT_MUTED);
         // The active pill grows rather than only recoloring — that is how it reads as "the one
@@ -443,7 +447,7 @@ mod tests {
     }
 
     #[test]
-    fn occupied_and_empty_workspaces_share_a_role_but_not_an_alpha() {
+    fn each_workspace_state_gets_its_own_distinct_pill_color() {
         let layout = BarLayout::new(1920.0);
         let list = vec![
             Workspace {
@@ -476,14 +480,13 @@ mod tests {
         let scene = layout.scene(&list, "14:32", IndicatorState::Idle, None, 1.0, &mut labels);
 
         assert_eq!(scene.shapes[1].fill, PILL_FOCUSED);
-        assert_eq!(scene.shapes[2].fill, PILL_IDLE);
+        assert_eq!(scene.shapes[2].fill, PILL_OCCUPIED);
         assert_eq!(scene.shapes[3].fill, PILL_EMPTY);
-        // Empty shares occupied's color, dimmed — not a hue of its own.
-        assert_eq!(scene.shapes[3].fill.red, scene.shapes[2].fill.red);
-        assert_eq!(
-            scene.shapes[3].fill.alpha,
-            PILL_IDLE.alpha * PILL_EMPTY_ALPHA
-        );
+        // No two of the three share a color — occupied and empty are no longer the same hue at
+        // two alphas, each state has to be told apart at a glance on its own.
+        assert_ne!(scene.shapes[1].fill, scene.shapes[2].fill);
+        assert_ne!(scene.shapes[2].fill, scene.shapes[3].fill);
+        assert_ne!(scene.shapes[1].fill, scene.shapes[3].fill);
     }
 
     #[test]
@@ -604,21 +607,23 @@ mod tests {
             &mut labels,
         );
 
-        assert_eq!(unhovered.shapes[1].fill, PILL_IDLE);
-        assert_eq!(idle_hovered.shapes[1].fill, PALETTE.surface_hover);
+        assert_eq!(unhovered.shapes[1].fill, PILL_OCCUPIED);
+        assert_eq!(idle_hovered.shapes[1].fill, PILL_HOVER);
         // The active pill tints too: it already reads as active from its size, so nothing is
         // lost by also acknowledging the pointer sitting over it.
         assert_eq!(unhovered.shapes[2].fill, PILL_FOCUSED);
-        assert_eq!(focused_hovered.shapes[2].fill, PALETTE.surface_hover);
+        assert_eq!(focused_hovered.shapes[2].fill, PILL_HOVER);
         // No hover leaves every other shape exactly as it was.
         assert_eq!(idle_hovered.shapes[2..], unhovered.shapes[2..]);
 
+        // The indicator is a different control with its own idle look and its own established
+        // hover tone — a pill's colors changing must not drag it along.
         let indicator_shape = indicator_hovered.shapes.len() - 1;
         assert_eq!(
             indicator_hovered.shapes[indicator_shape].fill,
             PALETTE.surface_hover
         );
-        assert_eq!(unhovered.shapes[indicator_shape].fill, PILL_IDLE);
+        assert_eq!(unhovered.shapes[indicator_shape].fill, INDICATOR_IDLE);
     }
 
     #[test]
@@ -638,7 +643,7 @@ mod tests {
             &mut labels,
         );
 
-        assert_eq!(hovered.shapes[2].fill, PALETTE.surface_hover);
+        assert_eq!(hovered.shapes[2].fill, PILL_HOVER);
     }
 
     #[test]
