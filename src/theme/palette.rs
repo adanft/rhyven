@@ -30,10 +30,17 @@ pub(crate) struct Palette {
 
 impl Palette {
     /// The dark default, and the palette every existing Wayface surface was drawn against.
+    ///
+    /// Matches qsrice's own `catppuccin` theme role-for-role rather than only sharing its hues:
+    /// `background` is the panel/bar backdrop (qsrice's `Background.qml` draws its bar with
+    /// `colors.background`), `surface` is the darker well controls and rows sit in on top of
+    /// that (qsrice's row components all use `colors.surface`), and `surface_raised` is the
+    /// lighter, more elevated tone qsrice calls `surfaceActive` — used here for anything meant
+    /// to visibly pop off the panel, like a notification card.
     pub(crate) const CATPPUCCIN_MOCHA: Self = Self {
-        background: Color::srgb8(0x18, 0x18, 0x25),
-        surface: Color::srgb8(0x31, 0x32, 0x44),
-        surface_raised: Color::srgb8(0x1e, 0x1e, 0x2e),
+        background: Color::srgb8(0x1e, 0x1e, 0x2e),
+        surface: Color::srgb8(0x18, 0x18, 0x25),
+        surface_raised: Color::srgb8(0x31, 0x32, 0x44),
         surface_hover: Color::srgb8(0x45, 0x47, 0x5a),
         scrim: Color::rgba(0.0, 0.0, 0.0, 0.45),
         border: Color::srgb8(0x45, 0x47, 0x5a),
