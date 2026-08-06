@@ -138,14 +138,21 @@ pub(crate) const HEADER_TEXT: Color = PALETTE.text_subtle;
 pub(crate) const CONTROL_BACKGROUND: Color = PALETTE.surface;
 pub(crate) const ACTION_BACKGROUND: Color = PALETTE.surface;
 pub(crate) const TEXT_PRIMARY: Color = PALETTE.text;
+/// The summary carries the theme's accent. It is the one line that says what happened, and the
+/// only run on the card that is allowed to compete with the urgency strip for attention.
+pub(crate) const SUMMARY_TEXT: Color = PALETTE.primary;
 pub(crate) const TEXT_MUTED: Color = PALETTE.text_muted;
 pub(crate) const ACCENT_LOW: Color = PALETTE.text_muted;
 pub(crate) const ACCENT_NORMAL: Color = PALETTE.info;
 pub(crate) const ACCENT_CRITICAL: Color = PALETTE.danger;
 
-/// How many action buttons fit on one card. Cards are a fixed height so that hosts can place
-/// them without measuring, which means a record with more actions shows only the first few.
-pub(crate) const VISIBLE_ACTIONS: usize = 3;
+/// How many action buttons fit in the text column.
+///
+/// Derived rather than chosen: a button that does not fit is not drawn at all. The alternative
+/// is a row that reaches past the column every other band respects, and a card whose right edge
+/// depends on whether the sender happened to attach a third action.
+pub(crate) const VISIBLE_ACTIONS: usize =
+    ((body_width() + ACTION_GAP) / (ACTION_WIDTH + ACTION_GAP)) as usize;
 
 /// Everything a card draws, borrowed from whichever record its host holds. The center reads it
 /// from history and the toast from the active records; the card cannot tell them apart.
@@ -343,7 +350,7 @@ impl CardLayout {
                 Rect::new(
                     text_left,
                     body_row.y + body_row.height + ROW_GAP,
-                    content_width(),
+                    text_column.width,
                     ACTION_HEIGHT,
                 )
             }),
@@ -575,7 +582,7 @@ impl Card {
                 self.layout.bounds.y + SUMMARY_BASELINE,
             ),
             SUMMARY_SIZE,
-            TEXT_PRIMARY,
+            SUMMARY_TEXT,
             body_width(),
             TextAlignment::Start,
             factor,
@@ -661,8 +668,8 @@ pub(crate) const fn narrow_body_width() -> f32 {
     body_width() - DISCLOSURE_SPAN
 }
 
-/// The full width between the text column and the card's right margin. Only the action row uses
-/// it, because it is the one band with nothing above it to clear.
+/// The card's full inner width, before the close control takes its share. Nothing is laid out
+/// to it directly; it exists so [`body_width`] is a subtraction from one place.
 const fn content_width() -> f32 {
     CARD_WIDTH - TEXT_INSET - RIGHT_INSET
 }
@@ -1136,11 +1143,10 @@ mod tests {
         assert_eq!(edge + ROW_GAP, card.dismiss.x);
         assert!(edge < card.layout.bounds.x + CARD_WIDTH - RIGHT_INSET);
 
-        // The action row is the one band with nothing above it to clear, so it keeps the card's
-        // full width instead of paying for a control it never meets.
-        let last = card.actions()[VISIBLE_ACTIONS - 1].bounds;
-        assert!(last.x + last.width > edge);
-        assert!(last.x + last.width <= card.layout.bounds.x + TEXT_INSET + content_width());
+        // The buttons answer to the same edge as everything else: a row that reached past it
+        // would be the only band on the card that did.
+        let last = card.actions()[card.actions().len() - 1].bounds;
+        assert!(last.x + last.width <= edge);
     }
 
     #[test]
@@ -1211,15 +1217,21 @@ mod tests {
     }
 
     #[test]
-    fn the_rows_stack_inside_the_text_column_and_only_actions_reach_past_it() {
-        let actions = [action("a"), action("b"), action("c")];
+    fn every_row_including_the_actions_lives_inside_the_text_column() {
+        let actions = [action("a"), action("b"), action("c"), action("d")];
         let subject = record(&actions, &[]);
-        let layout = Card::new(16.0, 92.0, &subject).layout;
+        let card = Card::new(16.0, 92.0, &subject);
+        let layout = card.layout;
         let action_row = layout.action_row.expect("the record offers actions");
 
-        // Header, summary and body are the text column, sliced. None of them can end anywhere
-        // else, which is what the ragged right edge used to be.
-        for row in [layout.header_row, layout.summary_row, layout.body_row] {
+        // Header, summary, body and buttons are the text column, sliced. None of them can end
+        // anywhere else, which is what the ragged right edge used to be.
+        for row in [
+            layout.header_row,
+            layout.summary_row,
+            layout.body_row,
+            action_row,
+        ] {
             assert_eq!(row.x, layout.text_column.x);
             assert_eq!(row.width, layout.text_column.width);
         }
@@ -1236,17 +1248,15 @@ mod tests {
             action_row.y
         );
 
-        // The action row is the exception, and now says so instead of relying on a comment: it
-        // reaches past the close column because nothing above it is in the way.
-        assert_eq!(action_row.x, layout.text_column.x);
-        assert!(action_row.width > layout.text_column.width);
-        assert_eq!(
-            action_row.x + action_row.width + RIGHT_INSET,
-            layout.bounds.x + layout.bounds.width
-        );
-        // Three buttons fit in it, and the last one stays inside.
+        // A record offering more buttons than fit shows the ones that fit and drops the rest,
+        // rather than widening the row or letting one hang over the edge.
+        assert_eq!(card.actions().len(), VISIBLE_ACTIONS);
+        assert!(subject.actions.len() > VISIBLE_ACTIONS);
         let last = card_last_action(&subject);
         assert!(last.x + last.width <= action_row.x + action_row.width);
+        // And one more would not have fitted, which is what makes the count a fit and not a
+        // number somebody picked.
+        assert!(last.x + last.width + ACTION_GAP + ACTION_WIDTH > action_row.x + action_row.width);
 
         // A record with no actions has no row at all rather than an empty one.
         assert!(
