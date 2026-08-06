@@ -8,7 +8,7 @@ use crate::runtime::overlay::{
     OverlayBackgroundStart, OverlayEffect, OverlayFeature, OverlayScene, OverlaySession,
     PointerCursor, SessionInputEvent, TextCursorMapFeedback, TextLineMetricsFeedback,
 };
-use crate::shared::ui::{LineMetrics, TextCursorMap, TextInput};
+use crate::shared::ui::{LineMetrics, Rect, TextCursorMap, TextInput};
 
 pub(crate) struct ScreenshotFeature {
     model: ScreenshotModel,
@@ -46,6 +46,10 @@ impl OverlayFeature for ScreenshotFeature {
     fn resized(&mut self, width: i32, height: i32) {
         self.width = width;
         self.height = height;
+    }
+
+    fn panel_bounds(&self, width: i32, height: i32) -> Rect {
+        Layout::centered(width, height).modal
     }
 
     fn hovered_cursor(&self) -> Option<PointerCursor> {
@@ -257,6 +261,16 @@ mod tests {
     use super::*;
     use crate::features::screenshot::model::Target;
     use std::path::Path;
+
+    #[test]
+    fn panel_bounds_matches_the_rect_hit_testing_already_uses() {
+        let feature = ScreenshotFeature::default();
+
+        assert_eq!(
+            feature.panel_bounds(1920, 1080),
+            Layout::centered(1920, 1080).modal
+        );
+    }
 
     #[test]
     fn screenshot_handles_hover_and_escape() {

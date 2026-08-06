@@ -480,7 +480,11 @@ mod tests {
     }
 
     #[test]
-    fn outside_and_escape_dismiss() {
+    fn outside_click_dismisses_the_defensive_guard() {
+        // In production a press out here never reaches this function at all: the session
+        // restricts the surface's input region to `panel_bounds`, so the compositor delivers
+        // the click to whatever is underneath instead. This exercises the guard directly, as a
+        // defensive invariant, not as a claim about how a real outside click is dismissed.
         let layout = Layout::centered(800, 600);
         let mut model = ScreenshotModel::default();
         assert_eq!(
@@ -488,6 +492,10 @@ mod tests {
             OverlayEffect::Dismiss
         );
         assert!(model.dismissed);
+    }
+
+    #[test]
+    fn escape_dismisses() {
         let mut model = ScreenshotModel::default();
         assert_eq!(escape(&mut model), OverlayEffect::Dismiss);
         assert!(model.dismissed);

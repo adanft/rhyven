@@ -175,6 +175,13 @@ impl OverlayFeature for WallpaperFeature {
         }
     }
 
+    /// Grows once `entries` loads, independent of any resize — the caller must recompute this
+    /// after every render, not only after `resized()`, or the panel's later rows go permanently
+    /// unclickable once it grows past whatever input region a resize last established.
+    fn panel_bounds(&self, width: i32, height: i32) -> Rect {
+        GalleryLayout::centered(width, height, page_count(self.entries().len())).panel
+    }
+
     fn hovered_cursor(&self) -> Option<PointerCursor> {
         self.hovered.is_some().then_some(PointerCursor::Pointer)
     }
@@ -538,6 +545,35 @@ mod tests {
             OverlayEffect::None
         );
         assert_eq!(launched.len(), 1);
+    }
+
+    #[test]
+    fn panel_bounds_matches_the_rect_hit_testing_already_uses() {
+        let feature = WallpaperFeature::new().expect("gallery worker starts");
+
+        assert_eq!(
+            feature.panel_bounds(1920, 1080),
+            GalleryLayout::centered(1920, 1080, page_count(feature.entries().len())).panel
+        );
+    }
+
+    #[test]
+    fn panel_bounds_grows_once_entries_load_independent_of_any_resize() {
+        // The session recomputes this after every render, not only on resize — entries arrive
+        // asynchronously via background_ready, with no resize involved at all. If a later change
+        // ever ties the input region back to resize only, this is the test that should catch it.
+        let mut feature = WallpaperFeature::new().expect("gallery worker starts");
+        let before = feature.panel_bounds(1920, 1080);
+
+        feature.entries = Some(Ok(vec![
+            Entry {
+                path: std::path::PathBuf::from("/wallpaper.png"),
+                format: ImageFormat::Png,
+            };
+            128
+        ]));
+
+        assert!(feature.panel_bounds(1920, 1080).height > before.height);
     }
 
     #[test]

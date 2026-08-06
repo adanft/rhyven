@@ -104,6 +104,13 @@ pub(crate) trait OverlayFeature: 'static {
     fn handle_input(&mut self, event: SessionInputEvent) -> OverlayEffect;
     fn scene(&self, width: i32, height: i32, caret_visible: bool) -> OverlayScene;
 
+    /// The feature's own panel, in logical surface coordinates. The session restricts pointer
+    /// input to exactly this rect — the surface itself stays output-sized so a compositor with
+    /// no better way to catch an outside click can still see one, but everything outside the
+    /// panel becomes click-through, so a toast or the bar underneath stays reachable. No default:
+    /// every implementor has a real panel, and there is no safe rect to fall back to.
+    fn panel_bounds(&self, width: i32, height: i32) -> Rect;
+
     /// What the pointer currently sits over, for cursor feedback. `None` by default: most
     /// overlay content is not itself interactive the way a tile, button, or text field is.
     fn hovered_cursor(&self) -> Option<PointerCursor> {
@@ -239,6 +246,14 @@ pub(crate) struct OverlaySession<F> {
     cursor_shape_manager: *mut wp_cursor_shape_manager_v1,
     cursor_shape_manager_name: Option<u32>,
     cursor_shape_device: *mut wp_cursor_shape_device_v1,
+    /// Present only on compositors that implement it. Without it a press outside the panel is
+    /// no longer delivered here at all (the input region excludes it) and simply passes through
+    /// to whatever is underneath, so the session loses outside-click-dismiss and keeps only
+    /// Escape — the same degradation the notification center already accepts.
+    focus_grab_manager: *mut hyprland_focus_grab_manager_v1,
+    focus_grab_manager_name: Option<u32>,
+    focus_grab: *mut hyprland_focus_grab_v1,
+    focus_grab_listener: FocusGrabListener,
     /// Captured only at `pointer_enter`, per the protocol: `set_shape` must carry the latest
     /// enter serial, never a later button or axis serial.
     pointer_serial: u32,
@@ -323,6 +338,12 @@ impl<F: OverlayFeature> OverlaySession<F> {
             cursor_shape_manager: ptr::null_mut(),
             cursor_shape_manager_name: None,
             cursor_shape_device: ptr::null_mut(),
+            focus_grab_manager: ptr::null_mut(),
+            focus_grab_manager_name: None,
+            focus_grab: ptr::null_mut(),
+            focus_grab_listener: FocusGrabListener {
+                cleared: focus_grab_cleared::<F>,
+            },
             pointer_serial: 0,
             cursor_hovering: None,
             clipboard_source: None,
@@ -487,6 +508,7 @@ impl<F: OverlayFeature> OverlaySession<F> {
             self.apply_buffer_scale();
             // This null-buffer commit requests the initial configure; rendering starts only after it.
             surface_commit(self.surface);
+            self.grab_focus_for_panel();
             self.event_loop();
         }
         self.shutdown_icon_worker();
@@ -848,8 +870,39 @@ impl<F: OverlayFeature> OverlaySession<F> {
                 .scene(self.width, self.height, self.input.caret_is_visible());
         }
         match self.render_scene(scene, physical_width, physical_height) {
-            Ok(()) => self.pacing.mark_render_succeeded(),
+            Ok(()) => {
+                self.pacing.mark_render_succeeded();
+                self.apply_panel_input_region();
+            }
             Err(error) => self.fail(format!("wayface renderer: {error}")),
+        }
+    }
+
+    /// Restricts pointer input to the feature's own panel. Everything else in this
+    /// output-spanning surface becomes click-through, so a toast or the bar underneath stays
+    /// reachable. Recomputed after every successful render, not only on resize: a panel like the
+    /// wallpaper gallery's can grow once its content finishes loading, independent of any resize.
+    fn apply_panel_input_region(&mut self) {
+        if self.surface.is_null() || self.compositor.is_null() {
+            return;
+        }
+        let bounds = self.feature.panel_bounds(self.width, self.height);
+        // SAFETY: the compositor and surface are live, and the region is destroyed after the
+        // compositor has copied it.
+        unsafe {
+            let handle = compositor_create_region(self.compositor);
+            if handle.is_null() {
+                return;
+            }
+            region_add(
+                handle,
+                bounds.x as i32,
+                bounds.y as i32,
+                bounds.width as i32,
+                bounds.height as i32,
+            );
+            surface_set_input_region(self.surface, handle);
+            proxy_destroy(handle.cast());
         }
     }
 
@@ -1292,6 +1345,33 @@ impl<F: OverlayFeature> OverlaySession<F> {
         self.fractional_scale = scale;
     }
 
+    /// Restricts input focus to this session's surface while it runs, mirroring the notification
+    /// center's own outside-click dismissal. Idempotent and safe to call both once the surface
+    /// exists (from `run()`'s setup) and, separately, whenever the manager global arrives later
+    /// (from `registry_global`) — whichever happens second is the one that actually creates it.
+    unsafe fn grab_focus_for_panel(&mut self) {
+        if self.focus_grab_manager.is_null() || !self.focus_grab.is_null() || self.surface.is_null()
+        {
+            return;
+        }
+        // SAFETY: the manager and the surface are live proxies owned by this session.
+        unsafe {
+            self.focus_grab = focus_grab_create(self.focus_grab_manager);
+            if self.focus_grab.is_null() {
+                return;
+            }
+            let data = (self as *mut Self).cast();
+            let listener = &self.focus_grab_listener;
+            if add_listener(self.focus_grab.cast(), listener, data).is_err() {
+                focus_grab_destroy(self.focus_grab);
+                self.focus_grab = ptr::null_mut();
+                return;
+            }
+            focus_grab_add_surface(self.focus_grab, self.surface);
+            focus_grab_commit(self.focus_grab);
+        }
+    }
+
     unsafe fn sync_cursor_shape_device(&mut self) {
         if self.cursor_shape_manager.is_null()
             || self.pointer.is_null()
@@ -1340,6 +1420,7 @@ impl<F: OverlayFeature> OverlaySession<F> {
     unsafe fn destroy_surface(&mut self) {
         self.renderer.take();
         unsafe {
+            focus_grab_destroy(self.focus_grab);
             proxy_destroy(self.frame_callback.cast());
             proxy_destroy(self.unmap_callback.cast());
             proxy_destroy(self.fractional_scale.cast());
@@ -1347,6 +1428,7 @@ impl<F: OverlayFeature> OverlaySession<F> {
             proxy_destroy(self.layer.cast());
             proxy_destroy(self.surface.cast());
         }
+        self.focus_grab = ptr::null_mut();
         self.frame_callback = ptr::null_mut();
         self.unmap_callback = ptr::null_mut();
         self.fractional_scale = ptr::null_mut();
@@ -1515,6 +1597,7 @@ impl<F> Drop for OverlaySession<F> {
             proxy_destroy(self.layer.cast());
             proxy_destroy(self.surface.cast());
             proxy_destroy(self.cursor_shape_device.cast());
+            proxy_destroy(self.focus_grab.cast());
             proxy_destroy(self.pointer.cast());
             proxy_destroy(self.keyboard.cast());
             for output in &self.outputs {
@@ -1523,6 +1606,7 @@ impl<F> Drop for OverlaySession<F> {
             proxy_destroy(self.seat.cast());
             proxy_destroy(self.data_device_manager.cast());
             proxy_destroy(self.cursor_shape_manager.cast());
+            proxy_destroy(self.focus_grab_manager.cast());
             proxy_destroy(self.fractional_scale_manager.cast());
             proxy_destroy(self.viewporter.cast());
             proxy_destroy(self.layer_shell.cast());
@@ -1675,6 +1759,20 @@ unsafe extern "C" fn registry_global<F: OverlayFeature>(
                 app.cursor_shape_manager_name = Some(name);
                 app.sync_cursor_shape_device();
             }
+        } else if interface == b"hyprland_focus_grab_manager_v1" && app.focus_grab_manager.is_null()
+        {
+            app.focus_grab_manager = registry_bind(
+                registry,
+                name,
+                c"hyprland_focus_grab_manager_v1".as_ptr(),
+                version.min(1),
+                &raw const HYPRLAND_FOCUS_GRAB_MANAGER_V1_INTERFACE,
+            )
+            .cast();
+            if !app.focus_grab_manager.is_null() {
+                app.focus_grab_manager_name = Some(name);
+                app.grab_focus_for_panel();
+            }
         }
     }
 }
@@ -1720,6 +1818,12 @@ unsafe extern "C" fn registry_remove<F: OverlayFeature>(
             proxy_destroy(app.cursor_shape_manager.cast());
             app.cursor_shape_manager = ptr::null_mut();
             app.cursor_shape_manager_name = None;
+        } else if app.focus_grab_manager_name == Some(name) {
+            focus_grab_destroy(app.focus_grab);
+            app.focus_grab = ptr::null_mut();
+            proxy_destroy(app.focus_grab_manager.cast());
+            app.focus_grab_manager = ptr::null_mut();
+            app.focus_grab_manager_name = None;
         } else if app.viewporter_name == Some(name) {
             proxy_destroy(app.fractional_scale.cast());
             app.fractional_scale = ptr::null_mut();
@@ -1911,6 +2015,16 @@ unsafe extern "C" fn pointer_enter<F: OverlayFeature>(
         let event = app.input.pointer_enter(x >> 8, y >> 8);
         app.handle_input(event);
         unsafe { app.sync_cursor_shape() };
+    }
+}
+/// The compositor reports that a press landed outside the whitelisted panel surface. That
+/// gesture means dismiss, the same way it does for the notification center.
+unsafe extern "C" fn focus_grab_cleared<F: OverlayFeature>(
+    data: *mut c_void,
+    _: *mut hyprland_focus_grab_v1,
+) {
+    if let Some(app) = unsafe { app_from_data::<F>(data) } {
+        app.apply_effect(OverlayEffect::Dismiss);
     }
 }
 unsafe extern "C" fn pointer_leave<F: OverlayFeature>(
@@ -2338,6 +2452,10 @@ mod tests {
 
         fn scene(&self, _: i32, _: i32, _: bool) -> OverlayScene {
             OverlayScene::default()
+        }
+
+        fn panel_bounds(&self, width: i32, height: i32) -> Rect {
+            Rect::new(0.0, 0.0, width as f32, height as f32)
         }
 
         fn overlay_unmapped(&mut self) -> OverlayEffect {

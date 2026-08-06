@@ -7,7 +7,7 @@ use crate::runtime::overlay::{
     OverlayClipboardCompletion, OverlayClipboardIntent, OverlayEffect, OverlayFeature,
     OverlayScene, PointerCursor, SessionInputEvent, TextCursorMapFeedback, TextLineMetricsFeedback,
 };
-use crate::shared::ui::{EditAction, InputViewport, LineMetrics, TextCursorMap, TextInput};
+use crate::shared::ui::{EditAction, InputViewport, LineMetrics, Rect, TextCursorMap, TextInput};
 
 const DOUBLE_CLICK_INTERVAL_MILLIS: u32 = 400;
 const DOUBLE_CLICK_DISTANCE: i32 = 4;
@@ -531,6 +531,10 @@ impl OverlayFeature for LauncherFeature {
         let _ = self.handle(LauncherInput::Resized { width, height });
     }
 
+    fn panel_bounds(&self, width: i32, height: i32) -> Rect {
+        Panel::launcher().rounded_rect(width, height).bounds
+    }
+
     fn hovered_cursor(&self) -> Option<PointerCursor> {
         if self.hovered_app.is_some() {
             return Some(PointerCursor::Pointer);
@@ -758,7 +762,11 @@ mod tests {
     }
 
     #[test]
-    fn outside_pointer_press_dismisses() {
+    fn outside_pointer_press_dismisses_the_defensive_guard() {
+        // In production a press out here never reaches this function at all: the session
+        // restricts the surface's input region to `panel_bounds`, so the compositor delivers
+        // the click to whatever is underneath instead. This exercises the guard directly, as a
+        // defensive invariant, not as a claim about how a real outside click is dismissed.
         let mut feature = LauncherFeature::new(Vec::new());
         feature.handle(LauncherInput::Resized {
             width: 1280,
@@ -777,6 +785,16 @@ mod tests {
                 })
                 .effect,
             OverlayEffect::Dismiss
+        );
+    }
+
+    #[test]
+    fn panel_bounds_matches_the_rect_hit_testing_already_uses() {
+        let feature = LauncherFeature::new(Vec::new());
+
+        assert_eq!(
+            feature.panel_bounds(1280, 720),
+            Panel::launcher().rounded_rect(1280, 720).bounds
         );
     }
 
