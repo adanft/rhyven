@@ -1217,11 +1217,16 @@ impl NotificationRuntime {
 
     /// Switching workspaces is the only thing the bar ever asks the compositor to do. It never
     /// manipulates windows.
+    ///
+    /// The dispatcher is a Lua call, `hl.dsp.focus({ workspace = N })`, not the plain-text
+    /// `workspace N` form Hyprland's stock dispatch grammar accepts — this build routes every
+    /// dispatch through a Lua config layer that rejects the plain form outright.
     fn activate_workspace(&mut self, id: i32) {
         let Some(paths) = self.hypr_sockets.as_ref() else {
             return;
         };
-        if hyprland_ipc::request(paths, &format!("dispatch workspace {id}")).is_none() {
+        let command = format!("dispatch hl.dsp.focus({{ workspace = {id} }})");
+        if hyprland_ipc::request(paths, &command).is_none() {
             self.log.error(
                 "bar.workspace-switch",
                 &format!("the compositor did not accept a switch to workspace {id}"),
