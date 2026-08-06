@@ -13,7 +13,7 @@ use super::cairo::{
 use crate::shared::ui::{
     CursorStop, FontStack, FontWeight, LineMetrics, TextAlignment, TextCursorMap, TextOverflow,
 };
-use std::ffi::{c_char, c_double, c_int, c_uint, c_void};
+use std::ffi::{c_char, c_double, c_int, c_void};
 use std::ops::Range;
 
 const PANGO_SCALE: i32 = 1024;
@@ -46,15 +46,9 @@ struct PangoFontDescription {
     _private: [u8; 0],
 }
 
-/// Pango's public line record. Its first fields are documented ABI, and `start_index` is the
-/// only way to ask where a wrapped line begins without re-implementing the line breaker.
 #[repr(C)]
 struct PangoLayoutLine {
-    layout: *mut PangoLayout,
-    start_index: c_int,
-    length: c_int,
-    runs: *mut c_void,
-    flags: c_uint,
+    _private: [u8; 0],
 }
 
 #[repr(transparent)]
@@ -242,28 +236,6 @@ impl FontRasterizer {
         // SAFETY: the layout is live and Pango only reads it.
         let lines = unsafe { pango_layout_get_line_count(layout.raw) };
         u16::try_from(lines.max(1)).map_err(|_| "Pango returned an unusable line count".into())
-    }
-
-    /// The byte offset where a wrapped line begins, or `None` past the end of the run.
-    ///
-    /// Layout needs it to draw the last visible line separately from the ones above it, which is
-    /// what lets an affordance sit at the end of that line instead of on a row of its own.
-    pub fn line_start(
-        &mut self,
-        request: TextRunRequest<'_>,
-        line: u16,
-    ) -> Result<Option<usize>, String> {
-        let layout = self.create_layout(request)?;
-        // SAFETY: the layout is live, and Pango returns a borrowed line owned by it.
-        let raw = unsafe { pango_layout_get_line_readonly(layout.raw, c_int::from(line)) };
-        if raw.is_null() {
-            return Ok(None);
-        }
-        // SAFETY: the line belongs to the live layout and its leading fields are public ABI.
-        let start = unsafe { (*raw).start_index };
-        Ok(usize::try_from(start)
-            .ok()
-            .filter(|start| *start <= request.content.len()))
     }
 
     /// Produces renderer-owned shaped cursor data for one unconstrained editable line.
