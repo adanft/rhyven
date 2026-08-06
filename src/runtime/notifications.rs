@@ -939,11 +939,9 @@ impl ToastRuntime {
         }
         let ages = toast_ages(&self.state, wall_clock_seconds());
         let bodies = toast_bodies(&self.state);
-        let lines = body_line_counts(self.toast.renderer.as_mut(), &bodies);
-        let visible = visible_line_counts(&lines, &toast_ids(&self.state), &self.expanded);
         let measure = CardMeasure {
-            ends: body_line_ends(self.toast.renderer.as_mut(), &bodies, &lines, &visible),
-            lines,
+            lines: body_line_counts(self.toast.renderer.as_mut(), &bodies),
+            ends: Vec::new(),
             expanded: &self.expanded,
         };
         let region =
@@ -1098,11 +1096,9 @@ impl ToastRuntime {
     fn press_center(&mut self, x: f32, y: f32) {
         let ages = card_ages(&self.state, wall_clock_seconds());
         let bodies = card_bodies(&self.state);
-        let lines = body_line_counts(self.center.renderer.as_mut(), &bodies);
-        let visible = visible_line_counts(&lines, &card_ids(&self.state), &self.expanded);
         let measure = CardMeasure {
-            ends: body_line_ends(self.center.renderer.as_mut(), &bodies, &lines, &visible),
-            lines,
+            lines: body_line_counts(self.center.renderer.as_mut(), &bodies),
+            ends: Vec::new(),
             expanded: &self.expanded,
         };
         let records = card_records(&self.state, &ages, &[], &measure);
@@ -1528,9 +1524,13 @@ impl ToastRuntime {
         let names = toast_names(&self.state);
         let bodies = toast_bodies(&self.state);
         let widths = app_name_widths(self.toast.renderer.as_mut(), &names);
+        // Only the paths that draw measure where the last line ends. It moves the disclosure
+        // and nothing else, so hit testing stays exact without a second Pango pass.
+        let lines = body_line_counts(self.toast.renderer.as_mut(), &bodies);
+        let visible = visible_line_counts(&lines, &toast_ids(&self.state), &self.expanded);
         let measure = CardMeasure {
-            lines: body_line_counts(self.toast.renderer.as_mut(), &bodies),
-            ends: Vec::new(),
+            ends: body_line_ends(self.toast.renderer.as_mut(), &bodies, &lines, &visible),
+            lines,
             expanded: &self.expanded,
         };
         let records = toast_records(&self.state, &ages, &widths, &measure);
@@ -1605,9 +1605,13 @@ impl ToastRuntime {
         let names = card_names(&self.state);
         let bodies = card_bodies(&self.state);
         let widths = app_name_widths(self.center.renderer.as_mut(), &names);
+        // Only the paths that draw measure where the last line ends. It moves the disclosure
+        // and nothing else, so hit testing stays exact without a second Pango pass.
+        let lines = body_line_counts(self.center.renderer.as_mut(), &bodies);
+        let visible = visible_line_counts(&lines, &card_ids(&self.state), &self.expanded);
         let measure = CardMeasure {
-            lines: body_line_counts(self.center.renderer.as_mut(), &bodies),
-            ends: Vec::new(),
+            ends: body_line_ends(self.center.renderer.as_mut(), &bodies, &lines, &visible),
+            lines,
             expanded: &self.expanded,
         };
         let records = card_records(&self.state, &ages, &widths, &measure);
@@ -2771,6 +2775,41 @@ unsafe extern "C" fn frame_done(data: *mut c_void, callback: *mut wl_callback, _
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// The two paths that compose a frame, and the only ones that must measure where a body's
+    /// last line ends. Wiring that measurement into a hit-testing path instead leaves the
+    /// disclosure floating at a column edge with every other test still green — which is
+    /// exactly how it shipped once.
+    const DRAWING_PATHS: [&str; 2] = ["render_toast", "render_center"];
+
+    #[test]
+    fn only_the_drawing_paths_measure_where_a_body_ends() {
+        let source = include_str!("notifications.rs");
+        // Assembled at run time so this scan cannot match its own source line.
+        let needle = format!("{}{}", "body_line_ends", "(self");
+        let mut measured = Vec::new();
+        let mut current = "";
+        for line in source.lines() {
+            if let Some(name) = line.trim().strip_prefix("fn ") {
+                current = name.split('(').next().unwrap_or("");
+            }
+            if line.contains(&needle) {
+                measured.push(current.to_owned());
+            }
+        }
+
+        assert_eq!(
+            measured.len(),
+            DRAWING_PATHS.len(),
+            "measured in {measured:?}"
+        );
+        for name in DRAWING_PATHS {
+            assert!(
+                measured.iter().any(|found| found == name),
+                "{name} composes a scene but never measures where its bodies end"
+            );
+        }
+    }
 
     /// The center's records as a frame would build them, without a renderer to measure with.
     fn center_records(runtime: &ToastRuntime) -> Vec<CardRecord<'_>> {
