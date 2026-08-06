@@ -174,7 +174,8 @@ impl BarLayout {
                 pill.workspace.urgent,
                 pill.workspace.windows,
             );
-            let fill = if hover == Some(BarZone::WorkspacePill(index)) {
+            let hovered = hover == Some(BarZone::WorkspacePill(index));
+            let fill = if hovered {
                 PILL_HOVER
             } else {
                 match state {
@@ -188,6 +189,9 @@ impl BarLayout {
                 RoundedRect::new(pill.bounds, CornerRadii::all(PILL_HEIGHT * 0.5), fill)
                     .scaled(factor),
             );
+            // Every pill fill is a strong, saturated tone — hover included — so the label reads
+            // the same dark color no matter what state or hover put behind it. Only the fill
+            // carries state; the number itself never changes color.
             text.push(label(
                 &labels[index],
                 (
@@ -195,10 +199,7 @@ impl BarLayout {
                     pill.bounds.y + PILL_HEIGHT * 0.5 + LABEL_SIZE * 0.35,
                 ),
                 LABEL_SIZE,
-                match state {
-                    WorkspaceState::Active | WorkspaceState::Urgent => TEXT_ON_FOCUS,
-                    WorkspaceState::Occupied | WorkspaceState::Empty => TEXT_MUTED,
-                },
+                TEXT_ON_FOCUS,
                 pill.bounds.width,
                 TextAlignment::Center,
                 factor,
@@ -425,8 +426,9 @@ mod tests {
 
         let pills: Vec<_> = scene.shapes[1..4].iter().map(|pill| pill.fill).collect();
         assert_eq!(pills, vec![PILL_OCCUPIED, PILL_FOCUSED, PILL_OCCUPIED]);
+        // The fill is what carries state — the label itself reads the same dark color regardless.
+        assert_eq!(scene.text[0].style.color, TEXT_ON_FOCUS);
         assert_eq!(scene.text[1].style.color, TEXT_ON_FOCUS);
-        assert_eq!(scene.text[0].style.color, TEXT_MUTED);
         // The active pill grows rather than only recoloring — that is how it reads as "the one
         // you're on" even at a glance, without needing to notice a color at all.
         let focused_width = scene.shapes[2].bounds.width;
@@ -613,6 +615,12 @@ mod tests {
         // lost by also acknowledging the pointer sitting over it.
         assert_eq!(unhovered.shapes[2].fill, PILL_FOCUSED);
         assert_eq!(focused_hovered.shapes[2].fill, PILL_HOVER);
+        // The label itself never changes color — fill carries state and hover alike, hover
+        // included, so the number always reads the same dark tone regardless of either.
+        assert_eq!(unhovered.text[0].style.color, TEXT_ON_FOCUS);
+        assert_eq!(idle_hovered.text[0].style.color, TEXT_ON_FOCUS);
+        assert_eq!(unhovered.text[1].style.color, TEXT_ON_FOCUS);
+        assert_eq!(focused_hovered.text[1].style.color, TEXT_ON_FOCUS);
         // No hover leaves every other shape exactly as it was.
         assert_eq!(idle_hovered.shapes[2..], unhovered.shapes[2..]);
 
