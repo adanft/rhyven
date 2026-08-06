@@ -97,6 +97,16 @@ impl ToastStack {
             .find_map(|(index, card)| card.locate(x, y, &records[index]).map(|zone| (index, zone)))
     }
 
+    /// Which card's own bounds contain a point, regardless of whether anything inside it is
+    /// actionable. Pausing a card's countdown on hover is unconditional — plain body text pauses
+    /// exactly as much as a button does — unlike [`Self::hover`], which only names a zone the
+    /// card can actually respond to and exists to drive the cursor and visual highlight instead.
+    pub(crate) fn card_at(self, x: f32, y: f32, records: &[CardRecord<'_>]) -> Option<usize> {
+        self.cards(records)
+            .into_iter()
+            .position(|card| card.layout.bounds.contains(x, y))
+    }
+
     /// The only part of the surface that may accept input.
     ///
     /// A layer surface defaults to an infinite input region, which would swallow every click
@@ -284,6 +294,31 @@ mod tests {
         // Between two cards there is nothing to hover, same as nothing to press.
         assert_eq!(
             stack.hover(
+                cards[0].layout.bounds.x + 1.0,
+                cards[0].layout.bounds.y + cards[0].layout.bounds.height + CARD_GAP * 0.5,
+                &records
+            ),
+            None
+        );
+    }
+
+    #[test]
+    fn card_at_finds_plain_body_text_that_hover_would_ignore() {
+        let entries = entries(2);
+        let stack = ToastStack::new();
+        let records = records(&entries);
+        let cards = stack.cards(&records);
+        let body = cards[0].layout.bounds;
+
+        // No default action and no links: `hover` reports nothing here, since nothing on the
+        // card would respond to a press. `card_at` still finds it — a countdown pauses on any
+        // part of the card, actionable or not.
+        assert_eq!(stack.hover(body.x + 1.0, body.y + 1.0, &records), None);
+        assert_eq!(stack.card_at(body.x + 1.0, body.y + 1.0, &records), Some(0));
+
+        // Between two cards there is nothing to pause either.
+        assert_eq!(
+            stack.card_at(
                 cards[0].layout.bounds.x + 1.0,
                 cards[0].layout.bounds.y + cards[0].layout.bounds.height + CARD_GAP * 0.5,
                 &records

@@ -313,6 +313,10 @@ struct NotificationRuntime {
     toast_body_lines: Vec<u16>,
     center_body_lines: Vec<u16>,
     toast_hover: Option<(usize, CardZone)>,
+    /// The toast card currently paused by hover, independent of `toast_hover`'s zone: a
+    /// countdown pauses on any part of the card, actionable or not, while the cursor and visual
+    /// highlight stay gated on whether the card would actually respond to a press.
+    toast_hover_pause: Option<usize>,
     center_hover: Option<CenterZone>,
     seat: *mut wl_seat,
     seat_global: Option<u32>,
@@ -406,6 +410,7 @@ impl NotificationRuntime {
             toast_body_lines: Vec::new(),
             center_body_lines: Vec::new(),
             toast_hover: None,
+            toast_hover_pause: None,
             center_hover: None,
             seat: ptr::null_mut(),
             seat_global: None,
@@ -1211,23 +1216,29 @@ impl NotificationRuntime {
         }
         let ages = toast_ages(&self.state, wall_clock_seconds());
         let records = toast_records(&self.state, &ages, &[], &self.toast_body_lines);
-        let hover = ToastStack::new().hover(x, y, &records);
+        let stack = ToastStack::new();
+        let hover = stack.hover(x, y, &records);
+        // Pausing is unconditional — any part of the card, actionable or not, same as Noctalia:
+        // the cursor only becomes a pointer over a default action, but hovering plain body text
+        // still pauses the countdown. This is why it is checked against its own index rather
+        // than folded into `hover`, which only ever names a zone the card would respond to.
+        let paused = stack.card_at(x, y, &records);
         drop(records);
-        if self.toast_hover == hover {
-            return;
-        }
-        // Pause/resume follow the toast, not the zone: moving between a card's own controls
-        // must not pause-then-resume-then-pause, so this compares indices, not the full pair.
-        let old_index = self.toast_hover.map(|(index, _)| index);
-        let new_index = hover.map(|(index, _)| index);
-        if old_index != new_index {
+        if self.toast_hover_pause != paused {
             let now = self.now();
-            if let Some(lifecycle) = old_index.and_then(|index| self.lifecycle_for_toast(index)) {
+            if let Some(lifecycle) = self
+                .toast_hover_pause
+                .and_then(|index| self.lifecycle_for_toast(index))
+            {
                 self.state.resume_expiry(lifecycle, now);
             }
-            if let Some(lifecycle) = new_index.and_then(|index| self.lifecycle_for_toast(index)) {
+            if let Some(lifecycle) = paused.and_then(|index| self.lifecycle_for_toast(index)) {
                 self.state.pause_expiry(lifecycle, now);
             }
+            self.toast_hover_pause = paused;
+        }
+        if self.toast_hover == hover {
+            return;
         }
         self.toast_hover = hover;
         self.apply_cursor_shape(cursor_shape_for_hover(hover.is_some()));
@@ -1307,13 +1318,12 @@ impl NotificationRuntime {
     /// capability, or tearing down presentation — must go through this, or a paused record can
     /// become permanently un-expirable once nothing is left to resolve it back to a lifecycle.
     fn abandon_toast_hover(&mut self) -> bool {
-        let Some((index, _)) = self.toast_hover.take() else {
-            return false;
-        };
-        if let Some(lifecycle) = self.lifecycle_for_toast(index) {
+        let had_visual = self.toast_hover.take().is_some();
+        let had_pause = self.toast_hover_pause.take();
+        if let Some(lifecycle) = had_pause.and_then(|index| self.lifecycle_for_toast(index)) {
             self.state.resume_expiry(lifecycle, self.now());
         }
-        true
+        had_visual || had_pause.is_some()
     }
 
     /// Re-resolves toast hover against current records at the same pointer position. Needed
@@ -4050,10 +4060,12 @@ mod tests {
         let lifecycle = runtime.state.visible_toasts()[0];
         runtime.state.pause_expiry(lifecycle, Duration::ZERO);
         runtime.toast_hover = Some((0, CardZone::WholeCard));
+        runtime.toast_hover_pause = Some(0);
 
         assert!(runtime.abandon_toast_hover());
 
         assert!(runtime.toast_hover.is_none());
+        assert!(runtime.toast_hover_pause.is_none());
         let record = runtime
             .state
             .records()
@@ -4077,6 +4089,7 @@ mod tests {
         let lifecycle = runtime.state.visible_toasts()[0];
         runtime.state.pause_expiry(lifecycle, Duration::ZERO);
         runtime.toast_hover = Some((0, CardZone::WholeCard));
+        runtime.toast_hover_pause = Some(0);
 
         runtime.clear_hover();
 
@@ -4096,6 +4109,7 @@ mod tests {
         let lifecycle = runtime.state.visible_toasts()[0];
         runtime.state.pause_expiry(lifecycle, Duration::ZERO);
         runtime.toast_hover = Some((0, CardZone::WholeCard));
+        runtime.toast_hover_pause = Some(0);
 
         runtime.release_pointer();
 
@@ -4117,6 +4131,7 @@ mod tests {
         let lifecycle = runtime.state.visible_toasts()[0];
         runtime.state.pause_expiry(lifecycle, Duration::ZERO);
         runtime.toast_hover = Some((0, CardZone::WholeCard));
+        runtime.toast_hover_pause = Some(0);
 
         runtime.destroy_toasts();
 
