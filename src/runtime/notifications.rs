@@ -3,9 +3,9 @@
 use crate::bar::layout::{BarIntent, BarLayout};
 use crate::bar::model::IndicatorState;
 use crate::notification::card::{
-    BODY_SIZE, CARD_WIDTH, COLLAPSED_BODY_LINES, CardIntent, CardRecord, HEADER_SIZE, HEADER_TEXT,
-    MEASURED_BODY_LINES, TEXT_MUTED, UNDERLINE_HEIGHT, UNDERLINE_OFFSET, body_width,
-    narrow_body_width,
+    BODY_SIZE, CARD_WIDTH, COLLAPSED_BODY_LINES, CardIntent, CardRecord, EXPANDED_BODY_LINES,
+    HEADER_SIZE, HEADER_TEXT, MEASURED_BODY_LINES, TEXT_MUTED, UNDERLINE_HEIGHT, UNDERLINE_OFFSET,
+    body_width, narrow_body_width,
 };
 use crate::notification::center::{
     CenterIntent, CenterLayout, PANEL_HEIGHT as CENTER_HEIGHT, PANEL_WIDTH as CENTER_WIDTH,
@@ -939,8 +939,11 @@ impl ToastRuntime {
         }
         let ages = toast_ages(&self.state, wall_clock_seconds());
         let bodies = toast_bodies(&self.state);
+        let lines = body_line_counts(self.toast.renderer.as_mut(), &bodies);
+        let visible = visible_line_counts(&lines, &toast_ids(&self.state), &self.expanded);
         let measure = CardMeasure {
-            lines: body_line_counts(self.toast.renderer.as_mut(), &bodies),
+            ends: body_line_ends(self.toast.renderer.as_mut(), &bodies, &lines, &visible),
+            lines,
             expanded: &self.expanded,
         };
         let region =
@@ -1019,6 +1022,7 @@ impl ToastRuntime {
         let bodies = toast_bodies(&self.state);
         let measure = CardMeasure {
             lines: body_line_counts(self.toast.renderer.as_mut(), &bodies),
+            ends: Vec::new(),
             expanded: &self.expanded,
         };
         let records = toast_records(&self.state, &ages, &[], &measure);
@@ -1094,8 +1098,11 @@ impl ToastRuntime {
     fn press_center(&mut self, x: f32, y: f32) {
         let ages = card_ages(&self.state, wall_clock_seconds());
         let bodies = card_bodies(&self.state);
+        let lines = body_line_counts(self.center.renderer.as_mut(), &bodies);
+        let visible = visible_line_counts(&lines, &card_ids(&self.state), &self.expanded);
         let measure = CardMeasure {
-            lines: body_line_counts(self.center.renderer.as_mut(), &bodies),
+            ends: body_line_ends(self.center.renderer.as_mut(), &bodies, &lines, &visible),
+            lines,
             expanded: &self.expanded,
         };
         let records = card_records(&self.state, &ages, &[], &measure);
@@ -1141,6 +1148,7 @@ impl ToastRuntime {
                 let bodies = card_bodies(&self.state);
                 let measure = CardMeasure {
                     lines: body_line_counts(self.center.renderer.as_mut(), &bodies),
+                    ends: Vec::new(),
                     expanded: &self.expanded,
                 };
                 let remaining = card_records(&self.state, &ages, &[], &measure);
@@ -1222,6 +1230,7 @@ impl ToastRuntime {
         let bodies = card_bodies(&self.state);
         let measure = CardMeasure {
             lines: body_line_counts(self.center.renderer.as_mut(), &bodies),
+            ends: Vec::new(),
             expanded: &self.expanded,
         };
         let records = card_records(&self.state, &ages, &[], &measure);
@@ -1521,6 +1530,7 @@ impl ToastRuntime {
         let widths = app_name_widths(self.toast.renderer.as_mut(), &names);
         let measure = CardMeasure {
             lines: body_line_counts(self.toast.renderer.as_mut(), &bodies),
+            ends: Vec::new(),
             expanded: &self.expanded,
         };
         let records = toast_records(&self.state, &ages, &widths, &measure);
@@ -1597,6 +1607,7 @@ impl ToastRuntime {
         let widths = app_name_widths(self.center.renderer.as_mut(), &names);
         let measure = CardMeasure {
             lines: body_line_counts(self.center.renderer.as_mut(), &bodies),
+            ends: Vec::new(),
             expanded: &self.expanded,
         };
         let records = card_records(&self.state, &ages, &widths, &measure);
@@ -1824,13 +1835,77 @@ fn age_at(ages: &[String], index: usize) -> &str {
 /// with no measurement never offers the control that sets it.
 struct CardMeasure<'a> {
     lines: Vec<u16>,
+    /// Where each body's last drawn line ends, for the cards whose body is fully on screen.
+    ends: Vec<f32>,
     expanded: &'a [NotificationId],
+}
+
+/// Where each fully visible body's last line ends, so the disclosure can sit right after the
+/// text instead of at a fixed column.
+///
+/// Only measured for bodies with nothing left hidden: an ellipsized last line fills the column
+/// by definition, and the caret past its visible end no longer marks anything that was drawn.
+fn body_line_ends(
+    renderer: Option<&mut Renderer>,
+    bodies: &[&str],
+    lines: &[u16],
+    visible: &[u16],
+) -> Vec<f32> {
+    let Some(renderer) = renderer else {
+        return Vec::new();
+    };
+    bodies
+        .iter()
+        .enumerate()
+        .map(|(index, body)| {
+            let shown = visible.get(index).copied().unwrap_or(0);
+            if body.is_empty() || shown == 0 || lines_at(lines, index) > shown {
+                return 0.0;
+            }
+            renderer
+                .wrapped_text_end(measured_body_text(body, narrow_body_width()))
+                .unwrap_or(0.0)
+        })
+        .collect()
 }
 
 /// A card's measured line count, or the collapsed budget when nothing measured it. Falling back
 /// to the collapsed budget hides the disclosure rather than offering one that reveals nothing.
 fn lines_at(counts: &[u16], index: usize) -> u16 {
     counts.get(index).copied().unwrap_or(COLLAPSED_BODY_LINES)
+}
+
+/// How many lines each card will draw, given what the reader has unfolded.
+fn visible_line_counts(
+    lines: &[u16],
+    ids: &[NotificationId],
+    expanded: &[NotificationId],
+) -> Vec<u16> {
+    ids.iter()
+        .enumerate()
+        .map(|(index, id)| {
+            let budget = if expanded.contains(id) {
+                EXPANDED_BODY_LINES
+            } else {
+                COLLAPSED_BODY_LINES
+            };
+            lines_at(lines, index).min(budget)
+        })
+        .collect()
+}
+
+/// The identifiers of the visible toasts, index-parallel to [`toast_records`].
+fn toast_ids(state: &NotificationState) -> Vec<NotificationId> {
+    state
+        .visible_toasts()
+        .iter()
+        .map(|token| token.id)
+        .collect()
+}
+
+/// The identifiers of the history entries, index-parallel to [`card_records`].
+fn card_ids(state: &NotificationState) -> Vec<NotificationId> {
+    state.history().iter().map(|entry| entry.id).collect()
 }
 
 /// The bodies of the visible toasts, index-parallel to [`toast_records`].
@@ -2017,6 +2092,7 @@ fn toast_records<'a>(
             app_name_width: width_at(widths, index),
             body_lines: lines_at(&measure.lines, index),
             expanded: measure.expanded.contains(&record.lifecycle.id),
+            body_end: measure.ends.get(index).copied().unwrap_or(0.0),
             icon_name: record.app_icon.as_str(),
             desktop_entry: record.desktop_entry.as_str(),
             summary: record.summary.as_str(),
@@ -2047,6 +2123,7 @@ fn card_records<'a>(
             app_name_width: width_at(widths, index),
             body_lines: lines_at(&measure.lines, index),
             expanded: measure.expanded.contains(&entry.id),
+            body_end: measure.ends.get(index).copied().unwrap_or(0.0),
             icon_name: entry.app_icon.as_str(),
             desktop_entry: entry.desktop_entry.as_str(),
             summary: entry.summary.as_str(),
@@ -2700,6 +2777,7 @@ mod tests {
         let ages = card_ages(&runtime.state, wall_clock_seconds());
         let measure = CardMeasure {
             lines: Vec::new(),
+            ends: Vec::new(),
             expanded: &runtime.expanded,
         };
         // Leaking the ages keeps the borrow simple in a test helper; the process is about to end.
@@ -3038,6 +3116,7 @@ mod tests {
             &[],
             &CardMeasure {
                 lines: Vec::new(),
+                ends: Vec::new(),
                 expanded: &runtime.expanded,
             },
         );
@@ -3103,6 +3182,7 @@ mod tests {
             &[],
             &CardMeasure {
                 lines: Vec::new(),
+                ends: Vec::new(),
                 expanded: &runtime.expanded,
             },
         );
@@ -3134,6 +3214,7 @@ mod tests {
             &[],
             &CardMeasure {
                 lines: Vec::new(),
+                ends: Vec::new(),
                 expanded: &runtime.expanded,
             },
         );
@@ -3158,6 +3239,7 @@ mod tests {
             &[],
             &CardMeasure {
                 lines: Vec::new(),
+                ends: Vec::new(),
                 expanded: &runtime.expanded,
             },
         );
@@ -3167,6 +3249,7 @@ mod tests {
             &[],
             &CardMeasure {
                 lines: Vec::new(),
+                ends: Vec::new(),
                 expanded: &runtime.expanded,
             },
         );
@@ -3220,6 +3303,7 @@ mod tests {
             &[],
             &CardMeasure {
                 lines: Vec::new(),
+                ends: Vec::new(),
                 expanded: &runtime.expanded,
             },
         );
@@ -3265,6 +3349,7 @@ mod tests {
             &[],
             &CardMeasure {
                 lines: Vec::new(),
+                ends: Vec::new(),
                 expanded: &runtime.expanded,
             },
         );

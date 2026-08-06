@@ -238,6 +238,15 @@ impl FontRasterizer {
         u16::try_from(lines.max(1)).map_err(|_| "Pango returned an unusable line count".into())
     }
 
+    /// Where the run's last drawn line ends, measured from the start of the line.
+    ///
+    /// Only meaningful for a run that is not ellipsized: with an ellipsis the caret past the
+    /// visible text no longer sits where anything was drawn.
+    pub fn last_line_end(&mut self, request: TextRunRequest<'_>) -> Result<f32, String> {
+        let layout = self.create_layout(request)?;
+        layout.strong_cursor_x(request.content.len())
+    }
+
     /// Produces renderer-owned shaped cursor data for one unconstrained editable line.
     pub fn cursor_map(
         &mut self,

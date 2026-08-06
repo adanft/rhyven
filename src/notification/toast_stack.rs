@@ -123,6 +123,7 @@ mod tests {
                 app_name_width: 64.0,
                 body_lines: COLLAPSED_BODY_LINES,
                 expanded: false,
+                body_end: 0.0,
                 id: entry.id,
                 icon_name: "example",
                 desktop_entry: "org.example.App",

@@ -186,6 +186,9 @@ pub(crate) struct CardRecord<'a> {
     pub body_lines: u16,
     /// Whether the reader asked to see the rest of the body.
     pub expanded: bool,
+    /// Where the body's last drawn line ends, measured by the host at the card's own layout
+    /// width. Zero means it was not measured, or that the line runs the full width anyway.
+    pub body_end: f32,
 }
 
 impl<'a> CardRecord<'a> {
@@ -218,6 +221,12 @@ impl<'a> CardRecord<'a> {
         } else {
             body_width()
         }
+    }
+
+    /// Whether every line of the body is on screen. When something is still hidden the last
+    /// line is ellipsized and therefore fills the column, so where it ends is already known.
+    pub(crate) fn shows_whole_body(&self) -> bool {
+        self.body_lines <= self.visible_body_lines()
     }
 
     /// How many body lines this card draws right now.
@@ -458,8 +467,18 @@ impl Card {
                 DISMISS_SIZE,
             ),
             disclosure: record.is_truncated().then(|| {
+                // The control follows the text it belongs to. An ellipsized last line fills the
+                // column, so its end is the column's end; a line that simply ran out is measured
+                // and the control sits a gap past it, never further right than the column.
+                let ends = if record.shows_whole_body() && record.body_end > 0.0 {
+                    record.body_end
+                } else {
+                    record.body_layout_width()
+                };
+                let after = layout.text_column.x + ends + DISCLOSURE_GAP;
+                let furthest = layout.text_column.x + layout.text_column.width - DISCLOSURE_WIDTH;
                 Rect::new(
-                    layout.text_column.x + layout.text_column.width - DISCLOSURE_WIDTH,
+                    after.min(furthest),
                     layout.body_row.y + layout.body_row.height - BODY_LINE_HEIGHT,
                     DISCLOSURE_WIDTH,
                     BODY_LINE_HEIGHT,
@@ -800,6 +819,7 @@ mod tests {
             app_name_width: 64.0,
             body_lines: COLLAPSED_BODY_LINES,
             expanded: false,
+            body_end: 0.0,
             id: NotificationId::new(1).expect("nonzero identifier"),
             icon_name: "example",
             desktop_entry: "org.example.App",
@@ -1285,6 +1305,43 @@ mod tests {
         assert_eq!(copied.actions().len(), 2);
         assert_eq!(copied.layout, card.layout);
         assert_eq!(card.actions().len(), 2);
+    }
+
+    #[test]
+    fn the_disclosure_follows_the_text_it_belongs_to() {
+        let placed = |lines, expanded, end| {
+            let mut subject = record(&[], &[]);
+            subject.body = "one two three four five six seven eight";
+            subject.body_lines = lines;
+            subject.expanded = expanded;
+            subject.body_end = end;
+            let card = Card::new(16.0, 92.0, &subject);
+            let control = card.disclosure.expect("a truncated body discloses");
+            (
+                control.x - (card.layout.text_column.x),
+                card.layout.text_column.width,
+            )
+        };
+
+        // Something still hidden means the last line was ellipsized, so it fills the column and
+        // the control sits at the far end of it.
+        let (folded, width) = placed(9, false, 0.0);
+        assert_eq!(folded, width - DISCLOSURE_WIDTH);
+
+        // Unfolded and complete, the last line simply ran out. The control follows it a gap
+        // later instead of floating at a column edge the text never reached.
+        let (after_short, _) = placed(4, true, 60.0);
+        assert_eq!(after_short, 60.0 + DISCLOSURE_GAP);
+        let (after_long, _) = placed(4, true, 150.0);
+        assert!(after_long > after_short);
+
+        // However long that line runs, the control never leaves the column.
+        let (clamped, width) = placed(4, true, 10_000.0);
+        assert_eq!(clamped, width - DISCLOSURE_WIDTH);
+
+        // An unmeasured end falls back to the column, which is where it used to sit.
+        let (unmeasured, width) = placed(4, true, 0.0);
+        assert_eq!(unmeasured, width - DISCLOSURE_WIDTH);
     }
 
     #[test]
