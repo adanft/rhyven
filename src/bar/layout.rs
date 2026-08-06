@@ -38,6 +38,7 @@ const PILL_EMPTY_ALPHA: f32 = 0.55;
 const BACKGROUND: Color = PALETTE.background;
 const PILL_IDLE: Color = PALETTE.surface;
 const PILL_FOCUSED: Color = PALETTE.info;
+const PILL_URGENT: Color = PALETTE.danger;
 /// An unoccupied workspace shares [`PILL_IDLE`]'s role, dimmed — not a color of its own, so it
 /// can never drift from what "idle" already means everywhere else this role is used.
 const PILL_EMPTY: Color = PILL_IDLE.multiplied_alpha(PILL_EMPTY_ALPHA);
@@ -164,11 +165,17 @@ impl BarLayout {
         shapes.push(self.background().scaled(factor));
 
         for (index, pill) in pills.iter().enumerate() {
+            let state = WorkspaceState::resolve(
+                pill.workspace.focused,
+                pill.workspace.urgent,
+                pill.workspace.windows,
+            );
             let fill = if hover == Some(BarZone::WorkspacePill(index)) {
                 PALETTE.surface_hover
             } else {
-                match WorkspaceState::resolve(pill.workspace.focused, pill.workspace.windows) {
+                match state {
                     WorkspaceState::Active => PILL_FOCUSED,
+                    WorkspaceState::Urgent => PILL_URGENT,
                     WorkspaceState::Occupied => PILL_IDLE,
                     WorkspaceState::Empty => PILL_EMPTY,
                 }
@@ -184,10 +191,9 @@ impl BarLayout {
                     pill.bounds.y + PILL_HEIGHT * 0.5 + LABEL_SIZE * 0.35,
                 ),
                 LABEL_SIZE,
-                if pill.workspace.focused {
-                    TEXT_ON_FOCUS
-                } else {
-                    TEXT_MUTED
+                match state {
+                    WorkspaceState::Active | WorkspaceState::Urgent => TEXT_ON_FOCUS,
+                    WorkspaceState::Occupied | WorkspaceState::Empty => TEXT_MUTED,
                 },
                 pill.bounds.width,
                 TextAlignment::Center,
@@ -316,6 +322,7 @@ mod tests {
                 output: "DP-1".into(),
                 focused: index == focused,
                 windows: 1,
+                urgent: false,
             })
             .collect()
     }
@@ -445,6 +452,7 @@ mod tests {
                 output: "DP-1".into(),
                 focused: true,
                 windows: 0,
+                urgent: false,
             },
             Workspace {
                 id: 2,
@@ -452,6 +460,7 @@ mod tests {
                 output: "DP-1".into(),
                 focused: false,
                 windows: 2,
+                urgent: false,
             },
             Workspace {
                 id: 3,
@@ -459,6 +468,7 @@ mod tests {
                 output: "DP-1".into(),
                 focused: false,
                 windows: 0,
+                urgent: false,
             },
         ];
         let mut labels = Vec::new();
@@ -474,6 +484,34 @@ mod tests {
             scene.shapes[3].fill.alpha,
             PILL_IDLE.alpha * PILL_EMPTY_ALPHA
         );
+    }
+
+    #[test]
+    fn an_urgent_pill_reads_in_the_danger_color_and_stays_legible() {
+        let layout = BarLayout::new(1920.0);
+        let mut list = workspaces(1, 0);
+        list[0].focused = false;
+        list[0].urgent = true;
+        let mut labels = Vec::new();
+
+        let scene = layout.scene(&list, "14:32", IndicatorState::Idle, None, 1.0, &mut labels);
+
+        assert_eq!(scene.shapes[1].fill, PILL_URGENT);
+        assert_eq!(scene.text[0].style.color, TEXT_ON_FOCUS);
+    }
+
+    #[test]
+    fn focus_still_outranks_urgency_in_the_rendered_fill() {
+        let layout = BarLayout::new(1920.0);
+        // Defense-in-depth: `Bars::mark_urgent` refuses this combination, but the renderer
+        // should still resolve it sanely if it ever occurred.
+        let mut list = workspaces(1, 0);
+        list[0].urgent = true;
+        let mut labels = Vec::new();
+
+        let scene = layout.scene(&list, "14:32", IndicatorState::Idle, None, 1.0, &mut labels);
+
+        assert_eq!(scene.shapes[1].fill, PILL_FOCUSED);
     }
 
     #[test]
@@ -581,6 +619,26 @@ mod tests {
             PALETTE.surface_hover
         );
         assert_eq!(unhovered.shapes[indicator_shape].fill, PILL_IDLE);
+    }
+
+    #[test]
+    fn hover_still_wins_over_an_urgent_pill() {
+        let layout = BarLayout::new(1920.0);
+        let mut list = workspaces(2, 0);
+        list[1].focused = false;
+        list[1].urgent = true;
+        let mut labels = Vec::new();
+
+        let hovered = layout.scene(
+            &list,
+            "14:32",
+            IndicatorState::Idle,
+            Some(BarZone::WorkspacePill(1)),
+            1.0,
+            &mut labels,
+        );
+
+        assert_eq!(hovered.shapes[2].fill, PALETTE.surface_hover);
     }
 
     #[test]

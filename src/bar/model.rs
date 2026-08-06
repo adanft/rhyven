@@ -13,24 +13,35 @@ pub(crate) struct Workspace {
     /// How many windows this workspace holds. The only thing that separates "occupied" from
     /// "empty" — see [`WorkspaceState::resolve`].
     pub windows: u32,
+    /// Whether this workspace is currently urgent. Never set by the parsers that build a fresh
+    /// `Workspace` — neither IPC reply they read carries urgency — the real value is joined in
+    /// afterward by `Bars::workspaces_for` from state Hyprland's raw event stream resolves. See
+    /// [`WorkspaceState::resolve`].
+    pub urgent: bool,
 }
 
-/// A workspace pill's visual state, derived fresh every render rather than stored: `focused`
-/// and `windows` are the only facts that matter, and keeping them as the source of truth means
-/// there is never a second place for the two to drift out of sync.
+/// A workspace pill's visual state, derived fresh every render rather than stored: `focused`,
+/// `urgent`, and `windows` are the only facts that matter, and keeping them as the source of
+/// truth means there is never a second place for the three to drift out of sync.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) enum WorkspaceState {
     Active,
+    Urgent,
     Occupied,
     Empty,
 }
 
 impl WorkspaceState {
-    /// Focus wins over occupancy: a workspace you are looking at reads as active even if it
-    /// happens to be empty — you can switch to an empty workspace and stay there.
-    pub(crate) const fn resolve(focused: bool, windows: u32) -> Self {
+    /// Focus outranks urgency, and urgency outranks occupancy: a workspace you are looking at
+    /// reads as active even if something on it just asked for attention, and a workspace with an
+    /// urgent window reads as urgent regardless of how many other windows it holds. Nothing
+    /// actually marks a focused workspace urgent in the first place — see `Bars::mark_urgent` —
+    /// so the first branch is defense-in-depth, not a tie this is expected to break.
+    pub(crate) const fn resolve(focused: bool, urgent: bool, windows: u32) -> Self {
         if focused {
             Self::Active
+        } else if urgent {
+            Self::Urgent
         } else if windows > 0 {
             Self::Occupied
         } else {
@@ -86,10 +97,40 @@ mod tests {
 
     #[test]
     fn focus_outranks_occupancy() {
-        assert_eq!(WorkspaceState::resolve(false, 0), WorkspaceState::Empty);
-        assert_eq!(WorkspaceState::resolve(false, 3), WorkspaceState::Occupied);
-        assert_eq!(WorkspaceState::resolve(true, 0), WorkspaceState::Active);
+        assert_eq!(
+            WorkspaceState::resolve(false, false, 0),
+            WorkspaceState::Empty
+        );
+        assert_eq!(
+            WorkspaceState::resolve(false, false, 3),
+            WorkspaceState::Occupied
+        );
+        assert_eq!(
+            WorkspaceState::resolve(true, false, 0),
+            WorkspaceState::Active
+        );
         // Focused and occupied at once still reports active, not occupied.
-        assert_eq!(WorkspaceState::resolve(true, 3), WorkspaceState::Active);
+        assert_eq!(
+            WorkspaceState::resolve(true, false, 3),
+            WorkspaceState::Active
+        );
+    }
+
+    #[test]
+    fn urgency_outranks_occupancy_but_not_focus() {
+        assert_eq!(
+            WorkspaceState::resolve(false, true, 0),
+            WorkspaceState::Urgent
+        );
+        // Urgent beats occupied even when the workspace also has windows.
+        assert_eq!(
+            WorkspaceState::resolve(false, true, 3),
+            WorkspaceState::Urgent
+        );
+        // Focus wins even over a — supposedly impossible — simultaneous urgent flag.
+        assert_eq!(
+            WorkspaceState::resolve(true, true, 0),
+            WorkspaceState::Active
+        );
     }
 }

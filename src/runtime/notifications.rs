@@ -17,7 +17,7 @@ use crate::notification::state::{NotificationEffect, NotificationState};
 use crate::notification::toast_stack::{
     SURFACE_HEIGHT as TOAST_HEIGHT, SURFACE_WIDTH as TOAST_WIDTH, ToastStack,
 };
-use crate::platform::hyprland_ipc::{self, EventStream, SocketPaths};
+use crate::platform::hyprland_ipc::{self, EventStream, HyprEvent, SocketPaths};
 use crate::platform::icon_worker::{IconBitmapKey, IconRequest, IconWorker};
 use crate::platform::local_time::relative_age;
 use crate::platform::log::{self, Level, Log};
@@ -686,8 +686,11 @@ impl NotificationRuntime {
         self.connect_compositor();
     }
 
-    /// Events are only a trigger. The state itself always comes from a request, because the
-    /// event payloads do not say which output a workspace belongs to.
+    /// Most events are only a trigger — the state itself always comes from a request, because
+    /// the event payloads do not say which output a workspace belongs to. `Urgent` is the one
+    /// exception: it carries the one fact (a client address) no request-driven refresh can
+    /// recover on its own, so it gets its own resolution step. Refresh runs first, so an urgent
+    /// client resolved in the same batch sees already-current focus state.
     fn drain_compositor_events(&mut self) {
         let drained = self
             .hypr_events
@@ -696,7 +699,7 @@ impl NotificationRuntime {
             .unwrap_or(None);
         match drained {
             Some(events) if events.is_empty() => {}
-            Some(_) => self.refresh_workspaces(),
+            Some(events) => self.handle_compositor_events(&events),
             // The stream ended, most likely because the compositor restarted.
             None => {
                 self.hypr_events = None;
@@ -710,6 +713,47 @@ impl NotificationRuntime {
                     self.try_render();
                 }
             }
+        }
+    }
+
+    /// Dispatches one drained batch. Refresh runs first — at most once, regardless of how many
+    /// `StateChanged` events landed in the batch — so an urgent client resolved afterward sees
+    /// already-current focus state.
+    fn handle_compositor_events(&mut self, events: &[HyprEvent]) {
+        if events
+            .iter()
+            .any(|event| matches!(event, HyprEvent::StateChanged))
+        {
+            self.refresh_workspaces();
+        }
+        for event in events {
+            if let HyprEvent::Urgent { address } = event {
+                self.handle_urgent(address);
+            }
+        }
+    }
+
+    /// Resolves one urgent client to its workspace via `j/clients`. A missing socket, a failed
+    /// or timed-out request, or an address `j/clients` doesn't report all degrade to doing
+    /// nothing — urgency is a hint the bar can afford to miss, not a fact anything else depends
+    /// on.
+    fn handle_urgent(&mut self, address: &str) {
+        let Some(paths) = self.hypr_sockets.as_ref() else {
+            return;
+        };
+        let Some(reply) = hyprland_ipc::request(paths, "j/clients") else {
+            self.log.error(
+                "bar.urgent",
+                &format!("could not resolve urgent client {address}"),
+            );
+            return;
+        };
+        let Some(workspace_id) = hyprland_ipc::parse_client_workspace(&reply, address) else {
+            return;
+        };
+        if self.bars.mark_urgent(workspace_id) {
+            self.bars.mark_all_dirty();
+            self.try_render();
         }
     }
 
@@ -3837,6 +3881,46 @@ mod tests {
         // With no compositor configured at all there is nothing to wait for.
         runtime.hypr_sockets = None;
         assert_eq!(runtime.bounded_timeout(-1), -1);
+    }
+
+    #[test]
+    fn an_unresolvable_urgent_client_degrades_silently() {
+        let mut runtime = runtime_with_notification();
+        runtime.hypr_sockets = Some(crate::platform::hyprland_ipc::SocketPaths {
+            request: "/nonexistent/.socket.sock".into(),
+            event: "/nonexistent/.socket2.sock".into(),
+        });
+        runtime.bars.adopt_workspaces(
+            r#"[{"id": 1, "name": "1", "monitor": "DP-1"}, {"id": 2, "name": "2", "monitor": "DP-1"}]"#,
+            r#"[{"name": "DP-1", "activeWorkspace": {"id": 2}}]"#,
+        );
+
+        // A `j/clients` request that can never succeed must not panic, and must leave the
+        // unfocused workspace's urgency untouched rather than guessing.
+        runtime.handle_urgent("deadbeef");
+
+        assert!(!runtime.bars.workspaces_for("DP-1")[0].urgent);
+    }
+
+    #[test]
+    fn a_batch_with_only_an_urgent_event_is_still_resolved() {
+        let mut runtime = runtime_with_notification();
+        runtime.hypr_sockets = Some(crate::platform::hyprland_ipc::SocketPaths {
+            request: "/nonexistent/.socket.sock".into(),
+            event: "/nonexistent/.socket2.sock".into(),
+        });
+        runtime.bars.adopt_workspaces(
+            r#"[{"id": 1, "name": "1", "monitor": "DP-1"}, {"id": 2, "name": "2", "monitor": "DP-1"}]"#,
+            r#"[{"name": "DP-1", "activeWorkspace": {"id": 2}}]"#,
+        );
+
+        // No `StateChanged` in this batch — dispatch must not skip the urgent event just because
+        // nothing alongside it asked for a refresh.
+        runtime.handle_compositor_events(&[HyprEvent::Urgent {
+            address: "deadbeef".into(),
+        }]);
+
+        assert!(!runtime.bars.workspaces_for("DP-1")[0].urgent);
     }
 
     #[test]

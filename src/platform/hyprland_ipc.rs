@@ -44,11 +44,17 @@ pub(crate) struct SocketPaths {
     pub event: PathBuf,
 }
 
-/// The only events worth reacting to. Every one of them means the same thing — re-read the
-/// state — so they are not distinguished further.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+/// The only events worth reacting to. The eight state-changing ones all mean the same thing —
+/// re-read the state — so they are not distinguished further; `Urgent` alone carries a payload,
+/// since resolving it to a workspace needs the client address the event names.
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) enum HyprEvent {
     StateChanged,
+    /// A client requested attention while unfocused. `address` is Hyprland's bare hex form (no
+    /// `0x`) — the same shape the event socket uses for every address-carrying event.
+    Urgent {
+        address: String,
+    },
 }
 
 /// Resolves the socket directory, preferring the runtime directory and falling back to `/tmp`
@@ -97,7 +103,13 @@ pub(crate) fn classify(line: &str) -> Option<HyprEvent> {
         "monitoraddedv2",
         "monitorremoved",
     ];
-    let name = line.split(">>").next()?;
+    let (name, payload) = line.split_once(">>")?;
+    if name == "urgent" {
+        let address = payload.split(',').next().unwrap_or_default();
+        return (!address.is_empty()).then(|| HyprEvent::Urgent {
+            address: address.to_owned(),
+        });
+    }
     WATCHED.contains(&name).then_some(HyprEvent::StateChanged)
 }
 
@@ -235,6 +247,27 @@ pub(crate) fn parse_active_workspaces(reply: &str) -> Vec<(String, i32)> {
     active
 }
 
+/// Resolves one client's current workspace id from a `j/clients` reply, given the bare-hex
+/// address a raw `urgent>>ADDRESS` event names.
+///
+/// Splitting on the `"address"` key — not on `{` — is deliberate and for the same reason
+/// [`parse_active_workspaces`] splits on `"activeWorkspace"`: each client's `workspace` is a
+/// nested object, so slicing on braces alone would separate a client's own fields from its
+/// workspace id. Splitting on the key keeps them paired: everything between one client's
+/// `"address"` and the next belongs to that one client, `workspace.id` included.
+///
+/// A `j/clients` reply's own `address` field carries a `0x` prefix the event socket's bare-hex
+/// form does not, so both sides are normalized before comparing.
+pub(crate) fn parse_client_workspace(reply: &str, address: &str) -> Option<i32> {
+    let address = address.trim_start_matches("0x");
+    reply.split("\"address\":").skip(1).find_map(|segment| {
+        let candidate = segment.split('"').nth(1)?;
+        (candidate.trim_start_matches("0x") == address)
+            .then(|| field(segment, "\"id\":")?.trim().parse::<i32>().ok())
+            .flatten()
+    })
+}
+
 fn field<'a>(object: &'a str, key: &str) -> Option<&'a str> {
     object
         .split(key)
@@ -339,6 +372,22 @@ mod tests {
         );
     }
 
+    #[test]
+    fn an_urgent_event_carries_its_raw_client_address() {
+        assert_eq!(
+            classify("urgent>>5c3287b0a690"),
+            Some(HyprEvent::Urgent {
+                address: "5c3287b0a690".to_owned()
+            })
+        );
+    }
+
+    #[test]
+    fn an_urgent_event_with_no_address_is_ignored() {
+        assert_eq!(classify("urgent>>"), None);
+        assert_eq!(classify("urgent"), None);
+    }
+
     const WORKSPACES: &str = r#"[{"id": 1, "name": "1", "monitor": "DP-1", "windows": 2},
         {"id": 2, "name": "web", "monitor": "DP-1", "windows": 0},
         {"id": 5, "name": "5", "monitor": "HDMI-A-1", "windows": 1},
@@ -348,6 +397,16 @@ mod tests {
           "activeWorkspace": {"id": 2, "name": "web"}},
         {"id": 1, "name": "HDMI-A-1", "focused": false,
           "activeWorkspace": {"id": 5, "name": "5"}}]"#;
+
+    // A real `hyprctl -j clients` capture, trimmed to the fields this module reads plus enough
+    // surrounding noise to prove the split-on-key technique isn't only correct by accident for a
+    // single entry.
+    const CLIENTS: &str = r#"[{"address": "0x55c55ca53e20", "mapped": true, "hidden": false,
+          "workspace": {"id": 8, "name": "8"}, "floating": false, "monitor": 0,
+          "class": "firefox", "focusHistoryID": 9, "stableId": "0x1"},
+        {"address": "0x1a2b3c4d5e6f", "mapped": true, "hidden": false,
+          "workspace": {"id": 3, "name": "3"}, "floating": false, "monitor": 1,
+          "class": "kitty", "focusHistoryID": 0, "stableId": "0x2"}]"#;
 
     #[test]
     fn workspaces_carry_their_output_and_skip_special_ones() {
@@ -399,6 +458,35 @@ mod tests {
         }
         // A workspace with no monitor cannot be placed on any bar.
         assert!(parse_workspaces(r#"[{"id": 1, "name": "1", "monitor": ""}]"#).is_empty());
+    }
+
+    #[test]
+    fn a_known_addresses_workspace_id_is_resolved_from_clients() {
+        assert_eq!(parse_client_workspace(CLIENTS, "55c55ca53e20"), Some(8));
+        // Proves the split-on-key technique isn't only correct for the first entry.
+        assert_eq!(parse_client_workspace(CLIENTS, "1a2b3c4d5e6f"), Some(3));
+    }
+
+    #[test]
+    fn an_address_with_the_0x_prefix_still_resolves() {
+        // A raw event line carries the bare form, but a caller passing the reply's own form
+        // (with `0x`) must resolve identically.
+        assert_eq!(parse_client_workspace(CLIENTS, "0x55c55ca53e20"), Some(8));
+    }
+
+    #[test]
+    fn an_unknown_address_resolves_to_nothing() {
+        assert_eq!(parse_client_workspace(CLIENTS, "deadbeef"), None);
+    }
+
+    #[test]
+    fn a_malformed_clients_reply_yields_nothing_rather_than_guesses() {
+        for reply in ["", "[]", "not json", "[{}]"] {
+            assert!(
+                parse_client_workspace(reply, "55c55ca53e20").is_none(),
+                "{reply}"
+            );
+        }
     }
 
     #[test]

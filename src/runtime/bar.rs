@@ -33,6 +33,12 @@ pub(crate) struct Bars {
     bars: Vec<Bar>,
     clock: String,
     workspaces: Vec<Workspace>,
+    /// Ids marked urgent by a resolved `urgent>>ADDRESS` event. Kept out of `workspaces` itself
+    /// — the two replies that rebuild that `Vec` on every refresh carry no urgency field, so
+    /// storing it there would mean silently losing it on the next unrelated refresh (a rename, a
+    /// focus change, a clock-driven poll) unless carried forward by hand. `workspaces_for` joins
+    /// the two back together for a renderer.
+    urgent_workspaces: std::collections::HashSet<i32>,
     hover: Option<(u32, BarZone)>,
 }
 
@@ -123,6 +129,10 @@ impl Bars {
             .iter()
             .filter(|workspace| workspace.output == output)
             .cloned()
+            .map(|workspace| Workspace {
+                urgent: self.urgent_workspaces.contains(&workspace.id),
+                ..workspace
+            })
             .collect();
         owned.sort_by_key(|workspace| workspace.id);
         owned
@@ -130,6 +140,13 @@ impl Bars {
 
     /// Replaces workspace state from a pair of replies. Focus comes from the monitors reply
     /// because that is the only place the compositor states it per output.
+    ///
+    /// Neither reply carries urgency, so every freshly-built `Workspace` starts `urgent: false`
+    /// here — `workspaces_for` is what joins the real value in. What this call does own is
+    /// clearing urgency for whatever just became focused: a workspace you're looking at is never
+    /// also urgent, and this is the one place both of Hyprland's ways of telling us that (a
+    /// monitor's active workspace changing, or the workspace itself activating) already funnel
+    /// through, since both trigger a `StateChanged` event and this reply is read on every one.
     pub(crate) fn adopt_workspaces(&mut self, workspaces: &str, monitors: &str) -> bool {
         let active = parse_active_workspaces(monitors);
         let next: Vec<_> = parse_workspaces(workspaces)
@@ -142,19 +159,43 @@ impl Bars {
                 name,
                 output,
                 windows,
+                urgent: false,
             })
             .collect();
-        if next == self.workspaces {
+
+        let mut urgency_cleared = false;
+        for workspace in next.iter().filter(|workspace| workspace.focused) {
+            urgency_cleared |= self.urgent_workspaces.remove(&workspace.id);
+        }
+
+        if next == self.workspaces && !urgency_cleared {
             return false;
         }
         self.workspaces = next;
         true
     }
 
-    /// Forgets compositor-sourced state without touching the clock or the surfaces.
+    /// Marks a workspace urgent from a resolved `urgent>>ADDRESS` event. Refuses one already
+    /// focused, so a resolved event can never fight the invariant that a workspace you're
+    /// looking at is never also urgent. Returns whether anything actually changed, so the caller
+    /// knows whether to redraw.
+    pub(crate) fn mark_urgent(&mut self, workspace_id: i32) -> bool {
+        if self
+            .workspaces
+            .iter()
+            .any(|workspace| workspace.id == workspace_id && workspace.focused)
+        {
+            return false;
+        }
+        self.urgent_workspaces.insert(workspace_id)
+    }
+
+    /// Forgets compositor-sourced state without touching the clock or the surfaces. Urgency goes
+    /// with it: an address resolved before a compositor restart means nothing after one.
     pub(crate) fn clear_workspaces(&mut self) -> bool {
-        let had = !self.workspaces.is_empty();
+        let had = !self.workspaces.is_empty() || !self.urgent_workspaces.is_empty();
         self.workspaces.clear();
+        self.urgent_workspaces.clear();
         had
     }
 
@@ -282,6 +323,65 @@ mod tests {
         assert!(!bars.adopt_workspaces(WORKSPACES, MONITORS));
         assert!(bars.clear_workspaces());
         assert!(!bars.clear_workspaces());
+    }
+
+    #[test]
+    fn an_urgent_workspace_survives_an_unrelated_refresh() {
+        let mut bars = Bars::default();
+        bars.adopt_workspaces(WORKSPACES, MONITORS);
+
+        // Workspace 1 is not the focused one on DP-1.
+        assert!(bars.mark_urgent(1));
+        // An unrelated refresh (same reply, nothing actually changed) must not drop it.
+        bars.adopt_workspaces(WORKSPACES, MONITORS);
+
+        assert!(bars.workspaces_for("DP-1")[0].urgent);
+    }
+
+    #[test]
+    fn focusing_an_urgent_workspace_clears_it() {
+        let mut bars = Bars::default();
+        bars.adopt_workspaces(WORKSPACES, MONITORS);
+        bars.mark_urgent(1);
+
+        const REFOCUSED: &str = r#"[{"name": "DP-1", "activeWorkspace": {"id": 1}},
+            {"name": "HDMI-A-1", "activeWorkspace": {"id": 5}}]"#;
+        bars.adopt_workspaces(WORKSPACES, REFOCUSED);
+
+        let workspace = &bars.workspaces_for("DP-1")[0];
+        assert!(workspace.focused);
+        assert!(!workspace.urgent);
+    }
+
+    #[test]
+    fn a_workspace_already_focused_cannot_be_marked_urgent() {
+        let mut bars = Bars::default();
+        bars.adopt_workspaces(WORKSPACES, MONITORS);
+
+        // Workspace 2 is the focused one on DP-1.
+        assert!(!bars.mark_urgent(2));
+        assert!(!bars.workspaces_for("DP-1")[1].urgent);
+    }
+
+    #[test]
+    fn losing_the_compositor_stream_forgets_urgency_too() {
+        let mut bars = Bars::default();
+        bars.adopt_workspaces(WORKSPACES, MONITORS);
+        bars.mark_urgent(1);
+
+        assert!(bars.clear_workspaces());
+        bars.adopt_workspaces(WORKSPACES, MONITORS);
+
+        assert!(!bars.workspaces_for("DP-1")[0].urgent);
+    }
+
+    #[test]
+    fn marking_an_unresolved_workspace_id_urgent_is_not_rejected() {
+        let mut bars = Bars::default();
+
+        // `Bars` has never seen id 99 via `adopt_workspaces` yet — an event can still resolve
+        // faster than the next refresh, and there is nothing focused to conflict with.
+        assert!(bars.mark_urgent(99));
     }
 
     #[test]
