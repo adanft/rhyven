@@ -62,6 +62,19 @@ pub(crate) fn sanitize(raw: &str) -> SanitizedBody {
                 text.push_str(decoded);
                 index = next;
             }
+            // A line break is a wrap point, not a forced new line: Pango's own line budget only
+            // caps lines produced by wrapping a single paragraph by width, never the number of
+            // paragraphs a run of `\n` breaks it into, so a body a sender split across several
+            // lines could otherwise draw past the card's fixed height no matter how tight the
+            // budget passed at render time was. Collapsing every run of line breaks to one space
+            // keeps the whole body one paragraph, where that budget actually holds.
+            b'\r' => index += 1,
+            b'\n' => {
+                if !text.ends_with(' ') {
+                    text.push(' ');
+                }
+                index += 1;
+            }
             _ => {
                 let character = raw[index..]
                     .chars()
@@ -290,6 +303,19 @@ mod tests {
     }
 
     #[test]
+    fn line_breaks_collapse_to_a_single_space() {
+        assert_eq!(text("line one\nline two"), "line one line two");
+        // A blank line is two consecutive breaks; it must not leave two spaces behind.
+        assert_eq!(text("line one\n\nline three"), "line one line three");
+        assert_eq!(
+            text("one\ntwo\nthree\nfour\nfive"),
+            "one two three four five"
+        );
+        // CRLF: the carriage return is dropped outright, the line feed becomes the one space.
+        assert_eq!(text("a\r\nb"), "a b");
+    }
+
+    #[test]
     fn tags_outside_the_whitelist_vanish_without_taking_their_text() {
         for raw in [
             "<s>struck</s>",
@@ -377,6 +403,16 @@ mod tests {
         assert_eq!(body.links.len(), 1);
         assert_eq!(&body.text[body.links[0].range.clone()], "the site");
         assert_eq!(body.links[0].target, "https://example.com");
+    }
+
+    #[test]
+    fn a_link_ranges_stays_correct_across_a_collapsed_line_break() {
+        // The line break before the link shrinks by one byte ('\n' to ' ' is length-neutral,
+        // but this proves the range still lands on the link text and nothing before it).
+        let body = sanitize("first line\n<a href='https://example.com'>the site</a>");
+
+        assert_eq!(body.text, "first line the site");
+        assert_eq!(&body.text[body.links[0].range.clone()], "the site");
     }
 
     #[test]
