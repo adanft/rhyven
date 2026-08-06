@@ -472,9 +472,11 @@ impl Card {
     /// Appends this card's primitives, already scaled to physical pixels.
     ///
     /// `hover` names at most one zone, [`Self::locate`]'s own result at the current pointer
-    /// position — never a separate guess. The hovered zone's fill swaps to
-    /// [`Palette::surface_hover`], it is never layered as a second shape on top of the existing
-    /// one, which would double-composite alpha against premultiplied output.
+    /// position — never a separate guess. A button zone's fill swaps to
+    /// [`Palette::surface_hover`]; it is never layered as a second shape on top of the existing
+    /// one, which would double-composite alpha against premultiplied output. The whole-card zone
+    /// is deliberately the exception: matching the reference design, hovering the card's own
+    /// body never recolors it — only its buttons read as interactive.
     pub(crate) fn compose<'a>(
         &self,
         record: &CardRecord<'a>,
@@ -483,13 +485,7 @@ impl Card {
         shapes: &mut Vec<RoundedRect>,
         text: &mut Vec<Text<'a>>,
     ) {
-        // The whole-card zone is exactly the card's own bounds, so hovering it swaps the card's
-        // own fill rather than adding a shape that would exactly overlap this one.
-        let mut surface = self.surface;
-        if hover == Some(CardZone::WholeCard) {
-            surface.fill = PALETTE.surface_hover;
-        }
-        shapes.push(surface.scaled(factor));
+        shapes.push(self.surface.scaled(factor));
         shapes.push(self.accent.scaled(factor));
         shapes.push(
             RoundedRect::new(
@@ -1497,7 +1493,7 @@ mod tests {
     }
 
     #[test]
-    fn hovering_a_zone_swaps_its_fill_instead_of_layering_a_shape() {
+    fn hovering_a_button_swaps_its_fill_but_the_whole_card_never_recolors() {
         let actions = [action("open")];
         let subject = record(&actions, &[]);
         let card = Card::new(16.0, 92.0, &subject);
@@ -1535,7 +1531,7 @@ mod tests {
         assert_eq!(hovered_action.len(), 4);
         assert_eq!(hovered_card.len(), 4);
 
-        // Each hover swaps exactly the fill of its own zone, nothing else.
+        // A button's own hover swaps exactly its own fill, nothing else.
         assert_eq!(unhovered[2].fill, CONTROL_BACKGROUND);
         assert_eq!(hovered_dismiss[2].fill, PALETTE.surface_hover);
         assert_eq!(hovered_dismiss[0].fill, unhovered[0].fill);
@@ -1544,8 +1540,10 @@ mod tests {
         assert_eq!(hovered_action[3].fill, PALETTE.surface_hover);
         assert_eq!(hovered_action[0].fill, unhovered[0].fill);
 
+        // The whole-card zone is the one exception: the reference design never recolors the
+        // card's own body on hover, only its buttons read as interactive.
         assert_eq!(unhovered[0].fill, CARD_BACKGROUND);
-        assert_eq!(hovered_card[0].fill, PALETTE.surface_hover);
+        assert_eq!(hovered_card[0].fill, CARD_BACKGROUND);
         assert_eq!(hovered_card[2].fill, unhovered[2].fill);
     }
 }
