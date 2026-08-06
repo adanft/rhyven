@@ -814,7 +814,7 @@ impl NotificationRuntime {
         {
             return;
         }
-        let target = match resolve_target(&self.outputs, self.hypr_json.as_deref()) {
+        let resolved = match resolve_target(&self.outputs, self.hypr_json.as_deref()) {
             TargetResolution::Focused(name) => Some(name),
             TargetResolution::Fallback(name) => {
                 self.log.state(
@@ -824,6 +824,16 @@ impl NotificationRuntime {
                 Some(name)
             }
             TargetResolution::Unavailable => None,
+        };
+        // A live presentation keeps its monitor even if focus moves elsewhere. `follow_mouse`
+        // shifts Hyprland's focused monitor as the pointer crosses screen edges, and re-targeting
+        // mid-presentation would destroy and recreate the toast surface out from under a pointer
+        // that is on its way to it — a moving target the user can never actually reach.
+        let sticky = !self.state.visible_toasts().is_empty() || self.state.center_open();
+        let target = if sticky {
+            self.target.clone()
+        } else {
+            resolved
         };
         if !target_changed(self.target.as_deref(), target.as_deref()) {
             if let Some(target) = target.as_deref()
@@ -856,6 +866,10 @@ impl NotificationRuntime {
         let Some(output) = self.outputs.iter().find(|output| output.name == target) else {
             return;
         };
+        self.log.state(
+            "notifications.output",
+            &format!("presentation now targets {target}"),
+        );
         self.toast.scale = SurfaceScale::Integer(output.scale.max(1));
         // SAFETY: compositor, layer shell and target output are live proxies.
         unsafe {
