@@ -171,7 +171,11 @@ enum PointerFocus {
     Bar(*mut wl_surface),
 }
 
-struct ToastRuntime {
+/// The resident `wayface` service. Notifications are its reason to exist: D-Bus, storage, and
+/// the toast/center surfaces that present a record are all one feature. The status bar is a
+/// passenger, not a peer — it has no logic in common with notifications and lives here only
+/// because it shares this runtime's Wayland connection, listener tables, and poll cycle.
+struct NotificationRuntime {
     state: NotificationState,
     dbus: NotificationDbus,
     notification_ipc: Option<NotificationIpc>,
@@ -237,7 +241,7 @@ struct ToastRuntime {
 }
 
 pub(crate) fn run() -> Result<(), String> {
-    ToastRuntime::new()?.run()
+    NotificationRuntime::new()?.run()
 }
 
 /// Storage is feature-local: an unusable state path degrades to in-memory history and never
@@ -256,7 +260,7 @@ fn open_store() -> Option<StoreRoot> {
     }
 }
 
-impl ToastRuntime {
+impl NotificationRuntime {
     fn new() -> Result<Self, String> {
         Ok(Self {
             state: NotificationState::default(),
@@ -2167,8 +2171,8 @@ fn close_reason_code(reason: CloseReason) -> u32 {
     }
 }
 
-unsafe fn app(data: *mut c_void) -> Option<&'static mut ToastRuntime> {
-    unsafe { data.cast::<ToastRuntime>().as_mut() }
+unsafe fn app(data: *mut c_void) -> Option<&'static mut NotificationRuntime> {
+    unsafe { data.cast::<NotificationRuntime>().as_mut() }
 }
 unsafe extern "C" fn registry_global(
     data: *mut c_void,
@@ -2626,7 +2630,7 @@ mod tests {
     use super::*;
 
     /// The center's records as a frame would build them, without a renderer to measure with.
-    fn center_records(runtime: &ToastRuntime) -> Vec<CardRecord<'_>> {
+    fn center_records(runtime: &NotificationRuntime) -> Vec<CardRecord<'_>> {
         let ages = card_ages(&runtime.state, wall_clock_seconds());
         // Leaking the ages keeps the borrow simple in a test helper; the process is about to end.
         card_records(&runtime.state, Box::leak(ages.into_boxed_slice()), &[], &[])
@@ -2637,8 +2641,8 @@ mod tests {
     /// Fixtures pin the wall clock so an assertion never depends on when the suite ran.
     const TEST_WALL_CLOCK: u64 = 1_700_000_000;
 
-    fn runtime_with_notification() -> ToastRuntime {
-        let mut runtime = ToastRuntime::new().expect("test runtime should initialize");
+    fn runtime_with_notification() -> NotificationRuntime {
+        let mut runtime = NotificationRuntime::new().expect("test runtime should initialize");
         runtime.synthetic_proxies = true;
         runtime.toast.surface = std::ptr::NonNull::<wl_surface>::dangling().as_ptr();
         runtime.toast.layer = std::ptr::NonNull::<zwlr_layer_surface_v1>::dangling().as_ptr();
@@ -2668,7 +2672,7 @@ mod tests {
         runtime
     }
 
-    fn assert_presentation_torn_down(runtime: &ToastRuntime) {
+    fn assert_presentation_torn_down(runtime: &NotificationRuntime) {
         assert!(runtime.toast.surface.is_null());
         assert!(runtime.toast.layer.is_null());
         assert!(runtime.toast.frame.is_null());
@@ -2676,7 +2680,7 @@ mod tests {
         assert!(!runtime.toast.configured);
     }
 
-    fn arm_center_surface(runtime: &mut ToastRuntime) {
+    fn arm_center_surface(runtime: &mut NotificationRuntime) {
         runtime.state.open_center();
         runtime.center.surface = std::ptr::NonNull::<wl_surface>::dangling().as_ptr();
         runtime.center.layer = (&raw mut CENTER_LAYER_PLACEHOLDER).cast::<zwlr_layer_surface_v1>();
@@ -2686,20 +2690,20 @@ mod tests {
     /// A distinct address, so the center layer proxy never aliases the toast placeholder.
     static mut CENTER_LAYER_PLACEHOLDER: u8 = 0;
 
-    fn assert_center_torn_down(runtime: &ToastRuntime) {
+    fn assert_center_torn_down(runtime: &NotificationRuntime) {
         assert!(runtime.center.surface.is_null());
         assert!(runtime.center.layer.is_null());
         assert!(runtime.center.renderer.is_none());
         assert!(!runtime.center.configured);
     }
 
-    fn assert_toast_presentation_intact(runtime: &ToastRuntime) {
+    fn assert_toast_presentation_intact(runtime: &NotificationRuntime) {
         assert!(!runtime.toast.surface.is_null());
         assert!(!runtime.toast.layer.is_null());
         assert!(runtime.toast.configured);
     }
 
-    fn assert_notification_runtime_remains_alive(runtime: &mut ToastRuntime) {
+    fn assert_notification_runtime_remains_alive(runtime: &mut NotificationRuntime) {
         assert_eq!(runtime.state.records().len(), 1);
         let plan = runtime
             .dbus
@@ -2827,7 +2831,7 @@ mod tests {
         // fields are null, so the lifecycle path performs no Wayland request or destruction.
         unsafe {
             registry_remove(
-                (&mut runtime as *mut ToastRuntime).cast(),
+                (&mut runtime as *mut NotificationRuntime).cast(),
                 ptr::null_mut(),
                 1,
             );
@@ -2848,7 +2852,10 @@ mod tests {
         // SAFETY: The callback receives a valid, exclusively borrowed test runtime with no
         // live Wayland proxies, exercising the terminal layer-surface transition only.
         unsafe {
-            layer_closed((&mut runtime as *mut ToastRuntime).cast(), ptr::null_mut());
+            layer_closed(
+                (&mut runtime as *mut NotificationRuntime).cast(),
+                ptr::null_mut(),
+            );
         }
 
         assert!(runtime.presentation_disabled);
@@ -2867,7 +2874,7 @@ mod tests {
         // live Wayland proxies, exercising layer-shell global removal only.
         unsafe {
             registry_remove(
-                (&mut runtime as *mut ToastRuntime).cast(),
+                (&mut runtime as *mut NotificationRuntime).cast(),
                 ptr::null_mut(),
                 8,
             );
@@ -2893,7 +2900,7 @@ mod tests {
         assert_notification_runtime_remains_alive(&mut runtime);
     }
 
-    fn receive(runtime: &mut ToastRuntime, summary: &str) -> LifecycleToken {
+    fn receive(runtime: &mut NotificationRuntime, summary: &str) -> LifecycleToken {
         runtime
             .state
             .receive(
@@ -3306,7 +3313,10 @@ mod tests {
         // SAFETY: The callback receives a valid, exclusively borrowed test runtime whose
         // synthetic proxies are never destroyed or dereferenced.
         unsafe {
-            layer_closed((&mut runtime as *mut ToastRuntime).cast(), center_layer);
+            layer_closed(
+                (&mut runtime as *mut NotificationRuntime).cast(),
+                center_layer,
+            );
         }
 
         assert!(!runtime.state.center_open());
@@ -3328,7 +3338,7 @@ mod tests {
         // fields are synthetic, so the lifecycle path performs no Wayland request.
         unsafe {
             registry_remove(
-                (&mut runtime as *mut ToastRuntime).cast(),
+                (&mut runtime as *mut NotificationRuntime).cast(),
                 ptr::null_mut(),
                 1,
             );
