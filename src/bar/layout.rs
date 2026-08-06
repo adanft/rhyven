@@ -32,10 +32,16 @@ const CLOCK_SIZE: f32 = 13.0;
 const CLOCK_WIDTH: f32 = 56.0;
 const BASELINE: f32 = 21.0;
 
+/// How much an empty workspace's fill dims relative to an occupied one — the two share a hue and
+/// are told apart only by this.
+const PILL_EMPTY_ALPHA: f32 = 0.55;
+
 const BACKGROUND: Color = PALETTE.background;
 const PILL_FOCUSED: Color = PALETTE.primary;
-const PILL_OCCUPIED: Color = PALETTE.border_strong;
-const PILL_EMPTY: Color = PALETTE.border;
+const PILL_OCCUPIED: Color = PALETTE.info;
+/// An unoccupied workspace shares [`PILL_OCCUPIED`]'s hue, dimmed — not a color of its own, so it
+/// can never drift from what "occupied" already means everywhere else this role is used.
+const PILL_EMPTY: Color = PILL_OCCUPIED.multiplied_alpha(PILL_EMPTY_ALPHA);
 const PILL_URGENT: Color = PALETTE.danger;
 /// Hovering a pill always wins visually, its own state notwithstanding — see [`BarLayout::scene`].
 /// Deliberately its own color, not [`PALETTE::surface_hover`] like every other hoverable control
@@ -449,7 +455,7 @@ mod tests {
     }
 
     #[test]
-    fn each_workspace_state_gets_its_own_distinct_pill_color() {
+    fn active_is_its_own_hue_and_empty_dims_occupieds() {
         let layout = BarLayout::new(1920.0);
         let list = vec![
             Workspace {
@@ -484,11 +490,12 @@ mod tests {
         assert_eq!(scene.shapes[1].fill, PILL_FOCUSED);
         assert_eq!(scene.shapes[2].fill, PILL_OCCUPIED);
         assert_eq!(scene.shapes[3].fill, PILL_EMPTY);
-        // No two of the three share a color — occupied and empty are no longer the same hue at
-        // two alphas, each state has to be told apart at a glance on its own.
+        // Active reads as its own hue entirely; empty shares occupied's hue, dimmed.
         assert_ne!(scene.shapes[1].fill, scene.shapes[2].fill);
-        assert_ne!(scene.shapes[2].fill, scene.shapes[3].fill);
-        assert_ne!(scene.shapes[1].fill, scene.shapes[3].fill);
+        assert_ne!(scene.shapes[2].fill.alpha, scene.shapes[3].fill.alpha);
+        assert_eq!(scene.shapes[2].fill.red, scene.shapes[3].fill.red);
+        assert_eq!(scene.shapes[2].fill.green, scene.shapes[3].fill.green);
+        assert_eq!(scene.shapes[2].fill.blue, scene.shapes[3].fill.blue);
     }
 
     #[test]

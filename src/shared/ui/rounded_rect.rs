@@ -67,6 +67,13 @@ impl Color {
         Self { alpha, ..self }
     }
 
+    /// The same color dimmed by a factor of its own current alpha, rather than replaced by one.
+    /// Correct even for a role that is not fully opaque to begin with — `with_alpha` would
+    /// silently overwrite that instead of scaling it.
+    pub const fn multiplied_alpha(self, factor: f32) -> Self {
+        self.with_alpha(self.alpha * factor)
+    }
+
     fn sanitized(self) -> Self {
         Self::rgba(
             unit_component(self.red),
