@@ -234,6 +234,20 @@ pub(crate) enum CardIntent {
     },
 }
 
+/// Which zone of a card the pointer sits over, for hover feedback.
+///
+/// Distinct from [`CardIntent`]: hover only needs to know which zone, never an action's key or
+/// whether a link actually resolves under the body. `Copy` and cheap to compare on every motion
+/// event, unlike `CardIntent` which clones a key on press.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum CardZone {
+    Dismiss,
+    /// Addresses the record's own action list, the same index [`CardAction::index`] carries.
+    Action(usize),
+    Body,
+    WholeCard,
+}
+
 /// Where everything on a card sits.
 ///
 /// **Nothing here is painted.** The card draws one surface, one strip and its controls; these
@@ -417,46 +431,75 @@ impl Card {
         &self.actions[..self.action_count]
     }
 
-    /// Resolves a press inside this card. Anywhere without a control is inert.
-    pub(crate) fn hit(&self, x: f32, y: f32, record: &CardRecord<'_>) -> Option<CardIntent> {
+    /// The zone under a point, or none where the card is inert. Shared by [`Self::hit`], which
+    /// maps a zone to what pressing it means, and by hover resolution, which only needs the zone
+    /// itself — so the priority order (dismiss, then actions, then body, then the whole card)
+    /// exists in exactly one place instead of two that could drift apart.
+    pub(crate) fn locate(&self, x: f32, y: f32, record: &CardRecord<'_>) -> Option<CardZone> {
         if self.dismiss.contains(x, y) {
-            return Some(CardIntent::Dismiss);
+            return Some(CardZone::Dismiss);
         }
         for action in self.actions() {
             if action.bounds.contains(x, y) {
-                return Some(CardIntent::InvokeAction {
-                    key: record.actions[action.index].key.clone(),
-                });
+                return Some(CardZone::Action(action.index));
             }
         }
         if self.layout.body_row.contains(x, y) && !record.links.is_empty() {
-            return Some(CardIntent::PressBody {
-                offset: x - self.layout.body_row.x,
-            });
+            return Some(CardZone::Body);
         }
         // Pressing the card itself invokes the default action, which is how the specification
         // says a notification is activated. Without one, the card stays inert.
         (self.layout.bounds.contains(x, y) && record.actionable && record.has_default_action())
-            .then(|| CardIntent::InvokeAction {
+            .then_some(CardZone::WholeCard)
+    }
+
+    /// Resolves a press inside this card. Anywhere without a control is inert.
+    pub(crate) fn hit(&self, x: f32, y: f32, record: &CardRecord<'_>) -> Option<CardIntent> {
+        match self.locate(x, y, record)? {
+            CardZone::Dismiss => Some(CardIntent::Dismiss),
+            CardZone::Action(index) => Some(CardIntent::InvokeAction {
+                key: record.actions[index].key.clone(),
+            }),
+            CardZone::Body => Some(CardIntent::PressBody {
+                offset: x - self.layout.body_row.x,
+            }),
+            CardZone::WholeCard => Some(CardIntent::InvokeAction {
                 key: DEFAULT_ACTION.to_owned(),
-            })
+            }),
+        }
     }
 
     /// Appends this card's primitives, already scaled to physical pixels.
+    ///
+    /// `hover` names at most one zone, [`Self::locate`]'s own result at the current pointer
+    /// position — never a separate guess. The hovered zone's fill swaps to
+    /// [`Palette::surface_hover`], it is never layered as a second shape on top of the existing
+    /// one, which would double-composite alpha against premultiplied output.
     pub(crate) fn compose<'a>(
         &self,
         record: &CardRecord<'a>,
+        hover: Option<CardZone>,
         factor: f32,
         shapes: &mut Vec<RoundedRect>,
         text: &mut Vec<Text<'a>>,
     ) {
-        shapes.push(self.surface.scaled(factor));
+        // The whole-card zone is exactly the card's own bounds, so hovering it swaps the card's
+        // own fill rather than adding a shape that would exactly overlap this one.
+        let mut surface = self.surface;
+        if hover == Some(CardZone::WholeCard) {
+            surface.fill = PALETTE.surface_hover;
+        }
+        shapes.push(surface.scaled(factor));
         shapes.push(self.accent.scaled(factor));
         shapes.push(
             RoundedRect::new(
                 self.dismiss,
                 CornerRadii::all(self.dismiss.width * 0.5),
-                CONTROL_BACKGROUND,
+                if hover == Some(CardZone::Dismiss) {
+                    PALETTE.surface_hover
+                } else {
+                    CONTROL_BACKGROUND
+                },
             )
             .scaled(factor),
         );
@@ -552,7 +595,11 @@ impl Card {
                 RoundedRect::new(
                     action.bounds,
                     CornerRadii::all(action.bounds.height * 0.5),
-                    ACTION_BACKGROUND,
+                    if hover == Some(CardZone::Action(action.index)) {
+                        PALETTE.surface_hover
+                    } else {
+                        ACTION_BACKGROUND
+                    },
                 )
                 .scaled(factor),
             );
@@ -752,7 +799,7 @@ mod tests {
         let mut shapes = Vec::new();
         let mut text = Vec::new();
 
-        card.compose(&subject, 1.0, &mut shapes, &mut text);
+        card.compose(&subject, None, 1.0, &mut shapes, &mut text);
 
         let lines = |content: &str| {
             text.iter()
@@ -852,7 +899,7 @@ mod tests {
             subject.app_name_width = width;
             let card = Card::new(16.0, 92.0, &subject);
             let mut text = Vec::new();
-            card.compose(&subject, 1.0, &mut Vec::new(), &mut text);
+            card.compose(&subject, None, 1.0, &mut Vec::new(), &mut text);
             let at = |content: &str| {
                 text.iter()
                     .find(|item| item.content == content)
@@ -913,7 +960,7 @@ mod tests {
         let subject = record(&[], &[]);
         let card = Card::new(16.0, 92.0, &subject);
         let mut text = Vec::new();
-        card.compose(&subject, 1.0, &mut Vec::new(), &mut text);
+        card.compose(&subject, None, 1.0, &mut Vec::new(), &mut text);
         let row_centre = card.layout.bounds.y + HEADER_TOP + HEADER_HEIGHT * 0.5;
 
         // The close control fills the row, so the row is exactly as tall as it is.
@@ -965,7 +1012,7 @@ mod tests {
         let subject = record(&actions, &[]);
         let card = Card::new(16.0, 92.0, &subject);
         let mut text = Vec::new();
-        card.compose(&subject, 1.0, &mut Vec::new(), &mut text);
+        card.compose(&subject, None, 1.0, &mut Vec::new(), &mut text);
         let right = |content: &str| {
             text.iter()
                 .find(|item| item.content == content)
@@ -995,7 +1042,7 @@ mod tests {
         subject.body_lines = 9;
         let card = Card::new(16.0, 92.0, &subject);
         let mut text = Vec::new();
-        card.compose(&subject, 1.0, &mut Vec::new(), &mut text);
+        card.compose(&subject, None, 1.0, &mut Vec::new(), &mut text);
 
         for item in &text {
             let constraint = item.constraint.expect("every run is constrained");
@@ -1245,7 +1292,7 @@ mod tests {
         let mut shapes = Vec::new();
         let mut text = Vec::new();
 
-        card.compose(&subject, 1.0, &mut shapes, &mut text);
+        card.compose(&subject, None, 1.0, &mut shapes, &mut text);
 
         // Surface, accent and dismiss, plus one button.
         assert_eq!(shapes.len(), 4);
@@ -1282,8 +1329,8 @@ mod tests {
         let mut plain = (Vec::new(), Vec::new());
         let mut scaled = (Vec::new(), Vec::new());
 
-        card.compose(&subject, 1.0, &mut plain.0, &mut plain.1);
-        card.compose(&subject, 2.0, &mut scaled.0, &mut scaled.1);
+        card.compose(&subject, None, 1.0, &mut plain.0, &mut plain.1);
+        card.compose(&subject, None, 2.0, &mut scaled.0, &mut scaled.1);
 
         assert_eq!(scaled.0[0].bounds.width, plain.0[0].bounds.width * 2.0);
         assert_eq!(scaled.1[0].baseline.1, plain.1[0].baseline.1 * 2.0);
@@ -1388,5 +1435,117 @@ mod tests {
             )
             .is_none()
         );
+    }
+
+    #[test]
+    fn locate_agrees_with_hit_on_every_zone() {
+        let actions = [action(DEFAULT_ACTION), action("archive")];
+        let links = [BodyLink {
+            range: 0..4,
+            target: "https://example.com".into(),
+        }];
+        let subject = record(&actions, &links);
+        let card = Card::new(16.0, 92.0, &subject);
+
+        assert_eq!(
+            card.locate(card.dismiss.x + 1.0, card.dismiss.y + 1.0, &subject),
+            Some(CardZone::Dismiss)
+        );
+        let button = card.actions()[0].bounds;
+        assert_eq!(
+            card.locate(button.x + 1.0, button.y + 1.0, &subject),
+            Some(CardZone::Action(card.actions()[0].index))
+        );
+        assert_eq!(
+            card.locate(
+                card.layout.body_row.x + 7.0,
+                card.layout.body_row.y + 1.0,
+                &subject
+            ),
+            Some(CardZone::Body)
+        );
+        assert_eq!(
+            card.locate(
+                card.layout.bounds.x + 1.0,
+                card.layout.bounds.y + 1.0,
+                &subject
+            ),
+            Some(CardZone::WholeCard)
+        );
+        assert_eq!(
+            card.locate(card.layout.bounds.x - 1.0, card.layout.bounds.y, &subject),
+            None
+        );
+    }
+
+    #[test]
+    fn a_card_without_a_default_action_has_no_whole_card_zone() {
+        // The same guard hit() already enforces: hovering a card that cannot act must not show a
+        // hand cursor or a tint for nothing to click.
+        let actions = [action("archive")];
+        let subject = record(&actions, &[]);
+        let card = Card::new(16.0, 92.0, &subject);
+
+        assert_eq!(
+            card.locate(
+                card.layout.bounds.x + 4.0,
+                card.layout.bounds.y + 4.0,
+                &subject
+            ),
+            None
+        );
+    }
+
+    #[test]
+    fn hovering_a_zone_swaps_its_fill_instead_of_layering_a_shape() {
+        let actions = [action("open")];
+        let subject = record(&actions, &[]);
+        let card = Card::new(16.0, 92.0, &subject);
+        let mut unhovered = Vec::new();
+        let mut hovered_dismiss = Vec::new();
+        let mut hovered_action = Vec::new();
+        let mut hovered_card = Vec::new();
+
+        card.compose(&subject, None, 1.0, &mut unhovered, &mut Vec::new());
+        card.compose(
+            &subject,
+            Some(CardZone::Dismiss),
+            1.0,
+            &mut hovered_dismiss,
+            &mut Vec::new(),
+        );
+        card.compose(
+            &subject,
+            Some(CardZone::Action(card.actions()[0].index)),
+            1.0,
+            &mut hovered_action,
+            &mut Vec::new(),
+        );
+        card.compose(
+            &subject,
+            Some(CardZone::WholeCard),
+            1.0,
+            &mut hovered_card,
+            &mut Vec::new(),
+        );
+
+        // Surface, accent, dismiss, one action: hovering never adds or removes a shape.
+        assert_eq!(unhovered.len(), 4);
+        assert_eq!(hovered_dismiss.len(), 4);
+        assert_eq!(hovered_action.len(), 4);
+        assert_eq!(hovered_card.len(), 4);
+
+        // Each hover swaps exactly the fill of its own zone, nothing else.
+        assert_eq!(unhovered[2].fill, CONTROL_BACKGROUND);
+        assert_eq!(hovered_dismiss[2].fill, PALETTE.surface_hover);
+        assert_eq!(hovered_dismiss[0].fill, unhovered[0].fill);
+
+        assert_eq!(unhovered[3].fill, ACTION_BACKGROUND);
+        assert_eq!(hovered_action[3].fill, PALETTE.surface_hover);
+        assert_eq!(hovered_action[0].fill, unhovered[0].fill);
+
+        assert_eq!(unhovered[0].fill, CARD_BACKGROUND);
+        assert_eq!(hovered_card[0].fill, PALETTE.surface_hover);
+        assert_eq!(hovered_card[2].fill, unhovered[2].fill);
     }
 }

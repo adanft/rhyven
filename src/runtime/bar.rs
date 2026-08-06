@@ -3,7 +3,7 @@
 //! The bars share the runtime's poll cycle, renderer, and layer shell. This module owns which
 //! outputs have a bar and what the clock currently reads; the runtime owns the Wayland calls.
 
-use crate::bar::layout::BAR_HEIGHT;
+use crate::bar::layout::{BAR_HEIGHT, BarZone};
 use crate::bar::model::Workspace;
 use crate::platform::hyprland_ipc::{parse_active_workspaces, parse_workspaces};
 use crate::platform::local_time::{local_time, seconds_to_next_minute};
@@ -25,12 +25,15 @@ pub(crate) struct Bar {
     pub surface: LayerSurface,
 }
 
-/// Every bar, plus the single clock they all display.
+/// Every bar, the clock they all display, and which control the pointer sits over.
+///
+/// Hover names at most one bar's output, since only one output has the pointer at a time.
 #[derive(Default)]
 pub(crate) struct Bars {
     bars: Vec<Bar>,
     clock: String,
     workspaces: Vec<Workspace>,
+    hover: Option<(u32, BarZone)>,
 }
 
 impl Bars {
@@ -81,6 +84,12 @@ impl Bars {
             .bars
             .iter()
             .position(|bar| bar.output_global == output_global)?;
+        if self
+            .hover
+            .is_some_and(|(hovered, _)| hovered == output_global)
+        {
+            self.hover = None;
+        }
         Some(self.bars.remove(index).surface)
     }
 
@@ -152,6 +161,23 @@ impl Bars {
         for bar in &mut self.bars {
             bar.surface.pacing.mark_dirty();
         }
+    }
+
+    /// Updates which control is hovered. Returns whether it changed, so a motion event that
+    /// lands on the same control costs nothing.
+    pub(crate) fn set_hover(&mut self, hover: Option<(u32, BarZone)>) -> bool {
+        if hover == self.hover {
+            return false;
+        }
+        self.hover = hover;
+        true
+    }
+
+    /// The hovered zone of one bar's own output, or none — what that bar's own render pass asks
+    /// for, having no reason to know about any other output's hover.
+    pub(crate) fn hover_for(&self, output_global: u32) -> Option<BarZone> {
+        self.hover
+            .and_then(|(hovered, zone)| (hovered == output_global).then_some(zone))
     }
 }
 
@@ -255,6 +281,37 @@ mod tests {
         assert!(!bars.adopt_workspaces(WORKSPACES, MONITORS));
         assert!(bars.clear_workspaces());
         assert!(!bars.clear_workspaces());
+    }
+
+    #[test]
+    fn hover_reports_change_and_answers_only_for_its_own_output() {
+        let mut bars = Bars::default();
+
+        assert!(bars.set_hover(Some((7, BarZone::Indicator))));
+        assert_eq!(bars.hover_for(7), Some(BarZone::Indicator));
+        // A different output was never told anything, whoever hovers elsewhere.
+        assert_eq!(bars.hover_for(9), None);
+
+        // Landing on the same control again costs nothing.
+        assert!(!bars.set_hover(Some((7, BarZone::Indicator))));
+        assert!(bars.set_hover(Some((7, BarZone::WorkspacePill(0)))));
+        assert!(bars.set_hover(None));
+        assert_eq!(bars.hover_for(7), None);
+    }
+
+    #[test]
+    fn removing_a_hovered_outputs_bar_clears_its_hover() {
+        let mut bars = Bars::default();
+        bars.push(Bar {
+            output_global: 7,
+            surface: LayerSurface::default(),
+        });
+        bars.set_hover(Some((7, BarZone::Indicator)));
+
+        bars.take_output(7);
+
+        // A later bar reusing this output global must not inherit stale hover from before.
+        assert_eq!(bars.hover_for(7), None);
     }
 
     #[test]

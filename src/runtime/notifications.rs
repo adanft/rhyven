@@ -3,11 +3,12 @@
 use crate::bar::layout::{BarIntent, BarLayout};
 use crate::bar::model::IndicatorState;
 use crate::notification::card::{
-    BODY_LINES, BODY_SIZE, CARD_WIDTH, CardIntent, CardRecord, HEADER_SIZE, HEADER_TEXT,
+    BODY_LINES, BODY_SIZE, CARD_WIDTH, CardIntent, CardRecord, CardZone, HEADER_SIZE, HEADER_TEXT,
     TEXT_MUTED, UNDERLINE_HEIGHT, UNDERLINE_OFFSET, body_width,
 };
 use crate::notification::center::{
-    CenterIntent, CenterLayout, PANEL_HEIGHT as CENTER_HEIGHT, PANEL_WIDTH as CENTER_WIDTH,
+    CenterIntent, CenterLayout, CenterZone, PANEL_HEIGHT as CENTER_HEIGHT,
+    PANEL_WIDTH as CENTER_WIDTH,
 };
 use crate::notification::dbus::{DbusRequest, NotificationDbus};
 use crate::notification::markup::BodyLink;
@@ -210,10 +211,24 @@ struct NotificationRuntime {
     focus_grab_manager: *mut hyprland_focus_grab_manager_v1,
     focus_grab: *mut hyprland_focus_grab_v1,
     focus_grab_listener: FocusGrabListener,
+    /// Present only on compositors that implement it. Without it every clickable keeps the
+    /// default arrow cursor, which is usable but not the intended affordance.
+    cursor_shape_manager: *mut wp_cursor_shape_manager_v1,
+    cursor_shape_manager_global: Option<u32>,
+    cursor_shape_device: *mut wp_cursor_shape_device_v1,
     outputs: Vec<NamedOutput>,
     toast: LayerSurface,
     center: LayerSurface,
     center_scroll: usize,
+    /// The body line count each visible card measured on its last paint. Hover resolution tests
+    /// pointer motion against these rather than re-shaping text on every motion event, which
+    /// would Pango-shape up to [`crate::notification::state`]'s whole history hundreds of times
+    /// a second. Empty until the first render; hover resolution no-ops against an empty cache
+    /// rather than hit-testing stale geometry.
+    toast_body_lines: Vec<u16>,
+    center_body_lines: Vec<u16>,
+    toast_hover: Option<(usize, CardZone)>,
+    center_hover: Option<CenterZone>,
     seat: *mut wl_seat,
     seat_global: Option<u32>,
     pointer: *mut wl_pointer,
@@ -221,6 +236,11 @@ struct NotificationRuntime {
     /// under the pointer may resolve a press.
     pointer_focus: PointerFocus,
     pointer_position: (f32, f32),
+    /// The most recent `pointer_enter` serial. Never refreshed from a button or axis event: the
+    /// cursor-shape protocol requires the latest *enter* serial specifically, and reusing it for
+    /// every `set_shape` call triggered by later motion is exactly what it authorizes. Discarded
+    /// on pointer capability loss, alongside the device it would otherwise be used with.
+    pointer_serial: u32,
     pending_axis: i32,
     keyboard: *mut wl_keyboard,
     keyboard_on_center: bool,
@@ -291,15 +311,23 @@ impl NotificationRuntime {
             focus_grab_listener: FocusGrabListener {
                 cleared: focus_grab_cleared,
             },
+            cursor_shape_manager: ptr::null_mut(),
+            cursor_shape_manager_global: None,
+            cursor_shape_device: ptr::null_mut(),
             outputs: Vec::new(),
             toast: LayerSurface::default(),
             center: LayerSurface::default(),
             center_scroll: 0,
+            toast_body_lines: Vec::new(),
+            center_body_lines: Vec::new(),
+            toast_hover: None,
+            center_hover: None,
             seat: ptr::null_mut(),
             seat_global: None,
             pointer: ptr::null_mut(),
             pointer_focus: PointerFocus::None,
             pointer_position: (0.0, 0.0),
+            pointer_serial: 0,
             pending_axis: 0,
             keyboard: ptr::null_mut(),
             keyboard_on_center: false,
@@ -1008,6 +1036,100 @@ impl NotificationRuntime {
             .unwrap_or_default()
     }
 
+    /// Resolves hover for whichever surface the pointer is over. Called from `pointer_frame`,
+    /// the same coalescing point this file already uses for scroll — never from raw motion.
+    fn resolve_hover(&mut self) {
+        let (x, y) = self.pointer_position;
+        match self.pointer_focus {
+            PointerFocus::Toast => self.resolve_toast_hover(x, y),
+            PointerFocus::Center => self.resolve_center_hover(x, y),
+            PointerFocus::Bar(surface) => self.resolve_bar_hover(surface, x, y),
+            PointerFocus::None => {}
+        }
+    }
+
+    /// Tests hover against `toast_body_lines`, the metrics of the last thing actually painted,
+    /// rather than re-shaping every visible body's text on a motion event.
+    fn resolve_toast_hover(&mut self, x: f32, y: f32) {
+        if self.toast.renderer.is_none() {
+            return;
+        }
+        let ages = toast_ages(&self.state, wall_clock_seconds());
+        let records = toast_records(&self.state, &ages, &[], &self.toast_body_lines);
+        let hover = ToastStack::new().hover(x, y, &records);
+        drop(records);
+        if self.toast_hover == hover {
+            return;
+        }
+        self.toast_hover = hover;
+        self.apply_cursor_shape(cursor_shape_for_hover(hover.is_some()));
+        self.toast.pacing.mark_dirty();
+        self.try_render();
+    }
+
+    /// Tests hover against `center_body_lines`, for the same reason [`Self::resolve_toast_hover`]
+    /// tests against `toast_body_lines`.
+    fn resolve_center_hover(&mut self, x: f32, y: f32) {
+        if self.center.renderer.is_none() {
+            return;
+        }
+        let ages = card_ages(&self.state, wall_clock_seconds());
+        let records = card_records(&self.state, &ages, &[], &self.center_body_lines);
+        let hover = CenterLayout::new().hover(x, y, &records, self.center_scroll);
+        drop(records);
+        if self.center_hover == hover {
+            return;
+        }
+        self.center_hover = hover;
+        self.apply_cursor_shape(cursor_shape_for_hover(hover.is_some()));
+        self.center.pacing.mark_dirty();
+        self.try_render();
+    }
+
+    /// The bar carries no text-shaping cost, so unlike the toast and center it hit-tests fresh
+    /// on every call rather than needing a cache.
+    fn resolve_bar_hover(&mut self, surface: *mut wl_surface, x: f32, y: f32) {
+        let Some(bar) = self
+            .bars
+            .find_surface(surface)
+            .and_then(|index| self.bars.bars().get(index))
+        else {
+            return;
+        };
+        let output_global = bar.output_global;
+        let layout = BarLayout::new(bar.surface.width as f32);
+        let workspaces = self.bars.workspaces_for(&self.output_name(output_global));
+        let hover = layout.hover(x, y, &workspaces);
+        if !self.bars.set_hover(hover.map(|zone| (output_global, zone))) {
+            return;
+        }
+        self.apply_cursor_shape(cursor_shape_for_hover(hover.is_some()));
+        self.bars.mark_all_dirty();
+        self.try_render();
+    }
+
+    /// Clears every surface's hover state and resets the cursor. Nothing is under the pointer
+    /// anywhere once it has left every surface this runtime owns.
+    fn clear_hover(&mut self) {
+        let toast_changed = self.toast_hover.take().is_some();
+        let center_changed = self.center_hover.take().is_some();
+        let bar_changed = self.bars.set_hover(None);
+        if !toast_changed && !center_changed && !bar_changed {
+            return;
+        }
+        if toast_changed {
+            self.toast.pacing.mark_dirty();
+        }
+        if center_changed {
+            self.center.pacing.mark_dirty();
+        }
+        if bar_changed {
+            self.bars.mark_all_dirty();
+        }
+        self.apply_cursor_shape(WP_CURSOR_SHAPE_DEVICE_V1_SHAPE_DEFAULT);
+        self.try_render();
+    }
+
     /// Resolves a press on a toast card. Its dismiss control ends a presentation rather than
     /// deleting a record, which is the one place the two hosts differ in effect.
     fn press_toast(&mut self, x: f32, y: f32) {
@@ -1313,12 +1435,14 @@ impl NotificationRuntime {
             };
         let factor = bar.surface.scale.factor();
         let layout = BarLayout::new(bar.surface.width as f32);
-        let output_name = self.output_name(self.bars.bars()[index].output_global);
+        let output_global = self.bars.bars()[index].output_global;
+        let output_name = self.output_name(output_global);
         // The clock is cloned for this frame so the scene's borrow does not outlive the
         // mutable renderer borrow taken immediately after it.
         let clock = self.bars.clock().to_owned();
         let workspaces = self.bars.workspaces_for(&output_name);
-        let composed = layout.scene(&workspaces, &clock, indicator, factor);
+        let hover = self.bars.hover_for(output_global);
+        let composed = layout.scene(&workspaces, &clock, indicator, hover, factor);
         let scene = RenderScene {
             shapes: &composed.shapes,
             text: &composed.text,
@@ -1479,10 +1603,13 @@ impl NotificationRuntime {
         let bodies = toast_bodies(&self.state);
         let widths = app_name_widths(self.toast.renderer.as_mut(), &names);
         let lines = body_line_counts(self.toast.renderer.as_mut(), &bodies);
+        // Hover resolution tests against exactly what this paint measured, so it never needs to
+        // re-shape text on a motion event.
+        self.toast_body_lines = lines.clone();
         let records = toast_records(&self.state, &ages, &widths, &lines);
         let stack = ToastStack::new();
         let factor = self.toast.scale.factor();
-        let composed = stack.scene(&records, factor);
+        let composed = stack.scene(&records, self.toast_hover, factor);
         let mut shapes = composed.shapes;
         // Underlines are the only part of a card that needs measurement, so both hosts add
         // them after composing rather than inside the pure layout.
@@ -1552,11 +1679,15 @@ impl NotificationRuntime {
         let bodies = card_bodies(&self.state);
         let widths = app_name_widths(self.center.renderer.as_mut(), &names);
         let lines = body_line_counts(self.center.renderer.as_mut(), &bodies);
+        // Hover resolution tests against exactly what this paint measured, so it never needs to
+        // re-shape text on a motion event.
+        self.center_body_lines = lines.clone();
         let records = card_records(&self.state, &ages, &widths, &lines);
         let composed = CenterLayout::new().scene(
             &records,
             self.state.dnd_enabled(),
             self.center_scroll,
+            self.center_hover,
             self.center.scale.factor(),
         );
         let mut shapes = composed.shapes;
@@ -1729,6 +1860,14 @@ impl NotificationRuntime {
     fn release_pointer(&mut self) {
         self.pointer_focus = PointerFocus::None;
         self.pending_axis = 0;
+        // An enter serial from a focus session whose pointer capability is gone must never be
+        // reused for a later re-enter, and the device itself becomes protocol-inert the moment
+        // the capability is lost.
+        self.pointer_serial = 0;
+        self.toast_hover = None;
+        self.center_hover = None;
+        self.bars.set_hover(None);
+        self.destroy_cursor_shape_device();
         let pointer = std::mem::replace(&mut self.pointer, ptr::null_mut());
         if self.uses_synthetic_proxies() {
             return;
@@ -1756,6 +1895,60 @@ impl NotificationRuntime {
         }
         // SAFETY: the runtime owns this seat proxy.
         unsafe { proxy_destroy(seat.cast()) };
+    }
+
+    /// Lazily creates the cursor-shape device once both the manager global and a live pointer
+    /// exist. A no-op in tests, which hold a null pointer and never reach real Wayland calls.
+    fn sync_cursor_shape_device(&mut self) {
+        if self.uses_synthetic_proxies()
+            || self.cursor_shape_manager.is_null()
+            || self.pointer.is_null()
+            || !self.cursor_shape_device.is_null()
+        {
+            return;
+        }
+        // SAFETY: the manager and the pointer are live proxies owned by this runtime.
+        let device =
+            unsafe { cursor_shape_manager_get_pointer(self.cursor_shape_manager, self.pointer) };
+        if !device.is_null() {
+            self.cursor_shape_device = device;
+        }
+    }
+
+    fn destroy_cursor_shape_device(&mut self) {
+        let device = std::mem::replace(&mut self.cursor_shape_device, ptr::null_mut());
+        if device.is_null() || self.uses_synthetic_proxies() {
+            return;
+        }
+        // SAFETY: the runtime owns this device proxy. The wire request tells the compositor the
+        // device is gone; freeing the local proxy is a separate step the marshal does not do.
+        unsafe {
+            cursor_shape_device_destroy(device);
+            proxy_destroy(device.cast());
+        }
+    }
+
+    /// Sets the pointer's cursor shape using the serial [`pointer_enter`] captured. A no-op
+    /// without a device to carry the request, including every synthetic-proxy test.
+    fn apply_cursor_shape(&self, shape: u32) {
+        if self.cursor_shape_device.is_null() || self.uses_synthetic_proxies() {
+            return;
+        }
+        // SAFETY: the device is a live proxy owned by this runtime.
+        unsafe {
+            cursor_shape_device_set_shape(self.cursor_shape_device, self.pointer_serial, shape)
+        };
+    }
+}
+
+/// Every zone a card, center, or bar layout returns is, by construction, one its own `locate`/
+/// `hover` only reports when it is genuinely clickable — so hovering anything at all warrants
+/// the same one cursor shape, and only bare space warrants the arrow.
+fn cursor_shape_for_hover(hovering: bool) -> u32 {
+    if hovering {
+        WP_CURSOR_SHAPE_DEVICE_V1_SHAPE_POINTER
+    } else {
+        WP_CURSOR_SHAPE_DEVICE_V1_SHAPE_DEFAULT
     }
 }
 
@@ -2224,6 +2417,20 @@ unsafe extern "C" fn registry_global(
                 )
                 .cast();
             }
+            "wp_cursor_shape_manager_v1" if app.cursor_shape_manager.is_null() => {
+                app.cursor_shape_manager = registry_bind(
+                    registry,
+                    global,
+                    c"wp_cursor_shape_manager_v1".as_ptr(),
+                    1,
+                    &raw const WP_CURSOR_SHAPE_MANAGER_V1_INTERFACE,
+                )
+                .cast();
+                if !app.cursor_shape_manager.is_null() {
+                    app.cursor_shape_manager_global = Some(global);
+                    app.sync_cursor_shape_device();
+                }
+            }
             "wl_seat" if app.seat.is_null() => {
                 let bound = version.min(5);
                 app.seat = registry_bind(
@@ -2268,6 +2475,16 @@ unsafe extern "C" fn registry_remove(data: *mut c_void, _: *mut wl_registry, glo
     if let Some(app) = unsafe { app(data) } {
         if app.seat_global == Some(global) {
             app.release_seat();
+            return;
+        }
+        // Independent of presentation: losing the hint-only cursor-shape protocol degrades one
+        // cosmetic affordance, not the notification or bar surfaces themselves.
+        if app.cursor_shape_manager_global == Some(global) {
+            app.destroy_cursor_shape_device();
+            // SAFETY: this global's proxy is being destroyed because the compositor removed it.
+            unsafe { proxy_destroy(app.cursor_shape_manager.cast()) };
+            app.cursor_shape_manager = ptr::null_mut();
+            app.cursor_shape_manager_global = None;
             return;
         }
         if app.compositor_global == Some(global) || app.layer_shell_global == Some(global) {
@@ -2401,6 +2618,8 @@ unsafe extern "C" fn seat_capabilities(data: *mut c_void, seat: *mut wl_seat, ca
             || unsafe { add_listener(app.pointer.cast(), listener, data) }.is_err()
         {
             app.release_pointer();
+        } else {
+            app.sync_cursor_shape_device();
         }
     } else if !has_pointer && !app.pointer.is_null() {
         app.release_pointer();
@@ -2431,12 +2650,15 @@ unsafe extern "C" fn seat_name(_: *mut c_void, _: *mut wl_seat, _: *const c_char
 unsafe extern "C" fn pointer_enter(
     data: *mut c_void,
     _: *mut wl_pointer,
-    _: u32,
+    serial: u32,
     surface: *mut wl_surface,
     x: i32,
     y: i32,
 ) {
     if let Some(app) = unsafe { app(data) } {
+        // The cursor-shape protocol requires the latest *enter* serial specifically; never a
+        // later button or axis serial. This is the only place that ever writes it.
+        app.pointer_serial = serial;
         app.pointer_focus = if surface.is_null() {
             PointerFocus::None
         } else if surface == app.center.surface {
@@ -2458,6 +2680,7 @@ unsafe extern "C" fn pointer_leave(
     _: *mut wl_surface,
 ) {
     if let Some(app) = unsafe { app(data) } {
+        app.clear_hover();
         app.pointer_focus = PointerFocus::None;
         app.pending_axis = 0;
     }
@@ -2508,6 +2731,9 @@ unsafe extern "C" fn pointer_frame(data: *mut c_void, _: *mut wl_pointer) {
         if value != 0 && app.pointer_focus == PointerFocus::Center {
             app.scroll_center(continuous_scroll_rows(value));
         }
+        // The coalescing point every motion in this batch settles at, same as scroll above.
+        // Resolved after scrolling, so hover reflects the center's post-scroll layout.
+        app.resolve_hover();
     }
 }
 unsafe extern "C" fn pointer_axis_source(_: *mut c_void, _: *mut wl_pointer, _: u32) {}
@@ -3376,5 +3602,57 @@ mod tests {
         assert!(!target_changed(Some("DP-1"), Some("DP-1")));
         assert!(target_changed(Some("DP-1"), Some("HDMI-A-1")));
         assert!(target_changed(Some("DP-1"), None));
+    }
+
+    #[test]
+    fn the_pointer_serial_is_captured_only_on_enter_never_on_button() {
+        let mut runtime = runtime_with_notification();
+
+        // SAFETY: the callback receives a valid, exclusively borrowed test runtime; a null
+        // surface resolves to no pointer focus, which this test does not depend on.
+        unsafe {
+            pointer_enter(
+                (&mut runtime as *mut NotificationRuntime).cast(),
+                ptr::null_mut(),
+                42,
+                ptr::null_mut(),
+                0,
+                0,
+            );
+        }
+        assert_eq!(runtime.pointer_serial, 42);
+
+        // A button carries its own serial, which the cursor-shape protocol does not accept for
+        // set_shape: capturing it here would violate the spec on the very next hover change.
+        unsafe {
+            pointer_button(
+                (&mut runtime as *mut NotificationRuntime).cast(),
+                ptr::null_mut(),
+                99,
+                0,
+                BTN_LEFT,
+                WL_POINTER_BUTTON_STATE_PRESSED,
+            );
+        }
+        assert_eq!(runtime.pointer_serial, 42);
+    }
+
+    #[test]
+    fn cursor_shape_calls_are_inert_under_synthetic_proxies() {
+        // Every cursor-shape path a real seat would drive, exercised with no real Wayland
+        // connection: the regression this guards is a null-proxy dereference in a unit test.
+        let mut runtime = runtime_with_notification();
+
+        runtime.sync_cursor_shape_device();
+        assert!(runtime.cursor_shape_device.is_null());
+
+        runtime.apply_cursor_shape(WP_CURSOR_SHAPE_DEVICE_V1_SHAPE_POINTER);
+
+        runtime.resolve_hover();
+        runtime.clear_hover();
+        runtime.release_pointer();
+
+        assert!(runtime.cursor_shape_device.is_null());
+        assert_eq!(runtime.pointer_serial, 0);
     }
 }

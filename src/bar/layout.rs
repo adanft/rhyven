@@ -54,6 +54,15 @@ pub(crate) enum BarIntent {
     ToggleNotificationCenter,
 }
 
+/// Which control the pointer sits over, for hover feedback. Carries a pill's position — the same
+/// index [`BarLayout::scene`] enumerates workspaces by — rather than a workspace id, since hover
+/// has no need to survive a workspace list change the way a press's resolved id does.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum BarZone {
+    Indicator,
+    WorkspacePill(usize),
+}
+
 /// Bar geometry for one output width, in logical surface coordinates.
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub(crate) struct BarLayout {
@@ -113,11 +122,15 @@ impl BarLayout {
         (((available + PILL_GAP) / (PILL_SIZE + PILL_GAP)) as usize).max(1)
     }
 
+    /// `hover` names at most one control, [`Self::hover`]'s own result. A focused pill keeps its
+    /// accent color even when hovered: it already stands out, and losing that color while the
+    /// pointer sits over it would read as losing focus rather than gaining hover.
     pub(crate) fn scene<'a>(
         self,
         workspaces: &'a [Workspace],
         clock: &'a str,
         indicator: IndicatorState,
+        hover: Option<BarZone>,
         factor: f32,
     ) -> BarScene<'a> {
         let shown = workspaces.len().min(self.visible_pills());
@@ -133,6 +146,8 @@ impl BarLayout {
                     CornerRadii::all(PILL_RADIUS),
                     if workspace.focused {
                         PILL_FOCUSED
+                    } else if hover == Some(BarZone::WorkspacePill(index)) {
+                        PALETTE.surface_hover
                     } else {
                         PILL_IDLE
                     },
@@ -170,7 +185,11 @@ impl BarLayout {
             RoundedRect::new(
                 indicator_bounds,
                 CornerRadii::all(INDICATOR_RADIUS),
-                PILL_IDLE,
+                if hover == Some(BarZone::Indicator) {
+                    PALETTE.surface_hover
+                } else {
+                    PILL_IDLE
+                },
             )
             .scaled(factor),
         );
@@ -205,6 +224,20 @@ impl BarLayout {
             .enumerate()
             .find(|(index, _)| self.pill(*index).contains(x, y))
             .map(|(_, workspace)| BarIntent::ActivateWorkspace(workspace.id))
+    }
+
+    /// The control under a point, mirroring [`Self::hit`] exactly. Bar space that is not a
+    /// control stays inert here too.
+    pub(crate) fn hover(self, x: f32, y: f32, workspaces: &[Workspace]) -> Option<BarZone> {
+        if self.indicator().contains(x, y) {
+            return Some(BarZone::Indicator);
+        }
+        workspaces
+            .iter()
+            .take(workspaces.len().min(self.visible_pills()))
+            .enumerate()
+            .find(|(index, _)| self.pill(*index).contains(x, y))
+            .map(|(index, _)| BarZone::WorkspacePill(index))
     }
 }
 
@@ -273,11 +306,11 @@ mod tests {
         // A centered clock that moved with its neighbours would twitch on every workspace change.
         assert_eq!(
             layout
-                .scene(&workspaces(1, 0), "14:32", IndicatorState::Idle, 1.0)
+                .scene(&workspaces(1, 0), "14:32", IndicatorState::Idle, None, 1.0)
                 .text[1]
                 .baseline,
             layout
-                .scene(&workspaces(6, 2), "14:32", IndicatorState::Idle, 1.0)
+                .scene(&workspaces(6, 2), "14:32", IndicatorState::Idle, None, 1.0)
                 .text[6]
                 .baseline
         );
@@ -290,7 +323,7 @@ mod tests {
 
         assert!(wide.visible_pills() > narrow.visible_pills());
         let many = workspaces(20, 0);
-        let shown = narrow.scene(&many, "14:32", IndicatorState::Idle, 1.0);
+        let shown = narrow.scene(&many, "14:32", IndicatorState::Idle, None, 1.0);
         let last = shown.shapes[shown.shapes.len() - 2].bounds;
         assert!(last.x + last.width <= narrow.clock().x);
         // Even an absurdly narrow bar still draws its clock and indicator.
@@ -299,7 +332,7 @@ mod tests {
         let few = workspaces(4, 0);
         assert_eq!(
             sliver
-                .scene(&few, "14:32", IndicatorState::Idle, 1.0)
+                .scene(&few, "14:32", IndicatorState::Idle, None, 1.0)
                 .text
                 .len(),
             2
@@ -311,7 +344,7 @@ mod tests {
         let layout = BarLayout::new(1920.0);
 
         let list = workspaces(3, 1);
-        let scene = layout.scene(&list, "14:32", IndicatorState::Idle, 1.0);
+        let scene = layout.scene(&list, "14:32", IndicatorState::Idle, None, 1.0);
 
         let pills: Vec<_> = scene.shapes[1..4].iter().map(|pill| pill.fill).collect();
         assert_eq!(pills, vec![PILL_IDLE, PILL_FOCUSED, PILL_IDLE]);
@@ -323,7 +356,7 @@ mod tests {
     fn the_indicator_reads_differently_in_each_state() {
         let layout = BarLayout::new(1920.0);
         let colour = |state| {
-            let scene = layout.scene(&[], "14:32", state, 1.0);
+            let scene = layout.scene(&[], "14:32", state, None, 1.0);
             scene.text[scene.text.len() - 1].style.color
         };
 
@@ -356,12 +389,74 @@ mod tests {
     }
 
     #[test]
+    fn hover_mirrors_hit_for_every_control() {
+        let layout = BarLayout::new(1920.0);
+        let list = workspaces(3, 0);
+        let indicator = layout.indicator();
+        let second = layout.pill(1);
+
+        assert_eq!(
+            layout.hover(indicator.x + 1.0, indicator.y + 1.0, &list),
+            Some(BarZone::Indicator)
+        );
+        assert_eq!(
+            layout.hover(second.x + 1.0, second.y + 1.0, &list),
+            Some(BarZone::WorkspacePill(1))
+        );
+        assert_eq!(layout.hover(900.0, 16.0, &list), None);
+    }
+
+    #[test]
+    fn hovering_an_idle_pill_or_the_indicator_tints_it_but_a_focused_pill_keeps_its_accent() {
+        let layout = BarLayout::new(1920.0);
+        let list = workspaces(3, 1);
+
+        let unhovered = layout.scene(&list, "14:32", IndicatorState::Idle, None, 1.0);
+        let idle_hovered = layout.scene(
+            &list,
+            "14:32",
+            IndicatorState::Idle,
+            Some(BarZone::WorkspacePill(0)),
+            1.0,
+        );
+        let focused_hovered = layout.scene(
+            &list,
+            "14:32",
+            IndicatorState::Idle,
+            Some(BarZone::WorkspacePill(1)),
+            1.0,
+        );
+        let indicator_hovered = layout.scene(
+            &list,
+            "14:32",
+            IndicatorState::Idle,
+            Some(BarZone::Indicator),
+            1.0,
+        );
+
+        assert_eq!(unhovered.shapes[1].fill, PILL_IDLE);
+        assert_eq!(idle_hovered.shapes[1].fill, PALETTE.surface_hover);
+        // Hovering the focused pill changes nothing: it already reads as distinct.
+        assert_eq!(focused_hovered.shapes[2].fill, PILL_FOCUSED);
+        assert_eq!(focused_hovered.shapes[2].fill, unhovered.shapes[2].fill);
+        // No hover leaves every other shape exactly as it was.
+        assert_eq!(idle_hovered.shapes[2..], unhovered.shapes[2..]);
+
+        let indicator_shape = indicator_hovered.shapes.len() - 1;
+        assert_eq!(
+            indicator_hovered.shapes[indicator_shape].fill,
+            PALETTE.surface_hover
+        );
+        assert_eq!(unhovered.shapes[indicator_shape].fill, PILL_IDLE);
+    }
+
+    #[test]
     fn the_scene_follows_the_scale_factor() {
         let layout = BarLayout::new(1920.0);
 
         let list = workspaces(2, 0);
-        let plain = layout.scene(&list, "14:32", IndicatorState::Idle, 1.0);
-        let scaled = layout.scene(&list, "14:32", IndicatorState::Idle, 2.0);
+        let plain = layout.scene(&list, "14:32", IndicatorState::Idle, None, 1.0);
+        let scaled = layout.scene(&list, "14:32", IndicatorState::Idle, None, 2.0);
 
         assert_eq!(
             scaled.shapes[0].bounds.height,

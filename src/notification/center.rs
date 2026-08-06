@@ -4,8 +4,8 @@
 //! the controls that belong to the center itself rather than to any one notification.
 
 use super::card::{
-    ACTION_BACKGROUND, CARD_GAP, CARD_WIDTH, Card, CardIntent, CardRecord, LABEL_SIZE, TEXT_MUTED,
-    TEXT_PRIMARY, label,
+    ACTION_BACKGROUND, CARD_GAP, CARD_WIDTH, Card, CardIntent, CardRecord, CardZone, LABEL_SIZE,
+    TEXT_MUTED, TEXT_PRIMARY, label,
 };
 use super::model::NotificationId;
 use crate::shared::ui::{
@@ -70,6 +70,17 @@ pub(crate) enum CenterIntent {
         index: usize,
         offset: f32,
     },
+}
+
+/// Which control on the center itself, or which zone of which card, the pointer sits over.
+///
+/// Distinct from [`CenterIntent`] the same way [`CardZone`] is distinct from `CardIntent`: hover
+/// only needs to know where, never an action's key.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum CenterZone {
+    ClearButton,
+    Dnd,
+    Card(usize, CardZone),
 }
 
 /// One placed card and the record it came from.
@@ -243,18 +254,38 @@ impl CenterLayout {
     }
 
     /// Composes one frame: the center's own chrome, then each visible card.
+    ///
+    /// `hover` names at most one zone, [`Self::hover`]'s own result. The clear button swaps its
+    /// existing fill, like a card's own controls; the DND toggle has no fill of its own to swap
+    /// (its track already carries the on/off state), so hovering it adds one rect sized to
+    /// exactly the bounds [`Self::hover`] tests, never more or less than what actually responds.
     pub(crate) fn scene<'a>(
         self,
         records: &[CardRecord<'a>],
         dnd_enabled: bool,
         scroll_rows: usize,
+        hover: Option<CenterZone>,
         factor: f32,
     ) -> CenterScene<'a> {
         let rows = self.rows(records, scroll_rows);
         let switch = self.dnd_switch(dnd_enabled);
-        let mut shapes = Vec::with_capacity(4 + rows.len() * 4);
+        let mut shapes = Vec::with_capacity(5 + rows.len() * 4);
         shapes.push(self.panel().scaled(factor));
-        shapes.push(self.clear_button().scaled(factor));
+        let mut clear = self.clear_button();
+        if hover == Some(CenterZone::ClearButton) {
+            clear.fill = PALETTE.surface_hover;
+        }
+        shapes.push(clear.scaled(factor));
+        if hover == Some(CenterZone::Dnd) {
+            shapes.push(
+                RoundedRect::new(
+                    self.dnd_bounds(),
+                    CornerRadii::all(TOGGLE_HEIGHT * 0.5),
+                    PALETTE.surface_hover,
+                )
+                .scaled(factor),
+            );
+        }
         shapes.push(switch.track.scaled(factor));
         shapes.push(switch.thumb.scaled(factor));
 
@@ -302,8 +333,12 @@ impl CenterLayout {
             ));
         }
         for row in &rows {
+            let zone = hover.and_then(|zone| match zone {
+                CenterZone::Card(index, zone) if index == row.index => Some(zone),
+                _ => None,
+            });
             row.card
-                .compose(&records[row.index], factor, &mut shapes, &mut text);
+                .compose(&records[row.index], zone, factor, &mut shapes, &mut text);
         }
         CenterScene { shapes, text }
     }
@@ -336,6 +371,29 @@ impl CenterLayout {
             });
         }
         None
+    }
+
+    /// The control or card zone under a point, mirroring [`Self::hit`] exactly but using
+    /// [`Card::locate`] so a non-actionable card cannot show hover feedback for a press it would
+    /// not accept.
+    pub(crate) fn hover(
+        self,
+        x: f32,
+        y: f32,
+        records: &[CardRecord<'_>],
+        scroll_rows: usize,
+    ) -> Option<CenterZone> {
+        if self.clear_button().bounds.contains(x, y) {
+            return Some(CenterZone::ClearButton);
+        }
+        if self.dnd_bounds().contains(x, y) {
+            return Some(CenterZone::Dnd);
+        }
+        self.rows(records, scroll_rows).into_iter().find_map(|row| {
+            row.card
+                .locate(x, y, &records[row.index])
+                .map(|zone| CenterZone::Card(row.index, zone))
+        })
     }
 
     const DND_ROW_TOP: f32 = OUTER_PADDING + HEADER_HEIGHT + SECTION_GAP;
@@ -549,8 +607,65 @@ mod tests {
     }
 
     #[test]
+    fn hover_mirrors_hit_for_the_centers_own_controls_and_each_card() {
+        let layout = CenterLayout::new();
+        let mut entries = entries(2);
+        entries[1].actions = vec![NotificationAction {
+            key: "open".into(),
+            label: "Open".into(),
+        }];
+        let records = records(&entries);
+        let clear = layout.clear_button().bounds;
+        let toggle = layout.dnd_bounds();
+        let rows = layout.rows(&records, 0);
+        let second = &rows[1];
+
+        assert_eq!(
+            layout.hover(clear.x + 1.0, clear.y + 1.0, &records, 0),
+            Some(CenterZone::ClearButton)
+        );
+        assert_eq!(
+            layout.hover(toggle.x + 1.0, toggle.y + 1.0, &records, 0),
+            Some(CenterZone::Dnd)
+        );
+        assert_eq!(
+            layout.hover(
+                second.card.dismiss.x + 1.0,
+                second.card.dismiss.y + 1.0,
+                &records,
+                0
+            ),
+            Some(CenterZone::Card(1, CardZone::Dismiss))
+        );
+        assert_eq!(
+            layout.hover(layout.title().x, layout.title().y, &records, 0),
+            None
+        );
+    }
+
+    #[test]
+    fn hovering_the_clear_button_or_dnd_swaps_or_adds_exactly_one_shape() {
+        let layout = CenterLayout::new();
+
+        let unhovered = layout.scene(&[], false, 0, None, 1.0);
+        let clear_hovered = layout.scene(&[], false, 0, Some(CenterZone::ClearButton), 1.0);
+        let dnd_hovered = layout.scene(&[], false, 0, Some(CenterZone::Dnd), 1.0);
+
+        // Panel, clear, track, thumb: hovering the clear button swaps its fill in place.
+        assert_eq!(clear_hovered.shapes.len(), unhovered.shapes.len());
+        assert_eq!(clear_hovered.shapes[1].fill, PALETTE.surface_hover);
+        assert_ne!(unhovered.shapes[1].fill, PALETTE.surface_hover);
+        // Everything but the clear button is untouched by hovering it.
+        assert_eq!(clear_hovered.shapes[0], unhovered.shapes[0]);
+        assert_eq!(clear_hovered.shapes[2..], unhovered.shapes[2..]);
+
+        // The DND toggle has no fill of its own to swap, so hovering it adds one shape.
+        assert_eq!(dnd_hovered.shapes.len(), unhovered.shapes.len() + 1);
+    }
+
+    #[test]
     fn an_empty_center_draws_its_header_and_an_empty_state_instead_of_cards() {
-        let scene = CenterLayout::new().scene(&[], false, 0, 1.0);
+        let scene = CenterLayout::new().scene(&[], false, 0, None, 1.0);
 
         assert_eq!(
             contents(&scene),
@@ -564,7 +679,7 @@ mod tests {
         let entries = entries(2);
         let records = records(&entries);
 
-        let scene = CenterLayout::new().scene(&records, false, 0, 1.0);
+        let scene = CenterLayout::new().scene(&records, false, 0, None, 1.0);
 
         // Panel, clear, and the two switch parts, plus three shapes per card.
         assert_eq!(scene.shapes.len(), 4 + 2 * 3);
@@ -579,7 +694,7 @@ mod tests {
         let entries = entries(40);
         let records = records(&entries);
 
-        let scene = layout.scene(&records, false, 10, 1.0);
+        let scene = layout.scene(&records, false, 10, None, 1.0);
 
         assert_eq!(
             scene.shapes.len(),
@@ -593,9 +708,9 @@ mod tests {
     fn the_dnd_switch_reflects_state_and_the_scene_follows_the_scale_factor() {
         let layout = CenterLayout::new();
 
-        let off = layout.scene(&[], false, 0, 1.0);
-        let on = layout.scene(&[], true, 0, 1.0);
-        let scaled = layout.scene(&[], false, 0, 2.0);
+        let off = layout.scene(&[], false, 0, None, 1.0);
+        let on = layout.scene(&[], true, 0, None, 1.0);
+        let scaled = layout.scene(&[], false, 0, None, 2.0);
 
         assert_ne!(off.shapes[2].fill, on.shapes[2].fill);
         assert_ne!(off.shapes[3].bounds.x, on.shapes[3].bounds.x);

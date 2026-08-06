@@ -5,7 +5,7 @@
 //! presentation rather than deleting a record. Everything a card draws is decided in
 //! [`super::card`], not here.
 
-use super::card::{CARD_GAP, CARD_WIDTH, Card, CardIntent, CardRecord, MAX_CARD_HEIGHT};
+use super::card::{CARD_GAP, CARD_WIDTH, Card, CardIntent, CardRecord, CardZone, MAX_CARD_HEIGHT};
 use crate::shared::ui::{Rect, RoundedRect, Text};
 
 const OUTER_PADDING: f32 = 16.0;
@@ -48,12 +48,20 @@ impl ToastStack {
             .collect()
     }
 
-    pub(crate) fn scene<'a>(self, records: &[CardRecord<'a>], factor: f32) -> ToastScene<'a> {
+    /// `hover` names at most one card and the zone within it, [`Self::hover`]'s own result —
+    /// never a separate guess. Every other card composes with no hover zone.
+    pub(crate) fn scene<'a>(
+        self,
+        records: &[CardRecord<'a>],
+        hover: Option<(usize, CardZone)>,
+        factor: f32,
+    ) -> ToastScene<'a> {
         let cards = self.cards(records);
         let mut shapes = Vec::with_capacity(cards.len() * 4);
         let mut text = Vec::with_capacity(cards.len() * 4);
         for (index, card) in cards.iter().enumerate() {
-            card.compose(&records[index], factor, &mut shapes, &mut text);
+            let zone = hover.and_then(|(hovered, zone)| (hovered == index).then_some(zone));
+            card.compose(&records[index], zone, factor, &mut shapes, &mut text);
         }
         ToastScene { shapes, text }
     }
@@ -72,6 +80,21 @@ impl ToastStack {
                 card.hit(x, y, &records[index])
                     .map(|intent| (index, intent))
             })
+    }
+
+    /// The card and zone under a point, or none between cards. Mirrors [`Self::hit`] exactly,
+    /// using [`Card::locate`] instead of [`Card::hit`] so a non-actionable card cannot show hover
+    /// feedback for a press it would not accept.
+    pub(crate) fn hover(
+        self,
+        x: f32,
+        y: f32,
+        records: &[CardRecord<'_>],
+    ) -> Option<(usize, CardZone)> {
+        self.cards(records)
+            .into_iter()
+            .enumerate()
+            .find_map(|(index, card)| card.locate(x, y, &records[index]).map(|zone| (index, zone)))
     }
 
     /// The only part of the surface that may accept input.
@@ -238,11 +261,63 @@ mod tests {
     }
 
     #[test]
+    fn hover_names_the_card_and_zone_under_the_point() {
+        let mut entries = entries(3);
+        entries[1].actions = vec![NotificationAction {
+            key: "open".into(),
+            label: "Open".into(),
+        }];
+        let stack = ToastStack::new();
+        let records = records(&entries);
+        let cards = stack.cards(&records);
+
+        let dismiss = cards[2].dismiss;
+        assert_eq!(
+            stack.hover(dismiss.x + 1.0, dismiss.y + 1.0, &records),
+            Some((2, CardZone::Dismiss))
+        );
+        let button = cards[1].actions()[0].bounds;
+        assert_eq!(
+            stack.hover(button.x + 1.0, button.y + 1.0, &records),
+            Some((1, CardZone::Action(0)))
+        );
+        // Between two cards there is nothing to hover, same as nothing to press.
+        assert_eq!(
+            stack.hover(
+                cards[0].layout.bounds.x + 1.0,
+                cards[0].layout.bounds.y + cards[0].layout.bounds.height + CARD_GAP * 0.5,
+                &records
+            ),
+            None
+        );
+    }
+
+    #[test]
+    fn only_the_hovered_card_receives_its_zone() {
+        let entries = entries(2);
+        let records = records(&entries);
+
+        // Hovering card 0's dismiss must not tint card 1's, and vice versa: each scene call only
+        // ever carries one (index, zone) pair, so this is really checking the routing, not the
+        // per-card fill logic already covered in card.rs's own tests.
+        let hovered = ToastStack::new().scene(&records, Some((0, CardZone::Dismiss)), 1.0);
+        let unhovered = ToastStack::new().scene(&records, None, 1.0);
+
+        assert_ne!(hovered.shapes, unhovered.shapes);
+        // Card 1's shapes (surface, accent, dismiss) sit right after card 0's in the flat list.
+        let card_shape_count = 3;
+        assert_eq!(
+            hovered.shapes[card_shape_count..],
+            unhovered.shapes[card_shape_count..]
+        );
+    }
+
+    #[test]
     fn every_card_contributes_its_own_primitives() {
         let entries = entries(2);
         let records = records(&entries);
 
-        let scene = ToastStack::new().scene(&records, 1.0);
+        let scene = ToastStack::new().scene(&records, None, 1.0);
 
         assert_eq!(scene.shapes.len(), 2 * 3);
         let contents: Vec<_> = scene.text.iter().map(|item| item.content).collect();

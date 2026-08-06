@@ -374,6 +374,8 @@ pub static WP_CURSOR_SHAPE_DEVICE_V1_INTERFACE: wl_interface = wl_interface {
 };
 
 pub const WP_CURSOR_SHAPE_DEVICE_V1_SHAPE_DEFAULT: u32 = 1;
+/// Indicates a link or another interactive element, per the protocol's own wording.
+pub const WP_CURSOR_SHAPE_DEVICE_V1_SHAPE_POINTER: u32 = 4;
 
 unsafe fn marshal(
     proxy: *mut c_void,
@@ -1099,6 +1101,11 @@ mod tests {
     #[test]
     fn cursor_shape_default_is_protocol_default_arrow() {
         assert_eq!(WP_CURSOR_SHAPE_DEVICE_V1_SHAPE_DEFAULT, 1);
+    }
+
+    #[test]
+    fn cursor_shape_pointer_matches_the_protocol_entry() {
+        assert_eq!(WP_CURSOR_SHAPE_DEVICE_V1_SHAPE_POINTER, 4);
     }
 
     #[test]
