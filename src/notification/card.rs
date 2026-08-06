@@ -195,6 +195,18 @@ impl<'a> CardRecord<'a> {
             .any(|action| action.key == DEFAULT_ACTION)
     }
 
+    /// Everything above the last visible body line.
+    pub(crate) fn body_head(&self) -> &'a str {
+        self.body.get(..self.body_tail).unwrap_or("")
+    }
+
+    /// Whether the body can be split into a head and a narrowed last line. Without a usable
+    /// offset it cannot, and the whole body is drawn narrow instead — ragged, but never
+    /// overlapping the control and never taller than the card reserved for it.
+    pub(crate) fn splits_body(&self) -> bool {
+        self.is_truncated() && self.body_tail > 0 && self.body.is_char_boundary(self.body_tail)
+    }
+
     /// The last visible body line, as the text that begins it. Out-of-range or non-boundary
     /// offsets fall back to the whole body: a card that refused to draw because a measurement
     /// disagreed with the string would lose the message over a cosmetic detail.
@@ -470,13 +482,19 @@ impl Card {
             self.bounds.x + TEXT_INSET,
             self.bounds.y + BODY_TOP + BODY_FIRST_BASELINE,
         );
-        if self.disclosure.is_none() {
+        if !record.splits_body() {
+            // One run. Narrowed only when there is a control beside its last line, because
+            // without a split every line has to clear it.
             text.push(lines_label(
                 record.body,
                 body_origin,
                 BODY_SIZE,
                 TEXT_MUTED,
-                body_width(),
+                if self.disclosure.is_some() {
+                    body_width() - DISCLOSURE_SPAN
+                } else {
+                    body_width()
+                },
                 TextAlignment::Start,
                 factor,
                 visible_lines,
@@ -484,15 +502,16 @@ impl Card {
         } else {
             let head_lines = visible_lines.saturating_sub(1);
             if head_lines > 0 {
-                // These lines are not truncating anything — the message continues on the line
-                // below them. Ellipsizing here would cut a word short and then repeat it, which
-                // reads as corruption rather than as more text.
-                text.push(wrapped_lines_label(
-                    record.body,
+                // The head draws only the text that belongs above the last line, never the
+                // whole body: laying the whole body out here would ellipsize it at the end of
+                // the head and then the tail would repeat the word it cut.
+                text.push(lines_label(
+                    record.body_head(),
                     body_origin,
                     BODY_SIZE,
                     TEXT_MUTED,
                     body_width(),
+                    TextAlignment::Start,
                     factor,
                     head_lines,
                 ));
@@ -635,34 +654,6 @@ pub(crate) fn lines_label(
         maximum_lines,
         FontWeight::Medium,
     )
-}
-
-/// Several lines that wrap without ever ellipsizing, for a run whose remainder is drawn by
-/// somebody else. Only the run that actually ends the message may show an ellipsis.
-fn wrapped_lines_label(
-    content: &str,
-    baseline: (f32, f32),
-    size: f32,
-    color: Color,
-    maximum_width: f32,
-    factor: f32,
-    maximum_lines: u16,
-) -> Text<'_> {
-    let mut label = weighted_lines_label(
-        content,
-        baseline,
-        size,
-        color,
-        maximum_width,
-        TextAlignment::Start,
-        factor,
-        maximum_lines,
-        FontWeight::Medium,
-    );
-    if let Some(constraint) = &mut label.constraint {
-        constraint.overflow = TextOverflow::Clip;
-    }
-    label
 }
 
 /// One line drawn at a chosen weight. Only the summary asks for one: it is the subject of the
@@ -1021,18 +1012,17 @@ mod tests {
 
         // The body is drawn in two parts so only the last line gives up width. The lines above
         // it stay full width, and the tail starts where that line begins.
-        let head = run(subject.body);
+        let head = run(subject.body_head());
         let tail = run(subject.body_tail());
-        // Only the run that ends the message may ellipsize. A head line that cut a word short
-        // and then repeated it on the next line reads as corruption, not as more text.
+        // The two runs partition the message: no byte is drawn twice, and none is dropped. A
+        // head that laid out the whole body would ellipsize mid-word and the tail would then
+        // repeat the word it cut.
         assert_eq!(
-            head.constraint.expect("constrained").overflow,
-            TextOverflow::Clip
+            format!("{}{}", subject.body_head(), subject.body_tail()),
+            subject.body
         );
-        assert_eq!(
-            tail.constraint.expect("constrained").overflow,
-            TextOverflow::EndEllipsis
-        );
+        assert!(subject.splits_body());
+        assert_eq!(head.content, "one two ");
         assert_eq!(tail.content, "three four five six seven eight nine ten");
         assert_eq!(head.constraint.expect("constrained").maximum_lines, 1);
         assert_eq!(
@@ -1074,6 +1064,68 @@ mod tests {
         let last = card.actions[VISIBLE_ACTIONS - 1].bounds;
         assert!(last.x + last.width > edge);
         assert!(last.x + last.width <= card.bounds.x + TEXT_INSET + content_width());
+    }
+
+    #[test]
+    fn no_body_run_can_outgrow_the_height_the_card_reserved() {
+        let long = "one two three four five six seven eight nine ten eleven twelve";
+        let cases = [
+            (0_usize, "no split: the offset was never measured"),
+            (8, "split: head and narrowed tail"),
+        ];
+
+        for (tail, case) in cases {
+            let mut subject = record(&[], &[]);
+            subject.body = long;
+            subject.body_lines = 9;
+            subject.body_tail = tail;
+            let card = Card::new(16.0, 92.0, &subject);
+            let mut text = Vec::new();
+            card.compose(&subject, 1.0, &mut Vec::new(), &mut text);
+
+            let budget: u16 = text
+                .iter()
+                .filter(|item| item.content == subject.body || item.content == subject.body_head())
+                .filter_map(|item| item.constraint)
+                .map(|constraint| constraint.maximum_lines)
+                .sum();
+            assert!(budget < subject.visible_body_lines() + 1, "{case}");
+
+            for item in &text {
+                let constraint = item.constraint.expect("every run is constrained");
+                // Pango only honours a line budget while ellipsization is on: with none, it
+                // lays out every line the text needs and overflows the card. A run that may
+                // wrap must therefore accept an ellipsis.
+                if constraint.maximum_lines > 1 {
+                    assert_eq!(constraint.overflow, TextOverflow::EndEllipsis, "{case}");
+                }
+                // And nothing is ever laid out wider than the column it sits in.
+                assert!(constraint.maximum_width <= body_width(), "{case}");
+            }
+        }
+    }
+
+    #[test]
+    fn a_body_that_cannot_be_split_still_clears_the_control() {
+        let mut subject = record(&[], &[]);
+        subject.body = "one two three four five six seven eight nine ten";
+        subject.body_lines = 9;
+        subject.body_tail = 0;
+        let card = Card::new(16.0, 92.0, &subject);
+        let mut text = Vec::new();
+        card.compose(&subject, 1.0, &mut Vec::new(), &mut text);
+
+        // Without a usable offset there is no head and no tail, only the body — narrowed, so it
+        // still cannot run under the control beside its last line.
+        assert!(!subject.splits_body());
+        let body = text
+            .iter()
+            .find(|item| item.content == subject.body)
+            .expect("the body was composed");
+        let constraint = body.constraint.expect("constrained");
+        assert_eq!(constraint.maximum_lines, COLLAPSED_BODY_LINES);
+        assert_eq!(constraint.maximum_width, body_width() - DISCLOSURE_SPAN);
+        assert!(card.disclosure.is_some());
     }
 
     #[test]

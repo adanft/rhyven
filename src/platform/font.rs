@@ -326,6 +326,11 @@ impl FontRasterizer {
             pango_layout_set_width(layout.raw, pango_width(request.maximum_width)?);
             // A negative height is a line count to Pango: the run wraps onto at most that many
             // lines and the overflow policy applies to the last one.
+            //
+            // The budget is only honoured while ellipsization is on. With PANGO_ELLIPSIZE_NONE
+            // Pango silently ignores it and lays out every line the text needs, which overflows
+            // whatever the caller reserved. A multi-line run therefore has to accept an
+            // ellipsis; a caller that wants none must shorten the text itself.
             pango_layout_set_height(layout.raw, -pango_lines(request.maximum_lines));
         }
         Ok(layout)
