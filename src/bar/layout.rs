@@ -25,6 +25,9 @@ const PILL_GAP: f32 = 4.0;
 const PILL_ACTIVE_WIDTH_FACTOR: f32 = 2.2;
 const INDICATOR_SIZE: f32 = 22.0;
 const INDICATOR_RADIUS: f32 = 6.0;
+/// A small badge dot, not sized to match anything else — it only ever needs to read as "there is
+/// something," never to be legible on its own.
+const INDICATOR_BADGE_SIZE: f32 = 8.0;
 const LABEL_SIZE: f32 = 13.0;
 const CLOCK_SIZE: f32 = 13.0;
 /// Wide enough for `HH:MM` at the clock size with room to spare, so the centered module never
@@ -57,6 +60,7 @@ const TEXT_ON_FOCUS: Color = PALETTE.on_accent;
 const TEXT_MUTED: Color = PALETTE.text_muted;
 const INDICATOR_UNREAD: Color = PALETTE.info;
 const INDICATOR_SILENCED: Color = PALETTE.danger;
+const INDICATOR_BADGE: Color = PALETTE.danger;
 
 const INDICATOR_GLYPH: &str = "\u{f0f3}";
 
@@ -252,6 +256,25 @@ impl BarLayout {
             TextAlignment::Center,
             factor,
         ));
+
+        // Unread is the only state worth a badge — do-not-disturb already reads as distinct
+        // through the glyph's own color, and idle has nothing to announce.
+        if indicator == IndicatorState::Unread {
+            let badge_bounds = Rect::new(
+                indicator_bounds.x + indicator_bounds.width - INDICATOR_BADGE_SIZE * 0.5,
+                indicator_bounds.y - INDICATOR_BADGE_SIZE * 0.5,
+                INDICATOR_BADGE_SIZE,
+                INDICATOR_BADGE_SIZE,
+            );
+            shapes.push(
+                RoundedRect::new(
+                    badge_bounds,
+                    CornerRadii::all(INDICATOR_BADGE_SIZE * 0.5),
+                    INDICATOR_BADGE,
+                )
+                .scaled(factor),
+            );
+        }
 
         BarScene { shapes, text }
     }
@@ -539,6 +562,42 @@ mod tests {
         assert_ne!(
             colour(IndicatorState::Unread),
             colour(IndicatorState::DoNotDisturb)
+        );
+    }
+
+    #[test]
+    fn only_unread_draws_a_badge_on_the_indicator() {
+        let layout = BarLayout::new(1920.0);
+        let shape_count = |state| {
+            let mut labels = Vec::new();
+            layout
+                .scene(&[], "14:32", state, None, 1.0, &mut labels)
+                .shapes
+                .len()
+        };
+
+        let idle = shape_count(IndicatorState::Idle);
+        let unread = shape_count(IndicatorState::Unread);
+        let silenced = shape_count(IndicatorState::DoNotDisturb);
+
+        // Idle and do-not-disturb draw the same two shapes (background, indicator); unread draws
+        // one more — the badge.
+        assert_eq!(idle, silenced);
+        assert_eq!(unread, idle + 1);
+
+        let mut labels = Vec::new();
+        let scene = layout.scene(&[], "14:32", IndicatorState::Unread, None, 1.0, &mut labels);
+        let badge = scene.shapes.last().unwrap();
+        assert_eq!(badge.fill, INDICATOR_BADGE);
+        // Anchored to the indicator's own top-right corner, not floating free of it.
+        let indicator_bounds = layout.indicator();
+        assert_eq!(
+            badge.bounds.x + badge.bounds.width * 0.5,
+            indicator_bounds.x + indicator_bounds.width
+        );
+        assert_eq!(
+            badge.bounds.y + badge.bounds.height * 0.5,
+            indicator_bounds.y
         );
     }
 
