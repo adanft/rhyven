@@ -158,18 +158,103 @@ fn resolve_target(outputs: &[NamedOutput], hypr_json: Option<&str>) -> TargetRes
         .unwrap_or(TargetResolution::Unavailable)
 }
 
-fn target_changed(current: Option<&str>, next: Option<&str>) -> bool {
-    current != next
-}
-
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum PointerFocus {
     None,
-    Toast,
+    /// The toast's own surface, not its index. An index captured on enter goes stale the moment
+    /// a toast column is added or removed, and a stale one silently sends the press to the wrong
+    /// place.
+    Toast(*mut wl_surface),
     Center,
     /// The bar's own surface, not its index. An index captured on enter goes stale the moment a
     /// bar is added or removed, and a stale one silently sends the press to the wrong place.
     Bar(*mut wl_surface),
+}
+
+/// One toast column, bound to the output it belongs to.
+struct Toast {
+    output_global: u32,
+    surface: LayerSurface,
+}
+
+/// Every duplicate toast column, one per live output — every instance draws the same content,
+/// since `NotificationState` is the only source of truth. Mirrors `Bars`, minus the hover field:
+/// toast hover indexes `state.visible_toasts()`, a list every instance shares, not a per-output
+/// local zone, so it stays a plain field on the runtime instead of living here.
+#[derive(Default)]
+struct Toasts {
+    toasts: Vec<Toast>,
+}
+
+impl Toasts {
+    fn toasts(&self) -> &[Toast] {
+        &self.toasts
+    }
+
+    fn toasts_mut(&mut self) -> &mut [Toast] {
+        &mut self.toasts
+    }
+
+    fn push(&mut self, toast: Toast) {
+        self.toasts.push(toast);
+    }
+
+    fn has_output(&self, output_global: u32) -> bool {
+        self.toasts
+            .iter()
+            .any(|toast| toast.output_global == output_global)
+    }
+
+    /// Returns the toast owning a layer proxy, so one listener can serve every surface.
+    fn find_layer(&mut self, layer: *mut zwlr_layer_surface_v1) -> Option<&mut Toast> {
+        self.toasts
+            .iter_mut()
+            .find(|toast| toast.surface.owns_layer(layer))
+    }
+
+    fn retire_frame(&mut self, callback: *mut wl_callback) -> bool {
+        self.toasts
+            .iter_mut()
+            .any(|toast| toast.surface.retire_frame(callback))
+    }
+
+    fn find_surface(&self, surface: *mut wl_surface) -> Option<usize> {
+        self.toasts
+            .iter()
+            .position(|toast| !surface.is_null() && toast.surface.surface == surface)
+    }
+
+    /// Removes the toast for an output, handing its surface back so the caller can destroy it.
+    fn take_output(&mut self, output_global: u32) -> Option<LayerSurface> {
+        let index = self
+            .toasts
+            .iter()
+            .position(|toast| toast.output_global == output_global)?;
+        Some(self.toasts.remove(index).surface)
+    }
+
+    fn take_all(&mut self) -> Vec<LayerSurface> {
+        std::mem::take(&mut self.toasts)
+            .into_iter()
+            .map(|toast| toast.surface)
+            .collect()
+    }
+
+    fn mark_all_dirty(&mut self) {
+        for toast in &mut self.toasts {
+            toast.surface.pacing.mark_dirty();
+        }
+    }
+
+    /// The renderer every instance shares for text measurement. The same string at the same
+    /// width shapes identically no matter which renderer does the measuring, so letting every
+    /// instance measure with its own would just build redundant Pango/font-shaping caches for
+    /// text that is only ever drawn once per instance from the measurement's own perspective.
+    fn measuring_renderer(&mut self) -> Option<&mut Renderer> {
+        self.toasts
+            .iter_mut()
+            .find_map(|toast| toast.surface.renderer.as_mut())
+    }
 }
 
 /// The resident `wayface` service. Notifications are its reason to exist: D-Bus, storage, and
@@ -217,7 +302,7 @@ struct NotificationRuntime {
     cursor_shape_manager_global: Option<u32>,
     cursor_shape_device: *mut wp_cursor_shape_device_v1,
     outputs: Vec<NamedOutput>,
-    toast: LayerSurface,
+    toasts: Toasts,
     center: LayerSurface,
     center_scroll: usize,
     /// The body line count each visible card measured on its last paint. Hover resolution tests
@@ -315,7 +400,7 @@ impl NotificationRuntime {
             cursor_shape_manager_global: None,
             cursor_shape_device: ptr::null_mut(),
             outputs: Vec::new(),
-            toast: LayerSurface::default(),
+            toasts: Toasts::default(),
             center: LayerSurface::default(),
             center_scroll: 0,
             toast_body_lines: Vec::new(),
@@ -763,7 +848,7 @@ impl NotificationRuntime {
                     self.dbus
                         .return_notification_id(invocation, lifecycle.id.get());
                     self.emit_effects(outcome.effects)?;
-                    self.toast.pacing.mark_dirty();
+                    self.toasts.mark_all_dirty();
                     self.center.pacing.mark_dirty();
                     self.history_dirty = true;
                     // Sound follows admission, not presentation: a record suppressed by
@@ -786,7 +871,7 @@ impl NotificationRuntime {
                         .close(lifecycle, CloseReason::Requested, self.now());
                     self.dbus.return_empty(invocation);
                     self.emit_effects(outcome.effects)?;
-                    self.toast.pacing.mark_dirty();
+                    self.toasts.mark_all_dirty();
                 }
                 DbusRequest::Capabilities { invocation } => {
                     self.dbus.return_capabilities(invocation)
@@ -814,99 +899,137 @@ impl NotificationRuntime {
         {
             return;
         }
-        let resolved = match resolve_target(&self.outputs, self.hypr_json.as_deref()) {
-            TargetResolution::Focused(name) => Some(name),
-            TargetResolution::Fallback(name) => {
-                self.log.state(
-                    "notifications.output",
-                    "no focused monitor reported; falling back to the first named output",
-                );
-                Some(name)
-            }
-            TargetResolution::Unavailable => None,
-        };
-        // A live presentation keeps its monitor even if focus moves elsewhere. `follow_mouse`
-        // shifts Hyprland's focused monitor as the pointer crosses screen edges, and re-targeting
-        // mid-presentation would destroy and recreate the toast surface out from under a pointer
-        // that is on its way to it — a moving target the user can never actually reach.
-        let sticky = !self.state.visible_toasts().is_empty() || self.state.center_open();
-        let target = if sticky {
-            self.target.clone()
-        } else {
-            resolved
-        };
-        if !target_changed(self.target.as_deref(), target.as_deref()) {
-            if let Some(target) = target.as_deref()
-                && let Some(output) = self.outputs.iter().find(|output| output.name == target)
-            {
-                let scale = SurfaceScale::Integer(output.scale.max(1));
-                if scale != self.toast.scale {
-                    self.toast.scale = scale;
-                    // SAFETY: the target surface is live and uses compositor v3.
-                    unsafe {
-                        surface_set_buffer_scale(
-                            self.toast.surface,
-                            self.toast.scale.buffer_scale(),
-                        )
-                    };
-                    self.toast.pacing.mark_dirty();
-                }
-            }
-            self.resolve_center();
-            self.resolve_bars();
-            self.try_render();
+        self.resolve_toasts();
+        self.resolve_center();
+        self.resolve_bars();
+        self.try_render();
+    }
+
+    /// Gives every live output a toast column and takes it from every output that left. Every
+    /// instance draws the same content — `NotificationState` is the only source of truth — so
+    /// this only ever differs by which outputs currently exist, exactly like `resolve_bars`.
+    fn resolve_toasts(&mut self) {
+        if self.presentation_disabled || self.display.is_null() || self.layer_shell.is_null() {
             return;
         }
-        self.destroy_surface();
-        self.destroy_center();
-        self.target = target;
-        let Some(target) = self.target.as_deref() else {
-            return;
+        let live: Vec<_> = self
+            .outputs
+            .iter()
+            .map(|output| (output.global, output.scale.max(1)))
+            .collect();
+        for global in self
+            .toasts
+            .toasts()
+            .iter()
+            .map(|toast| toast.output_global)
+            .filter(|global| !live.iter().any(|(live, _)| live == global))
+            .collect::<Vec<_>>()
+        {
+            self.destroy_toast(global);
+        }
+        for (global, scale) in live {
+            if !self.toasts.has_output(global) {
+                self.create_toast(global, scale);
+                continue;
+            }
+            let Some(toast) = self
+                .toasts
+                .toasts_mut()
+                .iter_mut()
+                .find(|toast| toast.output_global == global)
+            else {
+                continue;
+            };
+            let scale = SurfaceScale::Integer(scale);
+            if scale != toast.surface.scale {
+                toast.surface.scale = scale;
+                // SAFETY: an already-live toast surface uses compositor v3.
+                unsafe {
+                    surface_set_buffer_scale(
+                        toast.surface.surface,
+                        toast.surface.scale.buffer_scale(),
+                    )
+                };
+                toast.surface.pacing.mark_dirty();
+            }
+        }
+    }
+
+    fn create_toast(&mut self, output_global: u32, scale: i32) {
+        let output = self.output_proxy(output_global);
+        let mut surface = LayerSurface {
+            scale: SurfaceScale::Integer(scale),
+            ..LayerSurface::default()
         };
-        let Some(output) = self.outputs.iter().find(|output| output.name == target) else {
-            return;
-        };
-        crate::platform::log::line(
-            crate::platform::log::Level::State,
-            "notifications.presentation",
-            &format!("presentation now targets {target}"),
-        );
-        self.toast.scale = SurfaceScale::Integer(output.scale.max(1));
-        // SAFETY: compositor, layer shell and target output are live proxies.
+        // SAFETY: compositor, layer shell and output are live proxies owned by this runtime.
         unsafe {
-            self.toast.surface = compositor_create_surface(self.compositor);
-            if self.toast.surface.is_null() {
-                self.disable_presentation();
+            surface.surface = compositor_create_surface(self.compositor);
+            if surface.surface.is_null() {
                 return;
             }
-            self.toast.layer = layer_shell_get_surface(
+            surface.layer = layer_shell_get_surface(
                 self.layer_shell,
-                self.toast.surface,
-                self.output_proxy(output.global),
+                surface.surface,
+                output,
                 LAYER_TOP,
                 self.layer_shell_version,
             );
             let data = (self as *mut Self).cast();
             let listener = &self.layer_listener;
-            if self.toast.layer.is_null()
-                || add_listener(self.toast.layer.cast(), listener, data).is_err()
+            if surface.layer.is_null()
+                || add_listener(surface.layer.cast(), listener, data).is_err()
             {
-                self.destroy_surface();
+                let synthetic = self.uses_synthetic_proxies();
+                surface.destroy(synthetic);
                 return;
             }
-            layer_set_size(self.toast.layer, TOAST_WIDTH, TOAST_HEIGHT);
-            layer_set_anchor(self.toast.layer, ANCHOR_TOP);
-            layer_set_margin(self.toast.layer, TOP_MARGIN, 0, 0, 0);
-            layer_set_exclusive_zone(self.toast.layer, 0);
-            layer_set_keyboard_interactivity(self.toast.layer, 0);
-            surface_set_buffer_scale(self.toast.surface, self.toast.scale.buffer_scale());
+            layer_set_size(surface.layer, TOAST_WIDTH, TOAST_HEIGHT);
+            layer_set_anchor(surface.layer, ANCHOR_TOP);
+            layer_set_margin(surface.layer, TOP_MARGIN, 0, 0, 0);
+            layer_set_exclusive_zone(surface.layer, 0);
+            layer_set_keyboard_interactivity(surface.layer, 0);
+            surface_set_buffer_scale(surface.surface, surface.scale.buffer_scale());
         }
-        self.apply_toast_input_region();
+        self.toasts.push(Toast {
+            output_global,
+            surface,
+        });
+        let index = self.toasts.toasts().len() - 1;
+        self.apply_toast_input_region_for(index);
         // SAFETY: the surface is live and owned by this runtime.
-        unsafe {
-            surface_commit(self.toast.surface);
+        unsafe { surface_commit(self.toasts.toasts()[index].surface.surface) };
+    }
+
+    fn destroy_toast(&mut self, output_global: u32) {
+        let synthetic = self.uses_synthetic_proxies();
+        let Some(mut surface) = self.toasts.take_output(output_global) else {
+            return;
+        };
+        if let PointerFocus::Toast(focused) = self.pointer_focus
+            && focused == surface.surface
+        {
+            self.pointer_focus = PointerFocus::None;
         }
-        self.resolve_center();
+        // SAFETY: the toast owns every proxy it destroys here.
+        unsafe { surface.destroy(synthetic) };
+        if self.toasts.toasts().is_empty() {
+            // Nothing will ever call resolve_toast_hover/clear_hover for any toast again once
+            // the last one is gone, so a still-paused record must be resumed here or it never
+            // expires.
+            self.abandon_toast_hover();
+        }
+    }
+
+    fn destroy_toasts(&mut self) {
+        self.abandon_toast_hover();
+        if matches!(self.pointer_focus, PointerFocus::Toast(_)) {
+            self.pointer_focus = PointerFocus::None;
+        }
+        let synthetic = self.uses_synthetic_proxies();
+        for mut surface in self.toasts.take_all() {
+            // SAFETY: the toast owns every proxy it destroys here.
+            unsafe { surface.destroy(synthetic) };
+        }
     }
 
     /// A repeated center command closes the panel. Without seat input this is its only exit.
@@ -972,21 +1095,32 @@ impl NotificationRuntime {
                 Err(_) => self.icon_cache.insert_failure(key),
             }
         }
-        self.toast.pacing.mark_dirty();
+        self.toasts.mark_all_dirty();
         self.center.pacing.mark_dirty();
     }
 
-    /// Restricts toast input to the cards it draws. Empty space stays click-through, and the
-    /// default infinite region would swallow input across the whole column.
-    fn apply_toast_input_region(&mut self) {
-        if self.toast.surface.is_null() || self.compositor.is_null() {
+    /// Restricts one toast column's input to the cards it draws. Empty space stays click-through,
+    /// and the default infinite region would swallow input across the whole column.
+    fn apply_toast_input_region_for(&mut self, index: usize) {
+        let Some(toast) = self.toasts.toasts().get(index) else {
+            return;
+        };
+        if toast.surface.surface.is_null() || self.compositor.is_null() {
             return;
         }
         let ages = toast_ages(&self.state, wall_clock_seconds());
         let bodies = toast_bodies(&self.state);
-        let lines = body_line_counts(self.toast.renderer.as_mut(), &bodies);
+        let lines = body_line_counts(self.toasts.measuring_renderer(), &bodies);
         let region =
             ToastStack::new().input_region(&toast_records(&self.state, &ages, &[], &lines));
+        let Some(surface) = self
+            .toasts
+            .toasts()
+            .get(index)
+            .map(|toast| toast.surface.surface)
+        else {
+            return;
+        };
         // SAFETY: the compositor and surface are live, and the region is destroyed after the
         // compositor has copied it.
         unsafe {
@@ -1003,7 +1137,7 @@ impl NotificationRuntime {
                     rect.height as i32,
                 );
             }
-            surface_set_input_region(self.toast.surface, handle);
+            surface_set_input_region(surface, handle);
             proxy_destroy(handle.cast());
         }
     }
@@ -1059,7 +1193,7 @@ impl NotificationRuntime {
     fn resolve_hover(&mut self) {
         let (x, y) = self.pointer_position;
         match self.pointer_focus {
-            PointerFocus::Toast => self.resolve_toast_hover(x, y),
+            PointerFocus::Toast(surface) => self.resolve_toast_hover(surface, x, y),
             PointerFocus::Center => self.resolve_center_hover(x, y),
             PointerFocus::Bar(surface) => self.resolve_bar_hover(surface, x, y),
             PointerFocus::None => {}
@@ -1067,9 +1201,12 @@ impl NotificationRuntime {
     }
 
     /// Tests hover against `toast_body_lines`, the metrics of the last thing actually painted,
-    /// rather than re-shaping every visible body's text on a motion event.
-    fn resolve_toast_hover(&mut self, x: f32, y: f32) {
-        if self.toast.renderer.is_none() {
+    /// rather than re-shaping every visible body's text on a motion event. Resolved against the
+    /// surface fresh, rather than trusting a cached index, so a toast that appeared or
+    /// disappeared in between cannot redirect this to the wrong column.
+    fn resolve_toast_hover(&mut self, surface: *mut wl_surface, x: f32, y: f32) {
+        if self.toasts.find_surface(surface).is_none() || self.toasts.measuring_renderer().is_none()
+        {
             return;
         }
         let ages = toast_ages(&self.state, wall_clock_seconds());
@@ -1094,7 +1231,7 @@ impl NotificationRuntime {
         }
         self.toast_hover = hover;
         self.apply_cursor_shape(cursor_shape_for_hover(hover.is_some()));
-        self.toast.pacing.mark_dirty();
+        self.toasts.mark_all_dirty();
         self.try_render();
     }
 
@@ -1153,7 +1290,7 @@ impl NotificationRuntime {
             return;
         }
         if toast_changed {
-            self.toast.pacing.mark_dirty();
+            self.toasts.mark_all_dirty();
         }
         if center_changed {
             self.center.pacing.mark_dirty();
@@ -1184,18 +1321,23 @@ impl NotificationRuntime {
     /// action — since content moving under a stationary pointer produces no new motion event to
     /// trigger the ordinary [`Self::resolve_toast_hover`] path on its own.
     fn reconcile_toast_hover(&mut self) {
-        if self.pointer_focus == PointerFocus::Toast {
+        if let PointerFocus::Toast(surface) = self.pointer_focus {
             let (x, y) = self.pointer_position;
-            self.resolve_toast_hover(x, y);
+            self.resolve_toast_hover(surface, x, y);
         }
     }
 
     /// Resolves a press on a toast card. Its dismiss control ends a presentation rather than
-    /// deleting a record, which is the one place the two hosts differ in effect.
-    fn press_toast(&mut self, x: f32, y: f32) {
+    /// deleting a record, which is the one place the two hosts differ in effect. Resolved against
+    /// the surface fresh, rather than trusting a cached index, so a toast that appeared or
+    /// disappeared in between cannot redirect this to the wrong column.
+    fn press_toast(&mut self, surface: *mut wl_surface, x: f32, y: f32) {
+        if self.toasts.find_surface(surface).is_none() {
+            return;
+        }
         let ages = toast_ages(&self.state, wall_clock_seconds());
         let bodies = toast_bodies(&self.state);
-        let lines = body_line_counts(self.toast.renderer.as_mut(), &bodies);
+        let lines = body_line_counts(self.toasts.measuring_renderer(), &bodies);
         let records = toast_records(&self.state, &ages, &[], &lines);
         let hit = ToastStack::new().hit(x, y, &records);
         drop(records);
@@ -1227,7 +1369,7 @@ impl NotificationRuntime {
                 &format!("unable to deliver a notification effect: {error}"),
             );
         }
-        self.toast.pacing.mark_dirty();
+        self.toasts.mark_all_dirty();
         self.center.pacing.mark_dirty();
         self.reconcile_toast_hover();
         self.try_render();
@@ -1242,7 +1384,7 @@ impl NotificationRuntime {
         else {
             return;
         };
-        let Some(renderer) = self.toast.renderer.as_mut() else {
+        let Some(renderer) = self.toasts.measuring_renderer() else {
             return;
         };
         let Ok(map) = renderer.constrained_cursor_map(body_text(&record.body)) else {
@@ -1281,8 +1423,8 @@ impl NotificationRuntime {
             CenterIntent::ToggleDoNotDisturb => {
                 let enabled = !self.state.dnd_enabled();
                 self.state.set_dnd_enabled(enabled, self.now());
-                // DND changes toast admission, so the toast column is stale too.
-                self.toast.pacing.mark_dirty();
+                // DND changes toast admission, so every toast column is stale too.
+                self.toasts.mark_all_dirty();
             }
             CenterIntent::ClearHistory => {
                 self.state.clear_history();
@@ -1302,7 +1444,7 @@ impl NotificationRuntime {
                             &format!("unable to deliver a notification close: {error}"),
                         );
                     }
-                    self.toast.pacing.mark_dirty();
+                    self.toasts.mark_all_dirty();
                 }
                 // Clearing shortens the list, so a scroll offset that pointed past its new end
                 // has to come back before the next frame reads it.
@@ -1325,7 +1467,7 @@ impl NotificationRuntime {
                         &format!("unable to deliver a notification action: {error}"),
                     );
                 }
-                self.toast.pacing.mark_dirty();
+                self.toasts.mark_all_dirty();
             }
         }
         self.center.pacing.mark_dirty();
@@ -1556,6 +1698,20 @@ impl NotificationRuntime {
         {
             return;
         }
+        // Resolved once per open session: this whole function returns early above the moment
+        // `self.center.surface` exists, so a target chosen here holds until the center closes
+        // and reopens, without needing a separate sticky flag the way the toast once did.
+        self.target = match resolve_target(&self.outputs, self.hypr_json.as_deref()) {
+            TargetResolution::Focused(name) => Some(name),
+            TargetResolution::Fallback(name) => {
+                self.log.state(
+                    "notifications.output",
+                    "no focused monitor reported; falling back to the first named output",
+                );
+                Some(name)
+            }
+            TargetResolution::Unavailable => None,
+        };
         let Some((global, scale)) = self.target.as_deref().and_then(|target| {
             self.outputs
                 .iter()
@@ -1644,63 +1800,98 @@ impl NotificationRuntime {
     }
 
     fn try_render(&mut self) {
-        self.render_toast();
+        self.render_toasts();
         self.render_center();
         self.render_bars();
     }
 
-    fn render_toast(&mut self) {
-        let data = (self as *mut Self).cast();
-        // SAFETY: the display owns this surface and the runtime outlives its frame listener.
-        let (width, height) = match unsafe {
-            prepare_frame(&mut self.toast, self.display, &self.frame_listener, data)
-        } {
-            FramePrep::Skip => return,
-            FramePrep::RendererLost => {
-                self.destroy_surface();
-                return;
-            }
-            FramePrep::Ready { width, height } => (width, height),
+    /// The hover a given toast instance should visually show. Only the instance the pointer is
+    /// physically over highlights its card; pause/resume of its expiry stays driven by the
+    /// global `toast_hover` regardless — this only scopes the *visual* highlight so it does not
+    /// bleed onto every duplicate column across every monitor.
+    fn hover_for(&self, index: usize) -> Option<(usize, CardZone)> {
+        let PointerFocus::Toast(surface) = self.pointer_focus else {
+            return None;
         };
-        // Must land before `render()`: its EGL swap performs the surface's actual commit, and
-        // `wl_surface.set_input_region` only takes effect on the commit that follows it. Setting
-        // the region afterward would leave it pending forever — every real region one commit late,
-        // permanently masked by whatever was pending before.
-        self.apply_toast_input_region();
+        let toast = self.toasts.toasts().get(index)?;
+        if toast.surface.surface != surface {
+            return None;
+        }
+        self.toast_hover
+    }
+
+    fn render_toasts(&mut self) {
         let ages = toast_ages(&self.state, wall_clock_seconds());
         let names = toast_names(&self.state);
         let bodies = toast_bodies(&self.state);
-        let widths = app_name_widths(self.toast.renderer.as_mut(), &names);
-        let lines = body_line_counts(self.toast.renderer.as_mut(), &bodies);
+        let widths = app_name_widths(self.toasts.measuring_renderer(), &names);
+        let lines = body_line_counts(self.toasts.measuring_renderer(), &bodies);
         // Hover resolution tests against exactly what this paint measured, so it never needs to
-        // re-shape text on a motion event.
+        // re-shape text on a motion event. Measurement is identical across every instance, so it
+        // is computed once and shared rather than re-measured per output.
         self.toast_body_lines = lines.clone();
-        let records = toast_records(&self.state, &ages, &widths, &lines);
+        for index in 0..self.toasts.toasts().len() {
+            self.render_toast(index, &ages, &widths, &lines);
+        }
+    }
+
+    fn render_toast(&mut self, index: usize, ages: &[String], widths: &[f32], lines: &[u16]) {
+        let data = (self as *mut Self).cast();
+        let listener = &self.frame_listener;
+        let display = self.display;
+        let Some(toast) = self.toasts.toasts_mut().get_mut(index) else {
+            return;
+        };
+        // SAFETY: the display owns this surface and the runtime outlives its frame listener.
+        let (width, height) =
+            match unsafe { prepare_frame(&mut toast.surface, display, listener, data) } {
+                FramePrep::Skip => return,
+                FramePrep::RendererLost => {
+                    let global = toast.output_global;
+                    self.log.error(
+                        "notifications.toast-render",
+                        "a toast column lost its renderer and was removed",
+                    );
+                    self.destroy_toast(global);
+                    return;
+                }
+                FramePrep::Ready { width, height } => (width, height),
+            };
+        let factor = toast.surface.scale.factor();
+        // Must land before `render()`: its EGL swap performs the surface's actual commit, and
+        // `wl_surface.set_input_region` only takes effect on the commit that follows it. Setting
+        // the region afterward would leave it pending forever — every real region one commit
+        // late, permanently masked by whatever was pending before. Inherently per-surface: a
+        // region set on one instance's surface has zero effect on another's.
+        self.apply_toast_input_region_for(index);
+        let hover = self.hover_for(index);
+        let records = toast_records(&self.state, ages, widths, lines);
+        let records = records.as_slice();
         let stack = ToastStack::new();
-        let factor = self.toast.scale.factor();
-        let composed = stack.scene(&records, self.toast_hover, factor);
+        let composed = stack.scene(records, hover, factor);
         let mut shapes = composed.shapes;
         // Underlines are the only part of a card that needs measurement, so both hosts add
         // them after composing rather than inside the pure layout.
-        for (index, card) in stack.cards(&records).into_iter().enumerate() {
-            if records[index].links.is_empty() {
+        for (card_index, card) in stack.cards(records).into_iter().enumerate() {
+            if records[card_index].links.is_empty() {
                 continue;
             }
-            let Some(renderer) = self.toast.renderer.as_mut() else {
+            let Some(renderer) = self.toasts.measuring_renderer() else {
                 break;
             };
-            let Ok(map) = renderer.constrained_cursor_map(body_text(records[index].body)) else {
+            let Ok(map) = renderer.constrained_cursor_map(body_text(records[card_index].body))
+            else {
                 continue;
             };
             shapes.extend(underlines(
                 &map,
-                records[index].links,
+                records[card_index].links,
                 card.layout.body_row,
                 factor,
             ));
         }
         let slots: Vec<_> = stack
-            .cards(&records)
+            .cards(records)
             .into_iter()
             .zip(records.iter().copied())
             .map(|(card, record)| (card.icon, record))
@@ -1719,14 +1910,29 @@ impl NotificationRuntime {
             editor_overlays: &[],
             overlays: &[],
         };
+        let Some(toast) = self.toasts.toasts_mut().get_mut(index) else {
+            return;
+        };
+        let target = toast.surface.surface;
+        // SAFETY: the toast renderer and surface were prepared for exactly this frame.
         let result = unsafe {
-            self.toast
+            toast
+                .surface
                 .renderer
                 .as_mut()
                 .expect("renderer exists")
-                .render(self.toast.surface, width, height, scene)
+                .render(target, width, height, scene)
         };
-        self.finish_render(result);
+        if result.is_ok() {
+            toast.surface.pacing.mark_render_succeeded();
+        } else {
+            let global = toast.output_global;
+            self.log.error(
+                "notifications.toast-render",
+                "a toast column could not be drawn and was removed",
+            );
+            self.destroy_toast(global);
+        }
     }
 
     fn render_center(&mut self) {
@@ -1826,22 +2032,6 @@ impl NotificationRuntime {
         self.state.close_center();
     }
 
-    fn finish_render(&mut self, result: Result<(), String>) {
-        match result {
-            Ok(()) => self.toast.pacing.mark_render_succeeded(),
-            Err(error) => {
-                // This turns off every notification surface for the rest of the session, so it
-                // is the one failure that must never be silent.
-                self.log.error(
-                    "notifications.render",
-                    &format!("visual notifications are disabled for this session: {error}"),
-                );
-                self.presentation_disabled = true;
-                self.disable_presentation();
-            }
-        }
-    }
-
     fn expire_due(&mut self) -> Result<(), String> {
         let now = self.now();
         let due: Vec<_> = self
@@ -1855,7 +2045,7 @@ impl NotificationRuntime {
             let effects = self.state.expire(lifecycle, now).effects;
             self.emit_effects(effects)?;
         }
-        self.toast.pacing.mark_dirty();
+        self.toasts.mark_all_dirty();
         // An unrelated toast timing out shifts every later index; the one the pointer is still
         // sitting on may no longer be the one this runtime thinks it paused.
         self.reconcile_toast_hover();
@@ -1905,14 +2095,6 @@ impl NotificationRuntime {
     fn uses_synthetic_proxies(&self) -> bool {
         false
     }
-    fn destroy_surface(&mut self) {
-        // Nothing will ever call resolve_toast_hover/clear_hover for this surface again once
-        // it's gone, so a still-paused record must be resumed here or it never expires.
-        self.abandon_toast_hover();
-        let synthetic = self.uses_synthetic_proxies();
-        // SAFETY: the toast surface owns every proxy it destroys here.
-        unsafe { self.toast.destroy(synthetic) };
-    }
     fn destroy_center(&mut self) {
         self.release_focus_grab();
         let synthetic = self.uses_synthetic_proxies();
@@ -1925,7 +2107,7 @@ impl NotificationRuntime {
         unsafe { self.center.destroy(synthetic) };
     }
     fn disable_presentation(&mut self) {
-        self.destroy_surface();
+        self.destroy_toasts();
         self.destroy_center();
         self.destroy_bars();
         self.target = None;
@@ -2582,15 +2764,16 @@ unsafe extern "C" fn registry_remove(data: *mut c_void, _: *mut wl_registry, glo
             let output = app.outputs.remove(index);
             unsafe { proxy_destroy(output.proxy.cast()) };
         }
+        // The center's own target output vanished; the toast has no single target left to lose.
         if app
             .target
             .as_ref()
             .is_some_and(|target| !app.outputs.iter().any(|output| &output.name == target))
         {
-            app.destroy_surface();
             app.destroy_center();
             app.target = None;
         }
+        app.destroy_toast(global);
         app.destroy_bar(global);
         app.resolve_presentation();
     }
@@ -2652,8 +2835,8 @@ unsafe extern "C" fn layer_configure(
     };
     // SAFETY: the acknowledged proxy is the live layer surface that sent this configure.
     unsafe {
-        if app.toast.owns_layer(layer) {
-            app.toast.configure(serial, width, height);
+        if let Some(toast) = app.toasts.find_layer(layer) {
+            toast.surface.configure(serial, width, height);
         } else if app.center.owns_layer(layer) {
             app.center.configure(serial, width, height);
         } else if let Some(bar) = app.bars.find_layer(layer) {
@@ -2674,8 +2857,15 @@ unsafe extern "C" fn layer_closed(data: *mut c_void, layer: *mut zwlr_layer_surf
             app.destroy_bar(global);
             return;
         }
-        app.destroy_surface();
-        app.target = None;
+        // Likewise, a closed toast column takes only its own output's column with it.
+        if let Some(global) = app
+            .toasts
+            .find_layer(layer)
+            .map(|toast| toast.output_global)
+        {
+            app.destroy_toast(global);
+            return;
+        }
         app.presentation_disabled = true;
     }
 }
@@ -2737,8 +2927,8 @@ unsafe extern "C" fn pointer_enter(
             PointerFocus::None
         } else if surface == app.center.surface {
             PointerFocus::Center
-        } else if surface == app.toast.surface {
-            PointerFocus::Toast
+        } else if app.toasts.find_surface(surface).is_some() {
+            PointerFocus::Toast(surface)
         } else if app.bars.find_surface(surface).is_some() {
             PointerFocus::Bar(surface)
         } else {
@@ -2783,7 +2973,7 @@ unsafe extern "C" fn pointer_button(
         let (x, y) = app.pointer_position;
         match app.pointer_focus {
             PointerFocus::Center => app.press_center(x, y),
-            PointerFocus::Toast => app.press_toast(x, y),
+            PointerFocus::Toast(surface) => app.press_toast(surface, x, y),
             PointerFocus::Bar(surface) => app.press_bar(surface, x, y),
             PointerFocus::None => {}
         }
@@ -2920,7 +3110,7 @@ unsafe extern "C" fn keyboard_repeat_info(_: *mut c_void, _: *mut wl_keyboard, _
 unsafe extern "C" fn frame_done(data: *mut c_void, callback: *mut wl_callback, _: u32) {
     if let Some(app) = unsafe { app(data) } {
         unsafe { proxy_destroy(callback.cast()) };
-        if app.toast.retire_frame(callback)
+        if app.toasts.retire_frame(callback)
             || app.center.retire_frame(callback)
             || app.bars.retire_frame(callback)
         {
@@ -2945,13 +3135,27 @@ mod tests {
     /// Fixtures pin the wall clock so an assertion never depends on when the suite ran.
     const TEST_WALL_CLOCK: u64 = 1_700_000_000;
 
+    /// The output global every synthetic single-toast fixture uses, matching `outputs()`'s
+    /// first entry so target-output-removal scenarios exercise it meaningfully.
+    const TOAST_OUTPUT_GLOBAL: u32 = 1;
+
+    fn synthetic_toast_surface() -> LayerSurface {
+        LayerSurface {
+            surface: std::ptr::NonNull::<wl_surface>::dangling().as_ptr(),
+            layer: std::ptr::NonNull::<zwlr_layer_surface_v1>::dangling().as_ptr(),
+            frame: std::ptr::NonNull::<wl_callback>::dangling().as_ptr(),
+            configured: true,
+            ..LayerSurface::default()
+        }
+    }
+
     fn runtime_with_notification() -> NotificationRuntime {
         let mut runtime = NotificationRuntime::new().expect("test runtime should initialize");
         runtime.synthetic_proxies = true;
-        runtime.toast.surface = std::ptr::NonNull::<wl_surface>::dangling().as_ptr();
-        runtime.toast.layer = std::ptr::NonNull::<zwlr_layer_surface_v1>::dangling().as_ptr();
-        runtime.toast.frame = std::ptr::NonNull::<wl_callback>::dangling().as_ptr();
-        runtime.toast.configured = true;
+        runtime.toasts.push(Toast {
+            output_global: TOAST_OUTPUT_GLOBAL,
+            surface: synthetic_toast_surface(),
+        });
         let outcome = runtime.state.receive(
             NotificationRequest {
                 replaces_id: None,
@@ -2977,11 +3181,7 @@ mod tests {
     }
 
     fn assert_presentation_torn_down(runtime: &NotificationRuntime) {
-        assert!(runtime.toast.surface.is_null());
-        assert!(runtime.toast.layer.is_null());
-        assert!(runtime.toast.frame.is_null());
-        assert!(runtime.toast.renderer.is_none());
-        assert!(!runtime.toast.configured);
+        assert!(runtime.toasts.toasts().is_empty());
     }
 
     fn arm_center_surface(runtime: &mut NotificationRuntime) {
@@ -3002,9 +3202,14 @@ mod tests {
     }
 
     fn assert_toast_presentation_intact(runtime: &NotificationRuntime) {
-        assert!(!runtime.toast.surface.is_null());
-        assert!(!runtime.toast.layer.is_null());
-        assert!(runtime.toast.configured);
+        let toast = runtime
+            .toasts
+            .toasts()
+            .first()
+            .expect("the synthetic toast column should still exist");
+        assert!(!toast.surface.surface.is_null());
+        assert!(!toast.surface.layer.is_null());
+        assert!(toast.surface.configured);
     }
 
     fn assert_notification_runtime_remains_alive(runtime: &mut NotificationRuntime) {
@@ -3015,6 +3220,42 @@ mod tests {
             .expect("presentation teardown must not stop D-Bus polling");
         assert!(NotificationDbus::poll_timeout(&plan) >= -1);
         runtime.dbus.abort_poll();
+    }
+
+    #[test]
+    fn toasts_are_addressed_by_the_output_they_belong_to() {
+        let mut toasts = Toasts::default();
+        toasts.push(Toast {
+            output_global: 7,
+            surface: LayerSurface::default(),
+        });
+        toasts.push(Toast {
+            output_global: 9,
+            surface: LayerSurface::default(),
+        });
+
+        assert!(toasts.has_output(7));
+        assert!(!toasts.has_output(8));
+        assert!(toasts.take_output(7).is_some());
+        assert!(!toasts.has_output(7));
+        // Removing one output leaves the other column untouched.
+        assert!(toasts.has_output(9));
+        assert_eq!(toasts.take_all().len(), 1);
+        assert!(toasts.toasts().is_empty());
+    }
+
+    #[test]
+    fn a_null_proxy_never_matches_a_toast() {
+        let mut toasts = Toasts::default();
+        toasts.push(Toast {
+            output_global: 1,
+            surface: LayerSurface::default(),
+        });
+
+        // Default surfaces hold null proxies, and a null must never be mistaken for a match.
+        assert!(toasts.find_surface(std::ptr::null_mut()).is_none());
+        assert!(toasts.find_layer(std::ptr::null_mut()).is_none());
+        assert!(!toasts.retire_frame(std::ptr::null_mut()));
     }
 
     fn outputs() -> Vec<NamedOutput> {
@@ -3149,9 +3390,26 @@ mod tests {
     }
 
     #[test]
-    fn layer_closed_tears_down_only_toast_presentation() {
+    fn layer_closed_tears_down_only_that_toast_column() {
         let mut runtime = runtime_with_notification();
-        runtime.target = Some("DP-1".into());
+        let layer = runtime.toasts.toasts()[0].surface.layer;
+
+        // SAFETY: The callback receives a valid, exclusively borrowed test runtime with no
+        // live Wayland proxies, exercising the terminal layer-surface transition only.
+        unsafe {
+            layer_closed((&mut runtime as *mut NotificationRuntime).cast(), layer);
+        }
+
+        // A recognized toast column's own layer closing is scoped to that column: it must not
+        // read as "presentation is broken" the way an unrecognized layer does below.
+        assert!(!runtime.presentation_disabled);
+        assert_presentation_torn_down(&runtime);
+        assert_notification_runtime_remains_alive(&mut runtime);
+    }
+
+    #[test]
+    fn layer_closed_for_an_unrecognized_layer_disables_presentation_without_touching_the_toast() {
+        let mut runtime = runtime_with_notification();
 
         // SAFETY: The callback receives a valid, exclusively borrowed test runtime with no
         // live Wayland proxies, exercising the terminal layer-surface transition only.
@@ -3163,8 +3421,7 @@ mod tests {
         }
 
         assert!(runtime.presentation_disabled);
-        assert!(runtime.target.is_none());
-        assert_presentation_torn_down(&runtime);
+        assert_toast_presentation_intact(&runtime);
         assert_notification_runtime_remains_alive(&mut runtime);
     }
 
@@ -3191,15 +3448,18 @@ mod tests {
         assert_notification_runtime_remains_alive(&mut runtime);
     }
 
+    /// A render failure on one toast column removes only that column — mirroring `render_bar`'s
+    /// own failure handling — rather than the old single-toast behavior of disabling every
+    /// notification surface for the rest of the session. `destroy_toast` is exactly what
+    /// `render_toast`'s failure branch calls, so exercising it directly here stands in for a
+    /// real EGL failure without needing a live renderer to actually fail.
     #[test]
-    fn render_failure_retires_frame_and_keeps_notification_service_alive() {
+    fn a_toast_columns_render_failure_keeps_the_notification_service_alive() {
         let mut runtime = runtime_with_notification();
-        runtime.target = Some("DP-1".into());
 
-        runtime.finish_render(Err("synthetic EGL failure".into()));
+        runtime.destroy_toast(TOAST_OUTPUT_GLOBAL);
 
-        assert!(runtime.presentation_disabled);
-        assert!(runtime.target.is_none());
+        assert!(!runtime.presentation_disabled);
         assert_presentation_torn_down(&runtime);
         assert_notification_runtime_remains_alive(&mut runtime);
     }
@@ -3324,8 +3584,9 @@ mod tests {
         let records = toast_records(&runtime.state, &ages, &[], &[]);
         let dismiss = ToastStack::new().cards(&records)[0].dismiss;
         drop(records);
+        let surface = runtime.toasts.toasts()[0].surface.surface;
 
-        runtime.press_toast(dismiss.x + 1.0, dismiss.y + 1.0);
+        runtime.press_toast(surface, dismiss.x + 1.0, dismiss.y + 1.0);
 
         // Closing a presentation is not deleting a record: the card moves to the center only.
         assert!(
@@ -3340,6 +3601,61 @@ mod tests {
         assert_eq!(runtime.state.history()[0].id, lifecycle.id);
     }
 
+    /// A distinct address, so a second synthetic toast surface never aliases the first.
+    static mut SECOND_TOAST_SURFACE_PLACEHOLDER: u8 = 0;
+
+    #[test]
+    fn a_toast_press_marks_every_columns_pacing_dirty() {
+        let mut runtime = runtime_with_notification();
+        runtime.toasts.push(Toast {
+            output_global: 2,
+            surface: LayerSurface {
+                surface: (&raw mut SECOND_TOAST_SURFACE_PLACEHOLDER).cast::<wl_surface>(),
+                ..synthetic_toast_surface()
+            },
+        });
+        for toast in runtime.toasts.toasts_mut() {
+            toast.surface.pacing.mark_render_succeeded();
+        }
+        let ages = toast_ages(&runtime.state, wall_clock_seconds());
+        let records = toast_records(&runtime.state, &ages, &[], &[]);
+        let dismiss = ToastStack::new().cards(&records)[0].dismiss;
+        drop(records);
+        let surface = runtime.toasts.toasts()[0].surface.surface;
+
+        runtime.press_toast(surface, dismiss.x + 1.0, dismiss.y + 1.0);
+
+        // The pressed instance's own surface identity does not matter here: content is global,
+        // so every duplicate column must redraw, not only the one the press physically landed on.
+        assert!(
+            runtime
+                .toasts
+                .toasts()
+                .iter()
+                .all(|toast| toast.surface.pacing.can_render(1, 1))
+        );
+    }
+
+    #[test]
+    fn hover_for_only_shows_the_instance_the_pointer_is_actually_over() {
+        let mut runtime = runtime_with_notification();
+        let hovered_surface = runtime.toasts.toasts()[0].surface.surface;
+        runtime.toasts.push(Toast {
+            output_global: 2,
+            surface: LayerSurface {
+                surface: (&raw mut SECOND_TOAST_SURFACE_PLACEHOLDER).cast::<wl_surface>(),
+                ..synthetic_toast_surface()
+            },
+        });
+        runtime.pointer_focus = PointerFocus::Toast(hovered_surface);
+        runtime.toast_hover = Some((0, CardZone::WholeCard));
+
+        // Pause/resume stays global regardless, but the visual highlight belongs only to the
+        // instance the pointer is physically over — it must not bleed onto every duplicate.
+        assert_eq!(runtime.hover_for(0), Some((0, CardZone::WholeCard)));
+        assert_eq!(runtime.hover_for(1), None);
+    }
+
     #[test]
     fn a_toast_press_between_cards_changes_nothing() {
         let mut runtime = runtime_with_notification();
@@ -3347,9 +3663,10 @@ mod tests {
         let records = toast_records(&runtime.state, &ages, &[], &[]);
         let card = ToastStack::new().cards(&records)[0].layout.bounds;
         drop(records);
+        let surface = runtime.toasts.toasts()[0].surface.surface;
 
-        runtime.press_toast(1.0, 1.0);
-        runtime.press_toast(card.x + 1.0, card.y + 1.0);
+        runtime.press_toast(surface, 1.0, 1.0);
+        runtime.press_toast(surface, card.x + 1.0, card.y + 1.0);
 
         assert_eq!(runtime.state.records().len(), 1);
         assert_eq!(runtime.state.history().len(), 1);
@@ -3676,13 +3993,6 @@ mod tests {
     }
 
     #[test]
-    fn unchanged_target_does_not_recreate_the_toast_surface() {
-        assert!(!target_changed(Some("DP-1"), Some("DP-1")));
-        assert!(target_changed(Some("DP-1"), Some("HDMI-A-1")));
-        assert!(target_changed(Some("DP-1"), None));
-    }
-
-    #[test]
     fn the_pointer_serial_is_captured_only_on_enter_never_on_button() {
         let mut runtime = runtime_with_notification();
 
@@ -3800,15 +4110,15 @@ mod tests {
     }
 
     #[test]
-    fn destroy_surface_resumes_a_paused_toast_rather_than_stranding_it() {
-        // Once the surface is gone, nothing will ever call resolve_toast_hover/clear_hover for
-        // it again — without this, a still-paused record would never expire.
+    fn destroy_toasts_resumes_a_paused_toast_rather_than_stranding_it() {
+        // Once every column is gone, nothing will ever call resolve_toast_hover/clear_hover
+        // again — without this, a still-paused record would never expire.
         let mut runtime = runtime_with_notification();
         let lifecycle = runtime.state.visible_toasts()[0];
         runtime.state.pause_expiry(lifecycle, Duration::ZERO);
         runtime.toast_hover = Some((0, CardZone::WholeCard));
 
-        runtime.destroy_surface();
+        runtime.destroy_toasts();
 
         let record = runtime
             .state
