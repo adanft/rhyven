@@ -168,6 +168,7 @@ mod tests {
             received_unix: 0,
             timeout: deadline,
             deadline,
+            paused_remaining: None,
         }
     }
 

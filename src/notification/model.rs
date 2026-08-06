@@ -106,6 +106,11 @@ pub(crate) struct NotificationRecord {
     pub(crate) received_unix: u64,
     pub(crate) timeout: Option<Duration>,
     pub(crate) deadline: Option<Duration>,
+    /// The time left on `deadline` when its toast was last hovered, if it currently is. `None`
+    /// deadline already means "does not expire right now"; this is the one extra fact needed to
+    /// tell "paused" apart from "persistent" so a resume restores the remaining time rather than
+    /// the full timeout.
+    pub(crate) paused_remaining: Option<Duration>,
 }
 
 /// Snapshot retained for the notification center independently of active delivery.

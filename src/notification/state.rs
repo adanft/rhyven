@@ -259,6 +259,43 @@ impl NotificationState {
         &self.records
     }
 
+    /// Pauses one record's expiry for as long as its toast is hovered. A record with nothing to
+    /// pause — persistent (no deadline), or already paused — is left untouched, so this is safe
+    /// to call on an index that turned out not to be who the caller thought it was.
+    pub(crate) fn pause_expiry(&mut self, lifecycle: LifecycleToken, now: Duration) {
+        let Some(record) = self
+            .records
+            .iter_mut()
+            .find(|record| record.lifecycle == lifecycle)
+        else {
+            return;
+        };
+        let Some(deadline) = record.deadline else {
+            return;
+        };
+        if record.paused_remaining.is_some() {
+            return;
+        }
+        record.paused_remaining = Some(deadline.saturating_sub(now));
+        record.deadline = None;
+    }
+
+    /// Resumes a paused record's expiry from the time remaining when it was paused, never
+    /// resetting to the full timeout. A record that was not paused is left untouched.
+    pub(crate) fn resume_expiry(&mut self, lifecycle: LifecycleToken, now: Duration) {
+        let Some(record) = self
+            .records
+            .iter_mut()
+            .find(|record| record.lifecycle == lifecycle)
+        else {
+            return;
+        };
+        let Some(remaining) = record.paused_remaining.take() else {
+            return;
+        };
+        record.deadline = Some(now.saturating_add(remaining));
+    }
+
     pub(crate) fn set_dnd_enabled(&mut self, enabled: bool, now: Duration) {
         self.dnd_enabled = enabled;
         if enabled {
@@ -353,6 +390,7 @@ impl NotificationState {
             received_unix,
             timeout,
             deadline: timeout.map(|timeout| now.saturating_add(timeout)),
+            paused_remaining: None,
         }
     }
 
@@ -1229,6 +1267,110 @@ mod tests {
         );
 
         assert_eq!(state.next_deadline(), Some(Duration::from_secs(7)));
+    }
+
+    #[test]
+    fn pausing_expiry_remembers_the_remaining_time_and_clears_the_deadline() {
+        let mut state = NotificationState::default();
+        let lifecycle = accepted(state.receive(
+            request(Urgency::Normal, Timeout::Explicit(Duration::from_secs(10))),
+            Duration::ZERO,
+            TEST_WALL_CLOCK,
+        ));
+
+        state.pause_expiry(lifecycle, Duration::from_secs(4));
+
+        let record = state
+            .records()
+            .iter()
+            .find(|record| record.lifecycle == lifecycle)
+            .expect("the record still exists");
+        assert_eq!(record.deadline, None);
+        assert_eq!(record.paused_remaining, Some(Duration::from_secs(6)));
+        // A sweep long past the original deadline must not remove a paused record.
+        let outcome = state.expire(lifecycle, Duration::from_secs(100));
+        assert!(outcome.effects.is_empty());
+    }
+
+    #[test]
+    fn resuming_expiry_restores_the_remaining_time_not_the_full_timeout() {
+        let mut state = NotificationState::default();
+        let lifecycle = accepted(state.receive(
+            request(Urgency::Normal, Timeout::Explicit(Duration::from_secs(10))),
+            Duration::ZERO,
+            TEST_WALL_CLOCK,
+        ));
+        state.pause_expiry(lifecycle, Duration::from_secs(4));
+
+        state.resume_expiry(lifecycle, Duration::from_secs(9));
+
+        let record = state
+            .records()
+            .iter()
+            .find(|record| record.lifecycle == lifecycle)
+            .expect("the record still exists");
+        assert_eq!(record.paused_remaining, None);
+        // Six seconds were left when paused; resuming at t=9 restores a deadline of 15, not the
+        // original ten — the pause genuinely stopped the clock rather than just deferring a check.
+        assert_eq!(record.deadline, Some(Duration::from_secs(15)));
+    }
+
+    #[test]
+    fn pausing_a_persistent_or_already_paused_record_is_a_no_op() {
+        let mut state = NotificationState::default();
+        let persistent = accepted(state.receive(
+            request(Urgency::Critical, Timeout::SenderDefault),
+            Duration::ZERO,
+            TEST_WALL_CLOCK,
+        ));
+        let paused = accepted(state.receive(
+            request(Urgency::Normal, Timeout::Explicit(Duration::from_secs(10))),
+            Duration::ZERO,
+            TEST_WALL_CLOCK,
+        ));
+
+        state.pause_expiry(persistent, Duration::from_secs(1));
+        assert_eq!(
+            state
+                .records()
+                .iter()
+                .find(|record| record.lifecycle == persistent)
+                .expect("the record still exists")
+                .paused_remaining,
+            None
+        );
+
+        state.pause_expiry(paused, Duration::from_secs(4));
+        // Pausing again later must not clobber the remaining time already remembered.
+        state.pause_expiry(paused, Duration::from_secs(9));
+        assert_eq!(
+            state
+                .records()
+                .iter()
+                .find(|record| record.lifecycle == paused)
+                .expect("the record still exists")
+                .paused_remaining,
+            Some(Duration::from_secs(6))
+        );
+    }
+
+    #[test]
+    fn resuming_a_record_that_was_never_paused_is_a_no_op() {
+        let mut state = NotificationState::default();
+        let lifecycle = accepted(state.receive(
+            request(Urgency::Normal, Timeout::Explicit(Duration::from_secs(10))),
+            Duration::ZERO,
+            TEST_WALL_CLOCK,
+        ));
+
+        state.resume_expiry(lifecycle, Duration::from_secs(4));
+
+        let record = state
+            .records()
+            .iter()
+            .find(|record| record.lifecycle == lifecycle)
+            .expect("the record still exists");
+        assert_eq!(record.deadline, Some(Duration::from_secs(10)));
     }
 
     #[test]

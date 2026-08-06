@@ -799,6 +799,9 @@ impl NotificationRuntime {
                 }
             }
         }
+        // A new arrival can evict an active record at the cap, and a D-Bus close can remove one
+        // directly — either can shift the toast the pointer is still sitting on.
+        self.reconcile_toast_hover();
         Ok(())
     }
 
@@ -1061,10 +1064,27 @@ impl NotificationRuntime {
         if self.toast_hover == hover {
             return;
         }
+        // Pause/resume follow the toast, not the zone: moving between a card's own controls
+        // must not pause-then-resume-then-pause, so this compares indices, not the full pair.
+        let old_index = self.toast_hover.map(|(index, _)| index);
+        let new_index = hover.map(|(index, _)| index);
+        if old_index != new_index {
+            let now = self.now();
+            if let Some(lifecycle) = old_index.and_then(|index| self.lifecycle_for_toast(index)) {
+                self.state.resume_expiry(lifecycle, now);
+            }
+            if let Some(lifecycle) = new_index.and_then(|index| self.lifecycle_for_toast(index)) {
+                self.state.pause_expiry(lifecycle, now);
+            }
+        }
         self.toast_hover = hover;
         self.apply_cursor_shape(cursor_shape_for_hover(hover.is_some()));
         self.toast.pacing.mark_dirty();
         self.try_render();
+    }
+
+    fn lifecycle_for_toast(&self, index: usize) -> Option<LifecycleToken> {
+        self.state.visible_toasts().get(index).copied()
     }
 
     /// Tests hover against `center_body_lines`, for the same reason [`Self::resolve_toast_hover`]
@@ -1111,7 +1131,7 @@ impl NotificationRuntime {
     /// Clears every surface's hover state and resets the cursor. Nothing is under the pointer
     /// anywhere once it has left every surface this runtime owns.
     fn clear_hover(&mut self) {
-        let toast_changed = self.toast_hover.take().is_some();
+        let toast_changed = self.abandon_toast_hover();
         let center_changed = self.center_hover.take().is_some();
         let bar_changed = self.bars.set_hover(None);
         if !toast_changed && !center_changed && !bar_changed {
@@ -1128,6 +1148,31 @@ impl NotificationRuntime {
         }
         self.apply_cursor_shape(WP_CURSOR_SHAPE_DEVICE_V1_SHAPE_DEFAULT);
         self.try_render();
+    }
+
+    /// Takes the current toast hover and resumes whatever it was pausing. Every place that can
+    /// make the toast surface stop tracking hover — losing pointer focus, losing the pointer
+    /// capability, or tearing down presentation — must go through this, or a paused record can
+    /// become permanently un-expirable once nothing is left to resolve it back to a lifecycle.
+    fn abandon_toast_hover(&mut self) -> bool {
+        let Some((index, _)) = self.toast_hover.take() else {
+            return false;
+        };
+        if let Some(lifecycle) = self.lifecycle_for_toast(index) {
+            self.state.resume_expiry(lifecycle, self.now());
+        }
+        true
+    }
+
+    /// Re-resolves toast hover against current records at the same pointer position. Needed
+    /// after any mutation that can shift `visible_toasts()` — a dismiss, an expiry, an invoked
+    /// action — since content moving under a stationary pointer produces no new motion event to
+    /// trigger the ordinary [`Self::resolve_toast_hover`] path on its own.
+    fn reconcile_toast_hover(&mut self) {
+        if self.pointer_focus == PointerFocus::Toast {
+            let (x, y) = self.pointer_position;
+            self.resolve_toast_hover(x, y);
+        }
     }
 
     /// Resolves a press on a toast card. Its dismiss control ends a presentation rather than
@@ -1169,6 +1214,7 @@ impl NotificationRuntime {
         }
         self.toast.pacing.mark_dirty();
         self.center.pacing.mark_dirty();
+        self.reconcile_toast_hover();
         self.try_render();
     }
 
@@ -1269,6 +1315,9 @@ impl NotificationRuntime {
         }
         self.center.pacing.mark_dirty();
         self.history_dirty = true;
+        // A dismiss or invoked action from the center can remove a record that also happens to
+        // be the currently-hovered toast, even though the press itself landed elsewhere.
+        self.reconcile_toast_hover();
         self.try_render();
     }
 
@@ -1788,6 +1837,9 @@ impl NotificationRuntime {
             self.emit_effects(effects)?;
         }
         self.toast.pacing.mark_dirty();
+        // An unrelated toast timing out shifts every later index; the one the pointer is still
+        // sitting on may no longer be the one this runtime thinks it paused.
+        self.reconcile_toast_hover();
         Ok(())
     }
     fn emit_effects(&self, effects: Vec<NotificationEffect>) -> Result<(), String> {
@@ -1835,6 +1887,9 @@ impl NotificationRuntime {
         false
     }
     fn destroy_surface(&mut self) {
+        // Nothing will ever call resolve_toast_hover/clear_hover for this surface again once
+        // it's gone, so a still-paused record must be resumed here or it never expires.
+        self.abandon_toast_hover();
         let synthetic = self.uses_synthetic_proxies();
         // SAFETY: the toast surface owns every proxy it destroys here.
         unsafe { self.toast.destroy(synthetic) };
@@ -1864,7 +1919,7 @@ impl NotificationRuntime {
         // reused for a later re-enter, and the device itself becomes protocol-inert the moment
         // the capability is lost.
         self.pointer_serial = 0;
-        self.toast_hover = None;
+        self.abandon_toast_hover();
         self.center_hover = None;
         self.bars.set_hover(None);
         self.destroy_cursor_shape_device();
@@ -3654,5 +3709,91 @@ mod tests {
 
         assert!(runtime.cursor_shape_device.is_null());
         assert_eq!(runtime.pointer_serial, 0);
+    }
+
+    #[test]
+    fn abandon_toast_hover_resumes_the_record_it_was_pausing() {
+        let mut runtime = runtime_with_notification();
+        let lifecycle = runtime.state.visible_toasts()[0];
+        runtime.state.pause_expiry(lifecycle, Duration::ZERO);
+        runtime.toast_hover = Some((0, CardZone::WholeCard));
+
+        assert!(runtime.abandon_toast_hover());
+
+        assert!(runtime.toast_hover.is_none());
+        let record = runtime
+            .state
+            .records()
+            .iter()
+            .find(|record| record.lifecycle == lifecycle)
+            .expect("the record still exists");
+        assert!(record.paused_remaining.is_none());
+        assert!(record.deadline.is_some());
+    }
+
+    #[test]
+    fn abandon_toast_hover_is_a_no_op_when_nothing_is_hovered() {
+        let mut runtime = runtime_with_notification();
+
+        assert!(!runtime.abandon_toast_hover());
+    }
+
+    #[test]
+    fn clear_hover_resumes_a_paused_toast_rather_than_stranding_it() {
+        let mut runtime = runtime_with_notification();
+        let lifecycle = runtime.state.visible_toasts()[0];
+        runtime.state.pause_expiry(lifecycle, Duration::ZERO);
+        runtime.toast_hover = Some((0, CardZone::WholeCard));
+
+        runtime.clear_hover();
+
+        let record = runtime
+            .state
+            .records()
+            .iter()
+            .find(|record| record.lifecycle == lifecycle)
+            .expect("the record still exists");
+        assert!(record.paused_remaining.is_none());
+        assert!(record.deadline.is_some());
+    }
+
+    #[test]
+    fn release_pointer_resumes_a_paused_toast_rather_than_stranding_it() {
+        let mut runtime = runtime_with_notification();
+        let lifecycle = runtime.state.visible_toasts()[0];
+        runtime.state.pause_expiry(lifecycle, Duration::ZERO);
+        runtime.toast_hover = Some((0, CardZone::WholeCard));
+
+        runtime.release_pointer();
+
+        let record = runtime
+            .state
+            .records()
+            .iter()
+            .find(|record| record.lifecycle == lifecycle)
+            .expect("the record still exists");
+        assert!(record.paused_remaining.is_none());
+        assert!(record.deadline.is_some());
+    }
+
+    #[test]
+    fn destroy_surface_resumes_a_paused_toast_rather_than_stranding_it() {
+        // Once the surface is gone, nothing will ever call resolve_toast_hover/clear_hover for
+        // it again — without this, a still-paused record would never expire.
+        let mut runtime = runtime_with_notification();
+        let lifecycle = runtime.state.visible_toasts()[0];
+        runtime.state.pause_expiry(lifecycle, Duration::ZERO);
+        runtime.toast_hover = Some((0, CardZone::WholeCard));
+
+        runtime.destroy_surface();
+
+        let record = runtime
+            .state
+            .records()
+            .iter()
+            .find(|record| record.lifecycle == lifecycle)
+            .expect("the record still exists");
+        assert!(record.paused_remaining.is_none());
+        assert!(record.deadline.is_some());
     }
 }
