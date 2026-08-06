@@ -138,11 +138,14 @@ impl NotificationState {
             let urgency = record.urgency;
             self.retain(&record, transient);
             self.records.push(record);
+            let was_visible: Vec<_> = self.toasts.visible().to_vec();
+            let was_pending: Vec<_> = self.toasts.pending().to_vec();
             if self.toast_eligible(urgency) {
                 self.toasts.replace(replaced, lifecycle, &self.records, now);
             } else {
                 self.toasts.remove(replaced, &self.records, now);
             }
+            self.sync_toast_membership(&was_visible, &was_pending, now);
             return ReducerOutcome {
                 accepted: Some(lifecycle),
                 effects: Vec::new(),
@@ -150,6 +153,8 @@ impl NotificationState {
         }
 
         let mut effects = Vec::new();
+        let was_visible: Vec<_> = self.toasts.visible().to_vec();
+        let was_pending: Vec<_> = self.toasts.pending().to_vec();
         if self.records.len() == ACTIVE_CAPACITY {
             let Some(index) = self.eviction_candidate(request.urgency) else {
                 return ReducerOutcome::default();
@@ -172,6 +177,7 @@ impl NotificationState {
         if self.toast_eligible(urgency) {
             self.toasts.admit(lifecycle, &self.records, now);
         }
+        self.sync_toast_membership(&was_visible, &was_pending, now);
         ReducerOutcome {
             accepted: Some(lifecycle),
             effects,
@@ -192,7 +198,10 @@ impl NotificationState {
             return ReducerOutcome::default();
         };
         self.records.remove(index);
+        let was_visible: Vec<_> = self.toasts.visible().to_vec();
+        let was_pending: Vec<_> = self.toasts.pending().to_vec();
         self.toasts.remove(lifecycle, &self.records, now);
+        self.sync_toast_membership(&was_visible, &was_pending, now);
         ReducerOutcome {
             accepted: None,
             effects: vec![NotificationEffect::Close { lifecycle, reason }],
@@ -225,7 +234,10 @@ impl NotificationState {
             };
         }
         self.records.remove(index);
+        let was_visible: Vec<_> = self.toasts.visible().to_vec();
+        let was_pending: Vec<_> = self.toasts.pending().to_vec();
         self.toasts.remove(lifecycle, &self.records, now);
+        self.sync_toast_membership(&was_visible, &was_pending, now);
         ReducerOutcome {
             accepted: None,
             effects: vec![
@@ -245,7 +257,10 @@ impl NotificationState {
             return ReducerOutcome::default();
         };
         self.records.remove(index);
+        let was_visible: Vec<_> = self.toasts.visible().to_vec();
+        let was_pending: Vec<_> = self.toasts.pending().to_vec();
         self.toasts.remove(lifecycle, &self.records, now);
+        self.sync_toast_membership(&was_visible, &was_pending, now);
         ReducerOutcome {
             accepted: None,
             effects: vec![NotificationEffect::Close {
@@ -299,7 +314,47 @@ impl NotificationState {
     pub(crate) fn set_dnd_enabled(&mut self, enabled: bool, now: Duration) {
         self.dnd_enabled = enabled;
         if enabled {
+            let was_visible: Vec<_> = self.toasts.visible().to_vec();
+            let was_pending: Vec<_> = self.toasts.pending().to_vec();
             self.toasts.suppress_pending_noncritical(&self.records, now);
+            self.sync_toast_membership(&was_visible, &was_pending, now);
+        }
+    }
+
+    /// Freezes expiry for anything the toast set just queued and thaws it for anything it just
+    /// promoted to visible, so a record's deadline always matches whether it is actually on
+    /// screen — ported from Noctalia, which does the same to stop a notification queued behind
+    /// a full toast column from silently dying before it ever gets shown.
+    ///
+    /// Only transitions are touched: an already-visible record that neither `was_visible` nor
+    /// the toast set's current membership disagree on is left completely alone, so this can
+    /// never fight an unrelated pause — hovering a card, for instance — on a record that didn't
+    /// actually move.
+    fn sync_toast_membership(
+        &mut self,
+        was_visible: &[LifecycleToken],
+        was_pending: &[LifecycleToken],
+        now: Duration,
+    ) {
+        let newly_visible: Vec<_> = self
+            .toasts
+            .visible()
+            .iter()
+            .copied()
+            .filter(|lifecycle| !was_visible.contains(lifecycle))
+            .collect();
+        let newly_pending: Vec<_> = self
+            .toasts
+            .pending()
+            .iter()
+            .copied()
+            .filter(|lifecycle| !was_pending.contains(lifecycle))
+            .collect();
+        for lifecycle in newly_visible {
+            self.resume_expiry(lifecycle, now);
+        }
+        for lifecycle in newly_pending {
+            self.pause_expiry(lifecycle, now);
         }
     }
 
@@ -1313,6 +1368,108 @@ mod tests {
         // Six seconds were left when paused; resuming at t=9 restores a deadline of 15, not the
         // original ten — the pause genuinely stopped the clock rather than just deferring a check.
         assert_eq!(record.deadline, Some(Duration::from_secs(15)));
+    }
+
+    fn deadline_of(state: &NotificationState, lifecycle: LifecycleToken) -> Option<Duration> {
+        state
+            .records()
+            .iter()
+            .find(|record| record.lifecycle == lifecycle)
+            .expect("the record still exists")
+            .deadline
+    }
+
+    fn paused_remaining_of(
+        state: &NotificationState,
+        lifecycle: LifecycleToken,
+    ) -> Option<Duration> {
+        state
+            .records()
+            .iter()
+            .find(|record| record.lifecycle == lifecycle)
+            .expect("the record still exists")
+            .paused_remaining
+    }
+
+    #[test]
+    fn admitting_past_the_visible_cap_pauses_the_queued_records_expiry() {
+        let mut state = NotificationState::default();
+        let mut lifecycles = Vec::new();
+        for _ in 0..6 {
+            lifecycles.push(accepted(state.receive(
+                request(Urgency::Normal, Timeout::Explicit(Duration::from_secs(10))),
+                Duration::ZERO,
+                TEST_WALL_CLOCK,
+            )));
+        }
+
+        // The sixth notification could not fit in the five visible slots — ported from
+        // Noctalia, which freezes exactly this so a queued notification cannot silently expire
+        // before it is ever actually shown.
+        let queued = lifecycles[5];
+        assert_eq!(deadline_of(&state, queued), None);
+        assert_eq!(
+            paused_remaining_of(&state, queued),
+            Some(Duration::from_secs(10))
+        );
+        // A sweep long past the original ten seconds must not remove it while it is still queued.
+        let outcome = state.expire(queued, Duration::from_secs(100));
+        assert!(outcome.effects.is_empty());
+    }
+
+    #[test]
+    fn promoting_a_queued_toast_resumes_its_expiry() {
+        let mut state = NotificationState::default();
+        let mut lifecycles = Vec::new();
+        for _ in 0..6 {
+            lifecycles.push(accepted(state.receive(
+                request(Urgency::Normal, Timeout::Explicit(Duration::from_secs(10))),
+                Duration::ZERO,
+                TEST_WALL_CLOCK,
+            )));
+        }
+        let queued = lifecycles[5];
+
+        // Closing one of the five visible records frees a slot the queued one is promoted into.
+        state.close(
+            lifecycles[0],
+            CloseReason::Dismissed,
+            Duration::from_secs(30),
+        );
+
+        assert_eq!(paused_remaining_of(&state, queued), None);
+        // It gets its own full ten seconds from the moment it is actually shown, not whatever
+        // was left over from when it first arrived thirty seconds earlier.
+        assert_eq!(deadline_of(&state, queued), Some(Duration::from_secs(40)));
+    }
+
+    #[test]
+    fn admission_never_disturbs_an_unrelated_records_own_pause() {
+        let mut state = NotificationState::default();
+        let hovered = accepted(state.receive(
+            request(Urgency::Normal, Timeout::Explicit(Duration::from_secs(10))),
+            Duration::ZERO,
+            TEST_WALL_CLOCK,
+        ));
+        state.pause_expiry(hovered, Duration::from_secs(2));
+        assert_eq!(
+            paused_remaining_of(&state, hovered),
+            Some(Duration::from_secs(8))
+        );
+
+        // An unrelated new arrival goes through the same admission sync path, but the hovered
+        // record never moved between visible and pending, so it must be left exactly as it was.
+        accepted(state.receive(
+            request(Urgency::Normal, Timeout::Explicit(Duration::from_secs(10))),
+            Duration::from_secs(3),
+            TEST_WALL_CLOCK,
+        ));
+
+        assert_eq!(
+            paused_remaining_of(&state, hovered),
+            Some(Duration::from_secs(8))
+        );
+        assert_eq!(deadline_of(&state, hovered), None);
     }
 
     #[test]

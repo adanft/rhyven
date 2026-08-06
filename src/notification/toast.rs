@@ -89,8 +89,7 @@ impl ToastState {
         &self.visible
     }
 
-    #[cfg(test)]
-    pub(crate) fn pending(&self) -> &[LifecycleToken] {
+    pub(super) fn pending(&self) -> &[LifecycleToken] {
         &self.pending
     }
 
