@@ -1,5 +1,6 @@
 /target/
 /.agents/
+/.claude/
 /.codegraph/
 /.atl/
 /noctalia/
