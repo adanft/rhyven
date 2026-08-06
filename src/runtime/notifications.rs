@@ -1540,7 +1540,12 @@ impl ToastRuntime {
             let Ok(map) = renderer.constrained_cursor_map(body_text(records[index].body)) else {
                 continue;
             };
-            shapes.extend(underlines(&map, records[index].links, card.body, factor));
+            shapes.extend(underlines(
+                &map,
+                records[index].links,
+                card.layout.body_row,
+                factor,
+            ));
         }
         let slots: Vec<_> = stack
             .cards(&records)
@@ -1617,7 +1622,12 @@ impl ToastRuntime {
             let Ok(map) = renderer.constrained_cursor_map(body_text(record.body)) else {
                 continue;
             };
-            shapes.extend(underlines(&map, record.links, row.card.body, factor));
+            shapes.extend(underlines(
+                &map,
+                record.links,
+                row.card.layout.body_row,
+                factor,
+            ));
         }
         let slots: Vec<_> = layout
             .rows(&records, self.center_scroll)
@@ -3127,7 +3137,7 @@ mod tests {
                 expanded: &runtime.expanded,
             },
         );
-        let card = ToastStack::new().cards(&records)[0].bounds;
+        let card = ToastStack::new().cards(&records)[0].layout.bounds;
         drop(records);
 
         runtime.press_toast(1.0, 1.0);
@@ -3213,7 +3223,7 @@ mod tests {
                 expanded: &runtime.expanded,
             },
         );
-        let button = layout.rows(&records, 0)[0].card.actions[0].bounds;
+        let button = layout.rows(&records, 0)[0].card.actions()[0].bounds;
 
         runtime.press_center(button.x + 1.0, button.y + 1.0);
 
@@ -3258,7 +3268,7 @@ mod tests {
                 expanded: &runtime.expanded,
             },
         );
-        let card = layout.rows(&records, 0)[0].card.bounds;
+        let card = layout.rows(&records, 0)[0].card.layout.bounds;
 
         runtime.press_center(title.x + 1.0, title.y + 1.0);
         runtime.press_center(card.x + 1.0, card.y + 1.0);

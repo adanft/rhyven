@@ -234,7 +234,7 @@ impl CenterLayout {
             .take(self.capacity_from(records, first))
             .scan(viewport.y, |top, (index, record)| {
                 let card = Card::new(viewport.x, *top, record);
-                *top += card.bounds.height + CARD_GAP;
+                *top += card.layout.bounds.height + CARD_GAP;
                 Some(CenterRow {
                     index,
                     id: record.id,
@@ -427,11 +427,15 @@ mod tests {
         assert_eq!(rows.len(), layout.capacity_from(&records, 0));
         assert!(rows.len() >= 3, "a usable center shows several cards");
         for row in &rows {
-            assert!(row.card.bounds.y >= viewport.y);
-            assert!(row.card.bounds.y + row.card.bounds.height <= viewport.y + viewport.height);
+            assert!(row.card.layout.bounds.y >= viewport.y);
+            assert!(
+                row.card.layout.bounds.y + row.card.layout.bounds.height
+                    <= viewport.y + viewport.height
+            );
         }
         assert_eq!(
-            rows[1].card.bounds.y - (rows[0].card.bounds.y + rows[0].card.bounds.height),
+            rows[1].card.layout.bounds.y
+                - (rows[0].card.layout.bounds.y + rows[0].card.layout.bounds.height),
             CARD_GAP
         );
     }
@@ -453,7 +457,7 @@ mod tests {
                 .collect::<Vec<_>>()
         );
         assert_eq!(rows[0].index, 2);
-        assert_eq!(rows[0].card.bounds.y, layout.viewport().y);
+        assert_eq!(rows[0].card.layout.bounds.y, layout.viewport().y);
     }
 
     #[test]
@@ -524,8 +528,8 @@ mod tests {
         );
         assert_eq!(
             layout.hit(
-                second.card.actions[0].bounds.x + 1.0,
-                second.card.actions[0].bounds.y + 1.0,
+                second.card.actions()[0].bounds.x + 1.0,
+                second.card.actions()[0].bounds.y + 1.0,
                 &records,
                 0
             ),
@@ -536,8 +540,8 @@ mod tests {
         );
         assert_eq!(
             layout.hit(
-                second.card.body.x + 9.0,
-                second.card.body.y + 1.0,
+                second.card.layout.body_row.x + 9.0,
+                second.card.layout.body_row.y + 1.0,
                 &records,
                 0
             ),

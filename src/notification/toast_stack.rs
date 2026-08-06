@@ -42,7 +42,7 @@ impl ToastStack {
             .take(VISIBLE_CARDS)
             .scan(TOP_PADDING, |top, record| {
                 let card = Card::new(OUTER_PADDING, *top, record);
-                *top += card.bounds.height + CARD_GAP;
+                *top += card.layout.bounds.height + CARD_GAP;
                 Some(card)
             })
             .collect()
@@ -82,7 +82,7 @@ impl ToastStack {
     pub(crate) fn input_region(self, records: &[CardRecord<'_>]) -> Vec<Rect> {
         self.cards(records)
             .into_iter()
-            .map(|card| card.bounds)
+            .map(|card| card.layout.bounds)
             .collect()
     }
 }
@@ -141,12 +141,12 @@ mod tests {
         let entries = entries(VISIBLE_CARDS);
         let mut records = records(&entries);
         let cards = ToastStack::new().cards(&records);
-        let last = cards[VISIBLE_CARDS - 1].bounds;
+        let last = cards[VISIBLE_CARDS - 1].layout.bounds;
 
         assert_eq!(SURFACE_WIDTH, 420);
         assert_eq!(cards.len(), VISIBLE_CARDS);
-        assert_eq!(cards[0].bounds.y, TOP_PADDING);
-        assert_eq!(cards[0].bounds.x, OUTER_PADDING);
+        assert_eq!(cards[0].layout.bounds.y, TOP_PADDING);
+        assert_eq!(cards[0].layout.bounds.x, OUTER_PADDING);
         assert_eq!(SURFACE_WIDTH as f32 - (last.x + last.width), OUTER_PADDING);
         // Ordinary cards leave the surface with room to spare — it is allocated once for the
         // worst case rather than resized every time a body grows.
@@ -159,7 +159,7 @@ mod tests {
             record.expanded = true;
         }
         let tallest = ToastStack::new().cards(&records);
-        let bottom = tallest[VISIBLE_CARDS - 1].bounds;
+        let bottom = tallest[VISIBLE_CARDS - 1].layout.bounds;
         assert!(bottom.y + bottom.height <= SURFACE_HEIGHT as f32 - TOP_PADDING);
     }
 
@@ -169,14 +169,14 @@ mod tests {
         let cards = ToastStack::new().cards(&records(&entries));
 
         assert_eq!(
-            cards[1].bounds.y - (cards[0].bounds.y + cards[0].bounds.height),
+            cards[1].layout.bounds.y - (cards[0].layout.bounds.y + cards[0].layout.bounds.height),
             CARD_GAP
         );
         assert_eq!(
-            cards[2].bounds.y - (cards[1].bounds.y + cards[1].bounds.height),
+            cards[2].layout.bounds.y - (cards[1].layout.bounds.y + cards[1].layout.bounds.height),
             CARD_GAP
         );
-        assert_eq!(cards[0].bounds.x, cards[2].bounds.x);
+        assert_eq!(cards[0].layout.bounds.x, cards[2].layout.bounds.x);
     }
 
     #[test]
@@ -186,7 +186,7 @@ mod tests {
         let cards = ToastStack::new().cards(&records(&entries));
 
         assert_eq!(cards.len(), VISIBLE_CARDS);
-        let last = cards[VISIBLE_CARDS - 1].bounds;
+        let last = cards[VISIBLE_CARDS - 1].layout.bounds;
         assert!(last.y + last.height <= SURFACE_HEIGHT as f32);
     }
 
@@ -199,7 +199,7 @@ mod tests {
         let region = stack.input_region(&records);
 
         assert_eq!(region.len(), 2);
-        assert_eq!(region[0], stack.cards(&records)[0].bounds);
+        assert_eq!(region[0], stack.cards(&records)[0].layout.bounds);
         // The gap between cards and the padding around them stay outside the region, so those
         // clicks reach whatever is underneath.
         let gap_y = region[0].y + region[0].height + CARD_GAP * 0.5;
@@ -224,7 +224,7 @@ mod tests {
             stack.hit(dismiss.x + 1.0, dismiss.y + 1.0, &records),
             Some((2, CardIntent::Dismiss))
         );
-        let button = cards[1].actions[0].bounds;
+        let button = cards[1].actions()[0].bounds;
         assert_eq!(
             stack.hit(button.x + 1.0, button.y + 1.0, &records),
             Some((1, CardIntent::InvokeAction { key: "open".into() }))
@@ -232,8 +232,8 @@ mod tests {
         // Between two cards there is nothing to press.
         assert_eq!(
             stack.hit(
-                cards[0].bounds.x + 1.0,
-                cards[0].bounds.y + cards[0].bounds.height + CARD_GAP * 0.5,
+                cards[0].layout.bounds.x + 1.0,
+                cards[0].layout.bounds.y + cards[0].layout.bounds.height + CARD_GAP * 0.5,
                 &records
             ),
             None

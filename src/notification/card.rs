@@ -276,27 +276,119 @@ pub(crate) enum CardIntent {
     ToggleExpanded,
 }
 
-/// One placed card. Hosts choose the origin; everything inside it is decided here.
-#[derive(Debug, Clone, PartialEq)]
-pub(crate) struct Card {
+/// Where everything on a card sits.
+///
+/// **Nothing here is painted.** The card draws one surface, one strip and its controls; these
+/// boxes exist so that two elements which have to line up are measured from one rectangle
+/// instead of from two chains of constants that happen to agree today. Every alignment defect
+/// this card has had was the same shape: a close control and a sender name with no row between
+/// them, a summary and a header with no column between them.
+///
+/// It is `Copy` and allocates nothing, so expressing the structure costs a frame less than the
+/// arithmetic it replaces, not more.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub(crate) struct CardLayout {
+    /// The card itself, and the only box with a fill.
     pub bounds: Rect,
+    /// Reserved for the sender's icon whether one resolves or not, so text never shifts as
+    /// bitmaps arrive or fail. Spans the card's height; the icon centres inside it.
+    pub icon_column: Rect,
+    /// Every run of text is laid out to this column and to no other width. Its right edge is
+    /// what keeps the header, the summary and the body from ending in three different places.
+    pub text_column: Rect,
+    /// What the close control takes out of the text column, separated from it by one gap.
+    pub close_column: Rect,
+    /// The sender, the age and the close control share this row, and therefore its centre.
+    pub header_row: Rect,
+    pub summary_row: Rect,
+    /// As tall as the lines currently shown, which is what makes the card grow with its message.
+    pub body_row: Rect,
+    /// Absent when the record offers no actions. The one row that reaches past the close
+    /// column, because it is the only one with nothing above it to clear.
+    pub action_row: Option<Rect>,
+}
+
+impl CardLayout {
+    pub(crate) fn new(x: f32, y: f32, record: &CardRecord<'_>) -> Self {
+        let height = record.height();
+        let bounds = Rect::new(x, y, CARD_WIDTH, height);
+        let icon_column = Rect::new(x + LEFT_INSET, y, ICON_SLOT, height);
+        let close_column = Rect::new(
+            x + CARD_WIDTH - RIGHT_INSET - DISMISS_SIZE,
+            y,
+            DISMISS_SIZE,
+            height,
+        );
+        let text_left = icon_column.x + icon_column.width + ROW_GAP;
+        let text_column = Rect::new(
+            text_left,
+            y,
+            (close_column.x - ROW_GAP - text_left).max(0.0),
+            height,
+        );
+        let row = |top: f32, height: f32| Rect::new(text_left, y + top, text_column.width, height);
+        let body_row = row(
+            BODY_TOP,
+            f32::from(record.visible_body_lines()) * BODY_LINE_HEIGHT,
+        );
+        Self {
+            bounds,
+            icon_column,
+            text_column,
+            close_column,
+            header_row: row(HEADER_TOP, HEADER_HEIGHT),
+            summary_row: row(SUMMARY_TOP, SUMMARY_HEIGHT),
+            body_row,
+            action_row: (record.visible_action_count() > 0).then(|| {
+                Rect::new(
+                    text_left,
+                    body_row.y + body_row.height + ROW_GAP,
+                    content_width(),
+                    ACTION_HEIGHT,
+                )
+            }),
+        }
+    }
+
+    /// A square centred inside a box, for a control that is smaller than the slot holding it.
+    fn centred(slot: Rect, size: f32) -> Rect {
+        Rect::new(
+            slot.x + (slot.width - size) * 0.5,
+            slot.y + (slot.height - size) * 0.5,
+            size,
+            size,
+        )
+    }
+}
+
+/// One placed card. Hosts choose the origin; everything inside it is decided here.
+///
+/// `Copy`, and free of heap allocation: a card is built for every visible record on every frame,
+/// so the action list is a fixed slot count rather than a vector.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub(crate) struct Card {
+    pub layout: CardLayout,
+    /// The one box that is filled.
     pub surface: RoundedRect,
     pub accent: RoundedRect,
-    /// Always reserved. The host fills it with a bitmap or a glyph fallback.
+    /// The host fills it with a bitmap or a glyph fallback.
     pub icon: Rect,
     pub dismiss: Rect,
-    pub body: Rect,
     /// The show-more control, absent when the whole body already fits.
     pub disclosure: Option<Rect>,
-    pub actions: Vec<CardAction>,
+    actions: [CardAction; VISIBLE_ACTIONS],
+    action_count: usize,
 }
 
 impl Card {
     pub(crate) fn new(x: f32, y: f32, record: &CardRecord<'_>) -> Self {
-        let height = record.height();
-        let bounds = Rect::new(x, y, CARD_WIDTH, height);
+        let layout = CardLayout::new(x, y, record);
         let accent = accent_color(record.urgency);
-        let mut surface = RoundedRect::new(bounds, CornerRadii::all(CARD_RADIUS), CARD_BACKGROUND);
+        let mut surface = RoundedRect::new(
+            layout.bounds,
+            CornerRadii::all(CARD_RADIUS),
+            CARD_BACKGROUND,
+        );
         surface.border = Some(Border {
             width: BORDER_WIDTH,
             color: CARD_BORDER,
@@ -316,56 +408,65 @@ impl Card {
             accent,
         )
         .clipped(content);
-        let buttons = record.button_actions();
-        let visible_actions = record.visible_action_count();
-        let visible_lines = record.visible_body_lines();
-        let body_height = f32::from(visible_lines) * BODY_LINE_HEIGHT;
-        // The control shares the last visible line, at its far end.
-        let last_line_top =
-            y + BODY_TOP + f32::from(visible_lines.saturating_sub(1)) * BODY_LINE_HEIGHT;
-        let action_top = y + BODY_TOP + body_height + ROW_GAP;
+
+        let empty = CardAction {
+            index: 0,
+            bounds: Rect::new(0.0, 0.0, 0.0, 0.0),
+        };
+        let mut actions = [empty; VISIBLE_ACTIONS];
+        let mut action_count = 0;
+        if let Some(action_row) = layout.action_row {
+            for (slot, index) in record
+                .button_actions()
+                .into_iter()
+                .take(record.visible_action_count())
+                .enumerate()
+            {
+                actions[slot] = CardAction {
+                    index,
+                    bounds: Rect::new(
+                        action_row.x + slot as f32 * (ACTION_WIDTH + ACTION_GAP),
+                        action_row.y,
+                        ACTION_WIDTH,
+                        action_row.height,
+                    ),
+                };
+                action_count += 1;
+            }
+        }
+
         Self {
-            bounds,
             surface,
             accent: edge,
-            // Centred in its slot, and the slot centred against the card, so a tall card does
-            // not leave the icon stranded at the top.
-            icon: Rect::new(
-                x + LEFT_INSET + (ICON_SLOT - ICON_SIZE) * 0.5,
-                y + (height - ICON_SIZE) * 0.5,
-                ICON_SIZE,
-                ICON_SIZE,
-            ),
-            dismiss: Rect::new(
-                x + CARD_WIDTH - RIGHT_INSET - DISMISS_SIZE,
-                y + TOP_INSET,
-                DISMISS_SIZE,
+            icon: CardLayout::centred(layout.icon_column, ICON_SIZE),
+            // The close control is where its column crosses the header row, so it can only ever
+            // share that row's centre.
+            dismiss: CardLayout::centred(
+                Rect::new(
+                    layout.close_column.x,
+                    layout.header_row.y,
+                    layout.close_column.width,
+                    layout.header_row.height,
+                ),
                 DISMISS_SIZE,
             ),
-            body: Rect::new(x + TEXT_INSET, y + BODY_TOP, body_width(), body_height),
             disclosure: record.is_truncated().then(|| {
                 Rect::new(
-                    x + TEXT_INSET + body_width() - DISCLOSURE_WIDTH,
-                    last_line_top,
+                    layout.text_column.x + layout.text_column.width - DISCLOSURE_WIDTH,
+                    layout.body_row.y + layout.body_row.height - BODY_LINE_HEIGHT,
                     DISCLOSURE_WIDTH,
                     BODY_LINE_HEIGHT,
                 )
             }),
-            actions: buttons
-                .into_iter()
-                .take(visible_actions)
-                .enumerate()
-                .map(|(slot, index)| CardAction {
-                    index,
-                    bounds: Rect::new(
-                        x + TEXT_INSET + slot as f32 * (ACTION_WIDTH + ACTION_GAP),
-                        action_top,
-                        ACTION_WIDTH,
-                        ACTION_HEIGHT,
-                    ),
-                })
-                .collect(),
+            actions,
+            action_count,
+            layout,
         }
+    }
+
+    /// The action buttons this card placed.
+    pub(crate) fn actions(&self) -> &[CardAction] {
+        &self.actions[..self.action_count]
     }
 
     /// Resolves a press inside this card. Anywhere without a control is inert.
@@ -373,7 +474,7 @@ impl Card {
         if self.dismiss.contains(x, y) {
             return Some(CardIntent::Dismiss);
         }
-        for action in &self.actions {
+        for action in self.actions() {
             if action.bounds.contains(x, y) {
                 return Some(CardIntent::InvokeAction {
                     key: record.actions[action.index].key.clone(),
@@ -386,18 +487,17 @@ impl Card {
         {
             return Some(CardIntent::ToggleExpanded);
         }
-        if self.body.contains(x, y) && !record.links.is_empty() {
+        if self.layout.body_row.contains(x, y) && !record.links.is_empty() {
             return Some(CardIntent::PressBody {
-                offset: x - self.body.x,
+                offset: x - self.layout.body_row.x,
             });
         }
         // Pressing the card itself invokes the default action, which is how the specification
         // says a notification is activated. Without one, the card stays inert.
-        (self.bounds.contains(x, y) && record.actionable && record.has_default_action()).then(
-            || CardIntent::InvokeAction {
+        (self.layout.bounds.contains(x, y) && record.actionable && record.has_default_action())
+            .then(|| CardIntent::InvokeAction {
                 key: DEFAULT_ACTION.to_owned(),
-            },
-        )
+            })
     }
 
     /// Appends this card's primitives, already scaled to physical pixels.
@@ -428,7 +528,10 @@ impl Card {
             .clamp(0.0, (header_width - SEPARATOR_SPAN - AGE_WIDTH).max(0.0));
         text.push(label(
             record.app_name,
-            (self.bounds.x + TEXT_INSET, self.bounds.y + HEADER_BASELINE),
+            (
+                self.layout.bounds.x + TEXT_INSET,
+                self.layout.bounds.y + HEADER_BASELINE,
+            ),
             HEADER_SIZE,
             HEADER_TEXT,
             name_slot,
@@ -438,16 +541,16 @@ impl Card {
         // A separator with nothing on one side of it is punctuation floating on its own.
         let separated = !record.app_name.is_empty() && !record.age.is_empty();
         let age_x = if separated {
-            self.bounds.x + TEXT_INSET + name_slot + SEPARATOR_SPAN
+            self.layout.bounds.x + TEXT_INSET + name_slot + SEPARATOR_SPAN
         } else {
-            self.bounds.x + TEXT_INSET + name_slot
+            self.layout.bounds.x + TEXT_INSET + name_slot
         };
         if separated {
             text.push(label(
                 HEADER_SEPARATOR,
                 (
-                    self.bounds.x + TEXT_INSET + name_slot + SEPARATOR_GAP,
-                    self.bounds.y + HEADER_BASELINE,
+                    self.layout.bounds.x + TEXT_INSET + name_slot + SEPARATOR_GAP,
+                    self.layout.bounds.y + HEADER_BASELINE,
                 ),
                 HEADER_SIZE,
                 HEADER_TEXT,
@@ -458,16 +561,19 @@ impl Card {
         }
         text.push(label(
             record.age,
-            (age_x, self.bounds.y + HEADER_BASELINE),
+            (age_x, self.layout.bounds.y + HEADER_BASELINE),
             HEADER_SIZE,
             accent_color(record.urgency),
-            (self.bounds.x + TEXT_INSET + header_width - age_x).max(0.0),
+            (self.layout.bounds.x + TEXT_INSET + header_width - age_x).max(0.0),
             TextAlignment::Start,
             factor,
         ));
         text.push(weighted_label(
             record.summary,
-            (self.bounds.x + TEXT_INSET, self.bounds.y + SUMMARY_BASELINE),
+            (
+                self.layout.bounds.x + TEXT_INSET,
+                self.layout.bounds.y + SUMMARY_BASELINE,
+            ),
             SUMMARY_SIZE,
             TEXT_PRIMARY,
             body_width(),
@@ -478,8 +584,8 @@ impl Card {
         text.push(lines_label(
             record.body,
             (
-                self.bounds.x + TEXT_INSET,
-                self.bounds.y + BODY_TOP + BODY_FIRST_BASELINE,
+                self.layout.bounds.x + TEXT_INSET,
+                self.layout.bounds.y + BODY_TOP + BODY_FIRST_BASELINE,
             ),
             BODY_SIZE,
             TEXT_MUTED,
@@ -513,7 +619,7 @@ impl Card {
                 factor,
             ));
         }
-        for action in &self.actions {
+        for action in self.actions() {
             shapes.push(
                 // A pill, like every other control on the card: the radius is half the height,
                 // so it stays a capsule whatever the button measures.
@@ -671,7 +777,7 @@ fn weighted_lines_label(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::shared::ui::{Clip, TextOverflow};
+    use crate::shared::ui::TextOverflow;
 
     fn action(key: &str) -> NotificationAction {
         NotificationAction {
@@ -703,21 +809,21 @@ mod tests {
     fn every_control_stays_inside_the_card() {
         let actions = [action("a"), action("b")];
         let card = Card::new(16.0, 92.0, &record(&actions, &[]));
-        let bounds = card.bounds;
+        let bounds = card.layout.bounds;
 
-        for control in [card.dismiss, card.body, card.icon] {
+        for control in [card.dismiss, card.layout.body_row, card.icon] {
             assert!(control.x >= bounds.x);
             assert!(control.x + control.width <= bounds.x + bounds.width);
             assert!(control.y >= bounds.y);
             assert!(control.y + control.height <= bounds.y + bounds.height);
         }
-        for placed in &card.actions {
+        for placed in card.actions() {
             assert!(placed.bounds.x >= bounds.x + TEXT_INSET);
             assert!(placed.bounds.y + placed.bounds.height <= bounds.y + bounds.height);
         }
         // The body band must not overlap the summary above it or the buttons below it.
-        assert!(card.body.y > bounds.y + SUMMARY_BASELINE);
-        assert!(card.body.y + card.body.height <= card.actions[0].bounds.y);
+        assert!(card.layout.body_row.y > bounds.y + SUMMARY_BASELINE);
+        assert!(card.layout.body_row.y + card.layout.body_row.height <= card.actions()[0].bounds.y);
     }
 
     #[test]
@@ -755,8 +861,8 @@ mod tests {
 
         // Text must not shift as bitmaps arrive or fail, so the slot never depends on state.
         assert_eq!(placed.icon, bare.icon);
-        assert_eq!(placed.body.x, bare.body.x);
-        assert!(placed.body.x >= placed.icon.x + placed.icon.width);
+        assert_eq!(placed.layout.body_row.x, bare.layout.body_row.x);
+        assert!(placed.layout.body_row.x >= placed.icon.x + placed.icon.width);
     }
 
     #[test]
@@ -764,18 +870,21 @@ mod tests {
         let here = Card::new(16.0, 92.0, &record(&[], &[]));
         let there = Card::new(
             16.0,
-            92.0 + here.bounds.height + CARD_GAP,
+            92.0 + here.layout.bounds.height + CARD_GAP,
             &record(&[], &[]),
         );
 
         // Both hosts place the same card; only the origin differs.
-        assert_eq!(there.bounds.width, here.bounds.width);
-        assert_eq!(there.bounds.height, here.bounds.height);
+        assert_eq!(there.layout.bounds.width, here.layout.bounds.width);
+        assert_eq!(there.layout.bounds.height, here.layout.bounds.height);
         assert_eq!(
-            there.dismiss.y - there.bounds.y,
-            here.dismiss.y - here.bounds.y
+            there.dismiss.y - there.layout.bounds.y,
+            here.dismiss.y - here.layout.bounds.y
         );
-        assert_eq!(there.body.y - there.bounds.y, here.body.y - here.bounds.y);
+        assert_eq!(
+            there.layout.body_row.y - there.layout.bounds.y,
+            here.layout.body_row.y - here.layout.bounds.y
+        );
     }
 
     #[test]
@@ -787,9 +896,11 @@ mod tests {
         let card = Card::new(16.0, 92.0, &closed);
 
         // Better no button than a button that silently does nothing.
-        assert!(card.actions.is_empty());
+        assert!(card.actions().is_empty());
         assert_eq!(
-            Card::new(16.0, 92.0, &record(&actions, &[])).actions.len(),
+            Card::new(16.0, 92.0, &record(&actions, &[]))
+                .actions()
+                .len(),
             2
         );
     }
@@ -803,11 +914,16 @@ mod tests {
 
         let card = Card::new(16.0, 92.0, &record(&actions, &[]));
 
-        assert_eq!(card.actions.len(), VISIBLE_ACTIONS);
+        assert_eq!(card.actions().len(), VISIBLE_ACTIONS);
         // Buttons align with the text, past the icon slot, and still clear the card's edge.
-        let last = card.actions[VISIBLE_ACTIONS - 1].bounds;
-        assert_eq!(card.actions[0].bounds.x, card.bounds.x + TEXT_INSET);
-        assert!(last.x + last.width <= card.bounds.x + card.bounds.width - RIGHT_INSET);
+        let last = card.actions()[VISIBLE_ACTIONS - 1].bounds;
+        assert_eq!(
+            card.actions()[0].bounds.x,
+            card.layout.bounds.x + TEXT_INSET
+        );
+        assert!(
+            last.x + last.width <= card.layout.bounds.x + card.layout.bounds.width - RIGHT_INSET
+        );
     }
 
     #[test]
@@ -835,7 +951,7 @@ mod tests {
         // A name too long to fit cannot push the age off the card: past the clamp it ellipsizes.
         let (clamped, _, _) = compose("Endless", 10_000.0);
         let card = Card::new(16.0, 92.0, &record(&[], &[]));
-        assert!(clamped.expect("an age") + AGE_WIDTH <= card.bounds.x + CARD_WIDTH);
+        assert!(clamped.expect("an age") + AGE_WIDTH <= card.layout.bounds.x + CARD_WIDTH);
 
         // A separator with nothing on one side of it is punctuation floating on its own.
         let (_, separator, with_name) = compose("Mail", 30.0);
@@ -862,12 +978,14 @@ mod tests {
         assert_eq!(strip.bounds.y, content.bounds.y);
         assert_eq!(strip.bounds.height, content.bounds.height);
         assert_eq!(strip.bounds.width, ACCENT_WIDTH);
-        assert!(strip.bounds.x > card.bounds.x);
-        assert!(strip.bounds.y > card.bounds.y);
-        assert!(strip.bounds.y + strip.bounds.height < card.bounds.y + card.bounds.height);
+        assert!(strip.bounds.x > card.layout.bounds.x);
+        assert!(strip.bounds.y > card.layout.bounds.y);
+        assert!(
+            strip.bounds.y + strip.bounds.height < card.layout.bounds.y + card.layout.bounds.height
+        );
 
         // The card itself is one plain shape, and the text clears the strip.
-        assert_eq!(card.surface.bounds, card.bounds);
+        assert_eq!(card.surface.bounds, card.layout.bounds);
         assert_eq!(card.surface.clip, None);
         assert!(LEFT_INSET > ACCENT_WIDTH);
     }
@@ -878,7 +996,7 @@ mod tests {
         let card = Card::new(16.0, 92.0, &subject);
         let mut text = Vec::new();
         card.compose(&subject, 1.0, &mut Vec::new(), &mut text);
-        let row_centre = card.bounds.y + HEADER_TOP + HEADER_HEIGHT * 0.5;
+        let row_centre = card.layout.bounds.y + HEADER_TOP + HEADER_HEIGHT * 0.5;
 
         // The close control fills the row, so the row is exactly as tall as it is.
         assert_eq!(card.dismiss.height, HEADER_HEIGHT);
@@ -949,12 +1067,12 @@ mod tests {
 
         // Same line as the body's last one, at the far end of the full column.
         let last_line_top =
-            card.body.y + f32::from(subject.visible_body_lines() - 1) * BODY_LINE_HEIGHT;
+            card.layout.body_row.y + f32::from(subject.visible_body_lines() - 1) * BODY_LINE_HEIGHT;
         assert_eq!(control.y, last_line_top);
         assert_eq!(control.height, BODY_LINE_HEIGHT);
         assert_eq!(
             control.x + control.width,
-            card.bounds.x + TEXT_INSET + body_width()
+            card.layout.bounds.x + TEXT_INSET + body_width()
         );
         // It costs the card no height at all.
         let mut untruncated = subject;
@@ -983,7 +1101,7 @@ mod tests {
         );
         // And the body stops a gap short of the control rather than under it.
         assert_eq!(
-            card.bounds.x + TEXT_INSET + constraint.maximum_width + DISCLOSURE_GAP,
+            card.layout.bounds.x + TEXT_INSET + constraint.maximum_width + DISCLOSURE_GAP,
             control.x
         );
 
@@ -1011,18 +1129,18 @@ mod tests {
 
         // Sender, summary and body share one right edge. A summary running the full width while
         // the header stops short of the close control leaves the column visibly ragged.
-        let edge = card.bounds.x + TEXT_INSET + body_width();
+        let edge = card.layout.bounds.x + TEXT_INSET + body_width();
         assert_eq!(right("summary"), edge);
         assert_eq!(right(subject.body), edge);
         // And that edge is the one the close control dictates, clear of it by a full gap.
         assert_eq!(edge + ROW_GAP, card.dismiss.x);
-        assert!(edge < card.bounds.x + CARD_WIDTH - RIGHT_INSET);
+        assert!(edge < card.layout.bounds.x + CARD_WIDTH - RIGHT_INSET);
 
         // The action row is the one band with nothing above it to clear, so it keeps the card's
         // full width instead of paying for a control it never meets.
-        let last = card.actions[VISIBLE_ACTIONS - 1].bounds;
+        let last = card.actions()[VISIBLE_ACTIONS - 1].bounds;
         assert!(last.x + last.width > edge);
-        assert!(last.x + last.width <= card.bounds.x + TEXT_INSET + content_width());
+        assert!(last.x + last.width <= card.layout.bounds.x + TEXT_INSET + content_width());
     }
 
     #[test]
@@ -1043,7 +1161,120 @@ mod tests {
             }
             assert!(constraint.maximum_width <= body_width());
         }
-        assert_eq!(card.bounds.height, subject.height());
+        assert_eq!(card.layout.bounds.height, subject.height());
+    }
+
+    #[test]
+    fn the_columns_partition_the_card_and_meet_at_one_gap_each() {
+        let actions = [action("a")];
+        let subject = record(&actions, &[]);
+        let card = Card::new(16.0, 92.0, &subject);
+        let layout = card.layout;
+
+        // Left margin, icon column, gap, text column, gap, close column, right margin — and
+        // nothing left over. A column that disagreed with its neighbour would show up here
+        // rather than as a stray pixel on screen.
+        assert_eq!(layout.icon_column.x - layout.bounds.x, LEFT_INSET);
+        assert_eq!(
+            layout.icon_column.x + layout.icon_column.width + ROW_GAP,
+            layout.text_column.x
+        );
+        assert_eq!(
+            layout.text_column.x + layout.text_column.width + ROW_GAP,
+            layout.close_column.x
+        );
+        assert_eq!(
+            layout.close_column.x + layout.close_column.width + RIGHT_INSET,
+            layout.bounds.x + layout.bounds.width
+        );
+        // The text column is the one every run is laid out to.
+        assert_eq!(layout.text_column.width, body_width());
+
+        // Controls sit centred in the box that owns them, so neither can drift on its own.
+        assert_eq!(
+            card.icon.x + card.icon.width * 0.5,
+            layout.icon_column.x + layout.icon_column.width * 0.5
+        );
+        assert_eq!(
+            card.icon.y + card.icon.height * 0.5,
+            layout.bounds.y + layout.bounds.height * 0.5
+        );
+        assert_eq!(
+            card.dismiss.x + card.dismiss.width * 0.5,
+            layout.close_column.x + layout.close_column.width * 0.5
+        );
+        // The close control shares the header row's centre because it is placed from that row.
+        assert_eq!(
+            card.dismiss.y + card.dismiss.height * 0.5,
+            layout.header_row.y + layout.header_row.height * 0.5
+        );
+    }
+
+    #[test]
+    fn the_rows_stack_inside_the_text_column_and_only_actions_reach_past_it() {
+        let actions = [action("a"), action("b"), action("c")];
+        let subject = record(&actions, &[]);
+        let layout = Card::new(16.0, 92.0, &subject).layout;
+        let action_row = layout.action_row.expect("the record offers actions");
+
+        // Header, summary and body are the text column, sliced. None of them can end anywhere
+        // else, which is what the ragged right edge used to be.
+        for row in [layout.header_row, layout.summary_row, layout.body_row] {
+            assert_eq!(row.x, layout.text_column.x);
+            assert_eq!(row.width, layout.text_column.width);
+        }
+        assert_eq!(
+            layout.header_row.y + layout.header_row.height + ROW_GAP,
+            layout.summary_row.y
+        );
+        assert_eq!(
+            layout.summary_row.y + layout.summary_row.height + ROW_GAP,
+            layout.body_row.y
+        );
+        assert_eq!(
+            layout.body_row.y + layout.body_row.height + ROW_GAP,
+            action_row.y
+        );
+
+        // The action row is the exception, and now says so instead of relying on a comment: it
+        // reaches past the close column because nothing above it is in the way.
+        assert_eq!(action_row.x, layout.text_column.x);
+        assert!(action_row.width > layout.text_column.width);
+        assert_eq!(
+            action_row.x + action_row.width + RIGHT_INSET,
+            layout.bounds.x + layout.bounds.width
+        );
+        // Three buttons fit in it, and the last one stays inside.
+        let last = card_last_action(&subject);
+        assert!(last.x + last.width <= action_row.x + action_row.width);
+
+        // A record with no actions has no row at all rather than an empty one.
+        assert!(
+            Card::new(16.0, 92.0, &record(&[], &[]))
+                .layout
+                .action_row
+                .is_none()
+        );
+    }
+
+    fn card_last_action(record: &CardRecord<'_>) -> Rect {
+        let card = Card::new(16.0, 92.0, record);
+        card.actions()[card.actions().len() - 1].bounds
+    }
+
+    #[test]
+    fn a_card_holds_no_heap_allocation() {
+        // A card is rebuilt for every visible record on every frame. Expressing the layout as
+        // boxes has to cost less than the arithmetic it replaced, not more, so the action list
+        // is a fixed slot count and the whole card is Copy.
+        let actions = [action("a"), action("b")];
+        let subject = record(&actions, &[]);
+        let card = Card::new(16.0, 92.0, &subject);
+        let copied = card;
+
+        assert_eq!(copied.actions().len(), 2);
+        assert_eq!(copied.layout, card.layout);
+        assert_eq!(card.actions().len(), 2);
     }
 
     #[test]
@@ -1051,31 +1282,33 @@ mod tests {
         let actions = [action("a")];
         let subject = record(&actions, &[]);
         let card = Card::new(16.0, 92.0, &subject);
-        let button = card.actions[0].bounds;
+        let button = card.actions()[0].bounds;
 
         // Header, summary, body and buttons are laid out one after another; if any two met, the
         // card would draw text on top of text with no way to tell from a screenshot which ran
         // over which.
         assert!(HEADER_TOP + HEADER_HEIGHT <= SUMMARY_TOP);
         assert!(SUMMARY_TOP + SUMMARY_HEIGHT <= BODY_TOP);
-        assert!(card.body.y + card.body.height <= button.y);
+        assert!(card.layout.body_row.y + card.layout.body_row.height <= button.y);
         // The card is exactly as tall as what it holds — no reserved slack, no overflow.
-        assert_eq!(card.bounds.height, subject.height());
+        assert_eq!(card.layout.bounds.height, subject.height());
         assert_eq!(
             button.y + button.height + BOTTOM_INSET,
-            card.bounds.y + card.bounds.height
+            card.layout.bounds.y + card.layout.bounds.height
         );
         // A control at the bottom matches the control at the top, edge for edge.
         assert_eq!(TOP_INSET, BOTTOM_INSET);
-        assert_eq!(card.dismiss.y - card.bounds.y, TOP_INSET);
+        assert_eq!(card.dismiss.y - card.layout.bounds.y, TOP_INSET);
         // The dismiss control and the buttons stay inside the padding on every side.
-        assert!(card.dismiss.y >= card.bounds.y + TOP_INSET);
-        assert!(card.dismiss.x + card.dismiss.width <= card.bounds.x + CARD_WIDTH - RIGHT_INSET);
+        assert!(card.dismiss.y >= card.layout.bounds.y + TOP_INSET);
+        assert!(
+            card.dismiss.x + card.dismiss.width <= card.layout.bounds.x + CARD_WIDTH - RIGHT_INSET
+        );
         // Text clears the accent strip, and the icon is centred against the whole card.
         assert!(TEXT_INSET > ACCENT_WIDTH);
         assert_eq!(
             card.icon.y + card.icon.height * 0.5,
-            card.bounds.y + card.bounds.height * 0.5
+            card.layout.bounds.y + card.layout.bounds.height * 0.5
         );
     }
 
@@ -1119,8 +1352,8 @@ mod tests {
         );
         assert_eq!(
             card.hit(
-                card.actions[1].bounds.x + 1.0,
-                card.actions[1].bounds.y + 1.0,
+                card.actions()[1].bounds.x + 1.0,
+                card.actions()[1].bounds.y + 1.0,
                 &subject
             ),
             Some(CardIntent::InvokeAction {
@@ -1128,17 +1361,29 @@ mod tests {
             })
         );
         assert_eq!(
-            card.hit(card.body.x + 7.0, card.body.y + 1.0, &subject),
+            card.hit(
+                card.layout.body_row.x + 7.0,
+                card.layout.body_row.y + 1.0,
+                &subject
+            ),
             Some(CardIntent::PressBody { offset: 7.0 })
         );
         // Bare card surface is inert, and a body without links stays inert too.
         assert_eq!(
-            card.hit(card.bounds.x + 1.0, card.bounds.y + 1.0, &subject),
+            card.hit(
+                card.layout.bounds.x + 1.0,
+                card.layout.bounds.y + 1.0,
+                &subject
+            ),
             None
         );
         let linkless = record(&actions, &[]);
         assert_eq!(
-            Card::new(16.0, 92.0, &linkless).hit(card.body.x + 7.0, card.body.y + 1.0, &linkless),
+            Card::new(16.0, 92.0, &linkless).hit(
+                card.layout.body_row.x + 7.0,
+                card.layout.body_row.y + 1.0,
+                &linkless
+            ),
             None
         );
     }
@@ -1203,12 +1448,16 @@ mod tests {
         let card = Card::new(16.0, 92.0, &subject);
 
         // Drawing `default` would offer the same thing twice, and its label is often empty.
-        assert_eq!(card.actions.len(), 1);
-        assert_eq!(subject.actions[card.actions[0].index].key, "archive");
+        assert_eq!(card.actions().len(), 1);
+        assert_eq!(subject.actions[card.actions()[0].index].key, "archive");
 
         // Pressing the card where no control sits activates it, which is how the specification
         // says a notification is invoked.
-        let intent = card.hit(card.bounds.x + 4.0, card.bounds.y + 4.0, &subject);
+        let intent = card.hit(
+            card.layout.bounds.x + 4.0,
+            card.layout.bounds.y + 4.0,
+            &subject,
+        );
         assert_eq!(
             intent,
             Some(CardIntent::InvokeAction {
@@ -1223,11 +1472,15 @@ mod tests {
         let subject = record(&actions, &[]);
         let card = Card::new(16.0, 92.0, &subject);
 
-        assert_eq!(card.actions.len(), 1);
+        assert_eq!(card.actions().len(), 1);
         // Every other press still resolves, so inertness is about the card, not the controls.
         assert!(
-            card.hit(card.bounds.x + 4.0, card.bounds.y + 4.0, &subject)
-                .is_none()
+            card.hit(
+                card.layout.bounds.x + 4.0,
+                card.layout.bounds.y + 4.0,
+                &subject
+            )
+            .is_none()
         );
         assert_eq!(
             card.hit(card.dismiss.x + 1.0, card.dismiss.y + 1.0, &subject),
@@ -1251,7 +1504,7 @@ mod tests {
             Some(CardIntent::Dismiss)
         );
         // An explicit button invokes its own action.
-        let button = card.actions[0].bounds;
+        let button = card.actions()[0].bounds;
         assert_eq!(
             card.hit(button.x + 1.0, button.y + 1.0, &subject),
             Some(CardIntent::InvokeAction {
@@ -1260,7 +1513,11 @@ mod tests {
         );
         // The body resolves to its links, so a hyperlink is never swallowed by the card.
         assert!(matches!(
-            card.hit(card.body.x + 1.0, card.body.y + 1.0, &subject),
+            card.hit(
+                card.layout.body_row.x + 1.0,
+                card.layout.body_row.y + 1.0,
+                &subject
+            ),
             Some(CardIntent::PressBody { .. })
         ));
     }
@@ -1273,10 +1530,14 @@ mod tests {
         let card = Card::new(16.0, 92.0, &subject);
 
         // A sender that never asked for actions gets none, whatever keys it happened to send.
-        assert!(card.actions.is_empty());
+        assert!(card.actions().is_empty());
         assert!(
-            card.hit(card.bounds.x + 4.0, card.bounds.y + 4.0, &subject)
-                .is_none()
+            card.hit(
+                card.layout.bounds.x + 4.0,
+                card.layout.bounds.y + 4.0,
+                &subject
+            )
+            .is_none()
         );
     }
 }
