@@ -5,7 +5,7 @@ use crate::platform::wallpaper::{Entry, GalleryUpdate, GalleryWorker, PAGE_SIZE,
 use crate::platform::xkb::{KeyAction, KeyInput};
 use crate::runtime::overlay::{
     OverlayEffect, OverlayFeature, OverlayImage, OverlayScene, OverlaySession, OverlayText,
-    SessionInputEvent,
+    PointerCursor, SessionInputEvent,
 };
 use crate::shared::ui::{Border, Color, CornerRadii, FontStack, Rect, RoundedRect, TextStyle};
 use std::collections::HashMap;
@@ -175,8 +175,8 @@ impl OverlayFeature for WallpaperFeature {
         }
     }
 
-    fn hovering_control(&self) -> bool {
-        self.hovered.is_some()
+    fn hovered_cursor(&self) -> Option<PointerCursor> {
+        self.hovered.is_some().then_some(PointerCursor::Pointer)
     }
 
     fn handle_input(&mut self, event: SessionInputEvent) -> OverlayEffect {

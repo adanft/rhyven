@@ -6,7 +6,7 @@ use crate::platform::screenshot::{self, Completion, Request, Worker};
 use crate::platform::xkb::{KeyAction, KeyInput};
 use crate::runtime::overlay::{
     OverlayBackgroundStart, OverlayEffect, OverlayFeature, OverlayScene, OverlaySession,
-    SessionInputEvent, TextCursorMapFeedback, TextLineMetricsFeedback,
+    PointerCursor, SessionInputEvent, TextCursorMapFeedback, TextLineMetricsFeedback,
 };
 use crate::shared::ui::{LineMetrics, TextCursorMap, TextInput};
 
@@ -48,8 +48,9 @@ impl OverlayFeature for ScreenshotFeature {
         self.height = height;
     }
 
-    fn hovering_control(&self) -> bool {
-        self.model.hovered_target.is_some() || self.model.hovered_delay_action.is_some()
+    fn hovered_cursor(&self) -> Option<PointerCursor> {
+        (self.model.hovered_target.is_some() || self.model.hovered_delay_action.is_some())
+            .then_some(PointerCursor::Pointer)
     }
 
     fn handle_input(&mut self, event: SessionInputEvent) -> OverlayEffect {

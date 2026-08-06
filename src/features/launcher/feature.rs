@@ -5,7 +5,7 @@ use crate::platform::apps::AppEntry;
 use crate::platform::xkb::{KeyAction, KeyInput};
 use crate::runtime::overlay::{
     OverlayClipboardCompletion, OverlayClipboardIntent, OverlayEffect, OverlayFeature,
-    OverlayScene, SessionInputEvent, TextCursorMapFeedback, TextLineMetricsFeedback,
+    OverlayScene, PointerCursor, SessionInputEvent, TextCursorMapFeedback, TextLineMetricsFeedback,
 };
 use crate::shared::ui::{EditAction, InputViewport, LineMetrics, TextCursorMap, TextInput};
 
@@ -531,8 +531,15 @@ impl OverlayFeature for LauncherFeature {
         let _ = self.handle(LauncherInput::Resized { width, height });
     }
 
-    fn hovering_control(&self) -> bool {
-        self.hovered_app.is_some()
+    fn hovered_cursor(&self) -> Option<PointerCursor> {
+        if self.hovered_app.is_some() {
+            return Some(PointerCursor::Pointer);
+        }
+        Panel::launcher()
+            .search_input(self.width, self.height)
+            .bounds
+            .contains(self.pointer_x as f32, self.pointer_y as f32)
+            .then_some(PointerCursor::Text)
     }
 
     fn handle_input(&mut self, event: SessionInputEvent) -> OverlayEffect {
@@ -771,6 +778,32 @@ mod tests {
                 .effect,
             OverlayEffect::Dismiss
         );
+    }
+
+    #[test]
+    fn hovering_the_search_field_shows_the_text_cursor() {
+        let mut feature = LauncherFeature::new(Vec::new());
+        feature.handle(LauncherInput::Resized {
+            width: 1280,
+            height: 720,
+        });
+        assert_eq!(feature.hovered_cursor(), None);
+
+        let search = Panel::launcher().search_input(1280, 720).bounds;
+        feature.handle(LauncherInput::PointerMoved {
+            x: search.x as i32 + 1,
+            y: search.y as i32 + 1,
+            text_boundary: None,
+        });
+        assert_eq!(feature.hovered_cursor(), Some(PointerCursor::Text));
+
+        // Empty space outside every control shows no cursor override at all.
+        feature.handle(LauncherInput::PointerMoved {
+            x: 0,
+            y: 0,
+            text_boundary: None,
+        });
+        assert_eq!(feature.hovered_cursor(), None);
     }
 
     fn map(feature: &LauncherFeature, stops: Vec<CursorStop>) -> TextCursorMap {

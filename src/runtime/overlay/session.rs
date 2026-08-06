@@ -81,17 +81,33 @@ impl TextCursorMapFeedback {
     }
 }
 
+/// What a feature reports being under the pointer, mapped to a protocol shape only at the one
+/// call site that needs the wire constant.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum PointerCursor {
+    Pointer,
+    Text,
+}
+
+impl PointerCursor {
+    const fn shape(self) -> u32 {
+        match self {
+            Self::Pointer => WP_CURSOR_SHAPE_DEVICE_V1_SHAPE_POINTER,
+            Self::Text => WP_CURSOR_SHAPE_DEVICE_V1_SHAPE_TEXT,
+        }
+    }
+}
+
 /// Narrow feature contract. It deliberately exposes no Wayland, EGL, or renderer handle.
 pub(crate) trait OverlayFeature: 'static {
     fn resized(&mut self, width: i32, height: i32);
     fn handle_input(&mut self, event: SessionInputEvent) -> OverlayEffect;
     fn scene(&self, width: i32, height: i32, caret_visible: bool) -> OverlayScene;
 
-    /// Whether the pointer currently sits over something the feature would act on if pressed —
-    /// the hand cursor's condition. False by default: most overlay content is not itself
-    /// clickable the way a tile or a button is.
-    fn hovering_control(&self) -> bool {
-        false
+    /// What the pointer currently sits over, for cursor feedback. `None` by default: most
+    /// overlay content is not itself interactive the way a tile, button, or text field is.
+    fn hovered_cursor(&self) -> Option<PointerCursor> {
+        None
     }
 
     fn text_cursor_map_feedback(&mut self, _: TextCursorMapFeedback) {}
@@ -227,7 +243,7 @@ pub(crate) struct OverlaySession<F> {
     /// enter serial, never a later button or axis serial.
     pointer_serial: u32,
     /// The shape last applied, so a motion event that changes nothing costs one comparison.
-    cursor_hovering: bool,
+    cursor_hovering: Option<PointerCursor>,
     clipboard_source: Option<ClipboardSource>,
     retired_clipboard_sources: Vec<ClipboardSource>,
     clipboard_offers: Vec<ClipboardOffer>,
@@ -308,7 +324,7 @@ impl<F: OverlayFeature> OverlaySession<F> {
             cursor_shape_manager_name: None,
             cursor_shape_device: ptr::null_mut(),
             pointer_serial: 0,
-            cursor_hovering: false,
+            cursor_hovering: None,
             clipboard_source: None,
             retired_clipboard_sources: Vec::new(),
             clipboard_offers: Vec::new(),
@@ -1294,7 +1310,7 @@ impl<F: OverlayFeature> OverlaySession<F> {
     /// using the serial the last `pointer_enter` captured. A no-op once nothing has changed
     /// since the previous call, so cheap to call on every pointer event.
     unsafe fn sync_cursor_shape(&mut self) {
-        let hovering = self.feature.hovering_control();
+        let hovering = self.feature.hovered_cursor();
         if hovering == self.cursor_hovering {
             return;
         }
@@ -1302,11 +1318,10 @@ impl<F: OverlayFeature> OverlaySession<F> {
         if self.cursor_shape_device.is_null() {
             return;
         }
-        let shape = if hovering {
-            WP_CURSOR_SHAPE_DEVICE_V1_SHAPE_POINTER
-        } else {
-            WP_CURSOR_SHAPE_DEVICE_V1_SHAPE_DEFAULT
-        };
+        let shape = hovering.map_or(
+            WP_CURSOR_SHAPE_DEVICE_V1_SHAPE_DEFAULT,
+            PointerCursor::shape,
+        );
         unsafe {
             cursor_shape_device_set_shape(self.cursor_shape_device, self.pointer_serial, shape)
         };
@@ -1911,7 +1926,7 @@ unsafe extern "C" fn pointer_leave<F: OverlayFeature>(
         // is moot — whatever surface it enters next belongs to a different client's cursor
         // requests — but the bookkeeping still needs resetting so a later re-entry is not
         // mistaken for no change.
-        app.cursor_hovering = false;
+        app.cursor_hovering = None;
     }
 }
 unsafe extern "C" fn pointer_motion<F: OverlayFeature>(

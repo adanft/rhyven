@@ -376,6 +376,8 @@ pub static WP_CURSOR_SHAPE_DEVICE_V1_INTERFACE: wl_interface = wl_interface {
 pub const WP_CURSOR_SHAPE_DEVICE_V1_SHAPE_DEFAULT: u32 = 1;
 /// Indicates a link or another interactive element, per the protocol's own wording.
 pub const WP_CURSOR_SHAPE_DEVICE_V1_SHAPE_POINTER: u32 = 4;
+/// "Text may be selected", per the protocol's own wording. The I-beam over a text field.
+pub const WP_CURSOR_SHAPE_DEVICE_V1_SHAPE_TEXT: u32 = 9;
 
 unsafe fn marshal(
     proxy: *mut c_void,
@@ -1106,6 +1108,11 @@ mod tests {
     #[test]
     fn cursor_shape_pointer_matches_the_protocol_entry() {
         assert_eq!(WP_CURSOR_SHAPE_DEVICE_V1_SHAPE_POINTER, 4);
+    }
+
+    #[test]
+    fn cursor_shape_text_matches_the_protocol_entry() {
+        assert_eq!(WP_CURSOR_SHAPE_DEVICE_V1_SHAPE_TEXT, 9);
     }
 
     #[test]
