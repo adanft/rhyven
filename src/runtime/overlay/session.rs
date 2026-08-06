@@ -1390,10 +1390,17 @@ impl<F: OverlayFeature> OverlaySession<F> {
     /// using the serial the last `pointer_enter` captured. A no-op once nothing has changed
     /// since the previous call, so cheap to call on every pointer event.
     unsafe fn sync_cursor_shape(&mut self) {
-        let hovering = self.feature.hovered_cursor();
-        if hovering == self.cursor_hovering {
+        if self.feature.hovered_cursor() == self.cursor_hovering {
             return;
         }
+        unsafe { self.announce_cursor_shape() };
+    }
+
+    /// Announces the cursor unconditionally. On enter the cursor is undefined until this
+    /// client sets one — the compositor keeps showing the previous client's cursor otherwise —
+    /// so a fresh enter must speak even when the hover it reports is unchanged.
+    unsafe fn announce_cursor_shape(&mut self) {
+        let hovering = self.feature.hovered_cursor();
         self.cursor_hovering = hovering;
         if self.cursor_shape_device.is_null() {
             return;
@@ -2014,7 +2021,7 @@ unsafe extern "C" fn pointer_enter<F: OverlayFeature>(
         app.pointer_serial = serial;
         let event = app.input.pointer_enter(x >> 8, y >> 8);
         app.handle_input(event);
-        unsafe { app.sync_cursor_shape() };
+        unsafe { app.announce_cursor_shape() };
     }
 }
 /// The compositor reports that a press landed outside the whitelisted panel surface. That

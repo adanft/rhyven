@@ -2726,6 +2726,10 @@ unsafe extern "C" fn pointer_enter(
             PointerFocus::None
         };
         app.pointer_position = fixed_point(x, y);
+        // On enter the cursor is undefined until this client announces one; the compositor
+        // keeps showing the previous client's cursor otherwise. Hover resolution stays at
+        // `pointer_frame` and only speaks on change, so the announcement must happen here.
+        app.apply_cursor_shape(WP_CURSOR_SHAPE_DEVICE_V1_SHAPE_DEFAULT);
     }
 }
 unsafe extern "C" fn pointer_leave(
