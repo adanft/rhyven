@@ -869,18 +869,20 @@ impl<F: OverlayFeature> OverlaySession<F> {
                 .feature
                 .scene(self.width, self.height, self.input.caret_is_visible());
         }
+        // Must land before `render_scene`: its EGL swap performs the surface's actual commit,
+        // and `wl_surface.set_input_region` only takes effect on the commit that follows it.
+        // Setting the region afterward would leave it pending forever — always one commit late,
+        // permanently masked by whatever was pending before.
+        self.apply_panel_input_region();
         match self.render_scene(scene, physical_width, physical_height) {
-            Ok(()) => {
-                self.pacing.mark_render_succeeded();
-                self.apply_panel_input_region();
-            }
+            Ok(()) => self.pacing.mark_render_succeeded(),
             Err(error) => self.fail(format!("wayface renderer: {error}")),
         }
     }
 
     /// Restricts pointer input to the feature's own panel. Everything else in this
     /// output-spanning surface becomes click-through, so a toast or the bar underneath stays
-    /// reachable. Recomputed after every successful render, not only on resize: a panel like the
+    /// reachable. Recomputed on every render turn, not only on resize: a panel like the
     /// wallpaper gallery's can grow once its content finishes loading, independent of any resize.
     fn apply_panel_input_region(&mut self) {
         if self.surface.is_null() || self.compositor.is_null() {

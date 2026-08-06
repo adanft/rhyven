@@ -866,8 +866,9 @@ impl NotificationRuntime {
         let Some(output) = self.outputs.iter().find(|output| output.name == target) else {
             return;
         };
-        self.log.state(
-            "notifications.output",
+        crate::platform::log::line(
+            crate::platform::log::Level::State,
+            "notifications.presentation",
             &format!("presentation now targets {target}"),
         );
         self.toast.scale = SurfaceScale::Integer(output.scale.max(1));
@@ -1661,6 +1662,11 @@ impl NotificationRuntime {
             }
             FramePrep::Ready { width, height } => (width, height),
         };
+        // Must land before `render()`: its EGL swap performs the surface's actual commit, and
+        // `wl_surface.set_input_region` only takes effect on the commit that follows it. Setting
+        // the region afterward would leave it pending forever — every real region one commit late,
+        // permanently masked by whatever was pending before.
+        self.apply_toast_input_region();
         let ages = toast_ages(&self.state, wall_clock_seconds());
         let names = toast_names(&self.state);
         let bodies = toast_bodies(&self.state);
@@ -1720,7 +1726,6 @@ impl NotificationRuntime {
                 .expect("renderer exists")
                 .render(self.toast.surface, width, height, scene)
         };
-        self.apply_toast_input_region();
         self.finish_render(result);
     }
 
