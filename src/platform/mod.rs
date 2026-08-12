@@ -2,6 +2,7 @@ pub mod apps;
 pub mod audio;
 pub mod backlight;
 pub mod battery;
+pub mod bluetooth;
 mod cairo;
 pub mod clipboard;
 pub mod control;

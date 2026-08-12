@@ -1,0 +1,563 @@
+//! The object BlueZ calls when a device wants to pair.
+//!
+//! Every other D-Bus surface in this shell asks questions. This one answers them: BlueZ invokes
+//! `org.bluez.Agent1` and then *waits*, sometimes for as long as it takes a person to compare six
+//! digits against a phone screen. So the callback here decodes and hands the question on without
+//! answering it, keeping the invocation until a decision arrives — the same shape the notification
+//! service uses, for the same reason.
+//!
+//! The agent is registered with the `KeyboardDisplay` capability. That is what a machine with a
+//! screen and a keyboard actually is, and BlueZ picks which question to ask from it: declaring
+//! anything narrower would make some devices unpairable rather than simply less convenient.
+
+use crate::bluetooth::pairing::{PairingAnswer, PairingPrompt, PairingRequest};
+use std::cell::RefCell;
+use std::collections::VecDeque;
+use std::ffi::{CStr, CString, c_char, c_int, c_uint, c_void};
+use std::ptr;
+use std::rc::Rc;
+
+/// The interface BlueZ expects, complete. A method left out is a device that cannot pair, since
+/// BlueZ chooses among these by what both sides can do rather than by what we prefer.
+const AGENT_XML: &CStr = c"<node><interface name='org.bluez.Agent1'>\
+<method name='Release'/>\
+<method name='RequestPinCode'><arg type='o' direction='in'/><arg type='s' direction='out'/></method>\
+<method name='DisplayPinCode'><arg type='o' direction='in'/><arg type='s' direction='in'/></method>\
+<method name='RequestPasskey'><arg type='o' direction='in'/><arg type='u' direction='out'/></method>\
+<method name='DisplayPasskey'><arg type='o' direction='in'/><arg type='u' direction='in'/><arg type='q' direction='in'/></method>\
+<method name='RequestConfirmation'><arg type='o' direction='in'/><arg type='u' direction='in'/></method>\
+<method name='RequestAuthorization'><arg type='o' direction='in'/></method>\
+<method name='AuthorizeService'><arg type='o' direction='in'/><arg type='s' direction='in'/></method>\
+<method name='Cancel'/>\
+</interface></node>";
+
+const AGENT_INTERFACE: &CStr = c"org.bluez.Agent1";
+const AGENT_PATH: &CStr = c"/org/wayface/BluetoothAgent";
+/// A screen and a keyboard, which is what this machine has. BlueZ reads it to decide which
+/// question to ask.
+const CAPABILITY: &str = "KeyboardDisplay";
+
+/// The error BlueZ understands as "the user said no".
+const ERROR_REJECTED: &CStr = c"org.bluez.Error.Rejected";
+/// And as "nobody is going to answer this".
+const ERROR_CANCELED: &CStr = c"org.bluez.Error.Canceled";
+
+/// The most questions kept while nothing drains them. Small on purpose: a device asks one thing
+/// at a time, and a queue that grew would be holding invocations BlueZ has long since abandoned.
+const MAX_PENDING: usize = 8;
+
+#[repr(C)]
+struct InterfaceVTable {
+    method_call: Option<
+        unsafe extern "C" fn(
+            *mut c_void,
+            *const c_char,
+            *const c_char,
+            *const c_char,
+            *const c_char,
+            *mut c_void,
+            *mut c_void,
+            *mut c_void,
+        ),
+    >,
+    get_property: *const c_void,
+    set_property: *const c_void,
+    padding: [*const c_void; 8],
+}
+
+unsafe extern "C" {
+    fn g_dbus_node_info_new_for_xml(xml: *const c_char, error: *mut *mut c_void) -> *mut c_void;
+    fn g_dbus_node_info_unref(info: *mut c_void);
+    fn g_dbus_node_info_lookup_interface(info: *mut c_void, name: *const c_char) -> *mut c_void;
+    fn g_dbus_connection_register_object(
+        connection: *mut c_void,
+        object_path: *const c_char,
+        interface_info: *mut c_void,
+        vtable: *const InterfaceVTable,
+        user_data: *mut c_void,
+        user_data_free: Option<unsafe extern "C" fn(*mut c_void)>,
+        error: *mut *mut c_void,
+    ) -> c_uint;
+    fn g_dbus_connection_unregister_object(connection: *mut c_void, id: c_uint) -> c_int;
+    fn g_dbus_method_invocation_return_value(invocation: *mut c_void, parameters: *mut c_void);
+    fn g_dbus_method_invocation_return_dbus_error(
+        invocation: *mut c_void,
+        error_name: *const c_char,
+        message: *const c_char,
+    );
+    fn g_variant_new(format: *const c_char, ...) -> *mut c_void;
+    fn g_variant_get_child_value(value: *mut c_void, index: usize) -> *mut c_void;
+    fn g_variant_get_string(value: *mut c_void, length: *mut usize) -> *const c_char;
+    fn g_variant_get_uint32(value: *mut c_void) -> u32;
+    fn g_variant_get_uint16(value: *mut c_void) -> u16;
+    fn g_variant_unref(value: *mut c_void);
+}
+
+/// A question BlueZ asked, with the reply channel it is still waiting on.
+pub(crate) struct PendingCall {
+    pub request: PairingRequest,
+    /// The invocation to answer. Held rather than replied to, which is the whole point of this
+    /// module — nothing here knows what the user will say.
+    invocation: *mut c_void,
+    /// Whether the reply carries a value, and which. A method declared with an out argument must
+    /// be answered with one; answering `RequestPasskey` with an empty tuple is a protocol error,
+    /// not a refusal.
+    reply: ReplyShape,
+}
+
+/// What an accepted answer has to look like on the wire.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum ReplyShape {
+    /// `Release`, `Cancel`, and every confirm-style method: an empty tuple.
+    Empty,
+    Passkey,
+    Pin,
+}
+
+impl PendingCall {
+    /// Sends the user's decision back to BlueZ.
+    ///
+    /// Consumes the call: an invocation may be answered exactly once, and a second reply on the
+    /// same one aborts the process from inside GLib rather than returning an error.
+    pub(crate) fn answer(self, answer: &PairingAnswer) {
+        match (self.reply, answer) {
+            (_, PairingAnswer::Reject) => self.fail(ERROR_REJECTED),
+            (ReplyShape::Empty, PairingAnswer::Accept) => {
+                // SAFETY: a null parameter is how GDBus spells an empty reply tuple.
+                unsafe { g_dbus_method_invocation_return_value(self.invocation, ptr::null_mut()) };
+            }
+            (ReplyShape::Passkey, PairingAnswer::Passkey(passkey)) => {
+                let Ok(format) = CString::new("(u)") else {
+                    return self.fail(ERROR_CANCELED);
+                };
+                // SAFETY: the format names exactly the one integer that follows it, and the
+                // constructed tuple is consumed by the reply.
+                unsafe {
+                    let value = g_variant_new(format.as_ptr(), *passkey);
+                    g_dbus_method_invocation_return_value(self.invocation, value);
+                }
+            }
+            (ReplyShape::Pin, PairingAnswer::Pin(pin)) => {
+                let (Ok(format), Ok(pin)) = (CString::new("(s)"), CString::new(pin.as_str()))
+                else {
+                    return self.fail(ERROR_CANCELED);
+                };
+                // SAFETY: as above, for one string.
+                unsafe {
+                    let value = g_variant_new(format.as_ptr(), pin.as_ptr());
+                    g_dbus_method_invocation_return_value(self.invocation, value);
+                }
+            }
+            // An answer of the wrong shape is refused rather than reshaped. Sending an empty
+            // reply where a passkey was asked for would leave BlueZ parsing a tuple that is not
+            // there, and guessing a value would confirm a pairing nobody agreed to.
+            _ => self.fail(ERROR_REJECTED),
+        }
+    }
+
+    /// Tells BlueZ nobody is going to answer, which is what a withdrawn question needs.
+    pub(crate) fn abandon(self) {
+        self.fail(ERROR_CANCELED);
+    }
+
+    fn fail(self, error: &CStr) {
+        // SAFETY: the invocation is live and answered exactly once, here or in `answer`.
+        unsafe {
+            g_dbus_method_invocation_return_dbus_error(
+                self.invocation,
+                error.as_ptr(),
+                c"".as_ptr(),
+            );
+        }
+    }
+}
+
+/// What the callback puts in the mailbox for the runtime to drain.
+pub(crate) enum AgentEvent {
+    /// A question, waiting on an answer.
+    Ask(PendingCall),
+    /// BlueZ withdrew whatever was open. Carries no reply channel: `Cancel` is answered
+    /// immediately, because there is nothing to decide.
+    Cancel,
+    /// The agent was unregistered from the other side.
+    Released,
+}
+
+type Mailbox = Rc<RefCell<VecDeque<AgentEvent>>>;
+
+/// The exported agent object.
+pub(crate) struct BluetoothAgent {
+    connection: *mut c_void,
+    node: *mut c_void,
+    registration: c_uint,
+    mailbox: Mailbox,
+}
+
+impl BluetoothAgent {
+    /// Exports the agent and registers it with BlueZ.
+    ///
+    /// Registration and the default-agent request are separate asks, and only the first is
+    /// required: another agent may already hold the default, and losing that race still leaves a
+    /// working agent for devices this shell initiates pairing with.
+    pub(crate) fn register(bus: &super::system_bus::SystemBus) -> Option<Self> {
+        let connection = bus.connection();
+        let mut error: *mut c_void = ptr::null_mut();
+        // SAFETY: the XML is static and NUL-terminated; GLib returns an owned node on success.
+        let node = unsafe { g_dbus_node_info_new_for_xml(AGENT_XML.as_ptr(), &mut error) };
+        if node.is_null() {
+            return None;
+        }
+        // SAFETY: the node is live and the interface name is the one it declares.
+        let interface =
+            unsafe { g_dbus_node_info_lookup_interface(node, AGENT_INTERFACE.as_ptr()) };
+        if interface.is_null() {
+            // SAFETY: the node is owned here and released exactly once.
+            unsafe { g_dbus_node_info_unref(node) };
+            return None;
+        }
+
+        let mailbox: Mailbox = Rc::new(RefCell::new(VecDeque::with_capacity(MAX_PENDING)));
+        let vtable = InterfaceVTable {
+            method_call: Some(on_method_call),
+            get_property: ptr::null(),
+            set_property: ptr::null(),
+            padding: [ptr::null(); 8],
+        };
+        let user_data = Rc::into_raw(Rc::clone(&mailbox)).cast_mut().cast();
+        // SAFETY: the vtable outlives the call because GLib copies it; `user_data` is a leaked
+        // `Rc` reclaimed by `drop_mailbox` when the object is unregistered.
+        let registration = unsafe {
+            g_dbus_connection_register_object(
+                connection,
+                AGENT_PATH.as_ptr(),
+                interface,
+                &raw const vtable,
+                user_data,
+                Some(drop_mailbox),
+                &mut error,
+            )
+        };
+        if registration == 0 {
+            // SAFETY: nothing took ownership, so both are released here.
+            unsafe {
+                drop_mailbox(user_data);
+                g_dbus_node_info_unref(node);
+            }
+            return None;
+        }
+
+        let agent = Self {
+            connection,
+            node,
+            registration,
+            mailbox,
+        };
+        if !agent.tell_bluez("RegisterAgent", bus) {
+            return None;
+        }
+        // Best effort. Another agent already holding the default still leaves this one usable for
+        // pairings this shell starts itself.
+        agent.tell_bluez("RequestDefaultAgent", bus);
+        Some(agent)
+    }
+
+    /// Calls one `AgentManager1` method that takes this agent's path.
+    fn tell_bluez(&self, method: &str, bus: &super::system_bus::SystemBus) -> bool {
+        let path = AGENT_PATH.to_str().unwrap_or_default();
+        let parameters = if method == "RegisterAgent" {
+            super::system_bus::SystemBus::path_and_string_argument(path, CAPABILITY)
+        } else {
+            super::system_bus::SystemBus::path_argument(path)
+        };
+        bus.call(
+            super::system_bus::Call {
+                service: "org.bluez",
+                path: "/org/bluez",
+                interface: "org.bluez.AgentManager1",
+                method,
+            },
+            parameters,
+        )
+    }
+
+    /// Takes whatever BlueZ asked since the last drain.
+    pub(crate) fn drain(&self) -> Vec<AgentEvent> {
+        self.mailbox.borrow_mut().drain(..).collect()
+    }
+}
+
+impl Drop for BluetoothAgent {
+    fn drop(&mut self) {
+        // Anything still waiting is told nobody is coming, rather than being left to time out.
+        for event in self.mailbox.borrow_mut().drain(..) {
+            if let AgentEvent::Ask(call) = event {
+                call.abandon();
+            }
+        }
+        // SAFETY: both were produced by this type and are released exactly once.
+        unsafe {
+            g_dbus_connection_unregister_object(self.connection, self.registration);
+            g_dbus_node_info_unref(self.node);
+        }
+    }
+}
+
+/// Reclaims the mailbox reference handed to GLib.
+unsafe extern "C" fn drop_mailbox(data: *mut c_void) {
+    if data.is_null() {
+        return;
+    }
+    // SAFETY: `data` came from `Rc::into_raw` on this exact type and is reclaimed once.
+    drop(unsafe { Rc::from_raw(data.cast::<RefCell<VecDeque<AgentEvent>>>()) });
+}
+
+/// Decodes one call and queues it. Decides nothing.
+unsafe extern "C" fn on_method_call(
+    _connection: *mut c_void,
+    _sender: *const c_char,
+    _path: *const c_char,
+    _interface: *const c_char,
+    method: *const c_char,
+    parameters: *mut c_void,
+    invocation: *mut c_void,
+    data: *mut c_void,
+) {
+    // SAFETY: `data` is the mailbox this object was registered with, alive for the object's life.
+    let Some(mailbox) = (unsafe { data.cast::<RefCell<VecDeque<AgentEvent>>>().as_ref() }) else {
+        return;
+    };
+    // SAFETY: GLib passes a NUL-terminated method name.
+    let method = unsafe { CStr::from_ptr(method) }
+        .to_str()
+        .unwrap_or_default();
+
+    // `Cancel` and `Release` are answered here: there is nothing to decide, and holding them
+    // would leave BlueZ waiting on a question nobody asked.
+    if method == "Cancel" || method == "Release" {
+        // SAFETY: the invocation is live and answered exactly once.
+        unsafe { g_dbus_method_invocation_return_value(invocation, ptr::null_mut()) };
+        let event = if method == "Cancel" {
+            AgentEvent::Cancel
+        } else {
+            AgentEvent::Released
+        };
+        push(mailbox, event, invocation, false);
+        return;
+    }
+
+    let Some(device) = argument_string(parameters, 0) else {
+        // SAFETY: as above.
+        unsafe {
+            g_dbus_method_invocation_return_dbus_error(
+                invocation,
+                ERROR_CANCELED.as_ptr(),
+                c"".as_ptr(),
+            );
+        }
+        return;
+    };
+
+    let (prompt, reply) = match method {
+        "RequestConfirmation" => (
+            PairingPrompt::Confirm {
+                passkey: argument_u32(parameters, 1).unwrap_or(0),
+            },
+            ReplyShape::Empty,
+        ),
+        "DisplayPasskey" => (
+            PairingPrompt::Display {
+                passkey: argument_u32(parameters, 1).unwrap_or(0),
+                entered: argument_u16(parameters, 2).unwrap_or(0),
+            },
+            ReplyShape::Empty,
+        ),
+        // A displayed PIN is the legacy twin of a displayed passkey: the user reads it off this
+        // screen and types it there, and nothing here is waiting on an answer.
+        "DisplayPinCode" => (
+            PairingPrompt::Display {
+                passkey: argument_string(parameters, 1)
+                    .and_then(|pin| pin.parse().ok())
+                    .unwrap_or(0),
+                entered: 0,
+            },
+            ReplyShape::Empty,
+        ),
+        "RequestPasskey" => (PairingPrompt::RequestPasskey, ReplyShape::Passkey),
+        "RequestPinCode" => (PairingPrompt::RequestPin, ReplyShape::Pin),
+        "RequestAuthorization" => (PairingPrompt::Authorize, ReplyShape::Empty),
+        "AuthorizeService" => (
+            PairingPrompt::AuthorizeService {
+                uuid: argument_string(parameters, 1).unwrap_or_default(),
+            },
+            ReplyShape::Empty,
+        ),
+        _ => {
+            // SAFETY: as above.
+            unsafe {
+                g_dbus_method_invocation_return_dbus_error(
+                    invocation,
+                    ERROR_REJECTED.as_ptr(),
+                    c"".as_ptr(),
+                );
+            }
+            return;
+        }
+    };
+
+    push(
+        mailbox,
+        AgentEvent::Ask(PendingCall {
+            request: PairingRequest { device, prompt },
+            invocation,
+            reply,
+        }),
+        invocation,
+        true,
+    );
+}
+
+/// Queues an event, refusing rather than growing without bound.
+fn push(
+    mailbox: &RefCell<VecDeque<AgentEvent>>,
+    event: AgentEvent,
+    invocation: *mut c_void,
+    holds_invocation: bool,
+) {
+    let Ok(mut queue) = mailbox.try_borrow_mut() else {
+        return;
+    };
+    if queue.len() >= MAX_PENDING {
+        if holds_invocation {
+            // SAFETY: the invocation is live and answered exactly once, here.
+            unsafe {
+                g_dbus_method_invocation_return_dbus_error(
+                    invocation,
+                    ERROR_CANCELED.as_ptr(),
+                    c"".as_ptr(),
+                );
+            }
+        }
+        return;
+    }
+    queue.push_back(event);
+}
+
+fn argument_string(parameters: *mut c_void, index: usize) -> Option<String> {
+    if parameters.is_null() {
+        return None;
+    }
+    // SAFETY: the parameter tuple is live for this call and the index is within the signature
+    // declared for the method being handled.
+    unsafe {
+        let child = g_variant_get_child_value(parameters, index);
+        if child.is_null() {
+            return None;
+        }
+        let mut length = 0_usize;
+        let raw = g_variant_get_string(child, &mut length);
+        let decoded = (!raw.is_null()).then(|| {
+            let bytes = std::slice::from_raw_parts(raw.cast::<u8>(), length);
+            String::from_utf8_lossy(bytes).into_owned()
+        });
+        g_variant_unref(child);
+        decoded
+    }
+}
+
+fn argument_u32(parameters: *mut c_void, index: usize) -> Option<u32> {
+    if parameters.is_null() {
+        return None;
+    }
+    // SAFETY: as above.
+    unsafe {
+        let child = g_variant_get_child_value(parameters, index);
+        if child.is_null() {
+            return None;
+        }
+        let value = g_variant_get_uint32(child);
+        g_variant_unref(child);
+        Some(value)
+    }
+}
+
+fn argument_u16(parameters: *mut c_void, index: usize) -> Option<u16> {
+    if parameters.is_null() {
+        return None;
+    }
+    // SAFETY: as above.
+    unsafe {
+        let child = g_variant_get_child_value(parameters, index);
+        if child.is_null() {
+            return None;
+        }
+        let value = g_variant_get_uint16(child);
+        g_variant_unref(child);
+        Some(value)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn the_declared_interface_carries_every_method_bluez_can_call() {
+        let xml = AGENT_XML.to_str().expect("the interface is text");
+
+        // BlueZ chooses among these by what both sides can do. One left out is a device that
+        // cannot pair rather than one that pairs less conveniently.
+        for method in [
+            "Release",
+            "RequestPinCode",
+            "DisplayPinCode",
+            "RequestPasskey",
+            "DisplayPasskey",
+            "RequestConfirmation",
+            "RequestAuthorization",
+            "AuthorizeService",
+            "Cancel",
+        ] {
+            assert!(
+                xml.contains(&format!("name='{method}'")),
+                "{method} is not declared"
+            );
+        }
+    }
+
+    #[test]
+    fn the_methods_that_answer_with_a_value_declare_one() {
+        let xml = AGENT_XML.to_str().expect("the interface is text");
+
+        // A method declared with an out argument must be answered with one; an empty reply there
+        // is a protocol error rather than a refusal.
+        assert!(xml.contains("<method name='RequestPinCode'><arg type='o' direction='in'/><arg type='s' direction='out'/>"));
+        assert!(xml.contains("<method name='RequestPasskey'><arg type='o' direction='in'/><arg type='u' direction='out'/>"));
+    }
+
+    #[test]
+    fn the_capability_is_what_this_machine_actually_is() {
+        // A screen and a keyboard. Anything narrower makes some devices unpairable.
+        assert_eq!(CAPABILITY, "KeyboardDisplay");
+    }
+
+    #[test]
+    fn the_agent_path_is_this_shells_own() {
+        // Two agents at one path would be one agent, and the other shell's.
+        let path = AGENT_PATH.to_str().expect("the path is text");
+        assert!(path.starts_with('/'));
+        assert!(path.contains("wayface"));
+    }
+
+    #[test]
+    fn refusal_and_withdrawal_are_different_words_to_bluez() {
+        // "The user said no" and "nobody is coming" mean different things to a device deciding
+        // whether to ask again.
+        assert_ne!(ERROR_REJECTED, ERROR_CANCELED);
+        assert!(
+            ERROR_REJECTED
+                .to_str()
+                .expect("text")
+                .starts_with("org.bluez.Error.")
+        );
+    }
+}

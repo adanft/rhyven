@@ -1,9 +1,10 @@
 //! The control centre as an overlay feature: reads on open, writes on press.
 
-use super::model::{Control, ControlIntent, controls};
+use super::model::{AudioInputs, Control, ControlIntent, controls};
 use super::scene::{self, ControlTarget, Layout};
 use crate::platform::audio::{self, AudioState, Device, Stream};
 use crate::platform::backlight::{self, Brightness};
+use crate::platform::bluetooth::{self, Device as BluetoothDevice};
 use crate::platform::preferences;
 use crate::platform::system_bus::SystemBus;
 use crate::platform::system_services::{self, SystemServices};
@@ -27,6 +28,9 @@ pub(crate) struct ControlCenterFeature {
     streams: Vec<Stream>,
     /// What is in range. Empty when the radio is off, which is also when the list is not offered.
     networks: Vec<Network>,
+    /// What the adapter knows about. Empty when the radio is off, which is also when it is not
+    /// offered.
+    bluetooth_devices: Vec<BluetoothDevice>,
     brightness: Option<Brightness>,
     services: SystemServices,
     rows: Vec<Control>,
@@ -47,6 +51,7 @@ impl Default for ControlCenterFeature {
             inputs: audio::devices(audio::Direction::Input),
             streams: audio::streams(),
             networks: bus.as_ref().map(wifi::networks).unwrap_or_default(),
+            bluetooth_devices: bluetooth::devices(),
             brightness: backlight::read(),
             services: bus.as_ref().map(system_services::read).unwrap_or_default(),
             bus,
@@ -69,13 +74,16 @@ impl ControlCenterFeature {
 
     fn rebuild(&mut self) {
         self.rows = controls(
-            self.audio,
+            AudioInputs {
+                state: self.audio,
+                outputs: self.outputs.clone(),
+                inputs: self.inputs.clone(),
+                streams: self.streams.clone(),
+            },
             self.brightness,
             &self.services,
-            self.outputs.clone(),
-            self.inputs.clone(),
-            self.streams.clone(),
             self.networks.clone(),
+            self.bluetooth_devices.clone(),
         );
     }
 
@@ -94,6 +102,7 @@ impl ControlCenterFeature {
             self.services = system_services::read(bus);
             self.networks = wifi::networks(bus);
         }
+        self.bluetooth_devices = bluetooth::devices();
         self.rebuild();
         OverlayEffect::Redraw
     }
@@ -117,6 +126,23 @@ impl ControlCenterFeature {
                     return OverlayEffect::None;
                 };
                 system_services::set_bluetooth_powered(bus, powered);
+            }
+            ControlIntent::UseBluetoothDevice { path } => {
+                let Some(bus) = self.bus.as_ref() else {
+                    return OverlayEffect::None;
+                };
+                // Whatever this device needs next. Pairing is the only one that opens a
+                // conversation; the other two are immediate.
+                let device = self
+                    .bluetooth_devices
+                    .iter()
+                    .find(|device| device.path == path);
+                match device {
+                    Some(device) if device.connected => bluetooth::disconnect(bus, &path),
+                    Some(device) if device.paired => bluetooth::connect(bus, &path),
+                    Some(_) => bluetooth::pair(bus, &path),
+                    None => false,
+                };
             }
             ControlIntent::JoinNetwork { ssid } => {
                 wifi::join(&ssid, None);
@@ -263,6 +289,7 @@ mod tests {
             inputs: Vec::new(),
             streams: Vec::new(),
             networks: Vec::new(),
+            bluetooth_devices: Vec::new(),
             rows: Vec::new(),
             hovered: None,
             dragging: None,

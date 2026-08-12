@@ -8,6 +8,7 @@
 
 use crate::platform::audio::{AudioState, Device, Direction, Stream};
 use crate::platform::backlight::Brightness;
+use crate::platform::bluetooth::Device as BluetoothDevice;
 use crate::platform::system_services::{BluetoothState, PowerProfile, SystemServices};
 use crate::platform::wifi::Network;
 
@@ -29,6 +30,8 @@ pub(crate) enum ControlId {
     /// The networks in range, when the radio is on.
     WifiNetworks,
     Bluetooth,
+    /// The devices the adapter knows about, when it is on.
+    BluetoothDevices,
     PowerProfile,
 }
 
@@ -64,6 +67,25 @@ pub(crate) struct DeviceOption {
     pub name: String,
     pub description: String,
     pub is_default: bool,
+}
+
+impl From<BluetoothDevice> for DeviceOption {
+    /// A device becomes a row like any other. Its state rides in the label rather than a column,
+    /// because "connected" and "paired" are things a user reads rather than compares.
+    fn from(device: BluetoothDevice) -> Self {
+        let state = if device.connected {
+            "  connected"
+        } else if device.paired {
+            "  paired"
+        } else {
+            ""
+        };
+        Self {
+            description: format!("{}{state}", device.name),
+            name: device.path,
+            is_default: device.connected,
+        }
+    }
 }
 
 impl From<Network> for DeviceOption {
@@ -128,6 +150,10 @@ pub(crate) enum ControlIntent {
     JoinNetwork {
         ssid: String,
     },
+    /// Pair, connect, or disconnect — whichever this device is not yet.
+    UseBluetoothDevice {
+        path: String,
+    },
     ToggleStreamMute {
         id: u32,
     },
@@ -145,15 +171,32 @@ const GLYPH_PROFILE: &str = "\u{f0e4}";
 /// A control whose hardware or daemon is absent contributes no row at all — the same rule the
 /// status bar already follows. A panel that offered a brightness slider on a desktop would be
 /// offering something that cannot work.
+/// Everything the panel knows about sound: the two endpoints' levels, the devices each can be
+/// switched between, and what every application is playing at.
+///
+/// Grouped because they are one subject, and because passing them flat made this an
+/// eight-argument call where four of the arguments were the same thing seen four ways.
+#[derive(Debug, Clone, Default)]
+pub(crate) struct AudioInputs {
+    pub state: AudioState,
+    pub outputs: Vec<Device>,
+    pub inputs: Vec<Device>,
+    pub streams: Vec<Stream>,
+}
+
 pub(crate) fn controls(
-    audio: AudioState,
+    audio: AudioInputs,
     brightness: Option<Brightness>,
     services: &SystemServices,
-    outputs: Vec<Device>,
-    inputs: Vec<Device>,
-    streams: Vec<Stream>,
     networks: Vec<Network>,
+    bluetooth_devices: Vec<BluetoothDevice>,
 ) -> Vec<Control> {
+    let AudioInputs {
+        state: audio,
+        outputs,
+        inputs,
+        streams,
+    } = audio;
     let mut controls = Vec::new();
 
     if audio.sink.available {
@@ -257,6 +300,21 @@ pub(crate) fn controls(
             },
         });
     }
+    // Under the switch that powers the radio, and only while it is on: a device list beside a
+    // radio that is off would be offering what cannot be reached.
+    if services.bluetooth == Some(BluetoothState::Powered) && !bluetooth_devices.is_empty() {
+        controls.push(Control {
+            id: ControlId::BluetoothDevices,
+            glyph: GLYPH_BLUETOOTH,
+            label: "Devices".to_owned(),
+            kind: ControlKind::Devices {
+                options: bluetooth_devices
+                    .into_iter()
+                    .map(DeviceOption::from)
+                    .collect(),
+            },
+        });
+    }
     if let Some(profile) = services.power_profile {
         controls.push(Control {
             id: ControlId::PowerProfile,
@@ -322,6 +380,15 @@ impl Control {
                 .get(option?)
                 .copied()
                 .map(ControlIntent::SetPowerProfile),
+            (ControlId::BluetoothDevices, ControlKind::Devices { options }) => {
+                let device = options.get(option?)?;
+                // One press does whatever this device needs next — pair it, connect it, or drop
+                // it. A row that meant three different things depending on a mode nobody could
+                // see would be worse than one that means "use this".
+                Some(ControlIntent::UseBluetoothDevice {
+                    path: device.name.clone(),
+                })
+            }
             (ControlId::WifiNetworks, ControlKind::Devices { options }) => {
                 let network = options.get(option?)?;
                 // Joining what is already connected asks NetworkManager to re-associate with the
@@ -373,11 +440,14 @@ mod tests {
         // A desktop has no backlight and may have no Bluetooth. Offering a slider that cannot
         // work is worse than offering nothing.
         let empty = controls(
-            audio(Endpoint::default(), Endpoint::default()),
+            AudioInputs {
+                state: audio(Endpoint::default(), Endpoint::default()),
+                outputs: Vec::new(),
+                inputs: Vec::new(),
+                streams: Vec::new(),
+            },
             None,
             &SystemServices::default(),
-            Vec::new(),
-            Vec::new(),
             Vec::new(),
             Vec::new(),
         );
@@ -396,11 +466,14 @@ mod tests {
         };
 
         let rows = controls(
-            audio(live(40, false), live(80, true)),
+            AudioInputs {
+                state: audio(live(40, false), live(80, true)),
+                outputs: Vec::new(),
+                inputs: Vec::new(),
+                streams: Vec::new(),
+            },
             Some(Brightness { percentage: 55 }),
             &services,
-            Vec::new(),
-            Vec::new(),
             Vec::new(),
             Vec::new(),
         );
@@ -422,11 +495,14 @@ mod tests {
     #[test]
     fn a_slider_reports_mute_separately_from_zero() {
         let rows = controls(
-            audio(live(60, true), Endpoint::default()),
+            AudioInputs {
+                state: audio(live(60, true), Endpoint::default()),
+                outputs: Vec::new(),
+                inputs: Vec::new(),
+                streams: Vec::new(),
+            },
             None,
             &SystemServices::default(),
-            Vec::new(),
-            Vec::new(),
             Vec::new(),
             Vec::new(),
         );
@@ -450,11 +526,14 @@ mod tests {
             ..SystemServices::default()
         };
         let rows = controls(
-            audio(Endpoint::default(), Endpoint::default()),
+            AudioInputs {
+                state: audio(Endpoint::default(), Endpoint::default()),
+                outputs: Vec::new(),
+                inputs: Vec::new(),
+                streams: Vec::new(),
+            },
             None,
             &services,
-            Vec::new(),
-            Vec::new(),
             Vec::new(),
             Vec::new(),
         );
@@ -472,11 +551,14 @@ mod tests {
     #[test]
     fn brightness_reports_without_pretending_to_write() {
         let rows = controls(
-            audio(Endpoint::default(), Endpoint::default()),
+            AudioInputs {
+                state: audio(Endpoint::default(), Endpoint::default()),
+                outputs: Vec::new(),
+                inputs: Vec::new(),
+                streams: Vec::new(),
+            },
             Some(Brightness { percentage: 55 }),
             &SystemServices::default(),
-            Vec::new(),
-            Vec::new(),
             Vec::new(),
             Vec::new(),
         );
@@ -498,11 +580,14 @@ mod tests {
     fn one_device_is_no_choice_and_gets_no_list() {
         // A machine with a single sound card gains nothing from a list of one.
         let rows = controls(
-            audio(live(40, false), Endpoint::default()),
+            AudioInputs {
+                state: audio(live(40, false), Endpoint::default()),
+                outputs: vec![device("only", "Only Card", true)],
+                inputs: Vec::new(),
+                streams: Vec::new(),
+            },
             None,
             &SystemServices::default(),
-            vec![device("only", "Only Card", true)],
-            Vec::new(),
             Vec::new(),
             Vec::new(),
         );
@@ -517,14 +602,17 @@ mod tests {
     #[test]
     fn a_device_list_sits_under_the_level_it_belongs_to() {
         let rows = controls(
-            audio(live(40, false), Endpoint::default()),
+            AudioInputs {
+                state: audio(live(40, false), Endpoint::default()),
+                outputs: vec![
+                    device("a", "Speakers", true),
+                    device("b", "Headphones", false),
+                ],
+                inputs: Vec::new(),
+                streams: Vec::new(),
+            },
             None,
             &SystemServices::default(),
-            vec![
-                device("a", "Speakers", true),
-                device("b", "Headphones", false),
-            ],
-            Vec::new(),
             Vec::new(),
             Vec::new(),
         );
@@ -537,14 +625,17 @@ mod tests {
     #[test]
     fn selecting_a_device_sends_its_internal_name_not_its_label() {
         let rows = controls(
-            audio(live(40, false), Endpoint::default()),
+            AudioInputs {
+                state: audio(live(40, false), Endpoint::default()),
+                outputs: vec![
+                    device("alsa_output.builtin", "Speakers", true),
+                    device("alsa_output.usb", "Headphones", false),
+                ],
+                inputs: Vec::new(),
+                streams: Vec::new(),
+            },
             None,
             &SystemServices::default(),
-            vec![
-                device("alsa_output.builtin", "Speakers", true),
-                device("alsa_output.usb", "Headphones", false),
-            ],
-            Vec::new(),
             Vec::new(),
             Vec::new(),
         );
@@ -563,14 +654,17 @@ mod tests {
     #[test]
     fn selecting_the_device_already_in_use_asks_for_nothing() {
         let rows = controls(
-            audio(live(40, false), Endpoint::default()),
+            AudioInputs {
+                state: audio(live(40, false), Endpoint::default()),
+                outputs: vec![
+                    device("a", "Speakers", true),
+                    device("b", "Headphones", false),
+                ],
+                inputs: Vec::new(),
+                streams: Vec::new(),
+            },
             None,
             &SystemServices::default(),
-            vec![
-                device("a", "Speakers", true),
-                device("b", "Headphones", false),
-            ],
-            Vec::new(),
             Vec::new(),
             Vec::new(),
         );
@@ -582,14 +676,17 @@ mod tests {
     #[test]
     fn an_input_list_names_the_input_direction() {
         let rows = controls(
-            audio(Endpoint::default(), live(80, false)),
+            AudioInputs {
+                state: audio(Endpoint::default(), live(80, false)),
+                outputs: Vec::new(),
+                inputs: vec![
+                    device("a", "Built-in Mic", true),
+                    device("b", "USB Mic", false),
+                ],
+                streams: Vec::new(),
+            },
             None,
             &SystemServices::default(),
-            Vec::new(),
-            vec![
-                device("a", "Built-in Mic", true),
-                device("b", "USB Mic", false),
-            ],
             Vec::new(),
             Vec::new(),
         );
@@ -606,11 +703,14 @@ mod tests {
     #[test]
     fn a_volume_slide_names_its_own_direction() {
         let rows = controls(
-            audio(live(40, false), live(80, false)),
+            AudioInputs {
+                state: audio(live(40, false), live(80, false)),
+                outputs: Vec::new(),
+                inputs: Vec::new(),
+                streams: Vec::new(),
+            },
             None,
             &SystemServices::default(),
-            Vec::new(),
-            Vec::new(),
             Vec::new(),
             Vec::new(),
         );
@@ -638,11 +738,14 @@ mod tests {
             ..SystemServices::default()
         };
         let rows = controls(
-            audio(Endpoint::default(), Endpoint::default()),
+            AudioInputs {
+                state: audio(Endpoint::default(), Endpoint::default()),
+                outputs: Vec::new(),
+                inputs: Vec::new(),
+                streams: Vec::new(),
+            },
             None,
             &services,
-            Vec::new(),
-            Vec::new(),
             Vec::new(),
             Vec::new(),
         );
@@ -667,12 +770,15 @@ mod tests {
     #[test]
     fn every_playing_application_gets_its_own_row() {
         let rows = controls(
-            audio(live(40, false), Endpoint::default()),
+            AudioInputs {
+                state: audio(live(40, false), Endpoint::default()),
+                outputs: Vec::new(),
+                inputs: Vec::new(),
+                streams: vec![stream(1, "Firefox", 56, false), stream(2, "mpv", 100, true)],
+            },
             None,
             &SystemServices::default(),
             Vec::new(),
-            Vec::new(),
-            vec![stream(1, "Firefox", 56, false), stream(2, "mpv", 100, true)],
             Vec::new(),
         );
 
@@ -691,16 +797,19 @@ mod tests {
     #[test]
     fn two_streams_of_one_application_move_independently() {
         let rows = controls(
-            audio(live(40, false), Endpoint::default()),
-            None,
-            &SystemServices::default(),
-            Vec::new(),
-            Vec::new(),
-            // Firefox opens one per tab playing audio.
+            AudioInputs {
+                state: audio(live(40, false), Endpoint::default()),
+                outputs: Vec::new(),
+                inputs: Vec::new(),
+                streams: // Firefox opens one per tab playing audio.
             vec![
                 stream(10, "Firefox", 56, false),
                 stream(11, "Firefox", 100, false),
             ],
+            },
+            None,
+            &SystemServices::default(),
+            Vec::new(),
             Vec::new(),
         );
 
@@ -726,12 +835,15 @@ mod tests {
     #[test]
     fn a_streams_glyph_mutes_only_that_stream() {
         let rows = controls(
-            audio(live(40, false), Endpoint::default()),
+            AudioInputs {
+                state: audio(live(40, false), Endpoint::default()),
+                outputs: Vec::new(),
+                inputs: Vec::new(),
+                streams: vec![stream(7, "mpv", 80, false)],
+            },
             None,
             &SystemServices::default(),
             Vec::new(),
-            Vec::new(),
-            vec![stream(7, "mpv", 80, false)],
             Vec::new(),
         );
 
@@ -744,11 +856,14 @@ mod tests {
     #[test]
     fn a_silent_session_adds_no_rows() {
         let rows = controls(
-            audio(live(40, false), Endpoint::default()),
+            AudioInputs {
+                state: audio(live(40, false), Endpoint::default()),
+                outputs: Vec::new(),
+                inputs: Vec::new(),
+                streams: Vec::new(),
+            },
             None,
             &SystemServices::default(),
-            Vec::new(),
-            Vec::new(),
             Vec::new(),
             Vec::new(),
         );
@@ -775,13 +890,16 @@ mod tests {
         };
 
         let rows = controls(
-            audio(Endpoint::default(), Endpoint::default()),
+            AudioInputs {
+                state: audio(Endpoint::default(), Endpoint::default()),
+                outputs: Vec::new(),
+                inputs: Vec::new(),
+                streams: Vec::new(),
+            },
             None,
             &off,
-            Vec::new(),
-            Vec::new(),
-            Vec::new(),
             vec![wifi("Home", 80, true, false)],
+            Vec::new(),
         );
 
         // A list beside a radio that is off would be showing what cannot be joined.
@@ -796,13 +914,16 @@ mod tests {
         };
 
         let rows = controls(
-            audio(Endpoint::default(), Endpoint::default()),
+            AudioInputs {
+                state: audio(Endpoint::default(), Endpoint::default()),
+                outputs: Vec::new(),
+                inputs: Vec::new(),
+                streams: Vec::new(),
+            },
             None,
             &on,
-            Vec::new(),
-            Vec::new(),
-            Vec::new(),
             vec![wifi("Home", 80, true, true), wifi("Cafe", 40, false, false)],
+            Vec::new(),
         );
 
         let row = rows
@@ -826,13 +947,16 @@ mod tests {
             ..SystemServices::default()
         };
         let rows = controls(
-            audio(Endpoint::default(), Endpoint::default()),
+            AudioInputs {
+                state: audio(Endpoint::default(), Endpoint::default()),
+                outputs: Vec::new(),
+                inputs: Vec::new(),
+                streams: Vec::new(),
+            },
             None,
             &on,
-            Vec::new(),
-            Vec::new(),
-            Vec::new(),
             vec![wifi("Home", 80, true, true), wifi("Cafe", 40, false, false)],
+            Vec::new(),
         );
         let row = rows
             .iter()

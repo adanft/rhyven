@@ -527,17 +527,22 @@ mod tests {
 
     fn every_control() -> Vec<Control> {
         super::super::model::controls(
-            AudioState {
-                sink: Endpoint {
-                    volume: 40,
-                    muted: false,
-                    available: true,
+            super::super::model::AudioInputs {
+                state: AudioState {
+                    sink: Endpoint {
+                        volume: 40,
+                        muted: false,
+                        available: true,
+                    },
+                    source: Endpoint {
+                        volume: 80,
+                        muted: true,
+                        available: true,
+                    },
                 },
-                source: Endpoint {
-                    volume: 80,
-                    muted: true,
-                    available: true,
-                },
+                outputs: Vec::new(),
+                inputs: Vec::new(),
+                streams: Vec::new(),
             },
             None,
             &SystemServices {
@@ -547,8 +552,6 @@ mod tests {
                 wireless_enabled: Some(true),
                 avatar: None,
             },
-            Vec::new(),
-            Vec::new(),
             Vec::new(),
             Vec::new(),
         )
