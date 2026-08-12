@@ -12,6 +12,7 @@ use super::model::{IndicatorState, ModuleContent, ModuleId, ModuleTint};
 use crate::platform::audio::Endpoint;
 use crate::platform::backlight::Brightness;
 use crate::platform::battery::{Battery, ChargeState};
+use crate::platform::network::{Throughput, format_rate};
 
 /// A bell. The notification indicator has kept this glyph since the bar first existed.
 const GLYPH_NOTIFICATIONS: &str = "\u{f0f3}";
@@ -98,6 +99,27 @@ pub(crate) fn microphone(endpoint: Endpoint) -> ModuleContent {
         );
     }
     ModuleContent::glyph(ModuleId::Microphone, GLYPH_MICROPHONE, ModuleTint::Normal)
+}
+
+/// Two arrows, up and down: bytes moving in both directions at once.
+const GLYPH_THROUGHPUT: &str = "\u{f0ec}";
+
+/// Network throughput, transmitted then received.
+///
+/// Both directions in one module rather than two, because they are one fact: a link is either
+/// busy or it is not, and splitting them would double a module's width to say the same thing.
+/// Transmit comes first, matching how every other tool on the machine states a pair.
+pub(crate) fn network_throughput(throughput: Throughput) -> ModuleContent {
+    ModuleContent::valued(
+        ModuleId::NetworkThroughput,
+        GLYPH_THROUGHPUT,
+        format!(
+            "{} {}",
+            format_rate(throughput.transmitted),
+            format_rate(throughput.received)
+        ),
+        ModuleTint::Normal,
+    )
 }
 
 /// A sun, for display brightness.

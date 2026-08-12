@@ -25,6 +25,7 @@ use crate::platform::hyprland_ipc::{self, EventStream, HyprEvent, SocketPaths};
 use crate::platform::icon_worker::{IconBitmapKey, IconRequest, IconWorker};
 use crate::platform::local_time::relative_age;
 use crate::platform::log::{self, Level, Log};
+use crate::platform::network::NetworkTraffic;
 use crate::platform::notification_ipc::{
     Action as NotificationIpcAction, Server as NotificationIpc,
 };
@@ -303,6 +304,9 @@ struct NotificationRuntime {
     backlight: Option<Brightness>,
     /// Absent on a machine with no battery, for the same reason.
     battery: Option<Battery>,
+    /// The default route's interface and how much it is moving. Sampled on the same tick, since
+    /// byte counters are cumulative and only their movement is a rate.
+    traffic: NetworkTraffic,
     /// PulseAudio's change stream. Events trigger, a query resolves — so an idle session spawns
     /// nothing, and nothing here samples on a timer.
     audio_events: Option<AudioEvents>,
@@ -419,6 +423,7 @@ impl NotificationRuntime {
             stats: SystemStats::default(),
             backlight: None,
             battery: None,
+            traffic: NetworkTraffic::default(),
             audio_events: None,
             audio: AudioState::default(),
             audio_retry_at: Instant::now(),
@@ -882,9 +887,10 @@ impl NotificationRuntime {
         self.backlight = backlight;
         self.battery = battery;
 
-        // `sample` runs unconditionally: it must fold in every interval to keep the CPU delta
+        // Both samplers run unconditionally: each must fold in every interval to keep its delta
         // meaningful, whether or not anything else moved.
-        if self.stats.sample() || hardware_changed {
+        let traffic_changed = self.traffic.sample(STATS_INTERVAL);
+        if self.stats.sample() || hardware_changed || traffic_changed {
             self.bars.mark_all_dirty();
             self.try_render();
         }
@@ -1372,6 +1378,7 @@ impl NotificationRuntime {
             // gains a press only alongside the surface that press is meant to open.
             ModuleId::Processor
             | ModuleId::Ram
+            | ModuleId::NetworkThroughput
             | ModuleId::Sound
             | ModuleId::Microphone
             | ModuleId::Backlight
@@ -1857,7 +1864,13 @@ impl NotificationRuntime {
         // Hardware that does not exist contributes no module at all. A desktop has no backlight
         // and no battery, and drawing an empty one for a machine on mains would be misleading
         // rather than merely uninformative.
-        let mut right = vec![bar_modules::sound(self.audio.sink)];
+        // Throughput only appears while something is actually routed: a machine with no default
+        // route has no link to report on, and `0B 0B` would suggest an idle one that works.
+        let mut right = Vec::new();
+        if self.traffic.interface().is_some() {
+            right.push(bar_modules::network_throughput(self.traffic.throughput()));
+        }
+        right.push(bar_modules::sound(self.audio.sink));
         right.extend(self.backlight.map(bar_modules::backlight));
         right.extend(self.battery.map(bar_modules::battery));
         right.push(bar_modules::microphone(self.audio.source));

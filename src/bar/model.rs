@@ -60,6 +60,7 @@ impl WorkspaceState {
 pub(crate) enum ModuleId {
     Processor,
     Ram,
+    NetworkThroughput,
     Sound,
     Microphone,
     Backlight,
