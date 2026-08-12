@@ -13,6 +13,7 @@ use crate::platform::audio::Endpoint;
 use crate::platform::backlight::Brightness;
 use crate::platform::battery::{Battery, ChargeState};
 use crate::platform::network::{Throughput, format_rate};
+use crate::platform::system_services::{BluetoothState, Link, PowerProfile};
 
 /// A bell. The notification indicator has kept this glyph since the bar first existed.
 const GLYPH_NOTIFICATIONS: &str = "\u{f0f3}";
@@ -120,6 +121,78 @@ pub(crate) fn network_throughput(throughput: Throughput) -> ModuleContent {
         ),
         ModuleTint::Normal,
     )
+}
+
+/// A leaf for power-saving, a gauge for balanced, a rocket for performance.
+const GLYPH_POWER_SAVER: &str = "\u{f06c}";
+const GLYPH_BALANCED: &str = "\u{f0e4}";
+const GLYPH_PERFORMANCE: &str = "\u{f135}";
+
+/// Wireless bars at four strengths, then an ethernet port, then a globe for anything else.
+const GLYPH_WIFI_LEVELS: [&str; 4] = ["\u{f092f}", "\u{f091f}", "\u{f0922}", "\u{f0928}"];
+const GLYPH_WIRED: &str = "\u{f0200}";
+const GLYPH_LINK_OTHER: &str = "\u{f0ac}";
+
+/// Bluetooth, and Bluetooth switched off.
+const GLYPH_BLUETOOTH: &str = "\u{f293}";
+const GLYPH_BLUETOOTH_OFF: &str = "\u{f294}";
+
+/// The power profile the system is running under.
+///
+/// Only power-saving is tinted, and only as a warning: it is the profile that makes the machine
+/// deliberately slower, which is worth knowing when something feels sluggish. Balanced and
+/// performance are both ordinary states nobody needs alerting to.
+pub(crate) fn power_profile(profile: PowerProfile) -> ModuleContent {
+    let (glyph, tint) = match profile {
+        PowerProfile::PowerSaver => (GLYPH_POWER_SAVER, ModuleTint::Warning),
+        PowerProfile::Balanced => (GLYPH_BALANCED, ModuleTint::Normal),
+        PowerProfile::Performance => (GLYPH_PERFORMANCE, ModuleTint::Normal),
+    };
+    ModuleContent::glyph(ModuleId::PowerProfile, glyph, tint)
+}
+
+/// Which of the four wireless glyphs a signal strength falls in.
+fn wifi_glyph(strength: u8) -> &'static str {
+    let index = (usize::from(strength) * GLYPH_WIFI_LEVELS.len()).div_ceil(100);
+    GLYPH_WIFI_LEVELS[index.saturating_sub(1).min(GLYPH_WIFI_LEVELS.len() - 1)]
+}
+
+/// What is carrying this machine's traffic.
+///
+/// A wireless link shows its network's name; a wired one shows nothing beside its glyph, because
+/// "Wired connection 1" is a label NetworkManager generated and not a fact about the machine.
+pub(crate) fn network_link(link: &Link) -> ModuleContent {
+    match link {
+        Link::Wireless { ssid, strength } => {
+            let glyph = wifi_glyph(*strength);
+            ssid.as_ref().map_or_else(
+                // Associated but with no name yet: the bars still say how good the link is.
+                || ModuleContent::glyph(ModuleId::NetworkLink, glyph, ModuleTint::Normal),
+                |ssid| {
+                    ModuleContent::valued(ModuleId::NetworkLink, glyph, ssid, ModuleTint::Normal)
+                },
+            )
+        }
+        Link::Wired => ModuleContent::glyph(ModuleId::NetworkLink, GLYPH_WIRED, ModuleTint::Normal),
+        Link::Other => {
+            ModuleContent::glyph(ModuleId::NetworkLink, GLYPH_LINK_OTHER, ModuleTint::Normal)
+        }
+    }
+}
+
+/// Whether the Bluetooth radio is on.
+///
+/// Switched off is muted rather than absent: the adapter exists, and a user who turned it off
+/// benefits from seeing that it is off rather than from the module disappearing.
+pub(crate) fn bluetooth(state: BluetoothState) -> ModuleContent {
+    match state {
+        BluetoothState::Powered => {
+            ModuleContent::glyph(ModuleId::Bluetooth, GLYPH_BLUETOOTH, ModuleTint::Accent)
+        }
+        BluetoothState::Off => {
+            ModuleContent::glyph(ModuleId::Bluetooth, GLYPH_BLUETOOTH_OFF, ModuleTint::Muted)
+        }
+    }
 }
 
 /// A sun, for display brightness.

@@ -274,6 +274,21 @@ impl NotificationDbus {
         }
     }
 
+    /// Runs `body` with this runtime's private main context pushed as thread-default.
+    ///
+    /// Anything GLib creates inside binds its dispatch to that context, and therefore to the poll
+    /// cycle this process already drives. Without it a connection would attach to GLib's default
+    /// context, which nothing here ever iterates — so its signals would simply never arrive.
+    pub(crate) fn with_thread_default<T>(&self, body: impl FnOnce() -> T) -> T {
+        // SAFETY: the context is owned by this type and pushed and popped on the same thread,
+        // strictly around `body`, so the thread-default stack is left exactly as it was found.
+        unsafe { g_main_context_push_thread_default(self.context) };
+        let produced = body();
+        // SAFETY: as above — this pops the context pushed immediately before.
+        unsafe { g_main_context_pop_thread_default(self.context) };
+        produced
+    }
+
     pub(crate) fn prepare_poll(&mut self) -> Result<GlibPoll, String> {
         // SAFETY: This private context is only acquired and dispatched by this same thread.
         if unsafe { g_main_context_acquire(self.context) } == 0 {

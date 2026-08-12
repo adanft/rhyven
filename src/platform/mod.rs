@@ -21,6 +21,8 @@ pub mod screenshot;
 mod screenshot_notification;
 pub mod secure_dir;
 mod settings;
+pub mod system_bus;
+pub mod system_services;
 pub mod system_stats;
 pub mod timer;
 pub mod wallpaper;

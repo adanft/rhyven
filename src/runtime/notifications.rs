@@ -31,6 +31,8 @@ use crate::platform::notification_ipc::{
 };
 use crate::platform::notification_sound::{self, DEFAULT_SOUND};
 use crate::platform::notification_store::{Snapshot, StoreRoot};
+use crate::platform::system_bus::SystemBus;
+use crate::platform::system_services::{self, SystemServices};
 use crate::platform::system_stats::SystemStats;
 use crate::platform::timer::{POLLERR, POLLHUP, POLLIN, POLLNVAL, PollFd, TimerFd, poll};
 use crate::platform::wayland::*;
@@ -307,6 +309,16 @@ struct NotificationRuntime {
     /// The default route's interface and how much it is moving. Sampled on the same tick, since
     /// byte counters are cumulative and only their movement is a rate.
     traffic: NetworkTraffic,
+    /// The system bus, for the three readings only a daemon can answer. Absent when there is no
+    /// system bus to reach, which leaves those three modules out and nothing else affected.
+    system_bus: Option<SystemBus>,
+    services: SystemServices,
+    /// Set by a `PropertiesChanged` callback and cleared once the re-read has happened.
+    ///
+    /// Boxed so its address stays put: the subscription holds a raw pointer to it for the whole
+    /// life of the connection, and a flag that moved with the runtime would leave that pointer
+    /// aimed at freed memory.
+    services_dirty: Box<bool>,
     /// PulseAudio's change stream. Events trigger, a query resolves — so an idle session spawns
     /// nothing, and nothing here samples on a timer.
     audio_events: Option<AudioEvents>,
@@ -424,6 +436,9 @@ impl NotificationRuntime {
             backlight: None,
             battery: None,
             traffic: NetworkTraffic::default(),
+            system_bus: None,
+            services: SystemServices::default(),
+            services_dirty: Box::new(false),
             audio_events: None,
             audio: AudioState::default(),
             audio_retry_at: Instant::now(),
@@ -521,6 +536,7 @@ impl NotificationRuntime {
         self.advance_clock()?;
         self.advance_stats()?;
         self.connect_audio();
+        self.connect_system_bus();
         self.connect_compositor();
         self.connect_wayland();
         loop {
@@ -653,6 +669,7 @@ impl NotificationRuntime {
             }
             self.retry_compositor();
             self.retry_audio();
+            self.refresh_system_services();
             self.reduce_mailbox()?;
             self.resolve_presentation();
             self.persist_history();
@@ -910,6 +927,46 @@ impl NotificationRuntime {
         if self.audio_events.is_some() {
             self.adopt_audio(audio::query());
         }
+    }
+
+    /// Connects to the system bus, subscribes to each daemon's change signals, and takes a first
+    /// reading so the modules are correct before anything changes.
+    ///
+    /// The connection is created under the notification runtime's own main context, which is what
+    /// puts every signal it later delivers onto the poll cycle already running here. Without a
+    /// system bus the three readings stay absent and nothing else is affected.
+    fn connect_system_bus(&mut self) {
+        let flag: *mut c_void = std::ptr::from_mut::<bool>(&mut self.services_dirty).cast();
+        let mut bus = match self.dbus.with_thread_default(SystemBus::connect) {
+            Some(bus) => bus,
+            None => return,
+        };
+        for service in system_services::WATCHED_SERVICES {
+            bus.watch_properties(service, flag);
+        }
+        self.services = system_services::read(&bus);
+        self.system_bus = Some(bus);
+    }
+
+    /// Re-reads the system-bus daemons, but only when one of them said something moved.
+    ///
+    /// Called every loop turn and almost always does nothing: the flag is what makes this
+    /// event-driven rather than a poll wearing a poll's clothes.
+    fn refresh_system_services(&mut self) {
+        if !*self.services_dirty {
+            return;
+        }
+        *self.services_dirty = false;
+        let Some(bus) = self.system_bus.as_ref() else {
+            return;
+        };
+        let next = system_services::read(bus);
+        if next == self.services {
+            return;
+        }
+        self.services = next;
+        self.bars.mark_all_dirty();
+        self.try_render();
     }
 
     /// Reads whatever the subscription has to say and refreshes once if any of it mattered.
@@ -1378,7 +1435,10 @@ impl NotificationRuntime {
             // gains a press only alongside the surface that press is meant to open.
             ModuleId::Processor
             | ModuleId::Ram
+            | ModuleId::PowerProfile
             | ModuleId::NetworkThroughput
+            | ModuleId::NetworkLink
+            | ModuleId::Bluetooth
             | ModuleId::Sound
             | ModuleId::Microphone
             | ModuleId::Backlight
@@ -1857,10 +1917,13 @@ impl NotificationRuntime {
     /// machine's own load, and the right cluster reports on everything the machine talks to —
     /// devices, links, and the notifications they produce.
     fn bar_modules(&self) -> (Vec<ModuleContent>, Vec<ModuleContent>) {
-        let left = vec![
+        let mut left = vec![
             bar_modules::processor(self.stats.cpu()),
             bar_modules::ram(self.stats.memory()),
         ];
+        // The power profile is a fact about how hard this machine is allowed to work, which puts
+        // it with the load readings rather than with the devices on the right.
+        left.extend(self.services.power_profile.map(bar_modules::power_profile));
         // Hardware that does not exist contributes no module at all. A desktop has no backlight
         // and no battery, and drawing an empty one for a machine on mains would be misleading
         // rather than merely uninformative.
@@ -1870,6 +1933,8 @@ impl NotificationRuntime {
         if self.traffic.interface().is_some() {
             right.push(bar_modules::network_throughput(self.traffic.throughput()));
         }
+        right.extend(self.services.link.as_ref().map(bar_modules::network_link));
+        right.extend(self.services.bluetooth.map(bar_modules::bluetooth));
         right.push(bar_modules::sound(self.audio.sink));
         right.extend(self.backlight.map(bar_modules::backlight));
         right.extend(self.battery.map(bar_modules::battery));

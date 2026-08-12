@@ -1,0 +1,365 @@
+//! A narrow read-only client for the system bus.
+//!
+//! Three of the bar's readings — power profile, wireless link, and Bluetooth — live on the system
+//! bus, published by daemons this shell does not own. None of them has a file to read or a socket
+//! to tail, so D-Bus is the only source, and each of them publishes change signals.
+//!
+//! Which is why nothing here polls. The connection is created under the runtime's own private
+//! `GMainContext`, the same one the notification service already integrates into the poll cycle,
+//! so a `PropertiesChanged` signal arrives through the loop that is already running rather than
+//! through a timer or a thread. Events trigger, a read resolves — the same rule the compositor
+//! and the audio server already follow.
+//!
+//! The client is deliberately read-only. Wayface reports what these daemons say and never asks
+//! them to change anything, so there is no method call here that could alter system state.
+
+use std::ffi::{CString, c_char, c_int, c_uint, c_void};
+use std::ptr;
+
+/// `G_BUS_TYPE_SYSTEM`.
+const SYSTEM_BUS: c_int = 1;
+/// `G_DBUS_CALL_FLAGS_NONE`.
+const CALL_FLAGS_NONE: c_int = 0;
+/// `G_DBUS_SIGNAL_FLAGS_NONE`.
+const SIGNAL_FLAGS_NONE: c_int = 0;
+/// How long a property read may take before it is abandoned.
+///
+/// Short on purpose. These calls run inside the one event loop this process has, so a daemon that
+/// has wedged must cost a bounded stall and then a missing reading — never a frozen shell.
+const CALL_TIMEOUT_MS: c_int = 500;
+
+const PROPERTIES_INTERFACE: &str = "org.freedesktop.DBus.Properties";
+const PROPERTIES_CHANGED: &str = "PropertiesChanged";
+const GET_METHOD: &str = "Get";
+
+#[repr(C)]
+struct GError {
+    domain: u32,
+    code: c_int,
+    message: *mut c_char,
+}
+
+unsafe extern "C" {
+    fn g_bus_get_sync(
+        bus_type: c_int,
+        cancellable: *mut c_void,
+        error: *mut *mut GError,
+    ) -> *mut c_void;
+    fn g_dbus_connection_call_sync(
+        connection: *mut c_void,
+        bus_name: *const c_char,
+        object_path: *const c_char,
+        interface_name: *const c_char,
+        method_name: *const c_char,
+        parameters: *mut c_void,
+        reply_type: *const c_void,
+        flags: c_int,
+        timeout_msec: c_int,
+        cancellable: *mut c_void,
+        error: *mut *mut GError,
+    ) -> *mut c_void;
+    fn g_dbus_connection_signal_subscribe(
+        connection: *mut c_void,
+        sender: *const c_char,
+        interface_name: *const c_char,
+        member: *const c_char,
+        object_path: *const c_char,
+        arg0: *const c_char,
+        flags: c_int,
+        callback: Option<
+            unsafe extern "C" fn(
+                *mut c_void,
+                *const c_char,
+                *const c_char,
+                *const c_char,
+                *const c_char,
+                *mut c_void,
+                *mut c_void,
+            ),
+        >,
+        user_data: *mut c_void,
+        user_data_free: Option<unsafe extern "C" fn(*mut c_void)>,
+    ) -> c_uint;
+    fn g_dbus_connection_signal_unsubscribe(connection: *mut c_void, id: c_uint);
+    fn g_variant_new(format: *const c_char, ...) -> *mut c_void;
+    fn g_variant_get_child_value(value: *mut c_void, index: usize) -> *mut c_void;
+    fn g_variant_get_string(value: *mut c_void, length: *mut usize) -> *const c_char;
+    fn g_variant_get_byte(value: *mut c_void) -> u8;
+    fn g_variant_n_children(value: *mut c_void) -> usize;
+    fn g_variant_get_boolean(value: *mut c_void) -> c_int;
+    fn g_variant_is_of_type(value: *mut c_void, kind: *const c_void) -> c_int;
+    fn g_variant_type_checked_(kind: *const c_char) -> *const c_void;
+    fn g_variant_unref(value: *mut c_void);
+    fn g_error_free(error: *mut GError);
+    fn g_object_unref(object: *mut c_void);
+}
+
+/// An owned `GVariant`, unreferenced when it goes out of scope.
+///
+/// Every read below borrows from a variant rather than taking ownership of what it points at, so
+/// the lifetime has to be explicit somewhere. Making it a type means no path can return a string
+/// that outlives the memory holding it.
+struct Variant(*mut c_void);
+
+impl Variant {
+    /// Wraps a pointer GLib has just given us ownership of.
+    fn own(raw: *mut c_void) -> Option<Self> {
+        (!raw.is_null()).then_some(Self(raw))
+    }
+
+    /// One element of a tuple or the value inside a variant box.
+    fn child(&self, index: usize) -> Option<Self> {
+        // SAFETY: `self.0` is a live variant; GLib returns an owned reference.
+        Self::own(unsafe { g_variant_get_child_value(self.0, index) })
+    }
+
+    fn is(&self, kind: &str) -> bool {
+        let Ok(kind) = CString::new(kind) else {
+            return false;
+        };
+        // SAFETY: both pointers are live and NUL-terminated for the duration of the call.
+        unsafe {
+            let checked = g_variant_type_checked_(kind.as_ptr());
+            !checked.is_null() && g_variant_is_of_type(self.0, checked) != 0
+        }
+    }
+
+    fn as_string(&self) -> Option<String> {
+        if !self.is("s") && !self.is("o") {
+            return None;
+        }
+        let mut length: usize = 0;
+        // SAFETY: the variant is a string type, checked above; GLib returns a borrowed pointer
+        // valid for as long as this variant lives, and it is copied before returning.
+        unsafe {
+            let raw = g_variant_get_string(self.0, &mut length);
+            if raw.is_null() {
+                return None;
+            }
+            let bytes = std::slice::from_raw_parts(raw.cast::<u8>(), length);
+            String::from_utf8(bytes.to_vec()).ok()
+        }
+    }
+
+    fn as_bool(&self) -> Option<bool> {
+        // SAFETY: as above.
+        self.is("b")
+            .then(|| unsafe { g_variant_get_boolean(self.0) } != 0)
+    }
+
+    fn as_u8(&self) -> Option<u8> {
+        // SAFETY: as above.
+        self.is("y").then(|| unsafe { g_variant_get_byte(self.0) })
+    }
+
+    fn count(&self) -> usize {
+        // SAFETY: `n_children` is defined for every container type and returns zero otherwise.
+        unsafe { g_variant_n_children(self.0) }
+    }
+
+    /// A byte array decoded as text, which is how D-Bus carries a name that is not guaranteed to
+    /// be valid UTF-8 — a wireless SSID being the example this client actually meets.
+    fn as_byte_string(&self) -> Option<String> {
+        if !self.is("ay") {
+            return None;
+        }
+        let bytes: Vec<u8> = (0..self.count())
+            .filter_map(|index| self.child(index)?.as_u8())
+            .collect();
+        // An SSID is arbitrary bytes by specification. One that is not text is refused rather
+        // than shown as replacement characters, since a name nobody can read is not a name.
+        String::from_utf8(bytes)
+            .ok()
+            .filter(|ssid| !ssid.is_empty())
+    }
+}
+
+impl Drop for Variant {
+    fn drop(&mut self) {
+        // SAFETY: this type owns exactly one reference, released exactly once.
+        unsafe { g_variant_unref(self.0) };
+    }
+}
+
+/// Names one property on one object, which is the only thing this client ever reads.
+#[derive(Debug, Clone, Copy)]
+pub(crate) struct Property<'a> {
+    pub service: &'a str,
+    pub path: &'a str,
+    pub interface: &'a str,
+    pub name: &'a str,
+}
+
+/// A connection to the system bus.
+pub(crate) struct SystemBus {
+    connection: *mut c_void,
+    subscriptions: Vec<c_uint>,
+}
+
+impl SystemBus {
+    /// Connects, or `None` when there is no system bus to connect to.
+    ///
+    /// The caller must have pushed its own `GMainContext` as thread-default first: that is what
+    /// binds every signal this connection later delivers to the poll cycle the runtime already
+    /// drives, rather than to GLib's default context that nothing here iterates.
+    pub(crate) fn connect() -> Option<Self> {
+        let mut error: *mut GError = ptr::null_mut();
+        // SAFETY: a null cancellable is allowed; the error out-parameter is freed below.
+        let connection = unsafe { g_bus_get_sync(SYSTEM_BUS, ptr::null_mut(), &mut error) };
+        if !error.is_null() {
+            // SAFETY: GLib set this error and transferred ownership of it.
+            unsafe { g_error_free(error) };
+        }
+        (!connection.is_null()).then_some(Self {
+            connection,
+            subscriptions: Vec::new(),
+        })
+    }
+
+    /// Reads one property, or `None` when the daemon, object, or property is absent.
+    ///
+    /// Absence is ordinary here: a desktop runs no power-profiles daemon, a machine may have no
+    /// Bluetooth adapter, and both must read as "no such reading" rather than as an error worth
+    /// reporting to the user.
+    fn read(&self, property: Property<'_>) -> Option<Variant> {
+        let service = CString::new(property.service).ok()?;
+        let path = CString::new(property.path).ok()?;
+        let interface = CString::new(property.interface).ok()?;
+        let name = CString::new(property.name).ok()?;
+        let properties = CString::new(PROPERTIES_INTERFACE).ok()?;
+        let method = CString::new(GET_METHOD).ok()?;
+        let format = CString::new("(ss)").ok()?;
+
+        // SAFETY: the format string matches the two string arguments that follow it, and every
+        // pointer is live for the duration of the call.
+        let parameters =
+            unsafe { g_variant_new(format.as_ptr(), interface.as_ptr(), name.as_ptr()) };
+        if parameters.is_null() {
+            return None;
+        }
+
+        let mut error: *mut GError = ptr::null_mut();
+        // SAFETY: `parameters` is floating and consumed by the call; a null reply type accepts
+        // whatever the service returns; the reply is owned and wrapped immediately below.
+        let reply = unsafe {
+            g_dbus_connection_call_sync(
+                self.connection,
+                service.as_ptr(),
+                path.as_ptr(),
+                properties.as_ptr(),
+                method.as_ptr(),
+                parameters,
+                ptr::null(),
+                CALL_FLAGS_NONE,
+                CALL_TIMEOUT_MS,
+                ptr::null_mut(),
+                &mut error,
+            )
+        };
+        if !error.is_null() {
+            // SAFETY: GLib set this error and transferred ownership of it.
+            unsafe { g_error_free(error) };
+            return None;
+        }
+        // `Get` answers `(v)`: a one-element tuple holding a boxed value. Both layers are
+        // unwrapped here so no caller has to know the shape of a properties reply.
+        Variant::own(reply)?.child(0)?.child(0)
+    }
+
+    pub(crate) fn string(&self, property: Property<'_>) -> Option<String> {
+        self.read(property)?.as_string()
+    }
+
+    pub(crate) fn bool(&self, property: Property<'_>) -> Option<bool> {
+        self.read(property)?.as_bool()
+    }
+
+    pub(crate) fn u8(&self, property: Property<'_>) -> Option<u8> {
+        self.read(property)?.as_u8()
+    }
+
+    /// A property carrying a byte-array name, such as a wireless SSID.
+    pub(crate) fn byte_string(&self, property: Property<'_>) -> Option<String> {
+        self.read(property)?.as_byte_string()
+    }
+
+    /// The first entry of an object-path array property.
+    ///
+    /// Only the first, because every array this client reads is one where the rest are
+    /// alternatives rather than additions: an active connection lists its devices, and a bar
+    /// module reports the link, not an inventory of the hardware carrying it.
+    pub(crate) fn first_path(&self, property: Property<'_>) -> Option<String> {
+        let array = self.read(property)?;
+        if !array.is("ao") || array.count() == 0 {
+            return None;
+        }
+        array.child(0)?.as_string()
+    }
+
+    /// Calls `notify` whenever the named service announces a property change.
+    ///
+    /// The callback runs on the runtime thread, dispatched by the context the connection was
+    /// created under. It is given no arguments beyond the flag it sets: a signal here means only
+    /// "something moved, read again", and decoding the payload would duplicate the read that
+    /// follows it anyway.
+    pub(crate) fn watch_properties(&mut self, service: &str, flag: *mut c_void) -> Option<()> {
+        let service = CString::new(service).ok()?;
+        let interface = CString::new(PROPERTIES_INTERFACE).ok()?;
+        let member = CString::new(PROPERTIES_CHANGED).ok()?;
+
+        // SAFETY: every pointer is live for the duration of the call; null path and arg0 mean
+        // "any". `flag` outlives this connection, which the caller guarantees by owning both.
+        let id = unsafe {
+            g_dbus_connection_signal_subscribe(
+                self.connection,
+                service.as_ptr(),
+                interface.as_ptr(),
+                member.as_ptr(),
+                ptr::null(),
+                ptr::null(),
+                SIGNAL_FLAGS_NONE,
+                Some(on_properties_changed),
+                flag,
+                None,
+            )
+        };
+        if id == 0 {
+            return None;
+        }
+        self.subscriptions.push(id);
+        Some(())
+    }
+}
+
+impl Drop for SystemBus {
+    fn drop(&mut self) {
+        for id in self.subscriptions.drain(..) {
+            // SAFETY: each id was returned by a subscribe on this same connection.
+            unsafe { g_dbus_connection_signal_unsubscribe(self.connection, id) };
+        }
+        // SAFETY: this type owns exactly one reference to the connection.
+        unsafe { g_object_unref(self.connection) };
+    }
+}
+
+/// Marks the caller's flag so the next loop turn re-reads.
+///
+/// Deliberately the smallest possible callback: it decodes nothing, allocates nothing, and
+/// touches no state beyond one boolean. Every rule about not mutating state from a D-Bus callback
+/// is satisfied by a callback that has nothing to mutate.
+unsafe extern "C" fn on_properties_changed(
+    _connection: *mut c_void,
+    _sender: *const c_char,
+    _path: *const c_char,
+    _interface: *const c_char,
+    _signal: *const c_char,
+    _parameters: *mut c_void,
+    user_data: *mut c_void,
+) {
+    if user_data.is_null() {
+        return;
+    }
+    // SAFETY: the caller registered a pointer to a `bool` it owns and keeps alive for at least as
+    // long as the subscription, and this callback only ever runs on that same thread.
+    unsafe { *user_data.cast::<bool>() = true };
+}
