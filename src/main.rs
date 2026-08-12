@@ -54,6 +54,12 @@ fn main() {
                 std::process::exit(1);
             }
         }
+        cli::Command::ThemeSelector => {
+            if let Err(error) = run_overlay(platform::control::Command::ThemeSelector) {
+                eprintln!("wayface: {error}");
+                std::process::exit(1);
+            }
+        }
         cli::Command::ThemeList => {
             let selected = platform::theme_store::load();
             for theme in theme::ThemeId::ALL {
@@ -107,6 +113,7 @@ fn run_overlay(command: platform::control::Command) -> Result<(), String> {
             platform::control::Command::Screenshot => features::screenshot::run(control),
             platform::control::Command::Wallpaper => features::wallpaper::run(control),
             platform::control::Command::PowerMenu => features::powermenu::run(control),
+            platform::control::Command::ThemeSelector => features::themeselector::run(control),
         },
     }
 }

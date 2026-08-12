@@ -1,6 +1,6 @@
 use std::path::PathBuf;
 
-pub(crate) const USAGE: &str = "Usage: wayface [command]\n\nWithout a command, run the resident notification service.\n\nCommands:\n  notifications         Open the resident notification center\n  launcher              Show the application launcher\n  screenshot            Show local screenshot options\n  wallpaper             Show local wallpaper selection\n  powermenu             Show session and power actions\n  theme [NAME]          List themes, or select one\n\nLegacy utility flags:\n  --resolve-icon=NAME   Print the resolved icon path\n  --decode-icon=PATH    Validate and decode an icon\n  --list-apps           List discovered applications";
+pub(crate) const USAGE: &str = "Usage: wayface [command]\n\nWithout a command, run the resident notification service.\n\nCommands:\n  notifications         Open the resident notification center\n  launcher              Show the application launcher\n  screenshot            Show local screenshot options\n  wallpaper             Show local wallpaper selection\n  powermenu             Show session and power actions\n  themeselector         Show the theme chooser\n  theme [NAME]          List themes, or select one\n\nLegacy utility flags:\n  --resolve-icon=NAME   Print the resolved icon path\n  --decode-icon=PATH    Validate and decode an icon\n  --list-apps           List discovered applications";
 
 #[derive(Debug, PartialEq, Eq)]
 pub(crate) enum Command {
@@ -11,6 +11,7 @@ pub(crate) enum Command {
     Wallpaper,
     PowerMenu,
     /// Print the available themes and which one is selected.
+    ThemeSelector,
     ThemeList,
     /// Select a theme by its stored key.
     ThemeSet(String),
@@ -70,6 +71,7 @@ pub(crate) fn parse(arguments: impl IntoIterator<Item = String>) -> Result<Comma
         [command] if command == "screenshot" => Ok(Command::Screenshot),
         [command] if command == "wallpaper" => Ok(Command::Wallpaper),
         [command] if command == "powermenu" => Ok(Command::PowerMenu),
+        [command] if command == "themeselector" => Ok(Command::ThemeSelector),
         [command] if command == "theme" => Ok(Command::ThemeList),
         [command, name] if command == "theme" => Ok(Command::ThemeSet(name.clone())),
         [command, ..]

@@ -21,6 +21,7 @@ pub(crate) enum Command {
     Screenshot,
     Wallpaper,
     PowerMenu,
+    ThemeSelector,
 }
 
 impl Command {
@@ -30,6 +31,7 @@ impl Command {
             Self::Screenshot => b'S',
             Self::Wallpaper => b'W',
             Self::PowerMenu => b'P',
+            Self::ThemeSelector => b'T',
         }
     }
 
@@ -39,6 +41,7 @@ impl Command {
             b'S' => Some(Self::Screenshot),
             b'W' => Some(Self::Wallpaper),
             b'P' => Some(Self::PowerMenu),
+            b'T' => Some(Self::ThemeSelector),
             _ => None,
         }
     }
