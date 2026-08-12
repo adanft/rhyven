@@ -10,6 +10,8 @@
 
 use super::model::{IndicatorState, ModuleContent, ModuleId, ModuleTint};
 use crate::platform::audio::Endpoint;
+use crate::platform::backlight::Brightness;
+use crate::platform::battery::{Battery, ChargeState};
 
 /// A bell. The notification indicator has kept this glyph since the bar first existed.
 const GLYPH_NOTIFICATIONS: &str = "\u{f0f3}";
@@ -96,6 +98,81 @@ pub(crate) fn microphone(endpoint: Endpoint) -> ModuleContent {
         );
     }
     ModuleContent::glyph(ModuleId::Microphone, GLYPH_MICROPHONE, ModuleTint::Normal)
+}
+
+/// A sun, for display brightness.
+const GLYPH_BACKLIGHT: &str = "\u{f185}";
+
+/// A battery filling up in five steps, from empty to full.
+///
+/// Five rather than a continuous bar because a glyph is a glyph: the level is stated exactly by
+/// the percentage beside it, and the icon only has to convey roughly how much is left.
+const GLYPH_BATTERY_LEVELS: [&str; 5] =
+    ["\u{f244}", "\u{f243}", "\u{f242}", "\u{f241}", "\u{f240}"];
+/// A bolt: charging replaces the level entirely, because what matters while plugged in is that
+/// it is going up.
+const GLYPH_BATTERY_CHARGING: &str = "\u{f0e7}";
+/// A plug: connected but deliberately held at its current charge, which a charge-limit threshold
+/// does on purpose. Distinct from the bolt, since "rising" and "held" are different answers to
+/// the only question a plugged-in battery raises.
+const GLYPH_BATTERY_HELD: &str = "\u{f1e6}";
+
+/// Where a remaining charge stops being comfortable and then becomes urgent.
+const BATTERY_LOW: u8 = 30;
+const BATTERY_CRITICAL: u8 = 15;
+
+/// Display brightness as a whole percentage.
+pub(crate) fn backlight(brightness: Brightness) -> ModuleContent {
+    ModuleContent::valued(
+        ModuleId::Backlight,
+        GLYPH_BACKLIGHT,
+        format!("{}%", brightness.percentage),
+        ModuleTint::Normal,
+    )
+}
+
+/// Which of the five level glyphs a remaining charge falls in.
+fn battery_glyph(percentage: u8) -> &'static str {
+    // Each glyph covers an equal share of the range, and 0% still lands on the first rather than
+    // underflowing out of the array.
+    let index = (usize::from(percentage) * GLYPH_BATTERY_LEVELS.len()).div_ceil(100);
+    GLYPH_BATTERY_LEVELS[index.saturating_sub(1).min(GLYPH_BATTERY_LEVELS.len() - 1)]
+}
+
+/// Remaining charge, and what the battery is doing about it.
+///
+/// Charging outranks a low reading. A battery at 5% that is plugged in and rising is not a
+/// problem the user needs to act on, and colouring it red would be crying wolf.
+pub(crate) fn battery(battery: Battery) -> ModuleContent {
+    let (glyph, tint) = match battery.state {
+        ChargeState::Charging => (GLYPH_BATTERY_CHARGING, ModuleTint::Accent),
+        ChargeState::Full => (
+            GLYPH_BATTERY_LEVELS[GLYPH_BATTERY_LEVELS.len() - 1],
+            ModuleTint::Accent,
+        ),
+        ChargeState::NotCharging => (GLYPH_BATTERY_HELD, ModuleTint::Normal),
+        ChargeState::Discharging | ChargeState::Unknown => (
+            battery_glyph(battery.percentage),
+            discharge_tint(battery.percentage),
+        ),
+    };
+    ModuleContent::valued(
+        ModuleId::Battery,
+        glyph,
+        format!("{}%", battery.percentage),
+        tint,
+    )
+}
+
+/// How alarming a remaining charge is while nothing is replenishing it.
+fn discharge_tint(percentage: u8) -> ModuleTint {
+    if percentage <= BATTERY_CRITICAL {
+        ModuleTint::Danger
+    } else if percentage <= BATTERY_LOW {
+        ModuleTint::Warning
+    } else {
+        ModuleTint::Normal
+    }
 }
 
 /// CPU load as a whole percentage.
@@ -208,6 +285,92 @@ mod tests {
             microphone(Endpoint::default()).glyph,
             GLYPH_MICROPHONE_MUTED
         );
+    }
+
+    #[test]
+    fn the_battery_glyph_fills_across_the_whole_range_without_leaving_the_array() {
+        // Every percentage must land on a glyph — the ends included, which is where an
+        // off-by-one index would either underflow or run past the array.
+        for percentage in 0..=100_u8 {
+            assert!(GLYPH_BATTERY_LEVELS.contains(&battery_glyph(percentage)));
+        }
+        assert_eq!(battery_glyph(0), GLYPH_BATTERY_LEVELS[0]);
+        assert_eq!(battery_glyph(100), GLYPH_BATTERY_LEVELS[4]);
+        // The glyph advances as the charge does.
+        assert_ne!(battery_glyph(10), battery_glyph(90));
+    }
+
+    #[test]
+    fn charging_outranks_a_low_reading() {
+        let dying = Battery {
+            percentage: 5,
+            state: ChargeState::Discharging,
+        };
+        let recovering = Battery {
+            percentage: 5,
+            state: ChargeState::Charging,
+        };
+
+        // Five percent and falling is a problem; five percent and rising is not, and colouring
+        // the second red would be crying wolf.
+        assert_eq!(battery(dying).tint, ModuleTint::Danger);
+        assert_eq!(battery(recovering).tint, ModuleTint::Accent);
+        // Charging replaces the level glyph entirely: what matters is that it is going up.
+        assert_eq!(battery(recovering).glyph, GLYPH_BATTERY_CHARGING);
+    }
+
+    #[test]
+    fn a_discharging_battery_grows_more_alarming_as_it_empties() {
+        let at = |percentage| {
+            battery(Battery {
+                percentage,
+                state: ChargeState::Discharging,
+            })
+            .tint
+        };
+
+        assert_eq!(at(100), ModuleTint::Normal);
+        assert_eq!(at(31), ModuleTint::Normal);
+        assert_eq!(at(30), ModuleTint::Warning);
+        assert_eq!(at(16), ModuleTint::Warning);
+        assert_eq!(at(15), ModuleTint::Danger);
+        assert_eq!(at(0), ModuleTint::Danger);
+    }
+
+    #[test]
+    fn held_and_rising_are_told_apart() {
+        let at = |state| {
+            battery(Battery {
+                percentage: 80,
+                state,
+            })
+            .glyph
+        };
+
+        // Both are plugged in, and they answer the only question that raises differently.
+        assert_ne!(at(ChargeState::Charging), at(ChargeState::NotCharging));
+        assert_eq!(at(ChargeState::Charging), GLYPH_BATTERY_CHARGING);
+        assert_eq!(at(ChargeState::NotCharging), GLYPH_BATTERY_HELD);
+        // Held is not alarming: it is a threshold the user configured on purpose.
+        assert_eq!(
+            battery(Battery {
+                percentage: 80,
+                state: ChargeState::NotCharging
+            })
+            .tint,
+            ModuleTint::Normal
+        );
+    }
+
+    #[test]
+    fn an_unknown_state_is_read_as_conservatively_as_a_discharging_one() {
+        // The firmware has not answered yet. Treating that as charging would hide a real fall.
+        let unknown = Battery {
+            percentage: 10,
+            state: ChargeState::Unknown,
+        };
+
+        assert_eq!(battery(unknown).tint, ModuleTint::Danger);
     }
 
     #[test]

@@ -19,6 +19,8 @@ use crate::notification::toast_stack::{
     SURFACE_HEIGHT as TOAST_HEIGHT, SURFACE_WIDTH as TOAST_WIDTH, ToastStack,
 };
 use crate::platform::audio::{self, AudioEvents, AudioState};
+use crate::platform::backlight::{self, Brightness};
+use crate::platform::battery::{self, Battery};
 use crate::platform::hyprland_ipc::{self, EventStream, HyprEvent, SocketPaths};
 use crate::platform::icon_worker::{IconBitmapKey, IconRequest, IconWorker};
 use crate::platform::local_time::relative_age;
@@ -292,8 +294,15 @@ struct NotificationRuntime {
     /// The second timed source: CPU and memory counters, which the kernel exposes only as values
     /// to be read rather than as events to be woken by. It wakes once a second but redraws only
     /// when a displayed percentage actually changes, so an idle machine still repaints rarely.
+    /// Drives every reading the kernel publishes as a value rather than an event: CPU, memory,
+    /// brightness, and charge. One timer for all four, since a second one would wake the process
+    /// more often to answer the same kind of question.
     stats_timer: TimerFd,
     stats: SystemStats,
+    /// Absent on a machine with no backlight, which is an ordinary desktop rather than a fault.
+    backlight: Option<Brightness>,
+    /// Absent on a machine with no battery, for the same reason.
+    battery: Option<Battery>,
     /// PulseAudio's change stream. Events trigger, a query resolves — so an idle session spawns
     /// nothing, and nothing here samples on a timer.
     audio_events: Option<AudioEvents>,
@@ -408,6 +417,8 @@ impl NotificationRuntime {
             clock: TimerFd::new()?,
             stats_timer: TimerFd::new()?,
             stats: SystemStats::default(),
+            backlight: None,
+            battery: None,
             audio_events: None,
             audio: AudioState::default(),
             audio_retry_at: Instant::now(),
@@ -865,7 +876,15 @@ impl NotificationRuntime {
     /// Samples the kernel's CPU and memory counters, redrawing only when a displayed percentage
     /// actually moved, then rearms. An idle machine wakes every second and repaints none of them.
     fn advance_stats(&mut self) -> Result<(), String> {
-        if self.stats.sample() {
+        let backlight = backlight::read();
+        let battery = battery::read();
+        let hardware_changed = backlight != self.backlight || battery != self.battery;
+        self.backlight = backlight;
+        self.battery = battery;
+
+        // `sample` runs unconditionally: it must fold in every interval to keep the CPU delta
+        // meaningful, whether or not anything else moved.
+        if self.stats.sample() || hardware_changed {
             self.bars.mark_all_dirty();
             self.try_render();
         }
@@ -1355,6 +1374,8 @@ impl NotificationRuntime {
             | ModuleId::Ram
             | ModuleId::Sound
             | ModuleId::Microphone
+            | ModuleId::Backlight
+            | ModuleId::Battery
             | ModuleId::Date => {}
         }
     }
@@ -1833,15 +1854,18 @@ impl NotificationRuntime {
             bar_modules::processor(self.stats.cpu()),
             bar_modules::ram(self.stats.memory()),
         ];
-        let right = vec![
-            bar_modules::sound(self.audio.sink),
-            bar_modules::microphone(self.audio.source),
-            bar_modules::notifications(IndicatorState::resolve(
-                self.state.dnd_enabled(),
-                self.state.history().iter().any(|entry| entry.unread),
-            )),
-            bar_modules::date(self.bars.date()),
-        ];
+        // Hardware that does not exist contributes no module at all. A desktop has no backlight
+        // and no battery, and drawing an empty one for a machine on mains would be misleading
+        // rather than merely uninformative.
+        let mut right = vec![bar_modules::sound(self.audio.sink)];
+        right.extend(self.backlight.map(bar_modules::backlight));
+        right.extend(self.battery.map(bar_modules::battery));
+        right.push(bar_modules::microphone(self.audio.source));
+        right.push(bar_modules::notifications(IndicatorState::resolve(
+            self.state.dnd_enabled(),
+            self.state.history().iter().any(|entry| entry.unread),
+        )));
+        right.push(bar_modules::date(self.bars.date()));
         (left, right)
     }
 

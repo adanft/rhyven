@@ -62,6 +62,8 @@ pub(crate) enum ModuleId {
     Ram,
     Sound,
     Microphone,
+    Backlight,
+    Battery,
     Date,
     Notifications,
 }
