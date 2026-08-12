@@ -3,6 +3,7 @@ pub mod audio;
 pub mod backlight;
 pub mod battery;
 pub mod bluetooth;
+pub mod bluetooth_agent;
 mod cairo;
 pub mod clipboard;
 pub mod control;

@@ -518,6 +518,34 @@ impl SystemBus {
         true
     }
 
+    /// The raw connection, for the one caller that exports an object on it rather than calling
+    /// through it. Everything else goes through the typed reads and writes above.
+    pub(crate) fn connection(&self) -> *mut c_void {
+        self.connection
+    }
+
+    /// Builds an object-path argument tuple.
+    pub(crate) fn path_argument(path: &str) -> *mut c_void {
+        let (Ok(path), Ok(format)) = (CString::new(path), CString::new("(o)")) else {
+            return ptr::null_mut();
+        };
+        // SAFETY: the format names exactly the one path that follows it.
+        unsafe { g_variant_new(format.as_ptr(), path.as_ptr()) }
+    }
+
+    /// Builds an object-path-and-string argument tuple, which is how an agent registers.
+    pub(crate) fn path_and_string_argument(path: &str, value: &str) -> *mut c_void {
+        let (Ok(path), Ok(value), Ok(format)) = (
+            CString::new(path),
+            CString::new(value),
+            CString::new("(os)"),
+        ) else {
+            return ptr::null_mut();
+        };
+        // SAFETY: the format names exactly the path and string that follow it.
+        unsafe { g_variant_new(format.as_ptr(), path.as_ptr(), value.as_ptr()) }
+    }
+
     /// Builds a one-string argument tuple for [`Self::call`].
     pub(crate) fn string_argument(value: &str) -> *mut c_void {
         let Ok(value) = CString::new(value) else {

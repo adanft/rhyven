@@ -1,4 +1,5 @@
 mod bar;
+mod bluetooth;
 mod cli;
 mod features;
 mod notification;

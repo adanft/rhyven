@@ -9,6 +9,11 @@
 //! The agent is registered with the `KeyboardDisplay` capability. That is what a machine with a
 //! screen and a keyboard actually is, and BlueZ picks which question to ask from it: declaring
 //! anything narrower would make some devices unpairable rather than simply less convenient.
+//!
+//! Staged: nothing registers this yet. Registering it makes BlueZ route every pairing question
+//! here, and until a prompt can answer them each one would hang until it times out — worse than
+//! having no agent. The allowance below goes when the prompt lands.
+#![allow(dead_code)]
 
 use crate::bluetooth::pairing::{PairingAnswer, PairingPrompt, PairingRequest};
 use std::cell::RefCell;
@@ -46,8 +51,11 @@ const ERROR_CANCELED: &CStr = c"org.bluez.Error.Canceled";
 /// at a time, and a queue that grew would be holding invocations BlueZ has long since abandoned.
 const MAX_PENDING: usize = 8;
 
+/// Byte-identical to the one the notification service declares, and named the same, so the two
+/// `extern` declarations of `g_dbus_connection_register_object` agree on the signature rather than
+/// each describing the same C function differently.
 #[repr(C)]
-struct InterfaceVTable {
+struct GDbusInterfaceVTable {
     method_call: Option<
         unsafe extern "C" fn(
             *mut c_void,
@@ -60,9 +68,9 @@ struct InterfaceVTable {
             *mut c_void,
         ),
     >,
-    get_property: *const c_void,
-    set_property: *const c_void,
-    padding: [*const c_void; 8],
+    get_property: usize,
+    set_property: usize,
+    padding: [usize; 8],
 }
 
 unsafe extern "C" {
@@ -73,7 +81,7 @@ unsafe extern "C" {
         connection: *mut c_void,
         object_path: *const c_char,
         interface_info: *mut c_void,
-        vtable: *const InterfaceVTable,
+        vtable: *const GDbusInterfaceVTable,
         user_data: *mut c_void,
         user_data_free: Option<unsafe extern "C" fn(*mut c_void)>,
         error: *mut *mut c_void,
@@ -217,11 +225,11 @@ impl BluetoothAgent {
         }
 
         let mailbox: Mailbox = Rc::new(RefCell::new(VecDeque::with_capacity(MAX_PENDING)));
-        let vtable = InterfaceVTable {
+        let vtable = GDbusInterfaceVTable {
             method_call: Some(on_method_call),
-            get_property: ptr::null(),
-            set_property: ptr::null(),
-            padding: [ptr::null(); 8],
+            get_property: 0,
+            set_property: 0,
+            padding: [0; 8],
         };
         let user_data = Rc::into_raw(Rc::clone(&mailbox)).cast_mut().cast();
         // SAFETY: the vtable outlives the call because GLib copies it; `user_data` is a leaked
@@ -365,20 +373,17 @@ unsafe extern "C" fn on_method_call(
             ReplyShape::Empty,
         ),
         "DisplayPasskey" => (
-            PairingPrompt::Display {
+            PairingPrompt::DisplayPasskey {
                 passkey: argument_u32(parameters, 1).unwrap_or(0),
                 entered: argument_u16(parameters, 2).unwrap_or(0),
             },
             ReplyShape::Empty,
         ),
-        // A displayed PIN is the legacy twin of a displayed passkey: the user reads it off this
-        // screen and types it there, and nothing here is waiting on an answer.
+        // A displayed PIN keeps its string. Parsing one into a number drops leading zeros and
+        // anything non-decimal — exactly the characters the user has to read off the screen.
         "DisplayPinCode" => (
-            PairingPrompt::Display {
-                passkey: argument_string(parameters, 1)
-                    .and_then(|pin| pin.parse().ok())
-                    .unwrap_or(0),
-                entered: 0,
+            PairingPrompt::DisplayPin {
+                pin: argument_string(parameters, 1).unwrap_or_default(),
             },
             ReplyShape::Empty,
         ),
