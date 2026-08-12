@@ -32,6 +32,10 @@ pub(crate) struct Bar {
 pub(crate) struct Bars {
     bars: Vec<Bar>,
     clock: String,
+    /// The calendar date, refreshed by the same minute tick as the clock. Kept beside it rather
+    /// than on its own midnight timer: a date that only ever changes when the clock also changes
+    /// has nothing to gain from a second wakeup source, and one source cannot drift from itself.
+    date: String,
     workspaces: Vec<Workspace>,
     /// Ids marked urgent by a resolved `urgent>>ADDRESS` event. Kept out of `workspaces` itself
     /// — the two replies that rebuild that `Vec` on every refresh carry no urgency field, so
@@ -45,6 +49,10 @@ pub(crate) struct Bars {
 impl Bars {
     pub(crate) fn clock(&self) -> &str {
         &self.clock
+    }
+
+    pub(crate) fn date(&self) -> &str {
+        &self.date
     }
 
     pub(crate) fn bars(&self) -> &[Bar] {
@@ -106,14 +114,17 @@ impl Bars {
             .collect()
     }
 
-    /// Updates the displayed time. Returns whether the text actually changed, so a wake that
-    /// lands on the same minute costs nothing.
+    /// Updates the displayed time and date from one conversion. Returns whether either string
+    /// actually changed, so a wake that lands on the same minute costs nothing.
     pub(crate) fn tick_clock(&mut self, unix_seconds: u64) -> bool {
-        let next = local_time(unix_seconds).map_or_else(String::new, |time| time.to_hhmm());
-        if next == self.clock {
+        let resolved = local_time(unix_seconds);
+        let clock = resolved.map_or_else(String::new, |time| time.to_hhmm());
+        let date = resolved.map_or_else(String::new, |time| time.to_month_day());
+        if clock == self.clock && date == self.date {
             return false;
         }
-        self.clock = next;
+        self.clock = clock;
+        self.date = date;
         true
     }
 
@@ -388,13 +399,13 @@ mod tests {
     fn hover_reports_change_and_answers_only_for_its_own_output() {
         let mut bars = Bars::default();
 
-        assert!(bars.set_hover(Some((7, BarZone::Indicator))));
-        assert_eq!(bars.hover_for(7), Some(BarZone::Indicator));
+        assert!(bars.set_hover(Some((7, BarZone::Module(0)))));
+        assert_eq!(bars.hover_for(7), Some(BarZone::Module(0)));
         // A different output was never told anything, whoever hovers elsewhere.
         assert_eq!(bars.hover_for(9), None);
 
         // Landing on the same control again costs nothing.
-        assert!(!bars.set_hover(Some((7, BarZone::Indicator))));
+        assert!(!bars.set_hover(Some((7, BarZone::Module(0)))));
         assert!(bars.set_hover(Some((7, BarZone::WorkspacePill(0)))));
         assert!(bars.set_hover(None));
         assert_eq!(bars.hover_for(7), None);
@@ -407,7 +418,7 @@ mod tests {
             output_global: 7,
             surface: LayerSurface::default(),
         });
-        bars.set_hover(Some((7, BarZone::Indicator)));
+        bars.set_hover(Some((7, BarZone::Module(0))));
 
         bars.take_output(7);
 

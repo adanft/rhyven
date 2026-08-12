@@ -50,6 +50,85 @@ impl WorkspaceState {
     }
 }
 
+/// Which right-side bar module a piece of content belongs to.
+///
+/// This is identity only. The layout never reads it to decide how to draw — every module is
+/// drawn from the same [`ModuleContent`] fields — it only hands the pressed id back so the
+/// runtime can decide what the press means. That is what keeps the layout free of any knowledge
+/// about batteries, volume, or networks.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub(crate) enum ModuleId {
+    Date,
+    Notifications,
+}
+
+/// How a module's glyph and value are colored.
+///
+/// Named by meaning rather than by shade, so the model can say "this reading is alarming"
+/// without importing the palette and the layout stays the only place a role becomes a color.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum ModuleTint {
+    /// Ordinary reading, drawn in the bar's normal text color.
+    Normal,
+    /// Present but inactive — muted, so it reads as "off" rather than "broken".
+    Muted,
+    /// A problem: a critical battery, a failed service.
+    Danger,
+    /// Deliberately highlighted, such as unread notifications.
+    Accent,
+}
+
+/// What one right-side bar module draws for a frame.
+///
+/// A module is always a glyph, optionally followed by a formatted value. It carries no unit, no
+/// threshold, and no policy: whoever builds it has already decided what the reading means, which
+/// is why the layout can place a battery and a CPU load with the same code.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct ModuleContent {
+    pub id: ModuleId,
+    pub glyph: &'static str,
+    /// The formatted reading, or `None` for a glyph-only module.
+    pub value: Option<String>,
+    pub tint: ModuleTint,
+    /// Draws a small corner dot. Only a module with something genuinely unread ever sets it.
+    pub badge: bool,
+}
+
+impl ModuleContent {
+    /// A glyph-only module, which is the common case for anything whose state is carried by its
+    /// icon and tint alone.
+    pub(crate) const fn glyph(id: ModuleId, glyph: &'static str, tint: ModuleTint) -> Self {
+        Self {
+            id,
+            glyph,
+            value: None,
+            tint,
+            badge: false,
+        }
+    }
+
+    /// A module showing a formatted reading beside its glyph.
+    pub(crate) fn valued(
+        id: ModuleId,
+        glyph: &'static str,
+        value: impl Into<String>,
+        tint: ModuleTint,
+    ) -> Self {
+        Self {
+            id,
+            glyph,
+            value: Some(value.into()),
+            tint,
+            badge: false,
+        }
+    }
+
+    pub(crate) const fn with_badge(mut self, badge: bool) -> Self {
+        self.badge = badge;
+        self
+    }
+}
+
 /// What the notification indicator is telling the user.
 ///
 /// The states answer questions that would otherwise require opening the center, which is why

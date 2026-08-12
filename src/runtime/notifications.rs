@@ -1,7 +1,8 @@
 //! Resident notification runtime: one bounded GLib/Wayland/timerfd poll loop.
 
 use crate::bar::layout::{BarIntent, BarLayout};
-use crate::bar::model::IndicatorState;
+use crate::bar::model::{IndicatorState, ModuleContent, ModuleId};
+use crate::bar::modules as bar_modules;
 use crate::notification::card::{
     BODY_LINES, BODY_SIZE, CARD_WIDTH, CardIntent, CardRecord, CardZone, HEADER_SIZE, HEADER_TEXT,
     TEXT_MUTED, UNDERLINE_HEIGHT, UNDERLINE_OFFSET, body_width,
@@ -1211,10 +1212,22 @@ impl NotificationRuntime {
         let workspaces = self
             .bars
             .workspaces_for(&self.output_name(bar.output_global));
-        match layout.hit(x, y, &workspaces) {
-            Some(BarIntent::ToggleNotificationCenter) => self.toggle_center(),
+        let modules = self.bar_modules();
+        match layout.hit(x, y, &workspaces, &modules) {
+            Some(BarIntent::ActivateModule(id)) => self.press_bar_module(id),
             Some(BarIntent::ActivateWorkspace(id)) => self.activate_workspace(id),
             None => {}
+        }
+    }
+
+    /// What pressing each right-side module does. The layout reports only which module was
+    /// pressed; every behavior a module has lives here, so adding one never touches geometry.
+    fn press_bar_module(&mut self, id: ModuleId) {
+        match id {
+            ModuleId::Notifications => self.toggle_center(),
+            // A reading that reports rather than acts. Pressing it is deliberately inert: a
+            // module gains a press only alongside the surface that press is meant to open.
+            ModuleId::Date => {}
         }
     }
 
@@ -1334,7 +1347,8 @@ impl NotificationRuntime {
         let output_global = bar.output_global;
         let layout = BarLayout::new(bar.surface.width as f32);
         let workspaces = self.bars.workspaces_for(&self.output_name(output_global));
-        let hover = layout.hover(x, y, &workspaces);
+        let modules = self.bar_modules();
+        let hover = layout.hover(x, y, &workspaces, &modules);
         if !self.bars.set_hover(hover.map(|zone| (output_global, zone))) {
             return;
         }
@@ -1669,17 +1683,29 @@ impl NotificationRuntime {
         }
     }
 
+    /// The right-side module row, newest state each time it is asked for.
+    ///
+    /// Built in one place and shared by the render, press, and hover paths, so the three can
+    /// never disagree about which modules exist or where they sit. Order here is the row's
+    /// left-to-right reading order; the rightmost module is the last one listed.
+    fn bar_modules(&self) -> Vec<ModuleContent> {
+        vec![
+            bar_modules::date(self.bars.date()),
+            bar_modules::notifications(IndicatorState::resolve(
+                self.state.dnd_enabled(),
+                self.state.history().iter().any(|entry| entry.unread),
+            )),
+        ]
+    }
+
     fn render_bars(&mut self) {
-        let indicator = IndicatorState::resolve(
-            self.state.dnd_enabled(),
-            self.state.history().iter().any(|entry| entry.unread),
-        );
+        let modules = self.bar_modules();
         for index in 0..self.bars.bars().len() {
-            self.render_bar(index, indicator);
+            self.render_bar(index, &modules);
         }
     }
 
-    fn render_bar(&mut self, index: usize, indicator: IndicatorState) {
+    fn render_bar(&mut self, index: usize, modules: &[ModuleContent]) {
         let data = (self as *mut Self).cast();
         let listener = &self.frame_listener;
         let display = self.display;
@@ -1711,7 +1737,7 @@ impl NotificationRuntime {
         let workspaces = self.bars.workspaces_for(&output_name);
         let hover = self.bars.hover_for(output_global);
         let mut labels = Vec::new();
-        let composed = layout.scene(&workspaces, &clock, indicator, hover, factor, &mut labels);
+        let composed = layout.scene(&workspaces, &clock, modules, hover, factor, &mut labels);
         let scene = RenderScene {
             shapes: &composed.shapes,
             text: &composed.text,

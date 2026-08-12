@@ -3,7 +3,7 @@
 //! The bar owns no state and reads no clock. It is handed the workspaces of its own output, the
 //! already-formatted time, and the indicator state, and it returns primitives and hit targets.
 
-use super::model::{IndicatorState, Workspace, WorkspaceState};
+use super::model::{ModuleContent, ModuleId, ModuleTint, Workspace, WorkspaceState};
 use crate::theme::{Palette, Theme};
 
 /// Every color below names a role; the shades themselves live in [`crate::theme`].
@@ -23,11 +23,25 @@ const PILL_GAP: f32 = 4.0;
 /// you're on even at a glance. Capsule radius is always half the pill's own height — there is
 /// no separate radius to keep in sync with it.
 const PILL_ACTIVE_WIDTH_FACTOR: f32 = 2.2;
-const INDICATOR_SIZE: f32 = 22.0;
-const INDICATOR_RADIUS: f32 = 6.0;
+/// Every right-side module is this tall, so the row reads as one band rather than a set of
+/// separately-sized controls.
+const MODULE_HEIGHT: f32 = 22.0;
+const MODULE_RADIUS: f32 = 6.0;
+const MODULE_GAP: f32 = 4.0;
+/// Breathing room inside a module, on each side of its contents.
+const MODULE_PADDING_X: f32 = 6.0;
+/// The space a glyph is given. Fixed rather than measured: the bar's icon font draws every glyph
+/// in one advance width, so measuring would return this number back.
+const MODULE_GLYPH_WIDTH: f32 = 14.0;
+/// The gap between a glyph and the reading beside it.
+const MODULE_VALUE_GAP: f32 = 4.0;
+/// The width one value character is budgeted. Module readings are short and digit-dominated, so
+/// a per-character budget places the row deterministically without a text measurement pass that
+/// a pure layout has no rasterizer to run.
+const MODULE_VALUE_CHAR_WIDTH: f32 = 7.5;
 /// A small badge dot, not sized to match anything else — it only ever needs to read as "there is
 /// something," never to be legible on its own.
-const INDICATOR_BADGE_SIZE: f32 = 8.0;
+const MODULE_BADGE_SIZE: f32 = 8.0;
 const LABEL_SIZE: f32 = 13.0;
 const CLOCK_SIZE: f32 = 13.0;
 /// Wide enough for `HH:MM` at the clock size with room to spare, so the centered module never
@@ -51,18 +65,16 @@ const PILL_URGENT: Color = PALETTE.danger;
 /// in the bar: a pill's fill already carries the state colors above, so reusing that shared
 /// neutral hover tone would read as duller than the states it is overriding.
 const PILL_HOVER: Color = PALETTE.secondary;
-/// The notification indicator's own idle fill. Kept apart from [`PILL_OCCUPIED`] even though the
-/// two once shared a value by coincidence — the indicator's idle look is not a workspace state
-/// and must not drift just because a pill color changes.
-const INDICATOR_IDLE: Color = PALETTE.surface;
+/// A module's own resting fill. Kept apart from [`PILL_OCCUPIED`] even though the two once shared
+/// a value by coincidence — a module's look is not a workspace state and must not drift just
+/// because a pill color changes.
+const MODULE_IDLE: Color = PALETTE.surface;
 const TEXT_PRIMARY: Color = PALETTE.text;
 const TEXT_ON_FOCUS: Color = PALETTE.on_accent;
 const TEXT_MUTED: Color = PALETTE.text_muted;
-const INDICATOR_UNREAD: Color = PALETTE.info;
-const INDICATOR_SILENCED: Color = PALETTE.danger;
-const INDICATOR_BADGE: Color = PALETTE.danger;
-
-const INDICATOR_GLYPH: &str = "\u{f0f3}";
+const MODULE_ACCENT: Color = PALETTE.info;
+const MODULE_DANGER: Color = PALETTE.danger;
+const MODULE_BADGE: Color = PALETTE.danger;
 
 /// Everything one bar draws for a frame, already scaled to physical pixels.
 #[derive(Debug, Default, PartialEq)]
@@ -75,15 +87,17 @@ pub(crate) struct BarScene<'a> {
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) enum BarIntent {
     ActivateWorkspace(i32),
-    ToggleNotificationCenter,
+    /// A right-side module was pressed. The layout reports only which one; what that press does
+    /// is the runtime's decision, which is why no module's behavior appears in this file.
+    ActivateModule(ModuleId),
 }
 
-/// Which control the pointer sits over, for hover feedback. Carries a pill's position — the same
-/// index [`BarLayout::scene`] enumerates workspaces by — rather than a workspace id, since hover
-/// has no need to survive a workspace list change the way a press's resolved id does.
+/// Which control the pointer sits over, for hover feedback. Carries a control's position — the
+/// same index [`BarLayout::scene`] enumerates by — rather than an identity, since hover has no
+/// need to survive a list change the way a press's resolved id does.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) enum BarZone {
-    Indicator,
+    Module(usize),
     WorkspacePill(usize),
 }
 
@@ -117,13 +131,40 @@ impl BarLayout {
         )
     }
 
-    pub(crate) fn indicator(self) -> Rect {
-        Rect::new(
-            self.width - EDGE_PADDING - INDICATOR_SIZE,
-            (BAR_HEIGHT as f32 - INDICATOR_SIZE) * 0.5,
-            INDICATOR_SIZE,
-            INDICATOR_SIZE,
-        )
+    /// The right-side module row, placed right to left so the last module in the slice ends at
+    /// the bar's right edge and the row grows leftward as modules appear.
+    ///
+    /// A module that would reach back past the clock is dropped rather than drawn underneath it,
+    /// and dropping proceeds leftward — the modules nearest the edge survive a narrow bar, which
+    /// keeps a module's position stable as its neighbours come and go.
+    ///
+    /// The rightmost module is the one exception and is always placed, however narrow the bar
+    /// gets. It is the notification indicator, and reaching the center is the whole reason the
+    /// bar exists: an unreachable indicator is a worse failure than one drawn tight against the
+    /// clock on a display nobody has.
+    fn module_row<'a>(self, modules: &'a [ModuleContent]) -> Vec<ModuleGeometry<'a>> {
+        let limit = self.clock().x + self.clock().width + EDGE_PADDING;
+        let mut right = self.width - EDGE_PADDING;
+        let mut placed = Vec::new();
+        for module in modules.iter().rev() {
+            let width = module_width(module);
+            if right - width < limit && !placed.is_empty() {
+                break;
+            }
+            placed.push(ModuleGeometry {
+                bounds: Rect::new(
+                    right - width,
+                    (BAR_HEIGHT as f32 - MODULE_HEIGHT) * 0.5,
+                    width,
+                    MODULE_HEIGHT,
+                ),
+                module,
+            });
+            right -= width + MODULE_GAP;
+        }
+        // Rebuilt left to right so an index into this row matches the slice's own reading order.
+        placed.reverse();
+        placed
     }
 
     /// Pills that fit before the clock, left to right, in the order they are given. A bar narrow
@@ -165,7 +206,7 @@ impl BarLayout {
         self,
         workspaces: &'a [Workspace],
         clock: &'a str,
-        indicator: IndicatorState,
+        modules: &'a [ModuleContent],
         hover: Option<BarZone>,
         factor: f32,
         labels: &'a mut Vec<String>,
@@ -227,62 +268,85 @@ impl BarLayout {
             factor,
         ));
 
-        let indicator_bounds = self.indicator();
-        shapes.push(
-            RoundedRect::new(
-                indicator_bounds,
-                CornerRadii::all(INDICATOR_RADIUS),
-                if hover == Some(BarZone::Indicator) {
-                    PALETTE.surface_hover
-                } else {
-                    INDICATOR_IDLE
-                },
-            )
-            .scaled(factor),
-        );
-        text.push(label(
-            INDICATOR_GLYPH,
-            (
-                indicator_bounds.x,
-                indicator_bounds.y + INDICATOR_SIZE * 0.5 + LABEL_SIZE * 0.35,
-            ),
-            LABEL_SIZE,
-            match indicator {
-                IndicatorState::Idle => TEXT_MUTED,
-                IndicatorState::Unread => INDICATOR_UNREAD,
-                IndicatorState::DoNotDisturb => INDICATOR_SILENCED,
-            },
-            indicator_bounds.width,
-            TextAlignment::Center,
-            factor,
-        ));
-
-        // Unread is the only state worth a badge — do-not-disturb already reads as distinct
-        // through the glyph's own color, and idle has nothing to announce.
-        if indicator == IndicatorState::Unread {
-            let badge_bounds = Rect::new(
-                indicator_bounds.x + indicator_bounds.width - INDICATOR_BADGE_SIZE * 0.5,
-                indicator_bounds.y - INDICATOR_BADGE_SIZE * 0.5,
-                INDICATOR_BADGE_SIZE,
-                INDICATOR_BADGE_SIZE,
-            );
+        for (index, placed) in self.module_row(modules).iter().enumerate() {
+            let bounds = placed.bounds;
+            let hovered = hover == Some(BarZone::Module(index));
             shapes.push(
                 RoundedRect::new(
-                    badge_bounds,
-                    CornerRadii::all(INDICATOR_BADGE_SIZE * 0.5),
-                    INDICATOR_BADGE,
+                    bounds,
+                    CornerRadii::all(MODULE_RADIUS),
+                    if hovered {
+                        PALETTE.surface_hover
+                    } else {
+                        MODULE_IDLE
+                    },
                 )
                 .scaled(factor),
             );
+
+            let ink = tint_color(placed.module.tint);
+            let baseline_y = bounds.y + MODULE_HEIGHT * 0.5 + LABEL_SIZE * 0.35;
+            text.push(label(
+                placed.module.glyph,
+                (bounds.x + MODULE_PADDING_X, baseline_y),
+                LABEL_SIZE,
+                ink,
+                MODULE_GLYPH_WIDTH,
+                TextAlignment::Center,
+                factor,
+            ));
+
+            if let Some(value) = placed.module.value.as_deref() {
+                text.push(label(
+                    value,
+                    (
+                        bounds.x + MODULE_PADDING_X + MODULE_GLYPH_WIDTH + MODULE_VALUE_GAP,
+                        baseline_y,
+                    ),
+                    LABEL_SIZE,
+                    ink,
+                    value_width(value),
+                    TextAlignment::Start,
+                    factor,
+                ));
+            }
+
+            // A badge is for something genuinely unread. Every other state a module can be in is
+            // already carried by its glyph and tint, which is why nothing else sets one.
+            if placed.module.badge {
+                shapes.push(
+                    RoundedRect::new(
+                        Rect::new(
+                            bounds.x + bounds.width - MODULE_BADGE_SIZE * 0.5,
+                            bounds.y - MODULE_BADGE_SIZE * 0.5,
+                            MODULE_BADGE_SIZE,
+                            MODULE_BADGE_SIZE,
+                        ),
+                        CornerRadii::all(MODULE_BADGE_SIZE * 0.5),
+                        MODULE_BADGE,
+                    )
+                    .scaled(factor),
+                );
+            }
         }
 
         BarScene { shapes, text }
     }
 
     /// Resolves a press. Bar space that is not a control stays inert.
-    pub(crate) fn hit(self, x: f32, y: f32, workspaces: &[Workspace]) -> Option<BarIntent> {
-        if self.indicator().contains(x, y) {
-            return Some(BarIntent::ToggleNotificationCenter);
+    pub(crate) fn hit(
+        self,
+        x: f32,
+        y: f32,
+        workspaces: &[Workspace],
+        modules: &[ModuleContent],
+    ) -> Option<BarIntent> {
+        if let Some(placed) = self
+            .module_row(modules)
+            .into_iter()
+            .find(|placed| placed.bounds.contains(x, y))
+        {
+            return Some(BarIntent::ActivateModule(placed.module.id));
         }
         self.visible_pills(workspaces)
             .iter()
@@ -292,15 +356,55 @@ impl BarLayout {
 
     /// The control under a point, mirroring [`Self::hit`] exactly. Bar space that is not a
     /// control stays inert here too.
-    pub(crate) fn hover(self, x: f32, y: f32, workspaces: &[Workspace]) -> Option<BarZone> {
-        if self.indicator().contains(x, y) {
-            return Some(BarZone::Indicator);
+    pub(crate) fn hover(
+        self,
+        x: f32,
+        y: f32,
+        workspaces: &[Workspace],
+        modules: &[ModuleContent],
+    ) -> Option<BarZone> {
+        if let Some((index, _)) = self
+            .module_row(modules)
+            .iter()
+            .enumerate()
+            .find(|(_, placed)| placed.bounds.contains(x, y))
+        {
+            return Some(BarZone::Module(index));
         }
         self.visible_pills(workspaces)
             .iter()
             .enumerate()
             .find(|(_, pill)| pill.bounds.contains(x, y))
             .map(|(index, _)| BarZone::WorkspacePill(index))
+    }
+}
+
+/// One module's drawn bounds and the content behind it, computed together so the scene,
+/// hit-test, and hover paths can never disagree about where a module actually sits.
+struct ModuleGeometry<'a> {
+    bounds: Rect,
+    module: &'a ModuleContent,
+}
+
+/// The horizontal space a value string is budgeted, from its character count.
+fn value_width(value: &str) -> f32 {
+    value.chars().count() as f32 * MODULE_VALUE_CHAR_WIDTH
+}
+
+fn module_width(module: &ModuleContent) -> f32 {
+    let value = module
+        .value
+        .as_deref()
+        .map_or(0.0, |value| MODULE_VALUE_GAP + value_width(value));
+    MODULE_PADDING_X * 2.0 + MODULE_GLYPH_WIDTH + value
+}
+
+const fn tint_color(tint: ModuleTint) -> Color {
+    match tint {
+        ModuleTint::Normal => TEXT_PRIMARY,
+        ModuleTint::Muted => TEXT_MUTED,
+        ModuleTint::Danger => MODULE_DANGER,
+        ModuleTint::Accent => MODULE_ACCENT,
     }
 }
 
@@ -345,6 +449,7 @@ fn label(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::bar::model::IndicatorState;
 
     /// Every non-focused workspace defaults to one window, so it reads as occupied — matching
     /// what most tests here actually want to hold constant while they vary focus.
@@ -365,11 +470,22 @@ mod tests {
         layout.visible_pills(workspaces)[index].bounds
     }
 
+    /// The one-module row every layout test that is not itself about the row uses: the
+    /// notification indicator, which is the module the bar was built for.
+    fn bell(state: IndicatorState) -> Vec<ModuleContent> {
+        vec![crate::bar::modules::notifications(state)]
+    }
+
+    fn nth_module(layout: BarLayout, modules: &[ModuleContent], index: usize) -> Rect {
+        layout.module_row(modules)[index].bounds
+    }
+
     #[test]
     fn modules_claim_their_own_edges_without_overlapping() {
         let layout = BarLayout::new(1920.0);
         let clock = layout.clock();
-        let indicator = layout.indicator();
+        let row = bell(IndicatorState::Idle);
+        let indicator = nth_module(layout, &row, 0);
         let list = workspaces(1, 0);
         let first = nth_pill(layout, &list, 0);
 
@@ -388,7 +504,76 @@ mod tests {
     }
 
     #[test]
+    fn the_row_grows_leftward_and_keeps_the_slices_reading_order() {
+        let layout = BarLayout::new(1920.0);
+        let row = vec![
+            crate::bar::modules::date("08-12"),
+            crate::bar::modules::notifications(IndicatorState::Idle),
+        ];
+
+        let placed = layout.module_row(&row);
+
+        assert_eq!(placed.len(), 2);
+        // Index order matches the slice: the date reads to the left of the indicator.
+        assert_eq!(placed[0].module.id, ModuleId::Date);
+        assert_eq!(placed[1].module.id, ModuleId::Notifications);
+        assert!(placed[0].bounds.x < placed[1].bounds.x);
+        // The last module in the slice is the one anchored to the edge.
+        assert_eq!(
+            placed[1].bounds.x + placed[1].bounds.width,
+            1920.0 - EDGE_PADDING
+        );
+        assert_eq!(
+            placed[1].bounds.x,
+            placed[0].bounds.x + placed[0].bounds.width + MODULE_GAP
+        );
+    }
+
+    #[test]
+    fn a_module_with_a_reading_is_wider_than_a_glyph_alone() {
+        let bare = crate::bar::modules::notifications(IndicatorState::Idle);
+        let valued = crate::bar::modules::date("08-12");
+
+        assert!(module_width(&valued) > module_width(&bare));
+        // The extra width is exactly the gap plus the reading's own character budget.
+        assert_eq!(
+            module_width(&valued) - module_width(&bare),
+            MODULE_VALUE_GAP + value_width("08-12")
+        );
+    }
+
+    #[test]
+    fn a_narrow_bar_drops_modules_leftward_but_never_the_indicator() {
+        let row = vec![
+            crate::bar::modules::date("08-12"),
+            crate::bar::modules::notifications(IndicatorState::Idle),
+        ];
+
+        // Wide enough for both.
+        assert_eq!(BarLayout::new(1920.0).module_row(&row).len(), 2);
+
+        // Too narrow for the pair: the leftmost goes first, so the survivor keeps its position
+        // against the edge rather than sliding right as its neighbour disappears.
+        let cramped = BarLayout::new(200.0);
+        let placed = cramped.module_row(&row);
+        assert_eq!(placed.len(), 1);
+        assert_eq!(placed[0].module.id, ModuleId::Notifications);
+        assert_eq!(
+            placed[0].bounds.x + placed[0].bounds.width,
+            200.0 - EDGE_PADDING
+        );
+
+        // Absurdly narrow still draws the indicator. Reaching the center is why the bar exists,
+        // so an unreachable one is the worse failure.
+        let sliver = BarLayout::new(64.0);
+        let placed = sliver.module_row(&row);
+        assert_eq!(placed.len(), 1);
+        assert_eq!(placed[0].module.id, ModuleId::Notifications);
+    }
+
+    #[test]
     fn the_clock_stays_put_as_workspaces_come_and_go() {
+        let row = bell(IndicatorState::Idle);
         let layout = BarLayout::new(1920.0);
         let mut labels = Vec::new();
 
@@ -396,7 +581,7 @@ mod tests {
             .scene(
                 &workspaces(1, 0),
                 "14:32",
-                IndicatorState::Idle,
+                &row,
                 None,
                 1.0,
                 &mut labels,
@@ -408,7 +593,7 @@ mod tests {
             .scene(
                 &workspaces(6, 2),
                 "14:32",
-                IndicatorState::Idle,
+                &row,
                 None,
                 1.0,
                 &mut labels,
@@ -422,13 +607,21 @@ mod tests {
 
     #[test]
     fn a_narrow_bar_drops_pills_rather_than_drawing_under_the_clock() {
+        let row = bell(IndicatorState::Idle);
         let wide = BarLayout::new(1920.0);
         let narrow = BarLayout::new(200.0);
         let many = workspaces(20, 0);
 
         assert!(wide.visible_pills(&many).len() > narrow.visible_pills(&many).len());
         let mut labels = Vec::new();
-        let shown = narrow.scene(&many, "14:32", IndicatorState::Idle, None, 1.0, &mut labels);
+        let shown = narrow.scene(
+            &many,
+            "14:32",
+            &row,
+            None,
+            1.0,
+            &mut labels,
+        );
         let last = shown.shapes[shown.shapes.len() - 2].bounds;
         assert!(last.x + last.width <= narrow.clock().x);
         // Even an absurdly narrow bar still draws its clock and indicator.
@@ -438,7 +631,14 @@ mod tests {
         let mut labels = Vec::new();
         assert_eq!(
             sliver
-                .scene(&few, "14:32", IndicatorState::Idle, None, 1.0, &mut labels)
+                .scene(
+                    &few,
+                    "14:32",
+                    &row,
+                    None,
+                    1.0,
+                    &mut labels,
+                )
                 .text
                 .len(),
             2
@@ -447,11 +647,19 @@ mod tests {
 
     #[test]
     fn exactly_one_pill_is_focused_and_it_reads_differently() {
+        let row = bell(IndicatorState::Idle);
         let layout = BarLayout::new(1920.0);
         let list = workspaces(3, 1);
         let mut labels = Vec::new();
 
-        let scene = layout.scene(&list, "14:32", IndicatorState::Idle, None, 1.0, &mut labels);
+        let scene = layout.scene(
+            &list,
+            "14:32",
+            &row,
+            None,
+            1.0,
+            &mut labels,
+        );
 
         let pills: Vec<_> = scene.shapes[1..4].iter().map(|pill| pill.fill).collect();
         assert_eq!(pills, vec![PILL_OCCUPIED, PILL_FOCUSED, PILL_OCCUPIED]);
@@ -467,18 +675,27 @@ mod tests {
 
     #[test]
     fn a_workspace_shows_its_numeric_id_even_when_renamed() {
+        let row = bell(IndicatorState::Idle);
         let layout = BarLayout::new(1920.0);
         let mut list = workspaces(1, 0);
         list[0].name = "web".into();
         let mut labels = Vec::new();
 
-        let scene = layout.scene(&list, "14:32", IndicatorState::Idle, None, 1.0, &mut labels);
+        let scene = layout.scene(
+            &list,
+            "14:32",
+            &row,
+            None,
+            1.0,
+            &mut labels,
+        );
 
         assert_eq!(scene.text[0].content, "1");
     }
 
     #[test]
     fn active_is_its_own_hue_and_empty_dims_occupieds() {
+        let row = bell(IndicatorState::Idle);
         let layout = BarLayout::new(1920.0);
         let list = vec![
             Workspace {
@@ -508,7 +725,14 @@ mod tests {
         ];
         let mut labels = Vec::new();
 
-        let scene = layout.scene(&list, "14:32", IndicatorState::Idle, None, 1.0, &mut labels);
+        let scene = layout.scene(
+            &list,
+            "14:32",
+            &row,
+            None,
+            1.0,
+            &mut labels,
+        );
 
         assert_eq!(scene.shapes[1].fill, PILL_FOCUSED);
         assert_eq!(scene.shapes[2].fill, PILL_OCCUPIED);
@@ -523,13 +747,21 @@ mod tests {
 
     #[test]
     fn an_urgent_pill_reads_in_the_danger_color_and_stays_legible() {
+        let row = bell(IndicatorState::Idle);
         let layout = BarLayout::new(1920.0);
         let mut list = workspaces(1, 0);
         list[0].focused = false;
         list[0].urgent = true;
         let mut labels = Vec::new();
 
-        let scene = layout.scene(&list, "14:32", IndicatorState::Idle, None, 1.0, &mut labels);
+        let scene = layout.scene(
+            &list,
+            "14:32",
+            &row,
+            None,
+            1.0,
+            &mut labels,
+        );
 
         assert_eq!(scene.shapes[1].fill, PILL_URGENT);
         assert_eq!(scene.text[0].style.color, TEXT_ON_FOCUS);
@@ -537,6 +769,7 @@ mod tests {
 
     #[test]
     fn focus_still_outranks_urgency_in_the_rendered_fill() {
+        let row = bell(IndicatorState::Idle);
         let layout = BarLayout::new(1920.0);
         // Defense-in-depth: `Bars::mark_urgent` refuses this combination, but the renderer
         // should still resolve it sanely if it ever occurred.
@@ -544,7 +777,14 @@ mod tests {
         list[0].urgent = true;
         let mut labels = Vec::new();
 
-        let scene = layout.scene(&list, "14:32", IndicatorState::Idle, None, 1.0, &mut labels);
+        let scene = layout.scene(
+            &list,
+            "14:32",
+            &row,
+            None,
+            1.0,
+            &mut labels,
+        );
 
         assert_eq!(scene.shapes[1].fill, PILL_FOCUSED);
     }
@@ -554,7 +794,8 @@ mod tests {
         let layout = BarLayout::new(1920.0);
         let colour = |state| {
             let mut labels = Vec::new();
-            let scene = layout.scene(&[], "14:32", state, None, 1.0, &mut labels);
+            let row = bell(state);
+            let scene = layout.scene(&[], "14:32", &row, None, 1.0, &mut labels);
             scene.text[scene.text.len() - 1].style.color
         };
 
@@ -571,7 +812,7 @@ mod tests {
         let shape_count = |state| {
             let mut labels = Vec::new();
             layout
-                .scene(&[], "14:32", state, None, 1.0, &mut labels)
+                .scene(&[], "14:32", &bell(state), None, 1.0, &mut labels)
                 .shapes
                 .len()
         };
@@ -585,12 +826,13 @@ mod tests {
         assert_eq!(idle, silenced);
         assert_eq!(unread, idle + 1);
 
+        let unread_row = bell(IndicatorState::Unread);
         let mut labels = Vec::new();
-        let scene = layout.scene(&[], "14:32", IndicatorState::Unread, None, 1.0, &mut labels);
+        let scene = layout.scene(&[], "14:32", &unread_row, None, 1.0, &mut labels);
         let badge = scene.shapes.last().unwrap();
-        assert_eq!(badge.fill, INDICATOR_BADGE);
+        assert_eq!(badge.fill, MODULE_BADGE);
         // Anchored to the indicator's own top-right corner, not floating free of it.
-        let indicator_bounds = layout.indicator();
+        let indicator_bounds = nth_module(layout, &unread_row, 0);
         assert_eq!(
             badge.bounds.x + badge.bounds.width * 0.5,
             indicator_bounds.x + indicator_bounds.width
@@ -605,53 +847,80 @@ mod tests {
     fn each_control_resolves_its_own_intent_and_bare_bar_is_inert() {
         let layout = BarLayout::new(1920.0);
         let list = workspaces(3, 0);
-        let indicator = layout.indicator();
+        let row = bell(IndicatorState::Idle);
+        let indicator = nth_module(layout, &row, 0);
         let second = nth_pill(layout, &list, 1);
 
         assert_eq!(
-            layout.hit(indicator.x + 1.0, indicator.y + 1.0, &list),
-            Some(BarIntent::ToggleNotificationCenter)
+            layout.hit(indicator.x + 1.0, indicator.y + 1.0, &list, &row),
+            Some(BarIntent::ActivateModule(ModuleId::Notifications))
         );
         assert_eq!(
-            layout.hit(second.x + 1.0, second.y + 1.0, &list),
+            layout.hit(second.x + 1.0, second.y + 1.0, &list, &row),
             Some(BarIntent::ActivateWorkspace(2))
         );
         // The gap between pills, the empty middle, and a point with no pill behind it at all.
-        assert_eq!(layout.hit(second.x - 2.0, second.y + 1.0, &list), None);
-        assert_eq!(layout.hit(900.0, 16.0, &list), None);
-        assert_eq!(layout.hit(2000.0, 16.0, &list), None);
+        assert_eq!(layout.hit(second.x - 2.0, second.y + 1.0, &list, &row), None);
+        assert_eq!(layout.hit(900.0, 16.0, &list, &row), None);
+        assert_eq!(layout.hit(2000.0, 16.0, &list, &row), None);
+    }
+
+    #[test]
+    fn a_press_names_the_module_it_landed_on_not_its_position() {
+        let layout = BarLayout::new(1920.0);
+        let row = vec![
+            crate::bar::modules::date("08-12"),
+            crate::bar::modules::notifications(IndicatorState::Idle),
+        ];
+        let date = nth_module(layout, &row, 0);
+
+        // The layout reports identity, so the runtime's behavior table never depends on where a
+        // module happened to be drawn.
+        assert_eq!(
+            layout.hit(date.x + 1.0, date.y + 1.0, &[], &row),
+            Some(BarIntent::ActivateModule(ModuleId::Date))
+        );
     }
 
     #[test]
     fn hover_mirrors_hit_for_every_control() {
         let layout = BarLayout::new(1920.0);
         let list = workspaces(3, 0);
-        let indicator = layout.indicator();
+        let row = bell(IndicatorState::Idle);
+        let indicator = nth_module(layout, &row, 0);
         let second = nth_pill(layout, &list, 1);
 
         assert_eq!(
-            layout.hover(indicator.x + 1.0, indicator.y + 1.0, &list),
-            Some(BarZone::Indicator)
+            layout.hover(indicator.x + 1.0, indicator.y + 1.0, &list, &row),
+            Some(BarZone::Module(0))
         );
         assert_eq!(
-            layout.hover(second.x + 1.0, second.y + 1.0, &list),
+            layout.hover(second.x + 1.0, second.y + 1.0, &list, &row),
             Some(BarZone::WorkspacePill(1))
         );
-        assert_eq!(layout.hover(900.0, 16.0, &list), None);
+        assert_eq!(layout.hover(900.0, 16.0, &list, &row), None);
     }
 
     #[test]
     fn hovering_any_pill_or_the_indicator_tints_it_the_active_pill_included() {
+        let row = bell(IndicatorState::Idle);
         let layout = BarLayout::new(1920.0);
         let list = workspaces(3, 1);
 
         let mut labels = Vec::new();
-        let unhovered = layout.scene(&list, "14:32", IndicatorState::Idle, None, 1.0, &mut labels);
+        let unhovered = layout.scene(
+            &list,
+            "14:32",
+            &row,
+            None,
+            1.0,
+            &mut labels,
+        );
         let mut labels = Vec::new();
         let idle_hovered = layout.scene(
             &list,
             "14:32",
-            IndicatorState::Idle,
+            &row,
             Some(BarZone::WorkspacePill(0)),
             1.0,
             &mut labels,
@@ -660,7 +929,7 @@ mod tests {
         let focused_hovered = layout.scene(
             &list,
             "14:32",
-            IndicatorState::Idle,
+            &row,
             Some(BarZone::WorkspacePill(1)),
             1.0,
             &mut labels,
@@ -669,8 +938,8 @@ mod tests {
         let indicator_hovered = layout.scene(
             &list,
             "14:32",
-            IndicatorState::Idle,
-            Some(BarZone::Indicator),
+            &row,
+            Some(BarZone::Module(0)),
             1.0,
             &mut labels,
         );
@@ -697,11 +966,12 @@ mod tests {
             indicator_hovered.shapes[indicator_shape].fill,
             PALETTE.surface_hover
         );
-        assert_eq!(unhovered.shapes[indicator_shape].fill, INDICATOR_IDLE);
+        assert_eq!(unhovered.shapes[indicator_shape].fill, MODULE_IDLE);
     }
 
     #[test]
     fn hover_still_wins_over_an_urgent_pill() {
+        let row = bell(IndicatorState::Idle);
         let layout = BarLayout::new(1920.0);
         let mut list = workspaces(2, 0);
         list[1].focused = false;
@@ -711,7 +981,7 @@ mod tests {
         let hovered = layout.scene(
             &list,
             "14:32",
-            IndicatorState::Idle,
+            &row,
             Some(BarZone::WorkspacePill(1)),
             1.0,
             &mut labels,
@@ -722,6 +992,7 @@ mod tests {
 
     #[test]
     fn the_pill_after_the_active_one_starts_past_its_wider_width() {
+        let row = bell(IndicatorState::Idle);
         let layout = BarLayout::new(1920.0);
         // The focused workspace sits first, so its neighbour's position depends on the wider
         // width rather than a fixed grid slot.
@@ -734,7 +1005,12 @@ mod tests {
         assert_eq!(second.x, first.x + first.width + PILL_GAP);
         // The gap the wider pill opens up stays click-through, same as any other gap.
         assert_eq!(
-            layout.hit(first.x + first.width + PILL_GAP * 0.5, first.y + 1.0, &list),
+            layout.hit(
+                first.x + first.width + PILL_GAP * 0.5,
+                first.y + 1.0,
+                &list,
+                &row,
+            ),
             None
         );
     }
@@ -757,13 +1033,28 @@ mod tests {
 
     #[test]
     fn the_scene_follows_the_scale_factor() {
+        let row = bell(IndicatorState::Idle);
         let layout = BarLayout::new(1920.0);
         let list = workspaces(2, 0);
 
         let mut labels = Vec::new();
-        let plain = layout.scene(&list, "14:32", IndicatorState::Idle, None, 1.0, &mut labels);
+        let plain = layout.scene(
+            &list,
+            "14:32",
+            &row,
+            None,
+            1.0,
+            &mut labels,
+        );
         let mut labels = Vec::new();
-        let scaled = layout.scene(&list, "14:32", IndicatorState::Idle, None, 2.0, &mut labels);
+        let scaled = layout.scene(
+            &list,
+            "14:32",
+            &row,
+            None,
+            2.0,
+            &mut labels,
+        );
 
         assert_eq!(
             scaled.shapes[0].bounds.height,

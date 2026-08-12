@@ -41,12 +41,25 @@ pub(crate) struct LocalTime {
     pub hour: u8,
     pub minute: u8,
     pub second: u8,
+    /// Calendar month, 1 through 12 — not the 0-based value `struct tm` stores.
+    pub month: u8,
+    /// Day of the month, 1 through 31.
+    pub day: u8,
 }
 
 impl LocalTime {
     /// Renders the one format the bar uses: zero-padded 24-hour `HH:MM`.
     pub(crate) fn to_hhmm(self) -> String {
         format!("{:02}:{:02}", self.hour, self.minute)
+    }
+
+    /// The date the bar shows beside the clock: zero-padded `MM-DD`.
+    ///
+    /// Numeric rather than a month name, and in that order, so the field is a fixed width in
+    /// every locale. A bar module whose width depends on translated text would move its
+    /// neighbours around as the month changed.
+    pub(crate) fn to_month_day(self) -> String {
+        format!("{:02}-{:02}", self.month, self.day)
     }
 
     /// The same clock with seconds, which only diagnostics need: a log line without a time is
@@ -77,6 +90,9 @@ pub(crate) fn local_time(unix_seconds: u64) -> Option<LocalTime> {
         minute: u8::try_from(fields.min).ok()?,
         // A leap second reports 60, which is valid and must not throw the whole conversion away.
         second: u8::try_from(fields.sec).ok()?,
+        // `struct tm` counts months from zero; every calendar a user reads counts from one.
+        month: u8::try_from(fields.mon).ok()?.saturating_add(1),
+        day: u8::try_from(fields.mday).ok()?,
     })
 }
 
@@ -183,6 +199,8 @@ mod tests {
             hour,
             minute,
             second,
+            month: 1,
+            day: 1,
         };
 
         assert_eq!(at(0, 0, 0).to_hhmm(), "00:00");
@@ -196,5 +214,36 @@ mod tests {
                 assert_eq!(at(hour, minute, 59).to_hhmmss().len(), 8);
             }
         }
+    }
+
+    #[test]
+    fn the_date_is_fixed_width_and_locale_free() {
+        let on = |month, day| LocalTime {
+            hour: 0,
+            minute: 0,
+            second: 0,
+            month,
+            day,
+        };
+
+        assert_eq!(on(1, 1).to_month_day(), "01-01");
+        assert_eq!(on(8, 12).to_month_day(), "08-12");
+        assert_eq!(on(12, 31).to_month_day(), "12-31");
+        // Numeric in every month, so the module never resizes as the calendar advances and never
+        // depends on a translated month name.
+        for month in 1..=12_u8 {
+            for day in [1_u8, 9, 10, 31] {
+                assert_eq!(on(month, day).to_month_day().len(), 5);
+            }
+        }
+    }
+
+    #[test]
+    fn a_converted_date_reports_a_one_based_month() {
+        // Epoch itself: 1970-01-01 UTC. Whatever the machine's zone, the month must never read
+        // as the zero `struct tm` actually stores.
+        let converted = local_time(0).expect("the epoch converts");
+        assert!((1..=12).contains(&converted.month));
+        assert!((1..=31).contains(&converted.day));
     }
 }
