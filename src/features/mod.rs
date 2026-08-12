@@ -1,3 +1,4 @@
+pub(crate) mod controlcenter;
 pub(crate) mod launcher;
 pub(crate) mod powermenu;
 pub(crate) mod screenshot;

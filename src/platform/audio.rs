@@ -182,6 +182,74 @@ impl Drop for AudioEvents {
     }
 }
 
+/// Sets an endpoint's volume, clamped to what a control can express.
+///
+/// Absolute rather than relative: a slider knows the value it wants, and a relative step would
+/// drift from what the user is looking at if anything else adjusted the same device meanwhile.
+pub(crate) fn set_volume(target: Endpoint, kind: Direction, percent: u8) -> bool {
+    let percent = percent.min(100);
+    run_command(
+        kind.set_volume_command(),
+        kind.name(),
+        &format!("{percent}%"),
+    )
+    .is_some()
+        && target.available
+}
+
+/// Flips an endpoint's mute state.
+///
+/// `toggle` rather than an explicit on/off: the daemon owns the current state, and computing the
+/// opposite here would race anything else that muted the same device between the read and write.
+pub(crate) fn toggle_mute(kind: Direction) -> bool {
+    run_command(kind.set_mute_command(), kind.name(), "toggle").is_some()
+}
+
+/// Which end of the audio path a control is addressing.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum Direction {
+    Output,
+    Input,
+}
+
+impl Direction {
+    const fn name(self) -> &'static str {
+        match self {
+            Self::Output => DEFAULT_SINK,
+            Self::Input => DEFAULT_SOURCE,
+        }
+    }
+
+    const fn set_volume_command(self) -> &'static str {
+        match self {
+            Self::Output => "set-sink-volume",
+            Self::Input => "set-source-volume",
+        }
+    }
+
+    const fn set_mute_command(self) -> &'static str {
+        match self {
+            Self::Output => "set-sink-mute",
+            Self::Input => "set-source-mute",
+        }
+    }
+}
+
+/// Runs one `pactl` command with literal arguments. No shell, and the only caller-supplied part
+/// is a percentage this module formatted itself.
+fn run_command(command: &str, target: &str, value: &str) -> Option<()> {
+    let status = Command::new("pactl")
+        .arg(command)
+        .arg(target)
+        .arg(value)
+        .stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .status()
+        .ok()?;
+    status.success().then_some(())
+}
+
 /// Reads both endpoints. Runs only in response to an event, never on a timer.
 pub(crate) fn query() -> AudioState {
     AudioState {

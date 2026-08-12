@@ -32,6 +32,27 @@ pub(crate) enum PowerProfile {
 }
 
 impl PowerProfile {
+    /// Every profile, in the order a control lists them: gentlest first, matching how the other
+    /// ordered choices in this shell read.
+    pub(crate) const ALL: [Self; 3] = [Self::PowerSaver, Self::Balanced, Self::Performance];
+
+    /// The name the daemon knows this profile by, which is also what a write sends back.
+    pub(crate) const fn key(self) -> &'static str {
+        match self {
+            Self::PowerSaver => "power-saver",
+            Self::Balanced => "balanced",
+            Self::Performance => "performance",
+        }
+    }
+
+    pub(crate) const fn label(self) -> &'static str {
+        match self {
+            Self::PowerSaver => "Power saver",
+            Self::Balanced => "Balanced",
+            Self::Performance => "Performance",
+        }
+    }
+
     fn parse(name: &str) -> Option<Self> {
         match name {
             "power-saver" => Some(Self::PowerSaver),
@@ -68,24 +89,23 @@ pub(crate) struct SystemServices {
     pub power_profile: Option<PowerProfile>,
     pub link: Option<Link>,
     pub bluetooth: Option<BluetoothState>,
+    /// Whether the wireless radio is on, which is not the same as being connected by it.
+    pub wireless_enabled: Option<bool>,
 }
 
-/// Reads all three. Runs in response to a change signal, never on a timer.
+/// Reads everything the shell shows or controls. Runs in response to a change signal,
+/// never on a timer.
 pub(crate) fn read(bus: &SystemBus) -> SystemServices {
     SystemServices {
         power_profile: read_power_profile(bus),
         link: read_link(bus),
         bluetooth: read_bluetooth(bus),
+        wireless_enabled: read_wireless_enabled(bus),
     }
 }
 
 fn read_power_profile(bus: &SystemBus) -> Option<PowerProfile> {
-    let name = bus.string(Property {
-        service: "net.hadess.PowerProfiles",
-        path: "/net/hadess/PowerProfiles",
-        interface: "net.hadess.PowerProfiles",
-        name: "ActiveProfile",
-    })?;
+    let name = bus.string(ACTIVE_PROFILE)?;
     PowerProfile::parse(&name)
 }
 
@@ -178,18 +198,60 @@ fn read_wireless(bus: &SystemBus, active: &str) -> Link {
     }
 }
 
+/// Whether wireless is switched on at all, independent of what it is connected to.
+///
+/// Separate from [`Link`]: a machine can have wireless enabled and be connected by cable, and a
+/// control that conflated the two would appear to turn the radio off by unplugging ethernet.
+pub(crate) fn read_wireless_enabled(bus: &SystemBus) -> Option<bool> {
+    bus.bool(WIRELESS_ENABLED)
+}
+
+/// The property that switches the wireless radio.
+const WIRELESS_ENABLED: Property<'static> = Property {
+    service: "org.freedesktop.NetworkManager",
+    path: "/org/freedesktop/NetworkManager",
+    interface: "org.freedesktop.NetworkManager",
+    name: "WirelessEnabled",
+};
+
+/// The property that switches the first Bluetooth adapter.
+const BLUETOOTH_POWERED: Property<'static> = Property {
+    service: "org.bluez",
+    path: "/org/bluez/hci0",
+    interface: "org.bluez.Adapter1",
+    name: "Powered",
+};
+
+/// The property that selects the power profile.
+const ACTIVE_PROFILE: Property<'static> = Property {
+    service: "net.hadess.PowerProfiles",
+    path: "/net/hadess/PowerProfiles",
+    interface: "net.hadess.PowerProfiles",
+    name: "ActiveProfile",
+};
+
+/// Switches the wireless radio. Reports whether NetworkManager accepted it.
+pub(crate) fn set_wireless_enabled(bus: &SystemBus, enabled: bool) -> bool {
+    bus.set_bool(WIRELESS_ENABLED, enabled)
+}
+
+/// Switches the Bluetooth adapter. Reports whether BlueZ accepted it.
+pub(crate) fn set_bluetooth_powered(bus: &SystemBus, powered: bool) -> bool {
+    bus.set_bool(BLUETOOTH_POWERED, powered)
+}
+
+/// Selects a power profile. Reports whether the daemon accepted it.
+pub(crate) fn set_power_profile(bus: &SystemBus, profile: PowerProfile) -> bool {
+    bus.set_string(ACTIVE_PROFILE, profile.key())
+}
+
 /// The first Bluetooth adapter's power state, or `None` when the machine has no adapter.
 ///
 /// Only `hci0` is consulted. A second adapter is rare enough that enumerating the object tree to
 /// find one would cost more than it could ever report, and a bar states whether Bluetooth is on,
 /// not which radio is providing it.
 fn read_bluetooth(bus: &SystemBus) -> Option<BluetoothState> {
-    let powered = bus.bool(Property {
-        service: "org.bluez",
-        path: "/org/bluez/hci0",
-        interface: "org.bluez.Adapter1",
-        name: "Powered",
-    })?;
+    let powered = bus.bool(BLUETOOTH_POWERED)?;
     Some(if powered {
         BluetoothState::Powered
     } else {
@@ -200,6 +262,15 @@ fn read_bluetooth(bus: &SystemBus) -> Option<BluetoothState> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_profiles_key_round_trips_through_the_daemons_own_name() {
+        // A write sends the key back, so the two must agree or selecting a profile would send a
+        // name the daemon does not recognise.
+        for profile in PowerProfile::ALL {
+            assert_eq!(PowerProfile::parse(profile.key()), Some(profile));
+        }
+    }
 
     #[test]
     fn only_the_profiles_the_daemon_defines_are_recognised() {

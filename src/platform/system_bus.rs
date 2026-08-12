@@ -31,6 +31,7 @@ const CALL_TIMEOUT_MS: c_int = 500;
 const PROPERTIES_INTERFACE: &str = "org.freedesktop.DBus.Properties";
 const PROPERTIES_CHANGED: &str = "PropertiesChanged";
 const GET_METHOD: &str = "Get";
+const SET_METHOD: &str = "Set";
 
 #[repr(C)]
 struct GError {
@@ -82,6 +83,8 @@ unsafe extern "C" {
     ) -> c_uint;
     fn g_dbus_connection_signal_unsubscribe(connection: *mut c_void, id: c_uint);
     fn g_variant_new(format: *const c_char, ...) -> *mut c_void;
+    fn g_variant_new_boolean(value: c_int) -> *mut c_void;
+    fn g_variant_new_string(value: *const c_char) -> *mut c_void;
     fn g_variant_get_child_value(value: *mut c_void, index: usize) -> *mut c_void;
     fn g_variant_get_string(value: *mut c_void, length: *mut usize) -> *const c_char;
     fn g_variant_get_byte(value: *mut c_void) -> u8;
@@ -294,6 +297,81 @@ impl SystemBus {
             return None;
         }
         array.child(0)?.as_string()
+    }
+
+    /// Writes a boolean property, reporting whether the daemon accepted it.
+    ///
+    /// The shell asks; the daemon decides. A refusal — no permission, no such adapter, a
+    /// rfkill switch held down in hardware — is reported as `false` rather than retried or
+    /// worked around, because every one of those means the user's answer is genuinely no.
+    pub(crate) fn set_bool(&self, property: Property<'_>, value: bool) -> bool {
+        // SAFETY: `g_variant_new_boolean` returns a floating variant consumed by the call below.
+        let boxed = unsafe { g_variant_new_boolean(c_int::from(value)) };
+        self.set(property, boxed)
+    }
+
+    /// Writes a string property, reporting whether the daemon accepted it.
+    pub(crate) fn set_string(&self, property: Property<'_>, value: &str) -> bool {
+        let Ok(value) = CString::new(value) else {
+            return false;
+        };
+        // SAFETY: the string outlives the call that copies it into the variant.
+        let boxed = unsafe { g_variant_new_string(value.as_ptr()) };
+        self.set(property, boxed)
+    }
+
+    /// `org.freedesktop.DBus.Properties.Set`, whose argument is `(ss v)`.
+    fn set(&self, property: Property<'_>, boxed: *mut c_void) -> bool {
+        if boxed.is_null() {
+            return false;
+        }
+        let Some((service, path, interface, name, properties, method, format)) = (|| {
+            Some((
+                CString::new(property.service).ok()?,
+                CString::new(property.path).ok()?,
+                CString::new(property.interface).ok()?,
+                CString::new(property.name).ok()?,
+                CString::new(PROPERTIES_INTERFACE).ok()?,
+                CString::new(SET_METHOD).ok()?,
+                CString::new("(ssv)").ok()?,
+            ))
+        })() else {
+            return false;
+        };
+
+        // SAFETY: the format matches the two strings and the variant that follow, and `boxed` is
+        // floating so the constructed tuple takes ownership of it.
+        let parameters =
+            unsafe { g_variant_new(format.as_ptr(), interface.as_ptr(), name.as_ptr(), boxed) };
+        if parameters.is_null() {
+            return false;
+        }
+
+        let mut error: *mut GError = ptr::null_mut();
+        // SAFETY: `parameters` is consumed by the call; the reply is owned and released below.
+        let reply = unsafe {
+            g_dbus_connection_call_sync(
+                self.connection,
+                service.as_ptr(),
+                path.as_ptr(),
+                properties.as_ptr(),
+                method.as_ptr(),
+                parameters,
+                ptr::null(),
+                CALL_FLAGS_NONE,
+                CALL_TIMEOUT_MS,
+                ptr::null_mut(),
+                &mut error,
+            )
+        };
+        if !error.is_null() {
+            // SAFETY: GLib set this error and transferred ownership of it.
+            unsafe { g_error_free(error) };
+            return false;
+        }
+        // A successful `Set` answers with an empty tuple, which still has to be released.
+        drop(Variant::own(reply));
+        true
     }
 
     /// Calls `notify` whenever the named service announces a property change.

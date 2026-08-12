@@ -1,0 +1,312 @@
+//! The control centre as an overlay feature: reads on open, writes on press.
+
+use super::model::{Control, ControlIntent, controls};
+use super::scene::{self, ControlTarget, Layout};
+use crate::platform::audio::{self, AudioState};
+use crate::platform::backlight::{self, Brightness};
+use crate::platform::system_bus::SystemBus;
+use crate::platform::system_services::{self, SystemServices};
+use crate::platform::theme_store;
+use crate::platform::xkb::{KeyAction, KeyInput};
+use crate::runtime::overlay::{
+    OverlayEffect, OverlayFeature, OverlayScene, OverlaySession, PointerCursor, SessionInputEvent,
+};
+use crate::shared::ui::Rect;
+use crate::theme::{Theme, ThemeId};
+
+pub(crate) struct ControlCenterFeature {
+    /// The system bus, absent when there is none to reach. Without it the network, Bluetooth,
+    /// and power rows simply do not appear — the panel still offers whatever else it can.
+    bus: Option<SystemBus>,
+    audio: AudioState,
+    brightness: Option<Brightness>,
+    services: SystemServices,
+    rows: Vec<Control>,
+    hovered: Option<ControlTarget>,
+    /// True while a press is held on a slider, so dragging across the track keeps setting it.
+    dragging: Option<usize>,
+    theme: Theme,
+    width: i32,
+    height: i32,
+}
+
+impl Default for ControlCenterFeature {
+    fn default() -> Self {
+        let bus = SystemBus::connect();
+        let mut feature = Self {
+            audio: audio::query(),
+            brightness: backlight::read(),
+            services: bus.as_ref().map(system_services::read).unwrap_or_default(),
+            bus,
+            rows: Vec::new(),
+            hovered: None,
+            dragging: None,
+            theme: theme_store::load().map_or(Theme::DEFAULT, ThemeId::theme),
+            width: 0,
+            height: 0,
+        };
+        feature.rebuild();
+        feature
+    }
+}
+
+impl ControlCenterFeature {
+    fn layout(&self) -> Layout {
+        Layout::centered(self.width, self.height, self.rows.len())
+    }
+
+    fn rebuild(&mut self) {
+        self.rows = controls(self.audio, self.brightness, &self.services);
+    }
+
+    /// Re-reads whatever a write may have changed.
+    ///
+    /// Reading back rather than assuming the write landed: a daemon can refuse — no permission, a
+    /// hardware rfkill switch, an adapter that vanished — and a control that moved anyway would
+    /// be telling the user something untrue about their own machine.
+    fn refresh(&mut self) -> OverlayEffect {
+        self.audio = audio::query();
+        self.brightness = backlight::read();
+        if let Some(bus) = self.bus.as_ref() {
+            self.services = system_services::read(bus);
+        }
+        self.rebuild();
+        OverlayEffect::Redraw
+    }
+
+    fn perform(&mut self, intent: ControlIntent) -> OverlayEffect {
+        match intent {
+            ControlIntent::SetVolume { direction, percent } => {
+                audio::set_volume(self.audio.sink, direction, percent);
+            }
+            ControlIntent::ToggleMute { direction } => {
+                audio::toggle_mute(direction);
+            }
+            ControlIntent::SetWireless(enabled) => {
+                let Some(bus) = self.bus.as_ref() else {
+                    return OverlayEffect::None;
+                };
+                system_services::set_wireless_enabled(bus, enabled);
+            }
+            ControlIntent::SetBluetooth(powered) => {
+                let Some(bus) = self.bus.as_ref() else {
+                    return OverlayEffect::None;
+                };
+                system_services::set_bluetooth_powered(bus, powered);
+            }
+            ControlIntent::SetPowerProfile(profile) => {
+                let Some(bus) = self.bus.as_ref() else {
+                    return OverlayEffect::None;
+                };
+                system_services::set_power_profile(bus, profile);
+            }
+        }
+        self.refresh()
+    }
+
+    fn press(&mut self, x: f32, y: f32) -> OverlayEffect {
+        let layout = self.layout();
+        match layout.target_at(x, y, &self.rows) {
+            Some(ControlTarget::Track(index)) => {
+                self.dragging = Some(index);
+                let percent = layout.percent_at(index, x);
+                match self.rows[index].slide_intent(percent) {
+                    Some(intent) => self.perform(intent),
+                    None => OverlayEffect::None,
+                }
+            }
+            Some(ControlTarget::Glyph(index)) => match self.rows[index].press_intent(None) {
+                Some(intent) => self.perform(intent),
+                None => OverlayEffect::None,
+            },
+            Some(ControlTarget::Option { row, option }) => {
+                match self.rows[row].press_intent(Some(option)) {
+                    Some(intent) => self.perform(intent),
+                    None => OverlayEffect::None,
+                }
+            }
+            None => OverlayEffect::None,
+        }
+    }
+}
+
+impl OverlayFeature for ControlCenterFeature {
+    fn resized(&mut self, width: i32, height: i32) {
+        self.width = width;
+        self.height = height;
+    }
+
+    fn panel_bounds(&self, width: i32, height: i32) -> Rect {
+        Layout::centered(width, height, self.rows.len()).panel
+    }
+
+    fn hovered_cursor(&self) -> Option<PointerCursor> {
+        self.hovered.map(|_| PointerCursor::Pointer)
+    }
+
+    fn handle_input(&mut self, event: SessionInputEvent) -> OverlayEffect {
+        match event {
+            SessionInputEvent::Key {
+                input: KeyInput::Action(KeyAction::Dismiss),
+                ..
+            } => OverlayEffect::Dismiss,
+            SessionInputEvent::PointerPressed { x, y, .. } => self.press(x as f32, y as f32),
+            SessionInputEvent::PointerMoved { x, y } => {
+                // A held press on a track keeps setting it, so a drag behaves like a slider
+                // rather than like a series of separate clicks.
+                if let Some(index) = self.dragging {
+                    let percent = self.layout().percent_at(index, x as f32);
+                    if let Some(intent) = self.rows[index].slide_intent(percent) {
+                        return self.perform(intent);
+                    }
+                }
+                let hovered = self.layout().target_at(x as f32, y as f32, &self.rows);
+                if std::mem::replace(&mut self.hovered, hovered) == hovered {
+                    return OverlayEffect::None;
+                }
+                OverlayEffect::Redraw
+            }
+            SessionInputEvent::PointerReleased { .. } => {
+                self.dragging = None;
+                OverlayEffect::None
+            }
+            SessionInputEvent::PointerLeft => {
+                self.dragging = None;
+                if self.hovered.take().is_none() {
+                    return OverlayEffect::None;
+                }
+                OverlayEffect::Redraw
+            }
+            _ => OverlayEffect::None,
+        }
+    }
+
+    fn scene(&self, width: i32, height: i32, _caret_visible: bool) -> OverlayScene {
+        scene::compose(&self.rows, self.hovered, &self.theme, width, height)
+    }
+}
+
+pub(crate) fn run(control: crate::platform::control::Server) -> Result<(), String> {
+    OverlaySession::with_control(ControlCenterFeature::default(), control).run()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::platform::audio::Endpoint;
+    use crate::platform::system_services::{BluetoothState, PowerProfile};
+
+    /// A feature with a known state and no bus, so nothing here can reach a real daemon.
+    fn fixture() -> ControlCenterFeature {
+        let mut feature = ControlCenterFeature {
+            bus: None,
+            audio: AudioState {
+                sink: Endpoint {
+                    volume: 40,
+                    muted: false,
+                    available: true,
+                },
+                source: Endpoint::default(),
+            },
+            brightness: None,
+            services: SystemServices {
+                power_profile: Some(PowerProfile::Balanced),
+                link: None,
+                bluetooth: Some(BluetoothState::Powered),
+                wireless_enabled: Some(true),
+            },
+            rows: Vec::new(),
+            hovered: None,
+            dragging: None,
+            theme: Theme::DEFAULT,
+            width: 1920,
+            height: 1080,
+        };
+        feature.rebuild();
+        feature
+    }
+
+    #[test]
+    fn the_panel_offers_only_what_this_machine_has() {
+        let feature = fixture();
+
+        // No microphone and no backlight in the fixture, so neither gets a row.
+        let ids: Vec<_> = feature.rows.iter().map(|row| row.id).collect();
+        assert_eq!(
+            ids,
+            vec![
+                super::super::model::ControlId::OutputVolume,
+                super::super::model::ControlId::Wireless,
+                super::super::model::ControlId::Bluetooth,
+                super::super::model::ControlId::PowerProfile,
+            ]
+        );
+    }
+
+    #[test]
+    fn without_a_system_bus_a_switch_press_changes_nothing() {
+        let mut feature = fixture();
+        let before = feature.services.clone();
+
+        // The rows still draw — they were read before the bus went away — but pressing one
+        // cannot pretend to have worked.
+        let effect = feature.perform(ControlIntent::SetWireless(false));
+
+        assert_eq!(effect, OverlayEffect::None);
+        assert_eq!(feature.services, before);
+    }
+
+    #[test]
+    fn a_press_outside_every_control_is_inert() {
+        let mut feature = fixture();
+
+        assert_eq!(feature.press(0.0, 0.0), OverlayEffect::None);
+        assert!(feature.dragging.is_none());
+    }
+
+    #[test]
+    fn releasing_ends_a_drag() {
+        let mut feature = fixture();
+        feature.dragging = Some(0);
+
+        feature.handle_input(SessionInputEvent::PointerReleased {
+            serial: 0,
+            time_millis: 0,
+            x: 0,
+            y: 0,
+        });
+
+        assert!(feature.dragging.is_none());
+    }
+
+    #[test]
+    fn leaving_the_surface_ends_a_drag_too() {
+        let mut feature = fixture();
+        feature.dragging = Some(0);
+
+        feature.handle_input(SessionInputEvent::PointerLeft);
+
+        // Otherwise the pointer could return anywhere on screen and resume setting a volume.
+        assert!(feature.dragging.is_none());
+    }
+
+    #[test]
+    fn escape_closes_the_panel() {
+        let mut feature = fixture();
+
+        let effect = feature.handle_input(SessionInputEvent::Key {
+            serial: 0,
+            input: KeyInput::Action(KeyAction::Dismiss),
+            reset_caret: false,
+        });
+
+        assert_eq!(effect, OverlayEffect::Dismiss);
+    }
+
+    #[test]
+    fn the_panel_the_session_clips_to_is_the_one_hit_testing_uses() {
+        let feature = fixture();
+
+        assert_eq!(feature.panel_bounds(1920, 1080), feature.layout().panel);
+    }
+}

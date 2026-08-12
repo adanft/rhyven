@@ -22,6 +22,7 @@ pub(crate) enum Command {
     Wallpaper,
     PowerMenu,
     ThemeSelector,
+    ControlCenter,
 }
 
 impl Command {
@@ -32,6 +33,7 @@ impl Command {
             Self::Wallpaper => b'W',
             Self::PowerMenu => b'P',
             Self::ThemeSelector => b'T',
+            Self::ControlCenter => b'C',
         }
     }
 
@@ -42,6 +44,7 @@ impl Command {
             b'W' => Some(Self::Wallpaper),
             b'P' => Some(Self::PowerMenu),
             b'T' => Some(Self::ThemeSelector),
+            b'C' => Some(Self::ControlCenter),
             _ => None,
         }
     }
