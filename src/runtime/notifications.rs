@@ -32,6 +32,7 @@ use crate::platform::notification_ipc::{
 use crate::platform::notification_sound::{self, DEFAULT_SOUND};
 use crate::platform::notification_store::{Snapshot, StoreRoot};
 use crate::platform::preferences;
+use crate::platform::process;
 use crate::platform::system_bus::SystemBus;
 use crate::platform::system_services::{self, SystemServices};
 use crate::platform::system_stats::SystemStats;
@@ -1522,17 +1523,45 @@ impl NotificationRuntime {
             // vanished between the draw and the press activates nothing rather than its
             // neighbour.
             ModuleId::Tray(handle) => self.activate_tray_item(handle),
-            ModuleId::Processor
-            | ModuleId::Ram
-            | ModuleId::PowerProfile
-            | ModuleId::NetworkThroughput
+            // Everything the control centre can actually change opens it. A module that shows a
+            // level the user can adjust and then does nothing when pressed is the shell knowing
+            // where to send them and refusing to.
+            ModuleId::PowerProfile
             | ModuleId::NetworkLink
             | ModuleId::Bluetooth
             | ModuleId::Sound
             | ModuleId::Microphone
-            | ModuleId::Backlight
+            | ModuleId::Backlight => self.open_control_centre(),
+            // Readings with nothing behind them. Throughput, load, and the date are facts rather
+            // than settings, and a panel opened from one would have nothing in it about the thing
+            // that was pressed.
+            ModuleId::Processor
+            | ModuleId::Ram
+            | ModuleId::NetworkThroughput
             | ModuleId::Battery
             | ModuleId::Date => {}
+        }
+    }
+
+    /// Opens the quick-controls panel.
+    ///
+    /// Spawned rather than drawn here. The panel is an overlay with its own short-lived process,
+    /// the same as the launcher and the screenshot tool, and its own control socket already makes
+    /// a second copy refuse to start — so pressing twice cannot open two.
+    ///
+    /// The binary is found by asking the running process where it lives rather than by name on
+    /// `PATH`: a shell started from a build directory has to open its own panel, not whichever
+    /// older copy happens to be installed.
+    fn open_control_centre(&mut self) {
+        let Ok(executable) = std::env::current_exe() else {
+            return;
+        };
+        let Some(executable) = executable.to_str() else {
+            return;
+        };
+        let argv = [executable.to_owned(), "controlcenter".to_owned()];
+        if let Ok(command) = process::command_for(&argv, false, None) {
+            let _ = process::spawn(command);
         }
     }
 
