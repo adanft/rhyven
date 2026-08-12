@@ -7,11 +7,8 @@
 use crate::shared::ui::Color;
 use crate::theme::{Metrics, Palette, Theme};
 
-const PALETTE: Palette = Theme::DEFAULT.palette;
 const METRICS: Metrics = Theme::DEFAULT.metrics;
 
-pub const PANEL_BACKGROUND: Color = PALETTE.background;
-pub const PANEL_BORDER: Color = PALETTE.border;
 pub const PANEL_WIDTH: i32 = 488;
 pub const PANEL_HEIGHT: i32 = 548;
 pub const PANEL_RADIUS: f32 = METRICS.radius.xl;
@@ -19,12 +16,6 @@ pub const PANEL_BORDER_WIDTH: f32 = METRICS.border.medium;
 pub const LAUNCHER_OUTER_SPACING: f32 = METRICS.space.xxl;
 pub const LAUNCHER_SECTION_GAP: f32 = 18.0;
 
-pub const INPUT_BACKGROUND: Color = PALETTE.surface;
-pub const INPUT_BORDER: Color = PALETTE.primary;
-pub const INPUT_PLACEHOLDER: Color = PALETTE.text_subtle;
-pub const INPUT_TEXT: Color = PALETTE.text;
-pub const INPUT_SELECTION: Color = PALETTE.primary.with_alpha(0.35);
-pub const INPUT_CARET: Color = PALETTE.text;
 pub const INPUT_HEIGHT: f32 = 42.0;
 pub const INPUT_RADIUS: f32 = METRICS.radius.full;
 pub const INPUT_BORDER_WIDTH: f32 = METRICS.border.medium;
@@ -41,8 +32,6 @@ pub const APP_CARD_SIZE: f32 = 104.0;
 pub const APP_GRID_TILE_RADIUS: f32 = METRICS.radius.lg;
 pub const APP_GRID_SELECTION_RADIUS: f32 = METRICS.radius.lg;
 pub const APP_GRID_SELECTION_BORDER_WIDTH: f32 = METRICS.border.medium;
-pub const APP_GRID_TILE_FILL: Color = INPUT_BACKGROUND;
-pub const APP_GRID_SELECTION_BORDER: Color = INPUT_BORDER;
 pub const APP_CARD_ICON_SIZE: f32 = 52.0;
 pub const APP_CARD_ICON_LABEL_GAP: f32 = METRICS.space.sm;
 pub const APP_CARD_LABEL_SIZE: f32 = METRICS.typography.title;
@@ -50,11 +39,15 @@ pub const APP_CARD_CONTENT_PADDING: f32 = METRICS.space.md;
 
 #[cfg(test)]
 mod tests {
+    use crate::theme::Theme;
+
+    /// The default palette, resolved once for every test that asserts against a colour.
+    const COLORS: super::Colors = super::Colors::resolve(&Theme::DEFAULT.palette);
     use super::*;
 
     #[test]
     fn app_grid_tile_fill_matches_input_background() {
-        assert_eq!(APP_GRID_TILE_FILL, INPUT_BACKGROUND);
+        assert_eq!(COLORS.app_grid_tile_fill, COLORS.input_background);
     }
 
     #[test]
@@ -63,5 +56,42 @@ mod tests {
         assert_eq!(INPUT_ICON_SIZE, 16.0);
         assert_eq!(INPUT_TEXT_GAP_AFTER_ICON, 8.0);
         assert_eq!(INPUT_TEXT_INSET, 38.0);
+    }
+}
+
+/// Every colour the launcher draws, resolved from one palette.
+///
+/// A struct rather than module constants because the palette is chosen at run time now. Each
+/// drawing site still reads a named field, exactly as it read a named constant before.
+#[derive(Debug, Clone, Copy)]
+pub struct Colors {
+    pub panel_background: Color,
+    pub panel_border: Color,
+    pub input_background: Color,
+    pub input_border: Color,
+    pub input_placeholder: Color,
+    pub input_text: Color,
+    pub input_selection: Color,
+    pub input_caret: Color,
+    /// A grid tile shares the input's fill: both are wells sunk into the panel, and giving them
+    /// separate roles would let them drift apart for no reason anyone could name.
+    pub app_grid_tile_fill: Color,
+    pub app_grid_selection_border: Color,
+}
+
+impl Colors {
+    pub const fn resolve(palette: &Palette) -> Self {
+        Self {
+            panel_background: palette.background,
+            panel_border: palette.border,
+            input_background: palette.surface,
+            input_border: palette.primary,
+            input_placeholder: palette.text_subtle,
+            input_text: palette.text,
+            input_selection: palette.primary.with_alpha(0.35),
+            input_caret: palette.text,
+            app_grid_tile_fill: palette.surface,
+            app_grid_selection_border: palette.primary,
+        }
     }
 }

@@ -2,6 +2,7 @@
 
 use super::feature::LauncherView;
 use super::ui::theme;
+use super::ui::theme::Colors;
 use crate::runtime::overlay::{
     BitmapIconRequest, BitmapIconSlot, OverlayIcon, OverlayIconGlyph, OverlayScene, OverlayText,
     TextCursorMapRequest,
@@ -16,8 +17,9 @@ const ICON_PREFETCH_ROWS: usize = 1;
 
 /// Immutable launcher visual intent in logical coordinates.
 pub(super) fn scene(view: LauncherView<'_>, caret_visible: bool) -> OverlayScene {
+    let colors = Colors::resolve(&view.theme.palette);
     let panel = super::ui::Panel::launcher();
-    let panel_shape = panel.rounded_rect(view.width, view.height);
+    let panel_shape = panel.rounded_rect(view.width, view.height, colors);
     let search_input = panel.search_input(view.width, view.height);
     let grid = view.app_grid();
     let apps = view.visible_apps();
@@ -26,7 +28,7 @@ pub(super) fn scene(view: LauncherView<'_>, caret_visible: bool) -> OverlayScene
         descender: -theme::APP_CARD_LABEL_SIZE * 0.25,
         line_height: theme::APP_CARD_LABEL_SIZE,
     };
-    let mut shapes = vec![panel_shape, search_input.rounded_rect()];
+    let mut shapes = vec![panel_shape, search_input.rounded_rect(colors)];
     let mut text = Vec::new();
     let mut icons = Vec::new();
     let visible = grid.visible_range(apps.len());
@@ -41,11 +43,12 @@ pub(super) fn scene(view: LauncherView<'_>, caret_visible: bool) -> OverlayScene
             index,
             index == view.selected_app,
             view.hovered_app == Some(index),
+            colors,
         ));
         text.push(OverlayText {
             content: app.name.clone(),
             baseline: (content.label_bounds.x, content.label_baseline_y),
-            style: TextStyle::new(FontStack::UI, theme::APP_CARD_LABEL_SIZE, theme::INPUT_TEXT),
+            style: TextStyle::new(FontStack::UI, theme::APP_CARD_LABEL_SIZE, colors.input_text),
             constraint: Some(TextConstraint {
                 maximum_width: content.label_bounds.width,
                 maximum_lines: 1,
@@ -56,7 +59,7 @@ pub(super) fn scene(view: LauncherView<'_>, caret_visible: bool) -> OverlayScene
         let fallback = OverlayIconGlyph {
             content: "\u{f1b2}".into(),
             visual_bounds: content.icon_bounds,
-            style: TextStyle::new(FontStack::SYMBOLS, 28.0, theme::INPUT_TEXT),
+            style: TextStyle::new(FontStack::SYMBOLS, 28.0, colors.input_text),
         };
         icons.push(OverlayIcon {
             bitmap: app.icon.as_ref().map(|icon_name| BitmapIconSlot {
@@ -114,7 +117,7 @@ pub(super) fn scene(view: LauncherView<'_>, caret_visible: bool) -> OverlayScene
                                 viewport.clip_bounds.x - scroll + interval.start,
                                 interval.end - interval.start,
                                 2.0,
-                                theme::INPUT_SELECTION,
+                                colors.input_selection,
                             ));
                         }
                     }
@@ -126,7 +129,7 @@ pub(super) fn scene(view: LauncherView<'_>, caret_visible: bool) -> OverlayScene
                             viewport.clip_bounds.x - scroll + caret_x,
                             caret_width,
                             0.0,
-                            theme::INPUT_CARET,
+                            colors.input_caret,
                         )
                     })
                     .into_iter()
@@ -142,9 +145,9 @@ pub(super) fn scene(view: LauncherView<'_>, caret_visible: bool) -> OverlayScene
                         FontStack::UI,
                         theme::INPUT_TEXT_SIZE,
                         if query.is_empty() {
-                            theme::INPUT_PLACEHOLDER
+                            colors.input_placeholder
                         } else {
-                            theme::INPUT_TEXT
+                            colors.input_text
                         },
                     ),
                 );
@@ -152,7 +155,7 @@ pub(super) fn scene(view: LauncherView<'_>, caret_visible: bool) -> OverlayScene
                     text: OverlayText::new(
                         query,
                         (viewport.clip_bounds.x, viewport.baseline_y),
-                        TextStyle::new(FontStack::UI, theme::INPUT_TEXT_SIZE, theme::INPUT_TEXT),
+                        TextStyle::new(FontStack::UI, theme::INPUT_TEXT_SIZE, colors.input_text),
                     ),
                     revision: view.query.revision(),
                     selection: view.query.selection(),
@@ -180,7 +183,7 @@ pub(super) fn scene(view: LauncherView<'_>, caret_visible: bool) -> OverlayScene
             style: TextStyle::new(
                 FontStack::SYMBOLS,
                 theme::INPUT_ICON_SIZE,
-                theme::INPUT_BORDER,
+                colors.input_border,
             ),
         }],
         icons,

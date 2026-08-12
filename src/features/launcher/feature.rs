@@ -2,12 +2,14 @@
 
 use crate::features::launcher::ui::{AppGrid, Panel};
 use crate::platform::apps::AppEntry;
+use crate::platform::theme_store;
 use crate::platform::xkb::{KeyAction, KeyInput};
 use crate::runtime::overlay::{
     OverlayClipboardCompletion, OverlayClipboardIntent, OverlayEffect, OverlayFeature,
     OverlayScene, PointerCursor, SessionInputEvent, TextCursorMapFeedback, TextLineMetricsFeedback,
 };
 use crate::shared::ui::{EditAction, InputViewport, LineMetrics, Rect, TextCursorMap, TextInput};
+use crate::theme::{Theme, ThemeId};
 
 const DOUBLE_CLICK_INTERVAL_MILLIS: u32 = 400;
 const DOUBLE_CLICK_DISTANCE: i32 = 4;
@@ -99,6 +101,9 @@ struct PointerClick {
 
 /// Read-only launcher state consumed by the scene adapter.
 pub(super) struct LauncherView<'a> {
+    /// The palette this frame draws with. It rides the view because the view is already
+    /// "everything the scene needs", and a theme is exactly that.
+    pub(super) theme: &'a Theme,
     pub(super) query: &'a TextInput,
     pub(super) cursor_map: Option<&'a TextCursorMap>,
     pub(super) apps: &'a [AppEntry],
@@ -133,6 +138,8 @@ impl LauncherView<'_> {
 
 /// Launcher UI state without compositor, renderer, timer, clipboard, or process ownership.
 pub(super) struct LauncherFeature {
+    /// Resolved once, when the overlay starts. An overlay opens, is looked at, and exits.
+    theme: Theme,
     apps: Vec<AppEntry>,
     query: TextInput,
     cursor_map: Option<TextCursorMap>,
@@ -152,6 +159,7 @@ pub(super) struct LauncherFeature {
 impl LauncherFeature {
     pub(super) fn new(apps: Vec<AppEntry>) -> Self {
         Self {
+            theme: theme_store::load().map_or(Theme::DEFAULT, ThemeId::theme),
             apps,
             query: TextInput::default(),
             cursor_map: None,
@@ -171,6 +179,7 @@ impl LauncherFeature {
 
     pub(super) fn view(&self) -> LauncherView<'_> {
         LauncherView {
+            theme: &self.theme,
             query: &self.query,
             cursor_map: self.cursor_map.as_ref(),
             apps: &self.apps,
@@ -532,7 +541,7 @@ impl OverlayFeature for LauncherFeature {
     }
 
     fn panel_bounds(&self, width: i32, height: i32) -> Rect {
-        Panel::launcher().rounded_rect(width, height).bounds
+        Panel::launcher().bounds(width, height)
     }
 
     fn hovered_cursor(&self) -> Option<PointerCursor> {
@@ -794,7 +803,7 @@ mod tests {
 
         assert_eq!(
             feature.panel_bounds(1280, 720),
-            Panel::launcher().rounded_rect(1280, 720).bounds
+            Panel::launcher().bounds(1280, 720)
         );
     }
 

@@ -1,4 +1,5 @@
 use super::theme;
+use super::theme::Colors;
 use crate::shared::ui::{Border, Color, CornerRadii, LineMetrics, Rect, RoundedRect};
 
 /// Layout for the icon and one single-line label inside an application card.
@@ -64,7 +65,7 @@ impl AppGrid {
             theme::APP_CARD_SIZE,
         )
     }
-    pub fn tile(self, index: usize, selected: bool, hovered: bool) -> RoundedRect {
+    pub fn tile(self, index: usize, selected: bool, hovered: bool, colors: Colors) -> RoundedRect {
         let rect = self.card(index);
         let mut tile = RoundedRect::new(
             rect,
@@ -74,7 +75,7 @@ impl AppGrid {
                 theme::APP_GRID_TILE_RADIUS
             }),
             if selected || hovered {
-                theme::APP_GRID_TILE_FILL
+                colors.app_grid_tile_fill
             } else {
                 Color::TRANSPARENT
             },
@@ -82,7 +83,7 @@ impl AppGrid {
         if selected {
             tile.border = Some(Border {
                 width: theme::APP_GRID_SELECTION_BORDER_WIDTH,
-                color: theme::APP_GRID_SELECTION_BORDER,
+                color: colors.app_grid_selection_border,
             });
         }
         tile
@@ -122,6 +123,10 @@ impl AppGrid {
 
 #[cfg(test)]
 mod tests {
+    use crate::theme::Theme;
+
+    /// The default palette, resolved once for every test that asserts against a colour.
+    const COLORS: super::Colors = super::Colors::resolve(&Theme::DEFAULT.palette);
     use super::AppGrid;
     use crate::features::launcher::ui::theme;
     use crate::shared::ui::{Border, CornerRadii, LineMetrics, Rect};
@@ -164,7 +169,7 @@ mod tests {
         assert_eq!(grid.cell(0), Rect::new(0.0, 0.0, 110.0, 110.0));
         assert_eq!(grid.cell(15), Rect::new(330.0, 330.0, 110.0, 110.0));
         assert_eq!(grid.card(0), Rect::new(3.0, 3.0, 104.0, 104.0));
-        assert_eq!(grid.tile(5, true, false).bounds, grid.card(5));
+        assert_eq!(grid.tile(5, true, false, COLORS).bounds, grid.card(5));
     }
 
     #[test]
@@ -175,19 +180,19 @@ mod tests {
             scroll_rows: 0,
         };
 
-        let hovered = grid.tile(5, false, true);
-        let selected = grid.tile(5, true, false);
-        let selected_and_hovered = grid.tile(5, true, true);
+        let hovered = grid.tile(5, false, true, COLORS);
+        let selected = grid.tile(5, true, false, COLORS);
+        let selected_and_hovered = grid.tile(5, true, true, COLORS);
 
-        assert_eq!(hovered.fill, theme::APP_GRID_TILE_FILL);
+        assert_eq!(hovered.fill, COLORS.app_grid_tile_fill);
         assert_eq!(hovered.border, None);
         assert_eq!(hovered.radii, CornerRadii::all(theme::APP_GRID_TILE_RADIUS));
-        assert_eq!(selected.fill, theme::APP_GRID_TILE_FILL);
+        assert_eq!(selected.fill, COLORS.app_grid_tile_fill);
         assert_eq!(
             selected.border,
             Some(Border {
                 width: theme::APP_GRID_SELECTION_BORDER_WIDTH,
-                color: theme::APP_GRID_SELECTION_BORDER,
+                color: COLORS.app_grid_selection_border,
             })
         );
         assert_eq!(

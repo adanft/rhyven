@@ -1,6 +1,9 @@
+use super::theme::Colors;
 use super::{AppGrid, theme};
 use crate::shared::ui::input::{InputInsets, InputLayout};
-use crate::shared::ui::{Border, CornerRadii, InputViewport, LineMetrics, Rect, RoundedRect};
+use crate::shared::ui::{
+    Border, Color, CornerRadii, InputViewport, LineMetrics, Rect, RoundedRect,
+};
 
 /// Launcher-owned visual composition around the reusable editable text core.
 #[derive(Debug, Clone, Copy, PartialEq)]
@@ -17,15 +20,15 @@ impl LauncherSearchField {
         }
     }
 
-    pub fn rounded_rect(self) -> RoundedRect {
+    pub fn rounded_rect(self, colors: Colors) -> RoundedRect {
         let mut rounded_rect = RoundedRect::new(
             self.bounds,
             CornerRadii::all(self.radius),
-            theme::INPUT_BACKGROUND,
+            colors.input_background,
         );
         rounded_rect.border = Some(Border {
             width: theme::INPUT_BORDER_WIDTH,
-            color: theme::INPUT_BORDER,
+            color: colors.input_border,
         });
         rounded_rect
     }
@@ -61,46 +64,67 @@ impl Panel {
     }
 
     pub fn contains(self, output_width: i32, output_height: i32, x: i32, y: i32) -> bool {
-        self.rounded_rect(output_width, output_height)
-            .contains(x as f32, y as f32)
+        // The rounded shape, not the plain rect: a press in a corner that the radius carves away
+        // lands outside the panel, and testing the bounding box instead would swallow it. The
+        // fill is irrelevant to containment, which is why hit testing needs no palette.
+        RoundedRect::new(
+            self.bounds(output_width, output_height),
+            CornerRadii::all(self.radius),
+            Color::TRANSPARENT,
+        )
+        .contains(x as f32, y as f32)
     }
 
-    pub fn rounded_rect(self, output_width: i32, output_height: i32) -> RoundedRect {
+    /// Where the panel sits, with no opinion about how it is painted.
+    ///
+    /// Split from [`Self::rounded_rect`] because hit testing and panel clipping want geometry and
+    /// nothing else. Asking them for a colour would make them depend on a palette to answer a
+    /// question that has never involved one.
+    pub fn bounds(self, output_width: i32, output_height: i32) -> Rect {
+        Rect::centered(
+            output_width as f32,
+            output_height as f32,
+            self.width as f32,
+            self.height as f32,
+        )
+    }
+
+    pub fn rounded_rect(
+        self,
+        output_width: i32,
+        output_height: i32,
+        colors: Colors,
+    ) -> RoundedRect {
         let mut rounded_rect = RoundedRect::new(
-            Rect::centered(
-                output_width as f32,
-                output_height as f32,
-                self.width as f32,
-                self.height as f32,
-            ),
+            self.bounds(output_width, output_height),
             CornerRadii::all(self.radius),
-            theme::PANEL_BACKGROUND,
+            colors.panel_background,
         );
         rounded_rect.border = Some(Border {
             width: theme::PANEL_BORDER_WIDTH,
-            color: theme::PANEL_BORDER,
+            color: colors.panel_border,
         });
         rounded_rect
     }
 
     /// Places the launcher-owned search field within this panel.
     pub(crate) fn search_input(self, output_width: i32, output_height: i32) -> LauncherSearchField {
-        let panel = self.rounded_rect(output_width, output_height);
+        let panel = self.bounds(output_width, output_height);
         LauncherSearchField::new(Rect::new(
-            panel.bounds.x + theme::LAUNCHER_OUTER_SPACING,
-            panel.bounds.y + theme::LAUNCHER_OUTER_SPACING,
-            panel.bounds.width - theme::LAUNCHER_OUTER_SPACING * 2.0,
+            panel.x + theme::LAUNCHER_OUTER_SPACING,
+            panel.y + theme::LAUNCHER_OUTER_SPACING,
+            panel.width - theme::LAUNCHER_OUTER_SPACING * 2.0,
             theme::INPUT_HEIGHT,
         ))
     }
 
     pub fn app_grid(self, output_width: i32, output_height: i32, scroll_rows: usize) -> AppGrid {
-        let panel = self.rounded_rect(output_width, output_height);
+        let panel = self.bounds(output_width, output_height);
         let input = self.search_input(output_width, output_height);
         let grid_width = theme::APP_GRID_CELL_HEIGHT * theme::APP_GRID_COLUMNS as f32;
         AppGrid {
             bounds: Rect::new(
-                panel.bounds.x + (panel.bounds.width - grid_width) * 0.5,
+                panel.x + (panel.width - grid_width) * 0.5,
                 input.bounds.y + input.bounds.height + theme::LAUNCHER_SECTION_GAP,
                 grid_width,
                 theme::APP_GRID_CELL_HEIGHT * theme::APP_GRID_ROWS as f32,
@@ -113,23 +137,27 @@ impl Panel {
 
 #[cfg(test)]
 mod tests {
+    use crate::theme::Theme;
+
+    /// The default palette, resolved once for every test that asserts against a colour.
+    const COLORS: super::Colors = super::Colors::resolve(&Theme::DEFAULT.palette);
     use super::{Border, CornerRadii, LauncherSearchField, Panel, Rect, theme};
     use crate::shared::ui::LineMetrics;
 
     #[test]
     fn launcher_is_centered_and_excludes_its_right_edge() {
         let panel = Panel::launcher();
-        let rounded_rect = panel.rounded_rect(1920, 1080);
+        let rounded_rect = panel.rounded_rect(1920, 1080, COLORS);
         let rect = rounded_rect.bounds;
         assert_eq!(rect.x, 716.0);
         assert_eq!(rect.y, 266.0);
         assert_eq!(rounded_rect.radii, CornerRadii::all(theme::PANEL_RADIUS));
-        assert_eq!(rounded_rect.fill, theme::PANEL_BACKGROUND);
+        assert_eq!(rounded_rect.fill, COLORS.panel_background);
         assert_eq!(
             rounded_rect.border,
             Some(Border {
                 width: theme::PANEL_BORDER_WIDTH,
-                color: theme::PANEL_BORDER,
+                color: COLORS.panel_border,
             })
         );
         assert!(!panel.contains(1920, 1080, 716, 266));
@@ -141,7 +169,7 @@ mod tests {
     #[test]
     fn launcher_geometry_centers_the_110px_cell_grid() {
         let panel = Panel::launcher();
-        let panel_bounds = panel.rounded_rect(1920, 1080).bounds;
+        let panel_bounds = panel.bounds(1920, 1080);
         let input = panel.search_input(1920, 1080);
         let grid = panel.app_grid(1920, 1080, 0);
 
@@ -176,15 +204,15 @@ mod tests {
     #[test]
     fn launcher_search_field_keeps_its_existing_visual_design() {
         let field = LauncherSearchField::new(Rect::new(32.0, 302.0, 424.0, 42.0));
-        let visual = field.rounded_rect();
+        let visual = field.rounded_rect(COLORS);
 
-        assert_eq!(visual.fill, theme::INPUT_BACKGROUND);
+        assert_eq!(visual.fill, COLORS.input_background);
         assert_eq!(visual.radii, CornerRadii::all(theme::INPUT_RADIUS));
         assert_eq!(
             visual.border,
             Some(Border {
                 width: theme::INPUT_BORDER_WIDTH,
-                color: theme::INPUT_BORDER,
+                color: COLORS.input_border,
             })
         );
         assert_eq!(
