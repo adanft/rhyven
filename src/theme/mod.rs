@@ -39,11 +39,36 @@ impl Theme {
 pub(crate) enum ThemeId {
     CatppuccinMocha,
     CatppuccinLatte,
+    RosePine,
+    AyuDark,
+    Aura,
+    HackTheBox,
+    AuroraX,
+    Palenight,
+    OneDark,
+    KanagawaWave,
+    KanagawaDragon,
+    AtomOneLight,
+    KanagawaLotus,
 }
 
 impl ThemeId {
     /// Every selectable theme, in the order a chooser lists them.
-    pub(crate) const ALL: [Self; 2] = [Self::CatppuccinMocha, Self::CatppuccinLatte];
+    pub(crate) const ALL: [Self; 13] = [
+        Self::CatppuccinMocha,
+        Self::CatppuccinLatte,
+        Self::RosePine,
+        Self::AyuDark,
+        Self::Aura,
+        Self::HackTheBox,
+        Self::AuroraX,
+        Self::Palenight,
+        Self::OneDark,
+        Self::KanagawaWave,
+        Self::KanagawaDragon,
+        Self::AtomOneLight,
+        Self::KanagawaLotus,
+    ];
 
     /// The name this theme persists as. Stable: it is written to disk, so renaming one silently
     /// resets every user who had it selected.
@@ -51,6 +76,17 @@ impl ThemeId {
         match self {
             Self::CatppuccinMocha => "catppuccin-mocha",
             Self::CatppuccinLatte => "catppuccin-latte",
+            Self::RosePine => "rose-pine",
+            Self::AyuDark => "ayu-dark",
+            Self::Aura => "aura",
+            Self::HackTheBox => "hack-the-box",
+            Self::AuroraX => "aurora-x",
+            Self::Palenight => "palenight",
+            Self::OneDark => "one-dark",
+            Self::KanagawaWave => "kanagawa-wave",
+            Self::KanagawaDragon => "kanagawa-dragon",
+            Self::AtomOneLight => "atom-one-light",
+            Self::KanagawaLotus => "kanagawa-lotus",
         }
     }
 
@@ -61,6 +97,17 @@ impl ThemeId {
         match self {
             Self::CatppuccinMocha => "Catppuccin Mocha",
             Self::CatppuccinLatte => "Catppuccin Latte",
+            Self::RosePine => "Rose Pine",
+            Self::AyuDark => "Ayu Dark",
+            Self::Aura => "Aura",
+            Self::HackTheBox => "Hack The Box",
+            Self::AuroraX => "Aurora X",
+            Self::Palenight => "Palenight",
+            Self::OneDark => "One Dark",
+            Self::KanagawaWave => "Kanagawa Wave",
+            Self::KanagawaDragon => "Kanagawa Dragon",
+            Self::AtomOneLight => "Atom One Light",
+            Self::KanagawaLotus => "Kanagawa Lotus",
         }
     }
 
@@ -74,6 +121,17 @@ impl ThemeId {
         match self {
             Self::CatppuccinMocha => Palette::CATPPUCCIN_MOCHA,
             Self::CatppuccinLatte => Palette::CATPPUCCIN_LATTE,
+            Self::RosePine => Palette::ROSE_PINE,
+            Self::AyuDark => Palette::AYU_DARK,
+            Self::Aura => Palette::AURA,
+            Self::HackTheBox => Palette::HACK_THE_BOX,
+            Self::AuroraX => Palette::AURORA_X,
+            Self::Palenight => Palette::PALENIGHT,
+            Self::OneDark => Palette::ONE_DARK,
+            Self::KanagawaWave => Palette::KANAGAWA_WAVE,
+            Self::KanagawaDragon => Palette::KANAGAWA_DRAGON,
+            Self::AtomOneLight => Palette::ATOM_ONE_LIGHT,
+            Self::KanagawaLotus => Palette::KANAGAWA_LOTUS,
         }
     }
 
@@ -157,6 +215,59 @@ mod tests {
         // would reflow every layout in the process.
         for theme in ThemeId::ALL {
             assert_eq!(theme.theme().metrics, Metrics::DEFAULT);
+        }
+    }
+
+    /// Relative luminance, the same measure contrast ratios are defined against.
+    fn luminance(color: crate::shared::ui::Color) -> f32 {
+        let channel = |value: f32| {
+            if value <= 0.039_28 {
+                value / 12.92
+            } else {
+                ((value + 0.055) / 1.055).powf(2.4)
+            }
+        };
+        0.2126 * channel(color.red) + 0.7152 * channel(color.green) + 0.0722 * channel(color.blue)
+    }
+
+    fn contrast(a: crate::shared::ui::Color, b: crate::shared::ui::Color) -> f32 {
+        let (first, second) = (luminance(a), luminance(b));
+        let (lighter, darker) = if first > second {
+            (first, second)
+        } else {
+            (second, first)
+        };
+        (lighter + 0.05) / (darker + 0.05)
+    }
+
+    #[test]
+    fn every_theme_keeps_its_text_readable() {
+        // Most palettes here are imported rather than hand-tuned, so this is what stops a bad
+        // import from shipping a theme whose text disappears into its own background. 4.5:1 is
+        // the ratio accessibility guidance asks of body text.
+        for theme in ThemeId::ALL {
+            let palette = theme.palette();
+            for (role, colour) in [("text", palette.text), ("text_muted", palette.text_muted)] {
+                let ratio = contrast(colour, palette.background);
+                assert!(
+                    ratio >= 4.5,
+                    "{} draws {role} at {ratio:.1}:1 on its own background",
+                    theme.key()
+                );
+            }
+            // An accent has to be tellable from the surface it sits on, even if it is not body
+            // text: a switch nobody can see is off is not a switch.
+            assert!(
+                contrast(palette.primary, palette.background) >= 3.0,
+                "{} has a primary that vanishes into its background",
+                theme.key()
+            );
+            // And whatever is written on an accent has to survive it.
+            assert!(
+                contrast(palette.on_accent, palette.primary) >= 4.5,
+                "{} writes unreadably on its own accent",
+                theme.key()
+            );
         }
     }
 

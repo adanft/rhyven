@@ -179,7 +179,9 @@ mod tests {
         assert_eq!(feature.move_selection(-1), OverlayEffect::None);
         assert_eq!(feature.selected, 0);
 
-        for _ in 0..10 {
+        // Bounded by the list itself, not a number that quietly stops being enough as themes
+        // are added.
+        for _ in 0..ThemeId::ALL.len() {
             feature.move_selection(1);
         }
         assert_eq!(feature.selected, ThemeId::ALL.len() - 1);

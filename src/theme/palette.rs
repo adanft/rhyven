@@ -84,6 +84,250 @@ impl Palette {
         warning: Color::srgb8(0xdf, 0x8e, 0x1d),
         danger: Color::srgb8(0xd2, 0x0f, 0x39),
     };
+    // The palettes below are imported from the reference rice's own role table rather than
+    // hand-tuned. Its vocabulary is smaller than this one, so three roles are derived:
+    // `surface` is the backdrop at four fifths brightness — the darker well controls sit in;
+    // `border_strong` and `text_subtle` are the midpoint between the outline and the muted text,
+    // which is exactly what the two hand-tuned palettes already use. Two have no source at all:
+    // `warning` takes the secondary accent, and `success` takes the hover accent, because that
+    // vocabulary names neither a caution nor a success colour.
+
+    /// Rose Pine, imported from the reference rice's own role table.
+    pub(crate) const ROSE_PINE: Self = Self {
+        background: Color::srgb8(0x1f, 0x1d, 0x2e),
+        surface: Color::srgb8(0x19, 0x17, 0x25),
+        surface_raised: Color::srgb8(0x26, 0x23, 0x3a),
+        surface_hover: Color::srgb8(0x40, 0x3d, 0x52),
+        scrim: Color::rgba(0.0, 0.0, 0.0, 0.45),
+        border: Color::srgb8(0x40, 0x3d, 0x52),
+        border_strong: Color::srgb8(0x68, 0x64, 0x7e),
+        text: Color::srgb8(0xe0, 0xde, 0xf4),
+        text_muted: Color::srgb8(0x90, 0x8c, 0xaa),
+        text_subtle: Color::srgb8(0x68, 0x64, 0x7e),
+        on_accent: Color::srgb8(0x19, 0x17, 0x24),
+        primary: Color::srgb8(0xc4, 0xa7, 0xe7),
+        secondary: Color::srgb8(0xeb, 0xbc, 0xba),
+        info: Color::srgb8(0x9c, 0xcf, 0xd8),
+        success: Color::srgb8(0xeb, 0xbc, 0xba),
+        warning: Color::srgb8(0xf6, 0xc1, 0x77),
+        danger: Color::srgb8(0xeb, 0x6f, 0x92),
+    };
+
+    /// Ayu Dark, imported from the reference rice's own role table.
+    pub(crate) const AYU_DARK: Self = Self {
+        background: Color::srgb8(0x0d, 0x10, 0x17),
+        surface: Color::srgb8(0x0a, 0x0d, 0x12),
+        surface_raised: Color::srgb8(0x16, 0x1a, 0x24),
+        surface_hover: Color::srgb8(0x1b, 0x1f, 0x29),
+        scrim: Color::rgba(0.0, 0.0, 0.0, 0.45),
+        border: Color::srgb8(0x1b, 0x1f, 0x29),
+        border_strong: Color::srgb8(0x5a, 0x66, 0x74),
+        text: Color::srgb8(0xbf, 0xbd, 0xb6),
+        text_muted: Color::srgb8(0x99, 0xad, 0xbf),
+        text_subtle: Color::srgb8(0x5a, 0x66, 0x74),
+        on_accent: Color::srgb8(0x0d, 0x10, 0x17),
+        primary: Color::srgb8(0xe6, 0xb4, 0x50),
+        secondary: Color::srgb8(0xaa, 0xd9, 0x4c),
+        info: Color::srgb8(0x59, 0xc2, 0xff),
+        success: Color::srgb8(0xaa, 0xd9, 0x4c),
+        warning: Color::srgb8(0xff, 0x8f, 0x40),
+        danger: Color::srgb8(0xd9, 0x57, 0x57),
+    };
+
+    /// Aura, imported from the reference rice's own role table.
+    pub(crate) const AURA: Self = Self {
+        background: Color::srgb8(0x15, 0x14, 0x1b),
+        surface: Color::srgb8(0x11, 0x10, 0x16),
+        surface_raised: Color::srgb8(0x2e, 0x2b, 0x38),
+        surface_hover: Color::srgb8(0x3d, 0x37, 0x5e),
+        scrim: Color::rgba(0.0, 0.0, 0.0, 0.45),
+        border: Color::srgb8(0x3d, 0x37, 0x5e),
+        border_strong: Color::srgb8(0x7d, 0x7a, 0x8d),
+        text: Color::srgb8(0xed, 0xec, 0xee),
+        text_muted: Color::srgb8(0xbd, 0xbd, 0xbd),
+        text_subtle: Color::srgb8(0x7d, 0x7a, 0x8d),
+        on_accent: Color::srgb8(0x15, 0x14, 0x1b),
+        primary: Color::srgb8(0xa2, 0x77, 0xff),
+        secondary: Color::srgb8(0x61, 0xff, 0xca),
+        info: Color::srgb8(0x82, 0xe2, 0xff),
+        success: Color::srgb8(0x61, 0xff, 0xca),
+        warning: Color::srgb8(0xff, 0xca, 0x85),
+        danger: Color::srgb8(0xff, 0x67, 0x67),
+    };
+
+    /// Hack The Box, imported from the reference rice's own role table.
+    pub(crate) const HACK_THE_BOX: Self = Self {
+        background: Color::srgb8(0x14, 0x1d, 0x2b),
+        surface: Color::srgb8(0x10, 0x17, 0x22),
+        surface_raised: Color::srgb8(0x1a, 0x23, 0x32),
+        surface_hover: Color::srgb8(0x26, 0x31, 0x43),
+        scrim: Color::rgba(0.0, 0.0, 0.0, 0.45),
+        border: Color::srgb8(0x26, 0x31, 0x43),
+        border_strong: Color::srgb8(0x56, 0x65, 0x7c),
+        text: Color::srgb8(0xa4, 0xb1, 0xcd),
+        text_muted: Color::srgb8(0x87, 0x99, 0xb5),
+        text_subtle: Color::srgb8(0x56, 0x65, 0x7c),
+        on_accent: Color::srgb8(0x10, 0x19, 0x27),
+        primary: Color::srgb8(0x9f, 0xef, 0x00),
+        secondary: Color::srgb8(0x5c, 0xec, 0xc6),
+        info: Color::srgb8(0x5c, 0xb2, 0xff),
+        success: Color::srgb8(0x5c, 0xec, 0xc6),
+        warning: Color::srgb8(0xff, 0xcc, 0x5c),
+        danger: Color::srgb8(0xff, 0x3e, 0x3e),
+    };
+
+    /// Aurora X, imported from the reference rice's own role table.
+    pub(crate) const AURORA_X: Self = Self {
+        background: Color::srgb8(0x07, 0x09, 0x0f),
+        surface: Color::srgb8(0x06, 0x07, 0x0c),
+        surface_raised: Color::srgb8(0x15, 0x18, 0x2b),
+        surface_hover: Color::srgb8(0x26, 0x2e, 0x47),
+        scrim: Color::rgba(0.0, 0.0, 0.0, 0.45),
+        border: Color::srgb8(0x26, 0x2e, 0x47),
+        border_strong: Color::srgb8(0x67, 0x76, 0xa3),
+        text: Color::srgb8(0xc7, 0xd5, 0xff),
+        text_muted: Color::srgb8(0xa8, 0xbe, 0xff),
+        text_subtle: Color::srgb8(0x67, 0x76, 0xa3),
+        on_accent: Color::srgb8(0x07, 0x09, 0x0f),
+        primary: Color::srgb8(0x86, 0xa5, 0xff),
+        secondary: Color::srgb8(0xc7, 0x78, 0xdb),
+        info: Color::srgb8(0x89, 0xdd, 0xff),
+        success: Color::srgb8(0xc7, 0x78, 0xdb),
+        warning: Color::srgb8(0xe6, 0xdb, 0x7f),
+        danger: Color::srgb8(0xff, 0x53, 0x70),
+    };
+
+    /// Palenight, imported from the reference rice's own role table.
+    pub(crate) const PALENIGHT: Self = Self {
+        background: Color::srgb8(0x29, 0x2d, 0x3e),
+        surface: Color::srgb8(0x21, 0x24, 0x32),
+        surface_raised: Color::srgb8(0x31, 0x36, 0x4a),
+        surface_hover: Color::srgb8(0x4c, 0x53, 0x74),
+        scrim: Color::rgba(0.0, 0.0, 0.0, 0.45),
+        border: Color::srgb8(0x4c, 0x53, 0x74),
+        border_strong: Color::srgb8(0x7b, 0x7e, 0x97),
+        text: Color::srgb8(0xbf, 0xc7, 0xd5),
+        text_muted: Color::srgb8(0xaa, 0xaa, 0xbb),
+        text_subtle: Color::srgb8(0x7b, 0x7e, 0x97),
+        on_accent: Color::srgb8(0x29, 0x2d, 0x3e),
+        primary: Color::srgb8(0xc7, 0x92, 0xea),
+        secondary: Color::srgb8(0xc3, 0xe8, 0x8d),
+        info: Color::srgb8(0x89, 0xdd, 0xff),
+        success: Color::srgb8(0xc3, 0xe8, 0x8d),
+        warning: Color::srgb8(0xff, 0xcb, 0x6b),
+        danger: Color::srgb8(0xff, 0x55, 0x72),
+    };
+
+    /// One Dark, imported from the reference rice's own role table.
+    pub(crate) const ONE_DARK: Self = Self {
+        background: Color::srgb8(0x28, 0x2c, 0x34),
+        surface: Color::srgb8(0x20, 0x23, 0x2a),
+        surface_raised: Color::srgb8(0x2c, 0x31, 0x3a),
+        surface_hover: Color::srgb8(0x3a, 0x3f, 0x4b),
+        scrim: Color::rgba(0.0, 0.0, 0.0, 0.45),
+        border: Color::srgb8(0x3a, 0x3f, 0x4b),
+        border_strong: Color::srgb8(0x6b, 0x72, 0x7f),
+        text: Color::srgb8(0xab, 0xb2, 0xbf),
+        text_muted: Color::srgb8(0x9d, 0xa5, 0xb4),
+        text_subtle: Color::srgb8(0x6b, 0x72, 0x7f),
+        on_accent: Color::srgb8(0x21, 0x25, 0x2b),
+        primary: Color::srgb8(0x61, 0xaf, 0xef),
+        secondary: Color::srgb8(0x98, 0xc3, 0x79),
+        info: Color::srgb8(0x56, 0xb6, 0xc2),
+        success: Color::srgb8(0x98, 0xc3, 0x79),
+        warning: Color::srgb8(0xd1, 0x9a, 0x66),
+        danger: Color::srgb8(0xe0, 0x6c, 0x75),
+    };
+
+    /// Kanagawa Wave, imported from the reference rice's own role table.
+    pub(crate) const KANAGAWA_WAVE: Self = Self {
+        background: Color::srgb8(0x1f, 0x1f, 0x28),
+        surface: Color::srgb8(0x19, 0x19, 0x20),
+        surface_raised: Color::srgb8(0x2a, 0x2a, 0x37),
+        surface_hover: Color::srgb8(0x54, 0x54, 0x6d),
+        scrim: Color::rgba(0.0, 0.0, 0.0, 0.45),
+        border: Color::srgb8(0x54, 0x54, 0x6d),
+        border_strong: Color::srgb8(0x8e, 0x8a, 0x80),
+        text: Color::srgb8(0xdc, 0xd7, 0xba),
+        text_muted: Color::srgb8(0xc8, 0xc0, 0x93),
+        text_subtle: Color::srgb8(0x8e, 0x8a, 0x80),
+        on_accent: Color::srgb8(0x16, 0x16, 0x1d),
+        primary: Color::srgb8(0x7e, 0x9c, 0xd8),
+        secondary: Color::srgb8(0x98, 0xbb, 0x6c),
+        info: Color::srgb8(0x7a, 0xa8, 0x9f),
+        success: Color::srgb8(0x98, 0xbb, 0x6c),
+        warning: Color::srgb8(0xe6, 0xc3, 0x84),
+        danger: Color::srgb8(0xff, 0x5d, 0x62),
+    };
+
+    /// Kanagawa Dragon, imported from the reference rice's own role table.
+    pub(crate) const KANAGAWA_DRAGON: Self = Self {
+        background: Color::srgb8(0x18, 0x16, 0x16),
+        surface: Color::srgb8(0x13, 0x12, 0x12),
+        surface_raised: Color::srgb8(0x28, 0x27, 0x27),
+        surface_hover: Color::srgb8(0x62, 0x5e, 0x5a),
+        scrim: Color::rgba(0.0, 0.0, 0.0, 0.45),
+        border: Color::srgb8(0x62, 0x5e, 0x5a),
+        border_strong: Color::srgb8(0x84, 0x82, 0x7b),
+        text: Color::srgb8(0xc5, 0xc9, 0xc5),
+        text_muted: Color::srgb8(0xa6, 0xa6, 0x9c),
+        text_subtle: Color::srgb8(0x84, 0x82, 0x7b),
+        on_accent: Color::srgb8(0x0d, 0x0c, 0x0c),
+        primary: Color::srgb8(0x8b, 0xa4, 0xb0),
+        secondary: Color::srgb8(0x87, 0xa9, 0x87),
+        info: Color::srgb8(0x8e, 0xa4, 0xa2),
+        success: Color::srgb8(0x87, 0xa9, 0x87),
+        warning: Color::srgb8(0xc4, 0xb2, 0x8a),
+        danger: Color::srgb8(0xc4, 0x74, 0x6e),
+    };
+
+    /// Atom One Light, imported from the reference rice's own role table.
+    pub(crate) const ATOM_ONE_LIGHT: Self = Self {
+        background: Color::srgb8(0xea, 0xea, 0xeb),
+        surface: Color::srgb8(0xbb, 0xbb, 0xbc),
+        surface_raised: Color::srgb8(0xfa, 0xfa, 0xfa),
+        surface_hover: Color::srgb8(0x9d, 0x9d, 0x9f),
+        scrim: Color::rgba(0.0, 0.0, 0.0, 0.35),
+        border: Color::srgb8(0x9d, 0x9d, 0x9f),
+        border_strong: Color::srgb8(0x83, 0x84, 0x8b),
+        text: Color::srgb8(0x38, 0x3a, 0x42),
+        // Darkened a shade from the imported value, which sits at 4.35:1 against this
+        // background — just under what body text needs to stay readable.
+        text_muted: Color::srgb8(0x66, 0x69, 0x73),
+        text_subtle: Color::srgb8(0x83, 0x84, 0x8b),
+        on_accent: Color::srgb8(0xfa, 0xfa, 0xfa),
+        // Deepened from the imported blue, which is bright enough that the near-white this
+        // theme writes on it lands at 3.88:1 — under what a button label needs.
+        primary: Color::srgb8(0x3a, 0x6d, 0xdc),
+        secondary: Color::srgb8(0x50, 0xa1, 0x4f),
+        info: Color::srgb8(0x01, 0x84, 0xbc),
+        success: Color::srgb8(0x50, 0xa1, 0x4f),
+        warning: Color::srgb8(0x98, 0x68, 0x01),
+        danger: Color::srgb8(0xe4, 0x56, 0x49),
+    };
+
+    /// Kanagawa Lotus, imported from the reference rice's own role table.
+    pub(crate) const KANAGAWA_LOTUS: Self = Self {
+        background: Color::srgb8(0xe5, 0xdd, 0xb0),
+        surface: Color::srgb8(0xb7, 0xb1, 0x8d),
+        surface_raised: Color::srgb8(0xf2, 0xec, 0xbc),
+        surface_hover: Color::srgb8(0xa0, 0x9c, 0xac),
+        scrim: Color::rgba(0.0, 0.0, 0.0, 0.35),
+        border: Color::srgb8(0xa0, 0x9c, 0xac),
+        border_strong: Color::srgb8(0x88, 0x85, 0x86),
+        text: Color::srgb8(0x54, 0x54, 0x64),
+        // Darkened from the imported value, which sits at 3.7:1 against this background — well
+        // under what body text needs to stay readable.
+        text_muted: Color::srgb8(0x63, 0x61, 0x55),
+        text_subtle: Color::srgb8(0x88, 0x85, 0x86),
+        on_accent: Color::srgb8(0xf2, 0xec, 0xbc),
+        primary: Color::srgb8(0x4d, 0x69, 0x9b),
+        secondary: Color::srgb8(0x62, 0x4c, 0x83),
+        info: Color::srgb8(0x59, 0x7b, 0x75),
+        success: Color::srgb8(0x62, 0x4c, 0x83),
+        warning: Color::srgb8(0xcc, 0x6d, 0x00),
+        danger: Color::srgb8(0xc8, 0x40, 0x53),
+    };
 }
 
 #[cfg(test)]
