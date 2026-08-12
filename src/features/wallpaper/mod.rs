@@ -1,13 +1,18 @@
 //! Direct local wallpaper gallery.
 
 use crate::platform::icon::IconPixels;
-use crate::platform::wallpaper::{Entry, GalleryUpdate, GalleryWorker, PAGE_SIZE, apply_async};
+use crate::platform::wallpaper::{
+    Entry, GalleryUpdate, GalleryWorker, ImageFormat, PAGE_SIZE, apply_async,
+};
 use crate::platform::xkb::{KeyAction, KeyInput};
 use crate::runtime::overlay::{
     OverlayEffect, OverlayFeature, OverlayImage, OverlayScene, OverlaySession, OverlayText,
     PointerCursor, SessionInputEvent,
 };
-use crate::shared::ui::{Border, Color, CornerRadii, FontStack, Rect, RoundedRect, TextStyle};
+use crate::shared::ui::{
+    Border, Color, CornerRadii, FontStack, Rect, RoundedRect, TextAlignment, TextConstraint,
+    TextOverflow, TextStyle,
+};
 use std::collections::HashMap;
 use std::os::fd::RawFd;
 use std::sync::Arc;
@@ -18,6 +23,14 @@ const PANEL_RADIUS: f32 = 24.0;
 const CARD_RADIUS: f32 = 18.0;
 const GAP: f32 = 12.0;
 const DOT_SIZE: f32 = 8.0;
+/// A format chip in the header. Fixed width so the row does not reflow as formats appear.
+const CHIP_WIDTH: f32 = 56.0;
+const CHIP_HEIGHT: f32 = 22.0;
+const CHIP_GAP: f32 = 6.0;
+/// The band the chips occupy above the grid. Reserved unconditionally, so the cards do not shift
+/// as formats appear and disappear — a gallery that reflowed when you filtered it would move the
+/// wallpaper you were aiming at.
+const CHIP_BAND: f32 = CHIP_HEIGHT + 10.0;
 const DOT_GAP: f32 = 8.0;
 const DOT_TOP_MARGIN: f32 = 12.0;
 const DOT_BOTTOM_PADDING: f32 = 12.0;
@@ -62,6 +75,10 @@ struct WallpaperFeature {
     /// nothing to re-read: it opens, is looked at, and exits.
     theme: Theme,
     entries: Option<Result<Vec<Entry>, String>>,
+    /// What the filter admits, which is what every index in this feature refers to.
+    visible: Vec<Entry>,
+    /// The format the gallery is narrowed to, or every format.
+    filter: Option<ImageFormat>,
     selected: usize,
     hovered: Option<usize>,
     page: usize,
@@ -80,6 +97,8 @@ impl WallpaperFeature {
         Ok(Self {
             theme: preferences::theme().map_or(Theme::DEFAULT, ThemeId::theme),
             entries: None,
+            visible: Vec::new(),
+            filter: None,
             selected: 0,
             hovered: None,
             page: 0,
@@ -94,11 +113,91 @@ impl WallpaperFeature {
         })
     }
 
+    /// The entries the gallery is currently showing.
+    ///
+    /// The filtered view, not the discovery result. Every index in this feature — the selection,
+    /// the page, a card hit — means a position in what is on screen, so narrowing the view here
+    /// is what keeps all of them agreeing without any of them learning about filtering.
     fn entries(&self) -> &[Entry] {
+        &self.visible
+    }
+
+    /// Everything discovery found, whatever the filter admits.
+    fn discovered(&self) -> &[Entry] {
         self.entries
             .as_ref()
             .and_then(|entries| entries.as_ref().ok())
             .map_or(&[], Vec::as_slice)
+    }
+
+    /// Which formats the discovered set actually contains, in a stable order.
+    ///
+    /// Derived rather than fixed, so the chips offer only what this user has. A filter for a
+    /// format with nothing behind it is a control that can only ever empty the gallery.
+    fn available_formats(&self) -> Vec<ImageFormat> {
+        let mut formats: Vec<ImageFormat> = Vec::new();
+        for entry in self.discovered() {
+            if !formats.contains(&entry.format) {
+                formats.push(entry.format);
+            }
+        }
+        formats.sort_by_key(|format| format.label());
+        formats
+    }
+
+    /// The filters this gallery offers: everything, then one per format present.
+    fn filters(&self) -> Vec<Option<ImageFormat>> {
+        let mut filters = vec![None];
+        // Only offered when there is something to narrow: a single format means the chips could
+        // only ever say what the gallery already shows.
+        let formats = self.available_formats();
+        if formats.len() > 1 {
+            filters.extend(formats.into_iter().map(Some));
+        }
+        filters
+    }
+
+    /// Takes a discovery result and narrows it to what the filter admits.
+    ///
+    /// The only way `entries` is set. Assigning it without refiltering would leave the visible
+    /// set empty while the gallery believed it had wallpapers — which is exactly what happened
+    /// the first time this was two steps.
+    fn adopt_entries(&mut self, entries: Result<Vec<Entry>, String>) {
+        self.entries = Some(entries);
+        self.refilter();
+    }
+
+    /// Rebuilds the visible set and puts the selection somewhere valid inside it.
+    fn refilter(&mut self) {
+        let filter = self.filter;
+        let previous = self
+            .visible
+            .get(self.selected)
+            .map(|entry| entry.path.clone());
+        self.visible = self
+            .discovered()
+            .iter()
+            .filter(|entry| filter.is_none_or(|format| entry.format == format))
+            .cloned()
+            .collect();
+        // The same wallpaper stays selected when it survives the change. Narrowing a gallery
+        // should not quietly move what you were about to pick.
+        self.selected = previous
+            .and_then(|path| self.visible.iter().position(|entry| entry.path == path))
+            .unwrap_or(0);
+        self.page = page_for_index(self.selected);
+        self.hovered = None;
+    }
+
+    /// Switches which format the gallery shows.
+    fn set_filter(&mut self, filter: Option<ImageFormat>) -> OverlayEffect {
+        if filter == self.filter {
+            return OverlayEffect::None;
+        }
+        self.filter = filter;
+        self.refilter();
+        self.request_visible_thumbnails();
+        OverlayEffect::Redraw
     }
 
     fn layout(&self) -> GalleryLayout {
@@ -225,6 +324,12 @@ impl OverlayFeature for WallpaperFeature {
                 if !layout.panel.contains(x as f32, y as f32) {
                     return OverlayEffect::Dismiss;
                 }
+                // Chips first: they sit above the cards, so the order only starts to matter if
+                // the header ever grows down into the grid.
+                let filters = self.filters();
+                if let Some(chip) = layout.chip_hit(x as f32, y as f32, filters.len()) {
+                    return self.set_filter(filters[chip]);
+                }
                 if let Some(page) = layout.dot_hit(x as f32, y as f32) {
                     return self.set_page(page);
                 }
@@ -307,6 +412,34 @@ impl OverlayFeature for WallpaperFeature {
                 .shapes
                 .push(page_dot(bounds, page == self.page, colors));
         }
+        // The chips last, so they draw over anything a full page of cards reached into.
+        for (index, filter) in self.filters().into_iter().enumerate() {
+            let bounds = layout.chip(index);
+            let active = filter == self.filter;
+            scene.shapes.push(RoundedRect {
+                bounds,
+                radii: CornerRadii::all(CHIP_HEIGHT * 0.5),
+                fill: if active { colors.accent } else { colors.card },
+                border: None,
+                softness: 0.85,
+                clip: None,
+            });
+            scene.text.push(OverlayText {
+                content: filter.map_or("All", ImageFormat::label).to_owned(),
+                baseline: (bounds.x, bounds.y + CHIP_HEIGHT * 0.5 + 4.0),
+                style: TextStyle::new(
+                    FontStack::UI,
+                    11.0,
+                    if active { colors.panel } else { colors.text },
+                ),
+                constraint: Some(TextConstraint {
+                    maximum_width: bounds.width,
+                    maximum_lines: 1,
+                    alignment: TextAlignment::Center,
+                    overflow: TextOverflow::Clip,
+                }),
+            });
+        }
         scene
     }
 
@@ -320,7 +453,7 @@ impl OverlayFeature for WallpaperFeature {
             match update {
                 GalleryUpdate::Discovered(entries) => {
                     self.discovery_pending = false;
-                    self.entries = Some(entries);
+                    self.adopt_entries(entries);
                     self.request_visible_thumbnails();
                     redraw = true;
                 }
@@ -476,6 +609,22 @@ struct GalleryLayout {
 }
 
 impl GalleryLayout {
+    /// One filter chip, laid out left to right along the top of the panel.
+    ///
+    /// Above the cards, so a press can never be ambiguous between a chip and a wallpaper.
+    fn chip(&self, index: usize) -> Rect {
+        Rect::new(
+            self.panel.x + PANEL_PADDING + index as f32 * (CHIP_WIDTH + CHIP_GAP),
+            self.panel.y + PANEL_PADDING * 0.5,
+            CHIP_WIDTH,
+            CHIP_HEIGHT,
+        )
+    }
+
+    fn chip_hit(&self, x: f32, y: f32, count: usize) -> Option<usize> {
+        (0..count).find(|index| self.chip(*index).contains(x, y))
+    }
+
     fn centered(width: i32, height: i32, page_count: usize) -> Self {
         let panel_width = (width.max(0) as f32 - 32.0).clamp(240.0, PANEL_WIDTH);
         let inner_width = panel_width - PANEL_PADDING * 2.0;
@@ -491,7 +640,7 @@ impl GalleryLayout {
                 + dot_rows.saturating_sub(1) as f32 * DOT_GAP
                 + DOT_BOTTOM_PADDING
         };
-        let panel_height = PANEL_PADDING + card_height * 3.0 + GAP * 2.0 + dots_height;
+        let panel_height = PANEL_PADDING + CHIP_BAND + card_height * 3.0 + GAP * 2.0 + dots_height;
         let panel = Rect::centered(
             width.max(0) as f32,
             height.max(0) as f32,
@@ -503,7 +652,7 @@ impl GalleryLayout {
             let row = slot / 3;
             Rect::new(
                 panel.x + PANEL_PADDING + column as f32 * (card_width + GAP),
-                panel.y + PANEL_PADDING + row as f32 * (card_height + GAP),
+                panel.y + PANEL_PADDING + CHIP_BAND + row as f32 * (card_height + GAP),
                 card_width,
                 card_height,
             )
@@ -570,7 +719,7 @@ mod tests {
     fn selecting_valid_entry_launches_once_and_dismisses() {
         let path = std::path::PathBuf::from("/wallpaper.png");
         let mut feature = WallpaperFeature::new().expect("gallery worker starts");
-        feature.entries = Some(Ok(vec![Entry {
+        feature.adopt_entries(Ok(vec![Entry {
             path: path.clone(),
             format: ImageFormat::Png,
         }]));
@@ -611,7 +760,7 @@ mod tests {
         let mut feature = WallpaperFeature::new().expect("gallery worker starts");
         let before = feature.panel_bounds(1920, 1080);
 
-        feature.entries = Some(Ok(vec![
+        feature.adopt_entries(Ok(vec![
             Entry {
                 path: std::path::PathBuf::from("/wallpaper.png"),
                 format: ImageFormat::Png,
@@ -797,5 +946,111 @@ mod tests {
                 .color,
             COLORS.hover
         );
+    }
+
+    /// A gallery holding one entry per named format.
+    fn mixed() -> WallpaperFeature {
+        let mut feature = WallpaperFeature::new().expect("feature");
+        feature.resized(1920, 1080);
+        feature.adopt_entries(Ok(vec![
+            Entry {
+                path: "/w/a.png".into(),
+                format: ImageFormat::Png,
+            },
+            Entry {
+                path: "/w/b.jpg".into(),
+                format: ImageFormat::Jpeg,
+            },
+            Entry {
+                path: "/w/c.png".into(),
+                format: ImageFormat::Png,
+            },
+        ]));
+        feature
+    }
+
+    #[test]
+    fn a_filter_narrows_the_gallery_to_one_format() {
+        let mut feature = mixed();
+        assert_eq!(feature.entries().len(), 3);
+
+        feature.set_filter(Some(ImageFormat::Png));
+
+        assert_eq!(feature.entries().len(), 2);
+        assert!(
+            feature
+                .entries()
+                .iter()
+                .all(|entry| entry.format == ImageFormat::Png)
+        );
+    }
+
+    #[test]
+    fn filtering_keeps_the_same_wallpaper_selected() {
+        let mut feature = mixed();
+        // The third entry is a PNG, so it survives the narrowing.
+        feature.selected = 2;
+        let chosen = feature.entries()[2].path.clone();
+
+        feature.set_filter(Some(ImageFormat::Png));
+
+        // Narrowing a gallery must not quietly move what you were about to pick.
+        assert_eq!(feature.entries()[feature.selected].path, chosen);
+    }
+
+    #[test]
+    fn filtering_past_the_selection_lands_somewhere_valid() {
+        let mut feature = mixed();
+        feature.selected = 2;
+
+        feature.set_filter(Some(ImageFormat::Jpeg));
+
+        // The chosen entry is not in this view, so it falls to the first rather than pointing
+        // past the end of a shorter list.
+        assert_eq!(feature.selected, 0);
+        assert!(feature.selected < feature.entries().len());
+    }
+
+    #[test]
+    fn one_format_offers_no_chips_to_press() {
+        let mut feature = WallpaperFeature::new().expect("feature");
+        feature.adopt_entries(Ok(vec![Entry {
+            path: "/w/only.png".into(),
+            format: ImageFormat::Png,
+        }]));
+
+        // Chips that could only ever say what the gallery already shows are not controls.
+        assert_eq!(feature.filters(), vec![None]);
+    }
+
+    #[test]
+    fn a_mixed_gallery_offers_every_format_it_holds_and_nothing_else() {
+        let feature = mixed();
+
+        assert_eq!(
+            feature.filters(),
+            vec![None, Some(ImageFormat::Jpeg), Some(ImageFormat::Png)]
+        );
+    }
+
+    #[test]
+    fn selecting_the_view_already_shown_costs_nothing() {
+        let mut feature = mixed();
+
+        assert_eq!(feature.set_filter(None), OverlayEffect::None);
+    }
+
+    #[test]
+    fn chips_sit_above_every_card() {
+        let layout = GalleryLayout::centered(1920, 1080, 2);
+
+        for index in 0..4 {
+            let chip = layout.chip(index);
+            // Otherwise a press could be ambiguous between narrowing the gallery and choosing a
+            // wallpaper — and one of those is much harder to undo.
+            assert!(chip.y + chip.height <= layout.card(0).y);
+            assert_eq!(layout.chip_hit(chip.x + 1.0, chip.y + 1.0, 4), Some(index));
+        }
+        assert_eq!(layout.chip_hit(0.0, 0.0, 4), None);
     }
 }

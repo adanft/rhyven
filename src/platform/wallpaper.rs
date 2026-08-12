@@ -48,6 +48,18 @@ pub(crate) enum ImageFormat {
 }
 
 impl ImageFormat {
+    /// What a filter chip shows. The extension itself, upper-cased — a wallpaper gallery is one
+    /// of the few places a file format is the plainest name for the thing.
+    pub(crate) const fn label(self) -> &'static str {
+        match self {
+            Self::Png => "PNG",
+            Self::Jpeg => "JPEG",
+            Self::Webp => "WEBP",
+            Self::Gif => "GIF",
+            Self::Svg => "SVG",
+        }
+    }
+
     pub(crate) fn from_path(path: &Path) -> Option<Self> {
         let extension = path.extension()?.to_str()?;
         if extension.eq_ignore_ascii_case("png") {
