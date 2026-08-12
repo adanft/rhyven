@@ -20,6 +20,7 @@ pub(crate) enum Command {
     Launcher,
     Screenshot,
     Wallpaper,
+    PowerMenu,
 }
 
 impl Command {
@@ -28,6 +29,7 @@ impl Command {
             Self::Launcher => b'L',
             Self::Screenshot => b'S',
             Self::Wallpaper => b'W',
+            Self::PowerMenu => b'P',
         }
     }
 
@@ -36,6 +38,7 @@ impl Command {
             b'L' => Some(Self::Launcher),
             b'S' => Some(Self::Screenshot),
             b'W' => Some(Self::Wallpaper),
+            b'P' => Some(Self::PowerMenu),
             _ => None,
         }
     }
