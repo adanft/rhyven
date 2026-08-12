@@ -205,7 +205,7 @@ const GLYPH_TRAY_ITEM: &str = "\u{f0eb}";
 /// An item needing attention is tinted rather than badged: a badge says "unread", which is a
 /// notification's word, and an application asking for attention is making a different claim.
 pub(crate) fn tray(handle: usize, item: &TrayItem) -> ModuleContent {
-    ModuleContent::valued(
+    let content = ModuleContent::valued(
         ModuleId::Tray(handle),
         GLYPH_TRAY_ITEM,
         tray_label(item),
@@ -214,7 +214,14 @@ pub(crate) fn tray(handle: usize, item: &TrayItem) -> ModuleContent {
         } else {
             ModuleTint::Normal
         },
-    )
+    );
+    // An item with an icon — named or published as pixels — draws that instead of the generic
+    // glyph. The glyph is what is left when an application offers neither.
+    if item.icon_name.is_some() || item.icon_pixels.is_some() {
+        content.with_bitmap_slot()
+    } else {
+        content
+    }
 }
 
 /// How much of an item's name the bar shows.
@@ -517,6 +524,7 @@ mod tests {
             id: id.into(),
             title: title.into(),
             icon_name: None,
+            icon_pixels: None,
             status,
         }
     }

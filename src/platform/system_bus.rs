@@ -89,6 +89,7 @@ unsafe extern "C" {
     fn g_variant_get_child_value(value: *mut c_void, index: usize) -> *mut c_void;
     fn g_variant_get_string(value: *mut c_void, length: *mut usize) -> *const c_char;
     fn g_variant_get_byte(value: *mut c_void) -> u8;
+    fn g_variant_get_int32(value: *mut c_void) -> i32;
     fn g_variant_n_children(value: *mut c_void) -> usize;
     fn g_variant_get_boolean(value: *mut c_void) -> c_int;
     fn g_variant_is_of_type(value: *mut c_void, kind: *const c_void) -> c_int;
@@ -154,6 +155,20 @@ impl Variant {
     fn as_u8(&self) -> Option<u8> {
         // SAFETY: as above.
         self.is("y").then(|| unsafe { g_variant_get_byte(self.0) })
+    }
+
+    fn as_i32(&self) -> Option<i32> {
+        // SAFETY: guarded by the type check, which is what makes the read well-defined.
+        self.is("i").then(|| unsafe { g_variant_get_int32(self.0) })
+    }
+
+    /// A byte array's contents, without trying to read them as text.
+    fn as_bytes(&self) -> Option<Vec<u8>> {
+        self.is("ay").then(|| {
+            (0..self.count())
+                .filter_map(|index| self.child(index)?.as_u8())
+                .collect()
+        })
     }
 
     fn count(&self) -> usize {
@@ -306,6 +321,30 @@ impl SystemBus {
     /// A property carrying a byte-array name, such as a wireless SSID.
     pub(crate) fn byte_string(&self, property: Property<'_>) -> Option<String> {
         self.read(property)?.as_byte_string()
+    }
+
+    /// Every `(width, height, bytes)` triple of an image-array property.
+    ///
+    /// This is the shape the tray uses to publish an icon that has no name — a list of the same
+    /// image at several sizes. Returned raw: choosing among them is a decision about what will be
+    /// drawn, which belongs to whoever knows how large the slot is.
+    pub(crate) fn image_array(&self, property: Property<'_>) -> Vec<(i32, i32, Vec<u8>)> {
+        let Some(array) = self.read(property) else {
+            return Vec::new();
+        };
+        if !array.is("a(iiay)") {
+            return Vec::new();
+        }
+        (0..array.count())
+            .filter_map(|index| {
+                let entry = array.child(index)?;
+                Some((
+                    entry.child(0)?.as_i32()?,
+                    entry.child(1)?.as_i32()?,
+                    entry.child(2)?.as_bytes()?,
+                ))
+            })
+            .collect()
     }
 
     /// Every entry of a string array property, which is how the tray's watcher publishes its

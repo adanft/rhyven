@@ -111,6 +111,9 @@ impl BarColors {
 pub(crate) struct BarScene<'a> {
     pub shapes: Vec<RoundedRect>,
     pub text: Vec<Text<'a>>,
+    /// Glyph slots a module asked to have filled with a bitmap, named by the module that owns
+    /// each one. The host matches them back to the pixels it already holds.
+    pub bitmap_slots: Vec<(ModuleId, Rect)>,
 }
 
 /// What a press on a bar means. The reducer decides the effect.
@@ -316,6 +319,7 @@ impl BarLayout {
 
         let mut shapes = Vec::with_capacity(2 + pills.len());
         let mut text = Vec::with_capacity(1 + pills.len());
+        let mut bitmap_slots = Vec::new();
         shapes.push(self.background(colors).scaled(factor));
 
         for (index, pill) in pills.iter().enumerate() {
@@ -374,10 +378,22 @@ impl BarLayout {
             .iter()
             .chain(self.right_row(modules.right).iter())
         {
-            draw_module(placed, hover, factor, colors, &mut shapes, &mut text);
+            draw_module(
+                placed,
+                hover,
+                factor,
+                colors,
+                &mut shapes,
+                &mut text,
+                &mut bitmap_slots,
+            );
         }
 
-        BarScene { shapes, text }
+        BarScene {
+            shapes,
+            text,
+            bitmap_slots,
+        }
     }
 
     /// Resolves a press. Bar space that is not a control stays inert.
@@ -448,6 +464,7 @@ fn draw_module<'a>(
     colors: BarColors,
     shapes: &mut Vec<RoundedRect>,
     text: &mut Vec<Text<'a>>,
+    bitmap_slots: &mut Vec<(ModuleId, Rect)>,
 ) {
     let bounds = placed.bounds;
     let hovered = hover == Some(BarZone::Module(placed.module.id));
@@ -466,15 +483,27 @@ fn draw_module<'a>(
 
     let ink = tint_color(placed.module.tint, colors);
     let baseline_y = bounds.y + MODULE_HEIGHT * 0.5 + LABEL_SIZE * 0.35;
-    text.push(label(
-        placed.module.glyph,
-        (bounds.x + MODULE_PADDING_X, baseline_y),
-        LABEL_SIZE,
-        ink,
+    let glyph_slot = Rect::new(
+        bounds.x + MODULE_PADDING_X,
+        bounds.y + (MODULE_HEIGHT - MODULE_GLYPH_WIDTH) * 0.5,
         MODULE_GLYPH_WIDTH,
-        TextAlignment::Center,
-        factor,
-    ));
+        MODULE_GLYPH_WIDTH,
+    );
+    if placed.module.bitmap_slot {
+        // Reported unscaled: the host scales it alongside every other icon it draws, using the
+        // same factor, so a tray icon cannot end up sized differently from the rest.
+        bitmap_slots.push((placed.module.id, glyph_slot));
+    } else {
+        text.push(label(
+            placed.module.glyph,
+            (glyph_slot.x, baseline_y),
+            LABEL_SIZE,
+            ink,
+            MODULE_GLYPH_WIDTH,
+            TextAlignment::Center,
+            factor,
+        ));
+    }
 
     if let Some(value) = placed.module.value.as_deref() {
         text.push(label(

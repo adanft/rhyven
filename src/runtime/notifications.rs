@@ -2113,11 +2113,82 @@ impl NotificationRuntime {
             &mut labels,
             BarColors::resolve(&self.theme.palette),
         );
+        // Named icons go through the same cache and decode worker every other icon in the shell
+        // uses, so a tray icon is not a second icon pipeline. Resolved before the render list is
+        // built, because requesting a decode needs the cache mutably and drawing only needs it
+        // by reference.
+        let tray_keys: Vec<Option<IconBitmapKey>> = composed
+            .bitmap_slots
+            .iter()
+            .map(|(id, slot)| {
+                let ModuleId::Tray(handle) = id else {
+                    return None;
+                };
+                let name = self
+                    .tray
+                    .iter()
+                    .find(|item| self.tray_handles.get(&item.key()) == Some(handle))?
+                    .icon_name
+                    .clone()?;
+                let size = (slot.width * factor).round().max(1.0) as u32;
+                let key = IconBitmapKey {
+                    desktop_entry: String::new(),
+                    icon_name: name,
+                    width: size,
+                    height: size,
+                };
+                if self.icon_cache.contains_pixels(&key) {
+                    self.icon_cache.touch(&key);
+                } else if !self.icon_cache.contains_failure(&key)
+                    && !self.icon_cache.contains_pending(&key)
+                    && let Some(worker) = self.icons.as_ref()
+                    && self.icon_cache.begin_request(key.clone(), 0)
+                {
+                    // One decode per key. A full queue simply leaves the fallback glyph in place.
+                    let _ = worker.submit(IconRequest {
+                        key: key.clone(),
+                        generation: 0,
+                    });
+                }
+                Some(key)
+            })
+            .collect();
+
+        // The layout said where each bitmap goes; this fills those slots from the tray items
+        // already held, which is why a module's content never has to carry an image.
+        let icons: Vec<RenderIcon<'_>> = composed
+            .bitmap_slots
+            .iter()
+            .zip(&tray_keys)
+            .filter_map(|((id, slot), key)| {
+                let ModuleId::Tray(handle) = id else {
+                    return None;
+                };
+                let item = self
+                    .tray
+                    .iter()
+                    .find(|item| self.tray_handles.get(&item.key()) == Some(handle))?;
+                Some(RenderIcon {
+                    bitmap: key.as_ref(),
+                    pixels: item.icon_pixels.as_ref(),
+                    bounds: scaled_rect(*slot, factor),
+                    fallback: IconGlyph {
+                        content: ICON_FALLBACK,
+                        visual_bounds: scaled_rect(*slot, factor),
+                        style: TextStyle::new(
+                            FontStack::SYMBOLS,
+                            slot.height * factor,
+                            CardColors::resolve(&self.theme.palette).text_muted,
+                        ),
+                    },
+                })
+            })
+            .collect();
         let scene = RenderScene {
             shapes: &composed.shapes,
             text: &composed.text,
             icon_glyphs: &[],
-            icons: &[],
+            icons: &icons,
             images: &[],
             editor_clip: None,
             underlays: &[],

@@ -114,6 +114,13 @@ pub(crate) struct ModuleContent {
     pub tint: ModuleTint,
     /// Draws a small corner dot. Only a module with something genuinely unread ever sets it.
     pub badge: bool,
+    /// Asks the host to draw a bitmap in this module's glyph slot instead of the glyph.
+    ///
+    /// The pixels are not carried here. A module's content is rebuilt every frame and compared
+    /// against the previous one to decide whether to redraw, and cloning an image to do that
+    /// would cost more than the redraw it is trying to avoid. The layout emits the slot's bounds
+    /// instead, and the host — which already owns the pixels — fills it.
+    pub bitmap_slot: bool,
 }
 
 impl ModuleContent {
@@ -126,6 +133,7 @@ impl ModuleContent {
             value: None,
             tint,
             badge: false,
+            bitmap_slot: false,
         }
     }
 
@@ -142,11 +150,18 @@ impl ModuleContent {
             value: Some(value.into()),
             tint,
             badge: false,
+            bitmap_slot: false,
         }
     }
 
     pub(crate) const fn with_badge(mut self, badge: bool) -> Self {
         self.badge = badge;
+        self
+    }
+
+    /// Marks this module's glyph slot as a bitmap the host will fill.
+    pub(crate) const fn with_bitmap_slot(mut self) -> Self {
+        self.bitmap_slot = true;
         self
     }
 }

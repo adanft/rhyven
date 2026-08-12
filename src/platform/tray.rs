@@ -10,6 +10,7 @@
 //! user can still see that something is there and still click it, which is most of what a tray
 //! is for.
 
+use super::icon::IconPixels;
 use super::system_bus::{Call, Property, SystemBus};
 
 const WATCHER_SERVICE: &str = "org.kde.StatusNotifierWatcher";
@@ -53,6 +54,58 @@ impl ItemStatus {
     }
 }
 
+/// Converts one `IconPixmap` entry into the pixels the renderer takes.
+///
+/// The tray publishes ARGB32 in network byte order, so the bytes arrive as A, R, G, B. The
+/// renderer wants R, G, B, A. Nothing else about the buffer changes — no scaling, no
+/// premultiplication — because both of those already belong to the renderer.
+///
+/// A buffer whose length disagrees with its stated size is refused rather than padded: a
+/// truncated image drawn as if it were whole is a window of somebody else's memory.
+pub(crate) fn pixmap_to_pixels(width: i32, height: i32, argb: &[u8]) -> Option<IconPixels> {
+    if width <= 0 || height <= 0 {
+        return None;
+    }
+    let expected = usize::try_from(width)
+        .ok()?
+        .checked_mul(usize::try_from(height).ok()?)?
+        .checked_mul(4)?;
+    if argb.len() != expected {
+        return None;
+    }
+    let mut pixels = Vec::with_capacity(expected);
+    for chunk in argb.chunks_exact(4) {
+        pixels.extend_from_slice(&[chunk[1], chunk[2], chunk[3], chunk[0]]);
+    }
+    Some(IconPixels {
+        width,
+        height,
+        pixels,
+    })
+}
+
+/// Picks the entry closest to the slot it will be drawn in, preferring one at least that large.
+///
+/// Upscaling a small icon is visibly worse than downscaling a large one, so a bigger candidate
+/// wins over a nearer-but-smaller one. Applications commonly publish 16, 22, and 32 pixel
+/// variants, and a bar slot sits between them.
+pub(crate) fn best_pixmap(candidates: Vec<(i32, i32, Vec<u8>)>, target: i32) -> Option<IconPixels> {
+    let mut usable: Vec<_> = candidates
+        .into_iter()
+        .filter_map(|(width, height, argb)| pixmap_to_pixels(width, height, &argb))
+        .collect();
+    if usable.is_empty() {
+        return None;
+    }
+    usable.sort_by_key(|image| {
+        let size = image.width.max(image.height);
+        // Anything at least as large as the slot sorts before anything smaller, and within each
+        // group the nearest size wins.
+        (size < target, (size - target).abs())
+    });
+    usable.into_iter().next()
+}
+
 /// One tray item, resolved enough to draw and click.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) struct TrayItem {
@@ -63,6 +116,8 @@ pub(crate) struct TrayItem {
     pub id: String,
     pub title: String,
     pub icon_name: Option<String>,
+    /// The item's own pixels, for the applications that publish an image instead of a name.
+    pub icon_pixels: Option<IconPixels>,
     pub status: ItemStatus,
 }
 
@@ -140,20 +195,38 @@ fn read_item(bus: &SystemBus, service: String, path: String) -> Option<TrayItem>
     // The id is the one property every implementation actually provides, so an item without one
     // is not something this host can key, label, or meaningfully draw.
     let id = bus.string(property("Id"))?;
-    Some(TrayItem {
+    let mut item = TrayItem {
         status: bus
             .string(property("Status"))
             .map_or(ItemStatus::Active, |status| ItemStatus::parse(&status)),
         title: bus.string(property("Title")).unwrap_or_default(),
-        // Absent for items that publish a pixmap instead. Their row still draws, with a fallback.
+        // Absent for items that publish a pixmap instead.
         icon_name: bus
             .string(property("IconName"))
             .filter(|name| !name.is_empty()),
+        // Filled below, and only when there is no name: a name goes through the icon theme,
+        // which gives a sharper result at the size actually needed than a bundled bitmap.
+        icon_pixels: None,
         id,
         service,
         path,
-    })
+    };
+    if item.icon_name.is_none() {
+        item.icon_pixels = best_pixmap(
+            bus.image_array(Property {
+                service: &item.service,
+                path: &item.path,
+                interface: ITEM_INTERFACE,
+                name: "IconPixmap",
+            }),
+            ICON_SLOT,
+        );
+    }
+    Some(item)
 }
+
+/// How large a tray icon is drawn in the bar, and therefore which published variant is chosen.
+const ICON_SLOT: i32 = 16;
 
 impl TrayItem {
     /// What to show when the icon cannot be resolved by name.
@@ -234,8 +307,67 @@ mod tests {
             id: id.to_owned(),
             title: title.to_owned(),
             icon_name: None,
+            icon_pixels: None,
             status: ItemStatus::Active,
         }
+    }
+
+    #[test]
+    fn a_pixmap_is_reordered_from_argb_to_what_the_renderer_takes() {
+        // One opaque red pixel, as the tray publishes it: A, R, G, B.
+        let argb = vec![0xff, 0xff, 0x00, 0x00];
+
+        let pixels = pixmap_to_pixels(1, 1, &argb).expect("one pixel decodes");
+
+        assert_eq!(pixels.width, 1);
+        assert_eq!(pixels.height, 1);
+        assert_eq!(pixels.pixels, vec![0xff, 0x00, 0x00, 0xff]);
+    }
+
+    #[test]
+    fn a_buffer_that_disagrees_with_its_size_is_refused() {
+        // A truncated image drawn as if it were whole is a window of somebody else's memory.
+        assert!(pixmap_to_pixels(2, 2, &[0; 4]).is_none());
+        assert!(pixmap_to_pixels(1, 1, &[0; 8]).is_none());
+        assert!(pixmap_to_pixels(0, 0, &[]).is_none());
+        assert!(pixmap_to_pixels(-1, 4, &[0; 16]).is_none());
+    }
+
+    /// A solid square of the given size, in the tray's own byte order.
+    fn square(size: i32) -> (i32, i32, Vec<u8>) {
+        let count = (size * size * 4) as usize;
+        (size, size, vec![0xff; count])
+    }
+
+    #[test]
+    fn a_bigger_icon_beats_a_nearer_smaller_one() {
+        // Upscaling is visibly worse than downscaling, so 22 wins over 12 for a 16-pixel slot
+        // even though 12 is closer.
+        let chosen = best_pixmap(vec![square(12), square(22)], 16).expect("a candidate");
+
+        assert_eq!(chosen.width, 22);
+    }
+
+    #[test]
+    fn among_large_enough_icons_the_nearest_wins() {
+        let chosen =
+            best_pixmap(vec![square(64), square(22), square(32)], 16).expect("a candidate");
+
+        assert_eq!(chosen.width, 22);
+    }
+
+    #[test]
+    fn when_everything_is_too_small_the_largest_wins() {
+        let chosen = best_pixmap(vec![square(8), square(12)], 16).expect("a candidate");
+
+        assert_eq!(chosen.width, 12);
+    }
+
+    #[test]
+    fn an_item_publishing_nothing_usable_has_no_pixels() {
+        assert!(best_pixmap(Vec::new(), 16).is_none());
+        // Every candidate malformed is the same as none at all.
+        assert!(best_pixmap(vec![(4, 4, vec![0; 3])], 16).is_none());
     }
 
     #[test]
@@ -276,8 +408,14 @@ mod live_probe {
         };
         for item in read(&bus) {
             println!(
-                "tray item: id={:?} title={:?} icon={:?} status={:?}",
-                item.id, item.title, item.icon_name, item.status
+                "tray item: id={:?} title={:?} icon={:?} pixels={:?} status={:?}",
+                item.id,
+                item.title,
+                item.icon_name,
+                item.icon_pixels
+                    .as_ref()
+                    .map(|pixels| (pixels.width, pixels.height)),
+                item.status
             );
         }
     }
