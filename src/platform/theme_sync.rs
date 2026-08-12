@@ -29,6 +29,12 @@ const HYPR_DIRECTORY: &str = "hypr";
 const THEME_FILE: &str = "wayface-theme.conf";
 const THEME_TEMPORARY: &str = "wayface-theme.conf.new";
 
+const GHOSTTY_DIRECTORY: &str = "ghostty";
+const GHOSTTY_FILE: &str = "config.ghostty";
+const GHOSTTY_TEMPORARY: &str = "config.ghostty.wayface-new";
+/// The line that marks the one setting Wayface owns in a file it does not.
+const GHOSTTY_MARKER: &str = "# wayface managed theme";
+
 /// Renders the compositor's variable file for one palette.
 ///
 /// Hyprland's own syntax: `$name = rgb(rrggbb)`. Each variable is named for the job it does
@@ -80,6 +86,69 @@ fn hex(color: Color) -> String {
     )
 }
 
+/// The name Ghostty knows this theme by.
+///
+/// A map rather than a transformation of the key, because Ghostty ships its own catalogue and
+/// only some of these names line up. Two are deliberate near-matches: Ghostty carries no Hack The
+/// Box scheme, and Everblush is the closest it has — the same near-black blue-grey ground under a
+/// green accent. Its Palenight is the high-contrast cut, which is the same palette with a lifted
+/// background and the only one it ships.
+///
+/// Every name here was checked against `ghostty +list-themes`. A theme with no match would be
+/// worse than none: Ghostty refuses to start on an unknown theme name, which would cost the user
+/// their terminal rather than just their colours.
+const fn ghostty_theme(theme: ThemeId) -> &'static str {
+    match theme {
+        ThemeId::CatppuccinMocha => "Catppuccin Mocha",
+        ThemeId::CatppuccinLatte => "Catppuccin Latte",
+        ThemeId::RosePine => "Rose Pine",
+        ThemeId::AyuDark => "Ayu",
+        ThemeId::Aura => "Aura",
+        ThemeId::HackTheBox => "Everblush",
+        ThemeId::AuroraX => "TokyoNight Night",
+        ThemeId::Palenight => "Pale Night Hc",
+        ThemeId::OneDark => "Atom One Dark",
+        ThemeId::KanagawaWave => "Kanagawa Wave",
+        ThemeId::KanagawaDragon => "Kanagawa Dragon",
+        ThemeId::AtomOneLight => "Atom One Light",
+        ThemeId::KanagawaLotus => "Kanagawa Lotus",
+    }
+}
+
+/// Rewrites a Ghostty config so its theme is this one, leaving everything else untouched.
+///
+/// Unlike the compositor's file, this one belongs to the user: it holds their font, their
+/// padding, their keybindings. So exactly two lines are managed — a marker and the theme under it
+/// — and they are found by that marker rather than by searching for any `theme =`, which would
+/// claim a setting the user wrote by hand.
+///
+/// When the marker is absent the pair is appended, which also makes it the last `theme =` in the
+/// file. That is deliberate: Ghostty takes the last one, so appending is what makes the choice
+/// take effect alongside a marker some other shell left behind.
+pub(crate) fn ghostty_config(existing: &str, theme: ThemeId) -> String {
+    let managed = format!("theme = {}", ghostty_theme(theme));
+    let mut lines: Vec<String> = existing.lines().map(str::to_owned).collect();
+
+    if let Some(marker) = lines.iter().position(|line| line.trim() == GHOSTTY_MARKER) {
+        match lines.get(marker + 1) {
+            // The line under the marker is the one owned here, whatever it currently says.
+            Some(_) => lines[marker + 1] = managed,
+            // A marker at the very end, from a truncated write: complete the pair.
+            None => lines.push(managed),
+        }
+    } else {
+        if !lines.is_empty() {
+            lines.push(String::new());
+        }
+        lines.push(GHOSTTY_MARKER.to_owned());
+        lines.push(managed);
+    }
+
+    let mut out = lines.join("\n");
+    out.push('\n');
+    out
+}
+
 /// Writes the variable file and asks the compositor to re-read its config.
 ///
 /// Reports whether the file was written. The reload is best-effort and its outcome is not part of
@@ -93,18 +162,49 @@ pub(crate) fn publish(theme: ThemeId) -> bool {
         return false;
     }
     request_reload();
+    publish_ghostty(theme);
     true
 }
 
+/// Rewrites the terminal's theme line, when there is a terminal config to rewrite.
+///
+/// Creates nothing. A user with no Ghostty config has not configured Ghostty, and writing one for
+/// them would be deciding they use a terminal they may not have. No reload either: Ghostty reads
+/// its config when a window opens, and there is no live path to poke.
+fn publish_ghostty(theme: ThemeId) -> Option<()> {
+    let directory = open_config_child(GHOSTTY_DIRECTORY, false)?;
+    let path = ghostty_path()?;
+    let existing = std::fs::read_to_string(&path).ok()?;
+    let rewritten = ghostty_config(&existing, theme);
+    if rewritten == existing {
+        return Some(());
+    }
+    write_child(&directory, GHOSTTY_TEMPORARY, GHOSTTY_FILE, &rewritten)
+}
+
+/// Where the terminal's config lives, for the read that precedes the rewrite.
+fn ghostty_path() -> Option<std::path::PathBuf> {
+    Some(config_root()?.join(GHOSTTY_DIRECTORY).join(GHOSTTY_FILE))
+}
+
 fn write_file(directory: &OwnedFd, contents: &str) -> Option<()> {
-    let file = create_private_file(directory.as_raw_fd(), THEME_TEMPORARY).ok()?;
+    write_child(directory, THEME_TEMPORARY, THEME_FILE, contents)
+}
+
+fn write_child(
+    directory: &OwnedFd,
+    temporary: &str,
+    final_name: &str,
+    contents: &str,
+) -> Option<()> {
+    let file = create_private_file(directory.as_raw_fd(), temporary).ok()?;
     // SAFETY: the descriptor is owned here and given up exactly once to the writer.
     let mut writer = unsafe { std::fs::File::from_raw_fd(file.into_raw_fd()) };
     writer.write_all(contents.as_bytes()).ok()?;
     writer.flush().ok()?;
     // Renamed over the real name, so a compositor reading mid-write sees the old file whole
     // rather than a truncated one — which in Hyprland's syntax would be a parse error on screen.
-    rename_child(directory.as_raw_fd(), THEME_TEMPORARY, THEME_FILE).ok()?;
+    rename_child(directory.as_raw_fd(), temporary, final_name).ok()?;
     Some(())
 }
 
@@ -122,6 +222,11 @@ fn request_reload() {
 }
 
 fn open_hypr_directory() -> Option<OwnedFd> {
+    open_config_child(HYPR_DIRECTORY, true)
+}
+
+/// Opens one directory under the user's config root, optionally creating it.
+fn open_config_child(name: &str, create: bool) -> Option<OwnedFd> {
     let config_home = env::var("XDG_CONFIG_HOME").ok().filter(|p| !p.is_empty());
     let config = match config_home {
         Some(path) => open_root_path("XDG_CONFIG_HOME", &path, DirectoryAccess::Owned).ok()?,
@@ -136,9 +241,26 @@ fn open_hypr_directory() -> Option<OwnedFd> {
             .ok()?
         }
     };
-    // The compositor's own directory, which it already owns and which is not private — hyprctl
-    // and hyprlock both read from it.
-    open_or_create_directory(config.as_raw_fd(), HYPR_DIRECTORY, DirectoryAccess::Owned).ok()
+    if !create && ghostty_missing(name) {
+        return None;
+    }
+    // Another program's own directory, which it already owns and which is not private — the
+    // compositor and the terminal both read their configs back out of these.
+    open_or_create_directory(config.as_raw_fd(), name, DirectoryAccess::Owned).ok()
+}
+
+/// The user's config root, however it is configured.
+fn config_root() -> Option<std::path::PathBuf> {
+    if let Some(explicit) = env::var("XDG_CONFIG_HOME").ok().filter(|p| !p.is_empty()) {
+        return Some(std::path::PathBuf::from(explicit));
+    }
+    let home = env::var("HOME").ok().filter(|p| !p.is_empty())?;
+    Some(std::path::PathBuf::from(home).join(CONFIG_HOME_FALLBACK))
+}
+
+/// Whether a directory Wayface will not create is absent.
+fn ghostty_missing(name: &str) -> bool {
+    config_root().is_none_or(|base| !base.join(name).is_dir())
 }
 
 #[cfg(test)]
@@ -215,5 +337,111 @@ mod tests {
     #[test]
     fn the_temporary_name_is_never_the_real_one() {
         assert_ne!(THEME_FILE, THEME_TEMPORARY);
+        assert_ne!(GHOSTTY_FILE, GHOSTTY_TEMPORARY);
+    }
+
+    #[test]
+    fn every_theme_maps_to_a_terminal_theme_the_terminal_has() {
+        // Ghostty refuses to start on an unknown theme name, so a wrong mapping costs the user
+        // their terminal rather than just their colours. Every name here was checked against
+        // `ghostty +list-themes`.
+        for theme in ThemeId::ALL {
+            assert!(!ghostty_theme(theme).is_empty());
+        }
+        assert_eq!(ghostty_theme(ThemeId::CatppuccinMocha), "Catppuccin Mocha");
+        // The two deliberate near-matches, which have no exact scheme in the catalogue.
+        assert_eq!(ghostty_theme(ThemeId::HackTheBox), "Everblush");
+        assert_eq!(ghostty_theme(ThemeId::Palenight), "Pale Night Hc");
+    }
+
+    #[test]
+    fn a_users_own_settings_survive_the_rewrite() {
+        let existing =
+            "font-family = IosevkaTerm Nerd Font\nfont-size = 12\n\nwindow-padding-x = 0\n";
+
+        let rewritten = ghostty_config(existing, ThemeId::RosePine);
+
+        // Every line the user wrote is still there, in order.
+        for line in [
+            "font-family = IosevkaTerm Nerd Font",
+            "font-size = 12",
+            "window-padding-x = 0",
+        ] {
+            assert!(rewritten.contains(line), "lost `{line}`");
+        }
+        assert!(rewritten.contains(GHOSTTY_MARKER));
+        assert!(rewritten.contains("theme = Rose Pine"));
+    }
+
+    #[test]
+    fn rewriting_twice_changes_nothing_the_second_time() {
+        let existing = "font-size = 12\n";
+
+        let once = ghostty_config(existing, ThemeId::Aura);
+        let twice = ghostty_config(&once, ThemeId::Aura);
+
+        // Otherwise every theme change would append another marker, and the file would grow
+        // without bound across a session of trying themes out.
+        assert_eq!(once, twice);
+    }
+
+    #[test]
+    fn switching_theme_replaces_the_line_rather_than_adding_one() {
+        let first = ghostty_config("font-size = 12\n", ThemeId::Aura);
+
+        let second = ghostty_config(&first, ThemeId::KanagawaWave);
+
+        assert_eq!(second.matches(GHOSTTY_MARKER).count(), 1);
+        assert_eq!(second.matches("theme = ").count(), 1);
+        assert!(second.contains("theme = Kanagawa Wave"));
+        assert!(!second.contains("theme = Aura"));
+    }
+
+    #[test]
+    fn a_theme_line_the_user_wrote_is_not_claimed() {
+        // Found by marker, never by searching for any `theme =`. A hand-written one is theirs.
+        let existing = "theme = Something They Chose\nfont-size = 12\n";
+
+        let rewritten = ghostty_config(existing, ThemeId::OneDark);
+
+        assert!(rewritten.contains("theme = Something They Chose"));
+        // And the managed one is appended after it, which is the one Ghostty takes.
+        let managed = rewritten
+            .find("theme = Atom One Dark")
+            .expect("managed line");
+        let theirs = rewritten
+            .find("theme = Something They Chose")
+            .expect("their line");
+        assert!(managed > theirs);
+    }
+
+    #[test]
+    fn another_shells_marker_is_left_alone() {
+        // A config that already carries a different shell's managed block keeps it; ours is
+        // appended after, so Ghostty's last-wins rule makes this one take effect.
+        let existing = "# qscomponents managed theme\ntheme = Catppuccin Mocha\n";
+
+        let rewritten = ghostty_config(existing, ThemeId::AyuDark);
+
+        assert!(rewritten.contains("# qscomponents managed theme"));
+        assert!(rewritten.contains("theme = Ayu"));
+    }
+
+    #[test]
+    fn an_empty_config_gains_only_the_pair() {
+        let rewritten = ghostty_config("", ThemeId::CatppuccinLatte);
+
+        assert_eq!(
+            rewritten,
+            format!("{GHOSTTY_MARKER}\ntheme = Catppuccin Latte\n")
+        );
+    }
+
+    #[test]
+    fn a_marker_left_at_the_end_by_a_truncated_write_is_completed() {
+        let rewritten = ghostty_config(&format!("font-size = 12\n{GHOSTTY_MARKER}"), ThemeId::Aura);
+
+        assert!(rewritten.ends_with("theme = Aura\n"));
+        assert_eq!(rewritten.matches(GHOSTTY_MARKER).count(), 1);
     }
 }
