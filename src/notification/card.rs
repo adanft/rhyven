@@ -6,11 +6,9 @@
 
 use super::markup::BodyLink;
 use super::model::{NotificationAction, NotificationId, Urgency};
-use crate::theme::{Palette, Theme};
+use crate::theme::Palette;
 
 /// Every color below names a role; the shades themselves live in [`crate::theme`].
-const PALETTE: Palette = Theme::DEFAULT.palette;
-
 use crate::shared::ui::{
     Border, Color, CornerRadii, FontStack, FontWeight, Rect, RoundedRect, Text, TextAlignment,
     TextConstraint, TextOverflow, TextStyle,
@@ -111,22 +109,6 @@ pub(crate) const LABEL_SIZE: f32 = 13.0;
 pub(crate) const UNDERLINE_OFFSET: f32 = 18.0;
 pub(crate) const UNDERLINE_HEIGHT: f32 = 1.0;
 
-pub(crate) const CARD_BACKGROUND: Color = PALETTE.surface_raised;
-/// The card's outline. It never varies: urgency is the strip's job and the age's, and an outline
-/// that also changed would say the same thing a third time while looking like its own state.
-pub(crate) const CARD_BORDER: Color = PALETTE.border_strong;
-pub(crate) const HEADER_TEXT: Color = PALETTE.text_subtle;
-pub(crate) const CONTROL_BACKGROUND: Color = PALETTE.surface;
-pub(crate) const ACTION_BACKGROUND: Color = PALETTE.surface;
-pub(crate) const TEXT_PRIMARY: Color = PALETTE.text;
-/// The summary carries the theme's accent. It is the one line that says what happened, and the
-/// only run on the card that is allowed to compete with the urgency strip for attention.
-pub(crate) const SUMMARY_TEXT: Color = PALETTE.primary;
-pub(crate) const TEXT_MUTED: Color = PALETTE.text_muted;
-pub(crate) const ACCENT_LOW: Color = PALETTE.text_muted;
-pub(crate) const ACCENT_NORMAL: Color = PALETTE.info;
-pub(crate) const ACCENT_CRITICAL: Color = PALETTE.danger;
-
 /// How many action buttons fit in the text column.
 ///
 /// Derived rather than chosen: a button that does not fit is not drawn at all. The alternative
@@ -134,6 +116,48 @@ pub(crate) const ACCENT_CRITICAL: Color = PALETTE.danger;
 /// depends on whether the sender happened to attach a third action.
 pub(crate) const VISIBLE_ACTIONS: usize =
     ((body_width() + ACTION_GAP) / (ACTION_WIDTH + ACTION_GAP)) as usize;
+
+/// Every colour a notification card draws, resolved from one palette.
+///
+/// A struct rather than module constants because the palette is chosen at run time now. Shared by
+/// the toast stack and the centre, so a card cannot look different depending on which host drew
+/// it — the same rule the shared card already enforces for its layout.
+#[derive(Debug, Clone, Copy)]
+pub(crate) struct CardColors {
+    pub card_background: Color,
+    pub card_border: Color,
+    pub header_text: Color,
+    pub control_background: Color,
+    pub action_background: Color,
+    pub control_hover: Color,
+    pub text_primary: Color,
+    pub summary_text: Color,
+    pub text_muted: Color,
+    /// Urgency accents. Low is deliberately muted rather than coloured: a notification nobody
+    /// needs to act on should not compete with one that matters.
+    pub accent_low: Color,
+    pub accent_normal: Color,
+    pub accent_critical: Color,
+}
+
+impl CardColors {
+    pub(crate) const fn resolve(palette: &Palette) -> Self {
+        Self {
+            card_background: palette.surface_raised,
+            card_border: palette.border_strong,
+            header_text: palette.text_subtle,
+            control_background: palette.surface,
+            action_background: palette.surface,
+            control_hover: palette.surface_hover,
+            text_primary: palette.text,
+            summary_text: palette.primary,
+            text_muted: palette.text_muted,
+            accent_low: palette.text_muted,
+            accent_normal: palette.info,
+            accent_critical: palette.danger,
+        }
+    }
+}
 
 /// Everything a card draws, borrowed from whichever record its host holds. The center reads it
 /// from history and the toast from the active records; the card cannot tell them apart.
@@ -351,17 +375,22 @@ pub(crate) struct Card {
 }
 
 impl Card {
+    /// Builds a card's geometry. Deliberately takes no palette: hit testing, scrolling, and
+    /// capacity all build cards to ask where things are, and none of them should have to name a
+    /// colour to get an answer. The fills below are placeholders that [`Self::compose`] replaces
+    /// with the frame's own palette — the shapes exist here to carry bounds and radii.
     pub(crate) fn new(x: f32, y: f32, record: &CardRecord<'_>) -> Self {
         let layout = CardLayout::new(x, y, record);
-        let accent = accent_color(record.urgency);
+        let colors = CardColors::resolve(&crate::theme::Theme::DEFAULT.palette);
+        let accent = accent_color(record.urgency, colors);
         let mut surface = RoundedRect::new(
             layout.bounds,
             CornerRadii::all(CARD_RADIUS),
-            CARD_BACKGROUND,
+            colors.card_background,
         );
         surface.border = Some(Border {
             width: BORDER_WIDTH,
-            color: CARD_BORDER,
+            color: colors.card_border,
         });
         // Square edges, cut to the card. The strip is a child of the card's content box, so it
         // starts where the outline ends and spans exactly what that box spans — nothing here
@@ -482,19 +511,28 @@ impl Card {
         record: &CardRecord<'a>,
         hover: Option<CardZone>,
         factor: f32,
+        colors: CardColors,
         shapes: &mut Vec<RoundedRect>,
         text: &mut Vec<Text<'a>>,
     ) {
-        shapes.push(self.surface.scaled(factor));
-        shapes.push(self.accent.scaled(factor));
+        // The stored shapes carry geometry; the frame's palette supplies the ink.
+        let mut surface = self.surface;
+        surface.fill = colors.card_background;
+        if let Some(border) = surface.border.as_mut() {
+            border.color = colors.card_border;
+        }
+        let mut accent = self.accent;
+        accent.fill = accent_color(record.urgency, colors);
+        shapes.push(surface.scaled(factor));
+        shapes.push(accent.scaled(factor));
         shapes.push(
             RoundedRect::new(
                 self.dismiss,
                 CornerRadii::all(self.dismiss.width * 0.5),
                 if hover == Some(CardZone::Dismiss) {
-                    PALETTE.surface_hover
+                    colors.control_hover
                 } else {
-                    CONTROL_BACKGROUND
+                    colors.control_background
                 },
             )
             .scaled(factor),
@@ -514,7 +552,7 @@ impl Card {
                 self.layout.bounds.y + HEADER_BASELINE,
             ),
             HEADER_SIZE,
-            HEADER_TEXT,
+            colors.header_text,
             name_slot,
             TextAlignment::Start,
             factor,
@@ -534,7 +572,7 @@ impl Card {
                     self.layout.bounds.y + HEADER_BASELINE,
                 ),
                 HEADER_SIZE,
-                HEADER_TEXT,
+                colors.header_text,
                 SEPARATOR_WIDTH,
                 TextAlignment::Start,
                 factor,
@@ -544,7 +582,7 @@ impl Card {
             record.age,
             (age_x, self.layout.bounds.y + HEADER_BASELINE),
             HEADER_SIZE,
-            accent_color(record.urgency),
+            accent_color(record.urgency, colors),
             (self.layout.bounds.x + TEXT_INSET + header_width - age_x).max(0.0),
             TextAlignment::Start,
             factor,
@@ -556,7 +594,7 @@ impl Card {
                 self.layout.bounds.y + SUMMARY_BASELINE,
             ),
             SUMMARY_SIZE,
-            SUMMARY_TEXT,
+            colors.summary_text,
             body_width(),
             TextAlignment::Start,
             factor,
@@ -569,7 +607,7 @@ impl Card {
                 self.layout.bounds.y + BODY_TOP + BODY_FIRST_BASELINE,
             ),
             BODY_SIZE,
-            TEXT_MUTED,
+            colors.text_muted,
             body_width(),
             TextAlignment::Start,
             factor,
@@ -579,7 +617,7 @@ impl Card {
             DISMISS_LABEL,
             (self.dismiss.x, self.dismiss.y + DISMISS_BASELINE),
             LABEL_SIZE,
-            TEXT_MUTED,
+            colors.text_muted,
             self.dismiss.width,
             TextAlignment::Center,
             factor,
@@ -592,9 +630,9 @@ impl Card {
                     action.bounds,
                     CornerRadii::all(action.bounds.height * 0.5),
                     if hover == Some(CardZone::Action(action.index)) {
-                        PALETTE.surface_hover
+                        colors.control_hover
                     } else {
-                        ACTION_BACKGROUND
+                        colors.action_background
                     },
                 )
                 .scaled(factor),
@@ -603,7 +641,7 @@ impl Card {
                 record.actions[action.index].label.as_str(),
                 (action.bounds.x, action.bounds.y + ACTION_LABEL_BASELINE),
                 LABEL_SIZE,
-                TEXT_PRIMARY,
+                colors.text_primary,
                 action.bounds.width,
                 TextAlignment::Center,
                 factor,
@@ -629,11 +667,11 @@ const fn content_width() -> f32 {
     CARD_WIDTH - TEXT_INSET - RIGHT_INSET
 }
 
-pub(crate) const fn accent_color(urgency: Urgency) -> Color {
+pub(crate) const fn accent_color(urgency: Urgency, colors: CardColors) -> Color {
     match urgency {
-        Urgency::Low => ACCENT_LOW,
-        Urgency::Normal => ACCENT_NORMAL,
-        Urgency::Critical => ACCENT_CRITICAL,
+        Urgency::Low => colors.accent_low,
+        Urgency::Normal => colors.accent_normal,
+        Urgency::Critical => colors.accent_critical,
     }
 }
 
@@ -738,6 +776,10 @@ fn weighted_lines_label(
 
 #[cfg(test)]
 mod tests {
+    use crate::theme::Theme;
+
+    /// The default palette, resolved once for every test that asserts against a colour.
+    const COLORS: CardColors = CardColors::resolve(&Theme::DEFAULT.palette);
     use super::*;
     use crate::shared::ui::TextOverflow;
 
@@ -795,7 +837,7 @@ mod tests {
         let mut shapes = Vec::new();
         let mut text = Vec::new();
 
-        card.compose(&subject, None, 1.0, &mut shapes, &mut text);
+        card.compose(&subject, None, 1.0, COLORS, &mut shapes, &mut text);
 
         let lines = |content: &str| {
             text.iter()
@@ -895,7 +937,7 @@ mod tests {
             subject.app_name_width = width;
             let card = Card::new(16.0, 92.0, &subject);
             let mut text = Vec::new();
-            card.compose(&subject, None, 1.0, &mut Vec::new(), &mut text);
+            card.compose(&subject, None, 1.0, COLORS, &mut Vec::new(), &mut text);
             let at = |content: &str| {
                 text.iter()
                     .find(|item| item.content == content)
@@ -956,7 +998,7 @@ mod tests {
         let subject = record(&[], &[]);
         let card = Card::new(16.0, 92.0, &subject);
         let mut text = Vec::new();
-        card.compose(&subject, None, 1.0, &mut Vec::new(), &mut text);
+        card.compose(&subject, None, 1.0, COLORS, &mut Vec::new(), &mut text);
         let row_centre = card.layout.bounds.y + HEADER_TOP + HEADER_HEIGHT * 0.5;
 
         // The close control fills the row, so the row is exactly as tall as it is.
@@ -1008,7 +1050,7 @@ mod tests {
         let subject = record(&actions, &[]);
         let card = Card::new(16.0, 92.0, &subject);
         let mut text = Vec::new();
-        card.compose(&subject, None, 1.0, &mut Vec::new(), &mut text);
+        card.compose(&subject, None, 1.0, COLORS, &mut Vec::new(), &mut text);
         let right = |content: &str| {
             text.iter()
                 .find(|item| item.content == content)
@@ -1038,7 +1080,7 @@ mod tests {
         subject.body_lines = 9;
         let card = Card::new(16.0, 92.0, &subject);
         let mut text = Vec::new();
-        card.compose(&subject, None, 1.0, &mut Vec::new(), &mut text);
+        card.compose(&subject, None, 1.0, COLORS, &mut Vec::new(), &mut text);
 
         for item in &text {
             let constraint = item.constraint.expect("every run is constrained");
@@ -1212,19 +1254,19 @@ mod tests {
         subject.urgency = Urgency::Normal;
         let normal = Card::new(16.0, 92.0, &subject);
 
-        assert_eq!(critical.accent.fill, ACCENT_CRITICAL);
-        assert_eq!(normal.accent.fill, ACCENT_NORMAL);
+        assert_eq!(critical.accent.fill, COLORS.accent_critical);
+        assert_eq!(normal.accent.fill, COLORS.accent_normal);
         // The outline says the same thing for every notification. One that also changed would
         // repeat the urgency a third time while reading like a state of its own.
         let outline = Some(Border {
             width: BORDER_WIDTH,
-            color: CARD_BORDER,
+            color: COLORS.card_border,
         });
         assert_eq!(critical.surface.border, outline);
         assert_eq!(normal.surface.border, outline);
         // And the card's own fill never carries it either.
-        assert_eq!(critical.surface.fill, CARD_BACKGROUND);
-        assert_eq!(normal.surface.fill, CARD_BACKGROUND);
+        assert_eq!(critical.surface.fill, COLORS.card_background);
+        assert_eq!(normal.surface.fill, COLORS.card_background);
         assert_eq!(critical.accent.border, None);
     }
 
@@ -1288,7 +1330,7 @@ mod tests {
         let mut shapes = Vec::new();
         let mut text = Vec::new();
 
-        card.compose(&subject, None, 1.0, &mut shapes, &mut text);
+        card.compose(&subject, None, 1.0, COLORS, &mut shapes, &mut text);
 
         // Surface, accent and dismiss, plus one button.
         assert_eq!(shapes.len(), 4);
@@ -1312,10 +1354,10 @@ mod tests {
                 .map(|item| (item.style.color, item.style.weight))
                 .expect("the run was composed")
         };
-        assert_eq!(styled("2m").0, accent_color(subject.urgency));
+        assert_eq!(styled("2m").0, accent_color(subject.urgency, COLORS));
         assert_eq!(styled("summary").1, FontWeight::Semibold);
         assert_eq!(styled("body").1, FontWeight::Medium);
-        assert_eq!(styled("Example App").0, HEADER_TEXT);
+        assert_eq!(styled("Example App").0, COLORS.header_text);
     }
 
     #[test]
@@ -1325,8 +1367,8 @@ mod tests {
         let mut plain = (Vec::new(), Vec::new());
         let mut scaled = (Vec::new(), Vec::new());
 
-        card.compose(&subject, None, 1.0, &mut plain.0, &mut plain.1);
-        card.compose(&subject, None, 2.0, &mut scaled.0, &mut scaled.1);
+        card.compose(&subject, None, 1.0, COLORS, &mut plain.0, &mut plain.1);
+        card.compose(&subject, None, 2.0, COLORS, &mut scaled.0, &mut scaled.1);
 
         assert_eq!(scaled.0[0].bounds.width, plain.0[0].bounds.width * 2.0);
         assert_eq!(scaled.1[0].baseline.1, plain.1[0].baseline.1 * 2.0);
@@ -1502,11 +1544,12 @@ mod tests {
         let mut hovered_action = Vec::new();
         let mut hovered_card = Vec::new();
 
-        card.compose(&subject, None, 1.0, &mut unhovered, &mut Vec::new());
+        card.compose(&subject, None, 1.0, COLORS, &mut unhovered, &mut Vec::new());
         card.compose(
             &subject,
             Some(CardZone::Dismiss),
             1.0,
+            COLORS,
             &mut hovered_dismiss,
             &mut Vec::new(),
         );
@@ -1514,6 +1557,7 @@ mod tests {
             &subject,
             Some(CardZone::Action(card.actions()[0].index)),
             1.0,
+            COLORS,
             &mut hovered_action,
             &mut Vec::new(),
         );
@@ -1521,6 +1565,7 @@ mod tests {
             &subject,
             Some(CardZone::WholeCard),
             1.0,
+            COLORS,
             &mut hovered_card,
             &mut Vec::new(),
         );
@@ -1532,18 +1577,18 @@ mod tests {
         assert_eq!(hovered_card.len(), 4);
 
         // A button's own hover swaps exactly its own fill, nothing else.
-        assert_eq!(unhovered[2].fill, CONTROL_BACKGROUND);
-        assert_eq!(hovered_dismiss[2].fill, PALETTE.surface_hover);
+        assert_eq!(unhovered[2].fill, COLORS.control_background);
+        assert_eq!(hovered_dismiss[2].fill, COLORS.control_hover);
         assert_eq!(hovered_dismiss[0].fill, unhovered[0].fill);
 
-        assert_eq!(unhovered[3].fill, ACTION_BACKGROUND);
-        assert_eq!(hovered_action[3].fill, PALETTE.surface_hover);
+        assert_eq!(unhovered[3].fill, COLORS.action_background);
+        assert_eq!(hovered_action[3].fill, COLORS.control_hover);
         assert_eq!(hovered_action[0].fill, unhovered[0].fill);
 
         // The whole-card zone is the one exception: the reference design never recolors the
         // card's own body on hover, only its buttons read as interactive.
-        assert_eq!(unhovered[0].fill, CARD_BACKGROUND);
-        assert_eq!(hovered_card[0].fill, CARD_BACKGROUND);
+        assert_eq!(unhovered[0].fill, COLORS.card_background);
+        assert_eq!(hovered_card[0].fill, COLORS.card_background);
         assert_eq!(hovered_card[2].fill, unhovered[2].fill);
     }
 }

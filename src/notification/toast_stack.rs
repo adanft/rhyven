@@ -5,7 +5,9 @@
 //! presentation rather than deleting a record. Everything a card draws is decided in
 //! [`super::card`], not here.
 
-use super::card::{CARD_GAP, CARD_WIDTH, Card, CardIntent, CardRecord, CardZone, MAX_CARD_HEIGHT};
+use super::card::{
+    CARD_GAP, CARD_WIDTH, Card, CardColors, CardIntent, CardRecord, CardZone, MAX_CARD_HEIGHT,
+};
 use crate::shared::ui::{Rect, RoundedRect, Text};
 
 const OUTER_PADDING: f32 = 16.0;
@@ -55,13 +57,21 @@ impl ToastStack {
         records: &[CardRecord<'a>],
         hover: Option<(usize, CardZone)>,
         factor: f32,
+        colors: CardColors,
     ) -> ToastScene<'a> {
         let cards = self.cards(records);
         let mut shapes = Vec::with_capacity(cards.len() * 4);
         let mut text = Vec::with_capacity(cards.len() * 4);
         for (index, card) in cards.iter().enumerate() {
             let zone = hover.and_then(|(hovered, zone)| (hovered == index).then_some(zone));
-            card.compose(&records[index], zone, factor, &mut shapes, &mut text);
+            card.compose(
+                &records[index],
+                zone,
+                factor,
+                colors,
+                &mut shapes,
+                &mut text,
+            );
         }
         ToastScene { shapes, text }
     }
@@ -122,6 +132,10 @@ impl ToastStack {
 
 #[cfg(test)]
 mod tests {
+    use crate::theme::Theme;
+
+    /// The default palette, resolved once for every test that asserts against a colour.
+    const COLORS: CardColors = CardColors::resolve(&Theme::DEFAULT.palette);
     use super::*;
     use crate::notification::card::BODY_LINES;
     use crate::notification::markup::BodyLink;
@@ -335,8 +349,8 @@ mod tests {
         // Hovering card 0's dismiss must not tint card 1's, and vice versa: each scene call only
         // ever carries one (index, zone) pair, so this is really checking the routing, not the
         // per-card fill logic already covered in card.rs's own tests.
-        let hovered = ToastStack::new().scene(&records, Some((0, CardZone::Dismiss)), 1.0);
-        let unhovered = ToastStack::new().scene(&records, None, 1.0);
+        let hovered = ToastStack::new().scene(&records, Some((0, CardZone::Dismiss)), 1.0, COLORS);
+        let unhovered = ToastStack::new().scene(&records, None, 1.0, COLORS);
 
         assert_ne!(hovered.shapes, unhovered.shapes);
         // Card 1's shapes (surface, accent, dismiss) sit right after card 0's in the flat list.
@@ -352,7 +366,7 @@ mod tests {
         let entries = entries(2);
         let records = records(&entries);
 
-        let scene = ToastStack::new().scene(&records, None, 1.0);
+        let scene = ToastStack::new().scene(&records, None, 1.0, COLORS);
 
         assert_eq!(scene.shapes.len(), 2 * 3);
         let contents: Vec<_> = scene.text.iter().map(|item| item.content).collect();

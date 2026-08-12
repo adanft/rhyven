@@ -4,17 +4,60 @@
 //! the controls that belong to the center itself rather than to any one notification.
 
 use super::card::{
-    ACTION_BACKGROUND, CARD_GAP, CARD_WIDTH, Card, CardIntent, CardRecord, CardZone, LABEL_SIZE,
-    TEXT_MUTED, TEXT_PRIMARY, label,
+    CARD_GAP, CARD_WIDTH, Card, CardColors, CardIntent, CardRecord, CardZone, LABEL_SIZE, label,
 };
 use super::model::NotificationId;
 use crate::shared::ui::{
     Border, Color, CornerRadii, Rect, RoundedRect, Text, TextAlignment, ToggleSwitch,
 };
-use crate::theme::{Palette, Theme};
+use crate::theme::Palette;
 
-/// Every color below names a role; the shades themselves live in [`crate::theme`].
-const PALETTE: Palette = Theme::DEFAULT.palette;
+/// Every colour the centre's own chrome draws — its panel, header, and do-not-disturb switch.
+///
+/// The cards inside it carry their own [`CardColors`], because a card looks the same wherever it
+/// is hosted and the panel around it is the centre's alone.
+#[derive(Debug, Clone, Copy)]
+pub(crate) struct CenterColors {
+    pub panel_background: Color,
+    pub panel_border: Color,
+    pub toggle_on_track: Color,
+    pub toggle_off_track: Color,
+    pub toggle_on_thumb: Color,
+    pub toggle_off_thumb: Color,
+}
+
+/// Both colour sets the centre needs: its own chrome, and the cards it hosts.
+///
+/// Bundled because a caller always has both and passing them separately made this an
+/// eight-argument call. They stay distinct types because a card looks the same wherever it is
+/// hosted, while the panel around it is the centre's alone.
+#[derive(Debug, Clone, Copy)]
+pub(crate) struct CenterPalette {
+    pub chrome: CenterColors,
+    pub cards: CardColors,
+}
+
+impl CenterPalette {
+    pub(crate) const fn resolve(palette: &Palette) -> Self {
+        Self {
+            chrome: CenterColors::resolve(palette),
+            cards: CardColors::resolve(palette),
+        }
+    }
+}
+
+impl CenterColors {
+    pub(crate) const fn resolve(palette: &Palette) -> Self {
+        Self {
+            panel_background: palette.background,
+            panel_border: palette.border,
+            toggle_on_track: palette.info,
+            toggle_off_track: palette.surface,
+            toggle_on_thumb: palette.background,
+            toggle_off_thumb: palette.text_muted,
+        }
+    }
+}
 
 pub(crate) const PANEL_WIDTH: u32 = 420;
 pub(crate) const PANEL_HEIGHT: u32 = 640;
@@ -29,13 +72,6 @@ const DND_ROW_HEIGHT: f32 = 24.0;
 const TOGGLE_WIDTH: f32 = 36.0;
 const TOGGLE_HEIGHT: f32 = 20.0;
 const PANEL_BORDER_WIDTH: f32 = 1.0;
-
-const PANEL_BACKGROUND: Color = PALETTE.background;
-const PANEL_BORDER: Color = PALETTE.border;
-const TOGGLE_ON_TRACK: Color = PALETTE.info;
-const TOGGLE_OFF_TRACK: Color = PALETTE.surface;
-const TOGGLE_ON_THUMB: Color = PALETTE.background;
-const TOGGLE_OFF_THUMB: Color = PALETTE.text_muted;
 
 const TITLE_SIZE: f32 = 17.0;
 const TITLE_BASELINE: f32 = 20.0;
@@ -100,15 +136,15 @@ impl CenterLayout {
         Self
     }
 
-    pub(crate) fn panel(self) -> RoundedRect {
+    pub(crate) fn panel(self, chrome: CenterColors) -> RoundedRect {
         let mut panel = RoundedRect::new(
             Rect::new(0.0, 0.0, PANEL_WIDTH as f32, PANEL_HEIGHT as f32),
             CornerRadii::all(PANEL_RADIUS),
-            PANEL_BACKGROUND,
+            chrome.panel_background,
         );
         panel.border = Some(Border {
             width: PANEL_BORDER_WIDTH,
-            color: PANEL_BORDER,
+            color: chrome.panel_border,
         });
         panel
     }
@@ -122,16 +158,22 @@ impl CenterLayout {
         )
     }
 
-    pub(crate) fn clear_button(self) -> RoundedRect {
+    /// Where the clear control sits, with no opinion about how it is painted. Hit testing wants
+    /// geometry and nothing else, so asking it for a palette would be asking the wrong question.
+    pub(crate) fn clear_bounds(self) -> Rect {
+        Rect::new(
+            PANEL_WIDTH as f32 - OUTER_PADDING - CLEAR_WIDTH,
+            OUTER_PADDING,
+            CLEAR_WIDTH,
+            HEADER_HEIGHT,
+        )
+    }
+
+    pub(crate) fn clear_button(self, colors: CardColors) -> RoundedRect {
         RoundedRect::new(
-            Rect::new(
-                PANEL_WIDTH as f32 - OUTER_PADDING - CLEAR_WIDTH,
-                OUTER_PADDING,
-                CLEAR_WIDTH,
-                HEADER_HEIGHT,
-            ),
+            self.clear_bounds(),
             CornerRadii::all(CLEAR_RADIUS),
-            ACTION_BACKGROUND,
+            colors.action_background,
         )
     }
 
@@ -153,14 +195,14 @@ impl CenterLayout {
         )
     }
 
-    pub(crate) fn dnd_switch(self, enabled: bool) -> ToggleSwitch {
+    pub(crate) fn dnd_switch(self, enabled: bool, chrome: CenterColors) -> ToggleSwitch {
         ToggleSwitch::new(
             self.dnd_bounds(),
             enabled,
-            TOGGLE_ON_TRACK,
-            TOGGLE_OFF_TRACK,
-            TOGGLE_ON_THUMB,
-            TOGGLE_OFF_THUMB,
+            chrome.toggle_on_track,
+            chrome.toggle_off_track,
+            chrome.toggle_on_thumb,
+            chrome.toggle_off_thumb,
         )
     }
 
@@ -266,14 +308,19 @@ impl CenterLayout {
         scroll_rows: usize,
         hover: Option<CenterZone>,
         factor: f32,
+        palette: CenterPalette,
     ) -> CenterScene<'a> {
+        let CenterPalette {
+            chrome,
+            cards: colors,
+        } = palette;
         let rows = self.rows(records, scroll_rows);
-        let switch = self.dnd_switch(dnd_enabled);
+        let switch = self.dnd_switch(dnd_enabled, chrome);
         let mut shapes = Vec::with_capacity(5 + rows.len() * 4);
-        shapes.push(self.panel().scaled(factor));
-        let mut clear = self.clear_button();
+        shapes.push(self.panel(chrome).scaled(factor));
+        let mut clear = self.clear_button(colors);
         if hover == Some(CenterZone::ClearButton) {
-            clear.fill = PALETTE.surface_hover;
+            clear.fill = colors.control_hover;
         }
         shapes.push(clear.scaled(factor));
         if hover == Some(CenterZone::Dnd) {
@@ -281,7 +328,7 @@ impl CenterLayout {
                 RoundedRect::new(
                     self.dnd_bounds(),
                     CornerRadii::all(TOGGLE_HEIGHT * 0.5),
-                    PALETTE.surface_hover,
+                    colors.control_hover,
                 )
                 .scaled(factor),
             );
@@ -290,7 +337,7 @@ impl CenterLayout {
         shapes.push(switch.thumb.scaled(factor));
 
         let title = self.title();
-        let clear = self.clear_button().bounds;
+        let clear = self.clear_bounds();
         let dnd = self.dnd_label();
         let viewport = self.viewport();
         let mut text = Vec::with_capacity(4 + rows.len() * 4);
@@ -298,7 +345,7 @@ impl CenterLayout {
             TITLE_LABEL,
             (title.x, title.y + TITLE_BASELINE),
             TITLE_SIZE,
-            TEXT_PRIMARY,
+            colors.text_primary,
             title.width,
             TextAlignment::Start,
             factor,
@@ -307,7 +354,7 @@ impl CenterLayout {
             CLEAR_LABEL,
             (clear.x, clear.y + LABEL_BASELINE),
             LABEL_SIZE,
-            TEXT_PRIMARY,
+            colors.text_primary,
             clear.width,
             TextAlignment::Center,
             factor,
@@ -316,7 +363,7 @@ impl CenterLayout {
             DND_LABEL,
             (dnd.x, dnd.y + LABEL_BASELINE),
             LABEL_SIZE,
-            TEXT_MUTED,
+            colors.text_muted,
             dnd.width,
             TextAlignment::Start,
             factor,
@@ -326,7 +373,7 @@ impl CenterLayout {
                 EMPTY_LABEL,
                 (viewport.x, viewport.y + EMPTY_BASELINE),
                 LABEL_SIZE,
-                TEXT_MUTED,
+                colors.text_muted,
                 viewport.width,
                 TextAlignment::Center,
                 factor,
@@ -337,8 +384,14 @@ impl CenterLayout {
                 CenterZone::Card(index, zone) if index == row.index => Some(zone),
                 _ => None,
             });
-            row.card
-                .compose(&records[row.index], zone, factor, &mut shapes, &mut text);
+            row.card.compose(
+                &records[row.index],
+                zone,
+                factor,
+                colors,
+                &mut shapes,
+                &mut text,
+            );
         }
         CenterScene { shapes, text }
     }
@@ -351,7 +404,7 @@ impl CenterLayout {
         records: &[CardRecord<'_>],
         scroll_rows: usize,
     ) -> Option<CenterIntent> {
-        if self.clear_button().bounds.contains(x, y) {
+        if self.clear_bounds().contains(x, y) {
             return Some(CenterIntent::ClearHistory);
         }
         if self.dnd_bounds().contains(x, y) {
@@ -383,7 +436,7 @@ impl CenterLayout {
         records: &[CardRecord<'_>],
         scroll_rows: usize,
     ) -> Option<CenterZone> {
-        if self.clear_button().bounds.contains(x, y) {
+        if self.clear_bounds().contains(x, y) {
             return Some(CenterZone::ClearButton);
         }
         if self.dnd_bounds().contains(x, y) {
@@ -401,6 +454,12 @@ impl CenterLayout {
 
 #[cfg(test)]
 mod tests {
+    use crate::theme::Theme;
+
+    /// The default palette, resolved once for every test that asserts against a colour.
+    const COLORS: CardColors = CardColors::resolve(&Theme::DEFAULT.palette);
+    const CHROME: CenterColors = CenterColors::resolve(&Theme::DEFAULT.palette);
+    const PALETTE: CenterPalette = CenterPalette::resolve(&Theme::DEFAULT.palette);
     use super::*;
     use crate::notification::card::BODY_LINES;
     use crate::notification::markup::BodyLink;
@@ -457,12 +516,12 @@ mod tests {
     fn panel_uses_the_decided_center_size_and_stacked_header() {
         let layout = CenterLayout::new();
 
-        assert_eq!(layout.panel().bounds, Rect::new(0.0, 0.0, 420.0, 640.0));
-        assert_eq!(layout.title(), Rect::new(16.0, 16.0, 304.0, 28.0));
         assert_eq!(
-            layout.clear_button().bounds,
-            Rect::new(332.0, 16.0, 72.0, 28.0)
+            layout.panel(CHROME).bounds,
+            Rect::new(0.0, 0.0, 420.0, 640.0)
         );
+        assert_eq!(layout.title(), Rect::new(16.0, 16.0, 304.0, 28.0));
+        assert_eq!(layout.clear_bounds(), Rect::new(332.0, 16.0, 72.0, 28.0));
         assert_eq!(layout.dnd_label(), Rect::new(16.0, 56.0, 340.0, 24.0));
         assert_eq!(layout.dnd_bounds(), Rect::new(368.0, 58.0, 36.0, 20.0));
         // The viewport is exactly one card wide, so the shared card needs no center-specific size.
@@ -538,7 +597,7 @@ mod tests {
         let layout = CenterLayout::new();
         let entries = entries(3);
         let records = records(&entries);
-        let clear = layout.clear_button().bounds;
+        let clear = layout.clear_bounds();
         let toggle = layout.dnd_bounds();
 
         assert_eq!(
@@ -615,7 +674,7 @@ mod tests {
             label: "Open".into(),
         }];
         let records = records(&entries);
-        let clear = layout.clear_button().bounds;
+        let clear = layout.clear_bounds();
         let toggle = layout.dnd_bounds();
         let rows = layout.rows(&records, 0);
         let second = &rows[1];
@@ -647,14 +706,15 @@ mod tests {
     fn hovering_the_clear_button_or_dnd_swaps_or_adds_exactly_one_shape() {
         let layout = CenterLayout::new();
 
-        let unhovered = layout.scene(&[], false, 0, None, 1.0);
-        let clear_hovered = layout.scene(&[], false, 0, Some(CenterZone::ClearButton), 1.0);
-        let dnd_hovered = layout.scene(&[], false, 0, Some(CenterZone::Dnd), 1.0);
+        let unhovered = layout.scene(&[], false, 0, None, 1.0, PALETTE);
+        let clear_hovered =
+            layout.scene(&[], false, 0, Some(CenterZone::ClearButton), 1.0, PALETTE);
+        let dnd_hovered = layout.scene(&[], false, 0, Some(CenterZone::Dnd), 1.0, PALETTE);
 
         // Panel, clear, track, thumb: hovering the clear button swaps its fill in place.
         assert_eq!(clear_hovered.shapes.len(), unhovered.shapes.len());
-        assert_eq!(clear_hovered.shapes[1].fill, PALETTE.surface_hover);
-        assert_ne!(unhovered.shapes[1].fill, PALETTE.surface_hover);
+        assert_eq!(clear_hovered.shapes[1].fill, COLORS.control_hover);
+        assert_ne!(unhovered.shapes[1].fill, COLORS.control_hover);
         // Everything but the clear button is untouched by hovering it.
         assert_eq!(clear_hovered.shapes[0], unhovered.shapes[0]);
         assert_eq!(clear_hovered.shapes[2..], unhovered.shapes[2..]);
@@ -665,7 +725,7 @@ mod tests {
 
     #[test]
     fn an_empty_center_draws_its_header_and_an_empty_state_instead_of_cards() {
-        let scene = CenterLayout::new().scene(&[], false, 0, None, 1.0);
+        let scene = CenterLayout::new().scene(&[], false, 0, None, 1.0, PALETTE);
 
         assert_eq!(
             contents(&scene),
@@ -679,7 +739,7 @@ mod tests {
         let entries = entries(2);
         let records = records(&entries);
 
-        let scene = CenterLayout::new().scene(&records, false, 0, None, 1.0);
+        let scene = CenterLayout::new().scene(&records, false, 0, None, 1.0, PALETTE);
 
         // Panel, clear, and the two switch parts, plus three shapes per card.
         assert_eq!(scene.shapes.len(), 4 + 2 * 3);
@@ -694,7 +754,7 @@ mod tests {
         let entries = entries(40);
         let records = records(&entries);
 
-        let scene = layout.scene(&records, false, 10, None, 1.0);
+        let scene = layout.scene(&records, false, 10, None, 1.0, PALETTE);
 
         assert_eq!(
             scene.shapes.len(),
@@ -708,9 +768,9 @@ mod tests {
     fn the_dnd_switch_reflects_state_and_the_scene_follows_the_scale_factor() {
         let layout = CenterLayout::new();
 
-        let off = layout.scene(&[], false, 0, None, 1.0);
-        let on = layout.scene(&[], true, 0, None, 1.0);
-        let scaled = layout.scene(&[], false, 0, None, 2.0);
+        let off = layout.scene(&[], false, 0, None, 1.0, PALETTE);
+        let on = layout.scene(&[], true, 0, None, 1.0, PALETTE);
+        let scaled = layout.scene(&[], false, 0, None, 2.0, PALETTE);
 
         assert_ne!(off.shapes[2].fill, on.shapes[2].fill);
         assert_ne!(off.shapes[3].bounds.x, on.shapes[3].bounds.x);

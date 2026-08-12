@@ -4,11 +4,11 @@ use crate::bar::layout::{BarColors, BarContent, BarIntent, BarLayout, BarModules
 use crate::bar::model::{IndicatorState, ModuleContent, ModuleId};
 use crate::bar::modules as bar_modules;
 use crate::notification::card::{
-    BODY_LINES, BODY_SIZE, CARD_WIDTH, CardIntent, CardRecord, CardZone, HEADER_SIZE, HEADER_TEXT,
-    TEXT_MUTED, UNDERLINE_HEIGHT, UNDERLINE_OFFSET, body_width,
+    BODY_LINES, BODY_SIZE, CARD_WIDTH, CardColors, CardIntent, CardRecord, CardZone, HEADER_SIZE,
+    UNDERLINE_HEIGHT, UNDERLINE_OFFSET, body_width,
 };
 use crate::notification::center::{
-    CenterIntent, CenterLayout, CenterZone, PANEL_HEIGHT as CENTER_HEIGHT,
+    CenterIntent, CenterLayout, CenterPalette, CenterZone, PANEL_HEIGHT as CENTER_HEIGHT,
     PANEL_WIDTH as CENTER_WIDTH,
 };
 use crate::notification::dbus::{DbusRequest, NotificationDbus};
@@ -46,8 +46,8 @@ use crate::runtime::icon_cache::IconCache;
 use crate::runtime::layer_surface::{FramePrep, LayerSurface, prepare_frame};
 use crate::runtime::surface_scale::SurfaceScale;
 use crate::shared::ui::{
-    CornerRadii, FontStack, IconGlyph, Rect, RoundedRect, Text, TextAlignment, TextConstraint,
-    TextCursorMap, TextOverflow, TextStyle,
+    Color, CornerRadii, FontStack, IconGlyph, Rect, RoundedRect, Text, TextAlignment,
+    TextConstraint, TextCursorMap, TextOverflow, TextStyle,
 };
 use crate::theme::{Theme, ThemeId};
 use std::ffi::{CStr, c_char, c_void};
@@ -2232,7 +2232,12 @@ impl NotificationRuntime {
         let records = toast_records(&self.state, ages, widths, lines);
         let records = records.as_slice();
         let stack = ToastStack::new();
-        let composed = stack.scene(records, hover, factor);
+        let composed = stack.scene(
+            records,
+            hover,
+            factor,
+            CardColors::resolve(&self.theme.palette),
+        );
         let mut shapes = composed.shapes;
         // Underlines are the only part of a card that needs measurement, so both hosts add
         // them after composing rather than inside the pure layout.
@@ -2252,6 +2257,7 @@ impl NotificationRuntime {
                 records[card_index].links,
                 card.layout.body_row,
                 factor,
+                CardColors::resolve(&self.theme.palette),
             ));
         }
         let slots: Vec<_> = stack
@@ -2261,7 +2267,13 @@ impl NotificationRuntime {
             .map(|(card, record)| (card.icon, record))
             .collect();
         let keys = card_icons(&mut self.icon_cache, self.icons.as_ref(), &slots, factor);
-        let icons = render_icons(&slots, &keys, &self.icon_cache, factor);
+        let icons = render_icons(
+            &slots,
+            &keys,
+            &self.icon_cache,
+            factor,
+            CardColors::resolve(&self.theme.palette),
+        );
         let scene = RenderScene {
             shapes: &shapes,
             text: &composed.text,
@@ -2327,6 +2339,7 @@ impl NotificationRuntime {
             self.center_scroll,
             self.center_hover,
             self.center.scale.factor(),
+            CenterPalette::resolve(&self.theme.palette),
         );
         let mut shapes = composed.shapes;
         // Underlines are the only part of the center that needs measurement, so they are added
@@ -2349,6 +2362,7 @@ impl NotificationRuntime {
                 record.links,
                 row.card.layout.body_row,
                 factor,
+                CardColors::resolve(&self.theme.palette),
             ));
         }
         let slots: Vec<_> = layout
@@ -2357,7 +2371,13 @@ impl NotificationRuntime {
             .map(|row| (row.card.icon, records[row.index]))
             .collect();
         let keys = card_icons(&mut self.icon_cache, self.icons.as_ref(), &slots, factor);
-        let icons = render_icons(&slots, &keys, &self.icon_cache, factor);
+        let icons = render_icons(
+            &slots,
+            &keys,
+            &self.icon_cache,
+            factor,
+            CardColors::resolve(&self.theme.palette),
+        );
         let scene = RenderScene {
             shapes: &shapes,
             text: &composed.text,
@@ -2669,7 +2689,9 @@ fn measured_body_text(body: &str) -> Text<'_> {
     Text {
         content: body,
         baseline: (0.0, 0.0),
-        style: TextStyle::new(FontStack::UI, BODY_SIZE, TEXT_MUTED),
+        // Measurement only: wrapping depends on the font and its size, never on the ink, so
+        // this asks for no palette rather than borrowing a colour it would not use.
+        style: TextStyle::new(FontStack::UI, BODY_SIZE, Color::TRANSPARENT),
         constraint: Some(TextConstraint {
             maximum_width: body_width(),
             maximum_lines: BODY_LINES,
@@ -2684,7 +2706,8 @@ fn app_name_text(app_name: &str) -> Text<'_> {
     Text {
         content: app_name,
         baseline: (0.0, 0.0),
-        style: TextStyle::new(FontStack::UI, HEADER_SIZE, HEADER_TEXT),
+        // Measurement only, as above.
+        style: TextStyle::new(FontStack::UI, HEADER_SIZE, Color::TRANSPARENT),
         constraint: Some(TextConstraint {
             maximum_width: CARD_WIDTH,
             maximum_lines: 1,
@@ -2815,7 +2838,9 @@ fn body_text(body: &str) -> Text<'_> {
     Text {
         content: body,
         baseline: (0.0, 0.0),
-        style: TextStyle::new(FontStack::UI, BODY_SIZE, TEXT_MUTED),
+        // Measurement only: wrapping depends on the font and its size, never on the ink, so
+        // this asks for no palette rather than borrowing a colour it would not use.
+        style: TextStyle::new(FontStack::UI, BODY_SIZE, Color::TRANSPARENT),
         constraint: Some(TextConstraint {
             maximum_width: body_width(),
             maximum_lines: 1,
@@ -2832,6 +2857,7 @@ fn underlines(
     links: &[BodyLink],
     body: Rect,
     factor: f32,
+    colors: CardColors,
 ) -> Vec<RoundedRect> {
     links
         .iter()
@@ -2847,7 +2873,7 @@ fn underlines(
                         UNDERLINE_HEIGHT,
                     ),
                     CornerRadii::all(0.0),
-                    TEXT_MUTED,
+                    colors.text_muted,
                 )
                 .scaled(factor)
             })
@@ -2934,6 +2960,7 @@ fn render_icons<'a>(
     keys: &'a [Option<IconBitmapKey>],
     cache: &'a IconCache,
     factor: f32,
+    colors: CardColors,
 ) -> Vec<RenderIcon<'a>> {
     slots
         .iter()
@@ -2945,7 +2972,11 @@ fn render_icons<'a>(
             fallback: IconGlyph {
                 content: ICON_FALLBACK,
                 visual_bounds: scaled_rect(*bounds, factor),
-                style: TextStyle::new(FontStack::SYMBOLS, bounds.height * factor, TEXT_MUTED),
+                style: TextStyle::new(
+                    FontStack::SYMBOLS,
+                    bounds.height * factor,
+                    colors.text_muted,
+                ),
             },
         })
         .collect()
@@ -3872,7 +3903,7 @@ mod tests {
     fn pressing_clear_empties_history_without_closing_active_records() {
         let mut runtime = runtime_with_notification();
         receive(&mut runtime, "second");
-        let clear = CenterLayout::new().clear_button().bounds;
+        let clear = CenterLayout::new().clear_bounds();
         runtime.center_scroll = 0;
 
         runtime.press_center(clear.x + 1.0, clear.y + 1.0);
