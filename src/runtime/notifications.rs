@@ -1,6 +1,6 @@
 //! Resident notification runtime: one bounded GLib/Wayland/timerfd poll loop.
 
-use crate::bar::layout::{BarIntent, BarLayout, BarModules};
+use crate::bar::layout::{BarColors, BarContent, BarIntent, BarLayout, BarModules};
 use crate::bar::model::{IndicatorState, ModuleContent, ModuleId};
 use crate::bar::modules as bar_modules;
 use crate::notification::card::{
@@ -34,6 +34,7 @@ use crate::platform::notification_store::{Snapshot, StoreRoot};
 use crate::platform::system_bus::SystemBus;
 use crate::platform::system_services::{self, SystemServices};
 use crate::platform::system_stats::SystemStats;
+use crate::platform::theme_store;
 use crate::platform::timer::{POLLERR, POLLHUP, POLLIN, POLLNVAL, PollFd, TimerFd, poll};
 use crate::platform::wayland::*;
 use crate::platform::xkb::{KeyAction, KeyInput, Keyboard as XkbKeyboard};
@@ -48,6 +49,7 @@ use crate::shared::ui::{
     CornerRadii, FontStack, IconGlyph, Rect, RoundedRect, Text, TextAlignment, TextConstraint,
     TextCursorMap, TextOverflow, TextStyle,
 };
+use crate::theme::{Theme, ThemeId};
 use std::ffi::{CStr, c_char, c_void};
 use std::ptr;
 use std::time::{Duration, Instant};
@@ -306,6 +308,12 @@ struct NotificationRuntime {
     backlight: Option<Brightness>,
     /// Absent on a machine with no battery, for the same reason.
     battery: Option<Battery>,
+    /// The palette every bar draws with.
+    ///
+    /// Unlike an overlay, this process does not exit — so it re-reads the stored choice on the
+    /// tick it already wakes for, and a theme chosen from the command line appears within a
+    /// second rather than after a restart.
+    theme: Theme,
     /// The default route's interface and how much it is moving. Sampled on the same tick, since
     /// byte counters are cumulative and only their movement is a rate.
     traffic: NetworkTraffic,
@@ -435,6 +443,7 @@ impl NotificationRuntime {
             stats: SystemStats::default(),
             backlight: None,
             battery: None,
+            theme: theme_store::load().map_or(Theme::DEFAULT, ThemeId::theme),
             traffic: NetworkTraffic::default(),
             system_bus: None,
             services: SystemServices::default(),
@@ -907,7 +916,10 @@ impl NotificationRuntime {
         // Both samplers run unconditionally: each must fold in every interval to keep its delta
         // meaningful, whether or not anything else moved.
         let traffic_changed = self.traffic.sample(STATS_INTERVAL);
-        if self.stats.sample() || hardware_changed || traffic_changed {
+        let theme = theme_store::load().map_or(Theme::DEFAULT, ThemeId::theme);
+        let theme_changed = theme != self.theme;
+        self.theme = theme;
+        if self.stats.sample() || hardware_changed || traffic_changed || theme_changed {
             self.bars.mark_all_dirty();
             self.try_render();
         }
@@ -1990,7 +2002,17 @@ impl NotificationRuntime {
         let workspaces = self.bars.workspaces_for(&output_name);
         let hover = self.bars.hover_for(output_global);
         let mut labels = Vec::new();
-        let composed = layout.scene(&workspaces, &clock, modules, hover, factor, &mut labels);
+        let composed = layout.scene(
+            BarContent {
+                workspaces: &workspaces,
+                clock: &clock,
+                modules,
+            },
+            hover,
+            factor,
+            &mut labels,
+            BarColors::resolve(&self.theme.palette),
+        );
         let scene = RenderScene {
             shapes: &composed.shapes,
             text: &composed.text,

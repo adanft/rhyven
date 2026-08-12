@@ -4,11 +4,9 @@
 //! already-formatted time, and the indicator state, and it returns primitives and hit targets.
 
 use super::model::{ModuleContent, ModuleId, ModuleTint, Workspace, WorkspaceState};
-use crate::theme::{Palette, Theme};
+use crate::theme::Palette;
 
 /// Every color below names a role; the shades themselves live in [`crate::theme`].
-const PALETTE: Palette = Theme::DEFAULT.palette;
-
 use crate::shared::ui::{
     Color, CornerRadii, FontStack, Rect, RoundedRect, Text, TextAlignment, TextConstraint,
     TextOverflow, TextStyle,
@@ -56,29 +54,57 @@ const BASELINE: f32 = 21.0;
 /// are told apart only by this.
 const PILL_EMPTY_ALPHA: f32 = 0.55;
 
-const BACKGROUND: Color = PALETTE.background;
-const PILL_FOCUSED: Color = PALETTE.primary;
-const PILL_OCCUPIED: Color = PALETTE.info;
-/// An unoccupied workspace shares [`PILL_OCCUPIED`]'s hue, dimmed — not a color of its own, so it
-/// can never drift from what "occupied" already means everywhere else this role is used.
-const PILL_EMPTY: Color = PILL_OCCUPIED.multiplied_alpha(PILL_EMPTY_ALPHA);
-const PILL_URGENT: Color = PALETTE.danger;
-/// Hovering a pill always wins visually, its own state notwithstanding — see [`BarLayout::scene`].
-/// Deliberately its own color, not [`PALETTE::surface_hover`] like every other hoverable control
-/// in the bar: a pill's fill already carries the state colors above, so reusing that shared
-/// neutral hover tone would read as duller than the states it is overriding.
-const PILL_HOVER: Color = PALETTE.secondary;
-/// A module's own resting fill. Kept apart from [`PILL_OCCUPIED`] even though the two once shared
-/// a value by coincidence — a module's look is not a workspace state and must not drift just
-/// because a pill color changes.
-const MODULE_IDLE: Color = PALETTE.surface;
-const TEXT_PRIMARY: Color = PALETTE.text;
-const TEXT_ON_FOCUS: Color = PALETTE.on_accent;
-const TEXT_MUTED: Color = PALETTE.text_muted;
-const MODULE_ACCENT: Color = PALETTE.info;
-const MODULE_WARNING: Color = PALETTE.warning;
-const MODULE_DANGER: Color = PALETTE.danger;
-const MODULE_BADGE: Color = PALETTE.danger;
+/// Every colour a bar draws, resolved from one palette.
+///
+/// A struct rather than module constants because the palette is chosen at run time now. Each
+/// drawing site still reads a named field, exactly as it read a named constant before.
+#[derive(Debug, Clone, Copy)]
+pub(crate) struct BarColors {
+    background: Color,
+    pill_focused: Color,
+    pill_occupied: Color,
+    /// An unoccupied workspace shares the occupied hue, dimmed — not a colour of its own, so it
+    /// can never drift from what "occupied" already means everywhere else.
+    pill_empty: Color,
+    pill_urgent: Color,
+    /// Hovering a pill always wins visually, its own state notwithstanding. Deliberately its own
+    /// role, not the shared neutral hover tone: a pill's fill already carries strong state
+    /// colours, so the neutral would read as duller than the states it is overriding.
+    pill_hover: Color,
+    /// A module's resting fill. Kept apart from the occupied pill even though the two once shared
+    /// a value by coincidence — a module's look is not a workspace state.
+    module_idle: Color,
+    module_hover: Color,
+    text_primary: Color,
+    text_on_focus: Color,
+    text_muted: Color,
+    module_accent: Color,
+    module_warning: Color,
+    module_danger: Color,
+    module_badge: Color,
+}
+
+impl BarColors {
+    pub(crate) const fn resolve(palette: &Palette) -> Self {
+        Self {
+            background: palette.background,
+            pill_focused: palette.primary,
+            pill_occupied: palette.info,
+            pill_empty: palette.info.multiplied_alpha(PILL_EMPTY_ALPHA),
+            pill_urgent: palette.danger,
+            pill_hover: palette.secondary,
+            module_idle: palette.surface,
+            module_hover: palette.surface_hover,
+            text_primary: palette.text,
+            text_on_focus: palette.on_accent,
+            text_muted: palette.text_muted,
+            module_accent: palette.info,
+            module_warning: palette.warning,
+            module_danger: palette.danger,
+            module_badge: palette.danger,
+        }
+    }
+}
 
 /// Everything one bar draws for a frame, already scaled to physical pixels.
 #[derive(Debug, Default, PartialEq)]
@@ -108,6 +134,18 @@ pub(crate) enum BarZone {
     WorkspacePill(usize),
 }
 
+/// What one bar has to show this frame.
+///
+/// Grouped because the three are one subject — the bar's contents — while hover, scale, and
+/// palette are all statements about how to paint them. Passed flat they read as six unrelated
+/// arguments.
+#[derive(Debug, Clone, Copy)]
+pub(crate) struct BarContent<'a> {
+    pub workspaces: &'a [Workspace],
+    pub clock: &'a str,
+    pub modules: BarModules<'a>,
+}
+
 /// The two module clusters a bar draws, in each cluster's own reading order.
 ///
 /// Bundled rather than passed as two slices so a caller cannot silently swap them, and so the
@@ -131,11 +169,11 @@ impl BarLayout {
         Self { width }
     }
 
-    pub(crate) fn background(self) -> RoundedRect {
+    pub(crate) fn background(self, colors: BarColors) -> RoundedRect {
         RoundedRect::new(
             Rect::new(0.0, 0.0, self.width, BAR_HEIGHT as f32),
             CornerRadii::all(0.0),
-            BACKGROUND,
+            colors.background,
         )
     }
 
@@ -261,20 +299,24 @@ impl BarLayout {
     /// label is written here first and the scene's own text borrows from this buffer instead.
     pub(crate) fn scene<'a>(
         self,
-        workspaces: &'a [Workspace],
-        clock: &'a str,
-        modules: BarModules<'a>,
+        content: BarContent<'a>,
         hover: Option<BarZone>,
         factor: f32,
         labels: &'a mut Vec<String>,
+        colors: BarColors,
     ) -> BarScene<'a> {
+        let BarContent {
+            workspaces,
+            clock,
+            modules,
+        } = content;
         let pills = self.visible_pills(workspaces);
         labels.clear();
         labels.extend(pills.iter().map(|pill| pill.workspace.id.to_string()));
 
         let mut shapes = Vec::with_capacity(2 + pills.len());
         let mut text = Vec::with_capacity(1 + pills.len());
-        shapes.push(self.background().scaled(factor));
+        shapes.push(self.background(colors).scaled(factor));
 
         for (index, pill) in pills.iter().enumerate() {
             let state = WorkspaceState::resolve(
@@ -284,13 +326,13 @@ impl BarLayout {
             );
             let hovered = hover == Some(BarZone::WorkspacePill(index));
             let fill = if hovered {
-                PILL_HOVER
+                colors.pill_hover
             } else {
                 match state {
-                    WorkspaceState::Active => PILL_FOCUSED,
-                    WorkspaceState::Urgent => PILL_URGENT,
-                    WorkspaceState::Occupied => PILL_OCCUPIED,
-                    WorkspaceState::Empty => PILL_EMPTY,
+                    WorkspaceState::Active => colors.pill_focused,
+                    WorkspaceState::Urgent => colors.pill_urgent,
+                    WorkspaceState::Occupied => colors.pill_occupied,
+                    WorkspaceState::Empty => colors.pill_empty,
                 }
             };
             shapes.push(
@@ -307,7 +349,7 @@ impl BarLayout {
                     pill.bounds.y + PILL_HEIGHT * 0.5 + LABEL_SIZE * 0.35,
                 ),
                 LABEL_SIZE,
-                TEXT_ON_FOCUS,
+                colors.text_on_focus,
                 pill.bounds.width,
                 TextAlignment::Center,
                 factor,
@@ -319,7 +361,7 @@ impl BarLayout {
             clock,
             (clock_bounds.x, BASELINE),
             CLOCK_SIZE,
-            TEXT_PRIMARY,
+            colors.text_primary,
             clock_bounds.width,
             TextAlignment::Center,
             factor,
@@ -332,7 +374,7 @@ impl BarLayout {
             .iter()
             .chain(self.right_row(modules.right).iter())
         {
-            draw_module(placed, hover, factor, &mut shapes, &mut text);
+            draw_module(placed, hover, factor, colors, &mut shapes, &mut text);
         }
 
         BarScene { shapes, text }
@@ -403,6 +445,7 @@ fn draw_module<'a>(
     placed: &ModuleGeometry<'a>,
     hover: Option<BarZone>,
     factor: f32,
+    colors: BarColors,
     shapes: &mut Vec<RoundedRect>,
     text: &mut Vec<Text<'a>>,
 ) {
@@ -413,15 +456,15 @@ fn draw_module<'a>(
             bounds,
             CornerRadii::all(MODULE_RADIUS),
             if hovered {
-                PALETTE.surface_hover
+                colors.module_hover
             } else {
-                MODULE_IDLE
+                colors.module_idle
             },
         )
         .scaled(factor),
     );
 
-    let ink = tint_color(placed.module.tint);
+    let ink = tint_color(placed.module.tint, colors);
     let baseline_y = bounds.y + MODULE_HEIGHT * 0.5 + LABEL_SIZE * 0.35;
     text.push(label(
         placed.module.glyph,
@@ -460,7 +503,7 @@ fn draw_module<'a>(
                     MODULE_BADGE_SIZE,
                 ),
                 CornerRadii::all(MODULE_BADGE_SIZE * 0.5),
-                MODULE_BADGE,
+                colors.module_badge,
             )
             .scaled(factor),
         );
@@ -480,13 +523,13 @@ fn module_width(module: &ModuleContent) -> f32 {
     MODULE_PADDING_X * 2.0 + MODULE_GLYPH_WIDTH + value
 }
 
-const fn tint_color(tint: ModuleTint) -> Color {
+const fn tint_color(tint: ModuleTint, colors: BarColors) -> Color {
     match tint {
-        ModuleTint::Normal => TEXT_PRIMARY,
-        ModuleTint::Muted => TEXT_MUTED,
-        ModuleTint::Warning => MODULE_WARNING,
-        ModuleTint::Danger => MODULE_DANGER,
-        ModuleTint::Accent => MODULE_ACCENT,
+        ModuleTint::Normal => colors.text_primary,
+        ModuleTint::Muted => colors.text_muted,
+        ModuleTint::Warning => colors.module_warning,
+        ModuleTint::Danger => colors.module_danger,
+        ModuleTint::Accent => colors.module_accent,
     }
 }
 
@@ -532,6 +575,10 @@ fn label(
 mod tests {
     use super::*;
     use crate::bar::model::IndicatorState;
+    use crate::theme::Theme;
+
+    /// The default palette, resolved once for every test that asserts against a colour.
+    const COLORS: BarColors = BarColors::resolve(&Theme::DEFAULT.palette);
 
     /// Every non-focused workspace defaults to one window, so it reads as occupied — matching
     /// what most tests here actually want to hold constant while they vary focus.
@@ -580,7 +627,7 @@ mod tests {
         let list = workspaces(1, 0);
         let first = nth_pill(layout, &list, 0);
 
-        assert_eq!(layout.background().bounds.height, BAR_HEIGHT as f32);
+        assert_eq!(layout.background(COLORS).bounds.height, BAR_HEIGHT as f32);
         assert_eq!(first.x, EDGE_PADDING);
         assert_eq!(indicator.x + indicator.width, 1920.0 - EDGE_PADDING);
         // The clock is centered on the bar, not on the leftover space.
@@ -714,19 +761,27 @@ mod tests {
 
         let mut labels = Vec::new();
         let hovered = layout.scene(
-            &[],
-            "14:32",
-            modules,
+            BarContent {
+                workspaces: &[],
+                clock: "14:32",
+                modules,
+            },
             Some(BarZone::Module(ModuleId::Ram)),
             1.0,
             &mut labels,
+            COLORS,
         );
 
         // Shapes are background, then the left cluster in order, then the right.
         let fills: Vec<_> = hovered.shapes.iter().map(|shape| shape.fill).collect();
         assert_eq!(
             fills,
-            vec![BACKGROUND, MODULE_IDLE, PALETTE.surface_hover, MODULE_IDLE]
+            vec![
+                COLORS.background,
+                COLORS.module_idle,
+                COLORS.module_hover,
+                COLORS.module_idle
+            ]
         );
     }
 
@@ -780,24 +835,30 @@ mod tests {
 
         let one = layout
             .scene(
-                &workspaces(1, 0),
-                "14:32",
-                right(&row),
+                BarContent {
+                    workspaces: &workspaces(1, 0),
+                    clock: "14:32",
+                    modules: right(&row),
+                },
                 None,
                 1.0,
                 &mut labels,
+                COLORS,
             )
             .text[1]
             .baseline;
         let mut labels = Vec::new();
         let six = layout
             .scene(
-                &workspaces(6, 2),
-                "14:32",
-                right(&row),
+                BarContent {
+                    workspaces: &workspaces(6, 2),
+                    clock: "14:32",
+                    modules: right(&row),
+                },
                 None,
                 1.0,
                 &mut labels,
+                COLORS,
             )
             .text[6]
             .baseline;
@@ -815,7 +876,17 @@ mod tests {
 
         assert!(wide.visible_pills(&many).len() > narrow.visible_pills(&many).len());
         let mut labels = Vec::new();
-        let shown = narrow.scene(&many, "14:32", right(&row), None, 1.0, &mut labels);
+        let shown = narrow.scene(
+            BarContent {
+                workspaces: &many,
+                clock: "14:32",
+                modules: right(&row),
+            },
+            None,
+            1.0,
+            &mut labels,
+            COLORS,
+        );
         let last = shown.shapes[shown.shapes.len() - 2].bounds;
         assert!(last.x + last.width <= narrow.clock().x);
         // Even an absurdly narrow bar still draws its clock and indicator.
@@ -825,7 +896,17 @@ mod tests {
         let mut labels = Vec::new();
         assert_eq!(
             sliver
-                .scene(&few, "14:32", right(&row), None, 1.0, &mut labels,)
+                .scene(
+                    BarContent {
+                        workspaces: &few,
+                        clock: "14:32",
+                        modules: right(&row)
+                    },
+                    None,
+                    1.0,
+                    &mut labels,
+                    COLORS
+                )
                 .text
                 .len(),
             2
@@ -839,13 +920,30 @@ mod tests {
         let list = workspaces(3, 1);
         let mut labels = Vec::new();
 
-        let scene = layout.scene(&list, "14:32", right(&row), None, 1.0, &mut labels);
+        let scene = layout.scene(
+            BarContent {
+                workspaces: &list,
+                clock: "14:32",
+                modules: right(&row),
+            },
+            None,
+            1.0,
+            &mut labels,
+            COLORS,
+        );
 
         let pills: Vec<_> = scene.shapes[1..4].iter().map(|pill| pill.fill).collect();
-        assert_eq!(pills, vec![PILL_OCCUPIED, PILL_FOCUSED, PILL_OCCUPIED]);
+        assert_eq!(
+            pills,
+            vec![
+                COLORS.pill_occupied,
+                COLORS.pill_focused,
+                COLORS.pill_occupied
+            ]
+        );
         // The fill is what carries state — the label itself reads the same dark color regardless.
-        assert_eq!(scene.text[0].style.color, TEXT_ON_FOCUS);
-        assert_eq!(scene.text[1].style.color, TEXT_ON_FOCUS);
+        assert_eq!(scene.text[0].style.color, COLORS.text_on_focus);
+        assert_eq!(scene.text[1].style.color, COLORS.text_on_focus);
         // The active pill grows rather than only recoloring — that is how it reads as "the one
         // you're on" even at a glance, without needing to notice a color at all.
         let focused_width = scene.shapes[2].bounds.width;
@@ -861,7 +959,17 @@ mod tests {
         list[0].name = "web".into();
         let mut labels = Vec::new();
 
-        let scene = layout.scene(&list, "14:32", right(&row), None, 1.0, &mut labels);
+        let scene = layout.scene(
+            BarContent {
+                workspaces: &list,
+                clock: "14:32",
+                modules: right(&row),
+            },
+            None,
+            1.0,
+            &mut labels,
+            COLORS,
+        );
 
         assert_eq!(scene.text[0].content, "1");
     }
@@ -898,11 +1006,21 @@ mod tests {
         ];
         let mut labels = Vec::new();
 
-        let scene = layout.scene(&list, "14:32", right(&row), None, 1.0, &mut labels);
+        let scene = layout.scene(
+            BarContent {
+                workspaces: &list,
+                clock: "14:32",
+                modules: right(&row),
+            },
+            None,
+            1.0,
+            &mut labels,
+            COLORS,
+        );
 
-        assert_eq!(scene.shapes[1].fill, PILL_FOCUSED);
-        assert_eq!(scene.shapes[2].fill, PILL_OCCUPIED);
-        assert_eq!(scene.shapes[3].fill, PILL_EMPTY);
+        assert_eq!(scene.shapes[1].fill, COLORS.pill_focused);
+        assert_eq!(scene.shapes[2].fill, COLORS.pill_occupied);
+        assert_eq!(scene.shapes[3].fill, COLORS.pill_empty);
         // Active reads as its own hue entirely; empty shares occupied's hue, dimmed.
         assert_ne!(scene.shapes[1].fill, scene.shapes[2].fill);
         assert_ne!(scene.shapes[2].fill.alpha, scene.shapes[3].fill.alpha);
@@ -920,10 +1038,20 @@ mod tests {
         list[0].urgent = true;
         let mut labels = Vec::new();
 
-        let scene = layout.scene(&list, "14:32", right(&row), None, 1.0, &mut labels);
+        let scene = layout.scene(
+            BarContent {
+                workspaces: &list,
+                clock: "14:32",
+                modules: right(&row),
+            },
+            None,
+            1.0,
+            &mut labels,
+            COLORS,
+        );
 
-        assert_eq!(scene.shapes[1].fill, PILL_URGENT);
-        assert_eq!(scene.text[0].style.color, TEXT_ON_FOCUS);
+        assert_eq!(scene.shapes[1].fill, COLORS.pill_urgent);
+        assert_eq!(scene.text[0].style.color, COLORS.text_on_focus);
     }
 
     #[test]
@@ -936,9 +1064,19 @@ mod tests {
         list[0].urgent = true;
         let mut labels = Vec::new();
 
-        let scene = layout.scene(&list, "14:32", right(&row), None, 1.0, &mut labels);
+        let scene = layout.scene(
+            BarContent {
+                workspaces: &list,
+                clock: "14:32",
+                modules: right(&row),
+            },
+            None,
+            1.0,
+            &mut labels,
+            COLORS,
+        );
 
-        assert_eq!(scene.shapes[1].fill, PILL_FOCUSED);
+        assert_eq!(scene.shapes[1].fill, COLORS.pill_focused);
     }
 
     #[test]
@@ -947,7 +1085,17 @@ mod tests {
         let colour = |state| {
             let mut labels = Vec::new();
             let row = bell(state);
-            let scene = layout.scene(&[], "14:32", right(&row), None, 1.0, &mut labels);
+            let scene = layout.scene(
+                BarContent {
+                    workspaces: &[],
+                    clock: "14:32",
+                    modules: right(&row),
+                },
+                None,
+                1.0,
+                &mut labels,
+                COLORS,
+            );
             scene.text[scene.text.len() - 1].style.color
         };
 
@@ -964,7 +1112,17 @@ mod tests {
         let shape_count = |state| {
             let mut labels = Vec::new();
             layout
-                .scene(&[], "14:32", right(&bell(state)), None, 1.0, &mut labels)
+                .scene(
+                    BarContent {
+                        workspaces: &[],
+                        clock: "14:32",
+                        modules: right(&bell(state)),
+                    },
+                    None,
+                    1.0,
+                    &mut labels,
+                    COLORS,
+                )
                 .shapes
                 .len()
         };
@@ -980,9 +1138,19 @@ mod tests {
 
         let unread_row = bell(IndicatorState::Unread);
         let mut labels = Vec::new();
-        let scene = layout.scene(&[], "14:32", right(&unread_row), None, 1.0, &mut labels);
+        let scene = layout.scene(
+            BarContent {
+                workspaces: &[],
+                clock: "14:32",
+                modules: right(&unread_row),
+            },
+            None,
+            1.0,
+            &mut labels,
+            COLORS,
+        );
         let badge = scene.shapes.last().unwrap();
-        assert_eq!(badge.fill, MODULE_BADGE);
+        assert_eq!(badge.fill, COLORS.module_badge);
         // Anchored to the indicator's own top-right corner, not floating free of it.
         let indicator_bounds = nth_module(layout, &unread_row, 0);
         assert_eq!(
@@ -1063,47 +1231,66 @@ mod tests {
         let list = workspaces(3, 1);
 
         let mut labels = Vec::new();
-        let unhovered = layout.scene(&list, "14:32", right(&row), None, 1.0, &mut labels);
+        let unhovered = layout.scene(
+            BarContent {
+                workspaces: &list,
+                clock: "14:32",
+                modules: right(&row),
+            },
+            None,
+            1.0,
+            &mut labels,
+            COLORS,
+        );
         let mut labels = Vec::new();
         let idle_hovered = layout.scene(
-            &list,
-            "14:32",
-            right(&row),
+            BarContent {
+                workspaces: &list,
+                clock: "14:32",
+                modules: right(&row),
+            },
             Some(BarZone::WorkspacePill(0)),
             1.0,
             &mut labels,
+            COLORS,
         );
         let mut labels = Vec::new();
         let focused_hovered = layout.scene(
-            &list,
-            "14:32",
-            right(&row),
+            BarContent {
+                workspaces: &list,
+                clock: "14:32",
+                modules: right(&row),
+            },
             Some(BarZone::WorkspacePill(1)),
             1.0,
             &mut labels,
+            COLORS,
         );
         let mut labels = Vec::new();
         let indicator_hovered = layout.scene(
-            &list,
-            "14:32",
-            right(&row),
+            BarContent {
+                workspaces: &list,
+                clock: "14:32",
+                modules: right(&row),
+            },
             Some(BarZone::Module(ModuleId::Notifications)),
             1.0,
             &mut labels,
+            COLORS,
         );
 
-        assert_eq!(unhovered.shapes[1].fill, PILL_OCCUPIED);
-        assert_eq!(idle_hovered.shapes[1].fill, PILL_HOVER);
+        assert_eq!(unhovered.shapes[1].fill, COLORS.pill_occupied);
+        assert_eq!(idle_hovered.shapes[1].fill, COLORS.pill_hover);
         // The active pill tints too: it already reads as active from its size, so nothing is
         // lost by also acknowledging the pointer sitting over it.
-        assert_eq!(unhovered.shapes[2].fill, PILL_FOCUSED);
-        assert_eq!(focused_hovered.shapes[2].fill, PILL_HOVER);
+        assert_eq!(unhovered.shapes[2].fill, COLORS.pill_focused);
+        assert_eq!(focused_hovered.shapes[2].fill, COLORS.pill_hover);
         // The label itself never changes color — fill carries state and hover alike, hover
         // included, so the number always reads the same dark tone regardless of either.
-        assert_eq!(unhovered.text[0].style.color, TEXT_ON_FOCUS);
-        assert_eq!(idle_hovered.text[0].style.color, TEXT_ON_FOCUS);
-        assert_eq!(unhovered.text[1].style.color, TEXT_ON_FOCUS);
-        assert_eq!(focused_hovered.text[1].style.color, TEXT_ON_FOCUS);
+        assert_eq!(unhovered.text[0].style.color, COLORS.text_on_focus);
+        assert_eq!(idle_hovered.text[0].style.color, COLORS.text_on_focus);
+        assert_eq!(unhovered.text[1].style.color, COLORS.text_on_focus);
+        assert_eq!(focused_hovered.text[1].style.color, COLORS.text_on_focus);
         // No hover leaves every other shape exactly as it was.
         assert_eq!(idle_hovered.shapes[2..], unhovered.shapes[2..]);
 
@@ -1112,9 +1299,9 @@ mod tests {
         let indicator_shape = indicator_hovered.shapes.len() - 1;
         assert_eq!(
             indicator_hovered.shapes[indicator_shape].fill,
-            PALETTE.surface_hover
+            COLORS.module_hover
         );
-        assert_eq!(unhovered.shapes[indicator_shape].fill, MODULE_IDLE);
+        assert_eq!(unhovered.shapes[indicator_shape].fill, COLORS.module_idle);
     }
 
     #[test]
@@ -1127,15 +1314,18 @@ mod tests {
         let mut labels = Vec::new();
 
         let hovered = layout.scene(
-            &list,
-            "14:32",
-            right(&row),
+            BarContent {
+                workspaces: &list,
+                clock: "14:32",
+                modules: right(&row),
+            },
             Some(BarZone::WorkspacePill(1)),
             1.0,
             &mut labels,
+            COLORS,
         );
 
-        assert_eq!(hovered.shapes[2].fill, PILL_HOVER);
+        assert_eq!(hovered.shapes[2].fill, COLORS.pill_hover);
     }
 
     #[test]
@@ -1186,9 +1376,29 @@ mod tests {
         let list = workspaces(2, 0);
 
         let mut labels = Vec::new();
-        let plain = layout.scene(&list, "14:32", right(&row), None, 1.0, &mut labels);
+        let plain = layout.scene(
+            BarContent {
+                workspaces: &list,
+                clock: "14:32",
+                modules: right(&row),
+            },
+            None,
+            1.0,
+            &mut labels,
+            COLORS,
+        );
         let mut labels = Vec::new();
-        let scaled = layout.scene(&list, "14:32", right(&row), None, 2.0, &mut labels);
+        let scaled = layout.scene(
+            BarContent {
+                workspaces: &list,
+                clock: "14:32",
+                modules: right(&row),
+            },
+            None,
+            2.0,
+            &mut labels,
+            COLORS,
+        );
 
         assert_eq!(
             scaled.shapes[0].bounds.height,
