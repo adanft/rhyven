@@ -7,6 +7,7 @@ use crate::platform::backlight::{self, Brightness};
 use crate::platform::preferences;
 use crate::platform::system_bus::SystemBus;
 use crate::platform::system_services::{self, SystemServices};
+use crate::platform::wifi::{self, Network};
 use crate::platform::xkb::{KeyAction, KeyInput};
 use crate::runtime::overlay::{
     OverlayEffect, OverlayFeature, OverlayScene, OverlaySession, PointerCursor, SessionInputEvent,
@@ -24,6 +25,8 @@ pub(crate) struct ControlCenterFeature {
     /// What each application is playing at. Re-read with the rest, since a program that starts
     /// or stops playing changes the panel's contents rather than one of its values.
     streams: Vec<Stream>,
+    /// What is in range. Empty when the radio is off, which is also when the list is not offered.
+    networks: Vec<Network>,
     brightness: Option<Brightness>,
     services: SystemServices,
     rows: Vec<Control>,
@@ -43,6 +46,7 @@ impl Default for ControlCenterFeature {
             outputs: audio::devices(audio::Direction::Output),
             inputs: audio::devices(audio::Direction::Input),
             streams: audio::streams(),
+            networks: bus.as_ref().map(wifi::networks).unwrap_or_default(),
             brightness: backlight::read(),
             services: bus.as_ref().map(system_services::read).unwrap_or_default(),
             bus,
@@ -71,6 +75,7 @@ impl ControlCenterFeature {
             self.outputs.clone(),
             self.inputs.clone(),
             self.streams.clone(),
+            self.networks.clone(),
         );
     }
 
@@ -87,6 +92,7 @@ impl ControlCenterFeature {
         self.brightness = backlight::read();
         if let Some(bus) = self.bus.as_ref() {
             self.services = system_services::read(bus);
+            self.networks = wifi::networks(bus);
         }
         self.rebuild();
         OverlayEffect::Redraw
@@ -111,6 +117,9 @@ impl ControlCenterFeature {
                     return OverlayEffect::None;
                 };
                 system_services::set_bluetooth_powered(bus, powered);
+            }
+            ControlIntent::JoinNetwork { ssid } => {
+                wifi::join(&ssid, None);
             }
             ControlIntent::SetStreamVolume { id, percent } => {
                 audio::set_stream_volume(id, percent);
@@ -253,6 +262,7 @@ mod tests {
             outputs: Vec::new(),
             inputs: Vec::new(),
             streams: Vec::new(),
+            networks: Vec::new(),
             rows: Vec::new(),
             hovered: None,
             dragging: None,

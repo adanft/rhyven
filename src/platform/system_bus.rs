@@ -89,6 +89,7 @@ unsafe extern "C" {
     fn g_variant_get_child_value(value: *mut c_void, index: usize) -> *mut c_void;
     fn g_variant_get_string(value: *mut c_void, length: *mut usize) -> *const c_char;
     fn g_variant_get_byte(value: *mut c_void) -> u8;
+    fn g_variant_get_uint32(value: *mut c_void) -> u32;
     fn g_variant_get_int32(value: *mut c_void) -> i32;
     fn g_variant_n_children(value: *mut c_void) -> usize;
     fn g_variant_get_boolean(value: *mut c_void) -> c_int;
@@ -150,6 +151,12 @@ impl Variant {
         // SAFETY: as above.
         self.is("b")
             .then(|| unsafe { g_variant_get_boolean(self.0) } != 0)
+    }
+
+    fn as_u32(&self) -> Option<u32> {
+        // SAFETY: guarded by the type check, which is what makes the read well-defined.
+        self.is("u")
+            .then(|| unsafe { g_variant_get_uint32(self.0) })
     }
 
     fn as_u8(&self) -> Option<u8> {
@@ -359,6 +366,24 @@ impl SystemBus {
         (0..array.count())
             .filter_map(|index| array.child(index)?.as_string())
             .collect()
+    }
+
+    /// Every entry of an object-path array property.
+    pub(crate) fn path_array(&self, property: Property<'_>) -> Vec<String> {
+        let Some(array) = self.read(property) else {
+            return Vec::new();
+        };
+        if !array.is("ao") {
+            return Vec::new();
+        }
+        (0..array.count())
+            .filter_map(|index| array.child(index)?.as_string())
+            .collect()
+    }
+
+    /// A property carrying an unsigned 32-bit value, such as a device type or a flag set.
+    pub(crate) fn u32(&self, property: Property<'_>) -> Option<u32> {
+        self.read(property)?.as_u32()
     }
 
     /// The first entry of an object-path array property.

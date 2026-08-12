@@ -9,6 +9,7 @@
 use crate::platform::audio::{AudioState, Device, Direction, Stream};
 use crate::platform::backlight::Brightness;
 use crate::platform::system_services::{BluetoothState, PowerProfile, SystemServices};
+use crate::platform::wifi::Network;
 
 /// A control the panel can offer, in the order they are laid out.
 ///
@@ -25,6 +26,8 @@ pub(crate) enum ControlId {
     /// One application's own playback level, keyed by the stream it addresses.
     Stream(u32),
     Wireless,
+    /// The networks in range, when the radio is on.
+    WifiNetworks,
     Bluetooth,
     PowerProfile,
 }
@@ -61,6 +64,20 @@ pub(crate) struct DeviceOption {
     pub name: String,
     pub description: String,
     pub is_default: bool,
+}
+
+impl From<Network> for DeviceOption {
+    /// A network becomes a row like any other selectable thing. The strength rides in the label
+    /// rather than in a field of its own, because a list of names is already what the user is
+    /// reading and a second column would only compete with it.
+    fn from(network: Network) -> Self {
+        let lock = if network.secured { " \u{f023}" } else { "" };
+        Self {
+            description: format!("{}{lock}  {}%", network.ssid, network.strength),
+            name: network.ssid,
+            is_default: network.active,
+        }
+    }
 }
 
 impl From<Device> for DeviceOption {
@@ -108,6 +125,9 @@ pub(crate) enum ControlIntent {
         id: u32,
         percent: u8,
     },
+    JoinNetwork {
+        ssid: String,
+    },
     ToggleStreamMute {
         id: u32,
     },
@@ -132,6 +152,7 @@ pub(crate) fn controls(
     outputs: Vec<Device>,
     inputs: Vec<Device>,
     streams: Vec<Stream>,
+    networks: Vec<Network>,
 ) -> Vec<Control> {
     let mut controls = Vec::new();
 
@@ -214,6 +235,18 @@ pub(crate) fn controls(
             kind: ControlKind::Switch { on: enabled },
         });
     }
+    // The list sits under the switch that turns the radio on, and only appears when it is: a
+    // list of networks beside a radio that is off would be showing what cannot be joined.
+    if services.wireless_enabled == Some(true) && !networks.is_empty() {
+        controls.push(Control {
+            id: ControlId::WifiNetworks,
+            glyph: GLYPH_WIRELESS,
+            label: "Networks".to_owned(),
+            kind: ControlKind::Devices {
+                options: networks.into_iter().map(DeviceOption::from).collect(),
+            },
+        });
+    }
     if let Some(bluetooth) = services.bluetooth {
         controls.push(Control {
             id: ControlId::Bluetooth,
@@ -289,6 +322,14 @@ impl Control {
                 .get(option?)
                 .copied()
                 .map(ControlIntent::SetPowerProfile),
+            (ControlId::WifiNetworks, ControlKind::Devices { options }) => {
+                let network = options.get(option?)?;
+                // Joining what is already connected asks NetworkManager to re-associate with the
+                // network it is on, which drops the link to rebuild the same one.
+                (!network.is_default).then(|| ControlIntent::JoinNetwork {
+                    ssid: network.name.clone(),
+                })
+            }
             (
                 ControlId::OutputDevice | ControlId::InputDevice,
                 ControlKind::Devices { options },
@@ -338,6 +379,7 @@ mod tests {
             Vec::new(),
             Vec::new(),
             Vec::new(),
+            Vec::new(),
         );
 
         assert!(empty.is_empty());
@@ -357,6 +399,7 @@ mod tests {
             audio(live(40, false), live(80, true)),
             Some(Brightness { percentage: 55 }),
             &services,
+            Vec::new(),
             Vec::new(),
             Vec::new(),
             Vec::new(),
@@ -382,6 +425,7 @@ mod tests {
             audio(live(60, true), Endpoint::default()),
             None,
             &SystemServices::default(),
+            Vec::new(),
             Vec::new(),
             Vec::new(),
             Vec::new(),
@@ -412,6 +456,7 @@ mod tests {
             Vec::new(),
             Vec::new(),
             Vec::new(),
+            Vec::new(),
         );
 
         assert_eq!(
@@ -430,6 +475,7 @@ mod tests {
             audio(Endpoint::default(), Endpoint::default()),
             Some(Brightness { percentage: 55 }),
             &SystemServices::default(),
+            Vec::new(),
             Vec::new(),
             Vec::new(),
             Vec::new(),
@@ -458,6 +504,7 @@ mod tests {
             vec![device("only", "Only Card", true)],
             Vec::new(),
             Vec::new(),
+            Vec::new(),
         );
 
         assert!(
@@ -479,6 +526,7 @@ mod tests {
             ],
             Vec::new(),
             Vec::new(),
+            Vec::new(),
         );
 
         // Switching output and setting its volume are one place rather than two.
@@ -496,6 +544,7 @@ mod tests {
                 device("alsa_output.builtin", "Speakers", true),
                 device("alsa_output.usb", "Headphones", false),
             ],
+            Vec::new(),
             Vec::new(),
             Vec::new(),
         );
@@ -523,6 +572,7 @@ mod tests {
             ],
             Vec::new(),
             Vec::new(),
+            Vec::new(),
         );
 
         // A write with no effect would still cost the read-back and the redraw that follow it.
@@ -541,6 +591,7 @@ mod tests {
                 device("b", "USB Mic", false),
             ],
             Vec::new(),
+            Vec::new(),
         );
 
         assert_eq!(
@@ -558,6 +609,7 @@ mod tests {
             audio(live(40, false), live(80, false)),
             None,
             &SystemServices::default(),
+            Vec::new(),
             Vec::new(),
             Vec::new(),
             Vec::new(),
@@ -592,6 +644,7 @@ mod tests {
             Vec::new(),
             Vec::new(),
             Vec::new(),
+            Vec::new(),
         );
 
         assert_eq!(
@@ -620,6 +673,7 @@ mod tests {
             Vec::new(),
             Vec::new(),
             vec![stream(1, "Firefox", 56, false), stream(2, "mpv", 100, true)],
+            Vec::new(),
         );
 
         assert_eq!(rows.len(), 3);
@@ -647,6 +701,7 @@ mod tests {
                 stream(10, "Firefox", 56, false),
                 stream(11, "Firefox", 100, false),
             ],
+            Vec::new(),
         );
 
         // Addressed by stream id, never by name — moving both because they share one is exactly
@@ -677,6 +732,7 @@ mod tests {
             Vec::new(),
             Vec::new(),
             vec![stream(7, "mpv", 80, false)],
+            Vec::new(),
         );
 
         assert_eq!(
@@ -694,10 +750,102 @@ mod tests {
             Vec::new(),
             Vec::new(),
             Vec::new(),
+            Vec::new(),
         );
 
         // Nothing playing means nothing to mix, not an empty section announcing itself.
         assert_eq!(rows.len(), 1);
         assert_eq!(rows[0].id, ControlId::OutputVolume);
+    }
+
+    fn wifi(ssid: &str, strength: u8, secured: bool, active: bool) -> Network {
+        Network {
+            ssid: ssid.into(),
+            strength,
+            secured,
+            active,
+        }
+    }
+
+    #[test]
+    fn networks_are_only_offered_while_the_radio_is_on() {
+        let off = SystemServices {
+            wireless_enabled: Some(false),
+            ..SystemServices::default()
+        };
+
+        let rows = controls(
+            audio(Endpoint::default(), Endpoint::default()),
+            None,
+            &off,
+            Vec::new(),
+            Vec::new(),
+            Vec::new(),
+            vec![wifi("Home", 80, true, false)],
+        );
+
+        // A list beside a radio that is off would be showing what cannot be joined.
+        assert!(!rows.iter().any(|row| row.id == ControlId::WifiNetworks));
+    }
+
+    #[test]
+    fn a_network_row_carries_its_strength_and_whether_it_needs_a_key() {
+        let on = SystemServices {
+            wireless_enabled: Some(true),
+            ..SystemServices::default()
+        };
+
+        let rows = controls(
+            audio(Endpoint::default(), Endpoint::default()),
+            None,
+            &on,
+            Vec::new(),
+            Vec::new(),
+            Vec::new(),
+            vec![wifi("Home", 80, true, true), wifi("Cafe", 40, false, false)],
+        );
+
+        let row = rows
+            .iter()
+            .find(|row| row.id == ControlId::WifiNetworks)
+            .expect("a network list");
+        let ControlKind::Devices { options } = &row.kind else {
+            unreachable!()
+        };
+        assert!(options[0].description.contains("Home"));
+        assert!(options[0].description.contains("80%"));
+        assert!(options[0].is_default);
+        // The open network carries no lock.
+        assert!(!options[1].description.contains('\u{f023}'));
+    }
+
+    #[test]
+    fn joining_sends_the_name_and_never_the_label() {
+        let on = SystemServices {
+            wireless_enabled: Some(true),
+            ..SystemServices::default()
+        };
+        let rows = controls(
+            audio(Endpoint::default(), Endpoint::default()),
+            None,
+            &on,
+            Vec::new(),
+            Vec::new(),
+            Vec::new(),
+            vec![wifi("Home", 80, true, true), wifi("Cafe", 40, false, false)],
+        );
+        let row = rows
+            .iter()
+            .find(|row| row.id == ControlId::WifiNetworks)
+            .expect("a network list");
+
+        assert_eq!(
+            row.press_intent(Some(1)),
+            Some(ControlIntent::JoinNetwork {
+                ssid: "Cafe".to_owned()
+            })
+        );
+        // Re-joining what is already connected would drop the link to rebuild the same one.
+        assert_eq!(row.press_intent(Some(0)), None);
     }
 }
