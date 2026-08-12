@@ -3,17 +3,35 @@
 use super::model::{ConfirmChoice, PowerMenuModel, SessionAction, Step};
 use super::scene::{self, Layout};
 use crate::platform::process::{self, DirectCommand};
+use crate::platform::theme_store;
 use crate::platform::xkb::{KeyAction, KeyInput};
 use crate::runtime::overlay::{
     OverlayEffect, OverlayFeature, OverlayScene, OverlaySession, PointerCursor, SessionInputEvent,
 };
 use crate::shared::ui::Rect;
+use crate::theme::{Theme, ThemeId};
 
-#[derive(Default)]
 pub(crate) struct PowerMenuFeature {
     model: PowerMenuModel,
+    /// Resolved once, when the overlay starts.
+    ///
+    /// An overlay is a short-lived process: it opens, is looked at, and exits. Re-reading the
+    /// stored choice per frame would let the appearance change halfway through a confirmation,
+    /// which is the one moment nothing on screen should move.
+    theme: Theme,
     width: i32,
     height: i32,
+}
+
+impl Default for PowerMenuFeature {
+    fn default() -> Self {
+        Self {
+            model: PowerMenuModel::default(),
+            theme: theme_store::load().map_or(Theme::DEFAULT, ThemeId::theme),
+            width: 0,
+            height: 0,
+        }
+    }
 }
 
 impl PowerMenuFeature {
@@ -147,7 +165,7 @@ impl OverlayFeature for PowerMenuFeature {
     }
 
     fn scene(&self, width: i32, height: i32, _caret_visible: bool) -> OverlayScene {
-        scene::compose(&self.model, width, height)
+        scene::compose(&self.model, &self.theme, width, height)
     }
 }
 

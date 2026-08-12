@@ -54,6 +54,28 @@ fn main() {
                 std::process::exit(1);
             }
         }
+        cli::Command::ThemeList => {
+            let selected = platform::theme_store::load();
+            for theme in theme::ThemeId::ALL {
+                // The selected one is marked rather than listed separately, so the output stays
+                // one line per theme and remains readable by a script.
+                let marker = if Some(theme) == selected { "*" } else { " " };
+                println!("{marker} {}\t{}", theme.key(), theme.label());
+            }
+        }
+        cli::Command::ThemeSet(name) => match theme::ThemeId::parse(&name) {
+            Some(theme) if platform::theme_store::store(theme).is_some() => {
+                println!("{}", theme.key());
+            }
+            Some(_) => {
+                eprintln!("wayface: unable to write the theme preference");
+                std::process::exit(1);
+            }
+            None => {
+                eprintln!("wayface: unknown theme `{name}`; run `wayface theme` to list them");
+                std::process::exit(1);
+            }
+        },
         cli::Command::ResolveIcon(icon_name) => match platform::icon::resolve(&icon_name, 40) {
             Ok(Some(path)) => println!("{}", path.display()),
             Ok(None) => std::process::exit(2),

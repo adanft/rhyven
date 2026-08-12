@@ -9,9 +9,9 @@ use crate::shared::ui::{
     Color, CornerRadii, FontStack, Rect, RoundedRect, TextAlignment, TextConstraint, TextOverflow,
     TextStyle,
 };
+#[cfg(test)]
+use crate::theme::ThemeId;
 use crate::theme::{Palette, Theme};
-
-const PALETTE: Palette = Theme::DEFAULT.palette;
 
 /// One action tile. Square, because the glyph is the content and the label sits under it.
 const TILE_SIZE: f32 = 96.0;
@@ -30,18 +30,44 @@ const LABEL_SIZE: f32 = 13.0;
 const PROMPT_SIZE: f32 = 16.0;
 const DETAIL_SIZE: f32 = 13.0;
 
-const PANEL_FILL: Color = PALETTE.surface;
-const TILE_FILL: Color = PALETTE.surface_raised;
-const TILE_HOVER: Color = PALETTE.surface_hover;
-const TEXT: Color = PALETTE.text;
-const TEXT_MUTED: Color = PALETTE.text_muted;
-const ON_ACCENT: Color = PALETTE.on_accent;
-/// The confirming button is drawn in danger colours for every action, including the recoverable
-/// ones. The prompt is what distinguishes them; the button is always "the one that does it".
-const PROCEED_FILL: Color = PALETTE.danger;
-const CANCEL_FILL: Color = PALETTE.surface_raised;
-const FOCUS_RING: Color = PALETTE.primary;
 const FOCUS_RING_INSET: f32 = 3.0;
+
+/// Every colour this menu draws, resolved from one palette.
+///
+/// A struct rather than module constants because the palette is now chosen at run time. Resolving
+/// the whole set once per frame keeps each drawing function reading a named field, exactly as it
+/// read a named constant before — the indirection moved, the vocabulary did not.
+#[derive(Debug, Clone, Copy)]
+struct Colors {
+    panel: Color,
+    tile: Color,
+    tile_hover: Color,
+    text: Color,
+    text_muted: Color,
+    on_accent: Color,
+    /// The confirming button is drawn in danger colours for every action, including the
+    /// recoverable ones. The prompt is what distinguishes them; the button is always "the one
+    /// that does it".
+    proceed: Color,
+    cancel: Color,
+    focus_ring: Color,
+}
+
+impl Colors {
+    const fn resolve(palette: &Palette) -> Self {
+        Self {
+            panel: palette.surface,
+            tile: palette.surface_raised,
+            tile_hover: palette.surface_hover,
+            text: palette.text,
+            text_muted: palette.text_muted,
+            on_accent: palette.on_accent,
+            proceed: palette.danger,
+            cancel: palette.surface_raised,
+            focus_ring: palette.primary,
+        }
+    }
+}
 
 const GLYPH_LOCK: &str = "\u{f023}";
 const GLYPH_SUSPEND: &str = "\u{f186}";
@@ -121,23 +147,29 @@ impl Layout {
 }
 
 /// Draws the menu for its current step.
-pub(crate) fn compose(model: &PowerMenuModel, width: i32, height: i32) -> OverlayScene {
+pub(crate) fn compose(
+    model: &PowerMenuModel,
+    theme: &Theme,
+    width: i32,
+    height: i32,
+) -> OverlayScene {
     let layout = Layout::centered(width, height);
+    let colors = Colors::resolve(&theme.palette);
     let mut scene = OverlayScene::default();
     scene.shapes.push(RoundedRect::new(
         layout.panel,
         CornerRadii::all(TILE_RADIUS),
-        PANEL_FILL,
+        colors.panel,
     ));
 
     match model.step {
-        Step::Choosing => draw_choices(&mut scene, layout, model),
-        Step::Confirming(action) => draw_confirmation(&mut scene, layout, model, action),
+        Step::Choosing => draw_choices(&mut scene, layout, model, colors),
+        Step::Confirming(action) => draw_confirmation(&mut scene, layout, model, action, colors),
     }
     scene
 }
 
-fn draw_choices(scene: &mut OverlayScene, layout: Layout, model: &PowerMenuModel) {
+fn draw_choices(scene: &mut OverlayScene, layout: Layout, model: &PowerMenuModel, colors: Colors) {
     for (index, action) in SessionAction::ALL.iter().enumerate() {
         let bounds = layout.tile(index);
         // Pointer hover and keyboard selection light the same tile the same way: there is one
@@ -147,24 +179,28 @@ fn draw_choices(scene: &mut OverlayScene, layout: Layout, model: &PowerMenuModel
         scene.shapes.push(RoundedRect::new(
             bounds,
             CornerRadii::all(TILE_RADIUS),
-            if focused { TILE_HOVER } else { TILE_FILL },
+            if focused {
+                colors.tile_hover
+            } else {
+                colors.tile
+            },
         ));
         if focused {
-            scene.shapes.push(ring(bounds, TILE_RADIUS));
+            scene.shapes.push(ring(bounds, TILE_RADIUS, colors));
         }
         scene.text.push(centered(
             glyph(*action),
             bounds,
             bounds.y + TILE_SIZE * 0.46,
             GLYPH_SIZE,
-            TEXT,
+            colors.text,
         ));
         scene.text.push(centered(
             action.label(),
             bounds,
             bounds.y + TILE_SIZE * 0.78,
             LABEL_SIZE,
-            TEXT_MUTED,
+            colors.text_muted,
         ));
     }
 
@@ -173,7 +209,7 @@ fn draw_choices(scene: &mut OverlayScene, layout: Layout, model: &PowerMenuModel
         layout.panel,
         layout.panel.y + layout.panel.height - PANEL_PADDING - BUTTON_HEIGHT * 0.5,
         DETAIL_SIZE,
-        TEXT_MUTED,
+        colors.text_muted,
     ));
 }
 
@@ -182,6 +218,7 @@ fn draw_confirmation(
     layout: Layout,
     model: &PowerMenuModel,
     action: SessionAction,
+    colors: Colors,
 ) {
     let prompt_y = layout.panel.y + PANEL_PADDING + TILE_SIZE * 0.5;
     scene.text.push(centered(
@@ -189,7 +226,7 @@ fn draw_confirmation(
         layout.panel,
         prompt_y,
         PROMPT_SIZE,
-        TEXT,
+        colors.text,
     ));
     // Only the actions that end processes say so. Telling a user that locking the screen will
     // close their applications would be false, and a warning that is sometimes false is noise.
@@ -199,7 +236,7 @@ fn draw_confirmation(
             layout.panel,
             prompt_y + PROMPT_SIZE * 1.6,
             DETAIL_SIZE,
-            TEXT_MUTED,
+            colors.text_muted,
         ));
     }
 
@@ -209,8 +246,8 @@ fn draw_confirmation(
             .hovered_confirm
             .map_or(model.confirm_choice == choice, |hovered| hovered == choice);
         let (fill, ink) = match choice {
-            ConfirmChoice::Cancel => (CANCEL_FILL, TEXT),
-            ConfirmChoice::Proceed => (PROCEED_FILL, ON_ACCENT),
+            ConfirmChoice::Cancel => (colors.cancel, colors.text),
+            ConfirmChoice::Proceed => (colors.proceed, colors.on_accent),
         };
         scene.shapes.push(RoundedRect::new(
             bounds,
@@ -218,7 +255,7 @@ fn draw_confirmation(
             fill,
         ));
         if focused {
-            scene.shapes.push(ring(bounds, BUTTON_RADIUS));
+            scene.shapes.push(ring(bounds, BUTTON_RADIUS, colors));
         }
         scene.text.push(centered(
             match choice {
@@ -234,7 +271,7 @@ fn draw_confirmation(
 }
 
 /// A focus ring drawn just inside a control's own bounds.
-fn ring(bounds: Rect, radius: f32) -> RoundedRect {
+fn ring(bounds: Rect, radius: f32, colors: Colors) -> RoundedRect {
     RoundedRect::new(
         Rect::new(
             bounds.x + FOCUS_RING_INSET,
@@ -243,7 +280,7 @@ fn ring(bounds: Rect, radius: f32) -> RoundedRect {
             (bounds.height - FOCUS_RING_INSET * 2.0).max(0.0),
         ),
         CornerRadii::all((radius - FOCUS_RING_INSET).max(0.0)),
-        FOCUS_RING.multiplied_alpha(0.35),
+        colors.focus_ring.multiplied_alpha(0.35),
     )
 }
 
@@ -268,10 +305,10 @@ mod tests {
     #[test]
     fn the_panel_does_not_resize_between_steps() {
         let layout = Layout::centered(1920, 1080);
-        let choosing = compose(&PowerMenuModel::default(), 1920, 1080);
+        let choosing = compose(&PowerMenuModel::default(), &Theme::DEFAULT, 1920, 1080);
         let mut confirming_model = PowerMenuModel::default();
         confirming_model.ask(SessionAction::PowerOff);
-        let confirming = compose(&confirming_model, 1920, 1080);
+        let confirming = compose(&confirming_model, &Theme::DEFAULT, 1920, 1080);
 
         // A dialog that resized on confirmation would move the buttons out from under the pointer
         // at exactly the moment precision matters most.
@@ -335,7 +372,7 @@ mod tests {
         let text_of = |action| {
             let mut model = PowerMenuModel::default();
             model.ask(action);
-            compose(&model, 1920, 1080)
+            compose(&model, &Theme::DEFAULT, 1920, 1080)
                 .text
                 .iter()
                 .map(|text| text.content.clone())
@@ -353,6 +390,22 @@ mod tests {
         // Locking closes nothing. A warning that is sometimes false is noise.
         assert!(!text_of(SessionAction::Lock).iter().any(|t| t == warning));
         assert!(!text_of(SessionAction::Suspend).iter().any(|t| t == warning));
+    }
+
+    #[test]
+    fn the_chosen_theme_reaches_the_drawn_colours() {
+        let model = PowerMenuModel::default();
+        let dark = compose(&model, &ThemeId::CatppuccinMocha.theme(), 1920, 1080);
+        let light = compose(&model, &ThemeId::CatppuccinLatte.theme(), 1920, 1080);
+
+        // The whole point of threading a theme: the same model draws differently under a
+        // different palette, rather than every surface baking the default in at compile time.
+        assert_ne!(dark.shapes[0].fill, light.shapes[0].fill);
+        assert_ne!(dark.text[0].style.color, light.text[0].style.color);
+        // Geometry is untouched — a theme changes appearance, never layout.
+        assert_eq!(dark.shapes[0].bounds, light.shapes[0].bounds);
+        assert_eq!(dark.shapes.len(), light.shapes.len());
+        assert_eq!(dark.text.len(), light.text.len());
     }
 
     #[test]

@@ -58,11 +58,13 @@ impl Palette {
         danger: Color::srgb8(0xf3, 0x8b, 0xa8),
     };
 
-    /// The light counterpart, held as a test fixture until theme selection exists. It earns its
-    /// place now because it is the only thing that can prove a role is semantic: a palette that
-    /// has only ever been dark hides roles that are really "a dark shade" wearing a role's name,
-    /// and those surface the day someone finally inverts it.
-    #[cfg(test)]
+    /// The light counterpart.
+    ///
+    /// It began as a test fixture, kept because it was the only thing that could prove a role is
+    /// semantic: a palette that has only ever been dark hides roles that are really "a dark
+    /// shade" wearing a role's name. Now that theme selection exists it is a real choice, and the
+    /// years of it being asserted against are why inverting the shell does not break a single
+    /// surface.
     pub(crate) const CATPPUCCIN_LATTE: Self = Self {
         background: Color::srgb8(0xef, 0xf1, 0xf5),
         surface: Color::srgb8(0xcc, 0xd0, 0xda),
