@@ -2,8 +2,8 @@
 
 use super::model::{ConfirmChoice, PowerMenuModel, SessionAction, Step};
 use super::scene::{self, Layout};
+use crate::platform::preferences;
 use crate::platform::process::{self, DirectCommand};
-use crate::platform::theme_store;
 use crate::platform::xkb::{KeyAction, KeyInput};
 use crate::runtime::overlay::{
     OverlayEffect, OverlayFeature, OverlayScene, OverlaySession, PointerCursor, SessionInputEvent,
@@ -27,7 +27,7 @@ impl Default for PowerMenuFeature {
     fn default() -> Self {
         Self {
             model: PowerMenuModel::default(),
-            theme: theme_store::load().map_or(Theme::DEFAULT, ThemeId::theme),
+            theme: preferences::theme().map_or(Theme::DEFAULT, ThemeId::theme),
             width: 0,
             height: 0,
         }

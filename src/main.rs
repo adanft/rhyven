@@ -67,7 +67,7 @@ fn main() {
             }
         }
         cli::Command::ThemeList => {
-            let selected = platform::theme_store::load();
+            let selected = platform::preferences::theme();
             for theme in theme::ThemeId::ALL {
                 // The selected one is marked rather than listed separately, so the output stays
                 // one line per theme and remains readable by a script.
@@ -76,7 +76,7 @@ fn main() {
             }
         }
         cli::Command::ThemeSet(name) => match theme::ThemeId::parse(&name) {
-            Some(theme) if platform::theme_store::store(theme).is_some() => {
+            Some(theme) if platform::preferences::set_theme(theme).is_some() => {
                 println!("{}", theme.key());
             }
             Some(_) => {

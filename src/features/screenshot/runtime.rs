@@ -2,8 +2,8 @@ use super::input;
 use super::model::ScreenshotModel;
 use super::scene;
 use super::ui::layout::Layout;
+use crate::platform::preferences;
 use crate::platform::screenshot::{self, Completion, Request, Worker};
-use crate::platform::theme_store;
 use crate::platform::xkb::{KeyAction, KeyInput};
 use crate::runtime::overlay::{
     OverlayBackgroundStart, OverlayEffect, OverlayFeature, OverlayScene, OverlaySession,
@@ -33,7 +33,7 @@ impl Default for ScreenshotFeature {
         let _ = delay_input.insert("0");
         Self {
             model: ScreenshotModel::default(),
-            theme: theme_store::load().map_or(Theme::DEFAULT, ThemeId::theme),
+            theme: preferences::theme().map_or(Theme::DEFAULT, ThemeId::theme),
             delay_input,
             delay_cursor_map: None,
             width: 0,

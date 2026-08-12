@@ -21,7 +21,7 @@ const DOT_SIZE: f32 = 8.0;
 const DOT_GAP: f32 = 8.0;
 const DOT_TOP_MARGIN: f32 = 12.0;
 const DOT_BOTTOM_PADDING: f32 = 12.0;
-use crate::platform::theme_store;
+use crate::platform::preferences;
 use crate::theme::{Palette, Theme, ThemeId};
 
 /// Every colour this panel draws, resolved from one palette.
@@ -78,7 +78,7 @@ struct WallpaperFeature {
 impl WallpaperFeature {
     fn new() -> Result<Self, String> {
         Ok(Self {
-            theme: theme_store::load().map_or(Theme::DEFAULT, ThemeId::theme),
+            theme: preferences::theme().map_or(Theme::DEFAULT, ThemeId::theme),
             entries: None,
             selected: 0,
             hovered: None,

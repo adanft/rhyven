@@ -2,7 +2,7 @@
 
 use crate::features::launcher::ui::{AppGrid, Panel};
 use crate::platform::apps::AppEntry;
-use crate::platform::theme_store;
+use crate::platform::preferences;
 use crate::platform::xkb::{KeyAction, KeyInput};
 use crate::runtime::overlay::{
     OverlayClipboardCompletion, OverlayClipboardIntent, OverlayEffect, OverlayFeature,
@@ -159,7 +159,7 @@ pub(super) struct LauncherFeature {
 impl LauncherFeature {
     pub(super) fn new(apps: Vec<AppEntry>) -> Self {
         Self {
-            theme: theme_store::load().map_or(Theme::DEFAULT, ThemeId::theme),
+            theme: preferences::theme().map_or(Theme::DEFAULT, ThemeId::theme),
             apps,
             query: TextInput::default(),
             cursor_map: None,

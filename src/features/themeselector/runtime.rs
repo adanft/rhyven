@@ -1,7 +1,7 @@
 //! The theme chooser as an overlay feature.
 
 use super::scene::{self, Layout};
-use crate::platform::theme_store;
+use crate::platform::preferences;
 use crate::platform::xkb::{KeyAction, KeyInput};
 use crate::runtime::overlay::{
     OverlayEffect, OverlayFeature, OverlayScene, OverlaySession, PointerCursor, SessionInputEvent,
@@ -23,7 +23,7 @@ pub(crate) struct ThemeSelectorFeature {
 
 impl Default for ThemeSelectorFeature {
     fn default() -> Self {
-        let stored = theme_store::load();
+        let stored = preferences::theme();
         let themes = ThemeId::ALL.to_vec();
         Self {
             // Opens on whatever is in force, so the first arrow key moves from where you are
@@ -67,7 +67,7 @@ impl ThemeSelectorFeature {
         let Some(theme) = self.select(index) else {
             return OverlayEffect::None;
         };
-        theme_store::store(theme);
+        preferences::set_theme(theme);
         OverlayEffect::Redraw
     }
 

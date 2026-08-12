@@ -4,9 +4,9 @@ use super::model::{Control, ControlIntent, controls};
 use super::scene::{self, ControlTarget, Layout};
 use crate::platform::audio::{self, AudioState, Device};
 use crate::platform::backlight::{self, Brightness};
+use crate::platform::preferences;
 use crate::platform::system_bus::SystemBus;
 use crate::platform::system_services::{self, SystemServices};
-use crate::platform::theme_store;
 use crate::platform::xkb::{KeyAction, KeyInput};
 use crate::runtime::overlay::{
     OverlayEffect, OverlayFeature, OverlayScene, OverlaySession, PointerCursor, SessionInputEvent,
@@ -45,7 +45,7 @@ impl Default for ControlCenterFeature {
             rows: Vec::new(),
             hovered: None,
             dragging: None,
-            theme: theme_store::load().map_or(Theme::DEFAULT, ThemeId::theme),
+            theme: preferences::theme().map_or(Theme::DEFAULT, ThemeId::theme),
             width: 0,
             height: 0,
         };

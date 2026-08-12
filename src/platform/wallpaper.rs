@@ -1,5 +1,6 @@
 //! Bounded local wallpaper discovery and `awww` application.
 
+use super::preferences;
 use crate::platform::icon::{IconPixels, decode_wallpaper_thumbnail};
 use std::ffi::OsString;
 use std::fs::{self, File, OpenOptions};
@@ -1002,6 +1003,25 @@ fn discover_in(directory: &Path) -> Result<Vec<Entry>, String> {
     Ok(entries)
 }
 
+/// Re-applies the wallpaper this user last chose.
+///
+/// Called once when the resident process starts, which is what makes the choice outlive a reboot
+/// rather than only a logout. Nothing is applied when nothing was stored, and nothing is stored
+/// again — this is a restore, not a new decision.
+pub(crate) fn restore() {
+    let Some(path) = preferences::wallpaper() else {
+        return;
+    };
+    let task = thread::Builder::new()
+        .name("wayface-wallpaper-restore".into())
+        .spawn(move || {
+            // Silent on failure. A wallpaper daemon that is not up yet at login is ordinary, and
+            // a notification about it would fire on every boot.
+            let _ = apply(path);
+        });
+    drop(task);
+}
+
 pub(crate) fn command_arguments(path: &Path) -> Result<[OsString; 8], String> {
     if !path.is_absolute() || !is_regular_file(path) {
         return Err("selected wallpaper is no longer a regular local file".into());
@@ -1023,7 +1043,13 @@ fn is_regular_file(path: &Path) -> bool {
 }
 
 /// Starts detached wallpaper application that remains alive after the overlay closes.
+///
+/// The choice is remembered before the application is attempted, not after. Applying is what
+/// takes time and what can fail; the user has already made the decision, and losing it because
+/// the compositor's wallpaper daemon was slow to answer would be the wrong outcome. A stored
+/// path that turns out to be unusable is refused on the way back out.
 pub(crate) fn apply_async(path: PathBuf) {
+    preferences::set_wallpaper(&path);
     let task = thread::Builder::new()
         .name("wayface-wallpaper-apply".into())
         .spawn(move || {

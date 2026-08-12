@@ -1,13 +1,15 @@
-//! The selected theme, remembered across restarts.
+//! The choices a user makes, remembered across restarts.
 //!
-//! This is configuration, not state: it is something the user chose, so it lives under
+//! This is configuration, not state: these are things the user chose, so they live under
 //! `$XDG_CONFIG_HOME/wayface` rather than beside the notification history in the state directory.
 //! The distinction matters when someone backs up their dotfiles — a chosen theme belongs in that
 //! backup and a list of dismissed notifications does not.
 //!
-//! The file holds one line: a theme key. Not a serialization format, because there is exactly one
-//! value and a format would be a parser to keep correct for no benefit. An unreadable or unknown
-//! file is not an error worth reporting — the shell falls back to its default and keeps drawing.
+//! One value per file, and the file holds exactly that value. Not a serialization format, because
+//! a format would be a parser to keep correct for no benefit, and because two independent
+//! preferences that shared a file would make writing one a read-modify-write of the other. An
+//! unreadable or unrecognised file is not an error worth reporting — the shell falls back to its
+//! default and keeps going.
 
 use super::secure_dir::{
     DirectoryAccess, create_private_file, open_or_create_directory, open_private_file,
@@ -17,22 +19,47 @@ use crate::theme::ThemeId;
 use std::env;
 use std::io::{Read, Write};
 use std::os::fd::{AsRawFd, FromRawFd, IntoRawFd, OwnedFd};
+use std::path::{Path, PathBuf};
 
 /// XDG's documented default when `$XDG_CONFIG_HOME` is unset or empty.
 const CONFIG_HOME_FALLBACK: &str = ".config";
 const WAYFACE_DIRECTORY: &str = "wayface";
 const THEME_FILE: &str = "theme";
-/// Written first, then renamed over the real name, so a crash mid-write cannot leave a truncated
-/// file that reads as an unknown theme.
-const THEME_TEMPORARY: &str = "theme.new";
-/// A theme key is short. The cap exists so a file replaced by something enormous cannot be read
-/// into memory before being rejected.
-const MAX_BYTES: usize = 128;
+const WALLPAPER_FILE: &str = "wallpaper";
+/// A preference is short — a theme key, a path. The cap exists so a file replaced by something
+/// enormous cannot be read into memory before being rejected.
+const MAX_BYTES: usize = 4096;
 
 /// Reads the stored theme, or `None` when nothing valid is stored.
-pub(crate) fn load() -> Option<ThemeId> {
+pub(crate) fn theme() -> Option<ThemeId> {
+    ThemeId::parse(&read(THEME_FILE)?)
+}
+
+/// Remembers a theme choice.
+pub(crate) fn set_theme(theme: ThemeId) -> Option<()> {
+    write(THEME_FILE, theme.key())
+}
+
+/// The wallpaper last applied, if it is still a file that exists.
+///
+/// Checked on the way out rather than on the way in: a wallpaper can be deleted or moved between
+/// sessions, and a stored path that no longer resolves is not a preference worth acting on.
+pub(crate) fn wallpaper() -> Option<PathBuf> {
+    let path = PathBuf::from(read(WALLPAPER_FILE)?);
+    (path.is_absolute() && path.is_file()).then_some(path)
+}
+
+/// Remembers an applied wallpaper. A path that is not absolute is refused rather than stored,
+/// since resolving it later would depend on a working directory nothing here controls.
+pub(crate) fn set_wallpaper(path: &Path) -> Option<()> {
+    let path = path.to_str().filter(|path| path.starts_with('/'))?;
+    write(WALLPAPER_FILE, path)
+}
+
+/// Reads one preference file's contents, trimmed.
+fn read(name: &str) -> Option<String> {
     let directory = open_directory()?;
-    let file = open_private_file(directory.as_raw(), THEME_FILE).ok()?;
+    let file = open_private_file(directory.as_raw(), name).ok()?;
     let mut contents = String::new();
     // SAFETY: the descriptor is owned here and given up exactly once to the reader.
     let mut reader = unsafe { std::fs::File::from_raw_fd(file.into_raw_fd()) };
@@ -40,23 +67,28 @@ pub(crate) fn load() -> Option<ThemeId> {
         .take(MAX_BYTES as u64)
         .read_to_string(&mut contents)
         .ok()?;
-    ThemeId::parse(&contents)
+    let trimmed = contents.trim();
+    (!trimmed.is_empty()).then(|| trimmed.to_owned())
 }
 
-/// Stores a theme choice. Failure is silent and feature-local: a theme that cannot be written is
-/// still a theme the user gets to look at until they restart, and a dialog about a config
-/// directory would be a worse answer than that.
-pub(crate) fn store(theme: ThemeId) -> Option<()> {
+/// Writes one preference.
+///
+/// Failure is silent and feature-local: a choice that cannot be written is still one the user
+/// gets to see until they restart, and a dialog about a config directory would be a worse answer.
+fn write(name: &str, value: &str) -> Option<()> {
+    // Written under a sibling name and renamed over the real one, so a crash mid-write cannot
+    // leave a truncated file that reads as some other value.
+    let temporary = format!("{name}.new");
     let directory = open_directory()?;
-    let file = create_private_file(directory.as_raw(), THEME_TEMPORARY).ok()?;
+    let file = create_private_file(directory.as_raw(), &temporary).ok()?;
     // SAFETY: as above — the descriptor is given up exactly once.
     let mut writer = unsafe { std::fs::File::from_raw_fd(file.into_raw_fd()) };
-    writer.write_all(theme.key().as_bytes()).ok()?;
+    writer.write_all(value.as_bytes()).ok()?;
     writer.write_all(b"\n").ok()?;
     writer.flush().ok()?;
-    // The rename is what makes the write atomic: a reader sees either the old key or the new one,
-    // never a half-written name.
-    rename_child(directory.as_raw(), THEME_TEMPORARY, THEME_FILE).ok()?;
+    // The rename is what makes the write atomic: a reader sees either the old value or the new
+    // one, never a half-written name.
+    rename_child(directory.as_raw(), &temporary, name).ok()?;
     Some(())
 }
 
@@ -66,9 +98,9 @@ pub(crate) fn store(theme: ThemeId) -> Option<()> {
 /// ever needs to un-choose. It exists because a test that exercises the real config directory has
 /// to be able to leave a machine that had stored nothing still storing nothing.
 #[cfg(test)]
-fn clear() -> Option<()> {
+fn clear(name: &str) -> Option<()> {
     let directory = open_directory()?;
-    super::secure_dir::unlink_child(directory.as_raw(), THEME_FILE).ok()?;
+    super::secure_dir::unlink_child(directory.as_raw(), name).ok()?;
     Some(())
 }
 
@@ -149,7 +181,24 @@ mod tests {
     #[test]
     fn a_temporary_name_is_never_the_real_one() {
         // Renaming the temporary over itself would make an interrupted write permanent.
-        assert_ne!(THEME_FILE, THEME_TEMPORARY);
+        for name in [THEME_FILE, WALLPAPER_FILE] {
+            assert_ne!(name, format!("{name}.new"));
+        }
+    }
+
+    #[test]
+    fn each_preference_has_its_own_file() {
+        // Two preferences sharing one file would make writing either a read-modify-write of the
+        // other, and a crash between the two halves would lose the one nobody was changing.
+        assert_ne!(THEME_FILE, WALLPAPER_FILE);
+    }
+
+    #[test]
+    fn a_wallpaper_path_must_be_absolute_to_be_stored() {
+        // Resolving a relative path later would depend on a working directory nothing here
+        // controls, and the process that reads it is not the one that wrote it.
+        assert!(set_wallpaper(Path::new("Wallpapers/one.png")).is_none());
+        assert!(set_wallpaper(Path::new("")).is_none());
     }
 
     #[test]
@@ -190,25 +239,62 @@ mod tests {
     /// and the store already degrades silently there by design.
     #[test]
     fn a_stored_choice_survives_being_read_back() {
-        let previous = load();
+        let previous = theme();
 
-        for theme in ThemeId::ALL {
-            if store(theme).is_none() {
+        for candidate in ThemeId::ALL {
+            if set_theme(candidate).is_none() {
                 return;
             }
-            assert_eq!(load(), Some(theme));
+            assert_eq!(theme(), Some(candidate));
         }
 
         // Leave the machine exactly as it was found — including having stored nothing at all,
         // which is what a fresh install looks like and what this test must not silently change.
         match previous {
             Some(previous) => {
-                store(previous);
+                set_theme(previous);
             }
             None => {
-                clear();
+                clear(THEME_FILE);
             }
         }
-        assert_eq!(load(), previous);
+        assert_eq!(theme(), previous);
+    }
+}
+
+#[cfg(test)]
+mod wallpaper_probe {
+    use super::*;
+
+    /// Round-trips a real path through the real config directory, then restores what was there.
+    ///
+    /// The absolute-path guard, the trim, and the existence check only meet each other on a real
+    /// filesystem. A machine with no writable config directory skips rather than fails.
+    #[test]
+    fn a_stored_wallpaper_survives_being_read_back() {
+        let previous = wallpaper();
+        // A file that certainly exists and is certainly absolute, without depending on this
+        // user having any wallpapers at all.
+        let existing = Path::new("/etc/hostname");
+        if !existing.is_file() || set_wallpaper(existing).is_none() {
+            return;
+        }
+
+        assert_eq!(wallpaper().as_deref(), Some(existing));
+
+        // A path that no longer resolves is not a preference worth acting on, so it reads as
+        // nothing even though the file still holds it.
+        set_wallpaper(Path::new("/nonexistent/gone.png"));
+        assert!(wallpaper().is_none());
+
+        match previous.as_deref() {
+            Some(path) => {
+                set_wallpaper(path);
+            }
+            None => {
+                clear(WALLPAPER_FILE);
+            }
+        }
+        assert_eq!(wallpaper(), previous);
     }
 }

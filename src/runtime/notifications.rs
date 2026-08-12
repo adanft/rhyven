@@ -31,10 +31,10 @@ use crate::platform::notification_ipc::{
 };
 use crate::platform::notification_sound::{self, DEFAULT_SOUND};
 use crate::platform::notification_store::{Snapshot, StoreRoot};
+use crate::platform::preferences;
 use crate::platform::system_bus::SystemBus;
 use crate::platform::system_services::{self, SystemServices};
 use crate::platform::system_stats::SystemStats;
-use crate::platform::theme_store;
 use crate::platform::timer::{POLLERR, POLLHUP, POLLIN, POLLNVAL, PollFd, TimerFd, poll};
 use crate::platform::tray::{self, TrayItem};
 use crate::platform::wayland::*;
@@ -457,7 +457,7 @@ impl NotificationRuntime {
             stats: SystemStats::default(),
             backlight: None,
             battery: None,
-            theme: theme_store::load().map_or(Theme::DEFAULT, ThemeId::theme),
+            theme: preferences::theme().map_or(Theme::DEFAULT, ThemeId::theme),
             traffic: NetworkTraffic::default(),
             system_bus: None,
             session_bus: None,
@@ -560,6 +560,7 @@ impl NotificationRuntime {
 
     fn run(&mut self) -> Result<(), String> {
         self.restore_history();
+        crate::platform::wallpaper::restore();
         self.advance_clock()?;
         self.advance_stats()?;
         self.connect_audio();
@@ -935,7 +936,7 @@ impl NotificationRuntime {
         // Both samplers run unconditionally: each must fold in every interval to keep its delta
         // meaningful, whether or not anything else moved.
         let traffic_changed = self.traffic.sample(STATS_INTERVAL);
-        let theme = theme_store::load().map_or(Theme::DEFAULT, ThemeId::theme);
+        let theme = preferences::theme().map_or(Theme::DEFAULT, ThemeId::theme);
         let theme_changed = theme != self.theme;
         self.theme = theme;
         let tray_changed = self.refresh_tray();
