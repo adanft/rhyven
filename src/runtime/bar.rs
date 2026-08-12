@@ -237,6 +237,7 @@ impl Bars {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::bar::model::ModuleId;
 
     #[test]
     fn the_bar_stretches_across_its_output_and_reserves_its_height() {
@@ -399,13 +400,16 @@ mod tests {
     fn hover_reports_change_and_answers_only_for_its_own_output() {
         let mut bars = Bars::default();
 
-        assert!(bars.set_hover(Some((7, BarZone::Module(0)))));
-        assert_eq!(bars.hover_for(7), Some(BarZone::Module(0)));
+        assert!(bars.set_hover(Some((7, BarZone::Module(ModuleId::Notifications)))));
+        assert_eq!(
+            bars.hover_for(7),
+            Some(BarZone::Module(ModuleId::Notifications))
+        );
         // A different output was never told anything, whoever hovers elsewhere.
         assert_eq!(bars.hover_for(9), None);
 
         // Landing on the same control again costs nothing.
-        assert!(!bars.set_hover(Some((7, BarZone::Module(0)))));
+        assert!(!bars.set_hover(Some((7, BarZone::Module(ModuleId::Notifications)))));
         assert!(bars.set_hover(Some((7, BarZone::WorkspacePill(0)))));
         assert!(bars.set_hover(None));
         assert_eq!(bars.hover_for(7), None);
@@ -418,7 +422,7 @@ mod tests {
             output_global: 7,
             surface: LayerSurface::default(),
         });
-        bars.set_hover(Some((7, BarZone::Module(0))));
+        bars.set_hover(Some((7, BarZone::Module(ModuleId::Notifications))));
 
         bars.take_output(7);
 

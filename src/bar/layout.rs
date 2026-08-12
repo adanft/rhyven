@@ -28,6 +28,9 @@ const PILL_ACTIVE_WIDTH_FACTOR: f32 = 2.2;
 const MODULE_HEIGHT: f32 = 22.0;
 const MODULE_RADIUS: f32 = 6.0;
 const MODULE_GAP: f32 = 4.0;
+/// The wider space that separates the workspace pills from the left module cluster, so the two
+/// read as different things rather than one long row of controls.
+const CLUSTER_GAP: f32 = 12.0;
 /// Breathing room inside a module, on each side of its contents.
 const MODULE_PADDING_X: f32 = 6.0;
 /// The space a glyph is given. Fixed rather than measured: the bar's icon font draws every glyph
@@ -93,13 +96,28 @@ pub(crate) enum BarIntent {
     ActivateModule(ModuleId),
 }
 
-/// Which control the pointer sits over, for hover feedback. Carries a control's position — the
-/// same index [`BarLayout::scene`] enumerates by — rather than an identity, since hover has no
-/// need to survive a list change the way a press's resolved id does.
+/// Which control the pointer sits over, for hover feedback.
+///
+/// A module is named by its identity and a pill by its position, because that is what each one
+/// actually has: module ids are unique across both clusters, so an identity survives the row
+/// being reordered or a neighbour disappearing, while workspaces repeat no such thing and are
+/// only ever "the third pill".
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) enum BarZone {
-    Module(usize),
+    Module(ModuleId),
     WorkspacePill(usize),
+}
+
+/// The two module clusters a bar draws, in each cluster's own reading order.
+///
+/// Bundled rather than passed as two slices so a caller cannot silently swap them, and so the
+/// scene, hit-test, and hover paths all take exactly the same thing.
+#[derive(Debug, Clone, Copy, Default)]
+pub(crate) struct BarModules<'a> {
+    /// Sits after the workspace pills and grows rightward.
+    pub left: &'a [ModuleContent],
+    /// Anchored to the bar's right edge and grows leftward.
+    pub right: &'a [ModuleContent],
 }
 
 /// Bar geometry for one output width, in logical surface coordinates.
@@ -143,7 +161,7 @@ impl BarLayout {
     /// gets. It is the notification indicator, and reaching the center is the whole reason the
     /// bar exists: an unreachable indicator is a worse failure than one drawn tight against the
     /// clock on a display nobody has.
-    fn module_row<'a>(self, modules: &'a [ModuleContent]) -> Vec<ModuleGeometry<'a>> {
+    fn right_row<'a>(self, modules: &'a [ModuleContent]) -> Vec<ModuleGeometry<'a>> {
         let limit = self.clock().x + self.clock().width + EDGE_PADDING;
         let mut right = self.width - EDGE_PADDING;
         let mut placed = Vec::new();
@@ -163,8 +181,46 @@ impl BarLayout {
             });
             right -= width + MODULE_GAP;
         }
-        // Rebuilt left to right so an index into this row matches the slice's own reading order.
+        // Rebuilt left to right so the row is drawn in the slice's own reading order.
         placed.reverse();
+        placed
+    }
+
+    /// The left cluster, starting after the workspace pills and growing rightward.
+    ///
+    /// It follows the pills rather than claiming a fixed offset, so the two never collide however
+    /// many workspaces exist. A module that would reach the clock is dropped, and unlike the
+    /// right cluster nothing here is exempt: these are readings, and a reading nobody can see is
+    /// only a missing number, not an unreachable control.
+    fn left_row<'a>(
+        self,
+        workspaces: &[Workspace],
+        modules: &'a [ModuleContent],
+    ) -> Vec<ModuleGeometry<'a>> {
+        let limit = self.clock().x - EDGE_PADDING;
+        let mut x = self
+            .visible_pills(workspaces)
+            .last()
+            .map_or(EDGE_PADDING, |pill| {
+                pill.bounds.x + pill.bounds.width + CLUSTER_GAP
+            });
+        let mut placed = Vec::new();
+        for module in modules {
+            let width = module_width(module);
+            if x + width > limit {
+                break;
+            }
+            placed.push(ModuleGeometry {
+                bounds: Rect::new(
+                    x,
+                    (BAR_HEIGHT as f32 - MODULE_HEIGHT) * 0.5,
+                    width,
+                    MODULE_HEIGHT,
+                ),
+                module,
+            });
+            x += width + MODULE_GAP;
+        }
         placed
     }
 
@@ -207,7 +263,7 @@ impl BarLayout {
         self,
         workspaces: &'a [Workspace],
         clock: &'a str,
-        modules: &'a [ModuleContent],
+        modules: BarModules<'a>,
         hover: Option<BarZone>,
         factor: f32,
         labels: &'a mut Vec<String>,
@@ -269,66 +325,14 @@ impl BarLayout {
             factor,
         ));
 
-        for (index, placed) in self.module_row(modules).iter().enumerate() {
-            let bounds = placed.bounds;
-            let hovered = hover == Some(BarZone::Module(index));
-            shapes.push(
-                RoundedRect::new(
-                    bounds,
-                    CornerRadii::all(MODULE_RADIUS),
-                    if hovered {
-                        PALETTE.surface_hover
-                    } else {
-                        MODULE_IDLE
-                    },
-                )
-                .scaled(factor),
-            );
-
-            let ink = tint_color(placed.module.tint);
-            let baseline_y = bounds.y + MODULE_HEIGHT * 0.5 + LABEL_SIZE * 0.35;
-            text.push(label(
-                placed.module.glyph,
-                (bounds.x + MODULE_PADDING_X, baseline_y),
-                LABEL_SIZE,
-                ink,
-                MODULE_GLYPH_WIDTH,
-                TextAlignment::Center,
-                factor,
-            ));
-
-            if let Some(value) = placed.module.value.as_deref() {
-                text.push(label(
-                    value,
-                    (
-                        bounds.x + MODULE_PADDING_X + MODULE_GLYPH_WIDTH + MODULE_VALUE_GAP,
-                        baseline_y,
-                    ),
-                    LABEL_SIZE,
-                    ink,
-                    value_width(value),
-                    TextAlignment::Start,
-                    factor,
-                ));
-            }
-
-            // A badge is for something genuinely unread. Every other state a module can be in is
-            // already carried by its glyph and tint, which is why nothing else sets one.
-            if placed.module.badge {
-                shapes.push(
-                    RoundedRect::new(
-                        Rect::new(
-                            bounds.x + bounds.width - MODULE_BADGE_SIZE * 0.5,
-                            bounds.y - MODULE_BADGE_SIZE * 0.5,
-                            MODULE_BADGE_SIZE,
-                            MODULE_BADGE_SIZE,
-                        ),
-                        CornerRadii::all(MODULE_BADGE_SIZE * 0.5),
-                        MODULE_BADGE,
-                    )
-                    .scaled(factor),
-                );
-            }
+        // Both clusters draw through the same code, so a module cannot look different for
+        // sitting on one side of the clock rather than the other.
+        for placed in self
+            .left_row(workspaces, modules.left)
+            .iter()
+            .chain(self.right_row(modules.right).iter())
+        {
+            draw_module(placed, hover, factor, &mut shapes, &mut text);
         }
 
         BarScene { shapes, text }
@@ -340,14 +344,10 @@ impl BarLayout {
         x: f32,
         y: f32,
         workspaces: &[Workspace],
-        modules: &[ModuleContent],
+        modules: BarModules<'_>,
     ) -> Option<BarIntent> {
-        if let Some(placed) = self
-            .module_row(modules)
-            .into_iter()
-            .find(|placed| placed.bounds.contains(x, y))
-        {
-            return Some(BarIntent::ActivateModule(placed.module.id));
+        if let Some(id) = self.module_at(x, y, workspaces, modules) {
+            return Some(BarIntent::ActivateModule(id));
         }
         self.visible_pills(workspaces)
             .iter()
@@ -362,21 +362,32 @@ impl BarLayout {
         x: f32,
         y: f32,
         workspaces: &[Workspace],
-        modules: &[ModuleContent],
+        modules: BarModules<'_>,
     ) -> Option<BarZone> {
-        if let Some((index, _)) = self
-            .module_row(modules)
-            .iter()
-            .enumerate()
-            .find(|(_, placed)| placed.bounds.contains(x, y))
-        {
-            return Some(BarZone::Module(index));
+        if let Some(id) = self.module_at(x, y, workspaces, modules) {
+            return Some(BarZone::Module(id));
         }
         self.visible_pills(workspaces)
             .iter()
             .enumerate()
             .find(|(_, pill)| pill.bounds.contains(x, y))
             .map(|(index, _)| BarZone::WorkspacePill(index))
+    }
+
+    /// The module under a point, across both clusters. Shared by press and hover so the two can
+    /// never resolve a point to different modules.
+    fn module_at(
+        self,
+        x: f32,
+        y: f32,
+        workspaces: &[Workspace],
+        modules: BarModules<'_>,
+    ) -> Option<ModuleId> {
+        self.left_row(workspaces, modules.left)
+            .iter()
+            .chain(self.right_row(modules.right).iter())
+            .find(|placed| placed.bounds.contains(x, y))
+            .map(|placed| placed.module.id)
     }
 }
 
@@ -385,6 +396,75 @@ impl BarLayout {
 struct ModuleGeometry<'a> {
     bounds: Rect,
     module: &'a ModuleContent,
+}
+
+/// Draws one placed module: its plate, its glyph, its optional reading, and its optional badge.
+fn draw_module<'a>(
+    placed: &ModuleGeometry<'a>,
+    hover: Option<BarZone>,
+    factor: f32,
+    shapes: &mut Vec<RoundedRect>,
+    text: &mut Vec<Text<'a>>,
+) {
+    let bounds = placed.bounds;
+    let hovered = hover == Some(BarZone::Module(placed.module.id));
+    shapes.push(
+        RoundedRect::new(
+            bounds,
+            CornerRadii::all(MODULE_RADIUS),
+            if hovered {
+                PALETTE.surface_hover
+            } else {
+                MODULE_IDLE
+            },
+        )
+        .scaled(factor),
+    );
+
+    let ink = tint_color(placed.module.tint);
+    let baseline_y = bounds.y + MODULE_HEIGHT * 0.5 + LABEL_SIZE * 0.35;
+    text.push(label(
+        placed.module.glyph,
+        (bounds.x + MODULE_PADDING_X, baseline_y),
+        LABEL_SIZE,
+        ink,
+        MODULE_GLYPH_WIDTH,
+        TextAlignment::Center,
+        factor,
+    ));
+
+    if let Some(value) = placed.module.value.as_deref() {
+        text.push(label(
+            value,
+            (
+                bounds.x + MODULE_PADDING_X + MODULE_GLYPH_WIDTH + MODULE_VALUE_GAP,
+                baseline_y,
+            ),
+            LABEL_SIZE,
+            ink,
+            value_width(value),
+            TextAlignment::Start,
+            factor,
+        ));
+    }
+
+    // A badge is for something genuinely unread. Every other state a module can be in is already
+    // carried by its glyph and tint, which is why nothing else sets one.
+    if placed.module.badge {
+        shapes.push(
+            RoundedRect::new(
+                Rect::new(
+                    bounds.x + bounds.width - MODULE_BADGE_SIZE * 0.5,
+                    bounds.y - MODULE_BADGE_SIZE * 0.5,
+                    MODULE_BADGE_SIZE,
+                    MODULE_BADGE_SIZE,
+                ),
+                CornerRadii::all(MODULE_BADGE_SIZE * 0.5),
+                MODULE_BADGE,
+            )
+            .scaled(factor),
+        );
+    }
 }
 
 /// The horizontal space a value string is budgeted, from its character count.
@@ -479,7 +559,16 @@ mod tests {
     }
 
     fn nth_module(layout: BarLayout, modules: &[ModuleContent], index: usize) -> Rect {
-        layout.module_row(modules)[index].bounds
+        layout.right_row(modules)[index].bounds
+    }
+
+    /// A right-cluster-only arrangement, which is what every test that is not itself about the
+    /// left cluster wants.
+    fn right(modules: &[ModuleContent]) -> BarModules<'_> {
+        BarModules {
+            left: &[],
+            right: modules,
+        }
     }
 
     #[test]
@@ -513,7 +602,7 @@ mod tests {
             crate::bar::modules::notifications(IndicatorState::Idle),
         ];
 
-        let placed = layout.module_row(&row);
+        let placed = layout.right_row(&row);
 
         assert_eq!(placed.len(), 2);
         // Index order matches the slice: the date reads to the left of the indicator.
@@ -528,6 +617,116 @@ mod tests {
         assert_eq!(
             placed[1].bounds.x,
             placed[0].bounds.x + placed[0].bounds.width + MODULE_GAP
+        );
+    }
+
+    #[test]
+    fn the_left_cluster_follows_the_pills_rather_than_a_fixed_offset() {
+        let layout = BarLayout::new(1920.0);
+        let load = vec![
+            crate::bar::modules::processor(12),
+            crate::bar::modules::ram(40),
+        ];
+
+        let few = layout.left_row(&workspaces(2, 0), &load);
+        let many = layout.left_row(&workspaces(6, 0), &load);
+
+        assert_eq!(few.len(), 2);
+        assert_eq!(few[0].module.id, ModuleId::Processor);
+        assert_eq!(few[1].module.id, ModuleId::Ram);
+        // More workspaces push the cluster right; it never overlaps them or claims a fixed slot.
+        assert!(many[0].bounds.x > few[0].bounds.x);
+        let six = workspaces(6, 0);
+        let last_pill = layout.visible_pills(&six).pop().unwrap().bounds;
+        assert_eq!(
+            many[0].bounds.x,
+            last_pill.x + last_pill.width + CLUSTER_GAP
+        );
+    }
+
+    #[test]
+    fn with_no_workspaces_the_left_cluster_starts_at_the_edge() {
+        let layout = BarLayout::new(1920.0);
+        let load = vec![crate::bar::modules::processor(12)];
+
+        // An absent compositor empties the workspace module; the load readings must not be left
+        // hanging in space where the pills would have been.
+        assert_eq!(layout.left_row(&[], &load)[0].bounds.x, EDGE_PADDING);
+    }
+
+    #[test]
+    fn the_left_cluster_stops_at_the_clock_and_keeps_nothing_by_exception() {
+        let layout = BarLayout::new(1920.0);
+        let load = vec![
+            crate::bar::modules::processor(12),
+            crate::bar::modules::ram(40),
+        ];
+
+        // Enough workspaces to fill the space up to the clock: unlike the indicator, a reading
+        // nobody can see is only a missing number, never an unreachable control.
+        let placed = layout.left_row(&workspaces(40, 0), &load);
+
+        assert!(placed.is_empty());
+    }
+
+    #[test]
+    fn both_clusters_resolve_a_press_and_never_collide() {
+        let layout = BarLayout::new(1920.0);
+        let load = vec![crate::bar::modules::processor(12)];
+        let row = bell(IndicatorState::Idle);
+        let modules = BarModules {
+            left: &load,
+            right: &row,
+        };
+        let list = workspaces(2, 0);
+
+        let left = layout.left_row(&list, &load)[0].bounds;
+        let right = layout.right_row(&row)[0].bounds;
+
+        assert!(left.x + left.width < right.x);
+        assert_eq!(
+            layout.hit(left.x + 1.0, left.y + 1.0, &list, modules),
+            Some(BarIntent::ActivateModule(ModuleId::Processor))
+        );
+        assert_eq!(
+            layout.hit(right.x + 1.0, right.y + 1.0, &list, modules),
+            Some(BarIntent::ActivateModule(ModuleId::Notifications))
+        );
+        // Hover names the same identity a press resolves, on either side.
+        assert_eq!(
+            layout.hover(left.x + 1.0, left.y + 1.0, &list, modules),
+            Some(BarZone::Module(ModuleId::Processor))
+        );
+    }
+
+    #[test]
+    fn hovering_a_module_tints_only_that_one_across_both_clusters() {
+        let layout = BarLayout::new(1920.0);
+        let load = vec![
+            crate::bar::modules::processor(12),
+            crate::bar::modules::ram(40),
+        ];
+        let row = bell(IndicatorState::Idle);
+        let modules = BarModules {
+            left: &load,
+            right: &row,
+        };
+
+        let mut labels = Vec::new();
+        let hovered = layout.scene(
+            &[],
+            "14:32",
+            modules,
+            Some(BarZone::Module(ModuleId::Ram)),
+            1.0,
+            &mut labels,
+        );
+
+        // Shapes are background, then the left cluster in order, then the right.
+        let fills: Vec<_> = hovered.shapes.iter().map(|shape| shape.fill).collect();
+        assert_eq!(
+            fills,
+            vec![BACKGROUND, MODULE_IDLE, PALETTE.surface_hover, MODULE_IDLE]
         );
     }
 
@@ -552,12 +751,12 @@ mod tests {
         ];
 
         // Wide enough for both.
-        assert_eq!(BarLayout::new(1920.0).module_row(&row).len(), 2);
+        assert_eq!(BarLayout::new(1920.0).right_row(&row).len(), 2);
 
         // Too narrow for the pair: the leftmost goes first, so the survivor keeps its position
         // against the edge rather than sliding right as its neighbour disappears.
         let cramped = BarLayout::new(200.0);
-        let placed = cramped.module_row(&row);
+        let placed = cramped.right_row(&row);
         assert_eq!(placed.len(), 1);
         assert_eq!(placed[0].module.id, ModuleId::Notifications);
         assert_eq!(
@@ -568,7 +767,7 @@ mod tests {
         // Absurdly narrow still draws the indicator. Reaching the center is why the bar exists,
         // so an unreachable one is the worse failure.
         let sliver = BarLayout::new(64.0);
-        let placed = sliver.module_row(&row);
+        let placed = sliver.right_row(&row);
         assert_eq!(placed.len(), 1);
         assert_eq!(placed[0].module.id, ModuleId::Notifications);
     }
@@ -580,12 +779,26 @@ mod tests {
         let mut labels = Vec::new();
 
         let one = layout
-            .scene(&workspaces(1, 0), "14:32", &row, None, 1.0, &mut labels)
+            .scene(
+                &workspaces(1, 0),
+                "14:32",
+                right(&row),
+                None,
+                1.0,
+                &mut labels,
+            )
             .text[1]
             .baseline;
         let mut labels = Vec::new();
         let six = layout
-            .scene(&workspaces(6, 2), "14:32", &row, None, 1.0, &mut labels)
+            .scene(
+                &workspaces(6, 2),
+                "14:32",
+                right(&row),
+                None,
+                1.0,
+                &mut labels,
+            )
             .text[6]
             .baseline;
 
@@ -602,7 +815,7 @@ mod tests {
 
         assert!(wide.visible_pills(&many).len() > narrow.visible_pills(&many).len());
         let mut labels = Vec::new();
-        let shown = narrow.scene(&many, "14:32", &row, None, 1.0, &mut labels);
+        let shown = narrow.scene(&many, "14:32", right(&row), None, 1.0, &mut labels);
         let last = shown.shapes[shown.shapes.len() - 2].bounds;
         assert!(last.x + last.width <= narrow.clock().x);
         // Even an absurdly narrow bar still draws its clock and indicator.
@@ -612,7 +825,7 @@ mod tests {
         let mut labels = Vec::new();
         assert_eq!(
             sliver
-                .scene(&few, "14:32", &row, None, 1.0, &mut labels,)
+                .scene(&few, "14:32", right(&row), None, 1.0, &mut labels,)
                 .text
                 .len(),
             2
@@ -626,7 +839,7 @@ mod tests {
         let list = workspaces(3, 1);
         let mut labels = Vec::new();
 
-        let scene = layout.scene(&list, "14:32", &row, None, 1.0, &mut labels);
+        let scene = layout.scene(&list, "14:32", right(&row), None, 1.0, &mut labels);
 
         let pills: Vec<_> = scene.shapes[1..4].iter().map(|pill| pill.fill).collect();
         assert_eq!(pills, vec![PILL_OCCUPIED, PILL_FOCUSED, PILL_OCCUPIED]);
@@ -648,7 +861,7 @@ mod tests {
         list[0].name = "web".into();
         let mut labels = Vec::new();
 
-        let scene = layout.scene(&list, "14:32", &row, None, 1.0, &mut labels);
+        let scene = layout.scene(&list, "14:32", right(&row), None, 1.0, &mut labels);
 
         assert_eq!(scene.text[0].content, "1");
     }
@@ -685,7 +898,7 @@ mod tests {
         ];
         let mut labels = Vec::new();
 
-        let scene = layout.scene(&list, "14:32", &row, None, 1.0, &mut labels);
+        let scene = layout.scene(&list, "14:32", right(&row), None, 1.0, &mut labels);
 
         assert_eq!(scene.shapes[1].fill, PILL_FOCUSED);
         assert_eq!(scene.shapes[2].fill, PILL_OCCUPIED);
@@ -707,7 +920,7 @@ mod tests {
         list[0].urgent = true;
         let mut labels = Vec::new();
 
-        let scene = layout.scene(&list, "14:32", &row, None, 1.0, &mut labels);
+        let scene = layout.scene(&list, "14:32", right(&row), None, 1.0, &mut labels);
 
         assert_eq!(scene.shapes[1].fill, PILL_URGENT);
         assert_eq!(scene.text[0].style.color, TEXT_ON_FOCUS);
@@ -723,7 +936,7 @@ mod tests {
         list[0].urgent = true;
         let mut labels = Vec::new();
 
-        let scene = layout.scene(&list, "14:32", &row, None, 1.0, &mut labels);
+        let scene = layout.scene(&list, "14:32", right(&row), None, 1.0, &mut labels);
 
         assert_eq!(scene.shapes[1].fill, PILL_FOCUSED);
     }
@@ -734,7 +947,7 @@ mod tests {
         let colour = |state| {
             let mut labels = Vec::new();
             let row = bell(state);
-            let scene = layout.scene(&[], "14:32", &row, None, 1.0, &mut labels);
+            let scene = layout.scene(&[], "14:32", right(&row), None, 1.0, &mut labels);
             scene.text[scene.text.len() - 1].style.color
         };
 
@@ -751,7 +964,7 @@ mod tests {
         let shape_count = |state| {
             let mut labels = Vec::new();
             layout
-                .scene(&[], "14:32", &bell(state), None, 1.0, &mut labels)
+                .scene(&[], "14:32", right(&bell(state)), None, 1.0, &mut labels)
                 .shapes
                 .len()
         };
@@ -767,7 +980,7 @@ mod tests {
 
         let unread_row = bell(IndicatorState::Unread);
         let mut labels = Vec::new();
-        let scene = layout.scene(&[], "14:32", &unread_row, None, 1.0, &mut labels);
+        let scene = layout.scene(&[], "14:32", right(&unread_row), None, 1.0, &mut labels);
         let badge = scene.shapes.last().unwrap();
         assert_eq!(badge.fill, MODULE_BADGE);
         // Anchored to the indicator's own top-right corner, not floating free of it.
@@ -791,20 +1004,20 @@ mod tests {
         let second = nth_pill(layout, &list, 1);
 
         assert_eq!(
-            layout.hit(indicator.x + 1.0, indicator.y + 1.0, &list, &row),
+            layout.hit(indicator.x + 1.0, indicator.y + 1.0, &list, right(&row)),
             Some(BarIntent::ActivateModule(ModuleId::Notifications))
         );
         assert_eq!(
-            layout.hit(second.x + 1.0, second.y + 1.0, &list, &row),
+            layout.hit(second.x + 1.0, second.y + 1.0, &list, right(&row)),
             Some(BarIntent::ActivateWorkspace(2))
         );
         // The gap between pills, the empty middle, and a point with no pill behind it at all.
         assert_eq!(
-            layout.hit(second.x - 2.0, second.y + 1.0, &list, &row),
+            layout.hit(second.x - 2.0, second.y + 1.0, &list, right(&row)),
             None
         );
-        assert_eq!(layout.hit(900.0, 16.0, &list, &row), None);
-        assert_eq!(layout.hit(2000.0, 16.0, &list, &row), None);
+        assert_eq!(layout.hit(900.0, 16.0, &list, right(&row)), None);
+        assert_eq!(layout.hit(2000.0, 16.0, &list, right(&row)), None);
     }
 
     #[test]
@@ -819,7 +1032,7 @@ mod tests {
         // The layout reports identity, so the runtime's behavior table never depends on where a
         // module happened to be drawn.
         assert_eq!(
-            layout.hit(date.x + 1.0, date.y + 1.0, &[], &row),
+            layout.hit(date.x + 1.0, date.y + 1.0, &[], right(&row)),
             Some(BarIntent::ActivateModule(ModuleId::Date))
         );
     }
@@ -833,14 +1046,14 @@ mod tests {
         let second = nth_pill(layout, &list, 1);
 
         assert_eq!(
-            layout.hover(indicator.x + 1.0, indicator.y + 1.0, &list, &row),
-            Some(BarZone::Module(0))
+            layout.hover(indicator.x + 1.0, indicator.y + 1.0, &list, right(&row)),
+            Some(BarZone::Module(ModuleId::Notifications))
         );
         assert_eq!(
-            layout.hover(second.x + 1.0, second.y + 1.0, &list, &row),
+            layout.hover(second.x + 1.0, second.y + 1.0, &list, right(&row)),
             Some(BarZone::WorkspacePill(1))
         );
-        assert_eq!(layout.hover(900.0, 16.0, &list, &row), None);
+        assert_eq!(layout.hover(900.0, 16.0, &list, right(&row)), None);
     }
 
     #[test]
@@ -850,12 +1063,12 @@ mod tests {
         let list = workspaces(3, 1);
 
         let mut labels = Vec::new();
-        let unhovered = layout.scene(&list, "14:32", &row, None, 1.0, &mut labels);
+        let unhovered = layout.scene(&list, "14:32", right(&row), None, 1.0, &mut labels);
         let mut labels = Vec::new();
         let idle_hovered = layout.scene(
             &list,
             "14:32",
-            &row,
+            right(&row),
             Some(BarZone::WorkspacePill(0)),
             1.0,
             &mut labels,
@@ -864,7 +1077,7 @@ mod tests {
         let focused_hovered = layout.scene(
             &list,
             "14:32",
-            &row,
+            right(&row),
             Some(BarZone::WorkspacePill(1)),
             1.0,
             &mut labels,
@@ -873,8 +1086,8 @@ mod tests {
         let indicator_hovered = layout.scene(
             &list,
             "14:32",
-            &row,
-            Some(BarZone::Module(0)),
+            right(&row),
+            Some(BarZone::Module(ModuleId::Notifications)),
             1.0,
             &mut labels,
         );
@@ -916,7 +1129,7 @@ mod tests {
         let hovered = layout.scene(
             &list,
             "14:32",
-            &row,
+            right(&row),
             Some(BarZone::WorkspacePill(1)),
             1.0,
             &mut labels,
@@ -944,7 +1157,7 @@ mod tests {
                 first.x + first.width + PILL_GAP * 0.5,
                 first.y + 1.0,
                 &list,
-                &row,
+                right(&row),
             ),
             None
         );
@@ -973,9 +1186,9 @@ mod tests {
         let list = workspaces(2, 0);
 
         let mut labels = Vec::new();
-        let plain = layout.scene(&list, "14:32", &row, None, 1.0, &mut labels);
+        let plain = layout.scene(&list, "14:32", right(&row), None, 1.0, &mut labels);
         let mut labels = Vec::new();
-        let scaled = layout.scene(&list, "14:32", &row, None, 2.0, &mut labels);
+        let scaled = layout.scene(&list, "14:32", right(&row), None, 2.0, &mut labels);
 
         assert_eq!(
             scaled.shapes[0].bounds.height,

@@ -1,6 +1,6 @@
 //! Resident notification runtime: one bounded GLib/Wayland/timerfd poll loop.
 
-use crate::bar::layout::{BarIntent, BarLayout};
+use crate::bar::layout::{BarIntent, BarLayout, BarModules};
 use crate::bar::model::{IndicatorState, ModuleContent, ModuleId};
 use crate::bar::modules as bar_modules;
 use crate::notification::card::{
@@ -1247,8 +1247,12 @@ impl NotificationRuntime {
         let workspaces = self
             .bars
             .workspaces_for(&self.output_name(bar.output_global));
-        let modules = self.bar_modules();
-        match layout.hit(x, y, &workspaces, &modules) {
+        let (left, right) = self.bar_modules();
+        let modules = BarModules {
+            left: &left,
+            right: &right,
+        };
+        match layout.hit(x, y, &workspaces, modules) {
             Some(BarIntent::ActivateModule(id)) => self.press_bar_module(id),
             Some(BarIntent::ActivateWorkspace(id)) => self.activate_workspace(id),
             None => {}
@@ -1382,8 +1386,16 @@ impl NotificationRuntime {
         let output_global = bar.output_global;
         let layout = BarLayout::new(bar.surface.width as f32);
         let workspaces = self.bars.workspaces_for(&self.output_name(output_global));
-        let modules = self.bar_modules();
-        let hover = layout.hover(x, y, &workspaces, &modules);
+        let (left, right) = self.bar_modules();
+        let hover = layout.hover(
+            x,
+            y,
+            &workspaces,
+            BarModules {
+                left: &left,
+                right: &right,
+            },
+        );
         if !self.bars.set_hover(hover.map(|zone| (output_global, zone))) {
             return;
         }
@@ -1718,31 +1730,42 @@ impl NotificationRuntime {
         }
     }
 
-    /// The right-side module row, newest state each time it is asked for.
+    /// Both module clusters, newest state each time they are asked for.
     ///
     /// Built in one place and shared by the render, press, and hover paths, so the three can
-    /// never disagree about which modules exist or where they sit. Order here is the row's
-    /// left-to-right reading order; the rightmost module is the last one listed.
-    fn bar_modules(&self) -> Vec<ModuleContent> {
-        vec![
+    /// never disagree about which modules exist or where they sit. Each `Vec` is in its cluster's
+    /// own left-to-right reading order.
+    ///
+    /// The split follows what a module is, not where it fits: the left cluster reports on this
+    /// machine's own load, and the right cluster reports on everything the machine talks to —
+    /// devices, links, and the notifications they produce.
+    fn bar_modules(&self) -> (Vec<ModuleContent>, Vec<ModuleContent>) {
+        let left = vec![
             bar_modules::processor(self.stats.cpu()),
             bar_modules::ram(self.stats.memory()),
-            bar_modules::date(self.bars.date()),
+        ];
+        let right = vec![
             bar_modules::notifications(IndicatorState::resolve(
                 self.state.dnd_enabled(),
                 self.state.history().iter().any(|entry| entry.unread),
             )),
-        ]
+            bar_modules::date(self.bars.date()),
+        ];
+        (left, right)
     }
 
     fn render_bars(&mut self) {
-        let modules = self.bar_modules();
+        let (left, right) = self.bar_modules();
+        let modules = BarModules {
+            left: &left,
+            right: &right,
+        };
         for index in 0..self.bars.bars().len() {
-            self.render_bar(index, &modules);
+            self.render_bar(index, modules);
         }
     }
 
-    fn render_bar(&mut self, index: usize, modules: &[ModuleContent]) {
+    fn render_bar(&mut self, index: usize, modules: BarModules<'_>) {
         let data = (self as *mut Self).cast();
         let listener = &self.frame_listener;
         let display = self.display;
