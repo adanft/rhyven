@@ -18,6 +18,7 @@ use crate::notification::state::{NotificationEffect, NotificationState};
 use crate::notification::toast_stack::{
     SURFACE_HEIGHT as TOAST_HEIGHT, SURFACE_WIDTH as TOAST_WIDTH, ToastStack,
 };
+use crate::platform::audio::{self, AudioEvents, AudioState};
 use crate::platform::hyprland_ipc::{self, EventStream, HyprEvent, SocketPaths};
 use crate::platform::icon_worker::{IconBitmapKey, IconRequest, IconWorker};
 use crate::platform::local_time::relative_age;
@@ -59,6 +60,8 @@ const CENTER_ANCHOR: u32 = ANCHOR_TOP | ANCHOR_RIGHT;
 const CENTER_MARGIN: i32 = 24;
 /// How long to wait before retrying a dropped compositor stream.
 const HYPR_RETRY_INTERVAL: Duration = Duration::from_secs(2);
+/// How long to wait before restarting a dropped audio subscription.
+const AUDIO_RETRY_INTERVAL: Duration = Duration::from_secs(5);
 /// How often the kernel's CPU and memory counters are sampled.
 ///
 /// One second is the shortest interval that still produces a meaningful CPU delta, and it is the
@@ -291,6 +294,12 @@ struct NotificationRuntime {
     /// when a displayed percentage actually changes, so an idle machine still repaints rarely.
     stats_timer: TimerFd,
     stats: SystemStats,
+    /// PulseAudio's change stream. Events trigger, a query resolves — so an idle session spawns
+    /// nothing, and nothing here samples on a timer.
+    audio_events: Option<AudioEvents>,
+    audio: AudioState,
+    /// Earliest moment a dropped audio subscription may be restarted.
+    audio_retry_at: Instant,
     log: Log,
     /// Icon decoding runs off the event loop; its descriptor joins the poll set.
     icons: Option<IconWorker>,
@@ -399,6 +408,9 @@ impl NotificationRuntime {
             clock: TimerFd::new()?,
             stats_timer: TimerFd::new()?,
             stats: SystemStats::default(),
+            audio_events: None,
+            audio: AudioState::default(),
+            audio_retry_at: Instant::now(),
             log: Log::default(),
             icons: IconWorker::new().ok(),
             icon_cache: IconCache::new(),
@@ -492,6 +504,7 @@ impl NotificationRuntime {
         self.restore_history();
         self.advance_clock()?;
         self.advance_stats()?;
+        self.connect_audio();
         self.connect_compositor();
         self.connect_wayland();
         loop {
@@ -528,6 +541,15 @@ impl NotificationRuntime {
                 fd: self.stats_timer.fd(),
                 events: POLLIN,
                 revents: 0,
+            });
+            let audio_index = self.audio_events.as_ref().map(|events| {
+                let index = fds.len();
+                fds.push(PollFd {
+                    fd: events.fd(),
+                    events: POLLIN,
+                    revents: 0,
+                });
+                index
             });
             let glib_start = fds.len();
             fds.extend(
@@ -604,6 +626,9 @@ impl NotificationRuntime {
                 self.stats_timer.consume()?;
                 self.advance_stats()?;
             }
+            if audio_index.is_some_and(|index| fds[index].revents != 0) {
+                self.drain_audio_events();
+            }
             if hypr_index.is_some_and(|index| fds[index].revents != 0) {
                 self.drain_compositor_events();
             }
@@ -611,6 +636,7 @@ impl NotificationRuntime {
                 self.drain_icons();
             }
             self.retry_compositor();
+            self.retry_audio();
             self.reduce_mailbox()?;
             self.resolve_presentation();
             self.persist_history();
@@ -713,6 +739,21 @@ impl NotificationRuntime {
             return;
         }
         self.connect_compositor();
+    }
+
+    /// Restarts a dropped audio subscription, no more often than the backoff allows.
+    ///
+    /// The bound matters more here than for the compositor socket: a missing `pactl` fails by
+    /// failing to spawn, and retrying that every loop turn would fork a process per Wayland event.
+    fn retry_audio(&mut self) {
+        if self.audio_events.is_some() {
+            return;
+        }
+        if Instant::now() < self.audio_retry_at {
+            return;
+        }
+        self.audio_retry_at = Instant::now() + AUDIO_RETRY_INTERVAL;
+        self.connect_audio();
     }
 
     /// Most events are only a trigger — the state itself always comes from a request, because
@@ -829,6 +870,50 @@ impl NotificationRuntime {
             self.try_render();
         }
         self.stats_timer.arm_after(STATS_INTERVAL)
+    }
+
+    /// Starts the audio subscription and takes a first reading, so the modules are correct before
+    /// anything changes rather than only after the first event.
+    ///
+    /// An absent PulseAudio client leaves both endpoints unavailable and nothing else affected:
+    /// the audio modules read as silent, and the rest of the bar never learns there was a problem.
+    fn connect_audio(&mut self) {
+        if self.audio_events.is_some() {
+            return;
+        }
+        self.audio_events = AudioEvents::start();
+        if self.audio_events.is_some() {
+            self.adopt_audio(audio::query());
+        }
+    }
+
+    /// Reads whatever the subscription has to say and refreshes once if any of it mattered.
+    ///
+    /// A burst of twenty events costs one query, and a stream that ended drops the subscription
+    /// so the next loop turn restarts it — a PulseAudio restart must not require restarting
+    /// Wayface, the same way a compositor restart does not.
+    fn drain_audio_events(&mut self) {
+        let Some(events) = self.audio_events.as_mut() else {
+            return;
+        };
+        match events.drain() {
+            Some(true) => self.adopt_audio(audio::query()),
+            Some(false) => {}
+            None => {
+                self.audio_events = None;
+                self.adopt_audio(AudioState::default());
+            }
+        }
+    }
+
+    /// Folds a reading in, redrawing only when what the modules actually draw has changed.
+    fn adopt_audio(&mut self, next: AudioState) {
+        if next == self.audio {
+            return;
+        }
+        self.audio = next;
+        self.bars.mark_all_dirty();
+        self.try_render();
     }
 
     fn ensure_notification_ipc(&mut self) -> Result<(), String> {
@@ -1266,7 +1351,11 @@ impl NotificationRuntime {
             ModuleId::Notifications => self.toggle_center(),
             // Readings that report rather than act. Pressing one is deliberately inert: a module
             // gains a press only alongside the surface that press is meant to open.
-            ModuleId::Processor | ModuleId::Ram | ModuleId::Date => {}
+            ModuleId::Processor
+            | ModuleId::Ram
+            | ModuleId::Sound
+            | ModuleId::Microphone
+            | ModuleId::Date => {}
         }
     }
 
@@ -1745,6 +1834,8 @@ impl NotificationRuntime {
             bar_modules::ram(self.stats.memory()),
         ];
         let right = vec![
+            bar_modules::sound(self.audio.sink),
+            bar_modules::microphone(self.audio.source),
             bar_modules::notifications(IndicatorState::resolve(
                 self.state.dnd_enabled(),
                 self.state.history().iter().any(|entry| entry.unread),

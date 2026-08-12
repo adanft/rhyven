@@ -1,4 +1,5 @@
 pub mod apps;
+pub mod audio;
 mod cairo;
 pub mod clipboard;
 pub mod control;

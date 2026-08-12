@@ -9,6 +9,7 @@
 //! clock, a socket, or a file.
 
 use super::model::{IndicatorState, ModuleContent, ModuleId, ModuleTint};
+use crate::platform::audio::Endpoint;
 
 /// A bell. The notification indicator has kept this glyph since the bar first existed.
 const GLYPH_NOTIFICATIONS: &str = "\u{f0f3}";
@@ -41,6 +42,60 @@ fn load_tint(percentage: u8, warning: u8, danger: u8) -> ModuleTint {
     } else {
         ModuleTint::Normal
     }
+}
+
+/// A speaker at each of the three levels, and the crossed-out speaker that means silence.
+const GLYPH_VOLUME_LOW: &str = "\u{f026}";
+const GLYPH_VOLUME_MEDIUM: &str = "\u{f027}";
+const GLYPH_VOLUME_HIGH: &str = "\u{f028}";
+const GLYPH_VOLUME_MUTED: &str = "\u{f6a9}";
+/// A microphone, and the crossed-out microphone that means silence.
+const GLYPH_MICROPHONE: &str = "\u{f130}";
+const GLYPH_MICROPHONE_MUTED: &str = "\u{f131}";
+
+/// Where the speaker glyph gains another wave. Thirds, so each of the three glyphs covers an
+/// equal share of the range and none of them is the one you almost always see.
+const VOLUME_MEDIUM: u8 = 34;
+const VOLUME_HIGH: u8 = 67;
+
+/// Output volume.
+///
+/// Muted and unavailable collapse into one presentation deliberately: both mean "no sound is
+/// coming out of here", and the crossed-out glyph says that better than a `0%` a user would read
+/// as a working device turned down.
+pub(crate) fn sound(endpoint: Endpoint) -> ModuleContent {
+    if !endpoint.available || endpoint.muted {
+        return ModuleContent::glyph(ModuleId::Sound, GLYPH_VOLUME_MUTED, ModuleTint::Muted);
+    }
+    let glyph = if endpoint.volume < VOLUME_MEDIUM {
+        GLYPH_VOLUME_LOW
+    } else if endpoint.volume < VOLUME_HIGH {
+        GLYPH_VOLUME_MEDIUM
+    } else {
+        GLYPH_VOLUME_HIGH
+    };
+    ModuleContent::valued(
+        ModuleId::Sound,
+        glyph,
+        format!("{}%", endpoint.volume),
+        ModuleTint::Normal,
+    )
+}
+
+/// Input volume.
+///
+/// The microphone shows no level when it is live: what matters about an input is whether it is
+/// listening, and a percentage beside it invites reading a sensitivity nobody set deliberately.
+/// Muted is the state worth seeing, and it gets its own glyph.
+pub(crate) fn microphone(endpoint: Endpoint) -> ModuleContent {
+    if !endpoint.available || endpoint.muted {
+        return ModuleContent::glyph(
+            ModuleId::Microphone,
+            GLYPH_MICROPHONE_MUTED,
+            ModuleTint::Muted,
+        );
+    }
+    ModuleContent::glyph(ModuleId::Microphone, GLYPH_MICROPHONE, ModuleTint::Normal)
 }
 
 /// CPU load as a whole percentage.
@@ -97,6 +152,62 @@ mod tests {
         assert!(notifications(IndicatorState::Unread).badge);
         // Do-not-disturb is loud enough by color; a badge on top would say nothing new.
         assert!(!notifications(IndicatorState::DoNotDisturb).badge);
+    }
+
+    /// A working endpoint at the given volume.
+    fn live(volume: u8) -> Endpoint {
+        Endpoint {
+            volume,
+            muted: false,
+            available: true,
+        }
+    }
+
+    #[test]
+    fn the_speaker_gains_a_wave_at_each_third() {
+        assert_eq!(sound(live(0)).glyph, GLYPH_VOLUME_LOW);
+        assert_eq!(sound(live(33)).glyph, GLYPH_VOLUME_LOW);
+        assert_eq!(sound(live(34)).glyph, GLYPH_VOLUME_MEDIUM);
+        assert_eq!(sound(live(66)).glyph, GLYPH_VOLUME_MEDIUM);
+        assert_eq!(sound(live(67)).glyph, GLYPH_VOLUME_HIGH);
+        assert_eq!(sound(live(100)).glyph, GLYPH_VOLUME_HIGH);
+    }
+
+    #[test]
+    fn silence_and_absence_read_the_same_because_they_mean_the_same() {
+        let muted = Endpoint {
+            volume: 80,
+            muted: true,
+            available: true,
+        };
+
+        // Both say "no sound comes out of here", which the crossed-out glyph states better than
+        // a percentage would.
+        assert_eq!(sound(muted).glyph, GLYPH_VOLUME_MUTED);
+        assert_eq!(sound(Endpoint::default()).glyph, GLYPH_VOLUME_MUTED);
+        assert_eq!(sound(muted).tint, ModuleTint::Muted);
+        // A muted device shows no reading, so nobody reads a level that is not being heard.
+        assert!(sound(muted).value.is_none());
+        assert_eq!(sound(live(80)).value.as_deref(), Some("80%"));
+    }
+
+    #[test]
+    fn the_microphone_reports_whether_it_listens_never_how_loudly() {
+        // An input's level is a sensitivity nobody set deliberately; what matters is live or not.
+        assert!(microphone(live(90)).value.is_none());
+        assert_eq!(microphone(live(90)).glyph, GLYPH_MICROPHONE);
+        assert_eq!(microphone(live(10)).glyph, GLYPH_MICROPHONE);
+
+        let muted = Endpoint {
+            volume: 90,
+            muted: true,
+            available: true,
+        };
+        assert_eq!(microphone(muted).glyph, GLYPH_MICROPHONE_MUTED);
+        assert_eq!(
+            microphone(Endpoint::default()).glyph,
+            GLYPH_MICROPHONE_MUTED
+        );
     }
 
     #[test]
