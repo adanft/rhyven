@@ -316,6 +316,7 @@ mod tests {
             link: None,
             bluetooth: Some(BluetoothState::Powered),
             wireless_enabled: Some(true),
+            avatar: None,
         };
 
         let rows = controls(

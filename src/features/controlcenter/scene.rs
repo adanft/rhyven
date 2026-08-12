@@ -1,7 +1,7 @@
 //! Pure geometry and drawing for the control centre.
 
 use super::model::{Control, ControlKind};
-use crate::runtime::overlay::{OverlayScene, OverlayText};
+use crate::runtime::overlay::{OverlayImage, OverlayScene, OverlayText};
 use crate::shared::ui::{
     Color, CornerRadii, FontStack, Rect, RoundedRect, TextAlignment, TextConstraint, TextOverflow,
     TextStyle, ToggleSwitch,
@@ -15,6 +15,8 @@ const ROW_HEIGHT: f32 = 62.0;
 const ROW_GAP: f32 = 8.0;
 const ROW_RADIUS: f32 = 10.0;
 const HEADER_HEIGHT: f32 = 36.0;
+/// The user's picture, drawn round in the header.
+const AVATAR_SIZE: f32 = 28.0;
 
 const GLYPH_BOX: f32 = 34.0;
 const LABEL_SIZE: f32 = 13.0;
@@ -264,6 +266,7 @@ impl Layout {
 pub(crate) fn compose(
     controls: &[Control],
     hovered: Option<ControlTarget>,
+    avatar: Option<&std::path::Path>,
     theme: &Theme,
     width: i32,
     height: i32,
@@ -277,10 +280,28 @@ pub(crate) fn compose(
         CornerRadii::all(PANEL_RADIUS),
         colors.panel,
     ));
+    // The picture goes first, and the title starts after it — a header that reflowed depending on
+    // whether the user has set one would put the title in two different places on two machines.
+    let avatar_bounds = Rect::new(
+        layout.panel.x + PANEL_PADDING,
+        layout.panel.y + PANEL_PADDING * 0.5,
+        AVATAR_SIZE,
+        AVATAR_SIZE,
+    );
+    if let Some(avatar) = avatar {
+        scene.images.push(OverlayImage {
+            source: avatar.to_path_buf(),
+            pixels: None,
+            bounds: avatar_bounds,
+            // A full corner radius on a square is a circle, which is how every other shell draws
+            // a person rather than a picture.
+            corner_radius: AVATAR_SIZE * 0.5,
+        });
+    }
     scene.text.push(text(
         "Controls",
         Rect::new(
-            layout.panel.x + PANEL_PADDING,
+            avatar_bounds.x + AVATAR_SIZE + PANEL_PADDING * 0.5,
             layout.panel.y,
             layout.panel.width,
             HEADER_HEIGHT,
@@ -524,6 +545,7 @@ mod tests {
                 link: None,
                 bluetooth: Some(BluetoothState::Powered),
                 wireless_enabled: Some(true),
+                avatar: None,
             },
             Vec::new(),
             Vec::new(),
@@ -633,7 +655,7 @@ mod tests {
 
     #[test]
     fn a_panel_with_nothing_to_control_says_so() {
-        let scene = compose(&[], None, &Theme::DEFAULT, 1920, 1080);
+        let scene = compose(&[], None, None, &Theme::DEFAULT, 1920, 1080);
 
         assert!(
             scene
@@ -646,7 +668,7 @@ mod tests {
     #[test]
     fn a_muted_slider_dims_its_glyph_without_losing_its_level() {
         let controls = every_control();
-        let scene = compose(&controls, None, &Theme::DEFAULT, 1920, 1080);
+        let scene = compose(&controls, None, None, &Theme::DEFAULT, 1920, 1080);
         let colors = Colors::resolve(&Theme::DEFAULT.palette);
 
         // The microphone is muted at eighty percent: the glyph says silenced, the number keeps
@@ -658,5 +680,51 @@ mod tests {
             .expect("the muted glyph is drawn");
         assert_eq!(glyph.style.color, colors.text_muted);
         assert!(scene.text.iter().any(|text| text.content == "80%"));
+    }
+
+    #[test]
+    fn a_user_with_no_picture_still_gets_the_same_header() {
+        let without = compose(&[], None, None, &Theme::DEFAULT, 1920, 1080);
+        let with = compose(
+            &[],
+            None,
+            Some(std::path::Path::new("/home/example/.face")),
+            &Theme::DEFAULT,
+            1920,
+            1080,
+        );
+
+        // The title sits in the same place either way. A header that reflowed depending on
+        // whether a picture was set would look different on two machines for no reason the user
+        // could name.
+        let title = |scene: &OverlayScene| {
+            scene
+                .text
+                .iter()
+                .find(|text| text.content == "Controls")
+                .expect("the header is titled")
+                .baseline
+        };
+        assert_eq!(title(&without), title(&with));
+        assert!(without.images.is_empty());
+        assert_eq!(with.images.len(), 1);
+    }
+
+    #[test]
+    fn the_picture_is_drawn_as_a_circle() {
+        let scene = compose(
+            &[],
+            None,
+            Some(std::path::Path::new("/home/example/.face")),
+            &Theme::DEFAULT,
+            1920,
+            1080,
+        );
+
+        // A full corner radius on a square is a circle, which is how a person is drawn rather
+        // than a picture.
+        let image = &scene.images[0];
+        assert_eq!(image.bounds.width, image.bounds.height);
+        assert_eq!(image.corner_radius, image.bounds.width * 0.5);
     }
 }

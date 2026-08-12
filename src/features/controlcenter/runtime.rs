@@ -197,7 +197,14 @@ impl OverlayFeature for ControlCenterFeature {
     }
 
     fn scene(&self, width: i32, height: i32, _caret_visible: bool) -> OverlayScene {
-        scene::compose(&self.rows, self.hovered, &self.theme, width, height)
+        scene::compose(
+            &self.rows,
+            self.hovered,
+            self.services.avatar.as_deref(),
+            &self.theme,
+            width,
+            height,
+        )
     }
 }
 
@@ -229,6 +236,7 @@ mod tests {
                 link: None,
                 bluetooth: Some(BluetoothState::Powered),
                 wireless_enabled: Some(true),
+                avatar: None,
             },
             outputs: Vec::new(),
             inputs: Vec::new(),

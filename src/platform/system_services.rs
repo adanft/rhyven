@@ -10,6 +10,7 @@
 //! error, and all of which simply mean the corresponding module does not appear.
 
 use super::system_bus::{Property, SystemBus};
+use std::path::PathBuf;
 
 /// The service names watched for change signals. Reading happens only when one of them says
 /// something moved, which is what keeps this file off any timer.
@@ -91,6 +92,8 @@ pub(crate) struct SystemServices {
     pub bluetooth: Option<BluetoothState>,
     /// Whether the wireless radio is on, which is not the same as being connected by it.
     pub wireless_enabled: Option<bool>,
+    /// The picture this user set for themselves, when they set one.
+    pub avatar: Option<PathBuf>,
 }
 
 /// Reads everything the shell shows or controls. Runs in response to a change signal,
@@ -101,6 +104,7 @@ pub(crate) fn read(bus: &SystemBus) -> SystemServices {
         link: read_link(bus),
         bluetooth: read_bluetooth(bus),
         wireless_enabled: read_wireless_enabled(bus),
+        avatar: read_user_avatar(bus),
     }
 }
 
@@ -245,6 +249,35 @@ pub(crate) fn set_power_profile(bus: &SystemBus, profile: PowerProfile) -> bool 
     bus.set_string(ACTIVE_PROFILE, profile.key())
 }
 
+/// The path AccountsService publishes this user under.
+///
+/// Built from the effective uid rather than resolved with `FindUserByName`. The convention is
+/// documented and stable, and constructing it avoids a round trip whose only job would be to hand
+/// back a string this side can already write — one that would also need the user's own name,
+/// which is a second thing to get wrong.
+fn accounts_user_path() -> String {
+    format!(
+        "/org/freedesktop/Accounts/User{}",
+        super::secure_dir::effective_uid()
+    )
+}
+
+/// The picture this user has set for themselves, if it is still a file that exists.
+///
+/// Checked rather than trusted: AccountsService stores a path, and a picture can be deleted
+/// without anything telling the account daemon about it.
+pub(crate) fn read_user_avatar(bus: &SystemBus) -> Option<PathBuf> {
+    let path = accounts_user_path();
+    let icon = bus.string(Property {
+        service: "org.freedesktop.Accounts",
+        path: &path,
+        interface: "org.freedesktop.Accounts.User",
+        name: "IconFile",
+    })?;
+    let icon = PathBuf::from(icon.trim());
+    (icon.is_absolute() && icon.is_file()).then_some(icon)
+}
+
 /// The first Bluetooth adapter's power state, or `None` when the machine has no adapter.
 ///
 /// Only `hci0` is consulted. A second adapter is rare enough that enumerating the object tree to
@@ -295,6 +328,16 @@ mod tests {
         assert!(PowerProfile::parse("turbo").is_none());
         assert!(PowerProfile::parse("").is_none());
         assert!(PowerProfile::parse("Balanced").is_none());
+    }
+
+    #[test]
+    fn the_account_path_is_built_from_the_uid_this_process_runs_as() {
+        let path = accounts_user_path();
+
+        // The documented convention. Constructing it avoids a round trip whose only job would be
+        // to hand back a string this side can already write.
+        assert!(path.starts_with("/org/freedesktop/Accounts/User"));
+        assert!(path.ends_with(&super::super::secure_dir::effective_uid().to_string()));
     }
 
     #[test]
