@@ -31,6 +31,10 @@ const OPTION_GAP: f32 = 6.0;
 /// track's length never changes as the number goes from `9%` to `100%` — a track that shortened
 /// while you dragged it would move the value out from under the pointer.
 const VALUE_WIDTH: f32 = 46.0;
+/// One device entry in a list row. Shorter than a control row: it carries a name and nothing to
+/// adjust, so the height a slider needs would only be empty space.
+const DEVICE_HEIGHT: f32 = 26.0;
+const DEVICE_GAP: f32 = 4.0;
 
 /// Every colour the panel draws.
 #[derive(Debug, Clone, Copy)]
@@ -80,10 +84,23 @@ pub(crate) struct Layout {
 }
 
 impl Layout {
-    pub(crate) fn centered(width: i32, height: i32, rows: usize) -> Self {
+    /// Centres the panel, sized to its actual rows — a device list is taller than a slider, so a
+    /// fixed row height would either clip the list or leave a gap under everything else.
+    pub(crate) fn centered(width: i32, height: i32, controls: &[Control]) -> Self {
+        let rows = controls.len();
         let count = rows.max(1) as f32;
-        let panel_height =
-            HEADER_HEIGHT + ROW_HEIGHT * count + ROW_GAP * (count - 1.0) + PANEL_PADDING * 2.0;
+        let measured: f32 = if controls.is_empty() {
+            ROW_HEIGHT * count
+        } else {
+            let probe = Self {
+                panel: Rect::new(0.0, 0.0, PANEL_WIDTH, 0.0),
+                rows,
+            };
+            (0..rows)
+                .map(|index| probe.row_height(controls, index))
+                .sum()
+        };
+        let panel_height = HEADER_HEIGHT + measured + ROW_GAP * (count - 1.0) + PANEL_PADDING * 2.0;
         Self {
             panel: Rect::new(
                 ((width as f32 - PANEL_WIDTH) * 0.5).max(0.0),
@@ -95,30 +112,58 @@ impl Layout {
         }
     }
 
-    pub(crate) fn row(self, index: usize) -> Rect {
+    /// How tall a row is, which a device list grows with its entries.
+    fn row_height(self, controls: &[Control], index: usize) -> f32 {
+        match controls.get(index).map(|control| &control.kind) {
+            Some(ControlKind::Devices { options }) => {
+                let count = options.len().max(1) as f32;
+                DEVICE_HEIGHT * count + DEVICE_GAP * (count - 1.0) + DEVICE_GAP * 2.0
+            }
+            _ => ROW_HEIGHT,
+        }
+    }
+
+    /// One device entry inside a list row.
+    pub(crate) fn device(self, controls: &[Control], index: usize, option: usize) -> Rect {
+        let row = self.row_for(controls, index);
+        Rect::new(
+            row.x + DEVICE_GAP,
+            row.y + DEVICE_GAP + option as f32 * (DEVICE_HEIGHT + DEVICE_GAP),
+            row.width - DEVICE_GAP * 2.0,
+            DEVICE_HEIGHT,
+        )
+    }
+
+    /// A row's bounds, accounting for every row above it that may be taller than the default.
+    pub(crate) fn row_for(self, controls: &[Control], index: usize) -> Rect {
+        let mut y = self.panel.y + PANEL_PADDING + HEADER_HEIGHT;
+        for above in 0..index {
+            y += self.row_height(controls, above) + ROW_GAP;
+        }
         Rect::new(
             self.panel.x + PANEL_PADDING,
-            self.panel.y + PANEL_PADDING + HEADER_HEIGHT + index as f32 * (ROW_HEIGHT + ROW_GAP),
+            y,
             self.panel.width - PANEL_PADDING * 2.0,
-            ROW_HEIGHT,
+            self.row_height(controls, index),
         )
     }
 
     /// The glyph box at a row's left edge.
-    pub(crate) fn glyph(self, index: usize) -> Rect {
-        let row = self.row(index);
+    /// A glyph box that accounts for taller rows above it.
+    pub(crate) fn glyph_for(self, controls: &[Control], index: usize) -> Rect {
+        let row = self.row_for(controls, index);
         Rect::new(
             row.x + 6.0,
-            row.y + (ROW_HEIGHT - GLYPH_BOX) * 0.5,
+            row.y + (ROW_HEIGHT.min(row.height) - GLYPH_BOX) * 0.5,
             GLYPH_BOX,
             GLYPH_BOX,
         )
     }
 
     /// A slider's draggable track.
-    pub(crate) fn track(self, index: usize) -> Rect {
-        let row = self.row(index);
-        let left = self.glyph(index);
+    pub(crate) fn track(self, controls: &[Control], index: usize) -> Rect {
+        let row = self.row_for(controls, index);
+        let left = self.glyph_for(controls, index);
         let start = left.x + left.width + TRACK_INSET;
         Rect::new(
             start,
@@ -129,8 +174,8 @@ impl Layout {
     }
 
     /// A switch, right-aligned in its row.
-    pub(crate) fn switch(self, index: usize) -> Rect {
-        let row = self.row(index);
+    pub(crate) fn switch(self, controls: &[Control], index: usize) -> Rect {
+        let row = self.row_for(controls, index);
         Rect::new(
             row.x + row.width - TRACK_INSET - SWITCH_WIDTH,
             row.y + (ROW_HEIGHT - SWITCH_HEIGHT) * 0.5,
@@ -140,9 +185,15 @@ impl Layout {
     }
 
     /// One option chip in a choice row.
-    pub(crate) fn option(self, index: usize, option: usize, count: usize) -> Rect {
-        let row = self.row(index);
-        let left = self.glyph(index);
+    pub(crate) fn option(
+        self,
+        controls: &[Control],
+        index: usize,
+        option: usize,
+        count: usize,
+    ) -> Rect {
+        let row = self.row_for(controls, index);
+        let left = self.glyph_for(controls, index);
         let available = row.x + row.width - (left.x + left.width) - TRACK_INSET * 2.0;
         let width = ((available - OPTION_GAP * (count.saturating_sub(1)) as f32)
             / count.max(1) as f32)
@@ -158,27 +209,37 @@ impl Layout {
     /// What the pointer is over, if anything.
     pub(crate) fn target_at(self, x: f32, y: f32, controls: &[Control]) -> Option<ControlTarget> {
         for (index, control) in controls.iter().enumerate().take(self.rows) {
-            if self.glyph(index).contains(x, y) {
+            if self.glyph_for(controls, index).contains(x, y) {
                 return Some(ControlTarget::Glyph(index));
             }
             match &control.kind {
                 ControlKind::Slider { .. } => {
                     // A hair-thin track is hard to hit, so the whole row's right half accepts a
                     // press. The glyph is checked first, so muting still wins where they meet.
-                    let track = self.track(index);
-                    let row = self.row(index);
+                    let track = self.track(controls, index);
+                    let row = self.row_for(controls, index);
                     if x >= track.x && x <= track.x + track.width && row.contains(x, y) {
                         return Some(ControlTarget::Track(index));
                     }
                 }
                 ControlKind::Switch { .. } => {
-                    if self.switch(index).contains(x, y) {
+                    if self.switch(controls, index).contains(x, y) {
                         return Some(ControlTarget::Glyph(index));
                     }
                 }
                 ControlKind::Choice { options, .. } => {
                     for option in 0..options.len() {
-                        if self.option(index, option, options.len()).contains(x, y) {
+                        if self
+                            .option(controls, index, option, options.len())
+                            .contains(x, y)
+                        {
+                            return Some(ControlTarget::Option { row: index, option });
+                        }
+                    }
+                }
+                ControlKind::Devices { options } => {
+                    for option in 0..options.len() {
+                        if self.device(controls, index, option).contains(x, y) {
                             return Some(ControlTarget::Option { row: index, option });
                         }
                     }
@@ -189,8 +250,8 @@ impl Layout {
     }
 
     /// The percentage a press at `x` on a row's track asks for.
-    pub(crate) fn percent_at(self, index: usize, x: f32) -> u8 {
-        let track = self.track(index);
+    pub(crate) fn percent_at(self, controls: &[Control], index: usize, x: f32) -> u8 {
+        let track = self.track(controls, index);
         if track.width <= 0.0 {
             return 0;
         }
@@ -207,7 +268,7 @@ pub(crate) fn compose(
     width: i32,
     height: i32,
 ) -> OverlayScene {
-    let layout = Layout::centered(width, height, controls.len());
+    let layout = Layout::centered(width, height, controls);
     let colors = Colors::resolve(&theme.palette);
     let mut scene = OverlayScene::default();
 
@@ -242,8 +303,8 @@ pub(crate) fn compose(
         return scene;
     }
 
-    for (index, control) in controls.iter().enumerate() {
-        draw_row(&mut scene, layout, index, control, hovered, colors);
+    for index in 0..controls.len() {
+        draw_row(&mut scene, layout, index, controls, hovered, colors);
     }
     scene
 }
@@ -252,18 +313,19 @@ fn draw_row(
     scene: &mut OverlayScene,
     layout: Layout,
     index: usize,
-    control: &Control,
+    all: &[Control],
     hovered: Option<ControlTarget>,
     colors: Colors,
 ) {
-    let bounds = layout.row(index);
+    let control = &all[index];
+    let bounds = layout.row_for(all, index);
     scene.shapes.push(RoundedRect::new(
         bounds,
         CornerRadii::all(ROW_RADIUS),
         colors.row,
     ));
 
-    let glyph_bounds = layout.glyph(index);
+    let glyph_bounds = layout.glyph_for(all, index);
     let glyph_hovered = hovered == Some(ControlTarget::Glyph(index));
     if glyph_hovered {
         scene.shapes.push(RoundedRect::new(
@@ -304,7 +366,7 @@ fn draw_row(
 
     match &control.kind {
         ControlKind::Slider { value, .. } => {
-            let track = layout.track(index);
+            let track = layout.track(all, index);
             scene.shapes.push(RoundedRect::new(
                 track,
                 CornerRadii::all(TRACK_HEIGHT * 0.5),
@@ -338,7 +400,7 @@ fn draw_row(
         }
         ControlKind::Switch { on } => {
             let switch = ToggleSwitch::new(
-                layout.switch(index),
+                layout.switch(all, index),
                 *on,
                 colors.accent,
                 colors.track,
@@ -348,9 +410,43 @@ fn draw_row(
             scene.shapes.push(switch.track);
             scene.shapes.push(switch.thumb);
         }
+        ControlKind::Devices { options } => {
+            for (option, device) in options.iter().enumerate() {
+                let entry = layout.device(all, index, option);
+                let entry_hovered = hovered == Some(ControlTarget::Option { row: index, option });
+                scene.shapes.push(RoundedRect::new(
+                    entry,
+                    CornerRadii::all(ROW_RADIUS),
+                    if device.is_default {
+                        colors.accent
+                    } else if entry_hovered {
+                        colors.row_hover
+                    } else {
+                        colors.track
+                    },
+                ));
+                scene.text.push(text(
+                    &device.description,
+                    Rect::new(
+                        entry.x + TRACK_INSET,
+                        entry.y,
+                        entry.width - TRACK_INSET * 2.0,
+                        DEVICE_HEIGHT,
+                    ),
+                    entry.y + DEVICE_HEIGHT * 0.5 + VALUE_SIZE * 0.35,
+                    VALUE_SIZE,
+                    if device.is_default {
+                        colors.on_accent
+                    } else {
+                        colors.text
+                    },
+                    TextAlignment::Start,
+                ));
+            }
+        }
         ControlKind::Choice { options, selected } => {
             for (option, label) in options.iter().enumerate() {
-                let chip = layout.option(index, option, options.len());
+                let chip = layout.option(all, index, option, options.len());
                 let active = option == *selected;
                 let chip_hovered = hovered == Some(ControlTarget::Option { row: index, option });
                 scene.shapes.push(RoundedRect::new(
@@ -429,21 +525,23 @@ mod tests {
                 bluetooth: Some(BluetoothState::Powered),
                 wireless_enabled: Some(true),
             },
+            Vec::new(),
+            Vec::new(),
         )
     }
 
     #[test]
     fn rows_stack_inside_the_panel_without_overlapping() {
         let controls = every_control();
-        let layout = Layout::centered(1920, 1080, controls.len());
+        let layout = Layout::centered(1920, 1080, &controls);
 
         for index in 0..controls.len() {
-            let row = layout.row(index);
+            let row = layout.row_for(&controls, index);
             assert!(row.x >= layout.panel.x);
             assert!(row.x + row.width <= layout.panel.x + layout.panel.width);
             assert!(row.y + row.height <= layout.panel.y + layout.panel.height);
             if index > 0 {
-                let previous = layout.row(index - 1);
+                let previous = layout.row_for(&controls, index - 1);
                 assert!(previous.y + previous.height <= row.y);
             }
         }
@@ -452,9 +550,9 @@ mod tests {
     #[test]
     fn a_glyph_and_a_track_are_separate_targets() {
         let controls = every_control();
-        let layout = Layout::centered(1920, 1080, controls.len());
-        let glyph = layout.glyph(0);
-        let track = layout.track(0);
+        let layout = Layout::centered(1920, 1080, &controls);
+        let glyph = layout.glyph_for(&controls, 0);
+        let track = layout.track(&controls, 0);
 
         // Pressing the speaker mutes and pressing the bar sets a level. Collapsing them would
         // make muting impossible without also moving the volume.
@@ -471,26 +569,32 @@ mod tests {
     #[test]
     fn a_press_along_a_track_maps_to_the_percentage_under_it() {
         let controls = every_control();
-        let layout = Layout::centered(1920, 1080, controls.len());
-        let track = layout.track(0);
+        let layout = Layout::centered(1920, 1080, &controls);
+        let track = layout.track(&controls, 0);
 
-        assert_eq!(layout.percent_at(0, track.x), 0);
-        assert_eq!(layout.percent_at(0, track.x + track.width), 100);
-        assert_eq!(layout.percent_at(0, track.x + track.width * 0.5), 50);
+        assert_eq!(layout.percent_at(&controls, 0, track.x), 0);
+        assert_eq!(layout.percent_at(&controls, 0, track.x + track.width), 100);
+        assert_eq!(
+            layout.percent_at(&controls, 0, track.x + track.width * 0.5),
+            50
+        );
         // Off either end clamps rather than wrapping or overflowing.
-        assert_eq!(layout.percent_at(0, track.x - 500.0), 0);
-        assert_eq!(layout.percent_at(0, track.x + track.width + 500.0), 100);
+        assert_eq!(layout.percent_at(&controls, 0, track.x - 500.0), 0);
+        assert_eq!(
+            layout.percent_at(&controls, 0, track.x + track.width + 500.0),
+            100
+        );
     }
 
     #[test]
     fn a_switch_press_resolves_to_its_own_row() {
         let controls = every_control();
-        let layout = Layout::centered(1920, 1080, controls.len());
+        let layout = Layout::centered(1920, 1080, &controls);
         let wireless = controls
             .iter()
             .position(|control| matches!(control.kind, ControlKind::Switch { .. }))
             .expect("a switch exists");
-        let switch = layout.switch(wireless);
+        let switch = layout.switch(&controls, wireless);
 
         assert_eq!(
             layout.target_at(switch.x + 1.0, switch.y + 1.0, &controls),
@@ -501,7 +605,7 @@ mod tests {
     #[test]
     fn each_profile_chip_is_its_own_target() {
         let controls = every_control();
-        let layout = Layout::centered(1920, 1080, controls.len());
+        let layout = Layout::centered(1920, 1080, &controls);
         let row = controls
             .iter()
             .position(|control| matches!(control.kind, ControlKind::Choice { .. }))
@@ -511,7 +615,7 @@ mod tests {
         };
 
         for option in 0..options.len() {
-            let chip = layout.option(row, option, options.len());
+            let chip = layout.option(&controls, row, option, options.len());
             assert_eq!(
                 layout.target_at(chip.x + 1.0, chip.y + 1.0, &controls),
                 Some(ControlTarget::Option { row, option })
@@ -522,7 +626,7 @@ mod tests {
     #[test]
     fn empty_bar_space_is_inert() {
         let controls = every_control();
-        let layout = Layout::centered(1920, 1080, controls.len());
+        let layout = Layout::centered(1920, 1080, &controls);
 
         assert_eq!(layout.target_at(0.0, 0.0, &controls), None);
     }

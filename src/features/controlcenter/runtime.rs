@@ -2,7 +2,7 @@
 
 use super::model::{Control, ControlIntent, controls};
 use super::scene::{self, ControlTarget, Layout};
-use crate::platform::audio::{self, AudioState};
+use crate::platform::audio::{self, AudioState, Device};
 use crate::platform::backlight::{self, Brightness};
 use crate::platform::system_bus::SystemBus;
 use crate::platform::system_services::{self, SystemServices};
@@ -19,6 +19,8 @@ pub(crate) struct ControlCenterFeature {
     /// and power rows simply do not appear — the panel still offers whatever else it can.
     bus: Option<SystemBus>,
     audio: AudioState,
+    outputs: Vec<Device>,
+    inputs: Vec<Device>,
     brightness: Option<Brightness>,
     services: SystemServices,
     rows: Vec<Control>,
@@ -35,6 +37,8 @@ impl Default for ControlCenterFeature {
         let bus = SystemBus::connect();
         let mut feature = Self {
             audio: audio::query(),
+            outputs: audio::devices(audio::Direction::Output),
+            inputs: audio::devices(audio::Direction::Input),
             brightness: backlight::read(),
             services: bus.as_ref().map(system_services::read).unwrap_or_default(),
             bus,
@@ -52,11 +56,17 @@ impl Default for ControlCenterFeature {
 
 impl ControlCenterFeature {
     fn layout(&self) -> Layout {
-        Layout::centered(self.width, self.height, self.rows.len())
+        Layout::centered(self.width, self.height, &self.rows)
     }
 
     fn rebuild(&mut self) {
-        self.rows = controls(self.audio, self.brightness, &self.services);
+        self.rows = controls(
+            self.audio,
+            self.brightness,
+            &self.services,
+            self.outputs.clone(),
+            self.inputs.clone(),
+        );
     }
 
     /// Re-reads whatever a write may have changed.
@@ -66,6 +76,8 @@ impl ControlCenterFeature {
     /// be telling the user something untrue about their own machine.
     fn refresh(&mut self) -> OverlayEffect {
         self.audio = audio::query();
+        self.outputs = audio::devices(audio::Direction::Output);
+        self.inputs = audio::devices(audio::Direction::Input);
         self.brightness = backlight::read();
         if let Some(bus) = self.bus.as_ref() {
             self.services = system_services::read(bus);
@@ -94,6 +106,9 @@ impl ControlCenterFeature {
                 };
                 system_services::set_bluetooth_powered(bus, powered);
             }
+            ControlIntent::SetDefaultDevice { direction, name } => {
+                audio::set_default_device(direction, &name);
+            }
             ControlIntent::SetPowerProfile(profile) => {
                 let Some(bus) = self.bus.as_ref() else {
                     return OverlayEffect::None;
@@ -109,7 +124,7 @@ impl ControlCenterFeature {
         match layout.target_at(x, y, &self.rows) {
             Some(ControlTarget::Track(index)) => {
                 self.dragging = Some(index);
-                let percent = layout.percent_at(index, x);
+                let percent = layout.percent_at(&self.rows, index, x);
                 match self.rows[index].slide_intent(percent) {
                     Some(intent) => self.perform(intent),
                     None => OverlayEffect::None,
@@ -137,7 +152,7 @@ impl OverlayFeature for ControlCenterFeature {
     }
 
     fn panel_bounds(&self, width: i32, height: i32) -> Rect {
-        Layout::centered(width, height, self.rows.len()).panel
+        Layout::centered(width, height, &self.rows).panel
     }
 
     fn hovered_cursor(&self) -> Option<PointerCursor> {
@@ -155,7 +170,7 @@ impl OverlayFeature for ControlCenterFeature {
                 // A held press on a track keeps setting it, so a drag behaves like a slider
                 // rather than like a series of separate clicks.
                 if let Some(index) = self.dragging {
-                    let percent = self.layout().percent_at(index, x as f32);
+                    let percent = self.layout().percent_at(&self.rows, index, x as f32);
                     if let Some(intent) = self.rows[index].slide_intent(percent) {
                         return self.perform(intent);
                     }
@@ -215,6 +230,8 @@ mod tests {
                 bluetooth: Some(BluetoothState::Powered),
                 wireless_enabled: Some(true),
             },
+            outputs: Vec::new(),
+            inputs: Vec::new(),
             rows: Vec::new(),
             hovered: None,
             dragging: None,

@@ -6,7 +6,7 @@
 //! flows with their own failure modes, and a quick control that could half-fail would be worse
 //! than not offering it.
 
-use crate::platform::audio::{AudioState, Direction};
+use crate::platform::audio::{AudioState, Device, Direction};
 use crate::platform::backlight::Brightness;
 use crate::platform::system_services::{BluetoothState, PowerProfile, SystemServices};
 
@@ -19,6 +19,9 @@ pub(crate) enum ControlId {
     OutputVolume,
     InputVolume,
     Brightness,
+    /// The list of devices one direction can be switched between.
+    OutputDevice,
+    InputDevice,
     Wireless,
     Bluetooth,
     PowerProfile,
@@ -40,6 +43,32 @@ pub(crate) enum ControlKind {
         options: Vec<&'static str>,
         selected: usize,
     },
+    /// A list of devices, one of them the current default.
+    ///
+    /// Separate from `Choice` because the labels are long — a device is called "AD107 High
+    /// Definition Audio Controller Digital Stereo (HDMI)" — and will not fit in the chips a
+    /// choice draws. They stack instead.
+    Devices {
+        options: Vec<DeviceOption>,
+    },
+}
+
+/// One selectable device, flattened to what the panel draws and sends back.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct DeviceOption {
+    pub name: String,
+    pub description: String,
+    pub is_default: bool,
+}
+
+impl From<Device> for DeviceOption {
+    fn from(device: Device) -> Self {
+        Self {
+            name: device.name,
+            description: device.description,
+            is_default: device.is_default,
+        }
+    }
 }
 
 /// One row of the panel.
@@ -52,13 +81,24 @@ pub(crate) struct Control {
 }
 
 /// What a press resolved to. The runtime turns these into daemon calls.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) enum ControlIntent {
-    SetVolume { direction: Direction, percent: u8 },
-    ToggleMute { direction: Direction },
+    SetVolume {
+        direction: Direction,
+        percent: u8,
+    },
+    ToggleMute {
+        direction: Direction,
+    },
     SetWireless(bool),
     SetBluetooth(bool),
     SetPowerProfile(PowerProfile),
+    /// Carries the device's internal name, which is what the sound server addresses it by. The
+    /// description is only ever for the user.
+    SetDefaultDevice {
+        direction: Direction,
+        name: String,
+    },
 }
 
 const GLYPH_OUTPUT: &str = "\u{f028}";
@@ -77,6 +117,8 @@ pub(crate) fn controls(
     audio: AudioState,
     brightness: Option<Brightness>,
     services: &SystemServices,
+    outputs: Vec<Device>,
+    inputs: Vec<Device>,
 ) -> Vec<Control> {
     let mut controls = Vec::new();
 
@@ -91,6 +133,19 @@ pub(crate) fn controls(
             },
         });
     }
+    // The device list sits directly under the level it belongs to, so switching output and
+    // setting its volume are one place rather than two. Only offered when there is a choice to
+    // make: a machine with one sound card gains nothing from a list of one.
+    if outputs.len() > 1 {
+        controls.push(Control {
+            id: ControlId::OutputDevice,
+            glyph: GLYPH_OUTPUT,
+            label: "Output",
+            kind: ControlKind::Devices {
+                options: outputs.into_iter().map(DeviceOption::from).collect(),
+            },
+        });
+    }
     if audio.source.available {
         controls.push(Control {
             id: ControlId::InputVolume,
@@ -99,6 +154,16 @@ pub(crate) fn controls(
             kind: ControlKind::Slider {
                 value: audio.source.volume,
                 muted: audio.source.muted,
+            },
+        });
+    }
+    if inputs.len() > 1 {
+        controls.push(Control {
+            id: ControlId::InputDevice,
+            glyph: GLYPH_INPUT,
+            label: "Input",
+            kind: ControlKind::Devices {
+                options: inputs.into_iter().map(DeviceOption::from).collect(),
             },
         });
     }
@@ -191,6 +256,22 @@ impl Control {
                 .get(option?)
                 .copied()
                 .map(ControlIntent::SetPowerProfile),
+            (
+                ControlId::OutputDevice | ControlId::InputDevice,
+                ControlKind::Devices { options },
+            ) => {
+                let device = options.get(option?)?;
+                // Selecting the device that is already default would be a write with no effect,
+                // and the read-back that follows would redraw for nothing.
+                (!device.is_default).then(|| ControlIntent::SetDefaultDevice {
+                    direction: if self.id == ControlId::OutputDevice {
+                        Direction::Output
+                    } else {
+                        Direction::Input
+                    },
+                    name: device.name.clone(),
+                })
+            }
             _ => None,
         }
     }
@@ -221,6 +302,8 @@ mod tests {
             audio(Endpoint::default(), Endpoint::default()),
             None,
             &SystemServices::default(),
+            Vec::new(),
+            Vec::new(),
         );
 
         assert!(empty.is_empty());
@@ -239,6 +322,8 @@ mod tests {
             audio(live(40, false), live(80, true)),
             Some(Brightness { percentage: 55 }),
             &services,
+            Vec::new(),
+            Vec::new(),
         );
 
         let ids: Vec<_> = rows.iter().map(|control| control.id).collect();
@@ -261,6 +346,8 @@ mod tests {
             audio(live(60, true), Endpoint::default()),
             None,
             &SystemServices::default(),
+            Vec::new(),
+            Vec::new(),
         );
 
         // Muted at sixty percent is a different fact from turned down to nothing, and a control
@@ -285,6 +372,8 @@ mod tests {
             audio(Endpoint::default(), Endpoint::default()),
             None,
             &services,
+            Vec::new(),
+            Vec::new(),
         );
 
         assert_eq!(
@@ -303,11 +392,120 @@ mod tests {
             audio(Endpoint::default(), Endpoint::default()),
             Some(Brightness { percentage: 55 }),
             &SystemServices::default(),
+            Vec::new(),
+            Vec::new(),
         );
 
         // Setting a backlight needs a privileged helper this shell does not ship. A slider that
         // moved and changed nothing would be a worse answer than one that only reports.
         assert!(rows[0].slide_intent(80).is_none());
+    }
+
+    fn device(name: &str, description: &str, is_default: bool) -> Device {
+        Device {
+            name: name.into(),
+            description: description.into(),
+            is_default,
+        }
+    }
+
+    #[test]
+    fn one_device_is_no_choice_and_gets_no_list() {
+        // A machine with a single sound card gains nothing from a list of one.
+        let rows = controls(
+            audio(live(40, false), Endpoint::default()),
+            None,
+            &SystemServices::default(),
+            vec![device("only", "Only Card", true)],
+            Vec::new(),
+        );
+
+        assert!(
+            !rows
+                .iter()
+                .any(|row| matches!(row.kind, ControlKind::Devices { .. }))
+        );
+    }
+
+    #[test]
+    fn a_device_list_sits_under_the_level_it_belongs_to() {
+        let rows = controls(
+            audio(live(40, false), Endpoint::default()),
+            None,
+            &SystemServices::default(),
+            vec![
+                device("a", "Speakers", true),
+                device("b", "Headphones", false),
+            ],
+            Vec::new(),
+        );
+
+        // Switching output and setting its volume are one place rather than two.
+        let ids: Vec<_> = rows.iter().map(|row| row.id).collect();
+        assert_eq!(ids, vec![ControlId::OutputVolume, ControlId::OutputDevice]);
+    }
+
+    #[test]
+    fn selecting_a_device_sends_its_internal_name_not_its_label() {
+        let rows = controls(
+            audio(live(40, false), Endpoint::default()),
+            None,
+            &SystemServices::default(),
+            vec![
+                device("alsa_output.builtin", "Speakers", true),
+                device("alsa_output.usb", "Headphones", false),
+            ],
+            Vec::new(),
+        );
+
+        // The sound server addresses a device by its internal name; the description is only ever
+        // for the user.
+        assert_eq!(
+            rows[1].press_intent(Some(1)),
+            Some(ControlIntent::SetDefaultDevice {
+                direction: Direction::Output,
+                name: "alsa_output.usb".into()
+            })
+        );
+    }
+
+    #[test]
+    fn selecting_the_device_already_in_use_asks_for_nothing() {
+        let rows = controls(
+            audio(live(40, false), Endpoint::default()),
+            None,
+            &SystemServices::default(),
+            vec![
+                device("a", "Speakers", true),
+                device("b", "Headphones", false),
+            ],
+            Vec::new(),
+        );
+
+        // A write with no effect would still cost the read-back and the redraw that follow it.
+        assert_eq!(rows[1].press_intent(Some(0)), None);
+    }
+
+    #[test]
+    fn an_input_list_names_the_input_direction() {
+        let rows = controls(
+            audio(Endpoint::default(), live(80, false)),
+            None,
+            &SystemServices::default(),
+            Vec::new(),
+            vec![
+                device("a", "Built-in Mic", true),
+                device("b", "USB Mic", false),
+            ],
+        );
+
+        assert_eq!(
+            rows[1].press_intent(Some(1)),
+            Some(ControlIntent::SetDefaultDevice {
+                direction: Direction::Input,
+                name: "b".into()
+            })
+        );
     }
 
     #[test]
@@ -316,6 +514,8 @@ mod tests {
             audio(live(40, false), live(80, false)),
             None,
             &SystemServices::default(),
+            Vec::new(),
+            Vec::new(),
         );
 
         assert_eq!(
@@ -344,6 +544,8 @@ mod tests {
             audio(Endpoint::default(), Endpoint::default()),
             None,
             &services,
+            Vec::new(),
+            Vec::new(),
         );
 
         assert_eq!(

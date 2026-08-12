@@ -233,21 +233,125 @@ impl Direction {
             Self::Input => "set-source-mute",
         }
     }
+
+    const fn list_command(self) -> &'static str {
+        match self {
+            Self::Output => "sinks",
+            Self::Input => "sources",
+        }
+    }
+
+    const fn default_query(self) -> &'static str {
+        match self {
+            Self::Output => "get-default-sink",
+            Self::Input => "get-default-source",
+        }
+    }
+
+    const fn set_default_command(self) -> &'static str {
+        match self {
+            Self::Output => "set-default-sink",
+            Self::Input => "set-default-source",
+        }
+    }
 }
 
 /// Runs one `pactl` command with literal arguments. No shell, and the only caller-supplied part
 /// is a percentage this module formatted itself.
 fn run_command(command: &str, target: &str, value: &str) -> Option<()> {
-    let status = Command::new("pactl")
-        .arg(command)
-        .arg(target)
-        .arg(value)
+    let mut process = Command::new("pactl");
+    process.arg(command).arg(target);
+    // Some commands take only a target; passing an empty argument would be a literal empty name.
+    if !value.is_empty() {
+        process.arg(value);
+    }
+    let status = process
         .stdin(Stdio::null())
         .stdout(Stdio::null())
         .stderr(Stdio::null())
         .status()
         .ok()?;
     status.success().then_some(())
+}
+
+/// One selectable audio device.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct Device {
+    /// The internal name, which is what a selection sends back.
+    pub name: String,
+    /// What the user sees. The internal name is unreadable — `alsa_output.pci-0000_00_1f.3` —
+    /// so a device with no description is not offered rather than shown as that.
+    pub description: String,
+    pub is_default: bool,
+}
+
+/// Pairs each `Name:` with the `Description:` that follows it in a verbose device listing.
+///
+/// The short listing carries only internal names, and the verbose one is the only place the
+/// human-readable label appears. Parsed by walking the pairs in order rather than by section, so
+/// a field this shell does not read cannot break the ones it does.
+pub(crate) fn parse_devices(listing: &str, default_name: &str) -> Vec<Device> {
+    let mut devices = Vec::new();
+    let mut pending: Option<String> = None;
+    for line in listing.lines() {
+        let line = line.trim();
+        if let Some(name) = line.strip_prefix("Name: ") {
+            pending = Some(name.trim().to_owned());
+        } else if let Some(description) = line.strip_prefix("Description: ")
+            && let Some(name) = pending.take()
+        {
+            let description = description.trim();
+            if description.is_empty() {
+                continue;
+            }
+            devices.push(Device {
+                is_default: name == default_name,
+                name,
+                description: description.to_owned(),
+            });
+        }
+    }
+    devices
+}
+
+/// Whether a source is a real input rather than the loopback of an output.
+///
+/// Every sink has a matching `.monitor` source that captures what is being played. Offering one
+/// as a microphone would let a user pick their own speakers as an input, which is a real thing
+/// PipeWire allows and never a thing anyone means to do here.
+pub(crate) fn is_capture_source(name: &str) -> bool {
+    !name.ends_with(".monitor")
+}
+
+/// Lists the devices in one direction, marking the current default.
+pub(crate) fn devices(kind: Direction) -> Vec<Device> {
+    let default = run(kind.default_query(), "").unwrap_or_default();
+    let listing = run_list(kind.list_command()).unwrap_or_default();
+    parse_devices(&listing, default.trim())
+        .into_iter()
+        .filter(|device| kind != Direction::Input || is_capture_source(&device.name))
+        .collect()
+}
+
+/// Makes a device the default for its direction.
+pub(crate) fn set_default_device(kind: Direction, name: &str) -> bool {
+    run_command(kind.set_default_command(), name, "").is_some()
+}
+
+/// Runs a `pactl list` with no target argument.
+fn run_list(command: &str) -> Option<String> {
+    let output = Command::new("pactl")
+        .arg("list")
+        .arg(command)
+        .stdin(Stdio::null())
+        .stderr(Stdio::null())
+        .output()
+        .ok()?;
+    output
+        .status
+        .success()
+        .then(|| String::from_utf8(output.stdout).ok())
+        .flatten()
 }
 
 /// Reads both endpoints. Runs only in response to an event, never on a timer.
@@ -281,9 +385,12 @@ fn query_endpoint(volume_command: &str, mute_command: &str, target: &str) -> End
 
 /// Runs one `pactl` query with literal arguments. No shell, and nothing here is caller-supplied.
 fn run(command: &str, target: &str) -> Option<String> {
-    let output = Command::new("pactl")
-        .arg(command)
-        .arg(target)
+    let mut process = Command::new("pactl");
+    process.arg(command);
+    if !target.is_empty() {
+        process.arg(target);
+    }
+    let output = process
         .stdin(Stdio::null())
         .stderr(Stdio::null())
         .output()
@@ -383,6 +490,55 @@ mod tests {
         assert!(!is_relevant("Event 'new' on source-output #7"));
     }
 
+    const LISTING: &str = "\
+Sink #55
+\tName: alsa_output.usb-3142_fifine_Microphone-00.analog-stereo
+\tDescription: fifine Microphone Analog Stereo
+\tDriver: PipeWire
+Sink #57
+\tName: alsa_output.pci-0000_00_1f.3.analog-stereo
+\tDescription: Built-in Audio Analog Stereo
+";
+
+    #[test]
+    fn each_device_pairs_its_internal_name_with_the_label_a_user_reads() {
+        let devices = parse_devices(LISTING, "alsa_output.pci-0000_00_1f.3.analog-stereo");
+
+        assert_eq!(devices.len(), 2);
+        assert_eq!(devices[0].description, "fifine Microphone Analog Stereo");
+        assert!(!devices[0].is_default);
+        assert_eq!(devices[1].description, "Built-in Audio Analog Stereo");
+        assert!(devices[1].is_default);
+    }
+
+    #[test]
+    fn a_device_with_no_label_is_not_offered() {
+        // The internal name is unreadable, so showing it would be worse than showing nothing.
+        let listing = "\tName: alsa_output.thing\n\tDescription: \n";
+
+        assert!(parse_devices(listing, "").is_empty());
+    }
+
+    #[test]
+    fn a_malformed_listing_yields_nothing_rather_than_guesses() {
+        assert!(parse_devices("", "").is_empty());
+        assert!(parse_devices("\tDescription: orphaned\n", "").is_empty());
+        // A name with no description that follows never becomes a device.
+        assert!(parse_devices("\tName: alone\n", "").is_empty());
+    }
+
+    #[test]
+    fn a_monitor_is_never_offered_as_a_microphone() {
+        // Every sink has a matching `.monitor` source capturing what is played through it.
+        // Offering one would let a user pick their own speakers as an input.
+        assert!(!is_capture_source(
+            "alsa_output.pci-0000_00_1f.3.analog-stereo.monitor"
+        ));
+        assert!(is_capture_source(
+            "alsa_input.usb-3142_fifine_Microphone-00.analog-stereo"
+        ));
+    }
+
     #[test]
     fn an_unavailable_endpoint_is_not_a_silent_one() {
         let missing = Endpoint::default();
@@ -398,5 +554,27 @@ mod tests {
                 available: true
             } != missing
         );
+    }
+}
+
+#[cfg(test)]
+mod live_probe {
+    use super::*;
+
+    /// Lists whatever audio devices this machine actually has.
+    ///
+    /// Asserts nothing — a build machine may have no sound server at all. What it proves is that
+    /// the verbose listing this parser reads still has the shape it expects, which is the part a
+    /// fixture cannot keep honest as PulseAudio changes.
+    #[test]
+    fn listing_the_live_devices_does_not_crash() {
+        for kind in [Direction::Output, Direction::Input] {
+            for device in devices(kind) {
+                println!(
+                    "{kind:?}: {} default={}",
+                    device.description, device.is_default
+                );
+            }
+        }
     }
 }
