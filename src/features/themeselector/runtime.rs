@@ -95,7 +95,7 @@ impl ThemeSelectorFeature {
         let Some(theme) = self.select(index) else {
             return OverlayEffect::None;
         };
-        preferences::set_theme(theme);
+        preferences::apply_theme(theme);
         OverlayEffect::Redraw
     }
 

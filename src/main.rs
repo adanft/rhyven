@@ -76,7 +76,7 @@ fn main() {
             }
         }
         cli::Command::ThemeSet(name) => match theme::ThemeId::parse(&name) {
-            Some(theme) if platform::preferences::set_theme(theme).is_some() => {
+            Some(theme) if platform::preferences::apply_theme(theme).is_some() => {
                 println!("{}", theme.key());
             }
             Some(_) => {

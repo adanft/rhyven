@@ -25,6 +25,7 @@ mod settings;
 pub mod system_bus;
 pub mod system_services;
 pub mod system_stats;
+pub mod theme_sync;
 pub mod timer;
 pub mod tray;
 pub mod wallpaper;

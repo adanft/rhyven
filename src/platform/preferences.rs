@@ -35,9 +35,26 @@ pub(crate) fn theme() -> Option<ThemeId> {
     ThemeId::parse(&read(THEME_FILE)?)
 }
 
-/// Remembers a theme choice.
+/// Remembers a theme choice, and nothing else.
+///
+/// Split from [`apply_theme`] because publishing touches the compositor's configuration and
+/// restarts its config parse. A test that exercised the round trip through this module would
+/// otherwise rewrite the user's Hyprland theme and reload their session once per theme — which
+/// is exactly what it did before this split existed.
 pub(crate) fn set_theme(theme: ThemeId) -> Option<()> {
     write(THEME_FILE, theme.key())
+}
+
+/// Remembers a theme choice and publishes it to the compositor.
+///
+/// Both, because a theme that changed Wayface's panels and left the window borders behind would
+/// look like a bug rather than a choice. Publishing is best-effort and does not decide the
+/// answer: the preference is what persists, and a machine without Hyprland still gets its shell
+/// recoloured.
+pub(crate) fn apply_theme(theme: ThemeId) -> Option<()> {
+    let stored = set_theme(theme);
+    super::theme_sync::publish(theme);
+    stored
 }
 
 /// The wallpaper last applied, if it is still a file that exists.
@@ -184,6 +201,28 @@ mod tests {
         for name in [THEME_FILE, WALLPAPER_FILE] {
             assert_ne!(name, format!("{name}.new"));
         }
+    }
+
+    #[test]
+    fn storing_a_theme_does_not_reach_outside_this_module() {
+        // `set_theme` writes one file and nothing else. The moment it also published, the round
+        // trip below rewrote the user's compositor theme and reloaded their session thirteen
+        // times — so this is the guard that keeps the two apart.
+        let before = std::fs::metadata(hypr_theme_path()).ok().map(|m| m.len());
+
+        set_theme(ThemeId::CatppuccinLatte);
+
+        let after = std::fs::metadata(hypr_theme_path()).ok().map(|m| m.len());
+        assert_eq!(before, after);
+    }
+
+    /// Where the compositor's managed theme file lives, for the guard above.
+    fn hypr_theme_path() -> std::path::PathBuf {
+        let home = env::var("XDG_CONFIG_HOME")
+            .ok()
+            .filter(|path| !path.is_empty())
+            .unwrap_or_else(|| format!("{}/.config", env::var("HOME").unwrap_or_default()));
+        std::path::PathBuf::from(home).join("hypr/wayface-theme.conf")
     }
 
     #[test]
