@@ -6,7 +6,7 @@
 //! flows with their own failure modes, and a quick control that could half-fail would be worse
 //! than not offering it.
 
-use crate::platform::audio::{AudioState, Device, Direction};
+use crate::platform::audio::{AudioState, Device, Direction, Stream};
 use crate::platform::backlight::Brightness;
 use crate::platform::system_services::{BluetoothState, PowerProfile, SystemServices};
 
@@ -22,6 +22,8 @@ pub(crate) enum ControlId {
     /// The list of devices one direction can be switched between.
     OutputDevice,
     InputDevice,
+    /// One application's own playback level, keyed by the stream it addresses.
+    Stream(u32),
     Wireless,
     Bluetooth,
     PowerProfile,
@@ -76,7 +78,10 @@ impl From<Device> for DeviceOption {
 pub(crate) struct Control {
     pub id: ControlId,
     pub glyph: &'static str,
-    pub label: &'static str,
+    /// Owned, because a stream's label is the application's own name rather than a literal this
+    /// crate knows. Leaking one per rebuild to keep a `&'static str` would grow the process for
+    /// as long as the panel is open.
+    pub label: String,
     pub kind: ControlKind,
 }
 
@@ -99,6 +104,13 @@ pub(crate) enum ControlIntent {
         direction: Direction,
         name: String,
     },
+    SetStreamVolume {
+        id: u32,
+        percent: u8,
+    },
+    ToggleStreamMute {
+        id: u32,
+    },
 }
 
 const GLYPH_OUTPUT: &str = "\u{f028}";
@@ -119,6 +131,7 @@ pub(crate) fn controls(
     services: &SystemServices,
     outputs: Vec<Device>,
     inputs: Vec<Device>,
+    streams: Vec<Stream>,
 ) -> Vec<Control> {
     let mut controls = Vec::new();
 
@@ -126,7 +139,7 @@ pub(crate) fn controls(
         controls.push(Control {
             id: ControlId::OutputVolume,
             glyph: GLYPH_OUTPUT,
-            label: "Volume",
+            label: "Volume".to_owned(),
             kind: ControlKind::Slider {
                 value: audio.sink.volume,
                 muted: audio.sink.muted,
@@ -140,9 +153,23 @@ pub(crate) fn controls(
         controls.push(Control {
             id: ControlId::OutputDevice,
             glyph: GLYPH_OUTPUT,
-            label: "Output",
+            label: "Output".to_owned(),
             kind: ControlKind::Devices {
                 options: outputs.into_iter().map(DeviceOption::from).collect(),
+            },
+        });
+    }
+    // Per-application levels sit under the output they mix into. Every stream gets a row, even
+    // two from one program: they are separate sounds, and moving both because they share a name
+    // is exactly the thing a mixer exists to avoid.
+    for stream in streams {
+        controls.push(Control {
+            id: ControlId::Stream(stream.id),
+            glyph: GLYPH_OUTPUT,
+            label: stream.name,
+            kind: ControlKind::Slider {
+                value: stream.volume,
+                muted: stream.muted,
             },
         });
     }
@@ -150,7 +177,7 @@ pub(crate) fn controls(
         controls.push(Control {
             id: ControlId::InputVolume,
             glyph: GLYPH_INPUT,
-            label: "Microphone",
+            label: "Microphone".to_owned(),
             kind: ControlKind::Slider {
                 value: audio.source.volume,
                 muted: audio.source.muted,
@@ -161,7 +188,7 @@ pub(crate) fn controls(
         controls.push(Control {
             id: ControlId::InputDevice,
             glyph: GLYPH_INPUT,
-            label: "Input",
+            label: "Input".to_owned(),
             kind: ControlKind::Devices {
                 options: inputs.into_iter().map(DeviceOption::from).collect(),
             },
@@ -171,7 +198,7 @@ pub(crate) fn controls(
         controls.push(Control {
             id: ControlId::Brightness,
             glyph: GLYPH_BRIGHTNESS,
-            label: "Brightness",
+            label: "Brightness".to_owned(),
             kind: ControlKind::Slider {
                 value: brightness.percentage,
                 // A backlight has no mute; the field exists for the sliders that do.
@@ -183,7 +210,7 @@ pub(crate) fn controls(
         controls.push(Control {
             id: ControlId::Wireless,
             glyph: GLYPH_WIRELESS,
-            label: "Wi-Fi",
+            label: "Wi-Fi".to_owned(),
             kind: ControlKind::Switch { on: enabled },
         });
     }
@@ -191,7 +218,7 @@ pub(crate) fn controls(
         controls.push(Control {
             id: ControlId::Bluetooth,
             glyph: GLYPH_BLUETOOTH,
-            label: "Bluetooth",
+            label: "Bluetooth".to_owned(),
             kind: ControlKind::Switch {
                 on: bluetooth == BluetoothState::Powered,
             },
@@ -201,7 +228,7 @@ pub(crate) fn controls(
         controls.push(Control {
             id: ControlId::PowerProfile,
             glyph: GLYPH_PROFILE,
-            label: "Power",
+            label: "Power".to_owned(),
             kind: ControlKind::Choice {
                 options: PowerProfile::ALL.iter().map(|p| p.label()).collect(),
                 selected: PowerProfile::ALL
@@ -230,6 +257,11 @@ impl Control {
                     percent,
                 })
             }
+            // Addressed by stream id, never by name: two windows of one program share a name,
+            // and moving both is exactly what a mixer exists to avoid.
+            (ControlId::Stream(id), ControlKind::Slider { .. }) => {
+                Some(ControlIntent::SetStreamVolume { id, percent })
+            }
             // Brightness is shown but not written: setting it needs a privileged helper this
             // shell deliberately does not ship, and a slider that silently did nothing would be
             // worse than one that only reports.
@@ -246,6 +278,7 @@ impl Control {
             (ControlId::InputVolume, _) => Some(ControlIntent::ToggleMute {
                 direction: Direction::Input,
             }),
+            (ControlId::Stream(id), _) => Some(ControlIntent::ToggleStreamMute { id }),
             (ControlId::Wireless, ControlKind::Switch { on }) => {
                 Some(ControlIntent::SetWireless(!on))
             }
@@ -304,6 +337,7 @@ mod tests {
             &SystemServices::default(),
             Vec::new(),
             Vec::new(),
+            Vec::new(),
         );
 
         assert!(empty.is_empty());
@@ -323,6 +357,7 @@ mod tests {
             audio(live(40, false), live(80, true)),
             Some(Brightness { percentage: 55 }),
             &services,
+            Vec::new(),
             Vec::new(),
             Vec::new(),
         );
@@ -347,6 +382,7 @@ mod tests {
             audio(live(60, true), Endpoint::default()),
             None,
             &SystemServices::default(),
+            Vec::new(),
             Vec::new(),
             Vec::new(),
         );
@@ -375,6 +411,7 @@ mod tests {
             &services,
             Vec::new(),
             Vec::new(),
+            Vec::new(),
         );
 
         assert_eq!(
@@ -393,6 +430,7 @@ mod tests {
             audio(Endpoint::default(), Endpoint::default()),
             Some(Brightness { percentage: 55 }),
             &SystemServices::default(),
+            Vec::new(),
             Vec::new(),
             Vec::new(),
         );
@@ -419,6 +457,7 @@ mod tests {
             &SystemServices::default(),
             vec![device("only", "Only Card", true)],
             Vec::new(),
+            Vec::new(),
         );
 
         assert!(
@@ -439,6 +478,7 @@ mod tests {
                 device("b", "Headphones", false),
             ],
             Vec::new(),
+            Vec::new(),
         );
 
         // Switching output and setting its volume are one place rather than two.
@@ -456,6 +496,7 @@ mod tests {
                 device("alsa_output.builtin", "Speakers", true),
                 device("alsa_output.usb", "Headphones", false),
             ],
+            Vec::new(),
             Vec::new(),
         );
 
@@ -481,6 +522,7 @@ mod tests {
                 device("b", "Headphones", false),
             ],
             Vec::new(),
+            Vec::new(),
         );
 
         // A write with no effect would still cost the read-back and the redraw that follow it.
@@ -498,6 +540,7 @@ mod tests {
                 device("a", "Built-in Mic", true),
                 device("b", "USB Mic", false),
             ],
+            Vec::new(),
         );
 
         assert_eq!(
@@ -515,6 +558,7 @@ mod tests {
             audio(live(40, false), live(80, false)),
             None,
             &SystemServices::default(),
+            Vec::new(),
             Vec::new(),
             Vec::new(),
         );
@@ -547,6 +591,7 @@ mod tests {
             &services,
             Vec::new(),
             Vec::new(),
+            Vec::new(),
         );
 
         assert_eq!(
@@ -555,5 +600,104 @@ mod tests {
         );
         // An option that does not exist resolves to nothing rather than the nearest one.
         assert_eq!(rows[0].press_intent(Some(9)), None);
+    }
+
+    fn stream(id: u32, name: &str, volume: u8, muted: bool) -> Stream {
+        Stream {
+            id,
+            name: name.into(),
+            volume,
+            muted,
+        }
+    }
+
+    #[test]
+    fn every_playing_application_gets_its_own_row() {
+        let rows = controls(
+            audio(live(40, false), Endpoint::default()),
+            None,
+            &SystemServices::default(),
+            Vec::new(),
+            Vec::new(),
+            vec![stream(1, "Firefox", 56, false), stream(2, "mpv", 100, true)],
+        );
+
+        assert_eq!(rows.len(), 3);
+        assert_eq!(rows[1].label, "Firefox");
+        assert_eq!(rows[2].label, "mpv");
+        assert_eq!(
+            rows[2].kind,
+            ControlKind::Slider {
+                value: 100,
+                muted: true
+            }
+        );
+    }
+
+    #[test]
+    fn two_streams_of_one_application_move_independently() {
+        let rows = controls(
+            audio(live(40, false), Endpoint::default()),
+            None,
+            &SystemServices::default(),
+            Vec::new(),
+            Vec::new(),
+            // Firefox opens one per tab playing audio.
+            vec![
+                stream(10, "Firefox", 56, false),
+                stream(11, "Firefox", 100, false),
+            ],
+        );
+
+        // Addressed by stream id, never by name — moving both because they share one is exactly
+        // what a mixer exists to avoid.
+        assert_eq!(
+            rows[1].slide_intent(30),
+            Some(ControlIntent::SetStreamVolume {
+                id: 10,
+                percent: 30
+            })
+        );
+        assert_eq!(
+            rows[2].slide_intent(30),
+            Some(ControlIntent::SetStreamVolume {
+                id: 11,
+                percent: 30
+            })
+        );
+        assert_ne!(rows[1].id, rows[2].id);
+    }
+
+    #[test]
+    fn a_streams_glyph_mutes_only_that_stream() {
+        let rows = controls(
+            audio(live(40, false), Endpoint::default()),
+            None,
+            &SystemServices::default(),
+            Vec::new(),
+            Vec::new(),
+            vec![stream(7, "mpv", 80, false)],
+        );
+
+        assert_eq!(
+            rows[1].press_intent(None),
+            Some(ControlIntent::ToggleStreamMute { id: 7 })
+        );
+    }
+
+    #[test]
+    fn a_silent_session_adds_no_rows() {
+        let rows = controls(
+            audio(live(40, false), Endpoint::default()),
+            None,
+            &SystemServices::default(),
+            Vec::new(),
+            Vec::new(),
+            Vec::new(),
+        );
+
+        // Nothing playing means nothing to mix, not an empty section announcing itself.
+        assert_eq!(rows.len(), 1);
+        assert_eq!(rows[0].id, ControlId::OutputVolume);
     }
 }

@@ -372,7 +372,7 @@ fn draw_row(
     ));
 
     scene.text.push(text(
-        control.label,
+        &control.label,
         Rect::new(
             glyph_bounds.x + glyph_bounds.width + TRACK_INSET,
             bounds.y,
@@ -547,6 +547,7 @@ mod tests {
                 wireless_enabled: Some(true),
                 avatar: None,
             },
+            Vec::new(),
             Vec::new(),
             Vec::new(),
         )

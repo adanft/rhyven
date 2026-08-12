@@ -2,7 +2,7 @@
 
 use super::model::{Control, ControlIntent, controls};
 use super::scene::{self, ControlTarget, Layout};
-use crate::platform::audio::{self, AudioState, Device};
+use crate::platform::audio::{self, AudioState, Device, Stream};
 use crate::platform::backlight::{self, Brightness};
 use crate::platform::preferences;
 use crate::platform::system_bus::SystemBus;
@@ -21,6 +21,9 @@ pub(crate) struct ControlCenterFeature {
     audio: AudioState,
     outputs: Vec<Device>,
     inputs: Vec<Device>,
+    /// What each application is playing at. Re-read with the rest, since a program that starts
+    /// or stops playing changes the panel's contents rather than one of its values.
+    streams: Vec<Stream>,
     brightness: Option<Brightness>,
     services: SystemServices,
     rows: Vec<Control>,
@@ -39,6 +42,7 @@ impl Default for ControlCenterFeature {
             audio: audio::query(),
             outputs: audio::devices(audio::Direction::Output),
             inputs: audio::devices(audio::Direction::Input),
+            streams: audio::streams(),
             brightness: backlight::read(),
             services: bus.as_ref().map(system_services::read).unwrap_or_default(),
             bus,
@@ -66,6 +70,7 @@ impl ControlCenterFeature {
             &self.services,
             self.outputs.clone(),
             self.inputs.clone(),
+            self.streams.clone(),
         );
     }
 
@@ -78,6 +83,7 @@ impl ControlCenterFeature {
         self.audio = audio::query();
         self.outputs = audio::devices(audio::Direction::Output);
         self.inputs = audio::devices(audio::Direction::Input);
+        self.streams = audio::streams();
         self.brightness = backlight::read();
         if let Some(bus) = self.bus.as_ref() {
             self.services = system_services::read(bus);
@@ -105,6 +111,12 @@ impl ControlCenterFeature {
                     return OverlayEffect::None;
                 };
                 system_services::set_bluetooth_powered(bus, powered);
+            }
+            ControlIntent::SetStreamVolume { id, percent } => {
+                audio::set_stream_volume(id, percent);
+            }
+            ControlIntent::ToggleStreamMute { id } => {
+                audio::toggle_stream_mute(id);
             }
             ControlIntent::SetDefaultDevice { direction, name } => {
                 audio::set_default_device(direction, &name);
@@ -240,6 +252,7 @@ mod tests {
             },
             outputs: Vec::new(),
             inputs: Vec::new(),
+            streams: Vec::new(),
             rows: Vec::new(),
             hovered: None,
             dragging: None,

@@ -323,6 +323,83 @@ pub(crate) fn is_capture_source(name: &str) -> bool {
     !name.ends_with(".monitor")
 }
 
+/// One application's own playback stream.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct Stream {
+    /// The sink-input id, which is how the server addresses this stream.
+    pub id: u32,
+    /// The application's name. Two windows of one program share it, which is why the id and not
+    /// the name is what a change is sent against.
+    pub name: String,
+    pub volume: u8,
+    pub muted: bool,
+}
+
+/// Parses `pactl list sink-inputs` into the streams a mixer can show.
+///
+/// Walked as a sequence of `Sink Input #id` sections rather than parsed as a whole, so a field
+/// this shell does not read cannot break the ones it does — and a stream that ends mid-section,
+/// which happens when an application quits while the listing is being written, is dropped rather
+/// than half-built.
+pub(crate) fn parse_streams(listing: &str) -> Vec<Stream> {
+    let mut streams = Vec::new();
+    let mut current: Option<(u32, Option<u8>, bool, Option<String>)> = None;
+
+    let flush = |streams: &mut Vec<Stream>,
+                 current: Option<(u32, Option<u8>, bool, Option<String>)>| {
+        if let Some((id, Some(volume), muted, Some(name))) = current {
+            streams.push(Stream {
+                id,
+                name,
+                volume,
+                muted,
+            });
+        }
+    };
+
+    for line in listing.lines() {
+        let trimmed = line.trim();
+        if let Some(id) = trimmed.strip_prefix("Sink Input #") {
+            flush(&mut streams, current.take());
+            current = id.trim().parse().ok().map(|id| (id, None, false, None));
+        } else if let Some(entry) = current.as_mut() {
+            if trimmed.starts_with("Volume:") {
+                entry.1 = parse_volume(trimmed);
+            } else if let Some(muted) = trimmed
+                .strip_prefix("Mute:")
+                .and_then(|_| parse_mute(trimmed))
+            {
+                entry.2 = muted;
+            } else if let Some(name) = trimmed.strip_prefix("application.name = ") {
+                entry.3 = Some(name.trim().trim_matches('"').to_owned());
+            }
+        }
+    }
+    flush(&mut streams, current);
+    streams
+}
+
+/// Every application currently playing something.
+pub(crate) fn streams() -> Vec<Stream> {
+    parse_streams(&run_list("sink-inputs").unwrap_or_default())
+}
+
+/// Sets one stream's volume, leaving every other application alone.
+pub(crate) fn set_stream_volume(id: u32, percent: u8) -> bool {
+    run_command(
+        "set-sink-input-volume",
+        &id.to_string(),
+        &format!("{}%", percent.min(100)),
+    )
+    .is_some()
+}
+
+/// Flips one stream's mute, for the same reason the device mute is a toggle: the server owns the
+/// current state, and computing the opposite here would race anything else changing it.
+pub(crate) fn toggle_stream_mute(id: u32) -> bool {
+    run_command("set-sink-input-mute", &id.to_string(), "toggle").is_some()
+}
+
 /// Lists the devices in one direction, marking the current default.
 pub(crate) fn devices(kind: Direction) -> Vec<Device> {
     let default = run(kind.default_query(), "").unwrap_or_default();
@@ -539,6 +616,63 @@ Sink #57
         ));
     }
 
+    const STREAMS: &str = "\
+Sink Input #33722
+\tDriver: PipeWire
+\tMute: no
+\tVolume: front-left: 36862 /  56% / -14.99 dB,   front-right: 36862 /  56% / -14.99 dB
+\tProperties:
+\t\tapplication.name = \"Firefox\"
+\t\tmedia.name = \"a very long track title nobody needs in a mixer\"
+Sink Input #35200
+\tMute: yes
+\tVolume: front-left: 65536 / 100% / 0.00 dB
+\tProperties:
+\t\tapplication.name = \"mpv\"
+";
+
+    #[test]
+    fn each_stream_carries_its_own_id_name_level_and_mute() {
+        let streams = parse_streams(STREAMS);
+
+        assert_eq!(streams.len(), 2);
+        assert_eq!(streams[0].id, 33722);
+        assert_eq!(streams[0].name, "Firefox");
+        assert_eq!(streams[0].volume, 56);
+        assert!(!streams[0].muted);
+        assert_eq!(streams[1].id, 35200);
+        assert_eq!(streams[1].name, "mpv");
+        assert_eq!(streams[1].volume, 100);
+        assert!(streams[1].muted);
+    }
+
+    #[test]
+    fn two_streams_of_one_application_stay_separate() {
+        // Firefox opens one per tab playing audio. They share a name, so the id is what a change
+        // is sent against — using the name would move every tab at once.
+        let listing = STREAMS.replace("mpv", "Firefox");
+
+        let streams = parse_streams(&listing);
+
+        assert_eq!(streams.len(), 2);
+        assert_eq!(streams[0].name, streams[1].name);
+        assert_ne!(streams[0].id, streams[1].id);
+    }
+
+    #[test]
+    fn a_stream_that_ends_mid_section_is_dropped_rather_than_half_built() {
+        // An application quitting while the listing is written truncates it.
+        let truncated = "Sink Input #1\n\tVolume: front-left: 32768 / 50% / -6 dB\n";
+
+        assert!(parse_streams(truncated).is_empty());
+    }
+
+    #[test]
+    fn a_listing_with_nothing_playing_yields_nothing() {
+        assert!(parse_streams("").is_empty());
+        assert!(parse_streams("Failure: Connection refused").is_empty());
+    }
+
     #[test]
     fn an_unavailable_endpoint_is_not_a_silent_one() {
         let missing = Endpoint::default();
@@ -575,6 +709,25 @@ mod live_probe {
                     device.description, device.is_default
                 );
             }
+        }
+    }
+}
+
+#[cfg(test)]
+mod stream_probe {
+    use super::*;
+
+    /// Reads whatever is playing on this machine right now.
+    ///
+    /// Asserts nothing — a session may be silent. What it proves is that the section walk still
+    /// matches the shape PulseAudio actually emits, which a fixture cannot keep honest.
+    #[test]
+    fn listing_the_live_streams_does_not_crash() {
+        for stream in streams() {
+            println!(
+                "stream #{} {} at {}% muted={}",
+                stream.id, stream.name, stream.volume, stream.muted
+            );
         }
     }
 }
