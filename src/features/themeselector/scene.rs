@@ -27,6 +27,43 @@ const SWATCH_SIZE: f32 = 18.0;
 const SWATCH_GAP: f32 = 6.0;
 const SWATCH_RADIUS: f32 = 4.0;
 const SELECTED_BORDER: f32 = 2.0;
+/// The filter chips, sitting in the header beside the title.
+const FILTER_WIDTH: f32 = 62.0;
+const FILTER_HEIGHT: f32 = 24.0;
+const FILTER_GAP: f32 = 6.0;
+
+/// Which themes the chooser is showing.
+///
+/// Dark and light are worth separating because they are not really alternatives to each other:
+/// someone picking a theme has almost always already decided which of the two they want, and
+/// scrolling past seven of the wrong kind to compare two of the right kind is the whole problem.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum Variant {
+    All,
+    Dark,
+    Light,
+}
+
+impl Variant {
+    pub(crate) const ALL: [Self; 3] = [Self::All, Self::Dark, Self::Light];
+
+    pub(crate) const fn label(self) -> &'static str {
+        match self {
+            Self::All => "All",
+            Self::Dark => "Dark",
+            Self::Light => "Light",
+        }
+    }
+
+    /// Whether a theme belongs in this view.
+    pub(crate) fn admits(self, theme: ThemeId) -> bool {
+        match self {
+            Self::All => true,
+            Self::Dark => theme.is_dark(),
+            Self::Light => !theme.is_dark(),
+        }
+    }
+}
 
 /// How many rows the grid needs for a given number of themes.
 const fn rows(count: usize) -> usize {
@@ -70,6 +107,23 @@ impl Layout {
     pub(crate) fn card_at(self, x: f32, y: f32, count: usize) -> Option<usize> {
         (0..count).find(|index| self.card(*index).contains(x, y))
     }
+
+    /// A filter chip, right-aligned in the header so the title keeps the left edge.
+    pub(crate) fn filter(self, index: usize) -> Rect {
+        let count = Variant::ALL.len() as f32;
+        let row_width = FILTER_WIDTH * count + FILTER_GAP * (count - 1.0);
+        Rect::new(
+            self.panel.x + self.panel.width - PANEL_PADDING - row_width
+                + index as f32 * (FILTER_WIDTH + FILTER_GAP),
+            self.panel.y + PANEL_PADDING,
+            FILTER_WIDTH,
+            FILTER_HEIGHT,
+        )
+    }
+
+    pub(crate) fn filter_at(self, x: f32, y: f32) -> Option<usize> {
+        (0..Variant::ALL.len()).find(|index| self.filter(*index).contains(x, y))
+    }
 }
 
 /// Draws the chooser.
@@ -77,6 +131,7 @@ pub(crate) fn compose(
     themes: &[ThemeId],
     selected: usize,
     hovered: Option<usize>,
+    variant: Variant,
     current: &Theme,
     width: i32,
     height: i32,
@@ -102,6 +157,42 @@ pub(crate) fn compose(
         TITLE_SIZE,
         current.palette.text,
     ));
+
+    for (index, chip) in Variant::ALL.iter().enumerate() {
+        let bounds = layout.filter(index);
+        let active = *chip == variant;
+        scene.shapes.push(RoundedRect::new(
+            bounds,
+            CornerRadii::all(FILTER_HEIGHT * 0.5),
+            if active {
+                current.palette.primary
+            } else {
+                current.palette.surface_raised
+            },
+        ));
+        scene.text.push(centered(
+            chip.label(),
+            bounds,
+            bounds.y + FILTER_HEIGHT * 0.5 + LABEL_SIZE * 0.35,
+            LABEL_SIZE,
+            if active {
+                current.palette.on_accent
+            } else {
+                current.palette.text_muted
+            },
+        ));
+    }
+
+    if themes.is_empty() {
+        scene.text.push(centered(
+            "No themes in this view",
+            layout.panel,
+            layout.panel.y + layout.panel.height * 0.5,
+            LABEL_SIZE,
+            current.palette.text_muted,
+        ));
+        return scene;
+    }
 
     for (index, theme) in themes.iter().enumerate() {
         draw_card(
@@ -221,7 +312,15 @@ mod tests {
 
     #[test]
     fn every_card_is_painted_in_the_palette_it_offers() {
-        let scene = compose(&ThemeId::ALL, 0, None, &Theme::DEFAULT, 1920, 1080);
+        let scene = compose(
+            &ThemeId::ALL,
+            0,
+            None,
+            Variant::All,
+            &Theme::DEFAULT,
+            1920,
+            1080,
+        );
 
         // Shape 0 is the panel; each card's own fill follows. A chooser that drew every option in
         // today's colours would be asking the user to pick a name rather than a look.
@@ -237,7 +336,15 @@ mod tests {
 
     #[test]
     fn a_label_reads_in_its_own_palettes_text_colour() {
-        let scene = compose(&ThemeId::ALL, 0, None, &Theme::DEFAULT, 1920, 1080);
+        let scene = compose(
+            &ThemeId::ALL,
+            0,
+            None,
+            Variant::All,
+            &Theme::DEFAULT,
+            1920,
+            1080,
+        );
 
         // The only honest preview of whether a theme is legible is its own ink on its own card.
         for theme in ThemeId::ALL {
@@ -248,6 +355,70 @@ mod tests {
                 .expect("every theme is labelled");
             assert_eq!(label.style.color, theme.palette().text);
         }
+    }
+
+    #[test]
+    fn each_variant_admits_only_its_own_kind() {
+        for theme in ThemeId::ALL {
+            assert!(Variant::All.admits(theme));
+            assert_eq!(Variant::Dark.admits(theme), theme.is_dark());
+            assert_eq!(Variant::Light.admits(theme), !theme.is_dark());
+        }
+        // Neither view is empty, so neither chip is a dead end.
+        assert!(ThemeId::ALL.iter().any(|t| Variant::Dark.admits(*t)));
+        assert!(ThemeId::ALL.iter().any(|t| Variant::Light.admits(*t)));
+    }
+
+    #[test]
+    fn the_chips_sit_in_the_header_and_never_over_a_card() {
+        let layout = Layout::centered(1920, 1080, ThemeId::ALL.len());
+
+        for index in 0..Variant::ALL.len() {
+            let chip = layout.filter(index);
+            assert!(chip.x + chip.width <= layout.panel.x + layout.panel.width);
+            // Above every card, so hit testing the two can never be ambiguous.
+            assert!(chip.y + chip.height <= layout.card(0).y);
+            assert_eq!(layout.filter_at(chip.x + 1.0, chip.y + 1.0), Some(index));
+        }
+        assert_eq!(layout.filter_at(0.0, 0.0), None);
+    }
+
+    #[test]
+    fn the_active_chip_reads_differently_from_the_others() {
+        let dark = compose(
+            &ThemeId::ALL,
+            0,
+            None,
+            Variant::Dark,
+            &Theme::DEFAULT,
+            1920,
+            1080,
+        );
+        let all = compose(
+            &ThemeId::ALL,
+            0,
+            None,
+            Variant::All,
+            &Theme::DEFAULT,
+            1920,
+            1080,
+        );
+
+        // Shapes 1..4 are the three chips, drawn before any card.
+        assert_ne!(all.shapes[1].fill, dark.shapes[1].fill);
+        assert_ne!(all.shapes[2].fill, dark.shapes[2].fill);
+    }
+
+    #[test]
+    fn a_view_with_nothing_in_it_says_so() {
+        let scene = compose(&[], 0, None, Variant::Light, &Theme::DEFAULT, 1920, 1080);
+
+        assert!(
+            scene
+                .text
+                .iter()
+                .any(|text| text.content == "No themes in this view")
+        );
     }
 
     #[test]

@@ -30,6 +30,18 @@ impl Theme {
     };
 }
 
+/// Relative luminance, the measure contrast ratios are defined against.
+pub(crate) fn relative_luminance(color: crate::shared::ui::Color) -> f32 {
+    let channel = |value: f32| {
+        if value <= 0.039_28 {
+            value / 12.92
+        } else {
+            ((value + 0.055) / 1.055).powf(2.4)
+        }
+    };
+    0.2126 * channel(color.red) + 0.7152 * channel(color.green) + 0.0722 * channel(color.blue)
+}
+
 /// A theme the user can choose, by the name it is stored under.
 ///
 /// A closed set rather than an open registry. Every palette here is authored against the same
@@ -109,6 +121,15 @@ impl ThemeId {
             Self::AtomOneLight => "Atom One Light",
             Self::KanagawaLotus => "Kanagawa Lotus",
         }
+    }
+
+    /// Whether this theme is dark, measured from its own backdrop rather than declared.
+    ///
+    /// Derived, not stored: a flag beside the palette is a second place for the same fact, and
+    /// the two drift the first time a palette is adjusted without anyone remembering to update
+    /// it. The threshold is the midpoint of relative luminance, which is what "dark" means here.
+    pub(crate) fn is_dark(self) -> bool {
+        relative_luminance(self.palette().background) < 0.5
     }
 
     pub(crate) fn parse(name: &str) -> Option<Self> {
@@ -218,17 +239,7 @@ mod tests {
         }
     }
 
-    /// Relative luminance, the same measure contrast ratios are defined against.
-    fn luminance(color: crate::shared::ui::Color) -> f32 {
-        let channel = |value: f32| {
-            if value <= 0.039_28 {
-                value / 12.92
-            } else {
-                ((value + 0.055) / 1.055).powf(2.4)
-            }
-        };
-        0.2126 * channel(color.red) + 0.7152 * channel(color.green) + 0.0722 * channel(color.blue)
-    }
+    use super::relative_luminance as luminance;
 
     fn contrast(a: crate::shared::ui::Color, b: crate::shared::ui::Color) -> f32 {
         let (first, second) = (luminance(a), luminance(b));
@@ -269,6 +280,16 @@ mod tests {
                 theme.key()
             );
         }
+    }
+
+    #[test]
+    fn a_themes_darkness_comes_from_its_own_backdrop() {
+        // Derived rather than declared, so it cannot disagree with the palette it describes.
+        assert!(ThemeId::CatppuccinMocha.is_dark());
+        assert!(!ThemeId::CatppuccinLatte.is_dark());
+        // Every theme lands on one side or the other, and the set has both.
+        assert!(ThemeId::ALL.iter().any(|theme| theme.is_dark()));
+        assert!(ThemeId::ALL.iter().any(|theme| !theme.is_dark()));
     }
 
     #[test]

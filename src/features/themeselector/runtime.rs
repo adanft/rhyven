@@ -1,6 +1,6 @@
 //! The theme chooser as an overlay feature.
 
-use super::scene::{self, Layout};
+use super::scene::{self, Layout, Variant};
 use crate::platform::preferences;
 use crate::platform::xkb::{KeyAction, KeyInput};
 use crate::runtime::overlay::{
@@ -10,7 +10,12 @@ use crate::shared::ui::Rect;
 use crate::theme::{Theme, ThemeId};
 
 pub(crate) struct ThemeSelectorFeature {
+    /// Every theme, in declaration order. The filter narrows what is shown without losing what
+    /// exists, so switching views never has to re-read anything.
+    all: Vec<ThemeId>,
+    /// What the current filter admits, which is what the grid draws and what a press indexes.
     themes: Vec<ThemeId>,
+    variant: Variant,
     selected: usize,
     hovered: Option<usize>,
     /// What the shell currently looks like. Updated the moment a card is chosen, so the chooser
@@ -32,7 +37,9 @@ impl Default for ThemeSelectorFeature {
                 .and_then(|stored| themes.iter().position(|theme| *theme == stored))
                 .unwrap_or(0),
             current: stored.map_or(Theme::DEFAULT, ThemeId::theme),
+            all: themes.clone(),
             themes,
+            variant: Variant::All,
             hovered: None,
             width: 0,
             height: 0,
@@ -43,6 +50,27 @@ impl Default for ThemeSelectorFeature {
 impl ThemeSelectorFeature {
     fn layout(&self) -> Layout {
         Layout::centered(self.width, self.height, self.themes.len())
+    }
+
+    /// Narrows the grid, keeping the selection on the same theme when that theme survives the
+    /// change — switching views should not silently move what you were about to pick.
+    fn filter(&mut self, variant: Variant) -> OverlayEffect {
+        if variant == self.variant {
+            return OverlayEffect::None;
+        }
+        let previous = self.themes.get(self.selected).copied();
+        self.variant = variant;
+        self.themes = self
+            .all
+            .iter()
+            .copied()
+            .filter(|theme| variant.admits(*theme))
+            .collect();
+        self.selected = previous
+            .and_then(|previous| self.themes.iter().position(|theme| *theme == previous))
+            .unwrap_or(0);
+        self.hovered = None;
+        OverlayEffect::Redraw
     }
 
     /// Adopts a choice without persisting it: the selection moves and the chooser repaints in
@@ -117,7 +145,13 @@ impl OverlayFeature for ThemeSelectorFeature {
                 OverlayEffect::Redraw
             }
             SessionInputEvent::PointerReleased { x, y, .. } => {
-                match self.layout().card_at(x as f32, y as f32, self.themes.len()) {
+                let layout = self.layout();
+                // Chips are checked first. They sit in the header, where no card ever does, so
+                // the order only starts to matter if the header ever grows into the grid.
+                if let Some(chip) = layout.filter_at(x as f32, y as f32) {
+                    return self.filter(Variant::ALL[chip]);
+                }
+                match layout.card_at(x as f32, y as f32, self.themes.len()) {
                     Some(index) => self.choose(index),
                     None => OverlayEffect::None,
                 }
@@ -137,6 +171,7 @@ impl OverlayFeature for ThemeSelectorFeature {
             &self.themes,
             self.selected,
             self.hovered,
+            self.variant,
             &self.current,
             width,
             height,
@@ -216,6 +251,76 @@ mod tests {
             feature.handle_input(key(KeyAction::Dismiss)),
             OverlayEffect::Dismiss
         );
+    }
+
+    #[test]
+    fn pressing_a_chip_switches_the_view() {
+        let mut feature = sized();
+        let chip = feature.layout().filter(1);
+
+        let effect = feature.handle_input(SessionInputEvent::PointerReleased {
+            serial: 0,
+            time_millis: 0,
+            x: chip.x as i32 + 1,
+            y: chip.y as i32 + 1,
+        });
+
+        assert_eq!(effect, OverlayEffect::Redraw);
+        assert_eq!(feature.variant, Variant::ALL[1]);
+        assert!(feature.themes.iter().all(|theme| theme.is_dark()));
+    }
+
+    #[test]
+    fn filtering_keeps_the_selection_on_the_same_theme() {
+        let mut feature = sized();
+        // Land on a dark theme that is not the first one.
+        let dark = ThemeId::ALL
+            .iter()
+            .position(|theme| theme.is_dark() && *theme != ThemeId::ALL[0])
+            .expect("more than one dark theme");
+        feature.selected = dark;
+        let picked = feature.themes[dark];
+
+        feature.filter(Variant::Dark);
+
+        // Switching views must not silently move what you were about to pick.
+        assert_eq!(feature.themes.get(feature.selected), Some(&picked));
+    }
+
+    #[test]
+    fn filtering_to_a_view_without_the_selection_falls_to_the_first() {
+        let mut feature = sized();
+        let dark = ThemeId::ALL
+            .iter()
+            .position(|theme| theme.is_dark())
+            .expect("a dark theme");
+        feature.selected = dark;
+
+        feature.filter(Variant::Light);
+
+        // The theme it was on is not in this view, so it lands somewhere valid rather than
+        // pointing past the end of a shorter list.
+        assert_eq!(feature.selected, 0);
+        assert!(feature.themes.iter().all(|theme| !theme.is_dark()));
+        assert!(!feature.themes.is_empty());
+    }
+
+    #[test]
+    fn each_view_shows_only_what_it_admits() {
+        let mut feature = sized();
+
+        feature.filter(Variant::Dark);
+        assert!(feature.themes.iter().all(|theme| theme.is_dark()));
+
+        feature.filter(Variant::All);
+        assert_eq!(feature.themes.len(), ThemeId::ALL.len());
+    }
+
+    #[test]
+    fn selecting_the_view_already_shown_costs_nothing() {
+        let mut feature = sized();
+
+        assert_eq!(feature.filter(Variant::All), OverlayEffect::None);
     }
 
     #[test]
