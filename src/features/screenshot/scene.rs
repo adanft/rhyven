@@ -1,4 +1,5 @@
 use super::model::{DelayAction, ScreenshotFocus, ScreenshotModel, Target};
+use super::ui::theme::Colors;
 use super::ui::{
     layout::{CropFrame, Layout},
     theme,
@@ -25,44 +26,71 @@ type DelayEditor = (
     Option<TextCursorMapRequest>,
 );
 
-use crate::theme::{Palette, Theme};
-
-/// Every color below names a role; the shades themselves live in [`crate::theme`].
-const PALETTE: Palette = Theme::DEFAULT.palette;
-
-const CROP_SCRIM: Color = PALETTE.scrim;
-const TARGET_ICON: Color = PALETTE.info;
+use crate::theme::Theme;
 
 #[cfg(test)]
-pub(crate) fn scene(model: ScreenshotModel, width: i32, height: i32) -> OverlayScene {
+pub(crate) fn scene(
+    model: ScreenshotModel,
+    theme: &Theme,
+    width: i32,
+    height: i32,
+) -> OverlayScene {
     let mut delay_input = TextInput::default();
     let _ = delay_input.insert(&model.delay_seconds.to_string());
-    scene_with_delay_value_metrics(&model, &delay_input, None, width, height, None, false)
+    scene_with_delay_value_metrics(
+        &model,
+        theme,
+        DelayField {
+            input: Some(&delay_input),
+            ..DelayField::default()
+        },
+        width,
+        height,
+    )
+}
+
+/// Everything the delay field needs to draw itself: its text, the shaped map that positions a
+/// caret in that text, the metrics its viewport is measured against, and whether the caret is on
+/// this blink.
+///
+/// Grouped because they are one subject. Passed separately they were four of this function's
+/// arguments and read as unrelated knobs, when in fact none of them means anything without the
+/// others.
+#[derive(Debug, Clone, Copy, Default)]
+pub(super) struct DelayField<'a> {
+    pub input: Option<&'a TextInput>,
+    pub cursor_map: Option<&'a TextCursorMap>,
+    pub value_metrics: Option<LineMetrics>,
+    pub caret_visible: bool,
 }
 
 pub(super) fn scene_with_delay_value_metrics(
     model: &ScreenshotModel,
-    delay_input: &TextInput,
-    delay_cursor_map: Option<&TextCursorMap>,
+    theme: &Theme,
+    delay: DelayField<'_>,
     width: i32,
     height: i32,
-    delay_value_metrics: Option<LineMetrics>,
-    caret_visible: bool,
 ) -> OverlayScene {
     let layout = Layout::centered(width, height);
+    let colors = Colors::resolve(&theme.palette);
+    let fallback_input = TextInput::default();
+    let delay_input = delay.input.unwrap_or(&fallback_input);
+    let delay_cursor_map = delay.cursor_map;
+    let delay_value_metrics = delay.value_metrics;
+    let caret_visible = delay.caret_visible;
     let mut panel = RoundedRect::new(
         layout.modal,
         CornerRadii::all(theme::PANEL_RADIUS),
-        theme::PANEL,
+        colors.panel,
     );
     panel.border = Some(Border {
         width: 2.0,
-        color: theme::BORDER,
+        color: colors.border,
     });
     let preview = RoundedRect::new(
         layout.image,
         CornerRadii::all(theme::PREVIEW_RADIUS),
-        theme::FIELD,
+        colors.field,
     );
     let mut shapes = vec![panel, preview];
     let images = vec![OverlayImage {
@@ -77,15 +105,15 @@ pub(super) fn scene_with_delay_value_metrics(
             card.bounds,
             CornerRadii::all(theme::CARD_RADIUS),
             if selected || model.hovered_target == Some(card.target) {
-                theme::FIELD
+                colors.field
             } else {
-                theme::PANEL
+                colors.panel
             },
         );
         if selected {
             choice.border = Some(Border {
                 width: 2.0,
-                color: theme::FIELD_BORDER_FOCUSED,
+                color: colors.field_border_focused,
             });
         }
         shapes.push(choice);
@@ -93,12 +121,12 @@ pub(super) fn scene_with_delay_value_metrics(
     let mut delay_field = RoundedRect::new(
         layout.delay,
         CornerRadii::all(theme::FIELD_RADIUS),
-        theme::FIELD,
+        colors.field,
     );
     if model.focus == ScreenshotFocus::Delay {
         delay_field.border = Some(Border {
             width: theme::FIELD_BORDER_WIDTH,
-            color: theme::FIELD_BORDER_FOCUSED,
+            color: colors.field_border_focused,
         });
     }
     shapes.push(delay_field);
@@ -109,16 +137,16 @@ pub(super) fn scene_with_delay_value_metrics(
         shapes.push(RoundedRect::new(
             circle,
             CornerRadii::all(effective_pill_radius(circle)),
-            theme::FIELD_BORDER,
+            colors.field_border,
         ));
     }
     let cursor_switch = ToggleSwitch::new(
         layout.cursor_switch,
         model.include_cursor,
-        theme::FIELD_BORDER_FOCUSED,
-        theme::FIELD,
-        theme::PANEL,
-        theme::CURSOR_SWITCH_THUMB_OFF,
+        colors.field_border_focused,
+        colors.field,
+        colors.panel,
+        colors.cursor_switch_thumb_off,
     );
     shapes.extend([cursor_switch.track, cursor_switch.thumb]);
     let delay_viewport = layout
@@ -135,17 +163,17 @@ pub(super) fn scene_with_delay_value_metrics(
         OverlayText::new(
             "Cursor",
             (layout.cursor_label.x, layout.cursor_label.y + 12.0),
-            style(16.0, theme::TEXT),
+            style(16.0, colors.text),
         ),
         OverlayText::new(
             "Delay",
             (layout.delay_label.x, layout.delay_label.y + 12.0),
-            style(16.0, theme::TEXT),
+            style(16.0, colors.text),
         ),
         OverlayText::new(
             model.delay_seconds.to_string(),
             (delay_viewport.clip_bounds.x, delay_viewport.baseline_y),
-            style(16.0, theme::TEXT),
+            style(16.0, colors.text),
         ),
     ];
     text[1].constraint = Some(TextConstraint {
@@ -170,7 +198,7 @@ pub(super) fn scene_with_delay_value_metrics(
         let mut label_text = OverlayText::new(
             label,
             (card.label_bounds.x, card.label_bounds.y + 12.0),
-            style(16.0, theme::TEXT),
+            style(16.0, colors.text),
         );
         label_text.constraint = Some(TextConstraint {
             maximum_width: card.label_bounds.width,
@@ -186,9 +214,9 @@ pub(super) fn scene_with_delay_value_metrics(
                 FontStack::SYMBOLS,
                 36.0,
                 if model.target == card.target {
-                    theme::FIELD_BORDER_FOCUSED
+                    colors.field_border_focused
                 } else {
-                    TARGET_ICON
+                    colors.target_icon
                 },
             ),
         });
@@ -197,12 +225,12 @@ pub(super) fn scene_with_delay_value_metrics(
         OverlayIconGlyph {
             content: "".into(),
             visual_bounds: layout.delay_decrement_icon,
-            style: TextStyle::new(FontStack::SYMBOLS, 20.0, theme::TEXT),
+            style: TextStyle::new(FontStack::SYMBOLS, 20.0, colors.text),
         },
         OverlayIconGlyph {
             content: "".into(),
             visual_bounds: layout.delay_increment_icon,
-            style: TextStyle::new(FontStack::SYMBOLS, 20.0, theme::TEXT),
+            style: TextStyle::new(FontStack::SYMBOLS, 20.0, colors.text),
         },
     ]);
     let (editor_clip, clipped_text, underlays, editor_overlays, text_cursor_map) = delay_editor(
@@ -212,6 +240,7 @@ pub(super) fn scene_with_delay_value_metrics(
         layout,
         delay_value_metrics,
         caret_visible,
+        colors,
     );
     OverlayScene {
         shapes,
@@ -222,13 +251,13 @@ pub(super) fn scene_with_delay_value_metrics(
         clipped_text,
         underlays,
         editor_overlays,
-        overlays: crop_overlay(layout.crop_frame()),
+        overlays: crop_overlay(layout.crop_frame(), colors),
         text_cursor_map,
         ..OverlayScene::default()
     }
 }
 
-fn crop_overlay(crop: CropFrame) -> Vec<RoundedRect> {
+fn crop_overlay(crop: CropFrame, colors: Colors) -> Vec<RoundedRect> {
     let mut shapes = Vec::with_capacity(13);
     for (index, bounds) in crop.scrims.into_iter().enumerate() {
         let radii = match index {
@@ -246,19 +275,19 @@ fn crop_overlay(crop: CropFrame) -> Vec<RoundedRect> {
             },
             _ => CornerRadii::all(0.0),
         };
-        shapes.push(RoundedRect::new(bounds, radii, CROP_SCRIM));
+        shapes.push(RoundedRect::new(bounds, radii, colors.crop_scrim));
     }
     let mut selection = RoundedRect::new(crop.bounds, CornerRadii::all(0.0), Color::TRANSPARENT);
     selection.border = Some(Border {
         width: 1.0,
-        color: theme::BORDER,
+        color: colors.border,
     });
     shapes.push(selection);
     for handle in crop.handles {
         shapes.push(RoundedRect::new(
             handle,
             CornerRadii::all(handle.width * 0.5),
-            theme::FIELD_BORDER_FOCUSED,
+            colors.field_border_focused,
         ));
     }
     shapes
@@ -271,6 +300,7 @@ fn delay_editor(
     layout: Layout,
     metrics: Option<LineMetrics>,
     caret_visible: bool,
+    colors: Colors,
 ) -> DelayEditor {
     if model.focus != ScreenshotFocus::Delay {
         return (None, Vec::new(), Vec::new(), Vec::new(), None);
@@ -295,7 +325,7 @@ fn delay_editor(
                     viewport.clip_bounds.x + offset + interval.start,
                     interval.end - interval.start,
                     2.0,
-                    theme::FIELD_BORDER,
+                    colors.field_border,
                 ));
             }
         }
@@ -307,12 +337,12 @@ fn delay_editor(
                 viewport.clip_bounds.x + offset + caret_x,
                 1.5,
                 0.0,
-                theme::TEXT,
+                colors.text,
             )
         })
         .into_iter()
         .collect();
-    let style = TextStyle::new(FontStack::UI, 16.0, theme::TEXT);
+    let style = TextStyle::new(FontStack::UI, 16.0, colors.text);
     let mut editor_text = OverlayText::new(
         delay_input.text(),
         (viewport.clip_bounds.x, viewport.baseline_y),
@@ -401,7 +431,7 @@ mod tests {
     #[test]
     fn scene_renders_the_local_preview_image_with_its_own_radius() {
         let layout = Layout::centered(1280, 720);
-        let scene = scene(ScreenshotModel::default(), 1280, 720);
+        let scene = scene(ScreenshotModel::default(), &Theme::DEFAULT, 1280, 720);
 
         assert_eq!(scene.images.len(), 1);
         assert_eq!(
@@ -412,7 +442,11 @@ mod tests {
         assert_eq!(scene.images[0].corner_radius, 18.0);
     }
 
-    use super::{FALLBACK_TEXT_METRICS, scene, scene_with_delay_value_metrics};
+    use super::{Colors, DelayField, FALLBACK_TEXT_METRICS, scene, scene_with_delay_value_metrics};
+    use crate::theme::Theme;
+
+    /// The default palette, resolved once for every test that asserts against a colour.
+    const COLORS: Colors = Colors::resolve(&Theme::DEFAULT.palette);
     use crate::{
         features::screenshot::model::{ScreenshotFocus, ScreenshotModel, Target},
         features::screenshot::ui::layout::Layout,
@@ -424,11 +458,11 @@ mod tests {
 
     #[test]
     fn scene_uses_the_reference_panel_tokens_without_header_copy() {
-        let scene = scene(ScreenshotModel::default(), 1920, 1080);
+        let scene = scene(ScreenshotModel::default(), &Theme::DEFAULT, 1920, 1080);
         assert!(scene.shapes.first().is_some_and(|shape| shape.border
             == Some(Border {
                 width: 2.0,
-                color: super::theme::BORDER,
+                color: COLORS.border,
             })));
         assert!(!scene.text.iter().any(|text| matches!(
             text.content.as_str(),
@@ -438,7 +472,7 @@ mod tests {
             assert!(scene.text.iter().any(|text| text.content == label));
         }
         assert_eq!(scene.images.len(), 1);
-        assert_eq!(scene.shapes[1].fill, super::theme::FIELD);
+        assert_eq!(scene.shapes[1].fill, COLORS.field);
         assert_eq!(
             scene.shapes[0].radii,
             CornerRadii::all(super::theme::PANEL_RADIUS)
@@ -460,6 +494,7 @@ mod tests {
                     target,
                     ..ScreenshotModel::default()
                 },
+                &Theme::DEFAULT,
                 1280,
                 720,
             );
@@ -477,13 +512,13 @@ mod tests {
                     && shape.border
                         == Some(Border {
                             width: 1.0,
-                            color: super::theme::BORDER,
+                            color: COLORS.border,
                         })
             }));
             assert!(crop.handles.iter().all(|handle| {
                 scene.overlays.iter().any(|shape| {
                     shape.bounds == *handle
-                        && shape.fill == super::theme::FIELD_BORDER_FOCUSED
+                        && shape.fill == COLORS.field_border_focused
                         && shape.border.is_none()
                 })
             }));
@@ -503,6 +538,7 @@ mod tests {
                 delay_seconds: 99,
                 ..ScreenshotModel::default()
             },
+            &Theme::DEFAULT,
             1920,
             1080,
         );
@@ -512,7 +548,7 @@ mod tests {
             .find(|shape| shape.bounds == layout.delay)
             .unwrap();
 
-        assert_eq!(delay_field.fill, super::theme::FIELD);
+        assert_eq!(delay_field.fill, COLORS.field);
         assert_eq!(delay_field.bounds.width, 128.0);
         assert_eq!(
             delay_field.radii,
@@ -555,12 +591,13 @@ mod tests {
     #[test]
     fn delay_field_uses_the_accent_border_only_while_tab_focused() {
         let layout = crate::features::screenshot::ui::layout::Layout::centered(1920, 1080);
-        let neutral_scene = scene(ScreenshotModel::default(), 1920, 1080);
+        let neutral_scene = scene(ScreenshotModel::default(), &Theme::DEFAULT, 1920, 1080);
         let focused_scene = scene(
             ScreenshotModel {
                 focus: ScreenshotFocus::Delay,
                 ..ScreenshotModel::default()
             },
+            &Theme::DEFAULT,
             1920,
             1080,
         );
@@ -582,10 +619,7 @@ mod tests {
                 .and_then(|shape| shape.border),
             None
         );
-        assert_eq!(
-            border_for(&focused_scene),
-            super::theme::FIELD_BORDER_FOCUSED
-        );
+        assert_eq!(border_for(&focused_scene), COLORS.field_border_focused);
     }
 
     #[test]
@@ -598,16 +632,19 @@ mod tests {
         let _ = delay_input.insert("05");
         let scene = scene_with_delay_value_metrics(
             &model,
-            &delay_input,
-            None,
+            &Theme::DEFAULT,
+            DelayField {
+                input: Some(&delay_input),
+                cursor_map: None,
+                value_metrics: Some(LineMetrics {
+                    ascender: 12.0,
+                    descender: -4.0,
+                    line_height: 16.0,
+                }),
+                caret_visible: true,
+            },
             1920,
             1080,
-            Some(LineMetrics {
-                ascender: 12.0,
-                descender: -4.0,
-                line_height: 16.0,
-            }),
-            true,
         );
         let layout = crate::features::screenshot::ui::layout::Layout::centered(1920, 1080);
 
@@ -662,22 +699,28 @@ mod tests {
         );
         let valid = scene_with_delay_value_metrics(
             &model,
-            &delay_input,
-            Some(&map),
+            &Theme::DEFAULT,
+            DelayField {
+                input: Some(&delay_input),
+                cursor_map: Some(&map),
+                value_metrics: None,
+                caret_visible: true,
+            },
             1920,
             1080,
-            None,
-            true,
         );
         let stale = TextCursorMap::from_shaped(0, 2, Vec::new(), vec![0, 2], None, Vec::new());
         let invalid = scene_with_delay_value_metrics(
             &model,
-            &delay_input,
-            Some(&stale),
+            &Theme::DEFAULT,
+            DelayField {
+                input: Some(&delay_input),
+                cursor_map: Some(&stale),
+                value_metrics: None,
+                caret_visible: true,
+            },
             1920,
             1080,
-            None,
-            true,
         );
 
         assert_eq!(valid.underlays.len(), 1);
@@ -700,12 +743,13 @@ mod tests {
     #[test]
     fn cursor_switch_reflects_the_model_without_textual_state() {
         let layout = crate::features::screenshot::ui::layout::Layout::centered(600, 400);
-        let on_scene = scene(ScreenshotModel::default(), 600, 400);
+        let on_scene = scene(ScreenshotModel::default(), &Theme::DEFAULT, 600, 400);
         let off_scene = scene(
             ScreenshotModel {
                 include_cursor: false,
                 ..ScreenshotModel::default()
             },
+            &Theme::DEFAULT,
             600,
             400,
         );
@@ -735,10 +779,10 @@ mod tests {
             })
             .collect::<Vec<_>>();
         assert_eq!(on_switch[0].bounds, layout.cursor_switch);
-        assert_eq!(on_switch[0].fill, super::theme::FIELD_BORDER_FOCUSED);
-        assert_eq!(off_switch[0].fill, super::theme::FIELD);
-        assert_eq!(on_switch[1].fill, super::theme::PANEL);
-        assert_eq!(off_switch[1].fill, super::theme::CURSOR_SWITCH_THUMB_OFF);
+        assert_eq!(on_switch[0].fill, COLORS.field_border_focused);
+        assert_eq!(off_switch[0].fill, COLORS.field);
+        assert_eq!(on_switch[1].fill, COLORS.panel);
+        assert_eq!(off_switch[1].fill, COLORS.cursor_switch_thumb_off);
         assert_eq!(on_switch[0].border, None);
         assert_eq!(off_switch[0].border, None);
         assert!(on_switch[1].bounds.x > off_switch[1].bounds.x);
@@ -746,12 +790,13 @@ mod tests {
 
     #[test]
     fn cursor_focus_adds_no_outline_shape() {
-        let unfocused_scene = scene(ScreenshotModel::default(), 600, 400);
+        let unfocused_scene = scene(ScreenshotModel::default(), &Theme::DEFAULT, 600, 400);
         let focused_scene = scene(
             ScreenshotModel {
                 focus: ScreenshotFocus::Cursor,
                 ..ScreenshotModel::default()
             },
+            &Theme::DEFAULT,
             600,
             400,
         );
@@ -765,7 +810,7 @@ mod tests {
             target: crate::features::screenshot::model::Target::Window,
             ..ScreenshotModel::default()
         };
-        let scene = scene(model, 600, 400);
+        let scene = scene(model, &Theme::DEFAULT, 600, 400);
 
         assert_eq!(
             scene
@@ -803,28 +848,28 @@ mod tests {
                 .iter()
                 .all(|shape| shape.radii == CornerRadii::all(super::theme::CARD_RADIUS))
         );
-        assert_eq!(scene.shapes[4].fill, super::theme::FIELD);
+        assert_eq!(scene.shapes[4].fill, COLORS.field);
         assert_eq!(
             scene.shapes[4].border.unwrap().color,
-            super::theme::FIELD_BORDER_FOCUSED
+            COLORS.field_border_focused
         );
         assert!(
             scene.shapes[2..6]
                 .iter()
                 .enumerate()
                 .filter(|(index, _)| *index != 2)
-                .all(|(_, shape)| shape.fill == super::theme::PANEL)
+                .all(|(_, shape)| shape.fill == COLORS.panel)
         );
         assert_eq!(
             scene.icon_glyphs[2].style.color,
-            super::theme::FIELD_BORDER_FOCUSED
+            COLORS.field_border_focused
         );
         assert!(
             scene.icon_glyphs[..4]
                 .iter()
                 .enumerate()
                 .filter(|(index, _)| *index != 2)
-                .all(|(_, glyph)| glyph.style.color == super::TARGET_ICON)
+                .all(|(_, glyph)| glyph.style.color == COLORS.target_icon)
         );
     }
 
@@ -838,6 +883,7 @@ mod tests {
                 hovered_target: Some(Target::Window),
                 ..ScreenshotModel::default()
             },
+            &Theme::DEFAULT,
             1920,
             1080,
         );
@@ -847,15 +893,15 @@ mod tests {
             .iter()
             .find(|shape| shape.bounds == layout.targets[2].bounds)
             .unwrap();
-        assert_eq!(selected.fill, super::theme::FIELD);
+        assert_eq!(selected.fill, COLORS.field);
         assert_eq!(
             selected.border,
             Some(Border {
                 width: super::theme::FIELD_BORDER_WIDTH,
-                color: super::theme::FIELD_BORDER_FOCUSED,
+                color: COLORS.field_border_focused,
             })
         );
-        let default_scene = scene(ScreenshotModel::default(), 1920, 1080);
+        let default_scene = scene(ScreenshotModel::default(), &Theme::DEFAULT, 1920, 1080);
         assert_eq!(
             default_scene.icon_glyphs[4].visual_bounds,
             crate::shared::ui::Rect::new(layout.delay.x + 12.0, layout.delay.y + 12.0, 20.0, 20.0,)
@@ -886,6 +932,7 @@ mod tests {
                     hovered_delay_action: Some(action),
                     ..ScreenshotModel::default()
                 },
+                &Theme::DEFAULT,
                 1920,
                 1080,
             );
@@ -893,7 +940,7 @@ mod tests {
                 .shapes
                 .iter()
                 .find(|shape| {
-                    shape.fill == super::theme::FIELD_BORDER
+                    shape.fill == COLORS.field_border
                         && shape.border.is_none()
                         && shape.bounds.x == expected_x + 2.0
                 })
@@ -946,7 +993,7 @@ mod tests {
                 delay_field.border,
                 Some(Border {
                     width: super::theme::FIELD_BORDER_WIDTH,
-                    color: super::theme::FIELD_BORDER_FOCUSED,
+                    color: COLORS.field_border_focused,
                 })
             );
             assert_eq!(
@@ -967,6 +1014,7 @@ mod tests {
                 hovered_target: Some(Target::Monitor),
                 ..ScreenshotModel::default()
             },
+            &Theme::DEFAULT,
             1920,
             1080,
         );
@@ -975,13 +1023,13 @@ mod tests {
             .iter()
             .find(|shape| shape.bounds == layout.targets[1].bounds)
             .unwrap();
-        assert_eq!(hovered.fill, super::theme::FIELD);
+        assert_eq!(hovered.fill, COLORS.field);
         assert_eq!(hovered.border, None);
         assert!(
             !hovered_scene
                 .shapes
                 .iter()
-                .any(|shape| shape.fill == super::theme::FIELD_BORDER && shape.border.is_none())
+                .any(|shape| shape.fill == COLORS.field_border && shape.border.is_none())
         );
     }
 
@@ -1002,21 +1050,27 @@ mod tests {
         let _ = delay_input.insert("0");
         let unfocused_scene = scene_with_delay_value_metrics(
             &unfocused_model,
-            &delay_input,
-            None,
+            &Theme::DEFAULT,
+            DelayField {
+                input: Some(&delay_input),
+                cursor_map: None,
+                value_metrics: Some(metrics),
+                caret_visible: false,
+            },
             1920,
             1080,
-            Some(metrics),
-            false,
         );
         let focused_scene = scene_with_delay_value_metrics(
             &focused_model,
-            &delay_input,
-            None,
+            &Theme::DEFAULT,
+            DelayField {
+                input: Some(&delay_input),
+                cursor_map: None,
+                value_metrics: Some(metrics),
+                caret_visible: false,
+            },
             1920,
             1080,
-            Some(metrics),
-            false,
         );
         let viewport = layout.delay_input().viewport(metrics);
         let displayed = unfocused_scene

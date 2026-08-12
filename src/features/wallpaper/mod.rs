@@ -21,23 +21,46 @@ const DOT_SIZE: f32 = 8.0;
 const DOT_GAP: f32 = 8.0;
 const DOT_TOP_MARGIN: f32 = 12.0;
 const DOT_BOTTOM_PADDING: f32 = 12.0;
-use crate::theme::{Palette, Theme};
+use crate::platform::theme_store;
+use crate::theme::{Palette, Theme, ThemeId};
 
-/// Every color below names a role; the shades themselves live in [`crate::theme`].
-const PALETTE: Palette = Theme::DEFAULT.palette;
+/// Every colour this panel draws, resolved from one palette.
+///
+/// A struct rather than module constants because the palette is chosen at run time now. Each
+/// drawing function still reads a named field, exactly as it read a named constant before.
+#[derive(Debug, Clone, Copy)]
+struct Colors {
+    panel: Color,
+    border: Color,
+    accent: Color,
+    hover: Color,
+    card: Color,
+    text: Color,
+    text_subtle: Color,
+}
 
-const PANEL: Color = PALETTE.background;
-const BORDER: Color = PALETTE.border;
-const ACCENT: Color = PALETTE.primary;
-const HOVER: Color = PALETTE.info;
-const CARD: Color = PALETTE.surface;
-const TEXT: Color = PALETTE.text;
+impl Colors {
+    const fn resolve(palette: &Palette) -> Self {
+        Self {
+            panel: palette.background,
+            border: palette.border,
+            accent: palette.primary,
+            hover: palette.info,
+            card: palette.surface,
+            text: palette.text,
+            text_subtle: palette.text_subtle,
+        }
+    }
+}
 
 pub(crate) fn run(control: crate::platform::control::Server) -> Result<(), String> {
     OverlaySession::with_control(WallpaperFeature::new()?, control).run()
 }
 
 struct WallpaperFeature {
+    /// Resolved once, when the overlay starts. An overlay is a short-lived process, so there is
+    /// nothing to re-read: it opens, is looked at, and exits.
+    theme: Theme,
     entries: Option<Result<Vec<Entry>, String>>,
     selected: usize,
     hovered: Option<usize>,
@@ -55,6 +78,7 @@ struct WallpaperFeature {
 impl WallpaperFeature {
     fn new() -> Result<Self, String> {
         Ok(Self {
+            theme: theme_store::load().map_or(Theme::DEFAULT, ThemeId::theme),
             entries: None,
             selected: 0,
             hovered: None,
@@ -228,14 +252,15 @@ impl OverlayFeature for WallpaperFeature {
 
     fn scene(&self, width: i32, height: i32, _: bool) -> OverlayScene {
         let layout = GalleryLayout::centered(width, height, page_count(self.entries().len()));
+        let colors = Colors::resolve(&self.theme.palette);
         let mut scene = OverlayScene {
             shapes: vec![RoundedRect {
                 bounds: layout.panel,
                 radii: CornerRadii::all(PANEL_RADIUS),
-                fill: PANEL,
+                fill: colors.panel,
                 border: Some(Border {
                     width: 2.0,
-                    color: BORDER,
+                    color: colors.border,
                 }),
                 softness: 0.85,
                 clip: None,
@@ -245,23 +270,24 @@ impl OverlayFeature for WallpaperFeature {
         match &self.entries {
             None => {
                 for slot in 0..PAGE_SIZE {
-                    append_card(&mut scene, layout.card(slot), false, false);
+                    append_card(&mut scene, layout.card(slot), false, false, colors);
                 }
                 scene
                     .text
-                    .push(message("Loading wallpapers...", layout.panel));
+                    .push(message("Loading wallpapers...", layout.panel, colors));
             }
-            Some(Err(error)) => scene.text.push(message(error, layout.panel)),
+            Some(Err(error)) => scene.text.push(message(error, layout.panel, colors)),
             Some(Ok(entries)) if entries.is_empty() => scene.text.push(message(
                 "No supported wallpapers in ~/Wallpapers",
                 layout.panel,
+                colors,
             )),
             Some(Ok(entries)) => {
                 for (slot, index) in layout.visible_indices(entries.len(), self.page).enumerate() {
                     let bounds = layout.card(slot);
                     let selected = index == self.selected;
                     let hovered = self.hovered == Some(index);
-                    append_card(&mut scene, bounds, selected, hovered);
+                    append_card(&mut scene, bounds, selected, hovered, colors);
                     let entry = &entries[index];
                     if entry.format.supports_preview()
                         && let Some(pixels) = self.thumbnails.get(&entry.path)
@@ -277,7 +303,9 @@ impl OverlayFeature for WallpaperFeature {
             }
         }
         for (page, bounds) in layout.dots().enumerate() {
-            scene.shapes.push(page_dot(bounds, page == self.page));
+            scene
+                .shapes
+                .push(page_dot(bounds, page == self.page, colors));
         }
         scene
     }
@@ -319,29 +347,40 @@ impl OverlayFeature for WallpaperFeature {
     }
 }
 
-fn append_card(scene: &mut OverlayScene, bounds: Rect, selected: bool, hovered: bool) {
-    scene.shapes.push(card_shape(bounds));
-    if let Some(outline) = card_outline(bounds, selected, hovered) {
+fn append_card(
+    scene: &mut OverlayScene,
+    bounds: Rect,
+    selected: bool,
+    hovered: bool,
+    colors: Colors,
+) {
+    scene.shapes.push(card_shape(bounds, colors));
+    if let Some(outline) = card_outline(bounds, selected, hovered, colors) {
         scene.overlays.push(outline);
     }
 }
 
-fn card_shape(bounds: Rect) -> RoundedRect {
+fn card_shape(bounds: Rect, colors: Colors) -> RoundedRect {
     RoundedRect {
         bounds,
         radii: CornerRadii::all(CARD_RADIUS),
-        fill: CARD,
+        fill: colors.card,
         border: None,
         softness: 0.85,
         clip: None,
     }
 }
 
-fn card_outline(bounds: Rect, selected: bool, hovered: bool) -> Option<RoundedRect> {
+fn card_outline(
+    bounds: Rect,
+    selected: bool,
+    hovered: bool,
+    colors: Colors,
+) -> Option<RoundedRect> {
     let color = if selected {
-        ACCENT
+        colors.accent
     } else if hovered {
-        HOVER
+        colors.hover
     } else {
         return None;
     };
@@ -370,22 +409,26 @@ fn thumbnail_result_is_current(result_generation: u64, generation: u64) -> bool 
     result_generation == generation
 }
 
-fn message(content: &str, panel: Rect) -> OverlayText {
+fn message(content: &str, panel: Rect, colors: Colors) -> OverlayText {
     OverlayText::new(
         content,
         (panel.x + PANEL_PADDING, panel.y + panel.height - 18.0),
-        TextStyle::new(FontStack::UI, 14.0, TEXT),
+        TextStyle::new(FontStack::UI, 14.0, colors.text),
     )
 }
 
-fn page_dot(bounds: Rect, active: bool) -> RoundedRect {
+fn page_dot(bounds: Rect, active: bool, colors: Colors) -> RoundedRect {
     RoundedRect {
         bounds,
         radii: CornerRadii::all(DOT_SIZE * 0.5),
-        fill: if active { ACCENT } else { PALETTE.text_subtle },
+        fill: if active {
+            colors.accent
+        } else {
+            colors.text_subtle
+        },
         border: active.then_some(Border {
             width: 2.0,
-            color: ACCENT,
+            color: colors.accent,
         }),
         softness: 0.85,
         clip: None,
@@ -518,6 +561,9 @@ impl GalleryLayout {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// The default palette, resolved once for every test that asserts against a colour.
+    const COLORS: Colors = Colors::resolve(&Theme::DEFAULT.palette);
     use crate::platform::wallpaper::ImageFormat;
 
     #[test]
@@ -618,15 +664,23 @@ mod tests {
     #[test]
     fn page_dots_paint_only_the_active_page_with_accent() {
         let layout = GalleryLayout::centered(1920, 1080, 44);
-        let active = page_dot(layout.dots().nth(43).expect("valid active page dot"), true);
+        let active = page_dot(
+            layout.dots().nth(43).expect("valid active page dot"),
+            true,
+            COLORS,
+        );
         let inactive = page_dot(
             layout.dots().nth(42).expect("valid inactive page dot"),
             false,
+            COLORS,
         );
 
-        assert_eq!(active.fill, ACCENT);
-        assert_eq!(active.border.expect("active dot border").color, ACCENT);
-        assert_ne!(inactive.fill, ACCENT);
+        assert_eq!(active.fill, COLORS.accent);
+        assert_eq!(
+            active.border.expect("active dot border").color,
+            COLORS.accent
+        );
+        assert_ne!(inactive.fill, COLORS.accent);
         assert_eq!(inactive.border, None);
     }
 
@@ -709,15 +763,18 @@ mod tests {
 
     #[test]
     fn selected_card_outline_wins_over_hover() {
-        let outline = card_outline(Rect::new(1.0, 2.0, 3.0, 4.0), true, true)
+        let outline = card_outline(Rect::new(1.0, 2.0, 3.0, 4.0), true, true, COLORS)
             .expect("selected cards have an outline");
 
-        assert_eq!(outline.border.expect("outline has a border").color, ACCENT);
+        assert_eq!(
+            outline.border.expect("outline has a border").color,
+            COLORS.accent
+        );
     }
 
     #[test]
     fn inactive_card_has_no_outline() {
-        assert!(card_outline(Rect::new(1.0, 2.0, 3.0, 4.0), false, false).is_none());
+        assert!(card_outline(Rect::new(1.0, 2.0, 3.0, 4.0), false, false, COLORS).is_none());
     }
 
     #[test]
@@ -728,7 +785,7 @@ mod tests {
             ..OverlayScene::default()
         };
 
-        append_card(&mut scene, bounds, false, true);
+        append_card(&mut scene, bounds, false, true, COLORS);
 
         assert_eq!(scene.images.len(), 1);
         assert_eq!(scene.shapes[0].border, None);
@@ -738,7 +795,7 @@ mod tests {
                 .border
                 .expect("overlay outline has a border")
                 .color,
-            HOVER
+            COLORS.hover
         );
     }
 }

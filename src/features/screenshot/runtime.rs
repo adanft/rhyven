@@ -3,15 +3,19 @@ use super::model::ScreenshotModel;
 use super::scene;
 use super::ui::layout::Layout;
 use crate::platform::screenshot::{self, Completion, Request, Worker};
+use crate::platform::theme_store;
 use crate::platform::xkb::{KeyAction, KeyInput};
 use crate::runtime::overlay::{
     OverlayBackgroundStart, OverlayEffect, OverlayFeature, OverlayScene, OverlaySession,
     PointerCursor, SessionInputEvent, TextCursorMapFeedback, TextLineMetricsFeedback,
 };
 use crate::shared::ui::{LineMetrics, Rect, TextCursorMap, TextInput};
+use crate::theme::{Theme, ThemeId};
 
 pub(crate) struct ScreenshotFeature {
     model: ScreenshotModel,
+    /// Resolved once, when the overlay starts. An overlay opens, is looked at, and exits.
+    theme: Theme,
     delay_input: TextInput,
     delay_cursor_map: Option<TextCursorMap>,
     width: i32,
@@ -29,6 +33,7 @@ impl Default for ScreenshotFeature {
         let _ = delay_input.insert("0");
         Self {
             model: ScreenshotModel::default(),
+            theme: theme_store::load().map_or(Theme::DEFAULT, ThemeId::theme),
             delay_input,
             delay_cursor_map: None,
             width: 0,
@@ -112,12 +117,15 @@ impl OverlayFeature for ScreenshotFeature {
     fn scene(&self, width: i32, height: i32, caret_visible: bool) -> OverlayScene {
         scene::scene_with_delay_value_metrics(
             &self.model,
-            &self.delay_input,
-            self.delay_cursor_map.as_ref(),
+            &self.theme,
+            scene::DelayField {
+                input: Some(&self.delay_input),
+                cursor_map: self.delay_cursor_map.as_ref(),
+                value_metrics: self.delay_value_metrics,
+                caret_visible,
+            },
             width,
             height,
-            self.delay_value_metrics,
-            caret_visible,
         )
     }
 
