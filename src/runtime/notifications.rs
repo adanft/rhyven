@@ -27,6 +27,7 @@ use crate::platform::notification_ipc::{
 };
 use crate::platform::notification_sound::{self, DEFAULT_SOUND};
 use crate::platform::notification_store::{Snapshot, StoreRoot};
+use crate::platform::system_stats::SystemStats;
 use crate::platform::timer::{POLLERR, POLLHUP, POLLIN, POLLNVAL, PollFd, TimerFd, poll};
 use crate::platform::wayland::*;
 use crate::platform::xkb::{KeyAction, KeyInput, Keyboard as XkbKeyboard};
@@ -58,6 +59,12 @@ const CENTER_ANCHOR: u32 = ANCHOR_TOP | ANCHOR_RIGHT;
 const CENTER_MARGIN: i32 = 24;
 /// How long to wait before retrying a dropped compositor stream.
 const HYPR_RETRY_INTERVAL: Duration = Duration::from_secs(2);
+/// How often the kernel's CPU and memory counters are sampled.
+///
+/// One second is the shortest interval that still produces a meaningful CPU delta, and it is the
+/// interval the reading is understood to describe — a slower sample would average away exactly
+/// the short bursts a load module exists to show.
+const STATS_INTERVAL: Duration = Duration::from_secs(1);
 /// Drawn while a bitmap is decoding and kept when none resolves, so the slot is never blank.
 const ICON_FALLBACK: &str = "\u{f0f3}";
 const WL_SEAT_CAPABILITY_POINTER: u32 = 1;
@@ -277,8 +284,13 @@ struct NotificationRuntime {
     /// When a dropped stream may be retried. Without a deadline the poll would block forever and
     /// the workspaces would never come back.
     hypr_retry_at: Instant,
-    /// The clock is the only timed redraw source in the process, and it wakes once a minute.
+    /// The clock wakes once a minute, on the boundary.
     clock: TimerFd,
+    /// The second timed source: CPU and memory counters, which the kernel exposes only as values
+    /// to be read rather than as events to be woken by. It wakes once a second but redraws only
+    /// when a displayed percentage actually changes, so an idle machine still repaints rarely.
+    stats_timer: TimerFd,
+    stats: SystemStats,
     log: Log,
     /// Icon decoding runs off the event loop; its descriptor joins the poll set.
     icons: Option<IconWorker>,
@@ -385,6 +397,8 @@ impl NotificationRuntime {
             hypr_events: None,
             hypr_retry_at: Instant::now(),
             clock: TimerFd::new()?,
+            stats_timer: TimerFd::new()?,
+            stats: SystemStats::default(),
             log: Log::default(),
             icons: IconWorker::new().ok(),
             icon_cache: IconCache::new(),
@@ -477,6 +491,7 @@ impl NotificationRuntime {
     fn run(&mut self) -> Result<(), String> {
         self.restore_history();
         self.advance_clock()?;
+        self.advance_stats()?;
         self.connect_compositor();
         self.connect_wayland();
         loop {
@@ -505,6 +520,12 @@ impl NotificationRuntime {
             let clock_index = fds.len();
             fds.push(PollFd {
                 fd: self.clock.fd(),
+                events: POLLIN,
+                revents: 0,
+            });
+            let stats_index = fds.len();
+            fds.push(PollFd {
+                fd: self.stats_timer.fd(),
                 events: POLLIN,
                 revents: 0,
             });
@@ -578,6 +599,10 @@ impl NotificationRuntime {
             if fds[clock_index].revents & POLLIN != 0 {
                 self.clock.consume()?;
                 self.advance_clock()?;
+            }
+            if fds[stats_index].revents & POLLIN != 0 {
+                self.stats_timer.consume()?;
+                self.advance_stats()?;
             }
             if hypr_index.is_some_and(|index| fds[index].revents != 0) {
                 self.drain_compositor_events();
@@ -794,6 +819,16 @@ impl NotificationRuntime {
             self.try_render();
         }
         self.clock.arm_after(Bars::next_clock_wait(now))
+    }
+
+    /// Samples the kernel's CPU and memory counters, redrawing only when a displayed percentage
+    /// actually moved, then rearms. An idle machine wakes every second and repaints none of them.
+    fn advance_stats(&mut self) -> Result<(), String> {
+        if self.stats.sample() {
+            self.bars.mark_all_dirty();
+            self.try_render();
+        }
+        self.stats_timer.arm_after(STATS_INTERVAL)
     }
 
     fn ensure_notification_ipc(&mut self) -> Result<(), String> {
@@ -1225,9 +1260,9 @@ impl NotificationRuntime {
     fn press_bar_module(&mut self, id: ModuleId) {
         match id {
             ModuleId::Notifications => self.toggle_center(),
-            // A reading that reports rather than acts. Pressing it is deliberately inert: a
-            // module gains a press only alongside the surface that press is meant to open.
-            ModuleId::Date => {}
+            // Readings that report rather than act. Pressing one is deliberately inert: a module
+            // gains a press only alongside the surface that press is meant to open.
+            ModuleId::Processor | ModuleId::Ram | ModuleId::Date => {}
         }
     }
 
@@ -1690,6 +1725,8 @@ impl NotificationRuntime {
     /// left-to-right reading order; the rightmost module is the last one listed.
     fn bar_modules(&self) -> Vec<ModuleContent> {
         vec![
+            bar_modules::processor(self.stats.cpu()),
+            bar_modules::ram(self.stats.memory()),
             bar_modules::date(self.bars.date()),
             bar_modules::notifications(IndicatorState::resolve(
                 self.state.dnd_enabled(),

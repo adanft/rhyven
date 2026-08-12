@@ -73,6 +73,7 @@ const TEXT_PRIMARY: Color = PALETTE.text;
 const TEXT_ON_FOCUS: Color = PALETTE.on_accent;
 const TEXT_MUTED: Color = PALETTE.text_muted;
 const MODULE_ACCENT: Color = PALETTE.info;
+const MODULE_WARNING: Color = PALETTE.warning;
 const MODULE_DANGER: Color = PALETTE.danger;
 const MODULE_BADGE: Color = PALETTE.danger;
 
@@ -403,6 +404,7 @@ const fn tint_color(tint: ModuleTint) -> Color {
     match tint {
         ModuleTint::Normal => TEXT_PRIMARY,
         ModuleTint::Muted => TEXT_MUTED,
+        ModuleTint::Warning => MODULE_WARNING,
         ModuleTint::Danger => MODULE_DANGER,
         ModuleTint::Accent => MODULE_ACCENT,
     }
@@ -578,26 +580,12 @@ mod tests {
         let mut labels = Vec::new();
 
         let one = layout
-            .scene(
-                &workspaces(1, 0),
-                "14:32",
-                &row,
-                None,
-                1.0,
-                &mut labels,
-            )
+            .scene(&workspaces(1, 0), "14:32", &row, None, 1.0, &mut labels)
             .text[1]
             .baseline;
         let mut labels = Vec::new();
         let six = layout
-            .scene(
-                &workspaces(6, 2),
-                "14:32",
-                &row,
-                None,
-                1.0,
-                &mut labels,
-            )
+            .scene(&workspaces(6, 2), "14:32", &row, None, 1.0, &mut labels)
             .text[6]
             .baseline;
 
@@ -614,14 +602,7 @@ mod tests {
 
         assert!(wide.visible_pills(&many).len() > narrow.visible_pills(&many).len());
         let mut labels = Vec::new();
-        let shown = narrow.scene(
-            &many,
-            "14:32",
-            &row,
-            None,
-            1.0,
-            &mut labels,
-        );
+        let shown = narrow.scene(&many, "14:32", &row, None, 1.0, &mut labels);
         let last = shown.shapes[shown.shapes.len() - 2].bounds;
         assert!(last.x + last.width <= narrow.clock().x);
         // Even an absurdly narrow bar still draws its clock and indicator.
@@ -631,14 +612,7 @@ mod tests {
         let mut labels = Vec::new();
         assert_eq!(
             sliver
-                .scene(
-                    &few,
-                    "14:32",
-                    &row,
-                    None,
-                    1.0,
-                    &mut labels,
-                )
+                .scene(&few, "14:32", &row, None, 1.0, &mut labels,)
                 .text
                 .len(),
             2
@@ -652,14 +626,7 @@ mod tests {
         let list = workspaces(3, 1);
         let mut labels = Vec::new();
 
-        let scene = layout.scene(
-            &list,
-            "14:32",
-            &row,
-            None,
-            1.0,
-            &mut labels,
-        );
+        let scene = layout.scene(&list, "14:32", &row, None, 1.0, &mut labels);
 
         let pills: Vec<_> = scene.shapes[1..4].iter().map(|pill| pill.fill).collect();
         assert_eq!(pills, vec![PILL_OCCUPIED, PILL_FOCUSED, PILL_OCCUPIED]);
@@ -681,14 +648,7 @@ mod tests {
         list[0].name = "web".into();
         let mut labels = Vec::new();
 
-        let scene = layout.scene(
-            &list,
-            "14:32",
-            &row,
-            None,
-            1.0,
-            &mut labels,
-        );
+        let scene = layout.scene(&list, "14:32", &row, None, 1.0, &mut labels);
 
         assert_eq!(scene.text[0].content, "1");
     }
@@ -725,14 +685,7 @@ mod tests {
         ];
         let mut labels = Vec::new();
 
-        let scene = layout.scene(
-            &list,
-            "14:32",
-            &row,
-            None,
-            1.0,
-            &mut labels,
-        );
+        let scene = layout.scene(&list, "14:32", &row, None, 1.0, &mut labels);
 
         assert_eq!(scene.shapes[1].fill, PILL_FOCUSED);
         assert_eq!(scene.shapes[2].fill, PILL_OCCUPIED);
@@ -754,14 +707,7 @@ mod tests {
         list[0].urgent = true;
         let mut labels = Vec::new();
 
-        let scene = layout.scene(
-            &list,
-            "14:32",
-            &row,
-            None,
-            1.0,
-            &mut labels,
-        );
+        let scene = layout.scene(&list, "14:32", &row, None, 1.0, &mut labels);
 
         assert_eq!(scene.shapes[1].fill, PILL_URGENT);
         assert_eq!(scene.text[0].style.color, TEXT_ON_FOCUS);
@@ -777,14 +723,7 @@ mod tests {
         list[0].urgent = true;
         let mut labels = Vec::new();
 
-        let scene = layout.scene(
-            &list,
-            "14:32",
-            &row,
-            None,
-            1.0,
-            &mut labels,
-        );
+        let scene = layout.scene(&list, "14:32", &row, None, 1.0, &mut labels);
 
         assert_eq!(scene.shapes[1].fill, PILL_FOCUSED);
     }
@@ -860,7 +799,10 @@ mod tests {
             Some(BarIntent::ActivateWorkspace(2))
         );
         // The gap between pills, the empty middle, and a point with no pill behind it at all.
-        assert_eq!(layout.hit(second.x - 2.0, second.y + 1.0, &list, &row), None);
+        assert_eq!(
+            layout.hit(second.x - 2.0, second.y + 1.0, &list, &row),
+            None
+        );
         assert_eq!(layout.hit(900.0, 16.0, &list, &row), None);
         assert_eq!(layout.hit(2000.0, 16.0, &list, &row), None);
     }
@@ -908,14 +850,7 @@ mod tests {
         let list = workspaces(3, 1);
 
         let mut labels = Vec::new();
-        let unhovered = layout.scene(
-            &list,
-            "14:32",
-            &row,
-            None,
-            1.0,
-            &mut labels,
-        );
+        let unhovered = layout.scene(&list, "14:32", &row, None, 1.0, &mut labels);
         let mut labels = Vec::new();
         let idle_hovered = layout.scene(
             &list,
@@ -1038,23 +973,9 @@ mod tests {
         let list = workspaces(2, 0);
 
         let mut labels = Vec::new();
-        let plain = layout.scene(
-            &list,
-            "14:32",
-            &row,
-            None,
-            1.0,
-            &mut labels,
-        );
+        let plain = layout.scene(&list, "14:32", &row, None, 1.0, &mut labels);
         let mut labels = Vec::new();
-        let scaled = layout.scene(
-            &list,
-            "14:32",
-            &row,
-            None,
-            2.0,
-            &mut labels,
-        );
+        let scaled = layout.scene(&list, "14:32", &row, None, 2.0, &mut labels);
 
         assert_eq!(
             scaled.shapes[0].bounds.height,

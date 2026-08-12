@@ -17,6 +17,7 @@ pub mod screenshot;
 mod screenshot_notification;
 pub mod secure_dir;
 mod settings;
+pub mod system_stats;
 pub mod timer;
 pub mod wallpaper;
 pub mod wayland;

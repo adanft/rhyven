@@ -58,6 +58,8 @@ impl WorkspaceState {
 /// about batteries, volume, or networks.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub(crate) enum ModuleId {
+    Processor,
+    Ram,
     Date,
     Notifications,
 }
@@ -72,6 +74,8 @@ pub(crate) enum ModuleTint {
     Normal,
     /// Present but inactive — muted, so it reads as "off" rather than "broken".
     Muted,
+    /// Worth noticing, not yet a problem.
+    Warning,
     /// A problem: a critical battery, a failed service.
     Danger,
     /// Deliberately highlighted, such as unread notifications.
