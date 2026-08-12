@@ -16,7 +16,8 @@
 use std::ffi::{CString, c_char, c_int, c_uint, c_void};
 use std::ptr;
 
-/// `G_BUS_TYPE_SYSTEM`.
+/// `G_BUS_TYPE_SESSION` and `G_BUS_TYPE_SYSTEM`.
+const SESSION_BUS: c_int = 2;
 const SYSTEM_BUS: c_int = 1;
 /// `G_DBUS_CALL_FLAGS_NONE`.
 const CALL_FLAGS_NONE: c_int = 0;
@@ -193,6 +194,15 @@ pub(crate) struct Property<'a> {
     pub name: &'a str,
 }
 
+/// Names one method on one object.
+#[derive(Debug, Clone, Copy)]
+pub(crate) struct Call<'a> {
+    pub service: &'a str,
+    pub path: &'a str,
+    pub interface: &'a str,
+    pub method: &'a str,
+}
+
 /// A connection to the system bus.
 pub(crate) struct SystemBus {
     connection: *mut c_void,
@@ -206,9 +216,21 @@ impl SystemBus {
     /// binds every signal this connection later delivers to the poll cycle the runtime already
     /// drives, rather than to GLib's default context that nothing here iterates.
     pub(crate) fn connect() -> Option<Self> {
+        Self::connect_to(SYSTEM_BUS)
+    }
+
+    /// Connects to the session bus instead.
+    ///
+    /// Same client, different bus: the tray's protocol lives beside the user's own applications
+    /// rather than beside the machine's daemons, and nothing else about talking to it differs.
+    pub(crate) fn connect_session() -> Option<Self> {
+        Self::connect_to(SESSION_BUS)
+    }
+
+    fn connect_to(bus_type: c_int) -> Option<Self> {
         let mut error: *mut GError = ptr::null_mut();
         // SAFETY: a null cancellable is allowed; the error out-parameter is freed below.
-        let connection = unsafe { g_bus_get_sync(SYSTEM_BUS, ptr::null_mut(), &mut error) };
+        let connection = unsafe { g_bus_get_sync(bus_type, ptr::null_mut(), &mut error) };
         if !error.is_null() {
             // SAFETY: GLib set this error and transferred ownership of it.
             unsafe { g_error_free(error) };
@@ -284,6 +306,20 @@ impl SystemBus {
     /// A property carrying a byte-array name, such as a wireless SSID.
     pub(crate) fn byte_string(&self, property: Property<'_>) -> Option<String> {
         self.read(property)?.as_byte_string()
+    }
+
+    /// Every entry of a string array property, which is how the tray's watcher publishes its
+    /// registered items.
+    pub(crate) fn string_array(&self, property: Property<'_>) -> Vec<String> {
+        let Some(array) = self.read(property) else {
+            return Vec::new();
+        };
+        if !array.is("as") {
+            return Vec::new();
+        }
+        (0..array.count())
+            .filter_map(|index| array.child(index)?.as_string())
+            .collect()
     }
 
     /// The first entry of an object-path array property.
@@ -372,6 +408,71 @@ impl SystemBus {
         // A successful `Set` answers with an empty tuple, which still has to be released.
         drop(Variant::own(reply));
         true
+    }
+
+    /// Calls a method whose arguments are already built, discarding whatever it answers.
+    ///
+    /// Reports only whether the call succeeded. Every method this client invokes is a request the
+    /// daemon either honours or does not — none of them returns a value the shell reads back,
+    /// because the state that follows comes from a property read rather than from a reply.
+    pub(crate) fn call(&self, target: Call<'_>, parameters: *mut c_void) -> bool {
+        let Some((service, path, interface, method)) = (|| {
+            Some((
+                CString::new(target.service).ok()?,
+                CString::new(target.path).ok()?,
+                CString::new(target.interface).ok()?,
+                CString::new(target.method).ok()?,
+            ))
+        })() else {
+            return false;
+        };
+
+        let mut error: *mut GError = ptr::null_mut();
+        // SAFETY: `parameters` is floating and consumed by the call, or null for a no-argument
+        // method, which GDBus accepts. The reply is owned and released below.
+        let reply = unsafe {
+            g_dbus_connection_call_sync(
+                self.connection,
+                service.as_ptr(),
+                path.as_ptr(),
+                interface.as_ptr(),
+                method.as_ptr(),
+                parameters,
+                ptr::null(),
+                CALL_FLAGS_NONE,
+                CALL_TIMEOUT_MS,
+                ptr::null_mut(),
+                &mut error,
+            )
+        };
+        if !error.is_null() {
+            // SAFETY: GLib set this error and transferred ownership of it.
+            unsafe { g_error_free(error) };
+            return false;
+        }
+        drop(Variant::own(reply));
+        true
+    }
+
+    /// Builds a one-string argument tuple for [`Self::call`].
+    pub(crate) fn string_argument(value: &str) -> *mut c_void {
+        let Ok(value) = CString::new(value) else {
+            return ptr::null_mut();
+        };
+        let Ok(format) = CString::new("(s)") else {
+            return ptr::null_mut();
+        };
+        // SAFETY: the format names exactly the one string that follows it.
+        unsafe { g_variant_new(format.as_ptr(), value.as_ptr()) }
+    }
+
+    /// Builds a two-integer argument tuple, which is how the tray reports where a press landed.
+    pub(crate) fn int_pair_argument(first: i32, second: i32) -> *mut c_void {
+        let Ok(format) = CString::new("(ii)") else {
+            return ptr::null_mut();
+        };
+        // SAFETY: the format names exactly the two integers that follow it.
+        unsafe { g_variant_new(format.as_ptr(), first, second) }
     }
 
     /// Calls `notify` whenever the named service announces a property change.

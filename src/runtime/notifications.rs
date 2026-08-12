@@ -36,6 +36,7 @@ use crate::platform::system_services::{self, SystemServices};
 use crate::platform::system_stats::SystemStats;
 use crate::platform::theme_store;
 use crate::platform::timer::{POLLERR, POLLHUP, POLLIN, POLLNVAL, PollFd, TimerFd, poll};
+use crate::platform::tray::{self, TrayItem};
 use crate::platform::wayland::*;
 use crate::platform::xkb::{KeyAction, KeyInput, Keyboard as XkbKeyboard};
 use crate::render::RenderIcon;
@@ -321,6 +322,19 @@ struct NotificationRuntime {
     /// system bus to reach, which leaves those three modules out and nothing else affected.
     system_bus: Option<SystemBus>,
     services: SystemServices,
+    /// The session bus, used only for the tray. Separate from the system bus because the tray's
+    /// protocol lives beside the user's own applications rather than beside the machine's
+    /// daemons.
+    session_bus: Option<SystemBus>,
+    tray: Vec<TrayItem>,
+    /// A stable handle per tray item, assigned the first time it is seen.
+    ///
+    /// Position cannot identify a tray item across a refresh: an application that quits shifts
+    /// every item after it, so a press resolved by position would activate the wrong one. A
+    /// handle is only ever reused by the same item, so a press on one that has since vanished
+    /// resolves to nothing — which is the honest outcome.
+    tray_handles: std::collections::HashMap<String, usize>,
+    next_tray_handle: usize,
     /// Set by a `PropertiesChanged` callback and cleared once the re-read has happened.
     ///
     /// Boxed so its address stays put: the subscription holds a raw pointer to it for the whole
@@ -446,6 +460,10 @@ impl NotificationRuntime {
             theme: theme_store::load().map_or(Theme::DEFAULT, ThemeId::theme),
             traffic: NetworkTraffic::default(),
             system_bus: None,
+            session_bus: None,
+            tray: Vec::new(),
+            tray_handles: std::collections::HashMap::new(),
+            next_tray_handle: 0,
             services: SystemServices::default(),
             services_dirty: Box::new(false),
             audio_events: None,
@@ -546,6 +564,7 @@ impl NotificationRuntime {
         self.advance_stats()?;
         self.connect_audio();
         self.connect_system_bus();
+        self.connect_tray();
         self.connect_compositor();
         self.connect_wayland();
         loop {
@@ -919,7 +938,13 @@ impl NotificationRuntime {
         let theme = theme_store::load().map_or(Theme::DEFAULT, ThemeId::theme);
         let theme_changed = theme != self.theme;
         self.theme = theme;
-        if self.stats.sample() || hardware_changed || traffic_changed || theme_changed {
+        let tray_changed = self.refresh_tray();
+        if self.stats.sample()
+            || hardware_changed
+            || traffic_changed
+            || theme_changed
+            || tray_changed
+        {
             self.bars.mark_all_dirty();
             self.try_render();
         }
@@ -958,6 +983,52 @@ impl NotificationRuntime {
         }
         self.services = system_services::read(&bus);
         self.system_bus = Some(bus);
+    }
+
+    /// Connects to the session bus and announces this process as a tray host.
+    ///
+    /// Wayface is a host, never the watcher: exactly one process may own the watcher, and a shell
+    /// that claimed it would fight whatever else already had it. Without one the tray stays empty
+    /// and nothing else is affected.
+    fn connect_tray(&mut self) {
+        if self.session_bus.is_some() {
+            return;
+        }
+        let Some(bus) = self.dbus.with_thread_default(SystemBus::connect_session) else {
+            return;
+        };
+        tray::register_host(&bus, std::process::id());
+        self.session_bus = Some(bus);
+        self.refresh_tray();
+    }
+
+    /// Re-reads the tray on the tick the process already wakes for.
+    ///
+    /// The watcher publishes signals for items appearing and leaving, but subscribing to them
+    /// means one subscription per item for their own property changes as well. Re-reading a list
+    /// that is almost always two entries long costs less than that bookkeeping, and it rides a
+    /// wakeup that already happens.
+    fn refresh_tray(&mut self) -> bool {
+        let Some(bus) = self.session_bus.as_ref() else {
+            return false;
+        };
+        let next = tray::read(bus);
+        if next == self.tray {
+            return false;
+        }
+        // Handles are assigned on first sight and dropped with the item, so one is never reused
+        // for a different application.
+        for item in &next {
+            let key = item.key();
+            if !self.tray_handles.contains_key(&key) {
+                self.tray_handles.insert(key, self.next_tray_handle);
+                self.next_tray_handle += 1;
+            }
+        }
+        let live: std::collections::HashSet<String> = next.iter().map(TrayItem::key).collect();
+        self.tray_handles.retain(|key, _| live.contains(key));
+        self.tray = next;
+        true
     }
 
     /// Re-reads the system-bus daemons, but only when one of them said something moved.
@@ -1445,6 +1516,11 @@ impl NotificationRuntime {
             ModuleId::Notifications => self.toggle_center(),
             // Readings that report rather than act. Pressing one is deliberately inert: a module
             // gains a press only alongside the surface that press is meant to open.
+            // A tray press is sent back to the application that published the item. The
+            // position is resolved against the list the frame was drawn from, so an item that
+            // vanished between the draw and the press activates nothing rather than its
+            // neighbour.
+            ModuleId::Tray(handle) => self.activate_tray_item(handle),
             ModuleId::Processor
             | ModuleId::Ram
             | ModuleId::PowerProfile
@@ -1457,6 +1533,24 @@ impl NotificationRuntime {
             | ModuleId::Battery
             | ModuleId::Date => {}
         }
+    }
+
+    /// Asks a tray item to do whatever it considers its primary action.
+    fn activate_tray_item(&mut self, handle: usize) {
+        let Some(bus) = self.session_bus.as_ref() else {
+            return;
+        };
+        let Some(item) = self
+            .tray
+            .iter()
+            .find(|item| self.tray_handles.get(&item.key()) == Some(&handle))
+        else {
+            return;
+        };
+        // The pointer's last known position, which the specification has applications use to
+        // place their own menus. Zeroes would open a window in the corner of the display.
+        let (x, y) = self.pointer_position;
+        tray::activate(bus, item, x as i32, y as i32);
     }
 
     /// Switching workspaces is the only thing the bar ever asks the compositor to do. It never
@@ -1933,6 +2027,12 @@ impl NotificationRuntime {
             bar_modules::processor(self.stats.cpu()),
             bar_modules::ram(self.stats.memory()),
         ];
+        // Tray items sit with the load readings rather than with the devices: they belong to
+        // applications running on this machine, which is what the left cluster is about.
+        left.extend(self.tray.iter().filter_map(|item| {
+            let handle = *self.tray_handles.get(&item.key())?;
+            Some(bar_modules::tray(handle, item))
+        }));
         // The power profile is a fact about how hard this machine is allowed to work, which puts
         // it with the load readings rather than with the devices on the right.
         left.extend(self.services.power_profile.map(bar_modules::power_profile));

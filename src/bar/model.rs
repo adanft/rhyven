@@ -58,6 +58,16 @@ impl WorkspaceState {
 /// about batteries, volume, or networks.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub(crate) enum ModuleId {
+    /// A tray item, carrying the stable handle the runtime assigned it.
+    ///
+    /// The exception to this enum's rule. Every other module is a fixed thing the bar knows
+    /// about; tray items come and go with the applications that publish them, so there is no
+    /// finite set of variants to name them with.
+    ///
+    /// A handle rather than a position, because position cannot survive a refresh: an application
+    /// that quits shifts every item after it, and a press resolved by position would activate the
+    /// wrong one. A press on an item that has since vanished resolves to nothing.
+    Tray(usize),
     Processor,
     Ram,
     PowerProfile,
