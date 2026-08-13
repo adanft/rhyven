@@ -1,6 +1,6 @@
 //! Pure geometry and drawing for the control centre.
 
-use super::model::{Control, ControlKind};
+use super::model::{Control, ControlKind, Section};
 use crate::runtime::overlay::{OverlayImage, OverlayScene, OverlayText};
 use crate::shared::ui::{
     Color, CornerRadii, FontStack, Rect, RoundedRect, TextAlignment, TextConstraint, TextOverflow,
@@ -35,6 +35,10 @@ const OPTION_GAP: f32 = 6.0;
 const VALUE_WIDTH: f32 = 46.0;
 /// Wide enough for the longest thing an info row says on its right — "Not connected".
 const STATE_WIDTH: f32 = 92.0;
+/// The control that opens a row's list, and the room it takes from that row's own control.
+const CHEVRON_SIZE: f32 = 20.0;
+const CHEVRON_GAP: f32 = 8.0;
+const CHEVRON_BASELINE: f32 = 14.0;
 /// One device entry in a list row. Shorter than a control row: it carries a name and nothing to
 /// adjust, so the height a slider needs would only be empty space.
 const DEVICE_HEIGHT: f32 = 26.0;
@@ -83,8 +87,13 @@ impl Colors {
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) enum ControlTarget {
     Glyph(usize),
+    /// The control that opens or closes a row's list.
+    Chevron(usize),
     Track(usize),
-    Option { row: usize, option: usize },
+    Option {
+        row: usize,
+        option: usize,
+    },
 }
 
 /// The panel's geometry for one surface size and row count.
@@ -205,6 +214,30 @@ impl Layout {
         )
     }
 
+    /// How much of a row's right edge belongs to the control that opens its list.
+    ///
+    /// Taken from whatever the row's own control had, rather than added to the row's width: a
+    /// panel whose rows were two widths depending on whether they hid something would read as
+    /// two panels.
+    fn section_inset(controls: &[Control], index: usize) -> f32 {
+        match controls.get(index).and_then(|control| control.section) {
+            Some(_) => CHEVRON_SIZE + CHEVRON_GAP,
+            None => 0.0,
+        }
+    }
+
+    /// The control that opens a row's list, when it heads one.
+    pub(crate) fn chevron(self, controls: &[Control], index: usize) -> Option<Rect> {
+        controls.get(index)?.section?;
+        let row = self.row_for(controls, index);
+        Some(Rect::new(
+            row.x + row.width - TRACK_INSET - CHEVRON_SIZE,
+            row.y + (ROW_HEIGHT - CHEVRON_SIZE) * 0.5,
+            CHEVRON_SIZE,
+            CHEVRON_SIZE,
+        ))
+    }
+
     /// A slider's draggable track.
     pub(crate) fn track(self, controls: &[Control], index: usize) -> Rect {
         let row = self.row_for(controls, index);
@@ -213,7 +246,12 @@ impl Layout {
         Rect::new(
             start,
             row.y + ROW_HEIGHT * 0.62,
-            (row.x + row.width - TRACK_INSET - VALUE_WIDTH - start).max(0.0),
+            (row.x + row.width
+                - TRACK_INSET
+                - VALUE_WIDTH
+                - Self::section_inset(controls, index)
+                - start)
+                .max(0.0),
             TRACK_HEIGHT,
         )
     }
@@ -222,7 +260,7 @@ impl Layout {
     pub(crate) fn switch(self, controls: &[Control], index: usize) -> Rect {
         let row = self.row_for(controls, index);
         Rect::new(
-            row.x + row.width - TRACK_INSET - SWITCH_WIDTH,
+            row.x + row.width - TRACK_INSET - SWITCH_WIDTH - Self::section_inset(controls, index),
             row.y + (ROW_HEIGHT - SWITCH_HEIGHT) * 0.5,
             SWITCH_WIDTH,
             SWITCH_HEIGHT,
@@ -256,6 +294,14 @@ impl Layout {
         for (index, control) in controls.iter().enumerate().take(self.rows) {
             // An info row's glyph is decoration. Letting it resolve would light it up on hover
             // for a press that goes on to do nothing.
+            // Checked before the row's own control: the two never overlap, but a chevron that
+            // lost a tie would be unreachable on exactly the rows that hide the most.
+            if self
+                .chevron(controls, index)
+                .is_some_and(|chevron| chevron.contains(x, y))
+            {
+                return Some(ControlTarget::Chevron(index));
+            }
             let pressable = !matches!(control.kind, ControlKind::Info { .. });
             if pressable && self.glyph_for(controls, index).contains(x, y) {
                 return Some(ControlTarget::Glyph(index));
@@ -323,6 +369,8 @@ impl Layout {
 /// Draws the panel.
 pub(crate) fn compose(
     controls: &[Control],
+    // Which list is showing, so its own control can point the other way.
+    open: Option<Section>,
     hovered: Option<ControlTarget>,
     avatar: Option<&std::path::Path>,
     theme: &Theme,
@@ -383,7 +431,7 @@ pub(crate) fn compose(
     }
 
     for index in 0..controls.len() {
-        draw_row(&mut scene, layout, index, controls, hovered, colors);
+        draw_row(&mut scene, layout, index, controls, open, hovered, colors);
     }
     scene
 }
@@ -393,6 +441,7 @@ fn draw_row(
     layout: Layout,
     index: usize,
     all: &[Control],
+    open: Option<Section>,
     hovered: Option<ControlTarget>,
     colors: Colors,
 ) {
@@ -403,6 +452,31 @@ fn draw_row(
         CornerRadii::all(ROW_RADIUS),
         colors.row,
     ));
+
+    if let Some(chevron) = layout.chevron(all, index) {
+        let chevron_hovered = hovered == Some(ControlTarget::Chevron(index));
+        scene.shapes.push(RoundedRect::new(
+            chevron,
+            CornerRadii::all(CHEVRON_SIZE * 0.5),
+            if chevron_hovered {
+                colors.row_hover
+            } else {
+                colors.track
+            },
+        ));
+        scene.text.push(text(
+            if open == control.section {
+                "\u{f077}"
+            } else {
+                "\u{f078}"
+            },
+            chevron,
+            chevron.y + CHEVRON_BASELINE,
+            VALUE_SIZE,
+            colors.text,
+            TextAlignment::Center,
+        ));
+    }
 
     let glyph_bounds = layout.glyph_for(all, index);
     let glyph_hovered = hovered == Some(ControlTarget::Glyph(index));
@@ -808,7 +882,7 @@ mod tests {
 
     #[test]
     fn a_panel_with_nothing_to_control_says_so() {
-        let scene = compose(&[], None, None, &Theme::DEFAULT, 1920, 1080);
+        let scene = compose(&[], None, None, None, &Theme::DEFAULT, 1920, 1080);
 
         assert!(
             scene
@@ -821,7 +895,7 @@ mod tests {
     #[test]
     fn a_muted_slider_dims_its_glyph_without_losing_its_level() {
         let controls = every_control();
-        let scene = compose(&controls, None, None, &Theme::DEFAULT, 1920, 1080);
+        let scene = compose(&controls, None, None, None, &Theme::DEFAULT, 1920, 1080);
         let colors = Colors::resolve(&Theme::DEFAULT.palette);
 
         // The microphone is muted at eighty percent: the glyph says silenced, the number keeps
@@ -837,9 +911,10 @@ mod tests {
 
     #[test]
     fn a_user_with_no_picture_still_gets_the_same_header() {
-        let without = compose(&[], None, None, &Theme::DEFAULT, 1920, 1080);
+        let without = compose(&[], None, None, None, &Theme::DEFAULT, 1920, 1080);
         let with = compose(
             &[],
+            None,
             None,
             Some(std::path::Path::new("/home/example/.face")),
             &Theme::DEFAULT,
@@ -867,6 +942,7 @@ mod tests {
     fn the_picture_is_drawn_as_a_circle() {
         let scene = compose(
             &[],
+            None,
             None,
             Some(std::path::Path::new("/home/example/.face")),
             &Theme::DEFAULT,
@@ -917,6 +993,7 @@ mod tests {
     fn prompt() -> Control {
         Control {
             id: ControlId::Pairing,
+            section: None,
             glyph: "",
             label: "Does this code match the other device?".into(),
             kind: ControlKind::Prompt {
@@ -960,6 +1037,7 @@ mod tests {
     fn info() -> Control {
         Control {
             id: ControlId::Adapter,
+            section: None,
             glyph: "",
             label: "enp6s0".into(),
             kind: ControlKind::Info {
@@ -967,6 +1045,82 @@ mod tests {
                 state: "Connected",
                 healthy: true,
             },
+        }
+    }
+
+    #[test]
+    fn the_control_that_opens_a_list_never_lands_on_the_rows_own_control() {
+        // Both live at the right edge. Overlapping would make opening a list and toggling a radio
+        // the same press.
+        let controls = [heading(ControlKind::Switch { on: true })];
+        let layout = Layout::centered(600, 600, &controls);
+
+        let chevron = layout.chevron(&controls, 0).expect("a heading row has one");
+        let switch = layout.switch(&controls, 0);
+
+        assert!(switch.x + switch.width <= chevron.x);
+        let row = layout.row_for(&controls, 0);
+        assert!(chevron.x + chevron.width <= row.x + row.width);
+    }
+
+    #[test]
+    fn a_slider_that_heads_a_list_gives_up_track_rather_than_width() {
+        // A panel whose rows were two widths depending on whether they hid something would read
+        // as two panels.
+        let plain = [Control {
+            section: None,
+            ..heading(ControlKind::Slider {
+                value: 50,
+                muted: false,
+            })
+        }];
+        let heads = [heading(ControlKind::Slider {
+            value: 50,
+            muted: false,
+        })];
+        let layout = Layout::centered(600, 600, &plain);
+
+        assert_eq!(
+            layout.row_for(&plain, 0).width,
+            layout.row_for(&heads, 0).width
+        );
+        assert!(layout.track(&heads, 0).width < layout.track(&plain, 0).width);
+    }
+
+    #[test]
+    fn pressing_the_control_that_opens_a_list_resolves_to_it_and_not_the_row() {
+        let controls = [heading(ControlKind::Switch { on: true })];
+        let layout = Layout::centered(600, 600, &controls);
+        let chevron = layout.chevron(&controls, 0).expect("a heading row has one");
+
+        assert_eq!(
+            layout.target_at(
+                chevron.x + chevron.width * 0.5,
+                chevron.y + chevron.height * 0.5,
+                &controls
+            ),
+            Some(ControlTarget::Chevron(0))
+        );
+    }
+
+    #[test]
+    fn a_row_that_heads_nothing_has_no_control_to_open_it() {
+        let controls = [Control {
+            section: None,
+            ..heading(ControlKind::Switch { on: true })
+        }];
+        let layout = Layout::centered(600, 600, &controls);
+
+        assert!(layout.chevron(&controls, 0).is_none());
+    }
+
+    fn heading(kind: ControlKind) -> Control {
+        Control {
+            id: ControlId::Wireless,
+            section: Some(Section::Wifi),
+            glyph: "",
+            label: "Wireless".into(),
+            kind,
         }
     }
 }

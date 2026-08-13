@@ -158,6 +158,9 @@ impl From<Device> for DeviceOption {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) struct Control {
     pub id: ControlId,
+    /// The list this row heads, when it heads one. Set by [`sectioned`] rather than by the
+    /// builder: a row does not know whether the thing below it was worth hiding.
+    pub section: Option<Section>,
     pub glyph: &'static str,
     /// Owned, because a stream's label is the application's own name rather than a literal this
     /// crate knows. Leaking one per rebuild to keep a `&'static str` would grow the process for
@@ -223,6 +226,63 @@ const GLYPH_WIRELESS: &str = "\u{f1eb}";
 const GLYPH_BLUETOOTH: &str = "\u{f293}";
 const GLYPH_PROFILE: &str = "\u{f0e4}";
 
+/// One collapsible group: a row that heads it, and the list it hides.
+///
+/// Four, because four lists can each be long enough to bury everything under them — every network
+/// in range, every device the adapter remembers, every sound card the machine has. The wired
+/// profiles are left showing: that row only exists at all when a machine has more than one
+/// profile, which is rare, and it is two entries when it does.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum Section {
+    Output,
+    Input,
+    Wifi,
+    Bluetooth,
+}
+
+/// Which row heads which list.
+const SECTIONS: [(ControlId, ControlId, Section); 4] = [
+    (
+        ControlId::OutputVolume,
+        ControlId::OutputDevice,
+        Section::Output,
+    ),
+    (
+        ControlId::InputVolume,
+        ControlId::InputDevice,
+        Section::Input,
+    ),
+    (ControlId::Wireless, ControlId::WifiNetworks, Section::Wifi),
+    (
+        ControlId::Bluetooth,
+        ControlId::BluetoothDevices,
+        Section::Bluetooth,
+    ),
+];
+
+/// Folds each list into the row above it, leaving only the open one showing.
+///
+/// A pure pass over rows that are already built, rather than a condition threaded through the
+/// builder: whether a list is worth hiding is a question about the panel being too long, and the
+/// builder's job is only to say what the machine can do.
+///
+/// A header whose list is absent gets no control at all. A chevron that opened nothing would be
+/// telling the user there is more when the radio is off and there is not.
+pub(crate) fn sectioned(mut rows: Vec<Control>, open: Option<Section>) -> Vec<Control> {
+    for (header, list, section) in SECTIONS {
+        if !rows.iter().any(|row| row.id == list) {
+            continue;
+        }
+        if let Some(row) = rows.iter_mut().find(|row| row.id == header) {
+            row.section = Some(section);
+        }
+        if open != Some(section) {
+            rows.retain(|row| row.id != list);
+        }
+    }
+    rows
+}
+
 /// The saved wired profiles, as one list row.
 ///
 /// Absent when there is one profile or none: a list of alternatives with no alternative in it is
@@ -233,6 +293,7 @@ pub(crate) fn wired_profiles_control(profiles: &[Profile]) -> Option<Control> {
     }
     Some(Control {
         id: ControlId::WiredProfiles,
+        section: None,
         glyph: Adapter::Wired.glyph(),
         label: "Wired profile".to_owned(),
         kind: ControlKind::Devices {
@@ -264,6 +325,7 @@ pub(crate) fn adapter_control(device: &NetworkDevice) -> Control {
         };
     Control {
         id: ControlId::Adapter,
+        section: None,
         glyph: device.adapter.glyph(),
         label: device.interface.clone(),
         kind: ControlKind::Info {
@@ -283,6 +345,7 @@ pub(crate) fn bluetooth_adapter_control(adapter: &AdapterInfo, connected: usize)
     };
     Control {
         id: ControlId::BluetoothAdapter,
+        section: None,
         glyph: GLYPH_BLUETOOTH,
         label: adapter.name.clone(),
         kind: ControlKind::Info {
@@ -309,6 +372,7 @@ pub(crate) fn bluetooth_adapter_control(adapter: &AdapterInfo, connected: usize)
 pub(crate) fn secret_control(name: &str, typed: &str) -> Control {
     Control {
         id: ControlId::Secret,
+        section: None,
         glyph: GLYPH_WIRELESS,
         label: format!("Password for {name}"),
         kind: ControlKind::Prompt {
@@ -361,6 +425,7 @@ pub(crate) fn pairing_control(request: &PairingRequest, typed: &str) -> Control 
     };
     Control {
         id: ControlId::Pairing,
+        section: None,
         glyph: GLYPH_BLUETOOTH,
         label,
         kind: ControlKind::Prompt { detail, accept },
@@ -403,6 +468,7 @@ pub(crate) fn controls(
     if audio.sink.available {
         controls.push(Control {
             id: ControlId::OutputVolume,
+            section: None,
             glyph: GLYPH_OUTPUT,
             label: "Volume".to_owned(),
             kind: ControlKind::Slider {
@@ -417,6 +483,7 @@ pub(crate) fn controls(
     if outputs.len() > 1 {
         controls.push(Control {
             id: ControlId::OutputDevice,
+            section: None,
             glyph: GLYPH_OUTPUT,
             label: "Output".to_owned(),
             kind: ControlKind::Devices {
@@ -430,6 +497,7 @@ pub(crate) fn controls(
     for stream in streams {
         controls.push(Control {
             id: ControlId::Stream(stream.id),
+            section: None,
             glyph: GLYPH_OUTPUT,
             label: stream.name,
             kind: ControlKind::Slider {
@@ -441,6 +509,7 @@ pub(crate) fn controls(
     if audio.source.available {
         controls.push(Control {
             id: ControlId::InputVolume,
+            section: None,
             glyph: GLYPH_INPUT,
             label: "Microphone".to_owned(),
             kind: ControlKind::Slider {
@@ -452,6 +521,7 @@ pub(crate) fn controls(
     if inputs.len() > 1 {
         controls.push(Control {
             id: ControlId::InputDevice,
+            section: None,
             glyph: GLYPH_INPUT,
             label: "Input".to_owned(),
             kind: ControlKind::Devices {
@@ -462,6 +532,7 @@ pub(crate) fn controls(
     if let Some(brightness) = brightness {
         controls.push(Control {
             id: ControlId::Brightness,
+            section: None,
             glyph: GLYPH_BRIGHTNESS,
             label: "Brightness".to_owned(),
             kind: ControlKind::Slider {
@@ -474,6 +545,7 @@ pub(crate) fn controls(
     if let Some(enabled) = services.wireless_enabled {
         controls.push(Control {
             id: ControlId::Wireless,
+            section: None,
             glyph: GLYPH_WIRELESS,
             label: "Wi-Fi".to_owned(),
             kind: ControlKind::Switch { on: enabled },
@@ -484,6 +556,7 @@ pub(crate) fn controls(
     if services.wireless_enabled == Some(true) && !networks.is_empty() {
         controls.push(Control {
             id: ControlId::WifiNetworks,
+            section: None,
             glyph: GLYPH_WIRELESS,
             label: "Networks".to_owned(),
             kind: ControlKind::Devices {
@@ -494,6 +567,7 @@ pub(crate) fn controls(
     if let Some(bluetooth) = services.bluetooth {
         controls.push(Control {
             id: ControlId::Bluetooth,
+            section: None,
             glyph: GLYPH_BLUETOOTH,
             label: "Bluetooth".to_owned(),
             kind: ControlKind::Switch {
@@ -506,6 +580,7 @@ pub(crate) fn controls(
     if services.bluetooth == Some(BluetoothState::Powered) && !bluetooth_devices.is_empty() {
         controls.push(Control {
             id: ControlId::BluetoothDevices,
+            section: None,
             glyph: GLYPH_BLUETOOTH,
             label: "Devices".to_owned(),
             kind: ControlKind::Devices {
@@ -519,6 +594,7 @@ pub(crate) fn controls(
     if let Some(profile) = services.power_profile {
         controls.push(Control {
             id: ControlId::PowerProfile,
+            section: None,
             glyph: GLYPH_PROFILE,
             label: "Power".to_owned(),
             kind: ControlKind::Choice {
@@ -1422,5 +1498,86 @@ mod tests {
             panic!("pressing a profile must address one");
         };
         assert!(path.starts_with('/'));
+    }
+
+    fn row(id: ControlId) -> Control {
+        Control {
+            id,
+            section: None,
+            glyph: "",
+            label: "row".into(),
+            kind: ControlKind::Switch { on: true },
+        }
+    }
+
+    #[test]
+    fn a_closed_section_hides_its_list_and_marks_the_row_above_it() {
+        let rows = sectioned(
+            vec![row(ControlId::Wireless), row(ControlId::WifiNetworks)],
+            None,
+        );
+
+        assert_eq!(rows.len(), 1);
+        assert_eq!(rows[0].section, Some(Section::Wifi));
+    }
+
+    #[test]
+    fn an_open_section_shows_its_list() {
+        let rows = sectioned(
+            vec![row(ControlId::Wireless), row(ControlId::WifiNetworks)],
+            Some(Section::Wifi),
+        );
+
+        assert_eq!(rows.len(), 2);
+        assert_eq!(rows[1].id, ControlId::WifiNetworks);
+    }
+
+    #[test]
+    fn a_row_whose_list_is_absent_gets_no_control_to_open_it() {
+        // The radio is off, so there is nothing to show. A chevron would be telling the user
+        // there is more when there is not.
+        let rows = sectioned(vec![row(ControlId::Wireless)], None);
+
+        assert_eq!(rows.len(), 1);
+        assert!(rows[0].section.is_none());
+    }
+
+    #[test]
+    fn opening_one_section_leaves_every_other_one_closed() {
+        // Two long lists open at once is the panel this exists to prevent.
+        let rows = sectioned(
+            vec![
+                row(ControlId::Wireless),
+                row(ControlId::WifiNetworks),
+                row(ControlId::Bluetooth),
+                row(ControlId::BluetoothDevices),
+            ],
+            Some(Section::Wifi),
+        );
+
+        let ids: Vec<_> = rows.iter().map(|row| row.id).collect();
+        assert_eq!(
+            ids,
+            vec![
+                ControlId::Wireless,
+                ControlId::WifiNetworks,
+                ControlId::Bluetooth
+            ]
+        );
+        // Both rows still say they head something, so both keep their control.
+        assert_eq!(rows[0].section, Some(Section::Wifi));
+        assert_eq!(rows[2].section, Some(Section::Bluetooth));
+    }
+
+    #[test]
+    fn nothing_outside_a_section_is_touched() {
+        // The panel is mostly rows that hide nothing, and this pass must leave them alone.
+        let rows = sectioned(
+            vec![row(ControlId::Brightness), row(ControlId::PowerProfile)],
+            Some(Section::Wifi),
+        );
+
+        assert_eq!(rows.len(), 2);
+        assert!(rows.iter().all(|row| row.section.is_none()));
     }
 }

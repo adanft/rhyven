@@ -1,8 +1,8 @@
 //! The control centre as an overlay feature: reads on open, writes on press.
 
 use super::model::{
-    AudioInputs, Control, ControlIntent, adapter_control, bluetooth_adapter_control, controls,
-    pairing_control, secret_control, wired_profiles_control,
+    AudioInputs, Control, ControlIntent, Section, adapter_control, bluetooth_adapter_control,
+    controls, pairing_control, secret_control, sectioned, wired_profiles_control,
 };
 use super::scene::{self, ControlTarget, Layout};
 use crate::bluetooth::pairing::{
@@ -64,6 +64,9 @@ pub(crate) struct ControlCenterFeature {
     bluetooth_adapter: Option<AdapterInfo>,
     /// The saved wired profiles. Only offered when there is more than one to choose between.
     wired_profiles: Vec<Profile>,
+    /// Which list is showing. At most one: the panel exists to be read at a glance, and two long
+    /// lists open at once is the panel this was added to prevent.
+    open_section: Option<Section>,
     brightness: Option<Brightness>,
     services: SystemServices,
     rows: Vec<Control>,
@@ -134,6 +137,7 @@ impl Default for ControlCenterFeature {
             typed: String::new(),
             secret_agent: None,
             pending_secret: None,
+            open_section: None,
             rows: Vec::new(),
             hovered: None,
             dragging: None,
@@ -169,7 +173,7 @@ impl ControlCenterFeature {
     }
 
     fn rows_for_state(&self) -> Vec<Control> {
-        let mut rows = controls(
+        let rows = controls(
             AudioInputs {
                 state: self.audio,
                 outputs: self.outputs.clone(),
@@ -183,6 +187,7 @@ impl ControlCenterFeature {
         );
         // Underneath everything that can be changed. A user scanning the panel is looking for a
         // control; the readings are what they come back for when the control did not help.
+        let mut rows = sectioned(rows, self.open_section);
         rows.extend(self.adapters.iter().map(adapter_control));
         rows.extend(wired_profiles_control(&self.wired_profiles));
         if let Some(adapter) = self.bluetooth_adapter.as_ref() {
@@ -296,6 +301,17 @@ impl ControlCenterFeature {
                     Some(intent) => self.perform(intent),
                     None => OverlayEffect::None,
                 }
+            }
+            Some(ControlTarget::Chevron(index)) => {
+                let section = self.rows[index].section;
+                // Pressing the open one closes it, and opening another closes the first.
+                self.open_section = if self.open_section == section {
+                    None
+                } else {
+                    section
+                };
+                self.rebuild();
+                OverlayEffect::Redraw
             }
             Some(ControlTarget::Glyph(index)) => match self.rows[index].press_intent(None) {
                 Some(intent) => self.perform(intent),
@@ -645,6 +661,7 @@ impl OverlayFeature for ControlCenterFeature {
     fn scene(&self, width: i32, height: i32, _caret_visible: bool) -> OverlayScene {
         scene::compose(
             &self.rows,
+            self.open_section,
             self.hovered,
             self.services.avatar.as_deref(),
             &self.theme,
@@ -665,6 +682,7 @@ mod tests {
     use crate::features::controlcenter::model::{ControlId, ControlKind};
     use crate::platform::audio::Endpoint;
     use crate::platform::system_services::{BluetoothState, PowerProfile};
+    use crate::platform::wifi::Network;
 
     /// A feature with a known state and no bus, so nothing here can reach a real daemon.
     pub(super) fn fixture() -> ControlCenterFeature {
@@ -702,6 +720,7 @@ mod tests {
             adapters: Vec::new(),
             bluetooth_adapter: None,
             wired_profiles: Vec::new(),
+            open_section: None,
             rows: Vec::new(),
             hovered: None,
             dragging: None,
@@ -962,6 +981,93 @@ mod tests {
         feature.answer_pairing(false);
 
         assert!(feature.typed.is_empty());
+    }
+
+    /// A panel with a network in range, which is what gives the wireless row a list to hide.
+    fn with_a_network() -> ControlCenterFeature {
+        let mut feature = fixture();
+        feature.networks = vec![Network {
+            ssid: "Home".into(),
+            strength: 70,
+            secured: true,
+            active: false,
+        }];
+        feature.rebuild();
+        feature
+    }
+
+    /// Presses the control that opens whichever row heads `section`.
+    fn press_section(feature: &mut ControlCenterFeature, section: Section) {
+        let index = feature
+            .rows
+            .iter()
+            .position(|row| row.section == Some(section))
+            .expect("the row heading this section is showing");
+        let chevron = feature
+            .layout()
+            .chevron(&feature.rows, index)
+            .expect("a heading row has one");
+        feature.press(
+            chevron.x + chevron.width * 0.5,
+            chevron.y + chevron.height * 0.5,
+        );
+    }
+
+    #[test]
+    fn opening_a_section_shows_its_list_and_closing_it_hides_it_again() {
+        let mut feature = with_a_network();
+        let closed = feature.rows.len();
+        assert!(
+            !feature
+                .rows
+                .iter()
+                .any(|row| row.id == ControlId::WifiNetworks)
+        );
+
+        press_section(&mut feature, Section::Wifi);
+
+        assert_eq!(feature.open_section, Some(Section::Wifi));
+        assert!(
+            feature
+                .rows
+                .iter()
+                .any(|row| row.id == ControlId::WifiNetworks)
+        );
+
+        press_section(&mut feature, Section::Wifi);
+
+        assert!(feature.open_section.is_none());
+        assert_eq!(feature.rows.len(), closed);
+    }
+
+    #[test]
+    fn opening_a_section_closes_whichever_was_open() {
+        // Two long lists at once is the panel this exists to prevent.
+        let mut feature = with_a_network();
+        feature.bluetooth_devices = vec![BluetoothDevice {
+            path: "/org/bluez/hci0/dev_11_22_33_44_55_66".into(),
+            name: "Headphones".into(),
+            paired: true,
+            connected: false,
+        }];
+        feature.rebuild();
+
+        press_section(&mut feature, Section::Wifi);
+        press_section(&mut feature, Section::Bluetooth);
+
+        assert_eq!(feature.open_section, Some(Section::Bluetooth));
+        assert!(
+            !feature
+                .rows
+                .iter()
+                .any(|row| row.id == ControlId::WifiNetworks)
+        );
+        assert!(
+            feature
+                .rows
+                .iter()
+                .any(|row| row.id == ControlId::BluetoothDevices)
+        );
     }
 
     #[test]
