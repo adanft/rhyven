@@ -2,6 +2,7 @@
 
 use super::markup;
 use super::model::{NotificationAction, NotificationId, NotificationRequest, Timeout, Urgency};
+use crate::platform::glib_context::{GlibContext, GlibPoll};
 use std::cell::{Cell, RefCell};
 use std::collections::VecDeque;
 use std::ffi::{CStr, CString, c_char, c_int, c_uint, c_void};
@@ -10,7 +11,6 @@ use std::rc::Rc;
 use std::time::Duration;
 
 const MAX_MAILBOX: usize = 64;
-const MAX_GLIB_POLLFDS: usize = 16;
 const MAX_NOTIFY_STRING_BYTES: usize = 8 * 1024;
 const MAX_ACTION_PAIRS: usize = 8;
 const SESSION_BUS: c_int = 2;
@@ -20,14 +20,6 @@ const INTROSPECTION_XML: &CStr = c"<node><interface name='org.freedesktop.Notifi
 const BUS_NAME: &CStr = c"org.freedesktop.Notifications";
 const OBJECT_PATH: &CStr = c"/org/freedesktop/Notifications";
 const INTERFACE: &CStr = c"org.freedesktop.Notifications";
-
-#[repr(C)]
-#[derive(Clone, Copy)]
-pub(super) struct GPollFd {
-    fd: c_int,
-    events: u16,
-    revents: u16,
-}
 
 #[repr(C)]
 struct GDbusInterfaceVTable {
@@ -56,27 +48,6 @@ static VTABLE: GDbusInterfaceVTable = GDbusInterfaceVTable {
 };
 
 unsafe extern "C" {
-    fn g_main_context_new_with_flags(flags: c_uint) -> *mut c_void;
-    fn g_main_context_unref(context: *mut c_void);
-    fn g_main_context_push_thread_default(context: *mut c_void);
-    fn g_main_context_pop_thread_default(context: *mut c_void);
-    fn g_main_context_acquire(context: *mut c_void) -> c_int;
-    fn g_main_context_release(context: *mut c_void);
-    fn g_main_context_prepare(context: *mut c_void, priority: *mut c_int) -> c_int;
-    fn g_main_context_query(
-        context: *mut c_void,
-        priority: c_int,
-        timeout: *mut c_int,
-        fds: *mut GPollFd,
-        n_fds: c_int,
-    ) -> c_int;
-    fn g_main_context_check(
-        context: *mut c_void,
-        priority: c_int,
-        fds: *mut GPollFd,
-        n_fds: c_int,
-    ) -> c_int;
-    fn g_main_context_dispatch(context: *mut c_void);
     fn g_main_context_iteration(context: *mut c_void, may_block: c_int) -> c_int;
     fn g_variant_unref(value: *mut c_void);
     fn g_variant_n_children(value: *mut c_void) -> usize;
@@ -207,54 +178,21 @@ impl Drop for CallbackState {
 }
 
 pub(crate) struct NotificationDbus {
-    context: *mut c_void,
+    context: GlibContext,
     owner_id: c_uint,
     state: Rc<CallbackState>,
 }
 
-/// An acquired GLib prepare/query transaction.
-///
-/// Holding one means this thread owns the context, and owning it means every path out of the
-/// scope has to give it back. That used to be the caller's job and the caller could forget — the
-/// notification loop had a `?` between acquiring and completing, which on that error path left
-/// the context held. Releasing on drop turns the rule into something the type enforces, so an
-/// early return added later cannot reintroduce it.
-pub(crate) struct GlibPoll {
-    /// The context this transaction holds, released on drop unless completed.
-    context: *mut c_void,
-    /// Set once `complete_poll` has released it, so drop does not release twice.
-    completed: bool,
-    priority: c_int,
-    ready: bool,
-    timeout: c_int,
-    fds: [GPollFd; MAX_GLIB_POLLFDS],
-    count: usize,
-}
-
-impl Drop for GlibPoll {
-    fn drop(&mut self) {
-        if self.completed {
-            return;
-        }
-        // SAFETY: this transaction acquired the context and is the only thing releasing it.
-        unsafe { g_main_context_release(self.context) };
-    }
-}
-
 impl NotificationDbus {
     pub(crate) fn new() -> Result<Self, String> {
-        // SAFETY: GLib allocates a private main context; it is released by Drop.
-        let context = unsafe { g_main_context_new_with_flags(1) };
-        if context.is_null() {
+        let Some(context) = GlibContext::new() else {
             return Err("unable to create a GLib main context for notifications".into());
-        }
+        };
         let mailbox = Rc::new(RefCell::new(VecDeque::with_capacity(MAX_MAILBOX)));
         let mut error = ptr::null_mut();
         // SAFETY: The XML is static and NUL-terminated; GLib returns an owned node-info on success.
         let node = unsafe { g_dbus_node_info_new_for_xml(INTROSPECTION_XML.as_ptr(), &mut error) };
         if node.is_null() {
-            // SAFETY: Context is owned above and no GBus callback was registered.
-            unsafe { g_main_context_unref(context) };
             return Err("unable to initialize the notification D-Bus interface".into());
         }
         let state = Rc::new(CallbackState {
@@ -267,10 +205,12 @@ impl NotificationDbus {
             owned: Cell::new(false),
         });
         let callback_state = Rc::into_raw(state.clone()).cast_mut().cast();
-        // SAFETY: The context is pushed only while installing name ownership, so GBus attaches to it.
-        unsafe {
-            g_main_context_push_thread_default(context);
-            let owner_id = g_bus_own_name(
+        // The context is thread-default only while installing name ownership, so GBus attaches
+        // its dispatch to it rather than to the default context nothing here iterates.
+        let owner_id = context.with_thread_default(|| unsafe {
+            // SAFETY: the name and callbacks are static, and the state is handed over with the
+            // free function that releases it.
+            g_bus_own_name(
                 SESSION_BUS,
                 BUS_NAME.as_ptr(),
                 DO_NOT_QUEUE,
@@ -279,124 +219,31 @@ impl NotificationDbus {
                 Some(name_lost),
                 callback_state,
                 Some(drop_callback_state),
-            );
-            g_main_context_pop_thread_default(context);
-            if owner_id == 0 {
-                drop_callback_state(callback_state);
-                g_main_context_unref(context);
-                return Err("unable to request the notification session-bus name".into());
-            }
-            Ok(Self {
-                context,
-                owner_id,
-                state,
-            })
-        }
-    }
-
-    /// Runs `body` with this runtime's private main context pushed as thread-default.
-    ///
-    /// Anything GLib creates inside binds its dispatch to that context, and therefore to the poll
-    /// cycle this process already drives. Without it a connection would attach to GLib's default
-    /// context, which nothing here ever iterates — so its signals would simply never arrive.
-    pub(crate) fn with_thread_default<T>(&self, body: impl FnOnce() -> T) -> T {
-        // SAFETY: the context is owned by this type and pushed and popped on the same thread,
-        // strictly around `body`, so the thread-default stack is left exactly as it was found.
-        unsafe { g_main_context_push_thread_default(self.context) };
-        let produced = body();
-        // SAFETY: as above — this pops the context pushed immediately before.
-        unsafe { g_main_context_pop_thread_default(self.context) };
-        produced
-    }
-
-    pub(crate) fn prepare_poll(&mut self) -> Result<GlibPoll, String> {
-        // SAFETY: This private context is only acquired and dispatched by this same thread.
-        if unsafe { g_main_context_acquire(self.context) } == 0 {
-            return Err("notification GLib context is owned unexpectedly".into());
-        }
-        let mut priority = 0;
-        // SAFETY: Context is acquired for this thread and priority is writable.
-        let ready = unsafe { g_main_context_prepare(self.context, &mut priority) } != 0;
-        let mut timeout = -1;
-        let mut fds = [GPollFd {
-            fd: -1,
-            events: 0,
-            revents: 0,
-        }; MAX_GLIB_POLLFDS];
-        // SAFETY: The fixed buffer has room for MAX_GLIB_POLLFDS descriptors.
-        let count = unsafe {
-            g_main_context_query(
-                self.context,
-                priority,
-                &mut timeout,
-                fds.as_mut_ptr(),
-                MAX_GLIB_POLLFDS as c_int,
             )
-        };
-        let count = match usize::try_from(count) {
-            Ok(count) => count,
-            Err(_) => {
-                // SAFETY: This method acquired the context above.
-                unsafe { g_main_context_release(self.context) };
-                return Err("GLib returned an invalid pollfd count".into());
-            }
-        };
-        if count > MAX_GLIB_POLLFDS {
-            // SAFETY: This method acquired the context above.
-            unsafe { g_main_context_release(self.context) };
-            return Err("notification GLib pollfd budget exceeded".into());
+        });
+        if owner_id == 0 {
+            // SAFETY: ownership of the state was not taken, so it is released here instead.
+            unsafe { drop_callback_state(callback_state) };
+            return Err("unable to request the notification session-bus name".into());
         }
-        Ok(GlibPoll {
-            context: self.context,
-            completed: false,
-            priority,
-            ready,
-            timeout,
-            fds,
-            count,
+        Ok(Self {
+            context,
+            owner_id,
+            state,
         })
     }
 
-    pub(crate) fn poll_fds(plan: &GlibPoll) -> impl Iterator<Item = (c_int, i16)> + '_ {
-        plan.fds[..plan.count]
-            .iter()
-            .map(|fd| (fd.fd, fd.events as i16))
+    /// Runs `body` with this runtime's private main context pushed as thread-default.
+    pub(crate) fn with_thread_default<T>(&self, body: impl FnOnce() -> T) -> T {
+        self.context.with_thread_default(body)
     }
 
-    pub(crate) fn poll_timeout(plan: &GlibPoll) -> c_int {
-        if plan.ready { 0 } else { plan.timeout }
+    pub(crate) fn prepare_poll(&mut self) -> Result<GlibPoll, String> {
+        self.context.prepare_poll()
     }
 
-    pub(crate) fn complete_poll(
-        &mut self,
-        mut plan: GlibPoll,
-        revents: &[i16],
-    ) -> Result<(), String> {
-        if revents.len() != plan.count {
-            // Dropping the plan here is what gives the context back.
-            return Err("notification GLib poll result count changed".into());
-        }
-        for (source, revents) in plan.fds[..plan.count].iter_mut().zip(revents) {
-            source.revents = *revents as u16;
-        }
-        // SAFETY: The descriptors and priority came from this acquired context query.
-        if unsafe {
-            g_main_context_check(
-                self.context,
-                plan.priority,
-                plan.fds.as_mut_ptr(),
-                plan.count as c_int,
-            )
-        } != 0
-            || plan.ready
-        {
-            // SAFETY: check/prepare reported ready work for this acquired context.
-            unsafe { g_main_context_dispatch(self.context) };
-        }
-        // SAFETY: prepare_poll acquired this private context.
-        unsafe { g_main_context_release(self.context) };
-        plan.completed = true;
-        Ok(())
+    pub(crate) fn complete_poll(&mut self, plan: GlibPoll, revents: &[i16]) -> Result<(), String> {
+        self.context.complete_poll(plan, revents)
     }
 
     pub(crate) fn take_requests(&self) -> Vec<DbusRequest> {
@@ -533,8 +380,7 @@ impl Drop for NotificationDbus {
             if self.owner_id != 0 {
                 g_bus_unown_name(self.owner_id);
             }
-            while g_main_context_iteration(self.context, 0) != 0 {}
-            g_main_context_unref(self.context);
+            while g_main_context_iteration(self.context.as_raw(), 0) != 0 {}
         }
     }
 }
@@ -887,8 +733,8 @@ fn bounded_string(parameters: *mut c_void, index: usize) -> Result<String, ()> {
 #[cfg(test)]
 mod tests {
     use super::{
-        CallbackState, Cell, MAX_ACTION_PAIRS, MAX_GLIB_POLLFDS, MAX_MAILBOX,
-        MAX_NOTIFY_STRING_BYTES, NotificationDbus, parse_notify, timeout_from_wire,
+        CallbackState, Cell, MAX_ACTION_PAIRS, MAX_MAILBOX, MAX_NOTIFY_STRING_BYTES, parse_notify,
+        timeout_from_wire,
     };
     use crate::notification::model::{NotificationAction, NotificationRequest, Timeout, Urgency};
     use std::ffi::{CStr, CString, c_char, c_void};
@@ -896,8 +742,6 @@ mod tests {
     use std::time::Duration;
 
     unsafe extern "C" {
-        /// Only the release-balance tests need this; the adapter itself never asks.
-        fn g_main_context_is_owner(context: *mut c_void) -> std::ffi::c_int;
         fn g_variant_parse(
             type_: *const c_void,
             text: *const c_char,
@@ -911,7 +755,6 @@ mod tests {
     #[test]
     fn notification_adapter_budgets_are_fixed() {
         assert_eq!(MAX_MAILBOX, 64);
-        assert_eq!(MAX_GLIB_POLLFDS, 16);
         assert_eq!(MAX_NOTIFY_STRING_BYTES, 8 * 1024);
     }
 
@@ -1202,50 +1045,5 @@ mod tests {
         assert_eq!(urgency(c"{'urgency': <byte 9>}"), Urgency::Normal);
         assert_eq!(urgency(c"{'urgency': <uint32 2>}"), Urgency::Normal);
         assert_eq!(urgency(c"{'category': <'im.received'>}"), Urgency::Normal);
-    }
-
-    /// Whether this thread still owns the context, which is the leak this guard exists to stop.
-    fn owns(dbus: &NotificationDbus) -> bool {
-        // SAFETY: reading ownership of a context this type owns, on its own thread.
-        unsafe { g_main_context_is_owner(dbus.context) != 0 }
-    }
-
-    #[test]
-    fn abandoning_a_poll_plan_gives_the_context_back() {
-        // The runtime acquires the context, then prepares Wayland, and that step can fail. It used
-        // to return through `?` with the context still held. Releasing on drop is what makes the
-        // early return safe, so this asserts the balance directly rather than the call order.
-        let Some(mut dbus) = NotificationDbus::new().ok() else {
-            return;
-        };
-        assert!(!owns(&dbus), "a fresh adapter owns nothing");
-
-        let plan = dbus.prepare_poll().expect("the context should be free");
-        assert!(owns(&dbus), "a live plan holds the context");
-        drop(plan);
-
-        assert!(!owns(&dbus), "dropping the plan must release it");
-    }
-
-    #[test]
-    fn completing_a_poll_plan_releases_exactly_once() {
-        // Drop still runs after `complete_poll`, so the flag it sets is the only thing keeping the
-        // context from being released twice — and a double release would hand it to another owner.
-        let Some(mut dbus) = NotificationDbus::new().ok() else {
-            return;
-        };
-        let plan = dbus.prepare_poll().expect("the context should be free");
-        let revents = vec![0i16; NotificationDbus::poll_fds(&plan).count()];
-
-        dbus.complete_poll(plan, &revents)
-            .expect("a poll with no events is an ordinary quiet cycle");
-
-        assert!(!owns(&dbus), "completing releases it");
-        // If drop had released a second time the context would now be unowned-but-corrupt, and
-        // this next acquisition is what would fail.
-        let plan = dbus
-            .prepare_poll()
-            .expect("the context must still be acquirable afterwards");
-        drop(plan);
     }
 }

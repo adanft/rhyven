@@ -9,6 +9,7 @@ pub mod clipboard;
 pub mod control;
 pub mod font;
 pub mod gio;
+pub mod glib_context;
 pub mod hyprland_ipc;
 pub mod icon;
 pub mod icon_worker;

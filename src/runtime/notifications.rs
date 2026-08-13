@@ -614,13 +614,11 @@ impl NotificationRuntime {
                 index
             });
             let glib_start = fds.len();
-            fds.extend(
-                NotificationDbus::poll_fds(&plan).map(|(fd, events)| PollFd {
-                    fd,
-                    events,
-                    revents: 0,
-                }),
-            );
+            fds.extend(plan.fds().map(|(fd, events)| PollFd {
+                fd,
+                events,
+                revents: 0,
+            }));
             let ipc_start = self.notification_ipc.as_ref().map(|server| {
                 let start = server.append_poll_fds(&mut fds);
                 (start, server.poll_fd_count())
@@ -643,7 +641,7 @@ impl NotificationRuntime {
                 });
                 index
             });
-            let timeout = self.bounded_timeout(NotificationDbus::poll_timeout(&plan));
+            let timeout = self.bounded_timeout(plan.timeout());
             // SAFETY: all descriptors are live for this one poll transaction.
             let result = unsafe { poll(fds.as_mut_ptr(), fds.len(), timeout) };
             if result < 0 {
@@ -655,8 +653,7 @@ impl NotificationRuntime {
                 return Err("unable to poll notification runtime file descriptors".into());
             }
             self.finish_wayland(wayland_index.map(|index| fds[index].revents))?;
-            let glib_revents: Vec<_> = fds
-                [glib_start..glib_start + NotificationDbus::poll_fds(&plan).count()]
+            let glib_revents: Vec<_> = fds[glib_start..glib_start + plan.count()]
                 .iter()
                 .map(|fd| fd.revents)
                 .collect();
@@ -3815,7 +3812,7 @@ mod tests {
             .dbus
             .prepare_poll()
             .expect("presentation teardown must not stop D-Bus polling");
-        assert!(NotificationDbus::poll_timeout(&plan) >= -1);
+        assert!(plan.timeout() >= -1);
     }
 
     #[test]
