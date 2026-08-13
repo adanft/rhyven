@@ -1,6 +1,8 @@
 //! The control centre as an overlay feature: reads on open, writes on press.
 
-use super::model::{AudioInputs, Control, ControlIntent, controls, pairing_control};
+use super::model::{
+    AudioInputs, Control, ControlIntent, controls, pairing_control, secret_control,
+};
 use super::scene::{self, ControlTarget, Layout};
 use crate::bluetooth::pairing::{
     PairingAnswer, PairingEnd, PairingPrompt, PairingState, parse_passkey,
@@ -11,6 +13,7 @@ use crate::platform::bluetooth::{self, Device as BluetoothDevice};
 use crate::platform::bluetooth_agent::{AgentEvent, BluetoothAgent, PendingCall};
 use crate::platform::glib_context::{GlibContext, GlibPoll};
 use crate::platform::preferences;
+use crate::platform::secret_agent::{PendingSecret, SecretAgent, SecretEvent};
 use crate::platform::system_bus::SystemBus;
 use crate::platform::system_services::{self, SystemServices};
 use crate::platform::wifi::{self, Network};
@@ -71,8 +74,16 @@ pub(crate) struct ControlCenterFeature {
     /// Held apart from the request so the pure state stays pure: one is what the panel draws, the
     /// other is a pointer that must be answered exactly once.
     pending_call: Option<PendingCall>,
-    /// What the user has typed into a prompt that wants a code.
+    /// What the user has typed into a prompt that wants a code or a password.
+    ///
+    /// One field, because only one question is ever open: the two agents cannot both be asking,
+    /// since a person can only answer one thing at a time and the second is refused while the
+    /// first is up.
     typed: String,
+    /// The secret agent this shell exports, registered for as long as the panel is open.
+    secret_agent: Option<SecretAgent>,
+    /// The network asking for its password, and the reply NetworkManager is waiting on.
+    pending_secret: Option<PendingSecret>,
     theme: Theme,
     width: i32,
     height: i32,
@@ -103,6 +114,8 @@ impl Default for ControlCenterFeature {
             pairing: PairingState::default(),
             pending_call: None,
             typed: String::new(),
+            secret_agent: None,
+            pending_secret: None,
             rows: Vec::new(),
             hovered: None,
             dragging: None,
@@ -113,6 +126,7 @@ impl Default for ControlCenterFeature {
         // Registered after the first read, so a question that arrives immediately finds a panel
         // whose rows already exist to be drawn beside.
         feature.agent = feature.bus.as_ref().and_then(BluetoothAgent::register);
+        feature.secret_agent = feature.bus.as_ref().and_then(SecretAgent::register);
         feature.rebuild();
         feature
     }
@@ -130,6 +144,9 @@ impl ControlCenterFeature {
         // this panel to answer.
         if let Some(request) = self.pairing.pending() {
             self.rows.insert(0, pairing_control(request, &self.typed));
+        } else if let Some(pending) = self.pending_secret.as_ref() {
+            self.rows
+                .insert(0, secret_control(&pending.request.name, &self.typed));
         }
     }
 
@@ -224,6 +241,7 @@ impl ControlCenterFeature {
                 system_services::set_power_profile(bus, profile);
             }
             ControlIntent::AnswerPairing { accept } => return self.answer_pairing(accept),
+            ControlIntent::AnswerSecret { accept } => return self.answer_secret(accept),
         }
         self.refresh()
     }
@@ -342,6 +360,98 @@ impl ControlCenterFeature {
         self.refresh()
     }
 
+    /// Routes a key to the open password request.
+    ///
+    /// Same rules as the pairing prompt — escape declines rather than dismissing the panel — with
+    /// no cap on length: a passphrase is up to sixty-three characters and nothing here should be
+    /// deciding which of them the user is allowed to have.
+    fn type_into_secret(&mut self, input: &KeyInput) -> OverlayEffect {
+        match input {
+            KeyInput::Action(KeyAction::Dismiss) => self.answer_secret(false),
+            KeyInput::Action(KeyAction::Activate) => self.answer_secret(true),
+            KeyInput::Action(KeyAction::Backspace { .. }) => {
+                if self.typed.pop().is_none() {
+                    return OverlayEffect::None;
+                }
+                self.rebuild();
+                OverlayEffect::Redraw
+            }
+            KeyInput::Text(text) | KeyInput::ComposedText(text) => {
+                if text.is_empty() {
+                    return OverlayEffect::None;
+                }
+                self.typed.push_str(text);
+                self.rebuild();
+                OverlayEffect::Redraw
+            }
+            _ => OverlayEffect::None,
+        }
+    }
+
+    /// Sends the typed password to NetworkManager, or tells it the user declined.
+    ///
+    /// An empty password is not sent. NetworkManager would take it, fail to associate, and ask
+    /// again — which reads as the shell losing the keystrokes rather than as the network refusing
+    /// an empty key.
+    fn answer_secret(&mut self, accept: bool) -> OverlayEffect {
+        let Some(pending) = self.pending_secret.take() else {
+            return OverlayEffect::None;
+        };
+        if accept {
+            if self.typed.is_empty() {
+                self.pending_secret = Some(pending);
+                return OverlayEffect::None;
+            }
+            pending.answer(&self.typed);
+        } else {
+            pending.decline();
+        }
+        // Cleared the moment it leaves, so a password is not sitting in this process waiting for
+        // the panel to be closed.
+        self.typed.clear();
+        self.refresh()
+    }
+
+    /// Takes whatever the secret agent collected while this cycle was dispatching.
+    fn drain_secrets(&mut self) -> OverlayEffect {
+        let Some(agent) = self.secret_agent.as_ref() else {
+            return OverlayEffect::None;
+        };
+        let events = agent.drain();
+        if events.is_empty() {
+            return OverlayEffect::None;
+        }
+        for event in events {
+            match event {
+                SecretEvent::Ask(pending) => {
+                    // One question at a time, and a pairing question outranks this one: it has a
+                    // device counting down on the other side, while a network waits patiently.
+                    if self.pending_secret.is_some() || self.pairing.pending().is_some() {
+                        pending.abandon();
+                    } else {
+                        self.typed.clear();
+                        self.pending_secret = Some(pending);
+                    }
+                }
+                SecretEvent::Cancel { path, setting } => {
+                    // Guarded by both, because NetworkManager names them and a cancel can arrive
+                    // for a request that was already answered while another one opened.
+                    let matches = self.pending_secret.as_ref().is_some_and(|pending| {
+                        pending.request.path == path && pending.request.setting == setting
+                    });
+                    if matches {
+                        if let Some(pending) = self.pending_secret.take() {
+                            pending.abandon();
+                        }
+                        self.typed.clear();
+                    }
+                }
+            }
+        }
+        self.rebuild();
+        OverlayEffect::Redraw
+    }
+
     /// Takes whatever the agent collected while this cycle was dispatching.
     fn drain_agent(&mut self) -> OverlayEffect {
         let Some(agent) = self.agent.as_ref() else {
@@ -414,7 +524,14 @@ impl ControlCenterFeature {
         // Dispatching is what runs the agent's callback, so its mailbox is drained immediately
         // after rather than on the next cycle: a question the user cannot see yet is a device
         // waiting for no reason.
-        self.drain_agent()
+        let paired = self.drain_agent();
+        let secrets = self.drain_secrets();
+        // Either draining may have changed the panel, so the stronger of the two answers wins.
+        if matches!(paired, OverlayEffect::Redraw) {
+            paired
+        } else {
+            secrets
+        }
     }
 }
 
@@ -446,6 +563,9 @@ impl OverlayFeature for ControlCenterFeature {
             // from under a device that is waiting would leave it waiting until it gives up.
             SessionInputEvent::Key { ref input, .. } if self.pairing.pending().is_some() => {
                 self.type_into_prompt(input)
+            }
+            SessionInputEvent::Key { ref input, .. } if self.pending_secret.is_some() => {
+                self.type_into_secret(input)
             }
             SessionInputEvent::Key {
                 input: KeyInput::Action(KeyAction::Dismiss),
@@ -516,6 +636,8 @@ mod tests {
             pairing: PairingState::default(),
             pending_call: None,
             typed: String::new(),
+            secret_agent: None,
+            pending_secret: None,
             audio: AudioState {
                 sink: Endpoint {
                     volume: 40,
@@ -547,6 +669,7 @@ mod tests {
         // Registered after the first read, so a question that arrives immediately finds a panel
         // whose rows already exist to be drawn beside.
         feature.agent = feature.bus.as_ref().and_then(BluetoothAgent::register);
+        feature.secret_agent = feature.bus.as_ref().and_then(SecretAgent::register);
         feature.rebuild();
         feature
     }
@@ -773,6 +896,29 @@ mod tests {
         }
 
         assert_eq!(feature.typed.chars().count(), MAX_TYPED);
+    }
+
+    #[test]
+    fn an_empty_password_is_not_sent() {
+        // NetworkManager would take it, fail to associate, and ask again — which reads as the
+        // shell losing the keystrokes rather than as the network refusing an empty key.
+        let mut feature = fixture();
+        asking(&mut feature, PairingPrompt::RequestPin);
+        feature.typed.clear();
+
+        assert!(matches!(feature.answer_pairing(true), OverlayEffect::None));
+    }
+
+    #[test]
+    fn a_password_leaves_the_process_the_moment_the_question_closes() {
+        // Nothing here should be holding one until the panel happens to be closed.
+        let mut feature = fixture();
+        asking(&mut feature, PairingPrompt::RequestPin);
+        feature.typed = "hunter2".into();
+
+        feature.answer_pairing(false);
+
+        assert!(feature.typed.is_empty());
     }
 
     #[test]

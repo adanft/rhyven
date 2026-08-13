@@ -23,6 +23,7 @@ pub mod preferences;
 pub mod process;
 pub mod screenshot;
 mod screenshot_notification;
+pub mod secret_agent;
 pub mod secure_dir;
 mod settings;
 pub mod system_bus;

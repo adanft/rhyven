@@ -36,6 +36,8 @@ pub(crate) enum ControlId {
     PowerProfile,
     /// A pairing question, which is not a control at all — see `ControlKind::Prompt`.
     Pairing,
+    /// A network asking for its password. The same row shape, a different question.
+    Secret,
 }
 
 /// What a control looks like, without saying what it controls.
@@ -179,6 +181,11 @@ pub(crate) enum ControlIntent {
     AnswerPairing {
         accept: bool,
     },
+    /// The answer to a network's request for its password. Carries only the decision, for the same
+    /// reason — and so a password never travels through a value anything else can hold.
+    AnswerSecret {
+        accept: bool,
+    },
 }
 
 const GLYPH_OUTPUT: &str = "\u{f028}";
@@ -187,6 +194,23 @@ const GLYPH_BRIGHTNESS: &str = "\u{f185}";
 const GLYPH_WIRELESS: &str = "\u{f1eb}";
 const GLYPH_BLUETOOTH: &str = "\u{f293}";
 const GLYPH_PROFILE: &str = "\u{f0e4}";
+
+/// Turns a network's request for its password into the row that asks for it.
+///
+/// The typed text is shown as bullets rather than as itself. A password read off a screen in a
+/// café is one that was not really typed in private, and there is nothing here worth confirming
+/// by eye — unlike a pairing code, which exists precisely to be compared.
+pub(crate) fn secret_control(name: &str, typed: &str) -> Control {
+    Control {
+        id: ControlId::Secret,
+        glyph: GLYPH_WIRELESS,
+        label: format!("Password for {name}"),
+        kind: ControlKind::Prompt {
+            detail: Some("\u{2022}".repeat(typed.chars().count())),
+            accept: "Join",
+        },
+    }
+}
 
 /// Turns an open pairing question into the row that asks it.
 ///
@@ -441,6 +465,9 @@ impl Control {
                     accept: option? == 0,
                 })
             }
+            (ControlId::Secret, ControlKind::Prompt { .. }) => Some(ControlIntent::AnswerSecret {
+                accept: option? == 0,
+            }),
             (ControlId::OutputVolume, _) => Some(ControlIntent::ToggleMute {
                 direction: Direction::Output,
             }),
@@ -1049,5 +1076,41 @@ mod tests {
         );
         // Re-joining what is already connected would drop the link to rebuild the same one.
         assert_eq!(row.press_intent(Some(0)), None);
+    }
+
+    #[test]
+    fn a_password_is_never_drawn_as_itself() {
+        // A pairing code exists to be read off the screen and compared. A password does not, and
+        // the panel is open in whatever room the user is in.
+        let row = secret_control("Cafe Wifi", "hunter2");
+
+        let ControlKind::Prompt { detail, .. } = &row.kind else {
+            panic!("a password request must draw as a prompt");
+        };
+        let shown = detail.as_deref().unwrap_or_default();
+        assert!(!shown.contains("hunter2"));
+        assert!(!shown.contains('h'));
+        // One mark per character, so the user can still see their own typing land.
+        assert_eq!(shown.chars().count(), "hunter2".chars().count());
+    }
+
+    #[test]
+    fn the_network_being_asked_about_is_named() {
+        // "Password required" alone would not say which of the networks in range is asking.
+        let row = secret_control("Cafe Wifi", "");
+
+        assert!(row.label.contains("Cafe Wifi"));
+    }
+
+    #[test]
+    fn one_mark_per_character_however_wide_the_character_is() {
+        // Counted in characters rather than bytes: a passphrase with an accent in it would
+        // otherwise grow the field by more marks than the user typed.
+        let row = secret_control("Home", "contraseña");
+
+        let ControlKind::Prompt { detail, .. } = &row.kind else {
+            panic!("a password request must draw as a prompt");
+        };
+        assert_eq!(detail.as_deref().unwrap_or_default().chars().count(), 10);
     }
 }

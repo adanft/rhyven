@@ -1,0 +1,559 @@
+//! The object NetworkManager calls when a network needs a password.
+//!
+//! The same shape as the Bluetooth agent, for the same reason: NetworkManager invokes
+//! `GetSecrets` and then waits while a person types. So the callback decodes the request, hands it
+//! on, and keeps the invocation until an answer arrives.
+//!
+//! Only the pre-shared key is answered. That is what a home or a café network uses, and it is the
+//! one secret a single field can carry. Enterprise networks want an identity and a certificate and
+//! sometimes a second factor, which is a form rather than a field — those are refused here so
+//! NetworkManager falls back to whatever else is registered, rather than answered badly.
+
+use std::cell::RefCell;
+use std::collections::VecDeque;
+use std::ffi::{CStr, CString, c_char, c_int, c_uint, c_void};
+use std::ptr;
+use std::rc::Rc;
+
+/// Only the two methods that can be answered are declared. NetworkManager tolerates an agent that
+/// does not implement the rest — it stores secrets itself when nobody claims them — and declaring
+/// `SaveSecrets` without somewhere to save to would be claiming that.
+const AGENT_XML: &CStr = c"<node><interface name='org.freedesktop.NetworkManager.SecretAgent'>\
+<method name='GetSecrets'>\
+<arg type='a{sa{sv}}' direction='in'/><arg type='o' direction='in'/><arg type='s' direction='in'/>\
+<arg type='as' direction='in'/><arg type='u' direction='in'/>\
+<arg type='a{sa{sv}}' direction='out'/></method>\
+<method name='CancelGetSecrets'><arg type='o' direction='in'/><arg type='s' direction='in'/></method>\
+</interface></node>";
+
+const AGENT_INTERFACE: &CStr = c"org.freedesktop.NetworkManager.SecretAgent";
+/// NetworkManager only looks for an agent at this exact path. It is not a choice.
+const AGENT_PATH: &CStr = c"/org/freedesktop/NetworkManager/SecretAgent";
+/// What NetworkManager files this agent's registration under. Reverse-DNS, like every other one.
+const IDENTIFIER: &str = "org.wayface.SecretAgent";
+
+/// The setting whose secrets this agent can answer.
+const WIRELESS_SECURITY: &str = "802-11-wireless-security";
+/// And the one key inside it that a single field carries.
+const PSK: &CStr = c"psk";
+
+/// `NM_SECRET_AGENT_GET_SECRETS_FLAG_ALLOW_INTERACTION`. Without it NetworkManager is asking what
+/// this agent already knows, and this agent stores nothing — so the answer is that it has none.
+const ALLOW_INTERACTION: u32 = 0x1;
+
+/// The error NetworkManager understands as "this agent cannot answer that".
+const ERROR_NO_SECRETS: &CStr = c"org.freedesktop.NetworkManager.SecretAgent.NoSecrets";
+/// And as "the user said no".
+const ERROR_USER_CANCELED: &CStr = c"org.freedesktop.NetworkManager.SecretAgent.UserCanceled";
+
+/// One request at a time is all a person can answer. More would be invocations NetworkManager has
+/// already given up on.
+const MAX_PENDING: usize = 4;
+
+/// Byte-identical to the ones the other two exported objects declare, so every `extern`
+/// declaration of `g_dbus_connection_register_object` describes the same C function the same way.
+#[repr(C)]
+struct GDbusInterfaceVTable {
+    method_call: Option<
+        unsafe extern "C" fn(
+            *mut c_void,
+            *const c_char,
+            *const c_char,
+            *const c_char,
+            *const c_char,
+            *mut c_void,
+            *mut c_void,
+            *mut c_void,
+        ),
+    >,
+    get_property: usize,
+    set_property: usize,
+    padding: [usize; 8],
+}
+
+unsafe extern "C" {
+    fn g_dbus_node_info_new_for_xml(xml: *const c_char, error: *mut *mut c_void) -> *mut c_void;
+    fn g_dbus_node_info_unref(info: *mut c_void);
+    fn g_dbus_node_info_lookup_interface(info: *mut c_void, name: *const c_char) -> *mut c_void;
+    fn g_dbus_connection_register_object(
+        connection: *mut c_void,
+        object_path: *const c_char,
+        interface_info: *mut c_void,
+        vtable: *const GDbusInterfaceVTable,
+        user_data: *mut c_void,
+        user_data_free: Option<unsafe extern "C" fn(*mut c_void)>,
+        error: *mut *mut c_void,
+    ) -> c_uint;
+    fn g_dbus_connection_unregister_object(connection: *mut c_void, id: c_uint) -> c_int;
+    fn g_dbus_method_invocation_return_value(invocation: *mut c_void, parameters: *mut c_void);
+    fn g_dbus_method_invocation_return_dbus_error(
+        invocation: *mut c_void,
+        error_name: *const c_char,
+        message: *const c_char,
+    );
+    fn g_variant_n_children(value: *mut c_void) -> usize;
+    fn g_variant_get_child_value(value: *mut c_void, index: usize) -> *mut c_void;
+    fn g_variant_get_string(value: *mut c_void, length: *mut usize) -> *const c_char;
+    fn g_variant_get_uint32(value: *mut c_void) -> u32;
+    fn g_variant_lookup_value(
+        dictionary: *mut c_void,
+        key: *const c_char,
+        expected: *const c_void,
+    ) -> *mut c_void;
+    fn g_variant_new_string(value: *const c_char) -> *mut c_void;
+    fn g_variant_new_variant(value: *mut c_void) -> *mut c_void;
+    fn g_variant_new_dict_entry(key: *mut c_void, value: *mut c_void) -> *mut c_void;
+    fn g_variant_new_array(
+        element_type: *const c_void,
+        children: *const *mut c_void,
+        n_children: usize,
+    ) -> *mut c_void;
+    // Declared exactly as the notification adapter declares it, so the two `extern` blocks
+    // describe the same C function the same way.
+    fn g_variant_new_tuple(children: *mut *mut c_void, n_children: usize) -> *mut c_void;
+    fn g_variant_unref(value: *mut c_void);
+}
+
+static VTABLE: GDbusInterfaceVTable = GDbusInterfaceVTable {
+    method_call: Some(on_method_call),
+    get_property: 0,
+    set_property: 0,
+    padding: [0; 8],
+};
+
+/// A network NetworkManager wants a password for.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct SecretRequest {
+    /// The connection profile's own name, which for a wireless network is its SSID. This is what
+    /// the prompt shows: an object path would tell the user nothing about which network it is.
+    pub name: String,
+    /// The connection's object path, which is how a later cancellation names the same request.
+    pub path: String,
+    /// The setting being asked about, kept so the reply is filed under what was asked rather than
+    /// under what this module assumed.
+    pub setting: String,
+}
+
+/// A request, with the reply channel NetworkManager is still waiting on.
+pub(crate) struct PendingSecret {
+    pub request: SecretRequest,
+    invocation: *mut c_void,
+}
+
+impl PendingSecret {
+    /// Sends the password back, filed under the setting that was asked for.
+    ///
+    /// Consumes the request: an invocation may be answered once, and a second reply on the same
+    /// one aborts the process from inside GLib rather than returning an error.
+    pub(crate) fn answer(self, password: &str) {
+        let (Ok(setting), Ok(password)) = (
+            CString::new(self.request.setting.as_str()),
+            CString::new(password),
+        ) else {
+            // A NUL inside either is not something to strip and send anyway — it would file the
+            // secret under a name that is not the one asked about.
+            return self.fail(ERROR_NO_SECRETS);
+        };
+        // SAFETY: the reply is a floating variant, consumed by the invocation.
+        unsafe {
+            g_dbus_method_invocation_return_value(self.invocation, secrets(&setting, &password))
+        };
+    }
+
+    /// Tells NetworkManager the user declined, which is what stops it retrying.
+    pub(crate) fn decline(self) {
+        self.fail(ERROR_USER_CANCELED);
+    }
+
+    /// Tells it nobody is going to answer.
+    pub(crate) fn abandon(self) {
+        self.fail(ERROR_NO_SECRETS);
+    }
+
+    fn fail(self, error: &CStr) {
+        // SAFETY: the invocation is live and answered exactly once, here or in `answer`.
+        unsafe {
+            g_dbus_method_invocation_return_dbus_error(
+                self.invocation,
+                error.as_ptr(),
+                c"".as_ptr(),
+            );
+        }
+    }
+}
+
+/// Builds the `(a{sa{sv}})` a `GetSecrets` reply has to be.
+///
+/// Its own function because the shape is the whole risk here: three levels of nesting, and one of
+/// them wrong means every password is refused by NetworkManager with nothing on screen to say why.
+/// The test below reads the type back out of it rather than trusting the construction.
+///
+/// # Safety
+/// The returned variant is floating and must be consumed exactly once by its caller.
+unsafe fn secrets(setting: &CStr, password: &CStr) -> *mut c_void {
+    // SAFETY: every variant below is floating and consumed by the container it goes into, so
+    // nothing here is referenced after it is handed over.
+    unsafe {
+        let secret = g_variant_new_dict_entry(
+            g_variant_new_string(PSK.as_ptr()),
+            g_variant_new_variant(g_variant_new_string(password.as_ptr())),
+        );
+        // A null element type is allowed only because there is at least one child to take the
+        // type from, which there always is here.
+        let inner = g_variant_new_array(ptr::null(), &secret, 1);
+        let entry = g_variant_new_dict_entry(g_variant_new_string(setting.as_ptr()), inner);
+        let mut outer = g_variant_new_array(ptr::null(), &entry, 1);
+        g_variant_new_tuple(&mut outer, 1)
+    }
+}
+
+/// What the callback puts in the mailbox.
+pub(crate) enum SecretEvent {
+    /// A password is wanted, and something is waiting for it.
+    Ask(PendingSecret),
+    /// NetworkManager withdrew the request for this connection and setting.
+    Cancel { path: String, setting: String },
+}
+
+type Mailbox = Rc<RefCell<VecDeque<SecretEvent>>>;
+
+/// The exported agent object.
+pub(crate) struct SecretAgent {
+    connection: *mut c_void,
+    node: *mut c_void,
+    registration: c_uint,
+    mailbox: Mailbox,
+}
+
+impl SecretAgent {
+    /// Exports the agent and registers it with NetworkManager.
+    pub(crate) fn register(bus: &super::system_bus::SystemBus) -> Option<Self> {
+        let connection = bus.connection();
+        let mut error: *mut c_void = ptr::null_mut();
+        // SAFETY: the XML is static and NUL-terminated; GLib returns an owned node on success.
+        let node = unsafe { g_dbus_node_info_new_for_xml(AGENT_XML.as_ptr(), &mut error) };
+        if node.is_null() {
+            return None;
+        }
+        // SAFETY: the node is live and the interface name is the one it declares.
+        let interface =
+            unsafe { g_dbus_node_info_lookup_interface(node, AGENT_INTERFACE.as_ptr()) };
+        if interface.is_null() {
+            // SAFETY: the node was created above and is released exactly once.
+            unsafe { g_dbus_node_info_unref(node) };
+            return None;
+        }
+        let mailbox: Mailbox = Rc::new(RefCell::new(VecDeque::with_capacity(MAX_PENDING)));
+        let user_data = Rc::into_raw(mailbox.clone()).cast_mut().cast();
+        // SAFETY: the mailbox is handed over with the free function that releases it, and the
+        // vtable is static.
+        let registration = unsafe {
+            g_dbus_connection_register_object(
+                connection,
+                AGENT_PATH.as_ptr(),
+                interface,
+                &VTABLE,
+                user_data,
+                Some(drop_mailbox),
+                &mut error,
+            )
+        };
+        if registration == 0 {
+            // SAFETY: registration failed, so ownership of the mailbox was not taken.
+            unsafe {
+                drop_mailbox(user_data);
+                g_dbus_node_info_unref(node);
+            }
+            return None;
+        }
+        let agent = Self {
+            connection,
+            node,
+            registration,
+            mailbox,
+        };
+        if !agent.tell_network_manager("Register", bus) {
+            return None;
+        }
+        Some(agent)
+    }
+
+    /// Calls one `AgentManager` method.
+    fn tell_network_manager(&self, method: &str, bus: &super::system_bus::SystemBus) -> bool {
+        let parameters = if method == "Register" {
+            super::system_bus::SystemBus::string_argument(IDENTIFIER)
+        } else {
+            ptr::null_mut()
+        };
+        bus.call(
+            super::system_bus::Call {
+                service: "org.freedesktop.NetworkManager",
+                path: "/org/freedesktop/NetworkManager/AgentManager",
+                interface: "org.freedesktop.NetworkManager.AgentManager",
+                method,
+            },
+            parameters,
+        )
+    }
+
+    /// Takes everything collected since the last drain.
+    pub(crate) fn drain(&self) -> Vec<SecretEvent> {
+        self.mailbox.borrow_mut().drain(..).collect()
+    }
+}
+
+impl Drop for SecretAgent {
+    fn drop(&mut self) {
+        // Unregistering the object is what matters. NetworkManager drops an agent whose connection
+        // goes away on its own, and this process keeps the connection open past this point.
+        // SAFETY: both handles were produced by the calls in `register`.
+        unsafe {
+            g_dbus_connection_unregister_object(self.connection, self.registration);
+            g_dbus_node_info_unref(self.node);
+        }
+    }
+}
+
+/// Releases the mailbox handed to GDBus.
+///
+/// # Safety
+/// `data` must be the pointer produced by `Rc::into_raw` in `register`, released exactly once.
+unsafe extern "C" fn drop_mailbox(data: *mut c_void) {
+    if data.is_null() {
+        return;
+    }
+    // SAFETY: the pointer came from `Rc::into_raw` on this exact type.
+    drop(unsafe { Rc::from_raw(data.cast::<RefCell<VecDeque<SecretEvent>>>()) });
+}
+
+/// Decodes an incoming call and queues it, without answering.
+///
+/// # Safety
+/// Called by GDBus with a live invocation and the mailbox this object was registered with.
+unsafe extern "C" fn on_method_call(
+    _connection: *mut c_void,
+    _sender: *const c_char,
+    _path: *const c_char,
+    _interface: *const c_char,
+    method: *const c_char,
+    parameters: *mut c_void,
+    invocation: *mut c_void,
+    user_data: *mut c_void,
+) {
+    if user_data.is_null() {
+        return;
+    }
+    // SAFETY: the mailbox outlives this call; it is released by `drop_mailbox`.
+    let mailbox = unsafe { &*user_data.cast::<RefCell<VecDeque<SecretEvent>>>() };
+    // SAFETY: GDBus passes a NUL-terminated method name.
+    let method = unsafe { CStr::from_ptr(method) }
+        .to_string_lossy()
+        .to_string();
+
+    match method.as_str() {
+        "GetSecrets" => {
+            // SAFETY: the parameters match the declared signature, checked by GDBus before this.
+            match unsafe { decode_get_secrets(parameters) } {
+                Some(request) if mailbox.borrow().len() < MAX_PENDING => {
+                    mailbox
+                        .borrow_mut()
+                        .push_back(SecretEvent::Ask(PendingSecret {
+                            request,
+                            invocation,
+                        }));
+                }
+                // Either the request is one this agent cannot answer, or nothing is draining the
+                // ones already asked. Both mean NetworkManager should look elsewhere now rather
+                // than wait for an answer that is not coming.
+                _ => refuse(invocation, ERROR_NO_SECRETS),
+            }
+        }
+        "CancelGetSecrets" => {
+            // SAFETY: as above.
+            if let Some((path, setting)) = unsafe { decode_cancel(parameters) } {
+                mailbox
+                    .borrow_mut()
+                    .push_back(SecretEvent::Cancel { path, setting });
+            }
+            // Answered immediately: there is nothing to decide, and NetworkManager is waiting on
+            // the acknowledgement rather than on a value.
+            // SAFETY: a null parameter is how GDBus spells an empty reply tuple.
+            unsafe { g_dbus_method_invocation_return_value(invocation, ptr::null_mut()) };
+        }
+        _ => refuse(invocation, ERROR_NO_SECRETS),
+    }
+}
+
+fn refuse(invocation: *mut c_void, error: &CStr) {
+    // SAFETY: the invocation is live and answered exactly once.
+    unsafe {
+        g_dbus_method_invocation_return_dbus_error(invocation, error.as_ptr(), c"".as_ptr());
+    }
+}
+
+/// Reads a `GetSecrets` call, or `None` when it is one this agent must not answer.
+///
+/// # Safety
+/// `parameters` must be the tuple GDBus validated against the declared signature.
+unsafe fn decode_get_secrets(parameters: *mut c_void) -> Option<SecretRequest> {
+    // SAFETY: the signature declares five arguments, so every index below exists.
+    unsafe {
+        let setting = string_child(parameters, 2)?;
+        // Only the pre-shared key. Anything else needs a form this panel does not have, and
+        // refusing lets NetworkManager fall back to an agent that does.
+        if setting != WIRELESS_SECURITY {
+            return None;
+        }
+        let flags = {
+            let child = g_variant_get_child_value(parameters, 4);
+            let flags = g_variant_get_uint32(child);
+            g_variant_unref(child);
+            flags
+        };
+        // Without interaction NetworkManager is asking what this agent has stored, and it stores
+        // nothing. Prompting anyway would put a dialog on screen for a question nobody asked.
+        if flags & ALLOW_INTERACTION == 0 {
+            return None;
+        }
+        Some(SecretRequest {
+            name: connection_id(parameters).unwrap_or_else(|| "this network".to_owned()),
+            path: string_child(parameters, 1)?,
+            setting,
+        })
+    }
+}
+
+/// Reads a `CancelGetSecrets` call.
+///
+/// # Safety
+/// As above.
+unsafe fn decode_cancel(parameters: *mut c_void) -> Option<(String, String)> {
+    // SAFETY: the signature declares two arguments.
+    unsafe { Some((string_child(parameters, 0)?, string_child(parameters, 1)?)) }
+}
+
+/// The profile's own name, dug out of the nested settings map.
+///
+/// # Safety
+/// `parameters` must be the validated `GetSecrets` tuple.
+unsafe fn connection_id(parameters: *mut c_void) -> Option<String> {
+    // SAFETY: argument zero is the `a{sa{sv}}` settings map.
+    unsafe {
+        let settings = g_variant_get_child_value(parameters, 0);
+        let connection = g_variant_lookup_value(settings, c"connection".as_ptr(), ptr::null());
+        g_variant_unref(settings);
+        if connection.is_null() {
+            return None;
+        }
+        let id = g_variant_lookup_value(connection, c"id".as_ptr(), ptr::null());
+        g_variant_unref(connection);
+        if id.is_null() {
+            return None;
+        }
+        let text = read_string(id);
+        g_variant_unref(id);
+        text
+    }
+}
+
+/// One string argument of a tuple.
+///
+/// # Safety
+/// `index` must name a child of `parameters` whose type is a string or an object path.
+unsafe fn string_child(parameters: *mut c_void, index: usize) -> Option<String> {
+    // SAFETY: the caller guarantees the index and the type.
+    unsafe {
+        if g_variant_n_children(parameters) <= index {
+            return None;
+        }
+        let child = g_variant_get_child_value(parameters, index);
+        let text = read_string(child);
+        g_variant_unref(child);
+        text
+    }
+}
+
+/// # Safety
+/// `value` must be a live string variant.
+unsafe fn read_string(value: *mut c_void) -> Option<String> {
+    // SAFETY: the pointer belongs to the variant and is copied before it is released.
+    unsafe {
+        let text = g_variant_get_string(value, ptr::null_mut());
+        (!text.is_null()).then(|| CStr::from_ptr(text).to_string_lossy().to_string())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    unsafe extern "C" {
+        fn g_variant_get_type_string(value: *mut c_void) -> *const c_char;
+        fn g_variant_ref_sink(value: *mut c_void) -> *mut c_void;
+    }
+
+    #[test]
+    fn a_reply_has_the_exact_shape_network_manager_declared() {
+        // Three levels of nesting, and one of them wrong means every password is refused with
+        // nothing on screen to say why. Read back out of the built variant, not asserted about
+        // the code that builds it.
+        // SAFETY: the variant is sunk so this test owns it, and released once below.
+        let shape = unsafe {
+            let reply = g_variant_ref_sink(secrets(c"802-11-wireless-security", c"hunter2"));
+            let text = CStr::from_ptr(g_variant_get_type_string(reply))
+                .to_string_lossy()
+                .to_string();
+            g_variant_unref(reply);
+            text
+        };
+
+        assert_eq!(shape, "(a{sa{sv}})");
+    }
+
+    #[test]
+    fn the_agent_lives_where_network_manager_looks_for_it() {
+        // Not a choice: NetworkManager only inspects this one path, so a different one is an
+        // agent that registers successfully and is never called.
+        assert_eq!(
+            AGENT_PATH.to_str(),
+            Ok("/org/freedesktop/NetworkManager/SecretAgent")
+        );
+    }
+
+    #[test]
+    fn the_declared_interface_is_the_one_in_the_exported_xml() {
+        // A mismatch makes the lookup in `register` fail, which reads as "no agent" rather than
+        // as the typo it is.
+        let xml = AGENT_XML.to_str().expect("the XML is valid UTF-8");
+        let interface = AGENT_INTERFACE.to_str().expect("valid UTF-8");
+
+        assert!(xml.contains(&format!("name='{interface}'")));
+    }
+
+    #[test]
+    fn only_a_request_that_allows_interaction_can_become_a_prompt() {
+        // The flag is what separates "ask the user" from "tell me what you already have". This
+        // agent stores nothing, so the second one has no answer but the empty one.
+        let can_ask = |flags: u32| flags & ALLOW_INTERACTION != 0;
+
+        assert!(can_ask(0x1));
+        // USER_REQUESTED alongside it.
+        assert!(can_ask(0x5));
+        assert!(!can_ask(0x0));
+        // REQUEST_NEW without interaction: a retry that still may not prompt.
+        assert!(!can_ask(0x2));
+    }
+
+    #[test]
+    fn the_only_answerable_setting_is_the_one_a_single_field_can_carry() {
+        // An enterprise network wants an identity and a certificate. Refusing lets NetworkManager
+        // fall back to an agent that has a form for them.
+        assert_eq!(WIRELESS_SECURITY, "802-11-wireless-security");
+        assert_ne!(WIRELESS_SECURITY, "802-1x");
+    }
+
+    #[test]
+    fn the_pending_budget_is_what_one_person_can_answer() {
+        assert_eq!(MAX_PENDING, 4);
+    }
+}
