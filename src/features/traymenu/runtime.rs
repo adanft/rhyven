@@ -1,7 +1,7 @@
 //! A tray item's menu as an overlay feature: read once, pressed once, gone.
 
 use super::scene::{self, Layout};
-use crate::platform::dbusmenu::{self, MenuEntry};
+use crate::platform::dbusmenu::{self, EntryKind, MenuEntry};
 use crate::platform::preferences;
 use crate::platform::system_bus::SystemBus;
 use crate::platform::xkb::{KeyAction, KeyInput};
@@ -10,6 +10,9 @@ use crate::runtime::overlay::{
 };
 use crate::shared::ui::Rect;
 use crate::theme::{Theme, ThemeId};
+
+/// The level `GetLayout` calls the top of a menu.
+const ROOT: i32 = 0;
 
 /// Which item's menu to show. Passed in rather than discovered: the bar already knows which icon
 /// was pressed, and a second walk of the watcher's list here could resolve a different item if an
@@ -33,6 +36,12 @@ pub(crate) struct TrayMenuFeature {
     title: String,
     anchor: Option<(i32, i32)>,
     entries: Vec<MenuEntry>,
+    /// The levels opened to get here, innermost last. Empty at the root.
+    ///
+    /// Kept as identifiers rather than as the entries themselves: an application may rebuild its
+    /// menu while one of its levels is open, and going back should re-read what is there now
+    /// rather than redraw what was there when it was passed through.
+    trail: Vec<i32>,
     hovered: Option<usize>,
     /// Resolved once, when the overlay starts. An overlay is opened, looked at, and closed; a
     /// theme that changed halfway through would move things under the pointer.
@@ -48,7 +57,7 @@ impl TrayMenuFeature {
             .as_ref()
             .and_then(|bus| dbusmenu::menu_path(bus, &target.service, &target.path));
         let entries = match (bus.as_ref(), menu.as_ref()) {
-            (Some(bus), Some(menu)) => dbusmenu::entries(bus, &target.service, menu),
+            (Some(bus), Some(menu)) => dbusmenu::entries(bus, &target.service, menu, ROOT),
             _ => Vec::new(),
         };
         Self {
@@ -61,10 +70,55 @@ impl TrayMenuFeature {
             bus,
             menu,
             entries,
+            trail: Vec::new(),
             hovered: None,
             width: 0,
             height: 0,
         }
+    }
+
+    /// Opens one level and shows it, or reports that there was nothing to open.
+    ///
+    /// The panel is the menu: going a level down replaces what it shows rather than stacking a
+    /// second surface against the first. A level that comes back empty is not entered — an
+    /// application that publishes a submenu with nothing in it would otherwise leave the user
+    /// looking at a panel holding only its way out.
+    fn descend(&mut self, id: i32) -> OverlayEffect {
+        let (Some(bus), Some(menu)) = (self.bus.as_ref(), self.menu.as_ref()) else {
+            return OverlayEffect::None;
+        };
+        let entries = dbusmenu::entries(bus, &self.service, menu, id);
+        if entries.is_empty() {
+            return OverlayEffect::None;
+        }
+        self.trail.push(id);
+        self.entries = entries;
+        // The way back, which the application never published because the panel replacing itself
+        // is this shell's own idea of a submenu.
+        self.entries.insert(0, dbusmenu::back_entry());
+        self.hovered = None;
+        OverlayEffect::Redraw
+    }
+
+    /// Goes back a level, re-reading it rather than restoring what was drawn before.
+    fn ascend(&mut self) -> OverlayEffect {
+        if self.trail.pop().is_none() {
+            return OverlayEffect::None;
+        }
+        let (Some(bus), Some(menu)) = (self.bus.as_ref(), self.menu.as_ref()) else {
+            return OverlayEffect::None;
+        };
+        self.entries = dbusmenu::entries(
+            bus,
+            &self.service,
+            menu,
+            self.trail.last().copied().unwrap_or(ROOT),
+        );
+        if !self.trail.is_empty() {
+            self.entries.insert(0, dbusmenu::back_entry());
+        }
+        self.hovered = None;
+        OverlayEffect::Redraw
     }
 
     fn layout(&self) -> Layout {
@@ -79,6 +133,11 @@ impl TrayMenuFeature {
         let Some(index) = self.layout().entry_at(&self.entries, x, y) else {
             return OverlayEffect::None;
         };
+        match self.entries[index].kind {
+            EntryKind::Back => return self.ascend(),
+            EntryKind::Submenu => return self.descend(self.entries[index].id),
+            _ => {}
+        }
         if let (Some(bus), Some(menu)) = (self.bus.as_ref(), self.menu.as_ref()) {
             // A zero timestamp is what this shell has: the press arrived on a Wayland surface,
             // whose serial is not the X11 timestamp the protocol asks for. Applications treat
@@ -128,6 +187,12 @@ impl OverlayFeature for TrayMenuFeature {
 
     fn handle_input(&mut self, event: SessionInputEvent) -> OverlayEffect {
         match event {
+            // Escape goes back a level before it closes, which is what every menu does: a user
+            // who opened a submenu by mistake means to leave the submenu, not the menu.
+            SessionInputEvent::Key {
+                input: KeyInput::Action(KeyAction::Dismiss),
+                ..
+            } if !self.trail.is_empty() => self.ascend(),
             SessionInputEvent::Key {
                 input: KeyInput::Action(KeyAction::Dismiss),
                 ..
@@ -184,6 +249,7 @@ mod tests {
             title: "Steam".into(),
             anchor: None,
             entries,
+            trail: Vec::new(),
             hovered: None,
             theme: Theme::DEFAULT,
             width: 0,
@@ -200,6 +266,70 @@ mod tests {
             kind,
             enabled,
         }
+    }
+
+    /// A feature already one level down, as pressing a submenu leaves it.
+    fn nested(entries: Vec<MenuEntry>) -> TrayMenuFeature {
+        let mut feature = detached(entries);
+        feature.trail.push(42);
+        feature.entries.insert(0, dbusmenu::back_entry());
+        feature
+    }
+
+    #[test]
+    fn a_submenu_is_left_by_the_row_the_shell_adds() {
+        // The application never published a way out, because a panel that replaces itself is
+        // this shell's own idea of a submenu.
+        let mut feature = nested(vec![entry(9, "Deep", EntryKind::Command, true)]);
+        assert_eq!(feature.entries[0].kind, EntryKind::Back);
+
+        let back = feature.layout().row(&feature.entries, 0);
+        let effect = feature.press(back.x + 4.0, back.y + back.height * 0.5);
+
+        // No bus behind this feature, so the level comes back empty — what matters is that it
+        // left the level rather than closing the menu.
+        assert!(!matches!(effect, OverlayEffect::Dismiss));
+        assert!(feature.trail.is_empty());
+    }
+
+    #[test]
+    fn escape_leaves_a_submenu_before_it_leaves_the_menu() {
+        // A user who opened a submenu by mistake means to leave the submenu.
+        let mut feature = nested(vec![entry(9, "Deep", EntryKind::Command, true)]);
+
+        let inside = feature.handle_input(SessionInputEvent::Key {
+            serial: 0,
+            input: KeyInput::Action(KeyAction::Dismiss),
+            reset_caret: false,
+        });
+        assert!(!matches!(inside, OverlayEffect::Dismiss));
+        assert!(feature.trail.is_empty());
+
+        let at_root = feature.handle_input(SessionInputEvent::Key {
+            serial: 0,
+            input: KeyInput::Action(KeyAction::Dismiss),
+            reset_caret: false,
+        });
+        assert!(matches!(at_root, OverlayEffect::Dismiss));
+    }
+
+    #[test]
+    fn a_submenu_that_comes_back_empty_is_not_entered() {
+        // An application that publishes a submenu with nothing in it would otherwise leave the
+        // user looking at a panel holding only its own way out.
+        let mut feature = detached(vec![entry(9, "Settings", EntryKind::Submenu, true)]);
+        let row = feature.layout().row(&feature.entries, 0);
+
+        let effect = feature.press(row.x + 4.0, row.y + row.height * 0.5);
+
+        assert!(matches!(effect, OverlayEffect::None));
+        assert!(feature.trail.is_empty());
+    }
+
+    #[test]
+    fn the_back_rows_identifier_cannot_be_one_an_application_uses() {
+        // Menu identifiers are assigned by the program publishing them and start at zero.
+        assert!(dbusmenu::back_entry().id < 0);
     }
 
     #[test]

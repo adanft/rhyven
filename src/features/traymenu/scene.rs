@@ -21,8 +21,9 @@ const SEPARATOR_THICKNESS: f32 = 1.0;
 const LABEL_SIZE: f32 = 13.0;
 const TITLE_SIZE: f32 = 14.0;
 const LABEL_INSET: f32 = 10.0;
-/// The marker on an entry that has its own menu under it.
+/// The marker on an entry that has its own menu under it, and on the row that leaves one.
 const SUBMENU_MARKER: &str = "\u{f054}";
+const BACK_MARKER: &str = "\u{f053}";
 const MARKER_WIDTH: f32 = 20.0;
 /// How far the menu sits from the icon that opened it, and from the edges of the display.
 const ANCHOR_GAP: f32 = 6.0;
@@ -203,7 +204,12 @@ pub(crate) fn compose(
         scene.text.push(text(
             &entry.label,
             Rect::new(
-                bounds.x + LABEL_INSET,
+                // A back row's own marker takes the space its label would start in.
+                if entry.kind == EntryKind::Back {
+                    bounds.x + LABEL_INSET + MARKER_WIDTH
+                } else {
+                    bounds.x + LABEL_INSET
+                },
                 bounds.y,
                 bounds.width - LABEL_INSET * 2.0 - MARKER_WIDTH,
                 ROW_HEIGHT,
@@ -219,11 +225,20 @@ pub(crate) fn compose(
             },
             TextAlignment::Start,
         ));
-        if entry.kind == EntryKind::Submenu {
+        if matches!(entry.kind, EntryKind::Submenu | EntryKind::Back) {
             scene.text.push(text(
-                SUBMENU_MARKER,
+                if entry.kind == EntryKind::Back {
+                    BACK_MARKER
+                } else {
+                    SUBMENU_MARKER
+                },
                 Rect::new(
-                    bounds.x + bounds.width - LABEL_INSET - MARKER_WIDTH,
+                    // The way out sits on the left, where the way in points from.
+                    if entry.kind == EntryKind::Back {
+                        bounds.x + LABEL_INSET
+                    } else {
+                        bounds.x + bounds.width - LABEL_INSET - MARKER_WIDTH
+                    },
                     bounds.y,
                     MARKER_WIDTH,
                     ROW_HEIGHT,
@@ -455,6 +470,54 @@ mod tests {
         // The rows are placed from the panel, so moving the panel must move them with it.
         let entries = menu();
         let layout = Layout::placed(1920, 1080, &entries, Some((600, 40)));
+        let row = layout.row(&entries, 0);
+
+        assert_eq!(
+            layout.entry_at(&entries, row.x + 4.0, row.y + row.height * 0.5),
+            Some(0)
+        );
+    }
+
+    #[test]
+    fn the_way_out_points_the_other_way_from_the_way_in() {
+        // Both are rows that change the level. Drawing them the same way would leave the user
+        // guessing which direction a press takes them.
+        let entries = vec![
+            entry(-1, "Back", EntryKind::Back, true),
+            entry(3, "Settings", EntryKind::Submenu, true),
+        ];
+
+        let scene = compose("Steam", &entries, None, None, &Theme::DEFAULT, 1920, 1080);
+
+        assert!(scene.text.iter().any(|text| text.content == BACK_MARKER));
+        assert!(scene.text.iter().any(|text| text.content == SUBMENU_MARKER));
+    }
+
+    #[test]
+    fn a_back_rows_label_starts_clear_of_its_own_marker() {
+        // The marker sits where a label would otherwise begin, and the two overlapping would
+        // draw an arrow through the word.
+        let back = vec![entry(-1, "Back", EntryKind::Back, true)];
+        let plain = vec![entry(1, "Back", EntryKind::Command, true)];
+
+        let start = |entries: &[MenuEntry]| {
+            compose("Steam", entries, None, None, &Theme::DEFAULT, 1920, 1080)
+                .text
+                .iter()
+                .find(|text| text.content == "Back")
+                .expect("the label is drawn")
+                .baseline
+                .0
+        };
+
+        assert!(start(&back) > start(&plain));
+    }
+
+    #[test]
+    fn a_back_row_can_be_pressed_like_any_other() {
+        // It is a row the shell adds, but nothing about hit-testing should know that.
+        let entries = vec![entry(-1, "Back", EntryKind::Back, true)];
+        let layout = Layout::placed(1920, 1080, &entries, None);
         let row = layout.row(&entries, 0);
 
         assert_eq!(

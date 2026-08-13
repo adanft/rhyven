@@ -5,10 +5,9 @@
 //! the name; everything it offers is in the list behind it.
 //!
 //! The layout arrives as a tree: a revision, a root item, and beneath it a variant per child, each
-//! boxing another item. Only the top level is read. A submenu is shown as a row that says so
-//! rather than opened, because opening one means a second surface positioned against the first and
-//! a menu that can be walked away from — and an application that hides its only useful entry two
-//! levels down is rare enough that reporting the level honestly beats guessing at it.
+//! boxing another item. One level is read at a time, and a submenu is opened by reading its own
+//! level rather than by stacking a second surface against the first — the panel is the menu, and
+//! going a level down replaces what it shows.
 
 use super::system_bus::{Call, Property, SystemBus};
 
@@ -25,8 +24,27 @@ pub(crate) enum EntryKind {
     Command,
     /// A rule between groups. Drawn, never pressed.
     Separator,
-    /// An entry with its own menu under it, reported rather than opened.
+    /// An entry with its own menu under it.
     Submenu,
+    /// The way out of a submenu. Never decoded from the protocol — the shell adds it, because a
+    /// menu that replaces itself needs a way back that the application never published.
+    Back,
+}
+
+/// The identifier the back row carries.
+///
+/// Negative, which no application uses: menu identifiers are assigned by the program publishing
+/// them and start at zero, so nothing real can collide with it.
+pub(crate) const BACK_ID: i32 = -1;
+
+/// The row that leaves a submenu.
+pub(crate) fn back_entry() -> MenuEntry {
+    MenuEntry {
+        id: BACK_ID,
+        label: "Back".to_owned(),
+        kind: EntryKind::Back,
+        enabled: true,
+    }
 }
 
 /// One entry of a tray item's menu.
@@ -58,20 +76,24 @@ pub(crate) fn menu_path(bus: &SystemBus, service: &str, path: &str) -> Option<St
 ///
 /// `AboutToShow` first, because a good number of applications build their menu only when asked —
 /// reading without it gets the empty shell they published at startup.
-pub(crate) fn entries(bus: &SystemBus, service: &str, menu: &str) -> Vec<MenuEntry> {
+pub(crate) fn entries(bus: &SystemBus, service: &str, menu: &str, parent: i32) -> Vec<MenuEntry> {
     let target = |method| Call {
         service,
         path: menu,
         interface: MENU_INTERFACE,
         method,
     };
-    // Its answer says whether anything changed, which is not something this cares about: the
-    // layout is read fresh either way.
-    bus.call(target("AboutToShow"), SystemBus::int_argument(0));
+    // Asked about the level being opened, not about the root: an application that builds a
+    // submenu on demand builds the one it was asked about.
+    bus.call(target("AboutToShow"), SystemBus::int_argument(parent));
 
     let Some(reply) = bus.call_reply(
         target("GetLayout"),
-        SystemBus::layout_argument(0, DEPTH, &["label", "type", "enabled", "children-display"]),
+        SystemBus::layout_argument(
+            parent,
+            DEPTH,
+            &["label", "type", "enabled", "children-display"],
+        ),
     ) else {
         return Vec::new();
     };
@@ -250,7 +272,7 @@ mod live_probe {
                 continue;
             };
             println!("{} -> {menu}", item.label());
-            for entry in entries(&bus, &item.service, &menu) {
+            for entry in entries(&bus, &item.service, &menu, 0) {
                 println!(
                     "  [{}] {:?} enabled={} {}",
                     entry.id, entry.kind, entry.enabled, entry.label
