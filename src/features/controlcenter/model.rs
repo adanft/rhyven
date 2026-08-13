@@ -12,7 +12,7 @@ use crate::platform::backlight::Brightness;
 use crate::platform::bluetooth::{AdapterInfo, Device as BluetoothDevice};
 #[cfg(test)]
 use crate::platform::network_devices::LinkState;
-use crate::platform::network_devices::{Adapter, NetworkDevice};
+use crate::platform::network_devices::{Adapter, NetworkDevice, Profile};
 use crate::platform::system_services::{BluetoothState, PowerProfile, SystemServices};
 use crate::platform::wifi::Network;
 
@@ -46,6 +46,8 @@ pub(crate) enum ControlId {
     /// distinguishes rows by position.
     Adapter,
     BluetoothAdapter,
+    /// The saved wired profiles, offered as a list like any other set of alternatives.
+    WiredProfiles,
 }
 
 /// What a control looks like, without saying what it controls.
@@ -207,6 +209,11 @@ pub(crate) enum ControlIntent {
     AnswerSecret {
         accept: bool,
     },
+    /// Apply a saved wired profile, or take down the one that is applied.
+    UseWiredProfile {
+        path: String,
+        active: bool,
+    },
 }
 
 const GLYPH_OUTPUT: &str = "\u{f028}";
@@ -215,6 +222,31 @@ const GLYPH_BRIGHTNESS: &str = "\u{f185}";
 const GLYPH_WIRELESS: &str = "\u{f1eb}";
 const GLYPH_BLUETOOTH: &str = "\u{f293}";
 const GLYPH_PROFILE: &str = "\u{f0e4}";
+
+/// The saved wired profiles, as one list row.
+///
+/// Absent when there is one profile or none: a list of alternatives with no alternative in it is
+/// a row that only restates what the adapter above it already said.
+pub(crate) fn wired_profiles_control(profiles: &[Profile]) -> Option<Control> {
+    if profiles.len() < 2 {
+        return None;
+    }
+    Some(Control {
+        id: ControlId::WiredProfiles,
+        glyph: Adapter::Wired.glyph(),
+        label: "Wired profile".to_owned(),
+        kind: ControlKind::Devices {
+            options: profiles
+                .iter()
+                .map(|profile| DeviceOption {
+                    description: profile.name.clone(),
+                    name: profile.path.clone(),
+                    is_default: profile.active,
+                })
+                .collect(),
+        },
+    })
+}
 
 /// One network adapter, reported.
 ///
@@ -566,6 +598,15 @@ impl Control {
                 // see would be worse than one that means "use this".
                 Some(ControlIntent::UseBluetoothDevice {
                     path: device.name.clone(),
+                })
+            }
+            (ControlId::WiredProfiles, ControlKind::Devices { options }) => {
+                let profile = options.get(option?)?;
+                // Pressing the applied one takes it down, which is the only way to get a machine
+                // off a profile without picking another.
+                Some(ControlIntent::UseWiredProfile {
+                    path: profile.name.clone(),
+                    active: profile.is_default,
                 })
             }
             (ControlId::WifiNetworks, ControlKind::Devices { options }) => {
@@ -1318,5 +1359,68 @@ mod tests {
         assert!(row.press_intent(None).is_none());
         assert!(row.press_intent(Some(0)).is_none());
         assert!(row.slide_intent(50).is_none());
+    }
+
+    fn profile(name: &str, active: bool) -> Profile {
+        Profile {
+            name: name.into(),
+            path: format!("/settings/{name}"),
+            active,
+        }
+    }
+
+    #[test]
+    fn one_profile_is_not_a_choice_and_gets_no_row() {
+        // A list of alternatives with no alternative in it only restates what the adapter row
+        // above it already said.
+        assert!(wired_profiles_control(&[]).is_none());
+        assert!(wired_profiles_control(&[profile("Home", true)]).is_none());
+    }
+
+    #[test]
+    fn several_profiles_become_one_selectable_list() {
+        let row = wired_profiles_control(&[profile("Home", true), profile("Office", false)])
+            .expect("two profiles are a choice");
+
+        let ControlKind::Devices { options } = &row.kind else {
+            panic!("profiles must draw as a device list");
+        };
+        assert_eq!(options.len(), 2);
+        assert!(options[0].is_default);
+        assert!(!options[1].is_default);
+    }
+
+    #[test]
+    fn pressing_the_applied_profile_takes_it_down() {
+        // The only way to get a machine off a profile without picking another one.
+        let row = wired_profiles_control(&[profile("Home", true), profile("Office", false)])
+            .expect("two profiles are a choice");
+
+        assert_eq!(
+            row.press_intent(Some(0)),
+            Some(ControlIntent::UseWiredProfile {
+                path: "/settings/Home".into(),
+                active: true,
+            })
+        );
+        assert_eq!(
+            row.press_intent(Some(1)),
+            Some(ControlIntent::UseWiredProfile {
+                path: "/settings/Office".into(),
+                active: false,
+            })
+        );
+    }
+
+    #[test]
+    fn a_profile_is_addressed_by_its_object_and_never_by_its_name() {
+        // Two profiles can share a name; the object path is what NetworkManager acts on.
+        let row = wired_profiles_control(&[profile("Home", true), profile("Home", false)])
+            .expect("two profiles are a choice");
+
+        let Some(ControlIntent::UseWiredProfile { path, .. }) = row.press_intent(Some(1)) else {
+            panic!("pressing a profile must address one");
+        };
+        assert!(path.starts_with('/'));
     }
 }

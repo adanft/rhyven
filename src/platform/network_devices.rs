@@ -9,7 +9,7 @@
 //! reimplementing that correlation, and getting a different answer than the daemon the rest of
 //! this panel talks to.
 
-use super::system_bus::{Property, SystemBus};
+use super::system_bus::{Call, Property, SystemBus};
 
 const NM: &str = "org.freedesktop.NetworkManager";
 const NM_ROOT: &str = "/org/freedesktop/NetworkManager";
@@ -222,6 +222,144 @@ fn address(bus: &SystemBus, path: &str) -> Option<String> {
     )
 }
 
+const SETTINGS: &str = "/org/freedesktop/NetworkManager/Settings";
+const SETTINGS_INTERFACE: &str = "org.freedesktop.NetworkManager.Settings";
+const CONNECTION: &str = "org.freedesktop.NetworkManager.Settings.Connection";
+const ACTIVE_CONNECTION: &str = "org.freedesktop.NetworkManager.Connection.Active";
+/// The `connection.type` a saved wired profile carries.
+const WIRED_TYPE: &str = "802-3-ethernet";
+
+/// One saved wired profile.
+///
+/// Wired only. A machine typically has one cable and several profiles for it — home, office, a
+/// static address for a lab — and which one is applied is a choice with no other way to make it.
+/// Wireless is not listed the same way because joining a network already is the choice, and the
+/// list of networks in range is where a person makes it.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct Profile {
+    /// The name the user gave it, which is what they will recognise.
+    pub name: String,
+    /// The settings object, which is what activating one is addressed to.
+    pub path: String,
+    /// Whether this is the profile currently applied.
+    pub active: bool,
+}
+
+/// Every saved wired profile, the active one first.
+pub(crate) fn profiles(bus: &SystemBus) -> Vec<Profile> {
+    let active: Vec<String> = bus
+        .path_array(Property {
+            service: NM,
+            path: NM_ROOT,
+            interface: NM,
+            name: "ActiveConnections",
+        })
+        .into_iter()
+        .filter_map(|path| {
+            bus.string(Property {
+                service: NM,
+                path: &path,
+                interface: ACTIVE_CONNECTION,
+                name: "Connection",
+            })
+        })
+        .collect();
+
+    let mut profiles: Vec<Profile> = bus
+        .path_array(Property {
+            service: NM,
+            path: SETTINGS,
+            interface: SETTINGS_INTERFACE,
+            name: "Connections",
+        })
+        .into_iter()
+        .filter_map(|path| {
+            let settings = |keys: &[&str]| {
+                bus.call_dictionary_string(
+                    Call {
+                        service: NM,
+                        path: &path,
+                        interface: CONNECTION,
+                        method: "GetSettings",
+                    },
+                    keys,
+                )
+            };
+            if settings(&["connection", "type"])? != WIRED_TYPE {
+                return None;
+            }
+            Some(Profile {
+                name: settings(&["connection", "id"])?,
+                active: active.contains(&path),
+                path,
+            })
+        })
+        .collect();
+    // The applied one first, then alphabetically. Which profile is on is the thing being looked
+    // for, and everything under it is an alternative rather than a continuation.
+    profiles.sort_by(|left, right| {
+        right
+            .active
+            .cmp(&left.active)
+            .then(left.name.cmp(&right.name))
+    });
+    profiles
+}
+
+/// Applies a saved profile, or takes down whichever is applied.
+///
+/// Reports only that the request was accepted. Bringing a link up takes seconds and can fail on a
+/// cable that is not in, so the answer the user cares about arrives through the same re-read that
+/// redraws the panel.
+pub(crate) fn set_profile_active(bus: &SystemBus, path: &str, active: bool) -> bool {
+    if active {
+        // A null device and a null specific object let NetworkManager choose, which for a wired
+        // profile means the one interface it is bound to.
+        return bus.call(
+            Call {
+                service: NM,
+                path: NM_ROOT,
+                interface: NM,
+                method: "ActivateConnection",
+            },
+            SystemBus::three_path_argument(path, "/", "/"),
+        );
+    }
+    let Some(connection) = active_connection_for(bus, path) else {
+        return false;
+    };
+    bus.call(
+        Call {
+            service: NM,
+            path: NM_ROOT,
+            interface: NM,
+            method: "DeactivateConnection",
+        },
+        SystemBus::path_argument(&connection),
+    )
+}
+
+/// The live object for a saved profile, which is what deactivating is addressed to.
+fn active_connection_for(bus: &SystemBus, path: &str) -> Option<String> {
+    bus.path_array(Property {
+        service: NM,
+        path: NM_ROOT,
+        interface: NM,
+        name: "ActiveConnections",
+    })
+    .into_iter()
+    .find(|active| {
+        bus.string(Property {
+            service: NM,
+            path: active,
+            interface: ACTIVE_CONNECTION,
+            name: "Connection",
+        })
+        .as_deref()
+            == Some(path)
+    })
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -315,6 +453,24 @@ mod live_probe {
     /// What it proves is that the device walk, the state read and the nested address lookup match
     /// what the daemon publishes — the last of which is three levels deep and cannot be checked
     /// any other way.
+    /// Lists the saved wired profiles this machine actually has.
+    ///
+    /// Asserts nothing — a machine may have none. What it proves is that the two-level dictionary
+    /// walk through a method reply agrees with what NetworkManager stores, which is the one read
+    /// on this client that is not a property.
+    #[test]
+    fn reading_the_live_profiles_does_not_crash() {
+        let Some(bus) = SystemBus::connect() else {
+            return;
+        };
+        for profile in profiles(&bus) {
+            println!(
+                "{} active={} {}",
+                profile.name, profile.active, profile.path
+            );
+        }
+    }
+
     #[test]
     fn reading_the_live_adapters_does_not_crash() {
         let Some(bus) = SystemBus::connect() else {

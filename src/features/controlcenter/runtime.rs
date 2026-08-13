@@ -2,7 +2,7 @@
 
 use super::model::{
     AudioInputs, Control, ControlIntent, adapter_control, bluetooth_adapter_control, controls,
-    pairing_control, secret_control,
+    pairing_control, secret_control, wired_profiles_control,
 };
 use super::scene::{self, ControlTarget, Layout};
 use crate::bluetooth::pairing::{
@@ -13,7 +13,7 @@ use crate::platform::backlight::{self, Brightness};
 use crate::platform::bluetooth::{self, AdapterInfo, Device as BluetoothDevice};
 use crate::platform::bluetooth_agent::{AgentEvent, BluetoothAgent, PendingCall};
 use crate::platform::glib_context::{GlibContext, GlibPoll};
-use crate::platform::network_devices::{self, NetworkDevice};
+use crate::platform::network_devices::{self, NetworkDevice, Profile};
 use crate::platform::preferences;
 use crate::platform::secret_agent::{PendingSecret, SecretAgent, SecretEvent};
 use crate::platform::system_bus::SystemBus;
@@ -62,6 +62,8 @@ pub(crate) struct ControlCenterFeature {
     adapters: Vec<NetworkDevice>,
     /// The Bluetooth adapter itself, absent on a machine with none.
     bluetooth_adapter: Option<AdapterInfo>,
+    /// The saved wired profiles. Only offered when there is more than one to choose between.
+    wired_profiles: Vec<Profile>,
     brightness: Option<Brightness>,
     services: SystemServices,
     rows: Vec<Control>,
@@ -117,6 +119,10 @@ impl Default for ControlCenterFeature {
                 .map(network_devices::devices)
                 .unwrap_or_default(),
             bluetooth_adapter: bus.as_ref().and_then(bluetooth::adapter),
+            wired_profiles: bus
+                .as_ref()
+                .map(network_devices::profiles)
+                .unwrap_or_default(),
             brightness: backlight::read(),
             services: bus.as_ref().map(system_services::read).unwrap_or_default(),
             bus,
@@ -178,6 +184,7 @@ impl ControlCenterFeature {
         // Underneath everything that can be changed. A user scanning the panel is looking for a
         // control; the readings are what they come back for when the control did not help.
         rows.extend(self.adapters.iter().map(adapter_control));
+        rows.extend(wired_profiles_control(&self.wired_profiles));
         if let Some(adapter) = self.bluetooth_adapter.as_ref() {
             let connected = self
                 .bluetooth_devices
@@ -205,6 +212,7 @@ impl ControlCenterFeature {
             self.networks = wifi::networks(bus);
             self.adapters = network_devices::devices(bus);
             self.bluetooth_adapter = bluetooth::adapter(bus);
+            self.wired_profiles = network_devices::profiles(bus);
         }
         self.bluetooth_devices = bluetooth::devices();
         self.rebuild();
@@ -268,6 +276,12 @@ impl ControlCenterFeature {
             }
             ControlIntent::AnswerPairing { accept } => return self.answer_pairing(accept),
             ControlIntent::AnswerSecret { accept } => return self.answer_secret(accept),
+            ControlIntent::UseWiredProfile { path, active } => {
+                let Some(bus) = self.bus.as_ref() else {
+                    return OverlayEffect::None;
+                };
+                network_devices::set_profile_active(bus, &path, !active);
+            }
         }
         self.refresh()
     }
@@ -687,6 +701,7 @@ mod tests {
             bluetooth_devices: Vec::new(),
             adapters: Vec::new(),
             bluetooth_adapter: None,
+            wired_profiles: Vec::new(),
             rows: Vec::new(),
             hovered: None,
             dragging: None,

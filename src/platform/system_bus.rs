@@ -554,10 +554,78 @@ impl SystemBus {
         true
     }
 
+    /// One string out of a method's reply, dug out by walking a path of dictionary keys.
+    ///
+    /// NetworkManager keeps a saved profile's name inside a settings map of settings maps, which
+    /// is a method's reply rather than a property — so unlike everything else on this client it
+    /// cannot be read as one. The keys are named rather than indexed because the shape is the
+    /// daemon's, and an index into it would break silently the day it grows a field.
+    pub(crate) fn call_dictionary_string(&self, target: Call<'_>, keys: &[&str]) -> Option<String> {
+        let (Ok(service), Ok(path), Ok(interface), Ok(method)) = (
+            CString::new(target.service),
+            CString::new(target.path),
+            CString::new(target.interface),
+            CString::new(target.method),
+        ) else {
+            return None;
+        };
+        let mut error: *mut GError = ptr::null_mut();
+        // SAFETY: a null parameter is how GDBus spells a no-argument call; the reply is owned.
+        let reply = unsafe {
+            g_dbus_connection_call_sync(
+                self.connection,
+                service.as_ptr(),
+                path.as_ptr(),
+                interface.as_ptr(),
+                method.as_ptr(),
+                ptr::null_mut(),
+                ptr::null(),
+                CALL_FLAGS_NONE,
+                CALL_TIMEOUT_MS,
+                ptr::null_mut(),
+                &mut error,
+            )
+        };
+        if !error.is_null() {
+            // SAFETY: GLib set this error and transferred ownership of it.
+            unsafe { g_error_free(error) };
+            return None;
+        }
+        // The reply is a tuple; its one member is the map to walk.
+        let mut value = Variant::own(reply)?.child(0)?;
+        for key in keys {
+            value = value.lookup(key)?;
+        }
+        value.as_string()
+    }
+
     /// The raw connection, for the one caller that exports an object on it rather than calling
     /// through it. Everything else goes through the typed reads and writes above.
     pub(crate) fn connection(&self) -> *mut c_void {
         self.connection
+    }
+
+    /// Builds a tuple of three object paths, which is what activating a connection takes: the
+    /// profile, the device to apply it to, and the access point or equivalent to apply it on.
+    /// The last two are `/` when NetworkManager is to choose, which for a wired profile it can.
+    pub(crate) fn three_path_argument(first: &str, second: &str, third: &str) -> *mut c_void {
+        let (Ok(first), Ok(second), Ok(third), Ok(format)) = (
+            CString::new(first),
+            CString::new(second),
+            CString::new(third),
+            CString::new("(ooo)"),
+        ) else {
+            return ptr::null_mut();
+        };
+        // SAFETY: the format names exactly the three paths that follow it.
+        unsafe {
+            g_variant_new(
+                format.as_ptr(),
+                first.as_ptr(),
+                second.as_ptr(),
+                third.as_ptr(),
+            )
+        }
     }
 
     /// Builds an object-path argument tuple.
