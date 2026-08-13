@@ -24,6 +24,9 @@ const LABEL_INSET: f32 = 10.0;
 /// The marker on an entry that has its own menu under it.
 const SUBMENU_MARKER: &str = "\u{f054}";
 const MARKER_WIDTH: f32 = 20.0;
+/// How far the menu sits from the icon that opened it, and from the edges of the display.
+const ANCHOR_GAP: f32 = 6.0;
+const SCREEN_MARGIN: f32 = 8.0;
 
 #[derive(Debug, Clone, Copy)]
 struct Colors {
@@ -53,16 +56,45 @@ pub(crate) struct Layout {
 }
 
 impl Layout {
-    pub(crate) fn centered(width: i32, height: i32, entries: &[MenuEntry]) -> Self {
+    /// Places the menu under the icon that opened it, or in the middle when there is none.
+    ///
+    /// The anchor is a hint, not a position: a tray icon near the right edge would put a menu
+    /// half off the display, so the panel slides back on rather than being drawn where it was
+    /// asked for. Nothing about the surface changes — it already covers the output — so this is
+    /// only ever arithmetic.
+    pub(crate) fn placed(
+        width: i32,
+        height: i32,
+        entries: &[MenuEntry],
+        anchor: Option<(i32, i32)>,
+    ) -> Self {
         let content: f32 = entries.iter().map(row_height).sum();
         let panel_height = HEADER_HEIGHT + content + PANEL_PADDING * 2.0;
+        let Some((anchor_x, anchor_y)) = anchor else {
+            return Self {
+                panel: Rect::new(
+                    ((width as f32 - PANEL_WIDTH) * 0.5).max(0.0),
+                    ((height as f32 - panel_height) * 0.5).max(0.0),
+                    PANEL_WIDTH,
+                    panel_height,
+                ),
+            };
+        };
+        // Centred under the icon, then pushed back inside the display. The margin is what keeps
+        // it from sitting flush against an edge, which reads as clipped rather than as placed.
+        let left = (anchor_x as f32 - PANEL_WIDTH * 0.5)
+            .min(width as f32 - PANEL_WIDTH - SCREEN_MARGIN)
+            .max(SCREEN_MARGIN);
+        // Below the bar, and above it instead when there is no room underneath — a bar along the
+        // bottom of a display is a configuration this shell supports.
+        let below = anchor_y as f32 + ANCHOR_GAP;
+        let top = if below + panel_height + SCREEN_MARGIN <= height as f32 {
+            below
+        } else {
+            (anchor_y as f32 - ANCHOR_GAP - panel_height).max(SCREEN_MARGIN)
+        };
         Self {
-            panel: Rect::new(
-                ((width as f32 - PANEL_WIDTH) * 0.5).max(0.0),
-                ((height as f32 - panel_height) * 0.5).max(0.0),
-                PANEL_WIDTH,
-                panel_height,
-            ),
+            panel: Rect::new(left.max(0.0), top.max(0.0), PANEL_WIDTH, panel_height),
         }
     }
 
@@ -104,12 +136,13 @@ fn row_height(entry: &MenuEntry) -> f32 {
 pub(crate) fn compose(
     title: &str,
     entries: &[MenuEntry],
+    anchor: Option<(i32, i32)>,
     hovered: Option<usize>,
     theme: &Theme,
     width: i32,
     height: i32,
 ) -> OverlayScene {
-    let layout = Layout::centered(width, height, entries);
+    let layout = Layout::placed(width, height, entries, anchor);
     let colors = Colors::resolve(&theme.palette);
     let mut scene = OverlayScene::default();
 
@@ -251,7 +284,7 @@ mod tests {
     #[test]
     fn entries_stack_without_overlapping() {
         let entries = menu();
-        let layout = Layout::centered(1920, 1080, &entries);
+        let layout = Layout::placed(1920, 1080, &entries, None);
 
         for index in 1..entries.len() {
             let above = layout.row(&entries, index - 1);
@@ -266,7 +299,7 @@ mod tests {
     fn a_separator_is_thinner_than_an_entry() {
         // One the height of an entry would read as a blank entry somebody could try to press.
         let entries = menu();
-        let layout = Layout::centered(1920, 1080, &entries);
+        let layout = Layout::placed(1920, 1080, &entries, None);
 
         assert!(layout.row(&entries, 1).height < layout.row(&entries, 0).height);
     }
@@ -274,7 +307,7 @@ mod tests {
     #[test]
     fn a_separator_cannot_be_pressed() {
         let entries = menu();
-        let layout = Layout::centered(1920, 1080, &entries);
+        let layout = Layout::placed(1920, 1080, &entries, None);
         let rule = layout.row(&entries, 1);
 
         assert_eq!(
@@ -288,7 +321,7 @@ mod tests {
         // The application has said it will refuse it. Sending the press anyway would be asking
         // for a refusal, and leaving the entry out would hide that the thing exists.
         let entries = menu();
-        let layout = Layout::centered(1920, 1080, &entries);
+        let layout = Layout::placed(1920, 1080, &entries, None);
         let row = layout.row(&entries, 3);
 
         assert!(row.height > 0.0);
@@ -301,7 +334,7 @@ mod tests {
     #[test]
     fn an_ordinary_entry_resolves_to_itself() {
         let entries = menu();
-        let layout = Layout::centered(1920, 1080, &entries);
+        let layout = Layout::placed(1920, 1080, &entries, None);
         let row = layout.row(&entries, 0);
 
         assert_eq!(
@@ -313,14 +346,14 @@ mod tests {
     #[test]
     fn a_press_outside_the_panel_resolves_to_nothing() {
         let entries = menu();
-        let layout = Layout::centered(1920, 1080, &entries);
+        let layout = Layout::placed(1920, 1080, &entries, None);
 
         assert_eq!(layout.entry_at(&entries, 0.0, 0.0), None);
     }
 
     #[test]
     fn an_item_with_no_menu_says_so_rather_than_drawing_an_empty_box() {
-        let scene = compose("Steam", &[], None, &Theme::DEFAULT, 1920, 1080);
+        let scene = compose("Steam", &[], None, None, &Theme::DEFAULT, 1920, 1080);
 
         assert!(
             scene
@@ -334,7 +367,7 @@ mod tests {
     fn the_menu_is_titled_with_the_application_it_belongs_to() {
         // A list of "Settings" and "Quit" says nothing about whose they are.
         let entries = menu();
-        let scene = compose("Steam", &entries, None, &Theme::DEFAULT, 1920, 1080);
+        let scene = compose("Steam", &entries, None, None, &Theme::DEFAULT, 1920, 1080);
 
         assert!(scene.text.iter().any(|text| text.content == "Steam"));
     }
@@ -343,7 +376,7 @@ mod tests {
     fn a_disabled_entry_is_drawn_in_muted_ink() {
         let entries = menu();
         let colors = Colors::resolve(&Theme::DEFAULT.palette);
-        let scene = compose("Steam", &entries, None, &Theme::DEFAULT, 1920, 1080);
+        let scene = compose("Steam", &entries, None, None, &Theme::DEFAULT, 1920, 1080);
 
         let disabled = scene
             .text
@@ -356,8 +389,77 @@ mod tests {
     #[test]
     fn an_entry_with_its_own_menu_says_so() {
         let entries = menu();
-        let scene = compose("Steam", &entries, None, &Theme::DEFAULT, 1920, 1080);
+        let scene = compose("Steam", &entries, None, None, &Theme::DEFAULT, 1920, 1080);
 
         assert!(scene.text.iter().any(|text| text.content == SUBMENU_MARKER));
+    }
+
+    #[test]
+    fn a_menu_opens_under_the_icon_that_opened_it() {
+        let entries = menu();
+
+        let layout = Layout::placed(1920, 1080, &entries, Some((600, 40)));
+
+        // Centred on the icon horizontally, and clear of the bar vertically.
+        let centre = layout.panel.x + layout.panel.width * 0.5;
+        assert!((centre - 600.0).abs() < 1.0, "centred at {centre}");
+        assert!(layout.panel.y > 40.0);
+    }
+
+    #[test]
+    fn a_menu_near_an_edge_slides_back_onto_the_display() {
+        // A tray icon sits at the right end of the bar, which is exactly where a menu drawn
+        // where it was asked for would fall off.
+        let entries = menu();
+
+        let layout = Layout::placed(1920, 1080, &entries, Some((1910, 40)));
+
+        assert!(layout.panel.x + layout.panel.width <= 1920.0);
+        assert!(layout.panel.x >= 0.0);
+    }
+
+    #[test]
+    fn a_menu_anchored_at_the_left_edge_stays_on_too() {
+        let entries = menu();
+
+        let layout = Layout::placed(1920, 1080, &entries, Some((2, 40)));
+
+        assert!(layout.panel.x >= 0.0);
+    }
+
+    #[test]
+    fn a_bar_along_the_bottom_opens_its_menu_upward() {
+        // Below the anchor there is no room. Drawing there would put the menu off the display,
+        // and a bar at the bottom is a configuration this shell supports.
+        let entries = menu();
+
+        let layout = Layout::placed(1920, 1080, &entries, Some((600, 1070)));
+
+        assert!(layout.panel.y + layout.panel.height <= 1080.0);
+        assert!(layout.panel.y < 1070.0);
+    }
+
+    #[test]
+    fn a_menu_with_no_anchor_still_centres() {
+        // Typed rather than pressed: there is no icon to sit under.
+        let entries = menu();
+
+        let layout = Layout::placed(1920, 1080, &entries, None);
+
+        let centre = layout.panel.x + layout.panel.width * 0.5;
+        assert!((centre - 960.0).abs() < 1.0, "centred at {centre}");
+    }
+
+    #[test]
+    fn an_anchored_menu_still_resolves_its_own_entries() {
+        // The rows are placed from the panel, so moving the panel must move them with it.
+        let entries = menu();
+        let layout = Layout::placed(1920, 1080, &entries, Some((600, 40)));
+        let row = layout.row(&entries, 0);
+
+        assert_eq!(
+            layout.entry_at(&entries, row.x + 4.0, row.y + row.height * 0.5),
+            Some(0)
+        );
     }
 }

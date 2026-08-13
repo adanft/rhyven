@@ -441,11 +441,28 @@ impl BarLayout {
         workspaces: &[Workspace],
         modules: BarModules<'_>,
     ) -> Option<ModuleId> {
+        self.module_geometry_at(x, y, workspaces, modules)
+            .map(|(id, _)| id)
+    }
+
+    /// The module under a point together with where it is drawn.
+    ///
+    /// The bounds are what lets something opened by a module appear under that module rather than
+    /// in the middle of the screen. Resolved here rather than by the caller re-deriving the row,
+    /// so the thing that opens and the thing that was pressed can never disagree about which
+    /// module they mean.
+    pub(crate) fn module_geometry_at(
+        self,
+        x: f32,
+        y: f32,
+        workspaces: &[Workspace],
+        modules: BarModules<'_>,
+    ) -> Option<(ModuleId, Rect)> {
         self.left_row(workspaces, modules.left)
             .iter()
             .chain(self.right_row(modules.right).iter())
             .find(|placed| placed.bounds.contains(x, y))
-            .map(|placed| placed.module.id)
+            .map(|placed| (placed.module.id, placed.bounds))
     }
 }
 

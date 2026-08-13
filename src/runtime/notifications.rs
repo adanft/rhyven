@@ -1665,10 +1665,11 @@ impl NotificationRuntime {
     /// module has one behaviour, and giving them all a second one to ignore would be adding a
     /// parameter that is meaningful in exactly one arm.
     fn press_bar_secondary(&mut self, surface: *mut wl_surface, x: f32, y: f32) {
-        let Some(ModuleId::Tray(handle)) = self.bar_module_at(surface, x, y) else {
+        let Some((ModuleId::Tray(handle), bounds)) = self.bar_module_geometry_at(surface, x, y)
+        else {
             return;
         };
-        self.open_tray_menu(handle);
+        self.open_tray_menu(handle, bounds);
     }
 
     /// Adjusts whatever the module under the pointer controls, by one step per notch.
@@ -1718,7 +1719,7 @@ impl NotificationRuntime {
     ///
     /// Spawned as its own process, the way every other overlay in this shell is: the bar lives in
     /// the resident process and a menu needs a surface, a pointer grab and a life of its own.
-    fn open_tray_menu(&mut self, handle: usize) {
+    fn open_tray_menu(&mut self, handle: usize, icon: Rect) {
         let Some(item) = self
             .tray
             .iter()
@@ -1728,11 +1729,16 @@ impl NotificationRuntime {
         };
         // The bus name and the object path are passed as separate arguments to a process, never
         // interpolated into a shell: both are chosen by whichever application published the item.
+        // Where the icon sits, so the menu opens under the thing that was pressed rather than in
+        // the middle of the screen. The overlay is its own process, so the only way across is its
+        // arguments — and it is only a hint: a menu that would fall off an edge moves back on.
         let argv = vec![
             "wayface".to_owned(),
             "traymenu".to_owned(),
             item.service.clone(),
             item.path.clone(),
+            format!("{}", (icon.x + icon.width * 0.5).round() as i32),
+            format!("{}", (icon.y + icon.height).round() as i32),
         ];
         if let Ok(command) = process::command_for(&argv, false, None) {
             let _ = process::spawn(command);
@@ -1741,6 +1747,19 @@ impl NotificationRuntime {
 
     /// Which module sits under a point on one bar, if any.
     fn bar_module_at(&mut self, surface: *mut wl_surface, x: f32, y: f32) -> Option<ModuleId> {
+        self.bar_module_geometry_at(surface, x, y).map(|(id, _)| id)
+    }
+
+    /// The module under a point together with where it is drawn on screen.
+    ///
+    /// The bounds are what lets a menu opened by a module appear under that module rather than in
+    /// the middle of the display.
+    fn bar_module_geometry_at(
+        &mut self,
+        surface: *mut wl_surface,
+        x: f32,
+        y: f32,
+    ) -> Option<(ModuleId, Rect)> {
         let bar = self
             .bars
             .find_surface(surface)
@@ -1754,10 +1773,7 @@ impl NotificationRuntime {
             left: &left,
             right: &right,
         };
-        match layout.hit(x, y, &workspaces, modules) {
-            Some(BarIntent::ActivateModule(id)) => Some(id),
-            _ => None,
-        }
+        layout.module_geometry_at(x, y, &workspaces, modules)
     }
 
     fn press_bar(&mut self, surface: *mut wl_surface, x: f32, y: f32) {

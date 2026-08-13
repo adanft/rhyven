@@ -1,6 +1,6 @@
 use std::path::PathBuf;
 
-pub(crate) const USAGE: &str = "Usage: wayface [command]\n\nWithout a command, run the resident notification service.\n\nCommands:\n  notifications         Open the resident notification center\n  launcher              Show the application launcher\n  screenshot            Show local screenshot options\n  wallpaper             Show local wallpaper selection\n  powermenu             Show session and power actions\n  controlcenter         Show quick controls\n  themeselector         Show the theme chooser\n  theme [NAME]          List themes, or select one\n  traymenu SVC PATH     Show a tray item's own menu\n\nLegacy utility flags:\n  --resolve-icon=NAME   Print the resolved icon path\n  --decode-icon=PATH    Validate and decode an icon\n  --list-apps           List discovered applications";
+pub(crate) const USAGE: &str = "Usage: wayface [command]\n\nWithout a command, run the resident notification service.\n\nCommands:\n  notifications         Open the resident notification center\n  launcher              Show the application launcher\n  screenshot            Show local screenshot options\n  wallpaper             Show local wallpaper selection\n  powermenu             Show session and power actions\n  controlcenter         Show quick controls\n  themeselector         Show the theme chooser\n  theme [NAME]          List themes, or select one\n  traymenu SVC PATH [X Y]  Show a tray item's own menu\n\nLegacy utility flags:\n  --resolve-icon=NAME   Print the resolved icon path\n  --decode-icon=PATH    Validate and decode an icon\n  --list-apps           List discovered applications";
 
 #[derive(Debug, PartialEq, Eq)]
 pub(crate) enum Command {
@@ -14,6 +14,9 @@ pub(crate) enum Command {
     TrayMenu {
         service: String,
         path: String,
+        /// Where the icon that opened it sits, so the menu appears under it. Absent when the
+        /// command was typed rather than pressed, and the menu centres itself instead.
+        anchor: Option<(i32, i32)>,
     },
     /// Print the available themes and which one is selected.
     ControlCenter,
@@ -82,6 +85,14 @@ pub(crate) fn parse(arguments: impl IntoIterator<Item = String>) -> Result<Comma
         [command, service, path] if command == "traymenu" => Ok(Command::TrayMenu {
             service: service.to_string(),
             path: path.to_string(),
+            anchor: None,
+        }),
+        // The bar adds where the icon is. A coordinate that will not parse is dropped rather
+        // than refused: the menu is still worth opening, just in the middle.
+        [command, service, path, x, y] if command == "traymenu" => Ok(Command::TrayMenu {
+            service: service.to_string(),
+            path: path.to_string(),
+            anchor: x.parse().ok().zip(y.parse().ok()),
         }),
         [command] if command == "controlcenter" => Ok(Command::ControlCenter),
         [command] if command == "themeselector" => Ok(Command::ThemeSelector),

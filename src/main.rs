@@ -67,8 +67,16 @@ fn main() {
                 std::process::exit(1);
             }
         }
-        cli::Command::TrayMenu { service, path } => {
-            let target = features::traymenu::MenuTarget { service, path };
+        cli::Command::TrayMenu {
+            service,
+            path,
+            anchor,
+        } => {
+            let target = features::traymenu::MenuTarget {
+                service,
+                path,
+                anchor,
+            };
             let started = run_overlay(platform::control::Command::TrayMenu, move |control| {
                 features::traymenu::run(target, control)
             });

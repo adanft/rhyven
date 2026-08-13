@@ -18,6 +18,9 @@ use crate::theme::{Theme, ThemeId};
 pub(crate) struct MenuTarget {
     pub service: String,
     pub path: String,
+    /// Where the icon that opened it sits, in logical output coordinates. Absent when the command
+    /// was typed rather than pressed.
+    pub anchor: Option<(i32, i32)>,
 }
 
 pub(crate) struct TrayMenuFeature {
@@ -28,6 +31,7 @@ pub(crate) struct TrayMenuFeature {
     menu: Option<String>,
     service: String,
     title: String,
+    anchor: Option<(i32, i32)>,
     entries: Vec<MenuEntry>,
     hovered: Option<usize>,
     /// Resolved once, when the overlay starts. An overlay is opened, looked at, and closed; a
@@ -51,6 +55,7 @@ impl TrayMenuFeature {
             // The application's own name is on the item, not on the menu — and read before the
             // menu is, so a title survives an item that publishes no entries.
             title: title(bus.as_ref(), &target),
+            anchor: target.anchor,
             service: target.service,
             theme: preferences::theme().map_or(Theme::DEFAULT, ThemeId::theme),
             bus,
@@ -63,7 +68,7 @@ impl TrayMenuFeature {
     }
 
     fn layout(&self) -> Layout {
-        Layout::centered(self.width, self.height, &self.entries)
+        Layout::placed(self.width, self.height, &self.entries, self.anchor)
     }
 
     /// Sends a press back and closes.
@@ -114,7 +119,7 @@ impl OverlayFeature for TrayMenuFeature {
     }
 
     fn panel_bounds(&self, width: i32, height: i32) -> Rect {
-        Layout::centered(width, height, &self.entries).panel
+        Layout::placed(width, height, &self.entries, self.anchor).panel
     }
 
     fn hovered_cursor(&self) -> Option<PointerCursor> {
@@ -149,6 +154,7 @@ impl OverlayFeature for TrayMenuFeature {
         scene::compose(
             &self.title,
             &self.entries,
+            self.anchor,
             self.hovered,
             &self.theme,
             width,
@@ -176,6 +182,7 @@ mod tests {
             menu: None,
             service: ":1.42".into(),
             title: "Steam".into(),
+            anchor: None,
             entries,
             hovered: None,
             theme: Theme::DEFAULT,
@@ -293,6 +300,7 @@ mod live_probe {
             let feature = TrayMenuFeature::new(MenuTarget {
                 service: item.service.clone(),
                 path: item.path.clone(),
+                anchor: None,
             });
             println!(
                 "{}: {} entries, menu={:?}",
