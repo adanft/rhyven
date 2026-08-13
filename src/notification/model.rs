@@ -1,4 +1,5 @@
 use super::markup::BodyLink;
+use crate::platform::icon::IconPixels;
 use std::num::NonZeroU32;
 use std::time::Duration;
 
@@ -85,6 +86,12 @@ pub(crate) struct NotificationRequest {
     pub(crate) sound_name: Option<String>,
     /// The sender asked for silence.
     pub(crate) suppress_sound: bool,
+    /// A picture the sender attached, already bounded and in the renderer's byte order.
+    ///
+    /// Distinct from the icon: an icon names an application, and this names whatever the
+    /// notification is about — usually a person. It is why a message from one contact should not
+    /// look like a message from another.
+    pub(crate) image: Option<IconPixels>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -111,6 +118,7 @@ pub(crate) struct NotificationRecord {
     /// tell "paused" apart from "persistent" so a resume restores the remaining time rather than
     /// the full timeout.
     pub(crate) paused_remaining: Option<Duration>,
+    pub(crate) image: Option<IconPixels>,
 }
 
 /// Snapshot retained for the notification center independently of active delivery.
@@ -130,4 +138,8 @@ pub(crate) struct HistoryRecord {
     pub(crate) unread: bool,
     /// Wall-clock seconds since the epoch. Survives a restart, unlike monotonic elapsed time.
     pub(crate) received_unix: u64,
+    /// Not persisted, for the same reason the links are not: the durable format has no room for
+    /// bitmaps, and writing one per record would turn a text file into a picture archive. A
+    /// restored record shows its application's icon, which is what it showed before this existed.
+    pub(crate) image: Option<IconPixels>,
 }

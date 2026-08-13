@@ -153,6 +153,7 @@ mod tests {
 
     fn record(id: u32, urgency: Urgency, deadline: Option<Duration>) -> NotificationRecord {
         NotificationRecord {
+            image: None,
             lifecycle: token(id, 1),
             app_name: String::new(),
             app_icon: String::new(),

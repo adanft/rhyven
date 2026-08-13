@@ -307,6 +307,9 @@ fn decode_record(line: &str) -> Result<HistoryRecord, String> {
         });
     }
     Ok(HistoryRecord {
+        // The durable format has no room for a bitmap, so a restored record shows its
+        // application's icon — which is what every record showed before images existed.
+        image: None,
         id,
         app_name,
         app_icon,
@@ -439,6 +442,7 @@ mod tests {
 
     fn record(id: u32, summary: &str, body: &str) -> HistoryRecord {
         HistoryRecord {
+            image: None,
             id: NotificationId::new(id).expect("nonzero identifier"),
             app_name: "notify-send".to_owned(),
             app_icon: "dialog-information".to_owned(),

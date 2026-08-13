@@ -3,6 +3,7 @@
 use super::markup;
 use super::model::{NotificationAction, NotificationId, NotificationRequest, Timeout, Urgency};
 use crate::platform::glib_context::{GlibContext, GlibPoll};
+use crate::platform::icon::IconPixels;
 use std::cell::{Cell, RefCell};
 use std::collections::VecDeque;
 use std::ffi::{CStr, CString, c_char, c_int, c_uint, c_void};
@@ -543,7 +544,8 @@ fn parse_notify(parameters: *mut c_void) -> Result<NotificationRequest, ()> {
     let timeout = valid.then(|| unsafe { g_variant_get_int32(timeout_value) });
     // SAFETY: `hints` is a live a{sv} dictionary for the rest of this scope.
     // SAFETY: `hints` is a live a{sv} dictionary for the rest of this scope.
-    let (urgency, resident, transient, sound_name, suppress_sound, desktop_entry) = if valid {
+    let (urgency, resident, transient, sound_name, suppress_sound, desktop_entry, image) = if valid
+    {
         unsafe {
             (
                 parse_urgency(hints),
@@ -552,10 +554,19 @@ fn parse_notify(parameters: *mut c_void) -> Result<NotificationRequest, ()> {
                 parse_sound_name(hints),
                 parse_flag(hints, c"suppress-sound"),
                 parse_text_hint(hints, c"desktop-entry").unwrap_or_default(),
+                parse_image(hints),
             )
         }
     } else {
-        (Urgency::Normal, false, false, None, false, String::new())
+        (
+            Urgency::Normal,
+            false,
+            false,
+            None,
+            false,
+            String::new(),
+            None,
+        )
     };
     let parsed_actions = if valid {
         parse_actions(actions)
@@ -585,6 +596,7 @@ fn parse_notify(parameters: *mut c_void) -> Result<NotificationRequest, ()> {
         transient,
         sound_name,
         suppress_sound,
+        image,
     })
 }
 
@@ -635,6 +647,170 @@ unsafe fn hint<T>(
     // SAFETY: g_variant_lookup_value returned an owned reference.
     unsafe { g_variant_unref(value) };
     parsed
+}
+
+/// The largest attached image accepted before anything is copied.
+///
+/// A sender chooses its own size, and one that sends a photograph would have this process
+/// allocating megabytes per notification. Refused rather than scaled: past this the picture is
+/// not an avatar, and whatever it is does not belong in a 24-pixel slot.
+const MAX_IMAGE_EDGE: i32 = 1024;
+/// What an accepted image is kept at. Twice the slot it is drawn in, so it still looks right on a
+/// high-density display, and small enough that a full history of them stays a few megabytes.
+const IMAGE_EDGE: u32 = 64;
+/// The only sample depth the specification defines.
+const IMAGE_BITS_PER_SAMPLE: i32 = 8;
+
+/// Reads the image a sender attached, already bounded and in the renderer's byte order.
+///
+/// Senders that show a person — a chat client, a mail client — attach that person's avatar here
+/// rather than naming an icon, because there is no icon name for a human being. Drawing the
+/// application's own icon instead is what made every message from every contact look the same.
+///
+/// # Safety
+/// `hints` must be a live `a{sv}` dictionary.
+unsafe fn parse_image(hints: *mut c_void) -> Option<IconPixels> {
+    // `image-data` is the current spelling; `icon_data` is what older senders still use, and the
+    // structure behind both is identical.
+    for key in [c"image-data", c"icon_data"] {
+        // SAFETY: the caller guarantees a live dictionary, and the reader runs only after the
+        // value matched the structure the specification defines.
+        if let Some(image) = unsafe { hint(hints, key, c"(iiibiiay)", read_image) }.flatten() {
+            return Some(image);
+        }
+    }
+    None
+}
+
+/// Decodes one `(iiibiiay)`: width, height, rowstride, alpha, bits per sample, channels, data.
+///
+/// # Safety
+/// `value` must be a live variant of exactly that type.
+unsafe fn read_image(value: *mut c_void) -> Option<IconPixels> {
+    // SAFETY: the type was checked before this ran, so all seven members exist.
+    let (width, height, rowstride, has_alpha, bits, channels, data) = unsafe {
+        let field = |index| g_variant_get_child_value(value, index);
+        let numbers = |index| {
+            let child = field(index);
+            let number = g_variant_get_int32(child);
+            g_variant_unref(child);
+            number
+        };
+        let alpha = {
+            let child = field(3);
+            let alpha = g_variant_get_boolean(child) != 0;
+            g_variant_unref(child);
+            alpha
+        };
+        (
+            numbers(0),
+            numbers(1),
+            numbers(2),
+            alpha,
+            numbers(4),
+            numbers(5),
+            field(6),
+        )
+    };
+    let bytes = unsafe { image_bytes(data) };
+    // SAFETY: the array was owned by this scope.
+    unsafe { g_variant_unref(data) };
+    let straight = to_rgba(
+        ImageShape {
+            width,
+            height,
+            rowstride,
+            has_alpha,
+            bits,
+            channels,
+        },
+        &bytes?,
+    )?;
+    crate::platform::icon::fit_rgba(
+        u32::try_from(width).ok()?,
+        u32::try_from(height).ok()?,
+        straight,
+        IMAGE_EDGE,
+    )
+}
+
+/// Copies a `ay` array out of GLib, refusing one too large to be an avatar before allocating.
+///
+/// # Safety
+/// `array` must be a live byte array.
+unsafe fn image_bytes(array: *mut c_void) -> Option<Vec<u8>> {
+    // SAFETY: the caller guarantees a live array of bytes.
+    let count = unsafe { g_variant_n_children(array) };
+    // Four channels at the largest edge this accepts. Anything past it is refused before a byte
+    // is copied, which is the point of checking here rather than after.
+    if count > (MAX_IMAGE_EDGE as usize) * (MAX_IMAGE_EDGE as usize) * 4 {
+        return None;
+    }
+    let mut bytes = Vec::with_capacity(count);
+    for index in 0..count {
+        // SAFETY: every index below the child count exists and is a byte.
+        unsafe {
+            let child = g_variant_get_child_value(array, index);
+            bytes.push(g_variant_get_byte(child));
+            g_variant_unref(child);
+        }
+    }
+    Some(bytes)
+}
+
+/// How a sender described the bytes it attached.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct ImageShape {
+    width: i32,
+    height: i32,
+    /// Bytes per row, which is not always `width * channels`: senders pad rows to an alignment.
+    rowstride: i32,
+    has_alpha: bool,
+    bits: i32,
+    channels: i32,
+}
+
+/// Repacks a sender's rows into tightly packed RGBA.
+///
+/// Every field is checked against every other rather than trusted: the width, the row stride and
+/// the byte count are three independent numbers from the same untrusted message, and a sender that
+/// gets them wrong — or means to — would otherwise have this reading past its own array.
+fn to_rgba(shape: ImageShape, bytes: &[u8]) -> Option<Vec<u8>> {
+    let expected_channels = if shape.has_alpha { 4 } else { 3 };
+    if shape.bits != IMAGE_BITS_PER_SAMPLE
+        || shape.channels != expected_channels
+        || shape.width <= 0
+        || shape.height <= 0
+        || shape.width > MAX_IMAGE_EDGE
+        || shape.height > MAX_IMAGE_EDGE
+    {
+        return None;
+    }
+    let width = usize::try_from(shape.width).ok()?;
+    let height = usize::try_from(shape.height).ok()?;
+    let channels = usize::try_from(shape.channels).ok()?;
+    let rowstride = usize::try_from(shape.rowstride).ok()?;
+    // The last row only has to hold its own pixels; padding after it is not required to be there.
+    let needed = rowstride.checked_mul(height.checked_sub(1)?)? + width.checked_mul(channels)?;
+    if rowstride < width.checked_mul(channels)? || bytes.len() < needed {
+        return None;
+    }
+    let mut rgba = Vec::with_capacity(width.checked_mul(height)?.checked_mul(4)?);
+    for row in 0..height {
+        let start = row.checked_mul(rowstride)?;
+        for column in 0..width {
+            let pixel = start + column.checked_mul(channels)?;
+            rgba.extend_from_slice(&bytes[pixel..pixel + 3]);
+            // A sender without alpha means opaque, not transparent — the difference between an
+            // avatar and an empty slot.
+            rgba.push(if shape.has_alpha {
+                bytes[pixel + 3]
+            } else {
+                0xff
+            });
+        }
+    }
+    Some(rgba)
 }
 
 /// # Safety
@@ -733,8 +909,8 @@ fn bounded_string(parameters: *mut c_void, index: usize) -> Result<String, ()> {
 #[cfg(test)]
 mod tests {
     use super::{
-        CallbackState, Cell, MAX_ACTION_PAIRS, MAX_MAILBOX, MAX_NOTIFY_STRING_BYTES, parse_notify,
-        timeout_from_wire,
+        CallbackState, Cell, IMAGE_EDGE, ImageShape, MAX_ACTION_PAIRS, MAX_IMAGE_EDGE, MAX_MAILBOX,
+        MAX_NOTIFY_STRING_BYTES, parse_notify, timeout_from_wire, to_rgba,
     };
     use crate::notification::model::{NotificationAction, NotificationRequest, Timeout, Urgency};
     use std::ffi::{CStr, CString, c_char, c_void};
@@ -1045,5 +1221,188 @@ mod tests {
         assert_eq!(urgency(c"{'urgency': <byte 9>}"), Urgency::Normal);
         assert_eq!(urgency(c"{'urgency': <uint32 2>}"), Urgency::Normal);
         assert_eq!(urgency(c"{'category': <'im.received'>}"), Urgency::Normal);
+    }
+
+    fn shape(width: i32, height: i32, rowstride: i32, has_alpha: bool) -> ImageShape {
+        ImageShape {
+            width,
+            height,
+            rowstride,
+            has_alpha,
+            bits: 8,
+            channels: if has_alpha { 4 } else { 3 },
+        }
+    }
+
+    #[test]
+    fn an_attached_avatar_reaches_the_reducer_through_the_real_wire_format() {
+        // The struct is decoded field by field out of a GVariant this test does not build by
+        // hand — GLib parses the same text form a sender's message becomes.
+        let pixels = "[byte 10, 20, 30, 40]";
+        let request = with_hints(&format!(
+            "{{'image-data': <(1, 1, 4, true, 8, 4, @ay {pixels})>}}"
+        ));
+
+        let image = request
+            .image
+            .expect("an attached image reaches the reducer");
+        assert_eq!((image.width, image.height), (1, 1));
+        assert_eq!(image.pixels, vec![10, 20, 30, 40]);
+    }
+
+    #[test]
+    fn the_older_spelling_of_the_hint_is_still_read() {
+        // Senders that predate the rename are still in use, and the structure behind both names
+        // is identical.
+        let request = with_hints("{'icon_data': <(1, 1, 3, false, 8, 3, @ay [byte 1, 2, 3])>}");
+
+        assert!(request.image.is_some());
+    }
+
+    #[test]
+    fn a_notification_with_no_picture_carries_none() {
+        assert!(with_hints("@a{sv} {}").image.is_none());
+    }
+
+    #[test]
+    fn a_malformed_picture_costs_only_the_picture() {
+        // The notification is what the user came for. Refusing the whole thing because its
+        // avatar was wrong would lose the message to a decoration.
+        let request = with_hints(
+            "{'image-data': <(4, 4, 16, true, 8, 4, @ay [byte 1, 2])>, 'urgency': <byte 2>}",
+        );
+
+        assert!(request.image.is_none());
+        assert_eq!(request.urgency, Urgency::Critical);
+        assert_eq!(request.summary, "summary");
+    }
+
+    #[test]
+    fn a_hint_of_the_wrong_shape_entirely_is_ignored() {
+        // A sender that sends a string where the structure belongs must not take the
+        // notification down with it.
+        let request = with_hints("{'image-data': <'not a picture'>}");
+
+        assert!(request.image.is_none());
+        assert_eq!(request.summary, "summary");
+    }
+
+    #[test]
+    fn a_row_that_is_padded_is_unpacked_by_its_stride_and_not_by_its_width() {
+        // Senders pad rows to an alignment. Reading by width would walk the padding into the
+        // next row and shear the picture.
+        let padded = shape(2, 2, 8, false);
+        let bytes = vec![
+            1, 2, 3, 4, 5, 6, 0, 0, // first row: two pixels then two bytes of padding
+            7, 8, 9, 10, 11, 12, 0, 0,
+        ];
+
+        let rgba = to_rgba(padded, &bytes).expect("a padded image unpacks");
+
+        assert_eq!(
+            rgba,
+            vec![1, 2, 3, 255, 4, 5, 6, 255, 7, 8, 9, 255, 10, 11, 12, 255]
+        );
+    }
+
+    #[test]
+    fn a_sender_without_alpha_means_opaque_rather_than_transparent() {
+        // The difference between an avatar and an empty slot.
+        let rgba = to_rgba(shape(1, 1, 3, false), &[9, 9, 9]).expect("an opaque pixel unpacks");
+
+        assert_eq!(rgba, vec![9, 9, 9, 255]);
+    }
+
+    #[test]
+    fn a_sender_with_alpha_keeps_it() {
+        let rgba = to_rgba(shape(1, 1, 4, true), &[9, 9, 9, 40]).expect("a pixel unpacks");
+
+        assert_eq!(rgba, vec![9, 9, 9, 40]);
+    }
+
+    #[test]
+    fn an_image_shorter_than_it_claims_is_refused_rather_than_read_past() {
+        // The width, the stride and the byte count are three independent numbers from the same
+        // untrusted message, and this is the one that would be a read out of bounds.
+        assert!(to_rgba(shape(4, 4, 16, false), &[0; 8]).is_none());
+        assert!(to_rgba(shape(1, 1, 3, false), &[]).is_none());
+    }
+
+    #[test]
+    fn the_last_row_does_not_have_to_carry_its_padding() {
+        // Padding after the final row is not required to be sent, and demanding it would refuse
+        // images that are perfectly well formed.
+        let exact = vec![1, 2, 3, 4, 5, 6, 0, 0, 7, 8, 9, 10, 11, 12];
+
+        assert!(to_rgba(shape(2, 2, 8, false), &exact).is_some());
+    }
+
+    #[test]
+    fn a_stride_narrower_than_a_row_is_refused() {
+        // It cannot be true, and honouring it would read each row from inside the one before.
+        assert!(to_rgba(shape(4, 2, 4, false), &[0; 64]).is_none());
+    }
+
+    #[test]
+    fn a_depth_or_channel_count_the_specification_does_not_define_is_refused() {
+        // Guessing at the layout would reinterpret somebody's picture as noise.
+        let mut sixteen_bit = shape(1, 1, 6, false);
+        sixteen_bit.bits = 16;
+        assert!(to_rgba(sixteen_bit, &[0; 8]).is_none());
+
+        let mut greyscale = shape(1, 1, 1, false);
+        greyscale.channels = 1;
+        assert!(to_rgba(greyscale, &[0; 4]).is_none());
+
+        // Alpha claimed with three channels, or denied with four: the two fields disagree.
+        let mut mismatched = shape(1, 1, 4, true);
+        mismatched.channels = 3;
+        assert!(to_rgba(mismatched, &[0; 8]).is_none());
+    }
+
+    #[test]
+    fn a_picture_too_large_to_be_an_avatar_is_refused_before_it_is_copied() {
+        // A sender chooses its own size. One that sends a photograph would otherwise have this
+        // process allocating megabytes per notification.
+        let enormous = shape(MAX_IMAGE_EDGE + 1, 1, (MAX_IMAGE_EDGE + 1) * 3, false);
+
+        assert!(to_rgba(enormous, &[0; 16]).is_none());
+    }
+
+    #[test]
+    fn an_empty_image_is_refused() {
+        assert!(to_rgba(shape(0, 4, 0, false), &[0; 16]).is_none());
+        assert!(to_rgba(shape(4, 0, 12, false), &[0; 16]).is_none());
+        assert!(to_rgba(shape(-1, 4, 12, false), &[0; 16]).is_none());
+    }
+
+    #[test]
+    fn what_is_retained_is_bounded_whatever_arrived() {
+        // The cap is on what is kept, not on what is accepted: an avatar sent at 512 pixels is
+        // still an avatar, and it is drawn in a slot a fraction of that.
+        let large = crate::platform::icon::fit_rgba(512, 512, vec![0; 512 * 512 * 4], IMAGE_EDGE)
+            .expect("a square image fits");
+
+        assert_eq!(large.width, IMAGE_EDGE as i32);
+        assert_eq!(large.height, IMAGE_EDGE as i32);
+    }
+
+    #[test]
+    fn a_picture_that_already_fits_is_kept_exactly_as_it_arrived() {
+        // Rescaling one that needs no rescaling would soften it for nothing.
+        let small = crate::platform::icon::fit_rgba(32, 24, vec![7; 32 * 24 * 4], IMAGE_EDGE)
+            .expect("a small image fits");
+
+        assert_eq!((small.width, small.height), (32, 24));
+        assert!(small.pixels.iter().all(|byte| *byte == 7));
+    }
+
+    #[test]
+    fn a_wide_picture_keeps_its_proportions() {
+        // Squaring it would show the sender something they never drew.
+        let wide = crate::platform::icon::fit_rgba(256, 128, vec![0; 256 * 128 * 4], IMAGE_EDGE)
+            .expect("a wide image fits");
+
+        assert_eq!((wide.width, wide.height), (IMAGE_EDGE as i32, 32));
     }
 }

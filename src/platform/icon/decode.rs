@@ -1494,6 +1494,37 @@ fn unpremultiply_component(component: u8, alpha: u8) -> u8 {
     ((u16::from(component) * 255 + u16::from(alpha) / 2) / u16::from(alpha)).min(255) as u8
 }
 
+/// Fits straight RGBA pixels inside a square of `max_edge`, keeping their proportions.
+///
+/// Returns them unchanged when they already fit. Exists because an image that arrives from
+/// somewhere other than an icon file — a notification's attached avatar — still has to be bounded
+/// before it is retained, and the sender chose its size, not this shell.
+pub fn fit_rgba(width: u32, height: u32, rgba: Vec<u8>, max_edge: u32) -> Option<IconPixels> {
+    if width == 0 || height == 0 || max_edge == 0 {
+        return None;
+    }
+    if rgba.len() != rgba_byte_len(width, height).ok()? {
+        return None;
+    }
+    let (width, height, rgba) = if width <= max_edge && height <= max_edge {
+        (width, height, rgba)
+    } else {
+        // The longer edge lands on the budget and the shorter one follows, so a wide avatar is
+        // not squared into something its sender never drew.
+        let scale = f64::from(max_edge) / f64::from(width.max(height));
+        let target_width = ((f64::from(width) * scale).round() as u32).clamp(1, max_edge);
+        let target_height = ((f64::from(height) * scale).round() as u32).clamp(1, max_edge);
+        let scaled =
+            downscale_straight_rgba(&rgba, width, height, target_width, target_height).ok()?;
+        (target_width, target_height, scaled)
+    };
+    Some(IconPixels {
+        width: i32::try_from(width).ok()?,
+        height: i32::try_from(height).ok()?,
+        pixels: rgba,
+    })
+}
+
 fn downscale_straight_rgba(
     source: &[u8],
     source_width: u32,

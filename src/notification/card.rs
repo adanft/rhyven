@@ -9,6 +9,7 @@ use super::model::{NotificationAction, NotificationId, Urgency};
 use crate::theme::Palette;
 
 /// Every color below names a role; the shades themselves live in [`crate::theme`].
+use crate::platform::icon::IconPixels;
 use crate::shared::ui::{
     Border, Color, CornerRadii, FontStack, FontWeight, Rect, RoundedRect, Text, TextAlignment,
     TextConstraint, TextOverflow, TextStyle,
@@ -194,6 +195,11 @@ pub(crate) struct CardRecord<'a> {
     /// Identifies the sending application's icon. Either half may be empty.
     pub icon_name: &'a str,
     pub desktop_entry: &'a str,
+    /// A picture the sender attached, which outranks the application's icon when there is one.
+    ///
+    /// Borrowed rather than owned: a card is built for every visible record on every frame, and
+    /// copying an avatar per frame would be copying it sixty times a second.
+    pub image: Option<&'a IconPixels>,
     pub summary: &'a str,
     pub body: &'a str,
     pub actions: &'a [NotificationAction],
@@ -897,6 +903,7 @@ mod tests {
             expanded: false,
             id: NotificationId::new(1).expect("nonzero identifier"),
             icon_name: "example",
+            image: None,
             desktop_entry: "org.example.App",
             summary: "summary",
             body: "body",

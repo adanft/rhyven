@@ -172,6 +172,7 @@ mod tests {
                 expanded: false,
                 id: entry.id,
                 icon_name: "example",
+                image: None,
                 desktop_entry: "org.example.App",
                 summary: entry.summary.as_str(),
                 body: entry.body.as_str(),

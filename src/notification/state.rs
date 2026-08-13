@@ -48,6 +48,7 @@ impl HistoryState {
             body: record.body.clone(),
             actions: record.actions.clone(),
             body_links: record.body_links.clone(),
+            image: record.image.clone(),
             urgency: record.urgency,
             unread: true,
             received_unix: record.received_unix,
@@ -441,6 +442,7 @@ impl NotificationState {
             urgency: request.urgency,
             body_links: request.body_links,
             resident: request.resident,
+            image: request.image,
             received_at: now,
             received_unix,
             timeout,
@@ -524,6 +526,7 @@ mod tests {
 
     fn request(urgency: Urgency, timeout: Timeout) -> NotificationRequest {
         NotificationRequest {
+            image: None,
             replaces_id: None,
             app_name: "test app".into(),
             app_icon: "example".into(),
@@ -890,6 +893,7 @@ mod tests {
             TEST_WALL_CLOCK,
         ));
         let restored = HistoryRecord {
+            image: None,
             id: NotificationId::new(4242).expect("nonzero identifier"),
             app_name: "previous".into(),
             app_icon: String::new(),
@@ -920,6 +924,7 @@ mod tests {
         let mut state = NotificationState::default();
         let records: Vec<_> = (1..=HISTORY_CAPACITY as u32 + 25)
             .map(|id| HistoryRecord {
+                image: None,
                 id: NotificationId::new(id).expect("nonzero identifier"),
                 app_name: "app".into(),
                 app_icon: String::new(),

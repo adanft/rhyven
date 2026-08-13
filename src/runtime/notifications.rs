@@ -3088,6 +3088,7 @@ fn toast_records<'a>(
             app_name_width: width_at(widths, index),
             body_lines: lines_at(lines, index),
             icon_name: record.app_icon.as_str(),
+            image: record.image.as_ref(),
             desktop_entry: record.desktop_entry.as_str(),
             summary: record.summary.as_str(),
             body: record.body.as_str(),
@@ -3121,6 +3122,7 @@ fn card_records<'a>(
             app_name_width: width_at(widths, index),
             body_lines: lines_at(lines, index),
             icon_name: entry.app_icon.as_str(),
+            image: entry.image.as_ref(),
             desktop_entry: entry.desktop_entry.as_str(),
             summary: entry.summary.as_str(),
             body: entry.body.as_str(),
@@ -3269,9 +3271,14 @@ fn render_icons<'a>(
     slots
         .iter()
         .zip(keys)
-        .map(|((bounds, _), key)| RenderIcon {
-            bitmap: key.as_ref(),
-            pixels: key.as_ref().and_then(|key| cache.pixels(key)),
+        .map(|((bounds, record), key)| RenderIcon {
+            // An attached picture outranks the application's icon, and needs no cache: it
+            // arrived decoded and is already held by the record it belongs to.
+            bitmap: record.image.is_none().then_some(key.as_ref()).flatten(),
+            pixels: match record.image {
+                Some(image) => Some(image),
+                None => key.as_ref().and_then(|key| cache.pixels(key)),
+            },
             bounds: scaled_rect(*bounds, factor),
             fallback: IconGlyph {
                 content: ICON_FALLBACK,
@@ -3824,6 +3831,7 @@ unsafe extern "C" fn frame_done(data: *mut c_void, callback: *mut wl_callback, _
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::platform::icon::IconPixels;
 
     /// The center's records as a frame would build them, without a renderer to measure with.
     fn center_records(runtime: &NotificationRuntime) -> Vec<CardRecord<'_>> {
@@ -3866,6 +3874,7 @@ mod tests {
         });
         let outcome = runtime.state.receive(
             NotificationRequest {
+                image: None,
                 replaces_id: None,
                 app_name: "test app".into(),
                 app_icon: "example".into(),
@@ -4176,6 +4185,7 @@ mod tests {
             .state
             .receive(
                 NotificationRequest {
+                    image: None,
                     replaces_id: None,
                     app_name: "test app".into(),
                     app_icon: "example".into(),
@@ -4266,6 +4276,91 @@ mod tests {
         assert_eq!(runtime.state.records().len(), 1);
         assert_eq!(runtime.state.history().len(), 1);
         assert_eq!(runtime.state.history()[0].id, kept);
+    }
+
+    #[test]
+    fn an_attached_picture_is_drawn_instead_of_the_applications_icon() {
+        // A message from one contact and a message from another used to look the same, because
+        // both drew the sending application's icon. The picture is why they no longer do.
+        let avatar = IconPixels {
+            width: 1,
+            height: 1,
+            pixels: vec![1, 2, 3, 4],
+        };
+        let record = CardRecord {
+            image: Some(&avatar),
+            ..sample_card_record()
+        };
+        let slots = [(Rect::new(0.0, 0.0, 24.0, 24.0), record)];
+        let key = IconBitmapKey {
+            desktop_entry: "org.example.App".into(),
+            icon_name: "example".into(),
+            width: 24,
+            height: 24,
+        };
+
+        let keys = [Some(key)];
+        let cache = IconCache::new();
+        let icons = render_icons(
+            &slots,
+            &keys,
+            &cache,
+            1.0,
+            CardColors::resolve(&Theme::DEFAULT.palette),
+        );
+
+        assert_eq!(icons.len(), 1);
+        assert_eq!(
+            icons[0].pixels.map(|pixels| pixels.pixels.as_slice()),
+            Some(&[1u8, 2, 3, 4][..])
+        );
+        // And no bitmap is requested for it: the picture arrived decoded, so asking the cache
+        // for an icon nobody is going to draw would be a decode for nothing.
+        assert!(icons[0].bitmap.is_none());
+    }
+
+    #[test]
+    fn a_notification_with_no_picture_still_draws_its_applications_icon() {
+        let slots = [(Rect::new(0.0, 0.0, 24.0, 24.0), sample_card_record())];
+        let key = IconBitmapKey {
+            desktop_entry: "org.example.App".into(),
+            icon_name: "example".into(),
+            width: 24,
+            height: 24,
+        };
+
+        let keys = [Some(key.clone())];
+        let cache = IconCache::new();
+        let icons = render_icons(
+            &slots,
+            &keys,
+            &cache,
+            1.0,
+            CardColors::resolve(&Theme::DEFAULT.palette),
+        );
+
+        assert_eq!(icons[0].bitmap, Some(&key));
+    }
+
+    /// A record with nothing attached, for the two tests above.
+    fn sample_card_record() -> CardRecord<'static> {
+        CardRecord {
+            id: NotificationId::new(1).expect("nonzero identifier"),
+            app_name: "Example App",
+            age: "2m",
+            app_name_width: 64.0,
+            icon_name: "example",
+            image: None,
+            desktop_entry: "org.example.App",
+            summary: "summary",
+            body: "body",
+            actions: &[],
+            links: &[],
+            urgency: Urgency::Normal,
+            actionable: true,
+            body_lines: 1,
+            expanded: false,
+        }
     }
 
     #[test]
@@ -4453,6 +4548,7 @@ mod tests {
             .state
             .receive(
                 NotificationRequest {
+                    image: None,
                     replaces_id: None,
                     app_name: "test app".into(),
                     app_icon: "example".into(),
