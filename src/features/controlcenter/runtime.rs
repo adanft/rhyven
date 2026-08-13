@@ -1,10 +1,14 @@
 //! The control centre as an overlay feature: reads on open, writes on press.
 
-use super::model::{AudioInputs, Control, ControlIntent, controls};
+use super::model::{AudioInputs, Control, ControlIntent, controls, pairing_control};
 use super::scene::{self, ControlTarget, Layout};
+use crate::bluetooth::pairing::{
+    PairingAnswer, PairingEnd, PairingPrompt, PairingState, parse_passkey,
+};
 use crate::platform::audio::{self, AudioState, Device, Stream};
 use crate::platform::backlight::{self, Brightness};
 use crate::platform::bluetooth::{self, Device as BluetoothDevice};
+use crate::platform::bluetooth_agent::{AgentEvent, BluetoothAgent, PendingCall};
 use crate::platform::glib_context::{GlibContext, GlibPoll};
 use crate::platform::preferences;
 use crate::platform::system_bus::SystemBus;
@@ -18,6 +22,9 @@ use crate::runtime::overlay::{
 use crate::shared::ui::Rect;
 use crate::theme::{Theme, ThemeId};
 use std::time::Duration;
+
+/// The longest legacy Bluetooth PIN. A passkey is six digits and fits well inside it.
+const MAX_TYPED: usize = 16;
 
 pub(crate) struct ControlCenterFeature {
     /// The main context the bus dispatches through, and which this overlay's poll cycle drives.
@@ -51,6 +58,21 @@ pub(crate) struct ControlCenterFeature {
     hovered: Option<ControlTarget>,
     /// True while a press is held on a slider, so dragging across the track keeps setting it.
     dragging: Option<usize>,
+    /// The pairing agent this shell exports, absent when there is no bus to export it on.
+    ///
+    /// Registered when the panel opens and unregistered when it closes, which is exactly as long
+    /// as there is somewhere to draw the question. An agent that outlived its window would be
+    /// answering BlueZ on behalf of a user who is not being shown anything.
+    agent: Option<BluetoothAgent>,
+    /// The question currently being asked, with no D-Bus in it.
+    pairing: PairingState,
+    /// The reply channel BlueZ is still waiting on for that question.
+    ///
+    /// Held apart from the request so the pure state stays pure: one is what the panel draws, the
+    /// other is a pointer that must be answered exactly once.
+    pending_call: Option<PendingCall>,
+    /// What the user has typed into a prompt that wants a code.
+    typed: String,
     theme: Theme,
     width: i32,
     height: i32,
@@ -77,6 +99,10 @@ impl Default for ControlCenterFeature {
             bus,
             context,
             plan: None,
+            agent: None,
+            pairing: PairingState::default(),
+            pending_call: None,
+            typed: String::new(),
             rows: Vec::new(),
             hovered: None,
             dragging: None,
@@ -84,6 +110,9 @@ impl Default for ControlCenterFeature {
             width: 0,
             height: 0,
         };
+        // Registered after the first read, so a question that arrives immediately finds a panel
+        // whose rows already exist to be drawn beside.
+        feature.agent = feature.bus.as_ref().and_then(BluetoothAgent::register);
         feature.rebuild();
         feature
     }
@@ -95,7 +124,17 @@ impl ControlCenterFeature {
     }
 
     fn rebuild(&mut self) {
-        self.rows = controls(
+        self.rows = self.rows_for_state();
+        // An open question goes at the top, above everything the panel is reporting. It is the
+        // only row with a deadline on it — the device is waiting — and it is what the user opened
+        // this panel to answer.
+        if let Some(request) = self.pairing.pending() {
+            self.rows.insert(0, pairing_control(request, &self.typed));
+        }
+    }
+
+    fn rows_for_state(&self) -> Vec<Control> {
+        controls(
             AudioInputs {
                 state: self.audio,
                 outputs: self.outputs.clone(),
@@ -106,7 +145,7 @@ impl ControlCenterFeature {
             &self.services,
             self.networks.clone(),
             self.bluetooth_devices.clone(),
-        );
+        )
     }
 
     /// Re-reads whatever a write may have changed.
@@ -184,6 +223,7 @@ impl ControlCenterFeature {
                 };
                 system_services::set_power_profile(bus, profile);
             }
+            ControlIntent::AnswerPairing { accept } => return self.answer_pairing(accept),
         }
         self.refresh()
     }
@@ -215,6 +255,128 @@ impl ControlCenterFeature {
 }
 
 impl ControlCenterFeature {
+    /// Routes a key to the open pairing question.
+    ///
+    /// Escape answers it rather than dismissing the panel: a question left open is a device
+    /// waiting on a reply that will never come, and refusing is the answer a user who pressed
+    /// escape meant. Enter accepts, which for a typed code means sending what is in the field.
+    fn type_into_prompt(&mut self, input: &KeyInput) -> OverlayEffect {
+        let typing = self
+            .pairing
+            .pending()
+            .is_some_and(|request| request.prompt.needs_input());
+        match input {
+            KeyInput::Action(KeyAction::Dismiss) => self.answer_pairing(false),
+            KeyInput::Action(KeyAction::Activate) => self.answer_pairing(true),
+            KeyInput::Action(KeyAction::Backspace { .. }) if typing => {
+                if self.typed.pop().is_none() {
+                    return OverlayEffect::None;
+                }
+                self.rebuild();
+                OverlayEffect::Redraw
+            }
+            KeyInput::Text(text) | KeyInput::ComposedText(text) if typing => {
+                // Capped at what the longest legacy PIN can be. Past that the characters are not
+                // going to reach the radio, and a field that kept accepting them would be showing
+                // the user a code that is not the one being sent.
+                let room = MAX_TYPED.saturating_sub(self.typed.chars().count());
+                if room == 0 {
+                    return OverlayEffect::None;
+                }
+                let before = self.typed.len();
+                self.typed.extend(text.chars().take(room));
+                if self.typed.len() == before {
+                    return OverlayEffect::None;
+                }
+                self.rebuild();
+                OverlayEffect::Redraw
+            }
+            _ => OverlayEffect::None,
+        }
+    }
+
+    /// Sends the user's decision to BlueZ and closes the question.
+    ///
+    /// The answer is shaped by the question, not by the button: accepting `RequestPasskey` means
+    /// sending the digits typed, and accepting `Confirm` means sending nothing at all. A typed
+    /// value that is not a passkey BlueZ would take is refused here rather than sent — the panel
+    /// keeps the question open so the user can correct it, which is what a rejected pairing does
+    /// not allow.
+    fn answer_pairing(&mut self, accept: bool) -> OverlayEffect {
+        let Some(request) = self.pairing.pending() else {
+            return OverlayEffect::None;
+        };
+        let answer = match (accept, &request.prompt) {
+            (false, _) => PairingAnswer::Reject,
+            (true, PairingPrompt::RequestPasskey) => match parse_passkey(&self.typed) {
+                Some(passkey) => PairingAnswer::Passkey(passkey),
+                None => return OverlayEffect::None,
+            },
+            (true, PairingPrompt::RequestPin) => {
+                let pin = self.typed.trim();
+                if pin.is_empty() {
+                    return OverlayEffect::None;
+                }
+                PairingAnswer::Pin(pin.to_owned())
+            }
+            (true, _) => PairingAnswer::Accept,
+        };
+        // Checked against the open question rather than trusted: an answer of the wrong shape
+        // means it was routed to the wrong question, and sending it anyway would confirm a
+        // pairing whose code nobody saw.
+        if !self.pairing.accepts(&answer) {
+            return OverlayEffect::None;
+        }
+        if let Some(call) = self.pending_call.take() {
+            call.answer(&answer);
+        }
+        let answered = self.pairing.resolve(PairingEnd::Answered);
+        // Accepting is also a decision about next time: a device the user just agreed to should
+        // not ask the same question the next time it comes into range.
+        if let (true, Some(bus), Some((request, _))) = (accept, self.bus.as_ref(), answered) {
+            bluetooth::trust(bus, &request.device);
+        }
+        self.typed.clear();
+        // Accepting starts the rest of the pairing, so the device list is re-read: what was
+        // "pair" a moment ago is about to become "connect".
+        self.refresh()
+    }
+
+    /// Takes whatever the agent collected while this cycle was dispatching.
+    fn drain_agent(&mut self) -> OverlayEffect {
+        let Some(agent) = self.agent.as_ref() else {
+            return OverlayEffect::None;
+        };
+        let events = agent.drain();
+        if events.is_empty() {
+            return OverlayEffect::None;
+        }
+        for event in events {
+            match event {
+                AgentEvent::Ask(call) => {
+                    // Refused rather than replaced when one is already open: BlueZ reads a refusal
+                    // as "this agent is busy" and can fall back, while replacing would leave the
+                    // first device waiting on an answer nobody is going to give.
+                    if self.pairing.ask(call.request.clone()) {
+                        self.typed.clear();
+                        self.pending_call = Some(call);
+                    } else {
+                        call.abandon();
+                    }
+                }
+                AgentEvent::Cancel | AgentEvent::Released => {
+                    if let Some(call) = self.pending_call.take() {
+                        call.abandon();
+                    }
+                    self.pairing.resolve(PairingEnd::Cancelled);
+                    self.typed.clear();
+                }
+            }
+        }
+        self.rebuild();
+        OverlayEffect::Redraw
+    }
+
     /// Acquires this cycle's poll transaction, or reports nothing to watch.
     ///
     /// A context that will not acquire means something else on this thread holds it, which cannot
@@ -245,7 +407,10 @@ impl ControlCenterFeature {
         // A failed completion has already released the context by dropping the plan, and the next
         // cycle prepares a fresh one. There is nothing here to report to the user.
         let _ = context.complete_poll(plan, revents);
-        OverlayEffect::None
+        // Dispatching is what runs the agent's callback, so its mailbox is drained immediately
+        // after rather than on the next cycle: a question the user cannot see yet is a device
+        // waiting for no reason.
+        self.drain_agent()
     }
 }
 
@@ -273,6 +438,11 @@ impl OverlayFeature for ControlCenterFeature {
 
     fn handle_input(&mut self, event: SessionInputEvent) -> OverlayEffect {
         match event {
+            // A key goes to the open question first, when there is one. Closing the panel out
+            // from under a device that is waiting would leave it waiting until it gives up.
+            SessionInputEvent::Key { ref input, .. } if self.pairing.pending().is_some() => {
+                self.type_into_prompt(input)
+            }
             SessionInputEvent::Key {
                 input: KeyInput::Action(KeyAction::Dismiss),
                 ..
@@ -327,6 +497,8 @@ pub(crate) fn run(control: crate::platform::control::Server) -> Result<(), Strin
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::bluetooth::pairing::PairingRequest;
+    use crate::features::controlcenter::model::{ControlId, ControlKind};
     use crate::platform::audio::Endpoint;
     use crate::platform::system_services::{BluetoothState, PowerProfile};
 
@@ -336,6 +508,10 @@ mod tests {
             bus: None,
             context: None,
             plan: None,
+            agent: None,
+            pairing: PairingState::default(),
+            pending_call: None,
+            typed: String::new(),
             audio: AudioState {
                 sink: Endpoint {
                     volume: 40,
@@ -364,6 +540,9 @@ mod tests {
             width: 1920,
             height: 1080,
         };
+        // Registered after the first read, so a question that arrives immediately finds a panel
+        // whose rows already exist to be drawn beside.
+        feature.agent = feature.bus.as_ref().and_then(BluetoothAgent::register);
         feature.rebuild();
         feature
     }
@@ -450,6 +629,146 @@ mod tests {
         let feature = fixture();
 
         assert_eq!(feature.panel_bounds(1920, 1080), feature.layout().panel);
+    }
+
+    fn asking(feature: &mut ControlCenterFeature, prompt: PairingPrompt) {
+        assert!(feature.pairing.ask(PairingRequest {
+            device: "/org/bluez/hci0/dev_11_22_33_44_55_66".into(),
+            prompt,
+        }));
+        feature.rebuild();
+    }
+
+    #[test]
+    fn an_open_question_is_the_first_thing_the_panel_shows() {
+        // Above every reading, because it is the only row with a device waiting on it.
+        let mut feature = fixture();
+        let without = feature.rows.len();
+
+        asking(&mut feature, PairingPrompt::Confirm { passkey: 42 });
+
+        assert_eq!(feature.rows.len(), without + 1);
+        assert_eq!(feature.rows[0].id, ControlId::Pairing);
+        assert!(matches!(feature.rows[0].kind, ControlKind::Prompt { .. }));
+    }
+
+    #[test]
+    fn a_confirmation_code_is_shown_with_its_leading_zeros() {
+        // The other device shows six digits. Dropping a leading zero would have the user compare
+        // two codes that differ only in the part this shell decided not to draw.
+        let mut feature = fixture();
+
+        asking(&mut feature, PairingPrompt::Confirm { passkey: 42 });
+
+        let ControlKind::Prompt { detail, .. } = &feature.rows[0].kind else {
+            panic!("a pairing question must draw as a prompt");
+        };
+        assert_eq!(detail.as_deref(), Some("000042"));
+    }
+
+    #[test]
+    fn a_pin_is_shown_exactly_as_bluez_sent_it() {
+        // A PIN is a string: it can have leading zeros and nothing says it is decimal.
+        let mut feature = fixture();
+
+        asking(
+            &mut feature,
+            PairingPrompt::DisplayPin { pin: "0000".into() },
+        );
+
+        let ControlKind::Prompt { detail, .. } = &feature.rows[0].kind else {
+            panic!("a pairing question must draw as a prompt");
+        };
+        assert_eq!(detail.as_deref(), Some("0000"));
+    }
+
+    #[test]
+    fn a_passkey_that_bluez_would_not_take_leaves_the_question_open() {
+        // Refused rather than sent, and refused rather than rejected: the user gets to correct a
+        // typo, which a rejection would not allow.
+        let mut feature = fixture();
+        asking(&mut feature, PairingPrompt::RequestPasskey);
+        feature.typed = "12x".into();
+
+        let effect = feature.answer_pairing(true);
+
+        assert!(matches!(effect, OverlayEffect::None));
+        assert!(feature.pairing.pending().is_some());
+    }
+
+    #[test]
+    fn an_empty_field_is_not_an_answer() {
+        let mut feature = fixture();
+        asking(&mut feature, PairingPrompt::RequestPin);
+
+        assert!(matches!(feature.answer_pairing(true), OverlayEffect::None));
+        assert!(feature.pairing.pending().is_some());
+    }
+
+    #[test]
+    fn rejecting_closes_the_question_however_it_was_asked() {
+        // Every prompt takes a rejection, including the ones that need a value to accept.
+        for prompt in [
+            PairingPrompt::Confirm { passkey: 1 },
+            PairingPrompt::RequestPasskey,
+            PairingPrompt::RequestPin,
+            PairingPrompt::Authorize,
+        ] {
+            let mut feature = fixture();
+            asking(&mut feature, prompt);
+
+            feature.answer_pairing(false);
+
+            assert!(feature.pairing.pending().is_none());
+        }
+    }
+
+    #[test]
+    fn escape_answers_the_question_instead_of_closing_the_panel() {
+        // A panel dismissed over an open question leaves a device waiting until it gives up.
+        let mut feature = fixture();
+        asking(&mut feature, PairingPrompt::Authorize);
+
+        let effect = feature.handle_input(SessionInputEvent::Key {
+            input: KeyInput::Action(KeyAction::Dismiss),
+            serial: 0,
+            reset_caret: false,
+        });
+
+        assert!(!matches!(effect, OverlayEffect::Dismiss));
+        assert!(feature.pairing.pending().is_none());
+    }
+
+    #[test]
+    fn typing_only_reaches_a_question_that_asked_for_something() {
+        // A confirmation shows a code the user compares; keys are not part of answering it, and
+        // one that changed a field nobody can see would be worse than one that does nothing.
+        let mut feature = fixture();
+        asking(&mut feature, PairingPrompt::Confirm { passkey: 1 });
+
+        feature.handle_input(SessionInputEvent::Key {
+            input: KeyInput::Text("7".into()),
+            serial: 0,
+            reset_caret: false,
+        });
+
+        assert!(feature.typed.is_empty());
+    }
+
+    #[test]
+    fn a_typed_code_stops_at_the_longest_one_that_can_be_sent() {
+        let mut feature = fixture();
+        asking(&mut feature, PairingPrompt::RequestPin);
+
+        for _ in 0..MAX_TYPED + 8 {
+            feature.handle_input(SessionInputEvent::Key {
+                input: KeyInput::Text("9".into()),
+                serial: 0,
+                reset_caret: false,
+            });
+        }
+
+        assert_eq!(feature.typed.chars().count(), MAX_TYPED);
     }
 
     #[test]

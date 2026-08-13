@@ -6,6 +6,7 @@
 //! flows with their own failure modes, and a quick control that could half-fail would be worse
 //! than not offering it.
 
+use crate::bluetooth::pairing::{PairingPrompt, PairingRequest};
 use crate::platform::audio::{AudioState, Device, Direction, Stream};
 use crate::platform::backlight::Brightness;
 use crate::platform::bluetooth::Device as BluetoothDevice;
@@ -33,6 +34,8 @@ pub(crate) enum ControlId {
     /// The devices the adapter knows about, when it is on.
     BluetoothDevices,
     PowerProfile,
+    /// A pairing question, which is not a control at all — see `ControlKind::Prompt`.
+    Pairing,
 }
 
 /// What a control looks like, without saying what it controls.
@@ -58,6 +61,20 @@ pub(crate) enum ControlKind {
     /// choice draws. They stack instead.
     Devices {
         options: Vec<DeviceOption>,
+    },
+    /// A question something outside asked, waiting on an answer.
+    ///
+    /// Nothing here is being adjusted, so calling it a control is a stretch. It is a row anyway
+    /// because that is where the user is already looking — they pressed the device two rows down
+    /// a second ago — and because a code you have to compare against a phone screen is the last
+    /// thing that should be in a separate window one alt-tab away from being lost.
+    Prompt {
+        /// The code to compare, or what the user has typed so far. Which one it is depends on the
+        /// question, and neither is present for a plain yes-or-no.
+        detail: Option<String>,
+        /// What accepting is called here. Confirming a code you can already see and sending a
+        /// passkey you just typed are not the same act, and one label for both misnames one.
+        accept: &'static str,
     },
 }
 
@@ -157,6 +174,11 @@ pub(crate) enum ControlIntent {
     ToggleStreamMute {
         id: u32,
     },
+    /// The answer to the open pairing question. Carries only the decision: what an acceptance
+    /// means on the wire depends on the question, which the runtime still holds.
+    AnswerPairing {
+        accept: bool,
+    },
 }
 
 const GLYPH_OUTPUT: &str = "\u{f028}";
@@ -165,6 +187,55 @@ const GLYPH_BRIGHTNESS: &str = "\u{f185}";
 const GLYPH_WIRELESS: &str = "\u{f1eb}";
 const GLYPH_BLUETOOTH: &str = "\u{f293}";
 const GLYPH_PROFILE: &str = "\u{f0e4}";
+
+/// Turns an open pairing question into the row that asks it.
+///
+/// Pure, and separate from `controls`: the rest of the panel is a reading of the machine, while
+/// this is a conversation that happens to be in progress. Composing them is the runtime's job,
+/// which is the only place that knows both.
+pub(crate) fn pairing_control(request: &PairingRequest, typed: &str) -> Control {
+    let (label, detail, accept) = match &request.prompt {
+        PairingPrompt::Confirm { passkey } => (
+            "Does this code match the other device?".to_owned(),
+            Some(format!("{passkey:06}")),
+            "Confirm",
+        ),
+        PairingPrompt::DisplayPasskey { passkey, entered } => (
+            "Type this code on the other device".to_owned(),
+            // The digits already accepted are dimmed by being dropped: what is left is what the
+            // user still has to type, which is the only part they can act on.
+            Some(format!("{passkey:06}")[usize::from(*entered).min(6)..].to_owned()),
+            "Done",
+        ),
+        PairingPrompt::DisplayPin { pin } => (
+            "Type this PIN on the other device".to_owned(),
+            Some(pin.clone()),
+            "Done",
+        ),
+        PairingPrompt::RequestPasskey => (
+            "Type the code shown on the other device".to_owned(),
+            Some(typed.to_owned()),
+            "Send",
+        ),
+        PairingPrompt::RequestPin => (
+            "Type the other device's PIN".to_owned(),
+            Some(typed.to_owned()),
+            "Send",
+        ),
+        PairingPrompt::Authorize => ("Pair with this device?".to_owned(), None, "Pair"),
+        PairingPrompt::AuthorizeService { .. } => (
+            "Let this device use another service?".to_owned(),
+            None,
+            "Allow",
+        ),
+    };
+    Control {
+        id: ControlId::Pairing,
+        glyph: GLYPH_BLUETOOTH,
+        label,
+        kind: ControlKind::Prompt { detail, accept },
+    }
+}
 
 /// Builds the rows for the current state.
 ///
@@ -363,6 +434,13 @@ impl Control {
     /// What pressing this control's glyph or switch means.
     pub(crate) fn press_intent(&self, option: Option<usize>) -> Option<ControlIntent> {
         match (self.id, &self.kind) {
+            // Checked before everything else, and by button rather than by row: a pairing answer
+            // is the one press here that cannot be taken back.
+            (ControlId::Pairing, ControlKind::Prompt { .. }) => {
+                Some(ControlIntent::AnswerPairing {
+                    accept: option? == 0,
+                })
+            }
             (ControlId::OutputVolume, _) => Some(ControlIntent::ToggleMute {
                 direction: Direction::Output,
             }),

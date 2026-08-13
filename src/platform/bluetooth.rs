@@ -6,7 +6,7 @@
 //! Asking `bluetoothctl` to pair would route it through the agent `bluetoothctl` registers for
 //! itself, and the passkey would appear in a terminal nobody has open.
 
-use super::system_bus::{Call, SystemBus};
+use super::system_bus::{Call, Property, SystemBus};
 use std::process::{Command, Stdio};
 
 const BLUEZ: &str = "org.bluez";
@@ -100,6 +100,24 @@ pub(crate) fn connect(bus: &SystemBus, path: &str) -> bool {
 
 pub(crate) fn disconnect(bus: &SystemBus, path: &str) -> bool {
     device_call(bus, path, "Disconnect")
+}
+
+/// Marks a device as one this machine will accept without asking again.
+///
+/// Set when the user accepts a pairing, because refusing to remember that decision would ask them
+/// the same question every time the device comes back into range. Independent of whether pairing
+/// then succeeds: BlueZ keeps the flag on the device object either way, and a device that never
+/// pairs never gets to use it.
+pub(crate) fn trust(bus: &SystemBus, path: &str) -> bool {
+    bus.set_bool(
+        Property {
+            service: BLUEZ,
+            path,
+            interface: DEVICE,
+            name: "Trusted",
+        },
+        true,
+    )
 }
 
 fn device_call(bus: &SystemBus, path: &str, method: &'static str) -> bool {

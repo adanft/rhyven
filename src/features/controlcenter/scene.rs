@@ -37,6 +37,13 @@ const VALUE_WIDTH: f32 = 46.0;
 /// adjust, so the height a slider needs would only be empty space.
 const DEVICE_HEIGHT: f32 = 26.0;
 const DEVICE_GAP: f32 = 4.0;
+/// The band under a prompt's question, holding the code or the field being typed into.
+const DETAIL_HEIGHT: f32 = 30.0;
+/// A code has to be read off one screen and compared against another, so it is set larger than
+/// anything else in the panel — a six-digit number in label type is a number people get wrong.
+const DETAIL_SIZE: f32 = 20.0;
+/// Answer buttons are wider than a choice chip: they carry words rather than one option each.
+const ACTION_HEIGHT: f32 = 30.0;
 
 /// Every colour the panel draws.
 #[derive(Debug, Clone, Copy)]
@@ -121,8 +128,42 @@ impl Layout {
                 let count = options.len().max(1) as f32;
                 DEVICE_HEIGHT * count + DEVICE_GAP * (count - 1.0) + DEVICE_GAP * 2.0
             }
+            Some(ControlKind::Prompt { detail, .. }) => {
+                let detail = if detail.is_some() {
+                    DETAIL_HEIGHT + DEVICE_GAP
+                } else {
+                    0.0
+                };
+                ROW_HEIGHT * 0.7 + detail + ACTION_HEIGHT + DEVICE_GAP * 3.0
+            }
             _ => ROW_HEIGHT,
         }
+    }
+
+    /// The band holding a prompt's code, or the field it is typed into.
+    pub(crate) fn detail(self, controls: &[Control], index: usize) -> Rect {
+        let row = self.row_for(controls, index);
+        Rect::new(
+            row.x + TRACK_INSET,
+            row.y + ROW_HEIGHT * 0.7,
+            row.width - TRACK_INSET * 2.0,
+            DETAIL_HEIGHT,
+        )
+    }
+
+    /// One of a prompt's two answer buttons, laid out along the bottom of its row.
+    ///
+    /// Accepting sits on the right, where every other confirm in this shell puts it, so a user
+    /// pressing by muscle memory does not reject a pairing they meant to accept.
+    pub(crate) fn action(self, controls: &[Control], index: usize, option: usize) -> Rect {
+        let row = self.row_for(controls, index);
+        let width = (row.width - TRACK_INSET * 2.0 - OPTION_GAP) * 0.5;
+        Rect::new(
+            row.x + TRACK_INSET + (1 - option.min(1)) as f32 * (width + OPTION_GAP),
+            row.y + row.height - ACTION_HEIGHT - DEVICE_GAP * 2.0,
+            width.max(0.0),
+            ACTION_HEIGHT,
+        )
     }
 
     /// One device entry inside a list row.
@@ -242,6 +283,16 @@ impl Layout {
                 ControlKind::Devices { options } => {
                     for option in 0..options.len() {
                         if self.device(controls, index, option).contains(x, y) {
+                            return Some(ControlTarget::Option { row: index, option });
+                        }
+                    }
+                }
+                ControlKind::Prompt { .. } => {
+                    // Only the two buttons answer. The rest of the row — the question, the code —
+                    // is deliberately inert: a stray press anywhere near a pairing dialog must not
+                    // be able to confirm one.
+                    for option in 0..2 {
+                        if self.action(controls, index, option).contains(x, y) {
                             return Some(ControlTarget::Option { row: index, option });
                         }
                     }
@@ -465,6 +516,54 @@ fn draw_row(
                 ));
             }
         }
+        ControlKind::Prompt { detail, accept } => {
+            if let Some(detail) = detail {
+                let band = layout.detail(all, index);
+                scene.shapes.push(RoundedRect::new(
+                    band,
+                    CornerRadii::all(ROW_RADIUS),
+                    colors.track,
+                ));
+                scene.text.push(text(
+                    detail,
+                    band,
+                    band.y + DETAIL_HEIGHT * 0.5 + DETAIL_SIZE * 0.35,
+                    DETAIL_SIZE,
+                    colors.text,
+                    TextAlignment::Center,
+                ));
+            }
+            for (option, label) in [*accept, "Reject"].into_iter().enumerate() {
+                let button = layout.action(all, index, option);
+                let accepting = option == 0;
+                let button_hovered = hovered == Some(ControlTarget::Option { row: index, option });
+                scene.shapes.push(RoundedRect::new(
+                    button,
+                    CornerRadii::all(ACTION_HEIGHT * 0.5),
+                    // Accepting is the only filled button. A pair of equally weighted buttons on a
+                    // security question invites the press that finishes fastest.
+                    if accepting {
+                        colors.accent
+                    } else if button_hovered {
+                        colors.row_hover
+                    } else {
+                        colors.track
+                    },
+                ));
+                scene.text.push(text(
+                    label,
+                    button,
+                    button.y + ACTION_HEIGHT * 0.5 + VALUE_SIZE * 0.35,
+                    VALUE_SIZE,
+                    if accepting {
+                        colors.on_accent
+                    } else {
+                        colors.text
+                    },
+                    TextAlignment::Center,
+                ));
+            }
+        }
         ControlKind::Choice { options, selected } => {
             for (option, label) in options.iter().enumerate() {
                 let chip = layout.option(all, index, option, options.len());
@@ -522,6 +621,7 @@ fn text(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::features::controlcenter::model::ControlId;
     use crate::platform::audio::{AudioState, Endpoint};
     use crate::platform::system_services::{BluetoothState, PowerProfile, SystemServices};
 
@@ -731,5 +831,50 @@ mod tests {
         let image = &scene.images[0];
         assert_eq!(image.bounds.width, image.bounds.height);
         assert_eq!(image.corner_radius, image.bounds.width * 0.5);
+    }
+
+    #[test]
+    fn a_prompts_two_answers_are_the_only_part_of_it_that_answers() {
+        // A press on the question or the code must not confirm a pairing. Everything outside the
+        // two buttons is inert on purpose.
+        let controls = [prompt()];
+        let layout = Layout::centered(600, 600, &controls);
+        let row = layout.row_for(&controls, 0);
+        let accept = layout.action(&controls, 0, 0);
+
+        assert_eq!(
+            layout.target_at(accept.x + 4.0, accept.y + 4.0, &controls),
+            Some(ControlTarget::Option { row: 0, option: 0 })
+        );
+        // The question's own line, above the buttons.
+        assert_eq!(layout.target_at(row.x + 4.0, row.y + 4.0, &controls), None);
+    }
+
+    #[test]
+    fn accepting_sits_where_every_other_confirm_in_this_shell_sits() {
+        // On the right. A user pressing by muscle memory must not reject a pairing they meant to
+        // accept, and the two buttons must not overlap at all.
+        let controls = [prompt()];
+        let layout = Layout::centered(600, 600, &controls);
+
+        let accept = layout.action(&controls, 0, 0);
+        let reject = layout.action(&controls, 0, 1);
+
+        assert!(accept.x > reject.x);
+        assert!(reject.x + reject.width <= accept.x);
+        let row = layout.row_for(&controls, 0);
+        assert!(accept.y + accept.height <= row.y + row.height);
+    }
+
+    fn prompt() -> Control {
+        Control {
+            id: ControlId::Pairing,
+            glyph: "",
+            label: "Does this code match the other device?".into(),
+            kind: ControlKind::Prompt {
+                detail: Some("000042".into()),
+                accept: "Confirm",
+            },
+        }
     }
 }
