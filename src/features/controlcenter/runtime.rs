@@ -1,8 +1,9 @@
 //! The control centre as an overlay feature: reads on open, writes on press.
 
 use super::model::{
-    AudioInputs, Control, ControlIntent, Section, adapter_control, bluetooth_adapter_control,
-    controls, pairing_control, secret_control, sectioned, wired_profiles_control,
+    AudioInputs, BluetoothInputs, Control, ControlIntent, Section, adapter_control,
+    bluetooth_adapter_control, controls, pairing_control, secret_control, sectioned,
+    wired_profiles_control,
 };
 use super::scene::{self, ControlTarget, Layout};
 use crate::bluetooth::pairing::{
@@ -183,7 +184,13 @@ impl ControlCenterFeature {
             self.brightness,
             &self.services,
             self.networks.clone(),
-            self.bluetooth_devices.clone(),
+            BluetoothInputs {
+                devices: self.bluetooth_devices.clone(),
+                discovering: self
+                    .bluetooth_adapter
+                    .as_ref()
+                    .is_some_and(|adapter| adapter.discovering),
+            },
         );
         // Underneath everything that can be changed. A user scanning the panel is looking for a
         // control; the readings are what they come back for when the control did not help.
@@ -281,6 +288,18 @@ impl ControlCenterFeature {
             }
             ControlIntent::AnswerPairing { accept } => return self.answer_pairing(accept),
             ControlIntent::AnswerSecret { accept } => return self.answer_secret(accept),
+            ControlIntent::SetBluetoothScanning(scanning) => {
+                let Some(bus) = self.bus.as_ref() else {
+                    return OverlayEffect::None;
+                };
+                bluetooth::set_discovering(bus, scanning);
+            }
+            ControlIntent::ForgetBluetoothDevice { path } => {
+                let Some(bus) = self.bus.as_ref() else {
+                    return OverlayEffect::None;
+                };
+                bluetooth::forget(bus, &path);
+            }
             ControlIntent::UseWiredProfile { path, active } => {
                 let Some(bus) = self.bus.as_ref() else {
                     return OverlayEffect::None;
@@ -298,6 +317,12 @@ impl ControlCenterFeature {
                 self.dragging = Some(index);
                 let percent = layout.percent_at(&self.rows, index, x);
                 match self.rows[index].slide_intent(percent) {
+                    Some(intent) => self.perform(intent),
+                    None => OverlayEffect::None,
+                }
+            }
+            Some(ControlTarget::Remove { row, option }) => {
+                match self.rows[row].remove_intent(option) {
                     Some(intent) => self.perform(intent),
                     None => OverlayEffect::None,
                 }

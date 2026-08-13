@@ -34,6 +34,8 @@ pub(crate) enum ControlId {
     /// The networks in range, when the radio is on.
     WifiNetworks,
     Bluetooth,
+    /// Whether the adapter is scanning, which is what makes an unpaired device appear at all.
+    BluetoothScan,
     /// The devices the adapter knows about, when it is on.
     BluetoothDevices,
     PowerProfile,
@@ -109,6 +111,11 @@ pub(crate) struct DeviceOption {
     pub name: String,
     pub description: String,
     pub is_default: bool,
+    /// Whether this entry offers to be removed.
+    ///
+    /// Only a remembered Bluetooth device does. A sound card is not something a shell gets to
+    /// delete, and a network in range is not something it can make go away.
+    pub removable: bool,
 }
 
 impl From<BluetoothDevice> for DeviceOption {
@@ -124,6 +131,9 @@ impl From<BluetoothDevice> for DeviceOption {
         };
         Self {
             description: format!("{}{state}", device.name),
+            // Only what the adapter remembers. An unpaired device in range has no pairing to
+            // remove, and a control offering to remove one would be offering nothing.
+            removable: device.paired,
             name: device.path,
             is_default: device.connected,
         }
@@ -140,6 +150,7 @@ impl From<Network> for DeviceOption {
             description: format!("{}{lock}  {}%", network.ssid, network.strength),
             name: network.ssid,
             is_default: network.active,
+            removable: false,
         }
     }
 }
@@ -150,6 +161,7 @@ impl From<Device> for DeviceOption {
             name: device.name,
             description: device.description,
             is_default: device.is_default,
+            removable: false,
         }
     }
 }
@@ -212,6 +224,12 @@ pub(crate) enum ControlIntent {
     AnswerSecret {
         accept: bool,
     },
+    SetBluetoothScanning(bool),
+    /// Remove a device's pairing and its keys. The only way back onto it is to pair again, which
+    /// is the point: a device that kept reconnecting after being removed has not been removed.
+    ForgetBluetoothDevice {
+        path: String,
+    },
     /// Apply a saved wired profile, or take down the one that is applied.
     UseWiredProfile {
         path: String,
@@ -225,6 +243,7 @@ const GLYPH_BRIGHTNESS: &str = "\u{f185}";
 const GLYPH_WIRELESS: &str = "\u{f1eb}";
 const GLYPH_BLUETOOTH: &str = "\u{f293}";
 const GLYPH_PROFILE: &str = "\u{f0e4}";
+const GLYPH_SEARCH: &str = "\u{f002}";
 
 /// One collapsible group: a row that heads it, and the list it hides.
 ///
@@ -240,22 +259,30 @@ pub(crate) enum Section {
     Bluetooth,
 }
 
-/// Which row heads which list.
-const SECTIONS: [(ControlId, ControlId, Section); 4] = [
+/// Which row heads which rows.
+///
+/// A section hides a list, and Bluetooth's also hides the scan switch that fills it — a control
+/// for finding devices belongs with the devices, not above a fold where it reads as a second
+/// power switch.
+const SECTIONS: [(ControlId, &[ControlId], Section); 4] = [
     (
         ControlId::OutputVolume,
-        ControlId::OutputDevice,
+        &[ControlId::OutputDevice],
         Section::Output,
     ),
     (
         ControlId::InputVolume,
-        ControlId::InputDevice,
+        &[ControlId::InputDevice],
         Section::Input,
     ),
-    (ControlId::Wireless, ControlId::WifiNetworks, Section::Wifi),
+    (
+        ControlId::Wireless,
+        &[ControlId::WifiNetworks],
+        Section::Wifi,
+    ),
     (
         ControlId::Bluetooth,
-        ControlId::BluetoothDevices,
+        &[ControlId::BluetoothScan, ControlId::BluetoothDevices],
         Section::Bluetooth,
     ),
 ];
@@ -269,15 +296,15 @@ const SECTIONS: [(ControlId, ControlId, Section); 4] = [
 /// A header whose list is absent gets no control at all. A chevron that opened nothing would be
 /// telling the user there is more when the radio is off and there is not.
 pub(crate) fn sectioned(mut rows: Vec<Control>, open: Option<Section>) -> Vec<Control> {
-    for (header, list, section) in SECTIONS {
-        if !rows.iter().any(|row| row.id == list) {
+    for (header, hidden, section) in SECTIONS {
+        if !rows.iter().any(|row| hidden.contains(&row.id)) {
             continue;
         }
         if let Some(row) = rows.iter_mut().find(|row| row.id == header) {
             row.section = Some(section);
         }
         if open != Some(section) {
-            rows.retain(|row| row.id != list);
+            rows.retain(|row| !hidden.contains(&row.id));
         }
     }
     rows
@@ -303,6 +330,7 @@ pub(crate) fn wired_profiles_control(profiles: &[Profile]) -> Option<Control> {
                     description: profile.name.clone(),
                     name: profile.path.clone(),
                     is_default: profile.active,
+                    removable: false,
                 })
                 .collect(),
         },
@@ -450,13 +478,26 @@ pub(crate) struct AudioInputs {
     pub streams: Vec<Stream>,
 }
 
+/// Everything the panel knows about Bluetooth: what the adapter can see, and whether it is
+/// looking. Grouped for the same reason [`AudioInputs`] is — they are one subject, and passing
+/// them flat is how an argument list becomes a place where two booleans get swapped.
+#[derive(Debug, Clone, Default)]
+pub(crate) struct BluetoothInputs {
+    pub devices: Vec<BluetoothDevice>,
+    pub discovering: bool,
+}
+
 pub(crate) fn controls(
     audio: AudioInputs,
     brightness: Option<Brightness>,
     services: &SystemServices,
     networks: Vec<Network>,
-    bluetooth_devices: Vec<BluetoothDevice>,
+    bluetooth: BluetoothInputs,
 ) -> Vec<Control> {
+    let BluetoothInputs {
+        devices: bluetooth_devices,
+        discovering,
+    } = bluetooth;
     let AudioInputs {
         state: audio,
         outputs,
@@ -575,8 +616,19 @@ pub(crate) fn controls(
             },
         });
     }
-    // Under the switch that powers the radio, and only while it is on: a device list beside a
-    // radio that is off would be offering what cannot be reached.
+    // Under the switch that powers the radio, and only while it is on. Scanning is what makes a
+    // device that has never been paired appear at all, and it is off by default because it keeps
+    // the radio busy — so it is a control rather than something this shell decides on its own.
+    if services.bluetooth == Some(BluetoothState::Powered) {
+        controls.push(Control {
+            id: ControlId::BluetoothScan,
+            section: None,
+            glyph: GLYPH_SEARCH,
+            label: "Scan for devices".to_owned(),
+            kind: ControlKind::Switch { on: discovering },
+        });
+    }
+    // A device list beside a radio that is off would be offering what cannot be reached.
     if services.bluetooth == Some(BluetoothState::Powered) && !bluetooth_devices.is_empty() {
         controls.push(Control {
             id: ControlId::BluetoothDevices,
@@ -637,6 +689,24 @@ impl Control {
         }
     }
 
+    /// What pressing an entry's remove control means.
+    ///
+    /// Separate from `press_intent` rather than another option index: removing is not a variant
+    /// of using, and folding them together would make the difference between connecting to a
+    /// device and forgetting it a matter of which number arrived.
+    pub(crate) fn remove_intent(&self, option: usize) -> Option<ControlIntent> {
+        let (ControlId::BluetoothDevices, ControlKind::Devices { options }) = (self.id, &self.kind)
+        else {
+            return None;
+        };
+        let device = options.get(option)?;
+        device
+            .removable
+            .then(|| ControlIntent::ForgetBluetoothDevice {
+                path: device.name.clone(),
+            })
+    }
+
     /// What pressing this control's glyph or switch means.
     pub(crate) fn press_intent(&self, option: Option<usize>) -> Option<ControlIntent> {
         match (self.id, &self.kind) {
@@ -662,6 +732,9 @@ impl Control {
             }
             (ControlId::Bluetooth, ControlKind::Switch { on }) => {
                 Some(ControlIntent::SetBluetooth(!on))
+            }
+            (ControlId::BluetoothScan, ControlKind::Switch { on }) => {
+                Some(ControlIntent::SetBluetoothScanning(!on))
             }
             (ControlId::PowerProfile, ControlKind::Choice { .. }) => PowerProfile::ALL
                 .get(option?)
@@ -745,7 +818,7 @@ mod tests {
             None,
             &SystemServices::default(),
             Vec::new(),
-            Vec::new(),
+            BluetoothInputs::default(),
         );
 
         assert!(empty.is_empty());
@@ -771,7 +844,7 @@ mod tests {
             Some(Brightness { percentage: 55 }),
             &services,
             Vec::new(),
-            Vec::new(),
+            BluetoothInputs::default(),
         );
 
         let ids: Vec<_> = rows.iter().map(|control| control.id).collect();
@@ -783,6 +856,8 @@ mod tests {
                 ControlId::Brightness,
                 ControlId::Wireless,
                 ControlId::Bluetooth,
+                // A powered radio always offers to scan, whether or not it has found anything.
+                ControlId::BluetoothScan,
                 ControlId::PowerProfile,
             ]
         );
@@ -800,7 +875,7 @@ mod tests {
             None,
             &SystemServices::default(),
             Vec::new(),
-            Vec::new(),
+            BluetoothInputs::default(),
         );
 
         // Muted at sixty percent is a different fact from turned down to nothing, and a control
@@ -831,7 +906,7 @@ mod tests {
             None,
             &services,
             Vec::new(),
-            Vec::new(),
+            BluetoothInputs::default(),
         );
 
         assert_eq!(
@@ -856,7 +931,7 @@ mod tests {
             Some(Brightness { percentage: 55 }),
             &SystemServices::default(),
             Vec::new(),
-            Vec::new(),
+            BluetoothInputs::default(),
         );
 
         // Setting a backlight needs a privileged helper this shell does not ship. A slider that
@@ -885,7 +960,7 @@ mod tests {
             None,
             &SystemServices::default(),
             Vec::new(),
-            Vec::new(),
+            BluetoothInputs::default(),
         );
 
         assert!(
@@ -910,7 +985,7 @@ mod tests {
             None,
             &SystemServices::default(),
             Vec::new(),
-            Vec::new(),
+            BluetoothInputs::default(),
         );
 
         // Switching output and setting its volume are one place rather than two.
@@ -933,7 +1008,7 @@ mod tests {
             None,
             &SystemServices::default(),
             Vec::new(),
-            Vec::new(),
+            BluetoothInputs::default(),
         );
 
         // The sound server addresses a device by its internal name; the description is only ever
@@ -962,7 +1037,7 @@ mod tests {
             None,
             &SystemServices::default(),
             Vec::new(),
-            Vec::new(),
+            BluetoothInputs::default(),
         );
 
         // A write with no effect would still cost the read-back and the redraw that follow it.
@@ -984,7 +1059,7 @@ mod tests {
             None,
             &SystemServices::default(),
             Vec::new(),
-            Vec::new(),
+            BluetoothInputs::default(),
         );
 
         assert_eq!(
@@ -1008,7 +1083,7 @@ mod tests {
             None,
             &SystemServices::default(),
             Vec::new(),
-            Vec::new(),
+            BluetoothInputs::default(),
         );
 
         assert_eq!(
@@ -1043,7 +1118,7 @@ mod tests {
             None,
             &services,
             Vec::new(),
-            Vec::new(),
+            BluetoothInputs::default(),
         );
 
         assert_eq!(
@@ -1075,7 +1150,7 @@ mod tests {
             None,
             &SystemServices::default(),
             Vec::new(),
-            Vec::new(),
+            BluetoothInputs::default(),
         );
 
         assert_eq!(rows.len(), 3);
@@ -1106,7 +1181,7 @@ mod tests {
             None,
             &SystemServices::default(),
             Vec::new(),
-            Vec::new(),
+            BluetoothInputs::default(),
         );
 
         // Addressed by stream id, never by name — moving both because they share one is exactly
@@ -1140,7 +1215,7 @@ mod tests {
             None,
             &SystemServices::default(),
             Vec::new(),
-            Vec::new(),
+            BluetoothInputs::default(),
         );
 
         assert_eq!(
@@ -1161,7 +1236,7 @@ mod tests {
             None,
             &SystemServices::default(),
             Vec::new(),
-            Vec::new(),
+            BluetoothInputs::default(),
         );
 
         // Nothing playing means nothing to mix, not an empty section announcing itself.
@@ -1195,7 +1270,7 @@ mod tests {
             None,
             &off,
             vec![wifi("Home", 80, true, false)],
-            Vec::new(),
+            BluetoothInputs::default(),
         );
 
         // A list beside a radio that is off would be showing what cannot be joined.
@@ -1219,7 +1294,7 @@ mod tests {
             None,
             &on,
             vec![wifi("Home", 80, true, true), wifi("Cafe", 40, false, false)],
-            Vec::new(),
+            BluetoothInputs::default(),
         );
 
         let row = rows
@@ -1252,7 +1327,7 @@ mod tests {
             None,
             &on,
             vec![wifi("Home", 80, true, true), wifi("Cafe", 40, false, false)],
-            Vec::new(),
+            BluetoothInputs::default(),
         );
         let row = rows
             .iter()
@@ -1383,6 +1458,7 @@ mod tests {
             name: "diobyos".into(),
             powered,
             discoverable,
+            discovering: false,
         }
     }
 
@@ -1579,5 +1655,148 @@ mod tests {
 
         assert_eq!(rows.len(), 2);
         assert!(rows.iter().all(|row| row.section.is_none()));
+    }
+
+    fn devices(entries: &[(&str, bool, bool)]) -> Control {
+        Control {
+            id: ControlId::BluetoothDevices,
+            section: None,
+            glyph: "",
+            label: "Devices".into(),
+            kind: ControlKind::Devices {
+                options: entries
+                    .iter()
+                    .map(|(name, paired, connected)| {
+                        DeviceOption::from(BluetoothDevice {
+                            path: format!("/org/bluez/hci0/dev_{name}"),
+                            name: (*name).to_owned(),
+                            paired: *paired,
+                            connected: *connected,
+                        })
+                    })
+                    .collect(),
+            },
+        }
+    }
+
+    #[test]
+    fn only_a_remembered_device_offers_to_be_forgotten() {
+        // An unpaired device in range has no pairing to remove, so a control offering to remove
+        // one would be offering nothing.
+        let row = devices(&[("known", true, false), ("stranger", false, false)]);
+
+        assert!(row.remove_intent(0).is_some());
+        assert!(row.remove_intent(1).is_none());
+    }
+
+    #[test]
+    fn forgetting_a_device_is_never_the_same_as_using_it() {
+        // Two controls on one entry, and one of them deletes a pairing. Folding them together
+        // would make the difference a matter of which number arrived.
+        let row = devices(&[("known", true, true)]);
+
+        assert_eq!(
+            row.remove_intent(0),
+            Some(ControlIntent::ForgetBluetoothDevice {
+                path: "/org/bluez/hci0/dev_known".into()
+            })
+        );
+        assert_eq!(
+            row.press_intent(Some(0)),
+            Some(ControlIntent::UseBluetoothDevice {
+                path: "/org/bluez/hci0/dev_known".into()
+            })
+        );
+    }
+
+    #[test]
+    fn nothing_but_a_bluetooth_device_can_be_removed() {
+        // A sound card is not something a shell gets to delete, and a network in range is not
+        // something it can make go away.
+        let network = Control {
+            id: ControlId::WifiNetworks,
+            section: None,
+            glyph: "",
+            label: "Networks".into(),
+            kind: ControlKind::Devices {
+                options: vec![DeviceOption::from(Network {
+                    ssid: "Home".into(),
+                    strength: 70,
+                    secured: true,
+                    active: false,
+                })],
+            },
+        };
+
+        assert!(network.remove_intent(0).is_none());
+    }
+
+    #[test]
+    fn an_entry_that_is_not_there_removes_nothing() {
+        // A list can shorten between the frame that drew it and the press that lands on it.
+        let row = devices(&[("known", true, false)]);
+
+        assert!(row.remove_intent(9).is_none());
+    }
+
+    #[test]
+    fn scanning_is_a_control_rather_than_something_the_shell_decides() {
+        // It keeps the radio busy and costs power, so it is off until asked.
+        let services = SystemServices {
+            bluetooth: Some(BluetoothState::Powered),
+            ..SystemServices::default()
+        };
+        let rows = controls(
+            AudioInputs::default(),
+            None,
+            &services,
+            Vec::new(),
+            BluetoothInputs::default(),
+        );
+
+        let scan = rows
+            .iter()
+            .find(|row| row.id == ControlId::BluetoothScan)
+            .expect("a powered radio offers to scan");
+        assert_eq!(scan.kind, ControlKind::Switch { on: false });
+        assert_eq!(
+            scan.press_intent(None),
+            Some(ControlIntent::SetBluetoothScanning(true))
+        );
+    }
+
+    #[test]
+    fn a_radio_that_is_off_does_not_offer_to_scan() {
+        // There is nothing to scan with.
+        let services = SystemServices {
+            bluetooth: Some(BluetoothState::Off),
+            ..SystemServices::default()
+        };
+        let rows = controls(
+            AudioInputs::default(),
+            None,
+            &services,
+            Vec::new(),
+            BluetoothInputs::default(),
+        );
+
+        assert!(!rows.iter().any(|row| row.id == ControlId::BluetoothScan));
+    }
+
+    #[test]
+    fn the_scan_switch_is_hidden_with_the_devices_it_fills() {
+        // A control for finding devices belongs with the devices, not above a fold where it
+        // reads as a second power switch.
+        let rows = sectioned(
+            vec![
+                row(ControlId::Bluetooth),
+                row(ControlId::BluetoothScan),
+                row(ControlId::BluetoothDevices),
+            ],
+            None,
+        );
+
+        assert_eq!(rows.len(), 1);
+        assert_eq!(rows[0].section, Some(Section::Bluetooth));
     }
 }

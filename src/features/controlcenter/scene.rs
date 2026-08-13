@@ -39,6 +39,10 @@ const STATE_WIDTH: f32 = 92.0;
 const CHEVRON_SIZE: f32 = 20.0;
 const CHEVRON_GAP: f32 = 8.0;
 const CHEVRON_BASELINE: f32 = 14.0;
+/// The control that removes a device entry, and the room it takes from that entry's label.
+const REMOVE_SIZE: f32 = 18.0;
+const REMOVE_BASELINE: f32 = 13.0;
+const REMOVE_LABEL: &str = "\u{00d7}";
 /// One device entry in a list row. Shorter than a control row: it carries a name and nothing to
 /// adjust, so the height a slider needs would only be empty space.
 const DEVICE_HEIGHT: f32 = 26.0;
@@ -89,6 +93,11 @@ pub(crate) enum ControlTarget {
     Glyph(usize),
     /// The control that opens or closes a row's list.
     Chevron(usize),
+    /// The control that removes one entry of a list.
+    Remove {
+        row: usize,
+        option: usize,
+    },
     Track(usize),
     Option {
         row: usize,
@@ -175,6 +184,23 @@ impl Layout {
             width.max(0.0),
             ACTION_HEIGHT,
         )
+    }
+
+    /// The control that removes a device entry, when it offers one.
+    pub(crate) fn remove(self, controls: &[Control], index: usize, option: usize) -> Option<Rect> {
+        let ControlKind::Devices { options } = &controls.get(index)?.kind else {
+            return None;
+        };
+        if !options.get(option)?.removable {
+            return None;
+        }
+        let entry = self.device(controls, index, option);
+        Some(Rect::new(
+            entry.x + entry.width - TRACK_INSET - REMOVE_SIZE,
+            entry.y + (entry.height - REMOVE_SIZE) * 0.5,
+            REMOVE_SIZE,
+            REMOVE_SIZE,
+        ))
     }
 
     /// One device entry inside a list row.
@@ -302,7 +328,13 @@ impl Layout {
             {
                 return Some(ControlTarget::Chevron(index));
             }
-            let pressable = !matches!(control.kind, ControlKind::Info { .. });
+            // Only a slider's and a switch's glyph mean anything — muting, and toggling. On a
+            // list or a set of chips it is decoration, and it sits over the left edge of the
+            // first entry: letting it win there made that entry's leading inches inert.
+            let pressable = matches!(
+                control.kind,
+                ControlKind::Slider { .. } | ControlKind::Switch { .. }
+            );
             if pressable && self.glyph_for(controls, index).contains(x, y) {
                 return Some(ControlTarget::Glyph(index));
             }
@@ -333,6 +365,15 @@ impl Layout {
                 }
                 ControlKind::Devices { options } => {
                     for option in 0..options.len() {
+                        // Checked before the entry it sits on: using a device and forgetting one
+                        // are different enough that the smaller control has to win where they
+                        // overlap.
+                        if self
+                            .remove(controls, index, option)
+                            .is_some_and(|remove| remove.contains(x, y))
+                        {
+                            return Some(ControlTarget::Remove { row: index, option });
+                        }
                         if self.device(controls, index, option).contains(x, y) {
                             return Some(ControlTarget::Option { row: index, option });
                         }
@@ -578,12 +619,39 @@ fn draw_row(
                         colors.track
                     },
                 ));
+                if let Some(remove) = layout.remove(all, index, option) {
+                    let remove_hovered =
+                        hovered == Some(ControlTarget::Remove { row: index, option });
+                    scene.shapes.push(RoundedRect::new(
+                        remove,
+                        CornerRadii::all(REMOVE_SIZE * 0.5),
+                        if remove_hovered {
+                            colors.row_hover
+                        } else {
+                            colors.track
+                        },
+                    ));
+                    scene.text.push(text(
+                        REMOVE_LABEL,
+                        remove,
+                        remove.y + REMOVE_BASELINE,
+                        VALUE_SIZE,
+                        colors.text_muted,
+                        TextAlignment::Center,
+                    ));
+                }
                 scene.text.push(text(
                     &device.description,
                     Rect::new(
                         entry.x + TRACK_INSET,
                         entry.y,
-                        entry.width - TRACK_INSET * 2.0,
+                        // The label gives up its own room to the control rather than running
+                        // under it, so a long device name is cut short instead of drawn over.
+                        entry.width
+                            - TRACK_INSET * 2.0
+                            - layout
+                                .remove(all, index, option)
+                                .map_or(0.0, |remove| remove.width + TRACK_INSET),
                         DEVICE_HEIGHT,
                     ),
                     entry.y + DEVICE_HEIGHT * 0.5 + VALUE_SIZE * 0.35,
@@ -743,7 +811,7 @@ fn text(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::features::controlcenter::model::ControlId;
+    use crate::features::controlcenter::model::{ControlId, DeviceOption};
     use crate::platform::audio::{AudioState, Endpoint};
     use crate::platform::system_services::{BluetoothState, PowerProfile, SystemServices};
 
@@ -775,7 +843,7 @@ mod tests {
                 avatar: None,
             },
             Vec::new(),
-            Vec::new(),
+            super::super::model::BluetoothInputs::default(),
         )
     }
 
@@ -1122,5 +1190,94 @@ mod tests {
             label: "Wireless".into(),
             kind,
         }
+    }
+
+    fn remembered() -> Vec<Control> {
+        vec![Control {
+            id: ControlId::BluetoothDevices,
+            section: None,
+            glyph: "",
+            label: "Devices".into(),
+            kind: ControlKind::Devices {
+                options: vec![
+                    DeviceOption {
+                        name: "/dev/known".into(),
+                        description: "Headphones  paired".into(),
+                        is_default: false,
+                        removable: true,
+                    },
+                    DeviceOption {
+                        name: "/dev/stranger".into(),
+                        description: "Somebody's phone".into(),
+                        is_default: false,
+                        removable: false,
+                    },
+                ],
+            },
+        }]
+    }
+
+    #[test]
+    fn the_control_that_forgets_a_device_stays_inside_its_own_entry() {
+        let controls = remembered();
+        let layout = Layout::centered(600, 600, &controls);
+        let entry = layout.device(&controls, 0, 0);
+        let remove = layout
+            .remove(&controls, 0, 0)
+            .expect("a remembered device offers one");
+
+        assert!(remove.x >= entry.x);
+        assert!(remove.x + remove.width <= entry.x + entry.width);
+        assert!(remove.y >= entry.y);
+        assert!(remove.y + remove.height <= entry.y + entry.height);
+    }
+
+    #[test]
+    fn forgetting_wins_over_using_where_the_two_overlap() {
+        // One deletes a pairing and the other connects. The smaller control has to win, or a
+        // press aimed at it lands on the row underneath.
+        let controls = remembered();
+        let layout = Layout::centered(600, 600, &controls);
+        let remove = layout
+            .remove(&controls, 0, 0)
+            .expect("a remembered device offers one");
+
+        assert_eq!(
+            layout.target_at(
+                remove.x + remove.width * 0.5,
+                remove.y + remove.height * 0.5,
+                &controls
+            ),
+            Some(ControlTarget::Remove { row: 0, option: 0 })
+        );
+    }
+
+    #[test]
+    fn an_entry_that_cannot_be_forgotten_has_no_control_and_stays_pressable() {
+        let controls = remembered();
+        let layout = Layout::centered(600, 600, &controls);
+        let entry = layout.device(&controls, 0, 1);
+
+        assert!(layout.remove(&controls, 0, 1).is_none());
+        assert_eq!(
+            layout.target_at(
+                entry.x + entry.width - 4.0,
+                entry.y + entry.height * 0.5,
+                &controls
+            ),
+            Some(ControlTarget::Option { row: 0, option: 1 })
+        );
+    }
+
+    #[test]
+    fn the_rest_of_a_removable_entry_still_uses_the_device() {
+        let controls = remembered();
+        let layout = Layout::centered(600, 600, &controls);
+        let entry = layout.device(&controls, 0, 0);
+
+        assert_eq!(
+            layout.target_at(entry.x + 4.0, entry.y + entry.height * 0.5, &controls),
+            Some(ControlTarget::Option { row: 0, option: 0 })
+        );
     }
 }

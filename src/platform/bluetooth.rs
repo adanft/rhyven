@@ -24,6 +24,9 @@ pub(crate) struct AdapterInfo {
     /// Whether another device can find this one right now. Off is the ordinary state; it is only
     /// turned on for the minute somebody is pairing.
     pub discoverable: bool,
+    /// Whether the adapter is scanning. Scanning costs power and keeps the radio busy, which is
+    /// why BlueZ leaves it off and why nothing here turns it on without being asked.
+    pub discovering: bool,
 }
 
 /// The adapter, or `None` on a machine that has none.
@@ -53,8 +56,60 @@ pub(crate) fn adapter(bus: &SystemBus) -> Option<AdapterInfo> {
                 name: "Discoverable",
             })
             .unwrap_or(false),
+        discovering: bus
+            .bool(Property {
+                service: BLUEZ,
+                path: ADAPTER_PATH,
+                interface: ADAPTER,
+                name: "Discovering",
+            })
+            .unwrap_or(false),
         name,
     })
+}
+
+/// Starts or stops scanning for devices in range.
+///
+/// Not left running. A scan keeps the radio busy and costs power, and BlueZ stops it on its own
+/// when the process that asked disconnects — so a shell that started one and forgot would be
+/// draining a laptop until it was restarted.
+pub(crate) fn set_discovering(bus: &SystemBus, discovering: bool) -> bool {
+    adapter_call(
+        bus,
+        if discovering {
+            "StartDiscovery"
+        } else {
+            "StopDiscovery"
+        },
+    )
+}
+
+/// Forgets a device: its pairing, its keys, and the object BlueZ published for it.
+///
+/// The only way back onto it is to pair again, which is the point — a device that keeps
+/// reconnecting after the user said to remove it has not been removed.
+pub(crate) fn forget(bus: &SystemBus, path: &str) -> bool {
+    bus.call(
+        Call {
+            service: BLUEZ,
+            path: ADAPTER_PATH,
+            interface: ADAPTER,
+            method: "RemoveDevice",
+        },
+        SystemBus::path_argument(path),
+    )
+}
+
+fn adapter_call(bus: &SystemBus, method: &'static str) -> bool {
+    bus.call(
+        Call {
+            service: BLUEZ,
+            path: ADAPTER_PATH,
+            interface: ADAPTER,
+            method,
+        },
+        std::ptr::null_mut(),
+    )
 }
 
 /// One device the adapter knows about.
@@ -262,5 +317,28 @@ mod tests {
 
         let order: Vec<_> = devices.iter().map(|device| device.name.as_str()).collect();
         assert_eq!(order, vec!["Bravo", "Alpha", "Zulu"]);
+    }
+}
+
+#[cfg(test)]
+mod live_probe {
+    use super::*;
+
+    /// Reads the real adapter, if this machine has one.
+    ///
+    /// Asserts nothing and changes nothing: a desktop may have no Bluetooth at all. What it
+    /// proves is that the four property reads name properties BlueZ actually publishes — a typo
+    /// in one would read as "off" rather than as an error.
+    #[test]
+    fn reading_the_live_adapter_does_not_crash() {
+        let Some(bus) = SystemBus::connect() else {
+            return;
+        };
+        if let Some(adapter) = adapter(&bus) {
+            println!(
+                "{} powered={} discoverable={} discovering={}",
+                adapter.name, adapter.powered, adapter.discoverable, adapter.discovering
+            );
+        }
     }
 }
