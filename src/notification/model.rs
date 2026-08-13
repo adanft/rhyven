@@ -138,8 +138,8 @@ pub(crate) struct HistoryRecord {
     pub(crate) unread: bool,
     /// Wall-clock seconds since the epoch. Survives a restart, unlike monotonic elapsed time.
     pub(crate) received_unix: u64,
-    /// Not persisted, for the same reason the links are not: the durable format has no room for
-    /// bitmaps, and writing one per record would turn a text file into a picture archive. A
-    /// restored record shows its application's icon, which is what it showed before this existed.
+    /// Persisted beside the history rather than inside it — the history is a text file a person
+    /// can read, and a bitmap per record would turn it into a picture archive. A record whose
+    /// sidecar is missing or unreadable shows its application's icon instead.
     pub(crate) image: Option<IconPixels>,
 }

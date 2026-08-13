@@ -5,6 +5,7 @@
 //! world-writable directory cannot hold private notification content.
 
 use crate::notification::model::{HistoryRecord, NotificationAction, NotificationId, Urgency};
+use crate::platform::icon::IconPixels;
 use crate::platform::secure_dir::{
     DirectoryAccess, create_private_file, open_or_create_directory, open_private_file,
     open_root_path, rename_child, sync_directory, unlink_child,
@@ -18,6 +19,17 @@ const APPLICATION_DIRECTORY: &str = "wayface";
 const STORE_DIRECTORY: &str = "notifications";
 const HISTORY_NAME: &str = "history";
 const HISTORY_TEMPORARY: &str = "history.new";
+/// Where a record's attached picture is kept.
+///
+/// Beside the history rather than inside it: the history is a text file a person can read, and a
+/// bitmap per record would turn it into a picture archive nothing could inspect. One file per
+/// record, named by the record's own identifier, so no index has to be kept in step.
+const IMAGE_DIRECTORY: &str = "images";
+/// A sidecar's header: width then height, little-endian, before the pixels.
+const IMAGE_HEADER_BYTES: usize = 8;
+/// What a sidecar may hold. Four channels at the edge the adapter already caps an image to, plus
+/// its header — a file larger than this was not written by this shell.
+const MAXIMUM_IMAGE_BYTES: usize = 64 * 64 * 4 + IMAGE_HEADER_BYTES;
 /// v3 added the icon identity, v2 the application name and wall-clock receipt time. A v1 file is refused whole
 /// rather than half-restored: the store predates any release, so there is no history worth a
 /// compatibility path that would then be carried forever.
@@ -47,6 +59,7 @@ pub(crate) struct StoreRoot {
     _state: OwnedFd,
     _application: OwnedFd,
     _directory: OwnedFd,
+    images: OwnedFd,
 }
 
 /// The persisted notification-center state.
@@ -75,10 +88,16 @@ impl StoreRoot {
             STORE_DIRECTORY,
             DirectoryAccess::Private,
         )?;
+        let images = open_or_create_directory(
+            directory.as_raw_fd(),
+            IMAGE_DIRECTORY,
+            DirectoryAccess::Private,
+        )?;
         Ok(Self {
             _state: state,
             _application: application,
             _directory: directory,
+            images,
         })
     }
 
@@ -106,7 +125,67 @@ impl StoreRoot {
             return Err("stored history exceeds its size bound".into());
         }
         let text = String::from_utf8(bytes).map_err(|_| "stored history is not UTF-8")?;
-        decode(&text)
+        let mut snapshot = decode(&text)?;
+        for record in &mut snapshot.records {
+            record.image = self.read_image(record.id);
+        }
+        Ok(snapshot)
+    }
+
+    /// Reads one record's sidecar, or `None` when it has none.
+    ///
+    /// A missing, oversized, or short file is simply no picture: the record is what matters, and
+    /// a notification that lost its avatar shows its application's icon exactly as it did before
+    /// pictures were kept at all.
+    fn read_image(&self, id: NotificationId) -> Option<IconPixels> {
+        let fd = open_private_file(self.images.as_raw_fd(), &id.get().to_string()).ok()?;
+        let mut bytes = Vec::new();
+        Read::by_ref(&mut File::from(fd))
+            .take(MAXIMUM_IMAGE_BYTES as u64 + 1)
+            .read_to_end(&mut bytes)
+            .ok()?;
+        decode_image(&bytes)
+    }
+
+    /// Writes the pictures of the records that were kept, and deletes every other sidecar.
+    ///
+    /// Deleting by walking the directory rather than by remembering what was written last time:
+    /// a shell that crashed between two saves would otherwise leak a file per notification it
+    /// never got to clean up.
+    fn save_images(&self, retained: &[HistoryRecord]) {
+        let images = self.images.as_raw_fd();
+        for record in retained {
+            let name = record.id.get().to_string();
+            let Some(image) = record.image.as_ref() else {
+                continue;
+            };
+            let Some(bytes) = encode_image(image) else {
+                continue;
+            };
+            // Written under a sibling name and renamed over the real one, for the same reason the
+            // history is: a crash mid-write must not leave a file that decodes as some other
+            // picture.
+            let temporary = format!("{name}.new");
+            let _ = unlink_child(images, &temporary);
+            let Ok(fd) = create_private_file(images, &temporary) else {
+                continue;
+            };
+            if write_all_and_sync(File::from(fd), &bytes).is_err()
+                || rename_child(images, &temporary, &name).is_err()
+            {
+                let _ = unlink_child(images, &temporary);
+            }
+        }
+        let kept: Vec<String> = retained
+            .iter()
+            .map(|record| record.id.get().to_string())
+            .collect();
+        for name in stored_image_names(&self.images) {
+            if !kept.contains(&name) {
+                let _ = unlink_child(images, &name);
+            }
+        }
+        let _ = sync_directory(images);
     }
 
     /// Replaces the stored snapshot atomically: a crash leaves either the old file or the new
@@ -133,8 +212,78 @@ impl StoreRoot {
         // The rename itself must reach the disk, or a crash can lose an already-synced file.
         sync_directory(directory)
             .map_err(|error| format!("unable to sync the history directory: {error}"))?;
+        // After the history, and never allowed to fail the save: a picture is a decoration and
+        // the records are the thing worth keeping.
+        self.save_images(retained(&snapshot.records));
         Ok(persisted)
     }
+}
+
+/// A sidecar's bytes: its dimensions, then its pixels.
+///
+/// Its own two numbers rather than a picture format: the pixels are already straight RGBA by the
+/// time they get here, and encoding them as a PNG only to decode one at startup would be work
+/// done twice for a file nothing outside this shell reads.
+fn encode_image(image: &IconPixels) -> Option<Vec<u8>> {
+    let width = u32::try_from(image.width).ok()?;
+    let height = u32::try_from(image.height).ok()?;
+    let expected = (width as usize)
+        .checked_mul(height as usize)?
+        .checked_mul(4)?;
+    // Zero by zero would write a header with no pixels — a file the reader is right to refuse,
+    // and therefore one that must never be written in the first place.
+    if width == 0
+        || height == 0
+        || image.pixels.len() != expected
+        || expected + IMAGE_HEADER_BYTES > MAXIMUM_IMAGE_BYTES
+    {
+        return None;
+    }
+    let mut bytes = Vec::with_capacity(expected + IMAGE_HEADER_BYTES);
+    bytes.extend_from_slice(&width.to_le_bytes());
+    bytes.extend_from_slice(&height.to_le_bytes());
+    bytes.extend_from_slice(&image.pixels);
+    Some(bytes)
+}
+
+/// Reads a sidecar back, refusing anything that does not describe itself consistently.
+///
+/// The file is this shell's own, but it lives on a disk anyone with the account can write to, so
+/// its header is checked against its length rather than trusted — the alternative is a shell that
+/// crashes at startup because something replaced a cache file.
+fn decode_image(bytes: &[u8]) -> Option<IconPixels> {
+    if bytes.len() < IMAGE_HEADER_BYTES || bytes.len() > MAXIMUM_IMAGE_BYTES {
+        return None;
+    }
+    let width = u32::from_le_bytes(bytes[0..4].try_into().ok()?);
+    let height = u32::from_le_bytes(bytes[4..8].try_into().ok()?);
+    let expected = (width as usize)
+        .checked_mul(height as usize)?
+        .checked_mul(4)?;
+    if width == 0 || height == 0 || bytes.len() != expected + IMAGE_HEADER_BYTES {
+        return None;
+    }
+    Some(IconPixels {
+        width: i32::try_from(width).ok()?,
+        height: i32::try_from(height).ok()?,
+        pixels: bytes[IMAGE_HEADER_BYTES..].to_vec(),
+    })
+}
+
+/// Every sidecar currently on disk, by name.
+///
+/// Reopened through `/proc/self/fd` because a directory is listed by path and this store only
+/// ever holds descriptors — which is the whole point: the descriptors were validated once, and
+/// naming them this way keeps the listing bound to the same directory rather than to a path that
+/// could have been replaced underneath it.
+fn stored_image_names(images: &OwnedFd) -> Vec<String> {
+    let path = format!("/proc/self/fd/{}", images.as_raw_fd());
+    let Ok(entries) = std::fs::read_dir(path) else {
+        return Vec::new();
+    };
+    entries
+        .filter_map(|entry| entry.ok()?.file_name().into_string().ok())
+        .collect()
 }
 
 fn write_all_and_sync(mut file: File, bytes: &[u8]) -> Result<(), String> {
@@ -839,5 +988,153 @@ mod tests {
         assert!(error.contains("XDG_STATE_HOME"));
         assert!(!real.join(APPLICATION_DIRECTORY).exists());
         let _ = fs::remove_dir_all(&root);
+    }
+
+    fn with_image(mut record: HistoryRecord, edge: i32) -> HistoryRecord {
+        record.image = Some(IconPixels {
+            width: edge,
+            height: edge,
+            pixels: vec![7; (edge * edge * 4) as usize],
+        });
+        record
+    }
+
+    #[test]
+    fn a_picture_survives_being_written_and_read_back() {
+        // The whole point of the sidecar: a notification restored after a restart keeps the face
+        // it arrived with rather than falling back to its application's icon.
+        let root = temporary_root("image-round-trip");
+        let store = StoreRoot::open_at(explicit(&root)).expect("the store opens");
+        let snapshot = Snapshot {
+            dnd_enabled: false,
+            records: vec![with_image(record(1, "summary", "body"), 2)],
+        };
+
+        store.save(&snapshot).expect("the snapshot saves");
+        let restored = store.load().expect("the snapshot loads");
+
+        assert_eq!(restored.records.len(), 1);
+        assert_eq!(restored.records[0].image, snapshot.records[0].image);
+    }
+
+    #[test]
+    fn a_record_with_no_picture_restores_without_one() {
+        let root = temporary_root("image-absent");
+        let store = StoreRoot::open_at(explicit(&root)).expect("the store opens");
+        let snapshot = Snapshot {
+            dnd_enabled: false,
+            records: vec![record(1, "summary", "body")],
+        };
+
+        store.save(&snapshot).expect("the snapshot saves");
+
+        assert!(
+            store.load().expect("the snapshot loads").records[0]
+                .image
+                .is_none()
+        );
+    }
+
+    #[test]
+    fn a_picture_whose_record_is_gone_is_deleted_with_it() {
+        // Deleting by walking the directory rather than by remembering: a shell that crashed
+        // between two saves would otherwise leak a file per notification it never cleaned up.
+        let root = temporary_root("image-cleanup");
+        let store = StoreRoot::open_at(explicit(&root)).expect("the store opens");
+        store
+            .save(&Snapshot {
+                dnd_enabled: false,
+                records: vec![
+                    with_image(record(1, "one", "body"), 2),
+                    with_image(record(2, "two", "body"), 2),
+                ],
+            })
+            .expect("the snapshot saves");
+        let images = root.join("wayface/notifications/images");
+        assert_eq!(
+            fs::read_dir(&images).expect("the directory exists").count(),
+            2
+        );
+
+        store
+            .save(&Snapshot {
+                dnd_enabled: false,
+                records: vec![with_image(record(2, "two", "body"), 2)],
+            })
+            .expect("the snapshot saves");
+
+        let remaining: Vec<String> = fs::read_dir(&images)
+            .expect("the directory exists")
+            .filter_map(|entry| entry.ok()?.file_name().into_string().ok())
+            .collect();
+        assert_eq!(remaining, vec!["2".to_owned()]);
+    }
+
+    #[test]
+    fn a_sidecar_that_lies_about_its_size_is_ignored_rather_than_trusted() {
+        // The file is this shell's own but lives on a disk anyone with the account can write to.
+        // A header checked against nothing is a crash at startup waiting for somebody's script.
+        let root = temporary_root("image-corrupt");
+        let store = StoreRoot::open_at(explicit(&root)).expect("the store opens");
+        store
+            .save(&Snapshot {
+                dnd_enabled: false,
+                records: vec![record(1, "summary", "body")],
+            })
+            .expect("the snapshot saves");
+        let sidecar = root.join("wayface/notifications/images/1");
+        // Claims 64 by 64 and carries four bytes.
+        let mut bytes = 64u32.to_le_bytes().to_vec();
+        bytes.extend_from_slice(&64u32.to_le_bytes());
+        bytes.extend_from_slice(&[1, 2, 3, 4]);
+        fs::write(&sidecar, bytes).expect("the sidecar is written");
+
+        let restored = store.load().expect("the snapshot still loads");
+
+        assert_eq!(restored.records.len(), 1);
+        assert!(restored.records[0].image.is_none());
+    }
+
+    #[test]
+    fn a_sidecar_bigger_than_this_shell_would_ever_write_is_refused() {
+        let mut oversized = 4096u32.to_le_bytes().to_vec();
+        oversized.extend_from_slice(&4096u32.to_le_bytes());
+        oversized.extend_from_slice(&vec![0; MAXIMUM_IMAGE_BYTES]);
+
+        assert!(decode_image(&oversized).is_none());
+        assert!(decode_image(&[]).is_none());
+        assert!(decode_image(&[0; 4]).is_none());
+    }
+
+    #[test]
+    fn an_empty_picture_is_neither_written_nor_read() {
+        // Zero by zero decodes to an image with no pixels, which would draw as an empty slot
+        // where the application's icon belongs.
+        let mut empty = 0u32.to_le_bytes().to_vec();
+        empty.extend_from_slice(&0u32.to_le_bytes());
+
+        assert!(decode_image(&empty).is_none());
+        assert!(
+            encode_image(&IconPixels {
+                width: 0,
+                height: 0,
+                pixels: Vec::new()
+            })
+            .is_none()
+        );
+    }
+
+    #[test]
+    fn a_picture_whose_bytes_do_not_match_its_dimensions_is_never_written() {
+        // It could only come from a bug here, and writing it would produce a sidecar that fails
+        // to decode on the next start — a defect that outlives the process that caused it.
+        assert!(
+            encode_image(&IconPixels {
+                width: 4,
+                height: 4,
+                pixels: vec![0; 8]
+            })
+            .is_none()
+        );
     }
 }
