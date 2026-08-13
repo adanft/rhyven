@@ -86,6 +86,8 @@ unsafe extern "C" {
     fn g_variant_new(format: *const c_char, ...) -> *mut c_void;
     fn g_variant_new_boolean(value: c_int) -> *mut c_void;
     fn g_variant_new_string(value: *const c_char) -> *mut c_void;
+    fn g_variant_new_variant(value: *mut c_void) -> *mut c_void;
+    fn g_variant_new_strv(value: *const *const c_char, length: isize) -> *mut c_void;
     fn g_variant_get_child_value(value: *mut c_void, index: usize) -> *mut c_void;
     fn g_variant_lookup_value(
         dictionary: *mut c_void,
@@ -110,7 +112,13 @@ unsafe extern "C" {
 /// Every read below borrows from a variant rather than taking ownership of what it points at, so
 /// the lifetime has to be explicit somewhere. Making it a type means no path can return a string
 /// that outlives the memory holding it.
-struct Variant(*mut c_void);
+/// An owned GVariant.
+///
+/// Exposed because one reply on this bus is a shape rather than a value: a menu arrives as a tree
+/// of tuples inside arrays inside variants, and the module that understands that tree should be
+/// the one that walks it — not a growing set of one-off accessors here that each know one step of
+/// somebody else's structure.
+pub(crate) struct Variant(*mut c_void);
 
 impl Variant {
     /// Wraps a pointer GLib has just given us ownership of.
@@ -119,12 +127,12 @@ impl Variant {
     }
 
     /// One element of a tuple or the value inside a variant box.
-    fn child(&self, index: usize) -> Option<Self> {
+    pub(crate) fn child(&self, index: usize) -> Option<Self> {
         // SAFETY: `self.0` is a live variant; GLib returns an owned reference.
         Self::own(unsafe { g_variant_get_child_value(self.0, index) })
     }
 
-    fn is(&self, kind: &str) -> bool {
+    pub(crate) fn is(&self, kind: &str) -> bool {
         let Ok(kind) = CString::new(kind) else {
             return false;
         };
@@ -135,7 +143,7 @@ impl Variant {
         }
     }
 
-    fn as_string(&self) -> Option<String> {
+    pub(crate) fn as_string(&self) -> Option<String> {
         if !self.is("s") && !self.is("o") {
             return None;
         }
@@ -152,7 +160,7 @@ impl Variant {
         }
     }
 
-    fn as_bool(&self) -> Option<bool> {
+    pub(crate) fn as_bool(&self) -> Option<bool> {
         // SAFETY: as above.
         self.is("b")
             .then(|| unsafe { g_variant_get_boolean(self.0) } != 0)
@@ -169,7 +177,7 @@ impl Variant {
         self.is("y").then(|| unsafe { g_variant_get_byte(self.0) })
     }
 
-    fn as_i32(&self) -> Option<i32> {
+    pub(crate) fn as_i32(&self) -> Option<i32> {
         // SAFETY: guarded by the type check, which is what makes the read well-defined.
         self.is("i").then(|| unsafe { g_variant_get_int32(self.0) })
     }
@@ -184,7 +192,7 @@ impl Variant {
     }
 
     /// The value a dictionary holds under `key`, unboxed from its variant.
-    fn lookup(&self, key: &str) -> Option<Self> {
+    pub(crate) fn lookup(&self, key: &str) -> Option<Self> {
         let key = CString::new(key).ok()?;
         // SAFETY: both pointers are live for the call; GLib returns an owned reference or null.
         let found =
@@ -196,7 +204,7 @@ impl Variant {
         Some(found)
     }
 
-    fn count(&self) -> usize {
+    pub(crate) fn count(&self) -> usize {
         // SAFETY: `n_children` is defined for every container type and returns zero otherwise.
         unsafe { g_variant_n_children(self.0) }
     }
@@ -554,6 +562,42 @@ impl SystemBus {
         true
     }
 
+    /// A method's reply, unwrapped from its tuple, for a caller that has to walk its shape.
+    pub(crate) fn call_reply(&self, target: Call<'_>, parameters: *mut c_void) -> Option<Variant> {
+        let (Ok(service), Ok(path), Ok(interface), Ok(method)) = (
+            CString::new(target.service),
+            CString::new(target.path),
+            CString::new(target.interface),
+            CString::new(target.method),
+        ) else {
+            return None;
+        };
+        let mut error: *mut GError = ptr::null_mut();
+        // SAFETY: `parameters` is floating and consumed by the call, or null for a no-argument
+        // method. The reply is owned by the variant built from it.
+        let reply = unsafe {
+            g_dbus_connection_call_sync(
+                self.connection,
+                service.as_ptr(),
+                path.as_ptr(),
+                interface.as_ptr(),
+                method.as_ptr(),
+                parameters,
+                ptr::null(),
+                CALL_FLAGS_NONE,
+                CALL_TIMEOUT_MS,
+                ptr::null_mut(),
+                &mut error,
+            )
+        };
+        if !error.is_null() {
+            // SAFETY: GLib set this error and transferred ownership of it.
+            unsafe { g_error_free(error) };
+            return None;
+        }
+        Variant::own(reply)
+    }
+
     /// One string out of a method's reply, dug out by walking a path of dictionary keys.
     ///
     /// NetworkManager keeps a saved profile's name inside a settings map of settings maps, which
@@ -625,6 +669,49 @@ impl SystemBus {
                 second.as_ptr(),
                 third.as_ptr(),
             )
+        }
+    }
+
+    /// Builds a single signed-integer argument tuple.
+    pub(crate) fn int_argument(value: i32) -> *mut c_void {
+        let Ok(format) = CString::new("(i)") else {
+            return ptr::null_mut();
+        };
+        // SAFETY: the format names exactly the one integer that follows it.
+        unsafe { g_variant_new(format.as_ptr(), value) }
+    }
+
+    /// Builds `GetLayout`'s `(iias)`: the item to start from, how deep to go, and which
+    /// properties are wanted. Naming them is what keeps an application from serialising an icon
+    /// per entry to answer a question about labels.
+    pub(crate) fn layout_argument(parent: i32, depth: i32, properties: &[&str]) -> *mut c_void {
+        let Ok(format) = CString::new("(ii@as)") else {
+            return ptr::null_mut();
+        };
+        let owned: Vec<CString> = properties
+            .iter()
+            .filter_map(|name| CString::new(*name).ok())
+            .collect();
+        let pointers: Vec<*const c_char> = owned.iter().map(|name| name.as_ptr()).collect();
+        // SAFETY: the strv borrows the pointers only for the duration of this call, and the
+        // format names exactly the two integers and one array that follow it.
+        unsafe {
+            let names = g_variant_new_strv(pointers.as_ptr(), pointers.len() as isize);
+            g_variant_new(format.as_ptr(), parent, depth, names)
+        }
+    }
+
+    /// Builds `Event`'s `(isvu)`: the entry, what happened to it, whatever data that carries, and
+    /// when. The data is an empty string for a press, which is what the specification asks for.
+    pub(crate) fn menu_event_argument(id: i32, event: &str, timestamp: u32) -> *mut c_void {
+        let (Ok(event), Ok(format)) = (CString::new(event), CString::new("(is@vu)")) else {
+            return ptr::null_mut();
+        };
+        // SAFETY: the boxed empty string is consumed by the tuple, and the format names exactly
+        // the integer, string, variant and integer that follow it.
+        unsafe {
+            let data = g_variant_new_variant(g_variant_new_string(c"".as_ptr()));
+            g_variant_new(format.as_ptr(), id, event.as_ptr(), data, timestamp)
         }
     }
 

@@ -90,6 +90,7 @@ const KEYBOARD_NONE: u32 = 0;
 const WL_POINTER_BUTTON_STATE_PRESSED: u32 = 1;
 const WL_POINTER_AXIS_VERTICAL_SCROLL: u32 = 0;
 const BTN_LEFT: u32 = 0x110;
+const BTN_RIGHT: u32 = 0x111;
 /// Wayland delivers pointer coordinates as 24.8 fixed point in surface-local logical pixels,
 /// which is the same space the center layout uses.
 const WL_FIXED_FRACTION_BITS: i32 = 8;
@@ -1491,6 +1492,64 @@ impl NotificationRuntime {
     /// Resolves a press on one bar. Workspace activation lands with the compositor socket; for
     /// now the indicator is the control that matters, since reaching the center is why the bar
     /// exists at all.
+    /// A secondary press on the bar, which only the tray answers.
+    ///
+    /// Separate from the primary path rather than threading a button through it: every other
+    /// module has one behaviour, and giving them all a second one to ignore would be adding a
+    /// parameter that is meaningful in exactly one arm.
+    fn press_bar_secondary(&mut self, surface: *mut wl_surface, x: f32, y: f32) {
+        let Some(ModuleId::Tray(handle)) = self.bar_module_at(surface, x, y) else {
+            return;
+        };
+        self.open_tray_menu(handle);
+    }
+
+    /// Opens a tray item's own menu, which for a good number of applications is the only way in.
+    ///
+    /// Spawned as its own process, the way every other overlay in this shell is: the bar lives in
+    /// the resident process and a menu needs a surface, a pointer grab and a life of its own.
+    fn open_tray_menu(&mut self, handle: usize) {
+        let Some(item) = self
+            .tray
+            .iter()
+            .find(|item| self.tray_handles.get(&item.key()) == Some(&handle))
+        else {
+            return;
+        };
+        // The bus name and the object path are passed as separate arguments to a process, never
+        // interpolated into a shell: both are chosen by whichever application published the item.
+        let argv = vec![
+            "wayface".to_owned(),
+            "traymenu".to_owned(),
+            item.service.clone(),
+            item.path.clone(),
+        ];
+        if let Ok(command) = process::command_for(&argv, false, None) {
+            let _ = process::spawn(command);
+        }
+    }
+
+    /// Which module sits under a point on one bar, if any.
+    fn bar_module_at(&mut self, surface: *mut wl_surface, x: f32, y: f32) -> Option<ModuleId> {
+        let bar = self
+            .bars
+            .find_surface(surface)
+            .and_then(|index| self.bars.bars().get(index))?;
+        let layout = BarLayout::new(bar.surface.width as f32);
+        let workspaces = self
+            .bars
+            .workspaces_for(&self.output_name(bar.output_global));
+        let (left, right) = self.bar_modules();
+        let modules = BarModules {
+            left: &left,
+            right: &right,
+        };
+        match layout.hit(x, y, &workspaces, modules) {
+            Some(BarIntent::ActivateModule(id)) => Some(id),
+            _ => None,
+        }
+    }
+
     fn press_bar(&mut self, surface: *mut wl_surface, x: f32, y: f32) {
         // Resolved here rather than on enter, so a bar that appeared or disappeared in between
         // cannot redirect the press.
@@ -3606,17 +3665,20 @@ unsafe extern "C" fn pointer_button(
     button: u32,
     state: u32,
 ) {
-    if button == BTN_LEFT
-        && state == WL_POINTER_BUTTON_STATE_PRESSED
-        && let Some(app) = unsafe { app(data) }
-    {
-        let (x, y) = app.pointer_position;
-        match app.pointer_focus {
-            PointerFocus::Center => app.press_center(x, y),
-            PointerFocus::Toast(surface) => app.press_toast(surface, x, y),
-            PointerFocus::Bar(surface) => app.press_bar(surface, x, y),
-            PointerFocus::None => {}
-        }
+    if state != WL_POINTER_BUTTON_STATE_PRESSED {
+        return;
+    }
+    let Some(app) = (unsafe { app(data) }) else {
+        return;
+    };
+    let (x, y) = app.pointer_position;
+    match (button, app.pointer_focus) {
+        (BTN_LEFT, PointerFocus::Center) => app.press_center(x, y),
+        (BTN_LEFT, PointerFocus::Toast(surface)) => app.press_toast(surface, x, y),
+        (BTN_LEFT, PointerFocus::Bar(surface)) => app.press_bar(surface, x, y),
+        // Only the tray answers a secondary press, and only on the bar.
+        (BTN_RIGHT, PointerFocus::Bar(surface)) => app.press_bar_secondary(surface, x, y),
+        _ => {}
     }
 }
 unsafe extern "C" fn pointer_axis(

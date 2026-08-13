@@ -1,6 +1,6 @@
 use std::path::PathBuf;
 
-pub(crate) const USAGE: &str = "Usage: wayface [command]\n\nWithout a command, run the resident notification service.\n\nCommands:\n  notifications         Open the resident notification center\n  launcher              Show the application launcher\n  screenshot            Show local screenshot options\n  wallpaper             Show local wallpaper selection\n  powermenu             Show session and power actions\n  controlcenter         Show quick controls\n  themeselector         Show the theme chooser\n  theme [NAME]          List themes, or select one\n\nLegacy utility flags:\n  --resolve-icon=NAME   Print the resolved icon path\n  --decode-icon=PATH    Validate and decode an icon\n  --list-apps           List discovered applications";
+pub(crate) const USAGE: &str = "Usage: wayface [command]\n\nWithout a command, run the resident notification service.\n\nCommands:\n  notifications         Open the resident notification center\n  launcher              Show the application launcher\n  screenshot            Show local screenshot options\n  wallpaper             Show local wallpaper selection\n  powermenu             Show session and power actions\n  controlcenter         Show quick controls\n  themeselector         Show the theme chooser\n  theme [NAME]          List themes, or select one\n  traymenu SVC PATH     Show a tray item's own menu\n\nLegacy utility flags:\n  --resolve-icon=NAME   Print the resolved icon path\n  --decode-icon=PATH    Validate and decode an icon\n  --list-apps           List discovered applications";
 
 #[derive(Debug, PartialEq, Eq)]
 pub(crate) enum Command {
@@ -10,6 +10,11 @@ pub(crate) enum Command {
     Screenshot,
     Wallpaper,
     PowerMenu,
+    /// A tray item's menu, addressed by the bus name and object path the bar already resolved.
+    TrayMenu {
+        service: String,
+        path: String,
+    },
     /// Print the available themes and which one is selected.
     ControlCenter,
     ThemeSelector,
@@ -72,6 +77,12 @@ pub(crate) fn parse(arguments: impl IntoIterator<Item = String>) -> Result<Comma
         [command] if command == "screenshot" => Ok(Command::Screenshot),
         [command] if command == "wallpaper" => Ok(Command::Wallpaper),
         [command] if command == "powermenu" => Ok(Command::PowerMenu),
+        // Two arguments, and both required: a menu addressed to half an item would ask a bus name
+        // about an object it never exported.
+        [command, service, path] if command == "traymenu" => Ok(Command::TrayMenu {
+            service: service.to_string(),
+            path: path.to_string(),
+        }),
         [command] if command == "controlcenter" => Ok(Command::ControlCenter),
         [command] if command == "themeselector" => Ok(Command::ThemeSelector),
         [command] if command == "theme" => Ok(Command::ThemeList),

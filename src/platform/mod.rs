@@ -7,6 +7,7 @@ pub mod bluetooth_agent;
 mod cairo;
 pub mod clipboard;
 pub mod control;
+pub mod dbusmenu;
 pub mod font;
 pub mod gio;
 pub mod glib_context;

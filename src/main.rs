@@ -32,37 +32,65 @@ fn main() {
             }
         }
         cli::Command::Launcher => {
-            if let Err(error) = run_overlay(platform::control::Command::Launcher) {
+            if let Err(error) = run_overlay(
+                platform::control::Command::Launcher,
+                features::launcher::run,
+            ) {
                 eprintln!("wayface: {error}");
                 std::process::exit(1);
             }
         }
         cli::Command::Screenshot => {
-            if let Err(error) = run_overlay(platform::control::Command::Screenshot) {
+            if let Err(error) = run_overlay(
+                platform::control::Command::Screenshot,
+                features::screenshot::run,
+            ) {
                 eprintln!("wayface: {error}");
                 std::process::exit(1);
             }
         }
         cli::Command::Wallpaper => {
-            if let Err(error) = run_overlay(platform::control::Command::Wallpaper) {
+            if let Err(error) = run_overlay(
+                platform::control::Command::Wallpaper,
+                features::wallpaper::run,
+            ) {
                 eprintln!("wayface: {error}");
                 std::process::exit(1);
             }
         }
         cli::Command::PowerMenu => {
-            if let Err(error) = run_overlay(platform::control::Command::PowerMenu) {
+            if let Err(error) = run_overlay(
+                platform::control::Command::PowerMenu,
+                features::powermenu::run,
+            ) {
+                eprintln!("wayface: {error}");
+                std::process::exit(1);
+            }
+        }
+        cli::Command::TrayMenu { service, path } => {
+            let target = features::traymenu::MenuTarget { service, path };
+            let started = run_overlay(platform::control::Command::TrayMenu, move |control| {
+                features::traymenu::run(target, control)
+            });
+            if let Err(error) = started {
                 eprintln!("wayface: {error}");
                 std::process::exit(1);
             }
         }
         cli::Command::ControlCenter => {
-            if let Err(error) = run_overlay(platform::control::Command::ControlCenter) {
+            if let Err(error) = run_overlay(
+                platform::control::Command::ControlCenter,
+                features::controlcenter::run,
+            ) {
                 eprintln!("wayface: {error}");
                 std::process::exit(1);
             }
         }
         cli::Command::ThemeSelector => {
-            if let Err(error) = run_overlay(platform::control::Command::ThemeSelector) {
+            if let Err(error) = run_overlay(
+                platform::control::Command::ThemeSelector,
+                features::themeselector::run,
+            ) {
                 eprintln!("wayface: {error}");
                 std::process::exit(1);
             }
@@ -112,16 +140,17 @@ fn main() {
     }
 }
 
-fn run_overlay(command: platform::control::Command) -> Result<(), String> {
+/// Claims the overlay slot for `command`, and starts the feature if this process won it.
+///
+/// The feature arrives as a closure rather than being looked up from the command, because one of
+/// them needs an argument the slot cannot carry: which tray item's menu to show is this process's
+/// own business, while the slot only decides whether a second press closes the first overlay.
+fn run_overlay(
+    command: platform::control::Command,
+    start: impl FnOnce(platform::control::Server) -> Result<(), String>,
+) -> Result<(), String> {
     match platform::control::acquire(command)? {
         platform::control::Acquire::Existing => Ok(()),
-        platform::control::Acquire::Owner(control) => match command {
-            platform::control::Command::Launcher => features::launcher::run(control),
-            platform::control::Command::Screenshot => features::screenshot::run(control),
-            platform::control::Command::Wallpaper => features::wallpaper::run(control),
-            platform::control::Command::PowerMenu => features::powermenu::run(control),
-            platform::control::Command::ThemeSelector => features::themeselector::run(control),
-            platform::control::Command::ControlCenter => features::controlcenter::run(control),
-        },
+        platform::control::Acquire::Owner(control) => start(control),
     }
 }

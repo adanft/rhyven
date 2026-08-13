@@ -23,6 +23,10 @@ pub(crate) enum Command {
     PowerMenu,
     ThemeSelector,
     ControlCenter,
+    /// A tray item's menu. Which item it is travels in this process's own arguments rather than
+    /// through this protocol: the slot is what makes a second press close the first menu, and it
+    /// would be the same slot whichever icon was pressed.
+    TrayMenu,
 }
 
 impl Command {
@@ -34,6 +38,7 @@ impl Command {
             Self::PowerMenu => b'P',
             Self::ThemeSelector => b'T',
             Self::ControlCenter => b'C',
+            Self::TrayMenu => b'M',
         }
     }
 
@@ -45,6 +50,7 @@ impl Command {
             b'P' => Some(Self::PowerMenu),
             b'T' => Some(Self::ThemeSelector),
             b'C' => Some(Self::ControlCenter),
+            b'M' => Some(Self::TrayMenu),
             _ => None,
         }
     }
