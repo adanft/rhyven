@@ -22,15 +22,56 @@ use crate::platform::system_services::{self, SystemServices};
 use crate::platform::wifi::{self, Network};
 use crate::platform::xkb::{KeyAction, KeyInput};
 use crate::runtime::overlay::{
-    FeatureSources, OverlayEffect, OverlayFeature, OverlayScene, OverlaySession, PointerCursor,
-    SessionInputEvent,
+    FeatureSources, OverlayClipboardCompletion, OverlayClipboardIntent, OverlayEffect,
+    OverlayFeature, OverlayScene, OverlaySession, PointerCursor, SessionInputEvent,
 };
 use crate::shared::ui::Rect;
+use crate::shared::ui::{EditAction, TextInput};
 use crate::theme::{Theme, ThemeId};
 use std::time::Duration;
 
 /// The longest legacy Bluetooth PIN. A passkey is six digits and fits well inside it.
 const MAX_TYPED: usize = 16;
+
+/// What a field looks like on screen: its own text or its marks, with the caret in it.
+///
+/// The caret is drawn at the character the cursor is on rather than always at the end, which is
+/// the only thing that makes moving it visible in a masked field — every mark looks the same, so
+/// without it a user pressing left would see nothing happen at all.
+fn shown(field: &TextInput, focused: bool) -> String {
+    let text = field.display_text();
+    if !focused {
+        return text;
+    }
+    // The cursor indexes the real text in bytes; the marks are one per character, so the caret
+    // goes after however many characters precede it.
+    let before = field.text()[..field.cursor()].chars().count();
+    let mut shown: String = text.chars().take(before).collect();
+    shown.push(CARET);
+    shown.extend(text.chars().skip(before));
+    shown
+}
+
+/// What marks where typing lands.
+const CARET: char = '\u{2502}';
+
+/// The edit one key means, or `None` when it means nothing to a single-line field.
+///
+/// Copy and cut are deliberately absent. These fields hold a passkey somebody is comparing and a
+/// password somebody is about to send, and neither is worth putting on a clipboard every other
+/// application in the session can read.
+fn edit_action(action: KeyAction) -> Option<EditAction> {
+    Some(match action {
+        KeyAction::Backspace { by_word } => EditAction::Backspace { by_word },
+        KeyAction::Delete { by_word } => EditAction::Delete { by_word },
+        KeyAction::Left { extend, by_word } => EditAction::MoveLeft { extend, by_word },
+        KeyAction::Right { extend, by_word } => EditAction::MoveRight { extend, by_word },
+        KeyAction::Home { extend } => EditAction::Home { extend },
+        KeyAction::End { extend } => EditAction::End { extend },
+        KeyAction::SelectAll => EditAction::SelectAll,
+        _ => return None,
+    })
+}
 
 pub(crate) struct ControlCenterFeature {
     /// The main context the bus dispatches through, and which this overlay's poll cycle drives.
@@ -92,7 +133,11 @@ pub(crate) struct ControlCenterFeature {
     /// One field, because only one question is ever open: the two agents cannot both be asking,
     /// since a person can only answer one thing at a time and the second is refused while the
     /// first is up.
-    typed: String,
+    ///
+    /// A full text field rather than a string that only grows: a generated wireless passphrase is
+    /// forty characters out of a password manager, and typing it by hand because the prompt
+    /// cannot paste is the whole reason people write them down instead.
+    typed: TextInput,
     /// The secret agent this shell exports, registered for as long as the panel is open.
     secret_agent: Option<SecretAgent>,
     /// The network asking for its password, and the reply NetworkManager is waiting on.
@@ -102,9 +147,11 @@ pub(crate) struct ControlCenterFeature {
     joining: Option<String>,
     /// The account name for that network, kept apart from `typed` so switching fields does not
     /// lose whichever one is not in front.
-    identity: String,
+    identity: TextInput,
     /// Which of the two fields the keys are going into.
     typing_password: bool,
+    /// Clipboard work the session has not collected yet.
+    pending_clipboard: Option<OverlayClipboardIntent>,
     theme: Theme,
     width: i32,
     height: i32,
@@ -143,12 +190,13 @@ impl Default for ControlCenterFeature {
             agent: None,
             pairing: PairingState::default(),
             pending_call: None,
-            typed: String::new(),
+            typed: TextInput::default(),
             secret_agent: None,
             pending_secret: None,
             joining: None,
-            identity: String::new(),
+            identity: TextInput::default(),
             typing_password: false,
+            pending_clipboard: None,
             open_section: None,
             rows: Vec::new(),
             hovered: None,
@@ -172,19 +220,31 @@ impl ControlCenterFeature {
     }
 
     fn rebuild(&mut self) {
+        // Derived from whichever question is open rather than set when each one arrives. Three
+        // paths open a question and only one of them used to remember; the one that forgot drew
+        // a wireless passphrase in clear text on a panel open in whatever room the user is in.
+        let secret = self.pending_secret.is_some() || self.joining.is_some();
+        self.typed.set_password(secret);
         self.rows = self.rows_for_state();
         // An open question goes at the top, above everything the panel is reporting. It is the
         // only row with a deadline on it — the device is waiting — and it is what the user opened
         // this panel to answer.
         if let Some(request) = self.pairing.pending() {
-            self.rows.insert(0, pairing_control(request, &self.typed));
-        } else if let Some(pending) = self.pending_secret.as_ref() {
             self.rows
-                .insert(0, secret_control(&pending.request.name, &self.typed));
+                .insert(0, pairing_control(request, &shown(&self.typed, true)));
+        } else if let Some(pending) = self.pending_secret.as_ref() {
+            self.rows.insert(
+                0,
+                secret_control(&pending.request.name, &shown(&self.typed, true)),
+            );
         } else if let Some(ssid) = self.joining.as_ref() {
             self.rows.insert(
                 0,
-                enterprise_control(ssid, &self.identity, &self.typed, self.typing_password),
+                enterprise_control(
+                    ssid,
+                    &shown(&self.identity, !self.typing_password),
+                    &shown(&self.typed, self.typing_password),
+                ),
             );
         }
     }
@@ -403,31 +463,55 @@ impl ControlCenterFeature {
         match input {
             KeyInput::Action(KeyAction::Dismiss) => self.answer_pairing(false),
             KeyInput::Action(KeyAction::Activate) => self.answer_pairing(true),
-            KeyInput::Action(KeyAction::Backspace { .. }) if typing => {
-                if self.typed.pop().is_none() {
+            KeyInput::Action(KeyAction::Paste) if typing => self.request_paste(),
+            KeyInput::Action(action) if typing => {
+                let Some(action) = edit_action(*action) else {
                     return OverlayEffect::None;
-                }
-                self.rebuild();
-                OverlayEffect::Redraw
+                };
+                let changed = self.typed.apply(action);
+                self.redraw_if(changed)
             }
             KeyInput::Text(text) | KeyInput::ComposedText(text) if typing => {
-                // Capped at what the longest legacy PIN can be. Past that the characters are not
-                // going to reach the radio, and a field that kept accepting them would be showing
-                // the user a code that is not the one being sent.
-                let room = MAX_TYPED.saturating_sub(self.typed.chars().count());
-                if room == 0 {
-                    return OverlayEffect::None;
-                }
-                let before = self.typed.len();
-                self.typed.extend(text.chars().take(room));
-                if self.typed.len() == before {
-                    return OverlayEffect::None;
-                }
-                self.rebuild();
-                OverlayEffect::Redraw
+                self.insert_capped(text, MAX_TYPED)
             }
             _ => OverlayEffect::None,
         }
+    }
+
+    /// Inserts text into the field in front, refusing what will not fit.
+    ///
+    /// Capped at what the longest legacy PIN can be. Past that the characters are not going to
+    /// reach the radio, and a field that kept accepting them would be showing the user a code
+    /// that is not the one being sent. A cap of zero means no cap, which is what a passphrase
+    /// needs — nothing here should decide how long somebody's password is allowed to be.
+    fn insert_capped(&mut self, text: &str, cap: usize) -> OverlayEffect {
+        let field = self.typed_field();
+        let addition = if cap == 0 {
+            text.to_owned()
+        } else {
+            let room = cap.saturating_sub(field.text().chars().count());
+            text.chars().take(room).collect()
+        };
+        if addition.is_empty() {
+            return OverlayEffect::None;
+        }
+        let changed = field.insert(&addition);
+        self.redraw_if(changed)
+    }
+
+    /// Asks the session for the clipboard, to be inserted when it arrives.
+    fn request_paste(&mut self) -> OverlayEffect {
+        self.pending_clipboard = Some(OverlayClipboardIntent::Read);
+        OverlayEffect::None
+    }
+
+    /// Rebuilds and redraws only when something actually changed.
+    fn redraw_if(&mut self, changed: bool) -> OverlayEffect {
+        if !changed {
+            return OverlayEffect::None;
+        }
+        self.rebuild();
+        OverlayEffect::Redraw
     }
 
     /// Sends the user's decision to BlueZ and closes the question.
@@ -443,12 +527,12 @@ impl ControlCenterFeature {
         };
         let answer = match (accept, &request.prompt) {
             (false, _) => PairingAnswer::Reject,
-            (true, PairingPrompt::RequestPasskey) => match parse_passkey(&self.typed) {
+            (true, PairingPrompt::RequestPasskey) => match parse_passkey(self.typed.text()) {
                 Some(passkey) => PairingAnswer::Passkey(passkey),
                 None => return OverlayEffect::None,
             },
             (true, PairingPrompt::RequestPin) => {
-                let pin = self.typed.trim();
+                let pin = self.typed.text().trim();
                 if pin.is_empty() {
                     return OverlayEffect::None;
                 }
@@ -486,22 +570,15 @@ impl ControlCenterFeature {
         match input {
             KeyInput::Action(KeyAction::Dismiss) => self.answer_secret(false),
             KeyInput::Action(KeyAction::Activate) => self.answer_secret(true),
-            KeyInput::Action(KeyAction::Backspace { .. }) => {
-                if self.typed.pop().is_none() {
+            KeyInput::Action(KeyAction::Paste) => self.request_paste(),
+            KeyInput::Action(action) => {
+                let Some(action) = edit_action(*action) else {
                     return OverlayEffect::None;
-                }
-                self.rebuild();
-                OverlayEffect::Redraw
+                };
+                let changed = self.typed.apply(action);
+                self.redraw_if(changed)
             }
-            KeyInput::Text(text) | KeyInput::ComposedText(text) => {
-                if text.is_empty() {
-                    return OverlayEffect::None;
-                }
-                self.typed.push_str(text);
-                self.rebuild();
-                OverlayEffect::Redraw
-            }
-            _ => OverlayEffect::None,
+            KeyInput::Text(text) | KeyInput::ComposedText(text) => self.insert_capped(text, 0),
         }
     }
 
@@ -515,11 +592,11 @@ impl ControlCenterFeature {
             return OverlayEffect::None;
         };
         if accept {
-            if self.typed.is_empty() {
+            if self.typed.text().is_empty() {
                 self.pending_secret = Some(pending);
                 return OverlayEffect::None;
             }
-            pending.answer(&self.typed);
+            pending.answer(self.typed.text());
         } else {
             pending.decline();
         }
@@ -539,11 +616,11 @@ impl ControlCenterFeature {
             return OverlayEffect::None;
         };
         if accept {
-            if self.identity.is_empty() || self.typed.is_empty() {
+            if self.identity.text().is_empty() || self.typed.text().is_empty() {
                 self.joining = Some(ssid);
                 return OverlayEffect::None;
             }
-            wifi::join_enterprise(&ssid, &self.identity, &self.typed);
+            wifi::join_enterprise(&ssid, self.identity.text(), self.typed.text());
         }
         // Cleared the moment they leave, so neither sits in this process waiting for the panel
         // to be closed.
@@ -564,33 +641,27 @@ impl ControlCenterFeature {
                 self.rebuild();
                 OverlayEffect::Redraw
             }
-            KeyInput::Action(KeyAction::Backspace { .. }) => {
-                let field = self.typed_field();
-                if field.pop().is_none() {
+            KeyInput::Action(KeyAction::Paste) => self.request_paste(),
+            KeyInput::Action(action) => {
+                let Some(action) = edit_action(*action) else {
                     return OverlayEffect::None;
-                }
-                self.rebuild();
-                OverlayEffect::Redraw
+                };
+                let changed = self.typed_field().apply(action);
+                self.redraw_if(changed)
             }
-            KeyInput::Text(text) | KeyInput::ComposedText(text) => {
-                if text.is_empty() {
-                    return OverlayEffect::None;
-                }
-                let addition = text.clone();
-                self.typed_field().push_str(&addition);
-                self.rebuild();
-                OverlayEffect::Redraw
-            }
-            _ => OverlayEffect::None,
+            KeyInput::Text(text) | KeyInput::ComposedText(text) => self.insert_capped(text, 0),
         }
     }
 
-    /// Whichever of the two fields the keys are going into.
-    fn typed_field(&mut self) -> &mut String {
-        if self.typing_password {
-            &mut self.typed
-        } else {
+    /// Whichever field the keys are going into.
+    ///
+    /// The account form has two; every other question has one, and there `typing_password` is
+    /// never set — so the same accessor serves all three.
+    fn typed_field(&mut self) -> &mut TextInput {
+        if self.joining.is_some() && !self.typing_password {
             &mut self.identity
+        } else {
+            &mut self.typed
         }
     }
 
@@ -718,6 +789,33 @@ impl ControlCenterFeature {
 }
 
 impl OverlayFeature for ControlCenterFeature {
+    fn take_clipboard_intent(&mut self) -> Option<OverlayClipboardIntent> {
+        self.pending_clipboard.take()
+    }
+
+    /// Inserts whatever the clipboard held into the field in front.
+    ///
+    /// Reading only. Nothing here ever writes: copying a passphrase out of the prompt asking for
+    /// it would put a secret on a clipboard every other application can read, and gains the user
+    /// nothing they did not already have.
+    fn clipboard_completed(&mut self, completion: OverlayClipboardCompletion) -> OverlayEffect {
+        let OverlayClipboardCompletion::Read(Some(text)) = completion else {
+            return OverlayEffect::None;
+        };
+        // A clipboard can hold a whole file. Only the first line is a credential, and the
+        // newline that follows one copied out of a document is not part of it.
+        let line = text.lines().next().unwrap_or_default().to_owned();
+        if line.is_empty() {
+            return OverlayEffect::None;
+        }
+        let cap = if self.pairing.pending().is_some() {
+            MAX_TYPED
+        } else {
+            0
+        };
+        self.insert_capped(&line, cap)
+    }
+
     fn prepare_sources(&mut self) -> FeatureSources {
         self.prepare_bus()
     }
@@ -813,19 +911,27 @@ mod tests {
     use crate::platform::system_services::{BluetoothState, PowerProfile};
     use crate::platform::wifi::Network;
 
+    /// A field already holding `text`, as a user who typed it would leave it.
+    fn field(text: &str) -> TextInput {
+        let mut input = TextInput::default();
+        input.insert(text);
+        input
+    }
+
     /// A feature with a known state and no bus, so nothing here can reach a real daemon.
     pub(super) fn fixture() -> ControlCenterFeature {
         let mut feature = ControlCenterFeature {
             joining: None,
-            identity: String::new(),
+            identity: TextInput::default(),
             typing_password: false,
+            pending_clipboard: None,
             bus: None,
             context: None,
             plan: None,
             agent: None,
             pairing: PairingState::default(),
             pending_call: None,
-            typed: String::new(),
+            typed: TextInput::default(),
             secret_agent: None,
             pending_secret: None,
             audio: AudioState {
@@ -1009,7 +1115,7 @@ mod tests {
         // typo, which a rejection would not allow.
         let mut feature = fixture();
         asking(&mut feature, PairingPrompt::RequestPasskey);
-        feature.typed = "12x".into();
+        feature.typed = field("12x");
 
         let effect = feature.answer_pairing(true);
 
@@ -1073,7 +1179,7 @@ mod tests {
             reset_caret: false,
         });
 
-        assert!(feature.typed.is_empty());
+        assert!(feature.typed.text().is_empty());
     }
 
     #[test]
@@ -1089,7 +1195,174 @@ mod tests {
             });
         }
 
-        assert_eq!(feature.typed.chars().count(), MAX_TYPED);
+        assert_eq!(feature.typed.text().chars().count(), MAX_TYPED);
+    }
+
+    #[test]
+    fn a_wireless_passphrase_is_masked_by_the_question_being_open() {
+        // Three paths open a question and only one of them used to set the mask. Deriving it
+        // from the open question is what stops the next one forgetting.
+        let mut feature = fixture();
+        feature.joining = Some("Campus".into());
+        feature.typed = field("hunter2");
+
+        feature.rebuild();
+
+        assert!(!shown(&feature.typed, false).contains("hunter2"));
+    }
+
+    #[test]
+    fn a_pairing_code_is_not_masked_by_the_same_rule() {
+        // It exists to be compared against another screen, and hiding it would hide exactly what
+        // the question asks about.
+        let mut feature = fixture();
+        asking(&mut feature, PairingPrompt::RequestPasskey);
+        feature.typed = field("123456");
+
+        feature.rebuild();
+
+        assert_eq!(shown(&feature.typed, false), "123456");
+    }
+
+    #[test]
+    fn a_secret_is_never_drawn_as_itself() {
+        // A pairing code exists to be read off the screen and compared. A password does not, and
+        // the panel is open in whatever room the user is in.
+        let mut secret = field("hunter2");
+        secret.set_password(true);
+
+        let drawn = shown(&secret, false);
+
+        assert!(!drawn.contains("hunter2"));
+        assert!(!drawn.contains('h'));
+        // One mark per character, so the user can still see their own typing land.
+        assert_eq!(drawn.chars().count(), "hunter2".chars().count());
+    }
+
+    #[test]
+    fn one_mark_per_character_however_wide_the_character_is() {
+        // Counted in characters rather than bytes: a passphrase with an accent would otherwise
+        // grow the field by more marks than the user typed.
+        let mut secret = field("contraseña");
+        secret.set_password(true);
+
+        assert_eq!(shown(&secret, false).chars().count(), 10);
+    }
+
+    #[test]
+    fn a_code_the_user_has_to_compare_is_shown_as_itself() {
+        // The other device is displaying the same digits. Masking them would hide exactly what
+        // the question is asking about.
+        assert_eq!(shown(&field("123456"), false), "123456");
+    }
+
+    #[test]
+    fn the_caret_sits_where_typing_will_land_and_not_always_at_the_end() {
+        // In a masked field every mark looks the same, so without this a user pressing left
+        // would see nothing happen at all.
+        let mut secret = field("abcd");
+        secret.set_password(true);
+        secret.apply(EditAction::MoveLeft {
+            extend: false,
+            by_word: false,
+        });
+
+        let drawn = shown(&secret, true);
+
+        let caret = drawn.chars().position(|character| character == CARET);
+        assert_eq!(caret, Some(3));
+        assert_eq!(drawn.chars().count(), 5);
+    }
+
+    #[test]
+    fn a_field_nobody_is_typing_into_shows_no_caret() {
+        // The account form has two, and two carets would say typing lands in both.
+        assert!(!shown(&field("student"), false).contains(CARET));
+    }
+
+    #[test]
+    fn a_pasted_password_lands_in_the_field() {
+        // A generated passphrase is forty characters out of a manager, and typing it by hand
+        // because the prompt cannot paste is why people write them down instead.
+        let mut feature = fixture();
+        feature.joining = Some("Campus".into());
+        feature.typing_password = true;
+
+        feature.clipboard_completed(OverlayClipboardCompletion::Read(Some(
+            "correct horse battery staple".into(),
+        )));
+
+        assert_eq!(feature.typed.text(), "correct horse battery staple");
+    }
+
+    #[test]
+    fn only_the_first_line_of_a_clipboard_is_taken() {
+        // A clipboard can hold a whole file, and the newline after a password copied out of a
+        // document is not part of the password.
+        let mut feature = fixture();
+        feature.joining = Some("Campus".into());
+        feature.typing_password = true;
+
+        feature.clipboard_completed(OverlayClipboardCompletion::Read(Some(
+            "secret\nand more\n".into(),
+        )));
+
+        assert_eq!(feature.typed.text(), "secret");
+    }
+
+    #[test]
+    fn an_empty_clipboard_changes_nothing() {
+        let mut feature = fixture();
+        feature.joining = Some("Campus".into());
+        feature.typing_password = true;
+
+        let effect =
+            feature.clipboard_completed(OverlayClipboardCompletion::Read(Some("\n".into())));
+
+        assert!(matches!(effect, OverlayEffect::None));
+        assert!(feature.typed.text().is_empty());
+    }
+
+    #[test]
+    fn a_paste_into_a_pairing_code_still_stops_at_what_can_be_sent() {
+        // Past the cap the characters do not reach the radio, and a field that kept them would
+        // show a code that is not the one being sent.
+        let mut feature = fixture();
+        asking(&mut feature, PairingPrompt::RequestPin);
+
+        feature.clipboard_completed(OverlayClipboardCompletion::Read(Some("9".repeat(40))));
+
+        assert_eq!(feature.typed.text().chars().count(), MAX_TYPED);
+    }
+
+    #[test]
+    fn pressing_paste_asks_the_session_for_the_clipboard() {
+        // The read is the session's to do; this only requests it.
+        let mut feature = fixture();
+        feature.joining = Some("Campus".into());
+
+        feature.type_into_enterprise(&KeyInput::Action(KeyAction::Paste));
+
+        assert!(matches!(
+            feature.take_clipboard_intent(),
+            Some(OverlayClipboardIntent::Read)
+        ));
+    }
+
+    #[test]
+    fn nothing_here_ever_writes_to_the_clipboard() {
+        // Copying a passphrase out of the prompt asking for it would put a secret where every
+        // other application in the session can read it.
+        let mut feature = fixture();
+        feature.joining = Some("Campus".into());
+        feature.typed = field("hunter2");
+
+        for action in [KeyAction::Copy, KeyAction::Cut] {
+            feature.type_into_enterprise(&KeyInput::Action(action));
+        }
+
+        assert!(feature.take_clipboard_intent().is_none());
+        assert_eq!(feature.typed.text(), "hunter2");
     }
 
     #[test]
@@ -1108,11 +1381,11 @@ mod tests {
         // Nothing here should be holding one until the panel happens to be closed.
         let mut feature = fixture();
         asking(&mut feature, PairingPrompt::RequestPin);
-        feature.typed = "hunter2".into();
+        feature.typed = field("hunter2");
 
         feature.answer_pairing(false);
 
-        assert!(feature.typed.is_empty());
+        assert!(feature.typed.text().is_empty());
     }
 
     /// A panel with a network in range, which is what gives the wireless row a list to hide.
@@ -1210,8 +1483,8 @@ mod tests {
         for (identity, password) in [("", "secret"), ("student", ""), ("", "")] {
             let mut feature = fixture();
             feature.joining = Some("Campus".into());
-            feature.identity = identity.into();
-            feature.typed = password.into();
+            feature.identity = field(identity);
+            feature.typed = field(password);
 
             assert!(matches!(
                 feature.answer_enterprise(true),
@@ -1226,14 +1499,14 @@ mod tests {
         // Neither should sit in this process waiting for the panel to be closed.
         let mut feature = fixture();
         feature.joining = Some("Campus".into());
-        feature.identity = "student".into();
-        feature.typed = "hunter2".into();
+        feature.identity = field("student");
+        feature.typed = field("hunter2");
 
         feature.answer_enterprise(false);
 
         assert!(feature.joining.is_none());
-        assert!(feature.identity.is_empty());
-        assert!(feature.typed.is_empty());
+        assert!(feature.identity.text().is_empty());
+        assert!(feature.typed.text().is_empty());
     }
 
     #[test]
@@ -1242,27 +1515,27 @@ mod tests {
         feature.joining = Some("Campus".into());
 
         feature.type_into_enterprise(&KeyInput::Text("a".into()));
-        assert_eq!(feature.identity, "a");
-        assert!(feature.typed.is_empty());
+        assert_eq!(feature.identity.text(), "a");
+        assert!(feature.typed.text().is_empty());
 
         feature.type_into_enterprise(&KeyInput::Action(KeyAction::Tab));
         feature.type_into_enterprise(&KeyInput::Text("b".into()));
 
-        assert_eq!(feature.identity, "a");
-        assert_eq!(feature.typed, "b");
+        assert_eq!(feature.identity.text(), "a");
+        assert_eq!(feature.typed.text(), "b");
     }
 
     #[test]
     fn backspace_only_shortens_the_field_in_front() {
         let mut feature = fixture();
         feature.joining = Some("Campus".into());
-        feature.identity = "student".into();
-        feature.typed = "hunter2".into();
+        feature.identity = field("student");
+        feature.typed = field("hunter2");
 
         feature.type_into_enterprise(&KeyInput::Action(KeyAction::Backspace { by_word: false }));
 
-        assert_eq!(feature.identity, "studen");
-        assert_eq!(feature.typed, "hunter2");
+        assert_eq!(feature.identity.text(), "studen");
+        assert_eq!(feature.typed.text(), "hunter2");
     }
 
     #[test]

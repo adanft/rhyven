@@ -31,11 +31,6 @@ pub struct TextInput {
 impl TextInput {
     /// Marks this field as holding a secret.
     ///
-    /// Staged with `display_text`: nothing sets it yet. Both exist so the two credential prompts
-    /// that need them — a wireless passphrase and a Bluetooth PIN — start from something already
-    /// proven, and the allowance goes when the first of those lands.
-    #[allow(dead_code)]
-    ///
     /// Two things follow, and both are about the same fact: the characters are not on screen.
     /// They are drawn as bullets, and a word-wise delete clears the whole field rather than the
     /// last word — because in a masked field there is no visible word boundary to delete back to,
@@ -46,11 +41,8 @@ impl TextInput {
 
     /// What a renderer should draw: the text itself, or one bullet per character.
     ///
-    /// Staged alongside `set_password`.
-    ///
     /// Per character rather than a fixed run, so the field still shows how much has been typed —
     /// which is the one piece of feedback a masked field can honestly give.
-    #[allow(dead_code)]
     pub fn display_text(&self) -> String {
         if !self.password {
             return self.text.clone();

@@ -404,30 +404,19 @@ pub(crate) fn bluetooth_adapter_control(adapter: &AdapterInfo, connected: usize)
     }
 }
 
-/// One mark per character, counted in characters so an accent does not add marks nobody typed.
-fn masked(secret: &str) -> String {
-    "\u{2022}".repeat(secret.chars().count())
-}
-
 /// The row that asks for an account, for a network that authenticates each person separately.
 ///
-/// Two fields, and the one being typed into carries a caret: without it a user typing into the
-/// wrong one would see a field that never grows and no reason why.
-pub(crate) fn enterprise_control(
-    ssid: &str,
-    identity: &str,
-    password: &str,
-    on_password: bool,
-) -> Control {
-    let caret = |focused: bool| if focused { "\u{2502}" } else { "" };
+/// Both fields arrive already rendered — masked or not, caret included. Which of them is a secret
+/// and where the caret sits are facts about the field being edited, and this only places them.
+pub(crate) fn enterprise_control(ssid: &str, identity: &str, password: &str) -> Control {
     Control {
         id: ControlId::Enterprise,
         section: None,
         glyph: GLYPH_WIRELESS,
         label: format!("Account for {ssid}"),
         kind: ControlKind::Prompt {
-            detail: Some(format!("{identity}{}", caret(!on_password))),
-            secondary: Some(format!("{}{}", masked(password), caret(on_password))),
+            detail: Some(identity.to_owned()),
+            secondary: Some(password.to_owned()),
             accept: "Join",
         },
     }
@@ -445,7 +434,7 @@ pub(crate) fn secret_control(name: &str, typed: &str) -> Control {
         glyph: GLYPH_WIRELESS,
         label: format!("Password for {name}"),
         kind: ControlKind::Prompt {
-            detail: Some(masked(typed)),
+            detail: Some(typed.to_owned()),
             secondary: None,
             accept: "Join",
         },
@@ -1401,39 +1390,11 @@ mod tests {
     }
 
     #[test]
-    fn a_password_is_never_drawn_as_itself() {
-        // A pairing code exists to be read off the screen and compared. A password does not, and
-        // the panel is open in whatever room the user is in.
-        let row = secret_control("Cafe Wifi", "hunter2");
-
-        let ControlKind::Prompt { detail, .. } = &row.kind else {
-            panic!("a password request must draw as a prompt");
-        };
-        let shown = detail.as_deref().unwrap_or_default();
-        assert!(!shown.contains("hunter2"));
-        assert!(!shown.contains('h'));
-        // One mark per character, so the user can still see their own typing land.
-        assert_eq!(shown.chars().count(), "hunter2".chars().count());
-    }
-
-    #[test]
     fn the_network_being_asked_about_is_named() {
         // "Password required" alone would not say which of the networks in range is asking.
         let row = secret_control("Cafe Wifi", "");
 
         assert!(row.label.contains("Cafe Wifi"));
-    }
-
-    #[test]
-    fn one_mark_per_character_however_wide_the_character_is() {
-        // Counted in characters rather than bytes: a passphrase with an accent in it would
-        // otherwise grow the field by more marks than the user typed.
-        let row = secret_control("Home", "contraseña");
-
-        let ControlKind::Prompt { detail, .. } = &row.kind else {
-            panic!("a password request must draw as a prompt");
-        };
-        assert_eq!(detail.as_deref().unwrap_or_default().chars().count(), 10);
     }
 
     fn wired(carrier: bool, state: LinkState, address: Option<&str>) -> NetworkDevice {
@@ -1861,7 +1822,7 @@ mod tests {
     fn an_account_asks_for_two_things() {
         // A name authenticates nobody without a secret, and a secret has nothing to
         // authenticate without a name.
-        let row = enterprise_control("Campus", "student", "hunter2", true);
+        let row = enterprise_control("Campus", "student", "\u{2022}\u{2022}\u{2022}");
 
         let ControlKind::Prompt {
             detail, secondary, ..
@@ -1869,56 +1830,26 @@ mod tests {
         else {
             panic!("an account request must draw as a prompt");
         };
-        assert!(detail.is_some());
-        assert!(secondary.is_some());
+        assert_eq!(detail.as_deref(), Some("student"));
+        assert_eq!(secondary.as_deref(), Some("\u{2022}\u{2022}\u{2022}"));
     }
 
     #[test]
-    fn an_account_name_is_shown_and_its_secret_is_not() {
-        // The name is what the user checks for a typo. The secret is not, and the panel is open
-        // in whatever room they are in.
-        let row = enterprise_control("Campus", "student", "hunter2", false);
+    fn an_account_row_places_its_fields_and_does_not_rewrite_them() {
+        // Whether a field is masked and where its caret sits are facts about the field being
+        // edited. Deciding either here would decide it for a field this cannot see.
+        let row = enterprise_control("Campus", "typed\u{2502}", "secret");
 
-        let ControlKind::Prompt {
-            detail, secondary, ..
-        } = &row.kind
-        else {
+        let ControlKind::Prompt { detail, .. } = &row.kind else {
             panic!("an account request must draw as a prompt");
         };
-        assert!(detail.as_deref().unwrap_or_default().contains("student"));
-        let shown = secondary.as_deref().unwrap_or_default();
-        assert!(!shown.contains("hunter2"));
-        assert!(!shown.contains('h'));
-    }
-
-    #[test]
-    fn the_field_being_typed_into_says_so() {
-        // Without it, a user typing into the wrong one sees a field that never grows and no
-        // reason why.
-        let on_name = enterprise_control("Campus", "a", "b", false);
-        let on_secret = enterprise_control("Campus", "a", "b", true);
-
-        let fields = |control: &Control| {
-            let ControlKind::Prompt {
-                detail, secondary, ..
-            } = &control.kind
-            else {
-                panic!("an account request must draw as a prompt");
-            };
-            (
-                detail.clone().unwrap_or_default(),
-                secondary.clone().unwrap_or_default(),
-            )
-        };
-        let (name, secret) = fields(&on_name);
-        assert!(name.chars().count() > secret.chars().count());
-        let (name, secret) = fields(&on_secret);
-        assert!(secret.chars().count() > name.chars().count());
+        assert_eq!(detail.as_deref(), Some("typed\u{2502}"));
+        assert!(row.label.contains("Campus"));
     }
 
     #[test]
     fn pressing_an_account_prompt_answers_only_it() {
-        let row = enterprise_control("Campus", "student", "hunter2", true);
+        let row = enterprise_control("Campus", "student", "hunter2");
 
         assert_eq!(
             row.press_intent(Some(0)),
