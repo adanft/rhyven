@@ -20,6 +20,10 @@ const ACCESS_POINT: &str = "org.freedesktop.NetworkManager.AccessPoint";
 const DEVICE_TYPE_WIFI: u32 = 2;
 /// `NM_802_11_AP_FLAGS_PRIVACY` — the access point expects a key.
 const AP_FLAGS_PRIVACY: u32 = 0x1;
+/// `NM_802_11_AP_SEC_KEY_MGMT_802_1X` — the access point authenticates against a directory rather
+/// than against a shared password. It appears in either the WPA or the RSN flags depending on
+/// which generation the network offers, and either one means the same thing here.
+const AP_SEC_KEY_MGMT_802_1X: u32 = 0x200;
 
 /// One network in range.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -28,6 +32,13 @@ pub(crate) struct Network {
     /// Signal strength as a percentage, which is how NetworkManager already reports it.
     pub strength: u8,
     pub secured: bool,
+    /// Whether joining it means an account rather than a password.
+    ///
+    /// A university or an office network authenticates each person separately, which needs a
+    /// name alongside the secret — and a profile that says so, since the two are not
+    /// interchangeable and a shell that sent a password where an account was wanted would fail
+    /// with nothing on screen to say why.
+    pub enterprise: bool,
     /// Whether this is the network currently carrying traffic.
     pub active: bool,
 }
@@ -79,6 +90,15 @@ pub(crate) fn networks(bus: &SystemBus) -> Vec<Network> {
                     name: "Flags",
                 })
                 .is_some_and(|flags| flags & AP_FLAGS_PRIVACY != 0),
+            enterprise: ["WpaFlags", "RsnFlags"].iter().any(|name| {
+                bus.u32(Property {
+                    service: NM,
+                    path: &path,
+                    interface: ACCESS_POINT,
+                    name,
+                })
+                .is_some_and(|flags| flags & AP_SEC_KEY_MGMT_802_1X != 0)
+            }),
             active: active.as_deref() == Some(path.as_str()),
             ssid,
         };
@@ -168,12 +188,64 @@ pub(crate) fn join(ssid: &str, password: Option<&str>) -> bool {
         .is_ok()
 }
 
+/// Creates a profile for a network that authenticates against an account, and brings it up.
+///
+/// Two commands rather than one: `nmcli device wifi connect` can carry a password and nothing
+/// else, and an enterprise network needs a method and an identity stored on the profile before
+/// anything can authenticate. PEAP with MSCHAPv2 is what is assumed, because it is what almost
+/// every university and office deploys and what every other client defaults to — a network using
+/// something else needs a profile built by hand, and this refuses rather than guessing twice.
+///
+/// Every value is passed as its own argument to a process, never interpolated into a shell.
+pub(crate) fn join_enterprise(ssid: &str, identity: &str, password: &str) -> bool {
+    if ssid.is_empty() || identity.is_empty() || password.is_empty() {
+        return false;
+    }
+    let added = Command::new("nmcli")
+        .args([
+            "connection",
+            "add",
+            "type",
+            "wifi",
+            "con-name",
+            ssid,
+            "ssid",
+            ssid,
+            "wifi-sec.key-mgmt",
+            "wpa-eap",
+            "802-1x.eap",
+            "peap",
+            "802-1x.phase2-auth",
+            "mschapv2",
+            "802-1x.identity",
+            identity,
+            "802-1x.password",
+            password,
+        ])
+        .stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .status()
+        .is_ok_and(|status| status.success());
+    if !added {
+        return false;
+    }
+    Command::new("nmcli")
+        .args(["connection", "up", ssid])
+        .stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .spawn()
+        .is_ok()
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
 
     fn network(ssid: &str, strength: u8, active: bool) -> Network {
         Network {
+            enterprise: false,
             ssid: ssid.into(),
             strength,
             secured: true,
@@ -212,6 +284,27 @@ mod tests {
         merge(&mut networks, network("Cafe", 40, false));
 
         assert_eq!(networks.len(), 2);
+    }
+
+    #[test]
+    fn joining_an_account_needs_all_three_parts() {
+        // A profile created with any of them missing is one that cannot authenticate, and it
+        // outlives the moment it was made.
+        assert!(!join_enterprise("", "student", "secret"));
+        assert!(!join_enterprise("Campus", "", "secret"));
+        assert!(!join_enterprise("Campus", "student", ""));
+    }
+
+    #[test]
+    fn an_account_network_is_marked_by_its_key_management_and_not_by_its_privacy_bit() {
+        // Privacy only says a key is wanted. Which kind is a different flag, and treating them
+        // as one would send a password where an account was asked for.
+        let enterprise = |flags: u32| flags & AP_SEC_KEY_MGMT_802_1X != 0;
+
+        assert!(enterprise(0x200));
+        assert!(enterprise(0x201));
+        assert!(!enterprise(AP_FLAGS_PRIVACY));
+        assert!(!enterprise(0x100));
     }
 
     #[test]

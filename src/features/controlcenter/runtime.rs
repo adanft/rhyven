@@ -2,8 +2,8 @@
 
 use super::model::{
     AudioInputs, BluetoothInputs, Control, ControlIntent, Section, adapter_control,
-    bluetooth_adapter_control, controls, pairing_control, secret_control, sectioned,
-    wired_profiles_control,
+    bluetooth_adapter_control, controls, enterprise_control, pairing_control, secret_control,
+    sectioned, wired_profiles_control,
 };
 use super::scene::{self, ControlTarget, Layout};
 use crate::bluetooth::pairing::{
@@ -97,6 +97,14 @@ pub(crate) struct ControlCenterFeature {
     secret_agent: Option<SecretAgent>,
     /// The network asking for its password, and the reply NetworkManager is waiting on.
     pending_secret: Option<PendingSecret>,
+    /// The enterprise network being joined, if one is. Started by pressing it rather than by
+    /// anything asking: there is no profile yet for NetworkManager to request secrets against.
+    joining: Option<String>,
+    /// The account name for that network, kept apart from `typed` so switching fields does not
+    /// lose whichever one is not in front.
+    identity: String,
+    /// Which of the two fields the keys are going into.
+    typing_password: bool,
     theme: Theme,
     width: i32,
     height: i32,
@@ -138,6 +146,9 @@ impl Default for ControlCenterFeature {
             typed: String::new(),
             secret_agent: None,
             pending_secret: None,
+            joining: None,
+            identity: String::new(),
+            typing_password: false,
             open_section: None,
             rows: Vec::new(),
             hovered: None,
@@ -170,6 +181,11 @@ impl ControlCenterFeature {
         } else if let Some(pending) = self.pending_secret.as_ref() {
             self.rows
                 .insert(0, secret_control(&pending.request.name, &self.typed));
+        } else if let Some(ssid) = self.joining.as_ref() {
+            self.rows.insert(
+                0,
+                enterprise_control(ssid, &self.identity, &self.typed, self.typing_password),
+            );
         }
     }
 
@@ -269,6 +285,20 @@ impl ControlCenterFeature {
                 };
             }
             ControlIntent::JoinNetwork { ssid } => {
+                // An enterprise network has nothing for a secret agent to answer yet: there is no
+                // profile, so nothing asks. It is set up here instead.
+                if self
+                    .networks
+                    .iter()
+                    .any(|network| network.ssid == ssid && network.enterprise)
+                {
+                    self.joining = Some(ssid);
+                    self.identity.clear();
+                    self.typed.clear();
+                    self.typing_password = false;
+                    self.rebuild();
+                    return OverlayEffect::Redraw;
+                }
                 wifi::join(&ssid, None);
             }
             ControlIntent::SetStreamVolume { id, percent } => {
@@ -288,6 +318,7 @@ impl ControlCenterFeature {
             }
             ControlIntent::AnswerPairing { accept } => return self.answer_pairing(accept),
             ControlIntent::AnswerSecret { accept } => return self.answer_secret(accept),
+            ControlIntent::AnswerEnterprise { accept } => return self.answer_enterprise(accept),
             ControlIntent::SetBrightness { percent } => {
                 // Floored the same way the wheel is: a screen taken to zero is one the user
                 // cannot find their way back from, because the slider goes with it.
@@ -498,6 +529,71 @@ impl ControlCenterFeature {
         self.refresh()
     }
 
+    /// Creates the profile for the network being joined, or abandons it.
+    ///
+    /// Both fields are required. A name with no secret authenticates nobody, and a secret with no
+    /// name has nothing to authenticate — NetworkManager would take either, fail, and leave the
+    /// user with a profile that does not work and no reason on screen.
+    fn answer_enterprise(&mut self, accept: bool) -> OverlayEffect {
+        let Some(ssid) = self.joining.take() else {
+            return OverlayEffect::None;
+        };
+        if accept {
+            if self.identity.is_empty() || self.typed.is_empty() {
+                self.joining = Some(ssid);
+                return OverlayEffect::None;
+            }
+            wifi::join_enterprise(&ssid, &self.identity, &self.typed);
+        }
+        // Cleared the moment they leave, so neither sits in this process waiting for the panel
+        // to be closed.
+        self.identity.clear();
+        self.typed.clear();
+        self.typing_password = false;
+        self.refresh()
+    }
+
+    /// Routes a key to the account being typed.
+    fn type_into_enterprise(&mut self, input: &KeyInput) -> OverlayEffect {
+        match input {
+            KeyInput::Action(KeyAction::Dismiss) => self.answer_enterprise(false),
+            KeyInput::Action(KeyAction::Activate) => self.answer_enterprise(true),
+            // Tab moves between the two, which is what it does in every other form.
+            KeyInput::Action(KeyAction::Tab) => {
+                self.typing_password = !self.typing_password;
+                self.rebuild();
+                OverlayEffect::Redraw
+            }
+            KeyInput::Action(KeyAction::Backspace { .. }) => {
+                let field = self.typed_field();
+                if field.pop().is_none() {
+                    return OverlayEffect::None;
+                }
+                self.rebuild();
+                OverlayEffect::Redraw
+            }
+            KeyInput::Text(text) | KeyInput::ComposedText(text) => {
+                if text.is_empty() {
+                    return OverlayEffect::None;
+                }
+                let addition = text.clone();
+                self.typed_field().push_str(&addition);
+                self.rebuild();
+                OverlayEffect::Redraw
+            }
+            _ => OverlayEffect::None,
+        }
+    }
+
+    /// Whichever of the two fields the keys are going into.
+    fn typed_field(&mut self) -> &mut String {
+        if self.typing_password {
+            &mut self.typed
+        } else {
+            &mut self.identity
+        }
+    }
+
     /// Takes whatever the secret agent collected while this cycle was dispatching.
     fn drain_secrets(&mut self) -> OverlayEffect {
         let Some(agent) = self.secret_agent.as_ref() else {
@@ -653,6 +749,9 @@ impl OverlayFeature for ControlCenterFeature {
             SessionInputEvent::Key { ref input, .. } if self.pending_secret.is_some() => {
                 self.type_into_secret(input)
             }
+            SessionInputEvent::Key { ref input, .. } if self.joining.is_some() => {
+                self.type_into_enterprise(input)
+            }
             SessionInputEvent::Key {
                 input: KeyInput::Action(KeyAction::Dismiss),
                 ..
@@ -717,6 +816,9 @@ mod tests {
     /// A feature with a known state and no bus, so nothing here can reach a real daemon.
     pub(super) fn fixture() -> ControlCenterFeature {
         let mut feature = ControlCenterFeature {
+            joining: None,
+            identity: String::new(),
+            typing_password: false,
             bus: None,
             context: None,
             plan: None,
@@ -1017,6 +1119,7 @@ mod tests {
     fn with_a_network() -> ControlCenterFeature {
         let mut feature = fixture();
         feature.networks = vec![Network {
+            enterprise: false,
             ssid: "Home".into(),
             strength: 70,
             secured: true,
@@ -1098,6 +1201,83 @@ mod tests {
                 .iter()
                 .any(|row| row.id == ControlId::BluetoothDevices)
         );
+    }
+
+    #[test]
+    fn an_account_with_a_field_missing_is_never_sent() {
+        // NetworkManager would take it, fail, and leave the user with a profile that does not
+        // work and nothing on screen to say why.
+        for (identity, password) in [("", "secret"), ("student", ""), ("", "")] {
+            let mut feature = fixture();
+            feature.joining = Some("Campus".into());
+            feature.identity = identity.into();
+            feature.typed = password.into();
+
+            assert!(matches!(
+                feature.answer_enterprise(true),
+                OverlayEffect::None
+            ));
+            assert_eq!(feature.joining.as_deref(), Some("Campus"));
+        }
+    }
+
+    #[test]
+    fn declining_an_account_clears_both_fields() {
+        // Neither should sit in this process waiting for the panel to be closed.
+        let mut feature = fixture();
+        feature.joining = Some("Campus".into());
+        feature.identity = "student".into();
+        feature.typed = "hunter2".into();
+
+        feature.answer_enterprise(false);
+
+        assert!(feature.joining.is_none());
+        assert!(feature.identity.is_empty());
+        assert!(feature.typed.is_empty());
+    }
+
+    #[test]
+    fn tab_moves_between_the_two_fields_and_typing_follows_it() {
+        let mut feature = fixture();
+        feature.joining = Some("Campus".into());
+
+        feature.type_into_enterprise(&KeyInput::Text("a".into()));
+        assert_eq!(feature.identity, "a");
+        assert!(feature.typed.is_empty());
+
+        feature.type_into_enterprise(&KeyInput::Action(KeyAction::Tab));
+        feature.type_into_enterprise(&KeyInput::Text("b".into()));
+
+        assert_eq!(feature.identity, "a");
+        assert_eq!(feature.typed, "b");
+    }
+
+    #[test]
+    fn backspace_only_shortens_the_field_in_front() {
+        let mut feature = fixture();
+        feature.joining = Some("Campus".into());
+        feature.identity = "student".into();
+        feature.typed = "hunter2".into();
+
+        feature.type_into_enterprise(&KeyInput::Action(KeyAction::Backspace { by_word: false }));
+
+        assert_eq!(feature.identity, "studen");
+        assert_eq!(feature.typed, "hunter2");
+    }
+
+    #[test]
+    fn escape_abandons_the_account_rather_than_the_panel() {
+        let mut feature = fixture();
+        feature.joining = Some("Campus".into());
+
+        let effect = feature.handle_input(SessionInputEvent::Key {
+            input: KeyInput::Action(KeyAction::Dismiss),
+            serial: 0,
+            reset_caret: false,
+        });
+
+        assert!(!matches!(effect, OverlayEffect::Dismiss));
+        assert!(feature.joining.is_none());
     }
 
     #[test]

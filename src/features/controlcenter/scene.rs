@@ -148,13 +148,14 @@ impl Layout {
                 let count = options.len().max(1) as f32;
                 DEVICE_HEIGHT * count + DEVICE_GAP * (count - 1.0) + DEVICE_GAP * 2.0
             }
-            Some(ControlKind::Prompt { detail, .. }) => {
-                let detail = if detail.is_some() {
-                    DETAIL_HEIGHT + DEVICE_GAP
-                } else {
-                    0.0
-                };
-                ROW_HEIGHT * 0.7 + detail + ACTION_HEIGHT + DEVICE_GAP * 3.0
+            Some(ControlKind::Prompt {
+                detail, secondary, ..
+            }) => {
+                // One band per field the question actually has, so a yes-or-no is not as tall as
+                // an account.
+                let fields = usize::from(detail.is_some()) + usize::from(secondary.is_some());
+                let bands = fields as f32 * (DETAIL_HEIGHT + DEVICE_GAP);
+                ROW_HEIGHT * 0.7 + bands + ACTION_HEIGHT + DEVICE_GAP * 3.0
             }
             _ => ROW_HEIGHT,
         }
@@ -706,16 +707,21 @@ fn draw_row(
                 TextAlignment::Center,
             ));
         }
-        ControlKind::Prompt { detail, accept } => {
-            if let Some(detail) = detail {
-                let band = layout.detail(all, index);
+        ControlKind::Prompt {
+            detail,
+            secondary,
+            accept,
+        } => {
+            for (offset, field) in [detail, secondary].into_iter().flatten().enumerate() {
+                let mut band = layout.detail(all, index);
+                band.y += offset as f32 * (DETAIL_HEIGHT + DEVICE_GAP);
                 scene.shapes.push(RoundedRect::new(
                     band,
                     CornerRadii::all(ROW_RADIUS),
                     colors.track,
                 ));
                 scene.text.push(text(
-                    detail,
+                    field,
                     band,
                     band.y + DETAIL_HEIGHT * 0.5 + DETAIL_SIZE * 0.35,
                     DETAIL_SIZE,
@@ -1065,6 +1071,7 @@ mod tests {
             glyph: "",
             label: "Does this code match the other device?".into(),
             kind: ControlKind::Prompt {
+                secondary: None,
                 detail: Some("000042".into()),
                 accept: "Confirm",
             },

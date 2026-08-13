@@ -43,6 +43,8 @@ pub(crate) enum ControlId {
     Pairing,
     /// A network asking for its password. The same row shape, a different question.
     Secret,
+    /// A network asking for an account, which is a name and a secret rather than one field.
+    Enterprise,
     /// One adapter, reported rather than controlled. Carries no interface name because nothing
     /// addresses one of these: an info row has nothing to press, and the panel already
     /// distinguishes rows by position.
@@ -99,6 +101,9 @@ pub(crate) enum ControlKind {
         /// The code to compare, or what the user has typed so far. Which one it is depends on the
         /// question, and neither is present for a plain yes-or-no.
         detail: Option<String>,
+        /// A second field, for the one question that needs two: an account is a name and a
+        /// secret, and sending one without the other authenticates nobody.
+        secondary: Option<String>,
         /// What accepting is called here. Confirming a code you can already see and sending a
         /// passkey you just typed are not the same act, and one label for both misnames one.
         accept: &'static str,
@@ -222,6 +227,10 @@ pub(crate) enum ControlIntent {
     /// The answer to a network's request for its password. Carries only the decision, for the same
     /// reason — and so a password never travels through a value anything else can hold.
     AnswerSecret {
+        accept: bool,
+    },
+    /// The answer to a network that wants an account. Same rule: only the decision travels.
+    AnswerEnterprise {
         accept: bool,
     },
     SetBluetoothScanning(bool),
@@ -395,6 +404,35 @@ pub(crate) fn bluetooth_adapter_control(adapter: &AdapterInfo, connected: usize)
     }
 }
 
+/// One mark per character, counted in characters so an accent does not add marks nobody typed.
+fn masked(secret: &str) -> String {
+    "\u{2022}".repeat(secret.chars().count())
+}
+
+/// The row that asks for an account, for a network that authenticates each person separately.
+///
+/// Two fields, and the one being typed into carries a caret: without it a user typing into the
+/// wrong one would see a field that never grows and no reason why.
+pub(crate) fn enterprise_control(
+    ssid: &str,
+    identity: &str,
+    password: &str,
+    on_password: bool,
+) -> Control {
+    let caret = |focused: bool| if focused { "\u{2502}" } else { "" };
+    Control {
+        id: ControlId::Enterprise,
+        section: None,
+        glyph: GLYPH_WIRELESS,
+        label: format!("Account for {ssid}"),
+        kind: ControlKind::Prompt {
+            detail: Some(format!("{identity}{}", caret(!on_password))),
+            secondary: Some(format!("{}{}", masked(password), caret(on_password))),
+            accept: "Join",
+        },
+    }
+}
+
 /// Turns a network's request for its password into the row that asks for it.
 ///
 /// The typed text is shown as bullets rather than as itself. A password read off a screen in a
@@ -407,7 +445,8 @@ pub(crate) fn secret_control(name: &str, typed: &str) -> Control {
         glyph: GLYPH_WIRELESS,
         label: format!("Password for {name}"),
         kind: ControlKind::Prompt {
-            detail: Some("\u{2022}".repeat(typed.chars().count())),
+            detail: Some(masked(typed)),
+            secondary: None,
             accept: "Join",
         },
     }
@@ -459,7 +498,11 @@ pub(crate) fn pairing_control(request: &PairingRequest, typed: &str) -> Control 
         section: None,
         glyph: GLYPH_BLUETOOTH,
         label,
-        kind: ControlKind::Prompt { detail, accept },
+        kind: ControlKind::Prompt {
+            detail,
+            secondary: None,
+            accept,
+        },
     }
 }
 
@@ -723,6 +766,11 @@ impl Control {
             (ControlId::Secret, ControlKind::Prompt { .. }) => Some(ControlIntent::AnswerSecret {
                 accept: option? == 0,
             }),
+            (ControlId::Enterprise, ControlKind::Prompt { .. }) => {
+                Some(ControlIntent::AnswerEnterprise {
+                    accept: option? == 0,
+                })
+            }
             (ControlId::OutputVolume, _) => Some(ControlIntent::ToggleMute {
                 direction: Direction::Output,
             }),
@@ -1253,6 +1301,7 @@ mod tests {
 
     fn wifi(ssid: &str, strength: u8, secured: bool, active: bool) -> Network {
         Network {
+            enterprise: false,
             ssid: ssid.into(),
             strength,
             secured,
@@ -1727,6 +1776,7 @@ mod tests {
             label: "Networks".into(),
             kind: ControlKind::Devices {
                 options: vec![DeviceOption::from(Network {
+                    enterprise: false,
                     ssid: "Home".into(),
                     strength: 70,
                     secured: true,
@@ -1805,5 +1855,78 @@ mod tests {
 
         assert_eq!(rows.len(), 1);
         assert_eq!(rows[0].section, Some(Section::Bluetooth));
+    }
+
+    #[test]
+    fn an_account_asks_for_two_things() {
+        // A name authenticates nobody without a secret, and a secret has nothing to
+        // authenticate without a name.
+        let row = enterprise_control("Campus", "student", "hunter2", true);
+
+        let ControlKind::Prompt {
+            detail, secondary, ..
+        } = &row.kind
+        else {
+            panic!("an account request must draw as a prompt");
+        };
+        assert!(detail.is_some());
+        assert!(secondary.is_some());
+    }
+
+    #[test]
+    fn an_account_name_is_shown_and_its_secret_is_not() {
+        // The name is what the user checks for a typo. The secret is not, and the panel is open
+        // in whatever room they are in.
+        let row = enterprise_control("Campus", "student", "hunter2", false);
+
+        let ControlKind::Prompt {
+            detail, secondary, ..
+        } = &row.kind
+        else {
+            panic!("an account request must draw as a prompt");
+        };
+        assert!(detail.as_deref().unwrap_or_default().contains("student"));
+        let shown = secondary.as_deref().unwrap_or_default();
+        assert!(!shown.contains("hunter2"));
+        assert!(!shown.contains('h'));
+    }
+
+    #[test]
+    fn the_field_being_typed_into_says_so() {
+        // Without it, a user typing into the wrong one sees a field that never grows and no
+        // reason why.
+        let on_name = enterprise_control("Campus", "a", "b", false);
+        let on_secret = enterprise_control("Campus", "a", "b", true);
+
+        let fields = |control: &Control| {
+            let ControlKind::Prompt {
+                detail, secondary, ..
+            } = &control.kind
+            else {
+                panic!("an account request must draw as a prompt");
+            };
+            (
+                detail.clone().unwrap_or_default(),
+                secondary.clone().unwrap_or_default(),
+            )
+        };
+        let (name, secret) = fields(&on_name);
+        assert!(name.chars().count() > secret.chars().count());
+        let (name, secret) = fields(&on_secret);
+        assert!(secret.chars().count() > name.chars().count());
+    }
+
+    #[test]
+    fn pressing_an_account_prompt_answers_only_it() {
+        let row = enterprise_control("Campus", "student", "hunter2", true);
+
+        assert_eq!(
+            row.press_intent(Some(0)),
+            Some(ControlIntent::AnswerEnterprise { accept: true })
+        );
+        assert_eq!(
+            row.press_intent(Some(1)),
+            Some(ControlIntent::AnswerEnterprise { accept: false })
+        );
     }
 }
