@@ -5,18 +5,32 @@ use super::scene::{self, ControlTarget, Layout};
 use crate::platform::audio::{self, AudioState, Device, Stream};
 use crate::platform::backlight::{self, Brightness};
 use crate::platform::bluetooth::{self, Device as BluetoothDevice};
+use crate::platform::glib_context::{GlibContext, GlibPoll};
 use crate::platform::preferences;
 use crate::platform::system_bus::SystemBus;
 use crate::platform::system_services::{self, SystemServices};
 use crate::platform::wifi::{self, Network};
 use crate::platform::xkb::{KeyAction, KeyInput};
 use crate::runtime::overlay::{
-    OverlayEffect, OverlayFeature, OverlayScene, OverlaySession, PointerCursor, SessionInputEvent,
+    FeatureSources, OverlayEffect, OverlayFeature, OverlayScene, OverlaySession, PointerCursor,
+    SessionInputEvent,
 };
 use crate::shared::ui::Rect;
 use crate::theme::{Theme, ThemeId};
+use std::time::Duration;
 
 pub(crate) struct ControlCenterFeature {
+    /// The main context the bus dispatches through, and which this overlay's poll cycle drives.
+    ///
+    /// A synchronous property read works without one, which is why the panel could be built
+    /// before this existed. Anything arriving unprompted — a signal, an incoming method call on an
+    /// object this shell exports — needs a context somebody iterates, and GLib's default one is
+    /// iterated by nobody here.
+    context: Option<GlibContext>,
+    /// The acquired poll transaction for the cycle in flight, between `prepare_sources` and
+    /// `sources_ready`. Held rather than passed, because the session hands descriptors around by
+    /// index and knows nothing about what produced them.
+    plan: Option<GlibPoll>,
     /// The system bus, absent when there is none to reach. Without it the network, Bluetooth,
     /// and power rows simply do not appear — the panel still offers whatever else it can.
     bus: Option<SystemBus>,
@@ -44,7 +58,13 @@ pub(crate) struct ControlCenterFeature {
 
 impl Default for ControlCenterFeature {
     fn default() -> Self {
-        let bus = SystemBus::connect();
+        let context = GlibContext::new();
+        // Connected with the context as thread-default, which is what binds everything the
+        // connection later delivers to this overlay's poll cycle rather than to nowhere.
+        let bus = match context.as_ref() {
+            Some(context) => context.with_thread_default(SystemBus::connect),
+            None => None,
+        };
         let mut feature = Self {
             audio: audio::query(),
             outputs: audio::devices(audio::Direction::Output),
@@ -55,6 +75,8 @@ impl Default for ControlCenterFeature {
             brightness: backlight::read(),
             services: bus.as_ref().map(system_services::read).unwrap_or_default(),
             bus,
+            context,
+            plan: None,
             rows: Vec::new(),
             hovered: None,
             dragging: None,
@@ -192,7 +214,50 @@ impl ControlCenterFeature {
     }
 }
 
+impl ControlCenterFeature {
+    /// Acquires this cycle's poll transaction, or reports nothing to watch.
+    ///
+    /// A context that will not acquire means something else on this thread holds it, which cannot
+    /// happen here — but reporting no descriptors is the honest answer either way, and the next
+    /// cycle asks again.
+    fn prepare_bus(&mut self) -> FeatureSources {
+        let Some(context) = self.context.as_ref() else {
+            return FeatureSources::default();
+        };
+        let Ok(plan) = context.prepare_poll() else {
+            return FeatureSources::default();
+        };
+        let timeout = match plan.timeout() {
+            // GLib spells "no deadline of my own" as -1, which is the session's default too.
+            negative if negative < 0 => None,
+            milliseconds => Some(Duration::from_millis(milliseconds as u64)),
+        };
+        let fds = plan.fds().collect();
+        self.plan = Some(plan);
+        FeatureSources { fds, timeout }
+    }
+
+    /// Dispatches whatever the bus delivered this cycle.
+    fn dispatch_bus(&mut self, revents: &[i16]) -> OverlayEffect {
+        let (Some(context), Some(plan)) = (self.context.as_ref(), self.plan.take()) else {
+            return OverlayEffect::None;
+        };
+        // A failed completion has already released the context by dropping the plan, and the next
+        // cycle prepares a fresh one. There is nothing here to report to the user.
+        let _ = context.complete_poll(plan, revents);
+        OverlayEffect::None
+    }
+}
+
 impl OverlayFeature for ControlCenterFeature {
+    fn prepare_sources(&mut self) -> FeatureSources {
+        self.prepare_bus()
+    }
+
+    fn sources_ready(&mut self, revents: &[i16]) -> OverlayEffect {
+        self.dispatch_bus(revents)
+    }
+
     fn resized(&mut self, width: i32, height: i32) {
         self.width = width;
         self.height = height;
@@ -266,9 +331,11 @@ mod tests {
     use crate::platform::system_services::{BluetoothState, PowerProfile};
 
     /// A feature with a known state and no bus, so nothing here can reach a real daemon.
-    fn fixture() -> ControlCenterFeature {
+    pub(super) fn fixture() -> ControlCenterFeature {
         let mut feature = ControlCenterFeature {
             bus: None,
+            context: None,
+            plan: None,
             audio: AudioState {
                 sink: Endpoint {
                     volume: 40,
@@ -383,5 +450,51 @@ mod tests {
         let feature = fixture();
 
         assert_eq!(feature.panel_bounds(1920, 1080), feature.layout().panel);
+    }
+
+    #[test]
+    fn without_a_context_the_panel_asks_for_nothing_to_be_watched() {
+        // A machine with no bus still opens the panel. Reporting a descriptor there would have the
+        // session poll something nobody reads, and reporting a timeout would wake it for nothing.
+        let mut feature = fixture();
+
+        let requested = feature.prepare_sources();
+
+        assert!(requested.fds.is_empty());
+        assert!(requested.timeout.is_none());
+        assert!(matches!(feature.sources_ready(&[]), OverlayEffect::None));
+    }
+}
+
+#[cfg(test)]
+mod live_probe {
+    use super::tests::fixture;
+    use super::*;
+
+    /// Prepares and completes one real cycle against the real bus.
+    ///
+    /// Asserts nothing about what is on the machine — a container has no system bus, and that is
+    /// an ordinary environment. What it proves is that the acquisition, the query, and the
+    /// completion agree with each other, which nothing synthetic can show.
+    #[test]
+    fn one_poll_cycle_against_the_real_bus_balances() {
+        let Some(context) = GlibContext::new() else {
+            return;
+        };
+        let Some(_bus) = context.with_thread_default(SystemBus::connect) else {
+            return;
+        };
+        let mut feature = fixture();
+        feature.context = Some(context);
+
+        let requested = feature.prepare_sources();
+        // A live connection always watches at least its own socket.
+        assert!(!requested.fds.is_empty());
+
+        let quiet = vec![0i16; requested.fds.len()];
+        assert!(matches!(feature.sources_ready(&quiet), OverlayEffect::None));
+        // The plan is consumed, so the next cycle acquires cleanly rather than finding it held.
+        assert!(feature.plan.is_none());
+        assert!(!feature.prepare_sources().fds.is_empty());
     }
 }
