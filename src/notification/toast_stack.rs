@@ -169,6 +169,7 @@ mod tests {
                 age: "2m",
                 app_name_width: 64.0,
                 body_lines: BODY_LINES,
+                expanded: false,
                 id: entry.id,
                 icon_name: "example",
                 desktop_entry: "org.example.App",

@@ -763,4 +763,30 @@ mod tests {
 
         assert!(metrics.is_valid());
     }
+
+    #[test]
+    fn a_long_body_reports_past_the_collapsed_budget() {
+        // What decides whether a notification offers to open is the difference between its real
+        // line count and the three a collapsed card shows. A measurement capped at three cannot
+        // express it, and this is the only place that can prove the cap is actually higher —
+        // Pango decides where the lines break, not this crate.
+        let mut fonts = FontRasterizer::new().expect("font rasterizer should initialize");
+        let paragraph = "This sentence exists to wrap. ".repeat(20);
+
+        let counted = fonts
+            .line_count(TextRunRequest {
+                weight: FontWeight::default(),
+                content: &paragraph,
+                font_stack: FontStack::UI,
+                pixel_size: 13,
+                maximum_width: Some(280),
+                maximum_lines: 12,
+                alignment: TextAlignment::Start,
+                overflow: TextOverflow::EndEllipsis,
+            })
+            .expect("a wrapped paragraph should measure");
+
+        assert!(counted > 3, "measured {counted} lines");
+        assert!(counted <= 12, "measured {counted} lines");
+    }
 }

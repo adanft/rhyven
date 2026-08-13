@@ -4,8 +4,8 @@ use crate::bar::layout::{BarColors, BarContent, BarIntent, BarLayout, BarModules
 use crate::bar::model::{IndicatorState, ModuleContent, ModuleId};
 use crate::bar::modules as bar_modules;
 use crate::notification::card::{
-    BODY_LINES, BODY_SIZE, CARD_WIDTH, CardColors, CardIntent, CardRecord, CardZone, HEADER_SIZE,
-    UNDERLINE_HEIGHT, UNDERLINE_OFFSET, body_width,
+    BODY_LINES, BODY_SIZE, CARD_WIDTH, CardColors, CardIntent, CardRecord, CardZone,
+    EXPANDED_BODY_LINES, HEADER_SIZE, UNDERLINE_HEIGHT, UNDERLINE_OFFSET, body_width,
 };
 use crate::notification::center::{
     CenterIntent, CenterLayout, CenterPalette, CenterZone, PANEL_HEIGHT as CENTER_HEIGHT,
@@ -13,7 +13,7 @@ use crate::notification::center::{
 };
 use crate::notification::dbus::{DbusRequest, NotificationDbus};
 use crate::notification::markup::BodyLink;
-use crate::notification::model::{CloseReason, LifecycleToken};
+use crate::notification::model::{CloseReason, LifecycleToken, NotificationId};
 use crate::notification::state::{NotificationEffect, NotificationState};
 use crate::notification::toast_stack::{
     SURFACE_HEIGHT as TOAST_HEIGHT, SURFACE_WIDTH as TOAST_WIDTH, ToastStack,
@@ -52,6 +52,7 @@ use crate::shared::ui::{
     TextConstraint, TextCursorMap, TextOverflow, TextStyle,
 };
 use crate::theme::{Theme, ThemeId};
+use std::collections::HashSet;
 use std::ffi::{CStr, c_char, c_void};
 use std::ptr;
 use std::time::{Duration, Instant};
@@ -385,6 +386,12 @@ struct NotificationRuntime {
     /// rather than hit-testing stale geometry.
     toast_body_lines: Vec<u16>,
     center_body_lines: Vec<u16>,
+    /// Which notifications the user opened to read in full.
+    ///
+    /// Kept by identity rather than by position: history shifts as notifications arrive and are
+    /// dismissed, and an index would silently start pointing at somebody else's message. Cleared
+    /// entries are pruned when history is, so the set cannot grow without bound.
+    expanded: HashSet<NotificationId>,
     toast_hover: Option<(usize, CardZone)>,
     /// The toast card currently paused by hover, independent of `toast_hover`'s zone: a
     /// countdown pauses on any part of the card, actionable or not, while the cursor and visual
@@ -498,6 +505,7 @@ impl NotificationRuntime {
             center_scroll: 0,
             toast_body_lines: Vec::new(),
             center_body_lines: Vec::new(),
+            expanded: HashSet::new(),
             toast_hover: None,
             toast_hover_pause: None,
             center_hover: None,
@@ -1672,7 +1680,13 @@ impl NotificationRuntime {
             return;
         }
         let ages = card_ages(&self.state, wall_clock_seconds());
-        let records = card_records(&self.state, &ages, &[], &self.center_body_lines);
+        let records = card_records(
+            &self.state,
+            &ages,
+            &[],
+            &self.center_body_lines,
+            &self.expanded,
+        );
         let hover = CenterLayout::new().hover(x, y, &records, self.center_scroll);
         drop(records);
         if self.center_hover == hover {
@@ -1782,6 +1796,9 @@ impl NotificationRuntime {
             return;
         };
         let effects = match intent {
+            // A toast never offers the control, so there is nothing here to toggle. Handled
+            // rather than ignored so a future toast that did offer one cannot silently do nothing.
+            CardIntent::ToggleExpanded => return,
             CardIntent::Dismiss => {
                 self.state
                     .close(lifecycle, CloseReason::Dismissed, self.now())
@@ -1843,7 +1860,7 @@ impl NotificationRuntime {
         let ages = card_ages(&self.state, wall_clock_seconds());
         let bodies = card_bodies(&self.state);
         let lines = body_line_counts(self.center.renderer.as_mut(), &bodies);
-        let records = card_records(&self.state, &ages, &[], &lines);
+        let records = card_records(&self.state, &ages, &[], &lines, &self.expanded);
         let intent = CenterLayout::new().hit(x, y, &records, self.center_scroll);
         drop(records);
         if let Some(intent) = intent {
@@ -1863,9 +1880,13 @@ impl NotificationRuntime {
             CenterIntent::ClearHistory => {
                 self.state.clear_history();
                 self.center_scroll = 0;
+                self.expanded.clear();
             }
             CenterIntent::Dismiss(id) => {
                 self.state.dismiss_history(id);
+                // A notification that is gone cannot be open. Without this the set would keep one
+                // entry per card ever expanded, for as long as the shell runs.
+                self.expanded.remove(&id);
                 // Deleting the record must also end its presentation: a card the user deleted
                 // cannot keep sitting on screen as a toast.
                 if let Some(lifecycle) = self.lifecycle_for(id.get()) {
@@ -1885,8 +1906,26 @@ impl NotificationRuntime {
                 let ages = card_ages(&self.state, wall_clock_seconds());
                 let bodies = card_bodies(&self.state);
                 let lines = body_line_counts(self.center.renderer.as_mut(), &bodies);
-                let remaining = card_records(&self.state, &ages, &[], &lines);
+                let remaining = card_records(&self.state, &ages, &[], &lines, &self.expanded);
                 self.center_scroll = layout.clamp_scroll_rows(self.center_scroll, &remaining);
+            }
+            CenterIntent::ToggleExpanded(id) => {
+                if !self.expanded.remove(&id) {
+                    self.expanded.insert(id);
+                }
+                // History also evicts its oldest silently, which reaches no handler. Pruning
+                // against what history actually holds is what bounds this set by history's own
+                // cap rather than by how many cards were ever opened.
+                let live: HashSet<NotificationId> =
+                    self.state.history().iter().map(|entry| entry.id).collect();
+                self.expanded.retain(|id| live.contains(id));
+                // The card changed height, so every row below it moved and the offset that was
+                // valid a moment ago may now point past the end.
+                let ages = card_ages(&self.state, wall_clock_seconds());
+                let bodies = card_bodies(&self.state);
+                let lines = body_line_counts(self.center.renderer.as_mut(), &bodies);
+                let records = card_records(&self.state, &ages, &[], &lines, &self.expanded);
+                self.center_scroll = layout.clamp_scroll_rows(self.center_scroll, &records);
             }
             CenterIntent::PressBody { index, offset } => self.open_body_link(index, offset),
             // A history entry whose record already closed or expired has nothing to invoke.
@@ -1945,7 +1984,7 @@ impl NotificationRuntime {
         let ages = card_ages(&self.state, wall_clock_seconds());
         let bodies = card_bodies(&self.state);
         let lines = body_line_counts(self.center.renderer.as_mut(), &bodies);
-        let records = card_records(&self.state, &ages, &[], &lines);
+        let records = card_records(&self.state, &ages, &[], &lines, &self.expanded);
         let next = CenterLayout::new().scroll_by(self.center_scroll, delta_rows, &records);
         if next == self.center_scroll {
             return;
@@ -2531,7 +2570,7 @@ impl NotificationRuntime {
         // Hover resolution tests against exactly what this paint measured, so it never needs to
         // re-shape text on a motion event.
         self.center_body_lines = lines.clone();
-        let records = card_records(&self.state, &ages, &widths, &lines);
+        let records = card_records(&self.state, &ages, &widths, &lines, &self.expanded);
         let composed = CenterLayout::new().scene(
             &records,
             self.state.dnd_enabled(),
@@ -2862,9 +2901,11 @@ fn card_names(state: &NotificationState) -> Vec<&str> {
         .collect()
 }
 
-/// Measures how many lines each body wraps onto at the card's body width, capped at what a card
-/// draws. A body with more to say is ellipsized on that last line, so the count never needs to
-/// know how much more there was.
+/// Measures how many lines each body wraps onto at the card's body width.
+///
+/// Capped at what an *expanded* card draws rather than at what a collapsed one does. A count that
+/// stopped at three could not tell a body that ends on its third line from one with ten more, and
+/// that difference is exactly what decides whether the card offers to open at all.
 fn body_line_counts(renderer: Option<&mut Renderer>, bodies: &[&str]) -> Vec<u16> {
     let Some(renderer) = renderer else {
         return Vec::new();
@@ -2893,7 +2934,7 @@ fn measured_body_text(body: &str) -> Text<'_> {
         style: TextStyle::new(FontStack::UI, BODY_SIZE, Color::TRANSPARENT),
         constraint: Some(TextConstraint {
             maximum_width: body_width(),
-            maximum_lines: BODY_LINES,
+            maximum_lines: EXPANDED_BODY_LINES,
             alignment: TextAlignment::Start,
             overflow: TextOverflow::EndEllipsis,
         }),
@@ -2996,6 +3037,9 @@ fn toast_records<'a>(
             urgency: record.urgency,
             // A toast is a live record by definition: always actionable.
             actionable: true,
+            // Never. A toast leaves on its own, and a control that grew one on its way out would
+            // be offering something that will not be there to read.
+            expanded: false,
         })
         .collect()
 }
@@ -3005,6 +3049,7 @@ fn card_records<'a>(
     ages: &'a [String],
     widths: &[f32],
     lines: &[u16],
+    expanded: &HashSet<NotificationId>,
 ) -> Vec<CardRecord<'a>> {
     state
         .history()
@@ -3027,6 +3072,7 @@ fn card_records<'a>(
                 .records()
                 .iter()
                 .any(|record| record.lifecycle.id == entry.id),
+            expanded: expanded.contains(&entry.id),
         })
         .collect()
 }
@@ -3721,7 +3767,13 @@ mod tests {
     fn center_records(runtime: &NotificationRuntime) -> Vec<CardRecord<'_>> {
         let ages = card_ages(&runtime.state, wall_clock_seconds());
         // Leaking the ages keeps the borrow simple in a test helper; the process is about to end.
-        card_records(&runtime.state, Box::leak(ages.into_boxed_slice()), &[], &[])
+        card_records(
+            &runtime.state,
+            Box::leak(ages.into_boxed_slice()),
+            &[],
+            &[],
+            &runtime.expanded,
+        )
     }
     use crate::notification::model::{NotificationAction, NotificationRequest, Timeout, Urgency};
     use crate::runtime::overlay::pacing::RenderPacing;
@@ -4117,7 +4169,7 @@ mod tests {
         receive(&mut runtime, "second");
         let layout = CenterLayout::new();
         let ages = card_ages(&runtime.state, wall_clock_seconds());
-        let records = card_records(&runtime.state, &ages, &[], &[]);
+        let records = card_records(&runtime.state, &ages, &[], &[], &runtime.expanded);
         let rows = layout.rows(&records, 0);
         let (dismissed, kept) = (rows[0].id, rows[1].id);
         let dismiss = rows[0].card.dismiss;
@@ -4152,6 +4204,54 @@ mod tests {
         assert_eq!(runtime.state.records().len(), 1);
         assert_eq!(runtime.state.history().len(), 1);
         assert_eq!(runtime.state.history()[0].id, kept);
+    }
+
+    #[test]
+    fn opening_a_card_and_closing_it_again_leaves_nothing_behind() {
+        let mut runtime = runtime_with_notification();
+        let id = runtime.state.history()[0].id;
+
+        runtime.apply_center_intent(CenterIntent::ToggleExpanded(id));
+        assert!(runtime.expanded.contains(&id));
+
+        runtime.apply_center_intent(CenterIntent::ToggleExpanded(id));
+        assert!(runtime.expanded.is_empty());
+    }
+
+    #[test]
+    fn a_notification_that_is_gone_cannot_still_be_open() {
+        // Otherwise the set keeps one entry per card ever expanded, for as long as the shell runs.
+        let mut runtime = runtime_with_notification();
+        let id = runtime.state.history()[0].id;
+        runtime.apply_center_intent(CenterIntent::ToggleExpanded(id));
+
+        runtime.apply_center_intent(CenterIntent::Dismiss(id));
+
+        assert!(runtime.expanded.is_empty());
+    }
+
+    #[test]
+    fn clearing_the_history_closes_everything_with_it() {
+        let mut runtime = runtime_with_notification();
+        let id = runtime.state.history()[0].id;
+        runtime.apply_center_intent(CenterIntent::ToggleExpanded(id));
+
+        runtime.apply_center_intent(CenterIntent::ClearHistory);
+
+        assert!(runtime.expanded.is_empty());
+    }
+
+    #[test]
+    fn a_toast_never_offers_to_be_opened() {
+        // A toast leaves on its own. A control that grew one on its way out would be offering
+        // something that will not be there to read.
+        let runtime = runtime_with_notification();
+        let ages = toast_ages(&runtime.state, 0);
+
+        let records = toast_records(&runtime.state, &ages, &[], &[u16::MAX]);
+
+        assert!(!records.is_empty());
+        assert!(records.iter().all(|record| !record.expanded));
     }
 
     #[test]
@@ -4271,7 +4371,7 @@ mod tests {
         let toast_age = toast_ages(&runtime.state, wall_clock_seconds());
         let center_age = card_ages(&runtime.state, wall_clock_seconds());
         let toast = toast_records(&runtime.state, &toast_age, &[], &[]);
-        let center = card_records(&runtime.state, &center_age, &[], &[]);
+        let center = card_records(&runtime.state, &center_age, &[], &[], &runtime.expanded);
 
         // One card, two hosts: the record they draw is the same in everything that matters.
         assert_eq!(toast.len(), 1);
@@ -4316,7 +4416,7 @@ mod tests {
             .expect("notification should be accepted");
         let layout = CenterLayout::new();
         let ages = card_ages(&runtime.state, wall_clock_seconds());
-        let records = card_records(&runtime.state, &ages, &[], &[]);
+        let records = card_records(&runtime.state, &ages, &[], &[], &runtime.expanded);
         let button = layout.rows(&records, 0)[0].card.actions()[0].bounds;
 
         runtime.press_center(button.x + 1.0, button.y + 1.0);
@@ -4353,7 +4453,7 @@ mod tests {
         let layout = CenterLayout::new();
         let title = layout.title();
         let ages = card_ages(&runtime.state, wall_clock_seconds());
-        let records = card_records(&runtime.state, &ages, &[], &[]);
+        let records = card_records(&runtime.state, &ages, &[], &[], &runtime.expanded);
         let card = layout.rows(&records, 0)[0].card.layout.bounds;
 
         runtime.press_center(title.x + 1.0, title.y + 1.0);

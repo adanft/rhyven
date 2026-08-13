@@ -90,6 +90,13 @@ const SUMMARY_BASELINE: f32 = SUMMARY_TOP + 17.0;
 /// one sender take over the screen — and a fixed cap means no card can be taller than the four
 /// above it put together.
 pub(crate) const BODY_LINES: u16 = 3;
+/// How many lines an expanded card shows.
+///
+/// Bounded rather than unbounded: a body is untrusted text from any application on the machine,
+/// and one that expanded to whatever it wanted could push every other card off a screen the user
+/// opened to read them. Twelve is four times the collapsed budget, which is enough to hold a
+/// message somebody actually wrote and short of a card that fills the panel by itself.
+pub(crate) const EXPANDED_BODY_LINES: u16 = 12;
 pub(crate) const BODY_SIZE: f32 = 14.0;
 const BODY_LINE_HEIGHT: f32 = 19.0;
 const BODY_TOP: f32 = SUMMARY_TOP + SUMMARY_HEIGHT + ROW_GAP;
@@ -101,6 +108,16 @@ const ACTION_WIDTH: f32 = 96.0;
 const ACTION_GAP: f32 = 6.0;
 const ACTION_LABEL_BASELINE: f32 = 16.0;
 const DISMISS_LABEL: &str = "\u{00d7}";
+/// The control that opens and closes a long body. Chevrons, from the same icon font every other
+/// glyph in this shell comes from.
+const EXPAND_LABEL: &str = "\u{f078}";
+const COLLAPSE_LABEL: &str = "\u{f077}";
+/// Smaller than the close control beside it: closing a notification is the decision, and showing
+/// more of one is not. It sits in the same column so the two can only ever share an edge.
+const EXPAND_SIZE: f32 = 20.0;
+const EXPAND_BASELINE: f32 = 14.0;
+/// How far below the close control it sits, so the two do not read as one stacked control.
+const EXPAND_GAP: f32 = 6.0;
 /// The specification's name for the action a click on the notification itself invokes. It is
 /// never drawn as a button: the card *is* its button.
 pub(crate) const DEFAULT_ACTION: &str = "default";
@@ -186,9 +203,19 @@ pub(crate) struct CardRecord<'a> {
     /// invoke one without emitting `ActionInvoked` after `NotificationClosed`, so its buttons
     /// are not drawn at all rather than drawn dead.
     pub actionable: bool,
-    /// How many lines the body wraps onto at [`body_width`], measured by the host and capped at
-    /// [`BODY_LINES`]. Zero for a body that draws nothing.
+    /// How many lines the body wraps onto at [`body_width`], measured by the host at the expanded
+    /// budget. Zero for a body that draws nothing.
+    ///
+    /// Measured uncollapsed even when the card is collapsed: what separates a body with more to
+    /// read from one that simply ends is the difference between this and [`BODY_LINES`], and a
+    /// count already capped at three cannot express it.
     pub body_lines: u16,
+    /// Whether the user asked to see the whole body.
+    ///
+    /// The host owns this, not the card: the centre remembers which notifications are open across
+    /// repaints, and a toast never sets it — a toast is a glance that leaves on its own, and a
+    /// control that grows one on its way out is offering something that will not be there.
+    pub expanded: bool,
 }
 
 impl<'a> CardRecord<'a> {
@@ -211,7 +238,19 @@ impl<'a> CardRecord<'a> {
 
     /// How many body lines this card draws.
     pub(crate) fn visible_body_lines(&self) -> u16 {
-        self.body_lines.min(BODY_LINES)
+        self.body_lines.min(if self.expanded {
+            EXPANDED_BODY_LINES
+        } else {
+            BODY_LINES
+        })
+    }
+
+    /// Whether there is more body than the collapsed card shows.
+    ///
+    /// What the control's presence answers. A card whose body ends inside three lines gets no
+    /// control at all, rather than one that expands nothing.
+    pub(crate) fn can_expand(&self) -> bool {
+        self.body_lines > BODY_LINES
     }
 
     /// How many action buttons this card draws.
@@ -249,6 +288,8 @@ pub(crate) struct CardAction {
 #[derive(Debug, Clone, PartialEq)]
 pub(crate) enum CardIntent {
     Dismiss,
+    /// Show the rest of this body, or stop showing it. The host owns which cards are open.
+    ToggleExpanded,
     InvokeAction {
         key: String,
     },
@@ -269,6 +310,8 @@ pub(crate) enum CardZone {
     /// Addresses the record's own action list, the same index [`CardAction::index`] carries.
     Action(usize),
     Body,
+    /// The control that opens or closes a long body.
+    Expand,
     WholeCard,
 }
 
@@ -370,6 +413,9 @@ pub(crate) struct Card {
     /// The host fills it with a bitmap or a glyph fallback.
     pub icon: Rect,
     pub dismiss: Rect,
+    /// Absent when the body already fits, which is what makes the control's presence mean
+    /// something rather than being a chevron that expands nothing.
+    pub expand: Option<Rect>,
     actions: [CardAction; VISIBLE_ACTIONS],
     action_count: usize,
 }
@@ -449,6 +495,20 @@ impl Card {
                 ),
                 DISMISS_SIZE,
             ),
+            // Directly under the close control, in the column both share. Anchored to the top of
+            // the body rather than centred in it, so it does not walk down the card as the body
+            // it opened grows.
+            expand: record.can_expand().then(|| {
+                CardLayout::centred(
+                    Rect::new(
+                        layout.close_column.x,
+                        layout.header_row.y + layout.header_row.height + EXPAND_GAP,
+                        layout.close_column.width,
+                        EXPAND_SIZE,
+                    ),
+                    EXPAND_SIZE,
+                )
+            }),
             actions,
             action_count,
             layout,
@@ -468,6 +528,9 @@ impl Card {
         if self.dismiss.contains(x, y) {
             return Some(CardZone::Dismiss);
         }
+        if self.expand.is_some_and(|expand| expand.contains(x, y)) {
+            return Some(CardZone::Expand);
+        }
         for action in self.actions() {
             if action.bounds.contains(x, y) {
                 return Some(CardZone::Action(action.index));
@@ -486,6 +549,7 @@ impl Card {
     pub(crate) fn hit(&self, x: f32, y: f32, record: &CardRecord<'_>) -> Option<CardIntent> {
         match self.locate(x, y, record)? {
             CardZone::Dismiss => Some(CardIntent::Dismiss),
+            CardZone::Expand => Some(CardIntent::ToggleExpanded),
             CardZone::Action(index) => Some(CardIntent::InvokeAction {
                 key: record.actions[index].key.clone(),
             }),
@@ -622,6 +686,33 @@ impl Card {
             TextAlignment::Center,
             factor,
         ));
+        if let Some(expand) = self.expand {
+            shapes.push(
+                RoundedRect::new(
+                    expand,
+                    CornerRadii::all(expand.width * 0.5),
+                    if hover == Some(CardZone::Expand) {
+                        colors.control_hover
+                    } else {
+                        colors.control_background
+                    },
+                )
+                .scaled(factor),
+            );
+            text.push(label(
+                if record.expanded {
+                    COLLAPSE_LABEL
+                } else {
+                    EXPAND_LABEL
+                },
+                (expand.x, expand.y + EXPAND_BASELINE),
+                LABEL_SIZE,
+                colors.text_muted,
+                expand.width,
+                TextAlignment::Center,
+                factor,
+            ));
+        }
         for action in self.actions() {
             shapes.push(
                 // A pill, like every other control on the card: the radius is half the height,
@@ -790,12 +881,20 @@ mod tests {
         }
     }
 
+    /// A record whose body wraps onto `lines`, which is what every expansion rule turns on.
+    fn sized(lines: u16) -> CardRecord<'static> {
+        let mut subject = record(&[], &[]);
+        subject.body_lines = lines;
+        subject
+    }
+
     fn record<'a>(actions: &'a [NotificationAction], links: &'a [BodyLink]) -> CardRecord<'a> {
         CardRecord {
             app_name: "Example App",
             age: "2m",
             app_name_width: 64.0,
             body_lines: BODY_LINES,
+            expanded: false,
             id: NotificationId::new(1).expect("nonzero identifier"),
             icon_name: "example",
             desktop_entry: "org.example.App",
@@ -1590,5 +1689,105 @@ mod tests {
         assert_eq!(unhovered[0].fill, COLORS.card_background);
         assert_eq!(hovered_card[0].fill, COLORS.card_background);
         assert_eq!(hovered_card[2].fill, unhovered[2].fill);
+    }
+
+    #[test]
+    fn a_body_that_already_fits_offers_nothing_to_open() {
+        // A chevron that expanded nothing would be a control that lies about having more.
+        for lines in 0..=BODY_LINES {
+            let record = sized(lines);
+
+            assert!(!record.can_expand(), "{lines} lines fit already");
+            assert!(Card::new(0.0, 0.0, &record).expand.is_none());
+        }
+    }
+
+    #[test]
+    fn a_body_with_more_to_read_offers_to_open() {
+        let record = sized(BODY_LINES + 1);
+
+        assert!(record.can_expand());
+        assert!(Card::new(0.0, 0.0, &record).expand.is_some());
+    }
+
+    #[test]
+    fn opening_a_card_shows_the_rest_and_grows_it() {
+        let mut record = sized(BODY_LINES + 4);
+        let collapsed = record.height();
+        assert_eq!(record.visible_body_lines(), BODY_LINES);
+
+        record.expanded = true;
+
+        assert_eq!(record.visible_body_lines(), BODY_LINES + 4);
+        assert!(record.height() > collapsed);
+    }
+
+    #[test]
+    fn an_open_card_still_stops_somewhere() {
+        // A body is untrusted text from any application on the machine. One that expanded to
+        // whatever it wanted could push every other card off a panel opened to read them.
+        let mut record = sized(u16::MAX);
+        record.expanded = true;
+
+        assert_eq!(record.visible_body_lines(), EXPANDED_BODY_LINES);
+    }
+
+    #[test]
+    fn the_control_never_lands_on_the_one_beside_it() {
+        // Both live in the close column. Overlapping would make dismissing and expanding the same
+        // press, and one of them deletes the notification.
+        let mut record = sized(BODY_LINES + 6);
+        for expanded in [false, true] {
+            record.expanded = expanded;
+            let card = Card::new(0.0, 0.0, &record);
+            let expand = card.expand.expect("a long body offers to open");
+
+            assert!(
+                expand.y >= card.dismiss.y + card.dismiss.height,
+                "expanded={expanded}"
+            );
+            assert!(expand.y + expand.height <= card.layout.bounds.y + card.layout.bounds.height);
+        }
+    }
+
+    #[test]
+    fn opening_a_card_does_not_move_the_control_that_opened_it() {
+        // It is anchored under the close control rather than centred in the body, so a second
+        // press lands on the same place the first one did.
+        let mut record = sized(BODY_LINES + 6);
+        let collapsed = Card::new(0.0, 0.0, &record).expand;
+        record.expanded = true;
+
+        assert_eq!(Card::new(0.0, 0.0, &record).expand, collapsed);
+    }
+
+    #[test]
+    fn pressing_the_control_asks_to_toggle_and_nothing_else() {
+        let record = sized(BODY_LINES + 2);
+        let card = Card::new(0.0, 0.0, &record);
+        let expand = card.expand.expect("a long body offers to open");
+
+        let zone = card.locate(expand.x + 2.0, expand.y + 2.0, &record);
+        let intent = card.hit(expand.x + 2.0, expand.y + 2.0, &record);
+
+        assert_eq!(zone, Some(CardZone::Expand));
+        assert_eq!(intent, Some(CardIntent::ToggleExpanded));
+    }
+
+    #[test]
+    fn closing_still_wins_where_the_two_controls_are_closest() {
+        // Dismiss is checked first. Whatever the geometry becomes, deleting a notification must
+        // never be reachable by a press meant for the control below it, or the reverse.
+        let record = sized(BODY_LINES + 2);
+        let card = Card::new(0.0, 0.0, &record);
+
+        assert_eq!(
+            card.locate(
+                card.dismiss.x + card.dismiss.width * 0.5,
+                card.dismiss.y + card.dismiss.height - 0.5,
+                &record
+            ),
+            Some(CardZone::Dismiss)
+        );
     }
 }

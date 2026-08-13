@@ -106,6 +106,8 @@ pub(crate) enum CenterIntent {
         index: usize,
         offset: f32,
     },
+    /// Show the rest of this notification's body, or stop showing it.
+    ToggleExpanded(NotificationId),
 }
 
 /// Which control on the center itself, or which zone of which card, the pointer sits over.
@@ -421,6 +423,7 @@ impl CenterLayout {
                     index: row.index,
                     offset,
                 },
+                CardIntent::ToggleExpanded => CenterIntent::ToggleExpanded(row.id),
             });
         }
         None
@@ -495,6 +498,7 @@ mod tests {
                 age: "2m",
                 app_name_width: 64.0,
                 body_lines: BODY_LINES,
+                expanded: false,
                 id: entry.id,
                 icon_name: "example",
                 desktop_entry: "org.example.App",
