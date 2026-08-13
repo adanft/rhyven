@@ -4,10 +4,13 @@
 //! `GetSecrets` and then waits while a person types. So the callback decodes the request, hands it
 //! on, and keeps the invocation until an answer arrives.
 //!
-//! Only the pre-shared key is answered. That is what a home or a café network uses, and it is the
-//! one secret a single field can carry. Enterprise networks want an identity and a certificate and
-//! sometimes a second factor, which is a form rather than a field — those are refused here so
-//! NetworkManager falls back to whatever else is registered, rather than answered badly.
+//! Two secrets are answered, and both because a single field carries them: a network's pre-shared
+//! key, and an enterprise network's password when the profile already holds everything else.
+//!
+//! Nothing beyond that. An enterprise network being set up for the first time needs an identity, a
+//! method and often a certificate — a form rather than a field, and one this shell has no business
+//! guessing at. Those are refused so NetworkManager falls back to whatever else is registered
+//! rather than being answered badly.
 
 use std::cell::RefCell;
 use std::collections::VecDeque;
@@ -32,10 +35,14 @@ const AGENT_PATH: &CStr = c"/org/freedesktop/NetworkManager/SecretAgent";
 /// What NetworkManager files this agent's registration under. Reverse-DNS, like every other one.
 const IDENTIFIER: &str = "org.wayface.SecretAgent";
 
-/// The setting whose secrets this agent can answer.
+/// The settings whose secrets this agent can answer, and the one key inside each that a single
+/// field carries.
 const WIRELESS_SECURITY: &str = "802-11-wireless-security";
-/// And the one key inside it that a single field carries.
-const PSK: &CStr = c"psk";
+const PSK: &str = "psk";
+/// An enterprise network. Only its password, and only when the profile already holds the identity
+/// and the method — see the note at the top.
+const ENTERPRISE: &str = "802-1x";
+const PASSWORD: &str = "password";
 
 /// `NM_SECRET_AGENT_GET_SECRETS_FLAG_ALLOW_INTERACTION`. Without it NetworkManager is asking what
 /// this agent already knows, and this agent stores nothing — so the answer is that it has none.
@@ -132,6 +139,10 @@ pub(crate) struct SecretRequest {
     /// The setting being asked about, kept so the reply is filed under what was asked rather than
     /// under what this module assumed.
     pub setting: String,
+    /// The key inside that setting the answer belongs under. Carried rather than derived at reply
+    /// time, so the decision about what this agent is willing to answer is made in exactly one
+    /// place — the one that also decided to accept the request at all.
+    pub key: String,
 }
 
 /// A request, with the reply channel NetworkManager is still waiting on.
@@ -146,8 +157,9 @@ impl PendingSecret {
     /// Consumes the request: an invocation may be answered once, and a second reply on the same
     /// one aborts the process from inside GLib rather than returning an error.
     pub(crate) fn answer(self, password: &str) {
-        let (Ok(setting), Ok(password)) = (
+        let (Ok(setting), Ok(key), Ok(password)) = (
             CString::new(self.request.setting.as_str()),
+            CString::new(self.request.key.as_str()),
             CString::new(password),
         ) else {
             // A NUL inside either is not something to strip and send anyway — it would file the
@@ -156,7 +168,10 @@ impl PendingSecret {
         };
         // SAFETY: the reply is a floating variant, consumed by the invocation.
         unsafe {
-            g_dbus_method_invocation_return_value(self.invocation, secrets(&setting, &password))
+            g_dbus_method_invocation_return_value(
+                self.invocation,
+                secrets(&setting, &key, &password),
+            )
         };
     }
 
@@ -190,12 +205,12 @@ impl PendingSecret {
 ///
 /// # Safety
 /// The returned variant is floating and must be consumed exactly once by its caller.
-unsafe fn secrets(setting: &CStr, password: &CStr) -> *mut c_void {
+unsafe fn secrets(setting: &CStr, key: &CStr, password: &CStr) -> *mut c_void {
     // SAFETY: every variant below is floating and consumed by the container it goes into, so
     // nothing here is referenced after it is handed over.
     unsafe {
         let secret = g_variant_new_dict_entry(
-            g_variant_new_string(PSK.as_ptr()),
+            g_variant_new_string(key.as_ptr()),
             g_variant_new_variant(g_variant_new_string(password.as_ptr())),
         );
         // A null element type is allowed only because there is at least one child to take the
@@ -399,11 +414,7 @@ unsafe fn decode_get_secrets(parameters: *mut c_void) -> Option<SecretRequest> {
     // SAFETY: the signature declares five arguments, so every index below exists.
     unsafe {
         let setting = string_child(parameters, 2)?;
-        // Only the pre-shared key. Anything else needs a form this panel does not have, and
-        // refusing lets NetworkManager fall back to an agent that does.
-        if setting != WIRELESS_SECURITY {
-            return None;
-        }
+        let key = answerable(&setting, &string_array_child(parameters, 3))?;
         let flags = {
             let child = g_variant_get_child_value(parameters, 4);
             let flags = g_variant_get_uint32(child);
@@ -419,7 +430,51 @@ unsafe fn decode_get_secrets(parameters: *mut c_void) -> Option<SecretRequest> {
             name: connection_id(parameters).unwrap_or_else(|| "this network".to_owned()),
             path: string_child(parameters, 1)?,
             setting,
+            key,
         })
+    }
+}
+
+/// Which key this agent will answer for a setting, or `None` when it will not answer at all.
+///
+/// The hints are what NetworkManager is actually missing. An enterprise network that only wants a
+/// password is one whose profile already holds its identity and its method, and that is a field.
+/// One that wants an identity, a certificate or a PIN alongside it is a form, and answering part
+/// of a form is worse than declining the whole thing: NetworkManager would take the password,
+/// fail, and never reach an agent that could have supplied the rest.
+fn answerable(setting: &str, hints: &[String]) -> Option<String> {
+    match setting {
+        WIRELESS_SECURITY => Some(PSK.to_owned()),
+        // No hints at all means "whatever this setting needs", which for an enterprise network is
+        // more than one field.
+        ENTERPRISE if hints.iter().all(|hint| hint == PASSWORD) && !hints.is_empty() => {
+            Some(PASSWORD.to_owned())
+        }
+        _ => None,
+    }
+}
+
+/// Every entry of a string-array argument.
+///
+/// # Safety
+/// `index` must name a child of `parameters` whose type is a string array.
+unsafe fn string_array_child(parameters: *mut c_void, index: usize) -> Vec<String> {
+    // SAFETY: the caller guarantees the index and the type.
+    unsafe {
+        if g_variant_n_children(parameters) <= index {
+            return Vec::new();
+        }
+        let child = g_variant_get_child_value(parameters, index);
+        let entries = (0..g_variant_n_children(child))
+            .filter_map(|position| {
+                let entry = g_variant_get_child_value(child, position);
+                let text = read_string(entry);
+                g_variant_unref(entry);
+                text
+            })
+            .collect();
+        g_variant_unref(child);
+        entries
     }
 }
 
@@ -499,7 +554,8 @@ mod tests {
         // the code that builds it.
         // SAFETY: the variant is sunk so this test owns it, and released once below.
         let shape = unsafe {
-            let reply = g_variant_ref_sink(secrets(c"802-11-wireless-security", c"hunter2"));
+            let reply =
+                g_variant_ref_sink(secrets(c"802-11-wireless-security", c"psk", c"hunter2"));
             let text = CStr::from_ptr(g_variant_get_type_string(reply))
                 .to_string_lossy()
                 .to_string();
@@ -544,12 +600,48 @@ mod tests {
         assert!(!can_ask(0x2));
     }
 
+    fn hints(names: &[&str]) -> Vec<String> {
+        names.iter().map(|name| (*name).to_owned()).collect()
+    }
+
     #[test]
-    fn the_only_answerable_setting_is_the_one_a_single_field_can_carry() {
-        // An enterprise network wants an identity and a certificate. Refusing lets NetworkManager
-        // fall back to an agent that has a form for them.
-        assert_eq!(WIRELESS_SECURITY, "802-11-wireless-security");
-        assert_ne!(WIRELESS_SECURITY, "802-1x");
+    fn a_pre_shared_key_is_answered_whatever_is_hinted() {
+        // There is one secret in that setting, so the hints add nothing to decide with.
+        assert_eq!(
+            answerable(WIRELESS_SECURITY, &hints(&[])).as_deref(),
+            Some(PSK)
+        );
+        assert_eq!(
+            answerable(WIRELESS_SECURITY, &hints(&["psk"])).as_deref(),
+            Some(PSK)
+        );
+    }
+
+    #[test]
+    fn an_enterprise_network_is_answered_only_when_a_password_is_all_it_wants() {
+        // That is a profile which already holds its identity and its method, and a password is a
+        // field. Anything more is a form.
+        assert_eq!(
+            answerable(ENTERPRISE, &hints(&["password"])).as_deref(),
+            Some(PASSWORD)
+        );
+        assert!(answerable(ENTERPRISE, &hints(&["identity", "password"])).is_none());
+        assert!(answerable(ENTERPRISE, &hints(&["private-key-password"])).is_none());
+        assert!(answerable(ENTERPRISE, &hints(&["pin"])).is_none());
+    }
+
+    #[test]
+    fn an_enterprise_request_with_no_hints_is_refused() {
+        // No hints means "whatever this setting needs", which here is more than one field.
+        // Answering part of a form is worse than declining it: NetworkManager would take the
+        // password, fail, and never reach an agent that could have supplied the rest.
+        assert!(answerable(ENTERPRISE, &hints(&[])).is_none());
+    }
+
+    #[test]
+    fn a_setting_this_agent_knows_nothing_about_is_refused() {
+        assert!(answerable("vpn", &hints(&["password"])).is_none());
+        assert!(answerable("gsm", &hints(&[])).is_none());
     }
 
     #[test]
