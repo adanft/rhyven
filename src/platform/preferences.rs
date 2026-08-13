@@ -32,7 +32,7 @@ const MAX_BYTES: usize = 4096;
 
 /// Reads the stored theme, or `None` when nothing valid is stored.
 pub(crate) fn theme() -> Option<ThemeId> {
-    ThemeId::parse(&read(THEME_FILE)?)
+    theme_in(&open_directory()?)
 }
 
 /// Remembers a theme choice, and nothing else.
@@ -42,7 +42,7 @@ pub(crate) fn theme() -> Option<ThemeId> {
 /// otherwise rewrite the user's Hyprland theme and reload their session once per theme — which
 /// is exactly what it did before this split existed.
 pub(crate) fn set_theme(theme: ThemeId) -> Option<()> {
-    write(THEME_FILE, theme.key())
+    set_theme_in(&open_directory()?, theme)
 }
 
 /// Remembers a theme choice and publishes it to the compositor.
@@ -62,20 +62,42 @@ pub(crate) fn apply_theme(theme: ThemeId) -> Option<()> {
 /// Checked on the way out rather than on the way in: a wallpaper can be deleted or moved between
 /// sessions, and a stored path that no longer resolves is not a preference worth acting on.
 pub(crate) fn wallpaper() -> Option<PathBuf> {
-    let path = PathBuf::from(read(WALLPAPER_FILE)?);
-    (path.is_absolute() && path.is_file()).then_some(path)
+    wallpaper_in(&open_directory()?)
 }
 
 /// Remembers an applied wallpaper. A path that is not absolute is refused rather than stored,
 /// since resolving it later would depend on a working directory nothing here controls.
 pub(crate) fn set_wallpaper(path: &Path) -> Option<()> {
+    set_wallpaper_in(&open_directory()?, path)
+}
+
+// Each preference is read and written against a directory it is handed, and only the four
+// functions above go looking for the user's real one. That is what lets the tests below exercise
+// the atomic rename, the descriptor-relative open, and the parse against a scratch directory they
+// own — rather than against the config of whoever is running them. They used to use the real one,
+// restoring it afterwards, and two of them running at once was enough to leave a machine on a
+// theme its owner never picked.
+
+fn theme_in(directory: &Directory) -> Option<ThemeId> {
+    ThemeId::parse(&read(directory, THEME_FILE)?)
+}
+
+fn set_theme_in(directory: &Directory, theme: ThemeId) -> Option<()> {
+    write(directory, THEME_FILE, theme.key())
+}
+
+fn wallpaper_in(directory: &Directory) -> Option<PathBuf> {
+    let path = PathBuf::from(read(directory, WALLPAPER_FILE)?);
+    (path.is_absolute() && path.is_file()).then_some(path)
+}
+
+fn set_wallpaper_in(directory: &Directory, path: &Path) -> Option<()> {
     let path = path.to_str().filter(|path| path.starts_with('/'))?;
-    write(WALLPAPER_FILE, path)
+    write(directory, WALLPAPER_FILE, path)
 }
 
 /// Reads one preference file's contents, trimmed.
-fn read(name: &str) -> Option<String> {
-    let directory = open_directory()?;
+fn read(directory: &Directory, name: &str) -> Option<String> {
     let file = open_private_file(directory.as_raw(), name).ok()?;
     let mut contents = String::new();
     // SAFETY: the descriptor is owned here and given up exactly once to the reader.
@@ -92,11 +114,10 @@ fn read(name: &str) -> Option<String> {
 ///
 /// Failure is silent and feature-local: a choice that cannot be written is still one the user
 /// gets to see until they restart, and a dialog about a config directory would be a worse answer.
-fn write(name: &str, value: &str) -> Option<()> {
+fn write(directory: &Directory, name: &str, value: &str) -> Option<()> {
     // Written under a sibling name and renamed over the real one, so a crash mid-write cannot
     // leave a truncated file that reads as some other value.
     let temporary = format!("{name}.new");
-    let directory = open_directory()?;
     let file = create_private_file(directory.as_raw(), &temporary).ok()?;
     // SAFETY: as above — the descriptor is given up exactly once.
     let mut writer = unsafe { std::fs::File::from_raw_fd(file.into_raw_fd()) };
@@ -106,18 +127,6 @@ fn write(name: &str, value: &str) -> Option<()> {
     // The rename is what makes the write atomic: a reader sees either the old value or the new
     // one, never a half-written name.
     rename_child(directory.as_raw(), &temporary, name).ok()?;
-    Some(())
-}
-
-/// Forgets any stored choice, so the shell falls back to its default.
-///
-/// Test-only, and deliberately so: choosing a theme always names one, so nothing in the product
-/// ever needs to un-choose. It exists because a test that exercises the real config directory has
-/// to be able to leave a machine that had stored nothing still storing nothing.
-#[cfg(test)]
-fn clear(name: &str) -> Option<()> {
-    let directory = open_directory()?;
-    super::secure_dir::unlink_child(directory.as_raw(), name).ok()?;
     Some(())
 }
 
@@ -184,6 +193,19 @@ fn open_directory() -> Option<Directory> {
 mod tests {
     use super::*;
 
+    /// A real directory on a real filesystem that belongs to one test and nobody else.
+    ///
+    /// Named after the test that asks for it and after this process, so two tests running at once
+    /// — and two `cargo test` runs at once — never share one. `None` when there is nowhere
+    /// writable, which is the same environment the store itself already degrades in.
+    pub(super) fn scratch_directory(label: &str) -> Option<Directory> {
+        let root = open_root_path("TMPDIR", "/tmp", DirectoryAccess::Owned).ok()?;
+        let name = format!("wayface-preferences-{}-{label}", std::process::id());
+        let directory =
+            open_or_create_directory(root.as_raw_fd(), &name, DirectoryAccess::Private).ok()?;
+        Some(Directory(directory))
+    }
+
     #[test]
     fn the_stored_form_is_the_key_and_nothing_else() {
         // What `store` writes must be exactly what `ThemeId::parse` accepts, or a round trip
@@ -205,12 +227,15 @@ mod tests {
 
     #[test]
     fn storing_a_theme_does_not_reach_outside_this_module() {
-        // `set_theme` writes one file and nothing else. The moment it also published, the round
+        // `set_theme_in` writes one file and nothing else. The moment it also published, the round
         // trip below rewrote the user's compositor theme and reloaded their session thirteen
         // times — so this is the guard that keeps the two apart.
+        let Some(directory) = scratch_directory("guard") else {
+            return;
+        };
         let before = std::fs::metadata(hypr_theme_path()).ok().map(|m| m.len());
 
-        set_theme(ThemeId::CatppuccinLatte);
+        set_theme_in(&directory, ThemeId::CatppuccinLatte);
 
         let after = std::fs::metadata(hypr_theme_path()).ok().map(|m| m.len());
         assert_eq!(before, after);
@@ -236,8 +261,12 @@ mod tests {
     fn a_wallpaper_path_must_be_absolute_to_be_stored() {
         // Resolving a relative path later would depend on a working directory nothing here
         // controls, and the process that reads it is not the one that wrote it.
-        assert!(set_wallpaper(Path::new("Wallpapers/one.png")).is_none());
-        assert!(set_wallpaper(Path::new("")).is_none());
+        let Some(directory) = scratch_directory("relative-path") else {
+            return;
+        };
+
+        assert!(set_wallpaper_in(&directory, Path::new("Wallpapers/one.png")).is_none());
+        assert!(set_wallpaper_in(&directory, Path::new("")).is_none());
     }
 
     #[test]
@@ -270,70 +299,64 @@ mod tests {
         assert_eq!(config_root_from(Some(""), Some("")), None);
     }
 
-    /// Exercises the real config directory, then puts back whatever was there.
+    /// Exercises a real directory on a real filesystem — its own, not the user's.
     ///
     /// The descriptor-relative open, the atomic rename, and the parse only meet each other on a
-    /// real filesystem, so a synthetic test would prove the parts and not the whole. A machine
-    /// with no writable `$XDG_CONFIG_HOME` skips rather than fails — that is a valid environment,
-    /// and the store already degrades silently there by design.
+    /// real filesystem, so a synthetic test would prove the parts and not the whole. It used to
+    /// use the config directory and restore it afterwards, which was wrong twice over: two tests
+    /// writing that one file raced, and the failing assertion that exposed the race skipped the
+    /// restore and left the machine on a theme nobody chose.
     #[test]
     fn a_stored_choice_survives_being_read_back() {
-        let previous = theme();
+        let Some(directory) = scratch_directory("theme-round-trip") else {
+            return;
+        };
 
         for candidate in ThemeId::ALL {
-            if set_theme(candidate).is_none() {
-                return;
-            }
-            assert_eq!(theme(), Some(candidate));
+            assert!(set_theme_in(&directory, candidate).is_some());
+            assert_eq!(theme_in(&directory), Some(candidate));
         }
+    }
 
-        // Leave the machine exactly as it was found — including having stored nothing at all,
-        // which is what a fresh install looks like and what this test must not silently change.
-        match previous {
-            Some(previous) => {
-                set_theme(previous);
-            }
-            None => {
-                clear(THEME_FILE);
-            }
-        }
-        assert_eq!(theme(), previous);
+    #[test]
+    fn a_directory_with_no_stored_choice_reads_as_nothing() {
+        // A fresh install, which must fall back to the default rather than fail.
+        let Some(directory) = scratch_directory("empty") else {
+            return;
+        };
+
+        assert_eq!(theme_in(&directory), None);
+        assert_eq!(wallpaper_in(&directory), None);
     }
 }
 
 #[cfg(test)]
 mod wallpaper_probe {
+    use super::tests::scratch_directory;
     use super::*;
 
-    /// Round-trips a real path through the real config directory, then restores what was there.
+    /// Round-trips a real path through a real directory of this test's own.
     ///
     /// The absolute-path guard, the trim, and the existence check only meet each other on a real
-    /// filesystem. A machine with no writable config directory skips rather than fails.
+    /// filesystem. A machine with no writable temporary directory skips rather than fails.
     #[test]
     fn a_stored_wallpaper_survives_being_read_back() {
-        let previous = wallpaper();
+        let Some(directory) = scratch_directory("wallpaper-round-trip") else {
+            return;
+        };
         // A file that certainly exists and is certainly absolute, without depending on this
         // user having any wallpapers at all.
         let existing = Path::new("/etc/hostname");
-        if !existing.is_file() || set_wallpaper(existing).is_none() {
+        if !existing.is_file() {
             return;
         }
 
-        assert_eq!(wallpaper().as_deref(), Some(existing));
+        assert!(set_wallpaper_in(&directory, existing).is_some());
+        assert_eq!(wallpaper_in(&directory).as_deref(), Some(existing));
 
         // A path that no longer resolves is not a preference worth acting on, so it reads as
         // nothing even though the file still holds it.
-        set_wallpaper(Path::new("/nonexistent/gone.png"));
-        assert!(wallpaper().is_none());
-
-        match previous.as_deref() {
-            Some(path) => {
-                set_wallpaper(path);
-            }
-            None => {
-                clear(WALLPAPER_FILE);
-            }
-        }
-        assert_eq!(wallpaper(), previous);
+        set_wallpaper_in(&directory, Path::new("/nonexistent/gone.png"));
+        assert!(wallpaper_in(&directory).is_none());
     }
 }
