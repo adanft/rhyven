@@ -24,9 +24,40 @@ pub struct TextInput {
     cursor: usize,
     anchor: Option<usize>,
     revision: u64,
+    /// Whether this field holds a secret, which changes how it is drawn and how it is edited.
+    password: bool,
 }
 
 impl TextInput {
+    /// Marks this field as holding a secret.
+    ///
+    /// Staged with `display_text`: nothing sets it yet. Both exist so the two credential prompts
+    /// that need them — a wireless passphrase and a Bluetooth PIN — start from something already
+    /// proven, and the allowance goes when the first of those lands.
+    #[allow(dead_code)]
+    ///
+    /// Two things follow, and both are about the same fact: the characters are not on screen.
+    /// They are drawn as bullets, and a word-wise delete clears the whole field rather than the
+    /// last word — because in a masked field there is no visible word boundary to delete back to,
+    /// so "delete the last word" would remove an amount the user cannot predict.
+    pub fn set_password(&mut self, password: bool) {
+        self.password = password;
+    }
+
+    /// What a renderer should draw: the text itself, or one bullet per character.
+    ///
+    /// Staged alongside `set_password`.
+    ///
+    /// Per character rather than a fixed run, so the field still shows how much has been typed —
+    /// which is the one piece of feedback a masked field can honestly give.
+    #[allow(dead_code)]
+    pub fn display_text(&self) -> String {
+        if !self.password {
+            return self.text.clone();
+        }
+        "\u{2022}".repeat(self.text.chars().count())
+    }
+
     pub fn insert(&mut self, text: &str) -> bool {
         if text.is_empty() || text.chars().any(char::is_control) {
             return false;
@@ -58,8 +89,19 @@ impl TextInput {
     ) -> bool {
         let cursor_map = cursor_map.filter(|map| map.valid_for(&self.text, self.revision));
         match action {
-            EditAction::Backspace { by_word } => self.delete_before(by_word, cursor_map),
-            EditAction::Delete { by_word } => self.delete_after(by_word, cursor_map),
+            // A word-wise delete in a masked field takes everything: see `set_password`.
+            EditAction::Backspace { by_word } => {
+                if by_word && self.password {
+                    return self.clear();
+                }
+                self.delete_before(by_word, cursor_map)
+            }
+            EditAction::Delete { by_word } => {
+                if by_word && self.password {
+                    return self.clear();
+                }
+                self.delete_after(by_word, cursor_map)
+            }
             EditAction::MoveLeft { extend, by_word } => {
                 let destination = if by_word {
                     self.previous_boundary(true)
@@ -94,6 +136,18 @@ impl TextInput {
                 }
             }
         }
+    }
+
+    /// Empties the field, reporting whether anything was there.
+    pub fn clear(&mut self) -> bool {
+        if self.text.is_empty() {
+            return false;
+        }
+        self.text.clear();
+        self.cursor = 0;
+        self.anchor = None;
+        self.revision = self.revision.wrapping_add(1);
+        true
     }
 
     pub fn text(&self) -> &str {
@@ -404,5 +458,79 @@ mod tests {
 
         assert_eq!(input.text(), "x".repeat(MAX_TEXT_INPUT_SCALARS - 1));
         assert!(input.text().is_char_boundary(input.cursor()));
+    }
+
+    #[test]
+    fn a_password_field_draws_one_bullet_per_character() {
+        let mut input = TextInput::default();
+        input.insert("hunter2");
+
+        // Plain until it is told otherwise.
+        assert_eq!(input.display_text(), "hunter2");
+
+        input.set_password(true);
+        // One per character rather than a fixed run: how much has been typed is the one piece of
+        // feedback a masked field can honestly give.
+        assert_eq!(input.display_text(), "•••••••");
+        // The value itself is untouched — masking is a drawing decision, not an edit.
+        assert_eq!(input.text(), "hunter2");
+    }
+
+    #[test]
+    fn a_word_delete_in_a_masked_field_takes_everything() {
+        let mut input = TextInput::default();
+        input.insert("one two three");
+        input.set_password(true);
+
+        assert!(input.apply(EditAction::Backspace { by_word: true }));
+
+        // There is no visible word boundary to delete back to, so deleting "the last word" would
+        // remove an amount the user cannot predict.
+        assert!(input.text().is_empty());
+        assert_eq!(input.cursor(), 0);
+    }
+
+    #[test]
+    fn a_word_delete_forward_in_a_masked_field_takes_everything_too() {
+        let mut input = TextInput::default();
+        input.insert("one two three");
+        input.set_password(true);
+        input.move_to(0, false);
+
+        assert!(input.apply(EditAction::Delete { by_word: true }));
+
+        assert!(input.text().is_empty());
+    }
+
+    #[test]
+    fn a_plain_field_still_deletes_only_a_word() {
+        let mut input = TextInput::default();
+        input.insert("one two");
+
+        input.apply(EditAction::Backspace { by_word: true });
+
+        // Unmasked, the boundary is visible and the ordinary behaviour is what the user expects.
+        assert_eq!(input.text(), "one ");
+    }
+
+    #[test]
+    fn a_single_character_delete_is_unchanged_by_masking() {
+        let mut input = TextInput::default();
+        input.insert("abc");
+        input.set_password(true);
+
+        input.apply(EditAction::Backspace { by_word: false });
+
+        // Only the word-wise form changes; one character is still one character.
+        assert_eq!(input.text(), "ab");
+    }
+
+    #[test]
+    fn clearing_an_empty_field_reports_no_change() {
+        let mut input = TextInput::default();
+
+        assert!(!input.clear());
+        // A revision that advanced on a no-op would redraw a field nothing happened to.
+        assert_eq!(input.revision(), 0);
     }
 }
