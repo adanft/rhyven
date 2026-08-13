@@ -667,6 +667,7 @@ mod tests {
 
     fn app() -> AppEntry {
         AppEntry {
+            comment: String::new(),
             id: "org.example.Terminal.desktop".into(),
             name: "Terminal".into(),
             generic_name: String::new(),

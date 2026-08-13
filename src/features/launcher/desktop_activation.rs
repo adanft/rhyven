@@ -166,6 +166,7 @@ mod tests {
 
     fn entry(dbus_activatable: bool, exec: Option<Vec<String>>) -> AppEntry {
         AppEntry {
+            comment: String::new(),
             id: "org.test.App".into(),
             name: "App".into(),
             generic_name: String::new(),

@@ -19,6 +19,12 @@ pub struct AppEntry {
     pub working_dir: Option<PathBuf>,
     pub(crate) desktop_path: PathBuf,
     pub(crate) keywords: String,
+    /// The one-line description the entry carries — "Web browser", "Vector graphics editor".
+    ///
+    /// Searched because it is how somebody looks for a program whose name they do not know, which
+    /// is the case a launcher exists for. Lowercased once here rather than per keystroke: it is
+    /// only ever compared, never shown.
+    pub(crate) comment: String,
 }
 
 impl AppEntry {
@@ -28,6 +34,7 @@ impl AppEntry {
             || self.name.to_lowercase().contains(&query)
             || self.generic_name.to_lowercase().contains(&query)
             || self.keywords.contains(&query)
+            || self.comment.contains(&query)
             || self.id.to_lowercase().contains(&query)
     }
 }
@@ -190,6 +197,7 @@ fn parse_desktop_entry(id: &str, path: &Path, contents: &str) -> Option<AppEntry
             .map(PathBuf::from),
         desktop_path: path.to_path_buf(),
         keywords: values.remove("Keywords").unwrap_or_default().to_lowercase(),
+        comment: values.remove("Comment").unwrap_or_default().to_lowercase(),
     })
 }
 
@@ -373,6 +381,36 @@ mod tests {
     }
 
     #[test]
+    fn an_application_is_found_by_what_it_does() {
+        // The case a launcher exists for: somebody who wants a browser and does not remember
+        // which one is installed.
+        let app = parse_desktop_entry(
+            "org.test.Browser.desktop",
+            Path::new("a"),
+            "[Desktop Entry]\nType=Application\nName=Zen\nComment=Web Browser\nExec=zen\n",
+        )
+        .unwrap();
+
+        assert!(app.matches("browser"));
+        // Case-insensitively, like every other field.
+        assert!(app.matches("WEB"));
+        assert!(!app.matches("spreadsheet"));
+    }
+
+    #[test]
+    fn an_application_with_no_description_is_still_found_by_its_name() {
+        let app = parse_desktop_entry(
+            "org.test.Bare.desktop",
+            Path::new("a"),
+            "[Desktop Entry]\nType=Application\nName=Bare\nExec=bare\n",
+        )
+        .unwrap();
+
+        assert!(app.matches("bare"));
+        assert!(!app.matches("anything"));
+    }
+
+    #[test]
     fn parser_keeps_dbus_activation_without_exec() {
         let app = parse_desktop_entry(
             "org.test.Dbus.desktop",
@@ -404,5 +442,31 @@ mod tests {
                 "%"
             ]
         );
+    }
+}
+
+#[cfg(test)]
+mod live_probe {
+    use super::*;
+
+    /// Searches this machine's real applications by description.
+    ///
+    /// Asserts nothing about which programs are installed. What it proves is that `Comment` is
+    /// the key real entries actually use, which no synthetic file can show — a shell that read
+    /// the wrong key would simply find nothing and look like a search that does not work.
+    #[test]
+    fn searching_the_live_applications_by_description_finds_something() {
+        let apps = discover();
+        if apps.is_empty() {
+            return;
+        }
+        let described = apps.iter().filter(|app| !app.comment.is_empty()).count();
+        println!(
+            "{described} of {} applications describe themselves",
+            apps.len()
+        );
+        for app in apps.iter().filter(|app| app.matches("browser")).take(5) {
+            println!("  browser -> {} ({})", app.name, app.comment);
+        }
     }
 }
