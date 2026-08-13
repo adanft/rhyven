@@ -5,13 +5,14 @@
 //! [`None`] and the module simply does not appear. A bar that drew a brightness control for
 //! hardware that cannot dim is worse than one that draws nothing.
 //!
-//! Reading is plain sysfs and needs no privileges. Writing does, and this module deliberately
-//! does not attempt it: raising the brightness is a job for a tool that already owns the
-//! permission, and a shell that silently failed to set it would be worse than one that never
-//! offered.
+//! Reading is plain sysfs and needs no privileges. Writing does, and that permission belongs to a
+//! tool that already holds it — `brightnessctl`, which ships a udev rule for exactly this. So the
+//! level is read here and set there, the same split that keeps audio on `pactl` and the wallpaper
+//! on its own tool: reimplementing the permission handling badly is the only alternative.
 
 use std::fs::{read_dir, read_to_string};
 use std::path::{Path, PathBuf};
+use std::process::{Command, Stdio};
 
 const BACKLIGHT_ROOT: &str = "/sys/class/backlight";
 
@@ -51,6 +52,33 @@ pub(crate) fn read_from(root: &Path) -> Option<Brightness> {
     let current = read_number(&device.join("brightness"))?;
     let maximum = read_number(&device.join("max_brightness"))?;
     resolve(current, maximum)
+}
+
+/// Sets the backlight to a whole percentage.
+///
+/// Reports only that the request was accepted, not that the screen changed: the level is read
+/// back from sysfs like every other reading, so a machine where the tool is absent or refuses
+/// simply shows the level it still has rather than the one it was asked for.
+///
+/// The percentage is passed as its own argument to a process, never interpolated into a shell.
+pub(crate) fn set(percentage: u8) -> bool {
+    Command::new("brightnessctl")
+        .args(["set", &format!("{}%", percentage.min(100))])
+        .stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .status()
+        .is_ok_and(|status| status.success())
+}
+
+/// The level one step of a wheel or a key asks for, saturating at both ends.
+///
+/// Floored at one rather than zero: a screen taken to zero is a screen the user cannot find their
+/// way back from, since the control they would use to raise it is no longer visible.
+pub(crate) fn stepped(current: u8, steps: i32, step: i32) -> u8 {
+    i32::from(current)
+        .saturating_add(steps.saturating_mul(step))
+        .clamp(1, 100) as u8
 }
 
 fn first_device(root: &Path) -> Option<PathBuf> {
@@ -135,5 +163,34 @@ mod tests {
         std::fs::remove_file(root.join("broken/max_brightness")).expect("remove");
 
         assert!(read_from(&root).is_none());
+    }
+
+    #[test]
+    fn one_step_moves_the_level_by_one_step() {
+        assert_eq!(stepped(50, 1, 5), 55);
+        assert_eq!(stepped(50, -1, 5), 45);
+        assert_eq!(stepped(50, 0, 5), 50);
+    }
+
+    #[test]
+    fn a_screen_is_never_taken_all_the_way_down() {
+        // A screen at zero is one the user cannot find their way back from: the control they
+        // would raise it with is no longer visible.
+        assert_eq!(stepped(3, -1, 5), 1);
+        assert_eq!(stepped(1, -1, 5), 1);
+        assert_eq!(stepped(1, -20, 5), 1);
+    }
+
+    #[test]
+    fn a_level_saturates_at_full_rather_than_wrapping() {
+        assert_eq!(stepped(98, 1, 5), 100);
+        assert_eq!(stepped(100, 1, 5), 100);
+    }
+
+    #[test]
+    fn a_gesture_large_enough_to_overflow_still_lands_on_a_level() {
+        // The notch count comes from the compositor, and nothing here should panic on one.
+        assert_eq!(stepped(50, i32::MAX, 5), 100);
+        assert_eq!(stepped(50, i32::MIN, 5), 1);
     }
 }

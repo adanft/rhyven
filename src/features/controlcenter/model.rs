@@ -225,6 +225,9 @@ pub(crate) enum ControlIntent {
         accept: bool,
     },
     SetBluetoothScanning(bool),
+    SetBrightness {
+        percent: u8,
+    },
     /// Remove a device's pairing and its keys. The only way back onto it is to pair again, which
     /// is the point: a device that kept reconnecting after being removed has not been removed.
     ForgetBluetoothDevice {
@@ -682,9 +685,9 @@ impl Control {
             (ControlId::Stream(id), ControlKind::Slider { .. }) => {
                 Some(ControlIntent::SetStreamVolume { id, percent })
             }
-            // Brightness is shown but not written: setting it needs a privileged helper this
-            // shell deliberately does not ship, and a slider that silently did nothing would be
-            // worse than one that only reports.
+            (ControlId::Brightness, ControlKind::Slider { .. }) => {
+                Some(ControlIntent::SetBrightness { percent })
+            }
             _ => None,
         }
     }
@@ -920,7 +923,7 @@ mod tests {
     }
 
     #[test]
-    fn brightness_reports_without_pretending_to_write() {
+    fn the_brightness_slider_sets_the_brightness() {
         let rows = controls(
             AudioInputs {
                 state: audio(Endpoint::default(), Endpoint::default()),
@@ -934,9 +937,13 @@ mod tests {
             BluetoothInputs::default(),
         );
 
-        // Setting a backlight needs a privileged helper this shell does not ship. A slider that
-        // moved and changed nothing would be a worse answer than one that only reports.
-        assert!(rows[0].slide_intent(80).is_none());
+        // It used to report only, on the reasoning that writing needed a privileged helper this
+        // shell does not ship. `brightnessctl` is that helper, and spawning it is the same thing
+        // this shell already does for audio and for the wallpaper.
+        assert_eq!(
+            rows[0].slide_intent(80),
+            Some(ControlIntent::SetBrightness { percent: 80 })
+        );
     }
 
     fn device(name: &str, description: &str, is_default: bool) -> Device {

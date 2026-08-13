@@ -288,6 +288,11 @@ impl ControlCenterFeature {
             }
             ControlIntent::AnswerPairing { accept } => return self.answer_pairing(accept),
             ControlIntent::AnswerSecret { accept } => return self.answer_secret(accept),
+            ControlIntent::SetBrightness { percent } => {
+                // Floored the same way the wheel is: a screen taken to zero is one the user
+                // cannot find their way back from, because the slider goes with it.
+                backlight::set(percent.max(1));
+            }
             ControlIntent::SetBluetoothScanning(scanning) => {
                 let Some(bus) = self.bus.as_ref() else {
                     return OverlayEffect::None;

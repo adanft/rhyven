@@ -77,6 +77,9 @@ const AUDIO_RETRY_INTERVAL: Duration = Duration::from_secs(5);
 /// other volume control on a desktop uses, and because twenty notches crossing the whole range is
 /// what makes a wheel feel like a dial rather than a switch.
 const VOLUME_STEP: i32 = 5;
+/// And how far one notch moves the screen's brightness. The same five, so one wheel behaves the
+/// same wherever on the bar it is used.
+const BRIGHTNESS_STEP: i32 = 5;
 /// How often the kernel's CPU and memory counters are sampled.
 ///
 /// One second is the shortest interval that still produces a meaningful CPU delta, and it is the
@@ -1669,11 +1672,6 @@ impl NotificationRuntime {
     }
 
     /// Adjusts whatever the module under the pointer controls, by one step per notch.
-    ///
-    /// Only the two sound modules answer. Brightness is shown here and in the panel but never
-    /// written — setting it needs a privileged helper this shell deliberately does not ship — and
-    /// a wheel that silently did nothing on one module and worked on its neighbour would be worse
-    /// than one that works on neither.
     fn scroll_bar_module(&mut self, surface: *mut wl_surface, notches: i32) {
         if notches == 0 {
             return;
@@ -1682,6 +1680,7 @@ impl NotificationRuntime {
         let direction = match self.bar_module_at(surface, x, y) {
             Some(ModuleId::Sound) => audio::Direction::Output,
             Some(ModuleId::Microphone) => audio::Direction::Input,
+            Some(ModuleId::Backlight) => return self.scroll_backlight(notches),
             _ => return,
         };
         let endpoint = match direction {
@@ -1696,6 +1695,23 @@ impl NotificationRuntime {
             return;
         }
         audio::set_volume(endpoint, direction, target);
+    }
+
+    /// Moves the screen's brightness by one step a notch.
+    ///
+    /// Read back rather than assumed: the tool may be absent or may refuse, and a bar that showed
+    /// the level it asked for would be telling the user something untrue about their own screen.
+    fn scroll_backlight(&mut self, notches: i32) {
+        let Some(current) = self.backlight else {
+            return;
+        };
+        let target = backlight::stepped(current.percentage, notches, BRIGHTNESS_STEP);
+        if target == current.percentage {
+            return;
+        }
+        backlight::set(target);
+        self.backlight = backlight::read();
+        self.bars.mark_all_dirty();
     }
 
     /// Opens a tray item's own menu, which for a good number of applications is the only way in.
