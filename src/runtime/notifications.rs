@@ -73,6 +73,10 @@ const CENTER_MARGIN: i32 = 24;
 const HYPR_RETRY_INTERVAL: Duration = Duration::from_secs(2);
 /// How long to wait before restarting a dropped audio subscription.
 const AUDIO_RETRY_INTERVAL: Duration = Duration::from_secs(5);
+/// How far one notch of the wheel moves a level on the bar. Five, because it is the step every
+/// other volume control on a desktop uses, and because twenty notches crossing the whole range is
+/// what makes a wheel feel like a dial rather than a switch.
+const VOLUME_STEP: i32 = 5;
 /// How often the kernel's CPU and memory counters are sampled.
 ///
 /// One second is the shortest interval that still produces a meaningful CPU delta, and it is the
@@ -1628,6 +1632,36 @@ impl NotificationRuntime {
             return;
         };
         self.open_tray_menu(handle);
+    }
+
+    /// Adjusts whatever the module under the pointer controls, by one step per notch.
+    ///
+    /// Only the two sound modules answer. Brightness is shown here and in the panel but never
+    /// written — setting it needs a privileged helper this shell deliberately does not ship — and
+    /// a wheel that silently did nothing on one module and worked on its neighbour would be worse
+    /// than one that works on neither.
+    fn scroll_bar_module(&mut self, surface: *mut wl_surface, notches: i32) {
+        if notches == 0 {
+            return;
+        }
+        let (x, y) = self.pointer_position;
+        let direction = match self.bar_module_at(surface, x, y) {
+            Some(ModuleId::Sound) => audio::Direction::Output,
+            Some(ModuleId::Microphone) => audio::Direction::Input,
+            _ => return,
+        };
+        let endpoint = match direction {
+            audio::Direction::Output => self.audio.sink,
+            audio::Direction::Input => self.audio.source,
+        };
+        if !endpoint.available {
+            return;
+        }
+        let target = stepped_volume(endpoint.volume, notches);
+        if target == endpoint.volume {
+            return;
+        }
+        audio::set_volume(endpoint, direction, target);
     }
 
     /// Opens a tray item's own menu, which for a good number of applications is the only way in.
@@ -3480,6 +3514,16 @@ fn fixed_point(x: i32, y: i32) -> (f32, f32) {
     )
 }
 
+/// The level a wheel gesture asks for, saturating at both ends.
+///
+/// Saturating rather than wrapping: a wheel at zero must not jump to full, which is the one
+/// mistake in a volume control that is heard rather than seen.
+fn stepped_volume(current: u8, notches: i32) -> u8 {
+    i32::from(current)
+        .saturating_add(notches.saturating_mul(VOLUME_STEP))
+        .clamp(0, 100) as u8
+}
+
 /// Converts an accumulated continuous axis value into whole rows, keeping a small flick
 /// worth exactly one row instead of nothing.
 fn continuous_scroll_rows(value: i32) -> i32 {
@@ -3869,7 +3913,10 @@ unsafe extern "C" fn pointer_axis(
 ) {
     if axis == WL_POINTER_AXIS_VERTICAL_SCROLL
         && let Some(app) = unsafe { app(data) }
-        && app.pointer_focus == PointerFocus::Center
+        && matches!(
+            app.pointer_focus,
+            PointerFocus::Center | PointerFocus::Bar(_)
+        )
     {
         app.pending_axis = value;
     }
@@ -3877,8 +3924,16 @@ unsafe extern "C" fn pointer_axis(
 unsafe extern "C" fn pointer_frame(data: *mut c_void, _: *mut wl_pointer) {
     if let Some(app) = unsafe { app(data) } {
         let value = std::mem::take(&mut app.pending_axis);
-        if value != 0 && app.pointer_focus == PointerFocus::Center {
-            app.scroll_center(continuous_scroll_rows(value));
+        if value != 0 {
+            match app.pointer_focus {
+                PointerFocus::Center => app.scroll_center(continuous_scroll_rows(value)),
+                // Up raises. The wheel reports downward motion as positive, which is the
+                // opposite of what a level does.
+                PointerFocus::Bar(surface) => {
+                    app.scroll_bar_module(surface, -continuous_scroll_rows(value));
+                }
+                _ => {}
+            }
         }
         // The coalescing point every motion in this batch settles at, same as scroll above.
         // Resolved after scrolling, so hover reflects the center's post-scroll layout.
@@ -4589,6 +4644,40 @@ mod tests {
             }
             _ => {}
         }
+    }
+
+    #[test]
+    fn one_notch_of_the_wheel_moves_a_level_by_one_step() {
+        assert_eq!(stepped_volume(40, 1), 40 + VOLUME_STEP as u8);
+        assert_eq!(stepped_volume(40, -1), 40 - VOLUME_STEP as u8);
+        assert_eq!(stepped_volume(40, 0), 40);
+    }
+
+    #[test]
+    fn a_level_saturates_rather_than_wrapping() {
+        // A wheel at zero jumping to full is the one mistake in a volume control that is heard
+        // rather than seen.
+        assert_eq!(stepped_volume(2, -1), 0);
+        assert_eq!(stepped_volume(0, -1), 0);
+        assert_eq!(stepped_volume(98, 1), 100);
+        assert_eq!(stepped_volume(100, 1), 100);
+    }
+
+    #[test]
+    fn a_gesture_large_enough_to_overflow_still_lands_on_a_level() {
+        // The axis value is the compositor's, and nothing here should be able to panic on one.
+        assert_eq!(stepped_volume(50, i32::MAX), 100);
+        assert_eq!(stepped_volume(50, i32::MIN), 0);
+    }
+
+    #[test]
+    fn scrolling_up_raises_and_scrolling_down_lowers() {
+        // The wheel reports downward motion as positive, which is the opposite of what a level
+        // does — so the sign is flipped exactly once, on the way in.
+        let notches = |value: i32| -continuous_scroll_rows(value);
+
+        assert!(notches(-256) > 0, "a push away from the user raises");
+        assert!(notches(256) < 0, "a pull toward the user lowers");
     }
 
     #[test]
