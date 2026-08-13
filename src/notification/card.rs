@@ -156,6 +156,9 @@ pub(crate) struct CardColors {
     pub accent_low: Color,
     pub accent_normal: Color,
     pub accent_critical: Color,
+    /// What marks the card the keyboard is on. The border rather than a fill: a card being read
+    /// with the keyboard should look like the same card, outlined.
+    pub focus_ring: Color,
 }
 
 impl CardColors {
@@ -163,6 +166,7 @@ impl CardColors {
         Self {
             card_background: palette.surface_raised,
             card_border: palette.border_strong,
+            focus_ring: palette.primary,
             header_text: palette.text_subtle,
             control_background: palette.surface,
             action_background: palette.surface,
@@ -216,6 +220,11 @@ pub(crate) struct CardRecord<'a> {
     /// read from one that simply ends is the difference between this and [`BODY_LINES`], and a
     /// count already capped at three cannot express it.
     pub body_lines: u16,
+    /// Whether this is the card the keyboard is on.
+    ///
+    /// The host owns it, not the card: the centre remembers which record has the keyboard across
+    /// repaints, and a toast takes no focus at all.
+    pub focused: bool,
     /// Whether the user asked to see the whole body.
     ///
     /// The host owns this, not the card: the centre remembers which notifications are open across
@@ -589,7 +598,11 @@ impl Card {
         let mut surface = self.surface;
         surface.fill = colors.card_background;
         if let Some(border) = surface.border.as_mut() {
-            border.color = colors.card_border;
+            border.color = if record.focused {
+                colors.focus_ring
+            } else {
+                colors.card_border
+            };
         }
         let mut accent = self.accent;
         accent.fill = accent_color(record.urgency, colors);
@@ -896,6 +909,7 @@ mod tests {
 
     fn record<'a>(actions: &'a [NotificationAction], links: &'a [BodyLink]) -> CardRecord<'a> {
         CardRecord {
+            focused: false,
             app_name: "Example App",
             age: "2m",
             app_name_width: 64.0,

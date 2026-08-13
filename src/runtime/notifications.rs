@@ -5,7 +5,8 @@ use crate::bar::model::{IndicatorState, ModuleContent, ModuleId};
 use crate::bar::modules as bar_modules;
 use crate::notification::card::{
     BODY_LINES, BODY_SIZE, CARD_WIDTH, CardColors, CardIntent, CardRecord, CardZone,
-    EXPANDED_BODY_LINES, HEADER_SIZE, UNDERLINE_HEIGHT, UNDERLINE_OFFSET, body_width,
+    DEFAULT_ACTION, EXPANDED_BODY_LINES, HEADER_SIZE, UNDERLINE_HEIGHT, UNDERLINE_OFFSET,
+    body_width,
 };
 use crate::notification::center::{
     CenterIntent, CenterLayout, CenterPalette, CenterZone, PANEL_HEIGHT as CENTER_HEIGHT,
@@ -393,6 +394,9 @@ struct NotificationRuntime {
     /// dismissed, and an index would silently start pointing at somebody else's message. Cleared
     /// entries are pruned when history is, so the set cannot grow without bound.
     expanded: HashSet<NotificationId>,
+    /// Which record the keyboard is on, by identity for the same reason `expanded` is: history
+    /// shifts as notifications arrive, and an index would silently move to somebody else's.
+    center_focus: Option<NotificationId>,
     toast_hover: Option<(usize, CardZone)>,
     /// The toast card currently paused by hover, independent of `toast_hover`'s zone: a
     /// countdown pauses on any part of the card, actionable or not, while the cursor and visual
@@ -507,6 +511,7 @@ impl NotificationRuntime {
             toast_body_lines: Vec::new(),
             center_body_lines: Vec::new(),
             expanded: HashSet::new(),
+            center_focus: None,
             toast_hover: None,
             toast_hover_pause: None,
             center_hover: None,
@@ -1419,10 +1424,131 @@ impl NotificationRuntime {
         };
         match action {
             KeyAction::Dismiss => self.close_center_presentation(),
-            KeyAction::Up => self.scroll_center(-1),
-            KeyAction::Down => self.scroll_center(1),
+            // Moving the focus rather than only the view. Scrolling past a card the keyboard is
+            // not on leaves nothing to act on when the user stops, which is the whole reason a
+            // list has a selection.
+            KeyAction::Up => self.move_center_focus(-1),
+            KeyAction::Down | KeyAction::Tab => self.move_center_focus(1),
+            KeyAction::Home { .. } => self.focus_center_edge(true),
+            KeyAction::End { .. } => self.focus_center_edge(false),
+            KeyAction::Activate => self.activate_center_focus(),
+            KeyAction::Delete { .. } | KeyAction::Backspace { .. } => self.dismiss_center_focus(),
             _ => {}
         }
+    }
+
+    /// Moves the keyboard one card up or down the list, and brings it into view.
+    ///
+    /// With nothing focused the first press lands on whatever is already showing rather than on
+    /// the top of the list: a user who scrolled to the bottom and then reached for the keyboard
+    /// means the card in front of them.
+    fn move_center_focus(&mut self, delta: i32) {
+        let ids = self.center_ids();
+        if ids.is_empty() {
+            return;
+        }
+        let next = match self.focused_index(&ids) {
+            Some(index) => index
+                .saturating_add_signed(delta as isize)
+                .min(ids.len() - 1),
+            None => self.center_scroll.min(ids.len() - 1),
+        };
+        self.set_center_focus(Some(ids[next]));
+    }
+
+    /// Focuses the newest card or the oldest one.
+    fn focus_center_edge(&mut self, newest: bool) {
+        let ids = self.center_ids();
+        let focus = if newest { ids.first() } else { ids.last() };
+        if let Some(id) = focus.copied() {
+            self.set_center_focus(Some(id));
+        }
+    }
+
+    /// Invokes the focused card's default action, which is what pressing the card itself does.
+    fn activate_center_focus(&mut self) {
+        let Some(id) = self.center_focus else {
+            return;
+        };
+        self.apply_center_intent(CenterIntent::InvokeAction {
+            id,
+            key: DEFAULT_ACTION.to_owned(),
+        });
+    }
+
+    /// Deletes the focused card, and moves the keyboard to whatever takes its place.
+    ///
+    /// To the card that slides up into the same position rather than to the one after it: the
+    /// user is looking at a spot on screen, and holding delete should clear the list from there
+    /// rather than skip every second entry.
+    fn dismiss_center_focus(&mut self) {
+        let Some(id) = self.center_focus else {
+            return;
+        };
+        let ids = self.center_ids();
+        let successor = self.focused_index(&ids).and_then(|index| {
+            ids.get(index + 1)
+                .or_else(|| index.checked_sub(1).and_then(|previous| ids.get(previous)))
+                .copied()
+        });
+        self.apply_center_intent(CenterIntent::Dismiss(id));
+        self.set_center_focus(successor);
+    }
+
+    /// Every card in the centre, in the order they are drawn.
+    ///
+    /// Identities rather than records: navigation only needs to know what comes after what, and
+    /// building records means measuring every body against the font.
+    fn center_ids(&self) -> Vec<NotificationId> {
+        self.state.history().iter().map(|entry| entry.id).collect()
+    }
+
+    /// Where the focused record sits in the list, if it is still in it.
+    fn focused_index(&self, ids: &[NotificationId]) -> Option<usize> {
+        let focus = self.center_focus?;
+        ids.iter().position(|id| *id == focus)
+    }
+
+    /// Sets the focus and scrolls the list the least it can to show it.
+    fn set_center_focus(&mut self, id: Option<NotificationId>) {
+        self.center_focus = id;
+        let ages = card_ages(&self.state, wall_clock_seconds());
+        let bodies = card_bodies(&self.state);
+        let lines = body_line_counts(self.center.renderer.as_mut(), &bodies);
+        let records = card_records(
+            &self.state,
+            &ages,
+            &[],
+            &lines,
+            &self.expanded,
+            self.center_focus,
+        );
+        let layout = CenterLayout::new();
+        let scroll = match id.and_then(|id| records.iter().position(|record| record.id == id)) {
+            // Above the window: the focused card becomes the first one showing. Below it: the
+            // list scrolls until the focused card is the last. Anything already inside the window
+            // leaves the view exactly where the user put it.
+            Some(index) if index < self.center_scroll => index,
+            Some(index) => {
+                let capacity = layout.capacity_from(&records, self.center_scroll).max(1);
+                if index >= self.center_scroll + capacity {
+                    // Walked back from the focused card rather than computed from a capacity
+                    // measured elsewhere in the list: cards are different heights, so how many
+                    // fit depends on which ones.
+                    (0..=index)
+                        .rev()
+                        .find(|first| *first + layout.capacity_from(&records, *first) > index)
+                        .unwrap_or(index)
+                } else {
+                    self.center_scroll
+                }
+            }
+            None => self.center_scroll,
+        };
+        self.center_scroll = layout.clamp_scroll_rows(scroll, &records);
+        drop(records);
+        self.center.pacing.mark_dirty();
+        self.try_render();
     }
 
     /// Publishes finished bitmaps into the cache. Results for a cleared generation are stale by
@@ -1745,6 +1871,7 @@ impl NotificationRuntime {
             &[],
             &self.center_body_lines,
             &self.expanded,
+            self.center_focus,
         );
         let hover = CenterLayout::new().hover(x, y, &records, self.center_scroll);
         drop(records);
@@ -1919,7 +2046,14 @@ impl NotificationRuntime {
         let ages = card_ages(&self.state, wall_clock_seconds());
         let bodies = card_bodies(&self.state);
         let lines = body_line_counts(self.center.renderer.as_mut(), &bodies);
-        let records = card_records(&self.state, &ages, &[], &lines, &self.expanded);
+        let records = card_records(
+            &self.state,
+            &ages,
+            &[],
+            &lines,
+            &self.expanded,
+            self.center_focus,
+        );
         let intent = CenterLayout::new().hit(x, y, &records, self.center_scroll);
         drop(records);
         if let Some(intent) = intent {
@@ -1940,12 +2074,18 @@ impl NotificationRuntime {
                 self.state.clear_history();
                 self.center_scroll = 0;
                 self.expanded.clear();
+                self.center_focus = None;
             }
             CenterIntent::Dismiss(id) => {
                 self.state.dismiss_history(id);
                 // A notification that is gone cannot be open. Without this the set would keep one
                 // entry per card ever expanded, for as long as the shell runs.
                 self.expanded.remove(&id);
+                // And it cannot hold the keyboard. Left pointing at a deleted record, the next
+                // Enter would invoke an action on a notification the user threw away.
+                if self.center_focus == Some(id) {
+                    self.center_focus = None;
+                }
                 // Deleting the record must also end its presentation: a card the user deleted
                 // cannot keep sitting on screen as a toast.
                 if let Some(lifecycle) = self.lifecycle_for(id.get()) {
@@ -1965,7 +2105,14 @@ impl NotificationRuntime {
                 let ages = card_ages(&self.state, wall_clock_seconds());
                 let bodies = card_bodies(&self.state);
                 let lines = body_line_counts(self.center.renderer.as_mut(), &bodies);
-                let remaining = card_records(&self.state, &ages, &[], &lines, &self.expanded);
+                let remaining = card_records(
+                    &self.state,
+                    &ages,
+                    &[],
+                    &lines,
+                    &self.expanded,
+                    self.center_focus,
+                );
                 self.center_scroll = layout.clamp_scroll_rows(self.center_scroll, &remaining);
             }
             CenterIntent::ToggleExpanded(id) => {
@@ -1983,7 +2130,14 @@ impl NotificationRuntime {
                 let ages = card_ages(&self.state, wall_clock_seconds());
                 let bodies = card_bodies(&self.state);
                 let lines = body_line_counts(self.center.renderer.as_mut(), &bodies);
-                let records = card_records(&self.state, &ages, &[], &lines, &self.expanded);
+                let records = card_records(
+                    &self.state,
+                    &ages,
+                    &[],
+                    &lines,
+                    &self.expanded,
+                    self.center_focus,
+                );
                 self.center_scroll = layout.clamp_scroll_rows(self.center_scroll, &records);
             }
             CenterIntent::PressBody { index, offset } => self.open_body_link(index, offset),
@@ -2043,7 +2197,14 @@ impl NotificationRuntime {
         let ages = card_ages(&self.state, wall_clock_seconds());
         let bodies = card_bodies(&self.state);
         let lines = body_line_counts(self.center.renderer.as_mut(), &bodies);
-        let records = card_records(&self.state, &ages, &[], &lines, &self.expanded);
+        let records = card_records(
+            &self.state,
+            &ages,
+            &[],
+            &lines,
+            &self.expanded,
+            self.center_focus,
+        );
         let next = CenterLayout::new().scroll_by(self.center_scroll, delta_rows, &records);
         if next == self.center_scroll {
             return;
@@ -2629,7 +2790,14 @@ impl NotificationRuntime {
         // Hover resolution tests against exactly what this paint measured, so it never needs to
         // re-shape text on a motion event.
         self.center_body_lines = lines.clone();
-        let records = card_records(&self.state, &ages, &widths, &lines, &self.expanded);
+        let records = card_records(
+            &self.state,
+            &ages,
+            &widths,
+            &lines,
+            &self.expanded,
+            self.center_focus,
+        );
         let composed = CenterLayout::new().scene(
             &records,
             self.state.dnd_enabled(),
@@ -3089,6 +3257,8 @@ fn toast_records<'a>(
             body_lines: lines_at(lines, index),
             icon_name: record.app_icon.as_str(),
             image: record.image.as_ref(),
+            // A toast takes no keyboard focus: it is not a list, and nothing can be aimed at it.
+            focused: false,
             desktop_entry: record.desktop_entry.as_str(),
             summary: record.summary.as_str(),
             body: record.body.as_str(),
@@ -3110,6 +3280,7 @@ fn card_records<'a>(
     widths: &[f32],
     lines: &[u16],
     expanded: &HashSet<NotificationId>,
+    focused: Option<NotificationId>,
 ) -> Vec<CardRecord<'a>> {
     state
         .history()
@@ -3123,6 +3294,7 @@ fn card_records<'a>(
             body_lines: lines_at(lines, index),
             icon_name: entry.app_icon.as_str(),
             image: entry.image.as_ref(),
+            focused: focused == Some(entry.id),
             desktop_entry: entry.desktop_entry.as_str(),
             summary: entry.summary.as_str(),
             body: entry.body.as_str(),
@@ -3843,6 +4015,7 @@ mod tests {
             &[],
             &[],
             &runtime.expanded,
+            runtime.center_focus,
         )
     }
     use crate::notification::model::{NotificationAction, NotificationRequest, Timeout, Urgency};
@@ -3863,6 +4036,37 @@ mod tests {
             configured: true,
             ..LayerSurface::default()
         }
+    }
+
+    /// A runtime holding `count` notifications, newest first, for the navigation tests.
+    fn runtime_with_notifications(count: usize) -> NotificationRuntime {
+        let mut runtime = runtime_with_notification();
+        for index in 1..count {
+            let outcome = runtime.state.receive(
+                NotificationRequest {
+                    image: None,
+                    replaces_id: None,
+                    app_name: "test app".into(),
+                    app_icon: "example".into(),
+                    desktop_entry: "org.example.App".into(),
+                    summary: format!("summary {index}"),
+                    body: "body".into(),
+                    actions: Vec::new(),
+                    urgency: Urgency::Normal,
+                    timeout: Timeout::SenderDefault,
+                    body_links: Vec::new(),
+                    resident: false,
+                    transient: false,
+                    sound_name: None,
+                    suppress_sound: false,
+                },
+                Duration::ZERO,
+                TEST_WALL_CLOCK,
+            );
+            assert!(outcome.accepted.is_some());
+        }
+        assert_eq!(runtime.state.history().len(), count);
+        runtime
     }
 
     fn runtime_with_notification() -> NotificationRuntime {
@@ -4241,7 +4445,14 @@ mod tests {
         receive(&mut runtime, "second");
         let layout = CenterLayout::new();
         let ages = card_ages(&runtime.state, wall_clock_seconds());
-        let records = card_records(&runtime.state, &ages, &[], &[], &runtime.expanded);
+        let records = card_records(
+            &runtime.state,
+            &ages,
+            &[],
+            &[],
+            &runtime.expanded,
+            runtime.center_focus,
+        );
         let rows = layout.rows(&records, 0);
         let (dismissed, kept) = (rows[0].id, rows[1].id);
         let dismiss = rows[0].card.dismiss;
@@ -4345,6 +4556,7 @@ mod tests {
     /// A record with nothing attached, for the two tests above.
     fn sample_card_record() -> CardRecord<'static> {
         CardRecord {
+            focused: false,
             id: NotificationId::new(1).expect("nonzero identifier"),
             app_name: "Example App",
             age: "2m",
@@ -4361,6 +4573,146 @@ mod tests {
             body_lines: 1,
             expanded: false,
         }
+    }
+
+    /// Presses one key as the compositor would deliver it.
+    fn press_key(runtime: &mut NotificationRuntime, action: KeyAction) {
+        match action {
+            KeyAction::Dismiss => runtime.close_center_presentation(),
+            KeyAction::Up => runtime.move_center_focus(-1),
+            KeyAction::Down | KeyAction::Tab => runtime.move_center_focus(1),
+            KeyAction::Home { .. } => runtime.focus_center_edge(true),
+            KeyAction::End { .. } => runtime.focus_center_edge(false),
+            KeyAction::Activate => runtime.activate_center_focus(),
+            KeyAction::Delete { .. } | KeyAction::Backspace { .. } => {
+                runtime.dismiss_center_focus()
+            }
+            _ => {}
+        }
+    }
+
+    #[test]
+    fn the_keyboard_walks_the_list_and_stops_at_both_ends() {
+        // Wrapping would take a user holding Down from the oldest card back to the newest, which
+        // reads as the list having no end rather than as having reached it.
+        let mut runtime = runtime_with_notifications(3);
+        let ids = runtime.center_ids();
+
+        press_key(&mut runtime, KeyAction::Down);
+        assert_eq!(runtime.center_focus, Some(ids[0]));
+
+        press_key(&mut runtime, KeyAction::Down);
+        press_key(&mut runtime, KeyAction::Down);
+        press_key(&mut runtime, KeyAction::Down);
+        assert_eq!(runtime.center_focus, Some(ids[2]));
+
+        for _ in 0..5 {
+            press_key(&mut runtime, KeyAction::Up);
+        }
+        assert_eq!(runtime.center_focus, Some(ids[0]));
+    }
+
+    #[test]
+    fn the_ends_are_reachable_in_one_press() {
+        let mut runtime = runtime_with_notifications(3);
+        let ids = runtime.center_ids();
+
+        press_key(&mut runtime, KeyAction::End { extend: false });
+        assert_eq!(runtime.center_focus, Some(ids[2]));
+
+        press_key(&mut runtime, KeyAction::Home { extend: false });
+        assert_eq!(runtime.center_focus, Some(ids[0]));
+    }
+
+    #[test]
+    fn deleting_the_focused_card_moves_the_keyboard_to_what_takes_its_place() {
+        // The user is looking at a spot on screen. Skipping to the card after the one that slid
+        // up would clear every second entry while they held the key.
+        let mut runtime = runtime_with_notifications(3);
+        let ids = runtime.center_ids();
+        press_key(&mut runtime, KeyAction::Down);
+
+        press_key(&mut runtime, KeyAction::Delete { by_word: false });
+
+        assert_eq!(runtime.center_focus, Some(ids[1]));
+        assert_eq!(runtime.state.history().len(), 2);
+    }
+
+    #[test]
+    fn deleting_the_last_card_leaves_the_keyboard_on_the_one_before_it() {
+        let mut runtime = runtime_with_notifications(2);
+        let ids = runtime.center_ids();
+        press_key(&mut runtime, KeyAction::End { extend: false });
+
+        press_key(&mut runtime, KeyAction::Delete { by_word: false });
+
+        assert_eq!(runtime.center_focus, Some(ids[0]));
+    }
+
+    #[test]
+    fn emptying_the_list_leaves_the_keyboard_on_nothing() {
+        // Left pointing at a deleted record, the next Enter would invoke an action on a
+        // notification the user threw away.
+        let mut runtime = runtime_with_notification();
+        press_key(&mut runtime, KeyAction::Down);
+
+        press_key(&mut runtime, KeyAction::Delete { by_word: false });
+
+        assert!(runtime.center_focus.is_none());
+        assert!(runtime.state.history().is_empty());
+    }
+
+    #[test]
+    fn clearing_the_history_takes_the_keyboard_with_it() {
+        let mut runtime = runtime_with_notifications(2);
+        press_key(&mut runtime, KeyAction::Down);
+
+        runtime.apply_center_intent(CenterIntent::ClearHistory);
+
+        assert!(runtime.center_focus.is_none());
+    }
+
+    #[test]
+    fn pressing_a_key_with_an_empty_list_does_nothing() {
+        let mut runtime = runtime_with_notification();
+        runtime.state.clear_history();
+
+        for action in [
+            KeyAction::Down,
+            KeyAction::Up,
+            KeyAction::Home { extend: false },
+            KeyAction::End { extend: false },
+            KeyAction::Activate,
+            KeyAction::Delete { by_word: false },
+        ] {
+            press_key(&mut runtime, action);
+        }
+
+        assert!(runtime.center_focus.is_none());
+    }
+
+    #[test]
+    fn the_focused_card_is_the_only_one_marked() {
+        // The ring is what tells the user where Enter will land.
+        let mut runtime = runtime_with_notifications(2);
+        press_key(&mut runtime, KeyAction::Down);
+
+        let records = center_records(&runtime);
+
+        assert_eq!(records.iter().filter(|record| record.focused).count(), 1);
+        assert!(records[0].focused);
+    }
+
+    #[test]
+    fn a_toast_is_never_focused() {
+        // It is not a list, and nothing can be aimed at it.
+        let mut runtime = runtime_with_notification();
+        press_key(&mut runtime, KeyAction::Down);
+        let ages = toast_ages(&runtime.state, 0);
+
+        let toasts = toast_records(&runtime.state, &ages, &[], &[]);
+
+        assert!(toasts.iter().all(|record| !record.focused));
     }
 
     #[test]
@@ -4528,7 +4880,14 @@ mod tests {
         let toast_age = toast_ages(&runtime.state, wall_clock_seconds());
         let center_age = card_ages(&runtime.state, wall_clock_seconds());
         let toast = toast_records(&runtime.state, &toast_age, &[], &[]);
-        let center = card_records(&runtime.state, &center_age, &[], &[], &runtime.expanded);
+        let center = card_records(
+            &runtime.state,
+            &center_age,
+            &[],
+            &[],
+            &runtime.expanded,
+            runtime.center_focus,
+        );
 
         // One card, two hosts: the record they draw is the same in everything that matters.
         assert_eq!(toast.len(), 1);
@@ -4574,7 +4933,14 @@ mod tests {
             .expect("notification should be accepted");
         let layout = CenterLayout::new();
         let ages = card_ages(&runtime.state, wall_clock_seconds());
-        let records = card_records(&runtime.state, &ages, &[], &[], &runtime.expanded);
+        let records = card_records(
+            &runtime.state,
+            &ages,
+            &[],
+            &[],
+            &runtime.expanded,
+            runtime.center_focus,
+        );
         let button = layout.rows(&records, 0)[0].card.actions()[0].bounds;
 
         runtime.press_center(button.x + 1.0, button.y + 1.0);
@@ -4611,7 +4977,14 @@ mod tests {
         let layout = CenterLayout::new();
         let title = layout.title();
         let ages = card_ages(&runtime.state, wall_clock_seconds());
-        let records = card_records(&runtime.state, &ages, &[], &[], &runtime.expanded);
+        let records = card_records(
+            &runtime.state,
+            &ages,
+            &[],
+            &[],
+            &runtime.expanded,
+            runtime.center_focus,
+        );
         let card = layout.rows(&records, 0)[0].card.layout.bounds;
 
         runtime.press_center(title.x + 1.0, title.y + 1.0);

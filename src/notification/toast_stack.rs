@@ -165,6 +165,7 @@ mod tests {
         entries
             .iter()
             .map(|entry| CardRecord {
+                focused: false,
                 app_name: "Example App",
                 age: "2m",
                 app_name_width: 64.0,
