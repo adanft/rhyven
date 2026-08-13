@@ -37,11 +37,7 @@ pub(crate) fn resolve(current: u64, maximum: u64) -> Option<Brightness> {
     })
 }
 
-/// Reads the first backlight device the kernel exposes, or `None` when there is none.
-///
-/// "First in sorted order" rather than a preference between `intel_backlight`, `amdgpu_bl0`, and
-/// the rest: a machine with two is rare, the names are driver details, and a stable arbitrary
-/// choice beats a ranking that would need updating for every new driver.
+/// Reads the backlight this shell controls, or `None` when the machine has none.
 pub(crate) fn read() -> Option<Brightness> {
     read_from(Path::new(BACKLIGHT_ROOT))
 }
@@ -56,19 +52,37 @@ pub(crate) fn read_from(root: &Path) -> Option<Brightness> {
 
 /// Sets the backlight to a whole percentage.
 ///
+/// Addressed to the same device the level was read from. Without naming it, the tool picks its
+/// own — and a laptop that exposes both `acpi_video0` and `intel_backlight` would then have this
+/// shell reading one screen's level and moving the other's, which reads as a control that does
+/// nothing.
+///
 /// Reports only that the request was accepted, not that the screen changed: the level is read
 /// back from sysfs like every other reading, so a machine where the tool is absent or refuses
-/// simply shows the level it still has rather than the one it was asked for.
+/// simply shows the level it still has.
 ///
-/// The percentage is passed as its own argument to a process, never interpolated into a shell.
+/// Every value is passed as its own argument to a process, never interpolated into a shell.
 pub(crate) fn set(percentage: u8) -> bool {
+    let Some(device) = device_name(Path::new(BACKLIGHT_ROOT)) else {
+        return false;
+    };
     Command::new("brightnessctl")
-        .args(["set", &format!("{}%", percentage.min(100))])
+        .args([
+            "--device",
+            &device,
+            "set",
+            &format!("{}%", percentage.min(100)),
+        ])
         .stdin(Stdio::null())
         .stdout(Stdio::null())
         .stderr(Stdio::null())
         .status()
         .is_ok_and(|status| status.success())
+}
+
+/// The name of the device this shell reads and writes.
+fn device_name(root: &Path) -> Option<String> {
+    first_device(root)?.file_name()?.to_str().map(str::to_owned)
 }
 
 /// The level one step of a wheel or a key asks for, saturating at both ends.
@@ -81,14 +95,39 @@ pub(crate) fn stepped(current: u8, steps: i32, step: i32) -> u8 {
         .clamp(1, 100) as u8
 }
 
+/// Which backlight to read and write, of however many the kernel exposes.
+///
+/// A laptop commonly exposes two: `acpi_video0`, the interface the firmware offers, and the one
+/// the graphics driver owns — `intel_backlight`, `amdgpu_bl0`, `nvidia_wmi_ec_backlight`. They
+/// are ranked by the `type` the kernel publishes for each, and the driver's own is preferred:
+/// the firmware interface is the one that is frequently present and does nothing, which is why
+/// distributions default to `acpi_backlight=native` on the hardware where it matters.
+///
+/// This is a judgement, not a fact the kernel states, and it is one place so it can be reversed
+/// in one place. Sorted by name within a rank, so a machine with two of the same kind still
+/// picks the same one every start.
 fn first_device(root: &Path) -> Option<PathBuf> {
     let mut devices: Vec<PathBuf> = read_dir(root)
         .ok()?
         .filter_map(|entry| entry.ok())
         .map(|entry| entry.path())
         .collect();
-    devices.sort();
+    devices.sort_by_key(|device| (rank(device), device.clone()));
     devices.into_iter().next()
+}
+
+/// Lower sorts first. A device that publishes no `type` sits between the two known ones rather
+/// than last: it is a real backlight the kernel simply did not label.
+fn rank(device: &Path) -> u8 {
+    match read_to_string(device.join("type"))
+        .unwrap_or_default()
+        .trim()
+    {
+        "raw" => 0,
+        "platform" => 1,
+        "firmware" => 3,
+        _ => 2,
+    }
 }
 
 /// Reads a sysfs file holding a single integer. Trailing newline included, which every one has.
@@ -100,6 +139,28 @@ fn read_number(path: &Path) -> Option<u64> {
 mod tests {
     use super::*;
     use std::fs::{create_dir_all, write};
+
+    /// Builds a synthetic backlight tree with a `type` per device, which is what selection turns
+    /// on when a laptop exposes more than one.
+    fn typed_sysfs(devices: &[(&str, &str, u64, u64)]) -> PathBuf {
+        let root = std::env::temp_dir().join(format!(
+            "wayface-backlight-typed-{}-{:p}",
+            std::process::id(),
+            devices
+        ));
+        let _ = std::fs::remove_dir_all(&root);
+        for (name, kind, current, maximum) in devices {
+            let device = root.join(name);
+            create_dir_all(&device).expect("device directory");
+            write(device.join("brightness"), format!("{current}\n")).expect("brightness");
+            write(device.join("max_brightness"), format!("{maximum}\n")).expect("max");
+            if !kind.is_empty() {
+                write(device.join("type"), format!("{kind}\n")).expect("type");
+            }
+        }
+        create_dir_all(&root).expect("root");
+        root
+    }
 
     /// Builds a synthetic backlight tree, so every path above is exercised without hardware that
     /// most development machines do not have.
@@ -192,5 +253,65 @@ mod tests {
         // The notch count comes from the compositor, and nothing here should panic on one.
         assert_eq!(stepped(50, i32::MAX, 5), 100);
         assert_eq!(stepped(50, i32::MIN, 5), 1);
+    }
+
+    #[test]
+    fn the_drivers_own_backlight_is_preferred_over_the_firmwares() {
+        // A laptop commonly exposes both, and the firmware one is the one that is frequently
+        // present and does nothing. Sorted by name, `acpi_video0` would win.
+        let root = typed_sysfs(&[
+            ("acpi_video0", "firmware", 5, 10),
+            ("intel_backlight", "raw", 300, 1000),
+        ]);
+
+        let chosen = device_name(&root);
+        let level = read_from(&root);
+
+        assert_eq!(chosen.as_deref(), Some("intel_backlight"));
+        assert_eq!(level, Some(Brightness { percentage: 30 }));
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn a_platform_backlight_beats_the_firmware_one_too() {
+        let root = typed_sysfs(&[
+            ("acpi_video0", "firmware", 5, 10),
+            ("thinkpad_screen", "platform", 2, 10),
+        ]);
+
+        assert_eq!(device_name(&root).as_deref(), Some("thinkpad_screen"));
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn an_unlabelled_backlight_still_beats_the_firmware_one() {
+        // It is a real backlight the kernel simply did not label, and preferring the firmware
+        // interface over it would be preferring the one known to be inert.
+        let root = typed_sysfs(&[("acpi_video0", "firmware", 5, 10), ("odd_bl", "", 4, 10)]);
+
+        assert_eq!(device_name(&root).as_deref(), Some("odd_bl"));
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn two_of_the_same_kind_pick_the_same_one_every_start() {
+        // A level that moved to a different screen between restarts would be worse than one that
+        // picked the less useful screen consistently.
+        let root = typed_sysfs(&[("card1_bl", "raw", 1, 10), ("card0_bl", "raw", 9, 10)]);
+
+        assert_eq!(device_name(&root).as_deref(), Some("card0_bl"));
+        assert_eq!(device_name(&root), device_name(&root));
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn a_machine_with_no_backlight_names_no_device() {
+        // Which is what stops a write being addressed to nothing.
+        let root = typed_sysfs(&[]);
+
+        // `set` is not exercised here: it resolves the real root, and on a machine that has a
+        // backlight this test would change the screen of whoever ran it.
+        assert!(device_name(&root).is_none());
+        let _ = std::fs::remove_dir_all(&root);
     }
 }
