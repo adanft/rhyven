@@ -1,7 +1,8 @@
 //! The control centre as an overlay feature: reads on open, writes on press.
 
 use super::model::{
-    AudioInputs, Control, ControlIntent, controls, pairing_control, secret_control,
+    AudioInputs, Control, ControlIntent, adapter_control, bluetooth_adapter_control, controls,
+    pairing_control, secret_control,
 };
 use super::scene::{self, ControlTarget, Layout};
 use crate::bluetooth::pairing::{
@@ -9,9 +10,10 @@ use crate::bluetooth::pairing::{
 };
 use crate::platform::audio::{self, AudioState, Device, Stream};
 use crate::platform::backlight::{self, Brightness};
-use crate::platform::bluetooth::{self, Device as BluetoothDevice};
+use crate::platform::bluetooth::{self, AdapterInfo, Device as BluetoothDevice};
 use crate::platform::bluetooth_agent::{AgentEvent, BluetoothAgent, PendingCall};
 use crate::platform::glib_context::{GlibContext, GlibPoll};
+use crate::platform::network_devices::{self, NetworkDevice};
 use crate::platform::preferences;
 use crate::platform::secret_agent::{PendingSecret, SecretAgent, SecretEvent};
 use crate::platform::system_bus::SystemBus;
@@ -55,6 +57,11 @@ pub(crate) struct ControlCenterFeature {
     /// What the adapter knows about. Empty when the radio is off, which is also when it is not
     /// offered.
     bluetooth_devices: Vec<BluetoothDevice>,
+    /// This machine's own adapters, which answer a different question than the network list: not
+    /// "what can I join" but "which part of this is broken".
+    adapters: Vec<NetworkDevice>,
+    /// The Bluetooth adapter itself, absent on a machine with none.
+    bluetooth_adapter: Option<AdapterInfo>,
     brightness: Option<Brightness>,
     services: SystemServices,
     rows: Vec<Control>,
@@ -105,6 +112,11 @@ impl Default for ControlCenterFeature {
             streams: audio::streams(),
             networks: bus.as_ref().map(wifi::networks).unwrap_or_default(),
             bluetooth_devices: bluetooth::devices(),
+            adapters: bus
+                .as_ref()
+                .map(network_devices::devices)
+                .unwrap_or_default(),
+            bluetooth_adapter: bus.as_ref().and_then(bluetooth::adapter),
             brightness: backlight::read(),
             services: bus.as_ref().map(system_services::read).unwrap_or_default(),
             bus,
@@ -151,7 +163,7 @@ impl ControlCenterFeature {
     }
 
     fn rows_for_state(&self) -> Vec<Control> {
-        controls(
+        let mut rows = controls(
             AudioInputs {
                 state: self.audio,
                 outputs: self.outputs.clone(),
@@ -162,7 +174,19 @@ impl ControlCenterFeature {
             &self.services,
             self.networks.clone(),
             self.bluetooth_devices.clone(),
-        )
+        );
+        // Underneath everything that can be changed. A user scanning the panel is looking for a
+        // control; the readings are what they come back for when the control did not help.
+        rows.extend(self.adapters.iter().map(adapter_control));
+        if let Some(adapter) = self.bluetooth_adapter.as_ref() {
+            let connected = self
+                .bluetooth_devices
+                .iter()
+                .filter(|device| device.connected)
+                .count();
+            rows.push(bluetooth_adapter_control(adapter, connected));
+        }
+        rows
     }
 
     /// Re-reads whatever a write may have changed.
@@ -179,6 +203,8 @@ impl ControlCenterFeature {
         if let Some(bus) = self.bus.as_ref() {
             self.services = system_services::read(bus);
             self.networks = wifi::networks(bus);
+            self.adapters = network_devices::devices(bus);
+            self.bluetooth_adapter = bluetooth::adapter(bus);
         }
         self.bluetooth_devices = bluetooth::devices();
         self.rebuild();
@@ -659,6 +685,8 @@ mod tests {
             streams: Vec::new(),
             networks: Vec::new(),
             bluetooth_devices: Vec::new(),
+            adapters: Vec::new(),
+            bluetooth_adapter: None,
             rows: Vec::new(),
             hovered: None,
             dragging: None,

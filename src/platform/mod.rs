@@ -16,6 +16,7 @@ pub mod icon_worker;
 pub mod local_time;
 pub mod log;
 pub mod network;
+pub mod network_devices;
 pub mod notification_ipc;
 pub mod notification_sound;
 pub mod notification_store;

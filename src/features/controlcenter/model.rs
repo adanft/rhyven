@@ -9,7 +9,10 @@
 use crate::bluetooth::pairing::{PairingPrompt, PairingRequest};
 use crate::platform::audio::{AudioState, Device, Direction, Stream};
 use crate::platform::backlight::Brightness;
-use crate::platform::bluetooth::Device as BluetoothDevice;
+use crate::platform::bluetooth::{AdapterInfo, Device as BluetoothDevice};
+#[cfg(test)]
+use crate::platform::network_devices::LinkState;
+use crate::platform::network_devices::{Adapter, NetworkDevice};
 use crate::platform::system_services::{BluetoothState, PowerProfile, SystemServices};
 use crate::platform::wifi::Network;
 
@@ -38,6 +41,11 @@ pub(crate) enum ControlId {
     Pairing,
     /// A network asking for its password. The same row shape, a different question.
     Secret,
+    /// One adapter, reported rather than controlled. Carries no interface name because nothing
+    /// addresses one of these: an info row has nothing to press, and the panel already
+    /// distinguishes rows by position.
+    Adapter,
+    BluetoothAdapter,
 }
 
 /// What a control looks like, without saying what it controls.
@@ -63,6 +71,19 @@ pub(crate) enum ControlKind {
     /// choice draws. They stack instead.
     Devices {
         options: Vec<DeviceOption>,
+    },
+    /// Something the panel reports and does not control.
+    ///
+    /// A switch that could not be switched would be a lie, and a row with no control at all is
+    /// what an adapter's name, address and state actually are: the answer to "which part of this
+    /// is broken", which is a question the machine answers and the user does not get to change.
+    Info {
+        /// The line under the label — an address, a count. Absent when there is nothing to add.
+        detail: Option<String>,
+        /// The trailing word: connected, not connected, unavailable.
+        state: &'static str,
+        /// Whether the thing is actually working, which is the one bit of colour this row carries.
+        healthy: bool,
     },
     /// A question something outside asked, waiting on an answer.
     ///
@@ -194,6 +215,59 @@ const GLYPH_BRIGHTNESS: &str = "\u{f185}";
 const GLYPH_WIRELESS: &str = "\u{f1eb}";
 const GLYPH_BLUETOOTH: &str = "\u{f293}";
 const GLYPH_PROFILE: &str = "\u{f0e4}";
+
+/// One network adapter, reported.
+///
+/// The interface name is shown as the kernel spells it. It is what `ip`, `nmcli` and every log on
+/// the machine call it, and a friendlier label here would make this panel the only place that
+/// disagrees — which is the opposite of useful when somebody is trying to work out what is wrong.
+pub(crate) fn adapter_control(device: &NetworkDevice) -> Control {
+    // A wired adapter with no cable is a distinct situation from one that has a cable and is not
+    // connected, and it is the one the user can do something about.
+    let state =
+        if device.adapter == Adapter::Wired && !device.carrier && !device.state.is_connected() {
+            "No cable"
+        } else {
+            device.state.label()
+        };
+    Control {
+        id: ControlId::Adapter,
+        glyph: device.adapter.glyph(),
+        label: device.interface.clone(),
+        kind: ControlKind::Info {
+            detail: device.address.clone(),
+            state,
+            healthy: device.state.is_connected(),
+        },
+    }
+}
+
+/// The Bluetooth adapter, reported.
+pub(crate) fn bluetooth_adapter_control(adapter: &AdapterInfo, connected: usize) -> Control {
+    let detail = match connected {
+        0 => None,
+        1 => Some("1 device connected".to_owned()),
+        many => Some(format!("{many} devices connected")),
+    };
+    Control {
+        id: ControlId::BluetoothAdapter,
+        glyph: GLYPH_BLUETOOTH,
+        label: adapter.name.clone(),
+        kind: ControlKind::Info {
+            detail,
+            // Discoverable is worth saying out loud: it is the state where anything nearby can
+            // see this machine, and it is meant to last a minute rather than a session.
+            state: if !adapter.powered {
+                "Off"
+            } else if adapter.discoverable {
+                "Discoverable"
+            } else {
+                "On"
+            },
+            healthy: adapter.powered,
+        },
+    }
+}
 
 /// Turns a network's request for its password into the row that asks for it.
 ///
@@ -1112,5 +1186,137 @@ mod tests {
             panic!("a password request must draw as a prompt");
         };
         assert_eq!(detail.as_deref().unwrap_or_default().chars().count(), 10);
+    }
+
+    fn wired(carrier: bool, state: LinkState, address: Option<&str>) -> NetworkDevice {
+        NetworkDevice {
+            adapter: Adapter::Wired,
+            interface: "enp6s0".into(),
+            address: address.map(str::to_owned),
+            state,
+            carrier,
+        }
+    }
+
+    #[test]
+    fn an_adapter_is_named_the_way_the_rest_of_the_machine_names_it() {
+        // `ip`, `nmcli` and every log call it this. A friendlier label here would make the panel
+        // the only place that disagrees, which is the opposite of useful while debugging.
+        let row = adapter_control(&wired(true, LinkState::Connected, Some("192.168.1.12")));
+
+        assert_eq!(row.label, "enp6s0");
+    }
+
+    #[test]
+    fn an_unplugged_cable_says_so_rather_than_saying_not_connected() {
+        // Two different situations, and only one of them is something the user can fix by
+        // standing up.
+        let row = adapter_control(&wired(false, LinkState::Disconnected, None));
+
+        let ControlKind::Info { state, .. } = row.kind else {
+            panic!("an adapter must draw as an info row");
+        };
+        assert_eq!(state, "No cable");
+    }
+
+    #[test]
+    fn a_wireless_adapter_never_reports_a_cable() {
+        // It has none, so "No cable" would be describing hardware that does not exist.
+        let row = adapter_control(&NetworkDevice {
+            adapter: Adapter::Wireless,
+            interface: "wlo1".into(),
+            address: None,
+            state: LinkState::Disconnected,
+            carrier: true,
+        });
+
+        let ControlKind::Info { state, .. } = row.kind else {
+            panic!("an adapter must draw as an info row");
+        };
+        assert_eq!(state, "Not connected");
+    }
+
+    #[test]
+    fn a_connected_adapter_shows_the_address_it_answers_on() {
+        let row = adapter_control(&wired(true, LinkState::Connected, Some("192.168.1.12")));
+
+        let ControlKind::Info {
+            detail, healthy, ..
+        } = row.kind
+        else {
+            panic!("an adapter must draw as an info row");
+        };
+        assert_eq!(detail.as_deref(), Some("192.168.1.12"));
+        assert!(healthy);
+    }
+
+    #[test]
+    fn an_adapter_with_no_address_says_nothing_rather_than_saying_none() {
+        // Ordinary for a present, idle adapter. A placeholder would read as a fault.
+        let row = adapter_control(&wired(true, LinkState::Disconnected, None));
+
+        let ControlKind::Info { detail, .. } = row.kind else {
+            panic!("an adapter must draw as an info row");
+        };
+        assert!(detail.is_none());
+    }
+
+    fn radio(powered: bool, discoverable: bool) -> AdapterInfo {
+        AdapterInfo {
+            name: "diobyos".into(),
+            powered,
+            discoverable,
+        }
+    }
+
+    #[test]
+    fn a_discoverable_adapter_says_so() {
+        // It is the state where anything nearby can see this machine, and it is meant to last a
+        // minute rather than a session.
+        let row = bluetooth_adapter_control(&radio(true, true), 0);
+
+        let ControlKind::Info { state, .. } = row.kind else {
+            panic!("the adapter must draw as an info row");
+        };
+        assert_eq!(state, "Discoverable");
+    }
+
+    #[test]
+    fn an_adapter_that_is_off_is_not_healthy_however_it_is_configured() {
+        // Discoverable is stored on the adapter and survives being powered down, so it must not
+        // outrank being off.
+        let row = bluetooth_adapter_control(&radio(false, true), 0);
+
+        let ControlKind::Info { state, healthy, .. } = row.kind else {
+            panic!("the adapter must draw as an info row");
+        };
+        assert_eq!(state, "Off");
+        assert!(!healthy);
+    }
+
+    #[test]
+    fn the_connected_count_reads_as_a_sentence_rather_than_a_number() {
+        assert!(matches!(
+            bluetooth_adapter_control(&radio(true, false), 0).kind,
+            ControlKind::Info { detail: None, .. }
+        ));
+        for (connected, expected) in [(1, "1 device connected"), (3, "3 devices connected")] {
+            let ControlKind::Info { detail, .. } =
+                bluetooth_adapter_control(&radio(true, false), connected).kind
+            else {
+                panic!("the adapter must draw as an info row");
+            };
+            assert_eq!(detail.as_deref(), Some(expected));
+        }
+    }
+
+    #[test]
+    fn an_info_row_has_nothing_to_press() {
+        // It reports. A press that did something would be a control the user did not ask for.
+        let row = adapter_control(&wired(true, LinkState::Connected, Some("10.0.0.2")));
+
+        assert!(row.press_intent(None).is_none());
+        assert!(row.press_intent(Some(0)).is_none());
+        assert!(row.slide_intent(50).is_none());
     }
 }

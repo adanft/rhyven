@@ -33,6 +33,8 @@ const OPTION_GAP: f32 = 6.0;
 /// track's length never changes as the number goes from `9%` to `100%` — a track that shortened
 /// while you dragged it would move the value out from under the pointer.
 const VALUE_WIDTH: f32 = 46.0;
+/// Wide enough for the longest thing an info row says on its right — "Not connected".
+const STATE_WIDTH: f32 = 92.0;
 /// One device entry in a list row. Shorter than a control row: it carries a name and nothing to
 /// adjust, so the height a slider needs would only be empty space.
 const DEVICE_HEIGHT: f32 = 26.0;
@@ -252,7 +254,10 @@ impl Layout {
     /// What the pointer is over, if anything.
     pub(crate) fn target_at(self, x: f32, y: f32, controls: &[Control]) -> Option<ControlTarget> {
         for (index, control) in controls.iter().enumerate().take(self.rows) {
-            if self.glyph_for(controls, index).contains(x, y) {
+            // An info row's glyph is decoration. Letting it resolve would light it up on hover
+            // for a press that goes on to do nothing.
+            let pressable = !matches!(control.kind, ControlKind::Info { .. });
+            if pressable && self.glyph_for(controls, index).contains(x, y) {
                 return Some(ControlTarget::Glyph(index));
             }
             match &control.kind {
@@ -287,6 +292,8 @@ impl Layout {
                         }
                     }
                 }
+                // Nothing on an info row answers a press. It reports; it does not control.
+                ControlKind::Info { .. } => {}
                 ControlKind::Prompt { .. } => {
                     // Only the two buttons answer. The rest of the row — the question, the code —
                     // is deliberately inert: a stray press anywhere near a pairing dialog must not
@@ -515,6 +522,47 @@ fn draw_row(
                     TextAlignment::Start,
                 ));
             }
+        }
+        ControlKind::Info {
+            detail,
+            state,
+            healthy,
+        } => {
+            if let Some(detail) = detail {
+                scene.text.push(text(
+                    detail,
+                    Rect::new(
+                        glyph_bounds.x + glyph_bounds.width + TRACK_INSET,
+                        bounds.y,
+                        bounds.width,
+                        ROW_HEIGHT,
+                    ),
+                    bounds.y + ROW_HEIGHT * 0.68,
+                    VALUE_SIZE,
+                    colors.text_muted,
+                    TextAlignment::Start,
+                ));
+            }
+            // In the column a switch would occupy, so a panel of mixed rows still reads as one
+            // list rather than as two things stacked. Fixed width and centred, the same way the
+            // slider's percentage is placed — there is no end-aligned text in this shell.
+            scene.text.push(text(
+                state,
+                Rect::new(
+                    bounds.x + bounds.width - TRACK_INSET - STATE_WIDTH,
+                    bounds.y,
+                    STATE_WIDTH,
+                    ROW_HEIGHT,
+                ),
+                bounds.y + ROW_HEIGHT * 0.5 + VALUE_SIZE * 0.35,
+                VALUE_SIZE,
+                if *healthy {
+                    colors.accent
+                } else {
+                    colors.text_muted
+                },
+                TextAlignment::Center,
+            ));
         }
         ControlKind::Prompt { detail, accept } => {
             if let Some(detail) = detail {
@@ -874,6 +922,50 @@ mod tests {
             kind: ControlKind::Prompt {
                 detail: Some("000042".into()),
                 accept: "Confirm",
+            },
+        }
+    }
+
+    #[test]
+    fn an_info_rows_reading_stays_clear_of_its_own_label() {
+        // The state sits in the column a switch would occupy. Overlapping the label would put an
+        // address and a state on top of each other on exactly the row somebody is squinting at.
+        let controls = [info()];
+        let layout = Layout::centered(600, 600, &controls);
+        let row = layout.row_for(&controls, 0);
+        let glyph = layout.glyph_for(&controls, 0);
+
+        let state_left = row.x + row.width - TRACK_INSET - STATE_WIDTH;
+        assert!(state_left > glyph.x + glyph.width);
+        assert!(state_left + STATE_WIDTH <= row.x + row.width);
+    }
+
+    #[test]
+    fn nothing_on_an_info_row_answers_a_press() {
+        // It reports; it does not control. A hover that lit up would be promising otherwise.
+        let controls = [info()];
+        let layout = Layout::centered(600, 600, &controls);
+        let row = layout.row_for(&controls, 0);
+
+        assert_eq!(
+            layout.target_at(
+                row.x + row.width - 20.0,
+                row.y + row.height * 0.5,
+                &controls
+            ),
+            None
+        );
+    }
+
+    fn info() -> Control {
+        Control {
+            id: ControlId::Adapter,
+            glyph: "",
+            label: "enp6s0".into(),
+            kind: ControlKind::Info {
+                detail: Some("192.168.1.12".into()),
+                state: "Connected",
+                healthy: true,
             },
         }
     }

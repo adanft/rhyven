@@ -87,6 +87,11 @@ unsafe extern "C" {
     fn g_variant_new_boolean(value: c_int) -> *mut c_void;
     fn g_variant_new_string(value: *const c_char) -> *mut c_void;
     fn g_variant_get_child_value(value: *mut c_void, index: usize) -> *mut c_void;
+    fn g_variant_lookup_value(
+        dictionary: *mut c_void,
+        key: *const c_char,
+        expected: *const c_void,
+    ) -> *mut c_void;
     fn g_variant_get_string(value: *mut c_void, length: *mut usize) -> *const c_char;
     fn g_variant_get_byte(value: *mut c_void) -> u8;
     fn g_variant_get_uint32(value: *mut c_void) -> u32;
@@ -176,6 +181,19 @@ impl Variant {
                 .filter_map(|index| self.child(index)?.as_u8())
                 .collect()
         })
+    }
+
+    /// The value a dictionary holds under `key`, unboxed from its variant.
+    fn lookup(&self, key: &str) -> Option<Self> {
+        let key = CString::new(key).ok()?;
+        // SAFETY: both pointers are live for the call; GLib returns an owned reference or null.
+        let found =
+            Self::own(unsafe { g_variant_lookup_value(self.0, key.as_ptr(), std::ptr::null()) })?;
+        // `lookup_value` with no expected type hands back the `v` still boxed.
+        if found.is("v") {
+            return found.child(0);
+        }
+        Some(found)
     }
 
     fn count(&self) -> usize {
@@ -384,6 +402,24 @@ impl SystemBus {
     /// A property carrying an unsigned 32-bit value, such as a device type or a flag set.
     pub(crate) fn u32(&self, property: Property<'_>) -> Option<u32> {
         self.read(property)?.as_u32()
+    }
+
+    /// One string out of the first entry of an array-of-dictionaries property.
+    ///
+    /// NetworkManager reports an interface's addresses this way — one dictionary per address,
+    /// each holding the address, its prefix and whatever else that family needs. Only the first
+    /// is read: a card that showed every address an interface holds would be an inventory, and
+    /// what the user is looking for is the one their machine answers on.
+    pub(crate) fn first_dictionary_string(
+        &self,
+        property: Property<'_>,
+        key: &str,
+    ) -> Option<String> {
+        let array = self.read(property)?;
+        if !array.is("aa{sv}") || array.count() == 0 {
+            return None;
+        }
+        array.child(0)?.lookup(key)?.as_string()
     }
 
     /// The first entry of an object-path array property.

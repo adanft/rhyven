@@ -12,6 +12,50 @@ use std::process::{Command, Stdio};
 const BLUEZ: &str = "org.bluez";
 const ADAPTER_PATH: &str = "/org/bluez/hci0";
 const DEVICE: &str = "org.bluez.Device1";
+const ADAPTER: &str = "org.bluez.Adapter1";
+
+/// The adapter itself, as opposed to what it can see.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct AdapterInfo {
+    /// The name this machine announces itself under, which is what the user will look for on the
+    /// other device's screen while pairing.
+    pub name: String,
+    pub powered: bool,
+    /// Whether another device can find this one right now. Off is the ordinary state; it is only
+    /// turned on for the minute somebody is pairing.
+    pub discoverable: bool,
+}
+
+/// The adapter, or `None` on a machine that has none.
+pub(crate) fn adapter(bus: &SystemBus) -> Option<AdapterInfo> {
+    // The alias rather than the name: the name is what the hardware reports and the alias is what
+    // the user set, and BlueZ answers the alias with the name when nobody has set one.
+    let name = bus.string(Property {
+        service: BLUEZ,
+        path: ADAPTER_PATH,
+        interface: ADAPTER,
+        name: "Alias",
+    })?;
+    Some(AdapterInfo {
+        powered: bus
+            .bool(Property {
+                service: BLUEZ,
+                path: ADAPTER_PATH,
+                interface: ADAPTER,
+                name: "Powered",
+            })
+            .unwrap_or(false),
+        discoverable: bus
+            .bool(Property {
+                service: BLUEZ,
+                path: ADAPTER_PATH,
+                interface: ADAPTER,
+                name: "Discoverable",
+            })
+            .unwrap_or(false),
+        name,
+    })
+}
 
 /// One device the adapter knows about.
 #[derive(Debug, Clone, PartialEq, Eq)]
