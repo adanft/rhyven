@@ -647,7 +647,8 @@ impl NotificationRuntime {
             // SAFETY: all descriptors are live for this one poll transaction.
             let result = unsafe { poll(fds.as_mut_ptr(), fds.len(), timeout) };
             if result < 0 {
-                self.dbus.abort_poll();
+                // `plan` is dropped on both exits below, which is what releases the context.
+                drop(plan);
                 if std::io::Error::last_os_error().kind() == std::io::ErrorKind::Interrupted {
                     continue;
                 }
@@ -3815,7 +3816,6 @@ mod tests {
             .prepare_poll()
             .expect("presentation teardown must not stop D-Bus polling");
         assert!(NotificationDbus::poll_timeout(&plan) >= -1);
-        runtime.dbus.abort_poll();
     }
 
     #[test]

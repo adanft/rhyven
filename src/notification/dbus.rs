@@ -212,13 +212,33 @@ pub(crate) struct NotificationDbus {
     state: Rc<CallbackState>,
 }
 
-/// An acquired GLib prepare/query transaction. It must be completed or aborted once.
+/// An acquired GLib prepare/query transaction.
+///
+/// Holding one means this thread owns the context, and owning it means every path out of the
+/// scope has to give it back. That used to be the caller's job and the caller could forget — the
+/// notification loop had a `?` between acquiring and completing, which on that error path left
+/// the context held. Releasing on drop turns the rule into something the type enforces, so an
+/// early return added later cannot reintroduce it.
 pub(crate) struct GlibPoll {
+    /// The context this transaction holds, released on drop unless completed.
+    context: *mut c_void,
+    /// Set once `complete_poll` has released it, so drop does not release twice.
+    completed: bool,
     priority: c_int,
     ready: bool,
     timeout: c_int,
     fds: [GPollFd; MAX_GLIB_POLLFDS],
     count: usize,
+}
+
+impl Drop for GlibPoll {
+    fn drop(&mut self) {
+        if self.completed {
+            return;
+        }
+        // SAFETY: this transaction acquired the context and is the only thing releasing it.
+        unsafe { g_main_context_release(self.context) };
+    }
 }
 
 impl NotificationDbus {
@@ -327,6 +347,8 @@ impl NotificationDbus {
             return Err("notification GLib pollfd budget exceeded".into());
         }
         Ok(GlibPoll {
+            context: self.context,
+            completed: false,
             priority,
             ready,
             timeout,
@@ -351,7 +373,7 @@ impl NotificationDbus {
         revents: &[i16],
     ) -> Result<(), String> {
         if revents.len() != plan.count {
-            self.abort_poll();
+            // Dropping the plan here is what gives the context back.
             return Err("notification GLib poll result count changed".into());
         }
         for (source, revents) in plan.fds[..plan.count].iter_mut().zip(revents) {
@@ -373,12 +395,8 @@ impl NotificationDbus {
         }
         // SAFETY: prepare_poll acquired this private context.
         unsafe { g_main_context_release(self.context) };
+        plan.completed = true;
         Ok(())
-    }
-
-    pub(crate) fn abort_poll(&mut self) {
-        // SAFETY: This is called only after a successful prepare_poll acquisition.
-        unsafe { g_main_context_release(self.context) };
     }
 
     pub(crate) fn take_requests(&self) -> Vec<DbusRequest> {
@@ -870,7 +888,7 @@ fn bounded_string(parameters: *mut c_void, index: usize) -> Result<String, ()> {
 mod tests {
     use super::{
         CallbackState, Cell, MAX_ACTION_PAIRS, MAX_GLIB_POLLFDS, MAX_MAILBOX,
-        MAX_NOTIFY_STRING_BYTES, parse_notify, timeout_from_wire,
+        MAX_NOTIFY_STRING_BYTES, NotificationDbus, parse_notify, timeout_from_wire,
     };
     use crate::notification::model::{NotificationAction, NotificationRequest, Timeout, Urgency};
     use std::ffi::{CStr, CString, c_char, c_void};
@@ -878,6 +896,8 @@ mod tests {
     use std::time::Duration;
 
     unsafe extern "C" {
+        /// Only the release-balance tests need this; the adapter itself never asks.
+        fn g_main_context_is_owner(context: *mut c_void) -> std::ffi::c_int;
         fn g_variant_parse(
             type_: *const c_void,
             text: *const c_char,
@@ -1182,5 +1202,50 @@ mod tests {
         assert_eq!(urgency(c"{'urgency': <byte 9>}"), Urgency::Normal);
         assert_eq!(urgency(c"{'urgency': <uint32 2>}"), Urgency::Normal);
         assert_eq!(urgency(c"{'category': <'im.received'>}"), Urgency::Normal);
+    }
+
+    /// Whether this thread still owns the context, which is the leak this guard exists to stop.
+    fn owns(dbus: &NotificationDbus) -> bool {
+        // SAFETY: reading ownership of a context this type owns, on its own thread.
+        unsafe { g_main_context_is_owner(dbus.context) != 0 }
+    }
+
+    #[test]
+    fn abandoning_a_poll_plan_gives_the_context_back() {
+        // The runtime acquires the context, then prepares Wayland, and that step can fail. It used
+        // to return through `?` with the context still held. Releasing on drop is what makes the
+        // early return safe, so this asserts the balance directly rather than the call order.
+        let Some(mut dbus) = NotificationDbus::new().ok() else {
+            return;
+        };
+        assert!(!owns(&dbus), "a fresh adapter owns nothing");
+
+        let plan = dbus.prepare_poll().expect("the context should be free");
+        assert!(owns(&dbus), "a live plan holds the context");
+        drop(plan);
+
+        assert!(!owns(&dbus), "dropping the plan must release it");
+    }
+
+    #[test]
+    fn completing_a_poll_plan_releases_exactly_once() {
+        // Drop still runs after `complete_poll`, so the flag it sets is the only thing keeping the
+        // context from being released twice — and a double release would hand it to another owner.
+        let Some(mut dbus) = NotificationDbus::new().ok() else {
+            return;
+        };
+        let plan = dbus.prepare_poll().expect("the context should be free");
+        let revents = vec![0i16; NotificationDbus::poll_fds(&plan).count()];
+
+        dbus.complete_poll(plan, &revents)
+            .expect("a poll with no events is an ordinary quiet cycle");
+
+        assert!(!owns(&dbus), "completing releases it");
+        // If drop had released a second time the context would now be unowned-but-corrupt, and
+        // this next acquisition is what would fail.
+        let plan = dbus
+            .prepare_poll()
+            .expect("the context must still be acquirable afterwards");
+        drop(plan);
     }
 }
