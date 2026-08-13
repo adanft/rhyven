@@ -165,6 +165,47 @@ pub(crate) trait OverlayFeature: 'static {
 
     /// Cancels feature-local work before a runtime control request dismisses this overlay.
     fn cancel_background(&mut self) {}
+
+    /// Descriptors the feature needs watched for this one cycle.
+    ///
+    /// Separate from `background_fd`, which is one descriptor belonging to one worker. This is for
+    /// a feature that owns an event source of its own — a bus connection, say — whose descriptor
+    /// set and acceptable wait are decided fresh each time round. The session folds them into the
+    /// `poll()` it was already making and hands the results back through `sources_ready`; what
+    /// they mean is entirely the feature's business.
+    fn prepare_sources(&mut self) -> FeatureSources {
+        FeatureSources::default()
+    }
+
+    /// Consumes this cycle's results for whatever `prepare_sources` asked for, in the same order.
+    ///
+    /// Always called once per cycle when descriptors were requested, ready or not: an event source
+    /// generally has to be told a quiet cycle happened, and a feature that only wants the ready
+    /// ones can still ignore the rest.
+    fn sources_ready(&mut self, _: &[i16]) -> OverlayEffect {
+        OverlayEffect::None
+    }
+}
+
+/// The soonest of the session's own deadline and whatever the feature asked to wait at most.
+///
+/// A feature's timeout may only shorten the wait. It is a ceiling on how long its own sources may
+/// go unserviced, not a request to sleep through an input deadline that is already closer.
+fn bounded_deadline(deadline: Duration, now: Duration, requested: Option<Duration>) -> Duration {
+    match requested {
+        Some(timeout) => deadline.min(now + timeout),
+        None => deadline,
+    }
+}
+
+/// What a feature wants watched, and how long the session may sleep before asking it again.
+#[derive(Default)]
+pub(crate) struct FeatureSources {
+    /// Descriptor and the events wanted on it, in the order results come back.
+    pub(crate) fds: Vec<(RawFd, i16)>,
+    /// The longest this cycle may wait, when the feature has a deadline of its own. `None` leaves
+    /// the wait to whatever else the session is already timing.
+    pub(crate) timeout: Option<Duration>,
 }
 
 struct ClipboardOffer {
@@ -664,10 +705,6 @@ impl<F: OverlayFeature> OverlaySession<F> {
 
     unsafe fn event_loop(&mut self) {
         while self.running {
-            let Some(pump) = &self.pump else {
-                self.fail("input pump is unavailable");
-                break;
-            };
             let deadline = self
                 .input
                 .next_deadline()
@@ -681,6 +718,12 @@ impl<F: OverlayFeature> OverlaySession<F> {
                         self.next_icon_theme_check
                     },
                 );
+            let requested = self.feature.prepare_sources();
+            let deadline = bounded_deadline(deadline, self.input.now(), requested.timeout);
+            let Some(pump) = &self.pump else {
+                self.fail("input pump is unavailable");
+                break;
+            };
             if let Err(error) = pump.arm_after(deadline.saturating_sub(self.input.now())) {
                 self.fail(error);
                 continue;
@@ -723,6 +766,13 @@ impl<F: OverlayFeature> OverlaySession<F> {
                 .iter()
                 .map(ClipboardWrite::fd)
                 .collect();
+            let feature_start = sources.len();
+            for (fd, events) in &requested.fds {
+                sources.push(PumpSource {
+                    fd: *fd,
+                    events: *events,
+                });
+            }
             let clipboard_write_indices: Vec<_> = clipboard_write_fds
                 .iter()
                 .map(|fd| {
@@ -768,6 +818,7 @@ impl<F: OverlayFeature> OverlaySession<F> {
                         let effect = self.feature.poll_background();
                         self.apply_effect(effect);
                     }
+                    self.handle_feature_sources(feature_start, requested.fds.len(), &ready.sources);
                 }
                 Ok(ready) => {
                     if let Some(index) = control_index {
@@ -791,10 +842,20 @@ impl<F: OverlayFeature> OverlaySession<F> {
                         let effect = self.feature.poll_background();
                         self.apply_effect(effect);
                     }
+                    self.handle_feature_sources(feature_start, requested.fds.len(), &ready.sources);
                 }
                 Err(error) => self.fail(error),
             }
         }
+    }
+
+    /// Hands this cycle's results back to whatever the feature asked to watch.
+    fn handle_feature_sources(&mut self, start: usize, count: usize, ready: &[i16]) {
+        if count == 0 {
+            return;
+        }
+        let effect = self.feature.sources_ready(&ready[start..start + count]);
+        self.apply_effect(effect);
     }
 
     unsafe fn configure(&mut self, serial: u32, width: u32, height: u32) {
@@ -2431,14 +2492,45 @@ unsafe extern "C" fn data_source_cancelled<F: OverlayFeature>(
 mod tests {
     use super::{
         ClipboardOffer, ClipboardSerialTransition, ClipboardSource, OverlayEffect, OverlayFeature,
-        OverlayScene, OverlaySession, SurfaceMapping, continuous_scroll_rows, icon_dimension,
-        physical_images, registry_remove, wl_callback,
+        OverlayScene, OverlaySession, SurfaceMapping, bounded_deadline, continuous_scroll_rows,
+        icon_dimension, physical_images, registry_remove, wl_callback,
     };
     use crate::{
         runtime::overlay::{OverlayImage, SessionInputEvent},
         shared::ui::Rect,
     };
     use std::ptr;
+    use std::time::Duration;
+
+    #[test]
+    fn a_feature_timeout_only_ever_shortens_the_wait() {
+        // A feature naming a ceiling on how long its own sources may go unserviced must not be
+        // able to sleep through an input deadline that is already closer — a held key repeating
+        // has to keep repeating while a bus connection sits idle.
+        // The session times against its own monotonic clock, not the wall.
+        let now = Duration::from_secs(9);
+        let deadline = now + Duration::from_millis(50);
+
+        assert_eq!(bounded_deadline(deadline, now, None), deadline);
+        assert_eq!(
+            bounded_deadline(deadline, now, Some(Duration::from_millis(10))),
+            now + Duration::from_millis(10)
+        );
+        assert_eq!(
+            bounded_deadline(deadline, now, Some(Duration::from_secs(30))),
+            deadline
+        );
+    }
+
+    #[test]
+    fn a_feature_asking_for_nothing_is_watched_for_nothing() {
+        // The default must stay empty: every existing overlay relies on it, and one that grew a
+        // descriptor by accident would be polled on a source nobody reads.
+        let requested = super::FeatureSources::default();
+
+        assert!(requested.fds.is_empty());
+        assert!(requested.timeout.is_none());
+    }
 
     #[derive(Default)]
     struct Feature {
