@@ -4,10 +4,6 @@
 //! BlueZ calls the agent, the agent has nothing to answer with until a person decides, and the
 //! reply goes back minutes later or never. So the state here is shaped around that: a question
 //! that is open, an answer that has not arrived yet, and the fact that either side can abandon it.
-//!
-//! Staged: nothing constructs this yet. It is compiled and tested so the pairing prompt it exists
-//! for starts from something already proven, and the allowance below goes when that prompt lands.
-#![allow(dead_code)]
 
 /// What BlueZ is asking on behalf of the device.
 ///
@@ -42,14 +38,6 @@ impl PairingPrompt {
     /// Whether answering this needs something typed rather than only a yes.
     pub(crate) const fn needs_input(&self) -> bool {
         matches!(self, Self::RequestPasskey | Self::RequestPin)
-    }
-
-    /// Whether the prompt shows a code the user has to compare against another screen.
-    pub(crate) const fn shows_code(&self) -> bool {
-        matches!(
-            self,
-            Self::Confirm { .. } | Self::DisplayPasskey { .. } | Self::DisplayPin { .. }
-        )
     }
 }
 
@@ -118,22 +106,6 @@ impl PairingState {
         self.pending.take().map(|request| (request, end))
     }
 
-    /// Closes a question only if it is still the one about this device.
-    ///
-    /// Guarded because a cancel can arrive after the request it refers to was already replaced.
-    /// Taking the current one on that signal would dismiss a dialog the user is looking at, for a
-    /// device they are no longer being asked about.
-    pub(crate) fn cancel(&mut self, device: &str) -> Option<PairingRequest> {
-        if self
-            .pending
-            .as_ref()
-            .is_some_and(|open| open.device == device)
-        {
-            return self.pending.take();
-        }
-        None
-    }
-
     /// Whether an answer is one this question can take.
     ///
     /// A passkey typed into a yes-or-no prompt is not a mistake worth guessing at — it means the
@@ -200,24 +172,6 @@ mod tests {
             state.pending().map(|request| request.device.as_str()),
             Some("/dev/a")
         );
-    }
-
-    #[test]
-    fn a_cancel_for_a_replaced_request_leaves_the_open_one_alone() {
-        let mut state = PairingState::default();
-        let _ = state.ask(request("/dev/a", PairingPrompt::Authorize));
-
-        // A cancel naming a device that is not the open one changes nothing: it can arrive for a
-        // request this agent already refused, and honouring it would dismiss a dialog the user is
-        // looking at.
-        assert!(state.cancel("/dev/b").is_none());
-        assert_eq!(
-            state.pending().map(|request| request.device.as_str()),
-            Some("/dev/a")
-        );
-
-        assert!(state.cancel("/dev/a").is_some());
-        assert!(state.pending().is_none());
     }
 
     #[test]
@@ -312,20 +266,7 @@ mod tests {
         assert!(PairingPrompt::RequestPin.needs_input());
         assert!(!PairingPrompt::Authorize.needs_input());
         assert!(!PairingPrompt::Confirm { passkey: 1 }.needs_input());
-
-        // A code on screen is what the user compares against the other device.
-        assert!(PairingPrompt::Confirm { passkey: 1 }.shows_code());
-        assert!(
-            PairingPrompt::DisplayPasskey {
-                passkey: 1,
-                entered: 0
-            }
-            .shows_code()
-        );
-        // A legacy PIN is a code on screen too, and it stays a string: leading zeros are part of
-        // what the user reads off it.
-        assert!(PairingPrompt::DisplayPin { pin: "0042".into() }.shows_code());
-        assert!(!PairingPrompt::Authorize.shows_code());
-        assert!(!PairingPrompt::RequestPasskey.shows_code());
+        // A code already on screen is compared, not typed.
+        assert!(!PairingPrompt::DisplayPin { pin: "0042".into() }.needs_input());
     }
 }

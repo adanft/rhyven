@@ -364,6 +364,10 @@ impl ControlCenterFeature {
                         call.abandon();
                     }
                 }
+                // `Cancel` names no device — the interface does not carry one — so it can only
+                // mean whatever is open. A cancel arriving late, for a question already answered
+                // while another device asked in between, would close the newer one. Nothing in
+                // the protocol distinguishes the two.
                 AgentEvent::Cancel | AgentEvent::Released => {
                     if let Some(call) = self.pending_call.take() {
                         call.abandon();

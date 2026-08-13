@@ -10,10 +10,8 @@
 //! screen and a keyboard actually is, and BlueZ picks which question to ask from it: declaring
 //! anything narrower would make some devices unpairable rather than simply less convenient.
 //!
-//! Staged: nothing registers this yet. Registering it makes BlueZ route every pairing question
-//! here, and until a prompt can answer them each one would hang until it times out — worse than
-//! having no agent. The allowance below goes when the prompt lands.
-#![allow(dead_code)]
+//! Registering it makes BlueZ route every pairing question here, so it is registered only while
+//! the control centre is open — which is the only time there is somewhere to draw one.
 
 use crate::bluetooth::pairing::{PairingAnswer, PairingPrompt, PairingRequest};
 use std::cell::RefCell;
