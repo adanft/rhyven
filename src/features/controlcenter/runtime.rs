@@ -1417,13 +1417,15 @@ mod tests {
             .iter()
             .position(|row| row.section == Some(section))
             .expect("the row heading this section is showing");
-        let chevron = feature
+        // A card opens from its body; every other heading has an arrow. Whichever this row is,
+        // the test presses the thing a person would.
+        let opener = feature
             .layout()
             .chevron(&feature.rows, index)
-            .expect("a heading row has one");
+            .unwrap_or_else(|| feature.layout().card_body(&feature.rows, index));
         feature.press(
-            chevron.x + chevron.width * 0.5,
-            chevron.y + chevron.height * 0.5,
+            opener.x + opener.width * 0.5,
+            opener.y + opener.height * 0.5,
         );
     }
 

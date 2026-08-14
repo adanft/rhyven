@@ -307,8 +307,16 @@ impl Layout {
     }
 
     /// The control that opens a row's list, when it heads one.
+    /// The arrow that opens a list, on the rows that need one.
+    ///
+    /// A card does not: its whole body opens what it heads, so an arrow would be a second way to
+    /// do one thing and a smaller target than the thing it duplicates.
     pub(crate) fn chevron(self, controls: &[Control], index: usize) -> Option<Rect> {
-        controls.get(index)?.section?;
+        let control = controls.get(index)?;
+        control.section?;
+        if card_state(control).is_some() {
+            return None;
+        }
         let row = self.row_for(controls, index);
         Some(Rect::new(
             row.x + row.width - TRACK_INSET - CHEVRON_SIZE,
@@ -403,7 +411,16 @@ impl Layout {
                     }
                 }
                 ControlKind::Switch { .. } => {
-                    if self.switch(controls, index).contains(x, y) {
+                    // A card's body opens what it heads. The badge is checked above and wins, so
+                    // the two gestures a card offers — turn this on, show me its details — are
+                    // reachable without either one having to be aimed at a chevron.
+                    if card_state(control).is_some() {
+                        if control.section.is_some()
+                            && self.card_body(controls, index).contains(x, y)
+                        {
+                            return Some(ControlTarget::Chevron(index));
+                        }
+                    } else if self.switch(controls, index).contains(x, y) {
                         return Some(ControlTarget::Glyph(index));
                     }
                 }
@@ -448,6 +465,18 @@ impl Layout {
             }
         }
         None
+    }
+
+    /// A card's body: everything right of its badge.
+    ///
+    /// Starts past the badge rather than under it so the two never contend. qsrice draws the same
+    /// boundary by giving its body area a left margin of the icon plus its padding; the reason is
+    /// the same either way — a press meant for a toggle must not open a list instead.
+    pub(crate) fn card_body(self, controls: &[Control], index: usize) -> Rect {
+        let row = self.row_for(controls, index);
+        let badge = self.glyph_for(controls, index);
+        let left = badge.x + badge.width;
+        Rect::new(left, row.y, (row.x + row.width - left).max(0.0), row.height)
     }
 
     /// The percentage a press at `x` on a row's track asks for.
@@ -1138,6 +1167,43 @@ mod tests {
     }
 
     #[test]
+    fn a_cards_badge_toggles_and_its_body_opens_what_it_heads() {
+        let card = [Control {
+            section: Some(Section::Bluetooth),
+            ..heading(ControlKind::Switch { on: true })
+        }];
+        let layout = Layout::centered(1920, 1080, &card);
+        let badge = layout.glyph_for(&card, 0);
+        let body = layout.card_body(&card, 0);
+
+        // Two gestures, two regions, and the badge wins where a press could mean either — a
+        // press meant for a toggle must never open a list instead.
+        assert_eq!(
+            layout.target_at(badge.x + 1.0, badge.y + 1.0, &card),
+            Some(ControlTarget::Glyph(0))
+        );
+        assert_eq!(
+            layout.target_at(body.x + 1.0, body.y + 1.0, &card),
+            Some(ControlTarget::Chevron(0))
+        );
+        assert!(body.x >= badge.x + badge.width);
+    }
+
+    #[test]
+    fn a_card_that_heads_nothing_leaves_its_body_inert() {
+        let card = [Control {
+            section: None,
+            ..heading(ControlKind::Switch { on: true })
+        }];
+        let layout = Layout::centered(1920, 1080, &card);
+        let body = layout.card_body(&card, 0);
+
+        // There is nothing to open, so the body answers nothing rather than lighting up for a
+        // press that would go on to do exactly that.
+        assert_eq!(layout.target_at(body.x + 1.0, body.y + 1.0, &card), None);
+    }
+
+    #[test]
     fn a_glyph_and_a_track_are_separate_targets() {
         let controls = every_control();
         let layout = Layout::centered(1920, 1080, &controls);
@@ -1184,10 +1250,12 @@ mod tests {
             .iter()
             .position(|control| matches!(control.kind, ControlKind::Switch { .. }))
             .expect("a switch exists");
-        let switch = layout.switch(&controls, wireless);
+        // The badge is the switch now, so pressing it is what toggling looks like — and it
+        // resolves to its own row rather than to whichever one happens to share its line.
+        let badge = layout.glyph_for(&controls, wireless);
 
         assert_eq!(
-            layout.target_at(switch.x + 1.0, switch.y + 1.0, &controls),
+            layout.target_at(badge.x + 1.0, badge.y + 1.0, &controls),
             Some(ControlTarget::Glyph(wireless))
         );
     }
@@ -1401,17 +1469,31 @@ mod tests {
     }
 
     #[test]
-    fn the_control_that_opens_a_list_never_lands_on_the_rows_own_control() {
-        // Both live at the right edge. Overlapping would make opening a list and toggling a radio
-        // the same press.
-        let controls = [heading(ControlKind::Switch { on: true })];
-        let layout = Layout::centered(600, 600, &controls);
+    fn what_opens_a_list_never_lands_on_the_rows_own_control() {
+        // On a card the two are the badge and everything right of it, so they abut and never
+        // overlap. Overlapping would make opening a list and toggling a radio the same press.
+        let card = [heading(ControlKind::Switch { on: true })];
+        let layout = Layout::centered(600, 600, &card);
+        let badge = layout.glyph_for(&card, 0);
+        let body = layout.card_body(&card, 0);
+        let row = layout.row_for(&card, 0);
 
-        let chevron = layout.chevron(&controls, 0).expect("a heading row has one");
-        let switch = layout.switch(&controls, 0);
+        assert!(layout.chevron(&card, 0).is_none());
+        assert_eq!(body.x, badge.x + badge.width);
+        assert!(body.x + body.width <= row.x + row.width);
 
-        assert!(switch.x + switch.width <= chevron.x);
-        let row = layout.row_for(&controls, 0);
+        // On a row that is not a card the arrow keeps the right edge, clear of the row's control.
+        let list = [Control {
+            id: ControlId::BluetoothDevices,
+            ..heading(ControlKind::Info {
+                detail: None,
+                state: "on",
+                healthy: true,
+            })
+        }];
+        let layout = Layout::centered(600, 600, &list);
+        let chevron = layout.chevron(&list, 0).expect("a plain heading has one");
+        let row = layout.row_for(&list, 0);
         assert!(chevron.x + chevron.width <= row.x + row.width);
     }
 
@@ -1440,17 +1522,13 @@ mod tests {
     }
 
     #[test]
-    fn pressing_the_control_that_opens_a_list_resolves_to_it_and_not_the_row() {
-        let controls = [heading(ControlKind::Switch { on: true })];
-        let layout = Layout::centered(600, 600, &controls);
-        let chevron = layout.chevron(&controls, 0).expect("a heading row has one");
+    fn pressing_what_opens_a_list_resolves_to_it_and_not_the_row() {
+        let card = [heading(ControlKind::Switch { on: true })];
+        let layout = Layout::centered(600, 600, &card);
+        let body = layout.card_body(&card, 0);
 
         assert_eq!(
-            layout.target_at(
-                chevron.x + chevron.width * 0.5,
-                chevron.y + chevron.height * 0.5,
-                &controls
-            ),
+            layout.target_at(body.x + body.width * 0.5, body.y + body.height * 0.5, &card),
             Some(ControlTarget::Chevron(0))
         );
     }
