@@ -40,6 +40,11 @@ const LABEL_SIZE: f32 = 13.0;
 const VALUE_SIZE: f32 = 12.0;
 
 const TRACK_HEIGHT: f32 = 6.0;
+/// A quick control is a mark and a level and nothing else — no name, because the mark is the
+/// name, and no reading, because the fill is the reading.
+const QUICK_ICON_WIDTH: f32 = 22.0;
+const QUICK_TRACK_HEIGHT: f32 = 8.0;
+const QUICK_HANDLE: f32 = 14.0;
 const TRACK_INSET: f32 = 12.0;
 const SWITCH_WIDTH: f32 = 44.0;
 const SWITCH_HEIGHT: f32 = 24.0;
@@ -286,6 +291,15 @@ impl Layout {
     /// A glyph box that accounts for taller rows above it.
     pub(crate) fn glyph_for(self, controls: &[Control], index: usize) -> Rect {
         let row = self.row_for(controls, index);
+        if is_quick(controls.get(index)) {
+            // No badge behind it, so the mark is only as wide as the mark.
+            return Rect::new(
+                row.x + TRACK_INSET,
+                row.y + (row.height - QUICK_ICON_WIDTH) * 0.5,
+                QUICK_ICON_WIDTH,
+                QUICK_ICON_WIDTH,
+            );
+        }
         Rect::new(
             row.x + 6.0,
             row.y + (ROW_HEIGHT.min(row.height) - GLYPH_BOX) * 0.5,
@@ -330,6 +344,22 @@ impl Layout {
     pub(crate) fn track(self, controls: &[Control], index: usize) -> Rect {
         let row = self.row_for(controls, index);
         let left = self.glyph_for(controls, index);
+        let start = left.x + left.width + TRACK_INSET * 0.5;
+        if is_quick(controls.get(index)) {
+            // Centred in the row, and running to its far edge — except where an arrow is
+            // already sitting there. With no name and no reading to make room for, everything
+            // after the mark is the level, but a track under a chevron would still be a track
+            // that cannot be dragged along its last twenty pixels.
+            let width =
+                (row.x + row.width - TRACK_INSET - Self::section_inset(controls, index) - start)
+                    .max(0.0);
+            return Rect::new(
+                start,
+                row.y + (row.height - QUICK_TRACK_HEIGHT) * 0.5,
+                width,
+                QUICK_TRACK_HEIGHT,
+            );
+        }
         let start = left.x + left.width + TRACK_INSET;
         Rect::new(
             start,
@@ -341,6 +371,20 @@ impl Layout {
                 - start)
                 .max(0.0),
             TRACK_HEIGHT,
+        )
+    }
+
+    /// Where the handle sits for a level, so a press and the thing it drags agree on one place.
+    pub(crate) fn handle(self, controls: &[Control], index: usize, value: u8) -> Rect {
+        let track = self.track(controls, index);
+        // The handle travels between the track's ends rather than over them: at nothing and at
+        // full it is still wholly on the track, which is what makes both ends look reachable.
+        let travel = (track.width - QUICK_HANDLE).max(0.0);
+        Rect::new(
+            track.x + travel * f32::from(value) / 100.0,
+            track.y + (track.height - QUICK_HANDLE) * 0.5,
+            QUICK_HANDLE,
+            QUICK_HANDLE,
         )
     }
 
@@ -624,6 +668,16 @@ pub(crate) fn compose(view: View<'_>) -> OverlayScene {
     scene
 }
 
+/// Whether a control is a quick level: a mark and a track, with no name and no reading.
+///
+/// The two at the top of the panel are the only ones. A level buried in a section still gets its
+/// name, because down there it is one of several and the name is what tells them apart.
+fn is_quick(control: Option<&Control>) -> bool {
+    control.is_some_and(|control| {
+        control.is_compact() && matches!(control.kind, ControlKind::Slider { .. })
+    })
+}
+
 /// The line a card draws under its name, or nothing when the control is not drawn as a card.
 ///
 /// Only a compact switch is: it is one fact with two states, which is exactly what a name over a
@@ -736,7 +790,10 @@ fn draw_row(
     // as a labelled row rather than as a hole.
     let text_x = glyph_bounds.x + glyph_bounds.width + TRACK_INSET * 0.5;
     let text_width = (bounds.x + bounds.width - TRACK_INSET - text_x).max(0.0);
-    if let Some(state) = card_state(control) {
+    if is_quick(Some(control)) {
+        // Nothing. The mark is the name and the fill is the reading, so a word and a percentage
+        // beside them would be the same two facts said twice in a narrower space.
+    } else if let Some(state) = card_state(control) {
         let block = LABEL_SIZE + TITLE_GAP + SUBTITLE_SIZE;
         let top = bounds.y + (ROW_HEIGHT - block) * 0.5;
         scene.text.push(text(
@@ -778,14 +835,22 @@ fn draw_row(
             let track = layout.track(all, index);
             scene.shapes.push(RoundedRect::new(
                 track,
-                CornerRadii::all(TRACK_HEIGHT * 0.5),
+                CornerRadii::all(track.height * 0.5),
                 colors.track,
             ));
-            let filled = track.width * f32::from(*value) / 100.0;
+            let quick = is_quick(Some(control));
+            // The fill stops under the handle rather than at the pointer, so the two meet at the
+            // value instead of the fill running out from beneath a handle that is still moving.
+            let filled = if quick {
+                let handle = layout.handle(all, index, *value);
+                handle.x + handle.width * 0.5 - track.x
+            } else {
+                track.width * f32::from(*value) / 100.0
+            };
             if filled > 0.0 {
                 scene.shapes.push(RoundedRect::new(
                     Rect::new(track.x, track.y, filled, track.height),
-                    CornerRadii::all(TRACK_HEIGHT * 0.5),
+                    CornerRadii::all(track.height * 0.5),
                     if muted {
                         colors.text_muted
                     } else {
@@ -793,19 +858,32 @@ fn draw_row(
                     },
                 ));
             }
-            scene.text.push(text(
-                &format!("{value}%"),
-                Rect::new(
-                    bounds.x + bounds.width - TRACK_INSET - VALUE_WIDTH,
-                    bounds.y,
-                    VALUE_WIDTH,
-                    ROW_HEIGHT,
-                ),
-                bounds.y + ROW_HEIGHT * 0.4,
-                VALUE_SIZE,
-                colors.text_muted,
-                TextAlignment::Center,
-            ));
+            if quick {
+                let handle = layout.handle(all, index, *value);
+                scene.shapes.push(RoundedRect::new(
+                    handle,
+                    CornerRadii::all(QUICK_HANDLE * 0.5),
+                    if muted {
+                        colors.text_muted
+                    } else {
+                        colors.text
+                    },
+                ));
+            } else {
+                scene.text.push(text(
+                    &format!("{value}%"),
+                    Rect::new(
+                        bounds.x + bounds.width - TRACK_INSET - VALUE_WIDTH,
+                        bounds.y,
+                        VALUE_WIDTH,
+                        ROW_HEIGHT,
+                    ),
+                    bounds.y + ROW_HEIGHT * 0.4,
+                    VALUE_SIZE,
+                    colors.text_muted,
+                    TextAlignment::Center,
+                ));
+            }
         }
         ControlKind::Switch { on, .. } => {
             // A card says its state with the badge and the line under its name. A toggle beside
@@ -1232,6 +1310,68 @@ mod tests {
     }
 
     #[test]
+    fn a_quick_level_is_a_mark_and_a_track_and_nothing_else() {
+        let quick = [heading(ControlKind::Slider {
+            value: 50,
+            muted: false,
+        })];
+        let scene = compose(View {
+            open: None,
+            ..view(&quick)
+        });
+
+        // No name and no reading: the mark is the name and the fill is the reading, so a word
+        // and a percentage beside them would be the same two facts said twice.
+        assert!(!scene.text.iter().any(|text| text.content == "Wireless"));
+        assert!(!scene.text.iter().any(|text| text.content == "50%"));
+        assert!(scene.text.iter().any(|text| text.content == quick[0].glyph));
+    }
+
+    #[test]
+    fn a_handle_stays_wholly_on_its_track_at_both_ends() {
+        let quick = [Control {
+            section: None,
+            ..heading(ControlKind::Slider {
+                value: 0,
+                muted: false,
+            })
+        }];
+        let layout = Layout::centered(1920, 1080, &quick);
+        let track = layout.track(&quick, 0);
+
+        // At nothing and at full the handle is still entirely on the track, which is what makes
+        // both ends look like somewhere it can actually be put.
+        for value in [0, 50, 100] {
+            let handle = layout.handle(&quick, 0, value);
+            assert!(handle.x >= track.x, "{value}% runs off the left");
+            assert!(
+                handle.x + handle.width <= track.x + track.width,
+                "{value}% runs off the right"
+            );
+        }
+        assert_eq!(layout.handle(&quick, 0, 0).x, track.x);
+        assert_eq!(
+            layout.handle(&quick, 0, 100).x + QUICK_HANDLE,
+            track.x + track.width
+        );
+    }
+
+    #[test]
+    fn a_quick_level_that_heads_a_list_leaves_the_arrow_its_room() {
+        let heads = [heading(ControlKind::Slider {
+            value: 50,
+            muted: false,
+        })];
+        let layout = Layout::centered(600, 600, &heads);
+        let track = layout.track(&heads, 0);
+
+        // A track running under the chevron would be a track that cannot be dragged along its
+        // last twenty pixels, which is exactly where "turn it all the way up" lives.
+        let chevron = layout.chevron(&heads, 0).expect("a heading slider has one");
+        assert!(track.x + track.width <= chevron.x);
+    }
+
+    #[test]
     fn a_glyph_and_a_track_are_separate_targets() {
         let controls = every_control();
         let layout = Layout::centered(1920, 1080, &controls);
@@ -1345,15 +1485,28 @@ mod tests {
         });
         let colors = Colors::resolve(&Theme::DEFAULT.palette);
 
-        // The microphone is muted at eighty percent: the glyph says silenced, the number keeps
-        // the level that comes back on unmute.
+        // The microphone is muted at eighty percent: the mark says silenced, and the level it
+        // comes back to on unmute is still drawn — dimmed, but there.
         let glyph = scene
             .text
             .iter()
             .find(|text| text.content == controls[1].glyph)
             .expect("the muted glyph is drawn");
         assert_eq!(glyph.style.color, colors.text_muted);
-        assert!(scene.text.iter().any(|text| text.content == "80%"));
+
+        let layout = Layout::centered(1920, 1080, &controls);
+        let handle = layout.handle(&controls, 1, 80);
+        let drawn = scene
+            .shapes
+            .iter()
+            .find(|shape| shape.bounds == handle)
+            .expect("a muted level still shows where it is");
+        assert_eq!(drawn.fill, colors.text_muted);
+        // And it is somewhere along the track rather than at either end, which is what "eighty
+        // percent, dimmed" has to look like for the number to have survived the mute.
+        let track = layout.track(&controls, 1);
+        assert!(handle.x > track.x);
+        assert!(handle.x + handle.width <= track.x + track.width);
     }
 
     #[test]
