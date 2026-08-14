@@ -6,13 +6,6 @@ pub(crate) enum Target {
     Area,
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub(crate) enum ScreenshotFocus {
-    Targets,
-    Cursor,
-    Delay,
-}
-
 /// The delays the tool offers.
 ///
 /// A short fixed list rather than a free number. A capture delay exists to get whoever pressed the
@@ -27,7 +20,6 @@ pub(crate) struct ScreenshotModel {
     /// Which of [`DELAY_OPTIONS`] is chosen, by position rather than by value: the row is drawn
     /// from the same list, so a position can never name a delay the row does not offer.
     pub(crate) delay: usize,
-    pub(crate) focus: ScreenshotFocus,
     pub(crate) hovered_target: Option<Target>,
     pub(crate) hovered_delay: Option<usize>,
     pub(crate) dismissed: bool,
@@ -42,7 +34,6 @@ impl Default for ScreenshotModel {
             // button, standing over the thing the shot was taken to show.
             include_cursor: false,
             delay: 0,
-            focus: ScreenshotFocus::Targets,
             hovered_target: None,
             hovered_delay: None,
             dismissed: false,
@@ -110,7 +101,7 @@ impl ScreenshotModel {
 
 #[cfg(test)]
 mod tests {
-    use super::{DELAY_OPTIONS, ScreenshotFocus, ScreenshotModel, Target};
+    use super::{DELAY_OPTIONS, ScreenshotModel, Target};
 
     #[test]
     fn the_tool_opens_on_the_whole_screen_with_no_cursor_and_no_wait() {
@@ -120,7 +111,6 @@ mod tests {
                 target: Target::All,
                 include_cursor: false,
                 delay: 0,
-                focus: ScreenshotFocus::Targets,
                 hovered_target: None,
                 hovered_delay: None,
                 dismissed: false,

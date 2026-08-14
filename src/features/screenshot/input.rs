@@ -1,10 +1,11 @@
 //! What a press or a key means to the screenshot tool.
 //!
-//! Nothing here is editable text. The delay is one of a short fixed row, so every gesture the
-//! panel understands is a press on something or a step along a row — there is no draft to keep,
-//! no caret to place, and no half-typed number that has to be reconciled when focus moves away.
+//! Nothing here is editable text, and nothing here has focus. Each row owns its own keys — the
+//! arrows move the target, up and down throw the cursor switch, tab steps the delay — so there is
+//! no focused row to indicate and no ring the panel has to draw to say where you are. Every key
+//! already belongs to exactly one row.
 
-use super::model::{ScreenshotFocus, ScreenshotModel};
+use super::model::ScreenshotModel;
 use super::ui::layout::Layout;
 use crate::platform::xkb::{KeyAction, KeyInput};
 use crate::runtime::overlay::OverlayEffect;
@@ -26,19 +27,16 @@ pub(crate) fn pointer_press(
         // make choosing a target and taking the shot the same irreversible gesture.
         if model.target != target {
             model.target = target;
-            model.focus = ScreenshotFocus::Targets;
             return OverlayEffect::Redraw;
         }
         model.request_capture();
         return OverlayEffect::Redraw;
     }
     if let Some(index) = layout.delay_at(x, y) {
-        model.focus = ScreenshotFocus::Delay;
         return redraw_if(model.select_delay(index));
     }
     if layout.cursor_switch.contains(x, y) || layout.cursor_row.label.contains(x, y) {
         model.include_cursor = !model.include_cursor;
-        model.focus = ScreenshotFocus::Cursor;
         return OverlayEffect::Redraw;
     }
     OverlayEffect::None
@@ -87,56 +85,21 @@ pub(crate) fn key_action(model: &mut ScreenshotModel, action: KeyAction) -> Over
             model.request_capture();
             OverlayEffect::Redraw
         }
-        // Left and right move along whichever row has focus, so the same two keys drive all
-        // three rows and none of them needs a key of its own.
-        KeyAction::Left { .. } => redraw_if(step(model, -1)),
-        KeyAction::Right { .. } => redraw_if(step(model, 1)),
-        // Up and down move between the rows, which is the one thing a row cannot do for itself.
-        KeyAction::Up => redraw_if(set_focus(model, previous_focus(model.focus))),
-        KeyAction::Down | KeyAction::Tab => redraw_if(set_focus(model, next_focus(model.focus))),
+        // The arrows belong to the targets, and stop at each end rather than wrapping: four
+        // things in a row have a first and a last, and wrapping past them loses that.
+        KeyAction::Left { .. } => redraw_if(model.select_previous_target()),
+        KeyAction::Right { .. } => redraw_if(model.select_next_target()),
+        // Up and down both throw the cursor switch. It has two states and no order, so there is
+        // no direction for a direction key to mean.
+        KeyAction::Up | KeyAction::Down => {
+            model.include_cursor = !model.include_cursor;
+            OverlayEffect::Redraw
+        }
+        // Tab steps the delay, wrapping — so pressing it enough times reaches every option and
+        // then returns where it started, which is the whole row from one key.
+        KeyAction::Tab => redraw_if(model.cycle_delay(1)),
         _ => OverlayEffect::None,
     }
-}
-
-/// Moves along the focused row.
-fn step(model: &mut ScreenshotModel, direction: i32) -> bool {
-    match model.focus {
-        ScreenshotFocus::Targets => {
-            if direction < 0 {
-                model.select_previous_target()
-            } else {
-                model.select_next_target()
-            }
-        }
-        ScreenshotFocus::Delay => model.cycle_delay(direction),
-        // A switch has two states and no order, so either direction is the same gesture.
-        ScreenshotFocus::Cursor => {
-            model.include_cursor = !model.include_cursor;
-            true
-        }
-    }
-}
-
-const fn next_focus(focus: ScreenshotFocus) -> ScreenshotFocus {
-    match focus {
-        ScreenshotFocus::Targets => ScreenshotFocus::Delay,
-        ScreenshotFocus::Delay | ScreenshotFocus::Cursor => ScreenshotFocus::Cursor,
-    }
-}
-
-const fn previous_focus(focus: ScreenshotFocus) -> ScreenshotFocus {
-    match focus {
-        ScreenshotFocus::Cursor => ScreenshotFocus::Delay,
-        ScreenshotFocus::Delay | ScreenshotFocus::Targets => ScreenshotFocus::Targets,
-    }
-}
-
-fn set_focus(model: &mut ScreenshotModel, focus: ScreenshotFocus) -> bool {
-    if model.focus == focus {
-        return false;
-    }
-    model.focus = focus;
-    true
 }
 
 const fn redraw_if(changed: bool) -> OverlayEffect {
@@ -151,13 +114,28 @@ const fn redraw_if(changed: bool) -> OverlayEffect {
 mod tests {
     use super::super::model::{DELAY_OPTIONS, Target};
     use super::*;
+    use crate::shared::ui::Rect;
 
     fn layout() -> Layout {
         Layout::centered(1920, 1080)
     }
 
-    fn press(model: &mut ScreenshotModel, rect: crate::shared::ui::Rect) -> OverlayEffect {
+    fn press(model: &mut ScreenshotModel, rect: Rect) -> OverlayEffect {
         pointer_press(model, layout(), rect.x as i32 + 1, rect.y as i32 + 1)
+    }
+
+    fn arrow(forward: bool) -> KeyAction {
+        if forward {
+            KeyAction::Right {
+                extend: false,
+                by_word: false,
+            }
+        } else {
+            KeyAction::Left {
+                extend: false,
+                by_word: false,
+            }
+        }
     }
 
     #[test]
@@ -190,13 +168,11 @@ mod tests {
     #[test]
     fn a_press_on_a_delay_option_chooses_it_outright() {
         let mut model = ScreenshotModel::default();
-        let layout = layout();
 
-        press(&mut model, layout.delays[3]);
+        press(&mut model, layout().delays[3]);
 
         assert_eq!(model.delay, 3);
         assert_eq!(model.delay_seconds(), DELAY_OPTIONS[3]);
-        assert_eq!(model.focus, ScreenshotFocus::Delay);
     }
 
     #[test]
@@ -207,89 +183,41 @@ mod tests {
 
         press(&mut model, layout.cursor_switch);
         assert!(model.include_cursor);
-        // The word beside it is part of the control, not decoration: a two-pixel-tall label that
-        // does nothing when pressed is a target people miss and then press again harder.
+        // The word beside it is part of the control, not decoration: a small target that does
+        // nothing when pressed is one people miss and then press again harder.
         press(&mut model, layout.cursor_row.label);
         assert!(!model.include_cursor);
     }
 
     #[test]
-    fn stepping_moves_along_whichever_row_has_focus() {
+    fn each_row_answers_to_its_own_keys() {
         let mut model = ScreenshotModel::default();
 
-        key_action(
-            &mut model,
-            KeyAction::Right {
-                extend: false,
-                by_word: false,
-            },
-        );
+        // The arrows are the targets', and stop at each end.
+        key_action(&mut model, arrow(true));
         assert_eq!(model.target, Target::Monitor);
+        key_action(&mut model, arrow(false));
+        assert_eq!(model.target, Target::All);
+        assert_eq!(key_action(&mut model, arrow(false)), OverlayEffect::None);
 
-        model.focus = ScreenshotFocus::Delay;
-        key_action(
-            &mut model,
-            KeyAction::Right {
-                extend: false,
-                by_word: false,
-            },
-        );
-        assert_eq!(model.delay, 1);
-
-        model.focus = ScreenshotFocus::Cursor;
-        key_action(
-            &mut model,
-            KeyAction::Right {
-                extend: false,
-                by_word: false,
-            },
-        );
-        assert!(model.include_cursor);
-    }
-
-    #[test]
-    fn the_delay_row_wraps_at_both_ends() {
-        let mut model = ScreenshotModel {
-            focus: ScreenshotFocus::Delay,
-            ..Default::default()
-        };
-
-        // Stepping back from the first lands on the last: the list is short and circular in use.
-        key_action(
-            &mut model,
-            KeyAction::Left {
-                extend: false,
-                by_word: false,
-            },
-        );
-        assert_eq!(model.delay, DELAY_OPTIONS.len() - 1);
-        key_action(
-            &mut model,
-            KeyAction::Right {
-                extend: false,
-                by_word: false,
-            },
-        );
+        // Tab is the delay's, and wraps — enough presses reach every option and come back.
+        for expected in 1..DELAY_OPTIONS.len() {
+            key_action(&mut model, KeyAction::Tab);
+            assert_eq!(model.delay, expected);
+        }
+        key_action(&mut model, KeyAction::Tab);
         assert_eq!(model.delay, 0);
-    }
 
-    #[test]
-    fn focus_moves_between_rows_and_stops_at_the_ends() {
-        let mut model = ScreenshotModel::default();
-
-        key_action(&mut model, KeyAction::Down);
-        assert_eq!(model.focus, ScreenshotFocus::Delay);
-        key_action(&mut model, KeyAction::Down);
-        assert_eq!(model.focus, ScreenshotFocus::Cursor);
-        // The last row stays the last rather than wrapping to the first: rows are a column, and a
-        // column that wraps loses the sense of having reached the bottom.
-        assert_eq!(key_action(&mut model, KeyAction::Down), OverlayEffect::None);
-
+        // Up and down are the switch's, and both mean the same thing.
+        assert!(!model.include_cursor);
         key_action(&mut model, KeyAction::Up);
-        assert_eq!(model.focus, ScreenshotFocus::Delay);
-        key_action(&mut model, KeyAction::Up);
-        assert_eq!(model.focus, ScreenshotFocus::Targets);
-        assert_eq!(key_action(&mut model, KeyAction::Up), OverlayEffect::None);
+        assert!(model.include_cursor);
+        key_action(&mut model, KeyAction::Down);
+        assert!(!model.include_cursor);
+
+        // And none of them disturbed the other two rows on the way past.
+        assert_eq!(model.target, Target::All);
+        assert_eq!(model.delay, 0);
     }
 
     #[test]

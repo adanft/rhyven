@@ -4,13 +4,13 @@
 //! chosen delay and a thrown switch are all "this one, not the others", and saying that three
 //! different ways would make the panel harder to read than the thing it is about.
 
-use super::model::{DELAY_OPTIONS, ScreenshotFocus, ScreenshotModel, Target};
+use super::model::{DELAY_OPTIONS, ScreenshotModel, Target};
 use super::ui::layout::{self, Layout};
 use super::ui::theme::Colors;
 use crate::runtime::overlay::{OverlayScene, OverlayText};
 use crate::shared::ui::{
-    Border, Color, CornerRadii, FontStack, Rect, RoundedRect, TextAlignment, TextConstraint,
-    TextOverflow, TextStyle,
+    Color, CornerRadii, FontStack, Rect, RoundedRect, TextAlignment, TextConstraint, TextOverflow,
+    TextStyle,
 };
 use crate::theme::Theme;
 
@@ -78,15 +78,7 @@ pub(crate) fn scene(
         ));
     }
 
-    append_row(
-        &mut shapes,
-        &mut text,
-        layout.delay_row,
-        TIMER_GLYPH,
-        "Timer",
-        model.focus == ScreenshotFocus::Delay,
-        colors,
-    );
+    append_row(&mut text, layout.delay_row, TIMER_GLYPH, "Timer", colors);
     for (index, option) in layout.delays.iter().copied().enumerate() {
         let chosen = model.delay == index;
         let hovered = model.hovered_delay == Some(index);
@@ -105,15 +97,7 @@ pub(crate) fn scene(
         ));
     }
 
-    append_row(
-        &mut shapes,
-        &mut text,
-        layout.cursor_row,
-        CURSOR_GLYPH,
-        "Cursor",
-        model.focus == ScreenshotFocus::Cursor,
-        colors,
-    );
+    append_row(&mut text, layout.cursor_row, CURSOR_GLYPH, "Cursor", colors);
     shapes.push(RoundedRect::new(
         layout.cursor_switch,
         CornerRadii::all(layout::SWITCH_RADIUS),
@@ -138,34 +122,17 @@ pub(crate) fn scene(
 }
 
 /// The mark and word that head one settings row.
+///
+/// Text only. A row is a caption for the controls beside it, never a control itself, so it has no
+/// state to show and draws no shape — and because no row is ever the focused one, there is nothing
+/// for a ring to point at either. Every key here belongs to a row already.
 fn append_row(
-    shapes: &mut Vec<RoundedRect>,
     text: &mut Vec<OverlayText>,
     row: super::ui::layout::SettingRow,
     glyph: &str,
     name: &str,
-    focused: bool,
     colors: Colors,
 ) {
-    // Focus is drawn as an outline around the word rather than as a fill, because the row itself
-    // is not a control — the things to its right are, and filling the label would claim otherwise.
-    if focused {
-        let mut ring = RoundedRect::new(
-            Rect::new(
-                row.icon.x - 4.0,
-                row.icon.y - 4.0,
-                row.label.x + row.label.width - row.icon.x + 8.0,
-                row.icon.height + 8.0,
-            ),
-            CornerRadii::all(layout::CARD_RADIUS),
-            Color::TRANSPARENT,
-        );
-        ring.border = Some(Border {
-            width: 1.0,
-            color: colors.accent,
-        });
-        shapes.push(ring);
-    }
     text.push(centered(
         glyph,
         row.icon,
@@ -344,24 +311,20 @@ mod tests {
     }
 
     #[test]
-    fn a_focused_row_is_outlined_rather_than_filled() {
-        let model = ScreenshotModel {
-            focus: ScreenshotFocus::Delay,
-            ..Default::default()
-        };
-        let scene = drawn(&model);
+    fn a_settings_row_draws_no_shape_of_its_own() {
+        let scene = drawn(&ScreenshotModel::default());
+        let layout = Layout::centered(1920, 1080);
 
-        // A row's label is not a control — the options beside it are — so focus must not fill it.
-        let ring = scene
-            .shapes
-            .iter()
-            .find(|shape| shape.border.is_some())
-            .expect("the focused row is outlined");
-        assert_eq!(ring.fill, Color::TRANSPARENT);
-        assert_eq!(
-            ring.border.expect("a ring has a border").color,
-            COLORS.accent
-        );
+        // A row captions the controls beside it. Every shape in the panel belongs to something
+        // pressable — the panel, a target, a delay, the switch — and none to a caption.
+        for row in [layout.delay_row, layout.cursor_row] {
+            assert!(!scene.shapes.iter().any(|shape| {
+                shape.bounds.contains(row.icon.x + 1.0, row.icon.y + 1.0)
+                    && shape.bounds != layout.modal
+            }));
+        }
+        // And nothing anywhere is outlined: the panel says its states with fills alone.
+        assert!(scene.shapes.iter().all(|shape| shape.border.is_none()));
     }
 
     #[test]
