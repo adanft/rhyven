@@ -19,8 +19,12 @@ use std::sync::Arc;
 
 const PANEL_WIDTH: f32 = 680.0;
 const PANEL_PADDING: f32 = 24.0;
-const PANEL_RADIUS: f32 = 24.0;
-const CARD_RADIUS: f32 = 18.0;
+/// The gallery is a panel like any other, so it rounds like one. It used to carry a rounding of
+/// its own, which made it the odd window out on a screen where every other surface agreed.
+const PANEL_RADIUS: f32 = Theme::DEFAULT.metrics.radius.xl;
+/// A wallpaper card rounds harder than the panel holding it. It is a picture rather than a
+/// surface, and the softer corner is what keeps a grid of them from reading as a table.
+const CARD_RADIUS: f32 = Theme::DEFAULT.metrics.radius.xxl;
 const GAP: f32 = 12.0;
 const DOT_SIZE: f32 = 8.0;
 /// A format chip in the header. Fixed width so the row does not reflow as formats appear.

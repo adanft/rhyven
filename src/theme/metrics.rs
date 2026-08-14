@@ -24,8 +24,15 @@ pub(crate) struct Radius {
     pub sm: f32,
     pub md: f32,
     pub lg: f32,
+    /// Every panel in the shell. One step rather than one per feature: a launcher, a gallery and
+    /// a screenshot tool that round their corners differently read as three programs sharing a
+    /// screen instead of one shell showing three things.
     pub xl: f32,
     pub xxl: f32,
+    /// For a shape big enough that the panel step would barely register on it. Short of a capsule
+    /// on purpose — the corner still reads as a corner, which is the whole difference between a
+    /// heavily rounded square and a circle.
+    pub xxxl: f32,
     /// Large enough that any control it is applied to reads as a capsule, whatever its height.
     pub full: f32,
 }
@@ -76,8 +83,9 @@ impl Metrics {
             sm: 3.0,
             md: 8.0,
             lg: 12.0,
-            xl: 18.0,
+            xl: 16.0,
             xxl: 24.0,
+            xxxl: 36.0,
             full: 999.0,
         },
         border: BorderWidth {
@@ -119,6 +127,7 @@ mod tests {
             radius.lg,
             radius.xl,
             radius.xxl,
+            radius.xxxl,
             radius.full
         ]));
         assert!(ordered(&[border.thin, border.medium, border.strong]));

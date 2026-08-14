@@ -439,7 +439,7 @@ mod tests {
             std::path::PathBuf::from("/home/dioby/Wallpapers/ign_megumin_dark.png")
         );
         assert_eq!(scene.images[0].bounds, layout.image);
-        assert_eq!(scene.images[0].corner_radius, 18.0);
+        assert_eq!(scene.images[0].corner_radius, super::theme::PREVIEW_RADIUS);
     }
 
     use super::{Colors, DelayField, FALLBACK_TEXT_METRICS, scene, scene_with_delay_value_metrics};

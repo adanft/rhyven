@@ -7,8 +7,10 @@ const METRICS: Metrics = Theme::DEFAULT.metrics;
 
 // Sizes do not vary by theme, so they stay constants: choosing a palette changes what the panel
 // looks like, never how big it is.
-pub(crate) const PANEL_RADIUS: f32 = METRICS.radius.xxl;
-pub(crate) const PREVIEW_RADIUS: f32 = METRICS.radius.xl;
+pub(crate) const PANEL_RADIUS: f32 = METRICS.radius.xl;
+/// The shot itself, sitting inside the panel. It rounds on the step the panel's other contents
+/// use rather than on the panel's own — a picture on a surface is not a second surface.
+pub(crate) const PREVIEW_RADIUS: f32 = METRICS.radius.lg;
 pub(crate) const CARD_RADIUS: f32 = METRICS.radius.lg;
 pub(crate) const FIELD_RADIUS: f32 = METRICS.radius.full;
 pub(crate) const FIELD_BORDER_WIDTH: f32 = METRICS.border.medium;
@@ -70,13 +72,15 @@ mod tests {
 
     #[test]
     fn the_panel_geometry_matches_the_screenshot_design() {
-        assert_eq!(PANEL_RADIUS, METRICS.radius.xxl);
-        assert_eq!(PREVIEW_RADIUS, METRICS.radius.xl);
+        // The panel rounds on the shared panel step, not on one of its own: this tool is a
+        // surface like the launcher and the gallery, and the three agreeing is the point.
+        assert_eq!(PANEL_RADIUS, METRICS.radius.xl);
+        assert_eq!(PREVIEW_RADIUS, METRICS.radius.lg);
         assert_eq!(CARD_RADIUS, METRICS.radius.lg);
         assert_eq!(FIELD_RADIUS, METRICS.radius.full);
         assert_eq!(FIELD_BORDER_WIDTH, METRICS.border.medium);
-        assert_eq!(PANEL_RADIUS, 24.0);
-        assert_eq!(PREVIEW_RADIUS, 18.0);
+        assert_eq!(PANEL_RADIUS, 16.0);
+        assert_eq!(PREVIEW_RADIUS, 12.0);
         assert_eq!(CARD_RADIUS, 12.0);
     }
 }

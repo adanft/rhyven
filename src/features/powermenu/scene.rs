@@ -14,9 +14,14 @@ use crate::theme::ThemeId;
 use crate::theme::{Palette, Theme};
 
 /// One action tile. Square, because the glyph is the content and the label sits under it.
-const TILE_SIZE: f32 = 96.0;
+///
+/// Large for what it holds, deliberately. These are the four actions with no undo on them, and a
+/// tile you have to aim at is a tile you do not hit by accident on the way somewhere else.
+const TILE_SIZE: f32 = 136.0;
 const TILE_GAP: f32 = 12.0;
-const TILE_RADIUS: f32 = 14.0;
+/// Far softer than a panel's, and short of a capsule. At this size the panel step would barely
+/// register, while a capsule would turn a square into a circle and lose the tile.
+const TILE_RADIUS: f32 = Theme::DEFAULT.metrics.radius.xxxl;
 const PANEL_PADDING: f32 = 24.0;
 /// Room under the tiles for the prompt a confirmation replaces them with.
 const PROMPT_HEIGHT: f32 = 96.0;
@@ -25,7 +30,10 @@ const BUTTON_HEIGHT: f32 = 40.0;
 const BUTTON_GAP: f32 = 12.0;
 const BUTTON_RADIUS: f32 = 10.0;
 
-const GLYPH_SIZE: f32 = 30.0;
+/// Half the tile. Stated against the tile rather than as a size of its own, because that ratio is
+/// the whole look: the glyph is the button, and a tile this large with a text-sized glyph in the
+/// middle reads as an empty box somebody forgot to fill.
+const GLYPH_SIZE: f32 = TILE_SIZE * 0.5;
 const LABEL_SIZE: f32 = 13.0;
 const PROMPT_SIZE: f32 = 16.0;
 const DETAIL_SIZE: f32 = 13.0;
