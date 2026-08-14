@@ -49,8 +49,8 @@ pub(crate) enum ImageFormat {
 }
 
 impl ImageFormat {
-    /// What a filter chip shows. The extension itself, upper-cased — a wallpaper gallery is one
-    /// of the few places a file format is the plainest name for the thing.
+    /// The extension itself, upper-cased. Used wherever a format has to be read rather than
+    /// recognised — a log line, a test, the ordering the chips are offered in.
     pub(crate) const fn label(self) -> &'static str {
         match self {
             Self::Png => "PNG",
@@ -58,6 +58,22 @@ impl ImageFormat {
             Self::Webp => "WEBP",
             Self::Gif => "GIF",
             Self::Svg => "SVG",
+        }
+    }
+
+    /// What a filter chip shows: the icon font's own mark for this file type.
+    ///
+    /// A glyph rather than the three letters, because the chip is square and a mark fills a square
+    /// where a word has to be shrunk to fit one. The first three are the reference rice's own
+    /// choices. The last two are not — that vocabulary has no wallpaper format beyond these three,
+    /// so a generic picture-file mark stands in for each rather than a letterform invented here.
+    pub(crate) const fn glyph(self) -> &'static str {
+        match self {
+            Self::Png => "\u{F0D78}",
+            Self::Jpeg => "\u{F0225}",
+            Self::Gif => "\u{F0E2D}",
+            Self::Webp => "\u{F021F}",
+            Self::Svg => "\u{F0721}",
         }
     }
 

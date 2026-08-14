@@ -56,6 +56,9 @@ const PANEL_RADIUS: f32 = Theme::DEFAULT.metrics.radius.xl;
 const CHIP_SIZE: f32 = FIELD_HEIGHT;
 const CHIP_RADIUS: f32 = Theme::DEFAULT.metrics.radius.lg;
 const CHIP_GAP: f32 = 12.0;
+/// The mark inside a chip. Larger than any text in the panel, because it is the whole content of
+/// a square control rather than a word sharing a line with others.
+const CHIP_GLYPH_SIZE: f32 = 24.0;
 
 const FIELD_RADIUS: f32 = Theme::DEFAULT.metrics.radius.full;
 const FIELD_TEXT_SIZE: f32 = 16.0;
@@ -93,6 +96,9 @@ struct Colors {
     /// The placeholder, and the magnifier beside it. A magnifier labels the field rather than
     /// acting in it, so it wears the same quiet tone the prompt does.
     placeholder: Color,
+    /// A mark sitting on an accent fill. Its own role rather than the panel's colour, which only
+    /// happens to be the same shade in the dark palettes and is a surface everywhere.
+    on_accent: Color,
 }
 
 impl Colors {
@@ -106,6 +112,7 @@ impl Colors {
             field: palette.surface,
             text: palette.text,
             placeholder: palette.text_muted,
+            on_accent: palette.on_accent,
         }
     }
 }
@@ -138,6 +145,10 @@ struct WallpaperFeature {
     search_cursor_map: Option<TextCursorMap>,
     selected: usize,
     hovered: Option<usize>,
+    /// Which chip the pointer is over. Separate from `hovered`, because a chip and a card are
+    /// different things at the same position in different rows, and one `Option<usize>` holding
+    /// either would have to be asked which kind it meant every time it was read.
+    hovered_chip: Option<usize>,
     /// The first row of the grid on screen. A row rather than a page, so a wheel notch moves the
     /// gallery by one line of pictures instead of replacing everything at once.
     scroll: usize,
@@ -164,6 +175,7 @@ impl WallpaperFeature {
             search_cursor_map: None,
             selected: 0,
             hovered: None,
+            hovered_chip: None,
             scroll: 0,
             width: 0,
             height: 0,
@@ -477,15 +489,21 @@ impl WallpaperFeature {
     }
 
     fn update_hover(&mut self, x: i32, y: i32) -> OverlayEffect {
-        let hovered = self
-            .layout()
-            .card_hit(x as f32, y as f32, self.entries().len(), self.scroll);
-        if self.hovered == hovered {
-            OverlayEffect::None
+        let layout = self.layout();
+        let chip = layout.chip_hit(x as f32, y as f32, self.chips().len());
+        // A chip and a card can never be under the pointer at once — the header sits above the
+        // grid — so whichever answered, the other is cleared rather than left behind.
+        let hovered = if chip.is_some() {
+            None
         } else {
-            self.hovered = hovered;
-            OverlayEffect::Redraw
+            layout.card_hit(x as f32, y as f32, self.entries().len(), self.scroll)
+        };
+        if self.hovered == hovered && self.hovered_chip == chip {
+            return OverlayEffect::None;
         }
+        self.hovered = hovered;
+        self.hovered_chip = chip;
+        OverlayEffect::Redraw
     }
 }
 
@@ -653,21 +671,38 @@ impl OverlayFeature for WallpaperFeature {
         for (index, format) in chips.iter().copied().enumerate() {
             let bounds = layout.chip(index, chips.len());
             let active = self.formats.contains(&format);
+            // Hover outranks the pressed state here for the same reason it does on a card: the
+            // pointer is the more recent statement, and a chip that ignored it would read as
+            // something you cannot press again to turn off.
+            let hovered = self.hovered_chip == Some(index);
             scene.shapes.push(RoundedRect {
                 bounds,
                 radii: CornerRadii::all(CHIP_RADIUS),
-                fill: if active { colors.accent } else { colors.card },
+                fill: if hovered {
+                    colors.hover
+                } else if active {
+                    colors.accent
+                } else {
+                    colors.field
+                },
                 border: None,
                 softness: 0.85,
                 clip: None,
             });
             scene.text.push(OverlayText {
-                content: format.label().to_owned(),
-                baseline: (bounds.x, bounds.y + CHIP_SIZE * 0.5 + 4.0),
+                content: format.glyph().to_owned(),
+                baseline: (
+                    bounds.x,
+                    bounds.y + CHIP_SIZE * 0.5 + CHIP_GLYPH_SIZE * 0.35,
+                ),
                 style: TextStyle::new(
-                    FontStack::UI,
-                    CARD_LABEL_SIZE,
-                    if active { colors.panel } else { colors.text },
+                    FontStack::SYMBOLS,
+                    CHIP_GLYPH_SIZE,
+                    if hovered || active {
+                        colors.on_accent
+                    } else {
+                        colors.text
+                    },
                 ),
                 constraint: Some(TextConstraint {
                     maximum_width: bounds.width,
@@ -1427,6 +1462,44 @@ mod tests {
         // show an empty grid while insisting it had found something.
         assert_eq!(feature.scroll, 0);
         assert_eq!(visible_names(&feature), vec!["needle.png"]);
+    }
+
+    #[test]
+    fn every_format_wears_a_mark_of_its_own() {
+        let marks: Vec<&str> = [
+            ImageFormat::Png,
+            ImageFormat::Jpeg,
+            ImageFormat::Gif,
+            ImageFormat::Webp,
+            ImageFormat::Svg,
+        ]
+        .into_iter()
+        .map(ImageFormat::glyph)
+        .collect();
+
+        // A chip is its glyph and nothing else, so two formats sharing one would be two controls
+        // a person cannot tell apart.
+        for (index, mark) in marks.iter().enumerate() {
+            assert!(!mark.is_empty());
+            assert!(!marks[index + 1..].contains(mark), "{mark} is used twice");
+        }
+    }
+
+    #[test]
+    fn a_chip_and_a_card_are_never_hovered_at_once() {
+        let mut feature = mixed();
+        let layout = feature.layout();
+        let chip = layout.chip(0, feature.chips().len());
+        let card = layout.card(0);
+
+        feature.update_hover(card.x as i32 + 1, card.y as i32 + 1);
+        assert_eq!(feature.hovered, Some(0));
+        assert_eq!(feature.hovered_chip, None);
+
+        feature.update_hover(chip.x as i32 + 1, chip.y as i32 + 1);
+        assert_eq!(feature.hovered_chip, Some(0));
+        // Moving up to the header must clear the card behind it, or two things stay lit at once.
+        assert_eq!(feature.hovered, None);
     }
 
     #[test]
