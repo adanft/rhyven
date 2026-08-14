@@ -15,7 +15,8 @@ use std::thread;
 use std::thread::JoinHandle;
 use std::time::{Duration, Instant};
 
-pub(crate) const PAGE_SIZE: usize = 9;
+/// How many thumbnails one view of the gallery holds: four columns by three rows.
+pub(crate) const PAGE_SIZE: usize = 12;
 const APPLY_TIMEOUT: Duration = Duration::from_secs(15);
 const NOTIFICATION_TIMEOUT: Duration = Duration::from_secs(15);
 const THUMBNAIL_QUEUE_CAPACITY: usize = PAGE_SIZE;

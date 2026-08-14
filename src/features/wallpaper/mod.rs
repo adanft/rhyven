@@ -17,27 +17,43 @@ use std::collections::HashMap;
 use std::os::fd::RawFd;
 use std::sync::Arc;
 
-const PANEL_WIDTH: f32 = 680.0;
-const PANEL_PADDING: f32 = 24.0;
+const COLUMNS: usize = 4;
+const ROWS: usize = 3;
+
+/// One thumbnail, at the aspect ratio a monitor has. The label sits under it rather than over it:
+/// a filename burned into the corner of a picture obscures the one thing the card is for.
+const CARD_WIDTH: f32 = 160.0;
+const THUMBNAIL_HEIGHT: f32 = 90.0;
+const CARD_LABEL_HEIGHT: f32 = 20.0;
+const CARD_LABEL_SIZE: f32 = 14.0;
+/// Between the thumbnail and its label, and again between one card and the next. One distance, so
+/// a card is no further from its own name than it is from its neighbour.
+const CARD_GAP: f32 = 6.0;
+const CARD_HEIGHT: f32 = THUMBNAIL_HEIGHT + CARD_GAP + CARD_LABEL_HEIGHT;
+const CELL_WIDTH: f32 = CARD_WIDTH + CARD_GAP;
+const CELL_HEIGHT: f32 = CARD_HEIGHT + CARD_GAP;
+/// A picture, not a surface — so it rounds on the step the shell's other contents use rather than
+/// on the panel's own. Its selection outline shares the radius, being drawn on the same rect.
+const CARD_RADIUS: f32 = Theme::DEFAULT.metrics.radius.lg;
+
+const PANEL_PADDING: f32 = 12.0;
+const GRID_WIDTH: f32 = COLUMNS as f32 * CELL_WIDTH;
+const GRID_HEIGHT: f32 = ROWS as f32 * CELL_HEIGHT;
+/// The search field, and the height of the chips beside it — a filter is as tall as the thing it
+/// filters, so the row reads as one control rather than as a field with buttons stuck on.
+const FIELD_HEIGHT: f32 = 42.0;
+/// Between the top row and the grid under it.
+const ROW_GAP: f32 = 12.0;
+const PANEL_WIDTH: f32 = GRID_WIDTH + PANEL_PADDING * 2.0;
+const PANEL_HEIGHT: f32 = PANEL_PADDING + FIELD_HEIGHT + ROW_GAP + GRID_HEIGHT + PANEL_PADDING;
 /// The gallery is a panel like any other, so it rounds like one. It used to carry a rounding of
 /// its own, which made it the odd window out on a screen where every other surface agreed.
 const PANEL_RADIUS: f32 = Theme::DEFAULT.metrics.radius.xl;
-/// A wallpaper card rounds harder than the panel holding it. It is a picture rather than a
-/// surface, and the softer corner is what keeps a grid of them from reading as a table.
-const CARD_RADIUS: f32 = Theme::DEFAULT.metrics.radius.xxl;
-const GAP: f32 = 12.0;
-const DOT_SIZE: f32 = 8.0;
-/// A format chip in the header. Fixed width so the row does not reflow as formats appear.
-const CHIP_WIDTH: f32 = 56.0;
-const CHIP_HEIGHT: f32 = 22.0;
-const CHIP_GAP: f32 = 6.0;
-/// The band the chips occupy above the grid. Reserved unconditionally, so the cards do not shift
-/// as formats appear and disappear — a gallery that reflowed when you filtered it would move the
-/// wallpaper you were aiming at.
-const CHIP_BAND: f32 = CHIP_HEIGHT + 10.0;
-const DOT_GAP: f32 = 8.0;
-const DOT_TOP_MARGIN: f32 = 12.0;
-const DOT_BOTTOM_PADDING: f32 = 12.0;
+
+/// A format chip. Square, and as tall as the field it sits beside.
+const CHIP_SIZE: f32 = FIELD_HEIGHT;
+const CHIP_RADIUS: f32 = Theme::DEFAULT.metrics.radius.lg;
+const CHIP_GAP: f32 = 12.0;
 use crate::platform::preferences;
 use crate::theme::{Palette, Theme, ThemeId};
 
@@ -48,24 +64,23 @@ use crate::theme::{Palette, Theme, ThemeId};
 #[derive(Debug, Clone, Copy)]
 struct Colors {
     panel: Color,
-    border: Color,
     accent: Color,
+    /// The pointer's own hue, and deliberately not a dimmer accent: hovering the card that is
+    /// already picked has to change something, and one tone at two strengths cannot say which
+    /// of the two states you are looking at.
     hover: Color,
     card: Color,
     text: Color,
-    text_subtle: Color,
 }
 
 impl Colors {
     const fn resolve(palette: &Palette) -> Self {
         Self {
             panel: palette.background,
-            border: palette.border,
             accent: palette.primary,
-            hover: palette.info,
+            hover: palette.secondary,
             card: palette.surface,
             text: palette.text,
-            text_subtle: palette.text_subtle,
         }
     }
 }
@@ -205,7 +220,7 @@ impl WallpaperFeature {
     }
 
     fn layout(&self) -> GalleryLayout {
-        GalleryLayout::centered(self.width, self.height, page_count(self.entries().len()))
+        GalleryLayout::centered(self.width, self.height)
     }
 
     fn select(&mut self, index: usize) -> OverlayEffect {
@@ -306,7 +321,7 @@ impl OverlayFeature for WallpaperFeature {
     /// after every render, not only after `resized()`, or the panel's later rows go permanently
     /// unclickable once it grows past whatever input region a resize last established.
     fn panel_bounds(&self, width: i32, height: i32) -> Rect {
-        GalleryLayout::centered(width, height, page_count(self.entries().len())).panel
+        GalleryLayout::centered(width, height).panel
     }
 
     fn hovered_cursor(&self) -> Option<PointerCursor> {
@@ -334,9 +349,6 @@ impl OverlayFeature for WallpaperFeature {
                 if let Some(chip) = layout.chip_hit(x as f32, y as f32, filters.len()) {
                     return self.set_filter(filters[chip]);
                 }
-                if let Some(page) = layout.dot_hit(x as f32, y as f32) {
-                    return self.set_page(page);
-                }
                 layout
                     .card_hit(x as f32, y as f32, self.entries().len(), self.page)
                     .map_or(OverlayEffect::None, |index| self.select(index))
@@ -360,17 +372,16 @@ impl OverlayFeature for WallpaperFeature {
     }
 
     fn scene(&self, width: i32, height: i32, _: bool) -> OverlayScene {
-        let layout = GalleryLayout::centered(width, height, page_count(self.entries().len()));
+        let layout = GalleryLayout::centered(width, height);
         let colors = Colors::resolve(&self.theme.palette);
         let mut scene = OverlayScene {
             shapes: vec![RoundedRect {
                 bounds: layout.panel,
                 radii: CornerRadii::all(PANEL_RADIUS),
                 fill: colors.panel,
-                border: Some(Border {
-                    width: 2.0,
-                    color: colors.border,
-                }),
+                // No outline. The panel is the deepest surface in the shell and sits on the
+                // wallpaper it is there to change; depth is what tells it from what is behind it.
+                border: None,
                 softness: 0.85,
                 clip: None,
             }],
@@ -379,7 +390,7 @@ impl OverlayFeature for WallpaperFeature {
         match &self.entries {
             None => {
                 for slot in 0..PAGE_SIZE {
-                    append_card(&mut scene, layout.card(slot), false, false, colors);
+                    append_card(&mut scene, layout.thumbnail(slot), false, false, colors);
                 }
                 scene
                     .text
@@ -393,7 +404,7 @@ impl OverlayFeature for WallpaperFeature {
             )),
             Some(Ok(entries)) => {
                 for (slot, index) in layout.visible_indices(entries.len(), self.page).enumerate() {
-                    let bounds = layout.card(slot);
+                    let bounds = layout.thumbnail(slot);
                     let selected = index == self.selected;
                     let hovered = self.hovered == Some(index);
                     append_card(&mut scene, bounds, selected, hovered, colors);
@@ -408,21 +419,32 @@ impl OverlayFeature for WallpaperFeature {
                             corner_radius: CARD_RADIUS,
                         });
                     }
+                    // The filename, under its picture. Elided in the middle rather than at the
+                    // end: wallpapers are named by a numeric id and an extension, and cutting the
+                    // tail off would take the one part that says what kind of file it is.
+                    let label = layout.label(slot);
+                    scene.text.push(OverlayText {
+                        content: file_name(&entry.path),
+                        baseline: (label.x, label.y + CARD_LABEL_HEIGHT * 0.5 + 5.0),
+                        style: TextStyle::new(FontStack::UI, CARD_LABEL_SIZE, colors.text),
+                        constraint: Some(TextConstraint {
+                            maximum_width: label.width,
+                            maximum_lines: 1,
+                            alignment: TextAlignment::Center,
+                            overflow: TextOverflow::EndEllipsis,
+                        }),
+                    });
                 }
             }
         }
-        for (page, bounds) in layout.dots().enumerate() {
-            scene
-                .shapes
-                .push(page_dot(bounds, page == self.page, colors));
-        }
         // The chips last, so they draw over anything a full page of cards reached into.
-        for (index, filter) in self.filters().into_iter().enumerate() {
-            let bounds = layout.chip(index);
+        let filters = self.filters();
+        for (index, filter) in filters.iter().copied().enumerate() {
+            let bounds = layout.chip(index, filters.len());
             let active = filter == self.filter;
             scene.shapes.push(RoundedRect {
                 bounds,
-                radii: CornerRadii::all(CHIP_HEIGHT * 0.5),
+                radii: CornerRadii::all(CHIP_RADIUS),
                 fill: if active { colors.accent } else { colors.card },
                 border: None,
                 softness: 0.85,
@@ -430,10 +452,10 @@ impl OverlayFeature for WallpaperFeature {
             });
             scene.text.push(OverlayText {
                 content: filter.map_or("All", ImageFormat::label).to_owned(),
-                baseline: (bounds.x, bounds.y + CHIP_HEIGHT * 0.5 + 4.0),
+                baseline: (bounds.x, bounds.y + CHIP_SIZE * 0.5 + 4.0),
                 style: TextStyle::new(
                     FontStack::UI,
-                    11.0,
+                    CARD_LABEL_SIZE,
                     if active { colors.panel } else { colors.text },
                 ),
                 constraint: Some(TextConstraint {
@@ -514,10 +536,13 @@ fn card_outline(
     hovered: bool,
     colors: Colors,
 ) -> Option<RoundedRect> {
-    let color = if selected {
-        colors.accent
-    } else if hovered {
+    // Hover outranks selection, as it does everywhere else in the shell: the pointer is the more
+    // recent statement of intent, and a picked card that ignored a pointer over it would read as
+    // no longer being a target.
+    let color = if hovered {
         colors.hover
+    } else if selected {
+        colors.accent
     } else {
         return None;
     };
@@ -554,22 +579,16 @@ fn message(content: &str, panel: Rect, colors: Colors) -> OverlayText {
     )
 }
 
-fn page_dot(bounds: Rect, active: bool, colors: Colors) -> RoundedRect {
-    RoundedRect {
-        bounds,
-        radii: CornerRadii::all(DOT_SIZE * 0.5),
-        fill: if active {
-            colors.accent
-        } else {
-            colors.text_subtle
-        },
-        border: active.then_some(Border {
-            width: 2.0,
-            color: colors.accent,
-        }),
-        softness: 0.85,
-        clip: None,
-    }
+/// What a card calls the wallpaper it shows: the file's own name, directory stripped.
+///
+/// A path with no final component is not a wallpaper anyone can name, so it falls back to the
+/// whole path rather than to an empty label — a card with no text under it reads as a rendering
+/// fault, while an over-long path reads as the odd file it is.
+fn file_name(path: &std::path::Path) -> String {
+    path.file_name().map_or_else(
+        || path.to_string_lossy().into_owned(),
+        |name| name.to_string_lossy().into_owned(),
+    )
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -587,8 +606,11 @@ fn move_grid_selection(selected: usize, count: usize, direction: Direction) -> O
     let target = match direction {
         Direction::Left => selected.saturating_sub(1),
         Direction::Right => selected.saturating_add(1).min(count - 1),
-        Direction::Up => selected.saturating_sub(3),
-        Direction::Down => selected.saturating_add(3).min(count - 1),
+        // A row, so up and down land under the finger rather than a column adrift. Stated as the
+        // grid's own width rather than as a literal, which is what let this drift when the grid
+        // went from three columns to four.
+        Direction::Up => selected.saturating_sub(COLUMNS),
+        Direction::Down => selected.saturating_add(COLUMNS).min(count - 1),
     };
     (target != selected).then_some(target)
 }
@@ -607,66 +629,102 @@ fn clamp_page(page: usize, count: usize) -> usize {
 
 struct GalleryLayout {
     panel: Rect,
+    /// One entry per visible slot, holding the whole card — thumbnail and label together. A press
+    /// on the name picks the wallpaper it names, so the hit target is the card, not the picture.
     cards: [Rect; PAGE_SIZE],
-    page_count: usize,
-    dots_per_row: usize,
 }
 
 impl GalleryLayout {
-    /// One filter chip, laid out left to right along the top of the panel.
-    ///
-    /// Above the cards, so a press can never be ambiguous between a chip and a wallpaper.
-    fn chip(&self, index: usize) -> Rect {
+    /// The row across the top of the panel, holding the search field and the filter chips.
+    fn header(&self) -> Rect {
         Rect::new(
-            self.panel.x + PANEL_PADDING + index as f32 * (CHIP_WIDTH + CHIP_GAP),
-            self.panel.y + PANEL_PADDING * 0.5,
-            CHIP_WIDTH,
-            CHIP_HEIGHT,
+            self.panel.x + PANEL_PADDING,
+            self.panel.y + PANEL_PADDING,
+            self.panel.width - PANEL_PADDING * 2.0,
+            FIELD_HEIGHT,
+        )
+    }
+
+    /// One filter chip, laid out right to left from the panel's own right edge.
+    ///
+    /// Anchored to the far side rather than the near one so the chips stay put as their number
+    /// changes: a format appearing must not shove the ones already there.
+    fn chip(&self, index: usize, count: usize) -> Rect {
+        let header = self.header();
+        let from_right = count.saturating_sub(index + 1) as f32;
+        Rect::new(
+            header.x + header.width - CHIP_SIZE - from_right * (CHIP_SIZE + CHIP_GAP),
+            header.y,
+            CHIP_SIZE,
+            CHIP_SIZE,
+        )
+    }
+
+    /// What is left of the header once the chips have taken their side.
+    #[cfg_attr(
+        not(test),
+        expect(dead_code, reason = "the search field it sizes is not built yet")
+    )]
+    fn search_field(&self, chip_count: usize) -> Rect {
+        let header = self.header();
+        let chips = if chip_count == 0 {
+            0.0
+        } else {
+            chip_count as f32 * CHIP_SIZE
+                + chip_count.saturating_sub(1) as f32 * CHIP_GAP
+                + CHIP_GAP
+        };
+        Rect::new(
+            header.x,
+            header.y,
+            (header.width - chips).max(0.0),
+            FIELD_HEIGHT,
         )
     }
 
     fn chip_hit(&self, x: f32, y: f32, count: usize) -> Option<usize> {
-        (0..count).find(|index| self.chip(*index).contains(x, y))
+        (0..count).find(|index| self.chip(*index, count).contains(x, y))
     }
 
-    fn centered(width: i32, height: i32, page_count: usize) -> Self {
-        let panel_width = (width.max(0) as f32 - 32.0).clamp(240.0, PANEL_WIDTH);
-        let inner_width = panel_width - PANEL_PADDING * 2.0;
-        let card_width = (inner_width - GAP * 2.0) / 3.0;
-        let card_height = card_width * 9.0 / 16.0;
-        let dots_per_row = ((inner_width + DOT_GAP) / (DOT_SIZE + DOT_GAP)) as usize;
-        let dot_rows = page_count.div_ceil(dots_per_row);
-        let dots_height = if dot_rows == 0 {
-            0.0
-        } else {
-            DOT_TOP_MARGIN
-                + dot_rows as f32 * DOT_SIZE
-                + dot_rows.saturating_sub(1) as f32 * DOT_GAP
-                + DOT_BOTTOM_PADDING
-        };
-        let panel_height = PANEL_PADDING + CHIP_BAND + card_height * 3.0 + GAP * 2.0 + dots_height;
+    /// The picture inside one card. The card also holds the label under it.
+    fn thumbnail(&self, slot: usize) -> Rect {
+        let card = self.cards[slot];
+        Rect::new(card.x, card.y, card.width, THUMBNAIL_HEIGHT)
+    }
+
+    /// Where one card's filename is drawn, under its picture.
+    fn label(&self, slot: usize) -> Rect {
+        let card = self.cards[slot];
+        Rect::new(
+            card.x,
+            card.y + THUMBNAIL_HEIGHT + CARD_GAP,
+            card.width,
+            CARD_LABEL_HEIGHT,
+        )
+    }
+
+    fn centered(width: i32, height: i32) -> Self {
+        // Fixed rather than fitted to the output. Four columns of a known card is what the panel
+        // is for, and a gallery that reflowed to the screen would change how many wallpapers a
+        // page holds — which is the one thing a person navigating it has to be able to predict.
         let panel = Rect::centered(
             width.max(0) as f32,
             height.max(0) as f32,
-            panel_width,
-            panel_height,
+            PANEL_WIDTH,
+            PANEL_HEIGHT,
         );
+        let grid_top = panel.y + PANEL_PADDING + FIELD_HEIGHT + ROW_GAP;
         let cards = std::array::from_fn(|slot| {
-            let column = slot % 3;
-            let row = slot / 3;
+            let column = slot % COLUMNS;
+            let row = slot / COLUMNS;
             Rect::new(
-                panel.x + PANEL_PADDING + column as f32 * (card_width + GAP),
-                panel.y + PANEL_PADDING + CHIP_BAND + row as f32 * (card_height + GAP),
-                card_width,
-                card_height,
+                panel.x + PANEL_PADDING + column as f32 * CELL_WIDTH,
+                grid_top + row as f32 * CELL_HEIGHT,
+                CARD_WIDTH,
+                CARD_HEIGHT,
             )
         });
-        Self {
-            panel,
-            cards,
-            page_count,
-            dots_per_row,
-        }
+        Self { panel, cards }
     }
 
     fn card(&self, slot: usize) -> Rect {
@@ -682,32 +740,6 @@ impl GalleryLayout {
         self.visible_indices(count, page)
             .enumerate()
             .find_map(|(slot, index)| self.cards[slot].contains(x, y).then_some(index))
-    }
-
-    fn dots(&self) -> impl Iterator<Item = Rect> + '_ {
-        (0..self.page_count).map(move |page| {
-            let row = page / self.dots_per_row;
-            let first = row * self.dots_per_row;
-            let count = (self.page_count - first).min(self.dots_per_row);
-            let column = page % self.dots_per_row;
-            let width = count as f32 * DOT_SIZE + count.saturating_sub(1) as f32 * DOT_GAP;
-            Rect::new(
-                self.panel.x
-                    + (self.panel.width - width) * 0.5
-                    + column as f32 * (DOT_SIZE + DOT_GAP),
-                self.panel.y + self.panel.height
-                    - DOT_BOTTOM_PADDING
-                    - DOT_SIZE
-                    - (self.page_count.div_ceil(self.dots_per_row) - row - 1) as f32
-                        * (DOT_SIZE + DOT_GAP),
-                DOT_SIZE,
-                DOT_SIZE,
-            )
-        })
-    }
-
-    fn dot_hit(&self, x: f32, y: f32) -> Option<usize> {
-        self.dots().position(|dot| dot.contains(x, y))
     }
 }
 
@@ -752,15 +784,15 @@ mod tests {
 
         assert_eq!(
             feature.panel_bounds(1920, 1080),
-            GalleryLayout::centered(1920, 1080, page_count(feature.entries().len())).panel
+            GalleryLayout::centered(1920, 1080).panel
         );
     }
 
     #[test]
-    fn panel_bounds_grows_once_entries_load_independent_of_any_resize() {
-        // The session recomputes this after every render, not only on resize — entries arrive
-        // asynchronously via background_ready, with no resize involved at all. If a later change
-        // ever ties the input region back to resize only, this is the test that should catch it.
+    fn panel_bounds_do_not_move_when_entries_load() {
+        // The panel is its grid plus its header, and neither depends on how many wallpapers were
+        // found. A gallery that resized as entries arrived would move under a pointer already
+        // hovering a card, which is the one moment it must not.
         let mut feature = WallpaperFeature::new().expect("gallery worker starts");
         let before = feature.panel_bounds(1920, 1080);
 
@@ -772,7 +804,7 @@ mod tests {
             128
         ]));
 
-        assert!(feature.panel_bounds(1920, 1080).height > before.height);
+        assert_eq!(feature.panel_bounds(1920, 1080), before);
     }
 
     #[test]
@@ -781,121 +813,102 @@ mod tests {
         assert_eq!(page_count(1), 1);
         assert_eq!(page_count(PAGE_SIZE), 1);
         assert_eq!(page_count(PAGE_SIZE + 1), 2);
-        assert_eq!(page_count(108), 12);
+        assert_eq!(page_count(108), 9);
         assert_eq!(page_for_index(0), 0);
-        assert_eq!(page_for_index(9), 1);
-        assert_eq!(page_for_index(99), 11);
+        assert_eq!(page_for_index(PAGE_SIZE - 1), 0);
+        assert_eq!(page_for_index(PAGE_SIZE), 1);
+        assert_eq!(page_for_index(99), 8);
     }
 
     #[test]
     fn navigation_is_grid_shaped_and_stays_within_available_entries() {
+        // Up and down move by a whole row, so the selection lands in the same column it left.
         assert_eq!(move_grid_selection(4, 10, Direction::Left), Some(3));
-        assert_eq!(move_grid_selection(4, 10, Direction::Up), Some(1));
+        assert_eq!(move_grid_selection(5, 10, Direction::Up), Some(1));
+        assert_eq!(move_grid_selection(1, 10, Direction::Down), Some(5));
+        // A row that would land past the last entry stops on it rather than on nothing.
         assert_eq!(move_grid_selection(7, 10, Direction::Down), Some(9));
         assert_eq!(move_grid_selection(0, 10, Direction::Left), None);
     }
 
     #[test]
     fn selection_page_is_derived_from_the_selected_index() {
-        assert_eq!(page_for_index(9), 1);
-        assert_eq!(page_for_index(108), 12);
+        assert_eq!(page_for_index(PAGE_SIZE), 1);
+        assert_eq!(page_for_index(108), 9);
     }
 
     #[test]
-    fn layout_has_a_centered_three_by_three_grid_and_dynamic_page_dots() {
-        let layout = GalleryLayout::centered(1920, 1080, 10);
+    fn the_panel_is_exactly_its_grid_plus_its_header_and_padding() {
+        let layout = GalleryLayout::centered(1920, 1080);
+
         assert_eq!(layout.cards.len(), PAGE_SIZE);
         assert!(layout.panel.contains(960.0, 540.0));
-        let dots = layout.dots().collect::<Vec<_>>();
-        assert_eq!(dots.len(), 10);
+        // Nothing here is fitted to the output, and nothing is left over. Four columns and three
+        // rows of a known cell are what the panel is, so any slack would mean one of the numbers
+        // had drifted from the others.
+        assert_eq!(layout.panel.width, PANEL_WIDTH);
+        assert_eq!(layout.panel.height, PANEL_HEIGHT);
+        assert_eq!(GRID_WIDTH, layout.panel.width - PANEL_PADDING * 2.0);
         assert_eq!(
-            dots[0].x + dots[9].x + DOT_SIZE,
-            layout.panel.x * 2.0 + layout.panel.width
+            PANEL_PADDING + FIELD_HEIGHT + ROW_GAP + GRID_HEIGHT + PANEL_PADDING,
+            layout.panel.height
         );
     }
 
     #[test]
-    fn page_dots_paint_only_the_active_page_with_accent() {
-        let layout = GalleryLayout::centered(1920, 1080, 44);
-        let active = page_dot(
-            layout.dots().nth(43).expect("valid active page dot"),
-            true,
-            COLORS,
-        );
-        let inactive = page_dot(
-            layout.dots().nth(42).expect("valid inactive page dot"),
-            false,
-            COLORS,
-        );
+    fn a_card_is_a_picture_with_its_name_under_it() {
+        let layout = GalleryLayout::centered(1920, 1080);
+        let card = layout.card(0);
+        let thumbnail = layout.thumbnail(0);
+        let label = layout.label(0);
 
-        assert_eq!(active.fill, COLORS.accent);
-        assert_eq!(
-            active.border.expect("active dot border").color,
-            COLORS.accent
-        );
-        assert_ne!(inactive.fill, COLORS.accent);
-        assert_eq!(inactive.border, None);
+        // The picture and the name share the card's width and stack inside its height, with the
+        // gap between them accounted for — a label overlapping its own thumbnail would be drawn
+        // over the picture rather than under it.
+        assert_eq!(thumbnail.x, card.x);
+        assert_eq!(thumbnail.width, card.width);
+        assert_eq!(label.x, card.x);
+        assert_eq!(label.width, card.width);
+        assert_eq!(label.y, thumbnail.y + thumbnail.height + CARD_GAP);
+        assert_eq!(label.y + label.height, card.y + card.height);
     }
 
     #[test]
-    fn clicking_a_page_dot_navigates_to_its_page() {
-        let layout = GalleryLayout::centered(1920, 1080, 10);
-        let dots = layout.dots().collect::<Vec<_>>();
-        let target = 7;
-        let dot = dots[target];
+    fn chips_hold_the_far_side_of_the_header_however_many_there_are() {
+        let layout = GalleryLayout::centered(1920, 1080);
+        let header = layout.header();
 
-        assert_eq!(
-            layout.dot_hit(dot.x + DOT_SIZE * 0.5, dot.y + DOT_SIZE * 0.5),
-            Some(target)
-        );
-        assert_eq!(clamp_page(target, 10 * PAGE_SIZE), target);
-    }
-
-    #[test]
-    fn empty_and_single_page_dot_layouts_are_safe() {
-        let layout = GalleryLayout::centered(1920, 1080, 0);
-
-        assert_eq!(layout.dots().count(), 0);
-        assert_eq!(layout.dot_hit(0.0, 0.0), None);
-        let single_page = GalleryLayout::centered(1920, 1080, 1);
-        assert_eq!(single_page.dots().count(), 1);
-        assert_eq!(clamp_page(99, 1), 0);
-    }
-
-    #[test]
-    fn wrapped_page_dots_stay_inside_the_panel_and_remain_clickable() {
-        let layout = GalleryLayout::centered(1920, 1080, 128);
-        let dots = layout.dots().collect::<Vec<_>>();
-
-        assert!(layout.panel.height > GalleryLayout::centered(1920, 1080, 40).panel.height);
-        assert_eq!(dots.len(), 128);
-        for (page, dot) in dots.iter().copied().enumerate() {
-            assert!(dot.x >= layout.panel.x);
-            assert!(dot.x + dot.width <= layout.panel.x + layout.panel.width);
-            assert!(dot.y >= layout.panel.y);
-            assert!(dot.y + dot.height <= layout.panel.y + layout.panel.height);
-            let x = dot.x + dot.width * 0.5;
-            let y = dot.y + dot.height * 0.5;
-            assert!(layout.panel.contains(x, y));
-            assert_eq!(layout.dot_hit(x, y), Some(page));
+        for count in 1..=4 {
+            let last = layout.chip(count - 1, count);
+            // Whatever the count, the final chip ends on the header's own right edge, so a format
+            // appearing pushes the row leftward instead of shoving its neighbours along.
+            assert_eq!(last.x + last.width, header.x + header.width);
+            assert_eq!(last.height, CHIP_SIZE);
+            // And the field takes what is left, never overlapping the first chip.
+            let field = layout.search_field(count);
+            let first = layout.chip(0, count);
+            assert!(field.x + field.width <= first.x);
         }
     }
 
     #[test]
-    fn page_demand_contains_only_the_nine_visible_cards() {
-        let layout = GalleryLayout::centered(1920, 1080, 3);
+    fn page_demand_contains_only_the_visible_cards() {
+        let layout = GalleryLayout::centered(1920, 1080);
         assert_eq!(
-            layout.visible_indices(27, 1).collect::<Vec<_>>(),
-            (9..18).collect::<Vec<_>>()
+            layout.visible_indices(PAGE_SIZE * 3, 1).collect::<Vec<_>>(),
+            (PAGE_SIZE..PAGE_SIZE * 2).collect::<Vec<_>>()
         );
     }
 
     #[test]
     fn last_page_contains_only_remaining_entries() {
-        let layout = GalleryLayout::centered(1920, 1080, 4);
+        let layout = GalleryLayout::centered(1920, 1080);
+        // Two entries into a fourth page: the page holds what is left, not a full page with
+        // empty slots dressed up as wallpapers.
+        let count = PAGE_SIZE * 3 + 2;
         assert_eq!(
-            layout.visible_indices(29, 3).collect::<Vec<_>>(),
-            (27..29).collect::<Vec<_>>()
+            layout.visible_indices(count, 3).collect::<Vec<_>>(),
+            (PAGE_SIZE * 3..count).collect::<Vec<_>>()
         );
     }
 
@@ -903,8 +916,8 @@ mod tests {
     fn high_index_navigation_and_page_requests_clamp_to_discovered_entries() {
         assert_eq!(move_grid_selection(104, 109, Direction::Right), Some(105));
         assert_eq!(move_grid_selection(106, 109, Direction::Down), Some(108));
-        assert_eq!(page_for_index(108), 12);
-        assert_eq!(clamp_page(99, 109), 12);
+        assert_eq!(page_for_index(108), 9);
+        assert_eq!(clamp_page(99, 109), 9);
         assert_eq!(clamp_page(0, 0), 0);
     }
 
@@ -915,14 +928,23 @@ mod tests {
     }
 
     #[test]
-    fn selected_card_outline_wins_over_hover() {
-        let outline = card_outline(Rect::new(1.0, 2.0, 3.0, 4.0), true, true, COLORS)
-            .expect("selected cards have an outline");
+    fn hover_outranks_selection_on_a_card_outline() {
+        let both = card_outline(Rect::new(1.0, 2.0, 3.0, 4.0), true, true, COLORS)
+            .expect("a picked, hovered card has an outline");
+        let picked = card_outline(Rect::new(1.0, 2.0, 3.0, 4.0), true, false, COLORS)
+            .expect("a picked card has an outline");
 
+        // The pointer is the more recent statement of intent, so hovering the card that is
+        // already picked still changes something.
         assert_eq!(
-            outline.border.expect("outline has a border").color,
+            both.border.expect("outline has a border").color,
+            COLORS.hover
+        );
+        assert_eq!(
+            picked.border.expect("outline has a border").color,
             COLORS.accent
         );
+        assert_ne!(COLORS.hover, COLORS.accent);
     }
 
     #[test]
@@ -1046,10 +1068,10 @@ mod tests {
 
     #[test]
     fn chips_sit_above_every_card() {
-        let layout = GalleryLayout::centered(1920, 1080, 2);
+        let layout = GalleryLayout::centered(1920, 1080);
 
         for index in 0..4 {
-            let chip = layout.chip(index);
+            let chip = layout.chip(index, 4);
             // Otherwise a press could be ambiguous between narrowing the gallery and choosing a
             // wallpaper — and one of those is much harder to undo.
             assert!(chip.y + chip.height <= layout.card(0).y);
