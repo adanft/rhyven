@@ -228,7 +228,7 @@ impl BarLayout {
         let mut right = self.width - EDGE_PADDING;
         let mut placed = Vec::new();
         for run in runs(modules).into_iter().rev() {
-            let padding = run_padding(run.len());
+            let padding = run_padding(run);
             let mut x = right - padding;
             let mut placed_here = 0;
             for module in run.iter().rev() {
@@ -275,7 +275,7 @@ impl BarLayout {
             .map_or(EDGE_PADDING, |island| island.x + island.width + CLUSTER_GAP);
         let mut placed = Vec::new();
         for run in runs(modules) {
-            let padding = run_padding(run.len());
+            let padding = run_padding(run);
             let mut x = left + padding;
             let mut placed_here = 0;
             for module in run {
@@ -556,7 +556,7 @@ fn runs(modules: &[ModuleContent]) -> Vec<&[ModuleContent]> {
     let mut runs = Vec::new();
     let mut start = 0;
     for (index, module) in modules.iter().enumerate() {
-        if index > start && starts_island(module.id) {
+        if index > start && breaks_run(modules[index - 1].id, module.id) {
             runs.push(&modules[start..index]);
             start = index;
         }
@@ -567,10 +567,35 @@ fn runs(modules: &[ModuleContent]) -> Vec<&[ModuleContent]> {
     runs
 }
 
+/// Whether a module draws no plate of its own.
+///
+/// A tray icon is an application's own mark, already carrying that application's colours and
+/// already a shape somebody else designed; a plate behind it frames their artwork in the shell's
+/// furniture. The power profile is one glyph that is entirely its own state — a plate would be
+/// saying "here is a control" around something already saying what it is.
+///
+/// They still take their place in the row and their gaps from it. The only thing they give up
+/// is the ground under them.
+const fn floats_free(id: ModuleId) -> bool {
+    matches!(id, ModuleId::Tray(_) | ModuleId::PowerProfile)
+}
+
+/// Where one run of modules ends and the next begins.
+///
+/// A run breaks when a module opens an island of its own, and wherever plated and unplated
+/// modules meet — a plate cannot stretch under something that is not meant to have one.
+fn breaks_run(previous: ModuleId, next: ModuleId) -> bool {
+    starts_island(next) || floats_free(previous) != floats_free(next)
+}
+
 /// A lone module gets the narrower padding. A run's worth of room around one short reading
 /// leaves it swimming, and the clock and the date are exactly that case.
-fn run_padding(length: usize) -> f32 {
-    if length == 1 {
+fn run_padding(run: &[ModuleContent]) -> f32 {
+    // Nothing to pad when there is no plate: the run's own gaps are the whole separation.
+    if run.first().is_some_and(|module| floats_free(module.id)) {
+        return 0.0;
+    }
+    if run.len() == 1 {
         ISLAND_PADDING_X_SOLO
     } else {
         ISLAND_PADDING_X
@@ -586,14 +611,25 @@ fn module_islands(placed: &[ModuleGeometry<'_>]) -> Vec<Rect> {
     let mut islands = Vec::new();
     let mut start = 0;
     for index in 1..=placed.len() {
-        if index < placed.len() && !starts_island(placed[index].module.id) {
+        if index < placed.len() && !breaks_run(placed[index - 1].module.id, placed[index].module.id)
+        {
             continue;
         }
         let run = &placed[start..index];
         let (Some(first), Some(last)) = (run.first(), run.last()) else {
             continue;
         };
-        let padding = run_padding(run.len());
+        // A run that floats free draws nothing. It is in the row and spaced by it; it simply has
+        // no ground of its own.
+        if floats_free(first.module.id) {
+            start = index;
+            continue;
+        }
+        let padding = if run.len() == 1 {
+            ISLAND_PADDING_X_SOLO
+        } else {
+            ISLAND_PADDING_X
+        };
         let left = first.bounds.x - padding;
         let right = last.bounds.x + last.bounds.width + padding;
         islands.push(Rect::new(left, ISLAND_TOP, right - left, ISLAND_HEIGHT));
@@ -816,6 +852,65 @@ mod tests {
         }
     }
 
+    /// One tray item, enough to place a mark with.
+    fn tray_item() -> crate::platform::tray::TrayItem {
+        crate::platform::tray::TrayItem {
+            service: ":1.42".into(),
+            path: "/StatusNotifierItem".into(),
+            id: "example".into(),
+            title: "Example".into(),
+            icon_name: Some("example".into()),
+            icon_pixels: None,
+            status: crate::platform::tray::ItemStatus::Active,
+        }
+    }
+
+    #[test]
+    fn a_tray_icon_gets_no_plate_but_keeps_its_place() {
+        let layout = BarLayout::new(1920.0);
+        let row = vec![
+            crate::bar::modules::processor(12),
+            crate::bar::modules::tray(0, &tray_item()),
+        ];
+        let placed = layout.left_row(&[], &row);
+        assert_eq!(placed.len(), 2);
+
+        // One plate, under the reading. The icon is an application's own mark and already a
+        // shape somebody else designed; framing it in the shell's furniture is not the shell's
+        // to do.
+        let islands = module_islands(&placed);
+        assert_eq!(islands.len(), 1);
+        let plate = islands[0];
+        let icon = placed[1].bounds;
+        assert!(plate.x + plate.width <= icon.x);
+
+        // It still takes its place in the row and its gap from it — what it gives up is the
+        // ground under it, not its position.
+        assert!(icon.x > placed[0].bounds.x);
+        assert_eq!(icon.y, ISLAND_TOP);
+    }
+
+    #[test]
+    fn a_plate_never_stretches_under_something_meant_to_have_none() {
+        let layout = BarLayout::new(1920.0);
+        // A reading, then a free-floating mark, then a reading again: the plates either side must
+        // stop at the mark rather than running behind it.
+        let row = vec![
+            crate::bar::modules::processor(12),
+            crate::bar::modules::tray(0, &tray_item()),
+            crate::bar::modules::ram(40),
+        ];
+        let placed = layout.left_row(&[], &row);
+        let islands = module_islands(&placed);
+
+        assert_eq!(islands.len(), 2);
+        let icon = placed[1].bounds;
+        for plate in islands {
+            let clear = plate.x + plate.width <= icon.x || plate.x >= icon.x + icon.width;
+            assert!(clear, "{plate:?} runs under the free-floating mark");
+        }
+    }
+
     #[test]
     fn modules_claim_their_own_edges_without_overlapping() {
         let layout = BarLayout::new(1920.0);
@@ -864,7 +959,7 @@ mod tests {
         // from it, which is where its island's own edge lands on the bar's.
         assert_eq!(
             placed[1].bounds.x + placed[1].bounds.width,
-            1920.0 - EDGE_PADDING - run_padding(row.len())
+            1920.0 - EDGE_PADDING - run_padding(&row)
         );
         assert_eq!(
             placed[1].bounds.x,
@@ -894,7 +989,7 @@ mod tests {
         let island = layout.pill_island_bounds(&six).expect("pills fit");
         assert_eq!(
             many[0].bounds.x,
-            island.x + island.width + CLUSTER_GAP + run_padding(load.len())
+            island.x + island.width + CLUSTER_GAP + run_padding(&load)
         );
     }
 
@@ -908,7 +1003,7 @@ mod tests {
         // and the reading sits a padding's width inside it.
         assert_eq!(
             layout.left_row(&[], &load)[0].bounds.x,
-            EDGE_PADDING + run_padding(load.len())
+            EDGE_PADDING + run_padding(&load)
         );
     }
 
@@ -1029,7 +1124,7 @@ mod tests {
         assert_eq!(placed[0].module.id, ModuleId::Notifications);
         assert_eq!(
             placed[0].bounds.x + placed[0].bounds.width,
-            200.0 - EDGE_PADDING - run_padding(row.len())
+            200.0 - EDGE_PADDING - run_padding(&row)
         );
 
         // Absurdly narrow still draws the indicator. Reaching the center is why the bar exists,
