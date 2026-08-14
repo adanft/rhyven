@@ -7,11 +7,13 @@ use crate::platform::wallpaper::{
 use crate::platform::xkb::{KeyAction, KeyInput};
 use crate::runtime::overlay::{
     OverlayEffect, OverlayFeature, OverlayImage, OverlayScene, OverlaySession, OverlayText,
-    PointerCursor, SessionInputEvent,
+    PointerCursor, SessionInputEvent, TextCursorMapFeedback, TextCursorMapRequest,
+    TextLineMetricsFeedback,
 };
+use crate::shared::ui::input::{InputInsets, InputLayout};
 use crate::shared::ui::{
-    Border, Color, CornerRadii, FontStack, Rect, RoundedRect, TextAlignment, TextConstraint,
-    TextOverflow, TextStyle,
+    Border, Color, CornerRadii, EditAction, FontStack, LineMetrics, Rect, RoundedRect,
+    TextAlignment, TextConstraint, TextCursorMap, TextInput, TextOverflow, TextStyle,
 };
 use std::collections::HashMap;
 use std::os::fd::RawFd;
@@ -54,6 +56,16 @@ const PANEL_RADIUS: f32 = Theme::DEFAULT.metrics.radius.xl;
 const CHIP_SIZE: f32 = FIELD_HEIGHT;
 const CHIP_RADIUS: f32 = Theme::DEFAULT.metrics.radius.lg;
 const CHIP_GAP: f32 = 12.0;
+
+const FIELD_RADIUS: f32 = Theme::DEFAULT.metrics.radius.full;
+const FIELD_TEXT_SIZE: f32 = 16.0;
+const FIELD_ICON_INSET: f32 = 16.0;
+const FIELD_ICON_SIZE: f32 = FIELD_TEXT_SIZE;
+/// The slot the magnifier is given, wider than the glyph so the text after it starts at one fixed
+/// place rather than wherever this particular glyph happened to end.
+const FIELD_ICON_SLOT_WIDTH: f32 = 24.0;
+const FIELD_TEXT_INSET: f32 = FIELD_ICON_INSET + FIELD_ICON_SLOT_WIDTH;
+const CARET_WIDTH: f32 = 1.5;
 use crate::platform::preferences;
 use crate::theme::{Palette, Theme, ThemeId};
 
@@ -69,8 +81,18 @@ struct Colors {
     /// already picked has to change something, and one tone at two strengths cannot say which
     /// of the two states you are looking at.
     hover: Color,
+    /// The wallpaper actually on the screen right now. Its own hue again, because "the one I am
+    /// pointing at", "the one I have moved to" and "the one already in use" are three different
+    /// facts and a gallery that told them apart by brightness alone would tell them apart badly.
+    applied: Color,
     card: Color,
+    /// The search field and the chips behind it. The same rung as a card, because all three are
+    /// wells cut into the panel rather than things sitting on top of it.
+    field: Color,
     text: Color,
+    /// The placeholder, and the magnifier beside it. A magnifier labels the field rather than
+    /// acting in it, so it wears the same quiet tone the prompt does.
+    placeholder: Color,
 }
 
 impl Colors {
@@ -79,8 +101,11 @@ impl Colors {
             panel: palette.background,
             accent: palette.primary,
             hover: palette.secondary,
+            applied: palette.info,
             card: palette.surface,
+            field: palette.surface,
             text: palette.text,
+            placeholder: palette.text_muted,
         }
     }
 }
@@ -96,11 +121,26 @@ struct WallpaperFeature {
     entries: Option<Result<Vec<Entry>, String>>,
     /// What the filter admits, which is what every index in this feature refers to.
     visible: Vec<Entry>,
-    /// The format the gallery is narrowed to, or every format.
-    filter: Option<ImageFormat>,
+    /// Which formats the chips currently admit. Empty means every one of them: a filter row with
+    /// nothing pressed is not a filter that excludes everything, it is one nobody has used yet.
+    formats: Vec<ImageFormat>,
+    /// The wallpaper already in use, read once when the overlay opens. A gallery that could not
+    /// say which one is current makes you remember it, which is the thing a gallery is for.
+    applied: Option<std::path::PathBuf>,
+    /// What has been typed into the search field. Narrows the gallery by filename, alongside the
+    /// format chips rather than instead of them — the two are different questions about the same
+    /// set, and answering one should not discard the other.
+    query: TextInput,
+    /// Renderer-derived measurements for the field's own line, and the map from caret position to
+    /// an x offset within it. Both arrive as feedback after a frame is shaped, so both are absent
+    /// until the panel has been drawn once.
+    search_line_metrics: Option<LineMetrics>,
+    search_cursor_map: Option<TextCursorMap>,
     selected: usize,
     hovered: Option<usize>,
-    page: usize,
+    /// The first row of the grid on screen. A row rather than a page, so a wheel notch moves the
+    /// gallery by one line of pictures instead of replacing everything at once.
+    scroll: usize,
     width: i32,
     height: i32,
     gallery_worker: GalleryWorker,
@@ -117,10 +157,14 @@ impl WallpaperFeature {
             theme: preferences::theme().map_or(Theme::DEFAULT, ThemeId::theme),
             entries: None,
             visible: Vec::new(),
-            filter: None,
+            formats: Vec::new(),
+            applied: preferences::wallpaper(),
+            query: TextInput::default(),
+            search_line_metrics: None,
+            search_cursor_map: None,
             selected: 0,
             hovered: None,
-            page: 0,
+            scroll: 0,
             width: 0,
             height: 0,
             gallery_worker: GalleryWorker::start()?,
@@ -164,16 +208,15 @@ impl WallpaperFeature {
         formats
     }
 
-    /// The filters this gallery offers: everything, then one per format present.
-    fn filters(&self) -> Vec<Option<ImageFormat>> {
-        let mut filters = vec![None];
-        // Only offered when there is something to narrow: a single format means the chips could
-        // only ever say what the gallery already shows.
+    /// The chips this gallery offers: one per format present, and none at all when there is only
+    /// one — a lone chip could say nothing the gallery is not already showing.
+    fn chips(&self) -> Vec<ImageFormat> {
         let formats = self.available_formats();
         if formats.len() > 1 {
-            filters.extend(formats.into_iter().map(Some));
+            formats
+        } else {
+            Vec::new()
         }
-        filters
     }
 
     /// Takes a discovery result and narrows it to what the filter admits.
@@ -188,7 +231,10 @@ impl WallpaperFeature {
 
     /// Rebuilds the visible set and puts the selection somewhere valid inside it.
     fn refilter(&mut self) {
-        let filter = self.filter;
+        let formats = self.formats.clone();
+        // Lower-cased once rather than per entry: the query changes on a keystroke and the
+        // gallery on a directory scan, so this runs against thousands of names at a time.
+        let needle = self.query.text().to_lowercase();
         let previous = self
             .visible
             .get(self.selected)
@@ -196,7 +242,8 @@ impl WallpaperFeature {
         self.visible = self
             .discovered()
             .iter()
-            .filter(|entry| filter.is_none_or(|format| entry.format == format))
+            .filter(|entry| formats.is_empty() || formats.contains(&entry.format))
+            .filter(|entry| needle.is_empty() || matches_query(&entry.path, &needle))
             .cloned()
             .collect();
         // The same wallpaper stays selected when it survives the change. Narrowing a gallery
@@ -204,17 +251,151 @@ impl WallpaperFeature {
         self.selected = previous
             .and_then(|path| self.visible.iter().position(|entry| entry.path == path))
             .unwrap_or(0);
-        self.page = page_for_index(self.selected);
+        self.scroll = scroll_to_reveal(0, self.selected);
         self.hovered = None;
     }
 
-    /// Switches which format the gallery shows.
-    fn set_filter(&mut self, filter: Option<ImageFormat>) -> OverlayEffect {
-        if filter == self.filter {
+    /// The field's own geometry, given how many chips are sharing the row with it.
+    fn search_layout(&self, layout: &GalleryLayout) -> InputLayout {
+        InputLayout::new(
+            layout.search_field(self.chips().len()),
+            InputInsets::new(FIELD_TEXT_INSET, 0.0, FIELD_ICON_INSET, 0.0),
+        )
+    }
+
+    /// Draws the search field: its well, its magnifier, and either the prompt or what was typed.
+    ///
+    /// The caret rides the measured text rather than an assumed advance, which is why this needs
+    /// the cursor map fed back from the last frame. Before that arrives the field still draws —
+    /// with no caret — instead of leaving a hole where the control should be.
+    fn append_search_field(
+        &self,
+        scene: &mut OverlayScene,
+        layout: &GalleryLayout,
+        caret_visible: bool,
+        colors: Colors,
+    ) {
+        let input = self.search_layout(layout);
+        scene.shapes.push(RoundedRect {
+            bounds: input.bounds,
+            radii: CornerRadii::all(FIELD_RADIUS),
+            fill: colors.field,
+            border: None,
+            softness: 0.85,
+            clip: None,
+        });
+        scene.text.push(OverlayText::new(
+            "\u{f002}",
+            (
+                input.bounds.x + FIELD_ICON_INSET,
+                input.bounds.y + input.bounds.height * 0.5 + FIELD_ICON_SIZE * 0.35,
+            ),
+            TextStyle::new(FontStack::SYMBOLS, FIELD_ICON_SIZE, colors.placeholder),
+        ));
+
+        let Some(metrics) = self.search_line_metrics else {
+            return;
+        };
+        let viewport = input.viewport(metrics);
+        let empty = self.query.text().is_empty();
+        let content = if empty {
+            "Search...".to_owned()
+        } else {
+            self.query.text().to_owned()
+        };
+        let text = OverlayText {
+            content,
+            baseline: (viewport.clip_bounds.x, viewport.baseline_y),
+            style: TextStyle::new(
+                FontStack::UI,
+                FIELD_TEXT_SIZE,
+                if empty {
+                    colors.placeholder
+                } else {
+                    colors.text
+                },
+            ),
+            constraint: Some(TextConstraint {
+                maximum_width: viewport.clip_bounds.width,
+                maximum_lines: 1,
+                alignment: TextAlignment::Start,
+                overflow: TextOverflow::EndEllipsis,
+            }),
+        };
+        if !empty {
+            // Only what the user typed is measured. Asking for a map of the prompt would return
+            // caret positions inside a string that is not being edited.
+            scene.text_cursor_map = Some(TextCursorMapRequest {
+                text: text.clone(),
+                revision: self.query.revision(),
+                selection: None,
+            });
+        }
+        scene.text.push(text);
+
+        if caret_visible {
+            let caret_x = self
+                .search_cursor_map
+                .as_ref()
+                .filter(|map| map.valid_for(self.query.text(), self.query.revision()))
+                .and_then(|map| map.caret_x(self.query.cursor()))
+                .unwrap_or(0.0);
+            scene.shapes.push(RoundedRect {
+                bounds: Rect::new(
+                    viewport.clip_bounds.x + caret_x,
+                    viewport.line_bounds.y,
+                    CARET_WIDTH,
+                    viewport.line_bounds.height,
+                ),
+                radii: CornerRadii::all(0.0),
+                fill: colors.text,
+                border: None,
+                softness: 0.0,
+                clip: None,
+            });
+        }
+    }
+
+    /// Appends what was typed and narrows the gallery to match.
+    fn type_into_query(&mut self, text: &str) -> OverlayEffect {
+        if !self.query.insert(text) {
             return OverlayEffect::None;
         }
-        self.filter = filter;
+        self.requery()
+    }
+
+    /// Applies one edit to the query and narrows the gallery to match.
+    fn edit_query(&mut self, action: EditAction) -> OverlayEffect {
+        if !self.query.apply(action) {
+            return OverlayEffect::None;
+        }
+        self.requery()
+    }
+
+    /// Rebuilds the visible set after the query changed, and asks for the thumbnails the new
+    /// first page needs. Without the refresh a search would show cards with nothing in them: the
+    /// entries at those slots are not the ones whose pictures were already fetched.
+    fn requery(&mut self) -> OverlayEffect {
         self.refilter();
+        self.scroll = 0;
+        self.request_visible_thumbnails();
+        OverlayEffect::Redraw
+    }
+
+    /// Adds a format to what the chips admit, or takes it back out.
+    ///
+    /// Independent toggles rather than one choice among several: "show me the PNGs and the GIFs"
+    /// is a question a person actually has, and a single-choice row cannot ask it. Turning the
+    /// last one off returns to showing everything rather than emptying the gallery, since an
+    /// empty filter row and an empty gallery would otherwise look identical.
+    fn toggle_format(&mut self, format: ImageFormat) -> OverlayEffect {
+        if let Some(at) = self.formats.iter().position(|held| *held == format) {
+            self.formats.remove(at);
+        } else {
+            self.formats.push(format);
+        }
+        self.refilter();
+        self.scroll = 0;
         self.request_visible_thumbnails();
         OverlayEffect::Redraw
     }
@@ -239,7 +420,7 @@ impl WallpaperFeature {
             return OverlayEffect::None;
         };
         self.selected = index;
-        self.page = page_for_index(index);
+        self.scroll = scroll_to_reveal(self.scroll, index);
         self.selection_started = true;
         launch(path);
         OverlayEffect::Dismiss
@@ -251,21 +432,22 @@ impl WallpaperFeature {
             return OverlayEffect::None;
         };
         self.selected = selected;
-        let page = page_for_index(selected);
-        if self.page != page {
-            self.page = page;
+        let scroll = scroll_to_reveal(self.scroll, selected);
+        if self.scroll != scroll {
+            self.scroll = scroll;
             self.request_visible_thumbnails();
         }
         OverlayEffect::Redraw
     }
 
-    fn set_page(&mut self, page: usize) -> OverlayEffect {
-        let page = clamp_page(page, self.entries().len());
-        if self.page == page {
+    /// Scrolls the grid to a given row, clamped to what there is to show.
+    fn set_scroll(&mut self, scroll: usize) -> OverlayEffect {
+        let scroll = clamp_scroll(scroll, self.entries().len());
+        if self.scroll == scroll {
             return OverlayEffect::None;
         }
-        self.page = page;
-        let first = page.saturating_mul(PAGE_SIZE);
+        self.scroll = scroll;
+        let first = scroll.saturating_mul(COLUMNS);
         if first < self.entries().len() {
             self.selected = first;
         }
@@ -275,11 +457,13 @@ impl WallpaperFeature {
 
     fn request_visible_thumbnails(&mut self) {
         let layout = self.layout();
-        let Some((width, height)) = thumbnail_dimensions(layout.card(0)) else {
+        // The picture's own bounds, not the card's. A card is taller than its thumbnail by the
+        // label under it, and decoding to that height would stretch every preview.
+        let Some((width, height)) = thumbnail_dimensions(layout.thumbnail(0)) else {
             return;
         };
         let paths: Vec<_> = layout
-            .visible_indices(self.entries().len(), self.page)
+            .visible_indices(self.entries().len(), self.scroll)
             .filter_map(|index| {
                 let entry = &self.entries()[index];
                 entry.format.supports_preview().then(|| entry.path.clone())
@@ -295,7 +479,7 @@ impl WallpaperFeature {
     fn update_hover(&mut self, x: i32, y: i32) -> OverlayEffect {
         let hovered = self
             .layout()
-            .card_hit(x as f32, y as f32, self.entries().len(), self.page);
+            .card_hit(x as f32, y as f32, self.entries().len(), self.scroll);
         if self.hovered == hovered {
             OverlayEffect::None
         } else {
@@ -345,16 +529,16 @@ impl OverlayFeature for WallpaperFeature {
                 }
                 // Chips first: they sit above the cards, so the order only starts to matter if
                 // the header ever grows down into the grid.
-                let filters = self.filters();
-                if let Some(chip) = layout.chip_hit(x as f32, y as f32, filters.len()) {
-                    return self.set_filter(filters[chip]);
+                let chips = self.chips();
+                if let Some(chip) = layout.chip_hit(x as f32, y as f32, chips.len()) {
+                    return self.toggle_format(chips[chip]);
                 }
                 layout
-                    .card_hit(x as f32, y as f32, self.entries().len(), self.page)
+                    .card_hit(x as f32, y as f32, self.entries().len(), self.scroll)
                     .map_or(OverlayEffect::None, |index| self.select(index))
             }
             SessionInputEvent::PointerScrolled { rows } if rows != 0 => {
-                self.set_page(self.page.saturating_add_signed(rows.signum() as isize))
+                self.set_scroll(self.scroll.saturating_add_signed(rows.signum() as isize))
             }
             SessionInputEvent::Key { input, .. } => match input {
                 KeyInput::Action(KeyAction::Dismiss) => OverlayEffect::Dismiss,
@@ -365,13 +549,28 @@ impl OverlayFeature for WallpaperFeature {
                 }
                 KeyInput::Action(KeyAction::Up) => self.move_selection(Direction::Up),
                 KeyInput::Action(KeyAction::Down) => self.move_selection(Direction::Down),
+                // The arrows above already belong to the grid, so the caret cannot be moved and
+                // there is nothing to select. Typing appends and backspace removes; that is the
+                // whole editor, and it is the whole editor a gallery filter needs.
+                KeyInput::Action(KeyAction::Backspace { by_word }) => {
+                    self.edit_query(EditAction::Backspace { by_word })
+                }
+                KeyInput::Text(text) | KeyInput::ComposedText(text) => self.type_into_query(&text),
                 _ => OverlayEffect::None,
             },
             _ => OverlayEffect::None,
         }
     }
 
-    fn scene(&self, width: i32, height: i32, _: bool) -> OverlayScene {
+    fn text_line_metrics_feedback(&mut self, feedback: TextLineMetricsFeedback) {
+        self.search_line_metrics = Some(feedback.metrics);
+    }
+
+    fn text_cursor_map_feedback(&mut self, feedback: TextCursorMapFeedback) {
+        self.search_cursor_map = Some(feedback.into_cursor_map());
+    }
+
+    fn scene(&self, width: i32, height: i32, caret_visible: bool) -> OverlayScene {
         let layout = GalleryLayout::centered(width, height);
         let colors = Colors::resolve(&self.theme.palette);
         let mut scene = OverlayScene {
@@ -390,7 +589,14 @@ impl OverlayFeature for WallpaperFeature {
         match &self.entries {
             None => {
                 for slot in 0..PAGE_SIZE {
-                    append_card(&mut scene, layout.thumbnail(slot), false, false, colors);
+                    append_card(
+                        &mut scene,
+                        layout.thumbnail(slot),
+                        false,
+                        false,
+                        false,
+                        colors,
+                    );
                 }
                 scene
                     .text
@@ -403,12 +609,16 @@ impl OverlayFeature for WallpaperFeature {
                 colors,
             )),
             Some(Ok(entries)) => {
-                for (slot, index) in layout.visible_indices(entries.len(), self.page).enumerate() {
+                for (slot, index) in layout
+                    .visible_indices(entries.len(), self.scroll)
+                    .enumerate()
+                {
                     let bounds = layout.thumbnail(slot);
                     let selected = index == self.selected;
                     let hovered = self.hovered == Some(index);
-                    append_card(&mut scene, bounds, selected, hovered, colors);
                     let entry = &entries[index];
+                    let applied = self.applied.as_deref() == Some(entry.path.as_path());
+                    append_card(&mut scene, bounds, selected, hovered, applied, colors);
                     if entry.format.supports_preview()
                         && let Some(pixels) = self.thumbnails.get(&entry.path)
                     {
@@ -431,17 +641,18 @@ impl OverlayFeature for WallpaperFeature {
                             maximum_width: label.width,
                             maximum_lines: 1,
                             alignment: TextAlignment::Center,
-                            overflow: TextOverflow::EndEllipsis,
+                            overflow: TextOverflow::MiddleEllipsis,
                         }),
                     });
                 }
             }
         }
+        self.append_search_field(&mut scene, &layout, caret_visible, colors);
         // The chips last, so they draw over anything a full page of cards reached into.
-        let filters = self.filters();
-        for (index, filter) in filters.iter().copied().enumerate() {
-            let bounds = layout.chip(index, filters.len());
-            let active = filter == self.filter;
+        let chips = self.chips();
+        for (index, format) in chips.iter().copied().enumerate() {
+            let bounds = layout.chip(index, chips.len());
+            let active = self.formats.contains(&format);
             scene.shapes.push(RoundedRect {
                 bounds,
                 radii: CornerRadii::all(CHIP_RADIUS),
@@ -451,7 +662,7 @@ impl OverlayFeature for WallpaperFeature {
                 clip: None,
             });
             scene.text.push(OverlayText {
-                content: filter.map_or("All", ImageFormat::label).to_owned(),
+                content: format.label().to_owned(),
                 baseline: (bounds.x, bounds.y + CHIP_SIZE * 0.5 + 4.0),
                 style: TextStyle::new(
                     FontStack::UI,
@@ -511,10 +722,11 @@ fn append_card(
     bounds: Rect,
     selected: bool,
     hovered: bool,
+    applied: bool,
     colors: Colors,
 ) {
     scene.shapes.push(card_shape(bounds, colors));
-    if let Some(outline) = card_outline(bounds, selected, hovered, colors) {
+    if let Some(outline) = card_outline(bounds, selected, hovered, applied, colors) {
         scene.overlays.push(outline);
     }
 }
@@ -534,15 +746,18 @@ fn card_outline(
     bounds: Rect,
     selected: bool,
     hovered: bool,
+    applied: bool,
     colors: Colors,
 ) -> Option<RoundedRect> {
-    // Hover outranks selection, as it does everywhere else in the shell: the pointer is the more
-    // recent statement of intent, and a picked card that ignored a pointer over it would read as
-    // no longer being a target.
+    // Three states, ranked by how recent the statement is. The pointer is now, the selection is
+    // this session, and the applied wallpaper is whatever was decided last time — so hovering a
+    // card always says something, even when that card is both picked and already in use.
     let color = if hovered {
         colors.hover
     } else if selected {
         colors.accent
+    } else if applied {
+        colors.applied
     } else {
         return None;
     };
@@ -577,6 +792,15 @@ fn message(content: &str, panel: Rect, colors: Colors) -> OverlayText {
         (panel.x + PANEL_PADDING, panel.y + panel.height - 18.0),
         TextStyle::new(FontStack::UI, 14.0, colors.text),
     )
+}
+
+/// Whether one wallpaper answers what has been typed.
+///
+/// Matched against the file's own name rather than its whole path: every wallpaper here shares
+/// the same directory, so including it would mean every entry matches the moment someone types a
+/// letter that happens to appear in it. `needle` is expected already lower-cased.
+fn matches_query(path: &std::path::Path, needle: &str) -> bool {
+    file_name(path).to_lowercase().contains(needle)
 }
 
 /// What a card calls the wallpaper it shows: the file's own name, directory stripped.
@@ -615,16 +839,39 @@ fn move_grid_selection(selected: usize, count: usize, direction: Direction) -> O
     (target != selected).then_some(target)
 }
 
-fn page_for_index(index: usize) -> usize {
-    index / PAGE_SIZE
+/// Which row of the grid one entry falls on.
+fn row_for_index(index: usize) -> usize {
+    index / COLUMNS
 }
 
-fn page_count(count: usize) -> usize {
-    count.div_ceil(PAGE_SIZE)
+/// How many rows the gallery has in total.
+fn row_count(count: usize) -> usize {
+    count.div_ceil(COLUMNS)
 }
 
-fn clamp_page(page: usize, count: usize) -> usize {
-    page.min(page_count(count).saturating_sub(1))
+/// The furthest the grid can be scrolled before it would show empty rows past the last entry.
+fn max_scroll(count: usize) -> usize {
+    row_count(count).saturating_sub(ROWS)
+}
+
+fn clamp_scroll(scroll: usize, count: usize) -> usize {
+    scroll.min(max_scroll(count))
+}
+
+/// The smallest scroll that brings `index` into view, given where the grid already is.
+///
+/// It moves only as far as it must, and only in the direction it must: an entry already on screen
+/// leaves the grid alone. Scrolling to put every newly-selected entry on the top row would make
+/// arrowing along a row jump the whole grid under the pointer.
+fn scroll_to_reveal(scroll: usize, index: usize) -> usize {
+    let row = row_for_index(index);
+    if row < scroll {
+        row
+    } else if row >= scroll + ROWS {
+        row + 1 - ROWS
+    } else {
+        scroll
+    }
 }
 
 struct GalleryLayout {
@@ -661,10 +908,6 @@ impl GalleryLayout {
     }
 
     /// What is left of the header once the chips have taken their side.
-    #[cfg_attr(
-        not(test),
-        expect(dead_code, reason = "the search field it sizes is not built yet")
-    )]
     fn search_field(&self, chip_count: usize) -> Rect {
         let header = self.header();
         let chips = if chip_count == 0 {
@@ -731,15 +974,17 @@ impl GalleryLayout {
         self.cards[slot]
     }
 
-    fn visible_indices(&self, count: usize, page: usize) -> impl Iterator<Item = usize> {
-        let start = page.saturating_mul(PAGE_SIZE);
+    fn visible_indices(&self, count: usize, scroll: usize) -> impl Iterator<Item = usize> {
+        let start = scroll.saturating_mul(COLUMNS);
         start..start.saturating_add(PAGE_SIZE).min(count)
     }
 
-    fn card_hit(&self, x: f32, y: f32, count: usize, page: usize) -> Option<usize> {
-        self.visible_indices(count, page)
+    fn card_hit(&self, x: f32, y: f32, count: usize, scroll: usize) -> Option<usize> {
+        self.visible_indices(count, scroll)
             .enumerate()
-            .find_map(|(slot, index)| self.cards[slot].contains(x, y).then_some(index))
+            // The whole card, picture and name together: pressing a wallpaper's name picks the
+            // wallpaper, which is what anyone reading the name is about to do.
+            .find_map(|(slot, index)| self.card(slot).contains(x, y).then_some(index))
     }
 }
 
@@ -808,16 +1053,32 @@ mod tests {
     }
 
     #[test]
-    fn page_count_is_derived_from_discovered_entries() {
-        assert_eq!(page_count(0), 0);
-        assert_eq!(page_count(1), 1);
-        assert_eq!(page_count(PAGE_SIZE), 1);
-        assert_eq!(page_count(PAGE_SIZE + 1), 2);
-        assert_eq!(page_count(108), 9);
-        assert_eq!(page_for_index(0), 0);
-        assert_eq!(page_for_index(PAGE_SIZE - 1), 0);
-        assert_eq!(page_for_index(PAGE_SIZE), 1);
-        assert_eq!(page_for_index(99), 8);
+    fn the_grid_scrolls_by_rows_and_stops_before_it_shows_empty_ones() {
+        assert_eq!(row_count(0), 0);
+        assert_eq!(row_count(1), 1);
+        assert_eq!(row_count(COLUMNS), 1);
+        assert_eq!(row_count(COLUMNS + 1), 2);
+        assert_eq!(row_for_index(0), 0);
+        assert_eq!(row_for_index(COLUMNS - 1), 0);
+        assert_eq!(row_for_index(COLUMNS), 1);
+
+        // A gallery that fits needs no scroll at all, and one that does not stops with its last
+        // row at the bottom rather than scrolling into blank space beneath it.
+        assert_eq!(max_scroll(PAGE_SIZE), 0);
+        assert_eq!(max_scroll(PAGE_SIZE + 1), 1);
+        assert_eq!(clamp_scroll(99, PAGE_SIZE + 1), 1);
+        assert_eq!(clamp_scroll(0, 0), 0);
+    }
+
+    #[test]
+    fn revealing_an_entry_moves_the_grid_as_little_as_it_can() {
+        // Already on screen: nothing moves. Arrowing along a row must not jump the whole grid.
+        assert_eq!(scroll_to_reveal(0, 0), 0);
+        assert_eq!(scroll_to_reveal(0, PAGE_SIZE - 1), 0);
+        // One row past the bottom scrolls by exactly one row, not to the top of the entry's row.
+        assert_eq!(scroll_to_reveal(0, PAGE_SIZE), 1);
+        // Above the view, the entry's own row becomes the first.
+        assert_eq!(scroll_to_reveal(5, 0), 0);
     }
 
     #[test]
@@ -832,9 +1093,9 @@ mod tests {
     }
 
     #[test]
-    fn selection_page_is_derived_from_the_selected_index() {
-        assert_eq!(page_for_index(PAGE_SIZE), 1);
-        assert_eq!(page_for_index(108), 9);
+    fn selection_scroll_is_derived_from_the_selected_index() {
+        assert_eq!(scroll_to_reveal(0, PAGE_SIZE), 1);
+        assert_eq!(scroll_to_reveal(0, 108), row_for_index(108) + 1 - ROWS);
     }
 
     #[test]
@@ -892,23 +1153,25 @@ mod tests {
     }
 
     #[test]
-    fn page_demand_contains_only_the_visible_cards() {
+    fn a_scrolled_grid_shows_the_window_starting_at_its_first_row() {
         let layout = GalleryLayout::centered(1920, 1080);
+        // Scrolled by one row, so the window starts one row in and is still a full grid.
         assert_eq!(
             layout.visible_indices(PAGE_SIZE * 3, 1).collect::<Vec<_>>(),
-            (PAGE_SIZE..PAGE_SIZE * 2).collect::<Vec<_>>()
+            (COLUMNS..COLUMNS + PAGE_SIZE).collect::<Vec<_>>()
         );
     }
 
     #[test]
-    fn last_page_contains_only_remaining_entries() {
+    fn the_last_rows_hold_only_what_is_left() {
         let layout = GalleryLayout::centered(1920, 1080);
-        // Two entries into a fourth page: the page holds what is left, not a full page with
-        // empty slots dressed up as wallpapers.
+        // Scrolled as far as it goes, the window runs out at the final entry rather than padding
+        // itself out with empty slots dressed up as wallpapers.
         let count = PAGE_SIZE * 3 + 2;
+        let scroll = max_scroll(count);
         assert_eq!(
-            layout.visible_indices(count, 3).collect::<Vec<_>>(),
-            (PAGE_SIZE * 3..count).collect::<Vec<_>>()
+            layout.visible_indices(count, scroll).collect::<Vec<_>>(),
+            (scroll * COLUMNS..count).collect::<Vec<_>>()
         );
     }
 
@@ -916,9 +1179,9 @@ mod tests {
     fn high_index_navigation_and_page_requests_clamp_to_discovered_entries() {
         assert_eq!(move_grid_selection(104, 109, Direction::Right), Some(105));
         assert_eq!(move_grid_selection(106, 109, Direction::Down), Some(108));
-        assert_eq!(page_for_index(108), 9);
-        assert_eq!(clamp_page(99, 109), 9);
-        assert_eq!(clamp_page(0, 0), 0);
+        assert_eq!(row_for_index(108), 27);
+        assert_eq!(clamp_scroll(99, 109), max_scroll(109));
+        assert_eq!(clamp_scroll(0, 0), 0);
     }
 
     #[test]
@@ -928,28 +1191,30 @@ mod tests {
     }
 
     #[test]
-    fn hover_outranks_selection_on_a_card_outline() {
-        let both = card_outline(Rect::new(1.0, 2.0, 3.0, 4.0), true, true, COLORS)
-            .expect("a picked, hovered card has an outline");
-        let picked = card_outline(Rect::new(1.0, 2.0, 3.0, 4.0), true, false, COLORS)
-            .expect("a picked card has an outline");
+    fn a_card_ranks_its_three_states_by_how_recent_each_one_is() {
+        let bounds = Rect::new(1.0, 2.0, 3.0, 4.0);
+        let colour = |selected, hovered, applied| {
+            card_outline(bounds, selected, hovered, applied, COLORS)
+                .expect("a card in any of the three states has an outline")
+                .border
+                .expect("outline has a border")
+                .color
+        };
 
-        // The pointer is the more recent statement of intent, so hovering the card that is
-        // already picked still changes something.
-        assert_eq!(
-            both.border.expect("outline has a border").color,
-            COLORS.hover
-        );
-        assert_eq!(
-            picked.border.expect("outline has a border").color,
-            COLORS.accent
-        );
+        // The pointer is now, the selection is this session, and the applied wallpaper was
+        // decided last time — so each one still says something over the ones beneath it.
+        assert_eq!(colour(true, true, true), COLORS.hover);
+        assert_eq!(colour(true, false, true), COLORS.accent);
+        assert_eq!(colour(false, false, true), COLORS.applied);
+        // Three facts need three hues; brightness alone could not tell them apart.
         assert_ne!(COLORS.hover, COLORS.accent);
+        assert_ne!(COLORS.accent, COLORS.applied);
+        assert_ne!(COLORS.hover, COLORS.applied);
     }
 
     #[test]
     fn inactive_card_has_no_outline() {
-        assert!(card_outline(Rect::new(1.0, 2.0, 3.0, 4.0), false, false, COLORS).is_none());
+        assert!(card_outline(Rect::new(1.0, 2.0, 3.0, 4.0), false, false, false, COLORS).is_none());
     }
 
     #[test]
@@ -960,7 +1225,7 @@ mod tests {
             ..OverlayScene::default()
         };
 
-        append_card(&mut scene, bounds, false, true, COLORS);
+        append_card(&mut scene, bounds, false, true, false, COLORS);
 
         assert_eq!(scene.images.len(), 1);
         assert_eq!(scene.shapes[0].border, None);
@@ -1000,7 +1265,7 @@ mod tests {
         let mut feature = mixed();
         assert_eq!(feature.entries().len(), 3);
 
-        feature.set_filter(Some(ImageFormat::Png));
+        feature.toggle_format(ImageFormat::Png);
 
         assert_eq!(feature.entries().len(), 2);
         assert!(
@@ -1018,7 +1283,7 @@ mod tests {
         feature.selected = 2;
         let chosen = feature.entries()[2].path.clone();
 
-        feature.set_filter(Some(ImageFormat::Png));
+        feature.toggle_format(ImageFormat::Png);
 
         // Narrowing a gallery must not quietly move what you were about to pick.
         assert_eq!(feature.entries()[feature.selected].path, chosen);
@@ -1029,7 +1294,7 @@ mod tests {
         let mut feature = mixed();
         feature.selected = 2;
 
-        feature.set_filter(Some(ImageFormat::Jpeg));
+        feature.toggle_format(ImageFormat::Jpeg);
 
         // The chosen entry is not in this view, so it falls to the first rather than pointing
         // past the end of a shorter list.
@@ -1046,24 +1311,122 @@ mod tests {
         }]));
 
         // Chips that could only ever say what the gallery already shows are not controls.
-        assert_eq!(feature.filters(), vec![None]);
+        assert!(feature.chips().is_empty());
     }
 
     #[test]
     fn a_mixed_gallery_offers_every_format_it_holds_and_nothing_else() {
         let feature = mixed();
 
-        assert_eq!(
-            feature.filters(),
-            vec![None, Some(ImageFormat::Jpeg), Some(ImageFormat::Png)]
-        );
+        assert_eq!(feature.chips(), vec![ImageFormat::Jpeg, ImageFormat::Png]);
     }
 
     #[test]
-    fn selecting_the_view_already_shown_costs_nothing() {
+    fn chips_are_independent_toggles_and_emptying_them_shows_everything_again() {
         let mut feature = mixed();
 
-        assert_eq!(feature.set_filter(None), OverlayEffect::None);
+        feature.toggle_format(ImageFormat::Png);
+        assert_eq!(feature.entries().len(), 2);
+        // A second format joins the first rather than replacing it — "the PNGs and the JPEGs" is
+        // a question a row of single-choice buttons cannot ask.
+        feature.toggle_format(ImageFormat::Jpeg);
+        assert_eq!(feature.entries().len(), 3);
+
+        feature.toggle_format(ImageFormat::Png);
+        feature.toggle_format(ImageFormat::Jpeg);
+        // Nothing pressed is a filter nobody has used, not one that excludes everything.
+        assert_eq!(feature.entries().len(), 3);
+        assert!(feature.formats.is_empty());
+    }
+
+    /// A gallery holding the given names, all of one format, ready to be searched.
+    fn gallery_of(names: &[&str]) -> WallpaperFeature {
+        let mut feature = WallpaperFeature::new().expect("gallery worker starts");
+        feature.adopt_entries(Ok(names
+            .iter()
+            .map(|name| Entry {
+                path: std::path::PathBuf::from(format!("/home/someone/Wallpapers/{name}")),
+                format: ImageFormat::Png,
+            })
+            .collect()));
+        feature
+    }
+
+    fn visible_names(feature: &WallpaperFeature) -> Vec<String> {
+        feature
+            .entries()
+            .iter()
+            .map(|e| file_name(&e.path))
+            .collect()
+    }
+
+    #[test]
+    fn typing_narrows_the_gallery_to_matching_names() {
+        let mut feature = gallery_of(&["forest.png", "Forest-night.png", "city.png"]);
+
+        assert_eq!(feature.type_into_query("for"), OverlayEffect::Redraw);
+        // Case folded on both sides, so a capitalised file is not invisible to a lowercase query.
+        assert_eq!(
+            visible_names(&feature),
+            vec!["forest.png", "Forest-night.png"]
+        );
+
+        feature.edit_query(EditAction::Backspace { by_word: false });
+        feature.edit_query(EditAction::Backspace { by_word: false });
+        feature.edit_query(EditAction::Backspace { by_word: false });
+        assert_eq!(feature.entries().len(), 3);
+    }
+
+    #[test]
+    fn the_search_matches_the_name_and_not_the_directory_holding_it() {
+        // Every wallpaper shares a directory, so matching the whole path would make one letter of
+        // it select the entire gallery — a filter that can only ever match everything.
+        let mut feature = gallery_of(&["a.png", "b.png"]);
+
+        feature.type_into_query("Wallpapers");
+        assert!(feature.entries().is_empty());
+    }
+
+    #[test]
+    fn a_search_and_a_format_chip_narrow_together_rather_than_replacing_each_other() {
+        let mut feature = WallpaperFeature::new().expect("gallery worker starts");
+        feature.adopt_entries(Ok(vec![
+            Entry {
+                path: std::path::PathBuf::from("/w/sunset.png"),
+                format: ImageFormat::Png,
+            },
+            Entry {
+                path: std::path::PathBuf::from("/w/sunset.jpg"),
+                format: ImageFormat::Jpeg,
+            },
+            Entry {
+                path: std::path::PathBuf::from("/w/city.png"),
+                format: ImageFormat::Png,
+            },
+        ]));
+
+        feature.type_into_query("sunset");
+        assert_eq!(feature.entries().len(), 2);
+        feature.toggle_format(ImageFormat::Png);
+        // Both questions still hold: one name, one format.
+        assert_eq!(visible_names(&feature), vec!["sunset.png"]);
+    }
+
+    #[test]
+    fn a_search_returns_to_the_first_page() {
+        let mut names: Vec<String> = (0..PAGE_SIZE * 3)
+            .map(|i| format!("{i:03}-photo.png"))
+            .collect();
+        names.push("needle.png".to_owned());
+        let borrowed: Vec<&str> = names.iter().map(String::as_str).collect();
+        let mut feature = gallery_of(&borrowed);
+
+        feature.set_scroll(2);
+        feature.type_into_query("needle");
+        // The match cannot be on page two of a one-entry result, and a gallery left there would
+        // show an empty grid while insisting it had found something.
+        assert_eq!(feature.scroll, 0);
+        assert_eq!(visible_names(&feature), vec!["needle.png"]);
     }
 
     #[test]

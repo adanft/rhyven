@@ -20,6 +20,7 @@ const PANGO_SCALE: i32 = 1024;
 const PANGO_ALIGN_LEFT: c_int = 0;
 const PANGO_ALIGN_CENTER: c_int = 1;
 const PANGO_ELLIPSIZE_NONE: c_int = 0;
+const PANGO_ELLIPSIZE_MIDDLE: c_int = 2;
 const PANGO_ELLIPSIZE_END: c_int = 3;
 const CAIRO_STATUS_SUCCESS: c_int = 0;
 const CAIRO_FORMAT_A8: c_int = 2;
@@ -657,6 +658,7 @@ const fn pango_ellipsize(overflow: TextOverflow) -> c_int {
     match overflow {
         TextOverflow::Clip => PANGO_ELLIPSIZE_NONE,
         TextOverflow::EndEllipsis => PANGO_ELLIPSIZE_END,
+        TextOverflow::MiddleEllipsis => PANGO_ELLIPSIZE_MIDDLE,
     }
 }
 

@@ -117,6 +117,12 @@ pub enum TextAlignment {
 pub enum TextOverflow {
     Clip,
     EndEllipsis,
+    /// Drops the middle instead of the tail, keeping both ends.
+    ///
+    /// For strings whose end carries as much as their start — a filename's extension, a path's
+    /// last component. Cutting the tail off `1359465.png` leaves a number that says nothing
+    /// about what kind of file it is, which is exactly what a format filter asks about.
+    MiddleEllipsis,
 }
 
 /// Display constraints applied during shaping.
