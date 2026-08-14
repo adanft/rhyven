@@ -1,6 +1,6 @@
 //! Pure geometry and drawing for the control centre.
 
-use super::model::{Control, ControlKind, Section};
+use super::model::{self, Control, ControlKind, Section};
 use crate::runtime::overlay::{OverlayImage, OverlayScene, OverlayText};
 use crate::shared::ui::{
     Color, CornerRadii, FontStack, Rect, RoundedRect, TextAlignment, TextConstraint, TextOverflow,
@@ -128,19 +128,16 @@ impl Layout {
     /// fixed row height would either clip the list or leave a gap under everything else.
     pub(crate) fn centered(width: i32, height: i32, controls: &[Control]) -> Self {
         let rows = controls.len();
-        let count = rows.max(1) as f32;
-        let measured: f32 = if controls.is_empty() {
-            ROW_HEIGHT * count
-        } else {
-            let probe = Self {
-                panel: Rect::new(0.0, 0.0, PANEL_WIDTH, 0.0),
-                rows,
-            };
-            (0..rows)
-                .map(|index| probe.row_height(controls, index))
-                .sum()
+        let probe = Self {
+            panel: Rect::new(0.0, 0.0, PANEL_WIDTH, 0.0),
+            rows,
         };
-        let panel_height = HEADER_HEIGHT + measured + ROW_GAP * (count - 1.0) + PANEL_PADDING * 2.0;
+        let measured = if controls.is_empty() {
+            ROW_HEIGHT
+        } else {
+            probe.body_height(controls)
+        };
+        let panel_height = HEADER_HEIGHT + ROW_GAP + measured + PANEL_PADDING * 2.0;
         Self {
             panel: Rect::new(
                 ((width as f32 - PANEL_WIDTH) * 0.5).max(0.0),
@@ -227,17 +224,57 @@ impl Layout {
     }
 
     /// A row's bounds, accounting for every row above it that may be taller than the default.
+    /// Where one control sits, given that compact ones share their line with a neighbour.
+    ///
+    /// Walks the same pairing the model produces rather than a second guess at it: a hit test
+    /// that paired differently from the drawing would resolve a press to the row beside the one
+    /// under the pointer, and only on the lines where the two disagreed.
     pub(crate) fn row_for(self, controls: &[Control], index: usize) -> Rect {
-        let mut y = self.panel.y + PANEL_PADDING + HEADER_HEIGHT;
-        for above in 0..index {
-            y += self.row_height(controls, above) + ROW_GAP;
+        let content_width = self.panel.width - PANEL_PADDING * 2.0;
+        let mut y = self.panel.y + PANEL_PADDING + HEADER_HEIGHT + ROW_GAP;
+        let mut line_height = 0.0_f32;
+        for (at, column, of) in model::lines(controls) {
+            let width = if of > 1 {
+                (content_width - ROW_GAP) * 0.5
+            } else {
+                content_width
+            };
+            if column == 0 && line_height > 0.0 {
+                y += line_height + ROW_GAP;
+                line_height = 0.0;
+            }
+            let height = self.row_height(controls, at);
+            line_height = line_height.max(height);
+            if at == index {
+                return Rect::new(
+                    self.panel.x + PANEL_PADDING + column as f32 * (width + ROW_GAP),
+                    y,
+                    width,
+                    height,
+                );
+            }
         }
-        Rect::new(
-            self.panel.x + PANEL_PADDING,
-            y,
-            self.panel.width - PANEL_PADDING * 2.0,
-            self.row_height(controls, index),
-        )
+        Rect::new(self.panel.x + PANEL_PADDING, y, content_width, ROW_HEIGHT)
+    }
+
+    /// The height every line costs, which is what the panel is sized from.
+    fn body_height(self, controls: &[Control]) -> f32 {
+        let mut total = 0.0_f32;
+        let mut line_height = 0.0_f32;
+        let mut lines_seen = 0.0_f32;
+        for (at, column, _) in model::lines(controls) {
+            if column == 0 && line_height > 0.0 {
+                total += line_height;
+                lines_seen += 1.0;
+                line_height = 0.0;
+            }
+            line_height = line_height.max(self.row_height(controls, at));
+        }
+        if line_height > 0.0 {
+            total += line_height;
+            lines_seen += 1.0;
+        }
+        total + ROW_GAP * (lines_seen - 1.0).max(0.0)
     }
 
     /// The glyph box at a row's left edge.
@@ -945,18 +982,47 @@ mod tests {
     }
 
     #[test]
-    fn rows_stack_inside_the_panel_without_overlapping() {
+    fn no_two_controls_ever_overlap_and_all_of_them_fit() {
         let controls = every_control();
         let layout = Layout::centered(1920, 1080, &controls);
+        let placed: Vec<_> = (0..controls.len())
+            .map(|index| layout.row_for(&controls, index))
+            .collect();
+
+        for row in &placed {
+            assert!(row.x >= layout.panel.x);
+            assert!(row.x + row.width <= layout.panel.x + layout.panel.width);
+            assert!(row.y >= layout.panel.y);
+            assert!(row.y + row.height <= layout.panel.y + layout.panel.height);
+        }
+        // Side by side is allowed now and stacked is allowed; occupying the same pixels is not.
+        // Asserting on rectangles rather than on `y` alone is the difference between "nothing is
+        // drawn over anything" and "everything is in one column", and only the first is true.
+        for (a, first) in placed.iter().enumerate() {
+            for second in &placed[a + 1..] {
+                let apart = first.x + first.width <= second.x
+                    || second.x + second.width <= first.x
+                    || first.y + first.height <= second.y
+                    || second.y + second.height <= first.y;
+                assert!(apart, "{first:?} overlaps {second:?}");
+            }
+        }
+    }
+
+    #[test]
+    fn compact_controls_pair_two_to_a_line_and_the_rest_take_the_width() {
+        let controls = every_control();
+        let layout = Layout::centered(1920, 1080, &controls);
+        let full = layout.panel.width - PANEL_PADDING * 2.0;
 
         for index in 0..controls.len() {
             let row = layout.row_for(&controls, index);
-            assert!(row.x >= layout.panel.x);
-            assert!(row.x + row.width <= layout.panel.x + layout.panel.width);
-            assert!(row.y + row.height <= layout.panel.y + layout.panel.height);
-            if index > 0 {
-                let previous = layout.row_for(&controls, index - 1);
-                assert!(previous.y + previous.height <= row.y);
+            if controls[index].is_compact() {
+                // Half the width whether or not it found a partner: the last of an odd run sits
+                // alone on the left rather than stretching into the column its neighbours use.
+                assert_eq!(row.width, (full - ROW_GAP) * 0.5);
+            } else {
+                assert_eq!(row.width, full);
             }
         }
     }

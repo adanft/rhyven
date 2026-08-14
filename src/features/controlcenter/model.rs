@@ -186,6 +186,57 @@ pub(crate) struct Control {
     pub kind: ControlKind,
 }
 
+impl Control {
+    /// Whether this control shares its line with a neighbour.
+    ///
+    /// The quick controls at the top of the panel are half its width and flow two to a line: a
+    /// level and a switch are each one short fact, and giving each a full row would make a panel
+    /// that is mostly empty on the right and twice as tall as it needs to be. Everything else —
+    /// a device list, a prompt, an adapter's details — is a paragraph rather than a fact, and
+    /// takes the width.
+    pub fn is_compact(&self) -> bool {
+        matches!(
+            self.id,
+            ControlId::OutputVolume
+                | ControlId::InputVolume
+                | ControlId::Brightness
+                | ControlId::Wireless
+                | ControlId::Bluetooth
+        )
+    }
+}
+
+/// Walks the controls, pairing the compact ones two to a line.
+///
+/// Yields `(index, column, of)` — where a control sits and how many share its line — so the
+/// layout, the hit test and the scene all derive a position from one pass instead of three that
+/// could disagree about which line something is on.
+pub(crate) fn lines(controls: &[Control]) -> Vec<(usize, usize, usize)> {
+    let mut placed = Vec::with_capacity(controls.len());
+    let mut index = 0;
+    while index < controls.len() {
+        if !controls[index].is_compact() {
+            placed.push((index, 0, 1));
+            index += 1;
+            continue;
+        }
+        // A compact control keeps half the width whether or not it found a partner. The last one
+        // of an odd run sits alone on the left rather than stretching, so the column it is in
+        // stays the column its neighbours were in.
+        let paired = controls
+            .get(index + 1)
+            .is_some_and(|next| next.is_compact() && next.section == controls[index].section);
+        placed.push((index, 0, 2));
+        if paired {
+            placed.push((index + 1, 1, 2));
+            index += 2;
+        } else {
+            index += 1;
+        }
+    }
+    placed
+}
+
 /// What a press resolved to. The runtime turns these into daemon calls.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) enum ControlIntent {
