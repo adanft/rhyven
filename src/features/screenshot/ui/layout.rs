@@ -1,40 +1,71 @@
-use crate::features::screenshot::model::Target;
-use crate::shared::ui::{
-    Rect,
-    input::{InputInsets, InputLayout},
-};
+//! Pure geometry for the screenshot tool.
+//!
+//! The panel is exactly what its contents cost and nothing more: a row of capture targets, a row
+//! for the delay, a row for the cursor. It carries no preview — a picture of the screen shown on
+//! the screen it is about is a thing to look at rather than a thing to decide with, and deciding
+//! is all this panel does.
 
-const MODAL_MARGIN: f32 = 16.0;
-const MODAL_WIDTH: f32 = 486.0;
-const PANEL_BORDER: f32 = 2.0;
-const INSET: f32 = 24.0;
-const CONTENT_INSET: f32 = INSET + PANEL_BORDER;
-const CSS_BREAKPOINT: f32 = 523.0;
-const SECTION_GAP: f32 = 24.0;
+use crate::features::screenshot::model::{DELAY_OPTIONS, Target};
+use crate::shared::ui::Rect;
+use crate::theme::Theme;
+
+/// One capture target. The same tile the launcher draws an application on, deliberately: both
+/// are "one of a short row of things you press once", and two sizes for that would be two.
 const TARGET_CARD_SIZE: f32 = 104.0;
 const TARGET_GAP: f32 = 6.0;
-const TARGET_ICON_SIZE: f32 = 52.0;
+/// The room the glyph is given inside a tile, and the glyph drawn in it. The slot is the taller
+/// of the two so the label under it starts at one fixed height whatever the glyph turns out to be.
+const TARGET_ICON_SLOT: f32 = 56.0;
+const TARGET_ICON_SIZE: f32 = 36.0;
 const TARGET_LABEL_SIZE: f32 = 16.0;
-const TARGET_ICON_LABEL_GAP: f32 = 4.0;
-const CONTROL_HEIGHT: f32 = 44.0;
-const OPTION_GROUP_WIDTH: f32 = 205.0;
-const OPTION_GAP: f32 = 24.0;
-const RESPONSIVE_OPTION_WIDTH: f32 = 212.0;
-const RESPONSIVE_OPTION_GAP: f32 = 8.0;
-const SWITCH_WIDTH: f32 = 36.0;
-const SWITCH_HEIGHT: f32 = 20.0;
-const CURSOR_LABEL_WIDTH: f32 = 48.0;
-const DELAY_LABEL_WIDTH: f32 = 40.0;
-const LABEL_HEIGHT: f32 = 16.0;
-const DELAY_ICON_SIZE: f32 = 20.0;
-const DELAY_ACTION_WIDTH: f32 = 52.0;
-const DELAY_VALUE_WIDTH: f32 = 24.0;
-const DELAY_FIELD_WIDTH: f32 = 128.0;
-const IMAGE_RATIO: f32 = 16.0 / 9.0;
-const CROP_INSET_RATIO: f32 = 0.18;
-const CROP_HANDLE_DIAMETER: f32 = 12.0;
+const CARD_PADDING: f32 = 8.0;
+const CARD_CONTENT_GAP: f32 = 6.0;
 
-#[derive(Debug, Clone, Copy)]
+/// The mark and the word that head a settings row.
+const ROW_ICON_SIZE: f32 = 24.0;
+const ROW_LABEL_SIZE: f32 = 14.0;
+const ROW_ITEM_GAP: f32 = 6.0;
+
+const DELAY_OPTION_SIZE: f32 = 40.0;
+const DELAY_OPTION_GAP: f32 = 6.0;
+
+const SWITCH_WIDTH: f32 = 40.0;
+const SWITCH_HEIGHT: f32 = 22.0;
+const SWITCH_KNOB: f32 = 16.0;
+/// How far the knob sits in from the track's edge. Derived, so the knob is centred in the track
+/// however the two are sized rather than by a number that has to be kept in step with them.
+const SWITCH_INSET: f32 = (SWITCH_HEIGHT - SWITCH_KNOB) * 0.5;
+
+const PANEL_PADDING: f32 = 18.0;
+const SECTION_GAP: f32 = 18.0;
+
+const CONTENT_WIDTH: f32 = TARGET_CARD_SIZE * 4.0 + TARGET_GAP * 3.0;
+/// Each settings row is as tall as the tallest thing in it.
+const DELAY_ROW_HEIGHT: f32 = DELAY_OPTION_SIZE;
+const CURSOR_ROW_HEIGHT: f32 = SWITCH_HEIGHT;
+
+pub(crate) const PANEL_WIDTH: f32 = CONTENT_WIDTH + PANEL_PADDING * 2.0;
+pub(crate) const PANEL_HEIGHT: f32 = PANEL_PADDING
+    + TARGET_CARD_SIZE
+    + SECTION_GAP
+    + DELAY_ROW_HEIGHT
+    + SECTION_GAP
+    + CURSOR_ROW_HEIGHT
+    + PANEL_PADDING;
+
+pub(crate) const PANEL_RADIUS: f32 = Theme::DEFAULT.metrics.radius.xl;
+pub(crate) const CARD_RADIUS: f32 = Theme::DEFAULT.metrics.radius.lg;
+/// A capsule, because a delay is one of a set of alternatives rather than a surface.
+pub(crate) const DELAY_OPTION_RADIUS: f32 = DELAY_OPTION_SIZE * 0.5;
+pub(crate) const SWITCH_RADIUS: f32 = SWITCH_HEIGHT * 0.5;
+
+pub(crate) const TARGET_ICON_GLYPH_SIZE: f32 = TARGET_ICON_SIZE;
+pub(crate) const TARGET_LABEL_TEXT_SIZE: f32 = TARGET_LABEL_SIZE;
+pub(crate) const ROW_ICON_GLYPH_SIZE: f32 = ROW_ICON_SIZE;
+pub(crate) const ROW_LABEL_TEXT_SIZE: f32 = ROW_LABEL_SIZE;
+pub(crate) const DELAY_LABEL_TEXT_SIZE: f32 = ROW_LABEL_SIZE;
+
+#[derive(Debug, Clone, Copy, PartialEq)]
 pub(crate) struct TargetCard {
     pub(crate) target: Target,
     pub(crate) bounds: Rect,
@@ -42,241 +73,144 @@ pub(crate) struct TargetCard {
     pub(crate) label_bounds: Rect,
 }
 
-/// Fixed visual geometry for the Area target's preview crop frame.
-#[derive(Debug, Clone, Copy)]
-pub(crate) struct CropFrame {
-    pub(crate) bounds: Rect,
-    pub(crate) scrims: [Rect; 4],
-    pub(crate) handles: [Rect; 8],
+/// One settings row: a mark, a word, and whatever it controls off to the right.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub(crate) struct SettingRow {
+    pub(crate) icon: Rect,
+    pub(crate) label: Rect,
 }
 
-#[derive(Debug, Clone, Copy)]
+#[derive(Debug, Clone, Copy, PartialEq)]
 pub(crate) struct Layout {
     pub(crate) modal: Rect,
-    pub(crate) image: Rect,
     pub(crate) targets: [TargetCard; 4],
-    pub(crate) cursor: Rect,
-    pub(crate) cursor_label: Rect,
+    pub(crate) delay_row: SettingRow,
+    pub(crate) delays: [Rect; DELAY_OPTIONS.len()],
+    pub(crate) cursor_row: SettingRow,
     pub(crate) cursor_switch: Rect,
-    pub(crate) delay_label: Rect,
-    pub(crate) delay: Rect,
-    pub(crate) delay_decrement: Rect,
-    pub(crate) delay_decrement_icon: Rect,
-    pub(crate) delay_value: Rect,
-    pub(crate) delay_increment: Rect,
-    pub(crate) delay_increment_icon: Rect,
 }
 
 impl Layout {
-    /// Returns the editable geometry reserved for the numeric delay value.
-    pub(crate) const fn delay_input(self) -> InputLayout {
-        InputLayout::new(self.delay_value, InputInsets::new(0.0, 0.0, 0.0, 0.0))
-    }
-
-    /// Derives a centered, proportional crop frame that remains within the preview image.
-    pub(crate) fn crop_frame(self) -> CropFrame {
-        let handle_diameter = CROP_HANDLE_DIAMETER
-            .min(self.image.width * 0.25)
-            .min(self.image.height * 0.25);
-        let handle_radius = handle_diameter * 0.5;
-        let inset_x = (self.image.width * CROP_INSET_RATIO)
-            .max(handle_radius)
-            .min(self.image.width * 0.5);
-        let inset_y = (self.image.height * CROP_INSET_RATIO)
-            .max(handle_radius)
-            .min(self.image.height * 0.5);
-        let bounds = Rect::new(
-            self.image.x + inset_x,
-            self.image.y + inset_y,
-            self.image.width - inset_x * 2.0,
-            self.image.height - inset_y * 2.0,
-        );
-        let right = bounds.x + bounds.width;
-        let bottom = bounds.y + bounds.height;
-        let center_x = bounds.x + bounds.width * 0.5;
-        let center_y = bounds.y + bounds.height * 0.5;
-        let handle = |center_x, center_y| {
-            Rect::new(
-                center_x - handle_radius,
-                center_y - handle_radius,
-                handle_diameter,
-                handle_diameter,
-            )
-        };
-
-        CropFrame {
-            bounds,
-            scrims: [
-                Rect::new(self.image.x, self.image.y, self.image.width, inset_y),
-                Rect::new(right, bounds.y, inset_x, bounds.height),
-                Rect::new(self.image.x, bottom, self.image.width, inset_y),
-                Rect::new(self.image.x, bounds.y, inset_x, bounds.height),
-            ],
-            handles: [
-                handle(bounds.x, bounds.y),
-                handle(center_x, bounds.y),
-                handle(right, bounds.y),
-                handle(right, center_y),
-                handle(right, bottom),
-                handle(center_x, bottom),
-                handle(bounds.x, bottom),
-                handle(bounds.x, center_y),
-            ],
-        }
-    }
-
     pub(crate) fn centered(width: i32, height: i32) -> Self {
-        let surface_width = width.max(0) as f32;
-        let surface_height = height.max(0) as f32;
-        let modal_width = (surface_width - MODAL_MARGIN * 2.0).clamp(0.0, MODAL_WIDTH);
-        let content_width = (modal_width - CONTENT_INSET * 2.0).max(0.0);
-        let responsive = surface_width < CSS_BREAKPOINT;
-        let option_width = if responsive {
-            content_width.min(RESPONSIVE_OPTION_WIDTH)
-        } else {
-            content_width.min(OPTION_GROUP_WIDTH)
-        };
-        let option_height = if responsive {
-            CONTROL_HEIGHT * 2.0 + RESPONSIVE_OPTION_GAP
-        } else {
-            CONTROL_HEIGHT
-        };
-        let target_columns = if responsive { 2 } else { 4 };
-        let target_width = (TARGET_CARD_SIZE * target_columns as f32
-            + TARGET_GAP * (target_columns - 1) as f32)
-            .min(content_width);
-        let target_height = TARGET_CARD_SIZE * (4 / target_columns) as f32
-            + TARGET_GAP * (4 / target_columns - 1) as f32;
-        let fixed_height = CONTENT_INSET * 2.0 + option_height + target_height + SECTION_GAP * 2.0;
-        let image_height = (content_width / IMAGE_RATIO)
-            .min((surface_height - MODAL_MARGIN * 2.0 - fixed_height).max(0.0));
-        let modal_height = fixed_height + image_height;
-        let modal = Rect::centered(surface_width, surface_height, modal_width, modal_height);
-        let content_x = modal.x + CONTENT_INSET;
-        let image = Rect::new(
-            content_x,
-            modal.y + CONTENT_INSET,
-            content_width,
-            image_height,
+        let modal = Rect::centered(
+            width.max(0) as f32,
+            height.max(0) as f32,
+            PANEL_WIDTH,
+            PANEL_HEIGHT,
         );
-        let options_y = image.y + image.height + SECTION_GAP;
-        let options_x = content_x
-            + (content_width
-                - if responsive {
-                    option_width
-                } else {
-                    content_width
-                })
-                * 0.5;
-        let cursor = Rect::new(options_x, options_y, option_width, CONTROL_HEIGHT);
-        let delay_y = if responsive {
-            options_y + CONTROL_HEIGHT + RESPONSIVE_OPTION_GAP
-        } else {
-            options_y
-        };
-        let delay_x = if responsive {
-            options_x
-        } else {
-            options_x + option_width + OPTION_GAP
-        };
-        let delay_group = Rect::new(delay_x, delay_y, option_width, CONTROL_HEIGHT);
-        let target_y = options_y + option_height + SECTION_GAP;
-        let target_x = content_x + (content_width - target_width) * 0.5;
-        let delay_width = DELAY_FIELD_WIDTH.min((delay_group.width - DELAY_LABEL_WIDTH).max(0.0));
-        let delay = Rect::new(
-            delay_group.x + (delay_group.width - delay_width),
-            delay_group.y,
-            delay_width,
-            CONTROL_HEIGHT,
-        );
-        let delay_action_width =
-            DELAY_ACTION_WIDTH.min((delay.width - DELAY_VALUE_WIDTH).max(0.0) * 0.5);
-        let delay_value_width = (delay.width - delay_action_width * 2.0).max(0.0);
-        let delay_decrement = Rect::new(delay.x, delay.y, delay_action_width, delay.height);
-        let delay_value = Rect::new(
-            delay.x + delay_action_width,
-            delay.y + (delay.height - LABEL_HEIGHT) * 0.5,
-            delay_value_width,
-            LABEL_HEIGHT,
-        );
-        let delay_increment = Rect::new(
-            delay_value.x + delay_value.width,
-            delay.y,
-            delay_action_width,
-            delay.height,
-        );
+        let content_x = modal.x + PANEL_PADDING;
+        let content_right = content_x + CONTENT_WIDTH;
+
+        let targets_y = modal.y + PANEL_PADDING;
         let targets = [Target::All, Target::Monitor, Target::Window, Target::Area].map(|target| {
-            let index = target_index(target);
-            let column = index % target_columns;
-            let row = index / target_columns;
             let bounds = Rect::new(
-                target_x + column as f32 * (TARGET_CARD_SIZE + TARGET_GAP),
-                target_y + row as f32 * (TARGET_CARD_SIZE + TARGET_GAP),
-                TARGET_CARD_SIZE.min(target_width),
+                content_x + target_index(target) as f32 * (TARGET_CARD_SIZE + TARGET_GAP),
+                targets_y,
+                TARGET_CARD_SIZE,
                 TARGET_CARD_SIZE,
             );
-            let icon_size = TARGET_ICON_SIZE.min(bounds.width);
-            let content_height = icon_size + TARGET_ICON_LABEL_GAP + TARGET_LABEL_SIZE;
-            let content_y = bounds.y + (bounds.height - content_height).max(0.0) * 0.5;
             TargetCard {
                 target,
                 bounds,
                 icon_bounds: Rect::new(
-                    bounds.x + (bounds.width - icon_size) * 0.5,
-                    content_y,
-                    icon_size,
-                    icon_size,
+                    bounds.x + CARD_PADDING,
+                    bounds.y + CARD_PADDING,
+                    bounds.width - CARD_PADDING * 2.0,
+                    TARGET_ICON_SLOT,
                 ),
                 label_bounds: Rect::new(
-                    bounds.x,
-                    content_y + icon_size + TARGET_ICON_LABEL_GAP,
-                    bounds.width,
+                    bounds.x + CARD_PADDING,
+                    bounds.y + CARD_PADDING + TARGET_ICON_SLOT + CARD_CONTENT_GAP,
+                    bounds.width - CARD_PADDING * 2.0,
                     TARGET_LABEL_SIZE,
                 ),
             }
         });
-        let switch_width = SWITCH_WIDTH.min(cursor.width);
-        let switch_height = SWITCH_HEIGHT.min(cursor.height).min(switch_width);
+
+        let delay_y = targets_y + TARGET_CARD_SIZE + SECTION_GAP;
+        // Right to left from the content's own edge, so the row of options stays put whatever the
+        // word to its left turns out to measure.
+        let delays_width = DELAY_OPTIONS.len() as f32 * DELAY_OPTION_SIZE
+            + (DELAY_OPTIONS.len() - 1) as f32 * DELAY_OPTION_GAP;
+        let delays_x = content_right - delays_width;
+        let delays = std::array::from_fn(|index| {
+            Rect::new(
+                delays_x + index as f32 * (DELAY_OPTION_SIZE + DELAY_OPTION_GAP),
+                delay_y,
+                DELAY_OPTION_SIZE,
+                DELAY_OPTION_SIZE,
+            )
+        });
+
+        let cursor_y = delay_y + DELAY_ROW_HEIGHT + SECTION_GAP;
+        let cursor_switch = Rect::new(
+            content_right - SWITCH_WIDTH,
+            cursor_y + (CURSOR_ROW_HEIGHT - SWITCH_HEIGHT) * 0.5,
+            SWITCH_WIDTH,
+            SWITCH_HEIGHT,
+        );
+
         Self {
             modal,
-            image,
             targets,
-            cursor,
-            cursor_label: Rect::new(
-                cursor.x,
-                cursor.y + (cursor.height - LABEL_HEIGHT) * 0.5,
-                CURSOR_LABEL_WIDTH.min((cursor.width - switch_width).max(0.0)),
-                LABEL_HEIGHT,
-            ),
-            cursor_switch: Rect::new(
-                cursor.x + cursor.width - switch_width,
-                cursor.y + (cursor.height - switch_height) * 0.5,
-                switch_width,
-                switch_height,
-            ),
-            delay_label: Rect::new(
-                delay_group.x,
-                delay_group.y + (CONTROL_HEIGHT - LABEL_HEIGHT) * 0.5,
-                DELAY_LABEL_WIDTH.min((delay_group.width - delay.width).max(0.0)),
-                LABEL_HEIGHT,
-            ),
-            delay,
-            delay_decrement,
-            delay_decrement_icon: centered_icon(Rect::new(
-                delay.x,
-                delay.y,
-                delay.height,
-                delay.height,
-            )),
-            delay_value,
-            delay_increment,
-            delay_increment_icon: centered_icon(Rect::new(
-                delay.x + delay.width - delay.height,
-                delay.y,
-                delay.height,
-                delay.height,
-            )),
+            delay_row: setting_row(content_x, delay_y, DELAY_ROW_HEIGHT, delays_x),
+            delays,
+            cursor_row: setting_row(content_x, cursor_y, CURSOR_ROW_HEIGHT, cursor_switch.x),
+            cursor_switch,
         }
+    }
+
+    /// Where the switch's knob sits for a given state.
+    ///
+    /// Derived from the track rather than stored, because the knob has no position of its own —
+    /// it is one of exactly two, and which one is the whole content of the control.
+    pub(crate) fn cursor_knob(self, on: bool) -> Rect {
+        let track = self.cursor_switch;
+        let x = if on {
+            track.x + track.width - SWITCH_INSET - SWITCH_KNOB
+        } else {
+            track.x + SWITCH_INSET
+        };
+        Rect::new(
+            x,
+            track.y + (track.height - SWITCH_KNOB) * 0.5,
+            SWITCH_KNOB,
+            SWITCH_KNOB,
+        )
+    }
+
+    /// Which delay option a point lands on, if any.
+    pub(crate) fn delay_at(self, x: f32, y: f32) -> Option<usize> {
+        self.delays.iter().position(|option| option.contains(x, y))
+    }
+
+    /// Which capture target a point lands on, if any.
+    pub(crate) fn target_at(self, x: f32, y: f32) -> Option<Target> {
+        self.targets
+            .iter()
+            .find(|card| card.bounds.contains(x, y))
+            .map(|card| card.target)
+    }
+}
+
+/// The mark and word that head one settings row, with the word given whatever is left before the
+/// control on the right.
+fn setting_row(x: f32, y: f32, height: f32, control_x: f32) -> SettingRow {
+    let icon = Rect::new(
+        x,
+        y + (height - ROW_ICON_SIZE) * 0.5,
+        ROW_ICON_SIZE,
+        ROW_ICON_SIZE,
+    );
+    let label_x = icon.x + icon.width + ROW_ITEM_GAP;
+    SettingRow {
+        icon,
+        label: Rect::new(
+            label_x,
+            y + (height - ROW_LABEL_SIZE) * 0.5,
+            (control_x - ROW_ITEM_GAP - label_x).max(0.0),
+            ROW_LABEL_SIZE,
+        ),
     }
 }
 
@@ -289,118 +223,95 @@ const fn target_index(target: Target) -> usize {
     }
 }
 
-fn centered_icon(bounds: Rect) -> Rect {
-    let size = DELAY_ICON_SIZE.min(bounds.width).min(bounds.height);
-    Rect::new(
-        bounds.x + (bounds.width - size) * 0.5,
-        bounds.y + (bounds.height - size) * 0.5,
-        size,
-        size,
-    )
-}
-
 #[cfg(test)]
 mod tests {
-    use super::{
-        CONTENT_INSET, DELAY_VALUE_WIDTH, Layout, OPTION_GAP, SECTION_GAP, TARGET_CARD_SIZE,
-        TARGET_GAP,
-    };
-    use crate::shared::ui::Rect;
-
-    fn contains_rect(container: Rect, rect: Rect) -> bool {
-        rect.x >= container.x
-            && rect.y >= container.y
-            && rect.x + rect.width <= container.x + container.width
-            && rect.y + rect.height <= container.y + container.height
-    }
+    use super::*;
 
     #[test]
-    fn full_layout_uses_the_css_box_model_and_source_order() {
+    fn the_panel_is_exactly_its_three_rows_plus_its_padding() {
         let layout = Layout::centered(1920, 1080);
-        assert_eq!(layout.modal.width, 486.0);
-        assert_eq!(layout.image.width, 434.0);
-        assert_eq!(layout.modal.x + CONTENT_INSET, layout.image.x);
-        assert_eq!(layout.image.y - layout.modal.y, CONTENT_INSET);
-        assert_eq!(layout.cursor.width, 205.0);
+
+        assert_eq!(layout.modal.width, PANEL_WIDTH);
+        assert_eq!(layout.modal.height, PANEL_HEIGHT);
+        // Four tiles and their gaps are the panel's width; nothing is left over.
+        assert_eq!(CONTENT_WIDTH, layout.modal.width - PANEL_PADDING * 2.0);
+        let last = layout.targets[3].bounds;
         assert_eq!(
-            layout.delay_label.x - (layout.cursor.x + layout.cursor.width),
-            OPTION_GAP
-        );
-        assert_eq!(layout.cursor.width + OPTION_GAP + 205.0, layout.image.width);
-        assert_eq!(layout.delay.width, 128.0);
-        assert_eq!(layout.delay_decrement.width, 52.0);
-        assert_eq!(layout.delay_value.width, DELAY_VALUE_WIDTH);
-        assert_eq!(layout.delay_increment.width, 52.0);
-        assert_eq!(layout.delay_input().bounds, layout.delay_value);
-        assert_eq!(
-            layout.delay.x + layout.delay.width,
-            layout.delay_label.x + 205.0
-        );
-        assert_eq!(layout.delay_decrement_icon.width, 20.0);
-        assert_eq!(layout.delay_decrement_icon.height, 20.0);
-        assert_eq!(layout.delay_decrement_icon.x, layout.delay.x + 12.0);
-        assert_eq!(layout.delay_decrement_icon.y, layout.delay.y + 12.0);
-        assert_eq!(layout.delay_increment_icon.width, 20.0);
-        assert_eq!(layout.delay_increment_icon.height, 20.0);
-        assert_eq!(layout.delay_increment_icon.x, layout.delay.x + 96.0);
-        assert_eq!(layout.delay_increment_icon.y, layout.delay.y + 12.0);
-        assert_eq!(TARGET_GAP, 6.0);
-        assert_eq!(
-            layout.targets[1].bounds.x - (layout.targets[0].bounds.x + TARGET_CARD_SIZE),
-            TARGET_GAP
-        );
-        assert_eq!(layout.cursor.y, layout.delay.y);
-        assert_eq!(
-            layout.image.y + layout.image.height + SECTION_GAP,
-            layout.cursor.y
-        );
-        assert_eq!(
-            layout.cursor.y + layout.cursor.height + SECTION_GAP,
-            layout.targets[0].bounds.y
-        );
-        assert!(
-            layout.targets[3].bounds.x + layout.targets[3].bounds.width
-                <= layout.image.x + layout.image.width
+            last.x + last.width,
+            layout.modal.x + layout.modal.width - PANEL_PADDING
         );
     }
 
     #[test]
-    fn responsive_layout_stacks_options_and_uses_two_card_rows() {
-        let layout = Layout::centered(500, 900);
-        assert_eq!(layout.image.width, layout.modal.width - CONTENT_INSET * 2.0);
-        assert_eq!(layout.cursor.width, 212.0);
-        assert_eq!(layout.delay_label.x, layout.cursor_label.x);
-        assert_eq!(
-            layout.delay.y - (layout.cursor.y + layout.cursor.height),
-            8.0
-        );
-        assert_eq!(
-            layout.targets[1].bounds.x - (layout.targets[0].bounds.x + TARGET_CARD_SIZE),
-            TARGET_GAP
-        );
-        assert_eq!(
-            layout.targets[2].bounds.y - (layout.targets[0].bounds.y + TARGET_CARD_SIZE),
-            TARGET_GAP
-        );
-        assert_eq!(layout.targets[0].bounds.width, TARGET_CARD_SIZE);
-        assert_eq!(TARGET_GAP, 6.0);
+    fn every_row_is_inside_the_panel_and_none_overlaps_the_next() {
+        let layout = Layout::centered(1920, 1080);
+        let bottom = |rect: Rect| rect.y + rect.height;
+
+        assert!(layout.targets[0].bounds.y >= layout.modal.y);
+        assert!(bottom(layout.targets[0].bounds) <= layout.delays[0].y);
+        assert!(bottom(layout.delays[0]) <= layout.cursor_switch.y);
+        assert!(bottom(layout.cursor_switch) <= layout.modal.y + layout.modal.height);
     }
 
     #[test]
-    fn crop_frame_is_contained_and_has_eight_preview_handles() {
-        let layout = Layout::centered(1280, 720);
-        let crop = layout.crop_frame();
+    fn the_delay_options_hold_the_far_side_of_the_row() {
+        let layout = Layout::centered(1920, 1080);
+        let last = layout.delays[DELAY_OPTIONS.len() - 1];
 
-        assert!(contains_rect(layout.image, crop.bounds));
-        assert!(
-            crop.handles
-                .iter()
-                .all(|handle| contains_rect(layout.image, *handle))
+        // Anchored right, so the word "Timer" beside them can measure whatever it measures.
+        assert_eq!(
+            last.x + last.width,
+            layout.modal.x + layout.modal.width - PANEL_PADDING
         );
-        assert_eq!(crop.handles.len(), 8);
-        assert_eq!(crop.handles[0].y, crop.handles[1].y);
-        assert_eq!(crop.handles[2].x, crop.handles[3].x);
-        assert_eq!(crop.handles[4].y, crop.handles[5].y);
-        assert_eq!(crop.handles[6].x, crop.handles[7].x);
+        // And the label never reaches them.
+        assert!(layout.delay_row.label.x + layout.delay_row.label.width <= layout.delays[0].x);
+    }
+
+    #[test]
+    fn the_knob_sits_at_one_end_or_the_other_and_never_leaves_its_track() {
+        let layout = Layout::centered(1920, 1080);
+        let track = layout.cursor_switch;
+
+        for on in [false, true] {
+            let knob = layout.cursor_knob(on);
+            assert!(knob.x >= track.x);
+            assert!(knob.x + knob.width <= track.x + track.width);
+            // Centred vertically whatever the two heights are.
+            assert_eq!(knob.y + knob.height * 0.5, track.y + track.height * 0.5);
+        }
+        assert!(layout.cursor_knob(true).x > layout.cursor_knob(false).x);
+    }
+
+    #[test]
+    fn hit_testing_matches_what_is_drawn() {
+        let layout = Layout::centered(1920, 1080);
+
+        for card in layout.targets {
+            assert_eq!(
+                layout.target_at(card.bounds.x + 1.0, card.bounds.y + 1.0),
+                Some(card.target)
+            );
+        }
+        for (index, option) in layout.delays.iter().enumerate() {
+            assert_eq!(layout.delay_at(option.x + 1.0, option.y + 1.0), Some(index));
+        }
+        assert_eq!(layout.target_at(0.0, 0.0), None);
+        assert_eq!(layout.delay_at(0.0, 0.0), None);
+    }
+
+    #[test]
+    fn a_tile_stacks_its_glyph_over_its_word_without_them_meeting() {
+        let layout = Layout::centered(1920, 1080);
+        let card = layout.targets[0];
+
+        assert_eq!(card.icon_bounds.x, card.label_bounds.x);
+        assert_eq!(card.icon_bounds.width, card.label_bounds.width);
+        assert_eq!(
+            card.label_bounds.y,
+            card.icon_bounds.y + card.icon_bounds.height + CARD_CONTENT_GAP
+        );
+        assert!(
+            card.label_bounds.y + card.label_bounds.height <= card.bounds.y + card.bounds.height
+        );
     }
 }

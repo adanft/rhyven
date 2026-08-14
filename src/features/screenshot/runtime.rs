@@ -7,20 +7,17 @@ use crate::platform::screenshot::{self, Completion, Request, Worker};
 use crate::platform::xkb::{KeyAction, KeyInput};
 use crate::runtime::overlay::{
     OverlayBackgroundStart, OverlayEffect, OverlayFeature, OverlayScene, OverlaySession,
-    PointerCursor, SessionInputEvent, TextCursorMapFeedback, TextLineMetricsFeedback,
+    PointerCursor, SessionInputEvent,
 };
-use crate::shared::ui::{LineMetrics, Rect, TextCursorMap, TextInput};
+use crate::shared::ui::Rect;
 use crate::theme::{Theme, ThemeId};
 
 pub(crate) struct ScreenshotFeature {
     model: ScreenshotModel,
     /// Resolved once, when the overlay starts. An overlay opens, is looked at, and exits.
     theme: Theme,
-    delay_input: TextInput,
-    delay_cursor_map: Option<TextCursorMap>,
     width: i32,
     height: i32,
-    delay_value_metrics: Option<LineMetrics>,
     pending_request: Option<Request>,
     worker: Option<Worker>,
     cancellation_requested: bool,
@@ -29,16 +26,11 @@ pub(crate) struct ScreenshotFeature {
 
 impl Default for ScreenshotFeature {
     fn default() -> Self {
-        let mut delay_input = TextInput::default();
-        let _ = delay_input.insert("0");
         Self {
             model: ScreenshotModel::default(),
             theme: preferences::theme().map_or(Theme::DEFAULT, ThemeId::theme),
-            delay_input,
-            delay_cursor_map: None,
             width: 0,
             height: 0,
-            delay_value_metrics: None,
             pending_request: None,
             worker: None,
             cancellation_requested: false,
@@ -58,7 +50,7 @@ impl OverlayFeature for ScreenshotFeature {
     }
 
     fn hovered_cursor(&self) -> Option<PointerCursor> {
-        (self.model.hovered_target.is_some() || self.model.hovered_delay_action.is_some())
+        (self.model.hovered_target.is_some() || self.model.hovered_delay.is_some())
             .then_some(PointerCursor::Pointer)
     }
 
@@ -81,63 +73,19 @@ impl OverlayFeature for ScreenshotFeature {
                 y,
             ),
             SessionInputEvent::PointerLeft => input::pointer_leave(&mut self.model),
-            SessionInputEvent::PointerPressed { x, y, .. } => {
-                let layout = Layout::centered(self.width, self.height);
-                let viewport = layout.delay_input().viewport(
-                    self.delay_value_metrics
-                        .unwrap_or(scene::FALLBACK_TEXT_METRICS),
-                );
-                let offset = scene::centered_delay_offset(
-                    viewport,
-                    &self.delay_input,
-                    self.delay_cursor_map.as_ref().filter(|map| {
-                        map.valid_for(self.delay_input.text(), self.delay_input.revision())
-                    }),
-                );
-                input::pointer_press_with_delay(
-                    &mut self.model,
-                    &mut self.delay_input,
-                    self.delay_cursor_map.as_ref(),
-                    layout,
-                    offset,
-                    x,
-                    y,
-                )
-            }
-            SessionInputEvent::Key { input, .. } => input::key_input(
+            SessionInputEvent::PointerPressed { x, y, .. } => input::pointer_press(
                 &mut self.model,
-                &mut self.delay_input,
-                self.delay_cursor_map.as_ref(),
-                input,
+                Layout::centered(self.width, self.height),
+                x,
+                y,
             ),
+            SessionInputEvent::Key { input, .. } => input::key_input(&mut self.model, &input),
             _ => OverlayEffect::None,
         }
     }
 
-    fn scene(&self, width: i32, height: i32, caret_visible: bool) -> OverlayScene {
-        scene::scene_with_delay_value_metrics(
-            &self.model,
-            &self.theme,
-            scene::DelayField {
-                input: Some(&self.delay_input),
-                cursor_map: self.delay_cursor_map.as_ref(),
-                value_metrics: self.delay_value_metrics,
-                caret_visible,
-            },
-            width,
-            height,
-        )
-    }
-
-    fn text_cursor_map_feedback(&mut self, feedback: TextCursorMapFeedback) {
-        let cursor_map = feedback.into_cursor_map();
-        if cursor_map.valid_for(self.delay_input.text(), self.delay_input.revision()) {
-            self.delay_cursor_map = Some(cursor_map);
-        }
-    }
-
-    fn text_line_metrics_feedback(&mut self, feedback: TextLineMetricsFeedback) {
-        self.delay_value_metrics = feedback.metrics.is_valid().then_some(feedback.metrics);
+    fn scene(&self, width: i32, height: i32, _caret_visible: bool) -> OverlayScene {
+        scene::scene(&self.model, &self.theme, width, height)
     }
 
     fn start_background(&mut self, output_name: Option<&str>) -> OverlayBackgroundStart {
@@ -151,7 +99,7 @@ impl OverlayFeature for ScreenshotFeature {
             generation: self.generation,
             target: self.model.target,
             include_cursor: self.model.include_cursor,
-            delay_seconds: self.model.delay_seconds,
+            delay_seconds: self.model.delay_seconds(),
             output_name: output_name.map(str::to_owned),
         };
         self.pending_request = Some(request);
@@ -299,10 +247,11 @@ mod tests {
     }
 
     #[test]
-    fn delay_draft_is_initialized_and_enter_finalizes_without_dismissal() {
+    fn a_chosen_delay_reaches_the_capture_request() {
         let mut feature = ScreenshotFeature::default();
         feature.resized(1920, 1080);
-        assert_eq!(feature.delay_input.text(), "0");
+
+        // Tab moves to the delay row, then a step along it picks the next option.
         assert_eq!(
             feature.handle_input(SessionInputEvent::Key {
                 serial: 1,
@@ -311,28 +260,32 @@ mod tests {
             }),
             OverlayEffect::Redraw
         );
-        let _ = feature
-            .delay_input
-            .apply(crate::shared::ui::EditAction::SelectAll);
         assert_eq!(
             feature.handle_input(SessionInputEvent::Key {
                 serial: 1,
-                input: KeyInput::Text("05".into()),
+                input: KeyInput::Action(KeyAction::Right {
+                    extend: false,
+                    by_word: false,
+                }),
                 reset_caret: false,
             }),
             OverlayEffect::Redraw
         );
-        assert_eq!(feature.model.delay_seconds, 5);
+        let chosen = feature.model.delay_seconds();
+        assert_ne!(chosen, 0);
+
+        feature.model.capture_requested = true;
+        feature.start_background(None);
+        // The number the row shows is the number the capture waits: a panel that displayed one
+        // delay and used another would be lying about the only thing it is timing.
         assert_eq!(
-            feature.handle_input(SessionInputEvent::Key {
-                serial: 1,
-                input: KeyInput::Action(KeyAction::Activate),
-                reset_caret: false,
-            }),
-            OverlayEffect::Redraw
+            feature
+                .pending_request
+                .as_ref()
+                .expect("a request is staged")
+                .delay_seconds,
+            chosen
         );
-        assert!(!feature.model.dismissed);
-        assert_eq!(feature.delay_input.text(), "5");
     }
 
     #[test]
