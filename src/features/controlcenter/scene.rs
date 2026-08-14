@@ -11,7 +11,7 @@ use crate::theme::{Palette, Theme};
 const PANEL_WIDTH: f32 = 420.0;
 const PANEL_PADDING: f32 = 12.0;
 const PANEL_RADIUS: f32 = 16.0;
-const ROW_HEIGHT: f32 = 62.0;
+const ROW_HEIGHT: f32 = 54.0;
 const ROW_GAP: f32 = 6.0;
 const ROW_RADIUS: f32 = 10.0;
 /// The card across the top: who is logged in, and how long the machine has been up.
@@ -30,7 +30,12 @@ const AVATAR_RING: f32 = 2.0;
 /// The user's picture, drawn round in the header.
 const AVATAR_SIZE: f32 = 64.0;
 
-const GLYPH_BOX: f32 = 34.0;
+/// The icon badge at a control's left edge. On a switch it IS the switch: it fills with the
+/// accent when the thing is on, so the card needs no second control saying the same.
+const GLYPH_BOX: f32 = 38.0;
+/// The line under a card's title, saying what state it is in.
+const SUBTITLE_SIZE: f32 = 12.0;
+const TITLE_GAP: f32 = 2.0;
 const LABEL_SIZE: f32 = 13.0;
 const VALUE_SIZE: f32 = 12.0;
 
@@ -590,6 +595,20 @@ pub(crate) fn compose(view: View<'_>) -> OverlayScene {
     scene
 }
 
+/// The line a card draws under its name, or nothing when the control is not drawn as a card.
+///
+/// Only a compact switch is: it is one fact with two states, which is exactly what a name over a
+/// state reads as. A level says its state with its own track and a device list says it by which
+/// entry is filled, so neither wants a sentence repeating it.
+fn card_state(control: &Control) -> Option<&'static str> {
+    match control.kind {
+        ControlKind::Switch { on } if control.is_compact() => {
+            Some(if on { "Enabled" } else { "Disabled" })
+        }
+        _ => None,
+    }
+}
+
 fn draw_row(
     scene: &mut OverlayScene,
     layout: Layout,
@@ -634,11 +653,22 @@ fn draw_row(
 
     let glyph_bounds = layout.glyph_for(all, index);
     let glyph_hovered = hovered == Some(ControlTarget::Glyph(index));
-    if glyph_hovered {
+    // On a card the badge is the switch. It fills with the accent when the thing is on, sits on
+    // the panel's own floor when it is off, and takes the hover tone under the pointer — three
+    // fills for the three things a person can be told about a control they are about to press.
+    let card = card_state(control).is_some();
+    let lit = matches!(control.kind, ControlKind::Switch { on: true });
+    if glyph_hovered || card {
         scene.shapes.push(RoundedRect::new(
             glyph_bounds,
             CornerRadii::all(ROW_RADIUS),
-            colors.row_hover,
+            if glyph_hovered {
+                colors.row_hover
+            } else if lit {
+                colors.accent
+            } else {
+                colors.track
+            },
         ));
     }
     // A muted slider dims its own glyph, which is the one place the state is unambiguous: the
@@ -649,7 +679,9 @@ fn draw_row(
         glyph_bounds,
         glyph_bounds.y + GLYPH_BOX * 0.62,
         LABEL_SIZE,
-        if muted {
+        if glyph_hovered || (card && lit) {
+            colors.on_accent
+        } else if muted {
             colors.text_muted
         } else {
             colors.text
@@ -657,19 +689,47 @@ fn draw_row(
         TextAlignment::Center,
     ));
 
-    scene.text.push(text(
-        &control.label,
-        Rect::new(
-            glyph_bounds.x + glyph_bounds.width + TRACK_INSET,
-            bounds.y,
-            bounds.width,
-            ROW_HEIGHT,
-        ),
-        bounds.y + ROW_HEIGHT * 0.4,
-        LABEL_SIZE,
-        colors.text,
-        TextAlignment::Start,
-    ));
+    // A card stacks its name over its state; everything else keeps one centred line. The two
+    // are the same text drawn at two heights, so a card that lost its subtitle would still read
+    // as a labelled row rather than as a hole.
+    let text_x = glyph_bounds.x + glyph_bounds.width + TRACK_INSET * 0.5;
+    let text_width = (bounds.x + bounds.width - TRACK_INSET - text_x).max(0.0);
+    if let Some(state) = card_state(control) {
+        let block = LABEL_SIZE + TITLE_GAP + SUBTITLE_SIZE;
+        let top = bounds.y + (ROW_HEIGHT - block) * 0.5;
+        scene.text.push(text(
+            &control.label,
+            Rect::new(text_x, top, text_width, LABEL_SIZE),
+            top + LABEL_SIZE,
+            LABEL_SIZE,
+            colors.text,
+            TextAlignment::Start,
+        ));
+        let state_top = top + LABEL_SIZE + TITLE_GAP;
+        scene.text.push(text(
+            state,
+            Rect::new(text_x, state_top, text_width, SUBTITLE_SIZE),
+            state_top + SUBTITLE_SIZE,
+            SUBTITLE_SIZE,
+            // The state reads in the accent when the thing is on, which is the same colour the
+            // badge beside it is wearing — two marks, one fact.
+            if matches!(control.kind, ControlKind::Switch { on: true }) {
+                colors.accent
+            } else {
+                colors.text_muted
+            },
+            TextAlignment::Start,
+        ));
+    } else {
+        scene.text.push(text(
+            &control.label,
+            Rect::new(text_x, bounds.y, text_width, ROW_HEIGHT),
+            bounds.y + ROW_HEIGHT * 0.4,
+            LABEL_SIZE,
+            colors.text,
+            TextAlignment::Start,
+        ));
+    }
 
     match &control.kind {
         ControlKind::Slider { value, .. } => {
@@ -706,16 +766,21 @@ fn draw_row(
             ));
         }
         ControlKind::Switch { on } => {
-            let switch = ToggleSwitch::new(
-                layout.switch(all, index),
-                *on,
-                colors.accent,
-                colors.track,
-                colors.on_accent,
-                colors.text_muted,
-            );
-            scene.shapes.push(switch.track);
-            scene.shapes.push(switch.thumb);
+            // A card says its state with the badge and the line under its name. A toggle beside
+            // those would be a third mark for one fact, and the first thing to disagree with the
+            // other two the moment any of them is wrong.
+            if card_state(control).is_none() {
+                let switch = ToggleSwitch::new(
+                    layout.switch(all, index),
+                    *on,
+                    colors.accent,
+                    colors.track,
+                    colors.on_accent,
+                    colors.text_muted,
+                );
+                scene.shapes.push(switch.track);
+                scene.shapes.push(switch.thumb);
+            }
         }
         ControlKind::Devices { options } => {
             for (option, device) in options.iter().enumerate() {
@@ -930,6 +995,8 @@ fn text(
 mod tests {
     use super::*;
 
+    const COLORS: Colors = Colors::resolve(&Theme::DEFAULT.palette);
+
     /// The panel as it opens: nothing hovered, no list unfolded, no picture set.
     fn view<'a>(controls: &'a [Control]) -> View<'a> {
         View {
@@ -1025,6 +1092,49 @@ mod tests {
                 assert_eq!(row.width, full);
             }
         }
+    }
+
+    #[test]
+    fn a_card_says_its_state_with_its_badge_and_the_line_under_its_name() {
+        let controls = [heading(ControlKind::Switch { on: true })];
+        let off = [heading(ControlKind::Switch { on: false })];
+        let layout = Layout::centered(1920, 1080, &controls);
+        let badge = |set: &[Control]| {
+            let bounds = layout.glyph_for(set, 0);
+            compose(View { ..view(set) })
+                .shapes
+                .into_iter()
+                .find(|shape| shape.bounds == bounds)
+                .expect("a card fills its badge")
+                .fill
+        };
+
+        assert_eq!(badge(&controls), COLORS.accent);
+        assert_eq!(badge(&off), COLORS.track);
+
+        let words = |set: &[Control]| {
+            compose(View { ..view(set) })
+                .text
+                .into_iter()
+                .map(|text| text.content)
+                .collect::<Vec<_>>()
+        };
+        assert!(words(&controls).contains(&"Enabled".to_owned()));
+        assert!(words(&off).contains(&"Disabled".to_owned()));
+    }
+
+    #[test]
+    fn a_card_draws_no_toggle_beside_what_its_badge_already_says() {
+        let card = [heading(ControlKind::Switch { on: true })];
+        let scene = compose(View { ..view(&card) });
+        let switch = Layout::centered(1920, 1080, &card).switch(&card, 0);
+
+        // Three marks for one fact is two too many, and the first to disagree with the other two
+        // the moment any of them is wrong.
+        assert!(
+            !scene.shapes.iter().any(|shape| shape.bounds == switch),
+            "a card draws no separate toggle"
+        );
     }
 
     #[test]
