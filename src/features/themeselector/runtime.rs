@@ -1,12 +1,13 @@
 //! The theme chooser as an overlay feature.
 
-use super::scene::{self, Layout, Variant};
+use super::scene::{self, Layout, Variant, View};
 use crate::platform::preferences;
 use crate::platform::xkb::{KeyAction, KeyInput};
 use crate::runtime::overlay::{
     OverlayEffect, OverlayFeature, OverlayScene, OverlaySession, PointerCursor, SessionInputEvent,
+    TextCursorMapFeedback, TextLineMetricsFeedback,
 };
-use crate::shared::ui::Rect;
+use crate::shared::ui::{EditAction, LineMetrics, Rect, TextCursorMap, TextInput};
 use crate::theme::{Theme, ThemeId};
 
 pub(crate) struct ThemeSelectorFeature {
@@ -15,9 +16,21 @@ pub(crate) struct ThemeSelectorFeature {
     all: Vec<ThemeId>,
     /// What the current filter admits, which is what the grid draws and what a press indexes.
     themes: Vec<ThemeId>,
-    variant: Variant,
+    /// Which variants the chips admit. Empty means every one of them.
+    variants: Vec<Variant>,
+    /// What has been typed. Narrows by name alongside the chips rather than instead of them.
+    query: TextInput,
+    search_line_metrics: Option<LineMetrics>,
+    search_cursor_map: Option<TextCursorMap>,
+    /// The theme in force when the chooser opened, marked so you can see where you started even
+    /// after arrowing away from it.
+    applied: ThemeId,
     selected: usize,
     hovered: Option<usize>,
+    hovered_chip: Option<usize>,
+    /// The first row of the grid on screen. The chooser holds more themes than fit, and without
+    /// this the ones past the second row could be selected but never seen.
+    scroll: usize,
     /// What the shell currently looks like. Updated the moment a card is chosen, so the chooser
     /// repaints itself in the theme being picked before it closes — the change is visible where
     /// it was made, not only after everything else redraws.
@@ -37,10 +50,16 @@ impl Default for ThemeSelectorFeature {
                 .and_then(|stored| themes.iter().position(|theme| *theme == stored))
                 .unwrap_or(0),
             current: stored.map_or(Theme::DEFAULT, ThemeId::theme),
+            applied: stored.unwrap_or(ThemeId::ALL[0]),
             all: themes.clone(),
             themes,
-            variant: Variant::All,
+            variants: Vec::new(),
+            query: TextInput::default(),
+            search_line_metrics: None,
+            search_cursor_map: None,
             hovered: None,
+            hovered_chip: None,
+            scroll: 0,
             width: 0,
             height: 0,
         }
@@ -49,27 +68,56 @@ impl Default for ThemeSelectorFeature {
 
 impl ThemeSelectorFeature {
     fn layout(&self) -> Layout {
-        Layout::centered(self.width, self.height, self.themes.len())
+        Layout::centered(self.width, self.height)
     }
 
     /// Narrows the grid, keeping the selection on the same theme when that theme survives the
     /// change — switching views should not silently move what you were about to pick.
-    fn filter(&mut self, variant: Variant) -> OverlayEffect {
-        if variant == self.variant {
-            return OverlayEffect::None;
+    fn toggle_variant(&mut self, variant: Variant) -> OverlayEffect {
+        if let Some(at) = self.variants.iter().position(|held| *held == variant) {
+            self.variants.remove(at);
+        } else {
+            self.variants.push(variant);
         }
+        self.refilter();
+        OverlayEffect::Redraw
+    }
+
+    /// Rebuilds the shown set from the chips and the query together, keeping the selection on the
+    /// same theme when that theme survives — narrowing must not silently move what you were about
+    /// to pick.
+    fn refilter(&mut self) {
         let previous = self.themes.get(self.selected).copied();
-        self.variant = variant;
+        let needle = self.query.text().trim().to_lowercase();
+        let variants = self.variants.clone();
         self.themes = self
             .all
             .iter()
             .copied()
-            .filter(|theme| variant.admits(*theme))
+            .filter(|theme| scene::admits(&variants, *theme))
+            .filter(|theme| needle.is_empty() || theme.label().to_lowercase().contains(&needle))
             .collect();
         self.selected = previous
             .and_then(|previous| self.themes.iter().position(|theme| *theme == previous))
             .unwrap_or(0);
+        self.scroll =
+            scene::scroll_to_reveal(0, self.selected).min(scene::max_scroll(self.themes.len()));
         self.hovered = None;
+    }
+
+    fn type_into_query(&mut self, text: &str) -> OverlayEffect {
+        if !self.query.insert(text) {
+            return OverlayEffect::None;
+        }
+        self.refilter();
+        OverlayEffect::Redraw
+    }
+
+    fn edit_query(&mut self, action: EditAction) -> OverlayEffect {
+        if !self.query.apply(action) {
+            return OverlayEffect::None;
+        }
+        self.refilter();
         OverlayEffect::Redraw
     }
 
@@ -106,6 +154,19 @@ impl ThemeSelectorFeature {
             return OverlayEffect::None;
         }
         self.selected = next;
+        // Moving the selection drags the grid only as far as it must, so a theme picked with the
+        // keyboard is always on screen without the whole grid lurching to put it there.
+        self.scroll = scene::scroll_to_reveal(self.scroll, next);
+        OverlayEffect::Redraw
+    }
+
+    /// Scrolls the grid, clamped to what there is left to show.
+    fn set_scroll(&mut self, scroll: usize) -> OverlayEffect {
+        let scroll = scroll.min(scene::max_scroll(self.themes.len()));
+        if self.scroll == scroll {
+            return OverlayEffect::None;
+        }
+        self.scroll = scroll;
         OverlayEffect::Redraw
     }
 }
@@ -117,7 +178,7 @@ impl OverlayFeature for ThemeSelectorFeature {
     }
 
     fn panel_bounds(&self, width: i32, height: i32) -> Rect {
-        Layout::centered(width, height, self.themes.len()).panel
+        Layout::centered(width, height).panel
     }
 
     fn hovered_cursor(&self) -> Option<PointerCursor> {
@@ -135,13 +196,30 @@ impl OverlayFeature for ThemeSelectorFeature {
                 KeyInput::Action(KeyAction::Up) => self.move_selection(-3),
                 KeyInput::Action(KeyAction::Down) => self.move_selection(3),
                 KeyInput::Action(KeyAction::Activate) => self.choose(self.selected),
+                // The arrows above belong to the grid, so the caret cannot be moved and there is
+                // nothing to select. Typing appends and backspace removes; that is the whole
+                // editor, and the whole editor a chooser's filter needs.
+                KeyInput::Action(KeyAction::Backspace { by_word }) => {
+                    self.edit_query(EditAction::Backspace { by_word })
+                }
+                KeyInput::Text(text) | KeyInput::ComposedText(text) => self.type_into_query(&text),
                 _ => OverlayEffect::None,
             },
             SessionInputEvent::PointerMoved { x, y } => {
-                let hovered = self.layout().card_at(x as f32, y as f32, self.themes.len());
-                if std::mem::replace(&mut self.hovered, hovered) == hovered {
+                let layout = self.layout();
+                let chip = layout.filter_at(x as f32, y as f32);
+                // The header sits above the grid, so a chip and a card can never both be under
+                // the pointer; whichever answered, the other is cleared rather than left lit.
+                let hovered = if chip.is_some() {
+                    None
+                } else {
+                    layout.card_at(x as f32, y as f32, self.themes.len(), self.scroll)
+                };
+                if self.hovered == hovered && self.hovered_chip == chip {
                     return OverlayEffect::None;
                 }
+                self.hovered = hovered;
+                self.hovered_chip = chip;
                 OverlayEffect::Redraw
             }
             SessionInputEvent::PointerReleased { x, y, .. } => {
@@ -149,33 +227,52 @@ impl OverlayFeature for ThemeSelectorFeature {
                 // Chips are checked first. They sit in the header, where no card ever does, so
                 // the order only starts to matter if the header ever grows into the grid.
                 if let Some(chip) = layout.filter_at(x as f32, y as f32) {
-                    return self.filter(Variant::ALL[chip]);
+                    return self.toggle_variant(Variant::ALL[chip]);
                 }
-                match layout.card_at(x as f32, y as f32, self.themes.len()) {
+                match layout.card_at(x as f32, y as f32, self.themes.len(), self.scroll) {
                     Some(index) => self.choose(index),
                     None => OverlayEffect::None,
                 }
             }
+            SessionInputEvent::PointerScrolled { rows } if rows != 0 => {
+                self.set_scroll(self.scroll.saturating_add_signed(rows.signum() as isize))
+            }
             SessionInputEvent::PointerLeft => {
-                if self.hovered.take().is_none() {
+                if self.hovered.take().is_none() && self.hovered_chip.take().is_none() {
                     return OverlayEffect::None;
                 }
+                self.hovered_chip = None;
                 OverlayEffect::Redraw
             }
             _ => OverlayEffect::None,
         }
     }
 
-    fn scene(&self, width: i32, height: i32, _caret_visible: bool) -> OverlayScene {
-        scene::compose(
-            &self.themes,
-            self.selected,
-            self.hovered,
-            self.variant,
-            &self.current,
+    fn text_line_metrics_feedback(&mut self, feedback: TextLineMetricsFeedback) {
+        self.search_line_metrics = Some(feedback.metrics);
+    }
+
+    fn text_cursor_map_feedback(&mut self, feedback: TextCursorMapFeedback) {
+        self.search_cursor_map = Some(feedback.into_cursor_map());
+    }
+
+    fn scene(&self, width: i32, height: i32, caret_visible: bool) -> OverlayScene {
+        scene::compose(View {
+            themes: &self.themes,
+            selected: self.selected,
+            hovered: self.hovered,
+            hovered_chip: self.hovered_chip,
+            scroll: self.scroll,
+            variants: &self.variants,
+            applied: self.applied,
+            query: &self.query,
+            line_metrics: self.search_line_metrics,
+            cursor_map: self.search_cursor_map.as_ref(),
+            caret_visible,
+            current: &self.current,
             width,
             height,
-        )
+        })
     }
 }
 
@@ -266,8 +363,8 @@ mod tests {
         });
 
         assert_eq!(effect, OverlayEffect::Redraw);
-        assert_eq!(feature.variant, Variant::ALL[1]);
-        assert!(feature.themes.iter().all(|theme| theme.is_dark()));
+        assert_eq!(feature.variants, vec![Variant::ALL[1]]);
+        assert!(feature.themes.iter().all(|theme| !theme.is_dark()));
     }
 
     #[test]
@@ -281,7 +378,7 @@ mod tests {
         feature.selected = dark;
         let picked = feature.themes[dark];
 
-        feature.filter(Variant::Dark);
+        feature.toggle_variant(Variant::Dark);
 
         // Switching views must not silently move what you were about to pick.
         assert_eq!(feature.themes.get(feature.selected), Some(&picked));
@@ -296,7 +393,7 @@ mod tests {
             .expect("a dark theme");
         feature.selected = dark;
 
-        feature.filter(Variant::Light);
+        feature.toggle_variant(Variant::Light);
 
         // The theme it was on is not in this view, so it lands somewhere valid rather than
         // pointing past the end of a shorter list.
@@ -306,21 +403,47 @@ mod tests {
     }
 
     #[test]
-    fn each_view_shows_only_what_it_admits() {
+    fn chips_are_independent_toggles_and_emptying_them_shows_everything_again() {
         let mut feature = sized();
 
-        feature.filter(Variant::Dark);
+        feature.toggle_variant(Variant::Dark);
         assert!(feature.themes.iter().all(|theme| theme.is_dark()));
 
-        feature.filter(Variant::All);
+        // A second variant joins the first rather than replacing it.
+        feature.toggle_variant(Variant::Light);
+        assert_eq!(feature.themes.len(), ThemeId::ALL.len());
+
+        // And pressing both off says the same thing as never pressing either.
+        feature.toggle_variant(Variant::Dark);
+        feature.toggle_variant(Variant::Light);
+        assert!(feature.variants.is_empty());
         assert_eq!(feature.themes.len(), ThemeId::ALL.len());
     }
 
     #[test]
-    fn selecting_the_view_already_shown_costs_nothing() {
+    fn typing_narrows_the_chooser_and_combines_with_a_chip() {
         let mut feature = sized();
 
-        assert_eq!(feature.filter(Variant::All), OverlayEffect::None);
+        feature.type_into_query("kanagawa");
+        assert!(!feature.themes.is_empty());
+        assert!(
+            feature
+                .themes
+                .iter()
+                .all(|theme| theme.label().to_lowercase().contains("kanagawa"))
+        );
+
+        // Both questions still hold: one name, one variant.
+        feature.toggle_variant(Variant::Light);
+        assert!(
+            feature
+                .themes
+                .iter()
+                .all(|theme| !theme.is_dark() && theme.label().to_lowercase().contains("kanagawa"))
+        );
+
+        feature.edit_query(EditAction::Backspace { by_word: true });
+        assert!(feature.themes.iter().all(|theme| !theme.is_dark()));
     }
 
     #[test]
@@ -330,7 +453,7 @@ mod tests {
         // Resolved through the layout rather than through `handle_input`, so a press that did
         // land on a card could never persist a theme from inside a test.
         assert_eq!(
-            feature.layout().card_at(0.0, 0.0, feature.themes.len()),
+            feature.layout().card_at(0.0, 0.0, feature.themes.len(), 0),
             None
         );
     }

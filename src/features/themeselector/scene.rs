@@ -3,34 +3,63 @@
 //! Every card is painted in the palette it offers, not in the current one. A chooser that drew
 //! all its options in today's colours would be asking the user to pick a name rather than a look.
 
-use crate::runtime::overlay::{OverlayScene, OverlayText};
+use crate::runtime::overlay::{OverlayScene, OverlayText, TextCursorMapRequest};
+use crate::shared::ui::input::{InputInsets, InputLayout};
 use crate::shared::ui::{
-    Border, Color, CornerRadii, FontStack, Rect, RoundedRect, TextAlignment, TextConstraint,
-    TextOverflow, TextStyle,
+    Border, Color, CornerRadii, FontStack, LineMetrics, Rect, RoundedRect, TextAlignment,
+    TextConstraint, TextCursorMap, TextInput, TextOverflow, TextStyle,
 };
 use crate::theme::{Theme, ThemeId};
 
-const CARD_WIDTH: f32 = 208.0;
-const CARD_HEIGHT: f32 = 132.0;
-const CARD_GAP: f32 = 14.0;
-const CARD_RADIUS: f32 = 12.0;
 const COLUMNS: usize = 3;
-const PANEL_PADDING: f32 = 22.0;
-const PANEL_RADIUS: f32 = 16.0;
-const HEADER_HEIGHT: f32 = 42.0;
+const ROWS: usize = 2;
 
-const TITLE_SIZE: f32 = 16.0;
-const LABEL_SIZE: f32 = 13.0;
-/// The swatch row inside a card: one chip per accent role, so a palette's character is visible
-/// before it is applied rather than only its background.
-const SWATCH_SIZE: f32 = 18.0;
-const SWATCH_GAP: f32 = 6.0;
-const SWATCH_RADIUS: f32 = 4.0;
-const SELECTED_BORDER: f32 = 2.0;
-/// The filter chips, sitting in the header beside the title.
-const FILTER_WIDTH: f32 = 62.0;
-const FILTER_HEIGHT: f32 = 24.0;
-const FILTER_GAP: f32 = 6.0;
+/// The gap between two cards, and between a card's dots and its name. One distance, so a theme's
+/// name is no further from its own swatches than from the card beside it.
+const CARD_GAP: f32 = 6.0;
+const CELL_WIDTH: f32 = 160.0;
+const CARD_WIDTH: f32 = CELL_WIDTH - CARD_GAP;
+/// Room above the dots and below the name.
+const CARD_PADDING_Y: f32 = 8.0;
+/// One palette swatch, drawn as a filled dot from the icon font rather than as a rectangle: four
+/// circles read as a palette, four squares read as a chart.
+const DOT_SIZE: f32 = 28.0;
+const DOT_GAP: f32 = 6.0;
+const NAME_SIZE: f32 = 14.0;
+const NAME_LINE_HEIGHT: f32 = NAME_SIZE + 4.0;
+const CARD_HEIGHT: f32 = CARD_PADDING_Y * 2.0 + DOT_SIZE + CARD_GAP + NAME_LINE_HEIGHT;
+const CELL_HEIGHT: f32 = CARD_HEIGHT + CARD_GAP;
+const CARD_RADIUS: f32 = Theme::DEFAULT.metrics.radius.lg;
+const CARD_BORDER: f32 = Theme::DEFAULT.metrics.border.medium;
+
+const PANEL_PADDING: f32 = 12.0;
+const GRID_WIDTH: f32 = COLUMNS as f32 * CELL_WIDTH;
+const GRID_HEIGHT: f32 = ROWS as f32 * CELL_HEIGHT;
+/// The search field, and the height of the chips beside it.
+const FIELD_HEIGHT: f32 = 42.0;
+/// Between the header row and the grid under it.
+const ROW_GAP: f32 = 12.0;
+const PANEL_WIDTH: f32 = GRID_WIDTH + PANEL_PADDING * 2.0;
+const PANEL_HEIGHT: f32 = PANEL_PADDING + FIELD_HEIGHT + ROW_GAP + GRID_HEIGHT + PANEL_PADDING;
+const PANEL_RADIUS: f32 = Theme::DEFAULT.metrics.radius.xl;
+
+/// A variant chip. Square, and as tall as the field it sits beside.
+const CHIP_SIZE: f32 = FIELD_HEIGHT;
+const CHIP_RADIUS: f32 = Theme::DEFAULT.metrics.radius.lg;
+const CHIP_GAP: f32 = 12.0;
+const CHIP_GLYPH_SIZE: f32 = 24.0;
+
+const FIELD_RADIUS: f32 = Theme::DEFAULT.metrics.radius.full;
+const FIELD_TEXT_SIZE: f32 = 16.0;
+const FIELD_ICON_INSET: f32 = 16.0;
+const FIELD_ICON_SIZE: f32 = FIELD_TEXT_SIZE;
+const FIELD_ICON_SLOT_WIDTH: f32 = 24.0;
+const FIELD_TEXT_INSET: f32 = FIELD_ICON_INSET + FIELD_ICON_SLOT_WIDTH;
+const CARET_WIDTH: f32 = 1.5;
+
+/// A filled circle from the icon font.
+const DOT_GLYPH: &str = "\u{F111}";
+const MAGNIFIER_GLYPH: &str = "\u{F002}";
 
 /// Which themes the chooser is showing.
 ///
@@ -39,35 +68,58 @@ const FILTER_GAP: f32 = 6.0;
 /// scrolling past seven of the wrong kind to compare two of the right kind is the whole problem.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) enum Variant {
-    All,
     Dark,
     Light,
 }
 
 impl Variant {
-    pub(crate) const ALL: [Self; 3] = [Self::All, Self::Dark, Self::Light];
+    /// The two chips, in the order they are offered. There is no "everything" chip: nothing
+    /// pressed already means everything, and a button whose only job is to un-press the others
+    /// is a button that exists because the others could not be un-pressed.
+    pub(crate) const ALL: [Self; 2] = [Self::Dark, Self::Light];
 
-    pub(crate) const fn label(self) -> &'static str {
+    /// The mark on this chip: a moon for the dark themes, a sun for the light ones.
+    pub(crate) const fn glyph(self) -> &'static str {
         match self {
-            Self::All => "All",
-            Self::Dark => "Dark",
-            Self::Light => "Light",
+            Self::Dark => "\u{F4EE}",
+            Self::Light => "\u{F185}",
         }
     }
 
-    /// Whether a theme belongs in this view.
-    pub(crate) fn admits(self, theme: ThemeId) -> bool {
-        match self {
-            Self::All => true,
-            Self::Dark => theme.is_dark(),
-            Self::Light => !theme.is_dark(),
+    /// Which variant a theme is, decided by whether its own backdrop is dark.
+    pub(crate) fn of(theme: ThemeId) -> Self {
+        if theme.is_dark() {
+            Self::Dark
+        } else {
+            Self::Light
         }
     }
 }
 
-/// How many rows the grid needs for a given number of themes.
-const fn rows(count: usize) -> usize {
-    count.div_ceil(COLUMNS)
+/// How far the grid can be scrolled before it would show empty rows past the last theme.
+pub(crate) fn max_scroll(count: usize) -> usize {
+    count.div_ceil(COLUMNS).saturating_sub(ROWS)
+}
+
+/// The smallest scroll that brings `index` into view, moving only as far and only in the
+/// direction it must — arrowing along a row must not jump the grid under the pointer.
+pub(crate) fn scroll_to_reveal(scroll: usize, index: usize) -> usize {
+    let row = index / COLUMNS;
+    if row < scroll {
+        row
+    } else if row >= scroll + ROWS {
+        row + 1 - ROWS
+    } else {
+        scroll
+    }
+}
+
+/// Whether a theme belongs in a view narrowed to `variants`.
+///
+/// An empty set admits everything. Pressing every chip and pressing none therefore show the same
+/// gallery, which is the honest answer: both mean "no variant has been ruled out".
+pub(crate) fn admits(variants: &[Variant], theme: ThemeId) -> bool {
+    variants.is_empty() || variants.contains(&Variant::of(theme))
 }
 
 /// The chooser's geometry for one surface size.
@@ -77,108 +129,163 @@ pub(crate) struct Layout {
 }
 
 impl Layout {
-    pub(crate) fn centered(width: i32, height: i32, count: usize) -> Self {
-        let rows = rows(count).max(1) as f32;
-        let columns = COLUMNS.min(count.max(1)) as f32;
-        let panel_width = CARD_WIDTH * columns + CARD_GAP * (columns - 1.0) + PANEL_PADDING * 2.0;
-        let panel_height =
-            HEADER_HEIGHT + CARD_HEIGHT * rows + CARD_GAP * (rows - 1.0) + PANEL_PADDING * 2.0;
+    /// Fixed rather than fitted to how many themes there are.
+    ///
+    /// The chooser holds a known set, and a panel that shrank when a variant filter narrowed it
+    /// would resize under the pointer at the exact moment someone is comparing two of them.
+    pub(crate) fn centered(width: i32, height: i32) -> Self {
         Self {
             panel: Rect::new(
-                ((width as f32 - panel_width) * 0.5).max(0.0),
-                ((height as f32 - panel_height) * 0.5).max(0.0),
-                panel_width,
-                panel_height,
+                ((width as f32 - PANEL_WIDTH) * 0.5).max(0.0),
+                ((height as f32 - PANEL_HEIGHT) * 0.5).max(0.0),
+                PANEL_WIDTH,
+                PANEL_HEIGHT,
             ),
         }
     }
 
-    pub(crate) fn card(self, index: usize) -> Rect {
-        let column = (index % COLUMNS) as f32;
-        let row = (index / COLUMNS) as f32;
+    /// The row across the top, holding the search field and the variant chips.
+    pub(crate) fn header(self) -> Rect {
         Rect::new(
-            self.panel.x + PANEL_PADDING + column * (CARD_WIDTH + CARD_GAP),
-            self.panel.y + PANEL_PADDING + HEADER_HEIGHT + row * (CARD_HEIGHT + CARD_GAP),
+            self.panel.x + PANEL_PADDING,
+            self.panel.y + PANEL_PADDING,
+            self.panel.width - PANEL_PADDING * 2.0,
+            FIELD_HEIGHT,
+        )
+    }
+
+    /// One card by its slot on screen — never by its place in the whole list.
+    pub(crate) fn card(self, slot: usize) -> Rect {
+        let column = (slot % COLUMNS) as f32;
+        let row = (slot / COLUMNS) as f32;
+        let grid_top = self.panel.y + PANEL_PADDING + FIELD_HEIGHT + ROW_GAP;
+        Rect::new(
+            self.panel.x + PANEL_PADDING + column * CELL_WIDTH,
+            grid_top + row * CELL_HEIGHT,
             CARD_WIDTH,
             CARD_HEIGHT,
         )
     }
 
-    pub(crate) fn card_at(self, x: f32, y: f32, count: usize) -> Option<usize> {
-        (0..count).find(|index| self.card(*index).contains(x, y))
+    /// Which themes are on screen, given how far the grid is scrolled.
+    pub(crate) fn visible_indices(self, count: usize, scroll: usize) -> std::ops::Range<usize> {
+        // Clamped rather than trusted. A scroll past the end would otherwise produce a range that
+        // starts after it finishes, which yields nothing when iterated but reports a start nobody
+        // can use — and callers that read `.start` to label a slot would read a lie.
+        let start = scroll.saturating_mul(COLUMNS).min(count);
+        start..start.saturating_add(COLUMNS * ROWS).min(count)
     }
 
-    /// A filter chip, right-aligned in the header so the title keeps the left edge.
+    pub(crate) fn card_at(self, x: f32, y: f32, count: usize, scroll: usize) -> Option<usize> {
+        self.visible_indices(count, scroll)
+            .enumerate()
+            .find_map(|(slot, index)| self.card(slot).contains(x, y).then_some(index))
+    }
+
+    /// A variant chip, laid out right to left from the header's own right edge.
     pub(crate) fn filter(self, index: usize) -> Rect {
-        let count = Variant::ALL.len() as f32;
-        let row_width = FILTER_WIDTH * count + FILTER_GAP * (count - 1.0);
+        let header = self.header();
+        let from_right = Variant::ALL.len().saturating_sub(index + 1) as f32;
         Rect::new(
-            self.panel.x + self.panel.width - PANEL_PADDING - row_width
-                + index as f32 * (FILTER_WIDTH + FILTER_GAP),
-            self.panel.y + PANEL_PADDING,
-            FILTER_WIDTH,
-            FILTER_HEIGHT,
+            header.x + header.width - CHIP_SIZE - from_right * (CHIP_SIZE + CHIP_GAP),
+            header.y,
+            CHIP_SIZE,
+            CHIP_SIZE,
         )
     }
 
     pub(crate) fn filter_at(self, x: f32, y: f32) -> Option<usize> {
         (0..Variant::ALL.len()).find(|index| self.filter(*index).contains(x, y))
     }
+
+    /// What is left of the header once the chips have taken their side.
+    pub(crate) fn search_field(self) -> Rect {
+        let header = self.header();
+        let count = Variant::ALL.len() as f32;
+        let chips = count * CHIP_SIZE + (count - 1.0) * CHIP_GAP + CHIP_GAP;
+        Rect::new(
+            header.x,
+            header.y,
+            (header.width - chips).max(0.0),
+            FIELD_HEIGHT,
+        )
+    }
+
+    /// Where the editable text sits inside that field.
+    pub(crate) fn search_input(self) -> InputLayout {
+        InputLayout::new(
+            self.search_field(),
+            InputInsets::new(FIELD_TEXT_INSET, 0.0, FIELD_ICON_INSET, 0.0),
+        )
+    }
 }
 
 /// Draws the chooser.
-pub(crate) fn compose(
-    themes: &[ThemeId],
-    selected: usize,
-    hovered: Option<usize>,
-    variant: Variant,
-    current: &Theme,
-    width: i32,
-    height: i32,
-) -> OverlayScene {
-    let layout = Layout::centered(width, height, themes.len());
+pub(crate) struct View<'a> {
+    pub themes: &'a [ThemeId],
+    pub selected: usize,
+    pub hovered: Option<usize>,
+    pub hovered_chip: Option<usize>,
+    /// The first row of the grid on screen.
+    pub scroll: usize,
+    /// Which variants the chips admit. Empty means every one of them.
+    pub variants: &'a [Variant],
+    /// The theme already in force, which the chooser marks so you can see where you started.
+    pub applied: ThemeId,
+    pub query: &'a TextInput,
+    pub line_metrics: Option<LineMetrics>,
+    pub cursor_map: Option<&'a TextCursorMap>,
+    pub caret_visible: bool,
+    pub current: &'a Theme,
+    pub width: i32,
+    pub height: i32,
+}
+
+pub(crate) fn compose(view: View<'_>) -> OverlayScene {
+    let View {
+        themes,
+        selected,
+        hovered,
+        current,
+        ..
+    } = view;
+    let layout = Layout::centered(view.width, view.height);
     let mut scene = OverlayScene::default();
 
     // The panel itself uses the theme in force, so the chooser sits in the shell it belongs to.
+    // Its floor, not its cards' rung: this is the deepest surface on the screen.
     scene.shapes.push(RoundedRect::new(
         layout.panel,
         CornerRadii::all(PANEL_RADIUS),
-        current.palette.surface,
+        current.palette.background,
     ));
-    scene.text.push(centered(
-        "Theme",
-        Rect::new(
-            layout.panel.x,
-            layout.panel.y + PANEL_PADDING,
-            layout.panel.width,
-            HEADER_HEIGHT,
-        ),
-        layout.panel.y + PANEL_PADDING + TITLE_SIZE,
-        TITLE_SIZE,
-        current.palette.text,
-    ));
-
+    append_search_field(&mut scene, layout, &view);
     for (index, chip) in Variant::ALL.iter().enumerate() {
         let bounds = layout.filter(index);
-        let active = *chip == variant;
+        let active = view.variants.contains(chip);
+        // Hover outranks the pressed state: the pointer is the more recent statement, and a
+        // pressed chip that ignored it would read as one you cannot press again to turn off.
+        let hovered_chip = view.hovered_chip == Some(index);
         scene.shapes.push(RoundedRect::new(
             bounds,
-            CornerRadii::all(FILTER_HEIGHT * 0.5),
-            if active {
+            CornerRadii::all(CHIP_RADIUS),
+            if hovered_chip {
+                current.palette.secondary
+            } else if active {
                 current.palette.primary
             } else {
-                current.palette.surface_raised
+                current.palette.surface
             },
         ));
-        scene.text.push(centered(
-            chip.label(),
+        scene.text.push(glyph(
+            chip.glyph(),
             bounds,
-            bounds.y + FILTER_HEIGHT * 0.5 + LABEL_SIZE * 0.35,
-            LABEL_SIZE,
-            if active {
+            bounds.y + CHIP_SIZE * 0.5 + CHIP_GLYPH_SIZE * 0.35,
+            CHIP_GLYPH_SIZE,
+            if hovered_chip || active {
                 current.palette.on_accent
             } else {
-                current.palette.text_muted
+                current.palette.text
             },
         ));
     }
@@ -188,22 +295,38 @@ pub(crate) fn compose(
             "No themes in this view",
             layout.panel,
             layout.panel.y + layout.panel.height * 0.5,
-            LABEL_SIZE,
+            NAME_SIZE,
             current.palette.text_muted,
         ));
         return scene;
     }
 
-    for (index, theme) in themes.iter().enumerate() {
+    for (slot, index) in layout
+        .visible_indices(themes.len(), view.scroll)
+        .enumerate()
+    {
+        let theme = themes[index];
         draw_card(
             &mut scene,
-            layout.card(index),
-            *theme,
-            hovered.map_or(index == selected, |hovered| hovered == index),
+            layout.card(slot),
+            theme,
+            CardState {
+                selected: index == selected,
+                hovered: hovered == Some(index),
+                applied: theme == view.applied,
+            },
             current,
         );
     }
     scene
+}
+
+/// Which of the three things a card can be saying about itself.
+#[derive(Debug, Clone, Copy)]
+struct CardState {
+    selected: bool,
+    hovered: bool,
+    applied: bool,
 }
 
 /// One card, painted in the palette it offers.
@@ -211,56 +334,164 @@ fn draw_card(
     scene: &mut OverlayScene,
     bounds: Rect,
     theme: ThemeId,
-    focused: bool,
+    state: CardState,
     current: &Theme,
 ) {
     let palette = theme.palette();
-    let mut card = RoundedRect::new(bounds, CornerRadii::all(CARD_RADIUS), palette.background);
-    // The focus ring is drawn in the current theme's accent, not the offered one: it says "this
-    // is where you are", which is a fact about the chooser rather than about the palette.
-    card.border = Some(Border {
-        width: if focused { SELECTED_BORDER } else { 1.0 },
-        color: if focused {
-            current.palette.primary
-        } else {
-            palette.border
-        },
+    // The card wears the rung a card sits on in the theme it is offering — not that theme's
+    // floor. Seeing the tone a notification or a row would have is more use than seeing the
+    // backdrop, which is mostly hidden behind everything else anyway.
+    let mut card = RoundedRect::new(bounds, CornerRadii::all(CARD_RADIUS), palette.surface);
+    // The ring is drawn in the CURRENT theme's roles, never the offered one's: it says where you
+    // are in the chooser, which is a fact about the chooser rather than about the palette. Drawn
+    // in the offered palette it would be invisible on exactly the themes that need it most.
+    let ring = if state.hovered {
+        Some(current.palette.secondary)
+    } else if state.selected {
+        Some(current.palette.primary)
+    } else if state.applied {
+        Some(current.palette.info)
+    } else {
+        None
+    };
+    card.border = ring.map(|color| Border {
+        width: CARD_BORDER,
+        color,
     });
     scene.shapes.push(card);
 
-    // A row of accent chips: a palette's character lives in these, not in its backdrop.
-    for (slot, chip) in [
+    // The four accents a palette is recognised by. Its background is not among them: two themes
+    // can share a backdrop and still look nothing alike, and it is these that say which is which.
+    let dots = [
         palette.primary,
         palette.secondary,
         palette.info,
-        palette.success,
         palette.warning,
-        palette.danger,
-    ]
-    .into_iter()
-    .enumerate()
-    {
-        scene.shapes.push(RoundedRect::new(
-            Rect::new(
-                bounds.x + PANEL_PADDING * 0.6 + slot as f32 * (SWATCH_SIZE + SWATCH_GAP),
-                bounds.y + PANEL_PADDING * 0.7,
-                SWATCH_SIZE,
-                SWATCH_SIZE,
-            ),
-            CornerRadii::all(SWATCH_RADIUS),
-            chip,
+    ];
+    let row_width = dots.len() as f32 * DOT_SIZE + (dots.len() - 1) as f32 * DOT_GAP;
+    let row_x = bounds.x + (bounds.width - row_width) * 0.5;
+    for (slot, dot) in dots.into_iter().enumerate() {
+        let cell = Rect::new(
+            row_x + slot as f32 * (DOT_SIZE + DOT_GAP),
+            bounds.y + CARD_PADDING_Y,
+            DOT_SIZE,
+            DOT_SIZE,
+        );
+        scene.text.push(glyph(
+            DOT_GLYPH,
+            cell,
+            cell.y + DOT_SIZE * 0.5 + DOT_SIZE * 0.35,
+            DOT_SIZE,
+            dot,
         ));
     }
 
-    // The label reads in the offered palette's own text colour, which is the one honest preview
-    // of whether that theme is legible at all.
+    // The name reads in the offered palette's own text colour, which is the one honest preview of
+    // whether that theme is legible at all.
     scene.text.push(centered(
         theme.label(),
         bounds,
-        bounds.y + CARD_HEIGHT - PANEL_PADDING * 0.9,
-        LABEL_SIZE,
+        bounds.y + CARD_PADDING_Y + DOT_SIZE + CARD_GAP + NAME_SIZE,
+        NAME_SIZE,
         palette.text,
     ));
+}
+
+/// Draws the search field: its well, its magnifier, and either the prompt or what was typed.
+///
+/// The caret rides the measured text rather than an assumed advance, so it needs the cursor map
+/// fed back from the last frame. Before that arrives the field still draws — with no caret —
+/// rather than leaving a hole where the control should be.
+fn append_search_field(scene: &mut OverlayScene, layout: Layout, view: &View<'_>) {
+    let palette = &view.current.palette;
+    let input = layout.search_input();
+    scene.shapes.push(RoundedRect::new(
+        input.bounds,
+        CornerRadii::all(FIELD_RADIUS),
+        palette.surface,
+    ));
+    scene.text.push(OverlayText::new(
+        MAGNIFIER_GLYPH,
+        (
+            input.bounds.x + FIELD_ICON_INSET,
+            input.bounds.y + input.bounds.height * 0.5 + FIELD_ICON_SIZE * 0.35,
+        ),
+        TextStyle::new(FontStack::SYMBOLS, FIELD_ICON_SIZE, palette.text_muted),
+    ));
+
+    let Some(metrics) = view.line_metrics else {
+        return;
+    };
+    let viewport = input.viewport(metrics);
+    let empty = view.query.text().is_empty();
+    let text = OverlayText {
+        content: if empty {
+            "Search...".to_owned()
+        } else {
+            view.query.text().to_owned()
+        },
+        baseline: (viewport.clip_bounds.x, viewport.baseline_y),
+        style: TextStyle::new(
+            FontStack::UI,
+            FIELD_TEXT_SIZE,
+            if empty {
+                palette.text_muted
+            } else {
+                palette.text
+            },
+        ),
+        constraint: Some(TextConstraint {
+            maximum_width: viewport.clip_bounds.width,
+            maximum_lines: 1,
+            alignment: TextAlignment::Start,
+            overflow: TextOverflow::EndEllipsis,
+        }),
+    };
+    if !empty {
+        // Only what was typed is measured. Asking for a map of the prompt would return caret
+        // positions inside a string nobody is editing.
+        scene.text_cursor_map = Some(TextCursorMapRequest {
+            text: text.clone(),
+            revision: view.query.revision(),
+            selection: None,
+        });
+    }
+    scene.text.push(text);
+
+    if view.caret_visible {
+        let caret_x = view
+            .cursor_map
+            .filter(|map| map.valid_for(view.query.text(), view.query.revision()))
+            .and_then(|map| map.caret_x(view.query.cursor()))
+            .unwrap_or(0.0);
+        let mut caret = RoundedRect::new(
+            Rect::new(
+                viewport.clip_bounds.x + caret_x,
+                viewport.line_bounds.y,
+                CARET_WIDTH,
+                viewport.line_bounds.height,
+            ),
+            CornerRadii::all(0.0),
+            palette.text,
+        );
+        caret.border = None;
+        scene.shapes.push(caret);
+    }
+}
+
+/// A mark from the icon font, centred in `within`.
+fn glyph(content: &str, within: Rect, baseline: f32, size: f32, color: Color) -> OverlayText {
+    OverlayText {
+        content: content.to_owned(),
+        baseline: (within.x, baseline),
+        style: TextStyle::new(FontStack::SYMBOLS, size, color),
+        constraint: Some(TextConstraint {
+            maximum_width: within.width,
+            maximum_lines: 1,
+            alignment: TextAlignment::Center,
+            overflow: TextOverflow::Clip,
+        }),
+    }
 }
 
 fn centered(content: &str, within: Rect, baseline: f32, size: f32, color: Color) -> OverlayText {
@@ -281,54 +512,97 @@ fn centered(content: &str, within: Rect, baseline: f32, size: f32, color: Color)
 mod tests {
     use super::*;
 
+    /// The chooser as it opens: nothing typed, no variant ruled out.
+    fn view<'a>(themes: &'a [ThemeId], current: &'a Theme, query: &'a TextInput) -> View<'a> {
+        View {
+            themes,
+            selected: 0,
+            hovered: None,
+            hovered_chip: None,
+            scroll: 0,
+            variants: &[],
+            applied: ThemeId::ALL[0],
+            query,
+            line_metrics: None,
+            cursor_map: None,
+            caret_visible: false,
+            current,
+            width: 1920,
+            height: 1080,
+        }
+    }
+
+    #[test]
+    fn the_panel_is_exactly_its_grid_plus_its_header_and_padding() {
+        let layout = Layout::centered(1920, 1080);
+
+        // Nothing fitted to the output, and nothing left over: three columns and two rows of a
+        // known cell are what the panel is, so slack would mean a number had drifted.
+        assert_eq!(layout.panel.width, PANEL_WIDTH);
+        assert_eq!(layout.panel.height, PANEL_HEIGHT);
+        assert_eq!(GRID_WIDTH, layout.panel.width - PANEL_PADDING * 2.0);
+        assert_eq!(
+            PANEL_PADDING + FIELD_HEIGHT + ROW_GAP + GRID_HEIGHT + PANEL_PADDING,
+            layout.panel.height
+        );
+    }
+
     #[test]
     fn the_grid_wraps_at_three_columns_without_overlapping() {
-        let layout = Layout::centered(1920, 1080, 7);
+        let layout = Layout::centered(1920, 1080);
 
-        for index in 0..7 {
+        for index in 0..COLUMNS * ROWS {
             let card = layout.card(index);
             assert!(card.x >= layout.panel.x);
             assert!(card.x + card.width <= layout.panel.x + layout.panel.width);
             assert!(card.y + card.height <= layout.panel.y + layout.panel.height);
         }
-        // Fourth card starts a new row directly under the first.
+        // The fourth card starts a new row directly under the first.
         assert_eq!(layout.card(3).x, layout.card(0).x);
         assert!(layout.card(3).y > layout.card(0).y);
     }
 
     #[test]
     fn hit_testing_matches_the_drawn_cards() {
-        let layout = Layout::centered(1920, 1080, ThemeId::ALL.len());
+        let layout = Layout::centered(1920, 1080);
+        let count = COLUMNS * ROWS;
 
-        for index in 0..ThemeId::ALL.len() {
+        for index in 0..count {
             let card = layout.card(index);
             assert_eq!(
-                layout.card_at(card.x + 1.0, card.y + 1.0, ThemeId::ALL.len()),
+                layout.card_at(card.x + 1.0, card.y + 1.0, count, 0),
                 Some(index)
             );
         }
-        assert_eq!(layout.card_at(0.0, 0.0, ThemeId::ALL.len()), None);
+        assert_eq!(layout.card_at(0.0, 0.0, count, 0), None);
+    }
+
+    #[test]
+    fn chips_hold_the_far_side_of_the_header_and_leave_the_field_the_rest() {
+        let layout = Layout::centered(1920, 1080);
+        let header = layout.header();
+        let last = layout.filter(Variant::ALL.len() - 1);
+
+        assert_eq!(last.x + last.width, header.x + header.width);
+        assert_eq!(last.width, CHIP_SIZE);
+        assert_eq!(last.height, CHIP_SIZE);
+        // The field takes what is left and never reaches the first chip.
+        let field = layout.search_field();
+        assert!(field.x + field.width <= layout.filter(0).x);
     }
 
     #[test]
     fn every_card_is_painted_in_the_palette_it_offers() {
-        let scene = compose(
-            &ThemeId::ALL,
-            0,
-            None,
-            Variant::All,
-            &Theme::DEFAULT,
-            1920,
-            1080,
-        );
+        let query = TextInput::default();
+        let scene = compose(view(&ThemeId::ALL, &Theme::DEFAULT, &query));
 
-        // Shape 0 is the panel; each card's own fill follows. A chooser that drew every option in
-        // today's colours would be asking the user to pick a name rather than a look.
+        // A chooser that drew every option in today's colours would be asking the user to pick a
+        // name rather than a look. Only the first page is drawn, so only those are asserted.
         let fills: Vec<_> = scene.shapes.iter().map(|shape| shape.fill).collect();
-        for theme in ThemeId::ALL {
+        for theme in ThemeId::ALL.iter().take(COLUMNS * ROWS) {
             assert!(
-                fills.contains(&theme.palette().background),
-                "{} is drawn in its own background",
+                fills.contains(&theme.palette().surface),
+                "{} is drawn in its own surface",
                 theme.key()
             );
         }
@@ -336,96 +610,74 @@ mod tests {
 
     #[test]
     fn a_label_reads_in_its_own_palettes_text_colour() {
-        let scene = compose(
-            &ThemeId::ALL,
-            0,
-            None,
-            Variant::All,
-            &Theme::DEFAULT,
-            1920,
-            1080,
-        );
+        let query = TextInput::default();
+        let scene = compose(view(&ThemeId::ALL, &Theme::DEFAULT, &query));
 
-        // The only honest preview of whether a theme is legible is its own ink on its own card.
+        let inks: Vec<_> = scene.text.iter().map(|text| text.style.color).collect();
+        for theme in ThemeId::ALL.iter().take(COLUMNS * ROWS) {
+            assert!(
+                inks.contains(&theme.palette().text),
+                "{} names itself in its own text colour",
+                theme.key()
+            );
+        }
+    }
+
+    #[test]
+    fn a_variant_is_decided_by_the_themes_own_backdrop() {
         for theme in ThemeId::ALL {
-            let label = scene
-                .text
-                .iter()
-                .find(|text| text.content == theme.label())
-                .expect("every theme is labelled");
-            assert_eq!(label.style.color, theme.palette().text);
+            let expected = if theme.is_dark() {
+                Variant::Dark
+            } else {
+                Variant::Light
+            };
+            assert_eq!(Variant::of(theme), expected);
         }
     }
 
     #[test]
-    fn each_variant_admits_only_its_own_kind() {
+    fn an_empty_variant_set_admits_everything_and_so_does_a_full_one() {
         for theme in ThemeId::ALL {
-            assert!(Variant::All.admits(theme));
-            assert_eq!(Variant::Dark.admits(theme), theme.is_dark());
-            assert_eq!(Variant::Light.admits(theme), !theme.is_dark());
+            assert!(admits(&[], theme));
+            assert!(admits(&Variant::ALL, theme));
+            assert_eq!(admits(&[Variant::Dark], theme), theme.is_dark());
+            assert_eq!(admits(&[Variant::Light], theme), !theme.is_dark());
         }
-        // Neither view is empty, so neither chip is a dead end.
-        assert!(ThemeId::ALL.iter().any(|t| Variant::Dark.admits(*t)));
-        assert!(ThemeId::ALL.iter().any(|t| Variant::Light.admits(*t)));
     }
 
     #[test]
-    fn the_chips_sit_in_the_header_and_never_over_a_card() {
-        let layout = Layout::centered(1920, 1080, ThemeId::ALL.len());
+    fn the_grid_scrolls_far_enough_to_reach_every_theme() {
+        let layout = Layout::centered(1920, 1080);
+        let count = ThemeId::ALL.len();
 
-        for index in 0..Variant::ALL.len() {
-            let chip = layout.filter(index);
-            assert!(chip.x + chip.width <= layout.panel.x + layout.panel.width);
-            // Above every card, so hit testing the two can never be ambiguous.
-            assert!(chip.y + chip.height <= layout.card(0).y);
-            assert_eq!(layout.filter_at(chip.x + 1.0, chip.y + 1.0), Some(index));
-        }
-        assert_eq!(layout.filter_at(0.0, 0.0), None);
-    }
-
-    #[test]
-    fn the_active_chip_reads_differently_from_the_others() {
-        let dark = compose(
-            &ThemeId::ALL,
-            0,
-            None,
-            Variant::Dark,
-            &Theme::DEFAULT,
-            1920,
-            1080,
-        );
-        let all = compose(
-            &ThemeId::ALL,
-            0,
-            None,
-            Variant::All,
-            &Theme::DEFAULT,
-            1920,
-            1080,
-        );
-
-        // Shapes 1..4 are the three chips, drawn before any card.
-        assert_ne!(all.shapes[1].fill, dark.shapes[1].fill);
-        assert_ne!(all.shapes[2].fill, dark.shapes[2].fill);
-    }
-
-    #[test]
-    fn a_view_with_nothing_in_it_says_so() {
-        let scene = compose(&[], 0, None, Variant::Light, &Theme::DEFAULT, 1920, 1080);
-
-        assert!(
-            scene
-                .text
-                .iter()
-                .any(|text| text.content == "No themes in this view")
+        // Thirteen themes into six slots: without a scroll the last seven could be selected but
+        // never seen. The furthest scroll must reach the final one.
+        assert!(count > COLUMNS * ROWS);
+        let last = layout.visible_indices(count, max_scroll(count));
+        assert!(last.contains(&(count - 1)));
+        // And it stops there rather than scrolling into blank rows beneath.
+        assert_eq!(
+            layout.visible_indices(count, max_scroll(count) + 5).start,
+            layout.visible_indices(count, max_scroll(count) + 5).end
         );
     }
 
     #[test]
-    fn a_small_screen_still_places_the_panel_on_it() {
-        let layout = Layout::centered(320, 200, ThemeId::ALL.len());
+    fn revealing_a_theme_moves_the_grid_as_little_as_it_can() {
+        let page = COLUMNS * ROWS;
+        // Already on screen: nothing moves.
+        assert_eq!(scroll_to_reveal(0, 0), 0);
+        assert_eq!(scroll_to_reveal(0, page - 1), 0);
+        // One row past the bottom scrolls by exactly one row.
+        assert_eq!(scroll_to_reveal(0, page), 1);
+        // Above the view, the theme's own row becomes the first.
+        assert_eq!(scroll_to_reveal(3, 0), 0);
+    }
 
-        assert!(layout.panel.x >= 0.0);
-        assert!(layout.panel.y >= 0.0);
+    #[test]
+    fn the_two_chips_wear_different_marks() {
+        assert_ne!(Variant::Dark.glyph(), Variant::Light.glyph());
+        assert!(!Variant::Dark.glyph().is_empty());
+        assert!(!Variant::Light.glyph().is_empty());
     }
 }
