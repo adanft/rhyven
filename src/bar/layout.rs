@@ -12,25 +12,50 @@ use crate::shared::ui::{
     TextOverflow, TextStyle,
 };
 
-pub(crate) const BAR_HEIGHT: u32 = 32;
+/// The bar claims this much of the screen edge. The islands are shorter than it: the difference
+/// is the margin they float in, which is what lets the wallpaper read as continuous behind them.
+pub(crate) const BAR_HEIGHT: u32 = 42;
 
-const EDGE_PADDING: f32 = 8.0;
-const PILL_HEIGHT: f32 = 22.0;
+/// The bar's own inset, on the left, the right, and the top. Nothing at the bottom — an island
+/// sits closer to the screen edge than to the window's, which is what makes the row read as
+/// hanging from the top rather than as a band drawn across it.
+const EDGE_PADDING: f32 = 6.0;
+const CONTENT_TOP: f32 = 6.0;
+/// An island's height, and with it every radius on the bar: a capsule is half its own height, so
+/// there is no separate rounding constant that could drift from the shape it rounds.
+const ISLAND_HEIGHT: f32 = 30.0;
+/// Islands are centred in what is left of the bar under [`CONTENT_TOP`], leaving three pixels
+/// beneath them. Not a step on the spacing scale — a hairline between two surfaces.
+const ISLAND_TOP: f32 = CONTENT_TOP + (BAR_HEIGHT as f32 - CONTENT_TOP - ISLAND_HEIGHT) * 0.5;
+const ISLAND_RADIUS: f32 = ISLAND_HEIGHT * 0.5;
+/// Between two islands. Deliberately narrower than the padding inside one, so a gap reads as a
+/// seam between groups rather than as more of the same row.
+const ISLAND_GAP: f32 = 6.0;
+/// Breathing room inside an island that holds readings, on each side of the run.
+const ISLAND_PADDING_X: f32 = 18.0;
+/// Inside an island that holds a single reading — the clock, the date — where a run's worth of
+/// padding would leave one short string swimming.
+const ISLAND_PADDING_X_SOLO: f32 = 12.0;
+/// The workspace island's own padding. Wider than a reading's, because a pill is already a
+/// filled shape and needs the extra room to stop reading as though it were touching the edge.
+const ISLAND_PADDING_X_PILLS: f32 = 16.0;
+const PILL_HEIGHT: f32 = 18.0;
 const PILL_GAP: f32 = 4.0;
 /// The active workspace's pill grows rather than merely recoloring, so it reads as the one
 /// you're on even at a glance. Capsule radius is always half the pill's own height — there is
 /// no separate radius to keep in sync with it.
-const PILL_ACTIVE_WIDTH_FACTOR: f32 = 2.2;
-/// Every right-side module is this tall, so the row reads as one band rather than a set of
-/// separately-sized controls.
-const MODULE_HEIGHT: f32 = 22.0;
-const MODULE_RADIUS: f32 = 6.0;
-const MODULE_GAP: f32 = 4.0;
-/// The wider space that separates the workspace pills from the left module cluster, so the two
-/// read as different things rather than one long row of controls.
-const CLUSTER_GAP: f32 = 12.0;
-/// Breathing room inside a module, on each side of its contents.
-const MODULE_PADDING_X: f32 = 6.0;
+const PILL_ACTIVE_WIDTH_FACTOR: f32 = 2.0;
+/// Every module is as tall as the island it sits in, so a run reads as one plate rather than as
+/// a set of separately-sized controls stacked on a backing.
+const MODULE_HEIGHT: f32 = ISLAND_HEIGHT;
+/// Between two modules sharing an island. There is no plate between them to separate — they sit
+/// on one — so this is the whole separation and it is wider than a gap between plates would be.
+const MODULE_GAP: f32 = 12.0;
+/// The gap between the workspace island and the one holding the left readings.
+const CLUSTER_GAP: f32 = ISLAND_GAP;
+/// Breathing room inside a module, on each side of its contents. Zero: a module no longer draws
+/// a plate of its own, so its bounds are exactly its contents and the island supplies the room.
+const MODULE_PADDING_X: f32 = 0.0;
 /// The space a glyph is given. Fixed rather than measured: the bar's icon font draws every glyph
 /// in one advance width, so measuring would return this number back.
 const MODULE_GLYPH_WIDTH: f32 = 14.0;
@@ -43,12 +68,14 @@ const MODULE_VALUE_CHAR_WIDTH: f32 = 7.5;
 /// A small badge dot, not sized to match anything else — it only ever needs to read as "there is
 /// something," never to be legible on its own.
 const MODULE_BADGE_SIZE: f32 = 8.0;
-const LABEL_SIZE: f32 = 13.0;
+const LABEL_SIZE: f32 = 12.0;
 const CLOCK_SIZE: f32 = 13.0;
 /// Wide enough for `HH:MM` at the clock size with room to spare, so the centered module never
 /// resizes as the digits change.
 const CLOCK_WIDTH: f32 = 56.0;
-const BASELINE: f32 = 21.0;
+/// Derived from the island rather than stated, so text stays centred in the plate it sits on
+/// however tall that plate becomes.
+const BASELINE: f32 = ISLAND_TOP + ISLAND_HEIGHT * 0.5 + CLOCK_SIZE * 0.35;
 
 /// How much an empty workspace's fill dims relative to an occupied one — the two share a hue and
 /// are told apart only by this.
@@ -60,7 +87,9 @@ const PILL_EMPTY_ALPHA: f32 = 0.55;
 /// drawing site still reads a named field, exactly as it read a named constant before.
 #[derive(Debug, Clone, Copy)]
 pub(crate) struct BarColors {
-    background: Color,
+    /// The plate a run of controls floats on. The bar itself paints nothing — the wallpaper
+    /// shows through everywhere an island is not — so this is the only ground the bar has.
+    island: Color,
     pill_focused: Color,
     pill_occupied: Color,
     /// An unoccupied workspace shares the occupied hue, dimmed — not a colour of its own, so it
@@ -71,9 +100,6 @@ pub(crate) struct BarColors {
     /// role, not the shared neutral hover tone: a pill's fill already carries strong state
     /// colours, so the neutral would read as duller than the states it is overriding.
     pill_hover: Color,
-    /// A module's resting fill. Kept apart from the occupied pill even though the two once shared
-    /// a value by coincidence — a module's look is not a workspace state.
-    module_idle: Color,
     module_hover: Color,
     text_primary: Color,
     text_on_focus: Color,
@@ -87,13 +113,12 @@ pub(crate) struct BarColors {
 impl BarColors {
     pub(crate) const fn resolve(palette: &Palette) -> Self {
         Self {
-            background: palette.background,
+            island: palette.surface,
             pill_focused: palette.primary,
             pill_occupied: palette.info,
             pill_empty: palette.info.multiplied_alpha(PILL_EMPTY_ALPHA),
             pill_urgent: palette.danger,
             pill_hover: palette.secondary,
-            module_idle: palette.surface,
             module_hover: palette.surface_hover,
             text_primary: palette.text,
             text_on_focus: palette.on_accent,
@@ -172,22 +197,14 @@ impl BarLayout {
         Self { width }
     }
 
-    pub(crate) fn background(self, colors: BarColors) -> RoundedRect {
-        RoundedRect::new(
-            Rect::new(0.0, 0.0, self.width, BAR_HEIGHT as f32),
-            CornerRadii::all(0.0),
-            colors.background,
-        )
-    }
-
     /// The clock is centered on the bar itself, not on the space left over by its neighbours, so
     /// it stays put as workspaces appear and disappear.
     pub(crate) fn clock(self) -> Rect {
         Rect::new(
             (self.width - CLOCK_WIDTH) * 0.5,
-            0.0,
+            ISLAND_TOP,
             CLOCK_WIDTH,
-            BAR_HEIGHT as f32,
+            ISLAND_HEIGHT,
         )
     }
 
@@ -202,28 +219,39 @@ impl BarLayout {
     /// gets. It is the notification indicator, and reaching the center is the whole reason the
     /// bar exists: an unreachable indicator is a worse failure than one drawn tight against the
     /// clock on a display nobody has.
+    /// Dropping stays per module even though modules now share a plate. The island is derived
+    /// from whatever survived rather than reserved up front, so a run that loses its leftmost
+    /// readings gets a shorter plate instead of the row losing the whole group at once.
     fn right_row<'a>(self, modules: &'a [ModuleContent]) -> Vec<ModuleGeometry<'a>> {
-        let limit = self.clock().x + self.clock().width + EDGE_PADDING;
+        let clock = self.clock_island();
+        let limit = clock.x + clock.width + ISLAND_GAP;
         let mut right = self.width - EDGE_PADDING;
         let mut placed = Vec::new();
-        for module in modules.iter().rev() {
-            let width = module_width(module);
-            if right - width < limit && !placed.is_empty() {
+        for run in runs(modules).into_iter().rev() {
+            let padding = run_padding(run.len());
+            let mut x = right - padding;
+            let mut placed_here = 0;
+            for module in run.iter().rev() {
+                let width = module_width(module);
+                if x - width < limit + padding && !placed.is_empty() {
+                    break;
+                }
+                placed.push(ModuleGeometry {
+                    bounds: Rect::new(x - width, ISLAND_TOP, width, MODULE_HEIGHT),
+                    module,
+                });
+                x -= width + MODULE_GAP;
+                placed_here += 1;
+            }
+            if placed_here == 0 {
                 break;
             }
-            placed.push(ModuleGeometry {
-                bounds: Rect::new(
-                    right - width,
-                    (BAR_HEIGHT as f32 - MODULE_HEIGHT) * 0.5,
-                    width,
-                    MODULE_HEIGHT,
-                ),
-                module,
-            });
-            right -= width + MODULE_GAP;
+            // Back over the trailing gap to the leftmost survivor, then out past this island's
+            // own padding and the seam to the next one.
+            right = x + MODULE_GAP - padding - ISLAND_GAP;
         }
         // Rebuilt left to right so the row is drawn in the slice's own reading order.
-        placed.reverse();
+        placed.sort_by(|left, right| left.bounds.x.total_cmp(&right.bounds.x));
         placed
     }
 
@@ -238,31 +266,61 @@ impl BarLayout {
         workspaces: &[Workspace],
         modules: &'a [ModuleContent],
     ) -> Vec<ModuleGeometry<'a>> {
-        let limit = self.clock().x - EDGE_PADDING;
-        let mut x = self
-            .visible_pills(workspaces)
-            .last()
-            .map_or(EDGE_PADDING, |pill| {
-                pill.bounds.x + pill.bounds.width + CLUSTER_GAP
-            });
+        let limit = self.clock_island().x - ISLAND_GAP;
+        // Past the workspace island's own right edge, not past the last pill: the island's
+        // padding is part of it, and a reading starting inside that padding would sit on the
+        // plate the pills are floating on.
+        let mut left = self
+            .pill_island_bounds(workspaces)
+            .map_or(EDGE_PADDING, |island| island.x + island.width + CLUSTER_GAP);
         let mut placed = Vec::new();
-        for module in modules {
-            let width = module_width(module);
-            if x + width > limit {
+        for run in runs(modules) {
+            let padding = run_padding(run.len());
+            let mut x = left + padding;
+            let mut placed_here = 0;
+            for module in run {
+                let width = module_width(module);
+                if x + width > limit - padding {
+                    break;
+                }
+                placed.push(ModuleGeometry {
+                    bounds: Rect::new(x, ISLAND_TOP, width, MODULE_HEIGHT),
+                    module,
+                });
+                x += width + MODULE_GAP;
+                placed_here += 1;
+            }
+            if placed_here == 0 {
                 break;
             }
-            placed.push(ModuleGeometry {
-                bounds: Rect::new(
-                    x,
-                    (BAR_HEIGHT as f32 - MODULE_HEIGHT) * 0.5,
-                    width,
-                    MODULE_HEIGHT,
-                ),
-                module,
-            });
-            x += width + MODULE_GAP;
+            // Back over the trailing gap to the rightmost survivor, then out past this island's
+            // own padding and the seam to the next one.
+            left = x - MODULE_GAP + padding + ISLAND_GAP;
         }
         placed
+    }
+
+    /// The clock's own plate. Its edges are what the two clusters stop against, so they stop
+    /// against the thing they can actually see rather than against the text inside it.
+    fn clock_island(self) -> Rect {
+        let clock = self.clock();
+        Rect::new(
+            clock.x - ISLAND_PADDING_X_SOLO,
+            ISLAND_TOP,
+            clock.width + ISLAND_PADDING_X_SOLO * 2.0,
+            ISLAND_HEIGHT,
+        )
+    }
+
+    /// The workspace island's extent, or nothing when no pill fits and there is no island to
+    /// draw. Derived from the pills so the plate can never disagree with what sits on it.
+    fn pill_island_bounds(self, workspaces: &[Workspace]) -> Option<Rect> {
+        let pills = self.visible_pills(workspaces);
+        let first = pills.first()?;
+        let last = pills.last()?;
+        let left = first.bounds.x - ISLAND_PADDING_X_PILLS;
+        let right = last.bounds.x + last.bounds.width + ISLAND_PADDING_X_PILLS;
+        Some(Rect::new(left, ISLAND_TOP, right - left, ISLAND_HEIGHT))
     }
 
     /// Pills that fit before the clock, left to right, in the order they are given. A bar narrow
@@ -271,8 +329,8 @@ impl BarLayout {
     /// no longer be derived from its index alone; `scene`, `hit`, and `hover` all call this once
     /// and share the result, so the three can never disagree about where a pill actually sits.
     fn visible_pills<'a>(self, workspaces: &'a [Workspace]) -> Vec<PillGeometry<'a>> {
-        let limit = self.clock().x - EDGE_PADDING;
-        let mut x = EDGE_PADDING;
+        let limit = self.clock_island().x - ISLAND_GAP - ISLAND_PADDING_X_PILLS;
+        let mut x = EDGE_PADDING + ISLAND_PADDING_X_PILLS;
         let mut pills = Vec::new();
         for workspace in workspaces {
             let width = pill_width(workspace);
@@ -282,7 +340,7 @@ impl BarLayout {
             pills.push(PillGeometry {
                 bounds: Rect::new(
                     x,
-                    (BAR_HEIGHT as f32 - PILL_HEIGHT) * 0.5,
+                    ISLAND_TOP + (ISLAND_HEIGHT - PILL_HEIGHT) * 0.5,
                     width,
                     PILL_HEIGHT,
                 ),
@@ -317,10 +375,26 @@ impl BarLayout {
         labels.clear();
         labels.extend(pills.iter().map(|pill| pill.workspace.id.to_string()));
 
-        let mut shapes = Vec::with_capacity(2 + pills.len());
+        let left_row = self.left_row(workspaces, modules.left);
+        let right_row = self.right_row(modules.right);
+
+        let mut shapes = Vec::with_capacity(4 + pills.len());
         let mut text = Vec::with_capacity(1 + pills.len());
         let mut bitmap_slots = Vec::new();
-        shapes.push(self.background(colors).scaled(factor));
+
+        // Every plate first, so nothing that sits on one can be painted under it. The bar itself
+        // contributes no shape at all: what is not an island is the wallpaper.
+        let plate = |bounds: Rect| {
+            RoundedRect::new(bounds, CornerRadii::all(ISLAND_RADIUS), colors.island).scaled(factor)
+        };
+        shapes.extend(self.pill_island_bounds(workspaces).map(plate));
+        shapes.push(plate(self.clock_island()));
+        shapes.extend(
+            module_islands(&left_row)
+                .into_iter()
+                .chain(module_islands(&right_row))
+                .map(plate),
+        );
 
         for (index, pill) in pills.iter().enumerate() {
             let state = WorkspaceState::resolve(
@@ -373,11 +447,7 @@ impl BarLayout {
 
         // Both clusters draw through the same code, so a module cannot look different for
         // sitting on one side of the clock rather than the other.
-        for placed in self
-            .left_row(workspaces, modules.left)
-            .iter()
-            .chain(self.right_row(modules.right).iter())
-        {
+        for placed in left_row.iter().chain(right_row.iter()) {
             draw_module(
                 placed,
                 hover,
@@ -473,6 +543,65 @@ struct ModuleGeometry<'a> {
     module: &'a ModuleContent,
 }
 
+/// Whether a module opens an island of its own rather than joining the run before it.
+///
+/// The date is the one that does. It is not a reading about the machine — every other module in
+/// the row is — and sitting on its own plate is how the row says so without a separator glyph.
+const fn starts_island(id: ModuleId) -> bool {
+    matches!(id, ModuleId::Date)
+}
+
+/// A cluster's modules split into the runs that each share one plate.
+fn runs(modules: &[ModuleContent]) -> Vec<&[ModuleContent]> {
+    let mut runs = Vec::new();
+    let mut start = 0;
+    for (index, module) in modules.iter().enumerate() {
+        if index > start && starts_island(module.id) {
+            runs.push(&modules[start..index]);
+            start = index;
+        }
+    }
+    if start < modules.len() {
+        runs.push(&modules[start..]);
+    }
+    runs
+}
+
+/// A lone module gets the narrower padding. A run's worth of room around one short reading
+/// leaves it swimming, and the clock and the date are exactly that case.
+fn run_padding(length: usize) -> f32 {
+    if length == 1 {
+        ISLAND_PADDING_X_SOLO
+    } else {
+        ISLAND_PADDING_X
+    }
+}
+
+/// The plates under one cluster, derived from the modules already placed on them.
+///
+/// Read back out of the placed row rather than remembered from placing it, so a plate cannot
+/// end up describing a run the row no longer holds — a module dropped for want of room takes
+/// its share of the island with it.
+fn module_islands(placed: &[ModuleGeometry<'_>]) -> Vec<Rect> {
+    let mut islands = Vec::new();
+    let mut start = 0;
+    for index in 1..=placed.len() {
+        if index < placed.len() && !starts_island(placed[index].module.id) {
+            continue;
+        }
+        let run = &placed[start..index];
+        let (Some(first), Some(last)) = (run.first(), run.last()) else {
+            continue;
+        };
+        let padding = run_padding(run.len());
+        let left = first.bounds.x - padding;
+        let right = last.bounds.x + last.bounds.width + padding;
+        islands.push(Rect::new(left, ISLAND_TOP, right - left, ISLAND_HEIGHT));
+        start = index;
+    }
+    islands
+}
+
 /// Draws one placed module: its plate, its glyph, its optional reading, and its optional badge.
 fn draw_module<'a>(
     placed: &ModuleGeometry<'a>,
@@ -485,18 +614,27 @@ fn draw_module<'a>(
 ) {
     let bounds = placed.bounds;
     let hovered = hover == Some(BarZone::Module(placed.module.id));
-    shapes.push(
-        RoundedRect::new(
-            bounds,
-            CornerRadii::all(MODULE_RADIUS),
-            if hovered {
-                colors.module_hover
-            } else {
-                colors.module_idle
-            },
-        )
-        .scaled(factor),
-    );
+    // Only hover draws a plate. At rest a module has no shape of its own — the island under the
+    // whole run is its ground, and a second plate on top of it would read as a raised tile in a
+    // row that has none. The bleed spreads the tint into half the gap on either side, so the
+    // hovered module reads as a control rather than as a highlight fitted to its own glyphs; half
+    // a gap is the most it can take without touching the neighbour's own bleed.
+    if hovered {
+        let bleed = MODULE_GAP * 0.5;
+        shapes.push(
+            RoundedRect::new(
+                Rect::new(
+                    bounds.x - bleed,
+                    bounds.y,
+                    bounds.width + bleed * 2.0,
+                    bounds.height,
+                ),
+                CornerRadii::all(ISLAND_RADIUS),
+                colors.module_hover,
+            )
+            .scaled(factor),
+        );
+    }
 
     let ink = tint_color(placed.module.tint, colors);
     let baseline_y = bounds.y + MODULE_HEIGHT * 0.5 + LABEL_SIZE * 0.35;
@@ -655,6 +793,20 @@ mod tests {
         layout.right_row(modules)[index].bounds
     }
 
+    /// The shapes a scene draws *on* its islands, with the islands themselves dropped.
+    ///
+    /// Islands are all laid down first and all wear the one island fill, so skipping that run
+    /// leaves the pills and whatever plate hover added — and leaves a test free to say which
+    /// pill it means without also having to know how many plates went underneath.
+    fn on_islands(scene: &BarScene<'_>) -> Vec<RoundedRect> {
+        scene
+            .shapes
+            .iter()
+            .skip_while(|shape| shape.fill == COLORS.island)
+            .cloned()
+            .collect()
+    }
+
     /// A right-cluster-only arrangement, which is what every test that is not itself about the
     /// left cluster wants.
     fn right(modules: &[ModuleContent]) -> BarModules<'_> {
@@ -673,9 +825,15 @@ mod tests {
         let list = workspaces(1, 0);
         let first = nth_pill(layout, &list, 0);
 
-        assert_eq!(layout.background(COLORS).bounds.height, BAR_HEIGHT as f32);
-        assert_eq!(first.x, EDGE_PADDING);
-        assert_eq!(indicator.x + indicator.width, 1920.0 - EDGE_PADDING);
+        // The bar itself paints nothing; it is the islands that claim the edges, and each one
+        // holds its contents a padding's width in from its own.
+        let pill_island = layout.pill_island_bounds(&list).expect("a pill fits");
+        assert_eq!(pill_island.x, EDGE_PADDING);
+        assert_eq!(first.x, EDGE_PADDING + ISLAND_PADDING_X_PILLS);
+        assert_eq!(
+            indicator.x + indicator.width,
+            1920.0 - EDGE_PADDING - ISLAND_PADDING_X_SOLO
+        );
         // The clock is centered on the bar, not on the leftover space.
         assert_eq!(clock.x + clock.width * 0.5, 960.0);
         assert!(first.x + first.width < clock.x);
@@ -702,10 +860,11 @@ mod tests {
         assert_eq!(placed[0].module.id, ModuleId::Date);
         assert_eq!(placed[1].module.id, ModuleId::Notifications);
         assert!(placed[0].bounds.x < placed[1].bounds.x);
-        // The last module in the slice is the one anchored to the edge.
+        // The last module in the slice is the one anchored to the edge — a padding's width in
+        // from it, which is where its island's own edge lands on the bar's.
         assert_eq!(
             placed[1].bounds.x + placed[1].bounds.width,
-            1920.0 - EDGE_PADDING
+            1920.0 - EDGE_PADDING - run_padding(row.len())
         );
         assert_eq!(
             placed[1].bounds.x,
@@ -729,11 +888,13 @@ mod tests {
         assert_eq!(few[1].module.id, ModuleId::Ram);
         // More workspaces push the cluster right; it never overlaps them or claims a fixed slot.
         assert!(many[0].bounds.x > few[0].bounds.x);
+        // It follows the workspace island's edge, not the last pill's: the padding between the
+        // two belongs to the island, and a reading starting inside it would sit on their plate.
         let six = workspaces(6, 0);
-        let last_pill = layout.visible_pills(&six).pop().unwrap().bounds;
+        let island = layout.pill_island_bounds(&six).expect("pills fit");
         assert_eq!(
             many[0].bounds.x,
-            last_pill.x + last_pill.width + CLUSTER_GAP
+            island.x + island.width + CLUSTER_GAP + run_padding(load.len())
         );
     }
 
@@ -743,8 +904,12 @@ mod tests {
         let load = vec![crate::bar::modules::processor(12)];
 
         // An absent compositor empties the workspace module; the load readings must not be left
-        // hanging in space where the pills would have been.
-        assert_eq!(layout.left_row(&[], &load)[0].bounds.x, EDGE_PADDING);
+        // hanging in space where the pills would have been. Their island claims the bar's edge,
+        // and the reading sits a padding's width inside it.
+        assert_eq!(
+            layout.left_row(&[], &load)[0].bounds.x,
+            EDGE_PADDING + run_padding(load.len())
+        );
     }
 
     #[test]
@@ -818,15 +983,17 @@ mod tests {
             COLORS,
         );
 
-        // Shapes are background, then the left cluster in order, then the right.
+        // Every island first — the clock's, then each cluster's — and only then the one plate
+        // hover adds. A module at rest contributes no shape at all, so the hovered one is the
+        // only fill here that is not an island.
         let fills: Vec<_> = hovered.shapes.iter().map(|shape| shape.fill).collect();
         assert_eq!(
             fills,
             vec![
-                COLORS.background,
-                COLORS.module_idle,
-                COLORS.module_hover,
-                COLORS.module_idle
+                COLORS.island,
+                COLORS.island,
+                COLORS.island,
+                COLORS.module_hover
             ]
         );
     }
@@ -862,7 +1029,7 @@ mod tests {
         assert_eq!(placed[0].module.id, ModuleId::Notifications);
         assert_eq!(
             placed[0].bounds.x + placed[0].bounds.width,
-            200.0 - EDGE_PADDING
+            200.0 - EDGE_PADDING - run_padding(row.len())
         );
 
         // Absurdly narrow still draws the indicator. Reaching the center is why the bar exists,
@@ -933,8 +1100,11 @@ mod tests {
             &mut labels,
             COLORS,
         );
-        let last = shown.shapes[shown.shapes.len() - 2].bounds;
-        assert!(last.x + last.width <= narrow.clock().x);
+        // Whatever survived stays clear of the clock's own plate, not merely of its text: the
+        // plate is what a person sees, and a pill tucked under its padding still overlaps it.
+        for pill in on_islands(&shown) {
+            assert!(pill.bounds.x + pill.bounds.width <= narrow.clock_island().x);
+        }
         // Even an absurdly narrow bar still draws its clock and indicator.
         let sliver = BarLayout::new(64.0);
         let few = workspaces(4, 0);
@@ -978,7 +1148,8 @@ mod tests {
             COLORS,
         );
 
-        let pills: Vec<_> = scene.shapes[1..4].iter().map(|pill| pill.fill).collect();
+        let drawn = on_islands(&scene);
+        let pills: Vec<_> = drawn[0..3].iter().map(|pill| pill.fill).collect();
         assert_eq!(
             pills,
             vec![
@@ -992,8 +1163,8 @@ mod tests {
         assert_eq!(scene.text[1].style.color, COLORS.text_on_focus);
         // The active pill grows rather than only recoloring — that is how it reads as "the one
         // you're on" even at a glance, without needing to notice a color at all.
-        let focused_width = scene.shapes[2].bounds.width;
-        let idle_width = scene.shapes[1].bounds.width;
+        let focused_width = drawn[1].bounds.width;
+        let idle_width = drawn[0].bounds.width;
         assert_eq!(focused_width, idle_width * PILL_ACTIVE_WIDTH_FACTOR);
     }
 
@@ -1064,15 +1235,16 @@ mod tests {
             COLORS,
         );
 
-        assert_eq!(scene.shapes[1].fill, COLORS.pill_focused);
-        assert_eq!(scene.shapes[2].fill, COLORS.pill_occupied);
-        assert_eq!(scene.shapes[3].fill, COLORS.pill_empty);
+        let pills = on_islands(&scene);
+        assert_eq!(pills[0].fill, COLORS.pill_focused);
+        assert_eq!(pills[1].fill, COLORS.pill_occupied);
+        assert_eq!(pills[2].fill, COLORS.pill_empty);
         // Active reads as its own hue entirely; empty shares occupied's hue, dimmed.
-        assert_ne!(scene.shapes[1].fill, scene.shapes[2].fill);
-        assert_ne!(scene.shapes[2].fill.alpha, scene.shapes[3].fill.alpha);
-        assert_eq!(scene.shapes[2].fill.red, scene.shapes[3].fill.red);
-        assert_eq!(scene.shapes[2].fill.green, scene.shapes[3].fill.green);
-        assert_eq!(scene.shapes[2].fill.blue, scene.shapes[3].fill.blue);
+        assert_ne!(pills[0].fill, pills[1].fill);
+        assert_ne!(pills[1].fill.alpha, pills[2].fill.alpha);
+        assert_eq!(pills[1].fill.red, pills[2].fill.red);
+        assert_eq!(pills[1].fill.green, pills[2].fill.green);
+        assert_eq!(pills[1].fill.blue, pills[2].fill.blue);
     }
 
     #[test]
@@ -1096,7 +1268,7 @@ mod tests {
             COLORS,
         );
 
-        assert_eq!(scene.shapes[1].fill, COLORS.pill_urgent);
+        assert_eq!(on_islands(&scene)[0].fill, COLORS.pill_urgent);
         assert_eq!(scene.text[0].style.color, COLORS.text_on_focus);
     }
 
@@ -1122,7 +1294,7 @@ mod tests {
             COLORS,
         );
 
-        assert_eq!(scene.shapes[1].fill, COLORS.pill_focused);
+        assert_eq!(on_islands(&scene)[0].fill, COLORS.pill_focused);
     }
 
     #[test]
@@ -1325,12 +1497,15 @@ mod tests {
             COLORS,
         );
 
-        assert_eq!(unhovered.shapes[1].fill, COLORS.pill_occupied);
-        assert_eq!(idle_hovered.shapes[1].fill, COLORS.pill_hover);
+        // Islands are laid down first — the pills', the clock's, and the indicator's — so the
+        // pills themselves start after them.
+        const ISLANDS: usize = 3;
+        assert_eq!(unhovered.shapes[ISLANDS].fill, COLORS.pill_occupied);
+        assert_eq!(idle_hovered.shapes[ISLANDS].fill, COLORS.pill_hover);
         // The active pill tints too: it already reads as active from its size, so nothing is
         // lost by also acknowledging the pointer sitting over it.
-        assert_eq!(unhovered.shapes[2].fill, COLORS.pill_focused);
-        assert_eq!(focused_hovered.shapes[2].fill, COLORS.pill_hover);
+        assert_eq!(unhovered.shapes[ISLANDS + 1].fill, COLORS.pill_focused);
+        assert_eq!(focused_hovered.shapes[ISLANDS + 1].fill, COLORS.pill_hover);
         // The label itself never changes color — fill carries state and hover alike, hover
         // included, so the number always reads the same dark tone regardless of either.
         assert_eq!(unhovered.text[0].style.color, COLORS.text_on_focus);
@@ -1338,16 +1513,19 @@ mod tests {
         assert_eq!(unhovered.text[1].style.color, COLORS.text_on_focus);
         assert_eq!(focused_hovered.text[1].style.color, COLORS.text_on_focus);
         // No hover leaves every other shape exactly as it was.
-        assert_eq!(idle_hovered.shapes[2..], unhovered.shapes[2..]);
-
-        // The indicator is a different control with its own idle look and its own established
-        // hover tone — a pill's colors changing must not drag it along.
-        let indicator_shape = indicator_hovered.shapes.len() - 1;
         assert_eq!(
-            indicator_hovered.shapes[indicator_shape].fill,
+            idle_hovered.shapes[ISLANDS + 1..],
+            unhovered.shapes[ISLANDS + 1..]
+        );
+
+        // The indicator is a different control, and hovering it adds a plate rather than
+        // recoloring one: at rest it draws no shape of its own, so a pill's colors changing
+        // cannot drag it along — there is nothing there to drag.
+        assert_eq!(indicator_hovered.shapes.len(), unhovered.shapes.len() + 1);
+        assert_eq!(
+            indicator_hovered.shapes.last().expect("a hover plate").fill,
             COLORS.module_hover
         );
-        assert_eq!(unhovered.shapes[indicator_shape].fill, COLORS.module_idle);
     }
 
     #[test]
@@ -1371,7 +1549,7 @@ mod tests {
             COLORS,
         );
 
-        assert_eq!(hovered.shapes[2].fill, COLORS.pill_hover);
+        assert_eq!(on_islands(&hovered)[1].fill, COLORS.pill_hover);
     }
 
     #[test]
