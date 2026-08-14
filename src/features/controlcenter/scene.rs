@@ -630,9 +630,24 @@ pub(crate) fn compose(view: View<'_>) -> OverlayScene {
 /// state reads as. A level says its state with its own track and a device list says it by which
 /// entry is filled, so neither wants a sentence repeating it.
 fn card_state(control: &Control) -> Option<&str> {
+    if !control.is_compact() {
+        return None;
+    }
     match &control.kind {
-        ControlKind::Switch { state, .. } if control.is_compact() => Some(state),
+        ControlKind::Switch { state, .. } => Some(state),
+        // A compact report reads as a card too. It has one fact and two ways of being — the
+        // link is up or it is not — which is the same shape a switch has, minus the pressing.
+        ControlKind::Info { state, .. } => Some(state),
         _ => None,
+    }
+}
+
+/// Whether a card's badge is lit: the thing it stands for is on, or up, or in use.
+fn card_is_lit(control: &Control) -> bool {
+    match control.kind {
+        ControlKind::Switch { on, .. } => on,
+        ControlKind::Info { healthy, .. } => healthy,
+        _ => false,
     }
 }
 
@@ -684,7 +699,7 @@ fn draw_row(
     // the panel's own floor when it is off, and takes the hover tone under the pointer — three
     // fills for the three things a person can be told about a control they are about to press.
     let card = card_state(control).is_some();
-    let lit = matches!(control.kind, ControlKind::Switch { on: true, .. });
+    let lit = card_is_lit(control);
     if glyph_hovered || card {
         scene.shapes.push(RoundedRect::new(
             glyph_bounds,
@@ -740,7 +755,7 @@ fn draw_row(
             SUBTITLE_SIZE,
             // The state reads in the accent when the thing is on, which is the same colour the
             // badge beside it is wearing — two marks, one fact.
-            if matches!(control.kind, ControlKind::Switch { on: true, .. }) {
+            if card_is_lit(control) {
                 colors.accent
             } else {
                 colors.text_muted

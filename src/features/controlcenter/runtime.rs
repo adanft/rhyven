@@ -1,9 +1,9 @@
 //! The control centre as an overlay feature: reads on open, writes on press.
 
 use super::model::{
-    AudioInputs, BluetoothInputs, Control, ControlIntent, Section, adapter_control,
-    bluetooth_adapter_control, controls, enterprise_control, pairing_control, secret_control,
-    sectioned, wired_profiles_control,
+    AudioInputs, BluetoothInputs, Control, ControlId, ControlIntent, Section, adapter_control,
+    bluetooth_adapter_control, controls, enterprise_control, ethernet_control, pairing_control,
+    secret_control, sectioned, wired_profiles_control,
 };
 use super::scene::{self, ControlTarget, Layout};
 use crate::bluetooth::pairing::{
@@ -14,7 +14,7 @@ use crate::platform::backlight::{self, Brightness};
 use crate::platform::bluetooth::{self, AdapterInfo, Device as BluetoothDevice};
 use crate::platform::bluetooth_agent::{AgentEvent, BluetoothAgent, PendingCall};
 use crate::platform::glib_context::{GlibContext, GlibPoll};
-use crate::platform::network_devices::{self, NetworkDevice, Profile};
+use crate::platform::network_devices::{self, Adapter, NetworkDevice, Profile};
 use crate::platform::preferences;
 use crate::platform::secret_agent::{PendingSecret, SecretAgent, SecretEvent};
 use crate::platform::system_bus::SystemBus;
@@ -272,6 +272,21 @@ impl ControlCenterFeature {
                     .is_some_and(|adapter| adapter.discovering),
             },
         );
+        // The wired card sits with the radios rather than under the diagnostics: it answers the
+        // same question they do — is this way of reaching the network doing anything — and
+        // reading it means looking in one place instead of two.
+        let mut rows = rows;
+        if let Some(wired) = self
+            .adapters
+            .iter()
+            .find(|device| device.adapter == Adapter::Wired)
+        {
+            let before_wireless = rows
+                .iter()
+                .position(|row| row.id == ControlId::Wireless)
+                .unwrap_or(rows.len());
+            rows.insert(before_wireless, ethernet_control(wired));
+        }
         // Underneath everything that can be changed. A user scanning the panel is looking for a
         // control; the readings are what they come back for when the control did not help.
         let mut rows = sectioned(rows, self.open_section);

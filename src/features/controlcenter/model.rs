@@ -49,6 +49,10 @@ pub(crate) enum ControlId {
     /// addresses one of these: an info row has nothing to press, and the panel already
     /// distinguishes rows by position.
     Adapter,
+    /// The wired link, as a card. Separate from [`Self::Adapter`], which reports any adapter as a
+    /// line of diagnostics — this one is the tile beside Wi-Fi that says whether the cable is
+    /// doing anything.
+    Ethernet,
     BluetoothAdapter,
     /// The saved wired profiles, offered as a list like any other set of alternatives.
     WiredProfiles,
@@ -201,6 +205,7 @@ impl Control {
                 | ControlId::Brightness
                 | ControlId::Wireless
                 | ControlId::Bluetooth
+                | ControlId::Ethernet
         )
     }
 }
@@ -404,15 +409,46 @@ pub(crate) fn wired_profiles_control(profiles: &[Profile]) -> Option<Control> {
 /// The interface name is shown as the kernel spells it. It is what `ip`, `nmcli` and every log on
 /// the machine call it, and a friendlier label here would make this panel the only place that
 /// disagrees — which is the opposite of useful when somebody is trying to work out what is wrong.
+/// The wired link as a card, beside the Wi-Fi one.
+///
+/// Read-only. qsrice's card can also switch the link off, but that means deactivating a
+/// connection, and a control that might drop somebody's only route is not one to add on a guess
+/// about which profile it meant. The card reports; the profiles row below it decides.
+pub(crate) fn ethernet_control(device: &NetworkDevice) -> Control {
+    Control {
+        id: ControlId::Ethernet,
+        section: None,
+        glyph: Adapter::Wired.glyph(),
+        label: "Ethernet".to_owned(),
+        kind: ControlKind::Info {
+            detail: None,
+            state: wired_state(device),
+            healthy: device.state.is_connected(),
+        },
+    }
+}
+
+/// What the Ethernet card says under its name.
+///
+/// A cable that is out is its own answer, and the one the person can do something about — it
+/// reads differently from a cable that is in and idle, which is the machine's problem rather
+/// than theirs.
+fn wired_state(device: &NetworkDevice) -> &'static str {
+    if !device.carrier && !device.state.is_connected() {
+        "Cable unplugged"
+    } else {
+        device.state.label()
+    }
+}
+
 pub(crate) fn adapter_control(device: &NetworkDevice) -> Control {
     // A wired adapter with no cable is a distinct situation from one that has a cable and is not
     // connected, and it is the one the user can do something about.
-    let state =
-        if device.adapter == Adapter::Wired && !device.carrier && !device.state.is_connected() {
-            "No cable"
-        } else {
-            device.state.label()
-        };
+    let state = if device.adapter == Adapter::Wired {
+        wired_state(device)
+    } else {
+        device.state.label()
+    };
     Control {
         id: ControlId::Adapter,
         section: None,
@@ -1511,12 +1547,46 @@ mod tests {
         let ControlKind::Info { state, .. } = row.kind else {
             panic!("an adapter must draw as an info row");
         };
-        assert_eq!(state, "No cable");
+        assert_eq!(state, "Cable unplugged");
+    }
+
+    #[test]
+    fn the_ethernet_card_reads_as_a_card_and_shares_the_adapters_sentence() {
+        let unplugged = ethernet_control(&wired(false, LinkState::Disconnected, None));
+        let up = ethernet_control(&wired(true, LinkState::Connected, Some("192.168.0.10")));
+
+        // Named for what it is rather than for what the kernel calls it: a tile beside "Wi-Fi"
+        // saying `enp6s0` would be answering a different question from the one next to it.
+        assert_eq!(unplugged.label, "Ethernet");
+        assert!(unplugged.is_compact());
+
+        let ControlKind::Info { state, healthy, .. } = unplugged.kind else {
+            panic!("the card reports rather than switches");
+        };
+        assert_eq!(state, "Cable unplugged");
+        assert!(!healthy);
+
+        let ControlKind::Info { state, healthy, .. } = up.kind else {
+            panic!("the card reports rather than switches");
+        };
+        assert_eq!(state, LinkState::Connected.label());
+        assert!(healthy);
+
+        // The card and the diagnostics row below it say the same thing about the same cable.
+        // Two sentences for one fact is one of them waiting to go stale.
+        let ControlKind::Info {
+            state: row_state, ..
+        } = adapter_control(&wired(false, LinkState::Disconnected, None)).kind
+        else {
+            panic!("an adapter draws as an info row");
+        };
+        assert_eq!(row_state, "Cable unplugged");
     }
 
     #[test]
     fn a_wireless_adapter_never_reports_a_cable() {
-        // It has none, so "No cable" would be describing hardware that does not exist.
+        // It has none, so a cable in the sentence would be describing hardware that does not
+        // exist on that adapter at all.
         let row = adapter_control(&NetworkDevice {
             adapter: Adapter::Wireless,
             interface: "wlo1".into(),
