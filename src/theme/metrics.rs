@@ -58,6 +58,25 @@ pub(crate) struct Typography {
     pub title: f32,
     /// A panel heading.
     pub header: f32,
+    /// The sizes glyphs are drawn at.
+    ///
+    /// Its own ladder rather than the text one, because a glyph is not text at the same size. A
+    /// Nerd Font mark fills its em box where a letter leaves room above and below it, so a mark
+    /// and a word set to the same number do not come out the same height on the screen.
+    pub glyph: GlyphScale,
+}
+
+/// The sizes a mark is drawn at, from a mark beside a word to one that is the whole control.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub(crate) struct GlyphScale {
+    /// Beside running text, at about its own size.
+    pub sm: f32,
+    /// The ordinary mark on a control: a chip, a row heading, an icon in a field.
+    pub md: f32,
+    /// A mark that is the main thing in its cell rather than a label on it.
+    pub lg: f32,
+    /// One of a short row of large targets — a capture mode, a power action.
+    pub xl: f32,
 }
 
 /// Every size the theme defines.
@@ -100,6 +119,12 @@ impl Metrics {
             body: 14.0,
             title: 16.0,
             header: 20.0,
+            glyph: GlyphScale {
+                sm: 16.0,
+                md: 24.0,
+                lg: 28.0,
+                xl: 36.0,
+            },
         },
     };
 }
@@ -137,6 +162,12 @@ mod tests {
             type_scale.title,
             type_scale.header
         ]));
+        let glyph = type_scale.glyph;
+        assert!(ordered(&[glyph.sm, glyph.md, glyph.lg, glyph.xl]));
+        // A mark starts where the largest text leaves off. Below that the two ladders would be
+        // offering the same size twice under two names, and a caller would have to know which of
+        // them a given number came from to change it safely.
+        assert!(glyph.sm >= type_scale.title);
     }
 
     #[test]

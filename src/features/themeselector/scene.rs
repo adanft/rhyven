@@ -23,7 +23,7 @@ const CARD_WIDTH: f32 = CELL_WIDTH - CARD_GAP;
 const CARD_PADDING_Y: f32 = 8.0;
 /// One palette swatch, drawn as a filled dot from the icon font rather than as a rectangle: four
 /// circles read as a palette, four squares read as a chart.
-const DOT_SIZE: f32 = 28.0;
+const DOT_SIZE: f32 = Theme::DEFAULT.metrics.typography.glyph.lg;
 const DOT_GAP: f32 = 6.0;
 const NAME_SIZE: f32 = 14.0;
 const NAME_LINE_HEIGHT: f32 = NAME_SIZE + 4.0;
@@ -47,7 +47,7 @@ const PANEL_RADIUS: f32 = Theme::DEFAULT.metrics.radius.xl;
 const CHIP_SIZE: f32 = FIELD_HEIGHT;
 const CHIP_RADIUS: f32 = Theme::DEFAULT.metrics.radius.lg;
 const CHIP_GAP: f32 = 12.0;
-const CHIP_GLYPH_SIZE: f32 = 24.0;
+const CHIP_GLYPH_SIZE: f32 = Theme::DEFAULT.metrics.typography.glyph.md;
 
 const FIELD_RADIUS: f32 = Theme::DEFAULT.metrics.radius.full;
 const FIELD_TEXT_SIZE: f32 = 16.0;

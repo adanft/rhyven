@@ -16,13 +16,13 @@ const TARGET_GAP: f32 = 6.0;
 /// The room the glyph is given inside a tile, and the glyph drawn in it. The slot is the taller
 /// of the two so the label under it starts at one fixed height whatever the glyph turns out to be.
 const TARGET_ICON_SLOT: f32 = 56.0;
-const TARGET_ICON_SIZE: f32 = 36.0;
+const TARGET_ICON_SIZE: f32 = Theme::DEFAULT.metrics.typography.glyph.xl;
 const TARGET_LABEL_SIZE: f32 = 16.0;
 const CARD_PADDING: f32 = 8.0;
 const CARD_CONTENT_GAP: f32 = 6.0;
 
 /// The mark and the word that head a settings row.
-const ROW_ICON_SIZE: f32 = 24.0;
+const ROW_ICON_SIZE: f32 = Theme::DEFAULT.metrics.typography.glyph.md;
 const ROW_LABEL_SIZE: f32 = 14.0;
 const ROW_ITEM_GAP: f32 = 6.0;
 

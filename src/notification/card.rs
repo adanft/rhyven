@@ -6,7 +6,7 @@
 
 use super::markup::BodyLink;
 use super::model::{NotificationAction, NotificationId, Urgency};
-use crate::theme::Palette;
+use crate::theme::{Palette, Theme};
 
 /// Every color below names a role; the shades themselves live in [`crate::theme`].
 use crate::platform::icon::IconPixels;
@@ -54,7 +54,7 @@ const TEXT_BOTTOM_INSET: f32 = BOTTOM_INSET + (HEADER_HEIGHT - HEADER_SIZE) * 0.
 /// The icon slot is reserved whether or not an icon resolves, and the icon is centred inside it.
 /// A card that shifted its text depending on icon availability would jitter as bitmaps arrive.
 const ICON_SLOT: f32 = 32.0;
-const ICON_SIZE: f32 = 24.0;
+const ICON_SIZE: f32 = Theme::DEFAULT.metrics.typography.glyph.md;
 const ROW_GAP: f32 = 8.0;
 const TEXT_INSET: f32 = LEFT_INSET + ICON_SLOT + ROW_GAP;
 

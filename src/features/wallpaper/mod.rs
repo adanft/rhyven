@@ -58,7 +58,7 @@ const CHIP_RADIUS: f32 = Theme::DEFAULT.metrics.radius.lg;
 const CHIP_GAP: f32 = 12.0;
 /// The mark inside a chip. Larger than any text in the panel, because it is the whole content of
 /// a square control rather than a word sharing a line with others.
-const CHIP_GLYPH_SIZE: f32 = 24.0;
+const CHIP_GLYPH_SIZE: f32 = Theme::DEFAULT.metrics.typography.glyph.md;
 
 const FIELD_RADIUS: f32 = Theme::DEFAULT.metrics.radius.full;
 const FIELD_TEXT_SIZE: f32 = 16.0;
