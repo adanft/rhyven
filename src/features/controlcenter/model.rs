@@ -13,7 +13,7 @@ use crate::platform::bluetooth::{AdapterInfo, Device as BluetoothDevice};
 #[cfg(test)]
 use crate::platform::network_devices::LinkState;
 use crate::platform::network_devices::{Adapter, NetworkDevice, Profile};
-use crate::platform::system_services::{BluetoothState, PowerProfile, SystemServices};
+use crate::platform::system_services::{BluetoothState, Link, PowerProfile, SystemServices};
 use crate::platform::wifi::Network;
 
 /// A control the panel can offer, in the order they are laid out.
@@ -58,12 +58,13 @@ pub(crate) enum ControlId {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) enum ControlKind {
     /// A level from 0 to 100, with a mute state that is not the same as zero.
-    Slider {
-        value: u8,
-        muted: bool,
-    },
+    Slider { value: u8, muted: bool },
     Switch {
         on: bool,
+        /// What the card says under its name. Supplied rather than derived from `on`, because
+        /// "on" is the least interesting true thing a radio can say about itself: the network it
+        /// joined and the reason it cannot join one are both more use than the word "Enabled".
+        state: String,
     },
     /// A short list of mutually exclusive options, one of them current.
     Choice {
@@ -75,9 +76,7 @@ pub(crate) enum ControlKind {
     /// Separate from `Choice` because the labels are long — a device is called "AD107 High
     /// Definition Audio Controller Digital Stereo (HDMI)" — and will not fit in the chips a
     /// choice draws. They stack instead.
-    Devices {
-        options: Vec<DeviceOption>,
-    },
+    Devices { options: Vec<DeviceOption> },
     /// Something the panel reports and does not control.
     ///
     /// A switch that could not be switched would be a lie, and a row with no control at all is
@@ -573,6 +572,26 @@ pub(crate) struct BluetoothInputs {
     pub discovering: bool,
 }
 
+/// What the Wi-Fi card says under its name.
+///
+/// The network it joined when it joined one, because that is the fact somebody opening this panel
+/// is usually checking. "Enabled" is true of a radio that has associated with nothing at all, and
+/// says the same thing whether the machine is online or not.
+fn wireless_state(enabled: bool, link: Option<&Link>) -> String {
+    if !enabled {
+        return "Disabled".to_owned();
+    }
+    match link {
+        Some(Link::Wireless {
+            ssid: Some(ssid), ..
+        }) => ssid.clone(),
+        // Associated with something unnamed, which a hidden network is. Still connected, still
+        // worth saying so — the name is the only part that is missing.
+        Some(Link::Wireless { ssid: None, .. }) => "Connected".to_owned(),
+        _ => "Not connected".to_owned(),
+    }
+}
+
 pub(crate) fn controls(
     audio: AudioInputs,
     brightness: Option<Brightness>,
@@ -675,7 +694,10 @@ pub(crate) fn controls(
             section: None,
             glyph: GLYPH_WIRELESS,
             label: "Wi-Fi".to_owned(),
-            kind: ControlKind::Switch { on: enabled },
+            kind: ControlKind::Switch {
+                on: enabled,
+                state: wireless_state(enabled, services.link.as_ref()),
+            },
         });
     }
     // The list sits under the switch that turns the radio on, and only appears when it is: a
@@ -699,6 +721,11 @@ pub(crate) fn controls(
             label: "Bluetooth".to_owned(),
             kind: ControlKind::Switch {
                 on: bluetooth == BluetoothState::Powered,
+                state: if bluetooth == BluetoothState::Powered {
+                    "Enabled".to_owned()
+                } else {
+                    "Disabled".to_owned()
+                },
             },
         });
     }
@@ -711,7 +738,14 @@ pub(crate) fn controls(
             section: None,
             glyph: GLYPH_SEARCH,
             label: "Scan for devices".to_owned(),
-            kind: ControlKind::Switch { on: discovering },
+            kind: ControlKind::Switch {
+                on: discovering,
+                state: if discovering {
+                    "Scanning".to_owned()
+                } else {
+                    "Idle".to_owned()
+                },
+            },
         });
     }
     // A device list beside a radio that is off would be offering what cannot be reached.
@@ -818,13 +852,13 @@ impl Control {
                 direction: Direction::Input,
             }),
             (ControlId::Stream(id), _) => Some(ControlIntent::ToggleStreamMute { id }),
-            (ControlId::Wireless, ControlKind::Switch { on }) => {
+            (ControlId::Wireless, ControlKind::Switch { on, .. }) => {
                 Some(ControlIntent::SetWireless(!on))
             }
-            (ControlId::Bluetooth, ControlKind::Switch { on }) => {
+            (ControlId::Bluetooth, ControlKind::Switch { on, .. }) => {
                 Some(ControlIntent::SetBluetooth(!on))
             }
-            (ControlId::BluetoothScan, ControlKind::Switch { on }) => {
+            (ControlId::BluetoothScan, ControlKind::Switch { on, .. }) => {
                 Some(ControlIntent::SetBluetoothScanning(!on))
             }
             (ControlId::PowerProfile, ControlKind::Choice { .. }) => PowerProfile::ALL
@@ -1651,7 +1685,10 @@ mod tests {
             section: None,
             glyph: "",
             label: "row".into(),
-            kind: ControlKind::Switch { on: true },
+            kind: ControlKind::Switch {
+                on: true,
+                state: "Enabled".into(),
+            },
         }
     }
 
@@ -1810,6 +1847,40 @@ mod tests {
     }
 
     #[test]
+    fn the_wifi_card_says_which_network_it_joined() {
+        use crate::platform::system_services::Link;
+
+        // The network is the fact somebody opening this panel is usually checking. "Enabled" is
+        // true of a radio that has associated with nothing at all.
+        assert_eq!(
+            wireless_state(
+                true,
+                Some(&Link::Wireless {
+                    ssid: Some("cocina".to_owned()),
+                    strength: 72,
+                })
+            ),
+            "cocina"
+        );
+        // A hidden network is still joined; only its name is missing.
+        assert_eq!(
+            wireless_state(
+                true,
+                Some(&Link::Wireless {
+                    ssid: None,
+                    strength: 40,
+                })
+            ),
+            "Connected"
+        );
+        // On, but associated with nothing — which is not the same as off, and reads differently.
+        assert_eq!(wireless_state(true, None), "Not connected");
+        // Carried by the cable: the radio is on and has joined nothing.
+        assert_eq!(wireless_state(true, Some(&Link::Wired)), "Not connected");
+        assert_eq!(wireless_state(false, None), "Disabled");
+    }
+
+    #[test]
     fn scanning_is_a_control_rather_than_something_the_shell_decides() {
         // It keeps the radio busy and costs power, so it is off until asked.
         let services = SystemServices {
@@ -1828,7 +1899,15 @@ mod tests {
             .iter()
             .find(|row| row.id == ControlId::BluetoothScan)
             .expect("a powered radio offers to scan");
-        assert_eq!(scan.kind, ControlKind::Switch { on: false });
+        // Scanning says what it is doing, not whether it is permitted: "Idle" and "Scanning"
+        // are the two things a radio search can be, and neither of them is "Disabled".
+        assert_eq!(
+            scan.kind,
+            ControlKind::Switch {
+                on: false,
+                state: "Idle".into()
+            }
+        );
         assert_eq!(
             scan.press_intent(None),
             Some(ControlIntent::SetBluetoothScanning(true))

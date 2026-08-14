@@ -629,11 +629,9 @@ pub(crate) fn compose(view: View<'_>) -> OverlayScene {
 /// Only a compact switch is: it is one fact with two states, which is exactly what a name over a
 /// state reads as. A level says its state with its own track and a device list says it by which
 /// entry is filled, so neither wants a sentence repeating it.
-fn card_state(control: &Control) -> Option<&'static str> {
-    match control.kind {
-        ControlKind::Switch { on } if control.is_compact() => {
-            Some(if on { "Enabled" } else { "Disabled" })
-        }
+fn card_state(control: &Control) -> Option<&str> {
+    match &control.kind {
+        ControlKind::Switch { state, .. } if control.is_compact() => Some(state),
         _ => None,
     }
 }
@@ -686,7 +684,7 @@ fn draw_row(
     // the panel's own floor when it is off, and takes the hover tone under the pointer — three
     // fills for the three things a person can be told about a control they are about to press.
     let card = card_state(control).is_some();
-    let lit = matches!(control.kind, ControlKind::Switch { on: true });
+    let lit = matches!(control.kind, ControlKind::Switch { on: true, .. });
     if glyph_hovered || card {
         scene.shapes.push(RoundedRect::new(
             glyph_bounds,
@@ -742,7 +740,7 @@ fn draw_row(
             SUBTITLE_SIZE,
             // The state reads in the accent when the thing is on, which is the same colour the
             // badge beside it is wearing — two marks, one fact.
-            if matches!(control.kind, ControlKind::Switch { on: true }) {
+            if matches!(control.kind, ControlKind::Switch { on: true, .. }) {
                 colors.accent
             } else {
                 colors.text_muted
@@ -794,7 +792,7 @@ fn draw_row(
                 TextAlignment::Center,
             ));
         }
-        ControlKind::Switch { on } => {
+        ControlKind::Switch { on, .. } => {
             // A card says its state with the badge and the line under its name. A toggle beside
             // those would be a third mark for one fact, and the first thing to disagree with the
             // other two the moment any of them is wrong.
@@ -1125,8 +1123,14 @@ mod tests {
 
     #[test]
     fn a_card_says_its_state_with_its_badge_and_the_line_under_its_name() {
-        let controls = [heading(ControlKind::Switch { on: true })];
-        let off = [heading(ControlKind::Switch { on: false })];
+        let controls = [heading(ControlKind::Switch {
+            on: true,
+            state: "Enabled".into(),
+        })];
+        let off = [heading(ControlKind::Switch {
+            on: false,
+            state: "Disabled".into(),
+        })];
         let layout = Layout::centered(1920, 1080, &controls);
         let badge = |set: &[Control]| {
             let bounds = layout.glyph_for(set, 0);
@@ -1154,7 +1158,10 @@ mod tests {
 
     #[test]
     fn a_card_draws_no_toggle_beside_what_its_badge_already_says() {
-        let card = [heading(ControlKind::Switch { on: true })];
+        let card = [heading(ControlKind::Switch {
+            on: true,
+            state: "Enabled".into(),
+        })];
         let scene = compose(View { ..view(&card) });
         let switch = Layout::centered(1920, 1080, &card).switch(&card, 0);
 
@@ -1170,7 +1177,10 @@ mod tests {
     fn a_cards_badge_toggles_and_its_body_opens_what_it_heads() {
         let card = [Control {
             section: Some(Section::Bluetooth),
-            ..heading(ControlKind::Switch { on: true })
+            ..heading(ControlKind::Switch {
+                on: true,
+                state: "Enabled".into(),
+            })
         }];
         let layout = Layout::centered(1920, 1080, &card);
         let badge = layout.glyph_for(&card, 0);
@@ -1193,7 +1203,10 @@ mod tests {
     fn a_card_that_heads_nothing_leaves_its_body_inert() {
         let card = [Control {
             section: None,
-            ..heading(ControlKind::Switch { on: true })
+            ..heading(ControlKind::Switch {
+                on: true,
+                state: "Enabled".into(),
+            })
         }];
         let layout = Layout::centered(1920, 1080, &card);
         let body = layout.card_body(&card, 0);
@@ -1472,7 +1485,10 @@ mod tests {
     fn what_opens_a_list_never_lands_on_the_rows_own_control() {
         // On a card the two are the badge and everything right of it, so they abut and never
         // overlap. Overlapping would make opening a list and toggling a radio the same press.
-        let card = [heading(ControlKind::Switch { on: true })];
+        let card = [heading(ControlKind::Switch {
+            on: true,
+            state: "Enabled".into(),
+        })];
         let layout = Layout::centered(600, 600, &card);
         let badge = layout.glyph_for(&card, 0);
         let body = layout.card_body(&card, 0);
@@ -1523,7 +1539,10 @@ mod tests {
 
     #[test]
     fn pressing_what_opens_a_list_resolves_to_it_and_not_the_row() {
-        let card = [heading(ControlKind::Switch { on: true })];
+        let card = [heading(ControlKind::Switch {
+            on: true,
+            state: "Enabled".into(),
+        })];
         let layout = Layout::centered(600, 600, &card);
         let body = layout.card_body(&card, 0);
 
@@ -1537,7 +1556,10 @@ mod tests {
     fn a_row_that_heads_nothing_has_no_control_to_open_it() {
         let controls = [Control {
             section: None,
-            ..heading(ControlKind::Switch { on: true })
+            ..heading(ControlKind::Switch {
+                on: true,
+                state: "Enabled".into(),
+            })
         }];
         let layout = Layout::centered(600, 600, &controls);
 
