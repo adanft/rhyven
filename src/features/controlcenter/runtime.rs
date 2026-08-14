@@ -111,6 +111,9 @@ pub(crate) struct ControlCenterFeature {
     open_section: Option<Section>,
     brightness: Option<Brightness>,
     services: SystemServices,
+    /// How many whole lines the body is scrolled past. Lines, not pixels: overlay text has no
+    /// clip, so a row half off the top would draw straight through the card above it.
+    scroll: usize,
     /// How long the machine has been up, sampled once when the panel opens. An overlay is looked
     /// at for seconds, so a figure that ticked would be movement with nothing behind it.
     uptime: Option<String>,
@@ -187,6 +190,7 @@ impl Default for ControlCenterFeature {
                 .unwrap_or_default(),
             brightness: backlight::read(),
             services: bus.as_ref().map(system_services::read).unwrap_or_default(),
+            scroll: 0,
             uptime: crate::platform::system_stats::uptime(),
             bus,
             context,
@@ -220,7 +224,7 @@ impl Default for ControlCenterFeature {
 
 impl ControlCenterFeature {
     fn layout(&self) -> Layout {
-        Layout::centered(self.width, self.height, &self.rows)
+        Layout::centered(self.width, self.height, &self.rows, self.scroll)
     }
 
     fn rebuild(&mut self) {
@@ -849,7 +853,7 @@ impl OverlayFeature for ControlCenterFeature {
     }
 
     fn panel_bounds(&self, width: i32, height: i32) -> Rect {
-        Layout::centered(width, height, &self.rows).panel
+        Layout::centered(width, height, &self.rows, self.scroll).panel
     }
 
     fn hovered_cursor(&self) -> Option<PointerCursor> {
@@ -893,6 +897,17 @@ impl OverlayFeature for ControlCenterFeature {
                 self.dragging = None;
                 OverlayEffect::None
             }
+            SessionInputEvent::PointerScrolled { rows } if rows != 0 => {
+                let next = self
+                    .scroll
+                    .saturating_add_signed(rows.signum() as isize)
+                    .min(Layout::max_scroll(&self.rows));
+                if next == self.scroll {
+                    return OverlayEffect::None;
+                }
+                self.scroll = next;
+                OverlayEffect::Redraw
+            }
             SessionInputEvent::PointerLeft => {
                 self.dragging = None;
                 if self.hovered.take().is_none() {
@@ -913,6 +928,7 @@ impl OverlayFeature for ControlCenterFeature {
             name: self.services.name.as_deref(),
             uptime: self.uptime.as_deref(),
             theme: &self.theme,
+            scroll: self.scroll,
             width,
             height,
         })
@@ -942,6 +958,7 @@ mod tests {
     /// A feature with a known state and no bus, so nothing here can reach a real daemon.
     pub(super) fn fixture() -> ControlCenterFeature {
         let mut feature = ControlCenterFeature {
+            scroll: 0,
             uptime: None,
             joining: None,
             identity: TextInput::default(),

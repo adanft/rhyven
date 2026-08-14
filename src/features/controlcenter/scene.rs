@@ -11,6 +11,9 @@ use crate::theme::{Palette, Theme};
 const PANEL_WIDTH: f32 = 420.0;
 const PANEL_PADDING: f32 = 12.0;
 const PANEL_RADIUS: f32 = 16.0;
+/// As tall as the panel is allowed to get. Past this it scrolls, because a panel taller than the
+/// screen it opens on has controls nobody can reach at all.
+const PANEL_MAX_HEIGHT: f32 = 624.0;
 const ROW_HEIGHT: f32 = 54.0;
 const ROW_GAP: f32 = 6.0;
 const ROW_RADIUS: f32 = 10.0;
@@ -131,21 +134,41 @@ pub(crate) enum ControlTarget {
 pub(crate) struct Layout {
     pub panel: Rect,
     rows: usize,
+    /// How many whole lines have been scrolled past.
+    ///
+    /// Lines rather than pixels, and the reason is not taste: overlay text carries no clip, so a
+    /// row half off the top would draw its name straight through the card above it. Scrolling by
+    /// whole lines means every row is either wholly on screen or not drawn at all, and the panel
+    /// needs no clipping to be correct.
+    scroll: usize,
 }
 
 impl Layout {
     /// Centres the panel, sized to its actual rows — a device list is taller than a slider, so a
     /// fixed row height would either clip the list or leave a gap under everything else.
-    pub(crate) fn centered(width: i32, height: i32, controls: &[Control]) -> Self {
+    ///
+    /// Up to a ceiling. Past that the body scrolls: a panel taller than the screen it opened on
+    /// has controls at the bottom that nobody can reach by any means at all.
+    pub(crate) fn centered(width: i32, height: i32, controls: &[Control], scroll: usize) -> Self {
         let rows = controls.len();
+        let scroll = scroll.min(Self::max_scroll(controls));
         let probe = Self {
             panel: Rect::new(0.0, 0.0, PANEL_WIDTH, 0.0),
             rows,
+            scroll,
         };
         let measured = if controls.is_empty() {
             ROW_HEIGHT
         } else {
-            probe.body_height(controls)
+            // Only what is on screen. Sizing to everything would leave the panel reaching past
+            // the display for rows it is not currently drawing.
+            let heights = probe.line_heights(controls);
+            let showing: Vec<f32> = heights
+                .into_iter()
+                .skip(scroll)
+                .take(Self::visible_lines(controls))
+                .collect();
+            showing.iter().sum::<f32>() + ROW_GAP * (showing.len().saturating_sub(1)) as f32
         };
         let panel_height = HEADER_HEIGHT + ROW_GAP + measured + PANEL_PADDING * 2.0;
         Self {
@@ -156,6 +179,7 @@ impl Layout {
                 panel_height,
             ),
             rows,
+            scroll,
         }
     }
 
@@ -241,7 +265,8 @@ impl Layout {
     /// under the pointer, and only on the lines where the two disagreed.
     pub(crate) fn row_for(self, controls: &[Control], index: usize) -> Rect {
         let content_width = self.panel.width - PANEL_PADDING * 2.0;
-        let mut y = self.panel.y + PANEL_PADDING + HEADER_HEIGHT + ROW_GAP;
+        let mut y =
+            self.panel.y + PANEL_PADDING + HEADER_HEIGHT + ROW_GAP - self.scroll_offset(controls);
         let mut line_height = 0.0_f32;
         for (at, column, of) in model::lines(controls) {
             let width = if of > 1 {
@@ -267,24 +292,89 @@ impl Layout {
         Rect::new(self.panel.x + PANEL_PADDING, y, content_width, ROW_HEIGHT)
     }
 
-    /// The height every line costs, which is what the panel is sized from.
-    fn body_height(self, controls: &[Control]) -> f32 {
-        let mut total = 0.0_f32;
+    /// Each line's height, in order.
+    fn line_heights(self, controls: &[Control]) -> Vec<f32> {
+        let mut heights = Vec::new();
         let mut line_height = 0.0_f32;
-        let mut lines_seen = 0.0_f32;
         for (at, column, _) in model::lines(controls) {
             if column == 0 && line_height > 0.0 {
-                total += line_height;
-                lines_seen += 1.0;
+                heights.push(line_height);
                 line_height = 0.0;
             }
             line_height = line_height.max(self.row_height(controls, at));
         }
         if line_height > 0.0 {
-            total += line_height;
-            lines_seen += 1.0;
+            heights.push(line_height);
         }
-        total + ROW_GAP * (lines_seen - 1.0).max(0.0)
+        heights
+    }
+
+    /// How far down the content the visible part starts.
+    fn scroll_offset(self, controls: &[Control]) -> f32 {
+        self.line_heights(controls)
+            .into_iter()
+            .take(self.scroll)
+            .map(|height| height + ROW_GAP)
+            .sum()
+    }
+
+    /// How many lines fit under the card, given the panel's own ceiling.
+    ///
+    /// At least one, always. A viewport that fitted nothing would scroll forever without ever
+    /// showing what it was scrolling to.
+    pub(crate) fn visible_lines(controls: &[Control]) -> usize {
+        let probe = Self {
+            panel: Rect::new(0.0, 0.0, PANEL_WIDTH, 0.0),
+            rows: controls.len(),
+            scroll: 0,
+        };
+        let room = PANEL_MAX_HEIGHT - HEADER_HEIGHT - ROW_GAP - PANEL_PADDING * 2.0;
+        let mut used = 0.0;
+        let mut fit = 0;
+        for height in probe.line_heights(controls) {
+            let next = if fit == 0 {
+                height
+            } else {
+                used + ROW_GAP + height
+            };
+            if next > room && fit > 0 {
+                break;
+            }
+            used = next;
+            fit += 1;
+        }
+        fit.max(1)
+    }
+
+    /// The furthest the panel can be scrolled before it would show nothing new.
+    pub(crate) fn max_scroll(controls: &[Control]) -> usize {
+        let probe = Self {
+            panel: Rect::new(0.0, 0.0, PANEL_WIDTH, 0.0),
+            rows: controls.len(),
+            scroll: 0,
+        };
+        probe
+            .line_heights(controls)
+            .len()
+            .saturating_sub(Self::visible_lines(controls))
+    }
+
+    /// Whether a control is on screen at all. Anything else is neither drawn nor pressable — a
+    /// row that answered a press from off the panel would act on something nobody could see.
+    fn is_visible(self, controls: &[Control], index: usize) -> bool {
+        let Some(line) = model::lines(controls)
+            .iter()
+            .scan(0usize, |line, (at, column, _)| {
+                if *column == 0 && *at > 0 {
+                    *line += 1;
+                }
+                Some((*at, *line))
+            })
+            .find_map(|(at, line)| (at == index).then_some(line))
+        else {
+            return false;
+        };
+        line >= self.scroll && line < self.scroll + Self::visible_lines(controls)
     }
 
     /// The glyph box at a row's left edge.
@@ -424,6 +514,11 @@ impl Layout {
     /// What the pointer is over, if anything.
     pub(crate) fn target_at(self, x: f32, y: f32, controls: &[Control]) -> Option<ControlTarget> {
         for (index, control) in controls.iter().enumerate().take(self.rows) {
+            // A row off the panel answers nothing. One that did would act on something the
+            // person pressing could not see.
+            if !self.is_visible(controls, index) {
+                continue;
+            }
             // An info row's glyph is decoration. Letting it resolve would light it up on hover
             // for a press that goes on to do nothing.
             // Checked before the row's own control: the two never overlap, but a chevron that
@@ -548,6 +643,7 @@ pub(crate) struct View<'a> {
     pub name: Option<&'a str>,
     pub uptime: Option<&'a str>,
     pub theme: &'a Theme,
+    pub scroll: usize,
     pub width: i32,
     pub height: i32,
 }
@@ -563,8 +659,9 @@ pub(crate) fn compose(view: View<'_>) -> OverlayScene {
         theme,
         width,
         height,
+        ..
     } = view;
-    let layout = Layout::centered(width, height, controls);
+    let layout = Layout::centered(width, height, controls, view.scroll);
     let colors = Colors::resolve(&theme.palette);
     let mut scene = OverlayScene::default();
 
@@ -663,7 +760,11 @@ pub(crate) fn compose(view: View<'_>) -> OverlayScene {
     }
 
     for index in 0..controls.len() {
-        draw_row(&mut scene, layout, index, controls, open, hovered, colors);
+        // Nothing off the panel is drawn. Overlay text carries no clip, so a row that started
+        // above the fold would paint its name straight across the card at the top.
+        if layout.is_visible(controls, index) {
+            draw_row(&mut scene, layout, index, controls, open, hovered, colors);
+        }
     }
     scene
 }
@@ -1127,6 +1228,7 @@ mod tests {
             name: None,
             uptime: None,
             theme: &Theme::DEFAULT,
+            scroll: 0,
             width: 1920,
             height: 1080,
         }
@@ -1171,7 +1273,7 @@ mod tests {
     #[test]
     fn no_two_controls_ever_overlap_and_all_of_them_fit() {
         let controls = every_control();
-        let layout = Layout::centered(1920, 1080, &controls);
+        let layout = Layout::centered(1920, 1080, &controls, 0);
         let placed: Vec<_> = (0..controls.len())
             .map(|index| layout.row_for(&controls, index))
             .collect();
@@ -1199,7 +1301,7 @@ mod tests {
     #[test]
     fn compact_controls_pair_two_to_a_line_and_the_rest_take_the_width() {
         let controls = every_control();
-        let layout = Layout::centered(1920, 1080, &controls);
+        let layout = Layout::centered(1920, 1080, &controls, 0);
         let full = layout.panel.width - PANEL_PADDING * 2.0;
 
         for index in 0..controls.len() {
@@ -1224,7 +1326,7 @@ mod tests {
             on: false,
             state: "Disabled".into(),
         })];
-        let layout = Layout::centered(1920, 1080, &controls);
+        let layout = Layout::centered(1920, 1080, &controls, 0);
         let badge = |set: &[Control]| {
             let bounds = layout.glyph_for(set, 0);
             compose(View { ..view(set) })
@@ -1256,7 +1358,7 @@ mod tests {
             state: "Enabled".into(),
         })];
         let scene = compose(View { ..view(&card) });
-        let switch = Layout::centered(1920, 1080, &card).switch(&card, 0);
+        let switch = Layout::centered(1920, 1080, &card, 0).switch(&card, 0);
 
         // Three marks for one fact is two too many, and the first to disagree with the other two
         // the moment any of them is wrong.
@@ -1275,7 +1377,7 @@ mod tests {
                 state: "Enabled".into(),
             })
         }];
-        let layout = Layout::centered(1920, 1080, &card);
+        let layout = Layout::centered(1920, 1080, &card, 0);
         let badge = layout.glyph_for(&card, 0);
         let body = layout.card_body(&card, 0);
 
@@ -1301,7 +1403,7 @@ mod tests {
                 state: "Enabled".into(),
             })
         }];
-        let layout = Layout::centered(1920, 1080, &card);
+        let layout = Layout::centered(1920, 1080, &card, 0);
         let body = layout.card_body(&card, 0);
 
         // There is nothing to open, so the body answers nothing rather than lighting up for a
@@ -1336,7 +1438,7 @@ mod tests {
                 muted: false,
             })
         }];
-        let layout = Layout::centered(1920, 1080, &quick);
+        let layout = Layout::centered(1920, 1080, &quick, 0);
         let track = layout.track(&quick, 0);
 
         // At nothing and at full the handle is still entirely on the track, which is what makes
@@ -1362,7 +1464,7 @@ mod tests {
             value: 50,
             muted: false,
         })];
-        let layout = Layout::centered(600, 600, &heads);
+        let layout = Layout::centered(600, 600, &heads, 0);
         let track = layout.track(&heads, 0);
 
         // A track running under the chevron would be a track that cannot be dragged along its
@@ -1371,10 +1473,88 @@ mod tests {
         assert!(track.x + track.width <= chevron.x);
     }
 
+    /// Enough device rows to push the panel past its ceiling.
+    fn tall() -> Vec<Control> {
+        (0..24)
+            .map(|index| Control {
+                id: ControlId::Adapter,
+                section: None,
+                glyph: "",
+                label: format!("row {index}"),
+                kind: ControlKind::Info {
+                    detail: None,
+                    state: "on",
+                    healthy: true,
+                },
+            })
+            .collect()
+    }
+
+    #[test]
+    fn the_panel_never_grows_past_its_ceiling() {
+        let controls = tall();
+        let layout = Layout::centered(1920, 1080, &controls, 0);
+
+        assert!(layout.panel.height <= PANEL_MAX_HEIGHT);
+        // And it did need to be held back: without a ceiling these rows would have reached well
+        // past it, which on a short display is a panel with controls nobody can get to.
+        assert!(Layout::max_scroll(&controls) > 0);
+    }
+
+    #[test]
+    fn scrolling_reaches_the_last_row_and_stops_there() {
+        let controls = tall();
+        let last = controls.len() - 1;
+
+        assert!(!Layout::centered(1920, 1080, &controls, 0).is_visible(&controls, last));
+        let end = Layout::max_scroll(&controls);
+        assert!(Layout::centered(1920, 1080, &controls, end).is_visible(&controls, last));
+        // Past the end changes nothing: a panel that kept scrolling into blank space would look
+        // like it had more to show and then never show it.
+        assert_eq!(
+            Layout::centered(1920, 1080, &controls, end + 9).panel,
+            Layout::centered(1920, 1080, &controls, end).panel
+        );
+    }
+
+    #[test]
+    fn a_row_off_the_panel_is_neither_drawn_nor_pressable() {
+        let controls = tall();
+        let layout = Layout::centered(1920, 1080, &controls, 0);
+        let last = controls.len() - 1;
+        let offscreen = layout.row_for(&controls, last);
+
+        // Overlay text carries no clip, so anything off the panel has to be left out rather than
+        // cut off — and a row nobody can see must not answer a press either.
+        assert!(!layout.is_visible(&controls, last));
+        assert_eq!(
+            layout.target_at(offscreen.x + 1.0, offscreen.y + 1.0, &controls),
+            None
+        );
+        let drawn = compose(View { ..view(&controls) });
+        assert!(
+            !drawn
+                .text
+                .iter()
+                .any(|text| text.content == controls[last].label)
+        );
+    }
+
+    #[test]
+    fn a_panel_that_fits_shows_everything_and_scrolls_nowhere() {
+        let controls = [heading(ControlKind::Switch {
+            on: true,
+            state: "Enabled".into(),
+        })];
+
+        assert_eq!(Layout::max_scroll(&controls), 0);
+        assert!(Layout::centered(1920, 1080, &controls, 0).is_visible(&controls, 0));
+    }
+
     #[test]
     fn a_glyph_and_a_track_are_separate_targets() {
         let controls = every_control();
-        let layout = Layout::centered(1920, 1080, &controls);
+        let layout = Layout::centered(1920, 1080, &controls, 0);
         let glyph = layout.glyph_for(&controls, 0);
         let track = layout.track(&controls, 0);
 
@@ -1393,7 +1573,7 @@ mod tests {
     #[test]
     fn a_press_along_a_track_maps_to_the_percentage_under_it() {
         let controls = every_control();
-        let layout = Layout::centered(1920, 1080, &controls);
+        let layout = Layout::centered(1920, 1080, &controls, 0);
         let track = layout.track(&controls, 0);
 
         assert_eq!(layout.percent_at(&controls, 0, track.x), 0);
@@ -1413,7 +1593,7 @@ mod tests {
     #[test]
     fn a_switch_press_resolves_to_its_own_row() {
         let controls = every_control();
-        let layout = Layout::centered(1920, 1080, &controls);
+        let layout = Layout::centered(1920, 1080, &controls, 0);
         let wireless = controls
             .iter()
             .position(|control| matches!(control.kind, ControlKind::Switch { .. }))
@@ -1431,7 +1611,7 @@ mod tests {
     #[test]
     fn each_profile_chip_is_its_own_target() {
         let controls = every_control();
-        let layout = Layout::centered(1920, 1080, &controls);
+        let layout = Layout::centered(1920, 1080, &controls, 0);
         let row = controls
             .iter()
             .position(|control| matches!(control.kind, ControlKind::Choice { .. }))
@@ -1452,7 +1632,7 @@ mod tests {
     #[test]
     fn empty_bar_space_is_inert() {
         let controls = every_control();
-        let layout = Layout::centered(1920, 1080, &controls);
+        let layout = Layout::centered(1920, 1080, &controls, 0);
 
         assert_eq!(layout.target_at(0.0, 0.0, &controls), None);
     }
@@ -1494,7 +1674,7 @@ mod tests {
             .expect("the muted glyph is drawn");
         assert_eq!(glyph.style.color, colors.text_muted);
 
-        let layout = Layout::centered(1920, 1080, &controls);
+        let layout = Layout::centered(1920, 1080, &controls, 0);
         let handle = layout.handle(&controls, 1, 80);
         let drawn = scene
             .shapes
@@ -1562,7 +1742,7 @@ mod tests {
         // A press on the question or the code must not confirm a pairing. Everything outside the
         // two buttons is inert on purpose.
         let controls = [prompt()];
-        let layout = Layout::centered(600, 600, &controls);
+        let layout = Layout::centered(600, 600, &controls, 0);
         let row = layout.row_for(&controls, 0);
         let accept = layout.action(&controls, 0, 0);
 
@@ -1579,7 +1759,7 @@ mod tests {
         // On the right. A user pressing by muscle memory must not reject a pairing they meant to
         // accept, and the two buttons must not overlap at all.
         let controls = [prompt()];
-        let layout = Layout::centered(600, 600, &controls);
+        let layout = Layout::centered(600, 600, &controls, 0);
 
         let accept = layout.action(&controls, 0, 0);
         let reject = layout.action(&controls, 0, 1);
@@ -1609,7 +1789,7 @@ mod tests {
         // The state sits in the column a switch would occupy. Overlapping the label would put an
         // address and a state on top of each other on exactly the row somebody is squinting at.
         let controls = [info()];
-        let layout = Layout::centered(600, 600, &controls);
+        let layout = Layout::centered(600, 600, &controls, 0);
         let row = layout.row_for(&controls, 0);
         let glyph = layout.glyph_for(&controls, 0);
 
@@ -1622,7 +1802,7 @@ mod tests {
     fn nothing_on_an_info_row_answers_a_press() {
         // It reports; it does not control. A hover that lit up would be promising otherwise.
         let controls = [info()];
-        let layout = Layout::centered(600, 600, &controls);
+        let layout = Layout::centered(600, 600, &controls, 0);
         let row = layout.row_for(&controls, 0);
 
         assert_eq!(
@@ -1657,7 +1837,7 @@ mod tests {
             on: true,
             state: "Enabled".into(),
         })];
-        let layout = Layout::centered(600, 600, &card);
+        let layout = Layout::centered(600, 600, &card, 0);
         let badge = layout.glyph_for(&card, 0);
         let body = layout.card_body(&card, 0);
         let row = layout.row_for(&card, 0);
@@ -1675,7 +1855,7 @@ mod tests {
                 healthy: true,
             })
         }];
-        let layout = Layout::centered(600, 600, &list);
+        let layout = Layout::centered(600, 600, &list, 0);
         let chevron = layout.chevron(&list, 0).expect("a plain heading has one");
         let row = layout.row_for(&list, 0);
         assert!(chevron.x + chevron.width <= row.x + row.width);
@@ -1696,7 +1876,7 @@ mod tests {
             value: 50,
             muted: false,
         })];
-        let layout = Layout::centered(600, 600, &plain);
+        let layout = Layout::centered(600, 600, &plain, 0);
 
         assert_eq!(
             layout.row_for(&plain, 0).width,
@@ -1711,7 +1891,7 @@ mod tests {
             on: true,
             state: "Enabled".into(),
         })];
-        let layout = Layout::centered(600, 600, &card);
+        let layout = Layout::centered(600, 600, &card, 0);
         let body = layout.card_body(&card, 0);
 
         assert_eq!(
@@ -1729,7 +1909,7 @@ mod tests {
                 state: "Enabled".into(),
             })
         }];
-        let layout = Layout::centered(600, 600, &controls);
+        let layout = Layout::centered(600, 600, &controls, 0);
 
         assert!(layout.chevron(&controls, 0).is_none());
     }
@@ -1772,7 +1952,7 @@ mod tests {
     #[test]
     fn the_control_that_forgets_a_device_stays_inside_its_own_entry() {
         let controls = remembered();
-        let layout = Layout::centered(600, 600, &controls);
+        let layout = Layout::centered(600, 600, &controls, 0);
         let entry = layout.device(&controls, 0, 0);
         let remove = layout
             .remove(&controls, 0, 0)
@@ -1789,7 +1969,7 @@ mod tests {
         // One deletes a pairing and the other connects. The smaller control has to win, or a
         // press aimed at it lands on the row underneath.
         let controls = remembered();
-        let layout = Layout::centered(600, 600, &controls);
+        let layout = Layout::centered(600, 600, &controls, 0);
         let remove = layout
             .remove(&controls, 0, 0)
             .expect("a remembered device offers one");
@@ -1807,7 +1987,7 @@ mod tests {
     #[test]
     fn an_entry_that_cannot_be_forgotten_has_no_control_and_stays_pressable() {
         let controls = remembered();
-        let layout = Layout::centered(600, 600, &controls);
+        let layout = Layout::centered(600, 600, &controls, 0);
         let entry = layout.device(&controls, 0, 1);
 
         assert!(layout.remove(&controls, 0, 1).is_none());
@@ -1824,7 +2004,7 @@ mod tests {
     #[test]
     fn the_rest_of_a_removable_entry_still_uses_the_device() {
         let controls = remembered();
-        let layout = Layout::centered(600, 600, &controls);
+        let layout = Layout::centered(600, 600, &controls, 0);
         let entry = layout.device(&controls, 0, 0);
 
         assert_eq!(
