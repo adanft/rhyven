@@ -9,29 +9,36 @@ use crate::theme::{Metrics, Palette, Theme};
 
 const METRICS: Metrics = Theme::DEFAULT.metrics;
 
-pub const PANEL_WIDTH: i32 = 488;
-pub const PANEL_HEIGHT: i32 = 548;
+pub const PANEL_WIDTH: i32 = 476;
+pub const PANEL_HEIGHT: i32 = 536;
 pub const PANEL_RADIUS: f32 = METRICS.radius.xl;
 pub const PANEL_BORDER_WIDTH: f32 = METRICS.border.medium;
-pub const LAUNCHER_OUTER_SPACING: f32 = METRICS.space.xxl;
-pub const LAUNCHER_SECTION_GAP: f32 = 18.0;
+/// The panel's own margin, and the gap between the field and the grid: one distance, because the
+/// grid should sit as far from the field as it does from the edge. Written as a sum because the
+/// ladder has no single step here — the surrounding steps, 16 and 24, both leave the four columns
+/// of 110 either overflowing the panel or rattling around inside it.
+pub const LAUNCHER_OUTER_SPACING: f32 = METRICS.space.lg + METRICS.space.sm;
+pub const LAUNCHER_SECTION_GAP: f32 = LAUNCHER_OUTER_SPACING;
 
 pub const INPUT_HEIGHT: f32 = 42.0;
 pub const INPUT_RADIUS: f32 = METRICS.radius.full;
-pub const INPUT_BORDER_WIDTH: f32 = METRICS.border.medium;
-pub const INPUT_ICON_SIZE: f32 = 16.0;
-pub const INPUT_ICON_INSET: f32 = 14.0;
-pub const INPUT_TEXT_GAP_AFTER_ICON: f32 = METRICS.space.md;
-pub const INPUT_TEXT_INSET: f32 = INPUT_ICON_INSET + INPUT_ICON_SIZE + INPUT_TEXT_GAP_AFTER_ICON;
+/// The magnifier, drawn at the same size as the text beside it — it is a glyph in the field's
+/// own font, not an image, so it should read as the same weight of mark the text does.
+pub const INPUT_ICON_SIZE: f32 = METRICS.typography.title;
+pub const INPUT_ICON_INSET: f32 = METRICS.space.xl;
+/// The slot the magnifier is given, wider than the glyph so the text after it starts at one fixed
+/// place rather than wherever this particular glyph happened to end.
+pub const INPUT_ICON_SLOT_WIDTH: f32 = 24.0;
+pub const INPUT_TEXT_INSET: f32 = INPUT_ICON_INSET + INPUT_ICON_SLOT_WIDTH;
 pub const INPUT_TEXT_SIZE: f32 = METRICS.typography.title;
 
 pub const APP_GRID_COLUMNS: usize = 4;
 pub const APP_GRID_ROWS: usize = 4;
 pub const APP_GRID_CELL_HEIGHT: f32 = 110.0;
 pub const APP_CARD_SIZE: f32 = 104.0;
+/// One radius for a card in every state. A tile that re-rounded when it was picked would be
+/// changing shape to say something its fill already says.
 pub const APP_GRID_TILE_RADIUS: f32 = METRICS.radius.lg;
-pub const APP_GRID_SELECTION_RADIUS: f32 = METRICS.radius.lg;
-pub const APP_GRID_SELECTION_BORDER_WIDTH: f32 = METRICS.border.medium;
 pub const APP_CARD_ICON_SIZE: f32 = 52.0;
 pub const APP_CARD_ICON_LABEL_GAP: f32 = METRICS.space.sm;
 pub const APP_CARD_LABEL_SIZE: f32 = METRICS.typography.title;
@@ -46,16 +53,23 @@ mod tests {
     use super::*;
 
     #[test]
-    fn app_grid_tile_fill_matches_input_background() {
-        assert_eq!(COLORS.app_grid_tile_fill, COLORS.input_background);
+    fn a_picked_card_and_a_hovered_one_are_told_apart_by_hue() {
+        // Hovering the card that is already picked has to change something, so the two fills
+        // cannot be the same tone at different strengths.
+        assert_ne!(COLORS.app_grid_selected_fill, COLORS.app_grid_hover_fill);
+        // Both are strong enough that the resting label tone would vanish into them.
+        assert_ne!(COLORS.app_grid_label_on_fill, COLORS.input_text);
     }
 
     #[test]
-    fn search_input_uses_compact_horizontal_geometry() {
-        assert_eq!(INPUT_ICON_INSET, 14.0);
+    fn the_search_field_indents_by_a_slot_rather_than_by_a_glyph() {
+        assert_eq!(INPUT_ICON_INSET, 16.0);
         assert_eq!(INPUT_ICON_SIZE, 16.0);
-        assert_eq!(INPUT_TEXT_GAP_AFTER_ICON, 8.0);
-        assert_eq!(INPUT_TEXT_INSET, 38.0);
+        assert_eq!(INPUT_ICON_SLOT_WIDTH, 24.0);
+        // The text clears the slot, not the glyph, so swapping the magnifier for a wider or
+        // narrower one cannot move the placeholder.
+        assert_eq!(INPUT_TEXT_INSET, 40.0);
+        const { assert!(INPUT_ICON_SLOT_WIDTH >= INPUT_ICON_SIZE) };
     }
 }
 
@@ -73,10 +87,16 @@ pub struct Colors {
     pub input_text: Color,
     pub input_selection: Color,
     pub input_caret: Color,
-    /// A grid tile shares the input's fill: both are wells sunk into the panel, and giving them
-    /// separate roles would let them drift apart for no reason anyone could name.
-    pub app_grid_tile_fill: Color,
-    pub app_grid_selection_border: Color,
+    /// The picked card, filled solid rather than outlined. A border would put the mark on the
+    /// edge of the tile, where it competes with the three neighbours' edges; a fill puts it on
+    /// the whole tile, which is the thing being picked.
+    pub app_grid_selected_fill: Color,
+    /// The card under the pointer. Its own hue rather than a lighter selection, so hovering the
+    /// picked card still says something instead of looking like a repaint of what was there.
+    pub app_grid_hover_fill: Color,
+    /// A label sitting on either of those fills. Both are saturated enough that the resting text
+    /// tone would disappear into them, and both are light enough to take the same dark one.
+    pub app_grid_label_on_fill: Color,
 }
 
 impl Colors {
@@ -90,8 +110,9 @@ impl Colors {
             input_text: palette.text,
             input_selection: palette.primary.with_alpha(0.35),
             input_caret: palette.text,
-            app_grid_tile_fill: palette.surface,
-            app_grid_selection_border: palette.primary,
+            app_grid_selected_fill: palette.primary,
+            app_grid_hover_fill: palette.secondary,
+            app_grid_label_on_fill: palette.on_accent,
         }
     }
 }

@@ -39,16 +39,16 @@ pub(super) fn scene(view: LauncherView<'_>, caret_visible: bool) -> OverlayScene
         .skip(visible.start)
     {
         let content = grid.card_content(index, metrics);
-        shapes.push(grid.tile(
-            index,
-            index == view.selected_app,
-            view.hovered_app == Some(index),
-            colors,
-        ));
+        let selected = index == view.selected_app;
+        let hovered = view.hovered_app == Some(index);
+        // Read once and handed to both the label and the fallback glyph, so the two can never
+        // contrast against different assumptions about what is behind them.
+        let ink = super::ui::tile_ink(selected, hovered, colors);
+        shapes.push(grid.tile(index, selected, hovered, colors));
         text.push(OverlayText {
             content: app.name.clone(),
             baseline: (content.label_bounds.x, content.label_baseline_y),
-            style: TextStyle::new(FontStack::UI, theme::APP_CARD_LABEL_SIZE, colors.input_text),
+            style: TextStyle::new(FontStack::UI, theme::APP_CARD_LABEL_SIZE, ink),
             constraint: Some(TextConstraint {
                 maximum_width: content.label_bounds.width,
                 maximum_lines: 1,
@@ -59,7 +59,7 @@ pub(super) fn scene(view: LauncherView<'_>, caret_visible: bool) -> OverlayScene
         let fallback = OverlayIconGlyph {
             content: "\u{f1b2}".into(),
             visual_bounds: content.icon_bounds,
-            style: TextStyle::new(FontStack::SYMBOLS, 28.0, colors.input_text),
+            style: TextStyle::new(FontStack::SYMBOLS, 28.0, ink),
         };
         icons.push(OverlayIcon {
             bitmap: app.icon.as_ref().map(|icon_name| BitmapIconSlot {

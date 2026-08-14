@@ -20,17 +20,15 @@ impl LauncherSearchField {
         }
     }
 
+    /// A fill and nothing else. The field is a well sunk into the panel, and a well is read from
+    /// the tone inside it; an outline on top would be the same statement made twice, in a colour
+    /// strong enough to make the field compete with the grid it is there to filter.
     pub fn rounded_rect(self, colors: Colors) -> RoundedRect {
-        let mut rounded_rect = RoundedRect::new(
+        RoundedRect::new(
             self.bounds,
             CornerRadii::all(self.radius),
             colors.input_background,
-        );
-        rounded_rect.border = Some(Border {
-            width: theme::INPUT_BORDER_WIDTH,
-            color: colors.input_border,
-        });
-        rounded_rect
+        )
     }
 
     pub const fn input_layout(self) -> InputLayout {
@@ -149,8 +147,8 @@ mod tests {
         let panel = Panel::launcher();
         let rounded_rect = panel.rounded_rect(1920, 1080, COLORS);
         let rect = rounded_rect.bounds;
-        assert_eq!(rect.x, 716.0);
-        assert_eq!(rect.y, 266.0);
+        assert_eq!(rect.x, 722.0);
+        assert_eq!(rect.y, 272.0);
         assert_eq!(rounded_rect.radii, CornerRadii::all(theme::PANEL_RADIUS));
         assert_eq!(rounded_rect.fill, COLORS.panel_background);
         assert_eq!(
@@ -160,7 +158,7 @@ mod tests {
                 color: COLORS.panel_border,
             })
         );
-        assert!(!panel.contains(1920, 1080, 716, 266));
+        assert!(!panel.contains(1920, 1080, 722, 272));
         assert!(panel.contains(1920, 1080, 740, 283));
         assert!(panel.contains(1920, 1080, 1180, 796));
         assert!(!panel.contains(1920, 1080, 1204, 797));
@@ -173,7 +171,7 @@ mod tests {
         let input = panel.search_input(1920, 1080);
         let grid = panel.app_grid(1920, 1080, 0);
 
-        assert_eq!(panel_bounds, Rect::new(716.0, 266.0, 488.0, 548.0));
+        assert_eq!(panel_bounds, Rect::new(722.0, 272.0, 476.0, 536.0));
         assert_eq!(input.bounds, Rect::new(740.0, 290.0, 440.0, 42.0));
         assert_eq!(grid.bounds, Rect::new(740.0, 350.0, 440.0, 440.0));
         assert_eq!(
@@ -208,16 +206,12 @@ mod tests {
 
         assert_eq!(visual.fill, COLORS.input_background);
         assert_eq!(visual.radii, CornerRadii::all(theme::INPUT_RADIUS));
-        assert_eq!(
-            visual.border,
-            Some(Border {
-                width: theme::INPUT_BORDER_WIDTH,
-                color: COLORS.input_border,
-            })
-        );
+        // A well says what it is with its fill. An outline on top would repeat that in a tone
+        // strong enough to make the field compete with the grid it exists to filter.
+        assert_eq!(visual.border, None);
         assert_eq!(
             field.input_layout().text_bounds(),
-            Rect::new(70.0, 302.0, 372.0, 42.0)
+            Rect::new(72.0, 302.0, 368.0, 42.0)
         );
         assert_eq!(
             field
@@ -228,7 +222,7 @@ mod tests {
                     line_height: 18.0,
                 })
                 .clip_bounds,
-            Rect::new(70.0, 302.0, 372.0, 42.0)
+            Rect::new(72.0, 302.0, 368.0, 42.0)
         );
     }
 
@@ -257,9 +251,12 @@ mod tests {
             icon_bounds.y + icon_bounds.height * 0.5,
             field.bounds.y + field.bounds.height * 0.5
         );
+        // The text starts at the end of the icon's slot, not at the end of the glyph. The slot is
+        // the wider of the two, so the gap is whatever the glyph left unused inside it — which is
+        // the point: a narrower magnifier must not drag the placeholder left with it.
         assert_eq!(
             viewport.clip_bounds.x - (icon_bounds.x + icon_bounds.width),
-            theme::INPUT_TEXT_GAP_AFTER_ICON
+            theme::INPUT_ICON_SLOT_WIDTH - theme::INPUT_ICON_SIZE
         );
     }
 }
