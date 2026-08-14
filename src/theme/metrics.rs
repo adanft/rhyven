@@ -10,6 +10,9 @@ use crate::shared::ui::FontStack;
 /// Gaps, padding, and margins.
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub(crate) struct Space {
+    /// Between a name and the line under it. The smallest distance that still reads as two lines
+    /// rather than one wrapped one.
+    pub xxs: f32,
     pub xs: f32,
     pub sm: f32,
     pub md: f32,
@@ -91,6 +94,7 @@ pub(crate) struct Metrics {
 impl Metrics {
     pub(crate) const DEFAULT: Self = Self {
         space: Space {
+            xxs: 2.0,
             xs: 4.0,
             sm: 6.0,
             md: 8.0,
@@ -144,7 +148,7 @@ mod tests {
         // A step that is not larger than the one below it is a step nobody can reason about.
         let ordered = |steps: &[f32]| steps.windows(2).all(|pair| pair[0] < pair[1]);
         assert!(ordered(&[
-            space.xs, space.sm, space.md, space.lg, space.xl, space.xxl
+            space.xxs, space.xs, space.sm, space.md, space.lg, space.xl, space.xxl
         ]));
         assert!(ordered(&[
             radius.sm,

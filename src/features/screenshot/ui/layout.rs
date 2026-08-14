@@ -36,8 +36,8 @@ const SWITCH_KNOB: f32 = 16.0;
 /// however the two are sized rather than by a number that has to be kept in step with them.
 const SWITCH_INSET: f32 = (SWITCH_HEIGHT - SWITCH_KNOB) * 0.5;
 
-const PANEL_PADDING: f32 = 18.0;
-const SECTION_GAP: f32 = 18.0;
+const PANEL_PADDING: f32 = Theme::DEFAULT.metrics.space.lg + Theme::DEFAULT.metrics.space.sm;
+const SECTION_GAP: f32 = PANEL_PADDING;
 
 const CONTENT_WIDTH: f32 = TARGET_CARD_SIZE * 4.0 + TARGET_GAP * 3.0;
 /// Each settings row is as tall as the tallest thing in it.

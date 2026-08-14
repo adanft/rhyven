@@ -4,7 +4,7 @@
 //! already-formatted time, and the indicator state, and it returns primitives and hit targets.
 
 use super::model::{ModuleContent, ModuleId, ModuleTint, Workspace, WorkspaceState};
-use crate::theme::Palette;
+use crate::theme::{Palette, Theme};
 
 /// Every color below names a role; the shades themselves live in [`crate::theme`].
 use crate::shared::ui::{
@@ -32,7 +32,7 @@ const ISLAND_RADIUS: f32 = ISLAND_HEIGHT * 0.5;
 /// seam between groups rather than as more of the same row.
 const ISLAND_GAP: f32 = 6.0;
 /// Breathing room inside an island that holds readings, on each side of the run.
-const ISLAND_PADDING_X: f32 = 18.0;
+const ISLAND_PADDING_X: f32 = Theme::DEFAULT.metrics.space.lg + Theme::DEFAULT.metrics.space.sm;
 /// Inside an island that holds a single reading — the clock, the date — where a run's worth of
 /// padding would leave one short string swimming.
 const ISLAND_PADDING_X_SOLO: f32 = 12.0;

@@ -25,8 +25,7 @@ const ROW_RADIUS: f32 = 10.0;
 const HEADER_HEIGHT: f32 = 88.0;
 const USER_NAME_SIZE: f32 = 16.0;
 const USER_UPTIME_SIZE: f32 = 13.0;
-/// Between the name and the uptime under it.
-const USER_TEXT_GAP: f32 = 2.0;
+
 /// The ring around the avatar, in the accent — a picture on a dark card needs an edge, and an
 /// accent one says the card is about this user rather than merely showing them.
 const AVATAR_RING: f32 = 2.0;
@@ -38,7 +37,9 @@ const AVATAR_SIZE: f32 = 64.0;
 const GLYPH_BOX: f32 = 38.0;
 /// The line under a card's title, saying what state it is in.
 const SUBTITLE_SIZE: f32 = 12.0;
-const TITLE_GAP: f32 = 2.0;
+/// Between a name and the line under it — on the card at the top and on every card below it.
+/// One distance, because it is one relationship: this is what that is.
+const TITLE_GAP: f32 = Theme::DEFAULT.metrics.space.xxs;
 const LABEL_SIZE: f32 = 13.0;
 const VALUE_SIZE: f32 = 12.0;
 
@@ -725,7 +726,7 @@ pub(crate) fn compose(view: View<'_>) -> OverlayScene {
 
     let text_x = avatar_bounds.x + AVATAR_SIZE + PANEL_PADDING;
     let text_width = (card.x + card.width - PANEL_PADDING - text_x).max(0.0);
-    let block_height = USER_NAME_SIZE + USER_TEXT_GAP + USER_UPTIME_SIZE;
+    let block_height = USER_NAME_SIZE + TITLE_GAP + USER_UPTIME_SIZE;
     let text_top = card.y + (card.height - block_height) * 0.5;
     scene.text.push(text(
         name.unwrap_or("Logged in"),
@@ -736,7 +737,7 @@ pub(crate) fn compose(view: View<'_>) -> OverlayScene {
         TextAlignment::Start,
     ));
     if let Some(uptime) = uptime {
-        let uptime_top = text_top + USER_NAME_SIZE + USER_TEXT_GAP;
+        let uptime_top = text_top + USER_NAME_SIZE + TITLE_GAP;
         scene.text.push(text(
             uptime,
             Rect::new(text_x, uptime_top, text_width, USER_UPTIME_SIZE),
