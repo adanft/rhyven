@@ -1,9 +1,7 @@
 use super::theme::Colors;
 use super::{AppGrid, theme};
 use crate::shared::ui::input::{InputInsets, InputLayout};
-use crate::shared::ui::{
-    Border, Color, CornerRadii, InputViewport, LineMetrics, Rect, RoundedRect,
-};
+use crate::shared::ui::{Color, CornerRadii, InputViewport, LineMetrics, Rect, RoundedRect};
 
 /// Launcher-owned visual composition around the reusable editable text core.
 #[derive(Debug, Clone, Copy, PartialEq)]
@@ -93,16 +91,11 @@ impl Panel {
         output_height: i32,
         colors: Colors,
     ) -> RoundedRect {
-        let mut rounded_rect = RoundedRect::new(
+        RoundedRect::new(
             self.bounds(output_width, output_height),
             CornerRadii::all(self.radius),
             colors.panel_background,
-        );
-        rounded_rect.border = Some(Border {
-            width: theme::PANEL_BORDER_WIDTH,
-            color: colors.panel_border,
-        });
-        rounded_rect
+        )
     }
 
     /// Places the launcher-owned search field within this panel.
@@ -139,7 +132,7 @@ mod tests {
 
     /// The default palette, resolved once for every test that asserts against a colour.
     const COLORS: super::Colors = super::Colors::resolve(&Theme::DEFAULT.palette);
-    use super::{Border, CornerRadii, LauncherSearchField, Panel, Rect, theme};
+    use super::{CornerRadii, LauncherSearchField, Panel, Rect, theme};
     use crate::shared::ui::LineMetrics;
 
     #[test]
@@ -151,13 +144,9 @@ mod tests {
         assert_eq!(rect.y, 272.0);
         assert_eq!(rounded_rect.radii, CornerRadii::all(theme::PANEL_RADIUS));
         assert_eq!(rounded_rect.fill, COLORS.panel_background);
-        assert_eq!(
-            rounded_rect.border,
-            Some(Border {
-                width: theme::PANEL_BORDER_WIDTH,
-                color: COLORS.panel_border,
-            })
-        );
+        // No outline. The panel is the deepest surface in the shell and sits on the wallpaper;
+        // what separates it from what is behind it is that depth, not a line drawn around it.
+        assert_eq!(rounded_rect.border, None);
         assert!(!panel.contains(1920, 1080, 722, 272));
         assert!(panel.contains(1920, 1080, 740, 283));
         assert!(panel.contains(1920, 1080, 1180, 796));

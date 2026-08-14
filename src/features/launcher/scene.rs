@@ -180,10 +180,13 @@ pub(super) fn scene(view: LauncherView<'_>, caret_visible: bool) -> OverlayScene
                 theme::INPUT_ICON_SIZE,
                 theme::INPUT_ICON_SIZE,
             ),
+            // The same tone the placeholder wears. The magnifier is a label for the field, not a
+            // control in it, and an accent would make it the loudest thing on a panel whose
+            // subject is the grid below.
             style: TextStyle::new(
                 FontStack::SYMBOLS,
                 theme::INPUT_ICON_SIZE,
-                colors.input_border,
+                colors.input_placeholder,
             ),
         }],
         icons,

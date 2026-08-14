@@ -12,7 +12,7 @@ const METRICS: Metrics = Theme::DEFAULT.metrics;
 pub const PANEL_WIDTH: i32 = 476;
 pub const PANEL_HEIGHT: i32 = 536;
 pub const PANEL_RADIUS: f32 = METRICS.radius.xl;
-pub const PANEL_BORDER_WIDTH: f32 = METRICS.border.medium;
+
 /// The panel's own margin, and the gap between the field and the grid: one distance, because the
 /// grid should sit as far from the field as it does from the edge. Written as a sum because the
 /// ladder has no single step here — the surrounding steps, 16 and 24, both leave the four columns
@@ -79,10 +79,10 @@ mod tests {
 /// drawing site still reads a named field, exactly as it read a named constant before.
 #[derive(Debug, Clone, Copy)]
 pub struct Colors {
+    /// The deepest surface there is. Nothing outlines it: it sits directly on the wallpaper, and
+    /// depth is what tells it apart from what is behind it.
     pub panel_background: Color,
-    pub panel_border: Color,
     pub input_background: Color,
-    pub input_border: Color,
     pub input_placeholder: Color,
     pub input_text: Color,
     pub input_selection: Color,
@@ -103,10 +103,8 @@ impl Colors {
     pub const fn resolve(palette: &Palette) -> Self {
         Self {
             panel_background: palette.background,
-            panel_border: palette.border,
             input_background: palette.surface,
-            input_border: palette.primary,
-            input_placeholder: palette.text_subtle,
+            input_placeholder: palette.text_muted,
             input_text: palette.text,
             input_selection: palette.primary.with_alpha(0.35),
             input_caret: palette.text,

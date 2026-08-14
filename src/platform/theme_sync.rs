@@ -54,9 +54,12 @@ pub(crate) fn hyprland_variables(theme: ThemeId) -> String {
         ("warning", palette.warning),
         ("error", palette.danger),
         ("outline", palette.border),
-        ("surface", palette.background),
+        // `$shadow` is the floor and `$surface` the rung above it, the same order the shell
+        // paints in. Exported from the surface roles rather than from `on_accent`, which only
+        // happens to equal the floor in the dark palettes and is a text colour everywhere.
+        ("shadow", palette.background),
+        ("surface", palette.surface),
         ("surfaceRaised", palette.surface_raised),
-        ("shadow", palette.on_accent),
         ("on_surface", palette.text),
         ("on_surfaceMuted", palette.text_muted),
     ] {
@@ -69,9 +72,11 @@ pub(crate) fn hyprland_variables(theme: ThemeId) -> String {
     // A translucent ground, which is what a blurred panel or a lock screen overlay wants. Written
     // out rather than left to the config, because composing an alpha onto a variable is exactly
     // the kind of string surgery Hyprland's syntax makes awkward.
+    // Half-transparent `$surface`, not `$shadow`: a veil is laid over something rather than under
+    // it, so it takes the tone a panel is made of, not the floor a panel sits on.
     out.push_str(&format!(
         "\n$surfaceVeil = rgba({}80)\n",
-        hex(palette.background)
+        hex(palette.surface)
     ));
     out
 }

@@ -32,15 +32,21 @@ pub(crate) struct Palette {
 impl Palette {
     /// The dark default, and the palette every existing Wayface surface was drawn against.
     ///
-    /// Matches qsrice's own `catppuccin` theme role-for-role rather than only sharing its hues:
-    /// `background` is the panel/bar backdrop (qsrice's `Background.qml` draws its bar with
-    /// `colors.background`), `surface` is the darker well controls and rows sit in on top of
-    /// that (qsrice's row components all use `colors.surface`), and `surface_raised` is the
-    /// lighter, more elevated tone qsrice calls `surfaceActive` — used here for anything meant
-    /// to visibly pop off the panel, like a notification card.
+    /// Matches qsrice's own `catppuccin` theme role-for-role rather than only sharing its hues.
+    ///
+    /// The three surface rungs are painted deepest first, and the order matters more than the
+    /// shades do. `background` is the floor every panel and every bar island sits on — qsrice
+    /// calls it `shadow`, and it is the darkest tone in the palette, not the lightest. `surface`
+    /// is the rung above it, where a well cut into a panel sits: a search field, a row, a card.
+    /// `surface_raised` is above that again, for what should read as lifted off the panel.
+    ///
+    /// A well is therefore *lighter* than the panel holding it, which is the opposite of what
+    /// "background above, surface below" suggests. Getting these two the wrong way round is
+    /// invisible in isolation — both are dark — and obvious the moment a panel is put on a
+    /// wallpaper next to one that has them right.
     pub(crate) const CATPPUCCIN_MOCHA: Self = Self {
-        background: Color::srgb8(0x1e, 0x1e, 0x2e),
-        surface: Color::srgb8(0x18, 0x18, 0x25),
+        background: Color::srgb8(0x11, 0x11, 0x1b),
+        surface: Color::srgb8(0x1e, 0x1e, 0x2e),
         surface_raised: Color::srgb8(0x31, 0x32, 0x44),
         surface_hover: Color::srgb8(0x45, 0x47, 0x5a),
         scrim: Color::rgba(0.0, 0.0, 0.0, 0.45),
@@ -66,9 +72,9 @@ impl Palette {
     /// years of it being asserted against are why inverting the shell does not break a single
     /// surface.
     pub(crate) const CATPPUCCIN_LATTE: Self = Self {
-        background: Color::srgb8(0xef, 0xf1, 0xf5),
-        surface: Color::srgb8(0xcc, 0xd0, 0xda),
-        surface_raised: Color::srgb8(0xe6, 0xe9, 0xef),
+        background: Color::srgb8(0xdc, 0xe0, 0xe8),
+        surface: Color::srgb8(0xe6, 0xe9, 0xef),
+        surface_raised: Color::srgb8(0xef, 0xf1, 0xf5),
         surface_hover: Color::srgb8(0xbc, 0xc0, 0xcc),
         scrim: Color::rgba(0.0, 0.0, 0.0, 0.35),
         border: Color::srgb8(0xbc, 0xc0, 0xcc),
@@ -94,8 +100,8 @@ impl Palette {
 
     /// Rose Pine, imported from the reference rice's own role table.
     pub(crate) const ROSE_PINE: Self = Self {
-        background: Color::srgb8(0x1f, 0x1d, 0x2e),
-        surface: Color::srgb8(0x19, 0x17, 0x25),
+        background: Color::srgb8(0x19, 0x17, 0x24),
+        surface: Color::srgb8(0x1f, 0x1d, 0x2e),
         surface_raised: Color::srgb8(0x26, 0x23, 0x3a),
         surface_hover: Color::srgb8(0x40, 0x3d, 0x52),
         scrim: Color::rgba(0.0, 0.0, 0.0, 0.45),
@@ -115,8 +121,8 @@ impl Palette {
 
     /// Ayu Dark, imported from the reference rice's own role table.
     pub(crate) const AYU_DARK: Self = Self {
-        background: Color::srgb8(0x0d, 0x10, 0x17),
-        surface: Color::srgb8(0x0a, 0x0d, 0x12),
+        background: Color::srgb8(0x00, 0x00, 0x00),
+        surface: Color::srgb8(0x0d, 0x10, 0x17),
         surface_raised: Color::srgb8(0x16, 0x1a, 0x24),
         surface_hover: Color::srgb8(0x1b, 0x1f, 0x29),
         scrim: Color::rgba(0.0, 0.0, 0.0, 0.45),
@@ -136,8 +142,8 @@ impl Palette {
 
     /// Aura, imported from the reference rice's own role table.
     pub(crate) const AURA: Self = Self {
-        background: Color::srgb8(0x15, 0x14, 0x1b),
-        surface: Color::srgb8(0x11, 0x10, 0x16),
+        background: Color::srgb8(0x0f, 0x0f, 0x0f),
+        surface: Color::srgb8(0x15, 0x14, 0x1b),
         surface_raised: Color::srgb8(0x2e, 0x2b, 0x38),
         surface_hover: Color::srgb8(0x3d, 0x37, 0x5e),
         scrim: Color::rgba(0.0, 0.0, 0.0, 0.45),
@@ -157,8 +163,8 @@ impl Palette {
 
     /// Hack The Box, imported from the reference rice's own role table.
     pub(crate) const HACK_THE_BOX: Self = Self {
-        background: Color::srgb8(0x14, 0x1d, 0x2b),
-        surface: Color::srgb8(0x10, 0x17, 0x22),
+        background: Color::srgb8(0x0b, 0x16, 0x23),
+        surface: Color::srgb8(0x14, 0x1d, 0x2b),
         surface_raised: Color::srgb8(0x1a, 0x23, 0x32),
         surface_hover: Color::srgb8(0x26, 0x31, 0x43),
         scrim: Color::rgba(0.0, 0.0, 0.0, 0.45),
@@ -178,8 +184,8 @@ impl Palette {
 
     /// Aurora X, imported from the reference rice's own role table.
     pub(crate) const AURORA_X: Self = Self {
-        background: Color::srgb8(0x07, 0x09, 0x0f),
-        surface: Color::srgb8(0x06, 0x07, 0x0c),
+        background: Color::srgb8(0x01, 0x03, 0x0b),
+        surface: Color::srgb8(0x07, 0x09, 0x0f),
         surface_raised: Color::srgb8(0x15, 0x18, 0x2b),
         surface_hover: Color::srgb8(0x26, 0x2e, 0x47),
         scrim: Color::rgba(0.0, 0.0, 0.0, 0.45),
@@ -199,8 +205,8 @@ impl Palette {
 
     /// Palenight, imported from the reference rice's own role table.
     pub(crate) const PALENIGHT: Self = Self {
-        background: Color::srgb8(0x29, 0x2d, 0x3e),
-        surface: Color::srgb8(0x21, 0x24, 0x32),
+        background: Color::srgb8(0x23, 0x26, 0x35),
+        surface: Color::srgb8(0x29, 0x2d, 0x3e),
         surface_raised: Color::srgb8(0x31, 0x36, 0x4a),
         surface_hover: Color::srgb8(0x4c, 0x53, 0x74),
         scrim: Color::rgba(0.0, 0.0, 0.0, 0.45),
@@ -220,8 +226,8 @@ impl Palette {
 
     /// One Dark, imported from the reference rice's own role table.
     pub(crate) const ONE_DARK: Self = Self {
-        background: Color::srgb8(0x28, 0x2c, 0x34),
-        surface: Color::srgb8(0x20, 0x23, 0x2a),
+        background: Color::srgb8(0x21, 0x25, 0x2b),
+        surface: Color::srgb8(0x28, 0x2c, 0x34),
         surface_raised: Color::srgb8(0x2c, 0x31, 0x3a),
         surface_hover: Color::srgb8(0x3a, 0x3f, 0x4b),
         scrim: Color::rgba(0.0, 0.0, 0.0, 0.45),
@@ -241,8 +247,8 @@ impl Palette {
 
     /// Kanagawa Wave, imported from the reference rice's own role table.
     pub(crate) const KANAGAWA_WAVE: Self = Self {
-        background: Color::srgb8(0x1f, 0x1f, 0x28),
-        surface: Color::srgb8(0x19, 0x19, 0x20),
+        background: Color::srgb8(0x16, 0x16, 0x1d),
+        surface: Color::srgb8(0x1f, 0x1f, 0x28),
         surface_raised: Color::srgb8(0x2a, 0x2a, 0x37),
         surface_hover: Color::srgb8(0x54, 0x54, 0x6d),
         scrim: Color::rgba(0.0, 0.0, 0.0, 0.45),
@@ -262,8 +268,8 @@ impl Palette {
 
     /// Kanagawa Dragon, imported from the reference rice's own role table.
     pub(crate) const KANAGAWA_DRAGON: Self = Self {
-        background: Color::srgb8(0x18, 0x16, 0x16),
-        surface: Color::srgb8(0x13, 0x12, 0x12),
+        background: Color::srgb8(0x0d, 0x0c, 0x0c),
+        surface: Color::srgb8(0x18, 0x16, 0x16),
         surface_raised: Color::srgb8(0x28, 0x27, 0x27),
         surface_hover: Color::srgb8(0x62, 0x5e, 0x5a),
         scrim: Color::rgba(0.0, 0.0, 0.0, 0.45),
@@ -283,17 +289,19 @@ impl Palette {
 
     /// Atom One Light, imported from the reference rice's own role table.
     pub(crate) const ATOM_ONE_LIGHT: Self = Self {
-        background: Color::srgb8(0xea, 0xea, 0xeb),
-        surface: Color::srgb8(0xbb, 0xbb, 0xbc),
+        background: Color::srgb8(0xdb, 0xdb, 0xdc),
+        surface: Color::srgb8(0xea, 0xea, 0xeb),
         surface_raised: Color::srgb8(0xfa, 0xfa, 0xfa),
         surface_hover: Color::srgb8(0x9d, 0x9d, 0x9f),
         scrim: Color::rgba(0.0, 0.0, 0.0, 0.35),
         border: Color::srgb8(0x9d, 0x9d, 0x9f),
         border_strong: Color::srgb8(0x83, 0x84, 0x8b),
         text: Color::srgb8(0x38, 0x3a, 0x42),
-        // Darkened a shade from the imported value, which sits at 4.35:1 against this
-        // background — just under what body text needs to stay readable.
-        text_muted: Color::srgb8(0x66, 0x69, 0x73),
+        // Darkened twice over from the imported `#696c77`. Once because that value sat at 4.35:1
+        // against this palette's old backdrop, and again when the backdrop moved down a rung to
+        // the floor the panels actually sit on — a light theme's floor is its darkest tone, so
+        // muted text lost contrast rather than gaining it.
+        text_muted: Color::srgb8(0x5a, 0x5d, 0x66),
         text_subtle: Color::srgb8(0x83, 0x84, 0x8b),
         on_accent: Color::srgb8(0xfa, 0xfa, 0xfa),
         // Deepened from the imported blue, which is bright enough that the near-white this
@@ -308,17 +316,19 @@ impl Palette {
 
     /// Kanagawa Lotus, imported from the reference rice's own role table.
     pub(crate) const KANAGAWA_LOTUS: Self = Self {
-        background: Color::srgb8(0xe5, 0xdd, 0xb0),
-        surface: Color::srgb8(0xb7, 0xb1, 0x8d),
+        background: Color::srgb8(0xd5, 0xce, 0xa3),
+        surface: Color::srgb8(0xe5, 0xdd, 0xb0),
         surface_raised: Color::srgb8(0xf2, 0xec, 0xbc),
         surface_hover: Color::srgb8(0xa0, 0x9c, 0xac),
         scrim: Color::rgba(0.0, 0.0, 0.0, 0.35),
         border: Color::srgb8(0xa0, 0x9c, 0xac),
         border_strong: Color::srgb8(0x88, 0x85, 0x86),
         text: Color::srgb8(0x54, 0x54, 0x64),
-        // Darkened from the imported value, which sits at 3.7:1 against this background — well
-        // under what body text needs to stay readable.
-        text_muted: Color::srgb8(0x63, 0x61, 0x55),
+        // The lightest tone that still clears 4.5:1 here, at 4.56. Darkened once from the
+        // imported value and again when the backdrop dropped to the floor panels sit on. This
+        // palette has no room left: its own `text` only reaches 4.66, so a muted tone any softer
+        // stops being readable rather than merely being quieter.
+        text_muted: Color::srgb8(0x59, 0x57, 0x4c),
         text_subtle: Color::srgb8(0x88, 0x85, 0x86),
         on_accent: Color::srgb8(0xf2, 0xec, 0xbc),
         primary: Color::srgb8(0x4d, 0x69, 0x9b),

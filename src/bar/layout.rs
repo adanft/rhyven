@@ -113,7 +113,7 @@ pub(crate) struct BarColors {
 impl BarColors {
     pub(crate) const fn resolve(palette: &Palette) -> Self {
         Self {
-            island: palette.surface,
+            island: palette.background,
             pill_focused: palette.primary,
             pill_occupied: palette.info,
             pill_empty: palette.info.multiplied_alpha(PILL_EMPTY_ALPHA),
