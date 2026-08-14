@@ -14,6 +14,47 @@ use std::fs::read_to_string;
 
 const PROC_STAT: &str = "/proc/stat";
 const PROC_MEMINFO: &str = "/proc/meminfo";
+const PROC_UPTIME: &str = "/proc/uptime";
+
+/// How long the machine has been up, as a sentence.
+///
+/// Reads `/proc/uptime`, whose first field is seconds since boot as a float. Returns `None` when
+/// the file cannot be read or parsed rather than guessing: a card that claimed the machine had
+/// been up for no time at all would be stating something false, where showing nothing states
+/// nothing.
+pub(crate) fn uptime() -> Option<String> {
+    Some(format_uptime(parse_uptime_seconds(
+        &read_to_string(PROC_UPTIME).ok()?,
+    )?))
+}
+
+/// The seconds-since-boot field of `/proc/uptime`.
+fn parse_uptime_seconds(uptime: &str) -> Option<u64> {
+    let seconds: f64 = uptime.split_whitespace().next()?.parse().ok()?;
+    (seconds.is_finite() && seconds >= 0.0).then_some(seconds as u64)
+}
+
+/// Days, hours and minutes, each named and each singular when it is one.
+///
+/// Every unit is shown even at zero. "up 0 days, 5 hours, 21 minutes" reads as a machine that has
+/// been on a while; dropping the leading zeros would make the sentence change shape as the
+/// numbers grow, which is exactly what makes a value hard to read at a glance.
+fn format_uptime(seconds: u64) -> String {
+    let minutes = seconds / 60;
+    let plural = |value: u64, unit: &str| {
+        if value == 1 {
+            format!("{value} {unit}")
+        } else {
+            format!("{value} {unit}s")
+        }
+    };
+    format!(
+        "up {}, {}, {}",
+        plural(minutes / (60 * 24), "day"),
+        plural(minutes / 60 % 24, "hour"),
+        plural(minutes % 60, "minute")
+    )
+}
 
 /// The two running totals a CPU percentage is derived from.
 ///
@@ -168,6 +209,39 @@ fn busy_share(previous: CpuTotals, current: CpuTotals) -> Option<u8> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn uptime_reads_the_first_field_and_ignores_the_rest() {
+        // Two fields: seconds since boot, then idle seconds summed across cores. Only the first
+        // is the machine's age; the second is larger than it on any multi-core box.
+        assert_eq!(parse_uptime_seconds("19501.25 347595.69\n"), Some(19501));
+        assert_eq!(parse_uptime_seconds("0.00 0.00"), Some(0));
+        // Nothing to read is not zero seconds — a card showing "up 0 minutes" on a machine that
+        // has been on all day would be stating something false.
+        assert_eq!(parse_uptime_seconds(""), None);
+        assert_eq!(parse_uptime_seconds("not-a-number 1"), None);
+        assert_eq!(parse_uptime_seconds("-1.0 0"), None);
+    }
+
+    #[test]
+    fn an_uptime_names_every_unit_even_at_zero() {
+        // The sentence keeps its shape as the numbers grow, so the eye always finds each unit in
+        // the same place.
+        assert_eq!(format_uptime(0), "up 0 days, 0 hours, 0 minutes");
+        assert_eq!(format_uptime(19501), "up 0 days, 5 hours, 25 minutes");
+        assert_eq!(
+            format_uptime(60 * 60 * 24 * 3 + 60 * 60 * 4 + 60 * 7),
+            "up 3 days, 4 hours, 7 minutes"
+        );
+    }
+
+    #[test]
+    fn one_of_anything_drops_its_plural() {
+        assert_eq!(
+            format_uptime(60 * 60 * 24 + 60 * 60 + 60),
+            "up 1 day, 1 hour, 1 minute"
+        );
+    }
 
     /// A `/proc/stat` whose aggregate line carries the given fields.
     fn stat(fields: &[u64]) -> String {

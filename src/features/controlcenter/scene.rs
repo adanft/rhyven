@@ -8,19 +8,30 @@ use crate::shared::ui::{
 };
 use crate::theme::{Palette, Theme};
 
-const PANEL_WIDTH: f32 = 380.0;
-const PANEL_PADDING: f32 = 20.0;
+const PANEL_WIDTH: f32 = 420.0;
+const PANEL_PADDING: f32 = 12.0;
 const PANEL_RADIUS: f32 = 16.0;
 const ROW_HEIGHT: f32 = 62.0;
-const ROW_GAP: f32 = 8.0;
+const ROW_GAP: f32 = 6.0;
 const ROW_RADIUS: f32 = 10.0;
-const HEADER_HEIGHT: f32 = 36.0;
+/// The card across the top: who is logged in, and how long the machine has been up.
+///
+/// A card rather than a title bar. "Controls" told nobody anything they did not already know from
+/// having opened the panel, where a name and an uptime are two facts about the machine that are
+/// otherwise nowhere on screen.
+const HEADER_HEIGHT: f32 = 88.0;
+const USER_NAME_SIZE: f32 = 16.0;
+const USER_UPTIME_SIZE: f32 = 13.0;
+/// Between the name and the uptime under it.
+const USER_TEXT_GAP: f32 = 2.0;
+/// The ring around the avatar, in the accent — a picture on a dark card needs an edge, and an
+/// accent one says the card is about this user rather than merely showing them.
+const AVATAR_RING: f32 = 2.0;
 /// The user's picture, drawn round in the header.
-const AVATAR_SIZE: f32 = 28.0;
+const AVATAR_SIZE: f32 = 64.0;
 
 const GLYPH_BOX: f32 = 34.0;
 const LABEL_SIZE: f32 = 13.0;
-const TITLE_SIZE: f32 = 16.0;
 const VALUE_SIZE: f32 = 12.0;
 
 const TRACK_HEIGHT: f32 = 6.0;
@@ -71,8 +82,8 @@ pub(crate) struct Colors {
 impl Colors {
     pub(crate) const fn resolve(palette: &Palette) -> Self {
         Self {
-            panel: palette.surface,
-            row: palette.surface_raised,
+            panel: palette.background,
+            row: palette.surface,
             row_hover: palette.surface_hover,
             text: palette.text,
             text_muted: palette.text_muted,
@@ -409,16 +420,35 @@ impl Layout {
 }
 
 /// Draws the panel.
-pub(crate) fn compose(
-    controls: &[Control],
-    // Which list is showing, so its own control can point the other way.
-    open: Option<Section>,
-    hovered: Option<ControlTarget>,
-    avatar: Option<&std::path::Path>,
-    theme: &Theme,
-    width: i32,
-    height: i32,
-) -> OverlayScene {
+/// Everything one frame of the panel draws.
+///
+/// A struct rather than nine positional arguments: four of them are optional and three of those
+/// are the same type, so a caller swapping two would compile and simply draw the wrong thing.
+pub(crate) struct View<'a> {
+    pub controls: &'a [Control],
+    /// Which list is showing, so its own control can point the other way.
+    pub open: Option<Section>,
+    pub hovered: Option<ControlTarget>,
+    pub avatar: Option<&'a std::path::Path>,
+    pub name: Option<&'a str>,
+    pub uptime: Option<&'a str>,
+    pub theme: &'a Theme,
+    pub width: i32,
+    pub height: i32,
+}
+
+pub(crate) fn compose(view: View<'_>) -> OverlayScene {
+    let View {
+        controls,
+        open,
+        hovered,
+        avatar,
+        name,
+        uptime,
+        theme,
+        width,
+        height,
+    } = view;
     let layout = Layout::centered(width, height, controls);
     let colors = Colors::resolve(&theme.palette);
     let mut scene = OverlayScene::default();
@@ -428,14 +458,40 @@ pub(crate) fn compose(
         CornerRadii::all(PANEL_RADIUS),
         colors.panel,
     ));
-    // The picture goes first, and the title starts after it — a header that reflowed depending on
-    // whether the user has set one would put the title in two different places on two machines.
-    let avatar_bounds = Rect::new(
+    // The card the panel opens with, on the rung a card sits on rather than the panel's own
+    // floor — it is a thing on the panel, not part of it.
+    let card = Rect::new(
         layout.panel.x + PANEL_PADDING,
-        layout.panel.y + PANEL_PADDING * 0.5,
+        layout.panel.y + PANEL_PADDING,
+        layout.panel.width - PANEL_PADDING * 2.0,
+        HEADER_HEIGHT,
+    );
+    scene.shapes.push(RoundedRect::new(
+        card,
+        CornerRadii::all(ROW_RADIUS),
+        colors.row,
+    ));
+
+    // The picture keeps a fixed place whether or not it is there, so the name beside it starts
+    // at the same offset on a machine that has set one and a machine that has not.
+    let avatar_bounds = Rect::new(
+        card.x + PANEL_PADDING,
+        card.y + (card.height - AVATAR_SIZE) * 0.5,
         AVATAR_SIZE,
         AVATAR_SIZE,
     );
+    // The ring is drawn under the picture and slightly larger, so it reads as an edge around a
+    // circle rather than as a border cutting into it.
+    scene.shapes.push(RoundedRect::new(
+        Rect::new(
+            avatar_bounds.x - AVATAR_RING,
+            avatar_bounds.y - AVATAR_RING,
+            AVATAR_SIZE + AVATAR_RING * 2.0,
+            AVATAR_SIZE + AVATAR_RING * 2.0,
+        ),
+        CornerRadii::all(AVATAR_SIZE * 0.5 + AVATAR_RING),
+        colors.accent,
+    ));
     if let Some(avatar) = avatar {
         scene.images.push(OverlayImage {
             source: avatar.to_path_buf(),
@@ -445,20 +501,39 @@ pub(crate) fn compose(
             // a person rather than a picture.
             corner_radius: AVATAR_SIZE * 0.5,
         });
+    } else {
+        // No picture is still a person. A filled circle keeps the card's shape rather than
+        // leaving the ring around a hole.
+        scene.shapes.push(RoundedRect::new(
+            avatar_bounds,
+            CornerRadii::all(AVATAR_SIZE * 0.5),
+            colors.track,
+        ));
     }
+
+    let text_x = avatar_bounds.x + AVATAR_SIZE + PANEL_PADDING;
+    let text_width = (card.x + card.width - PANEL_PADDING - text_x).max(0.0);
+    let block_height = USER_NAME_SIZE + USER_TEXT_GAP + USER_UPTIME_SIZE;
+    let text_top = card.y + (card.height - block_height) * 0.5;
     scene.text.push(text(
-        "Controls",
-        Rect::new(
-            avatar_bounds.x + AVATAR_SIZE + PANEL_PADDING * 0.5,
-            layout.panel.y,
-            layout.panel.width,
-            HEADER_HEIGHT,
-        ),
-        layout.panel.y + PANEL_PADDING + TITLE_SIZE,
-        TITLE_SIZE,
+        name.unwrap_or("Logged in"),
+        Rect::new(text_x, text_top, text_width, USER_NAME_SIZE),
+        text_top + USER_NAME_SIZE,
+        USER_NAME_SIZE,
         colors.text,
         TextAlignment::Start,
     ));
+    if let Some(uptime) = uptime {
+        let uptime_top = text_top + USER_NAME_SIZE + USER_TEXT_GAP;
+        scene.text.push(text(
+            uptime,
+            Rect::new(text_x, uptime_top, text_width, USER_UPTIME_SIZE),
+            uptime_top + USER_UPTIME_SIZE,
+            USER_UPTIME_SIZE,
+            colors.text_muted,
+            TextAlignment::Start,
+        ));
+    }
 
     if controls.is_empty() {
         scene.text.push(text(
@@ -817,6 +892,21 @@ fn text(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// The panel as it opens: nothing hovered, no list unfolded, no picture set.
+    fn view<'a>(controls: &'a [Control]) -> View<'a> {
+        View {
+            controls,
+            open: None,
+            hovered: None,
+            avatar: None,
+            name: None,
+            uptime: None,
+            theme: &Theme::DEFAULT,
+            width: 1920,
+            height: 1080,
+        }
+    }
     use crate::features::controlcenter::model::{ControlId, DeviceOption};
     use crate::platform::audio::{AudioState, Endpoint};
     use crate::platform::system_services::{BluetoothState, PowerProfile, SystemServices};
@@ -847,6 +937,7 @@ mod tests {
                 bluetooth: Some(BluetoothState::Powered),
                 wireless_enabled: Some(true),
                 avatar: None,
+                name: None,
             },
             Vec::new(),
             super::super::model::BluetoothInputs::default(),
@@ -956,7 +1047,12 @@ mod tests {
 
     #[test]
     fn a_panel_with_nothing_to_control_says_so() {
-        let scene = compose(&[], None, None, None, &Theme::DEFAULT, 1920, 1080);
+        let scene = compose(View {
+            open: None,
+            hovered: None,
+            avatar: None,
+            ..view(&[])
+        });
 
         assert!(
             scene
@@ -969,7 +1065,12 @@ mod tests {
     #[test]
     fn a_muted_slider_dims_its_glyph_without_losing_its_level() {
         let controls = every_control();
-        let scene = compose(&controls, None, None, None, &Theme::DEFAULT, 1920, 1080);
+        let scene = compose(View {
+            open: None,
+            hovered: None,
+            avatar: None,
+            ..view(&controls)
+        });
         let colors = Colors::resolve(&Theme::DEFAULT.palette);
 
         // The microphone is muted at eighty percent: the glyph says silenced, the number keeps
@@ -985,44 +1086,44 @@ mod tests {
 
     #[test]
     fn a_user_with_no_picture_still_gets_the_same_header() {
-        let without = compose(&[], None, None, None, &Theme::DEFAULT, 1920, 1080);
-        let with = compose(
-            &[],
-            None,
-            None,
-            Some(std::path::Path::new("/home/example/.face")),
-            &Theme::DEFAULT,
-            1920,
-            1080,
-        );
+        let without = compose(View {
+            open: None,
+            hovered: None,
+            avatar: None,
+            ..view(&[])
+        });
+        let with = compose(View {
+            open: None,
+            hovered: None,
+            avatar: Some(std::path::Path::new("/home/example/.face")),
+            ..view(&[])
+        });
 
-        // The title sits in the same place either way. A header that reflowed depending on
-        // whether a picture was set would look different on two machines for no reason the user
-        // could name.
-        let title = |scene: &OverlayScene| {
+        // The name sits in the same place either way. A card that reflowed depending on whether
+        // a picture was set would look different on two machines for no reason anyone could name.
+        let name = |scene: &OverlayScene| {
             scene
                 .text
                 .iter()
-                .find(|text| text.content == "Controls")
-                .expect("the header is titled")
+                .find(|text| text.content == "Logged in")
+                .expect("the card names whoever is logged in")
                 .baseline
         };
-        assert_eq!(title(&without), title(&with));
+        assert_eq!(name(&without), name(&with));
+        // No picture is still a person: the card keeps its circle rather than leaving the ring
+        // around a hole.
         assert!(without.images.is_empty());
         assert_eq!(with.images.len(), 1);
     }
 
     #[test]
     fn the_picture_is_drawn_as_a_circle() {
-        let scene = compose(
-            &[],
-            None,
-            None,
-            Some(std::path::Path::new("/home/example/.face")),
-            &Theme::DEFAULT,
-            1920,
-            1080,
-        );
+        let scene = compose(View {
+            open: None,
+            hovered: None,
+            avatar: Some(std::path::Path::new("/home/example/.face")),
+            ..view(&[])
+        });
 
         // A full corner radius on a square is a circle, which is how a person is drawn rather
         // than a picture.

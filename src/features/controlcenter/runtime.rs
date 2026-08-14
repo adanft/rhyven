@@ -111,6 +111,9 @@ pub(crate) struct ControlCenterFeature {
     open_section: Option<Section>,
     brightness: Option<Brightness>,
     services: SystemServices,
+    /// How long the machine has been up, sampled once when the panel opens. An overlay is looked
+    /// at for seconds, so a figure that ticked would be movement with nothing behind it.
+    uptime: Option<String>,
     rows: Vec<Control>,
     hovered: Option<ControlTarget>,
     /// True while a press is held on a slider, so dragging across the track keeps setting it.
@@ -184,6 +187,7 @@ impl Default for ControlCenterFeature {
                 .unwrap_or_default(),
             brightness: backlight::read(),
             services: bus.as_ref().map(system_services::read).unwrap_or_default(),
+            uptime: crate::platform::system_stats::uptime(),
             bus,
             context,
             plan: None,
@@ -886,15 +890,17 @@ impl OverlayFeature for ControlCenterFeature {
     }
 
     fn scene(&self, width: i32, height: i32, _caret_visible: bool) -> OverlayScene {
-        scene::compose(
-            &self.rows,
-            self.open_section,
-            self.hovered,
-            self.services.avatar.as_deref(),
-            &self.theme,
+        scene::compose(scene::View {
+            controls: &self.rows,
+            open: self.open_section,
+            hovered: self.hovered,
+            avatar: self.services.avatar.as_deref(),
+            name: self.services.name.as_deref(),
+            uptime: self.uptime.as_deref(),
+            theme: &self.theme,
             width,
             height,
-        )
+        })
     }
 }
 
@@ -921,6 +927,7 @@ mod tests {
     /// A feature with a known state and no bus, so nothing here can reach a real daemon.
     pub(super) fn fixture() -> ControlCenterFeature {
         let mut feature = ControlCenterFeature {
+            uptime: None,
             joining: None,
             identity: TextInput::default(),
             typing_password: false,
@@ -949,6 +956,7 @@ mod tests {
                 bluetooth: Some(BluetoothState::Powered),
                 wireless_enabled: Some(true),
                 avatar: None,
+                name: None,
             },
             outputs: Vec::new(),
             inputs: Vec::new(),

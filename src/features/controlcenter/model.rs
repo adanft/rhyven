@@ -872,6 +872,7 @@ mod tests {
             bluetooth: Some(BluetoothState::Powered),
             wireless_enabled: Some(true),
             avatar: None,
+            name: None,
         };
 
         let rows = controls(

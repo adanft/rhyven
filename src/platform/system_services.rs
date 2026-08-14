@@ -94,6 +94,8 @@ pub(crate) struct SystemServices {
     pub wireless_enabled: Option<bool>,
     /// The picture this user set for themselves, when they set one.
     pub avatar: Option<PathBuf>,
+    /// What to call them. Their chosen name if they set one, their login name otherwise.
+    pub name: Option<String>,
 }
 
 /// Reads everything the shell shows or controls. Runs in response to a change signal,
@@ -105,6 +107,7 @@ pub(crate) fn read(bus: &SystemBus) -> SystemServices {
         bluetooth: read_bluetooth(bus),
         wireless_enabled: read_wireless_enabled(bus),
         avatar: read_user_avatar(bus),
+        name: read_user_name(bus),
     }
 }
 
@@ -276,6 +279,29 @@ pub(crate) fn read_user_avatar(bus: &SystemBus) -> Option<PathBuf> {
     })?;
     let icon = PathBuf::from(icon.trim());
     (icon.is_absolute() && icon.is_file()).then_some(icon)
+}
+
+/// What to call this user.
+///
+/// The name they chose for themselves if they set one, and their login name otherwise. A card
+/// that greeted somebody by their uid would be worse than one that greeted them by nothing, so
+/// the login name is the floor rather than an empty string.
+pub(crate) fn read_user_name(bus: &SystemBus) -> Option<String> {
+    let path = accounts_user_path();
+    let property = |name| {
+        bus.string(Property {
+            service: "org.freedesktop.Accounts",
+            path: &path,
+            interface: "org.freedesktop.Accounts.User",
+            name,
+        })
+    };
+    property("RealName")
+        .filter(|name| !name.trim().is_empty())
+        .or_else(|| property("UserName"))
+        .or_else(|| std::env::var("USER").ok())
+        .map(|name| name.trim().to_owned())
+        .filter(|name| !name.is_empty())
 }
 
 /// The first Bluetooth adapter's power state, or `None` when the machine has no adapter.
