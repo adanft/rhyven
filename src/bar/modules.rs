@@ -65,12 +65,20 @@ const VOLUME_HIGH: u8 = 67;
 
 /// Output volume.
 ///
-/// Muted and unavailable collapse into one presentation deliberately: both mean "no sound is
-/// coming out of here", and the crossed-out glyph says that better than a `0%` a user would read
-/// as a working device turned down.
+/// Muted keeps its level, dimmed: mute is a lid, not a loss, and showing the level under it is
+/// what tells you what unmuting will sound like. Only an endpoint that does not exist shows a
+/// bare glyph — there is no level to state.
 pub(crate) fn sound(endpoint: Endpoint) -> ModuleContent {
-    if !endpoint.available || endpoint.muted {
+    if !endpoint.available {
         return ModuleContent::glyph(ModuleId::Sound, GLYPH_VOLUME_MUTED, ModuleTint::Muted);
+    }
+    if endpoint.muted {
+        return ModuleContent::valued(
+            ModuleId::Sound,
+            GLYPH_VOLUME_MUTED,
+            format!("{}%", endpoint.volume),
+            ModuleTint::Muted,
+        );
     }
     let glyph = if endpoint.volume < VOLUME_MEDIUM {
         GLYPH_VOLUME_LOW
@@ -87,16 +95,20 @@ pub(crate) fn sound(endpoint: Endpoint) -> ModuleContent {
     )
 }
 
-/// Input volume.
-///
-/// A live microphone states its level exactly as the output does: the two are one pair of
-/// endpoints, and a user adjusting either wants the same reading in the same place. Muted still
-/// collapses the level away — a percentage nobody can hear is noise.
+/// Input volume, stated exactly as the output is — muted dims, unavailable hides the level.
 pub(crate) fn microphone(endpoint: Endpoint) -> ModuleContent {
-    if !endpoint.available || endpoint.muted {
+    if !endpoint.available {
         return ModuleContent::glyph(
             ModuleId::Microphone,
             GLYPH_MICROPHONE_MUTED,
+            ModuleTint::Muted,
+        );
+    }
+    if endpoint.muted {
+        return ModuleContent::valued(
+            ModuleId::Microphone,
+            GLYPH_MICROPHONE_MUTED,
+            format!("{}%", endpoint.volume),
             ModuleTint::Muted,
         );
     }
@@ -390,20 +402,20 @@ mod tests {
     }
 
     #[test]
-    fn silence_and_absence_read_the_same_because_they_mean_the_same() {
+    fn mute_dims_the_level_and_only_absence_hides_it() {
         let muted = Endpoint {
             volume: 80,
             muted: true,
             available: true,
         };
 
-        // Both say "no sound comes out of here", which the crossed-out glyph states better than
-        // a percentage would.
+        // Mute is a lid, not a loss: the level stays visible, dimmed, so unmuting is never a
+        // surprise. Only an endpoint that does not exist has no level to state.
         assert_eq!(sound(muted).glyph, GLYPH_VOLUME_MUTED);
-        assert_eq!(sound(Endpoint::default()).glyph, GLYPH_VOLUME_MUTED);
         assert_eq!(sound(muted).tint, ModuleTint::Muted);
-        // A muted device shows no reading, so nobody reads a level that is not being heard.
-        assert!(sound(muted).value().is_none());
+        assert_eq!(sound(muted).value(), Some("80%"));
+        assert_eq!(sound(Endpoint::default()).glyph, GLYPH_VOLUME_MUTED);
+        assert!(sound(Endpoint::default()).value().is_none());
         assert_eq!(sound(live(80)).value(), Some("80%"));
     }
 
