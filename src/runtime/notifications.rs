@@ -81,12 +81,12 @@ const HYPR_RETRY_INTERVAL: Duration = Duration::from_secs(2);
 /// How long to wait before restarting a dropped audio subscription.
 const AUDIO_RETRY_INTERVAL: Duration = Duration::from_secs(5);
 /// How far one notch of the wheel moves a level on the bar. Five, because it is the step every
-/// other volume control on a desktop uses, and because twenty notches crossing the whole range is
-/// what makes a wheel feel like a dial rather than a switch.
-const VOLUME_STEP: i32 = 5;
-/// And how far one notch moves the screen's brightness. The same five, so one wheel behaves the
+/// other volume control on a desktop uses. One percent per notch, matching the reference: fine
+/// enough to land exactly where you meant, and a wheel's own repeat rate supplies the speed.
+const VOLUME_STEP: i32 = 1;
+/// And how far one notch moves the screen's brightness. The same one, so one wheel behaves the
 /// same wherever on the bar it is used.
-const BRIGHTNESS_STEP: i32 = 5;
+const BRIGHTNESS_STEP: i32 = 1;
 /// How often the kernel's CPU and memory counters are sampled.
 ///
 /// One second is the shortest interval that still produces a meaningful CPU delta, and it is the
@@ -1766,11 +1766,19 @@ impl NotificationRuntime {
         if !endpoint.available {
             return;
         }
-        let target = stepped_volume(endpoint.volume, notches);
-        if target == endpoint.volume {
-            return;
+        // Turning the wheel means "I want to hear the difference": a muted endpoint unmutes
+        // first, the way the reference's audio service clears mute on any volume change.
+        // Without this, scrolling a muted sink silently adjusts a level nobody hears.
+        if endpoint.muted {
+            audio::toggle_mute(direction);
         }
-        audio::set_volume(endpoint, direction, target);
+        let target = stepped_volume(endpoint.volume, notches);
+        if target != endpoint.volume {
+            audio::set_volume(endpoint, direction, target);
+        }
+        if endpoint.muted {
+            self.adopt_audio(audio::query());
+        }
     }
 
     /// Moves the screen's brightness by one step a notch.
@@ -4970,10 +4978,10 @@ mod tests {
     fn a_level_saturates_rather_than_wrapping() {
         // A wheel at zero jumping to full is the one mistake in a volume control that is heard
         // rather than seen.
-        assert_eq!(stepped_volume(2, -1), 0);
         assert_eq!(stepped_volume(0, -1), 0);
-        assert_eq!(stepped_volume(98, 1), 100);
+        assert_eq!(stepped_volume(0, -3), 0);
         assert_eq!(stepped_volume(100, 1), 100);
+        assert_eq!(stepped_volume(100, 3), 100);
     }
 
     #[test]
