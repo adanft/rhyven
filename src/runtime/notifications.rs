@@ -1,7 +1,7 @@
 //! Resident notification runtime: one bounded GLib/Wayland/timerfd poll loop.
 
 use crate::bar::layout::{
-    BarColors, BarContent, BarIntent, BarLayout, BarModules, value_measure_style,
+    BarColors, BarContent, BarIntent, BarLayout, BarModules, BarZone, value_measure_style,
 };
 use crate::bar::model::{IndicatorState, ModuleContent, ModuleId};
 use crate::bar::modules as bar_modules;
@@ -2009,17 +2009,24 @@ impl NotificationRuntime {
         let workspaces = self.bars.workspaces_for(&self.output_name(output_global));
         let (left, right) = self.bar_modules();
         let (before_clock, after_clock) = self.bar_flanks();
-        let hover = layout.hover(
-            x,
-            y,
-            &workspaces,
-            BarModules {
-                left: &left,
-                right: &right,
-                before_clock: Some(&before_clock),
-                after_clock: after_clock.as_ref(),
-            },
-        );
+        let hover = layout
+            .hover(
+                x,
+                y,
+                &workspaces,
+                BarModules {
+                    left: &left,
+                    right: &right,
+                    before_clock: Some(&before_clock),
+                    after_clock: after_clock.as_ref(),
+                },
+            )
+            // Filtered at the source, so neither the plate nor the pointer cursor can ever
+            // claim a reading is pressable. Presses on one already resolve to nothing.
+            .filter(|zone| match zone {
+                BarZone::Module(id) => id.is_control(),
+                BarZone::WorkspacePill(_) => true,
+            });
         if !self.bars.set_hover(hover.map(|zone| (output_global, zone))) {
             return;
         }

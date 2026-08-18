@@ -84,6 +84,20 @@ pub(crate) enum ModuleId {
     ControlCenter,
 }
 
+impl ModuleId {
+    /// Whether pressing this module does anything at all.
+    ///
+    /// Only a control earns hover and a pointer cursor: a reading that lit up under the pointer
+    /// would promise a press it cannot honour. The readings are the loads, the throughput, the
+    /// charge, and the date — facts, not settings.
+    pub(crate) const fn is_control(self) -> bool {
+        !matches!(
+            self,
+            Self::Processor | Self::Ram | Self::NetworkThroughput | Self::Battery | Self::Date
+        )
+    }
+}
+
 /// How a module's glyph and value are colored.
 ///
 /// Named by meaning rather than by shade, so the model can say "this reading is alarming"
@@ -229,6 +243,33 @@ impl IndicatorState {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn readings_are_not_controls_and_everything_else_is() {
+        // Facts nobody can press: no hover, no pointer cursor.
+        for reading in [
+            ModuleId::Processor,
+            ModuleId::Ram,
+            ModuleId::NetworkThroughput,
+            ModuleId::Battery,
+            ModuleId::Date,
+        ] {
+            assert!(!reading.is_control());
+        }
+        for control in [
+            ModuleId::Tray(0),
+            ModuleId::PowerProfile,
+            ModuleId::Wifi,
+            ModuleId::Bluetooth,
+            ModuleId::Sound,
+            ModuleId::Microphone,
+            ModuleId::Backlight,
+            ModuleId::Notifications,
+            ModuleId::ControlCenter,
+        ] {
+            assert!(control.is_control());
+        }
+    }
 
     #[test]
     fn do_not_disturb_outranks_unread() {
