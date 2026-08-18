@@ -1804,7 +1804,7 @@ impl NotificationRuntime {
             // where to send them and refusing to.
             ModuleId::ControlCenter
             | ModuleId::PowerProfile
-            | ModuleId::NetworkLink
+            | ModuleId::Wifi
             | ModuleId::Bluetooth
             | ModuleId::Sound
             | ModuleId::Microphone
@@ -2418,7 +2418,10 @@ impl NotificationRuntime {
         if self.traffic.interface().is_some() {
             right.push(bar_modules::network_throughput(self.traffic.throughput()));
         }
-        right.extend(self.services.link.as_ref().map(bar_modules::network_link));
+        right.extend(bar_modules::wifi(
+            self.services.link.as_ref(),
+            self.services.wireless_enabled,
+        ));
         right.extend(
             self.services
                 .bluetooth

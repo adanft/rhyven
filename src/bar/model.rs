@@ -72,7 +72,7 @@ pub(crate) enum ModuleId {
     Ram,
     PowerProfile,
     NetworkThroughput,
-    NetworkLink,
+    Wifi,
     Bluetooth,
     Sound,
     Microphone,

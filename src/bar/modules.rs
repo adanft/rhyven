@@ -109,7 +109,7 @@ pub(crate) fn microphone(endpoint: Endpoint) -> ModuleContent {
 }
 
 /// Two arrows, up and down: bytes moving in both directions at once.
-const GLYPH_THROUGHPUT: &str = "\u{f0ec}";
+const GLYPH_THROUGHPUT: &str = "\u{f07d}";
 
 /// Network throughput, transmitted then received.
 ///
@@ -135,10 +135,10 @@ const GLYPH_POWER_SAVER: &str = "\u{f06c}";
 const GLYPH_BALANCED: &str = "\u{f0e4}";
 const GLYPH_PERFORMANCE: &str = "\u{f135}";
 
-/// Wireless bars at four strengths, then an ethernet port, then a globe for anything else.
-const GLYPH_WIFI_LEVELS: [&str; 4] = ["\u{f092f}", "\u{f091f}", "\u{f0922}", "\u{f0928}"];
-const GLYPH_WIRED: &str = "\u{f0200}";
-const GLYPH_LINK_OTHER: &str = "\u{f0ac}";
+/// The wireless radio carrying traffic, idle but on, and switched off.
+const GLYPH_WIFI_CONNECTED: &str = "\u{f0928}";
+const GLYPH_WIFI_ENABLED: &str = "\u{f092f}";
+const GLYPH_WIFI_OFF: &str = "\u{f092d}";
 
 /// Bluetooth on, switched off, and carrying at least one connection.
 const GLYPH_BLUETOOTH: &str = "\u{f00af}";
@@ -174,33 +174,26 @@ pub(crate) fn power_profile(profile: PowerProfile) -> ModuleContent {
     ModuleContent::glyph(ModuleId::PowerProfile, glyph, tint)
 }
 
-/// Which of the four wireless glyphs a signal strength falls in.
-fn wifi_glyph(strength: u8) -> &'static str {
-    let index = (usize::from(strength) * GLYPH_WIFI_LEVELS.len()).div_ceil(100);
-    GLYPH_WIFI_LEVELS[index.saturating_sub(1).min(GLYPH_WIFI_LEVELS.len() - 1)]
-}
-
-/// What is carrying this machine's traffic.
+/// The wireless radio's own state, whether or not it carries the default route.
 ///
-/// A wireless link shows its network's name; a wired one shows nothing beside its glyph, because
-/// "Wired connection 1" is a label NetworkManager generated and not a fact about the machine.
-pub(crate) fn network_link(link: &Link) -> ModuleContent {
-    match link {
-        Link::Wireless { ssid, strength } => {
-            let glyph = wifi_glyph(*strength);
-            ssid.as_ref().map_or_else(
-                // Associated but with no name yet: the bars still say how good the link is.
-                || ModuleContent::glyph(ModuleId::NetworkLink, glyph, ModuleTint::Normal),
-                |ssid| {
-                    ModuleContent::valued(ModuleId::NetworkLink, glyph, ssid, ModuleTint::Normal)
-                },
-            )
-        }
-        Link::Wired => ModuleContent::glyph(ModuleId::NetworkLink, GLYPH_WIRED, ModuleTint::Normal),
-        Link::Other => {
-            ModuleContent::glyph(ModuleId::NetworkLink, GLYPH_LINK_OTHER, ModuleTint::Normal)
-        }
+/// A wired link gets no module at all: a cable is not a stance anyone reads or toggles from a
+/// bar. The radio is — so the module exists exactly when the machine has one, shows the signal
+/// it is carrying when it is the link, and stays visible dimmed when someone switched it off.
+pub(crate) fn wifi(link: Option<&Link>, wireless_enabled: Option<bool>) -> Option<ModuleContent> {
+    let enabled = wireless_enabled?;
+    if let Some(Link::Wireless { strength, .. }) = link {
+        return Some(ModuleContent::valued(
+            ModuleId::Wifi,
+            GLYPH_WIFI_CONNECTED,
+            format!("{strength}%"),
+            ModuleTint::Accent,
+        ));
     }
+    Some(if enabled {
+        ModuleContent::glyph(ModuleId::Wifi, GLYPH_WIFI_ENABLED, ModuleTint::Normal)
+    } else {
+        ModuleContent::glyph(ModuleId::Wifi, GLYPH_WIFI_OFF, ModuleTint::Muted)
+    })
 }
 
 /// Whether the Bluetooth radio is on, and how many devices it is carrying.
@@ -560,6 +553,29 @@ mod tests {
         let second = tray(1, &tray_item("b", "B", ItemStatus::Active));
 
         assert_ne!(first.id, second.id);
+    }
+
+    #[test]
+    fn the_wifi_module_reports_the_radio_not_the_route() {
+        // No wireless hardware, no module — not even a dimmed one.
+        assert!(wifi(None, None).is_none());
+        // A cable never earns a module; the radio's own state is what shows.
+        let idle = wifi(Some(&Link::Wired), Some(true)).expect("an idle radio still shows");
+        assert_eq!(idle.tint, ModuleTint::Normal);
+        assert!(idle.value().is_none());
+        let off = wifi(Some(&Link::Wired), Some(false)).expect("a radio switched off still shows");
+        assert_eq!(off.tint, ModuleTint::Muted);
+        // Carrying the route states the signal and wears the accent.
+        let carrying = wifi(
+            Some(&Link::Wireless {
+                ssid: None,
+                strength: 76,
+            }),
+            Some(true),
+        )
+        .expect("a carrying radio shows");
+        assert_eq!(carrying.value(), Some("76%"));
+        assert_eq!(carrying.tint, ModuleTint::Accent);
     }
 
     #[test]
