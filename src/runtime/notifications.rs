@@ -25,7 +25,7 @@ use crate::platform::audio::{self, AudioEvents, AudioState};
 use crate::platform::backlight::{self, Brightness};
 use crate::platform::battery::{self, Battery};
 use crate::platform::hyprland_ipc::{self, EventStream, HyprEvent, SocketPaths};
-use crate::platform::icon_worker::{IconBitmapKey, IconRequest, IconWorker};
+use crate::platform::icon_worker::{Admission, IconBitmapKey, IconRequest, IconWorker};
 use crate::platform::local_time::relative_age;
 use crate::platform::log::{self, Level, Log};
 use crate::platform::network::NetworkTraffic;
@@ -2621,11 +2621,16 @@ impl NotificationRuntime {
                     && let Some(worker) = self.icons.as_ref()
                     && self.icon_cache.begin_request(key.clone(), 0)
                 {
-                    // One decode per key. A full queue simply leaves the fallback glyph in place.
-                    let _ = worker.submit(IconRequest {
+                    // One decode per key. A submission the queue refused is not in flight, so
+                    // its mark comes back off — left on, the key could never be asked for
+                    // again, and the fallback glyph would be permanent instead of momentary.
+                    if worker.submit(IconRequest {
                         key: key.clone(),
                         generation: 0,
-                    });
+                    }) != Admission::Accepted
+                    {
+                        self.icon_cache.complete_request(&key, 0);
+                    }
                 }
                 Some(key)
             })
@@ -3602,11 +3607,16 @@ fn card_icons(
                 && let Some(worker) = worker
                 && cache.begin_request(key.clone(), 0)
             {
-                // One decode per key. A full queue simply leaves the fallback glyph in place.
-                let _ = worker.submit(IconRequest {
+                // One decode per key. A submission the queue refused is not in flight, so its
+                // mark comes back off — left on, the key could never be asked for again, and
+                // the fallback glyph would be permanent instead of momentary.
+                if worker.submit(IconRequest {
                     key: key.clone(),
                     generation: 0,
-                });
+                }) != Admission::Accepted
+                {
+                    cache.complete_request(&key, 0);
+                }
             }
             Some(key)
         })

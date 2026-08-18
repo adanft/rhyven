@@ -21,9 +21,9 @@ const GLYPH_NOTIFICATIONS: &str = "\u{f0f3}";
 /// A calendar page.
 const GLYPH_DATE: &str = "\u{f073}";
 /// A processor die.
-const GLYPH_PROCESSOR: &str = "\u{f2db}";
+const GLYPH_PROCESSOR: &str = "\u{f04c5}";
 /// A memory module.
-const GLYPH_RAM: &str = "\u{f538}";
+const GLYPH_RAM: &str = "\u{f035b}";
 
 /// Where a load stops reading as ordinary and starts being worth a glance.
 ///
