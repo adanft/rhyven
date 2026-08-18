@@ -9,7 +9,7 @@
 //! have no Bluetooth adapter, and a laptop on ethernet has no wireless link — none of which is an
 //! error, and all of which simply mean the corresponding module does not appear.
 
-use super::system_bus::{Property, SystemBus};
+use super::system_bus::{Call, Property, SystemBus};
 use std::path::PathBuf;
 
 /// The service names watched for change signals. Reading happens only when one of them says
@@ -90,6 +90,9 @@ pub(crate) struct SystemServices {
     pub power_profile: Option<PowerProfile>,
     pub link: Option<Link>,
     pub bluetooth: Option<BluetoothState>,
+    /// How many Bluetooth devices are connected right now. Zero when the adapter is off or
+    /// absent, which is also what the bar should read in both of those states.
+    pub bluetooth_connected: u32,
     /// Whether the wireless radio is on, which is not the same as being connected by it.
     pub wireless_enabled: Option<bool>,
     /// The picture this user set for themselves, when they set one.
@@ -105,6 +108,7 @@ pub(crate) fn read(bus: &SystemBus) -> SystemServices {
         power_profile: read_power_profile(bus),
         link: read_link(bus),
         bluetooth: read_bluetooth(bus),
+        bluetooth_connected: read_bluetooth_connected(bus),
         wireless_enabled: read_wireless_enabled(bus),
         avatar: read_user_avatar(bus),
         name: read_user_name(bus),
@@ -316,6 +320,41 @@ fn read_bluetooth(bus: &SystemBus) -> Option<BluetoothState> {
     } else {
         BluetoothState::Off
     })
+}
+
+/// How many devices BlueZ reports as connected, across its whole object tree.
+///
+/// One `GetManagedObjects` call rather than a walk: the reply already carries every device's
+/// `Connected` flag, and no daemon, no adapter, or no devices all read as zero — which is the
+/// truthful count in each of those states.
+fn read_bluetooth_connected(bus: &SystemBus) -> u32 {
+    let Some(reply) = bus.call_reply(
+        Call {
+            service: "org.bluez",
+            path: "/",
+            interface: "org.freedesktop.DBus.ObjectManager",
+            method: "GetManagedObjects",
+        },
+        std::ptr::null_mut(),
+    ) else {
+        return 0;
+    };
+    let Some(objects) = reply.child(0) else {
+        return 0;
+    };
+    let mut connected = 0;
+    for index in 0..objects.count() {
+        let device = objects
+            .child(index)
+            .and_then(|entry| entry.child(1))
+            .and_then(|interfaces| interfaces.lookup("org.bluez.Device1"))
+            .and_then(|device| device.lookup("Connected"))
+            .and_then(|flag| flag.as_bool());
+        if device == Some(true) {
+            connected += 1;
+        }
+    }
+    connected
 }
 
 #[cfg(test)]

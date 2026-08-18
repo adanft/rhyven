@@ -991,6 +991,7 @@ mod tests {
             power_profile: Some(PowerProfile::Balanced),
             link: None,
             bluetooth: Some(BluetoothState::Powered),
+            bluetooth_connected: 0,
             wireless_enabled: Some(true),
             avatar: None,
             name: None,
@@ -1056,6 +1057,7 @@ mod tests {
         let services = SystemServices {
             wireless_enabled: Some(true),
             bluetooth: Some(BluetoothState::Off),
+            bluetooth_connected: 0,
             ..SystemServices::default()
         };
         let rows = controls(
@@ -1955,6 +1957,7 @@ mod tests {
         // It keeps the radio busy and costs power, so it is off until asked.
         let services = SystemServices {
             bluetooth: Some(BluetoothState::Powered),
+            bluetooth_connected: 0,
             ..SystemServices::default()
         };
         let rows = controls(
@@ -1989,6 +1992,7 @@ mod tests {
         // There is nothing to scan with.
         let services = SystemServices {
             bluetooth: Some(BluetoothState::Off),
+            bluetooth_connected: 0,
             ..SystemServices::default()
         };
         let rows = controls(

@@ -140,9 +140,10 @@ const GLYPH_WIFI_LEVELS: [&str; 4] = ["\u{f092f}", "\u{f091f}", "\u{f0922}", "\u
 const GLYPH_WIRED: &str = "\u{f0200}";
 const GLYPH_LINK_OTHER: &str = "\u{f0ac}";
 
-/// Bluetooth, and Bluetooth switched off.
-const GLYPH_BLUETOOTH: &str = "\u{f293}";
-const GLYPH_BLUETOOTH_OFF: &str = "\u{f294}";
+/// Bluetooth on, switched off, and carrying at least one connection.
+const GLYPH_BLUETOOTH: &str = "\u{f00af}";
+const GLYPH_BLUETOOTH_OFF: &str = "\u{f00b2}";
+const GLYPH_BLUETOOTH_CONNECTED: &str = "\u{f00b1}";
 
 /// A row of sliders.
 const GLYPH_CONTROL_CENTER: &str = "\u{e712}";
@@ -202,19 +203,19 @@ pub(crate) fn network_link(link: &Link) -> ModuleContent {
     }
 }
 
-/// Whether the Bluetooth radio is on.
+/// Whether the Bluetooth radio is on, and how many devices it is carrying.
 ///
 /// Switched off is muted rather than absent: the adapter exists, and a user who turned it off
-/// benefits from seeing that it is off rather than from the module disappearing.
-pub(crate) fn bluetooth(state: BluetoothState) -> ModuleContent {
-    match state {
-        BluetoothState::Powered => {
-            ModuleContent::glyph(ModuleId::Bluetooth, GLYPH_BLUETOOTH, ModuleTint::Accent)
-        }
-        BluetoothState::Off => {
-            ModuleContent::glyph(ModuleId::Bluetooth, GLYPH_BLUETOOTH_OFF, ModuleTint::Muted)
-        }
-    }
+/// benefits from seeing that it is off rather than from the module disappearing. The count is
+/// always stated — a zero beside a powered radio answers "is anything actually connected?"
+/// without opening anything — and only a radio with connections wears the accent.
+pub(crate) fn bluetooth(state: BluetoothState, connected: u32) -> ModuleContent {
+    let (glyph, tint) = match state {
+        BluetoothState::Off => (GLYPH_BLUETOOTH_OFF, ModuleTint::Muted),
+        BluetoothState::Powered if connected > 0 => (GLYPH_BLUETOOTH_CONNECTED, ModuleTint::Accent),
+        BluetoothState::Powered => (GLYPH_BLUETOOTH, ModuleTint::Normal),
+    };
+    ModuleContent::valued(ModuleId::Bluetooth, glyph, connected.to_string(), tint)
 }
 
 /// A generic tray glyph, for an item whose own icon could not be resolved by name.
@@ -559,6 +560,22 @@ mod tests {
         let second = tray(1, &tray_item("b", "B", ItemStatus::Active));
 
         assert_ne!(first.id, second.id);
+    }
+
+    #[test]
+    fn bluetooth_always_states_its_count_and_only_connections_wear_the_accent() {
+        let off = bluetooth(BluetoothState::Off, 0);
+        let idle = bluetooth(BluetoothState::Powered, 0);
+        let busy = bluetooth(BluetoothState::Powered, 2);
+
+        // Even a zero is an answer: "is anything actually connected?" without opening anything.
+        assert_eq!(off.value(), Some("0"));
+        assert_eq!(idle.value(), Some("0"));
+        assert_eq!(busy.value(), Some("2"));
+        assert_eq!(off.tint, ModuleTint::Muted);
+        assert_eq!(idle.tint, ModuleTint::Normal);
+        assert_eq!(busy.tint, ModuleTint::Accent);
+        assert_ne!(idle.glyph, busy.glyph);
     }
 
     #[test]

@@ -986,6 +986,7 @@ mod tests {
                 power_profile: Some(PowerProfile::Balanced),
                 link: None,
                 bluetooth: Some(BluetoothState::Powered),
+                bluetooth_connected: 0,
                 wireless_enabled: Some(true),
                 avatar: None,
                 name: None,

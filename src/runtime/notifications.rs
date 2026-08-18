@@ -2419,7 +2419,11 @@ impl NotificationRuntime {
             right.push(bar_modules::network_throughput(self.traffic.throughput()));
         }
         right.extend(self.services.link.as_ref().map(bar_modules::network_link));
-        right.extend(self.services.bluetooth.map(bar_modules::bluetooth));
+        right.extend(
+            self.services
+                .bluetooth
+                .map(|state| bar_modules::bluetooth(state, self.services.bluetooth_connected)),
+        );
         right.push(bar_modules::sound(self.audio.sink));
         right.extend(self.backlight.map(bar_modules::backlight));
         right.extend(self.battery.map(bar_modules::battery));
