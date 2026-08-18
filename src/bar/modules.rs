@@ -520,6 +520,8 @@ mod tests {
             icon_name: None,
             icon_theme_path: None,
             icon_pixels: None,
+            only_menu: false,
+            has_menu: false,
             status,
         }
     }

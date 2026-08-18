@@ -106,6 +106,7 @@ const WL_POINTER_BUTTON_STATE_PRESSED: u32 = 1;
 const WL_POINTER_AXIS_VERTICAL_SCROLL: u32 = 0;
 const BTN_LEFT: u32 = 0x110;
 const BTN_RIGHT: u32 = 0x111;
+const BTN_MIDDLE: u32 = 0x112;
 /// Wayland delivers pointer coordinates as 24.8 fixed point in surface-local logical pixels,
 /// which is the same space the center layout uses.
 const WL_FIXED_FRACTION_BITS: i32 = 8;
@@ -1679,7 +1680,20 @@ impl NotificationRuntime {
             return;
         };
         match id {
-            ModuleId::Tray(handle) => self.open_tray_menu(handle, bounds),
+            // Gated on the item actually publishing a menu: opening an empty panel for one
+            // that has none says less than doing what the item itself would do.
+            ModuleId::Tray(handle) => {
+                let has_menu = self
+                    .tray
+                    .iter()
+                    .find(|item| self.tray_handles.get(&item.key()) == Some(&handle))
+                    .map(|item| item.has_menu);
+                match has_menu {
+                    Some(true) => self.open_tray_menu(handle, bounds),
+                    Some(false) => self.activate_tray_item(handle),
+                    None => {}
+                }
+            }
             ModuleId::Sound => self.toggle_endpoint_mute(audio::Direction::Output),
             ModuleId::Microphone => self.toggle_endpoint_mute(audio::Direction::Input),
             ModuleId::Bluetooth => self.toggle_bluetooth_radio(),
@@ -1957,6 +1971,47 @@ impl NotificationRuntime {
 
     /// Asks a tray item to do whatever it considers its primary action.
     fn activate_tray_item(&mut self, handle: usize) {
+        let Some(index) = self
+            .tray
+            .iter()
+            .position(|item| self.tray_handles.get(&item.key()) == Some(&handle))
+        else {
+            return;
+        };
+        // An item that declared its menu IS its interaction gets the menu on a left press too:
+        // activating it would do nothing, and a dead click reads as a broken tray.
+        if self.tray[index].only_menu
+            && self.tray[index].has_menu
+            && let Some(bounds) = self.tray_module_bounds(handle)
+        {
+            return self.open_tray_menu(handle, bounds);
+        }
+        // The pointer's last known position, which the specification has applications use to
+        // place their own menus. Zeroes would open a window in the corner of the display.
+        let (x, y) = self.pointer_position;
+        let Some(bus) = self.session_bus.as_ref() else {
+            return;
+        };
+        tray::activate(bus, &self.tray[index], x as i32, y as i32);
+    }
+
+    /// Where the tray item under the pointer is drawn, resolved from the bar that holds it.
+    fn tray_module_bounds(&mut self, handle: usize) -> Option<Rect> {
+        let PointerFocus::Bar(surface) = self.pointer_focus else {
+            return None;
+        };
+        let (x, y) = self.pointer_position;
+        match self.bar_module_geometry_at(surface, x, y) {
+            Some((ModuleId::Tray(under), bounds)) if under == handle => Some(bounds),
+            _ => None,
+        }
+    }
+
+    /// A middle press on the bar: the tray's own second gesture, and nothing else's.
+    fn press_bar_tertiary(&mut self, surface: *mut wl_surface, x: f32, y: f32) {
+        let Some((ModuleId::Tray(handle), _)) = self.bar_module_geometry_at(surface, x, y) else {
+            return;
+        };
         let Some(bus) = self.session_bus.as_ref() else {
             return;
         };
@@ -1967,10 +2022,8 @@ impl NotificationRuntime {
         else {
             return;
         };
-        // The pointer's last known position, which the specification has applications use to
-        // place their own menus. Zeroes would open a window in the corner of the display.
         let (x, y) = self.pointer_position;
-        tray::activate(bus, item, x as i32, y as i32);
+        tray::secondary_activate(bus, item, x as i32, y as i32);
     }
 
     /// Switching workspaces is the only thing the bar ever asks the compositor to do. It never
@@ -4155,8 +4208,10 @@ unsafe extern "C" fn pointer_button(
         (BTN_LEFT, PointerFocus::Center) => app.press_center(x, y),
         (BTN_LEFT, PointerFocus::Toast(surface)) => app.press_toast(surface, x, y),
         (BTN_LEFT, PointerFocus::Bar(surface)) => app.press_bar(surface, x, y),
-        // Only the tray answers a secondary press, and only on the bar.
         (BTN_RIGHT, PointerFocus::Bar(surface)) => app.press_bar_secondary(surface, x, y),
+        // Only a tray item answers the middle button: the specification gives it its own
+        // meaning there — `SecondaryActivate`, most often play/pause or a quick toggle.
+        (BTN_MIDDLE, PointerFocus::Bar(surface)) => app.press_bar_tertiary(surface, x, y),
         _ => {}
     }
 }

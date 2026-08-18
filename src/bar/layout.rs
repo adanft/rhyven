@@ -961,6 +961,8 @@ mod tests {
             icon_name: Some("example".into()),
             icon_theme_path: None,
             icon_pixels: None,
+            only_menu: false,
+            has_menu: false,
             status: crate::platform::tray::ItemStatus::Active,
         }
     }

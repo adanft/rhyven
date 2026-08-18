@@ -1,9 +1,8 @@
 //! System-tray items, read through the StatusNotifierItem protocol.
 //!
-//! Wayface is a **host**, never the watcher. The watcher is the registry every tray application
-//! talks to, and exactly one process may own it — so a shell that claimed it would fight whatever
-//! else already had it, the same way two notification daemons fight. Without a watcher the tray
-//! is feature-local unavailable and nothing else is affected.
+//! Wayface is always a host, and becomes the watcher when nobody else is one — see
+//! [`super::tray_watcher`]. The functions here only ever read items and talk to them; who owns
+//! the registry is that module's business.
 //!
 //! Icons resolve by name through the same icon machinery the launcher already uses. An item that
 //! publishes only a pixmap over D-Bus is listed with a fallback glyph rather than dropped: the
@@ -122,6 +121,12 @@ pub(crate) struct TrayItem {
     pub icon_theme_path: Option<String>,
     /// The item's own pixels, for the applications that publish an image instead of a name.
     pub icon_pixels: Option<IconPixels>,
+    /// Whether the item says its menu IS its interaction — `ItemIsMenu` in the specification.
+    /// A left press on such an item opens the menu; activating it would do nothing.
+    pub only_menu: bool,
+    /// Whether the item publishes a menu at all. A right press on one that does not falls back
+    /// to activation rather than opening an empty panel.
+    pub has_menu: bool,
     pub status: ItemStatus,
 }
 
@@ -174,6 +179,20 @@ pub(crate) fn activate(bus: &SystemBus, item: &TrayItem, x: i32, y: i32) -> bool
             path: &item.path,
             interface: ITEM_INTERFACE,
             method: "Activate",
+        },
+        SystemBus::int_pair_argument(x, y),
+    )
+}
+
+/// Asks an item for its secondary action — the middle button's meaning in the specification,
+/// most often play/pause or a quick toggle the application chose.
+pub(crate) fn secondary_activate(bus: &SystemBus, item: &TrayItem, x: i32, y: i32) -> bool {
+    bus.call(
+        Call {
+            service: &item.service,
+            path: &item.path,
+            interface: ITEM_INTERFACE,
+            method: "SecondaryActivate",
         },
         SystemBus::int_pair_argument(x, y),
     )
@@ -242,6 +261,11 @@ fn read_item(bus: &SystemBus, service: String, path: String) -> Option<TrayItem>
         // Filled below, and only when there is no name: a name goes through the icon theme,
         // which gives a sharper result at the size actually needed than a bundled bitmap.
         icon_pixels: None,
+        only_menu: bus.bool(property("ItemIsMenu")).unwrap_or(false),
+        // `/` is how several implementations spell "no menu", so it reads as absent here.
+        has_menu: bus
+            .string(property("Menu"))
+            .is_some_and(|path| !path.is_empty() && path != "/"),
         id,
         service,
         path,
@@ -332,6 +356,8 @@ mod tests {
             icon_name: None,
             icon_theme_path: None,
             icon_pixels: None,
+            only_menu: false,
+            has_menu: false,
             status: ItemStatus::Active,
         }
     }
