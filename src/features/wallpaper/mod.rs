@@ -626,15 +626,29 @@ impl OverlayFeature for WallpaperFeature {
                 layout.panel,
                 colors,
             )),
-            Some(Ok(entries)) => {
+            // Discovery found wallpapers but the filter admits none. Said out loud, because a
+            // silent empty grid under a search field reads as a broken gallery, not a narrow one.
+            Some(Ok(_)) if self.visible.is_empty() => {
+                let content = if self.query.text().is_empty() {
+                    "No wallpapers match the active filters".to_owned()
+                } else {
+                    format!("No wallpapers match \"{}\"", self.query.text())
+                };
+                scene.text.push(message(&content, layout.panel, colors));
+            }
+            // The FILTERED view, never the discovery result: hover, the selection, the page, and
+            // the requested thumbnails all index into `visible`, and a grid drawn from anything
+            // else shows cards the input paths no longer mean — which is exactly what happened
+            // when this destructured the discovery list.
+            Some(Ok(_)) => {
                 for (slot, index) in layout
-                    .visible_indices(entries.len(), self.scroll)
+                    .visible_indices(self.visible.len(), self.scroll)
                     .enumerate()
                 {
                     let bounds = layout.thumbnail(slot);
                     let selected = index == self.selected;
                     let hovered = self.hovered == Some(index);
-                    let entry = &entries[index];
+                    let entry = &self.visible[index];
                     let applied = self.applied.as_deref() == Some(entry.path.as_path());
                     append_card(&mut scene, bounds, selected, hovered, applied, colors);
                     if entry.format.supports_preview()
@@ -1056,6 +1070,41 @@ mod tests {
             OverlayEffect::None
         );
         assert_eq!(launched.len(), 1);
+    }
+
+    #[test]
+    fn the_scene_draws_the_filtered_view_and_says_so_when_it_is_empty() {
+        let mut feature = WallpaperFeature::new().expect("gallery worker starts");
+        feature.resized(1920, 1080);
+        feature.adopt_entries(Ok(vec![
+            Entry {
+                path: std::path::PathBuf::from("/forest.png"),
+                format: ImageFormat::Png,
+            },
+            Entry {
+                path: std::path::PathBuf::from("/ocean.png"),
+                format: ImageFormat::Png,
+            },
+        ]));
+
+        // Narrowed, the grid shows exactly what the filter admits — the same list hover, the
+        // selection, and the thumbnail requests already index into.
+        feature.type_into_query("for");
+        let scene = feature.scene(1920, 1080, false);
+        let drawn: Vec<String> = scene.text.iter().map(|text| text.content.clone()).collect();
+        assert!(drawn.iter().any(|content| content == "forest.png"));
+        assert!(!drawn.iter().any(|content| content == "ocean.png"));
+
+        // Emptied, it says so instead of silently keeping the previous grid on screen.
+        feature.type_into_query("zzz");
+        let scene = feature.scene(1920, 1080, false);
+        assert!(
+            scene
+                .text
+                .iter()
+                .any(|text| text.content.contains("No wallpapers match"))
+        );
+        assert!(!scene.text.iter().any(|text| text.content == "forest.png"));
     }
 
     #[test]
