@@ -66,7 +66,17 @@ struct GDbusInterfaceVTable {
             *mut c_void,
         ),
     >,
-    get_property: usize,
+    get_property: Option<
+        unsafe extern "C" fn(
+            *mut c_void,
+            *const c_char,
+            *const c_char,
+            *const c_char,
+            *const c_char,
+            *mut *mut c_void,
+            *mut c_void,
+        ) -> *mut c_void,
+    >,
     set_property: usize,
     padding: [usize; 8],
 }
@@ -225,7 +235,7 @@ impl BluetoothAgent {
         let mailbox: Mailbox = Rc::new(RefCell::new(VecDeque::with_capacity(MAX_PENDING)));
         let vtable = GDbusInterfaceVTable {
             method_call: Some(on_method_call),
-            get_property: 0,
+            get_property: None,
             set_property: 0,
             padding: [0; 8],
         };

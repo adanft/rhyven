@@ -41,6 +41,7 @@ use crate::platform::system_services::{self, SystemServices};
 use crate::platform::system_stats::SystemStats;
 use crate::platform::timer::{POLLERR, POLLHUP, POLLIN, POLLNVAL, PollFd, TimerFd, poll};
 use crate::platform::tray::{self, TrayItem};
+use crate::platform::tray_watcher::TrayWatcher;
 use crate::platform::wayland::*;
 use crate::platform::xkb::{KeyAction, KeyInput, Keyboard as XkbKeyboard};
 use crate::render::RenderIcon;
@@ -344,6 +345,10 @@ struct NotificationRuntime {
     /// daemons.
     session_bus: Option<SystemBus>,
     tray: Vec<TrayItem>,
+    /// This shell's claim on the watcher name. With another watcher alive the claim stays
+    /// queued and the remote one is read like any host would; alone, this process becomes the
+    /// watcher and the tray exists because of it.
+    tray_watcher: Option<TrayWatcher>,
     /// A stable handle per tray item, assigned the first time it is seen.
     ///
     /// Position cannot identify a tray item across a refresh: an application that quits shifts
@@ -495,6 +500,7 @@ impl NotificationRuntime {
             system_bus: None,
             session_bus: None,
             tray: Vec::new(),
+            tray_watcher: None,
             tray_handles: std::collections::HashMap::new(),
             bar_value_widths: std::collections::HashMap::new(),
             next_tray_handle: 0,
@@ -1021,11 +1027,14 @@ impl NotificationRuntime {
         self.system_bus = Some(bus);
     }
 
-    /// Connects to the session bus and announces this process as a tray host.
+    /// Connects to the session bus, claims the watcher name politely, and registers as a host
+    /// with whoever answers for it today.
     ///
-    /// Wayface is a host, never the watcher: exactly one process may own the watcher, and a shell
-    /// that claimed it would fight whatever else already had it. Without one the tray stays empty
-    /// and nothing else is affected.
+    /// The claim never fights: with another watcher alive it waits in the daemon's queue, this
+    /// process registers with that watcher as an ordinary host, and the claim matures only when
+    /// the other owner exits. Alone, the claim lands and the tray exists because this process
+    /// answers for it — in which case registering as a host over the bus would be a call to
+    /// ourselves, which is why it only happens when the watcher is somebody else.
     fn connect_tray(&mut self) {
         if self.session_bus.is_some() {
             return;
@@ -1033,7 +1042,13 @@ impl NotificationRuntime {
         let Some(bus) = self.dbus.with_thread_default(SystemBus::connect_session) else {
             return;
         };
-        tray::register_host(&bus, std::process::id());
+        if tray::watcher_present(&bus) {
+            tray::register_host(&bus, std::process::id());
+        }
+        // Claimed under this loop's own context: everything GDBus dispatches for the watcher —
+        // method calls, property reads, the name callbacks — lands in whichever context was
+        // thread-default at registration, and the global default one is iterated by nobody here.
+        self.tray_watcher = self.dbus.with_thread_default(|| TrayWatcher::claim(&bus));
         self.session_bus = Some(bus);
         self.refresh_tray();
     }
@@ -1048,7 +1063,16 @@ impl NotificationRuntime {
         let Some(bus) = self.session_bus.as_ref() else {
             return false;
         };
-        let next = tray::read(bus);
+        // Our own watcher's list is read directly — a bus call to a name this same thread
+        // answers for would wait on itself — and a remote watcher's over the bus, as ever.
+        let next = match self
+            .tray_watcher
+            .as_ref()
+            .filter(|watcher| watcher.active())
+        {
+            Some(watcher) => tray::read_entries(bus, &watcher.items()),
+            None => tray::read(bus),
+        };
         if next == self.tray {
             return false;
         }

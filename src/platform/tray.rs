@@ -179,14 +179,42 @@ pub(crate) fn activate(bus: &SystemBus, item: &TrayItem, x: i32, y: i32) -> bool
     )
 }
 
-/// Reads every visible tray item, or an empty list when no watcher is running.
+/// Reads every visible tray item from a remote watcher, or an empty list when none is running.
 pub(crate) fn read(bus: &SystemBus) -> Vec<TrayItem> {
-    bus.string_array(REGISTERED_ITEMS)
+    read_entries(bus, &bus.string_array(REGISTERED_ITEMS))
+}
+
+/// Reads every visible tray item from a caller-supplied entry list.
+///
+/// This is how the shell reads its *own* watcher: a synchronous property call to a name this
+/// same thread answers for would wait on itself until the timeout, so the local watcher hands
+/// its list over directly and only the items themselves are asked anything over the bus.
+pub(crate) fn read_entries(bus: &SystemBus, entries: &[String]) -> Vec<TrayItem> {
+    entries
         .iter()
         .filter_map(|entry| split_entry(entry))
         .filter_map(|(service, path)| read_item(bus, service, path))
         .filter(|item| item.status.is_visible())
         .collect()
+}
+
+/// Whether some process already answers for the watcher name.
+///
+/// Asked of the daemon, never of the watcher: this is what decides whether registering as a
+/// host is talking to somebody else or to ourselves.
+pub(crate) fn watcher_present(bus: &SystemBus) -> bool {
+    bus.call_reply(
+        Call {
+            service: "org.freedesktop.DBus",
+            path: "/org/freedesktop/DBus",
+            interface: "org.freedesktop.DBus",
+            method: "NameHasOwner",
+        },
+        SystemBus::string_argument(WATCHER_SERVICE),
+    )
+    .and_then(|reply| reply.child(0))
+    .and_then(|owned| owned.as_bool())
+    .unwrap_or(false)
 }
 
 fn read_item(bus: &SystemBus, service: String, path: String) -> Option<TrayItem> {
