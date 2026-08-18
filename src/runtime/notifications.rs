@@ -1669,12 +1669,68 @@ impl NotificationRuntime {
     /// Separate from the primary path rather than threading a button through it: every other
     /// module has one behaviour, and giving them all a second one to ignore would be adding a
     /// parameter that is meaningful in exactly one arm.
+    /// Resolves a right press on a bar module.
+    ///
+    /// The right button is the "act here" gesture, complementing the left button's "open the
+    /// place this is adjusted": it silences an endpoint, flips a radio, or quiets the bell,
+    /// without ever raising a panel — exactly the split the reference bar draws.
     fn press_bar_secondary(&mut self, surface: *mut wl_surface, x: f32, y: f32) {
-        let Some((ModuleId::Tray(handle), bounds)) = self.bar_module_geometry_at(surface, x, y)
-        else {
+        let Some((id, bounds)) = self.bar_module_geometry_at(surface, x, y) else {
             return;
         };
-        self.open_tray_menu(handle, bounds);
+        match id {
+            ModuleId::Tray(handle) => self.open_tray_menu(handle, bounds),
+            ModuleId::Sound => self.toggle_endpoint_mute(audio::Direction::Output),
+            ModuleId::Microphone => self.toggle_endpoint_mute(audio::Direction::Input),
+            ModuleId::Bluetooth => self.toggle_bluetooth_radio(),
+            ModuleId::Wifi => self.toggle_wireless_radio(),
+            ModuleId::Notifications => self.toggle_dnd(),
+            _ => {}
+        }
+    }
+
+    fn toggle_endpoint_mute(&mut self, direction: audio::Direction) {
+        if audio::toggle_mute(direction) {
+            self.adopt_audio(audio::query());
+        }
+    }
+
+    fn toggle_bluetooth_radio(&mut self) {
+        let Some(state) = self.services.bluetooth else {
+            return;
+        };
+        let powered = state == crate::platform::system_services::BluetoothState::Powered;
+        let accepted = self
+            .system_bus
+            .as_ref()
+            .is_some_and(|bus| system_services::set_bluetooth_powered(bus, !powered));
+        if accepted {
+            self.refresh_services_now();
+        }
+    }
+
+    fn toggle_wireless_radio(&mut self) {
+        let Some(enabled) = self.services.wireless_enabled else {
+            return;
+        };
+        let accepted = self
+            .system_bus
+            .as_ref()
+            .is_some_and(|bus| system_services::set_wireless_enabled(bus, !enabled));
+        if accepted {
+            self.refresh_services_now();
+        }
+    }
+
+    /// Flips Do Not Disturb from the bar, mirroring what the center's own control does.
+    fn toggle_dnd(&mut self) {
+        let enabled = !self.state.dnd_enabled();
+        self.state.set_dnd_enabled(enabled, self.now());
+        // DND changes toast admission, so every toast column is stale too — and the bell's own
+        // tint is what just changed.
+        self.toasts.mark_all_dirty();
+        self.bars.mark_all_dirty();
+        self.try_render();
     }
 
     /// Adjusts whatever the module under the pointer controls, by one step per notch.
@@ -1823,25 +1879,58 @@ impl NotificationRuntime {
             // vanished between the draw and the press activates nothing rather than its
             // neighbour.
             ModuleId::Tray(handle) => self.activate_tray_item(handle),
+            // The profile module acts in place: a press steps to the next profile, the way the
+            // reference's does. It is a three-state switch, and a switch opens nothing.
+            ModuleId::PowerProfile => self.cycle_power_profile(),
             // Everything the control centre can actually change opens it. A module that shows a
             // level the user can adjust and then does nothing when pressed is the shell knowing
             // where to send them and refusing to.
             ModuleId::ControlCenter
-            | ModuleId::PowerProfile
             | ModuleId::Wifi
             | ModuleId::Bluetooth
             | ModuleId::Sound
-            | ModuleId::Microphone
-            | ModuleId::Backlight => self.open_control_centre(),
+            | ModuleId::Microphone => self.open_control_centre(),
             // Readings with nothing behind them. Throughput, load, and the date are facts rather
             // than settings, and a panel opened from one would have nothing in it about the thing
-            // that was pressed.
+            // that was pressed. The backlight sits here too: the reference gives it the wheel
+            // and nothing else, and a press that opened a panel would out-promise its module.
             ModuleId::Processor
             | ModuleId::Ram
             | ModuleId::NetworkThroughput
             | ModuleId::Battery
-            | ModuleId::Date => {}
+            | ModuleId::Date
+            | ModuleId::Backlight => {}
         }
+    }
+
+    /// Steps the power profile to the next one, wrapping past the last.
+    fn cycle_power_profile(&mut self) {
+        let Some(current) = self.services.power_profile else {
+            return;
+        };
+        let all = crate::platform::system_services::PowerProfile::ALL;
+        let position = all.iter().position(|profile| *profile == current);
+        let next = all[position.map_or(0, |position| (position + 1) % all.len())];
+        let accepted = self
+            .system_bus
+            .as_ref()
+            .is_some_and(|bus| system_services::set_power_profile(bus, next));
+        if accepted {
+            self.refresh_services_now();
+        }
+    }
+
+    /// Re-reads the system-bus services immediately after a bar-issued write.
+    ///
+    /// The change signal will arrive too, but a press wants its answer on this frame, not on
+    /// the next loop turn — the module under the pointer should read back what was just done.
+    fn refresh_services_now(&mut self) {
+        let services = self.system_bus.as_ref().map(system_services::read);
+        if let Some(services) = services {
+            self.services = services;
+        }
+        self.bars.mark_all_dirty();
+        self.try_render();
     }
 
     /// Opens the quick-controls panel.
