@@ -270,6 +270,13 @@ impl FontRasterizer {
             .ok_or("Pango returned invalid line metrics".into())
     }
 
+    /// Returns the logical width of one shaped run, in pixels.
+    pub fn run_width(&mut self, request: TextRunRequest<'_>) -> Result<f32, String> {
+        let layout = self.create_layout(request)?;
+        let (_, logical) = layout.pixel_extents();
+        Ok(logical.width as f32)
+    }
+
     fn create_layout(&self, request: TextRunRequest<'_>) -> Result<LayoutOwner, String> {
         if request.pixel_size == 0 {
             return Err("font pixel size must be positive".into());

@@ -585,6 +585,30 @@ impl Renderer {
         })
     }
 
+    /// Returns the logical width one unconstrained single-line run would occupy in this style.
+    pub fn text_width(&mut self, content: &str, style: TextStyle) -> Result<f32, String> {
+        if style.size <= 0.0 || !style.size.is_finite() {
+            return Err("text size must be positive".into());
+        }
+        let pixel_size = style.size.round().max(1.0) as u32;
+        if self.fonts.is_none() {
+            self.fonts = Some(FontRasterizer::new()?);
+        }
+        let Some(fonts) = self.fonts.as_mut() else {
+            return Err("font rasterizer could not be initialized".into());
+        };
+        fonts.run_width(TextRunRequest {
+            weight: style.weight,
+            content,
+            font_stack: style.font_stack,
+            pixel_size,
+            maximum_width: None,
+            maximum_lines: 1,
+            alignment: TextAlignment::Start,
+            overflow: TextOverflow::Clip,
+        })
+    }
+
     /// Defers texture deletion until the renderer has made its EGL context current.
     pub fn invalidate_icon_cache(&mut self) {
         self.icon_cache_invalidated = true;

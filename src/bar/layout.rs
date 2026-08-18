@@ -705,7 +705,7 @@ fn draw_module<'a>(
             ),
             LABEL_SIZE,
             ink,
-            value_width(value),
+            value_width(placed.module),
             TextAlignment::Start,
             factor,
         ));
@@ -730,16 +730,24 @@ fn draw_module<'a>(
     }
 }
 
-/// The horizontal space a value string is budgeted, from its character count.
-fn value_width(value: &str) -> f32 {
-    value.chars().count() as f32 * MODULE_VALUE_CHAR_WIDTH
+/// The horizontal space a module's value is given: the width the renderer measured for it when
+/// one has, and the per-character budget until then. The budget is only a bootstrap — an
+/// estimate cut against a real font truncates real readings, which is exactly what happened when
+/// it was the only source.
+fn value_width(module: &ModuleContent) -> f32 {
+    module.value_width.unwrap_or_else(|| {
+        module.value.as_deref().map_or(0.0, |value| {
+            value.chars().count() as f32 * MODULE_VALUE_CHAR_WIDTH
+        })
+    })
 }
 
 fn module_width(module: &ModuleContent) -> f32 {
-    let value = module
-        .value
-        .as_deref()
-        .map_or(0.0, |value| MODULE_VALUE_GAP + value_width(value));
+    let value = if module.value.is_some() {
+        MODULE_VALUE_GAP + value_width(module)
+    } else {
+        0.0
+    };
     MODULE_PADDING_X * 2.0 + MODULE_GLYPH_WIDTH + value
 }
 
@@ -767,6 +775,12 @@ fn pill_width(workspace: &Workspace) -> f32 {
         } else {
             1.0
         }
+}
+
+/// The style module values are drawn in, at logical scale, for the host to measure them with.
+/// Color plays no part in shaping, so any serves; the measured width is what matters.
+pub(crate) fn value_measure_style() -> TextStyle {
+    TextStyle::new(FontStack::UI, LABEL_SIZE, Color::TRANSPARENT)
 }
 
 fn label(
@@ -1102,7 +1116,22 @@ mod tests {
         // The extra width is exactly the gap plus the reading's own character budget.
         assert_eq!(
             module_width(&valued) - module_width(&bare),
-            MODULE_VALUE_GAP + value_width("08-12")
+            MODULE_VALUE_GAP + value_width(&valued)
+        );
+    }
+
+    #[test]
+    fn a_measured_reading_overrides_the_character_budget() {
+        let mut module = crate::bar::modules::date("08-12");
+        let budgeted = value_width(&module);
+        module.value_width = Some(97.0);
+
+        assert_eq!(value_width(&module), 97.0);
+        assert_ne!(budgeted, 97.0);
+        // And the module's own width follows the measurement, so the row and the text agree.
+        assert_eq!(
+            module_width(&module),
+            MODULE_PADDING_X * 2.0 + MODULE_GLYPH_WIDTH + MODULE_VALUE_GAP + 97.0
         );
     }
 

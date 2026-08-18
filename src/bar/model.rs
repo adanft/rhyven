@@ -107,12 +107,16 @@ pub(crate) enum ModuleTint {
 /// A module is always a glyph, optionally followed by a formatted value. It carries no unit, no
 /// threshold, and no policy: whoever builds it has already decided what the reading means, which
 /// is why the layout can place a battery and a CPU load with the same code.
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq)]
 pub(crate) struct ModuleContent {
     pub id: ModuleId,
     pub glyph: &'static str,
     /// The formatted reading, or `None` for a glyph-only module.
     pub value: Option<String>,
+    /// The reading's measured width in logical pixels, stamped by the host from the renderer's
+    /// own shaping. Absent until a renderer has measured this string, in which case the layout
+    /// falls back to its per-character budget.
+    pub value_width: Option<f32>,
     pub tint: ModuleTint,
     /// Draws a small corner dot. Only a module with something genuinely unread ever sets it.
     pub badge: bool,
@@ -133,6 +137,7 @@ impl ModuleContent {
             id,
             glyph,
             value: None,
+            value_width: None,
             tint,
             badge: false,
             bitmap_slot: false,
@@ -150,6 +155,7 @@ impl ModuleContent {
             id,
             glyph,
             value: Some(value.into()),
+            value_width: None,
             tint,
             badge: false,
             bitmap_slot: false,

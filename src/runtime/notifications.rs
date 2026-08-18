@@ -1,6 +1,8 @@
 //! Resident notification runtime: one bounded GLib/Wayland/timerfd poll loop.
 
-use crate::bar::layout::{BarColors, BarContent, BarIntent, BarLayout, BarModules};
+use crate::bar::layout::{
+    BarColors, BarContent, BarIntent, BarLayout, BarModules, value_measure_style,
+};
 use crate::bar::model::{IndicatorState, ModuleContent, ModuleId};
 use crate::bar::modules as bar_modules;
 use crate::notification::card::{
@@ -70,6 +72,10 @@ const ANCHOR_RIGHT: u32 = 8;
 const CENTER_ANCHOR: u32 = ANCHOR_TOP | ANCHOR_RIGHT;
 const CENTER_MARGIN: i32 = 24;
 /// How long to wait before retrying a dropped compositor stream.
+/// Logical pixels added over a measured reading, absorbing per-output scale rounding.
+const VALUE_MEASURE_SLACK: f32 = 2.0;
+/// Distinct measured strings kept before the width cache starts over.
+const VALUE_WIDTH_CACHE_LIMIT: usize = 4096;
 const HYPR_RETRY_INTERVAL: Duration = Duration::from_secs(2);
 /// How long to wait before restarting a dropped audio subscription.
 const AUDIO_RETRY_INTERVAL: Duration = Duration::from_secs(5);
@@ -346,6 +352,13 @@ struct NotificationRuntime {
     /// resolves to nothing — which is the honest outcome.
     tray_handles: std::collections::HashMap<String, usize>,
     next_tray_handle: usize,
+    /// Each bar reading's measured width, keyed by the exact string shown.
+    ///
+    /// Measured once per distinct string by whichever renderer is available and then shared by
+    /// the render, press, and hover paths, so all three lay modules out identically. A string no
+    /// renderer has measured yet falls back to the layout's per-character budget — which only
+    /// lasts until the first paint, since painting is what fills this map.
+    bar_value_widths: std::collections::HashMap<String, f32>,
     /// Set by a `PropertiesChanged` callback and cleared once the re-read has happened.
     ///
     /// Boxed so its address stays put: the subscription holds a raw pointer to it for the whole
@@ -485,6 +498,7 @@ impl NotificationRuntime {
             session_bus: None,
             tray: Vec::new(),
             tray_handles: std::collections::HashMap::new(),
+            bar_value_widths: std::collections::HashMap::new(),
             next_tray_handle: 0,
             services: SystemServices::default(),
             services_dirty: Box::new(false),
@@ -2447,17 +2461,68 @@ impl NotificationRuntime {
             self.state.history().iter().any(|entry| entry.unread),
         )));
         right.push(bar_modules::date(self.bars.date()));
+        // Stamped as the lists leave, so the render, press, and hover paths all budget the same
+        // widths for the same strings. A string the cache has not met yet keeps `None` and the
+        // layout's own budget until a paint measures it.
+        for module in left.iter_mut().chain(right.iter_mut()) {
+            if let Some(value) = module.value.as_deref() {
+                module.value_width = self.bar_value_widths.get(value).copied();
+            }
+        }
         (left, right)
     }
 
     fn render_bars(&mut self) {
-        let (left, right) = self.bar_modules();
+        let (mut left, mut right) = self.bar_modules();
+        self.measure_bar_values(&mut left);
+        self.measure_bar_values(&mut right);
         let modules = BarModules {
             left: &left,
             right: &right,
         };
         for index in 0..self.bars.bars().len() {
             self.render_bar(index, modules);
+        }
+    }
+
+    /// Measures any reading the cache has not met yet and stamps it in place.
+    ///
+    /// Shaping is renderer-independent — the same string in the same style measures the same
+    /// everywhere — so whichever bar has a live renderer speaks for all of them. With no live
+    /// renderer nothing is measured, and the layout's per-character budget stands until one
+    /// appears, which is at worst the frame before this one is seen.
+    fn measure_bar_values(&mut self, modules: &mut [ModuleContent]) {
+        // Throughput readings mint new strings indefinitely; the cache must not grow with them.
+        // Starting over is the cheap answer: only the strings actually on screen are remeasured,
+        // one shaping pass each.
+        if self.bar_value_widths.len() > VALUE_WIDTH_CACHE_LIMIT {
+            self.bar_value_widths.clear();
+        }
+        let style = value_measure_style();
+        for module in modules.iter_mut() {
+            if module.value_width.is_some() {
+                continue;
+            }
+            let Some(value) = module.value.clone() else {
+                continue;
+            };
+            let Some(renderer) = self
+                .bars
+                .bars_mut()
+                .iter_mut()
+                .find_map(|bar| bar.surface.renderer.as_mut())
+            else {
+                return;
+            };
+            let Ok(width) = renderer.text_width(&value, style) else {
+                continue;
+            };
+            // Whole pixels with a hair of slack: each output draws at its own scale, and the
+            // rounding there must never reintroduce the ellipsis this measurement exists to
+            // prevent. The slack vanishes into the gap after the module.
+            let width = width.ceil() + VALUE_MEASURE_SLACK;
+            module.value_width = Some(width);
+            self.bar_value_widths.insert(value, width);
         }
     }
 
