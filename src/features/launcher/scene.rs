@@ -14,6 +14,8 @@ use crate::shared::ui::{
 use std::collections::HashSet;
 
 const ICON_PREFETCH_ROWS: usize = 1;
+/// The size the empty-grid line is stated in.
+const EMPTY_LABEL_SIZE: f32 = 14.0;
 
 /// Immutable launcher visual intent in logical coordinates.
 pub(super) fn scene(view: LauncherView<'_>, caret_visible: bool) -> OverlayScene {
@@ -68,6 +70,24 @@ pub(super) fn scene(view: LauncherView<'_>, caret_visible: bool) -> OverlayScene
             }),
             bounds: content.icon_bounds,
             fallback,
+        });
+    }
+    // A search that matches nothing says so in the middle of the grid, both ways — a silently
+    // empty panel under a live search field reads as broken rather than as narrow.
+    if apps.is_empty() {
+        text.push(OverlayText {
+            content: "No Applications".into(),
+            baseline: (
+                grid.bounds.x,
+                grid.bounds.y + grid.bounds.height * 0.5 + EMPTY_LABEL_SIZE * 0.35,
+            ),
+            style: TextStyle::new(FontStack::UI, EMPTY_LABEL_SIZE, colors.input_placeholder),
+            constraint: Some(TextConstraint {
+                maximum_width: grid.bounds.width,
+                maximum_lines: 1,
+                alignment: TextAlignment::Center,
+                overflow: TextOverflow::Clip,
+            }),
         });
     }
     let mut icon_requests = Vec::new();
@@ -235,6 +255,29 @@ mod tests {
                 line_height: 19.0,
             },
         });
+    }
+
+    #[test]
+    fn an_empty_grid_says_so_in_its_own_middle() {
+        let mut feature = LauncherFeature::new(Vec::new());
+        feature.handle(super::super::feature::LauncherInput::Resized {
+            width: 1280,
+            height: 720,
+        });
+        supply_search_line_metrics(&mut feature);
+        let composed = scene(feature.view(), false);
+
+        let empty = composed
+            .text
+            .iter()
+            .find(|text| text.content == "No Applications")
+            .expect("an empty grid states itself");
+        // Centered in the grid, both ways: the constraint centers it across the grid's width,
+        // and the baseline sits at the grid's vertical middle.
+        let grid = feature.view().app_grid();
+        assert_eq!(empty.baseline.0, grid.bounds.x);
+        assert!(empty.baseline.1 > grid.bounds.y + grid.bounds.height * 0.4);
+        assert!(empty.baseline.1 < grid.bounds.y + grid.bounds.height * 0.6);
     }
 
     #[test]

@@ -292,9 +292,11 @@ pub(crate) fn compose(view: View<'_>) -> OverlayScene {
 
     if themes.is_empty() {
         scene.text.push(centered(
-            "No themes in this view",
+            "No Themes",
             layout.panel,
-            layout.panel.y + layout.panel.height * 0.5,
+            // The baseline sits below the visual middle by the same optical share every other
+            // centered line in the shell uses, so the text reads centered rather than high.
+            layout.panel.y + layout.panel.height * 0.5 + NAME_SIZE * 0.35,
             NAME_SIZE,
             current.palette.text_muted,
         ));

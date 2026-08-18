@@ -629,12 +629,9 @@ impl OverlayFeature for WallpaperFeature {
             // Discovery found wallpapers but the filter admits none. Said out loud, because a
             // silent empty grid under a search field reads as a broken gallery, not a narrow one.
             Some(Ok(_)) if self.visible.is_empty() => {
-                let content = if self.query.text().is_empty() {
-                    "No wallpapers match the active filters".to_owned()
-                } else {
-                    format!("No wallpapers match \"{}\"", self.query.text())
-                };
-                scene.text.push(message(&content, layout.panel, colors));
+                scene
+                    .text
+                    .push(message("No Wallpapers", layout.panel, colors));
             }
             // The FILTERED view, never the discovery result: hover, the selection, the page, and
             // the requested thumbnails all index into `visible`, and a grid drawn from anything
@@ -835,12 +832,23 @@ fn thumbnail_result_is_current(result_generation: u64, generation: u64) -> bool 
     result_generation == generation
 }
 
+/// The size a status line is stated in — "Loading", "No Wallpapers", an error.
+const MESSAGE_SIZE: f32 = 14.0;
+
+/// One quiet line in the middle of the panel, both ways: a gallery with nothing to show says so
+/// where the wallpapers would have been, not in a corner nobody reads.
 fn message(content: &str, panel: Rect, colors: Colors) -> OverlayText {
-    OverlayText::new(
-        content,
-        (panel.x + PANEL_PADDING, panel.y + panel.height - 18.0),
-        TextStyle::new(FontStack::UI, 14.0, colors.text),
-    )
+    OverlayText {
+        content: content.to_owned(),
+        baseline: (panel.x, panel.y + panel.height * 0.5 + MESSAGE_SIZE * 0.35),
+        style: TextStyle::new(FontStack::UI, MESSAGE_SIZE, colors.placeholder),
+        constraint: Some(TextConstraint {
+            maximum_width: panel.width,
+            maximum_lines: 1,
+            alignment: TextAlignment::Center,
+            overflow: TextOverflow::EndEllipsis,
+        }),
+    }
 }
 
 /// Whether one wallpaper answers what has been typed.
@@ -1102,7 +1110,7 @@ mod tests {
             scene
                 .text
                 .iter()
-                .any(|text| text.content.contains("No wallpapers match"))
+                .any(|text| text.content == "No Wallpapers")
         );
         assert!(!scene.text.iter().any(|text| text.content == "forest.png"));
     }

@@ -76,11 +76,10 @@ const PANEL_BORDER_WIDTH: f32 = 1.0;
 const TITLE_SIZE: f32 = 17.0;
 const TITLE_BASELINE: f32 = 20.0;
 const LABEL_BASELINE: f32 = 18.0;
-const EMPTY_BASELINE: f32 = 40.0;
 const TITLE_LABEL: &str = "Notifications";
 const CLEAR_LABEL: &str = "Clear";
 const DND_LABEL: &str = "Do Not Disturb";
-const EMPTY_LABEL: &str = "No notifications";
+const EMPTY_LABEL: &str = "No Notifications";
 
 /// Everything the center draws for one frame, already scaled to physical pixels.
 #[derive(Debug, Default, PartialEq)]
@@ -371,9 +370,14 @@ impl CenterLayout {
             factor,
         ));
         if rows.is_empty() {
+            // In the middle of the space the cards would have filled, both ways — an empty
+            // center says so where the eye is already looking, not tucked under the header.
             text.push(label(
                 EMPTY_LABEL,
-                (viewport.x, viewport.y + EMPTY_BASELINE),
+                (
+                    viewport.x,
+                    viewport.y + viewport.height * 0.5 + LABEL_SIZE * 0.35,
+                ),
                 LABEL_SIZE,
                 colors.text_muted,
                 viewport.width,
