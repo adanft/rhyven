@@ -50,7 +50,9 @@ impl OverlayFeature for ScreenshotFeature {
     }
 
     fn hovered_cursor(&self) -> Option<PointerCursor> {
-        (self.model.hovered_target.is_some() || self.model.hovered_delay.is_some())
+        (self.model.hovered_target.is_some()
+            || self.model.hovered_delay.is_some()
+            || self.model.hovered_switch)
             .then_some(PointerCursor::Pointer)
     }
 

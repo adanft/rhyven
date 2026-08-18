@@ -52,16 +52,25 @@ pub(crate) fn pointer_motion(
     let y = y as f32;
     let target = layout.target_at(x, y);
     let delay = layout.delay_at(x, y);
-    if model.hovered_target == target && model.hovered_delay == delay {
+    // The same two rects the press answers to, so the pointer promises exactly what a press
+    // would do.
+    let switch = layout.cursor_switch.contains(x, y) || layout.cursor_row.label.contains(x, y);
+    if model.hovered_target == target
+        && model.hovered_delay == delay
+        && model.hovered_switch == switch
+    {
         return OverlayEffect::None;
     }
     model.hovered_target = target;
     model.hovered_delay = delay;
+    model.hovered_switch = switch;
     OverlayEffect::Redraw
 }
 
 pub(crate) fn pointer_leave(model: &mut ScreenshotModel) -> OverlayEffect {
-    let cleared = model.hovered_target.take().is_some() | model.hovered_delay.take().is_some();
+    let cleared = model.hovered_target.take().is_some()
+        | model.hovered_delay.take().is_some()
+        | std::mem::take(&mut model.hovered_switch);
     redraw_if(cleared)
 }
 

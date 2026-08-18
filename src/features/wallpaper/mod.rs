@@ -160,6 +160,9 @@ struct WallpaperFeature {
     thumbnails_pending: usize,
     discovery_pending: bool,
     selection_started: bool,
+    /// Where the pointer last was, kept for the cursor shape: the search field is not a hover
+    /// state anything else tracks, and the beam has to know whether the pointer sits in it.
+    pointer: (f32, f32),
 }
 
 impl WallpaperFeature {
@@ -185,6 +188,7 @@ impl WallpaperFeature {
             thumbnails_pending: 0,
             discovery_pending: true,
             selection_started: false,
+            pointer: (-1.0, -1.0),
         })
     }
 
@@ -489,6 +493,7 @@ impl WallpaperFeature {
     }
 
     fn update_hover(&mut self, x: i32, y: i32) -> OverlayEffect {
+        self.pointer = (x as f32, y as f32);
         let layout = self.layout();
         let chip = layout.chip_hit(x as f32, y as f32, self.chips().len());
         // A chip and a card can never be under the pointer at once — the header sits above the
@@ -527,14 +532,23 @@ impl OverlayFeature for WallpaperFeature {
     }
 
     fn hovered_cursor(&self) -> Option<PointerCursor> {
-        self.hovered.is_some().then_some(PointerCursor::Pointer)
+        // Every clickable thing shows the pointer — a chip is as pressable as a card — and the
+        // search field alone shows the beam, because it is the one place a press edits text.
+        if self.hovered.is_some() || self.hovered_chip.is_some() {
+            return Some(PointerCursor::Pointer);
+        }
+        self.layout()
+            .search_field(self.chips().len())
+            .contains(self.pointer.0, self.pointer.1)
+            .then_some(PointerCursor::Text)
     }
 
     fn handle_input(&mut self, event: SessionInputEvent) -> OverlayEffect {
         match event {
             SessionInputEvent::PointerMoved { x, y } => self.update_hover(x, y),
             SessionInputEvent::PointerLeft => {
-                if self.hovered.take().is_some() {
+                self.pointer = (-1.0, -1.0);
+                if self.hovered.take().is_some() | self.hovered_chip.take().is_some() {
                     OverlayEffect::Redraw
                 } else {
                     OverlayEffect::None
@@ -1113,6 +1127,34 @@ mod tests {
                 .any(|text| text.content == "No Wallpapers")
         );
         assert!(!scene.text.iter().any(|text| text.content == "forest.png"));
+    }
+
+    #[test]
+    fn the_cursor_states_what_a_press_would_do() {
+        let mut feature = WallpaperFeature::new().expect("gallery worker starts");
+        feature.resized(1920, 1080);
+        feature.adopt_entries(Ok(vec![Entry {
+            path: std::path::PathBuf::from("/wallpaper.png"),
+            format: ImageFormat::Png,
+        }]));
+        let layout = feature.layout();
+
+        // Over the search field: the beam, because a press there edits text.
+        let field = layout.search_field(feature.chips().len());
+        feature.update_hover((field.x + field.width * 0.5) as i32, (field.y + 5.0) as i32);
+        assert_eq!(feature.hovered_cursor(), Some(PointerCursor::Text));
+
+        // Over a card: the pointer, because a press there picks.
+        let card = layout.thumbnail(0);
+        feature.update_hover(
+            (card.x + card.width * 0.5) as i32,
+            (card.y + card.height * 0.5) as i32,
+        );
+        assert_eq!(feature.hovered_cursor(), Some(PointerCursor::Pointer));
+
+        // Over nothing: no claim at all.
+        feature.handle_input(SessionInputEvent::PointerLeft);
+        assert_eq!(feature.hovered_cursor(), None);
     }
 
     #[test]

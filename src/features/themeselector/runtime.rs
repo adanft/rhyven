@@ -37,6 +37,9 @@ pub(crate) struct ThemeSelectorFeature {
     current: Theme,
     width: i32,
     height: i32,
+    /// Where the pointer last was, kept for the cursor shape: the search field is not a hover
+    /// state anything else tracks, and the beam has to know whether the pointer sits in it.
+    pointer: (f32, f32),
 }
 
 impl Default for ThemeSelectorFeature {
@@ -62,6 +65,7 @@ impl Default for ThemeSelectorFeature {
             scroll: 0,
             width: 0,
             height: 0,
+            pointer: (-1.0, -1.0),
         }
     }
 }
@@ -182,7 +186,15 @@ impl OverlayFeature for ThemeSelectorFeature {
     }
 
     fn hovered_cursor(&self) -> Option<PointerCursor> {
-        self.hovered.map(|_| PointerCursor::Pointer)
+        // Every clickable thing shows the pointer — a chip is as pressable as a card — and the
+        // search field alone shows the beam, because it is the one place a press edits text.
+        if self.hovered.is_some() || self.hovered_chip.is_some() {
+            return Some(PointerCursor::Pointer);
+        }
+        self.layout()
+            .search_field()
+            .contains(self.pointer.0, self.pointer.1)
+            .then_some(PointerCursor::Text)
     }
 
     fn handle_input(&mut self, event: SessionInputEvent) -> OverlayEffect {
@@ -206,6 +218,7 @@ impl OverlayFeature for ThemeSelectorFeature {
                 _ => OverlayEffect::None,
             },
             SessionInputEvent::PointerMoved { x, y } => {
+                self.pointer = (x as f32, y as f32);
                 let layout = self.layout();
                 let chip = layout.filter_at(x as f32, y as f32);
                 // The header sits above the grid, so a chip and a card can never both be under
@@ -238,6 +251,7 @@ impl OverlayFeature for ThemeSelectorFeature {
                 self.set_scroll(self.scroll.saturating_add_signed(rows.signum() as isize))
             }
             SessionInputEvent::PointerLeft => {
+                self.pointer = (-1.0, -1.0);
                 if self.hovered.take().is_none() && self.hovered_chip.take().is_none() {
                     return OverlayEffect::None;
                 }

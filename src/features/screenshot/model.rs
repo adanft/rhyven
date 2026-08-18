@@ -22,6 +22,8 @@ pub(crate) struct ScreenshotModel {
     pub(crate) delay: usize,
     pub(crate) hovered_target: Option<Target>,
     pub(crate) hovered_delay: Option<usize>,
+    /// Whether the pointer sits on the cursor switch or its word — both press, so both hover.
+    pub(crate) hovered_switch: bool,
     pub(crate) dismissed: bool,
     pub(crate) capture_requested: bool,
 }
@@ -36,6 +38,7 @@ impl Default for ScreenshotModel {
             delay: 0,
             hovered_target: None,
             hovered_delay: None,
+            hovered_switch: false,
             dismissed: false,
             capture_requested: false,
         }
@@ -113,6 +116,7 @@ mod tests {
                 delay: 0,
                 hovered_target: None,
                 hovered_delay: None,
+                hovered_switch: false,
                 dismissed: false,
                 capture_requested: false,
             }
