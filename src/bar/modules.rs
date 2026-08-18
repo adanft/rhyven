@@ -138,6 +138,21 @@ const GLYPH_LINK_OTHER: &str = "\u{f0ac}";
 const GLYPH_BLUETOOTH: &str = "\u{f293}";
 const GLYPH_BLUETOOTH_OFF: &str = "\u{f294}";
 
+/// A row of sliders.
+const GLYPH_CONTROL_CENTER: &str = "\u{e712}";
+
+/// The button that opens the control centre, floating beside the clock.
+///
+/// Accent-tinted because it is the one module that exists to be pressed rather than read: every
+/// reading elsewhere wears ink, and the one control wears the color controls wear.
+pub(crate) fn control_center() -> ModuleContent {
+    ModuleContent::glyph(
+        ModuleId::ControlCenter,
+        GLYPH_CONTROL_CENTER,
+        ModuleTint::Accent,
+    )
+}
+
 /// The power profile the system is running under.
 ///
 /// Only power-saving is tinted, and only as a warning: it is the profile that makes the machine

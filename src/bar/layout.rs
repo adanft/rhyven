@@ -70,9 +70,13 @@ const MODULE_VALUE_CHAR_WIDTH: f32 = 7.5;
 const MODULE_BADGE_SIZE: f32 = 8.0;
 const LABEL_SIZE: f32 = 12.0;
 const CLOCK_SIZE: f32 = 13.0;
+/// A clock face, drawn beside the time inside its plate.
+const GLYPH_CLOCK: &str = "\u{f1442}";
 /// Wide enough for `HH:MM` at the clock size with room to spare, so the centered module never
 /// resizes as the digits change.
-const CLOCK_WIDTH: f32 = 56.0;
+const CLOCK_TEXT_WIDTH: f32 = 56.0;
+/// The plate's whole content: the clock glyph, the gap every module keeps, then the time.
+const CLOCK_WIDTH: f32 = CLOCK_TEXT_WIDTH + MODULE_GLYPH_WIDTH + MODULE_VALUE_GAP;
 /// Derived from the island rather than stated, so text stays centred in the plate it sits on
 /// however tall that plate becomes.
 const BASELINE: f32 = ISLAND_TOP + ISLAND_HEIGHT * 0.5 + CLOCK_SIZE * 0.35;
@@ -184,6 +188,10 @@ pub(crate) struct BarModules<'a> {
     pub left: &'a [ModuleContent],
     /// Anchored to the bar's right edge and grows leftward.
     pub right: &'a [ModuleContent],
+    /// Floats bare against the clock plate's left edge, on no plate of its own.
+    pub before_clock: Option<&'a ModuleContent>,
+    /// Floats bare against the clock plate's right edge, the same way.
+    pub after_clock: Option<&'a ModuleContent>,
 }
 
 /// Bar geometry for one output width, in logical surface coordinates.
@@ -222,9 +230,17 @@ impl BarLayout {
     /// Dropping stays per module even though modules now share a plate. The island is derived
     /// from whatever survived rather than reserved up front, so a run that loses its leftmost
     /// readings gets a shorter plate instead of the row losing the whole group at once.
-    fn right_row<'a>(self, modules: &'a [ModuleContent]) -> Vec<ModuleGeometry<'a>> {
-        let clock = self.clock_island();
-        let limit = clock.x + clock.width + ISLAND_GAP;
+    fn right_row<'a>(self, modules: BarModules<'a>) -> Vec<ModuleGeometry<'a>> {
+        // The row stops against the module floating beside the clock when one does, and against
+        // the clock's own plate when none is.
+        let limit = self.after_clock_geometry(modules).map_or_else(
+            || {
+                let clock = self.clock_island();
+                clock.x + clock.width + ISLAND_GAP
+            },
+            |flank| flank.bounds.x + flank.bounds.width + ISLAND_GAP,
+        );
+        let modules = modules.right;
         let mut right = self.width - EDGE_PADDING;
         let mut placed = Vec::new();
         for run in runs(modules).into_iter().rev() {
@@ -264,9 +280,15 @@ impl BarLayout {
     fn left_row<'a>(
         self,
         workspaces: &[Workspace],
-        modules: &'a [ModuleContent],
+        modules: BarModules<'a>,
     ) -> Vec<ModuleGeometry<'a>> {
-        let limit = self.clock_island().x - ISLAND_GAP;
+        // Stops against the module floating beside the clock when one does, exactly as the
+        // right row does on its own side.
+        let limit = self
+            .before_clock_geometry(modules)
+            .map_or_else(|| self.clock_island().x, |flank| flank.bounds.x)
+            - ISLAND_GAP;
+        let modules = modules.left;
         // Past the workspace island's own right edge, not past the last pill: the island's
         // padding is part of it, and a reading starting inside that padding would sit on the
         // plate the pills are floating on.
@@ -298,6 +320,40 @@ impl BarLayout {
             left = x - MODULE_GAP + padding + ISLAND_GAP;
         }
         placed
+    }
+
+    /// The module floating bare against the clock plate's left edge, when one was given.
+    ///
+    /// On no plate of its own: a lone control beside the clock reads as part of the clock's
+    /// furniture, and a plate would announce it as another island of readings.
+    fn before_clock_geometry<'a>(self, modules: BarModules<'a>) -> Option<ModuleGeometry<'a>> {
+        let module = modules.before_clock?;
+        let island = self.clock_island();
+        let width = module_width(module);
+        Some(ModuleGeometry {
+            bounds: Rect::new(
+                island.x - ISLAND_GAP - width,
+                ISLAND_TOP,
+                width,
+                MODULE_HEIGHT,
+            ),
+            module,
+        })
+    }
+
+    /// The module floating bare against the clock plate's right edge, mirroring the left one.
+    fn after_clock_geometry<'a>(self, modules: BarModules<'a>) -> Option<ModuleGeometry<'a>> {
+        let module = modules.after_clock?;
+        let island = self.clock_island();
+        Some(ModuleGeometry {
+            bounds: Rect::new(
+                island.x + island.width + ISLAND_GAP,
+                ISLAND_TOP,
+                module_width(module),
+                MODULE_HEIGHT,
+            ),
+            module,
+        })
     }
 
     /// The clock's own plate. Its edges are what the two clusters stop against, so they stop
@@ -375,8 +431,8 @@ impl BarLayout {
         labels.clear();
         labels.extend(pills.iter().map(|pill| pill.workspace.id.to_string()));
 
-        let left_row = self.left_row(workspaces, modules.left);
-        let right_row = self.right_row(modules.right);
+        let left_row = self.left_row(workspaces, modules);
+        let right_row = self.right_row(modules);
 
         let mut shapes = Vec::with_capacity(4 + pills.len());
         let mut text = Vec::with_capacity(1 + pills.len());
@@ -436,18 +492,35 @@ impl BarLayout {
 
         let clock_bounds = self.clock();
         text.push(label(
-            clock,
+            GLYPH_CLOCK,
             (clock_bounds.x, BASELINE),
             CLOCK_SIZE,
             colors.text_primary,
-            clock_bounds.width,
+            MODULE_GLYPH_WIDTH,
+            TextAlignment::Center,
+            factor,
+        ));
+        text.push(label(
+            clock,
+            (
+                clock_bounds.x + MODULE_GLYPH_WIDTH + MODULE_VALUE_GAP,
+                BASELINE,
+            ),
+            CLOCK_SIZE,
+            colors.text_primary,
+            CLOCK_TEXT_WIDTH,
             TextAlignment::Center,
             factor,
         ));
 
-        // Both clusters draw through the same code, so a module cannot look different for
-        // sitting on one side of the clock rather than the other.
-        for placed in left_row.iter().chain(right_row.iter()) {
+        // Both clusters and the two modules floating beside the clock draw through the same
+        // code, so a module cannot look different for where it sits.
+        let flanks: Vec<ModuleGeometry<'_>> = self
+            .before_clock_geometry(modules)
+            .into_iter()
+            .chain(self.after_clock_geometry(modules))
+            .collect();
+        for placed in left_row.iter().chain(right_row.iter()).chain(flanks.iter()) {
             draw_module(
                 placed,
                 hover,
@@ -528,9 +601,11 @@ impl BarLayout {
         workspaces: &[Workspace],
         modules: BarModules<'_>,
     ) -> Option<(ModuleId, Rect)> {
-        self.left_row(workspaces, modules.left)
+        self.left_row(workspaces, modules)
             .iter()
-            .chain(self.right_row(modules.right).iter())
+            .chain(self.right_row(modules).iter())
+            .chain(self.before_clock_geometry(modules).iter())
+            .chain(self.after_clock_geometry(modules).iter())
             .find(|placed| placed.bounds.contains(x, y))
             .map(|placed| (placed.module.id, placed.bounds))
     }
@@ -840,7 +915,7 @@ mod tests {
     }
 
     fn nth_module(layout: BarLayout, modules: &[ModuleContent], index: usize) -> Rect {
-        layout.right_row(modules)[index].bounds
+        layout.right_row(right(modules))[index].bounds
     }
 
     /// The shapes a scene draws *on* its islands, with the islands themselves dropped.
@@ -863,6 +938,16 @@ mod tests {
         BarModules {
             left: &[],
             right: modules,
+            ..Default::default()
+        }
+    }
+
+    /// The mirror of [`right`], for the tests that are about the left cluster.
+    fn left_only(modules: &[ModuleContent]) -> BarModules<'_> {
+        BarModules {
+            left: modules,
+            right: &[],
+            ..Default::default()
         }
     }
 
@@ -887,7 +972,7 @@ mod tests {
             crate::bar::modules::processor(12),
             crate::bar::modules::tray(0, &tray_item()),
         ];
-        let placed = layout.left_row(&[], &row);
+        let placed = layout.left_row(&[], left_only(&row));
         assert_eq!(placed.len(), 2);
 
         // One plate, under the reading. The icon is an application's own mark and already a
@@ -915,7 +1000,7 @@ mod tests {
             crate::bar::modules::tray(0, &tray_item()),
             crate::bar::modules::ram(40),
         ];
-        let placed = layout.left_row(&[], &row);
+        let placed = layout.left_row(&[], left_only(&row));
         let islands = module_islands(&placed);
 
         assert_eq!(islands.len(), 2);
@@ -963,7 +1048,7 @@ mod tests {
             crate::bar::modules::notifications(IndicatorState::Idle),
         ];
 
-        let placed = layout.right_row(&row);
+        let placed = layout.right_row(right(&row));
 
         assert_eq!(placed.len(), 2);
         // Index order matches the slice: the date reads to the left of the indicator.
@@ -990,8 +1075,8 @@ mod tests {
             crate::bar::modules::ram(40),
         ];
 
-        let few = layout.left_row(&workspaces(2, 0), &load);
-        let many = layout.left_row(&workspaces(6, 0), &load);
+        let few = layout.left_row(&workspaces(2, 0), left_only(&load));
+        let many = layout.left_row(&workspaces(6, 0), left_only(&load));
 
         assert_eq!(few.len(), 2);
         assert_eq!(few[0].module.id, ModuleId::Processor);
@@ -1017,7 +1102,7 @@ mod tests {
         // hanging in space where the pills would have been. Their island claims the bar's edge,
         // and the reading sits a padding's width inside it.
         assert_eq!(
-            layout.left_row(&[], &load)[0].bounds.x,
+            layout.left_row(&[], left_only(&load))[0].bounds.x,
             EDGE_PADDING + run_padding(&load)
         );
     }
@@ -1032,7 +1117,7 @@ mod tests {
 
         // Enough workspaces to fill the space up to the clock: unlike the indicator, a reading
         // nobody can see is only a missing number, never an unreachable control.
-        let placed = layout.left_row(&workspaces(40, 0), &load);
+        let placed = layout.left_row(&workspaces(40, 0), left_only(&load));
 
         assert!(placed.is_empty());
     }
@@ -1045,11 +1130,12 @@ mod tests {
         let modules = BarModules {
             left: &load,
             right: &row,
+            ..Default::default()
         };
         let list = workspaces(2, 0);
 
-        let left = layout.left_row(&list, &load)[0].bounds;
-        let right = layout.right_row(&row)[0].bounds;
+        let left = layout.left_row(&list, left_only(&load))[0].bounds;
+        let right = layout.right_row(right(&row))[0].bounds;
 
         assert!(left.x + left.width < right.x);
         assert_eq!(
@@ -1078,6 +1164,7 @@ mod tests {
         let modules = BarModules {
             left: &load,
             right: &row,
+            ..Default::default()
         };
 
         let mut labels = Vec::new();
@@ -1144,12 +1231,12 @@ mod tests {
         ];
 
         // Wide enough for both.
-        assert_eq!(BarLayout::new(1920.0).right_row(&row).len(), 2);
+        assert_eq!(BarLayout::new(1920.0).right_row(right(&row)).len(), 2);
 
         // Too narrow for the pair: the leftmost goes first, so the survivor keeps its position
         // against the edge rather than sliding right as its neighbour disappears.
         let cramped = BarLayout::new(200.0);
-        let placed = cramped.right_row(&row);
+        let placed = cramped.right_row(right(&row));
         assert_eq!(placed.len(), 1);
         assert_eq!(placed[0].module.id, ModuleId::Notifications);
         assert_eq!(
@@ -1160,7 +1247,7 @@ mod tests {
         // Absurdly narrow still draws the indicator. Reaching the center is why the bar exists,
         // so an unreachable one is the worse failure.
         let sliver = BarLayout::new(64.0);
-        let placed = sliver.right_row(&row);
+        let placed = sliver.right_row(right(&row));
         assert_eq!(placed.len(), 1);
         assert_eq!(placed[0].module.id, ModuleId::Notifications);
     }
@@ -1250,8 +1337,41 @@ mod tests {
                 )
                 .text
                 .len(),
-            2
+            // The clock's glyph, the time itself, and the indicator's glyph.
+            3
         );
+    }
+
+    #[test]
+    fn the_modules_flanking_the_clock_sit_bare_beside_its_plate() {
+        let layout = BarLayout::new(1920.0);
+        let button = crate::bar::modules::control_center();
+        let profile = crate::bar::modules::power_profile(
+            crate::platform::system_services::PowerProfile::Balanced,
+        );
+        let modules = BarModules {
+            before_clock: Some(&button),
+            after_clock: Some(&profile),
+            ..Default::default()
+        };
+        let island = layout.clock_island();
+
+        let (id, bounds) = layout
+            .module_geometry_at(island.x - ISLAND_GAP - 1.0, ISLAND_TOP + 1.0, &[], modules)
+            .expect("the button sits just left of the plate");
+        assert_eq!(id, ModuleId::ControlCenter);
+        assert!(bounds.x + bounds.width <= island.x);
+
+        let (id, bounds) = layout
+            .module_geometry_at(
+                island.x + island.width + ISLAND_GAP + 1.0,
+                ISLAND_TOP + 1.0,
+                &[],
+                modules,
+            )
+            .expect("the profile sits just right of the plate");
+        assert_eq!(id, ModuleId::PowerProfile);
+        assert!(bounds.x >= island.x + island.width);
     }
 
     #[test]

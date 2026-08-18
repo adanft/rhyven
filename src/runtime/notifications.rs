@@ -1750,9 +1750,12 @@ impl NotificationRuntime {
             .bars
             .workspaces_for(&self.output_name(bar.output_global));
         let (left, right) = self.bar_modules();
+        let (before_clock, after_clock) = self.bar_flanks();
         let modules = BarModules {
             left: &left,
             right: &right,
+            before_clock: Some(&before_clock),
+            after_clock: after_clock.as_ref(),
         };
         layout.module_geometry_at(x, y, &workspaces, modules)
     }
@@ -1772,9 +1775,12 @@ impl NotificationRuntime {
             .bars
             .workspaces_for(&self.output_name(bar.output_global));
         let (left, right) = self.bar_modules();
+        let (before_clock, after_clock) = self.bar_flanks();
         let modules = BarModules {
             left: &left,
             right: &right,
+            before_clock: Some(&before_clock),
+            after_clock: after_clock.as_ref(),
         };
         match layout.hit(x, y, &workspaces, modules) {
             Some(BarIntent::ActivateModule(id)) => self.press_bar_module(id),
@@ -1796,7 +1802,8 @@ impl NotificationRuntime {
             // Everything the control centre can actually change opens it. A module that shows a
             // level the user can adjust and then does nothing when pressed is the shell knowing
             // where to send them and refusing to.
-            ModuleId::PowerProfile
+            ModuleId::ControlCenter
+            | ModuleId::PowerProfile
             | ModuleId::NetworkLink
             | ModuleId::Bluetooth
             | ModuleId::Sound
@@ -1977,6 +1984,7 @@ impl NotificationRuntime {
         let layout = BarLayout::new(bar.surface.width as f32);
         let workspaces = self.bars.workspaces_for(&self.output_name(output_global));
         let (left, right) = self.bar_modules();
+        let (before_clock, after_clock) = self.bar_flanks();
         let hover = layout.hover(
             x,
             y,
@@ -1984,6 +1992,8 @@ impl NotificationRuntime {
             BarModules {
                 left: &left,
                 right: &right,
+                before_clock: Some(&before_clock),
+                after_clock: after_clock.as_ref(),
             },
         );
         if !self.bars.set_hover(hover.map(|zone| (output_global, zone))) {
@@ -2399,9 +2409,6 @@ impl NotificationRuntime {
             let handle = *self.tray_handles.get(&item.key())?;
             Some(bar_modules::tray(handle, item))
         }));
-        // The power profile is a fact about how hard this machine is allowed to work, which puts
-        // it with the load readings rather than with the devices on the right.
-        left.extend(self.services.power_profile.map(bar_modules::power_profile));
         // Hardware that does not exist contributes no module at all. A desktop has no backlight
         // and no battery, and drawing an empty one for a machine on mains would be misleading
         // rather than merely uninformative.
@@ -2433,13 +2440,28 @@ impl NotificationRuntime {
         (left, right)
     }
 
+    /// The two modules floating beside the clock: the control-centre button on its left, and the
+    /// power profile on its right when the daemon reports one.
+    ///
+    /// Beside the clock rather than in a cluster because neither is a reading about load or
+    /// about a device — one is a door, the other is a stance the whole machine has taken.
+    fn bar_flanks(&self) -> (ModuleContent, Option<ModuleContent>) {
+        (
+            bar_modules::control_center(),
+            self.services.power_profile.map(bar_modules::power_profile),
+        )
+    }
+
     fn render_bars(&mut self) {
         let (mut left, mut right) = self.bar_modules();
         self.measure_bar_values(&mut left);
         self.measure_bar_values(&mut right);
+        let (before_clock, after_clock) = self.bar_flanks();
         let modules = BarModules {
             left: &left,
             right: &right,
+            before_clock: Some(&before_clock),
+            after_clock: after_clock.as_ref(),
         };
         for index in 0..self.bars.bars().len() {
             self.render_bar(index, modules);

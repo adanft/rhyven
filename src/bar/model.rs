@@ -80,6 +80,8 @@ pub(crate) enum ModuleId {
     Battery,
     Date,
     Notifications,
+    /// The button beside the clock that opens the control centre.
+    ControlCenter,
 }
 
 /// How a module's glyph and value are colored.
