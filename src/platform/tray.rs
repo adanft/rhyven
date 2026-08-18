@@ -236,18 +236,6 @@ fn read_item(bus: &SystemBus, service: String, path: String) -> Option<TrayItem>
 const ICON_SLOT: i32 = 16;
 
 impl TrayItem {
-    /// What to show when the icon cannot be resolved by name.
-    ///
-    /// The item's own title if it has one, else its id — both are things the application chose,
-    /// and either beats a generic placeholder that says only "something is here".
-    pub(crate) fn label(&self) -> &str {
-        if self.title.is_empty() {
-            &self.id
-        } else {
-            &self.title
-        }
-    }
-
     /// A stable key for this item across refreshes.
     ///
     /// The bus name alone is not stable — an application that restarts gets a new one — and the
@@ -376,16 +364,6 @@ mod tests {
         assert!(best_pixmap(Vec::new(), 16).is_none());
         // Every candidate malformed is the same as none at all.
         assert!(best_pixmap(vec![(4, 4, vec![0; 3])], 16).is_none());
-    }
-
-    #[test]
-    fn a_label_prefers_the_title_the_application_chose() {
-        assert_eq!(item(":1.1", "/x", "steam", "Steam").label(), "Steam");
-        // Discord publishes an empty title, so its id is the only name it offers.
-        assert_eq!(
-            item(":1.1", "/x", "discord_status_icon_1", "").label(),
-            "discord_status_icon_1"
-        );
     }
 
     #[test]

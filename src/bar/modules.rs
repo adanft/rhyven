@@ -208,16 +208,16 @@ pub(crate) fn bluetooth(state: BluetoothState) -> ModuleContent {
 /// A generic tray glyph, for an item whose own icon could not be resolved by name.
 const GLYPH_TRAY_ITEM: &str = "\u{f0eb}";
 
-/// One tray item.
+/// One tray item: its icon and nothing else.
 ///
-/// The label is the item's own title or id, truncated by the module row like any other reading.
-/// An item needing attention is tinted rather than badged: a badge says "unread", which is a
-/// notification's word, and an application asking for attention is making a different claim.
+/// No text — an application is recognised by its icon, and a row of names would crowd out the
+/// readings the bar exists to show. An item needing attention is tinted rather than badged: a
+/// badge says "unread", which is a notification's word, and an application asking for attention
+/// is making a different claim.
 pub(crate) fn tray(handle: usize, item: &TrayItem) -> ModuleContent {
-    let content = ModuleContent::valued(
+    let content = ModuleContent::glyph(
         ModuleId::Tray(handle),
         GLYPH_TRAY_ITEM,
-        tray_label(item),
         if item.status == ItemStatus::NeedsAttention {
             ModuleTint::Warning
         } else {
@@ -232,26 +232,6 @@ pub(crate) fn tray(handle: usize, item: &TrayItem) -> ModuleContent {
         content
     }
 }
-
-/// How much of an item's name the bar shows.
-///
-/// Tray names are frequently machine-generated — `discord_status_icon_1` — and a bar has no room
-/// for one. The first word is what a human recognises, so anything past a separator is dropped
-/// before the row's own ellipsis would cut it mid-token.
-fn tray_label(item: &TrayItem) -> String {
-    let label = item.label();
-    let head = label
-        .split(['_', '-', '.', ' '])
-        .next()
-        .unwrap_or(label)
-        .trim();
-    let head = if head.is_empty() { label } else { head };
-    head.chars().take(TRAY_LABEL_CHARS).collect()
-}
-
-/// A tray label is a hint, not the name. Past this it stops helping and starts crowding the
-/// modules that carry readings.
-const TRAY_LABEL_CHARS: usize = 8;
 
 /// A sun, for display brightness.
 const GLYPH_BACKLIGHT: &str = "\u{f185}";
@@ -563,33 +543,14 @@ mod tests {
     }
 
     #[test]
-    fn a_tray_label_keeps_the_part_a_human_recognises() {
-        // Real names from a live session: one machine-generated, one already human.
-        assert_eq!(
-            tray(
-                0,
-                &tray_item("discord_status_icon_1", "", ItemStatus::Active)
-            )
-            .value
-            .as_deref(),
-            Some("discord")
-        );
-        assert_eq!(
-            tray(1, &tray_item("steam", "Steam", ItemStatus::Active))
-                .value
-                .as_deref(),
-            Some("Steam")
-        );
-    }
-
-    #[test]
-    fn a_tray_label_never_crowds_out_the_readings_beside_it() {
-        let long = tray(
+    fn a_tray_item_is_its_icon_and_nothing_else() {
+        // Even a machine-generated id stays out of the bar: the icon is the identity.
+        let item = tray(
             0,
-            &tray_item("averyverylongsingleword", "", ItemStatus::Active),
+            &tray_item("discord_status_icon_1", "", ItemStatus::Active),
         );
 
-        assert_eq!(long.value.as_deref().map(str::len), Some(TRAY_LABEL_CHARS));
+        assert_eq!(item.value, None);
     }
 
     #[test]

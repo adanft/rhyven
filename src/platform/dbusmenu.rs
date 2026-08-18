@@ -271,7 +271,7 @@ mod live_probe {
             let Some(menu) = menu_path(&bus, &item.service, &item.path) else {
                 continue;
             };
-            println!("{} -> {menu}", item.label());
+            println!("{} -> {menu}", item.id);
             for entry in entries(&bus, &item.service, &menu, 0) {
                 println!(
                     "  [{}] {:?} enabled={} {}",
