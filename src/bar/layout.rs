@@ -83,7 +83,7 @@ const BASELINE: f32 = ISLAND_TOP + ISLAND_HEIGHT * 0.5 + CLOCK_SIZE * 0.35;
 
 /// How much an empty workspace's fill dims relative to an occupied one — the two share a hue and
 /// are told apart only by this.
-const PILL_EMPTY_ALPHA: f32 = 0.55;
+const PILL_EMPTY_ALPHA: f32 = 0.5;
 
 /// Every colour a bar draws, resolved from one palette.
 ///
@@ -101,8 +101,9 @@ pub(crate) struct BarColors {
     pill_empty: Color,
     pill_urgent: Color,
     /// Hovering a pill always wins visually, its own state notwithstanding. Deliberately its own
-    /// role, not the shared neutral hover tone: a pill's fill already carries strong state
-    /// colours, so the neutral would read as duller than the states it is overriding.
+    /// strong role, not the shared neutral hover tone: a pill's fill already carries strong
+    /// state colours, so the neutral would read as duller than the states it is overriding. It
+    /// borrows the info tone because the states claimed secondary for "occupied".
     pill_hover: Color,
     module_hover: Color,
     text_primary: Color,
@@ -119,10 +120,10 @@ impl BarColors {
         Self {
             island: palette.background,
             pill_focused: palette.primary,
-            pill_occupied: palette.info,
-            pill_empty: palette.info.multiplied_alpha(PILL_EMPTY_ALPHA),
+            pill_occupied: palette.secondary,
+            pill_empty: palette.secondary.multiplied_alpha(PILL_EMPTY_ALPHA),
             pill_urgent: palette.danger,
-            pill_hover: palette.secondary,
+            pill_hover: palette.info,
             module_hover: palette.surface_hover,
             text_primary: palette.text,
             text_on_focus: palette.on_accent,
