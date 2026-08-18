@@ -97,6 +97,20 @@ pub fn resolve(name: &str, requested_size: i32) -> Result<Option<PathBuf>, Strin
     Ok(path)
 }
 
+/// Resolves a named icon inside one caller-supplied directory, flat files only.
+///
+/// This is the shape `IconThemePath` directories take in practice: an application that ships its
+/// own tray icon writes the file straight into the directory it publishes, rather than building
+/// a theme tree there. No cache — the caller's own request cache already keys on the directory.
+pub fn resolve_in_dir(dir: &Path, name: &str) -> Option<PathBuf> {
+    for extension in ["svg", "png"] {
+        if let Some(path) = canonical_regular_icon_file(&dir.join(format!("{name}.{extension}"))) {
+            return Some(path);
+        }
+    }
+    None
+}
+
 /// Rebuilds shared theme state when its Noctalia-derived filesystem signature changes.
 pub fn check_theme_changed() -> bool {
     let Ok(mut state) = theme_state().lock() else {
@@ -519,6 +533,18 @@ mod tests {
         ));
         fs::create_dir_all(&path).unwrap();
         path
+    }
+
+    #[test]
+    fn an_items_own_directory_resolves_its_flat_icon_file() {
+        let dir = temporary_directory("own-dir");
+        fs::write(dir.join("discord-tray.png"), []).unwrap();
+
+        let resolved = resolve_in_dir(&dir, "discord-tray");
+
+        assert_eq!(resolved, Some(dir.join("discord-tray.png")));
+        // A name the directory does not hold resolves to nothing rather than to a neighbour.
+        assert_eq!(resolve_in_dir(&dir, "steam-tray"), None);
     }
 
     fn write_index(root: &Path, body: &str) {

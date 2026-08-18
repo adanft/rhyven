@@ -556,6 +556,7 @@ mod tests {
             id: id.into(),
             title: title.into(),
             icon_name: None,
+            icon_theme_path: None,
             icon_pixels: None,
             status,
         }

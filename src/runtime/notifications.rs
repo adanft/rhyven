@@ -2580,16 +2580,16 @@ impl NotificationRuntime {
                 let ModuleId::Tray(handle) = id else {
                     return None;
                 };
-                let name = self
+                let item = self
                     .tray
                     .iter()
-                    .find(|item| self.tray_handles.get(&item.key()) == Some(handle))?
-                    .icon_name
-                    .clone()?;
+                    .find(|item| self.tray_handles.get(&item.key()) == Some(handle))?;
+                let name = item.icon_name.clone()?;
                 let size = (slot.width * factor).round().max(1.0) as u32;
                 let key = IconBitmapKey {
                     desktop_entry: String::new(),
                     icon_name: name,
+                    theme_dir: item.icon_theme_path.clone().unwrap_or_default(),
                     width: size,
                     height: size,
                 };
@@ -3570,6 +3570,7 @@ fn card_icons(
             let key = IconBitmapKey {
                 desktop_entry: record.desktop_entry.to_owned(),
                 icon_name: record.icon_name.to_owned(),
+                theme_dir: String::new(),
                 width: size,
                 height: size,
             };
@@ -4696,6 +4697,7 @@ mod tests {
         let key = IconBitmapKey {
             desktop_entry: "org.example.App".into(),
             icon_name: "example".into(),
+            theme_dir: String::new(),
             width: 24,
             height: 24,
         };
@@ -4726,6 +4728,7 @@ mod tests {
         let key = IconBitmapKey {
             desktop_entry: "org.example.App".into(),
             icon_name: "example".into(),
+            theme_dir: String::new(),
             width: 24,
             height: 24,
         };

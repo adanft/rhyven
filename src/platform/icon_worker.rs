@@ -6,7 +6,7 @@
 //! for a later nonblocking retry, while the worker waits to deliver accepted
 //! decoded results.
 
-use crate::platform::icon::{IconPixels, decode, resolve};
+use crate::platform::icon::{IconPixels, decode, resolve, resolve_in_dir};
 use std::os::fd::{AsRawFd, FromRawFd, OwnedFd, RawFd};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -32,6 +32,10 @@ unsafe extern "C" {
 pub struct IconBitmapKey {
     pub desktop_entry: String,
     pub icon_name: String,
+    /// A directory searched before any installed theme, or empty for none. Tray items publish
+    /// one when their icons live outside every theme, and it is part of the key because the same
+    /// name may resolve differently under different directories.
+    pub theme_dir: String,
     pub width: u32,
     pub height: u32,
 }
@@ -188,10 +192,7 @@ fn run_worker(
         if cancelled.load(Ordering::Acquire) {
             break;
         }
-        let resolved = resolve(
-            &request.key.icon_name,
-            i32::try_from(request.key.width).unwrap_or(i32::MAX),
-        );
+        let resolved = resolve_key(&request.key);
         let pixels = match &resolved {
             Ok(Some(path)) => decode(path, request.key.width, request.key.height),
             Ok(None) => Err("icon lookup returned no local file".into()),
@@ -209,6 +210,19 @@ fn run_worker(
             signal_wake(wake.as_raw_fd());
         }
     }
+}
+
+/// Resolves a key's name to a file, honouring its own directory before any installed theme.
+///
+/// The directory wins when it has the file: an application that says where its icon lives is
+/// more specific than a theme that happens to define the same name.
+fn resolve_key(key: &IconBitmapKey) -> Result<Option<std::path::PathBuf>, String> {
+    if !key.theme_dir.is_empty()
+        && let Some(path) = resolve_in_dir(std::path::Path::new(&key.theme_dir), &key.icon_name)
+    {
+        return Ok(Some(path));
+    }
+    resolve(&key.icon_name, i32::try_from(key.width).unwrap_or(i32::MAX))
 }
 
 fn report_icon_diagnostic(
@@ -282,6 +296,7 @@ mod tests {
             key: IconBitmapKey {
                 desktop_entry: "org.example.App.desktop".into(),
                 icon_name: "example".into(),
+                theme_dir: String::new(),
                 width: 48,
                 height: 48,
             },

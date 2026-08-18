@@ -874,6 +874,7 @@ mod tests {
             id: "example".into(),
             title: "Example".into(),
             icon_name: Some("example".into()),
+            icon_theme_path: None,
             icon_pixels: None,
             status: crate::platform::tray::ItemStatus::Active,
         }

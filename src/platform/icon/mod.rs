@@ -4,7 +4,7 @@ mod decode;
 mod theme;
 
 pub use decode::{decode, decode_local_image, decode_wallpaper_thumbnail, fit_rgba};
-pub use theme::{check_theme_changed, resolve};
+pub use theme::{check_theme_changed, resolve, resolve_in_dir};
 
 /// Straight-alpha RGBA8 pixels ready to upload for application icon rendering.
 ///

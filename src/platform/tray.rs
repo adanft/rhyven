@@ -116,6 +116,10 @@ pub(crate) struct TrayItem {
     pub id: String,
     pub title: String,
     pub icon_name: Option<String>,
+    /// Where the named icon lives, for applications that ship their own icons outside any
+    /// installed theme — which is how most Electron applications and Steam publish theirs. A
+    /// name without this is looked up in the installed themes as usual.
+    pub icon_theme_path: Option<String>,
     /// The item's own pixels, for the applications that publish an image instead of a name.
     pub icon_pixels: Option<IconPixels>,
     pub status: ItemStatus,
@@ -204,6 +208,9 @@ fn read_item(bus: &SystemBus, service: String, path: String) -> Option<TrayItem>
         icon_name: bus
             .string(property("IconName"))
             .filter(|name| !name.is_empty()),
+        icon_theme_path: bus
+            .string(property("IconThemePath"))
+            .filter(|path| !path.is_empty()),
         // Filled below, and only when there is no name: a name goes through the icon theme,
         // which gives a sharper result at the size actually needed than a bundled bitmap.
         icon_pixels: None,
@@ -307,6 +314,7 @@ mod tests {
             id: id.to_owned(),
             title: title.to_owned(),
             icon_name: None,
+            icon_theme_path: None,
             icon_pixels: None,
             status: ItemStatus::Active,
         }
