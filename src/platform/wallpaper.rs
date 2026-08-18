@@ -26,7 +26,10 @@ const THUMBNAIL_CACHE_MAX_DIMENSION: u32 = 512;
 const THUMBNAIL_CACHE_MAX_PIXELS: u32 = 262_144;
 const THUMBNAIL_CACHE_MAX_BYTES: usize = THUMBNAIL_CACHE_MAX_PIXELS as usize * 4;
 const THUMBNAIL_CACHE_MAGIC: [u8; 8] = *b"WFTHMB01";
-const THUMBNAIL_CACHE_VERSION: u32 = 1;
+/// Bumped whenever what a cached entry *means* changes. Two invalidated the whole store when
+/// thumbnails switched from fitting inside their card to covering it — the old entries were
+/// contain-sized and would have kept every portrait blurry from the cache alone.
+const THUMBNAIL_CACHE_VERSION: u32 = 2;
 const THUMBNAIL_CACHE_HEADER_BYTES: usize = 72;
 /// Set to `1` to emit bounded wallpaper thumbnail timing records to stderr.
 const THUMBNAIL_TIMING_ENV: &str = "WAYFACE_WALLPAPER_THUMBNAIL_TIMING";
@@ -69,9 +72,12 @@ impl ImageFormat {
     /// so a generic picture-file mark stands in for each rather than a letterform invented here.
     pub(crate) const fn glyph(self) -> &'static str {
         match self {
-            Self::Png => "\u{F0D78}",
+            // Deliberately NOT the reference rice's own pair: its icon table swaps these two —
+            // `F0D78` is the icon font's GIF mark and `F0E2D` its PNG box — so copying it
+            // faithfully put each mark on the other format's chip.
+            Self::Png => "\u{F0E2D}",
             Self::Jpeg => "\u{F0225}",
-            Self::Gif => "\u{F0E2D}",
+            Self::Gif => "\u{F0D78}",
             Self::Webp => "\u{F021F}",
             Self::Svg => "\u{F0721}",
         }

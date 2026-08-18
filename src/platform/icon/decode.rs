@@ -524,7 +524,7 @@ impl PngThumbnail {
     ) -> Result<(), String> {
         if self.source_width == 0 {
             validate_png_thumbnail_source_size(source_width, source_height)?;
-            let (target_width, target_height) = raster_target_size(
+            let (target_width, target_height) = thumbnail_target_size(
                 source_width,
                 source_height,
                 self.requested_width,
@@ -663,7 +663,14 @@ fn decode_gif_thumbnail(
     requested_height: u32,
 ) -> Result<IconPixels, String> {
     let source = decode_gif_first_frame(bytes)?;
-    decode_raster_preview(source, requested_width, requested_height)
+    // Sized to cover the card before the shared downscale, which then hits it exactly.
+    let (width, height) = thumbnail_target_size(
+        source.width as u32,
+        source.height as u32,
+        requested_width,
+        requested_height,
+    )?;
+    decode_raster_preview(source, width, height)
 }
 
 fn decode_gif_first_frame(bytes: &[u8]) -> Result<IconPixels, String> {
@@ -1039,6 +1046,7 @@ fn decode_jpeg_preview(
         requested_width,
         requested_height,
         validate_source_size,
+        raster_target_size,
     )
 }
 
@@ -1052,6 +1060,7 @@ fn decode_jpeg_thumbnail(
         requested_width,
         requested_height,
         validate_wallpaper_thumbnail_source_size,
+        thumbnail_target_size,
     )
 }
 
@@ -1060,6 +1069,7 @@ fn decode_jpeg(
     requested_width: u32,
     requested_height: u32,
     validate_source: fn(u32, u32) -> Result<(), String>,
+    target_size: TargetSize,
 ) -> Result<IconPixels, String> {
     // SAFETY: TurboJPEG creates an opaque decompressor handle owned by this function.
     let decoder = TurboJpeg(unsafe { tj_init_decompress() });
@@ -1089,7 +1099,7 @@ fn decode_jpeg(
     );
     validate_source(width, height)?;
     let (target_width, target_height) =
-        raster_target_size(width, height, requested_width, requested_height)?;
+        target_size(width, height, requested_width, requested_height)?;
     let (decode_width, decode_height) =
         jpeg_decode_size(width, height, target_width, target_height)?;
     let mut pixels = allocate_zeroed(rgba_byte_len(decode_width, decode_height)?)?;
@@ -1158,6 +1168,7 @@ fn decode_webp_preview(
         requested_width,
         requested_height,
         validate_source_size,
+        raster_target_size,
     )
 }
 
@@ -1171,6 +1182,7 @@ fn decode_webp_thumbnail(
         requested_width,
         requested_height,
         validate_wallpaper_thumbnail_source_size,
+        thumbnail_target_size,
     )
 }
 
@@ -1179,6 +1191,7 @@ fn decode_webp(
     requested_width: u32,
     requested_height: u32,
     validate_source: fn(u32, u32) -> Result<(), String>,
+    target_size: TargetSize,
 ) -> Result<IconPixels, String> {
     let mut width = 0;
     let mut height = 0;
@@ -1191,7 +1204,7 @@ fn decode_webp(
         u32::try_from(height).map_err(|_| "WebP image height is invalid")?,
     );
     validate_source(width, height)?;
-    let (width, height) = raster_target_size(width, height, requested_width, requested_height)?;
+    let (width, height) = target_size(width, height, requested_width, requested_height)?;
     let mut pixels = allocate_zeroed(rgba_byte_len(width, height)?)?;
     let stride = width.checked_mul(4).ok_or("WebP row length overflows")?;
     // SAFETY: Zeroed C fields are valid before the versioned initializer fills this ABI struct.
@@ -1220,6 +1233,10 @@ fn decode_webp(
     }
     icon_from_straight_rgba(width, height, pixels)
 }
+
+/// How a decoder sizes its output against a requested box: source, then requested, both as
+/// width and height. Previews fit inside the box; wallpaper thumbnails cover it.
+type TargetSize = fn(u32, u32, u32, u32) -> Result<(u32, u32), String>;
 
 fn contain_size(
     source_width: u32,
@@ -1263,6 +1280,59 @@ fn raster_target_size(
         requested_width,
         requested_height,
     )
+}
+
+/// The smallest size that fills the requested box while keeping the source's aspect ratio.
+fn cover_size(
+    source_width: u32,
+    source_height: u32,
+    minimum_width: u32,
+    minimum_height: u32,
+) -> Result<(u32, u32), String> {
+    if source_width == 0 || source_height == 0 || minimum_width == 0 || minimum_height == 0 {
+        return Err("icon dimensions must be positive".into());
+    }
+    // The opposite choice from `contain_size`: whichever side needs the larger scale to reach
+    // its minimum is the one pinned, and the other side grows past its own.
+    let width_bound = u64::from(minimum_width) * u64::from(source_height)
+        >= u64::from(minimum_height) * u64::from(source_width);
+    let (width, height) = if width_bound {
+        let height =
+            (u64::from(source_height) * u64::from(minimum_width)).div_ceil(u64::from(source_width));
+        (
+            minimum_width,
+            u32::try_from(height.max(1)).map_err(|_| "icon height overflows")?,
+        )
+    } else {
+        let width = (u64::from(source_width) * u64::from(minimum_height))
+            .div_ceil(u64::from(source_height));
+        (
+            u32::try_from(width.max(1)).map_err(|_| "icon width overflows")?,
+            minimum_height,
+        )
+    };
+    Ok((width, height))
+}
+
+/// Wallpaper thumbnails scale to *cover* their card, never to fit inside it.
+///
+/// The renderer places these with a cover crop. A thumbnail decoded to fit inside the card —
+/// which is what every other preview wants — arrives smaller than the card in one direction and
+/// is scaled back up at draw time, which is how a portrait wallpaper turned into a blur. Capped
+/// at the source's own size, because upscaling in the decode buys no sharpness either.
+fn thumbnail_target_size(
+    source_width: u32,
+    source_height: u32,
+    requested_width: u32,
+    requested_height: u32,
+) -> Result<(u32, u32), String> {
+    let (width, height) = cover_size(
+        source_width,
+        source_height,
+        requested_width,
+        requested_height,
+    )?;
+    Ok((width.min(source_width), height.min(source_height)))
 }
 
 fn validate_source_size(width: u32, height: u32) -> Result<(), String> {
@@ -1709,6 +1779,17 @@ mod tests {
     }
 
     #[test]
+    fn a_wallpaper_thumbnail_covers_its_card_instead_of_fitting_inside_it() {
+        // A portrait source fills the card's width AND height: the renderer crops the excess,
+        // and nothing has to be scaled back up. Contain would have answered (60, 90).
+        assert_eq!(thumbnail_target_size(1472, 2208, 148, 90), Ok((148, 222)));
+        // A panorama fills the height and lets the width run past the card.
+        assert_eq!(thumbnail_target_size(10000, 1000, 148, 90), Ok((900, 90)));
+        // A source too small to cover is delivered as it is — upscaling buys no sharpness.
+        assert_eq!(thumbnail_target_size(100, 60, 148, 90), Ok((100, 60)));
+    }
+
+    #[test]
     fn contain_size_uses_the_requested_hidpi_pixel_bounds() {
         assert_eq!(contain_size(16, 16, 96, 96), Ok((96, 96)));
         assert_eq!(contain_size(16, 9, 96, 96), Ok((96, 54)));
@@ -1782,11 +1863,13 @@ mod tests {
     }
 
     #[test]
-    fn png_thumbnail_uses_contained_dimensions() {
+    fn png_thumbnail_covers_the_requested_box() {
+        // Cover, not contain: the renderer crops these into the card, and a thumbnail smaller
+        // than the card would be scaled back up into a blur.
         let mut thumbnail = PngThumbnail::new(48, 48);
         thumbnail.add_row(200, 100, 0, &vec![0; 200 * 4]).unwrap();
 
-        assert_eq!((thumbnail.target_width, thumbnail.target_height), (48, 24));
+        assert_eq!((thumbnail.target_width, thumbnail.target_height), (96, 48));
     }
 
     #[test]
