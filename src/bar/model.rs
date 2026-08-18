@@ -102,21 +102,42 @@ pub(crate) enum ModuleTint {
     Accent,
 }
 
+/// One formatted reading drawn beside a module's glyph, wearing its own tint.
+///
+/// Its own tint rather than the module's, so a pair like the network throughput can color each
+/// direction separately while the glyph stays in ordinary ink.
+#[derive(Debug, Clone, PartialEq)]
+pub(crate) struct ModuleReading {
+    pub text: String,
+    pub tint: ModuleTint,
+    /// The text's measured width in logical pixels, stamped by the host from the renderer's
+    /// own shaping. Absent until a renderer has measured this string, in which case the layout
+    /// falls back to its per-character budget.
+    pub width: Option<f32>,
+}
+
+impl ModuleReading {
+    pub(crate) fn new(text: impl Into<String>, tint: ModuleTint) -> Self {
+        Self {
+            text: text.into(),
+            tint,
+            width: None,
+        }
+    }
+}
+
 /// What one right-side bar module draws for a frame.
 ///
-/// A module is always a glyph, optionally followed by a formatted value. It carries no unit, no
+/// A module is always a glyph, optionally followed by formatted readings. It carries no unit, no
 /// threshold, and no policy: whoever builds it has already decided what the reading means, which
 /// is why the layout can place a battery and a CPU load with the same code.
 #[derive(Debug, Clone, PartialEq)]
 pub(crate) struct ModuleContent {
     pub id: ModuleId,
     pub glyph: &'static str,
-    /// The formatted reading, or `None` for a glyph-only module.
-    pub value: Option<String>,
-    /// The reading's measured width in logical pixels, stamped by the host from the renderer's
-    /// own shaping. Absent until a renderer has measured this string, in which case the layout
-    /// falls back to its per-character budget.
-    pub value_width: Option<f32>,
+    /// The readings beside the glyph, in drawing order. Empty for a glyph-only module.
+    pub readings: Vec<ModuleReading>,
+    /// The glyph's tint. Each reading carries its own.
     pub tint: ModuleTint,
     /// Draws a small corner dot. Only a module with something genuinely unread ever sets it.
     pub badge: bool,
@@ -136,15 +157,15 @@ impl ModuleContent {
         Self {
             id,
             glyph,
-            value: None,
-            value_width: None,
+            readings: Vec::new(),
             tint,
             badge: false,
             bitmap_slot: false,
         }
     }
 
-    /// A module showing a formatted reading beside its glyph.
+    /// A module showing one formatted reading beside its glyph, both in the same tint — which is
+    /// what every module wants except the throughput pair.
     pub(crate) fn valued(
         id: ModuleId,
         glyph: &'static str,
@@ -154,8 +175,7 @@ impl ModuleContent {
         Self {
             id,
             glyph,
-            value: Some(value.into()),
-            value_width: None,
+            readings: vec![ModuleReading::new(value, tint)],
             tint,
             badge: false,
             bitmap_slot: false,
@@ -171,6 +191,12 @@ impl ModuleContent {
     pub(crate) const fn with_bitmap_slot(mut self) -> Self {
         self.bitmap_slot = true;
         self
+    }
+
+    /// The first reading's text, for asserting on the modules that carry exactly one.
+    #[cfg(test)]
+    pub(crate) fn value(&self) -> Option<&str> {
+        self.readings.first().map(|reading| reading.text.as_str())
     }
 }
 

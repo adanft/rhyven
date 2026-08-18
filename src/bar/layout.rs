@@ -3,7 +3,7 @@
 //! The bar owns no state and reads no clock. It is handed the workspaces of its own output, the
 //! already-formatted time, and the indicator state, and it returns primitives and hit targets.
 
-use super::model::{ModuleContent, ModuleId, ModuleTint, Workspace, WorkspaceState};
+use super::model::{ModuleContent, ModuleId, ModuleReading, ModuleTint, Workspace, WorkspaceState};
 use crate::theme::{Palette, Theme};
 
 /// Every color below names a role; the shades themselves live in [`crate::theme`].
@@ -771,19 +771,20 @@ fn draw_module<'a>(
         ));
     }
 
-    if let Some(value) = placed.module.value.as_deref() {
+    let mut x = bounds.x + MODULE_PADDING_X + MODULE_GLYPH_WIDTH;
+    for reading in &placed.module.readings {
+        x += MODULE_VALUE_GAP;
+        let width = reading_width(reading);
         text.push(label(
-            value,
-            (
-                bounds.x + MODULE_PADDING_X + MODULE_GLYPH_WIDTH + MODULE_VALUE_GAP,
-                baseline_y,
-            ),
+            &reading.text,
+            (x, baseline_y),
             LABEL_SIZE,
-            ink,
-            value_width(placed.module),
+            tint_color(reading.tint, colors),
+            width,
             TextAlignment::Start,
             factor,
         ));
+        x += width;
     }
 
     // A badge is for something genuinely unread. Every other state a module can be in is already
@@ -805,25 +806,23 @@ fn draw_module<'a>(
     }
 }
 
-/// The horizontal space a module's value is given: the width the renderer measured for it when
-/// one has, and the per-character budget until then. The budget is only a bootstrap — an
-/// estimate cut against a real font truncates real readings, which is exactly what happened when
-/// it was the only source.
-fn value_width(module: &ModuleContent) -> f32 {
-    module.value_width.unwrap_or_else(|| {
-        module.value.as_deref().map_or(0.0, |value| {
-            value.chars().count() as f32 * MODULE_VALUE_CHAR_WIDTH
-        })
-    })
+/// The horizontal space one reading is given: the width the renderer measured for it when one
+/// has, and the per-character budget until then. The budget is only a bootstrap — an estimate
+/// cut against a real font truncates real readings, which is exactly what happened when it was
+/// the only source.
+fn reading_width(reading: &ModuleReading) -> f32 {
+    reading
+        .width
+        .unwrap_or_else(|| reading.text.chars().count() as f32 * MODULE_VALUE_CHAR_WIDTH)
 }
 
 fn module_width(module: &ModuleContent) -> f32 {
-    let value = if module.value.is_some() {
-        MODULE_VALUE_GAP + value_width(module)
-    } else {
-        0.0
-    };
-    MODULE_PADDING_X * 2.0 + MODULE_GLYPH_WIDTH + value
+    let readings: f32 = module
+        .readings
+        .iter()
+        .map(|reading| MODULE_VALUE_GAP + reading_width(reading))
+        .sum();
+    MODULE_PADDING_X * 2.0 + MODULE_GLYPH_WIDTH + readings
 }
 
 const fn tint_color(tint: ModuleTint, colors: BarColors) -> Color {
@@ -1204,23 +1203,39 @@ mod tests {
         // The extra width is exactly the gap plus the reading's own character budget.
         assert_eq!(
             module_width(&valued) - module_width(&bare),
-            MODULE_VALUE_GAP + value_width(&valued)
+            MODULE_VALUE_GAP + reading_width(&valued.readings[0])
         );
     }
 
     #[test]
     fn a_measured_reading_overrides_the_character_budget() {
         let mut module = crate::bar::modules::date("08-12");
-        let budgeted = value_width(&module);
-        module.value_width = Some(97.0);
+        let budgeted = reading_width(&module.readings[0]);
+        module.readings[0].width = Some(97.0);
 
-        assert_eq!(value_width(&module), 97.0);
+        assert_eq!(reading_width(&module.readings[0]), 97.0);
         assert_ne!(budgeted, 97.0);
         // And the module's own width follows the measurement, so the row and the text agree.
         assert_eq!(
             module_width(&module),
             MODULE_PADDING_X * 2.0 + MODULE_GLYPH_WIDTH + MODULE_VALUE_GAP + 97.0
         );
+    }
+
+    #[test]
+    fn the_throughput_pair_wears_a_color_per_direction() {
+        let module =
+            crate::bar::modules::network_throughput(crate::platform::network::Throughput {
+                transmitted: 152,
+                received: 208,
+            });
+
+        assert_eq!(module.readings.len(), 2);
+        assert_eq!(module.readings[0].text, "152 B/s");
+        assert_eq!(module.readings[1].text, "208 B/s");
+        assert_eq!(module.tint, ModuleTint::Normal);
+        assert_eq!(module.readings[0].tint, ModuleTint::Danger);
+        assert_eq!(module.readings[1].tint, ModuleTint::Accent);
     }
 
     #[test]

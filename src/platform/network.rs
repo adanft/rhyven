@@ -76,11 +76,11 @@ pub(crate) fn format_rate(bytes_per_second: u64) -> String {
     const KIB: u64 = 1024;
     const MIB: u64 = KIB * 1024;
     if bytes_per_second < KIB {
-        format!("{bytes_per_second}B")
+        format!("{bytes_per_second} B/s")
     } else if bytes_per_second < MIB {
-        format!("{}K", bytes_per_second / KIB)
+        format!("{} KiB/s", bytes_per_second / KIB)
     } else {
-        format!("{:.1}M", bytes_per_second as f64 / MIB as f64)
+        format!("{:.1} MiB/s", bytes_per_second as f64 / MIB as f64)
     }
 }
 
@@ -237,12 +237,12 @@ mod tests {
 
     #[test]
     fn a_rate_is_stated_in_the_largest_unit_that_keeps_it_short() {
-        assert_eq!(format_rate(0), "0B");
-        assert_eq!(format_rate(999), "999B");
-        assert_eq!(format_rate(1024), "1K");
-        assert_eq!(format_rate(921_600), "900K");
-        assert_eq!(format_rate(1024 * 1024), "1.0M");
-        assert_eq!(format_rate(12 * 1024 * 1024 / 10), "1.2M");
+        assert_eq!(format_rate(0), "0 B/s");
+        assert_eq!(format_rate(999), "999 B/s");
+        assert_eq!(format_rate(1024), "1 KiB/s");
+        assert_eq!(format_rate(921_600), "900 KiB/s");
+        assert_eq!(format_rate(1024 * 1024), "1.0 MiB/s");
+        assert_eq!(format_rate(12 * 1024 * 1024 / 10), "1.2 MiB/s");
     }
 
     #[test]

@@ -8,7 +8,7 @@
 //! Every function is pure and takes its reading as an argument. Nothing in this module reads a
 //! clock, a socket, or a file.
 
-use super::model::{IndicatorState, ModuleContent, ModuleId, ModuleTint};
+use super::model::{IndicatorState, ModuleContent, ModuleId, ModuleReading, ModuleTint};
 use crate::platform::audio::Endpoint;
 use crate::platform::backlight::Brightness;
 use crate::platform::battery::{Battery, ChargeState};
@@ -110,18 +110,19 @@ const GLYPH_THROUGHPUT: &str = "\u{f0ec}";
 ///
 /// Both directions in one module rather than two, because they are one fact: a link is either
 /// busy or it is not, and splitting them would double a module's width to say the same thing.
-/// Transmit comes first, matching how every other tool on the machine states a pair.
+/// Transmit comes first, matching how every other tool on the machine states a pair — and each
+/// direction wears its own color, which is what tells the two apart without labelling them.
 pub(crate) fn network_throughput(throughput: Throughput) -> ModuleContent {
-    ModuleContent::valued(
+    let mut content = ModuleContent::glyph(
         ModuleId::NetworkThroughput,
         GLYPH_THROUGHPUT,
-        format!(
-            "{} {}",
-            format_rate(throughput.transmitted),
-            format_rate(throughput.received)
-        ),
         ModuleTint::Normal,
-    )
+    );
+    content.readings = vec![
+        ModuleReading::new(format_rate(throughput.transmitted), ModuleTint::Danger),
+        ModuleReading::new(format_rate(throughput.received), ModuleTint::Accent),
+    ];
+    content
 }
 
 /// A leaf for power-saving, a gauge for balanced, a rocket for performance.
@@ -403,14 +404,14 @@ mod tests {
         assert_eq!(sound(Endpoint::default()).glyph, GLYPH_VOLUME_MUTED);
         assert_eq!(sound(muted).tint, ModuleTint::Muted);
         // A muted device shows no reading, so nobody reads a level that is not being heard.
-        assert!(sound(muted).value.is_none());
-        assert_eq!(sound(live(80)).value.as_deref(), Some("80%"));
+        assert!(sound(muted).value().is_none());
+        assert_eq!(sound(live(80)).value(), Some("80%"));
     }
 
     #[test]
     fn the_microphone_reports_whether_it_listens_never_how_loudly() {
         // An input's level is a sensitivity nobody set deliberately; what matters is live or not.
-        assert!(microphone(live(90)).value.is_none());
+        assert!(microphone(live(90)).value().is_none());
         assert_eq!(microphone(live(90)).glyph, GLYPH_MICROPHONE);
         assert_eq!(microphone(live(10)).glyph, GLYPH_MICROPHONE);
 
@@ -533,7 +534,7 @@ mod tests {
             &tray_item("discord_status_icon_1", "", ItemStatus::Active),
         );
 
-        assert_eq!(item.value, None);
+        assert_eq!(item.value(), None);
     }
 
     #[test]
@@ -579,8 +580,8 @@ mod tests {
 
     #[test]
     fn a_load_module_shows_its_reading_as_a_percentage() {
-        assert_eq!(processor(7).value.as_deref(), Some("7%"));
-        assert_eq!(ram(100).value.as_deref(), Some("100%"));
+        assert_eq!(processor(7).value(), Some("7%"));
+        assert_eq!(ram(100).value(), Some("100%"));
         // Distinct identities, so a press or a hover can never be attributed to the wrong one.
         assert_ne!(processor(7).id, ram(7).id);
     }

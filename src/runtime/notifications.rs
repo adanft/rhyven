@@ -2433,8 +2433,8 @@ impl NotificationRuntime {
         // widths for the same strings. A string the cache has not met yet keeps `None` and the
         // layout's own budget until a paint measures it.
         for module in left.iter_mut().chain(right.iter_mut()) {
-            if let Some(value) = module.value.as_deref() {
-                module.value_width = self.bar_value_widths.get(value).copied();
+            for reading in &mut module.readings {
+                reading.width = self.bar_value_widths.get(&reading.text).copied();
             }
         }
         (left, right)
@@ -2483,29 +2483,29 @@ impl NotificationRuntime {
         }
         let style = value_measure_style();
         for module in modules.iter_mut() {
-            if module.value_width.is_some() {
-                continue;
+            for index in 0..module.readings.len() {
+                if module.readings[index].width.is_some() {
+                    continue;
+                }
+                let text = module.readings[index].text.clone();
+                let Some(renderer) = self
+                    .bars
+                    .bars_mut()
+                    .iter_mut()
+                    .find_map(|bar| bar.surface.renderer.as_mut())
+                else {
+                    return;
+                };
+                let Ok(width) = renderer.text_width(&text, style) else {
+                    continue;
+                };
+                // Whole pixels with a hair of slack: each output draws at its own scale, and the
+                // rounding there must never reintroduce the ellipsis this measurement exists to
+                // prevent. The slack vanishes into the gap after the module.
+                let width = width.ceil() + VALUE_MEASURE_SLACK;
+                module.readings[index].width = Some(width);
+                self.bar_value_widths.insert(text, width);
             }
-            let Some(value) = module.value.clone() else {
-                continue;
-            };
-            let Some(renderer) = self
-                .bars
-                .bars_mut()
-                .iter_mut()
-                .find_map(|bar| bar.surface.renderer.as_mut())
-            else {
-                return;
-            };
-            let Ok(width) = renderer.text_width(&value, style) else {
-                continue;
-            };
-            // Whole pixels with a hair of slack: each output draws at its own scale, and the
-            // rounding there must never reintroduce the ellipsis this measurement exists to
-            // prevent. The slack vanishes into the gap after the module.
-            let width = width.ceil() + VALUE_MEASURE_SLACK;
-            module.value_width = Some(width);
-            self.bar_value_widths.insert(value, width);
         }
     }
 
