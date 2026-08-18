@@ -20,15 +20,6 @@ use crate::platform::tray::{ItemStatus, TrayItem};
 const GLYPH_NOTIFICATIONS: &str = "\u{f0f3}";
 /// A calendar page.
 const GLYPH_DATE: &str = "\u{f073}";
-/// A window frame.
-const GLYPH_WINDOW: &str = "\u{f2d0}";
-/// How much of a title the bar shows before cutting it.
-///
-/// A window titles itself with whatever it likes — a full file path, a whole search query — and
-/// one that ran the width of the screen would push every reading off the bar. Cut here rather than
-/// by measuring: the bar's own budget already ellipsizes, and a title cut mid-word at a fixed
-/// character count reads the same on every display.
-const MAX_TITLE: usize = 48;
 /// A processor die.
 const GLYPH_PROCESSOR: &str = "\u{f2db}";
 /// A memory module.
@@ -328,29 +319,6 @@ pub(crate) fn ram(percentage: u8) -> ModuleContent {
     )
 }
 
-/// The focused window's own title.
-///
-/// Absent when nothing is focused. An empty workspace has no window to name, and a module reading
-/// "Desktop" or an empty box would be inventing a window that is not there.
-pub(crate) fn window_title(title: &str) -> Option<ModuleContent> {
-    let title = title.trim();
-    if title.is_empty() {
-        return None;
-    }
-    let shortened: String = title.chars().take(MAX_TITLE).collect();
-    let shown = if shortened.chars().count() < title.chars().count() {
-        format!("{shortened}\u{2026}")
-    } else {
-        shortened
-    };
-    Some(ModuleContent::valued(
-        ModuleId::WindowTitle,
-        GLYPH_WINDOW,
-        &shown,
-        ModuleTint::Muted,
-    ))
-}
-
 /// The calendar date, already formatted by the caller's clock.
 ///
 /// Takes the rendered string rather than a timestamp: this module owns how a date *looks* in the
@@ -612,74 +580,6 @@ mod tests {
         assert_eq!(
             notifications(IndicatorState::DoNotDisturb).tint,
             ModuleTint::Danger
-        );
-    }
-
-    #[test]
-    fn nothing_focused_names_no_window() {
-        // An empty workspace has no window to name, and a module reading "Desktop" or an empty
-        // box would be inventing one.
-        assert!(window_title("").is_none());
-        assert!(window_title("   ").is_none());
-    }
-
-    #[test]
-    fn a_window_is_named_by_what_it_calls_itself() {
-        let module = window_title("TextFX").expect("a focused window is named");
-
-        assert_eq!(module.id, ModuleId::WindowTitle);
-        assert_eq!(module.value.as_deref(), Some("TextFX"));
-    }
-
-    #[test]
-    fn a_title_long_enough_to_take_the_bar_is_cut_and_says_so() {
-        // A window titles itself with whatever it likes — a full path, a whole search query —
-        // and one that ran the width of the screen would push every reading off the bar.
-        let long = "x".repeat(MAX_TITLE + 20);
-
-        let module = window_title(&long).expect("a focused window is named");
-
-        let shown = module.value.expect("a title is a value");
-        assert_eq!(shown.chars().count(), MAX_TITLE + 1);
-        assert!(shown.ends_with('\u{2026}'));
-    }
-
-    #[test]
-    fn a_title_that_already_fits_is_left_alone() {
-        // An ellipsis on a title that was never cut would say it continues when it does not.
-        let exact = "y".repeat(MAX_TITLE);
-
-        let shown = window_title(&exact)
-            .expect("a focused window is named")
-            .value
-            .expect("a title is a value");
-
-        assert_eq!(shown, exact);
-    }
-
-    #[test]
-    fn a_title_is_cut_by_characters_and_never_mid_character() {
-        // Counted in characters rather than bytes: a title in Japanese would otherwise be cut
-        // inside one, and the slice would panic rather than shorten.
-        let wide = "日".repeat(MAX_TITLE + 5);
-
-        let shown = window_title(&wide)
-            .expect("a focused window is named")
-            .value
-            .expect("a title is a value");
-
-        assert_eq!(shown.chars().count(), MAX_TITLE + 1);
-    }
-
-    #[test]
-    fn a_window_title_is_drawn_quietly() {
-        // It is the longest thing on the bar and the least urgent. Drawn in full ink it would
-        // read as the most important.
-        assert_eq!(
-            window_title("TextFX")
-                .expect("a focused window is named")
-                .tint,
-            ModuleTint::Muted
         );
     }
 }

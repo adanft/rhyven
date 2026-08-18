@@ -55,11 +55,6 @@ pub(crate) enum HyprEvent {
     Urgent {
         address: String,
     },
-    /// The focused window changed. `title` is what that window calls itself, empty when the
-    /// focus landed on nothing — an empty workspace, or the last window closing.
-    ActiveWindow {
-        title: String,
-    },
 }
 
 /// Resolves the socket directory, preferring the runtime directory and falling back to `/tmp`
@@ -113,16 +108,6 @@ pub(crate) fn classify(line: &str) -> Option<HyprEvent> {
         let address = payload.split(',').next().unwrap_or_default();
         return (!address.is_empty()).then(|| HyprEvent::Urgent {
             address: address.to_owned(),
-        });
-    }
-    if name == "activewindow" {
-        // `class,title`, and only the first comma separates them: a window called
-        // "file.txt, modified" is one a text editor really publishes, and splitting on every
-        // comma would show the user half of its own title.
-        return Some(HyprEvent::ActiveWindow {
-            title: payload
-                .split_once(',')
-                .map_or(String::new(), |(_, title)| title.to_owned()),
         });
     }
     // Focus landing on nothing is reported by its own event with no payload to read.
@@ -243,14 +228,6 @@ pub(crate) fn parse_workspaces(reply: &str) -> Vec<(i32, String, String, u32)> {
             (id > 0 && !monitor.is_empty()).then_some((id, name, monitor, windows))
         })
         .collect()
-}
-
-/// Extracts the focused window's title from a `j/activewindow` reply.
-///
-/// Empty when nothing is focused, which Hyprland reports as an object with no title rather than
-/// as an error. Parsed by splitting for the same reason the rest of this module does.
-pub(crate) fn parse_active_title(reply: &str) -> String {
-    quoted(reply, "\"title\":").unwrap_or_default()
 }
 
 /// Extracts each monitor's active workspace id from a `j/monitors` reply.
@@ -388,63 +365,13 @@ mod tests {
     }
 
     #[test]
-    fn the_focused_window_is_named_by_its_title_and_not_its_class() {
-        // A user recognises the document, not the binary that opened it.
-        assert_eq!(
-            classify("activewindow>>kitty,shell"),
-            Some(HyprEvent::ActiveWindow {
-                title: "shell".into()
-            })
-        );
-    }
-
-    #[test]
-    fn a_title_with_a_comma_in_it_survives_whole() {
-        // Only the first comma separates the class from the title. A text editor really does
-        // publish "file.txt, modified", and splitting on every comma would show half of it.
-        assert_eq!(
-            classify("activewindow>>zed,file.txt, modified"),
-            Some(HyprEvent::ActiveWindow {
-                title: "file.txt, modified".into()
-            })
-        );
-    }
-
-    #[test]
-    fn focus_landing_on_nothing_names_nothing() {
-        // An empty workspace, or the last window closing. Hyprland reports both with an empty
-        // payload rather than by staying silent.
-        assert_eq!(
-            classify("activewindow>>,"),
-            Some(HyprEvent::ActiveWindow {
-                title: String::new()
-            })
-        );
-    }
-
-    #[test]
     fn a_window_closing_is_a_reason_to_look_again() {
-        // The event carries no title, so it cannot name the new focus — but the bar has to stop
-        // naming the window that just went away.
+        // The event carries no payload this shell reads; it only marks state as stale.
         assert_eq!(classify("closewindow>>abc"), Some(HyprEvent::StateChanged));
         assert_eq!(
             classify("activewindowv2>>abc"),
             Some(HyprEvent::StateChanged)
         );
-    }
-
-    #[test]
-    fn a_title_is_read_out_of_a_real_reply() {
-        const REPLY: &str = r#"{"address":"0x1","class":"textfx","title":"TextFX","pid":1}"#;
-
-        assert_eq!(parse_active_title(REPLY), "TextFX");
-    }
-
-    #[test]
-    fn a_reply_naming_no_window_yields_no_title() {
-        // Hyprland answers with an object that has no title rather than with an error.
-        assert_eq!(parse_active_title("{}"), "");
-        assert_eq!(parse_active_title(""), "");
     }
 
     #[test]
@@ -605,26 +532,5 @@ mod tests {
             resolve_paths("abc", Some(std::path::Path::new("/run")), |_| false),
             None
         );
-    }
-}
-
-#[cfg(test)]
-mod live_probe {
-    use super::*;
-
-    /// Asks the running compositor what is focused.
-    ///
-    /// Asserts nothing: this may not be running under Hyprland at all. What it proves is that the
-    /// request name and the field this splits on match what the compositor actually answers —
-    /// a typo in either reads as "nothing focused" rather than as an error.
-    #[test]
-    fn reading_the_live_focused_window_does_not_crash() {
-        let Some(paths) = socket_paths() else {
-            return;
-        };
-        let Some(reply) = request(&paths, "j/activewindow") else {
-            return;
-        };
-        println!("focused: {:?}", parse_active_title(&reply));
     }
 }

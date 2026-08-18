@@ -417,8 +417,6 @@ struct NotificationRuntime {
     /// Which record the keyboard is on, by identity for the same reason `expanded` is: history
     /// shifts as notifications arrive, and an index would silently move to somebody else's.
     center_focus: Option<NotificationId>,
-    /// What the focused window calls itself, empty when nothing is focused.
-    active_title: String,
     toast_hover: Option<(usize, CardZone)>,
     /// The toast card currently paused by hover, independent of `toast_hover`'s zone: a
     /// countdown pauses on any part of the card, actionable or not, while the cursor and visual
@@ -535,7 +533,6 @@ impl NotificationRuntime {
             center_body_lines: Vec::new(),
             expanded: HashSet::new(),
             center_focus: None,
-            active_title: String::new(),
             toast_hover: None,
             toast_hover_pause: None,
             center_hover: None,
@@ -807,7 +804,6 @@ impl NotificationRuntime {
             self.log
                 .state("bar.compositor", "connected to the compositor event stream");
             self.refresh_workspaces();
-            self.refresh_active_title();
         }
     }
 
@@ -895,42 +891,13 @@ impl NotificationRuntime {
             .any(|event| matches!(event, HyprEvent::StateChanged))
         {
             self.refresh_workspaces();
-            // A window closing carries no title to read, so the bar has to ask — otherwise it
-            // keeps naming a window that is gone until the focus lands somewhere else.
-            self.refresh_active_title();
         }
         for event in events {
             match event {
                 HyprEvent::Urgent { address } => self.handle_urgent(address),
-                // The last one in the batch wins: focus moving through three windows in one
-                // drain leaves the bar naming the one it ended on, not the one it passed.
-                HyprEvent::ActiveWindow { title } => self.set_active_title(title.clone()),
                 HyprEvent::StateChanged => {}
             }
         }
-    }
-
-    /// Names the focused window on every bar, when it changed.
-    fn set_active_title(&mut self, title: String) {
-        if self.active_title == title {
-            return;
-        }
-        self.active_title = title;
-        self.bars.mark_all_dirty();
-    }
-
-    /// Reads whichever window is focused right now.
-    ///
-    /// Asked once at startup, because the event socket only reports changes: a shell that started
-    /// with a window already focused would otherwise name nothing until the user moved.
-    fn refresh_active_title(&mut self) {
-        let Some(paths) = self.hypr_sockets.as_ref() else {
-            return;
-        };
-        let title = hyprland_ipc::request(paths, "j/activewindow")
-            .map(|reply| hyprland_ipc::parse_active_title(&reply))
-            .unwrap_or_default();
-        self.set_active_title(title);
     }
 
     /// Resolves one urgent client to its workspace via `j/clients`. A missing socket, a failed
@@ -1821,9 +1788,6 @@ impl NotificationRuntime {
     fn press_bar_module(&mut self, id: ModuleId) {
         match id {
             ModuleId::Notifications => self.toggle_center(),
-            // Readings that report rather than act. Pressing one is deliberately inert: a module
-            // gains a press only alongside the surface that press is meant to open.
-            ModuleId::WindowTitle => {}
             // A tray press is sent back to the application that published the item. The
             // position is resolved against the list the frame was drawn from, so an item that
             // vanished between the draw and the press activates nothing rather than its
@@ -2438,9 +2402,6 @@ impl NotificationRuntime {
         // The power profile is a fact about how hard this machine is allowed to work, which puts
         // it with the load readings rather than with the devices on the right.
         left.extend(self.services.power_profile.map(bar_modules::power_profile));
-        // Last on the left, so it grows into the gap before the clock rather than pushing the
-        // readings beside it around every time the focus moves.
-        left.extend(bar_modules::window_title(&self.active_title));
         // Hardware that does not exist contributes no module at all. A desktop has no backlight
         // and no battery, and drawing an empty one for a machine on mains would be misleading
         // rather than merely uninformative.

@@ -79,8 +79,6 @@ pub(crate) enum ModuleId {
     Backlight,
     Battery,
     Date,
-    /// The focused window's own title.
-    WindowTitle,
     Notifications,
 }
 
