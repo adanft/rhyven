@@ -89,9 +89,9 @@ pub(crate) fn sound(endpoint: Endpoint) -> ModuleContent {
 
 /// Input volume.
 ///
-/// The microphone shows no level when it is live: what matters about an input is whether it is
-/// listening, and a percentage beside it invites reading a sensitivity nobody set deliberately.
-/// Muted is the state worth seeing, and it gets its own glyph.
+/// A live microphone states its level exactly as the output does: the two are one pair of
+/// endpoints, and a user adjusting either wants the same reading in the same place. Muted still
+/// collapses the level away — a percentage nobody can hear is noise.
 pub(crate) fn microphone(endpoint: Endpoint) -> ModuleContent {
     if !endpoint.available || endpoint.muted {
         return ModuleContent::glyph(
@@ -100,7 +100,12 @@ pub(crate) fn microphone(endpoint: Endpoint) -> ModuleContent {
             ModuleTint::Muted,
         );
     }
-    ModuleContent::glyph(ModuleId::Microphone, GLYPH_MICROPHONE, ModuleTint::Normal)
+    ModuleContent::valued(
+        ModuleId::Microphone,
+        GLYPH_MICROPHONE,
+        format!("{}%", endpoint.volume),
+        ModuleTint::Normal,
+    )
 }
 
 /// Two arrows, up and down: bytes moving in both directions at once.
@@ -409,9 +414,8 @@ mod tests {
     }
 
     #[test]
-    fn the_microphone_reports_whether_it_listens_never_how_loudly() {
-        // An input's level is a sensitivity nobody set deliberately; what matters is live or not.
-        assert!(microphone(live(90)).value().is_none());
+    fn the_microphone_states_its_level_like_the_output_does() {
+        assert_eq!(microphone(live(90)).value(), Some("90%"));
         assert_eq!(microphone(live(90)).glyph, GLYPH_MICROPHONE);
         assert_eq!(microphone(live(10)).glyph, GLYPH_MICROPHONE);
 
