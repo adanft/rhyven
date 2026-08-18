@@ -15,7 +15,15 @@ const MAX_TARGET_PIXELS: u32 = 512 * 512;
 const MAX_SOURCE_ICON_DIMENSION: u32 = 4096;
 const MAX_SOURCE_ICON_PIXELS: u32 = MAX_SOURCE_ICON_DIMENSION * MAX_SOURCE_ICON_DIMENSION;
 const MAX_PNG_THUMBNAIL_ROW_BYTES: usize = 16 * 1024 * 1024;
-const MAX_WALLPAPER_THUMBNAIL_SOURCE_PIXELS: u64 = MAX_SOURCE_ICON_PIXELS as u64;
+/// Wallpapers are camera-sized: an 8K frame or a plain photograph runs well past the icon
+/// decoder's own ceiling, and rejecting one leaves a silent empty card in the gallery. The
+/// budget can afford this because none of these decoders materialize the source at full size —
+/// JPEG and WebP scale while decoding, and PNG streams row by row into target-sized
+/// accumulators.
+const MAX_WALLPAPER_THUMBNAIL_SOURCE_PIXELS: u64 = 8192 * 8192;
+/// The GIF decoder is the exception: it materializes the whole first frame before anything
+/// scales, so its budget stays at the icon ceiling rather than the wallpaper one.
+const MAX_GIF_THUMBNAIL_SOURCE_PIXELS: u64 = MAX_SOURCE_ICON_PIXELS as u64;
 const PNG_SIGNATURE: [u8; 8] = [137, 80, 78, 71, 13, 10, 26, 10];
 const JPEG_SIGNATURE: [u8; 3] = [255, 216, 255];
 const GIF87A_SIGNATURE: [u8; 6] = *b"GIF87a";
@@ -1379,7 +1387,7 @@ fn validate_gif_thumbnail_source_size(width: u32, height: u32) -> Result<(), Str
     let pixels = u64::from(width)
         .checked_mul(u64::from(height))
         .ok_or("GIF thumbnail dimensions overflow")?;
-    if pixels > MAX_WALLPAPER_THUMBNAIL_SOURCE_PIXELS {
+    if pixels > MAX_GIF_THUMBNAIL_SOURCE_PIXELS {
         return Err("GIF thumbnail exceeds the decoding work limit".into());
     }
     Ok(())
@@ -1828,13 +1836,24 @@ mod tests {
     #[test]
     fn wallpaper_jpeg_and_webp_source_work_limit_allows_large_valid_sources() {
         assert!(validate_wallpaper_thumbnail_source_size(4800, 2450).is_ok());
-        assert!(validate_wallpaper_thumbnail_source_size(4096, 4096).is_ok());
+        // A plain camera photograph — this exact rejection once left one wallpaper's card
+        // silently empty in a directory where every neighbour drew fine.
+        assert!(validate_wallpaper_thumbnail_source_size(5746, 3820).is_ok());
+        // An 8K frame is an ordinary wallpaper, not an attack.
+        assert!(validate_wallpaper_thumbnail_source_size(7680, 4320).is_ok());
         assert_eq!(raster_target_size(4800, 2450, 512, 512), Ok((512, 261)));
     }
 
     #[test]
     fn wallpaper_jpeg_and_webp_source_work_limit_rejects_before_decoding() {
-        assert!(validate_wallpaper_thumbnail_source_size(4097, 4096).is_err());
+        assert!(validate_wallpaper_thumbnail_source_size(8193, 8192).is_err());
+    }
+
+    #[test]
+    fn a_gif_keeps_the_tighter_budget_its_whole_frame_decode_requires() {
+        assert!(validate_gif_thumbnail_source_size(4096, 4096).is_ok());
+        // Fine for a JPEG, too much for a decoder that materializes the frame whole.
+        assert!(validate_gif_thumbnail_source_size(5746, 3820).is_err());
     }
 
     #[test]
