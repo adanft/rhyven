@@ -86,7 +86,6 @@ impl ThemeId {
     /// Every selectable theme, in the order a chooser lists them.
     pub(crate) const ALL: [Self; 13] = [
         Self::CatppuccinMocha,
-        Self::CatppuccinLatte,
         Self::RosePine,
         Self::AyuDark,
         Self::Aura,
@@ -96,6 +95,10 @@ impl ThemeId {
         Self::OneDark,
         Self::KanagawaWave,
         Self::KanagawaDragon,
+        // The light themes sit together at the end, where the reference catalogue puts them.
+        // Latte used to sit second because it was the first palette written after the default,
+        // which is a fact about how this shell was built rather than about how anyone browses it.
+        Self::CatppuccinLatte,
         Self::AtomOneLight,
         Self::KanagawaLotus,
     ];
@@ -263,6 +266,30 @@ mod tests {
                 theme.key()
             );
         }
+    }
+
+    #[test]
+    fn the_light_themes_are_offered_together_at_the_end() {
+        // The order is the chooser's order, and browsing a gallery means comparing things that
+        // look alike. A light theme second, between two dark ones, is one the eye reads as a
+        // mistake in the list rather than as a choice.
+        let catalogue = Catalogue::built_in();
+        let first_light = catalogue
+            .themes()
+            .iter()
+            .position(|theme| !theme.is_dark())
+            .expect("the set has a light theme");
+
+        assert!(
+            catalogue.themes()[first_light..]
+                .iter()
+                .all(|theme| !theme.is_dark())
+        );
+        assert!(
+            catalogue.themes()[..first_light]
+                .iter()
+                .all(CatalogueTheme::is_dark)
+        );
     }
 
     #[test]
