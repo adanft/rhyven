@@ -138,10 +138,14 @@ impl Adapter {
         }
     }
 
-    pub(crate) const fn glyph(self) -> &'static str {
-        match self {
-            Self::Wired => "\u{f0e8}",
-            Self::Wireless => "\u{f1eb}",
+    /// The mark this adapter wears, following whether its link is up: a plugged port and an
+    /// unplugged one are different pictures, exactly as the reference draws them.
+    pub(crate) const fn glyph(self, connected: bool) -> &'static str {
+        match (self, connected) {
+            (Self::Wired, true) => "\u{f0201}",
+            (Self::Wired, false) => "\u{f0202}",
+            (Self::Wireless, true) => "\u{f0928}",
+            (Self::Wireless, false) => "\u{f092f}",
         }
     }
 }
@@ -418,7 +422,8 @@ mod tests {
 
     #[test]
     fn each_adapter_has_its_own_glyph() {
-        assert_ne!(Adapter::Wired.glyph(), Adapter::Wireless.glyph());
+        assert_ne!(Adapter::Wired.glyph(true), Adapter::Wireless.glyph(true));
+        assert_ne!(Adapter::Wired.glyph(true), Adapter::Wired.glyph(false));
     }
 
     #[test]

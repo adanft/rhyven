@@ -304,13 +304,57 @@ pub(crate) enum ControlIntent {
     },
 }
 
-const GLYPH_OUTPUT: &str = "\u{f028}";
-const GLYPH_INPUT: &str = "\u{f130}";
-const GLYPH_BRIGHTNESS: &str = "\u{f185}";
-const GLYPH_WIRELESS: &str = "\u{f1eb}";
-const GLYPH_BLUETOOTH: &str = "\u{f293}";
-const GLYPH_PROFILE: &str = "\u{f0e4}";
-const GLYPH_SEARCH: &str = "\u{f002}";
+/// The speaker at each level, the crossed-out speaker, and the marks for a device and a
+/// per-application stream — the same vocabulary the bar and the reference speak.
+const GLYPH_VOLUME_LOW: &str = "\u{f026}";
+const GLYPH_VOLUME_MEDIUM: &str = "\u{f027}";
+const GLYPH_VOLUME_HIGH: &str = "\u{f028}";
+const GLYPH_VOLUME_MUTED: &str = "\u{eee8}";
+const GLYPH_OUTPUT_DEVICE: &str = "\u{f04c3}";
+const GLYPH_STREAM: &str = "\u{f0386}";
+const GLYPH_INPUT: &str = "\u{ed03}";
+const GLYPH_INPUT_MUTED: &str = "\u{f131}";
+const GLYPH_BRIGHTNESS: &str = "\u{f0335}";
+/// The wireless radio carrying traffic, idle but on, and switched off.
+const GLYPH_WIFI_CONNECTED: &str = "\u{f0928}";
+const GLYPH_WIFI_ENABLED: &str = "\u{f092f}";
+const GLYPH_WIFI_OFF: &str = "\u{f092d}";
+/// Bluetooth on, off, and carrying a connection — plus the adapter's own mark.
+const GLYPH_BLUETOOTH: &str = "\u{f00af}";
+const GLYPH_BLUETOOTH_OFF: &str = "\u{f00b2}";
+const GLYPH_BLUETOOTH_CONNECTED: &str = "\u{f00b1}";
+const GLYPH_BLUETOOTH_ADAPTER: &str = "\u{f00b3}";
+/// A leaf, a scale, a speedometer: one mark per power profile.
+const GLYPH_PROFILE_SAVER: &str = "\u{f1906}";
+const GLYPH_PROFILE_BALANCED: &str = "\u{f0680}";
+const GLYPH_PROFILE_PERFORMANCE: &str = "\u{f1807}";
+/// The rescan arrow, and the spinner it becomes while a scan runs.
+const GLYPH_SCAN_IDLE: &str = "\u{f0453}";
+const GLYPH_SCAN_BUSY: &str = "\u{f110}";
+
+/// Which speaker mark a level wears, muted collapsing them all.
+const fn volume_glyph(volume: u8, muted: bool) -> &'static str {
+    if muted {
+        GLYPH_VOLUME_MUTED
+    } else if volume < 34 {
+        GLYPH_VOLUME_LOW
+    } else if volume < 67 {
+        GLYPH_VOLUME_MEDIUM
+    } else {
+        GLYPH_VOLUME_HIGH
+    }
+}
+
+/// Which wireless mark the radio wears: carrying traffic, merely on, or off.
+fn wifi_glyph(enabled: bool, link: Option<&Link>) -> &'static str {
+    if !enabled {
+        GLYPH_WIFI_OFF
+    } else if matches!(link, Some(Link::Wireless { .. })) {
+        GLYPH_WIFI_CONNECTED
+    } else {
+        GLYPH_WIFI_ENABLED
+    }
+}
 
 /// One collapsible group: a row that heads it, and the list it hides.
 ///
@@ -388,7 +432,7 @@ pub(crate) fn wired_profiles_control(profiles: &[Profile]) -> Option<Control> {
     Some(Control {
         id: ControlId::WiredProfiles,
         section: None,
-        glyph: Adapter::Wired.glyph(),
+        glyph: Adapter::Wired.glyph(true),
         label: "Wired profile".to_owned(),
         kind: ControlKind::Devices {
             options: profiles
@@ -418,7 +462,7 @@ pub(crate) fn ethernet_control(device: &NetworkDevice) -> Control {
     Control {
         id: ControlId::Ethernet,
         section: None,
-        glyph: Adapter::Wired.glyph(),
+        glyph: Adapter::Wired.glyph(device.state.is_connected()),
         label: "Ethernet".to_owned(),
         kind: ControlKind::Info {
             detail: None,
@@ -452,7 +496,7 @@ pub(crate) fn adapter_control(device: &NetworkDevice) -> Control {
     Control {
         id: ControlId::Adapter,
         section: None,
-        glyph: device.adapter.glyph(),
+        glyph: device.adapter.glyph(device.state.is_connected()),
         label: device.interface.clone(),
         kind: ControlKind::Info {
             detail: device.address.clone(),
@@ -472,7 +516,7 @@ pub(crate) fn bluetooth_adapter_control(adapter: &AdapterInfo, connected: usize)
     Control {
         id: ControlId::BluetoothAdapter,
         section: None,
-        glyph: GLYPH_BLUETOOTH,
+        glyph: GLYPH_BLUETOOTH_ADAPTER,
         label: adapter.name.clone(),
         kind: ControlKind::Info {
             detail,
@@ -498,7 +542,7 @@ pub(crate) fn enterprise_control(ssid: &str, identity: &str, password: &str) -> 
     Control {
         id: ControlId::Enterprise,
         section: None,
-        glyph: GLYPH_WIRELESS,
+        glyph: GLYPH_WIFI_CONNECTED,
         label: format!("Account for {ssid}"),
         kind: ControlKind::Prompt {
             detail: Some(identity.to_owned()),
@@ -517,7 +561,7 @@ pub(crate) fn secret_control(name: &str, typed: &str) -> Control {
     Control {
         id: ControlId::Secret,
         section: None,
-        glyph: GLYPH_WIRELESS,
+        glyph: GLYPH_WIFI_CONNECTED,
         label: format!("Password for {name}"),
         kind: ControlKind::Prompt {
             detail: Some(typed.to_owned()),
@@ -651,7 +695,7 @@ pub(crate) fn controls(
         controls.push(Control {
             id: ControlId::OutputVolume,
             section: None,
-            glyph: GLYPH_OUTPUT,
+            glyph: volume_glyph(audio.sink.volume, audio.sink.muted),
             label: "Volume".to_owned(),
             kind: ControlKind::Slider {
                 value: audio.sink.volume,
@@ -666,7 +710,7 @@ pub(crate) fn controls(
         controls.push(Control {
             id: ControlId::OutputDevice,
             section: None,
-            glyph: GLYPH_OUTPUT,
+            glyph: GLYPH_OUTPUT_DEVICE,
             label: "Output".to_owned(),
             kind: ControlKind::Devices {
                 options: outputs.into_iter().map(DeviceOption::from).collect(),
@@ -680,7 +724,7 @@ pub(crate) fn controls(
         controls.push(Control {
             id: ControlId::Stream(stream.id),
             section: None,
-            glyph: GLYPH_OUTPUT,
+            glyph: GLYPH_STREAM,
             label: stream.name,
             kind: ControlKind::Slider {
                 value: stream.volume,
@@ -692,7 +736,11 @@ pub(crate) fn controls(
         controls.push(Control {
             id: ControlId::InputVolume,
             section: None,
-            glyph: GLYPH_INPUT,
+            glyph: if audio.source.muted {
+                GLYPH_INPUT_MUTED
+            } else {
+                GLYPH_INPUT
+            },
             label: "Microphone".to_owned(),
             kind: ControlKind::Slider {
                 value: audio.source.volume,
@@ -728,7 +776,7 @@ pub(crate) fn controls(
         controls.push(Control {
             id: ControlId::Wireless,
             section: None,
-            glyph: GLYPH_WIRELESS,
+            glyph: wifi_glyph(enabled, services.link.as_ref()),
             label: "Wi-Fi".to_owned(),
             kind: ControlKind::Switch {
                 on: enabled,
@@ -742,7 +790,7 @@ pub(crate) fn controls(
         controls.push(Control {
             id: ControlId::WifiNetworks,
             section: None,
-            glyph: GLYPH_WIRELESS,
+            glyph: GLYPH_WIFI_ENABLED,
             label: "Networks".to_owned(),
             kind: ControlKind::Devices {
                 options: networks.into_iter().map(DeviceOption::from).collect(),
@@ -753,7 +801,11 @@ pub(crate) fn controls(
         controls.push(Control {
             id: ControlId::Bluetooth,
             section: None,
-            glyph: GLYPH_BLUETOOTH,
+            glyph: if bluetooth == BluetoothState::Powered {
+                GLYPH_BLUETOOTH
+            } else {
+                GLYPH_BLUETOOTH_OFF
+            },
             label: "Bluetooth".to_owned(),
             kind: ControlKind::Switch {
                 on: bluetooth == BluetoothState::Powered,
@@ -772,7 +824,11 @@ pub(crate) fn controls(
         controls.push(Control {
             id: ControlId::BluetoothScan,
             section: None,
-            glyph: GLYPH_SEARCH,
+            glyph: if discovering {
+                GLYPH_SCAN_BUSY
+            } else {
+                GLYPH_SCAN_IDLE
+            },
             label: "Scan for devices".to_owned(),
             kind: ControlKind::Switch {
                 on: discovering,
@@ -789,7 +845,7 @@ pub(crate) fn controls(
         controls.push(Control {
             id: ControlId::BluetoothDevices,
             section: None,
-            glyph: GLYPH_BLUETOOTH,
+            glyph: GLYPH_BLUETOOTH_CONNECTED,
             label: "Devices".to_owned(),
             kind: ControlKind::Devices {
                 options: bluetooth_devices
@@ -803,7 +859,11 @@ pub(crate) fn controls(
         controls.push(Control {
             id: ControlId::PowerProfile,
             section: None,
-            glyph: GLYPH_PROFILE,
+            glyph: match profile {
+                PowerProfile::PowerSaver => GLYPH_PROFILE_SAVER,
+                PowerProfile::Balanced => GLYPH_PROFILE_BALANCED,
+                PowerProfile::Performance => GLYPH_PROFILE_PERFORMANCE,
+            },
             label: "Power".to_owned(),
             kind: ControlKind::Choice {
                 options: PowerProfile::ALL.iter().map(|p| p.label()).collect(),

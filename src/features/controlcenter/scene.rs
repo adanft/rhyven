@@ -837,9 +837,9 @@ fn draw_row(
         ));
         scene.text.push(text(
             if open == control.section {
-                "\u{f077}"
+                "\u{f0143}"
             } else {
-                "\u{f078}"
+                "\u{f0140}"
             },
             chevron,
             chevron.y + CHEVRON_BASELINE,
