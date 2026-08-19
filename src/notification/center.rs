@@ -41,7 +41,8 @@ impl CenterPalette {
     pub(crate) const fn resolve(palette: &Palette) -> Self {
         Self {
             chrome: CenterColors::resolve(palette),
-            cards: CardColors::resolve(palette),
+            // History entries sit on the centre's own surface, a rung above the popups' floor.
+            cards: CardColors::resolve_for(palette, true),
         }
     }
 }

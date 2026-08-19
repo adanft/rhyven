@@ -61,7 +61,9 @@ use std::ffi::{CStr, c_char, c_void};
 use std::ptr;
 use std::time::{Duration, Instant};
 
-const TOP_MARGIN: i32 = 24;
+/// How far the toast column sits below the screen's top edge — under the bar, with the
+/// reference's own clearance.
+const TOP_MARGIN: i32 = 52;
 /// The bar's own layer. `bottom`, matching the reference: a fullscreen window is asking to be
 /// the whole screen, and a bar that stayed painted over it would be refusing.
 const LAYER_BOTTOM: u32 = 1;

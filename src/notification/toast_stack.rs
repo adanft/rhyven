@@ -10,7 +10,7 @@ use super::card::{
 };
 use crate::shared::ui::{Rect, RoundedRect, Text};
 
-const OUTER_PADDING: f32 = 16.0;
+const OUTER_PADDING: f32 = 12.0;
 const TOP_PADDING: f32 = 12.0;
 /// The same five cards the admission policy keeps visible.
 pub(crate) const VISIBLE_CARDS: usize = 5;
@@ -192,7 +192,7 @@ mod tests {
         let cards = ToastStack::new().cards(&records);
         let last = cards[VISIBLE_CARDS - 1].layout.bounds;
 
-        assert_eq!(SURFACE_WIDTH, 420);
+        assert_eq!(SURFACE_WIDTH, 404);
         assert_eq!(cards.len(), VISIBLE_CARDS);
         assert_eq!(cards[0].layout.bounds.y, TOP_PADDING);
         assert_eq!(cards[0].layout.bounds.x, OUTER_PADDING);

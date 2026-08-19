@@ -6,7 +6,7 @@
 
 use super::markup::BodyLink;
 use super::model::{NotificationAction, NotificationId, Urgency};
-use crate::theme::{Palette, Theme};
+use crate::theme::Palette;
 
 /// Every color below names a role; the shades themselves live in [`crate::theme`].
 use crate::platform::icon::IconPixels;
@@ -15,7 +15,7 @@ use crate::shared::ui::{
     TextConstraint, TextOverflow, TextStyle,
 };
 
-pub(crate) const CARD_WIDTH: f32 = 388.0;
+pub(crate) const CARD_WIDTH: f32 = 380.0;
 /// The tallest a card can be: a body at its line cap with a row of buttons under it.
 ///
 /// No card is drawn at this height unless its message earns it. It exists so a surface can be
@@ -31,7 +31,7 @@ const BORDER_WIDTH: f32 = 1.0;
 /// It is a plain square-edged bar spanning the whole height, clipped to the card. The clip is
 /// what makes its ends follow the corner curve, so the strip itself needs no rounding and no
 /// arithmetic about where the curve begins.
-const ACCENT_WIDTH: f32 = 4.0;
+const ACCENT_WIDTH: f32 = 3.0;
 /// The right margin. It matches the top one so the close control sits as far from the card's
 /// right edge as it does from its top edge.
 const RIGHT_INSET: f32 = TOP_INSET;
@@ -53,9 +53,9 @@ const BOTTOM_INSET: f32 = 12.0;
 const TEXT_BOTTOM_INSET: f32 = BOTTOM_INSET + (HEADER_HEIGHT - HEADER_SIZE) * 0.5;
 /// The icon slot is reserved whether or not an icon resolves, and the icon is centred inside it.
 /// A card that shifted its text depending on icon availability would jitter as bitmaps arrive.
-const ICON_SLOT: f32 = 32.0;
-const ICON_SIZE: f32 = Theme::DEFAULT.metrics.typography.glyph.md;
-const ROW_GAP: f32 = 8.0;
+const ICON_SLOT: f32 = 36.0;
+const ICON_SIZE: f32 = 36.0;
+const ROW_GAP: f32 = 12.0;
 const TEXT_INSET: f32 = LEFT_INSET + ICON_SLOT + ROW_GAP;
 
 const DISMISS_SIZE: f32 = 24.0;
@@ -90,7 +90,7 @@ const SUMMARY_BASELINE: f32 = SUMMARY_TOP + 17.0;
 /// the application that sent it. Three lines is enough to recognise a message without letting
 /// one sender take over the screen — and a fixed cap means no card can be taller than the four
 /// above it put together.
-pub(crate) const BODY_LINES: u16 = 3;
+pub(crate) const BODY_LINES: u16 = 2;
 /// How many lines an expanded card shows.
 ///
 /// Bounded rather than unbounded: a body is untrusted text from any application on the machine,
@@ -115,7 +115,7 @@ const EXPAND_LABEL: &str = "\u{f0140}";
 const COLLAPSE_LABEL: &str = "\u{f0143}";
 /// Smaller than the close control beside it: closing a notification is the decision, and showing
 /// more of one is not. It sits in the same column so the two can only ever share an edge.
-const EXPAND_SIZE: f32 = 20.0;
+const EXPAND_SIZE: f32 = 24.0;
 const EXPAND_BASELINE: f32 = 14.0;
 /// How far below the close control it sits, so the two do not read as one stacked control.
 const EXPAND_GAP: f32 = 6.0;
@@ -148,9 +148,13 @@ pub(crate) struct CardColors {
     pub control_background: Color,
     pub action_background: Color,
     pub control_hover: Color,
+    /// What a control's mark reads in while hovered — the hover accent's own foreground.
+    pub control_hover_ink: Color,
     pub text_primary: Color,
     pub summary_text: Color,
     pub text_muted: Color,
+    /// The age beside the sender: a quiet constant accent.
+    pub age_text: Color,
     /// Urgency accents. Low is deliberately muted rather than coloured: a notification nobody
     /// needs to act on should not compete with one that matters.
     pub accent_low: Color,
@@ -163,17 +167,32 @@ pub(crate) struct CardColors {
 
 impl CardColors {
     pub(crate) const fn resolve(palette: &Palette) -> Self {
+        Self::resolve_for(palette, false)
+    }
+
+    /// Resolved for one host: a popup floats on the deepest tone, a history entry sits on the
+    /// centre's own surface — the reference draws exactly this split.
+    pub(crate) const fn resolve_for(palette: &Palette, history: bool) -> Self {
         Self {
-            card_background: palette.surface_raised,
-            card_border: palette.border_strong,
+            card_background: if history {
+                palette.surface
+            } else {
+                palette.background
+            },
+            card_border: palette.border,
             focus_ring: palette.primary,
             header_text: palette.text_subtle,
-            control_background: palette.surface,
-            action_background: palette.surface,
-            control_hover: palette.surface_hover,
+            control_background: palette.surface_hover,
+            action_background: palette.surface_hover,
+            // Hover wears the accent the reference's `hover` role carries, which lands in this
+            // theme's secondary slot.
+            control_hover: palette.secondary,
+            control_hover_ink: palette.on_accent,
             text_primary: palette.text,
             summary_text: palette.primary,
             text_muted: palette.text_muted,
+            // The age is a constant accent, never an alarm — the strip already carries urgency.
+            age_text: palette.info,
             accent_low: palette.text_muted,
             accent_normal: palette.info,
             accent_critical: palette.danger,
@@ -665,7 +684,7 @@ impl Card {
             record.age,
             (age_x, self.layout.bounds.y + HEADER_BASELINE),
             HEADER_SIZE,
-            accent_color(record.urgency, colors),
+            colors.age_text,
             (self.layout.bounds.x + TEXT_INSET + header_width - age_x).max(0.0),
             TextAlignment::Start,
             factor,
@@ -690,7 +709,7 @@ impl Card {
                 self.layout.bounds.y + BODY_TOP + BODY_FIRST_BASELINE,
             ),
             BODY_SIZE,
-            colors.text_muted,
+            colors.text_primary,
             body_width(),
             TextAlignment::Start,
             factor,
@@ -700,7 +719,11 @@ impl Card {
             DISMISS_LABEL,
             (self.dismiss.x, self.dismiss.y + DISMISS_BASELINE),
             LABEL_SIZE,
-            colors.text_muted,
+            if hover == Some(CardZone::Dismiss) {
+                colors.control_hover_ink
+            } else {
+                colors.text_muted
+            },
             self.dismiss.width,
             TextAlignment::Center,
             factor,
@@ -726,7 +749,11 @@ impl Card {
                 },
                 (expand.x, expand.y + EXPAND_BASELINE),
                 LABEL_SIZE,
-                colors.text_muted,
+                if hover == Some(CardZone::Expand) {
+                    colors.control_hover_ink
+                } else {
+                    colors.text_muted
+                },
                 expand.width,
                 TextAlignment::Center,
                 factor,
@@ -750,8 +777,12 @@ impl Card {
             text.push(label(
                 record.actions[action.index].label.as_str(),
                 (action.bounds.x, action.bounds.y + ACTION_LABEL_BASELINE),
-                LABEL_SIZE,
-                colors.text_primary,
+                HEADER_SIZE,
+                if hover == Some(CardZone::Action(action.index)) {
+                    colors.control_hover_ink
+                } else {
+                    colors.text_muted
+                },
                 action.bounds.width,
                 TextAlignment::Center,
                 factor,
