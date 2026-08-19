@@ -237,12 +237,6 @@ mod tests {
     use std::fs;
     use std::time::{SystemTime, UNIX_EPOCH};
 
-    unsafe extern "C" {
-        fn fcntl(fd: i32, command: i32, ...) -> i32;
-    }
-
-    const F_GETFD: i32 = 1;
-
     fn temporary_directory(name: &str) -> PathBuf {
         let path = std::env::temp_dir().join(format!(
             "wayface-wallpaper-watch-{name}-{}",
@@ -253,6 +247,27 @@ mod tests {
         ));
         fs::create_dir_all(&path).unwrap();
         path
+    }
+
+    fn drain_event_bytes(fd: RawFd) -> usize {
+        let mut total = 0;
+        let mut buffer = [0_u8; EVENT_BUFFER_BYTES];
+        loop {
+            // SAFETY: `buffer` is writable for its full length and `fd` is a live nonblocking
+            // duplicate owned by the test.
+            let count = unsafe { read(fd, buffer.as_mut_ptr(), buffer.len()) };
+            if count > 0 {
+                total += usize::try_from(count).unwrap_or_default();
+                continue;
+            }
+            assert_eq!(count, -1);
+            let error = std::io::Error::last_os_error();
+            if error.kind() == std::io::ErrorKind::Interrupted {
+                continue;
+            }
+            assert_eq!(error.kind(), std::io::ErrorKind::WouldBlock);
+            return total;
+        }
     }
 
     #[test]
@@ -332,17 +347,20 @@ mod tests {
     }
 
     #[test]
-    fn drop_removes_watches_and_closes_the_descriptor() {
+    fn drop_removes_watches_from_the_inotify_instance() {
         let root = temporary_directory("close");
         let watcher = DirectoryWatcher::open(&root).unwrap();
-        let fd = watcher.fd();
-        // SAFETY: `fd` is live until `watcher` is dropped.
-        assert!(unsafe { fcntl(fd, F_GETFD) } >= 0);
+        let duplicate = watcher.fd.try_clone().unwrap();
+
+        fs::write(root.join("before-drop"), b"before").unwrap();
+        assert!(drain_event_bytes(duplicate.as_raw_fd()) > 0);
 
         drop(watcher);
 
-        // SAFETY: probing a numeric descriptor with F_GETFD does not dereference memory.
-        assert_eq!(unsafe { fcntl(fd, F_GETFD) }, -1);
+        // Removing a watch emits IN_IGNORED; the duplicate keeps that same inotify instance alive.
+        assert!(drain_event_bytes(duplicate.as_raw_fd()) > 0);
+        fs::write(root.join("after-drop"), b"after").unwrap();
+        assert_eq!(drain_event_bytes(duplicate.as_raw_fd()), 0);
         fs::remove_dir_all(root).unwrap();
     }
 }
