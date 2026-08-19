@@ -6,9 +6,9 @@ use crate::platform::wallpaper::{
 };
 use crate::platform::xkb::{KeyAction, KeyInput};
 use crate::runtime::overlay::{
-    OverlayEffect, OverlayFeature, OverlayImage, OverlayScene, OverlaySession, OverlayText,
-    PointerCursor, SessionInputEvent, TextCursorMapFeedback, TextCursorMapRequest,
-    TextLineMetricsFeedback,
+    OverlayClipboardCompletion, OverlayClipboardIntent, OverlayEffect, OverlayFeature,
+    OverlayImage, OverlayScene, OverlaySession, OverlayText, PointerCursor, SessionInputEvent,
+    TextCursorMapFeedback, TextCursorMapRequest, TextLineMetricsFeedback,
 };
 use crate::shared::ui::input::{InputInsets, InputLayout};
 use crate::shared::ui::{
@@ -163,6 +163,7 @@ struct WallpaperFeature {
     /// Where the pointer last was, kept for the cursor shape: the search field is not a hover
     /// state anything else tracks, and the beam has to know whether the pointer sits in it.
     pointer: (f32, f32),
+    pending_clipboard: Option<OverlayClipboardIntent>,
 }
 
 impl WallpaperFeature {
@@ -189,6 +190,7 @@ impl WallpaperFeature {
             discovery_pending: true,
             selection_started: false,
             pointer: (-1.0, -1.0),
+            pending_clipboard: None,
         })
     }
 
@@ -314,6 +316,14 @@ impl WallpaperFeature {
         };
         let viewport = input.viewport(metrics);
         let empty = self.query.text().is_empty();
+        let cursor_map = self
+            .search_cursor_map
+            .as_ref()
+            .filter(|map| map.valid_for(self.query.text(), self.query.revision()));
+        let caret_x = cursor_map
+            .and_then(|map| map.caret_x(self.query.cursor()))
+            .unwrap_or(0.0);
+        let scroll = (caret_x + CARET_WIDTH - viewport.clip_bounds.width).max(0.0);
         let content = if empty {
             "Search...".to_owned()
         } else {
@@ -321,7 +331,7 @@ impl WallpaperFeature {
         };
         let text = OverlayText {
             content,
-            baseline: (viewport.clip_bounds.x, viewport.baseline_y),
+            baseline: (viewport.clip_bounds.x - scroll, viewport.baseline_y),
             style: TextStyle::new(
                 FontStack::UI,
                 FIELD_TEXT_SIZE,
@@ -342,33 +352,43 @@ impl WallpaperFeature {
             // Only what the user typed is measured. Asking for a map of the prompt would return
             // caret positions inside a string that is not being edited.
             scene.text_cursor_map = Some(TextCursorMapRequest {
-                text: text.clone(),
+                text: OverlayText {
+                    baseline: (viewport.clip_bounds.x, viewport.baseline_y),
+                    ..text.clone()
+                },
                 revision: self.query.revision(),
-                selection: None,
+                selection: self.query.selection(),
             });
         }
-        scene.text.push(text);
+        scene.editor_clip = Some(viewport.clip_bounds);
+        scene.clipped_text.push(text);
+
+        if let Some(selection) = self.query.selection()
+            && let Some(intervals) = cursor_map.and_then(|map| map.selection_intervals(selection))
+        {
+            scene
+                .underlays
+                .extend(intervals.into_iter().filter_map(|interval| {
+                    (interval.end > interval.start).then(|| {
+                        editor_line_rect(
+                            viewport,
+                            viewport.clip_bounds.x - scroll + interval.start,
+                            interval.end - interval.start,
+                            2.0,
+                            colors.accent,
+                        )
+                    })
+                }));
+        }
 
         if caret_visible {
-            let caret_x = self
-                .search_cursor_map
-                .as_ref()
-                .filter(|map| map.valid_for(self.query.text(), self.query.revision()))
-                .and_then(|map| map.caret_x(self.query.cursor()))
-                .unwrap_or(0.0);
-            scene.shapes.push(RoundedRect {
-                bounds: Rect::new(
-                    viewport.clip_bounds.x + caret_x,
-                    viewport.line_bounds.y,
-                    CARET_WIDTH,
-                    viewport.line_bounds.height,
-                ),
-                radii: CornerRadii::all(0.0),
-                fill: colors.text,
-                border: None,
-                softness: 0.0,
-                clip: None,
-            });
+            scene.editor_overlays.push(editor_line_rect(
+                viewport,
+                viewport.clip_bounds.x - scroll + caret_x,
+                CARET_WIDTH,
+                0.0,
+                colors.text,
+            ));
         }
     }
 
@@ -382,10 +402,49 @@ impl WallpaperFeature {
 
     /// Applies one edit to the query and narrows the gallery to match.
     fn edit_query(&mut self, action: EditAction) -> OverlayEffect {
-        if !self.query.apply(action) {
+        let revision = self.query.revision();
+        if !self
+            .query
+            .apply_with_cursor_map(action, self.search_cursor_map.as_ref())
+        {
             return OverlayEffect::None;
         }
-        self.requery()
+        if self.query.revision() == revision {
+            OverlayEffect::Redraw
+        } else {
+            self.requery()
+        }
+    }
+
+    fn move_query_or_grid(
+        &mut self,
+        action: EditAction,
+        direction: Direction,
+        extend: bool,
+        by_word: bool,
+    ) -> OverlayEffect {
+        let edited = self.edit_query(action);
+        if edited == OverlayEffect::Redraw {
+            edited
+        } else if !extend && !by_word {
+            self.move_selection(direction)
+        } else {
+            OverlayEffect::None
+        }
+    }
+
+    fn request_clipboard_write(&mut self, cut: bool) -> OverlayEffect {
+        let Some(text) = self.query.selected_text().map(str::to_owned) else {
+            return OverlayEffect::None;
+        };
+        self.pending_clipboard = Some(OverlayClipboardIntent::Write { text, cut });
+        OverlayEffect::None
+    }
+
+    fn close(&mut self) -> OverlayEffect {
+        self.query.clear();
+        self.pending_clipboard = None;
+        OverlayEffect::Dismiss
     }
 
     /// Rebuilds the visible set after the query changed, and asks for the thumbnails the new
@@ -439,6 +498,8 @@ impl WallpaperFeature {
         self.scroll = scroll_to_reveal(self.scroll, index);
         self.selection_started = true;
         launch(path);
+        self.query.clear();
+        self.pending_clipboard = None;
         OverlayEffect::Dismiss
     }
 
@@ -513,6 +574,21 @@ impl WallpaperFeature {
 }
 
 impl OverlayFeature for WallpaperFeature {
+    fn take_clipboard_intent(&mut self) -> Option<OverlayClipboardIntent> {
+        self.pending_clipboard.take()
+    }
+
+    fn clipboard_completed(&mut self, completion: OverlayClipboardCompletion) -> OverlayEffect {
+        match completion {
+            OverlayClipboardCompletion::Write {
+                cut: true,
+                succeeded: true,
+            } => self.edit_query(EditAction::Delete { by_word: false }),
+            OverlayClipboardCompletion::Read(Some(text)) => self.type_into_query(&text),
+            _ => OverlayEffect::None,
+        }
+    }
+
     fn resized(&mut self, width: i32, height: i32) {
         if self.width == width && self.height == height {
             return;
@@ -573,19 +649,41 @@ impl OverlayFeature for WallpaperFeature {
                 self.set_scroll(self.scroll.saturating_add_signed(rows.signum() as isize))
             }
             SessionInputEvent::Key { input, .. } => match input {
-                KeyInput::Action(KeyAction::Dismiss) => OverlayEffect::Dismiss,
+                KeyInput::Action(KeyAction::Dismiss) => self.close(),
                 KeyInput::Action(KeyAction::Activate) => self.select(self.selected),
-                KeyInput::Action(KeyAction::Left { .. }) => self.move_selection(Direction::Left),
-                KeyInput::Action(KeyAction::Right { .. } | KeyAction::Tab) => {
-                    self.move_selection(Direction::Right)
-                }
+                KeyInput::Action(KeyAction::Left { extend, by_word }) => self.move_query_or_grid(
+                    EditAction::MoveLeft { extend, by_word },
+                    Direction::Left,
+                    extend,
+                    by_word,
+                ),
+                KeyInput::Action(KeyAction::Right { extend, by_word }) => self.move_query_or_grid(
+                    EditAction::MoveRight { extend, by_word },
+                    Direction::Right,
+                    extend,
+                    by_word,
+                ),
+                KeyInput::Action(KeyAction::Tab) => self.move_selection(Direction::Right),
                 KeyInput::Action(KeyAction::Up) => self.move_selection(Direction::Up),
                 KeyInput::Action(KeyAction::Down) => self.move_selection(Direction::Down),
-                // The arrows above already belong to the grid, so the caret cannot be moved and
-                // there is nothing to select. Typing appends and backspace removes; that is the
-                // whole editor, and it is the whole editor a gallery filter needs.
                 KeyInput::Action(KeyAction::Backspace { by_word }) => {
                     self.edit_query(EditAction::Backspace { by_word })
+                }
+                KeyInput::Action(KeyAction::Delete { by_word }) => {
+                    self.edit_query(EditAction::Delete { by_word })
+                }
+                KeyInput::Action(KeyAction::Home { extend }) => {
+                    self.edit_query(EditAction::Home { extend })
+                }
+                KeyInput::Action(KeyAction::End { extend }) => {
+                    self.edit_query(EditAction::End { extend })
+                }
+                KeyInput::Action(KeyAction::SelectAll) => self.edit_query(EditAction::SelectAll),
+                KeyInput::Action(KeyAction::Copy) => self.request_clipboard_write(false),
+                KeyInput::Action(KeyAction::Cut) => self.request_clipboard_write(true),
+                KeyInput::Action(KeyAction::Paste) => {
+                    self.pending_clipboard = Some(OverlayClipboardIntent::Read);
+                    OverlayEffect::None
                 }
                 KeyInput::Text(text) | KeyInput::ComposedText(text) => self.type_into_query(&text),
                 _ => OverlayEffect::None,
@@ -775,6 +873,25 @@ impl OverlayFeature for WallpaperFeature {
             OverlayEffect::None
         }
     }
+}
+
+fn editor_line_rect(
+    viewport: crate::shared::ui::InputViewport,
+    x: f32,
+    width: f32,
+    radius: f32,
+    color: Color,
+) -> RoundedRect {
+    RoundedRect::new(
+        Rect::new(
+            x,
+            viewport.line_bounds.y,
+            width,
+            viewport.line_bounds.height,
+        ),
+        CornerRadii::all(radius),
+        color,
+    )
 }
 
 fn append_card(
@@ -1066,6 +1183,23 @@ mod tests {
     /// The default palette, resolved once for every test that asserts against a colour.
     const COLORS: Colors = Colors::resolve(&Theme::DEFAULT.palette);
     use crate::platform::wallpaper::ImageFormat;
+    use crate::shared::ui::CursorStop;
+
+    fn key(action: KeyAction) -> SessionInputEvent {
+        SessionInputEvent::Key {
+            serial: 0,
+            input: KeyInput::Action(action),
+            reset_caret: false,
+        }
+    }
+
+    fn text(text: &str) -> SessionInputEvent {
+        SessionInputEvent::Key {
+            serial: 0,
+            input: KeyInput::Text(text.to_owned()),
+            reset_caret: false,
+        }
+    }
 
     #[test]
     fn selecting_valid_entry_launches_once_and_dismisses() {
@@ -1224,6 +1358,176 @@ mod tests {
         // A row that would land past the last entry stops on it rather than on nothing.
         assert_eq!(move_grid_selection(7, 10, Direction::Down), Some(9));
         assert_eq!(move_grid_selection(0, 10, Direction::Left), None);
+    }
+
+    #[test]
+    fn caret_selection_word_edits_and_utf8_use_the_shared_editor() {
+        let mut feature = gallery_of(&["aé-word.png"]);
+        feature.handle_input(text("aé word"));
+        feature.handle_input(key(KeyAction::Left {
+            extend: false,
+            by_word: true,
+        }));
+        assert_eq!(feature.query.cursor(), "aé ".len());
+        feature.handle_input(key(KeyAction::Left {
+            extend: true,
+            by_word: false,
+        }));
+        assert_eq!(feature.query.selected_text(), Some(" "));
+        feature.handle_input(key(KeyAction::Backspace { by_word: false }));
+        feature.handle_input(key(KeyAction::Delete { by_word: true }));
+
+        assert_eq!(feature.query.text(), "aé");
+        assert!(
+            feature
+                .query
+                .text()
+                .is_char_boundary(feature.query.cursor())
+        );
+    }
+
+    #[test]
+    fn plain_horizontal_arrows_hand_off_to_the_grid_only_at_text_boundaries() {
+        let mut feature = gallery_of(&["a.png", "ab.png", "b.png"]);
+        feature.handle_input(text("a"));
+        feature.selected = 1;
+
+        feature.handle_input(key(KeyAction::Left {
+            extend: false,
+            by_word: false,
+        }));
+        assert_eq!(feature.query.cursor(), 0);
+        assert_eq!(feature.selected, 1);
+        feature.handle_input(key(KeyAction::Left {
+            extend: false,
+            by_word: false,
+        }));
+        assert_eq!(feature.selected, 0);
+
+        feature.selected = 1;
+        feature.handle_input(key(KeyAction::Left {
+            extend: true,
+            by_word: false,
+        }));
+        assert_eq!(feature.selected, 1, "Shift+Left never moves the grid");
+    }
+
+    #[test]
+    fn home_end_and_shift_selection_edit_the_query_without_moving_the_grid() {
+        let mut feature = gallery_of(&["wall.png", "other.png"]);
+        feature.handle_input(text("wall"));
+        feature.selected = 1;
+
+        feature.handle_input(key(KeyAction::Home { extend: false }));
+        assert_eq!(feature.query.cursor(), 0);
+        feature.handle_input(key(KeyAction::End { extend: true }));
+
+        assert_eq!(feature.query.selected_text(), Some("wall"));
+        assert_eq!(feature.selected, 1);
+    }
+
+    #[test]
+    fn clipboard_requests_and_completions_preserve_cut_until_the_write_succeeds() {
+        let mut feature = gallery_of(&["wall.png"]);
+        feature.handle_input(text("wall"));
+        feature.handle_input(key(KeyAction::SelectAll));
+
+        feature.handle_input(key(KeyAction::Copy));
+        assert!(matches!(
+            feature.take_clipboard_intent(),
+            Some(OverlayClipboardIntent::Write {
+                text,
+                cut: false
+            }) if text == "wall"
+        ));
+        feature.handle_input(key(KeyAction::Cut));
+        assert!(matches!(
+            feature.take_clipboard_intent(),
+            Some(OverlayClipboardIntent::Write { cut: true, .. })
+        ));
+        feature.clipboard_completed(OverlayClipboardCompletion::Write {
+            cut: true,
+            succeeded: false,
+        });
+        assert_eq!(feature.query.text(), "wall");
+        feature.clipboard_completed(OverlayClipboardCompletion::Write {
+            cut: true,
+            succeeded: true,
+        });
+        assert!(feature.query.text().is_empty());
+
+        feature.handle_input(key(KeyAction::Paste));
+        assert!(matches!(
+            feature.take_clipboard_intent(),
+            Some(OverlayClipboardIntent::Read)
+        ));
+        feature.clipboard_completed(OverlayClipboardCompletion::Read(Some("café".into())));
+        assert_eq!(feature.query.text(), "café");
+    }
+
+    #[test]
+    fn close_reopen_and_apply_clear_transient_editor_state() {
+        let mut feature = gallery_of(&["wall.png"]);
+        feature.handle_input(text("wall"));
+        feature.handle_input(key(KeyAction::SelectAll));
+        assert_eq!(feature.close(), OverlayEffect::Dismiss);
+        assert!(feature.query.text().is_empty());
+        assert!(feature.query.selection().is_none());
+
+        let mut reopened = gallery_of(&["wall.png"]);
+        reopened.handle_input(text("wall"));
+        let mut launched = Vec::new();
+        assert_eq!(
+            reopened.select_with(0, |path| launched.push(path)),
+            OverlayEffect::Dismiss
+        );
+        assert_eq!(launched.len(), 1);
+        assert!(reopened.query.text().is_empty());
+        assert!(gallery_of(&["wall.png"]).query.text().is_empty());
+    }
+
+    #[test]
+    fn shaped_search_draws_selection_and_caret_in_the_editor_layers() {
+        let mut feature = gallery_of(&["wall.png"]);
+        feature.resized(1920, 1080);
+        feature.search_line_metrics = Some(LineMetrics {
+            ascender: 15.0,
+            descender: -4.0,
+            line_height: 19.0,
+        });
+        feature.handle_input(text("wall"));
+        feature.handle_input(key(KeyAction::SelectAll));
+        feature.search_cursor_map = Some(TextCursorMap::from_shaped(
+            feature.query.revision(),
+            feature.query.text().len(),
+            vec![
+                CursorStop {
+                    byte: 0,
+                    strong_x: 0.0,
+                    visual_left: 0,
+                    visual_right: feature.query.text().len(),
+                },
+                CursorStop {
+                    byte: feature.query.text().len(),
+                    strong_x: 80.0,
+                    visual_left: 0,
+                    visual_right: feature.query.text().len(),
+                },
+            ],
+            vec![0, feature.query.text().len()],
+            Some(0..feature.query.text().len()),
+            vec![0.0..80.0],
+        ));
+
+        let scene = feature.scene(1920, 1080, true);
+
+        assert_eq!(scene.underlays.len(), 1);
+        assert_eq!(scene.editor_overlays.len(), 1);
+        assert_eq!(scene.clipped_text[0].content, "wall");
+        assert_eq!(
+            scene.text_cursor_map.unwrap().selection,
+            Some(0..feature.query.text().len())
+        );
     }
 
     #[test]
