@@ -62,6 +62,9 @@ use std::ptr;
 use std::time::{Duration, Instant};
 
 const TOP_MARGIN: i32 = 24;
+/// The bar's own layer. `bottom`, matching the reference: a fullscreen window is asking to be
+/// the whole screen, and a bar that stayed painted over it would be refusing.
+const LAYER_BOTTOM: u32 = 1;
 const LAYER_TOP: u32 = 2;
 /// The toast alone requests this, one level above `LAYER_TOP` — an urgent, transient
 /// interruption is worth punching through a fullscreen client; the bar and center are not.
@@ -2527,7 +2530,7 @@ impl NotificationRuntime {
                 self.layer_shell,
                 surface.surface,
                 output,
-                LAYER_TOP,
+                LAYER_BOTTOM,
                 self.layer_shell_version,
             );
             let data = (self as *mut Self).cast();

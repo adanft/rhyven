@@ -58,23 +58,35 @@ const CLUSTER_GAP: f32 = ISLAND_GAP;
 const MODULE_PADDING_X: f32 = 0.0;
 /// The space a glyph is given. Fixed rather than measured: the bar's icon font draws every glyph
 /// in one advance width, so measuring would return this number back.
-const MODULE_GLYPH_WIDTH: f32 = 14.0;
+const MODULE_GLYPH_WIDTH: f32 = 18.0;
+/// The two marks flanking the clock are drawn a size up, exactly as the reference sizes them:
+/// they are the bar's only controls-without-readings, and the larger mark is what says so.
+const FLANK_SLOT_WIDTH: f32 = 24.0;
+const FLANK_GLYPH_SIZE: f32 = 24.0;
+/// A tray icon's slot, matching the reference's own icon size…
+const TRAY_ICON_SIZE: f32 = 24.0;
+/// …and the tighter gap tray icons keep between themselves.
+const TRAY_GAP: f32 = 6.0;
 /// The gap between a glyph and the reading beside it.
-const MODULE_VALUE_GAP: f32 = 4.0;
+const MODULE_VALUE_GAP: f32 = 6.0;
 /// The width one value character is budgeted. Module readings are short and digit-dominated, so
 /// a per-character budget places the row deterministically without a text measurement pass that
 /// a pure layout has no rasterizer to run.
 const MODULE_VALUE_CHAR_WIDTH: f32 = 7.5;
 /// A small badge dot, not sized to match anything else — it only ever needs to read as "there is
 /// something," never to be legible on its own.
-const MODULE_BADGE_SIZE: f32 = 8.0;
-const LABEL_SIZE: f32 = 12.0;
-const CLOCK_SIZE: f32 = 13.0;
+const MODULE_BADGE_SIZE: f32 = 6.0;
+/// How far below its module's top edge the badge sits. Inside the plate, not overhanging it:
+/// the dot annotates the bell, and a mark floating on bare wallpaper annotates nothing.
+const MODULE_BADGE_INSET: f32 = 6.0;
+/// Every module reading and glyph, at the reference bar's own text size.
+const LABEL_SIZE: f32 = 16.0;
+const CLOCK_SIZE: f32 = 16.0;
 /// A clock face, drawn beside the time inside its plate.
 const GLYPH_CLOCK: &str = "\u{f1442}";
 /// Wide enough for `HH:MM` at the clock size with room to spare, so the centered module never
 /// resizes as the digits change.
-const CLOCK_TEXT_WIDTH: f32 = 56.0;
+const CLOCK_TEXT_WIDTH: f32 = 70.0;
 /// The plate's whole content: the clock glyph, the gap every module keeps, then the time.
 const CLOCK_WIDTH: f32 = CLOCK_TEXT_WIDTH + MODULE_GLYPH_WIDTH + MODULE_VALUE_GAP;
 /// Derived from the island rather than stated, so text stays centred in the plate it sits on
@@ -105,7 +117,6 @@ pub(crate) struct BarColors {
     /// state colours, so the neutral would read as duller than the states it is overriding. It
     /// borrows the info tone because the states claimed secondary for "occupied".
     pill_hover: Color,
-    module_hover: Color,
     text_primary: Color,
     text_on_focus: Color,
     text_muted: Color,
@@ -124,11 +135,14 @@ impl BarColors {
         Self {
             island: palette.background,
             pill_focused: palette.primary,
-            pill_occupied: palette.secondary,
-            pill_empty: palette.secondary.multiplied_alpha(PILL_EMPTY_ALPHA),
+            // The reference paints occupied pills in its `secondary` and hovers in its
+            // `hover`; across the imported palettes those land in this theme's `warning` and
+            // `secondary` slots respectively. Read the slots that hold the right colors, not
+            // the ones that share a name.
+            pill_occupied: palette.warning,
+            pill_empty: palette.warning.multiplied_alpha(PILL_EMPTY_ALPHA),
             pill_urgent: palette.danger,
-            pill_hover: palette.info,
-            module_hover: palette.surface_hover,
+            pill_hover: palette.secondary,
             text_primary: palette.text,
             text_on_focus: palette.on_accent,
             text_muted: palette.text_muted,
@@ -254,7 +268,11 @@ impl BarLayout {
             let padding = run_padding(run);
             let mut x = right - padding;
             let mut placed_here = 0;
+            let mut neighbour: Option<&ModuleContent> = None;
             for module in run.iter().rev() {
+                if let Some(neighbour) = neighbour {
+                    x -= gap_between(module, neighbour);
+                }
                 let width = module_width(module);
                 if x - width < limit + padding && !placed.is_empty() {
                     break;
@@ -263,15 +281,16 @@ impl BarLayout {
                     bounds: Rect::new(x - width, ISLAND_TOP, width, MODULE_HEIGHT),
                     module,
                 });
-                x -= width + MODULE_GAP;
+                x -= width;
+                neighbour = Some(module);
                 placed_here += 1;
             }
             if placed_here == 0 {
                 break;
             }
-            // Back over the trailing gap to the leftmost survivor, then out past this island's
-            // own padding and the seam to the next one.
-            right = x + MODULE_GAP - padding - ISLAND_GAP;
+            // From the leftmost survivor out past this island's own padding and the seam to the
+            // next one.
+            right = x - padding - ISLAND_GAP;
         }
         // Rebuilt left to right so the row is drawn in the slice's own reading order.
         placed.sort_by(|left, right| left.bounds.x.total_cmp(&right.bounds.x));
@@ -307,7 +326,11 @@ impl BarLayout {
             let padding = run_padding(run);
             let mut x = left + padding;
             let mut placed_here = 0;
+            let mut neighbour: Option<&ModuleContent> = None;
             for module in run {
+                if let Some(neighbour) = neighbour {
+                    x += gap_between(neighbour, module);
+                }
                 let width = module_width(module);
                 if x + width > limit - padding {
                     break;
@@ -316,15 +339,16 @@ impl BarLayout {
                     bounds: Rect::new(x, ISLAND_TOP, width, MODULE_HEIGHT),
                     module,
                 });
-                x += width + MODULE_GAP;
+                x += width;
+                neighbour = Some(module);
                 placed_here += 1;
             }
             if placed_here == 0 {
                 break;
             }
-            // Back over the trailing gap to the rightmost survivor, then out past this island's
-            // own padding and the seam to the next one.
-            left = x - MODULE_GAP + padding + ISLAND_GAP;
+            // From the rightmost survivor out past this island's own padding and the seam to
+            // the next one.
+            left = x + padding + ISLAND_GAP;
         }
         placed
     }
@@ -466,7 +490,8 @@ impl BarLayout {
                 pill.workspace.windows,
             );
             let hovered = hover == Some(BarZone::WorkspacePill(index));
-            let fill = if hovered {
+            // Urgent stays urgent under the pointer: hovering an alert must not hide it.
+            let fill = if hovered && state != WorkspaceState::Urgent {
                 colors.pill_hover
             } else {
                 match state {
@@ -530,7 +555,6 @@ impl BarLayout {
         for placed in left_row.iter().chain(right_row.iter()).chain(flanks.iter()) {
             draw_module(
                 placed,
-                hover,
                 factor,
                 colors,
                 &mut shapes,
@@ -720,10 +744,12 @@ fn module_islands(placed: &[ModuleGeometry<'_>]) -> Vec<Rect> {
     islands
 }
 
-/// Draws one placed module: its plate, its glyph, its optional reading, and its optional badge.
+/// Draws one placed module: its glyph, its optional readings, and its optional badge.
+///
+/// No hover visual: the reference bar draws none, and the pointer cursor already says which
+/// modules press. Hover state still exists — it is what the cursor shape reads.
 fn draw_module<'a>(
     placed: &ModuleGeometry<'a>,
-    hover: Option<BarZone>,
     factor: f32,
     colors: BarColors,
     shapes: &mut Vec<RoundedRect>,
@@ -731,36 +757,14 @@ fn draw_module<'a>(
     bitmap_slots: &mut Vec<(ModuleId, Rect)>,
 ) {
     let bounds = placed.bounds;
-    let hovered = hover == Some(BarZone::Module(placed.module.id));
-    // Only hover draws a plate. At rest a module has no shape of its own — the island under the
-    // whole run is its ground, and a second plate on top of it would read as a raised tile in a
-    // row that has none. The bleed spreads the tint into half the gap on either side, so the
-    // hovered module reads as a control rather than as a highlight fitted to its own glyphs; half
-    // a gap is the most it can take without touching the neighbour's own bleed.
-    if hovered {
-        let bleed = MODULE_GAP * 0.5;
-        shapes.push(
-            RoundedRect::new(
-                Rect::new(
-                    bounds.x - bleed,
-                    bounds.y,
-                    bounds.width + bleed * 2.0,
-                    bounds.height,
-                ),
-                CornerRadii::all(ISLAND_RADIUS),
-                colors.module_hover,
-            )
-            .scaled(factor),
-        );
-    }
-
+    let slot = glyph_slot_width(placed.module);
     let ink = tint_color(placed.module.tint, colors);
     let baseline_y = bounds.y + MODULE_HEIGHT * 0.5 + LABEL_SIZE * 0.35;
     let glyph_slot = Rect::new(
         bounds.x + MODULE_PADDING_X,
-        bounds.y + (MODULE_HEIGHT - MODULE_GLYPH_WIDTH) * 0.5,
-        MODULE_GLYPH_WIDTH,
-        MODULE_GLYPH_WIDTH,
+        bounds.y + (MODULE_HEIGHT - slot) * 0.5,
+        slot,
+        slot,
     );
     if placed.module.bitmap_slot {
         // Reported unscaled: the host scales it alongside every other icon it draws, using the
@@ -770,15 +774,15 @@ fn draw_module<'a>(
         text.push(label(
             placed.module.glyph,
             (glyph_slot.x, baseline_y),
-            LABEL_SIZE,
+            glyph_size(placed.module),
             ink,
-            MODULE_GLYPH_WIDTH,
+            slot,
             TextAlignment::Center,
             factor,
         ));
     }
 
-    let mut x = bounds.x + MODULE_PADDING_X + MODULE_GLYPH_WIDTH;
+    let mut x = bounds.x + MODULE_PADDING_X + slot;
     for reading in &placed.module.readings {
         x += MODULE_VALUE_GAP;
         let width = reading_width(reading);
@@ -795,13 +799,15 @@ fn draw_module<'a>(
     }
 
     // A badge is for something genuinely unread. Every other state a module can be in is already
-    // carried by its glyph and tint, which is why nothing else sets one.
+    // carried by its glyph and tint, which is why nothing else sets one. Inside the plate, at
+    // the module's own top-right corner: the dot annotates the bell, and a mark floating past
+    // the plate onto bare wallpaper annotates nothing.
     if placed.module.badge {
         shapes.push(
             RoundedRect::new(
                 Rect::new(
-                    bounds.x + bounds.width - MODULE_BADGE_SIZE * 0.5,
-                    bounds.y - MODULE_BADGE_SIZE * 0.5,
+                    bounds.x + bounds.width - MODULE_BADGE_SIZE,
+                    bounds.y + MODULE_BADGE_INSET - MODULE_BADGE_SIZE * 0.5,
                     MODULE_BADGE_SIZE,
                     MODULE_BADGE_SIZE,
                 ),
@@ -810,6 +816,27 @@ fn draw_module<'a>(
             )
             .scaled(factor),
         );
+    }
+}
+
+/// The width a module's mark occupies: tray icons and the clock's flanking controls are drawn a
+/// size up, exactly as the reference sizes them; every reading's glyph shares one advance.
+fn glyph_slot_width(module: &ModuleContent) -> f32 {
+    if module.bitmap_slot {
+        TRAY_ICON_SIZE
+    } else if matches!(module.id, ModuleId::ControlCenter | ModuleId::PowerProfile) {
+        FLANK_SLOT_WIDTH
+    } else {
+        MODULE_GLYPH_WIDTH
+    }
+}
+
+/// The pixel size the mark is drawn at, following its slot.
+fn glyph_size(module: &ModuleContent) -> f32 {
+    if matches!(module.id, ModuleId::ControlCenter | ModuleId::PowerProfile) {
+        FLANK_GLYPH_SIZE
+    } else {
+        LABEL_SIZE
     }
 }
 
@@ -823,13 +850,23 @@ fn reading_width(reading: &ModuleReading) -> f32 {
         .unwrap_or_else(|| reading.text.chars().count() as f32 * MODULE_VALUE_CHAR_WIDTH)
 }
 
+/// The distance between two neighbouring modules. Tray icons pack tighter between themselves,
+/// exactly as the reference spaces them; every other pair keeps the plate's own gap.
+fn gap_between(left: &ModuleContent, right: &ModuleContent) -> f32 {
+    if matches!(left.id, ModuleId::Tray(_)) && matches!(right.id, ModuleId::Tray(_)) {
+        TRAY_GAP
+    } else {
+        MODULE_GAP
+    }
+}
+
 fn module_width(module: &ModuleContent) -> f32 {
     let readings: f32 = module
         .readings
         .iter()
         .map(|reading| MODULE_VALUE_GAP + reading_width(reading))
         .sum();
-    MODULE_PADDING_X * 2.0 + MODULE_GLYPH_WIDTH + readings
+    MODULE_PADDING_X * 2.0 + glyph_slot_width(module) + readings
 }
 
 const fn tint_color(tint: ModuleTint, colors: BarColors) -> Color {
@@ -878,7 +915,9 @@ fn label(
     Text {
         content,
         baseline: (baseline.0 * factor, baseline.1 * factor),
-        style: TextStyle::new(FontStack::UI, size * factor, color),
+        // The reference's bar text is Semibold throughout; Medium reads a weight lighter.
+        style: TextStyle::new(FontStack::UI, size * factor, color)
+            .with_weight(crate::shared::ui::FontWeight::Semibold),
         constraint: Some(TextConstraint {
             maximum_width: (maximum_width * factor).max(0.0),
             maximum_lines: 1,
@@ -1164,7 +1203,7 @@ mod tests {
     }
 
     #[test]
-    fn hovering_a_module_tints_only_that_one_across_both_clusters() {
+    fn hovering_a_module_draws_nothing_extra() {
         let layout = BarLayout::new(1920.0);
         let load = vec![
             crate::bar::modules::processor(12),
@@ -1190,19 +1229,10 @@ mod tests {
             COLORS,
         );
 
-        // Every island first — the clock's, then each cluster's — and only then the one plate
-        // hover adds. A module at rest contributes no shape at all, so the hovered one is the
-        // only fill here that is not an island.
+        // Modules never draw a hover visual — the reference bar has none, and the pointer
+        // cursor already says "pressable". Every shape here is an island.
         let fills: Vec<_> = hovered.shapes.iter().map(|shape| shape.fill).collect();
-        assert_eq!(
-            fills,
-            vec![
-                COLORS.island,
-                COLORS.island,
-                COLORS.island,
-                COLORS.module_hover
-            ]
-        );
+        assert_eq!(fills, vec![COLORS.island, COLORS.island, COLORS.island]);
     }
 
     #[test]
@@ -1599,7 +1629,7 @@ mod tests {
     }
 
     #[test]
-    fn only_unread_draws_a_badge_on_the_indicator() {
+    fn held_history_draws_the_badge_silenced_or_not() {
         let layout = BarLayout::new(1920.0);
         let shape_count = |state| {
             let mut labels = Vec::new();
@@ -1619,14 +1649,16 @@ mod tests {
                 .len()
         };
 
-        let idle = shape_count(IndicatorState::Empty);
-        let unread = shape_count(IndicatorState::Holding);
-        let silenced = shape_count(IndicatorState::Silenced { holding: false });
+        let empty = shape_count(IndicatorState::Empty);
+        let holding = shape_count(IndicatorState::Holding);
+        let silenced_empty = shape_count(IndicatorState::Silenced { holding: false });
+        let silenced_holding = shape_count(IndicatorState::Silenced { holding: true });
 
-        // Idle and do-not-disturb draw the same two shapes (background, indicator); unread draws
-        // one more — the badge.
-        assert_eq!(idle, silenced);
-        assert_eq!(unread, idle + 1);
+        // Held history draws the badge, silenced or not: silencing arrivals does not erase
+        // what already arrived. Empty draws nothing extra in either state.
+        assert_eq!(empty, silenced_empty);
+        assert_eq!(holding, empty + 1);
+        assert_eq!(silenced_holding, holding);
 
         let unread_row = bell(IndicatorState::Holding);
         let mut labels = Vec::new();
@@ -1643,15 +1675,16 @@ mod tests {
         );
         let badge = scene.shapes.last().unwrap();
         assert_eq!(badge.fill, COLORS.module_badge);
-        // Anchored to the indicator's own top-right corner, not floating free of it.
+        // Inside the module's own top-right corner, on the plate — a dot floating past the
+        // plate onto bare wallpaper would annotate nothing.
         let indicator_bounds = nth_module(layout, &unread_row, 0);
         assert_eq!(
-            badge.bounds.x + badge.bounds.width * 0.5,
+            badge.bounds.x + badge.bounds.width,
             indicator_bounds.x + indicator_bounds.width
         );
         assert_eq!(
             badge.bounds.y + badge.bounds.height * 0.5,
-            indicator_bounds.y
+            indicator_bounds.y + MODULE_BADGE_INSET
         );
     }
 
@@ -1792,18 +1825,12 @@ mod tests {
             unhovered.shapes[ISLANDS + 1..]
         );
 
-        // The indicator is a different control, and hovering it adds a plate rather than
-        // recoloring one: at rest it draws no shape of its own, so a pill's colors changing
-        // cannot drag it along — there is nothing there to drag.
-        assert_eq!(indicator_hovered.shapes.len(), unhovered.shapes.len() + 1);
-        assert_eq!(
-            indicator_hovered.shapes.last().expect("a hover plate").fill,
-            COLORS.module_hover
-        );
+        // Hovering a module changes nothing drawn: the cursor shape is its whole hover story.
+        assert_eq!(indicator_hovered.shapes, unhovered.shapes);
     }
 
     #[test]
-    fn hover_still_wins_over_an_urgent_pill() {
+    fn an_urgent_pill_stays_urgent_under_the_pointer() {
         let row = bell(IndicatorState::Empty);
         let layout = BarLayout::new(1920.0);
         let mut list = workspaces(2, 0);
@@ -1823,7 +1850,8 @@ mod tests {
             COLORS,
         );
 
-        assert_eq!(on_islands(&hovered)[1].fill, COLORS.pill_hover);
+        // Hovering an alert must not hide it.
+        assert_eq!(on_islands(&hovered)[1].fill, COLORS.pill_urgent);
     }
 
     #[test]
