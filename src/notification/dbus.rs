@@ -15,7 +15,9 @@ const MAX_MAILBOX: usize = 64;
 const MAX_NOTIFY_STRING_BYTES: usize = 8 * 1024;
 const MAX_ACTION_PAIRS: usize = 8;
 const SESSION_BUS: c_int = 2;
-const DO_NOT_QUEUE: c_uint = 1 << 2;
+/// The name request stays queued when another server already owns the name, so ownership is
+/// taken automatically if that server unregisters. Contention is not a startup failure.
+const QUEUE_NAME_REQUEST: c_uint = 0;
 
 const INTROSPECTION_XML: &CStr = c"<node><interface name='org.freedesktop.Notifications'><method name='Notify'><arg type='s' direction='in'/><arg type='u' direction='in'/><arg type='s' direction='in'/><arg type='s' direction='in'/><arg type='s' direction='in'/><arg type='as' direction='in'/><arg type='a{sv}' direction='in'/><arg type='i' direction='in'/><arg type='u' direction='out'/></method><method name='CloseNotification'><arg type='u' direction='in'/></method><method name='GetCapabilities'><arg type='as' direction='out'/></method><method name='GetServerInformation'><arg type='s' direction='out'/><arg type='s' direction='out'/><arg type='s' direction='out'/><arg type='s' direction='out'/></method><signal name='NotificationClosed'><arg type='u'/><arg type='u'/></signal></interface></node>";
 const BUS_NAME: &CStr = c"org.freedesktop.Notifications";
@@ -141,6 +143,7 @@ pub(crate) enum DbusRequest {
     ServerInformation {
         invocation: *mut c_void,
     },
+    NameReleased,
     FeatureLost,
 }
 
@@ -151,6 +154,9 @@ struct CallbackState {
     registration: Cell<c_uint>,
     feature_lost: Cell<bool>,
     owned: Cell<bool>,
+    /// Set whenever the session-bus name is unavailable or has been taken over. The request
+    /// remains queued, so this reports a degraded feature rather than a lost one.
+    name_released: Cell<bool>,
     /// When a refusal was last reported. A client that retries a malformed call in a loop must
     /// not be able to turn the diagnostic into the flood it is describing.
     refused_at: Cell<Option<std::time::Instant>>,
@@ -214,6 +220,7 @@ impl NotificationDbus {
             registration: Cell::new(0),
             feature_lost: Cell::new(false),
             owned: Cell::new(false),
+            name_released: Cell::new(false),
         });
         let callback_state = Rc::into_raw(state.clone()).cast_mut().cast();
         // The context is thread-default only while installing name ownership, so GBus attaches
@@ -224,7 +231,7 @@ impl NotificationDbus {
             g_bus_own_name(
                 SESSION_BUS,
                 BUS_NAME.as_ptr(),
-                DO_NOT_QUEUE,
+                QUEUE_NAME_REQUEST,
                 Some(bus_acquired),
                 Some(name_acquired),
                 Some(name_lost),
@@ -259,6 +266,9 @@ impl NotificationDbus {
 
     pub(crate) fn take_requests(&self) -> Vec<DbusRequest> {
         let mut requests: Vec<_> = self.state.mailbox.borrow_mut().drain(..).collect();
+        if self.state.name_released.replace(false) {
+            requests.push(DbusRequest::NameReleased);
+        }
         if self.state.feature_lost.replace(false) {
             requests.push(DbusRequest::FeatureLost);
         }
@@ -445,10 +455,12 @@ unsafe extern "C" fn name_acquired(_: *mut c_void, _: *const c_char, data: *mut 
     }
 }
 
+/// Another server owns the name, or it was taken over. The exported object stays registered and
+/// the name request stays queued, so ownership is acquired later if that server unregisters.
 unsafe extern "C" fn name_lost(_: *mut c_void, _: *const c_char, data: *mut c_void) {
     if let Some(state) = unsafe { data.cast::<CallbackState>().as_ref() } {
         state.owned.set(false);
-        state.feature_lost.set(true);
+        state.name_released.set(true);
     }
 }
 
@@ -1118,6 +1130,7 @@ mod tests {
             registration: Cell::new(0),
             feature_lost: Cell::new(false),
             owned: Cell::new(false),
+            name_released: Cell::new(false),
             refused_at: Cell::new(None),
         };
         let start = std::time::Instant::now();

@@ -1286,6 +1286,17 @@ impl NotificationRuntime {
                 DbusRequest::ServerInformation { invocation } => {
                     self.dbus.return_server_information(invocation)
                 }
+                // Another notification server holds the name. The request stays queued, so the
+                // shell keeps running and takes the name over if that server unregisters.
+                DbusRequest::NameReleased => {
+                    self.notification_ipc = None;
+                    log::line(
+                        Level::State,
+                        "notifications.dbus",
+                        "another server owns org.freedesktop.Notifications; \
+                         the name will be taken over if it unregisters",
+                    );
+                }
                 DbusRequest::FeatureLost => {
                     return Err("notification service lost its session-bus name".into());
                 }
