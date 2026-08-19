@@ -5,6 +5,10 @@ use crate::bar::layout::{
 };
 use crate::bar::model::{IndicatorState, ModuleContent, ModuleId};
 use crate::bar::modules as bar_modules;
+use crate::bluetooth::pairing::{
+    PairingAnswer, PairingEnd, PairingPrompt, PairingState, parse_passkey,
+};
+use crate::bluetooth::prompt::{self, PromptLayout, PromptStrings, PromptZone};
 use crate::notification::card::{
     BODY_LINES, BODY_SIZE, CARD_WIDTH, CardColors, CardIntent, CardRecord, CardZone,
     DEFAULT_ACTION, EXPANDED_BODY_LINES, HEADER_SIZE, UNDERLINE_HEIGHT, UNDERLINE_OFFSET,
@@ -24,6 +28,7 @@ use crate::notification::toast_stack::{
 use crate::platform::audio::{self, AudioEvents, AudioState};
 use crate::platform::backlight::{self, Brightness};
 use crate::platform::battery::{self, Battery};
+use crate::platform::bluetooth_agent::{AgentEvent, BluetoothAgent, PendingCall};
 use crate::platform::directory_watch::{DirectoryWatcher, RefreshDebounce};
 use crate::platform::hyprland_ipc::{self, EventStream, HyprEvent, SocketPaths};
 use crate::platform::icon_worker::{Admission, IconBitmapKey, IconRequest, IconWorker};
@@ -53,8 +58,8 @@ use crate::runtime::icon_cache::IconCache;
 use crate::runtime::layer_surface::{FramePrep, LayerSurface, prepare_frame};
 use crate::runtime::surface_scale::SurfaceScale;
 use crate::shared::ui::{
-    Color, CornerRadii, FontStack, FontWeight, IconGlyph, Rect, RoundedRect, Text, TextAlignment,
-    TextConstraint, TextCursorMap, TextOverflow, TextStyle,
+    Color, CornerRadii, EditAction, FontStack, FontWeight, IconGlyph, Rect, RoundedRect, Text,
+    TextAlignment, TextConstraint, TextCursorMap, TextInput, TextOverflow, TextStyle,
 };
 use crate::theme::{CatalogueTheme, Theme};
 use std::collections::HashSet;
@@ -78,6 +83,34 @@ const ANCHOR_RIGHT: u32 = 8;
 /// along one edge like the toast column.
 const CENTER_ANCHOR: u32 = ANCHOR_TOP | ANCHOR_RIGHT;
 const CENTER_MARGIN: i32 = 24;
+/// How long a pairing question waits before it gives up on its own.
+///
+/// BlueZ has a timeout of its own, and this is not it. This is the shell refusing to leave a
+/// dialog over somebody's desktop, and a device holding a connection open, because nobody was at
+/// the machine when the question arrived.
+const PAIRING_TIMEOUT: Duration = Duration::from_secs(90);
+/// A pairing question sits in the middle of the screen and takes the keyboard, because it is the
+/// one thing here that is genuinely modal: something outside is waiting on an answer.
+const PROMPT_ANCHOR: u32 = 0;
+/// The longest legacy Bluetooth PIN. A passkey is six digits and fits well inside it.
+const MAX_PAIRING_TYPED: usize = 16;
+
+/// The edit one key means to a single-line code field, or nothing.
+///
+/// Deliberately short. This field holds a PIN or a passkey, so there is no selection to extend
+/// and no word to jump: everything a code field needs is a caret that moves and characters that
+/// go in and come out.
+const fn pairing_edit(action: KeyAction) -> Option<EditAction> {
+    match action {
+        KeyAction::Backspace { by_word } => Some(EditAction::Backspace { by_word }),
+        KeyAction::Delete { by_word } => Some(EditAction::Delete { by_word }),
+        KeyAction::Left { extend, by_word } => Some(EditAction::MoveLeft { extend, by_word }),
+        KeyAction::Right { extend, by_word } => Some(EditAction::MoveRight { extend, by_word }),
+        KeyAction::Home { extend } => Some(EditAction::Home { extend }),
+        KeyAction::End { extend } => Some(EditAction::End { extend }),
+        _ => None,
+    }
+}
 /// How long to wait before retrying a dropped compositor stream.
 /// How long the preference directory must go quiet before the theme is re-read.
 ///
@@ -220,6 +253,8 @@ enum PointerFocus {
     /// place.
     Toast(*mut wl_surface),
     Center,
+    /// The pairing question, which is its own surface and can be up alongside the centre.
+    Prompt,
     /// The bar's own surface, not its index. An index captured on enter goes stale the moment a
     /// bar is added or removed, and a stale one silently sends the press to the wrong place.
     Bar(*mut wl_surface),
@@ -419,6 +454,35 @@ struct NotificationRuntime {
     outputs: Vec<NamedOutput>,
     toasts: Toasts,
     center: LayerSurface,
+    /// The surface a pairing question is drawn on.
+    ///
+    /// Its own, rather than a row inside the center. A pairing question arrives without anyone
+    /// asking for it and a device is holding a connection open waiting on it: putting it inside
+    /// a panel means it can only be answered while that panel happens to be open, which is
+    /// exactly the case an unasked-for question does not satisfy.
+    prompt: LayerSurface,
+    /// Which answer the pointer is over, if either.
+    prompt_hover: Option<PromptZone>,
+    /// When an unanswered question gives up on its own.
+    ///
+    /// A device cannot be left holding a connection forever because nobody was at the machine,
+    /// and a dialog nobody dismissed must not sit over the desktop until the session ends.
+    prompt_deadline: Option<Duration>,
+    /// The pairing question being asked, with no D-Bus in it.
+    pairing: PairingState,
+    /// The reply channel BlueZ is still waiting on for that question.
+    ///
+    /// Held apart from the question so the pure state stays pure: one is what the surface draws,
+    /// the other is a pointer that must be answered exactly once.
+    pending_call: Option<PendingCall>,
+    /// What has been typed into a question that wants a code.
+    pairing_typed: TextInput,
+    /// The pairing agent this shell exports.
+    ///
+    /// Registered once, here, for as long as the shell runs. It used to live inside the control
+    /// centre, which meant BlueZ could only ask a question while that panel happened to be open
+    /// — and a pairing somebody started from their phone had nowhere to ask at all.
+    bluetooth_agent: Option<BluetoothAgent>,
     center_scroll: usize,
     /// The body line count each visible card measured on its last paint. Hover resolution tests
     /// pointer motion against these rather than re-shaping text on every motion event, which
@@ -475,6 +539,9 @@ struct NotificationRuntime {
     pending_axis: i32,
     keyboard: *mut wl_keyboard,
     keyboard_on_center: bool,
+    /// Whether the keyboard is on the pairing question rather than the centre. Tracked apart:
+    /// both can be up, and only one of them is being typed into.
+    keyboard_on_prompt: bool,
     /// Absent when xkb is unavailable: keys are then ignored rather than guessed.
     xkb: Option<XkbKeyboard>,
     target: Option<String>,
@@ -566,6 +633,13 @@ impl NotificationRuntime {
             outputs: Vec::new(),
             toasts: Toasts::default(),
             center: LayerSurface::default(),
+            prompt: LayerSurface::default(),
+            prompt_hover: None,
+            prompt_deadline: None,
+            pairing: PairingState::default(),
+            pending_call: None,
+            pairing_typed: TextInput::default(),
+            bluetooth_agent: None,
             center_scroll: 0,
             toast_body_lines: Vec::new(),
             center_body_lines: Vec::new(),
@@ -588,6 +662,7 @@ impl NotificationRuntime {
             pending_axis: 0,
             keyboard: ptr::null_mut(),
             keyboard_on_center: false,
+            keyboard_on_prompt: false,
             xkb: None,
             target: None,
             hypr_json: None,
@@ -786,6 +861,7 @@ impl NotificationRuntime {
                 self.hint_theme_reload();
             }
             self.settle_theme();
+            self.drain_pairing();
             self.retry_compositor();
             self.retry_audio();
             self.refresh_system_services();
@@ -866,6 +942,19 @@ impl NotificationRuntime {
     /// Caps the poll so a pending reconnection actually gets a turn. With no deadline the loop
     /// would sleep until unrelated traffic woke it.
     fn bounded_timeout(&self, timeout: i32) -> i32 {
+        // A question that nobody is going to answer has to give up on its own, so the cycle
+        // cannot sleep past the moment it does.
+        let timeout = self
+            .prompt_deadline
+            .map(|deadline| deadline.saturating_sub(self.now()))
+            .map_or(timeout, |left| {
+                let deadline = i32::try_from(left.as_millis()).unwrap_or(i32::MAX);
+                if timeout < 0 {
+                    deadline
+                } else {
+                    timeout.min(deadline)
+                }
+            });
         let timeout = self
             .theme_settle
             .timeout(self.now())
@@ -1147,7 +1236,141 @@ impl NotificationRuntime {
             bus.watch_properties(service, flag);
         }
         self.services = system_services::read(&bus);
+        // Exported under this loop's own context, so everything BlueZ later calls on the agent
+        // lands in the poll cycle that can draw the question rather than in a default context
+        // nothing here iterates.
+        self.bluetooth_agent = self
+            .dbus
+            .with_thread_default(|| BluetoothAgent::register(&bus));
+        if self.bluetooth_agent.is_none() {
+            self.log.state(
+                "bluetooth.agent",
+                "no pairing agent was registered; pairing started elsewhere cannot be answered here",
+            );
+        }
         self.system_bus = Some(bus);
+    }
+
+    /// Takes whatever BlueZ asked while this cycle was waiting.
+    ///
+    /// The question is held rather than answered: nothing here knows what the user will say, and
+    /// the whole point of an agent is that the reply arrives minutes later or never.
+    fn drain_pairing(&mut self) {
+        if let Some(agent) = self.bluetooth_agent.as_ref() {
+            for event in agent.drain() {
+                match event {
+                    AgentEvent::Ask(call) => self.open_pairing(call),
+                    // BlueZ withdrew it. The question goes with it — leaving a dialog up for a
+                    // device that stopped asking would be inviting an answer nobody is waiting
+                    // for.
+                    AgentEvent::Cancel | AgentEvent::Released => {
+                        self.end_pairing(PairingEnd::Cancelled);
+                    }
+                }
+            }
+        }
+        // Checked whether or not there is still an agent: an agent lost while a question was open
+        // is the case that most needs the question to end, not the one that excuses it.
+        //
+        // Its own deadline, not only BlueZ's. A device cannot be left holding a connection
+        // because nobody was at the machine, and a dialog nobody dismissed must not sit over the
+        // desktop until the session ends.
+        if self
+            .prompt_deadline
+            .is_some_and(|deadline| self.now() >= deadline)
+        {
+            self.log
+                .state("bluetooth.agent", "a pairing question went unanswered");
+            self.end_pairing(PairingEnd::Cancelled);
+        }
+    }
+
+    /// Opens a question, or refuses it because one is already open.
+    ///
+    /// Refused rather than replaced. A second request means another device is asking while the
+    /// user is still deciding about the first, and BlueZ reads a refusal as "this agent is busy"
+    /// and can fall back. Replacing would drop the open question silently and leave the first
+    /// device waiting on an answer nobody is going to give.
+    fn open_pairing(&mut self, call: PendingCall) {
+        let request = call.request.clone();
+        if !self.pairing.ask(request) {
+            call.abandon();
+            return;
+        }
+        self.pending_call = Some(call);
+        self.pairing_typed.clear();
+        self.prompt_deadline = Some(self.now().saturating_add(PAIRING_TIMEOUT));
+        self.prompt.pacing.mark_dirty();
+        self.resolve_presentation();
+        self.try_render();
+    }
+
+    /// Closes the open question, telling BlueZ what was decided.
+    ///
+    /// The reply channel is consumed here and nowhere else: an invocation may be answered exactly
+    /// once, and a second reply on the same one aborts the process from inside GLib.
+    fn end_pairing(&mut self, end: PairingEnd) {
+        let Some((_, end)) = self.pairing.resolve(end) else {
+            return;
+        };
+        if let Some(call) = self.pending_call.take()
+            && end == PairingEnd::Cancelled
+        {
+            call.abandon();
+        }
+        self.pairing_typed.clear();
+        self.prompt_deadline = None;
+        self.destroy_prompt();
+    }
+
+    /// Sends the user's decision, and closes the question whether or not it was one this
+    /// question could take.
+    ///
+    /// An answer of the wrong shape is refused rather than reshaped: a passkey typed into a
+    /// yes-or-no prompt means the answer was routed to the wrong question, and honouring it
+    /// would confirm a pairing the user never saw the code for.
+    fn answer_pairing(&mut self, answer: PairingAnswer) {
+        if self.pairing.pending().is_none() {
+            return;
+        }
+        let accepted = self.pairing.accepts(&answer);
+        let Some(call) = self.pending_call.take() else {
+            self.end_pairing(PairingEnd::Cancelled);
+            return;
+        };
+        if accepted {
+            call.answer(&answer);
+        } else {
+            call.answer(&PairingAnswer::Reject);
+        }
+        let answered = self.pairing.resolve(PairingEnd::Answered);
+        // Accepting is also a decision about next time: a device the user just agreed to should
+        // not ask the same question the next time it comes into range.
+        if let (true, Some(bus), Some((request, _))) =
+            (accepted, self.system_bus.as_ref(), answered)
+            && !matches!(answer, PairingAnswer::Reject)
+        {
+            crate::platform::bluetooth::trust(bus, &request.device);
+        }
+        self.pairing_typed.clear();
+        self.prompt_deadline = None;
+        self.destroy_prompt();
+    }
+
+    /// What the accepting button means for the question in front of it.
+    ///
+    /// A typed prompt with nothing in it is not an answer: sending an empty PIN would tell the
+    /// device the user chose one, which is not what an empty field means.
+    fn pairing_acceptance(&self) -> Option<PairingAnswer> {
+        let request = self.pairing.pending()?;
+        let typed = self.pairing_typed.text().trim();
+        match &request.prompt {
+            PairingPrompt::RequestPasskey => parse_passkey(typed).map(PairingAnswer::Passkey),
+            PairingPrompt::RequestPin => {
+                (!typed.is_empty()).then(|| PairingAnswer::Pin(typed.to_owned()))
+            }
+            _ => Some(PairingAnswer::Accept),
+        }
     }
 
     /// Connects to the session bus, claims the watcher name politely, and registers as a host
@@ -1432,6 +1655,7 @@ impl NotificationRuntime {
             return;
         }
         self.resolve_toasts();
+        self.resolve_prompt();
         self.resolve_center();
         self.resolve_bars();
         self.try_render();
@@ -2211,6 +2435,7 @@ impl NotificationRuntime {
             PointerFocus::Toast(surface) => self.resolve_toast_hover(surface, x, y),
             PointerFocus::Center => self.resolve_center_hover(x, y),
             PointerFocus::Bar(surface) => self.resolve_bar_hover(surface, x, y),
+            PointerFocus::Prompt => self.resolve_prompt_hover(x, y),
             PointerFocus::None => {}
         }
     }
@@ -3121,8 +3346,80 @@ impl NotificationRuntime {
 
     fn try_render(&mut self) {
         self.render_toasts();
+        self.render_prompt();
         self.render_center();
         self.render_bars();
+    }
+
+    /// Draws the open pairing question.
+    ///
+    /// A surface that cannot be drawn takes the question down with it and refuses the pairing:
+    /// leaving a device waiting on an answer nobody can be shown is worse than telling it no.
+    fn render_prompt(&mut self) {
+        if self.pairing.pending().is_none() {
+            return;
+        }
+        let data = (self as *mut Self).cast();
+        // SAFETY: the display owns this surface and the runtime outlives its frame listener.
+        let (width, height) = match unsafe {
+            prepare_frame(&mut self.prompt, self.display, &self.frame_listener, data)
+        } {
+            FramePrep::Skip => return,
+            FramePrep::RendererLost => {
+                self.fail_pairing("the pairing question could not be drawn");
+                return;
+            }
+            FramePrep::Ready { width, height } => (width, height),
+        };
+        let Some(request) = self.pairing.pending() else {
+            return;
+        };
+        let scratch = PromptStrings::new(
+            request,
+            self.pairing_typed.text(),
+            self.pairing_typed.cursor(),
+        );
+        let composed = prompt::compose(
+            self.prompt_layout(),
+            self.prompt_hover,
+            self.prompt.scale.factor(),
+            &self.theme.palette,
+            &scratch,
+        );
+        let scene = RenderScene {
+            shapes: &composed.shapes,
+            text: &composed.text,
+            icon_glyphs: &[],
+            icons: &[],
+            images: &[],
+            editor_clip: None,
+            underlays: &[],
+            clipped_text: &[],
+            editor_overlays: &[],
+            overlays: &[],
+        };
+        // SAFETY: the prompt renderer and surface were prepared for exactly this frame.
+        let result = unsafe {
+            self.prompt
+                .renderer
+                .as_mut()
+                .expect("renderer exists")
+                .render(self.prompt.surface, width, height, scene)
+        };
+        if result.is_ok() {
+            self.prompt.pacing.mark_render_succeeded();
+        } else {
+            self.fail_pairing("the pairing question could not be drawn");
+        }
+    }
+
+    /// Refuses the open question because it cannot be shown.
+    ///
+    /// Refused rather than dropped. A device left waiting on an answer nobody can be shown holds
+    /// its connection open until BlueZ gives up; told no, it stops.
+    fn fail_pairing(&mut self, reason: &str) {
+        self.log.error("bluetooth.agent", reason);
+        self.answer_pairing(PairingAnswer::Reject);
     }
 
     /// The hover a given toast instance should visually show. Only the instance the pointer is
@@ -3460,6 +3757,179 @@ impl NotificationRuntime {
     fn uses_synthetic_proxies(&self) -> bool {
         false
     }
+    fn prompt_layout(&self) -> PromptLayout {
+        PromptLayout::new(self.prompt.width, self.prompt.height)
+    }
+
+    fn resolve_prompt_hover(&mut self, x: f32, y: f32) {
+        let hovered = self.prompt_layout().zone_at(x, y);
+        if std::mem::replace(&mut self.prompt_hover, hovered) == hovered {
+            return;
+        }
+        self.prompt.pacing.mark_dirty();
+        self.try_render();
+    }
+
+    /// Answers the question with whichever button was pressed.
+    ///
+    /// Only the two buttons answer. A press anywhere else on the surface does nothing at all: a
+    /// stray press near a pairing dialog must not be able to confirm one.
+    fn press_prompt(&mut self, x: f32, y: f32) {
+        match self.prompt_layout().zone_at(x, y) {
+            Some(PromptZone::Accept) => self.accept_pairing(),
+            Some(PromptZone::Reject) => self.answer_pairing(PairingAnswer::Reject),
+            None => {}
+        }
+    }
+
+    /// Accepts, when there is something to accept with.
+    ///
+    /// A typed prompt with an empty or unusable field is left open rather than sent. An empty PIN
+    /// is not the user choosing an empty PIN, and a passkey that is not a number is not a passkey
+    /// — sending either would answer a question the user has not finished.
+    fn accept_pairing(&mut self) {
+        let Some(answer) = self.pairing_acceptance() else {
+            return;
+        };
+        self.answer_pairing(answer);
+    }
+
+    /// Applies one translated key to the open question.
+    fn press_prompt_key(&mut self, evdev_key: u32) {
+        let Some(input) = self
+            .xkb
+            .as_mut()
+            .and_then(|keyboard| keyboard.input_for_key(evdev_key))
+        else {
+            return;
+        };
+        // Only the prompts that asked for something take typing. On a code this machine is
+        // displaying there is nothing to type here — the typing happens on the other device.
+        let typing = self
+            .pairing
+            .pending()
+            .is_some_and(|request| request.prompt.needs_input());
+        let changed = match input {
+            KeyInput::Action(KeyAction::Dismiss) => {
+                self.answer_pairing(PairingAnswer::Reject);
+                return;
+            }
+            KeyInput::Action(KeyAction::Activate) => {
+                self.accept_pairing();
+                return;
+            }
+            KeyInput::Action(action) if typing => match pairing_edit(action) {
+                Some(edit) => self.pairing_typed.apply(edit),
+                None => false,
+            },
+            KeyInput::Text(text) if typing => self.insert_pairing_text(&text.to_string()),
+            KeyInput::ComposedText(text) if typing => self.insert_pairing_text(&text),
+            _ => false,
+        };
+        if !changed {
+            return;
+        }
+        self.prompt.pacing.mark_dirty();
+        self.try_render();
+    }
+
+    /// Adds typed text, up to the longest code that can be sent.
+    ///
+    /// Bounded rather than trusted: what arrives here is keyboard input, but a held key and a
+    /// composed sequence both repeat, and a field that grew without limit would be one more place
+    /// an unattended keyboard can consume memory.
+    fn insert_pairing_text(&mut self, text: &str) -> bool {
+        let room = MAX_PAIRING_TYPED.saturating_sub(self.pairing_typed.text().chars().count());
+        if room == 0 {
+            return false;
+        }
+        let clipped: String = text.chars().take(room).collect();
+        self.pairing_typed.insert(&clipped)
+    }
+
+    /// Brings the pairing surface up while a question is open, and takes it down when none is.
+    ///
+    /// Modelled on the centre's own resolution, and separate from it on purpose: the two can be
+    /// up at once, and a question that closed because somebody opened their notifications would
+    /// be a device refused for a reason that has nothing to do with it.
+    fn resolve_prompt(&mut self) {
+        if self.pairing.pending().is_none() {
+            self.destroy_prompt();
+            return;
+        }
+        if !self.prompt.surface.is_null()
+            || self.presentation_disabled
+            || self.display.is_null()
+            || self.compositor.is_null()
+            || self.compositor_version < 3
+            || self.layer_shell.is_null()
+        {
+            return;
+        }
+        let Some((global, scale)) = self.prompt_output() else {
+            return;
+        };
+        self.prompt.scale = SurfaceScale::Integer(scale.max(1));
+        let output = self.output_proxy(global);
+        // SAFETY: compositor, layer shell and target output are live proxies.
+        unsafe {
+            self.prompt.surface = compositor_create_surface(self.compositor);
+            if self.prompt.surface.is_null() {
+                return;
+            }
+            self.prompt.layer = layer_shell_get_surface(
+                self.layer_shell,
+                self.prompt.surface,
+                output,
+                LAYER_TOP,
+                self.layer_shell_version,
+            );
+            let data = (self as *mut Self).cast();
+            let listener = &self.layer_listener;
+            if self.prompt.layer.is_null()
+                || add_listener(self.prompt.layer.cast(), listener, data).is_err()
+            {
+                self.destroy_prompt();
+                return;
+            }
+            layer_set_size(
+                self.prompt.layer,
+                prompt::WIDTH as u32,
+                prompt::HEIGHT as u32,
+            );
+            // Anchored to nothing, which is how layer-shell spells "centre me".
+            layer_set_anchor(self.prompt.layer, PROMPT_ANCHOR);
+            layer_set_margin(self.prompt.layer, 0, 0, 0, 0);
+            layer_set_exclusive_zone(self.prompt.layer, 0);
+            layer_set_keyboard_interactivity(self.prompt.layer, self.center_keyboard_mode());
+            surface_set_buffer_scale(self.prompt.surface, self.prompt.scale.buffer_scale());
+            surface_commit(self.prompt.surface);
+        }
+    }
+
+    /// Which output the question opens on: the same one the centre would use.
+    fn prompt_output(&self) -> Option<(u32, i32)> {
+        let target = match resolve_target(&self.outputs, self.hypr_json.as_deref()) {
+            TargetResolution::Focused(name) | TargetResolution::Fallback(name) => name,
+            TargetResolution::Unavailable => return None,
+        };
+        self.outputs
+            .iter()
+            .find(|output| output.name == target)
+            .map(|output| (output.global, output.scale))
+    }
+
+    fn destroy_prompt(&mut self) {
+        let synthetic = self.uses_synthetic_proxies();
+        if self.pointer_focus == PointerFocus::Prompt {
+            self.pointer_focus = PointerFocus::None;
+        }
+        self.prompt_hover = None;
+        self.keyboard_on_prompt = false;
+        // SAFETY: the prompt surface owns every proxy it destroys here.
+        unsafe { self.prompt.destroy(synthetic) };
+    }
+
     fn destroy_center(&mut self) {
         self.release_focus_grab();
         let synthetic = self.uses_synthetic_proxies();
@@ -3473,6 +3943,7 @@ impl NotificationRuntime {
     }
     fn disable_presentation(&mut self) {
         self.destroy_toasts();
+        self.destroy_prompt();
         self.destroy_center();
         self.destroy_bars();
         self.target = None;
@@ -4406,6 +4877,8 @@ unsafe extern "C" fn pointer_enter(
         app.pointer_serial = serial;
         app.pointer_focus = if surface.is_null() {
             PointerFocus::None
+        } else if surface == app.prompt.surface {
+            PointerFocus::Prompt
         } else if surface == app.center.surface {
             PointerFocus::Center
         } else if app.toasts.find_surface(surface).is_some() {
@@ -4456,6 +4929,7 @@ unsafe extern "C" fn pointer_button(
     let (x, y) = app.pointer_position;
     match (button, app.pointer_focus) {
         (BTN_LEFT, PointerFocus::Center) => app.press_center(x, y),
+        (BTN_LEFT, PointerFocus::Prompt) => app.press_prompt(x, y),
         (BTN_LEFT, PointerFocus::Toast(surface)) => app.press_toast(surface, x, y),
         (BTN_LEFT, PointerFocus::Bar(surface)) => app.press_bar(surface, x, y),
         (BTN_RIGHT, PointerFocus::Bar(surface)) => app.press_bar_secondary(surface, x, y),
@@ -4560,6 +5034,7 @@ unsafe extern "C" fn keyboard_enter(
     _: *mut c_void,
 ) {
     if let Some(app) = unsafe { app(data) } {
+        app.keyboard_on_prompt = !surface.is_null() && surface == app.prompt.surface;
         app.keyboard_on_center = !surface.is_null() && surface == app.center.surface;
     }
 }
@@ -4571,6 +5046,7 @@ unsafe extern "C" fn keyboard_leave(
 ) {
     if let Some(app) = unsafe { app(data) } {
         app.keyboard_on_center = false;
+        app.keyboard_on_prompt = false;
     }
 }
 unsafe extern "C" fn keyboard_key(
@@ -4581,10 +5057,17 @@ unsafe extern "C" fn keyboard_key(
     key: u32,
     state: u32,
 ) {
-    if state == WL_KEY_STATE_PRESSED
-        && let Some(app) = unsafe { app(data) }
-        && app.keyboard_on_center
-    {
+    if state != WL_KEY_STATE_PRESSED {
+        return;
+    }
+    let Some(app) = (unsafe { app(data) }) else {
+        return;
+    };
+    // The question wins where both are up. Something outside is waiting on it, and a keystroke
+    // meant for an answer must not scroll a list instead.
+    if app.keyboard_on_prompt {
+        app.press_prompt_key(key);
+    } else if app.keyboard_on_center {
         app.press_center_key(key);
     }
 }
@@ -4708,6 +5191,130 @@ mod tests {
 
         assert_eq!(runtime.theme, chosen.theme());
         assert!(!runtime.center.pacing.can_render(400, 400));
+    }
+
+    use crate::bluetooth::pairing::PairingRequest;
+
+    fn asking(runtime: &mut NotificationRuntime, prompt: PairingPrompt) {
+        assert!(runtime.pairing.ask(PairingRequest {
+            device: "/org/bluez/hci0/dev_00_11_22_33_44_55".to_owned(),
+            prompt,
+        }));
+        runtime.pairing_typed.clear();
+        runtime.prompt_deadline = Some(runtime.now() + PAIRING_TIMEOUT);
+    }
+
+    #[test]
+    fn a_question_that_asked_for_nothing_is_answered_by_a_press_alone() {
+        let mut runtime = runtime_with_notification();
+        asking(&mut runtime, PairingPrompt::Confirm { passkey: 42 });
+
+        // Every prompt that carries its own code needs only a yes, and the accepting button is
+        // what says it.
+        assert_eq!(runtime.pairing_acceptance(), Some(PairingAnswer::Accept));
+        runtime.accept_pairing();
+        assert!(runtime.pairing.pending().is_none());
+        assert!(runtime.prompt_deadline.is_none());
+    }
+
+    #[test]
+    fn an_unfinished_code_is_not_an_answer() {
+        // Sending an empty PIN would tell the device the user chose one, and a passkey that is
+        // not a number is not a passkey. Both leave the question open so it can be finished.
+        let mut runtime = runtime_with_notification();
+        asking(&mut runtime, PairingPrompt::RequestPin);
+        assert_eq!(runtime.pairing_acceptance(), None);
+        runtime.accept_pairing();
+        assert!(runtime.pairing.pending().is_some());
+
+        runtime.end_pairing(PairingEnd::Cancelled);
+        asking(&mut runtime, PairingPrompt::RequestPasskey);
+        runtime.pairing_typed.insert("not a number");
+        assert_eq!(runtime.pairing_acceptance(), None);
+        runtime.accept_pairing();
+        assert!(runtime.pairing.pending().is_some());
+
+        // And a code that is one is.
+        runtime.pairing_typed.clear();
+        runtime.pairing_typed.insert("123456");
+        assert_eq!(
+            runtime.pairing_acceptance(),
+            Some(PairingAnswer::Passkey(123_456))
+        );
+    }
+
+    #[test]
+    fn a_typed_code_stops_at_the_longest_one_that_can_be_sent() {
+        // What arrives here is keyboard input, and a held key repeats. A field that grew without
+        // limit would be one more place an unattended keyboard can consume memory.
+        let mut runtime = runtime_with_notification();
+        asking(&mut runtime, PairingPrompt::RequestPin);
+
+        for _ in 0..MAX_PAIRING_TYPED + 8 {
+            runtime.insert_pairing_text("7");
+        }
+
+        assert_eq!(
+            runtime.pairing_typed.text().chars().count(),
+            MAX_PAIRING_TYPED
+        );
+        // And one more press changes nothing rather than silently truncating what follows.
+        assert!(!runtime.insert_pairing_text("7"));
+    }
+
+    #[test]
+    fn a_second_device_is_refused_rather_than_replacing_the_first() {
+        // BlueZ reads a refusal as "this agent is busy" and can fall back. Replacing would drop
+        // the open question silently and leave the first device waiting on an answer nobody is
+        // going to give.
+        let mut runtime = runtime_with_notification();
+        asking(&mut runtime, PairingPrompt::Confirm { passkey: 1 });
+
+        assert!(!runtime.pairing.ask(PairingRequest {
+            device: "/org/bluez/hci0/dev_66_77_88_99_aa_bb".to_owned(),
+            prompt: PairingPrompt::Confirm { passkey: 2 },
+        }));
+        assert_eq!(
+            runtime
+                .pairing
+                .pending()
+                .map(|request| request.device.as_str()),
+            Some("/org/bluez/hci0/dev_00_11_22_33_44_55")
+        );
+    }
+
+    #[test]
+    fn a_question_nobody_answered_gives_up_on_its_own() {
+        // A device cannot be left holding a connection because nobody was at the machine, and a
+        // dialog nobody dismissed must not sit over the desktop until the session ends.
+        let mut runtime = runtime_with_notification();
+        asking(&mut runtime, PairingPrompt::Authorize);
+        let deadline = runtime.prompt_deadline.expect("the question is on a clock");
+
+        // Until then the cycle is not allowed to sleep past it.
+        assert!(runtime.bounded_timeout(-1) >= 0);
+        runtime.prompt_deadline = Some(Duration::ZERO);
+        runtime.drain_pairing();
+
+        assert!(runtime.pairing.pending().is_none());
+        assert!(runtime.prompt_deadline.is_none());
+        assert!(deadline > Duration::ZERO);
+    }
+
+    #[test]
+    fn closing_the_question_leaves_nothing_of_it_behind() {
+        // A code typed into a pairing prompt is not a secret, but it is also nothing this
+        // process has any reason to keep once the question it belonged to is gone.
+        let mut runtime = runtime_with_notification();
+        asking(&mut runtime, PairingPrompt::RequestPin);
+        runtime.pairing_typed.insert("0000");
+
+        runtime.end_pairing(PairingEnd::Cancelled);
+
+        assert!(runtime.pairing.pending().is_none());
+        assert!(runtime.pairing_typed.text().is_empty());
+        assert!(runtime.prompt_deadline.is_none());
+        assert!(runtime.prompt.surface.is_null());
     }
 
     fn runtime_with_notifications(count: usize) -> NotificationRuntime {

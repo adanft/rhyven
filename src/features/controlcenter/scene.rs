@@ -1939,7 +1939,7 @@ mod tests {
 
     fn prompt() -> Control {
         Control {
-            id: ControlId::Pairing,
+            id: ControlId::Secret,
             section: None,
             glyph: "",
             label: "Does this code match the other device?".into(),

@@ -6,7 +6,6 @@
 //! flows with their own failure modes, and a quick control that could half-fail would be worse
 //! than not offering it.
 
-use crate::bluetooth::pairing::{PairingPrompt, PairingRequest};
 use crate::platform::audio::{AudioState, Device, Direction, Stream};
 use crate::platform::backlight::Brightness;
 use crate::platform::bluetooth::{AdapterInfo, Device as BluetoothDevice};
@@ -39,8 +38,6 @@ pub(crate) enum ControlId {
     /// The devices the adapter knows about, when it is on.
     BluetoothDevices,
     PowerProfile,
-    /// A pairing question, which is not a control at all — see `ControlKind::Prompt`.
-    Pairing,
     /// A network asking for its password. The same row shape, a different question.
     Secret,
     /// A network asking for an account, which is a name and a secret rather than one field.
@@ -279,11 +276,6 @@ pub(crate) enum ControlIntent {
     },
     ToggleStreamMute {
         id: u32,
-    },
-    /// The answer to the open pairing question. Carries only the decision: what an acceptance
-    /// means on the wire depends on the question, which the runtime still holds.
-    AnswerPairing {
-        accept: bool,
     },
     /// The answer to a network's request for its password. Carries only the decision, for the same
     /// reason — and so a password never travels through a value anything else can hold.
@@ -573,60 +565,6 @@ pub(crate) fn secret_control(name: &str, typed: &str) -> Control {
             detail: Some(typed.to_owned()),
             secondary: None,
             accept: "Join",
-        },
-    }
-}
-
-/// Turns an open pairing question into the row that asks it.
-///
-/// Pure, and separate from `controls`: the rest of the panel is a reading of the machine, while
-/// this is a conversation that happens to be in progress. Composing them is the runtime's job,
-/// which is the only place that knows both.
-pub(crate) fn pairing_control(request: &PairingRequest, typed: &str) -> Control {
-    let (label, detail, accept) = match &request.prompt {
-        PairingPrompt::Confirm { passkey } => (
-            "Does this code match the other device?".to_owned(),
-            Some(format!("{passkey:06}")),
-            "Confirm",
-        ),
-        PairingPrompt::DisplayPasskey { passkey, entered } => (
-            "Type this code on the other device".to_owned(),
-            // The digits already accepted are dimmed by being dropped: what is left is what the
-            // user still has to type, which is the only part they can act on.
-            Some(format!("{passkey:06}")[usize::from(*entered).min(6)..].to_owned()),
-            "Done",
-        ),
-        PairingPrompt::DisplayPin { pin } => (
-            "Type this PIN on the other device".to_owned(),
-            Some(pin.clone()),
-            "Done",
-        ),
-        PairingPrompt::RequestPasskey => (
-            "Type the code shown on the other device".to_owned(),
-            Some(typed.to_owned()),
-            "Send",
-        ),
-        PairingPrompt::RequestPin => (
-            "Type the other device's PIN".to_owned(),
-            Some(typed.to_owned()),
-            "Send",
-        ),
-        PairingPrompt::Authorize => ("Pair with this device?".to_owned(), None, "Pair"),
-        PairingPrompt::AuthorizeService { .. } => (
-            "Let this device use another service?".to_owned(),
-            None,
-            "Allow",
-        ),
-    };
-    Control {
-        id: ControlId::Pairing,
-        section: None,
-        glyph: GLYPH_BLUETOOTH,
-        label,
-        kind: ControlKind::Prompt {
-            detail,
-            secondary: None,
-            accept,
         },
     }
 }
@@ -960,13 +898,6 @@ impl Control {
     /// What pressing this control's glyph or switch means.
     pub(crate) fn press_intent(&self, option: Option<usize>) -> Option<ControlIntent> {
         match (self.id, &self.kind) {
-            // Checked before everything else, and by button rather than by row: a pairing answer
-            // is the one press here that cannot be taken back.
-            (ControlId::Pairing, ControlKind::Prompt { .. }) => {
-                Some(ControlIntent::AnswerPairing {
-                    accept: option? == 0,
-                })
-            }
             (ControlId::Secret, ControlKind::Prompt { .. }) => Some(ControlIntent::AnswerSecret {
                 accept: option? == 0,
             }),
