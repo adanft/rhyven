@@ -85,6 +85,16 @@ impl ToastState {
         self.promote(records, now);
     }
 
+    /// Drops the whole presentation, queue included.
+    ///
+    /// Absolute by design, criticals included: its caller is the center taking the display over,
+    /// and a critical toast left standing over the panel listing the same record would be the
+    /// one notification shown twice. Nothing here touches the records themselves.
+    pub(super) fn clear(&mut self) {
+        self.visible.clear();
+        self.pending.clear();
+    }
+
     pub(super) fn visible(&self) -> &[LifecycleToken] {
         &self.visible
     }

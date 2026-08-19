@@ -1466,7 +1466,10 @@ impl NotificationRuntime {
         } else {
             // A reopened center always starts at the newest record.
             self.center_scroll = 0;
-            self.state.open_center();
+            self.state.open_center(self.now());
+            // The toast column just emptied: its surfaces have to repaint before the panel
+            // covers a card that is no longer part of the presentation.
+            self.toasts.mark_all_dirty();
             // Opening consumes the unread markers, which are part of the stored snapshot.
             self.history_dirty = true;
         }
@@ -4615,7 +4618,7 @@ mod tests {
     }
 
     fn arm_center_surface(runtime: &mut NotificationRuntime) {
-        runtime.state.open_center();
+        runtime.state.open_center(runtime.now());
         runtime.center.surface = std::ptr::NonNull::<wl_surface>::dangling().as_ptr();
         runtime.center.layer = (&raw mut CENTER_LAYER_PLACEHOLDER).cast::<zwlr_layer_surface_v1>();
         runtime.center.configured = true;

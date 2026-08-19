@@ -376,9 +376,22 @@ impl NotificationState {
 
     /// Opens the future center presentation and consumes the unread-history indicator.
     /// Repeating this action is intentionally idempotent.
-    pub(crate) fn open_center(&mut self) {
+    ///
+    /// The center takes the display over, so the toast presentation ends with it: a record the
+    /// panel already lists is not also a card floating over that panel. Only the presentation
+    /// ends — no record is closed, none stops being actionable, and nothing is signalled to the
+    /// sender. Opening a panel is not an answer to a notification.
+    pub(crate) fn open_center(&mut self, now: Duration) {
         self.center_open = true;
         self.history.mark_all_read();
+        // A queued toast had its expiry frozen so a full column could not let it die unseen.
+        // The center is where it is seen now, so its clock starts again rather than staying
+        // frozen with no toast left to ever thaw it.
+        let queued: Vec<_> = self.toasts.pending().to_vec();
+        self.toasts.clear();
+        for lifecycle in queued {
+            self.resume_expiry(lifecycle, now);
+        }
     }
 
     pub(crate) fn close_center(&mut self) {
@@ -451,8 +464,14 @@ impl NotificationState {
         }
     }
 
+    /// Whether an arrival becomes a toast at all.
+    ///
+    /// Two independent reasons say no. Do-not-disturb silences everything but critical, which is
+    /// the message the user cannot afford to miss. An open center silences everything including
+    /// critical, because the panel underneath is already showing the same record — this is not
+    /// about not disturbing anyone, it is about not saying the same thing twice.
     fn toast_eligible(&self, urgency: Urgency) -> bool {
-        !self.dnd_enabled || urgency == Urgency::Critical
+        !self.center_open && (!self.dnd_enabled || urgency == Urgency::Critical)
     }
 
     fn allocate_id(&mut self) -> NotificationId {
@@ -560,6 +579,108 @@ mod tests {
     }
 
     #[test]
+    fn opening_the_center_ends_the_toast_presentation_without_answering_anything() {
+        let mut state = NotificationState::default();
+        let urgencies = [
+            Urgency::Low,
+            Urgency::Normal,
+            Urgency::Critical,
+            Urgency::Normal,
+        ];
+        let lifecycles: Vec<_> = urgencies
+            .iter()
+            .map(|urgency| {
+                accepted(state.receive(
+                    request(*urgency, Timeout::SenderDefault),
+                    Duration::ZERO,
+                    TEST_WALL_CLOCK,
+                ))
+            })
+            .collect();
+        assert_eq!(state.visible_toasts().len(), lifecycles.len());
+
+        state.open_center(Duration::ZERO);
+
+        // Nothing floats over the panel listing the same records — critical included, because
+        // this is not do-not-disturb: it is the same message refusing to be shown twice.
+        assert!(state.visible_toasts().is_empty());
+        assert!(state.toasts.pending().is_empty());
+        // The records are untouched. Opening a panel is not an answer to a notification, so
+        // every one of them is still live, still actionable, and still owes its sender a close.
+        assert_eq!(state.records().len(), lifecycles.len());
+        for lifecycle in &lifecycles {
+            assert!(
+                state
+                    .records()
+                    .iter()
+                    .any(|record| record.lifecycle == *lifecycle)
+            );
+            assert!(state.history().iter().any(|entry| entry.id == lifecycle.id));
+        }
+    }
+
+    #[test]
+    fn an_open_center_never_lets_the_same_record_arrive_as_a_toast_as_well() {
+        let mut state = NotificationState::default();
+        state.open_center(Duration::ZERO);
+
+        for urgency in [Urgency::Low, Urgency::Normal, Urgency::Critical] {
+            let lifecycle = accepted(state.receive(
+                request(urgency, Timeout::SenderDefault),
+                Duration::ZERO,
+                TEST_WALL_CLOCK,
+            ));
+            // Delivered, listed, and answerable — just not shown twice.
+            assert!(state.history().iter().any(|entry| entry.id == lifecycle.id));
+            assert!(
+                state
+                    .records()
+                    .iter()
+                    .any(|record| record.lifecycle == lifecycle)
+            );
+        }
+        assert!(state.visible_toasts().is_empty());
+        assert!(state.toasts.pending().is_empty());
+
+        // Closing it hands the display back: the next arrival is a toast again.
+        state.close_center();
+        let after = accepted(state.receive(
+            request(Urgency::Normal, Timeout::SenderDefault),
+            Duration::ZERO,
+            TEST_WALL_CLOCK,
+        ));
+        assert_eq!(state.visible_toasts(), &[after]);
+    }
+
+    #[test]
+    fn a_queued_toast_the_center_took_over_starts_its_clock_again() {
+        let mut state = NotificationState::default();
+        let mut clock = FakeClock::default();
+        // Fill the visible column, then queue one behind it. The queued one is frozen so a full
+        // column cannot let it die before anyone sees it.
+        let queued = (0..7)
+            .map(|_| {
+                accepted(state.receive(
+                    request(Urgency::Normal, Timeout::Explicit(Duration::from_secs(5))),
+                    clock.now(),
+                    TEST_WALL_CLOCK,
+                ))
+            })
+            .last()
+            .expect("the loop accepts at least one");
+        assert!(state.toasts.pending().contains(&queued));
+        assert!(deadline_of(&state, queued).is_none());
+
+        clock.advance(Duration::from_secs(30));
+        state.open_center(clock.now());
+
+        // The center is where it is read now, so the freeze ends with the queue rather than
+        // outliving it and leaving a record that can never expire.
+        let deadline = deadline_of(&state, queued).expect("the queued record thaws");
+        assert_eq!(deadline, clock.now() + Duration::from_secs(5));
+    }
+
+    #[test]
     fn opening_center_is_idempotent_and_marks_history_read() {
         let mut state = NotificationState::default();
         let lifecycle = accepted(state.receive(
@@ -570,8 +691,8 @@ mod tests {
         assert_eq!(state.history()[0].id, lifecycle.id);
         assert!(state.history()[0].unread);
 
-        state.open_center();
-        state.open_center();
+        state.open_center(Duration::ZERO);
+        state.open_center(Duration::ZERO);
 
         assert!(state.center_open());
         assert!(state.history().iter().all(|entry| !entry.unread));
@@ -1676,7 +1797,7 @@ mod tests {
         ));
         // Opening the center is the only thing that marks history read, so the test uses it
         // rather than a helper that exists for nobody else.
-        state.open_center();
+        state.open_center(Duration::ZERO);
         let mut replacement = request(Urgency::Critical, Timeout::SenderDefault);
         replacement.replaces_id = Some(first.id);
         replacement.summary = "updated".into();
