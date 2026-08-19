@@ -73,7 +73,7 @@ const HEADER_BASELINE: f32 = HEADER_TOP + 16.0;
 /// The narrowest the age may be squeezed before the sender's name has to give way instead.
 const AGE_WIDTH: f32 = 44.0;
 /// Between the sender and the age, drawn only when there is something on both sides of it.
-const HEADER_SEPARATOR: &str = "\u{00b7}";
+const HEADER_SEPARATOR: &str = "\u{2022}";
 const SEPARATOR_WIDTH: f32 = 4.0;
 const SEPARATOR_GAP: f32 = 5.0;
 /// Gap, glyph, gap: what the separator costs the sender's slot.
@@ -108,11 +108,11 @@ const ACTION_HEIGHT: f32 = 24.0;
 const ACTION_WIDTH: f32 = 96.0;
 const ACTION_GAP: f32 = 6.0;
 const ACTION_LABEL_BASELINE: f32 = 16.0;
-const DISMISS_LABEL: &str = "\u{00d7}";
+const DISMISS_LABEL: &str = "\u{f0156}";
 /// The control that opens and closes a long body. Chevrons, from the same icon font every other
 /// glyph in this shell comes from.
-const EXPAND_LABEL: &str = "\u{f078}";
-const COLLAPSE_LABEL: &str = "\u{f077}";
+const EXPAND_LABEL: &str = "\u{f0140}";
+const COLLAPSE_LABEL: &str = "\u{f0143}";
 /// Smaller than the close control beside it: closing a notification is the decision, and showing
 /// more of one is not. It sits in the same column so the two can only ever share an edge.
 const EXPAND_SIZE: f32 = 20.0;

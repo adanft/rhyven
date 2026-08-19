@@ -22,8 +22,8 @@ const LABEL_SIZE: f32 = 13.0;
 const TITLE_SIZE: f32 = 14.0;
 const LABEL_INSET: f32 = 10.0;
 /// The marker on an entry that has its own menu under it, and on the row that leaves one.
-const SUBMENU_MARKER: &str = "\u{f054}";
-const BACK_MARKER: &str = "\u{f053}";
+const SUBMENU_MARKER: &str = "\u{203a}";
+const BACK_MARKER: &str = "\u{2039}";
 const MARKER_WIDTH: f32 = 20.0;
 /// How far the menu sits from the icon that opened it, and from the edges of the display.
 const ANCHOR_GAP: f32 = 6.0;

@@ -97,7 +97,7 @@ const BRIGHTNESS_STEP: i32 = 1;
 /// the short bursts a load module exists to show.
 const STATS_INTERVAL: Duration = Duration::from_secs(1);
 /// Drawn while a bitmap is decoding and kept when none resolves, so the slot is never blank.
-const ICON_FALLBACK: &str = "\u{f0f3}";
+const ICON_FALLBACK: &str = "\u{f009c}";
 const WL_SEAT_CAPABILITY_POINTER: u32 = 1;
 const WL_SEAT_CAPABILITY_KEYBOARD: u32 = 2;
 const WL_KEY_STATE_PRESSED: u32 = 1;

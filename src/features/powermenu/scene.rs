@@ -77,10 +77,10 @@ impl Colors {
     }
 }
 
-const GLYPH_LOCK: &str = "\u{f023}";
-const GLYPH_SUSPEND: &str = "\u{f186}";
-const GLYPH_LOGOUT: &str = "\u{f2f5}";
-const GLYPH_REBOOT: &str = "\u{f021}";
+const GLYPH_LOCK: &str = "\u{f456}";
+const GLYPH_SUSPEND: &str = "\u{f4ee}";
+const GLYPH_LOGOUT: &str = "\u{f426}";
+const GLYPH_REBOOT: &str = "\u{ead2}";
 const GLYPH_POWER_OFF: &str = "\u{f011}";
 
 const fn glyph(action: SessionAction) -> &'static str {

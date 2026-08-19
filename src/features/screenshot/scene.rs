@@ -15,15 +15,15 @@ use crate::shared::ui::{
 use crate::theme::Theme;
 
 /// The mark heading each settings row.
-const TIMER_GLYPH: &str = "\u{F0150}";
-const CURSOR_GLYPH: &str = "\u{F0641}";
+const TIMER_GLYPH: &str = "\u{e385}";
+const CURSOR_GLYPH: &str = "\u{ec5c}";
 
 /// The glyph and the word one capture target is known by.
 const fn target_content(target: Target) -> (&'static str, &'static str) {
     match target {
         Target::All => ("\u{F037A}", "All"),
         Target::Monitor => ("\u{F0379}", "Monitor"),
-        Target::Window => ("\u{F0640}", "Window"),
+        Target::Window => ("\u{ebee}", "Window"),
         Target::Area => ("\u{F019E}", "Area"),
     }
 }
