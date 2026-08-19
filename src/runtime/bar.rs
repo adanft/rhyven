@@ -158,7 +158,12 @@ impl Bars {
     /// also urgent, and this is the one place both of Hyprland's ways of telling us that (a
     /// monitor's active workspace changing, or the workspace itself activating) already funnel
     /// through, since both trigger a `StateChanged` event and this reply is read on every one.
-    pub(crate) fn adopt_workspaces(&mut self, workspaces: &str, monitors: &str) -> bool {
+    pub(crate) fn adopt_workspaces(
+        &mut self,
+        workspaces: &str,
+        monitors: &str,
+        focused_output: Option<&str>,
+    ) -> bool {
         let active = parse_active_workspaces(monitors);
         let next: Vec<_> = parse_workspaces(workspaces)
             .into_iter()
@@ -166,6 +171,7 @@ impl Bars {
                 focused: active
                     .iter()
                     .any(|(monitor, active_id)| *monitor == output && *active_id == id),
+                output_focused: focused_output == Some(output.as_str()),
                 id,
                 name,
                 output,
@@ -306,7 +312,7 @@ mod tests {
     fn each_bar_gets_its_own_output_in_id_order() {
         let mut bars = Bars::default();
 
-        assert!(bars.adopt_workspaces(WORKSPACES, MONITORS));
+        assert!(bars.adopt_workspaces(WORKSPACES, MONITORS, Some("DP-1")));
 
         let first = bars.workspaces_for("DP-1");
         assert_eq!(
@@ -322,17 +328,52 @@ mod tests {
             1
         );
         assert!(first[1].focused);
-        assert_eq!(bars.workspaces_for("HDMI-A-1").len(), 1);
+        assert!(first.iter().all(|workspace| workspace.output_focused));
+        let second = bars.workspaces_for("HDMI-A-1");
+        assert_eq!(second.len(), 1);
+        assert!(second[0].focused);
+        assert!(!second[0].output_focused);
         assert!(bars.workspaces_for("absent").is_empty());
+    }
+
+    #[test]
+    fn focus_changes_move_accent_eligibility_between_outputs() {
+        let mut bars = Bars::default();
+        bars.adopt_workspaces(WORKSPACES, MONITORS, Some("DP-1"));
+
+        assert!(bars.workspaces_for("DP-1")[1].output_focused);
+        assert!(!bars.workspaces_for("HDMI-A-1")[0].output_focused);
+
+        assert!(bars.adopt_workspaces(WORKSPACES, MONITORS, Some("HDMI-A-1")));
+        assert!(!bars.workspaces_for("DP-1")[1].output_focused);
+        assert!(bars.workspaces_for("HDMI-A-1")[0].output_focused);
+    }
+
+    #[test]
+    fn missing_or_unknown_focus_leaves_every_output_unaccented() {
+        let mut bars = Bars::default();
+        assert!(bars.adopt_workspaces(WORKSPACES, MONITORS, None));
+        assert!(
+            bars.workspaces
+                .iter()
+                .all(|workspace| !workspace.output_focused)
+        );
+
+        assert!(!bars.adopt_workspaces(WORKSPACES, MONITORS, Some("unknown")));
+        assert!(
+            bars.workspaces
+                .iter()
+                .all(|workspace| !workspace.output_focused)
+        );
     }
 
     #[test]
     fn unchanged_state_reports_no_change_so_nothing_redraws() {
         let mut bars = Bars::default();
-        assert!(bars.adopt_workspaces(WORKSPACES, MONITORS));
+        assert!(bars.adopt_workspaces(WORKSPACES, MONITORS, Some("DP-1")));
 
         // Events fire far more often than the state behind them actually differs.
-        assert!(!bars.adopt_workspaces(WORKSPACES, MONITORS));
+        assert!(!bars.adopt_workspaces(WORKSPACES, MONITORS, Some("DP-1")));
         assert!(bars.clear_workspaces());
         assert!(!bars.clear_workspaces());
     }
@@ -340,12 +381,12 @@ mod tests {
     #[test]
     fn an_urgent_workspace_survives_an_unrelated_refresh() {
         let mut bars = Bars::default();
-        bars.adopt_workspaces(WORKSPACES, MONITORS);
+        bars.adopt_workspaces(WORKSPACES, MONITORS, Some("DP-1"));
 
         // Workspace 1 is not the focused one on DP-1.
         assert!(bars.mark_urgent(1));
         // An unrelated refresh (same reply, nothing actually changed) must not drop it.
-        bars.adopt_workspaces(WORKSPACES, MONITORS);
+        bars.adopt_workspaces(WORKSPACES, MONITORS, Some("DP-1"));
 
         assert!(bars.workspaces_for("DP-1")[0].urgent);
     }
@@ -353,12 +394,12 @@ mod tests {
     #[test]
     fn focusing_an_urgent_workspace_clears_it() {
         let mut bars = Bars::default();
-        bars.adopt_workspaces(WORKSPACES, MONITORS);
+        bars.adopt_workspaces(WORKSPACES, MONITORS, Some("DP-1"));
         bars.mark_urgent(1);
 
         const REFOCUSED: &str = r#"[{"name": "DP-1", "activeWorkspace": {"id": 1}},
             {"name": "HDMI-A-1", "activeWorkspace": {"id": 5}}]"#;
-        bars.adopt_workspaces(WORKSPACES, REFOCUSED);
+        bars.adopt_workspaces(WORKSPACES, REFOCUSED, Some("DP-1"));
 
         let workspace = &bars.workspaces_for("DP-1")[0];
         assert!(workspace.focused);
@@ -368,7 +409,7 @@ mod tests {
     #[test]
     fn a_workspace_already_focused_cannot_be_marked_urgent() {
         let mut bars = Bars::default();
-        bars.adopt_workspaces(WORKSPACES, MONITORS);
+        bars.adopt_workspaces(WORKSPACES, MONITORS, Some("DP-1"));
 
         // Workspace 2 is the focused one on DP-1.
         assert!(!bars.mark_urgent(2));
@@ -378,11 +419,11 @@ mod tests {
     #[test]
     fn losing_the_compositor_stream_forgets_urgency_too() {
         let mut bars = Bars::default();
-        bars.adopt_workspaces(WORKSPACES, MONITORS);
+        bars.adopt_workspaces(WORKSPACES, MONITORS, Some("DP-1"));
         bars.mark_urgent(1);
 
         assert!(bars.clear_workspaces());
-        bars.adopt_workspaces(WORKSPACES, MONITORS);
+        bars.adopt_workspaces(WORKSPACES, MONITORS, Some("DP-1"));
 
         assert!(!bars.workspaces_for("DP-1")[0].urgent);
     }

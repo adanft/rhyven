@@ -946,7 +946,10 @@ impl NotificationRuntime {
         ) else {
             return;
         };
-        let changed = self.bars.adopt_workspaces(&workspaces, &monitors);
+        let focused_output = focused_connector_name(&monitors);
+        let changed = self
+            .bars
+            .adopt_workspaces(&workspaces, &monitors, focused_output.as_deref());
         // The same reply that names each monitor's active workspace also names the focused one,
         // which is exactly what toast placement needs. One request, two consumers.
         let focus_changed = self.hypr_json.as_deref() != Some(monitors.as_str());
@@ -5481,6 +5484,7 @@ mod tests {
         runtime.bars.adopt_workspaces(
             r#"[{"id": 1, "name": "1", "monitor": "DP-1"}, {"id": 2, "name": "2", "monitor": "DP-1"}]"#,
             r#"[{"name": "DP-1", "activeWorkspace": {"id": 2}}]"#,
+            Some("DP-1"),
         );
 
         // A `j/clients` request that can never succeed must not panic, and must leave the
@@ -5500,6 +5504,7 @@ mod tests {
         runtime.bars.adopt_workspaces(
             r#"[{"id": 1, "name": "1", "monitor": "DP-1"}, {"id": 2, "name": "2", "monitor": "DP-1"}]"#,
             r#"[{"name": "DP-1", "activeWorkspace": {"id": 2}}]"#,
+            Some("DP-1"),
         );
 
         // No `StateChanged` in this batch — dispatch must not skip the urgent event just because

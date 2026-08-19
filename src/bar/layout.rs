@@ -486,6 +486,7 @@ impl BarLayout {
         for (index, pill) in pills.iter().enumerate() {
             let state = WorkspaceState::resolve(
                 pill.workspace.focused,
+                pill.workspace.output_focused,
                 pill.workspace.urgent,
                 pill.workspace.windows,
             );
@@ -945,6 +946,7 @@ mod tests {
                 name: format!("{}", index + 1),
                 output: "DP-1".into(),
                 focused: index == focused,
+                output_focused: true,
                 windows: 1,
                 urgent: false,
             })
@@ -953,6 +955,35 @@ mod tests {
 
     fn nth_pill(layout: BarLayout, workspaces: &[Workspace], index: usize) -> Rect {
         layout.visible_pills(workspaces)[index].bounds
+    }
+
+    fn active_workspace(output: &str, output_focused: bool, windows: u32) -> Workspace {
+        Workspace {
+            id: 1,
+            name: "1".into(),
+            output: output.into(),
+            focused: true,
+            output_focused,
+            windows,
+            urgent: false,
+        }
+    }
+
+    fn first_pill_fill(workspaces: &[Workspace]) -> Color {
+        let row = bell(IndicatorState::Empty);
+        let mut labels = Vec::new();
+        let scene = BarLayout::new(1920.0).scene(
+            BarContent {
+                workspaces,
+                clock: "14:32",
+                modules: right(&row),
+            },
+            None,
+            1.0,
+            &mut labels,
+            COLORS,
+        );
+        on_islands(&scene)[0].fill
     }
 
     /// The one-module row every layout test that is not itself about the row uses: the
@@ -1514,6 +1545,7 @@ mod tests {
                 name: "1".into(),
                 output: "DP-1".into(),
                 focused: true,
+                output_focused: true,
                 windows: 0,
                 urgent: false,
             },
@@ -1522,6 +1554,7 @@ mod tests {
                 name: "2".into(),
                 output: "DP-1".into(),
                 focused: false,
+                output_focused: true,
                 windows: 2,
                 urgent: false,
             },
@@ -1530,6 +1563,7 @@ mod tests {
                 name: "3".into(),
                 output: "DP-1".into(),
                 focused: false,
+                output_focused: true,
                 windows: 0,
                 urgent: false,
             },
@@ -1558,6 +1592,45 @@ mod tests {
         assert_eq!(pills[1].fill.red, pills[2].fill.red);
         assert_eq!(pills[1].fill.green, pills[2].fill.green);
         assert_eq!(pills[1].fill.blue, pills[2].fill.blue);
+    }
+
+    #[test]
+    fn only_the_focused_outputs_active_workspace_is_accented() {
+        let focused = active_workspace("DP-1", true, 1);
+        let nonfocused = active_workspace("HDMI-A-1", false, 1);
+
+        assert_eq!(first_pill_fill(&[focused]), COLORS.pill_focused);
+        assert_eq!(first_pill_fill(&[nonfocused]), COLORS.pill_occupied);
+    }
+
+    #[test]
+    fn a_nonfocused_outputs_active_workspace_keeps_occupied_or_empty_styling() {
+        let occupied = active_workspace("HDMI-A-1", false, 2);
+        let empty = active_workspace("HDMI-A-1", false, 0);
+
+        assert_eq!(
+            first_pill_fill(std::slice::from_ref(&occupied)),
+            COLORS.pill_occupied
+        );
+        assert_eq!(first_pill_fill(&[empty]), COLORS.pill_empty);
+        assert_eq!(
+            pill_width(&occupied),
+            PILL_HEIGHT * PILL_ACTIVE_WIDTH_FACTOR
+        );
+    }
+
+    #[test]
+    fn changing_output_focus_moves_the_accent_between_active_workspaces() {
+        let mut first = active_workspace("DP-1", true, 1);
+        let mut second = active_workspace("HDMI-A-1", false, 1);
+
+        assert_eq!(first_pill_fill(&[first.clone()]), COLORS.pill_focused);
+        assert_eq!(first_pill_fill(&[second.clone()]), COLORS.pill_occupied);
+
+        first.output_focused = false;
+        second.output_focused = true;
+        assert_eq!(first_pill_fill(&[first]), COLORS.pill_occupied);
+        assert_eq!(first_pill_fill(&[second]), COLORS.pill_focused);
     }
 
     #[test]

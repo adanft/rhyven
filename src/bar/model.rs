@@ -9,7 +9,10 @@ pub(crate) struct Workspace {
     pub name: String,
     /// The output this workspace belongs to. A workspace is only ever drawn on its own bar.
     pub output: String,
+    /// Whether this is the active workspace on its output. This controls the wider pill geometry.
     pub focused: bool,
+    /// Whether this workspace's output owns the compositor's global focus.
+    pub output_focused: bool,
     /// How many windows this workspace holds. The only thing that separates "occupied" from
     /// "empty" — see [`WorkspaceState::resolve`].
     pub windows: u32,
@@ -20,9 +23,7 @@ pub(crate) struct Workspace {
     pub urgent: bool,
 }
 
-/// A workspace pill's visual state, derived fresh every render rather than stored: `focused`,
-/// `urgent`, and `windows` are the only facts that matter, and keeping them as the source of
-/// truth means there is never a second place for the three to drift out of sync.
+/// A workspace pill's visual state, derived fresh every render rather than stored.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) enum WorkspaceState {
     Active,
@@ -32,13 +33,15 @@ pub(crate) enum WorkspaceState {
 }
 
 impl WorkspaceState {
-    /// Focus outranks urgency, and urgency outranks occupancy: a workspace you are looking at
-    /// reads as active even if something on it just asked for attention, and a workspace with an
-    /// urgent window reads as urgent regardless of how many other windows it holds. Nothing
-    /// actually marks a focused workspace urgent in the first place — see `Bars::mark_urgent` —
-    /// so the first branch is defense-in-depth, not a tie this is expected to break.
-    pub(crate) const fn resolve(focused: bool, urgent: bool, windows: u32) -> Self {
-        if focused {
+    /// Global focus outranks urgency, and urgency outranks occupancy. An active workspace on
+    /// another output keeps its wider geometry but resolves through occupied/empty styling.
+    pub(crate) const fn resolve(
+        active: bool,
+        output_focused: bool,
+        urgent: bool,
+        windows: u32,
+    ) -> Self {
+        if active && output_focused {
             Self::Active
         } else if urgent {
             Self::Urgent
@@ -302,40 +305,44 @@ mod tests {
     }
 
     #[test]
-    fn focus_outranks_occupancy() {
+    fn only_an_active_workspace_on_the_focused_output_outranks_occupancy() {
         assert_eq!(
-            WorkspaceState::resolve(false, false, 0),
+            WorkspaceState::resolve(false, true, false, 0),
             WorkspaceState::Empty
         );
         assert_eq!(
-            WorkspaceState::resolve(false, false, 3),
+            WorkspaceState::resolve(false, true, false, 3),
             WorkspaceState::Occupied
         );
         assert_eq!(
-            WorkspaceState::resolve(true, false, 0),
+            WorkspaceState::resolve(true, true, false, 0),
             WorkspaceState::Active
         );
-        // Focused and occupied at once still reports active, not occupied.
+        // Per-output activity alone keeps ordinary occupied styling.
         assert_eq!(
-            WorkspaceState::resolve(true, false, 3),
-            WorkspaceState::Active
+            WorkspaceState::resolve(true, false, false, 3),
+            WorkspaceState::Occupied
+        );
+        assert_eq!(
+            WorkspaceState::resolve(true, false, false, 0),
+            WorkspaceState::Empty
         );
     }
 
     #[test]
     fn urgency_outranks_occupancy_but_not_focus() {
         assert_eq!(
-            WorkspaceState::resolve(false, true, 0),
+            WorkspaceState::resolve(false, false, true, 0),
             WorkspaceState::Urgent
         );
         // Urgent beats occupied even when the workspace also has windows.
         assert_eq!(
-            WorkspaceState::resolve(false, true, 3),
+            WorkspaceState::resolve(false, false, true, 3),
             WorkspaceState::Urgent
         );
-        // Focus wins even over a — supposedly impossible — simultaneous urgent flag.
+        // Global focus wins even over a — supposedly impossible — simultaneous urgent flag.
         assert_eq!(
-            WorkspaceState::resolve(true, true, 0),
+            WorkspaceState::resolve(true, true, true, 0),
             WorkspaceState::Active
         );
     }
