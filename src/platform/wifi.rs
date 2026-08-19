@@ -7,7 +7,7 @@
 //! none. That is a lot of behaviour to reimplement badly, and it is the same reasoning that keeps
 //! audio on `pactl` and the wallpaper on its own tool.
 
-use super::system_bus::{Property, SystemBus};
+use super::system_bus::{Call, Property, SystemBus};
 use std::process::{Command, Stdio};
 
 const NM: &str = "org.freedesktop.NetworkManager";
@@ -132,6 +132,30 @@ fn merge(networks: &mut Vec<Network>, candidate: Network) {
         }
         None => networks.push(candidate),
     }
+}
+
+/// Asks the adapter to look again for what is in range.
+///
+/// Reports only whether the request was accepted. A scan takes seconds, and what comes back is
+/// an access-point list that the panel is already re-reading on its own clock — so there is
+/// nothing here to wait for and nothing to hand back.
+///
+/// NetworkManager refuses one that arrives too soon after the last, which is the rate limit
+/// this shell wants and does not have to keep for itself: a refusal costs an unchanged list,
+/// which is what the user would have seen anyway.
+pub(crate) fn request_scan(bus: &SystemBus) -> bool {
+    let Some(device) = wireless_device(bus) else {
+        return false;
+    };
+    bus.call(
+        Call {
+            service: NM,
+            path: &device,
+            interface: WIRELESS,
+            method: "RequestScan",
+        },
+        SystemBus::no_options_argument(),
+    )
 }
 
 fn wireless_device(bus: &SystemBus) -> Option<String> {

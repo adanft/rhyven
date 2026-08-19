@@ -88,6 +88,7 @@ unsafe extern "C" {
     fn g_variant_new_string(value: *const c_char) -> *mut c_void;
     fn g_variant_new_variant(value: *mut c_void) -> *mut c_void;
     fn g_variant_new_strv(value: *const *const c_char, length: isize) -> *mut c_void;
+    fn g_variant_new_parsed(format: *const c_char, ...) -> *mut c_void;
     fn g_variant_get_child_value(value: *mut c_void, index: usize) -> *mut c_void;
     fn g_variant_lookup_value(
         dictionary: *mut c_void,
@@ -738,6 +739,20 @@ impl SystemBus {
     }
 
     /// Builds a one-string argument tuple for [`Self::call`].
+    /// Builds `(a{sv})` holding nothing: the shape a daemon asks for when it wants options and
+    /// the caller has none.
+    ///
+    /// Parsed rather than assembled. `g_variant_new`'s format language spells a dictionary as a
+    /// builder to fill, and there is nothing here to fill one with — the whole argument is the
+    /// empty dictionary itself.
+    pub(crate) fn no_options_argument() -> *mut c_void {
+        let Ok(text) = CString::new("(@a{sv} {},)") else {
+            return ptr::null_mut();
+        };
+        // SAFETY: the text is a complete literal, so no arguments follow it.
+        unsafe { g_variant_new_parsed(text.as_ptr()) }
+    }
+
     pub(crate) fn string_argument(value: &str) -> *mut c_void {
         let Ok(value) = CString::new(value) else {
             return ptr::null_mut();

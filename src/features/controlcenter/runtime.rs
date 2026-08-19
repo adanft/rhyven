@@ -42,6 +42,12 @@ const NETWORK_POLL: Duration = Duration::from_secs(3);
 /// Uptime changes once a minute at the resolution it is shown in, so asking any more often would
 /// be work with nothing behind it.
 const UPTIME_POLL: Duration = Duration::from_secs(60);
+/// How long a requested scan is given before the list is read back.
+///
+/// Longer than the ordinary poll, and deliberately so: reading the moment the request lands
+/// would return the same list it already had, and then the next read would be a full interval
+/// away — a scan whose results show up later than if none had been asked for.
+const SCAN_SETTLE: Duration = Duration::from_millis(1_500);
 
 /// What a field looks like on screen: its own text or its marks, with the caret in it.
 ///
@@ -258,6 +264,15 @@ impl Default for ControlCenterFeature {
     }
 }
 
+/// Whether this section change is the moment to ask the adapter to look again.
+///
+/// Opening the network list is the one moment somebody is definitely looking at it. Closing it is
+/// not, and neither is opening any other section: a scan keeps the radio busy, and running one to
+/// refresh a list nobody can see is battery spent on nothing.
+fn reveals_networks(before: Option<Section>, after: Option<Section>) -> bool {
+    after == Some(Section::Wifi) && before != after
+}
+
 impl ControlCenterFeature {
     fn layout(&self) -> Layout {
         Layout::centered(self.width, self.height, &self.rows, self.scroll)
@@ -356,6 +371,20 @@ impl ControlCenterFeature {
         self.streams = audio::streams();
         let changed = self.rebuilt_changed();
         self.redraw_if(changed)
+    }
+
+    /// Asks the adapter to look again, and brings the read-back forward to meet the answer.
+    ///
+    /// Nothing waits for the scan. Its results arrive as access points appearing, which the
+    /// panel's own clock already re-reads — this only moves that read close enough to the scan
+    /// that the user sees the result of the thing they just did.
+    fn rescan_wifi(&mut self) {
+        let Some(bus) = self.bus.as_ref() else {
+            return;
+        };
+        if wifi::request_scan(bus) {
+            self.next_network = Instant::now() + SCAN_SETTLE;
+        }
     }
 
     /// How long this cycle may wait before something the panel polls falls due.
@@ -557,11 +586,15 @@ impl ControlCenterFeature {
             Some(ControlTarget::Chevron(index)) => {
                 let section = self.rows[index].section;
                 // Pressing the open one closes it, and opening another closes the first.
+                let before = self.open_section;
                 self.open_section = if self.open_section == section {
                     None
                 } else {
                     section
                 };
+                if reveals_networks(before, self.open_section) {
+                    self.rescan_wifi();
+                }
                 self.rebuild();
                 OverlayEffect::Redraw
             }
@@ -1768,6 +1801,34 @@ mod tests {
 
         assert!(matches!(feature.reconcile(), OverlayEffect::Redraw));
         assert_ne!(feature.rows, before);
+    }
+
+    #[test]
+    fn only_revealing_the_network_list_asks_the_adapter_to_look_again() {
+        // Opening it is the one moment somebody is definitely looking at the list.
+        assert!(reveals_networks(None, Some(Section::Wifi)));
+        assert!(reveals_networks(
+            Some(Section::Bluetooth),
+            Some(Section::Wifi)
+        ));
+        // Closing it is not, and neither is opening anything else: a scan keeps the radio busy,
+        // and running one to refresh a list nobody can see is battery spent on nothing.
+        assert!(!reveals_networks(Some(Section::Wifi), None));
+        assert!(!reveals_networks(
+            Some(Section::Wifi),
+            Some(Section::Bluetooth)
+        ));
+        assert!(!reveals_networks(None, Some(Section::Bluetooth)));
+        // And a section that was already open is not revealed by staying open, so a redraw that
+        // happens to run this check does not scan on every cycle.
+        assert!(!reveals_networks(Some(Section::Wifi), Some(Section::Wifi)));
+
+        // The panel routes its own presses through it.
+        let mut feature = fixture();
+        press_section(&mut feature, Section::Wifi);
+        assert_eq!(feature.open_section, Some(Section::Wifi));
+        press_section(&mut feature, Section::Wifi);
+        assert_eq!(feature.open_section, None);
     }
 
     #[test]
