@@ -831,10 +831,20 @@ fn draw_row(
 ) {
     let control = &all[index];
     let bounds = layout.row_for(all, index);
+    // A card answers a press anywhere past its badge, so the whole card is what lights up —
+    // fill and ink together, the way every hovered surface in the reference does it. Lighting
+    // only part of the target it covers would be telling the user the press lands somewhere
+    // smaller than it does.
+    let card = card_state(control).is_some();
+    let body_hovered = card && hovered == Some(ControlTarget::Chevron(index));
     scene.shapes.push(RoundedRect::new(
         bounds,
         CornerRadii::all(ROW_RADIUS),
-        colors.row,
+        if body_hovered {
+            colors.row_hover
+        } else {
+            colors.row
+        },
     ));
 
     if let Some(chevron) = layout.chevron(all, index) {
@@ -867,7 +877,9 @@ fn draw_row(
     // On a card the badge is the switch. It fills with the accent when the thing is on, sits on
     // the panel's own floor when it is off, and takes the hover tone under the pointer — three
     // fills for the three things a person can be told about a control they are about to press.
-    let card = card_state(control).is_some();
+    //
+    // Its hover is its own: the badge turns the thing on and the body opens its details, and a
+    // badge that lit with the body would be promising the press it does not take.
     let lit = card_is_lit(control);
     if glyph_hovered || card {
         scene.shapes.push(RoundedRect::new(
@@ -916,7 +928,11 @@ fn draw_row(
             Rect::new(text_x, top, text_width, CARD_TITLE_SIZE),
             top + CARD_TITLE_SIZE,
             CARD_TITLE_SIZE,
-            colors.text,
+            if body_hovered {
+                colors.on_accent
+            } else {
+                colors.text
+            },
             TextAlignment::Start,
         );
         // The card's name carries the card; the reference weights it up for the same reason.
@@ -931,8 +947,12 @@ fn draw_row(
             state_top + SUBTITLE_SIZE,
             SUBTITLE_SIZE,
             // The state reads in the accent when the thing is on, which is the same colour the
-            // badge beside it is wearing — two marks, one fact.
-            if card_is_lit(control) {
+            // badge beside it is wearing — two marks, one fact. Under the pointer both of them
+            // give way to the hover ink: on that fill, an accent subtitle is the one line that
+            // would stop being legible.
+            if body_hovered {
+                colors.on_accent
+            } else if lit {
                 colors.accent
             } else {
                 colors.text_muted
@@ -1394,6 +1414,68 @@ mod tests {
             !scene.shapes.iter().any(|shape| shape.bounds == switch),
             "a card draws no separate toggle"
         );
+    }
+
+    #[test]
+    fn a_hovered_card_lights_up_whole_rather_than_in_pieces() {
+        let card = [Control {
+            section: Some(Section::Bluetooth),
+            ..heading(ControlKind::Switch {
+                on: true,
+                state: "Enabled".into(),
+            })
+        }];
+        let colors = Colors::resolve(&Theme::DEFAULT.palette);
+        let layout = Layout::centered(1920, 1080, &card, 0);
+        let bounds = layout.row_for(&card, 0);
+
+        let resting = compose(View { ..view(&card) });
+        let hovered = compose(View {
+            hovered: Some(ControlTarget::Chevron(0)),
+            ..view(&card)
+        });
+
+        // The fill under the whole card, not a chevron the card does not even draw.
+        assert!(
+            resting
+                .shapes
+                .iter()
+                .any(|shape| shape.bounds == bounds && shape.fill == colors.row)
+        );
+        assert!(
+            hovered
+                .shapes
+                .iter()
+                .any(|shape| shape.bounds == bounds && shape.fill == colors.row_hover)
+        );
+
+        // Name and state come with it. A lit card states itself in the accent, and on the hover
+        // fill that is the one line that would stop being legible.
+        let ink = |scene: &OverlayScene, content: &str| {
+            scene
+                .text
+                .iter()
+                .find(|run| run.content == content)
+                .expect("the card draws its name and its state")
+                .style
+                .color
+        };
+        assert_eq!(ink(&resting, "Wireless"), colors.text);
+        assert_eq!(ink(&resting, "Enabled"), colors.accent);
+        assert_eq!(ink(&hovered, "Wireless"), colors.on_accent);
+        assert_eq!(ink(&hovered, "Enabled"), colors.on_accent);
+
+        // The badge keeps its own hover: it turns the thing on, and the body opens its details.
+        // A badge that lit with the body would promise the press it does not take.
+        let badge = layout.glyph_for(&card, 0);
+        for scene in [&resting, &hovered] {
+            assert!(
+                scene
+                    .shapes
+                    .iter()
+                    .any(|shape| shape.bounds == badge && shape.fill == colors.accent)
+            );
+        }
     }
 
     #[test]
