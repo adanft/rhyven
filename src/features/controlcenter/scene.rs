@@ -15,6 +15,10 @@ const PANEL_RADIUS: f32 = 16.0;
 /// screen it opens on has controls nobody can reach at all.
 const PANEL_MAX_HEIGHT: f32 = 624.0;
 const ROW_HEIGHT: f32 = 54.0;
+/// An info row is taller than a control row. It stacks a name over a reading where a control
+/// keeps one line, and the reference gives it its own height rather than squeezing two lines
+/// into the space made for one.
+const INFO_HEIGHT: f32 = 64.0;
 const ROW_GAP: f32 = 6.0;
 const ROW_RADIUS: f32 = 12.0;
 /// The card across the top: who is logged in, and how long the machine has been up.
@@ -210,7 +214,21 @@ impl Layout {
                 let bands = fields as f32 * (DETAIL_HEIGHT + DEVICE_GAP);
                 ROW_HEIGHT * 0.7 + bands + ACTION_HEIGHT + DEVICE_GAP * 3.0
             }
+            Some(ControlKind::Info { .. }) => INFO_HEIGHT,
             _ => ROW_HEIGHT,
+        }
+    }
+
+    /// The band a row's own marks sit in: its glyph, its name, its reading.
+    ///
+    /// The whole row for anything that draws one band — an info row is taller than a control and
+    /// centres in all of it — and only the top of a row that grows with what it lists, where a
+    /// badge centred in the whole thing would sit halfway down a device list with nothing beside
+    /// it.
+    fn band(self, controls: &[Control], index: usize) -> f32 {
+        match controls.get(index).map(|control| &control.kind) {
+            Some(ControlKind::Devices { .. } | ControlKind::Prompt { .. }) => ROW_HEIGHT,
+            _ => self.row_height(controls, index),
         }
     }
 
@@ -403,7 +421,7 @@ impl Layout {
         }
         Rect::new(
             row.x + 6.0,
-            row.y + (ROW_HEIGHT.min(row.height) - GLYPH_BOX) * 0.5,
+            row.y + (self.band(controls, index) - GLYPH_BOX) * 0.5,
             GLYPH_BOX,
             GLYPH_BOX,
         )
@@ -836,6 +854,9 @@ fn draw_row(
     // only part of the target it covers would be telling the user the press lands somewhere
     // smaller than it does.
     let card = card_state(control).is_some();
+    // What the row's own marks centre in, which is the whole row except where it grows with a
+    // list underneath them.
+    let band = layout.band(all, index);
     let body_hovered = card && hovered == Some(ControlTarget::Chevron(index));
     scene.shapes.push(RoundedRect::new(
         bounds,
@@ -922,7 +943,7 @@ fn draw_row(
         // beside them would be the same two facts said twice in a narrower space.
     } else if let Some(state) = card_state(control) {
         let block = CARD_TITLE_SIZE + TITLE_GAP + SUBTITLE_SIZE;
-        let top = bounds.y + (ROW_HEIGHT - block) * 0.5;
+        let top = bounds.y + (band - block) * 0.5;
         let mut title = text(
             &control.label,
             Rect::new(text_x, top, text_width, CARD_TITLE_SIZE),
@@ -962,8 +983,8 @@ fn draw_row(
     } else {
         scene.text.push(text(
             &control.label,
-            Rect::new(text_x, bounds.y, text_width, ROW_HEIGHT),
-            bounds.y + ROW_HEIGHT * 0.4,
+            Rect::new(text_x, bounds.y, text_width, band),
+            bounds.y + band * 0.4,
             LABEL_SIZE,
             colors.text,
             TextAlignment::Start,
@@ -1123,9 +1144,9 @@ fn draw_row(
                         glyph_bounds.x + glyph_bounds.width + TRACK_INSET,
                         bounds.y,
                         bounds.width,
-                        ROW_HEIGHT,
+                        band,
                     ),
-                    bounds.y + ROW_HEIGHT * 0.68,
+                    bounds.y + band * 0.68,
                     VALUE_SIZE,
                     colors.text_muted,
                     TextAlignment::Start,
@@ -1140,9 +1161,9 @@ fn draw_row(
                     bounds.x + bounds.width - TRACK_INSET - STATE_WIDTH,
                     bounds.y,
                     STATE_WIDTH,
-                    ROW_HEIGHT,
+                    band,
                 ),
-                bounds.y + ROW_HEIGHT * 0.5 + VALUE_SIZE * 0.35,
+                bounds.y + band * 0.5 + VALUE_SIZE * 0.35,
                 VALUE_SIZE,
                 if *healthy {
                     colors.accent
@@ -1923,6 +1944,48 @@ mod tests {
             ),
             None
         );
+    }
+
+    #[test]
+    fn an_info_row_is_taller_than_a_control_and_centres_in_all_of_it() {
+        // It stacks a name over a reading where a control keeps one line, so the reference gives
+        // it its own height rather than squeezing two lines into the space made for one.
+        let controls = [info(), slider()];
+        let layout = Layout::centered(600, 600, &controls, 0);
+
+        assert_eq!(layout.row_for(&controls, 0).height, INFO_HEIGHT);
+        assert_eq!(layout.row_for(&controls, 1).height, ROW_HEIGHT);
+
+        // And its marks centre in the row they were given, not in the shorter one beside them.
+        for index in 0..controls.len() {
+            let row = layout.row_for(&controls, index);
+            let glyph = layout.glyph_for(&controls, index);
+            assert_eq!(
+                glyph.y - row.y,
+                row.y + row.height - (glyph.y + glyph.height)
+            );
+        }
+
+        // A device list keeps its badge at the top: centred in the whole row it would sit
+        // halfway down the entries with nothing beside it.
+        let listed = remembered();
+        let list_layout = Layout::centered(600, 600, &listed, 0);
+        let row = list_layout.row_for(&listed, 0);
+        let glyph = list_layout.glyph_for(&listed, 0);
+        assert!(glyph.y + glyph.height < row.y + row.height * 0.5);
+    }
+
+    fn slider() -> Control {
+        Control {
+            id: ControlId::OutputVolume,
+            section: None,
+            glyph: "",
+            label: "Volume".into(),
+            kind: ControlKind::Slider {
+                value: 50,
+                muted: false,
+            },
+        }
     }
 
     fn info() -> Control {
