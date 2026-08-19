@@ -9,7 +9,7 @@ use super::scene::{self, ControlTarget, Layout};
 use crate::bluetooth::pairing::{
     PairingAnswer, PairingEnd, PairingPrompt, PairingState, parse_passkey,
 };
-use crate::platform::audio::{self, AudioState, Device, Stream};
+use crate::platform::audio::{self, AudioEvents, AudioState, Device, Stream};
 use crate::platform::backlight::{self, Brightness};
 use crate::platform::bluetooth::{self, AdapterInfo, Device as BluetoothDevice};
 use crate::platform::bluetooth_agent::{AgentEvent, BluetoothAgent, PendingCall};
@@ -28,10 +28,20 @@ use crate::runtime::overlay::{
 use crate::shared::ui::Rect;
 use crate::shared::ui::{EditAction, TextInput};
 use crate::theme::Theme;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 /// The longest legacy Bluetooth PIN. A passkey is six digits and fits well inside it.
 const MAX_TYPED: usize = 16;
+
+/// How often the panel asks again for what nothing tells it about.
+///
+/// Network state has no subscription to sit on here, so it is polled. Three seconds is what the
+/// reference uses: long enough that an open panel is not a poller, short enough that a cable
+/// pulled out while someone is reading the panel does not stay connected on screen.
+const NETWORK_POLL: Duration = Duration::from_secs(3);
+/// Uptime changes once a minute at the resolution it is shown in, so asking any more often would
+/// be work with nothing behind it.
+const UPTIME_POLL: Duration = Duration::from_secs(60);
 
 /// What a field looks like on screen: its own text or its marks, with the caret in it.
 ///
@@ -114,9 +124,27 @@ pub(crate) struct ControlCenterFeature {
     /// How many whole lines the body is scrolled past. Lines, not pixels: overlay text has no
     /// clip, so a row half off the top would draw straight through the card above it.
     scroll: usize,
-    /// How long the machine has been up, sampled once when the panel opens. An overlay is looked
-    /// at for seconds, so a figure that ticked would be movement with nothing behind it.
+    /// How long the machine has been up.
     uptime: Option<String>,
+    /// The audio subscription, so a level changed by anything else reaches the panel without it
+    /// having to ask. Absent where there is no PulseAudio client to subscribe with.
+    ///
+    /// Preferred over polling wherever it exists: an event says what moved the moment it moves,
+    /// and a poll interval short enough to feel the same would be a panel that spends its life
+    /// asking questions whose answer has not changed.
+    audio_events: Option<AudioEvents>,
+    /// Where the audio descriptor landed in what this cycle asked to watch, so its result is
+    /// told apart from the bus's.
+    audio_source: Option<usize>,
+    /// How many of this cycle's descriptors belong to the bus. GLib refuses a result count that
+    /// is not exactly its own, so anything appended after them has to be sliced off first.
+    bus_sources: usize,
+    /// When the polled readings next fall due.
+    ///
+    /// Deadlines rather than counters: a cycle woken by a keystroke must not advance them, or a
+    /// panel somebody is typing into would poll far more often than one nobody is touching.
+    next_network: Instant,
+    next_uptime: Instant,
     rows: Vec<Control>,
     hovered: Option<ControlTarget>,
     /// True while a press is held on a slider, so dragging across the track keeps setting it.
@@ -192,6 +220,14 @@ impl Default for ControlCenterFeature {
             services: bus.as_ref().map(system_services::read).unwrap_or_default(),
             scroll: 0,
             uptime: crate::platform::system_stats::uptime(),
+            audio_events: AudioEvents::start(),
+            audio_source: None,
+            bus_sources: 0,
+            // Due immediately after the first cycle rather than on open: the values above were
+            // just read, and re-reading them before anything could have moved would be a poll
+            // whose only effect is a second of latency on the first real one.
+            next_network: Instant::now() + NETWORK_POLL,
+            next_uptime: Instant::now() + UPTIME_POLL,
             bus,
             context,
             plan: None,
@@ -255,6 +291,78 @@ impl ControlCenterFeature {
                 ),
             );
         }
+    }
+
+    /// Rebuilds, and reports whether what the panel actually draws moved.
+    ///
+    /// Compared rather than assumed. A reading can change without changing a single row — a
+    /// signal strength that rounds to the same bar, a byte counter behind a figure shown in
+    /// megabytes — and repainting on those would fight the hover under the pointer and redraw a
+    /// still picture every three seconds.
+    fn rebuilt_changed(&mut self) -> bool {
+        let before = std::mem::take(&mut self.rows);
+        self.rebuild();
+        self.rows != before
+    }
+
+    /// Re-reads whatever has fallen due, and redraws only if the panel changed.
+    fn reconcile(&mut self) -> OverlayEffect {
+        let now = Instant::now();
+        let mut due = false;
+        if now >= self.next_network {
+            self.next_network = now + NETWORK_POLL;
+            if let Some(bus) = self.bus.as_ref() {
+                self.services = system_services::read(bus);
+                self.networks = wifi::networks(bus);
+                self.adapters = network_devices::devices(bus);
+                self.bluetooth_adapter = bluetooth::adapter(bus);
+                self.wired_profiles = network_devices::profiles(bus);
+            }
+            self.bluetooth_devices = bluetooth::devices();
+            due = true;
+        }
+        if now >= self.next_uptime {
+            self.next_uptime = now + UPTIME_POLL;
+            self.uptime = crate::platform::system_stats::uptime();
+            due = true;
+        }
+        if !due {
+            return OverlayEffect::None;
+        }
+        let changed = self.rebuilt_changed();
+        self.redraw_if(changed)
+    }
+
+    /// Re-reads what the audio subscription said had moved.
+    ///
+    /// A subscription that ended is restarted rather than mourned: PulseAudio restarting must not
+    /// cost this panel its levels for as long as it stays open, the same way a compositor
+    /// restart does not cost the bar its workspaces.
+    fn drain_audio(&mut self) -> OverlayEffect {
+        let relevant = match self.audio_events.as_mut().map(AudioEvents::drain) {
+            Some(Some(relevant)) => relevant,
+            Some(None) => {
+                self.audio_events = AudioEvents::start();
+                true
+            }
+            None => return OverlayEffect::None,
+        };
+        if !relevant {
+            return OverlayEffect::None;
+        }
+        self.audio = audio::query();
+        self.outputs = audio::devices(audio::Direction::Output);
+        self.inputs = audio::devices(audio::Direction::Input);
+        self.streams = audio::streams();
+        let changed = self.rebuilt_changed();
+        self.redraw_if(changed)
+    }
+
+    /// How long this cycle may wait before something the panel polls falls due.
+    fn until_due(&self, now: Instant) -> Duration {
+        self.next_network
+            .min(self.next_uptime)
+            .saturating_duration_since(now)
     }
 
     fn rows_for_state(&self) -> Vec<Control> {
@@ -784,16 +892,21 @@ impl ControlCenterFeature {
             negative if negative < 0 => None,
             milliseconds => Some(Duration::from_millis(milliseconds as u64)),
         };
-        let fds = plan.fds().collect();
+        let fds: Vec<_> = plan.fds().collect();
+        self.bus_sources = fds.len();
         self.plan = Some(plan);
         FeatureSources { fds, timeout }
     }
 
     /// Dispatches whatever the bus delivered this cycle.
+    ///
+    /// Takes only the bus's own results: GLib refuses a count that is not exactly the one it
+    /// asked for, and everything appended after them belongs to somebody else.
     fn dispatch_bus(&mut self, revents: &[i16]) -> OverlayEffect {
         let (Some(context), Some(plan)) = (self.context.as_ref(), self.plan.take()) else {
             return OverlayEffect::None;
         };
+        let revents = &revents[..self.bus_sources.min(revents.len())];
         // A failed completion has already released the context by dropping the plan, and the next
         // cycle prepares a fresh one. There is nothing here to report to the user.
         let _ = context.complete_poll(plan, revents);
@@ -840,11 +953,40 @@ impl OverlayFeature for ControlCenterFeature {
     }
 
     fn prepare_sources(&mut self) -> FeatureSources {
-        self.prepare_bus()
+        let mut sources = self.prepare_bus();
+        self.audio_source = self.audio_events.as_ref().map(|events| {
+            let index = sources.fds.len();
+            sources
+                .fds
+                .push((events.fd(), crate::platform::timer::POLLIN));
+            index
+        });
+        // Whichever comes first: the bus has its own deadlines, and so does this panel. Taking
+        // the later of the two would let one of them run late for the length of the other.
+        let due = self.until_due(Instant::now());
+        sources.timeout = Some(sources.timeout.map_or(due, |bus| bus.min(due)));
+        sources
     }
 
+    /// The panel's whole reconciliation, in one place: what the bus delivered, what the audio
+    /// subscription said moved, and whatever fell due while this cycle was waiting.
     fn sources_ready(&mut self, revents: &[i16]) -> OverlayEffect {
-        self.dispatch_bus(revents)
+        let bus = self.dispatch_bus(revents);
+        let audio = match self.audio_source {
+            Some(index) if revents.get(index).is_some_and(|ready| *ready != 0) => {
+                self.drain_audio()
+            }
+            _ => OverlayEffect::None,
+        };
+        let polled = self.reconcile();
+        // The strongest answer wins: three sources looked at, and any one of them having moved
+        // the panel is a reason to draw it.
+        for effect in [bus, audio, polled] {
+            if matches!(effect, OverlayEffect::Redraw) {
+                return effect;
+            }
+        }
+        OverlayEffect::None
     }
 
     fn resized(&mut self, width: i32, height: i32) {
@@ -960,6 +1102,13 @@ mod tests {
         let mut feature = ControlCenterFeature {
             scroll: 0,
             uptime: None,
+            // No subscription and no deadline that will ever come due: a unit test must not
+            // spawn a PulseAudio client, and nothing here is measuring real time.
+            audio_events: None,
+            audio_source: None,
+            bus_sources: 0,
+            next_network: Instant::now() + Duration::from_secs(3_600),
+            next_uptime: Instant::now() + Duration::from_secs(3_600),
             joining: None,
             identity: TextInput::default(),
             typing_password: false,
@@ -1597,15 +1746,73 @@ mod tests {
     }
 
     #[test]
-    fn without_a_context_the_panel_asks_for_nothing_to_be_watched() {
-        // A machine with no bus still opens the panel. Reporting a descriptor there would have the
-        // session poll something nobody reads, and reporting a timeout would wake it for nothing.
+    fn a_reading_that_fell_due_redraws_only_when_the_panel_actually_moved() {
+        let mut feature = fixture();
+        // Due now. The fixture parks its deadlines an hour out so nothing polls behind a test's
+        // back; this is the one that asks to be polled.
+        feature.next_uptime = Instant::now();
+        let before = feature.rows.clone();
+
+        // Nothing under this fixture can have changed — there is no bus, and its uptime reads as
+        // nothing both times — so the tick costs no repaint at all. A panel that redrew on every
+        // tick would fight the hover under the pointer and repaint a still picture every three
+        // seconds for as long as it stayed open.
+        assert!(matches!(feature.reconcile(), OverlayEffect::None));
+        assert_eq!(feature.rows, before);
+        // And the deadline moved, so the next cycle does not poll again immediately.
+        assert!(feature.next_uptime > Instant::now());
+
+        // When a reading does move a row, the same path draws it.
+        feature.next_uptime = Instant::now();
+        feature.services.wireless_enabled = Some(false);
+
+        assert!(matches!(feature.reconcile(), OverlayEffect::Redraw));
+        assert_ne!(feature.rows, before);
+    }
+
+    #[test]
+    fn a_cycle_woken_by_something_else_does_not_move_the_deadlines() {
+        // Deadlines rather than counters. A panel somebody is typing into wakes many times a
+        // second, and advancing on every wake would make it poll far more often than one nobody
+        // is touching — the exact opposite of what a deadline is for.
+        let mut feature = fixture();
+        let (network, uptime) = (feature.next_network, feature.next_uptime);
+
+        for _ in 0..8 {
+            assert!(matches!(feature.sources_ready(&[]), OverlayEffect::None));
+        }
+
+        assert_eq!(feature.next_network, network);
+        assert_eq!(feature.next_uptime, uptime);
+    }
+
+    #[test]
+    fn what_the_bus_is_handed_is_only_ever_its_own() {
+        // GLib refuses a result count that is not exactly the one it asked for, and the audio
+        // descriptor is appended after the bus's. Handing it the whole slice would fail the
+        // completion every cycle on any machine that has both.
+        let mut feature = fixture();
+        feature.bus_sources = 0;
+
+        // More results than the bus asked for, which is what an appended source produces.
+        assert!(matches!(
+            feature.dispatch_bus(&[crate::platform::timer::POLLIN]),
+            OverlayEffect::None
+        ));
+    }
+
+    #[test]
+    fn without_a_context_the_panel_watches_nothing_but_keeps_its_own_clock() {
+        // A machine with no bus still opens the panel. Naming a descriptor there would have the
+        // session poll something nobody reads — but the deadline stays, because what this panel
+        // reads without a bus at all, its uptime and its Bluetooth listing, still goes stale.
         let mut feature = fixture();
 
         let requested = feature.prepare_sources();
 
         assert!(requested.fds.is_empty());
-        assert!(requested.timeout.is_none());
+        assert!(requested.timeout.is_some());
+        // Nothing is due yet, so being woken costs no repaint.
         assert!(matches!(feature.sources_ready(&[]), OverlayEffect::None));
     }
 }

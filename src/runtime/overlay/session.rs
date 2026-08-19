@@ -850,10 +850,11 @@ impl<F: OverlayFeature> OverlaySession<F> {
     }
 
     /// Hands this cycle's results back to whatever the feature asked to watch.
+    ///
+    /// Called even when the feature named no descriptor. A deadline is something it asked for
+    /// too, and a feature woken for its own timeout and then never told about it would be one
+    /// that can never act on the thing it set that timeout for.
     fn handle_feature_sources(&mut self, start: usize, count: usize, ready: &[i16]) {
-        if count == 0 {
-            return;
-        }
         let effect = self.feature.sources_ready(&ready[start..start + count]);
         self.apply_effect(effect);
     }
