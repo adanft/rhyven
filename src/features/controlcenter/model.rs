@@ -81,6 +81,12 @@ pub(crate) enum ControlKind {
     /// Definition Audio Controller Digital Stereo (HDMI)" — and will not fit in the chips a
     /// choice draws. They stack instead.
     Devices { options: Vec<DeviceOption> },
+    /// A list that has nothing in it yet, as a card saying so.
+    ///
+    /// A row rather than an absence: a section the user just opened, showing nothing at all,
+    /// reads as a panel that failed rather than as a radio that found nothing. Carries no
+    /// control, because there is nothing here to press.
+    Empty { detail: String },
     /// Something the panel reports and does not control.
     ///
     /// A switch that could not be switched would be a lie, and a row with no control at all is
@@ -785,15 +791,27 @@ pub(crate) fn controls(
         });
     }
     // The list sits under the switch that turns the radio on, and only appears when it is: a
-    // list of networks beside a radio that is off would be showing what cannot be joined.
-    if services.wireless_enabled == Some(true) && !networks.is_empty() {
+    // list of networks beside a radio that is off would be showing what cannot be joined. With
+    // the radio on it is always there, even empty — a user who just turned it on is owed the
+    // difference between nothing in range and a panel that stopped working.
+    if services.wireless_enabled == Some(true) {
         controls.push(Control {
             id: ControlId::WifiNetworks,
             section: None,
             glyph: GLYPH_WIFI_ENABLED,
-            label: "Networks".to_owned(),
-            kind: ControlKind::Devices {
-                options: networks.into_iter().map(DeviceOption::from).collect(),
+            label: if networks.is_empty() {
+                "No networks found".to_owned()
+            } else {
+                "Networks".to_owned()
+            },
+            kind: if networks.is_empty() {
+                ControlKind::Empty {
+                    detail: "Nothing in range answered the last scan".to_owned(),
+                }
+            } else {
+                ControlKind::Devices {
+                    options: networks.into_iter().map(DeviceOption::from).collect(),
+                }
             },
         });
     }
@@ -840,18 +858,34 @@ pub(crate) fn controls(
             },
         });
     }
-    // A device list beside a radio that is off would be offering what cannot be reached.
-    if services.bluetooth == Some(BluetoothState::Powered) && !bluetooth_devices.is_empty() {
+    // A device list beside a radio that is off would be offering what cannot be reached. With
+    // the radio on the row is always there, because an open section with nothing under it reads
+    // as a panel that failed rather than as an adapter that has not found anything.
+    if services.bluetooth == Some(BluetoothState::Powered) {
         controls.push(Control {
             id: ControlId::BluetoothDevices,
             section: None,
             glyph: GLYPH_BLUETOOTH_CONNECTED,
-            label: "Devices".to_owned(),
-            kind: ControlKind::Devices {
-                options: bluetooth_devices
-                    .into_iter()
-                    .map(DeviceOption::from)
-                    .collect(),
+            label: if bluetooth_devices.is_empty() {
+                "No devices found".to_owned()
+            } else {
+                "Devices".to_owned()
+            },
+            kind: if bluetooth_devices.is_empty() {
+                ControlKind::Empty {
+                    detail: if discovering {
+                        "Looking for devices nearby".to_owned()
+                    } else {
+                        "Turn on scanning to find devices nearby".to_owned()
+                    },
+                }
+            } else {
+                ControlKind::Devices {
+                    options: bluetooth_devices
+                        .into_iter()
+                        .map(DeviceOption::from)
+                        .collect(),
+                }
             },
         });
     }
@@ -1078,9 +1112,14 @@ mod tests {
                 ControlId::InputVolume,
                 ControlId::Brightness,
                 ControlId::Wireless,
+                // A radio that is on always says what it found, even when that is nothing: the
+                // user who just turned it on is owed the difference between an empty room and a
+                // panel that stopped working.
+                ControlId::WifiNetworks,
                 ControlId::Bluetooth,
                 // A powered radio always offers to scan, whether or not it has found anything.
                 ControlId::BluetoothScan,
+                ControlId::BluetoothDevices,
                 ControlId::PowerProfile,
             ]
         );
@@ -1133,14 +1172,25 @@ mod tests {
             BluetoothInputs::default(),
         );
 
+        // Addressed by identity rather than by position: an empty-state card sits between the
+        // two switches when nothing is in range, and a test that counted rows would call that a
+        // regression instead of the row it is.
+        let press = |id: ControlId| {
+            rows.iter()
+                .find(|row| row.id == id)
+                .expect("the capability contributes a row")
+                .press_intent(None)
+        };
         assert_eq!(
-            rows[0].press_intent(None),
+            press(ControlId::Wireless),
             Some(ControlIntent::SetWireless(false))
         );
         assert_eq!(
-            rows[1].press_intent(None),
+            press(ControlId::Bluetooth),
             Some(ControlIntent::SetBluetooth(true))
         );
+        // The card that says nothing was found answers nothing.
+        assert_eq!(press(ControlId::WifiNetworks), None);
     }
 
     #[test]

@@ -19,6 +19,9 @@ const ROW_HEIGHT: f32 = 54.0;
 /// keeps one line, and the reference gives it its own height rather than squeezing two lines
 /// into the space made for one.
 const INFO_HEIGHT: f32 = 64.0;
+/// A card standing in for a list with nothing in it. Two lines and no control, so it needs less
+/// room than an info row and more than one line of text.
+const EMPTY_HEIGHT: f32 = 58.0;
 const ROW_GAP: f32 = 6.0;
 const ROW_RADIUS: f32 = 12.0;
 /// The card across the top: who is logged in, and how long the machine has been up.
@@ -215,6 +218,7 @@ impl Layout {
                 ROW_HEIGHT * 0.7 + bands + ACTION_HEIGHT + DEVICE_GAP * 3.0
             }
             Some(ControlKind::Info { .. }) => INFO_HEIGHT,
+            Some(ControlKind::Empty { .. }) => EMPTY_HEIGHT,
             _ => ROW_HEIGHT,
         }
     }
@@ -618,8 +622,9 @@ impl Layout {
                         }
                     }
                 }
-                // Nothing on an info row answers a press. It reports; it does not control.
-                ControlKind::Info { .. } => {}
+                // Nothing on an info row answers a press. It reports; it does not control. An
+                // empty card has even less: it exists to say a list found nothing.
+                ControlKind::Info { .. } | ControlKind::Empty { .. } => {}
                 ControlKind::Prompt { .. } => {
                     // Only the two buttons answer. The rest of the row — the question, the code —
                     // is deliberately inert: a stray press anywhere near a pairing dialog must not
@@ -918,20 +923,24 @@ fn draw_row(
     // A muted slider dims its own glyph, which is the one place the state is unambiguous: the
     // level beside it keeps the value the user gets back on unmute.
     let muted = matches!(control.kind, ControlKind::Slider { muted: true, .. });
-    scene.text.push(text(
-        control.glyph,
-        glyph_bounds,
-        glyph_bounds.y + GLYPH_BOX * 0.62,
-        BADGE_GLYPH_SIZE,
-        if glyph_hovered || (card && lit) {
-            colors.on_accent
-        } else if muted {
-            colors.text_muted
-        } else {
-            colors.text
-        },
-        TextAlignment::Center,
-    ));
+    // An empty card carries no mark. The reference draws none either: a badge beside a sentence
+    // saying nothing was found would be labelling an absence.
+    if !matches!(control.kind, ControlKind::Empty { .. }) {
+        scene.text.push(text(
+            control.glyph,
+            glyph_bounds,
+            glyph_bounds.y + GLYPH_BOX * 0.62,
+            BADGE_GLYPH_SIZE,
+            if glyph_hovered || (card && lit) {
+                colors.on_accent
+            } else if muted {
+                colors.text_muted
+            } else {
+                colors.text
+            },
+            TextAlignment::Center,
+        ));
+    }
 
     // A card stacks its name over its state; everything else keeps one centred line. The two
     // are the same text drawn at two heights, so a card that lost its subtitle would still read
@@ -941,6 +950,31 @@ fn draw_row(
     if is_quick(Some(control)) {
         // Nothing. The mark is the name and the fill is the reading, so a word and a percentage
         // beside them would be the same two facts said twice in a narrower space.
+    } else if let ControlKind::Empty { detail } = &control.kind {
+        // Its own stack, across the whole row: with no mark and no control there is nothing for
+        // it to line up beside, and a sentence indented to a badge that is not there reads as a
+        // row missing its icon.
+        let block = LABEL_SIZE + TITLE_GAP + VALUE_SIZE;
+        let left = bounds.x + TRACK_INSET;
+        let width = (bounds.width - TRACK_INSET * 2.0).max(0.0);
+        let top = bounds.y + (band - block) * 0.5;
+        scene.text.push(text(
+            &control.label,
+            Rect::new(left, top, width, LABEL_SIZE),
+            top + LABEL_SIZE,
+            LABEL_SIZE,
+            colors.text,
+            TextAlignment::Start,
+        ));
+        let detail_top = top + LABEL_SIZE + TITLE_GAP;
+        scene.text.push(text(
+            detail,
+            Rect::new(left, detail_top, width, VALUE_SIZE),
+            detail_top + VALUE_SIZE,
+            VALUE_SIZE,
+            colors.text_muted,
+            TextAlignment::Start,
+        ));
     } else if let Some(state) = card_state(control) {
         let block = CARD_TITLE_SIZE + TITLE_GAP + SUBTITLE_SIZE;
         let top = bounds.y + (band - block) * 0.5;
@@ -1132,6 +1166,8 @@ fn draw_row(
                 ));
             }
         }
+        // Everything an empty card draws is its own stack above; there is no control beside it.
+        ControlKind::Empty { .. } => {}
         ControlKind::Info {
             detail,
             state,
@@ -1973,6 +2009,65 @@ mod tests {
         let row = list_layout.row_for(&listed, 0);
         let glyph = list_layout.glyph_for(&listed, 0);
         assert!(glyph.y + glyph.height < row.y + row.height * 0.5);
+    }
+
+    #[test]
+    fn an_empty_list_is_a_card_that_says_so_rather_than_a_gap() {
+        let controls = [empty()];
+        let layout = Layout::centered(600, 600, &controls, 0);
+        let row = layout.row_for(&controls, 0);
+        let scene = compose(View {
+            width: 600,
+            height: 600,
+            ..view(&controls)
+        });
+
+        // Its own height: two lines and no control needs less room than an info row and more
+        // than one line of text.
+        assert_eq!(row.height, EMPTY_HEIGHT);
+
+        // Both lines are drawn, across the whole row rather than indented to a badge that is not
+        // there — and no badge is drawn at all.
+        let title = scene
+            .text
+            .iter()
+            .find(|run| run.content == "No devices found")
+            .expect("the card names what found nothing");
+        let detail = scene
+            .text
+            .iter()
+            .find(|run| run.content == "Turn on scanning to find devices nearby")
+            .expect("the card says what to do about it");
+        assert_eq!(title.baseline.0, detail.baseline.0);
+        assert_eq!(title.baseline.0, row.x + TRACK_INSET);
+        assert!(detail.baseline.1 > title.baseline.1);
+        assert!(
+            !scene
+                .text
+                .iter()
+                .any(|run| run.content == controls[0].glyph)
+        );
+
+        // And nothing on it answers a press: it reports an absence, it does not control one.
+        for point in [
+            (row.x + 4.0, row.y + 4.0),
+            (row.x + row.width * 0.5, row.y + row.height * 0.5),
+            (row.x + row.width - 4.0, row.y + row.height - 4.0),
+        ] {
+            assert_eq!(layout.target_at(point.0, point.1, &controls), None);
+        }
+    }
+
+    fn empty() -> Control {
+        Control {
+            id: ControlId::BluetoothDevices,
+            section: None,
+            glyph: "\u{f00b1}",
+            label: "No devices found".into(),
+            kind: ControlKind::Empty {
+                detail: "Turn on scanning to find devices nearby".into(),
+            },
+        }
     }
 
     fn slider() -> Control {
