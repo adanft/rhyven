@@ -178,6 +178,7 @@ mod tests {
                 summary: entry.summary.as_str(),
                 body: entry.body.as_str(),
                 actions: entry.actions.as_slice(),
+                action_widths: &[],
                 links: entry.links.as_slice(),
                 urgency: Urgency::Normal,
                 actionable: true,

@@ -16,7 +16,7 @@ use crate::notification::center::{
 };
 use crate::notification::dbus::{DbusRequest, NotificationDbus};
 use crate::notification::markup::BodyLink;
-use crate::notification::model::{CloseReason, LifecycleToken, NotificationId};
+use crate::notification::model::{CloseReason, LifecycleToken, NotificationAction, NotificationId};
 use crate::notification::state::{NotificationEffect, NotificationState};
 use crate::notification::toast_stack::{
     SURFACE_HEIGHT as TOAST_HEIGHT, SURFACE_WIDTH as TOAST_WIDTH, ToastStack,
@@ -52,7 +52,7 @@ use crate::runtime::icon_cache::IconCache;
 use crate::runtime::layer_surface::{FramePrep, LayerSurface, prepare_frame};
 use crate::runtime::surface_scale::SurfaceScale;
 use crate::shared::ui::{
-    Color, CornerRadii, FontStack, IconGlyph, Rect, RoundedRect, Text, TextAlignment,
+    Color, CornerRadii, FontStack, FontWeight, IconGlyph, Rect, RoundedRect, Text, TextAlignment,
     TextConstraint, TextCursorMap, TextOverflow, TextStyle,
 };
 use crate::theme::{Theme, ThemeId};
@@ -419,6 +419,13 @@ struct NotificationRuntime {
     /// rather than hit-testing stale geometry.
     toast_body_lines: Vec<u16>,
     center_body_lines: Vec<u16>,
+    /// Each visible card's measured action-label widths, from that host's last paint.
+    ///
+    /// Cached for the same reason the body-line counts beside it are: a button is now as wide as
+    /// its own label, so a press resolved against unmeasured widths would be testing against
+    /// buttons the user never saw.
+    toast_action_widths: Vec<Vec<f32>>,
+    center_action_widths: Vec<Vec<f32>>,
     /// Which notifications the user opened to read in full.
     ///
     /// Kept by identity rather than by position: history shifts as notifications arrive and are
@@ -543,6 +550,8 @@ impl NotificationRuntime {
             center_scroll: 0,
             toast_body_lines: Vec::new(),
             center_body_lines: Vec::new(),
+            toast_action_widths: Vec::new(),
+            center_action_widths: Vec::new(),
             expanded: HashSet::new(),
             center_focus: None,
             toast_hover: None,
@@ -1586,6 +1595,7 @@ impl NotificationRuntime {
             &ages,
             &[],
             &lines,
+            &self.center_action_widths,
             &self.expanded,
             self.center_focus,
         );
@@ -1650,8 +1660,13 @@ impl NotificationRuntime {
         let ages = toast_ages(&self.state, wall_clock_seconds());
         let bodies = toast_bodies(&self.state);
         let lines = body_line_counts(self.toasts.measuring_renderer(), &bodies);
-        let region =
-            ToastStack::new().input_region(&toast_records(&self.state, &ages, &[], &lines));
+        let region = ToastStack::new().input_region(&toast_records(
+            &self.state,
+            &ages,
+            &[],
+            &lines,
+            &self.toast_action_widths,
+        ));
         let Some(surface) = self
             .toasts
             .toasts()
@@ -2102,7 +2117,13 @@ impl NotificationRuntime {
             return;
         }
         let ages = toast_ages(&self.state, wall_clock_seconds());
-        let records = toast_records(&self.state, &ages, &[], &self.toast_body_lines);
+        let records = toast_records(
+            &self.state,
+            &ages,
+            &[],
+            &self.toast_body_lines,
+            &self.toast_action_widths,
+        );
         let stack = ToastStack::new();
         let hover = stack.hover(x, y, &records);
         // Pausing is unconditional — any part of the card, actionable or not, same as Noctalia:
@@ -2149,6 +2170,7 @@ impl NotificationRuntime {
             &ages,
             &[],
             &self.center_body_lines,
+            &self.center_action_widths,
             &self.expanded,
             self.center_focus,
         );
@@ -2261,7 +2283,7 @@ impl NotificationRuntime {
         let ages = toast_ages(&self.state, wall_clock_seconds());
         let bodies = toast_bodies(&self.state);
         let lines = body_line_counts(self.toasts.measuring_renderer(), &bodies);
-        let records = toast_records(&self.state, &ages, &[], &lines);
+        let records = toast_records(&self.state, &ages, &[], &lines, &self.toast_action_widths);
         let hit = ToastStack::new().hit(x, y, &records);
         drop(records);
         let Some((index, intent)) = hit else {
@@ -2340,6 +2362,7 @@ impl NotificationRuntime {
             &ages,
             &[],
             &lines,
+            &self.center_action_widths,
             &self.expanded,
             self.center_focus,
         );
@@ -2399,6 +2422,7 @@ impl NotificationRuntime {
                     &ages,
                     &[],
                     &lines,
+                    &self.center_action_widths,
                     &self.expanded,
                     self.center_focus,
                 );
@@ -2424,6 +2448,7 @@ impl NotificationRuntime {
                     &ages,
                     &[],
                     &lines,
+                    &self.center_action_widths,
                     &self.expanded,
                     self.center_focus,
                 );
@@ -2491,6 +2516,7 @@ impl NotificationRuntime {
             &ages,
             &[],
             &lines,
+            &self.center_action_widths,
             &self.expanded,
             self.center_focus,
         );
@@ -3010,18 +3036,28 @@ impl NotificationRuntime {
         let ages = toast_ages(&self.state, wall_clock_seconds());
         let names = toast_names(&self.state);
         let bodies = toast_bodies(&self.state);
+        let labels = toast_action_labels(&self.state);
         let widths = app_name_widths(self.toasts.measuring_renderer(), &names);
         let lines = body_line_counts(self.toasts.measuring_renderer(), &bodies);
+        let action_widths = action_label_widths(self.toasts.measuring_renderer(), &labels);
         // Hover resolution tests against exactly what this paint measured, so it never needs to
         // re-shape text on a motion event. Measurement is identical across every instance, so it
         // is computed once and shared rather than re-measured per output.
         self.toast_body_lines = lines.clone();
+        self.toast_action_widths = action_widths.clone();
         for index in 0..self.toasts.toasts().len() {
-            self.render_toast(index, &ages, &widths, &lines);
+            self.render_toast(index, &ages, &widths, &lines, &action_widths);
         }
     }
 
-    fn render_toast(&mut self, index: usize, ages: &[String], widths: &[f32], lines: &[u16]) {
+    fn render_toast(
+        &mut self,
+        index: usize,
+        ages: &[String],
+        widths: &[f32],
+        lines: &[u16],
+        action_widths: &[Vec<f32>],
+    ) {
         let data = (self as *mut Self).cast();
         let listener = &self.frame_listener;
         let display = self.display;
@@ -3051,7 +3087,7 @@ impl NotificationRuntime {
         // region set on one instance's surface has zero effect on another's.
         self.apply_toast_input_region_for(index);
         let hover = self.hover_for(index);
-        let records = toast_records(&self.state, ages, widths, lines);
+        let records = toast_records(&self.state, ages, widths, lines, action_widths);
         let records = records.as_slice();
         let stack = ToastStack::new();
         let composed = stack.scene(
@@ -3149,16 +3185,20 @@ impl NotificationRuntime {
         let ages = card_ages(&self.state, wall_clock_seconds());
         let names = card_names(&self.state);
         let bodies = card_bodies(&self.state);
+        let labels = card_action_labels(&self.state);
         let widths = app_name_widths(self.center.renderer.as_mut(), &names);
         let lines = body_line_counts(self.center.renderer.as_mut(), &bodies);
+        let action_widths = action_label_widths(self.center.renderer.as_mut(), &labels);
         // Hover resolution tests against exactly what this paint measured, so it never needs to
         // re-shape text on a motion event.
         self.center_body_lines = lines.clone();
+        self.center_action_widths = action_widths.clone();
         let records = card_records(
             &self.state,
             &ages,
             &widths,
             &lines,
+            &action_widths,
             &self.expanded,
             self.center_focus,
         );
@@ -3574,6 +3614,73 @@ fn app_name_widths(renderer: Option<&mut Renderer>, names: &[&str]) -> Vec<f32> 
         .collect()
 }
 
+/// The action labels of the visible toasts, index-parallel to [`toast_records`].
+fn toast_action_labels(state: &NotificationState) -> Vec<Vec<&str>> {
+    state
+        .visible_toasts()
+        .iter()
+        .filter_map(|token| {
+            state
+                .records()
+                .iter()
+                .find(|record| record.lifecycle == *token)
+        })
+        .map(|record| action_labels(&record.actions))
+        .collect()
+}
+
+/// The action labels of every card in history, index-parallel to [`card_records`].
+fn card_action_labels(state: &NotificationState) -> Vec<Vec<&str>> {
+    state
+        .history()
+        .iter()
+        .map(|entry| action_labels(&entry.actions))
+        .collect()
+}
+
+fn action_labels(actions: &[NotificationAction]) -> Vec<&str> {
+    actions.iter().map(|action| action.label.as_str()).collect()
+}
+
+/// Measures every action label at the size and weight its button draws it.
+///
+/// A button is sized from its own label, so the width has to come from the same shaping the text
+/// does. Returned per record rather than flattened: a card asks for its own actions by the index
+/// it already holds, and a flat slice would need every caller to carry offsets to do that.
+fn action_label_widths(renderer: Option<&mut Renderer>, labels: &[Vec<&str>]) -> Vec<Vec<f32>> {
+    let Some(renderer) = renderer else {
+        return Vec::new();
+    };
+    labels
+        .iter()
+        .map(|record| {
+            record
+                .iter()
+                .map(|label| {
+                    if label.is_empty() {
+                        return 0.0;
+                    }
+                    renderer
+                        .text_width(label, action_label_style())
+                        .unwrap_or(0.0)
+                })
+                .collect()
+        })
+        .collect()
+}
+
+/// Exactly the style a button draws its label in. Measuring at any other would answer a question
+/// about text that is never drawn.
+fn action_label_style() -> TextStyle {
+    TextStyle::new(FontStack::UI, HEADER_SIZE, Color::TRANSPARENT).with_weight(FontWeight::Medium)
+}
+
+/// One card's measured action widths, or an empty slice when nothing measured it. The card falls
+/// back to its minimum button width, which is a narrow button rather than a missing one.
+fn action_widths_at(widths: &[Vec<f32>], index: usize) -> &[f32] {
+    widths.get(index).map_or(&[][..], Vec::as_slice)
+}
+
 /// The ages of the visible toasts, newest-first, index-parallel to [`toast_records`].
 ///
 /// Formatting happens here rather than inside the card because a card borrows every string it
@@ -3606,6 +3713,7 @@ fn toast_records<'a>(
     ages: &'a [String],
     widths: &[f32],
     lines: &[u16],
+    action_widths: &'a [Vec<f32>],
 ) -> Vec<CardRecord<'a>> {
     state
         .visible_toasts()
@@ -3631,6 +3739,7 @@ fn toast_records<'a>(
             summary: record.summary.as_str(),
             body: record.body.as_str(),
             actions: record.actions.as_slice(),
+            action_widths: action_widths_at(action_widths, index),
             links: record.body_links.as_slice(),
             urgency: record.urgency,
             // A toast is a live record by definition: always actionable.
@@ -3647,6 +3756,7 @@ fn card_records<'a>(
     ages: &'a [String],
     widths: &[f32],
     lines: &[u16],
+    action_widths: &'a [Vec<f32>],
     expanded: &HashSet<NotificationId>,
     focused: Option<NotificationId>,
 ) -> Vec<CardRecord<'a>> {
@@ -3667,6 +3777,7 @@ fn card_records<'a>(
             summary: entry.summary.as_str(),
             body: entry.body.as_str(),
             actions: entry.actions.as_slice(),
+            action_widths: action_widths_at(action_widths, index),
             links: entry.body_links.as_slice(),
             urgency: entry.urgency,
             actionable: state
@@ -4411,6 +4522,7 @@ mod tests {
             Box::leak(ages.into_boxed_slice()),
             &[],
             &[],
+            &[],
             &runtime.expanded,
             runtime.center_focus,
         )
@@ -4847,6 +4959,7 @@ mod tests {
             &ages,
             &[],
             &[],
+            &[],
             &runtime.expanded,
             runtime.center_focus,
         );
@@ -4966,6 +5079,7 @@ mod tests {
             summary: "summary",
             body: "body",
             actions: &[],
+            action_widths: &[],
             links: &[],
             urgency: Urgency::Normal,
             actionable: true,
@@ -5143,7 +5257,7 @@ mod tests {
         press_key(&mut runtime, KeyAction::Down);
         let ages = toast_ages(&runtime.state, 0);
 
-        let toasts = toast_records(&runtime.state, &ages, &[], &[]);
+        let toasts = toast_records(&runtime.state, &ages, &[], &[], &[]);
 
         assert!(toasts.iter().all(|record| !record.focused));
     }
@@ -5190,7 +5304,7 @@ mod tests {
         let runtime = runtime_with_notification();
         let ages = toast_ages(&runtime.state, 0);
 
-        let records = toast_records(&runtime.state, &ages, &[], &[u16::MAX]);
+        let records = toast_records(&runtime.state, &ages, &[], &[u16::MAX], &[]);
 
         assert!(!records.is_empty());
         assert!(records.iter().all(|record| !record.expanded));
@@ -5216,7 +5330,7 @@ mod tests {
         let mut runtime = runtime_with_notification();
         let lifecycle = runtime.state.records()[0].lifecycle;
         let ages = toast_ages(&runtime.state, wall_clock_seconds());
-        let records = toast_records(&runtime.state, &ages, &[], &[]);
+        let records = toast_records(&runtime.state, &ages, &[], &[], &[]);
         let dismiss = ToastStack::new().cards(&records)[0].dismiss;
         drop(records);
         let surface = runtime.toasts.toasts()[0].surface.surface;
@@ -5253,7 +5367,7 @@ mod tests {
             toast.surface.pacing.mark_render_succeeded();
         }
         let ages = toast_ages(&runtime.state, wall_clock_seconds());
-        let records = toast_records(&runtime.state, &ages, &[], &[]);
+        let records = toast_records(&runtime.state, &ages, &[], &[], &[]);
         let dismiss = ToastStack::new().cards(&records)[0].dismiss;
         drop(records);
         let surface = runtime.toasts.toasts()[0].surface.surface;
@@ -5295,7 +5409,7 @@ mod tests {
     fn a_toast_press_between_cards_changes_nothing() {
         let mut runtime = runtime_with_notification();
         let ages = toast_ages(&runtime.state, wall_clock_seconds());
-        let records = toast_records(&runtime.state, &ages, &[], &[]);
+        let records = toast_records(&runtime.state, &ages, &[], &[], &[]);
         let card = ToastStack::new().cards(&records)[0].layout.bounds;
         drop(records);
         let surface = runtime.toasts.toasts()[0].surface.surface;
@@ -5312,10 +5426,11 @@ mod tests {
         let mut runtime = runtime_with_notification();
         let toast_age = toast_ages(&runtime.state, wall_clock_seconds());
         let center_age = card_ages(&runtime.state, wall_clock_seconds());
-        let toast = toast_records(&runtime.state, &toast_age, &[], &[]);
+        let toast = toast_records(&runtime.state, &toast_age, &[], &[], &[]);
         let center = card_records(
             &runtime.state,
             &center_age,
+            &[],
             &[],
             &[],
             &runtime.expanded,
@@ -5371,6 +5486,7 @@ mod tests {
             &ages,
             &[],
             &[],
+            &[],
             &runtime.expanded,
             runtime.center_focus,
         );
@@ -5413,6 +5529,7 @@ mod tests {
         let records = card_records(
             &runtime.state,
             &ages,
+            &[],
             &[],
             &[],
             &runtime.expanded,

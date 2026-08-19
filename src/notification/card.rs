@@ -105,7 +105,11 @@ const BODY_TOP: f32 = SUMMARY_TOP + SUMMARY_HEIGHT + ROW_GAP;
 const BODY_FIRST_BASELINE: f32 = 15.0;
 
 const ACTION_HEIGHT: f32 = 24.0;
-const ACTION_WIDTH: f32 = 96.0;
+/// The narrowest an action button is drawn, whatever its label measures. Below this a pill stops
+/// reading as a control, and two short labels beside each other stop reading as one row.
+const ACTION_MIN_WIDTH: f32 = 68.0;
+/// The padding a button adds around its measured label: half of it on either side of the text.
+const ACTION_PADDING: f32 = 16.0;
 const ACTION_GAP: f32 = 6.0;
 const ACTION_LABEL_BASELINE: f32 = 16.0;
 const DISMISS_LABEL: &str = "\u{f0156}";
@@ -133,7 +137,7 @@ pub(crate) const UNDERLINE_HEIGHT: f32 = 1.0;
 /// is a row that reaches past the column every other band respects, and a card whose right edge
 /// depends on whether the sender happened to attach a third action.
 pub(crate) const VISIBLE_ACTIONS: usize =
-    ((body_width() + ACTION_GAP) / (ACTION_WIDTH + ACTION_GAP)) as usize;
+    ((body_width() + ACTION_GAP) / (ACTION_MIN_WIDTH + ACTION_GAP)) as usize;
 
 /// Every colour a notification card draws, resolved from one palette.
 ///
@@ -226,6 +230,14 @@ pub(crate) struct CardRecord<'a> {
     pub summary: &'a str,
     pub body: &'a str,
     pub actions: &'a [NotificationAction],
+    /// Each action label's drawn width, index-parallel to [`Self::actions`], measured by the host
+    /// at the size the buttons draw their labels.
+    ///
+    /// Measured by the host for the same reason [`Self::app_name_width`] is: shaping needs a
+    /// renderer, and a card is geometry. A short or absent slice is not a failure — a button
+    /// that was not measured falls back to [`ACTION_MIN_WIDTH`], which is a narrow button
+    /// rather than a missing one.
+    pub action_widths: &'a [f32],
     pub links: &'a [BodyLink],
     pub urgency: Urgency,
     /// Whether an action can still be invoked. A closed, expired, or restored record cannot
@@ -262,6 +274,22 @@ impl<'a> CardRecord<'a> {
             .filter(|(_, action)| action.key != DEFAULT_ACTION)
             .map(|(index, _)| index)
             .collect()
+    }
+
+    /// The width one action button draws at.
+    ///
+    /// Its own label plus padding, never under the minimum and never over an equal share of the
+    /// row. The share is what bounds it: a label is text the sender chose, of a length nobody
+    /// promised, and one long enough would otherwise push the buttons beside it past the column
+    /// every other band respects.
+    fn action_button_width(&self, index: usize, row_width: f32, count: usize) -> f32 {
+        if count == 0 {
+            return 0.0;
+        }
+        let share =
+            ((row_width - ACTION_GAP * (count.saturating_sub(1)) as f32) / count as f32).max(0.0);
+        let measured = self.action_widths.get(index).copied().unwrap_or(0.0);
+        (measured + ACTION_PADDING).max(ACTION_MIN_WIDTH).min(share)
     }
 
     fn has_default_action(&self) -> bool {
@@ -495,21 +523,18 @@ impl Card {
         let mut actions = [empty; VISIBLE_ACTIONS];
         let mut action_count = 0;
         if let Some(action_row) = layout.action_row {
-            for (slot, index) in record
-                .button_actions()
-                .into_iter()
-                .take(record.visible_action_count())
-                .enumerate()
-            {
+            let count = record.visible_action_count();
+            // Packed left to right at each button's own width rather than placed on a fixed
+            // grid: a row of short labels that ends early reads as a row, and one wide enough
+            // to hold the longest label would leave every other button mostly empty.
+            let mut left = action_row.x;
+            for (slot, index) in record.button_actions().into_iter().take(count).enumerate() {
+                let width = record.action_button_width(index, action_row.width, count);
                 actions[slot] = CardAction {
                     index,
-                    bounds: Rect::new(
-                        action_row.x + slot as f32 * (ACTION_WIDTH + ACTION_GAP),
-                        action_row.y,
-                        ACTION_WIDTH,
-                        action_row.height,
-                    ),
+                    bounds: Rect::new(left, action_row.y, width, action_row.height),
                 };
+                left += width + ACTION_GAP;
                 action_count += 1;
             }
         }
@@ -953,6 +978,7 @@ mod tests {
             summary: "summary",
             body: "body",
             actions,
+            action_widths: &[],
             links,
             urgency: Urgency::Normal,
             actionable: true,
@@ -1331,7 +1357,9 @@ mod tests {
         assert!(last.x + last.width <= action_row.x + action_row.width);
         // And one more would not have fitted, which is what makes the count a fit and not a
         // number somebody picked.
-        assert!(last.x + last.width + ACTION_GAP + ACTION_WIDTH > action_row.x + action_row.width);
+        assert!(
+            last.x + last.width + ACTION_GAP + ACTION_MIN_WIDTH > action_row.x + action_row.width
+        );
 
         // A record with no actions has no row at all rather than an empty one.
         assert!(
@@ -1345,6 +1373,123 @@ mod tests {
     fn card_last_action(record: &CardRecord<'_>) -> Rect {
         let card = Card::new(16.0, 92.0, record);
         card.actions()[card.actions().len() - 1].bounds
+    }
+
+    /// A record whose action labels measured `widths`, index-parallel to its actions — what a
+    /// host hands the card after shaping them.
+    fn measured<'a>(actions: &'a [NotificationAction], widths: &'a [f32]) -> CardRecord<'a> {
+        let mut subject = record(actions, &[]);
+        subject.action_widths = widths;
+        subject
+    }
+
+    #[test]
+    fn an_action_button_is_as_wide_as_the_label_inside_it() {
+        let actions = [action("a"), action("b")];
+
+        // A short label still gets the minimum. Below it a pill stops reading as a control, and
+        // two of them beside each other stop reading as one row.
+        let narrow = Card::new(16.0, 92.0, &measured(&actions, &[10.0, 10.0]));
+        for button in narrow.actions() {
+            assert_eq!(button.bounds.width, ACTION_MIN_WIDTH);
+        }
+
+        // A longer one grows with its own text, the padding it draws inside included.
+        let grown = Card::new(16.0, 92.0, &measured(&actions, &[100.0, 10.0]));
+        assert_eq!(grown.actions()[0].bounds.width, 100.0 + ACTION_PADDING);
+        assert_eq!(grown.actions()[1].bounds.width, ACTION_MIN_WIDTH);
+
+        // And the second starts where the first ended: a row of short labels ends early rather
+        // than leaving every button spaced for the longest label anyone might send.
+        let first = grown.actions()[0].bounds;
+        assert_eq!(
+            grown.actions()[1].bounds.x,
+            first.x + first.width + ACTION_GAP
+        );
+
+        // Nothing measured it — no renderer yet, or a shaping failure — is a narrow button
+        // rather than a missing one.
+        let unmeasured = Card::new(16.0, 92.0, &measured(&actions, &[]));
+        for button in unmeasured.actions() {
+            assert_eq!(button.bounds.width, ACTION_MIN_WIDTH);
+        }
+    }
+
+    #[test]
+    fn a_label_of_a_length_nobody_promised_cannot_push_the_row_past_the_column() {
+        let actions = [action("a"), action("b"), action("c")];
+        let row = Card::new(16.0, 92.0, &record(&actions, &[]))
+            .layout
+            .action_row
+            .expect("the record offers actions");
+
+        // A label is text the sender chose. Every one of these still ends inside the column, and
+        // every button is still wide enough to read.
+        for widths in [
+            [4_000.0, 4_000.0, 4_000.0],
+            [4_000.0, 12.0, 12.0],
+            [12.0, 4_000.0, 12.0],
+            [0.0, 0.0, 0.0],
+        ] {
+            let card = Card::new(16.0, 92.0, &measured(&actions, &widths));
+            let last = card.actions()[card.actions().len() - 1].bounds;
+            assert!(last.x + last.width <= row.x + row.width + 0.001);
+            for button in card.actions() {
+                assert!(button.bounds.width >= ACTION_MIN_WIDTH);
+            }
+        }
+    }
+
+    #[test]
+    fn the_row_holds_every_button_that_fits_at_its_minimum_and_drops_the_rest() {
+        let all = [
+            action("a"),
+            action("b"),
+            action("c"),
+            action("d"),
+            action("e"),
+        ];
+        for count in 0..=all.len() {
+            let subject = record(&all[..count], &[]);
+            let card = Card::new(16.0, 92.0, &subject);
+            assert_eq!(card.actions().len(), count.min(VISIBLE_ACTIONS));
+        }
+    }
+
+    #[test]
+    fn a_button_and_its_label_are_drawn_to_exactly_one_width() {
+        let actions = [
+            NotificationAction {
+                key: "reply".to_owned(),
+                label: "Responder ahora".to_owned(),
+            },
+            NotificationAction {
+                key: "open".to_owned(),
+                label: "\u{95fb}\u{304d}\u{307e}\u{3059} \u{2014} ok".to_owned(),
+            },
+        ];
+        let subject = measured(&actions, &[130.0, 4_000.0]);
+        let card = Card::new(16.0, 92.0, &subject);
+        let factor = 2.0;
+        let mut shapes = Vec::new();
+        let mut text = Vec::new();
+        card.compose(&subject, None, factor, COLORS, &mut shapes, &mut text);
+
+        // What the user presses and what the user reads are one rectangle. A label laid out to a
+        // width the pill does not have is a label that elides where nothing was cut off, or one
+        // that runs past the fill it is supposed to sit inside.
+        for button in card.actions() {
+            let label = text
+                .iter()
+                .find(|run| run.content == actions[button.index].label)
+                .expect("every button draws its label");
+            let constraint = label.constraint.expect("a button label is constrained");
+            assert_eq!(constraint.maximum_width, button.bounds.width * factor);
+            assert!(shapes.iter().any(|shape| {
+                shape.bounds.x == button.bounds.x * factor
+                    && shape.bounds.width == button.bounds.width * factor
+            }));
+        }
     }
 
     #[test]
