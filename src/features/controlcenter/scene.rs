@@ -3,8 +3,8 @@
 use super::model::{self, Control, ControlKind, Section};
 use crate::runtime::overlay::{OverlayImage, OverlayScene, OverlayText};
 use crate::shared::ui::{
-    Color, CornerRadii, FontStack, Rect, RoundedRect, TextAlignment, TextConstraint, TextOverflow,
-    TextStyle, ToggleSwitch,
+    Border, Color, CornerRadii, FontStack, Rect, RoundedRect, TextAlignment, TextConstraint,
+    TextOverflow, TextStyle, ToggleSwitch,
 };
 use crate::theme::{Palette, Theme};
 
@@ -16,7 +16,7 @@ const PANEL_RADIUS: f32 = 16.0;
 const PANEL_MAX_HEIGHT: f32 = 624.0;
 const ROW_HEIGHT: f32 = 54.0;
 const ROW_GAP: f32 = 6.0;
-const ROW_RADIUS: f32 = 10.0;
+const ROW_RADIUS: f32 = 12.0;
 /// The card across the top: who is logged in, and how long the machine has been up.
 ///
 /// A card rather than a title bar. "Controls" told nobody anything they did not already know from
@@ -24,7 +24,7 @@ const ROW_RADIUS: f32 = 10.0;
 /// otherwise nowhere on screen.
 const HEADER_HEIGHT: f32 = 88.0;
 const USER_NAME_SIZE: f32 = 16.0;
-const USER_UPTIME_SIZE: f32 = 13.0;
+const USER_UPTIME_SIZE: f32 = 12.0;
 
 /// The ring around the avatar, in the accent — a picture on a dark card needs an edge, and an
 /// accent one says the card is about this user rather than merely showing them.
@@ -41,9 +41,14 @@ const SUBTITLE_SIZE: f32 = 12.0;
 /// One distance, because it is one relationship: this is what that is.
 const TITLE_GAP: f32 = Theme::DEFAULT.metrics.space.xxs;
 const LABEL_SIZE: f32 = 13.0;
+/// The mark inside a card's badge, a size up from the row text — the badge is 38px and a 13px
+/// mark leaves it looking empty.
+const BADGE_GLYPH_SIZE: f32 = 20.0;
+/// A card's own name, a step above the rows' text and weighted to carry it.
+const CARD_TITLE_SIZE: f32 = 14.0;
 const VALUE_SIZE: f32 = 12.0;
 
-const TRACK_HEIGHT: f32 = 6.0;
+const TRACK_HEIGHT: f32 = 5.0;
 /// A quick control is a mark and a level and nothing else — no name, because the mark is the
 /// name, and no reading, because the fill is the reading.
 const QUICK_ICON_WIDTH: f32 = 22.0;
@@ -70,7 +75,7 @@ const REMOVE_BASELINE: f32 = 13.0;
 const REMOVE_LABEL: &str = "\u{00d7}";
 /// One device entry in a list row. Shorter than a control row: it carries a name and nothing to
 /// adjust, so the height a slider needs would only be empty space.
-const DEVICE_HEIGHT: f32 = 26.0;
+const DEVICE_HEIGHT: f32 = 48.0;
 const DEVICE_GAP: f32 = 4.0;
 /// The band under a prompt's question, holding the code or the field being typed into.
 const DETAIL_HEIGHT: f32 = 30.0;
@@ -78,12 +83,14 @@ const DETAIL_HEIGHT: f32 = 30.0;
 /// anything else in the panel — a six-digit number in label type is a number people get wrong.
 const DETAIL_SIZE: f32 = 20.0;
 /// Answer buttons are wider than a choice chip: they carry words rather than one option each.
-const ACTION_HEIGHT: f32 = 30.0;
+const ACTION_HEIGHT: f32 = 28.0;
 
 /// Every colour the panel draws.
 #[derive(Debug, Clone, Copy)]
 pub(crate) struct Colors {
     panel: Color,
+    /// The hairline around the panel itself.
+    panel_border: Color,
     row: Color,
     row_hover: Color,
     text: Color,
@@ -97,12 +104,15 @@ impl Colors {
     pub(crate) const fn resolve(palette: &Palette) -> Self {
         Self {
             panel: palette.background,
+            panel_border: palette.border,
             row: palette.surface,
             row_hover: palette.surface_hover,
             text: palette.text,
             text_muted: palette.text_muted,
-            accent: palette.info,
-            track: palette.background,
+            // The reference's accent for lit badges, lit subtitles and slider fills is its
+            // `primary`, not its tertiary.
+            accent: palette.primary,
+            track: palette.surface_hover,
             on_accent: palette.on_accent,
         }
     }
@@ -666,11 +676,14 @@ pub(crate) fn compose(view: View<'_>) -> OverlayScene {
     let colors = Colors::resolve(&theme.palette);
     let mut scene = OverlayScene::default();
 
-    scene.shapes.push(RoundedRect::new(
-        layout.panel,
-        CornerRadii::all(PANEL_RADIUS),
-        colors.panel,
-    ));
+    let mut panel = RoundedRect::new(layout.panel, CornerRadii::all(PANEL_RADIUS), colors.panel);
+    // The reference outlines the panel: it floats over arbitrary wallpaper, and a hairline is
+    // what separates it from a background that happens to share its tone.
+    panel.border = Some(Border {
+        width: 1.0,
+        color: colors.panel_border,
+    });
+    scene.shapes.push(panel);
     // The card the panel opens with, on the rung a card sits on rather than the panel's own
     // floor — it is a thing on the panel, not part of it.
     let card = Rect::new(
@@ -876,7 +889,7 @@ fn draw_row(
         control.glyph,
         glyph_bounds,
         glyph_bounds.y + GLYPH_BOX * 0.62,
-        LABEL_SIZE,
+        BADGE_GLYPH_SIZE,
         if glyph_hovered || (card && lit) {
             colors.on_accent
         } else if muted {
@@ -896,17 +909,22 @@ fn draw_row(
         // Nothing. The mark is the name and the fill is the reading, so a word and a percentage
         // beside them would be the same two facts said twice in a narrower space.
     } else if let Some(state) = card_state(control) {
-        let block = LABEL_SIZE + TITLE_GAP + SUBTITLE_SIZE;
+        let block = CARD_TITLE_SIZE + TITLE_GAP + SUBTITLE_SIZE;
         let top = bounds.y + (ROW_HEIGHT - block) * 0.5;
-        scene.text.push(text(
+        let mut title = text(
             &control.label,
-            Rect::new(text_x, top, text_width, LABEL_SIZE),
-            top + LABEL_SIZE,
-            LABEL_SIZE,
+            Rect::new(text_x, top, text_width, CARD_TITLE_SIZE),
+            top + CARD_TITLE_SIZE,
+            CARD_TITLE_SIZE,
             colors.text,
             TextAlignment::Start,
-        ));
-        let state_top = top + LABEL_SIZE + TITLE_GAP;
+        );
+        // The card's name carries the card; the reference weights it up for the same reason.
+        title.style = title
+            .style
+            .with_weight(crate::shared::ui::FontWeight::Semibold);
+        scene.text.push(title);
+        let state_top = top + CARD_TITLE_SIZE + TITLE_GAP;
         scene.text.push(text(
             state,
             Rect::new(text_x, state_top, text_width, SUBTITLE_SIZE),
@@ -962,7 +980,7 @@ fn draw_row(
             }
             if quick {
                 let handle = layout.handle(all, index, *value);
-                scene.shapes.push(RoundedRect::new(
+                let mut knob = RoundedRect::new(
                     handle,
                     CornerRadii::all(QUICK_HANDLE * 0.5),
                     if muted {
@@ -970,7 +988,15 @@ fn draw_row(
                     } else {
                         colors.text
                     },
-                ));
+                );
+                // The accent ring is what ties the knob to the fill it rides on.
+                if !muted {
+                    knob.border = Some(Border {
+                        width: 1.0,
+                        color: colors.accent,
+                    });
+                }
+                scene.shapes.push(knob);
             } else {
                 scene.text.push(text(
                     &format!("{value}%"),
