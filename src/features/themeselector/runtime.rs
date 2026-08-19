@@ -4,8 +4,9 @@ use super::scene::{self, Layout, Variant, View};
 use crate::platform::preferences;
 use crate::platform::xkb::{KeyAction, KeyInput};
 use crate::runtime::overlay::{
-    OverlayEffect, OverlayFeature, OverlayScene, OverlaySession, PointerCursor, SessionInputEvent,
-    TextCursorMapFeedback, TextLineMetricsFeedback,
+    OverlayClipboardCompletion, OverlayClipboardIntent, OverlayEffect, OverlayFeature,
+    OverlayScene, OverlaySession, PointerCursor, SessionInputEvent, TextCursorMapFeedback,
+    TextLineMetricsFeedback,
 };
 use crate::shared::ui::{EditAction, LineMetrics, Rect, TextCursorMap, TextInput};
 use crate::theme::{Theme, ThemeId};
@@ -40,6 +41,7 @@ pub(crate) struct ThemeSelectorFeature {
     /// Where the pointer last was, kept for the cursor shape: the search field is not a hover
     /// state anything else tracks, and the beam has to know whether the pointer sits in it.
     pointer: (f32, f32),
+    pending_clipboard: Option<OverlayClipboardIntent>,
 }
 
 impl Default for ThemeSelectorFeature {
@@ -66,6 +68,7 @@ impl Default for ThemeSelectorFeature {
             width: 0,
             height: 0,
             pointer: (-1.0, -1.0),
+            pending_clipboard: None,
         }
     }
 }
@@ -118,11 +121,48 @@ impl ThemeSelectorFeature {
     }
 
     fn edit_query(&mut self, action: EditAction) -> OverlayEffect {
-        if !self.query.apply(action) {
+        let revision = self.query.revision();
+        if !self
+            .query
+            .apply_with_cursor_map(action, self.search_cursor_map.as_ref())
+        {
             return OverlayEffect::None;
         }
-        self.refilter();
+        if self.query.revision() != revision {
+            self.refilter();
+        }
         OverlayEffect::Redraw
+    }
+
+    fn move_query_or_grid(
+        &mut self,
+        action: EditAction,
+        grid_delta: i32,
+        extend: bool,
+        by_word: bool,
+    ) -> OverlayEffect {
+        let edited = self.edit_query(action);
+        if edited == OverlayEffect::Redraw {
+            edited
+        } else if !extend && !by_word {
+            self.move_selection(grid_delta)
+        } else {
+            OverlayEffect::None
+        }
+    }
+
+    fn request_clipboard_write(&mut self, cut: bool) -> OverlayEffect {
+        let Some(text) = self.query.selected_text().map(str::to_owned) else {
+            return OverlayEffect::None;
+        };
+        self.pending_clipboard = Some(OverlayClipboardIntent::Write { text, cut });
+        OverlayEffect::None
+    }
+
+    fn close(&mut self) -> OverlayEffect {
+        self.query.clear();
+        self.pending_clipboard = None;
+        OverlayEffect::Dismiss
     }
 
     /// Adopts a choice without persisting it: the selection moves and the chooser repaints in
@@ -154,6 +194,8 @@ impl ThemeSelectorFeature {
             return OverlayEffect::None;
         };
         persist(theme);
+        self.query.clear();
+        self.pending_clipboard = None;
         // Applying is the chooser's whole job, so doing it also finishes it — staying open
         // would ask the user to say "yes, that one" twice.
         OverlayEffect::Dismiss
@@ -184,6 +226,21 @@ impl ThemeSelectorFeature {
 }
 
 impl OverlayFeature for ThemeSelectorFeature {
+    fn take_clipboard_intent(&mut self) -> Option<OverlayClipboardIntent> {
+        self.pending_clipboard.take()
+    }
+
+    fn clipboard_completed(&mut self, completion: OverlayClipboardCompletion) -> OverlayEffect {
+        match completion {
+            OverlayClipboardCompletion::Write {
+                cut: true,
+                succeeded: true,
+            } => self.edit_query(EditAction::Delete { by_word: false }),
+            OverlayClipboardCompletion::Read(Some(text)) => self.type_into_query(&text),
+            _ => OverlayEffect::None,
+        }
+    }
+
     fn resized(&mut self, width: i32, height: i32) {
         self.width = width;
         self.height = height;
@@ -208,11 +265,20 @@ impl OverlayFeature for ThemeSelectorFeature {
     fn handle_input(&mut self, event: SessionInputEvent) -> OverlayEffect {
         match event {
             SessionInputEvent::Key { input, .. } => match input {
-                KeyInput::Action(KeyAction::Dismiss) => OverlayEffect::Dismiss,
-                KeyInput::Action(KeyAction::Left { .. }) => self.move_selection(-1),
-                KeyInput::Action(KeyAction::Right { .. } | KeyAction::Tab) => {
-                    self.move_selection(1)
-                }
+                KeyInput::Action(KeyAction::Dismiss) => self.close(),
+                KeyInput::Action(KeyAction::Left { extend, by_word }) => self.move_query_or_grid(
+                    EditAction::MoveLeft { extend, by_word },
+                    -1,
+                    extend,
+                    by_word,
+                ),
+                KeyInput::Action(KeyAction::Right { extend, by_word }) => self.move_query_or_grid(
+                    EditAction::MoveRight { extend, by_word },
+                    1,
+                    extend,
+                    by_word,
+                ),
+                KeyInput::Action(KeyAction::Tab) => self.move_selection(1),
                 KeyInput::Action(KeyAction::Up) => self.move_selection(-(scene::COLUMNS as i32)),
                 KeyInput::Action(KeyAction::Down) => self.move_selection(scene::COLUMNS as i32),
                 // Home and End are grid jumps, mirroring the reference: the ends of a short
@@ -229,6 +295,16 @@ impl OverlayFeature for ThemeSelectorFeature {
                 // editor, and the whole editor a chooser's filter needs.
                 KeyInput::Action(KeyAction::Backspace { by_word }) => {
                     self.edit_query(EditAction::Backspace { by_word })
+                }
+                KeyInput::Action(KeyAction::Delete { by_word }) => {
+                    self.edit_query(EditAction::Delete { by_word })
+                }
+                KeyInput::Action(KeyAction::SelectAll) => self.edit_query(EditAction::SelectAll),
+                KeyInput::Action(KeyAction::Copy) => self.request_clipboard_write(false),
+                KeyInput::Action(KeyAction::Cut) => self.request_clipboard_write(true),
+                KeyInput::Action(KeyAction::Paste) => {
+                    self.pending_clipboard = Some(OverlayClipboardIntent::Read);
+                    OverlayEffect::None
                 }
                 // A bare space applies, exactly as the reference binds it: no theme's name needs
                 // one to be found, and "pick the one I am on" is what the key means in a grid.
@@ -358,6 +434,130 @@ mod tests {
             input: KeyInput::Action(action),
             reset_caret: false,
         }
+    }
+
+    fn text(text: &str) -> SessionInputEvent {
+        SessionInputEvent::Key {
+            serial: 0,
+            input: KeyInput::Text(text.to_owned()),
+            reset_caret: false,
+        }
+    }
+
+    #[test]
+    fn caret_selection_and_utf8_edits_use_the_shared_editor() {
+        let mut feature = sized();
+        feature.handle_input(text("aé word"));
+
+        feature.handle_input(key(KeyAction::Left {
+            extend: false,
+            by_word: true,
+        }));
+        assert_eq!(feature.query.cursor(), "aé ".len());
+        feature.handle_input(key(KeyAction::Left {
+            extend: true,
+            by_word: false,
+        }));
+        assert_eq!(feature.query.selected_text(), Some(" "));
+        feature.handle_input(key(KeyAction::Delete { by_word: false }));
+
+        assert_eq!(feature.query.text(), "aéword");
+        assert!(
+            feature
+                .query
+                .text()
+                .is_char_boundary(feature.query.cursor())
+        );
+    }
+
+    #[test]
+    fn plain_horizontal_arrows_hand_off_to_the_grid_only_at_text_boundaries() {
+        let mut feature = sized();
+        feature.handle_input(text("ab"));
+        feature.selected = 1;
+
+        feature.handle_input(key(KeyAction::Left {
+            extend: false,
+            by_word: false,
+        }));
+        assert_eq!(feature.query.cursor(), 1);
+        assert_eq!(feature.selected, 1);
+        feature.handle_input(key(KeyAction::Home { extend: false }));
+        assert_eq!(feature.selected, 0, "Home retains its grid meaning");
+        feature.selected = 1;
+        feature.query.apply(EditAction::Home { extend: false });
+        feature.handle_input(key(KeyAction::Left {
+            extend: false,
+            by_word: false,
+        }));
+        assert_eq!(feature.selected, 0);
+
+        feature.selected = 1;
+        feature.handle_input(key(KeyAction::Left {
+            extend: true,
+            by_word: false,
+        }));
+        assert_eq!(feature.selected, 1, "Shift+Left never moves the grid");
+    }
+
+    #[test]
+    fn clipboard_requests_and_completions_preserve_cut_until_the_write_succeeds() {
+        let mut feature = sized();
+        feature.handle_input(text("rose"));
+        feature.handle_input(key(KeyAction::SelectAll));
+
+        feature.handle_input(key(KeyAction::Copy));
+        assert!(matches!(
+            feature.take_clipboard_intent(),
+            Some(OverlayClipboardIntent::Write {
+                text,
+                cut: false
+            }) if text == "rose"
+        ));
+        feature.handle_input(key(KeyAction::Cut));
+        assert!(matches!(
+            feature.take_clipboard_intent(),
+            Some(OverlayClipboardIntent::Write { cut: true, .. })
+        ));
+        assert_eq!(
+            feature.clipboard_completed(OverlayClipboardCompletion::Write {
+                cut: true,
+                succeeded: false,
+            }),
+            OverlayEffect::None
+        );
+        assert_eq!(feature.query.text(), "rose");
+        assert_eq!(
+            feature.clipboard_completed(OverlayClipboardCompletion::Write {
+                cut: true,
+                succeeded: true,
+            }),
+            OverlayEffect::Redraw
+        );
+        assert!(feature.query.text().is_empty());
+
+        feature.handle_input(key(KeyAction::Paste));
+        assert!(matches!(
+            feature.take_clipboard_intent(),
+            Some(OverlayClipboardIntent::Read)
+        ));
+        feature.clipboard_completed(OverlayClipboardCompletion::Read(Some("aurora é".into())));
+        assert_eq!(feature.query.text(), "aurora é");
+    }
+
+    #[test]
+    fn closing_clears_editor_state_and_a_new_chooser_opens_empty() {
+        let mut feature = sized();
+        feature.handle_input(text("theme"));
+        feature.handle_input(key(KeyAction::SelectAll));
+
+        assert_eq!(
+            feature.handle_input(key(KeyAction::Dismiss)),
+            OverlayEffect::Dismiss
+        );
+        assert!(feature.query.text().is_empty());
+        assert!(feature.query.selection().is_none());
+        assert!(ThemeSelectorFeature::default().query.text().is_empty());
     }
 
     #[test]

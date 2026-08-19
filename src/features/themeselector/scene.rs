@@ -426,13 +426,20 @@ fn append_search_field(scene: &mut OverlayScene, layout: Layout, view: &View<'_>
     };
     let viewport = input.viewport(metrics);
     let empty = view.query.text().is_empty();
+    let cursor_map = view
+        .cursor_map
+        .filter(|map| map.valid_for(view.query.text(), view.query.revision()));
+    let caret_x = cursor_map
+        .and_then(|map| map.caret_x(view.query.cursor()))
+        .unwrap_or(0.0);
+    let scroll = (caret_x + CARET_WIDTH - viewport.clip_bounds.width).max(0.0);
     let text = OverlayText {
         content: if empty {
             "Search...".to_owned()
         } else {
             view.query.text().to_owned()
         },
-        baseline: (viewport.clip_bounds.x, viewport.baseline_y),
+        baseline: (viewport.clip_bounds.x - scroll, viewport.baseline_y),
         style: TextStyle::new(
             FontStack::UI,
             FIELD_TEXT_SIZE,
@@ -453,32 +460,63 @@ fn append_search_field(scene: &mut OverlayScene, layout: Layout, view: &View<'_>
         // Only what was typed is measured. Asking for a map of the prompt would return caret
         // positions inside a string nobody is editing.
         scene.text_cursor_map = Some(TextCursorMapRequest {
-            text: text.clone(),
+            text: OverlayText {
+                baseline: (viewport.clip_bounds.x, viewport.baseline_y),
+                ..text.clone()
+            },
             revision: view.query.revision(),
-            selection: None,
+            selection: view.query.selection(),
         });
     }
-    scene.text.push(text);
+    scene.editor_clip = Some(viewport.clip_bounds);
+    scene.clipped_text.push(text);
+
+    if let Some(selection) = view.query.selection()
+        && let Some(intervals) = cursor_map.and_then(|map| map.selection_intervals(selection))
+    {
+        scene
+            .underlays
+            .extend(intervals.into_iter().filter_map(|interval| {
+                (interval.end > interval.start).then(|| {
+                    editor_line_rect(
+                        viewport,
+                        viewport.clip_bounds.x - scroll + interval.start,
+                        interval.end - interval.start,
+                        2.0,
+                        palette.primary,
+                    )
+                })
+            }));
+    }
 
     if view.caret_visible {
-        let caret_x = view
-            .cursor_map
-            .filter(|map| map.valid_for(view.query.text(), view.query.revision()))
-            .and_then(|map| map.caret_x(view.query.cursor()))
-            .unwrap_or(0.0);
-        let mut caret = RoundedRect::new(
-            Rect::new(
-                viewport.clip_bounds.x + caret_x,
-                viewport.line_bounds.y,
-                CARET_WIDTH,
-                viewport.line_bounds.height,
-            ),
-            CornerRadii::all(0.0),
+        scene.editor_overlays.push(editor_line_rect(
+            viewport,
+            viewport.clip_bounds.x - scroll + caret_x,
+            CARET_WIDTH,
+            0.0,
             palette.text,
-        );
-        caret.border = None;
-        scene.shapes.push(caret);
+        ));
     }
+}
+
+fn editor_line_rect(
+    viewport: crate::shared::ui::InputViewport,
+    x: f32,
+    width: f32,
+    radius: f32,
+    color: Color,
+) -> RoundedRect {
+    RoundedRect::new(
+        Rect::new(
+            x,
+            viewport.line_bounds.y,
+            width,
+            viewport.line_bounds.height,
+        ),
+        CornerRadii::all(radius),
+        color,
+    )
 }
 
 /// A mark from the icon font, centred in `within`.
@@ -513,6 +551,7 @@ fn centered(content: &str, within: Rect, baseline: f32, size: f32, color: Color)
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::shared::ui::CursorStop;
 
     /// The chooser as it opens: nothing typed, no variant ruled out.
     fn view<'a>(themes: &'a [ThemeId], current: &'a Theme, query: &'a TextInput) -> View<'a> {
@@ -681,5 +720,51 @@ mod tests {
         assert_ne!(Variant::Dark.glyph(), Variant::Light.glyph());
         assert!(!Variant::Dark.glyph().is_empty());
         assert!(!Variant::Light.glyph().is_empty());
+    }
+
+    #[test]
+    fn shaped_search_draws_selection_and_caret_in_the_editor_layers() {
+        let mut query = TextInput::default();
+        query.insert("theme");
+        query.apply(crate::shared::ui::EditAction::SelectAll);
+        let map = TextCursorMap::from_shaped(
+            query.revision(),
+            query.text().len(),
+            vec![
+                CursorStop {
+                    byte: 0,
+                    strong_x: 0.0,
+                    visual_left: 0,
+                    visual_right: query.text().len(),
+                },
+                CursorStop {
+                    byte: query.text().len(),
+                    strong_x: 80.0,
+                    visual_left: 0,
+                    visual_right: query.text().len(),
+                },
+            ],
+            vec![0, query.text().len()],
+            Some(0..query.text().len()),
+            vec![0.0..80.0],
+        );
+        let mut view = view(&ThemeId::ALL, &Theme::DEFAULT, &query);
+        view.line_metrics = Some(LineMetrics {
+            ascender: 15.0,
+            descender: -4.0,
+            line_height: 19.0,
+        });
+        view.cursor_map = Some(&map);
+        view.caret_visible = true;
+
+        let scene = compose(view);
+
+        assert_eq!(scene.underlays.len(), 1);
+        assert_eq!(scene.editor_overlays.len(), 1);
+        assert_eq!(scene.clipped_text[0].content, "theme");
+        assert_eq!(
+            scene.text_cursor_map.unwrap().selection,
+            Some(0..query.text().len())
+        );
     }
 }
