@@ -11,7 +11,7 @@ use crate::shared::ui::{
 };
 use crate::theme::{Theme, ThemeId};
 
-const COLUMNS: usize = 3;
+pub(super) const COLUMNS: usize = 3;
 const ROWS: usize = 2;
 
 /// The gap between two cards, and between a card's dots and its name. One distance, so a theme's

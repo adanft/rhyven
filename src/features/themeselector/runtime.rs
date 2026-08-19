@@ -138,17 +138,25 @@ impl ThemeSelectorFeature {
         Some(theme)
     }
 
-    /// Adopts a choice and remembers it.
-    ///
-    /// The overlay stays open rather than dismissing: choosing a theme is something a user does
-    /// by comparing, and a chooser that closed on the first pick would make trying the next one
-    /// a whole new gesture.
+    /// Adopts a choice, remembers it, and finishes.
     fn choose(&mut self, index: usize) -> OverlayEffect {
+        self.choose_with(index, |theme| {
+            // Whether the write landed is the preferences module's own concern; the chooser
+            // closes either way, exactly as it did before this split.
+            let _ = preferences::apply_theme(theme);
+        })
+    }
+
+    /// The persistence-free half of [`Self::choose`], so a test can exercise the decision
+    /// without writing to the machine it runs on.
+    fn choose_with(&mut self, index: usize, persist: impl FnOnce(ThemeId)) -> OverlayEffect {
         let Some(theme) = self.select(index) else {
             return OverlayEffect::None;
         };
-        preferences::apply_theme(theme);
-        OverlayEffect::Redraw
+        persist(theme);
+        // Applying is the chooser's whole job, so doing it also finishes it — staying open
+        // would ask the user to say "yes, that one" twice.
+        OverlayEffect::Dismiss
     }
 
     fn move_selection(&mut self, delta: i32) -> OverlayEffect {
@@ -205,8 +213,16 @@ impl OverlayFeature for ThemeSelectorFeature {
                 KeyInput::Action(KeyAction::Right { .. } | KeyAction::Tab) => {
                     self.move_selection(1)
                 }
-                KeyInput::Action(KeyAction::Up) => self.move_selection(-3),
-                KeyInput::Action(KeyAction::Down) => self.move_selection(3),
+                KeyInput::Action(KeyAction::Up) => self.move_selection(-(scene::COLUMNS as i32)),
+                KeyInput::Action(KeyAction::Down) => self.move_selection(scene::COLUMNS as i32),
+                // Home and End are grid jumps, mirroring the reference: the ends of a short
+                // list are destinations someone actually means.
+                KeyInput::Action(KeyAction::Home { .. }) => {
+                    self.move_selection(-(self.themes.len() as i32))
+                }
+                KeyInput::Action(KeyAction::End { .. }) => {
+                    self.move_selection(self.themes.len() as i32)
+                }
                 KeyInput::Action(KeyAction::Activate) => self.choose(self.selected),
                 // The arrows above belong to the grid, so the caret cannot be moved and there is
                 // nothing to select. Typing appends and backspace removes; that is the whole
@@ -214,6 +230,9 @@ impl OverlayFeature for ThemeSelectorFeature {
                 KeyInput::Action(KeyAction::Backspace { by_word }) => {
                     self.edit_query(EditAction::Backspace { by_word })
                 }
+                // A bare space applies, exactly as the reference binds it: no theme's name needs
+                // one to be found, and "pick the one I am on" is what the key means in a grid.
+                KeyInput::Text(text) if text == " " => self.choose(self.selected),
                 KeyInput::Text(text) | KeyInput::ComposedText(text) => self.type_into_query(&text),
                 _ => OverlayEffect::None,
             },
@@ -302,6 +321,35 @@ mod tests {
         let mut feature = ThemeSelectorFeature::default();
         feature.resized(1920, 1080);
         feature
+    }
+
+    #[test]
+    fn applying_finishes_the_chooser() {
+        let mut feature = sized();
+        let mut applied = Vec::new();
+
+        // Applying and closing are one gesture; picking is the chooser's whole job.
+        assert_eq!(
+            feature.choose_with(0, |theme| applied.push(theme)),
+            OverlayEffect::Dismiss
+        );
+        assert_eq!(applied.len(), 1);
+        // An index past the grid applies nothing and keeps the chooser open.
+        let count = feature.themes.len();
+        assert_eq!(
+            feature.choose_with(count, |theme| applied.push(theme)),
+            OverlayEffect::None
+        );
+        assert_eq!(applied.len(), 1);
+    }
+
+    #[test]
+    fn home_and_end_jump_to_the_grid_ends() {
+        let mut feature = sized();
+        feature.handle_input(key(KeyAction::End { extend: false }));
+        assert_eq!(feature.selected, feature.themes.len() - 1);
+        feature.handle_input(key(KeyAction::Home { extend: false }));
+        assert_eq!(feature.selected, 0);
     }
 
     fn key(action: KeyAction) -> SessionInputEvent {
