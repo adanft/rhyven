@@ -11,6 +11,12 @@ use super::card::{
 use crate::shared::ui::{Rect, RoundedRect, Text};
 
 const OUTER_PADDING: f32 = 12.0;
+/// How far off its resting place a card starts.
+///
+/// Its whole width plus the padding, so it begins entirely past the surface's edge and is never
+/// drawn half-clipped by it — a toast that faded in from the middle of the column would read as
+/// something appearing rather than as something arriving.
+const ARRIVAL_SLIDE: f32 = CARD_WIDTH + OUTER_PADDING;
 const TOP_PADDING: f32 = 12.0;
 /// The same five cards the admission policy keeps visible.
 pub(crate) const VISIBLE_CARDS: usize = 5;
@@ -19,6 +25,11 @@ pub(crate) const SURFACE_WIDTH: u32 = (CARD_WIDTH + OUTER_PADDING * 2.0) as u32;
 pub(crate) const SURFACE_HEIGHT: u32 = (TOP_PADDING * 2.0
     + MAX_CARD_HEIGHT * VISIBLE_CARDS as f32
     + CARD_GAP * (VISIBLE_CARDS as f32 - 1.0)) as u32;
+
+/// How far right of its resting place a card still is.
+fn arrival_offset(arrival: f32) -> f32 {
+    (1.0 - arrival.clamp(0.0, 1.0)) * ARRIVAL_SLIDE
+}
 
 /// Everything the toast surface draws for one frame, already scaled to physical pixels.
 #[derive(Debug, Default, PartialEq)]
@@ -38,12 +49,20 @@ impl ToastStack {
 
     /// Places the visible cards top down. Anything past the visible bound is not drawn, because
     /// the surface is sized for exactly this many.
+    ///
+    /// A card that has not finished arriving is offset toward the edge it came in from, and the
+    /// stack below it is not: a toast slides in over the column rather than pushing it, so an
+    /// arrival never moves a card somebody is already reading. Its own height still counts from
+    /// the moment it exists, which is what keeps the one behind it from being drawn through.
+    ///
+    /// The offset lives here rather than in the scene because [`Self::hit`] and [`Self::hover`]
+    /// share this function: a card is pressed exactly where it is drawn, mid-arrival included.
     pub(crate) fn cards(self, records: &[CardRecord<'_>]) -> Vec<Card> {
         records
             .iter()
             .take(VISIBLE_CARDS)
             .scan(TOP_PADDING, |top, record| {
-                let card = Card::new(OUTER_PADDING, *top, record);
+                let card = Card::new(OUTER_PADDING + arrival_offset(record.arrival), *top, record);
                 *top += card.layout.bounds.height + CARD_GAP;
                 Some(card)
             })
@@ -171,6 +190,7 @@ mod tests {
                 app_name_width: 64.0,
                 body_lines: BODY_LINES,
                 expanded: false,
+                arrival: 1.0,
                 id: entry.id,
                 icon_name: "example",
                 image: None,
@@ -184,6 +204,62 @@ mod tests {
                 actionable: true,
             })
             .collect()
+    }
+
+    #[test]
+    fn a_toast_slides_in_over_the_column_rather_than_pushing_it() {
+        // An arrival that moved the cards below it would shift a card somebody is already
+        // reading, which is the one thing a notification must not do to the one before it.
+        let entries = entries(2);
+        let mut records = records(&entries);
+        let settled = ToastStack::new().cards(&records);
+
+        records[0].arrival = 0.0;
+        let arriving = ToastStack::new().cards(&records);
+
+        // The new card starts entirely past the edge, never half-clipped by it.
+        assert!(arriving[0].layout.bounds.x >= SURFACE_WIDTH as f32);
+        // Every card keeps its row, the arriving one included: only the horizontal offset moves.
+        for (before, after) in settled.iter().zip(&arriving) {
+            assert_eq!(before.layout.bounds.y, after.layout.bounds.y);
+            assert_eq!(before.layout.bounds.height, after.layout.bounds.height);
+        }
+        assert_eq!(settled[1].layout.bounds.x, arriving[1].layout.bounds.x);
+
+        // And it travels the whole way, arriving exactly where a settled card sits.
+        records[0].arrival = 0.5;
+        let halfway = ToastStack::new().cards(&records)[0].layout.bounds.x;
+        assert!(halfway > settled[0].layout.bounds.x);
+        assert!(halfway < arriving[0].layout.bounds.x);
+        records[0].arrival = 1.0;
+        assert_eq!(
+            ToastStack::new().cards(&records)[0].layout.bounds.x,
+            settled[0].layout.bounds.x
+        );
+    }
+
+    #[test]
+    fn a_card_is_pressed_where_it_is_drawn_even_while_it_is_still_arriving() {
+        // `cards`, `hit` and `hover` share one placement, so a card halfway in cannot be pressed
+        // at the place it is going to be.
+        let entries = entries(1);
+        let mut records = records(&entries);
+        records[0].arrival = 0.25;
+        let card = ToastStack::new().cards(&records)[0];
+        let inside = (card.layout.bounds.x + 4.0, card.layout.bounds.y + 4.0);
+        let resting = (OUTER_PADDING + 4.0, card.layout.bounds.y + 4.0);
+
+        assert!(
+            ToastStack::new()
+                .card_at(inside.0, inside.1, &records)
+                .is_some()
+        );
+        // Where it will be is not where it is.
+        assert!(
+            ToastStack::new()
+                .card_at(resting.0, resting.1, &records)
+                .is_none()
+        );
     }
 
     #[test]

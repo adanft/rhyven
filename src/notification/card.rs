@@ -256,6 +256,12 @@ pub(crate) struct CardRecord<'a> {
     /// The host owns it, not the card: the centre remembers which record has the keyboard across
     /// repaints, and a toast takes no focus at all.
     pub focused: bool,
+    /// How far this card has arrived, from nothing at zero to fully in place at one.
+    ///
+    /// The host owns it, not the card: only the host knows when this record became visible, and
+    /// only the host has a clock. Everything that is already here reads one — a card that
+    /// animated on every repaint would be arriving over and over.
+    pub arrival: f32,
     /// Whether the user asked to see the whole body.
     ///
     /// The host owns this, not the card: the centre remembers which notifications are open across
@@ -971,6 +977,7 @@ mod tests {
             app_name_width: 64.0,
             body_lines: BODY_LINES,
             expanded: false,
+            arrival: 1.0,
             id: NotificationId::new(1).expect("nonzero identifier"),
             icon_name: "example",
             image: None,

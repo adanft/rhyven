@@ -59,12 +59,14 @@ use crate::runtime::bar::{BAR_ANCHOR, BAR_EXCLUSIVE_ZONE, BAR_SIZE, Bar, Bars};
 use crate::runtime::icon_cache::IconCache;
 use crate::runtime::layer_surface::{FramePrep, LayerSurface, prepare_frame};
 use crate::runtime::surface_scale::SurfaceScale;
+use crate::shared::ui::Motion;
+use crate::shared::ui::motion;
 use crate::shared::ui::{
     Color, CornerRadii, EditAction, FontStack, FontWeight, IconGlyph, Rect, RoundedRect, Text,
     TextAlignment, TextConstraint, TextCursorMap, TextInput, TextOverflow, TextStyle,
 };
 use crate::theme::{CatalogueTheme, Theme};
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
 use std::ffi::{CStr, c_char, c_void};
 use std::ptr;
 use std::time::{Duration, Instant};
@@ -508,6 +510,11 @@ struct NotificationRuntime {
     /// buttons that are not on screen.
     toast_actions: Vec<Vec<NotificationAction>>,
     center_actions: Vec<Vec<NotificationAction>>,
+    /// When each visible toast first appeared, so a new one slides in and the rest do not.
+    ///
+    /// Keyed by lifecycle rather than by id: a replacement reuses the id, and a replaced toast
+    /// that inherited the original's arrival would be a new message that never announced itself.
+    toast_arrivals: HashMap<LifecycleToken, Duration>,
     /// Watches the preference directory so a theme chosen anywhere else reaches this process.
     ///
     /// A signal, never the value: what arrives says only that something under the directory
@@ -657,6 +664,7 @@ impl NotificationRuntime {
             center_action_widths: Vec::new(),
             toast_actions: Vec::new(),
             center_actions: Vec::new(),
+            toast_arrivals: HashMap::new(),
             theme_watch: preferences::directory_path()
                 .and_then(|path| DirectoryWatcher::open(&path).ok()),
             theme_settle: RefreshDebounce::default(),
@@ -959,12 +967,15 @@ impl NotificationRuntime {
     /// Caps the poll so a pending reconnection actually gets a turn. With no deadline the loop
     /// would sleep until unrelated traffic woke it.
     fn bounded_timeout(&self, timeout: i32) -> i32 {
-        // A pill part-way through changing width is a frame owed. Without this the movement
-        // finishes on whatever unrelated event happens next, which is a jump with a delay in
-        // front of it rather than an animation.
+        // Anything part-way through moving is a frame owed. Without this the movement finishes
+        // on whatever unrelated event happens next, which is a jump with a delay in front of it
+        // rather than an animation.
         let timeout = self
             .bars
             .motion_remaining(self.now())
+            .into_iter()
+            .chain(self.toast_arrival_remaining())
+            .min()
             .map_or(timeout, |left| {
                 let deadline = i32::try_from(left.as_millis().max(1)).unwrap_or(i32::MAX);
                 if timeout < 0 {
@@ -1012,16 +1023,46 @@ impl NotificationRuntime {
         }
     }
 
+    /// How far each visible toast has arrived, index-parallel to the records.
+    ///
+    /// Recorded on the first frame a toast is seen rather than when it was accepted: a toast
+    /// held behind a full column is not arriving while it waits, and one that slid in during
+    /// the seconds it spent queued would have finished before anyone could see it.
+    fn toast_arrival_progress(&mut self) -> Vec<f32> {
+        let now = self.now();
+        let visible = self.state.visible_toasts().to_vec();
+        // Anything that has left takes its arrival with it, so a token reused later starts over.
+        self.toast_arrivals
+            .retain(|token, _| visible.contains(token));
+        visible
+            .iter()
+            .map(|token| {
+                let arrived = *self.toast_arrivals.entry(*token).or_insert(now);
+                Motion::starting(arrived, motion::NORMAL).at(now)
+            })
+            .collect()
+    }
+
+    /// How long until every toast has finished arriving, or nothing when they all have.
+    fn toast_arrival_remaining(&self) -> Option<Duration> {
+        self.toast_arrivals
+            .values()
+            .filter_map(|arrived| Motion::starting(*arrived, motion::NORMAL).remaining(self.now()))
+            .max()
+    }
+
     /// Redraws the bars while a pill is still changing width.
     ///
     /// Marked dirty rather than rendered directly: pacing decides whether this frame is one the
     /// compositor is ready for, and a movement that drew regardless would be one that queues
     /// frames nobody asked for on a surface that has not finished the last.
     fn advance_bar_motion(&mut self) {
-        if self.bars.motion_remaining(self.now()).is_none() {
-            return;
+        if self.bars.motion_remaining(self.now()).is_some() {
+            self.bars.mark_all_dirty();
         }
-        self.bars.mark_all_dirty();
+        if self.toast_arrival_remaining().is_some() {
+            self.toasts.mark_all_dirty();
+        }
         self.try_render();
     }
 
@@ -3552,20 +3593,23 @@ impl NotificationRuntime {
         self.toast_body_lines = lines.clone();
         self.toast_action_widths = action_widths.clone();
         self.toast_actions = actions.clone();
+        let arrivals = self.toast_arrival_progress();
         for index in 0..self.toasts.toasts().len() {
-            self.render_toast(index, &ages, &widths, &lines, &action_widths, &actions);
+            self.render_toast(
+                index,
+                Measured {
+                    ages: &ages,
+                    widths: &widths,
+                    lines: &lines,
+                    action_widths: &action_widths,
+                    actions: &actions,
+                    arrivals: &arrivals,
+                },
+            );
         }
     }
 
-    fn render_toast(
-        &mut self,
-        index: usize,
-        ages: &[String],
-        widths: &[f32],
-        lines: &[u16],
-        action_widths: &[Vec<f32>],
-        actions: &[Vec<NotificationAction>],
-    ) {
+    fn render_toast(&mut self, index: usize, measured: Measured<'_>) {
         let data = (self as *mut Self).cast();
         let listener = &self.frame_listener;
         let display = self.display;
@@ -3595,16 +3639,7 @@ impl NotificationRuntime {
         // region set on one instance's surface has zero effect on another's.
         self.apply_toast_input_region_for(index);
         let hover = self.hover_for(index);
-        let records = toast_records(
-            &self.state,
-            Measured {
-                ages,
-                widths,
-                lines,
-                action_widths,
-                actions,
-            },
-        );
+        let records = toast_records(&self.state, measured);
         let records = records.as_slice();
         let stack = ToastStack::new();
         let composed = stack.scene(
@@ -3720,6 +3755,9 @@ impl NotificationRuntime {
                 lines: &lines,
                 action_widths: &action_widths,
                 actions: &actions,
+                // Nothing in the centre arrives: it is a list somebody opened, and every card in
+                // it was already there.
+                arrivals: &[],
             },
             &self.expanded,
             self.center_focus,
@@ -4472,6 +4510,9 @@ struct Measured<'a> {
     action_widths: &'a [Vec<f32>],
     /// The actions each card actually offers, which are not always its sender's.
     actions: &'a [Vec<NotificationAction>],
+    /// How far each card has arrived. Empty where nothing is arriving, which is every frame but
+    /// the fifth of a second after a toast appears.
+    arrivals: &'a [f32],
 }
 
 /// One card's own action list, or the sender's when nothing built one.
@@ -4528,6 +4569,7 @@ fn toast_records<'a>(state: &'a NotificationState, measured: Measured<'a>) -> Ve
         lines,
         action_widths,
         actions,
+        arrivals,
     } = measured;
     state
         .visible_toasts()
@@ -4554,6 +4596,7 @@ fn toast_records<'a>(state: &'a NotificationState, measured: Measured<'a>) -> Ve
             body: record.body.as_str(),
             actions: actions_at(actions, index, record.actions.as_slice()),
             action_widths: action_widths_at(action_widths, index),
+            arrival: arrivals.get(index).copied().unwrap_or(1.0),
             links: record.body_links.as_slice(),
             urgency: record.urgency,
             // A toast is a live record by definition: always actionable.
@@ -4577,6 +4620,7 @@ fn card_records<'a>(
         lines,
         action_widths,
         actions,
+        ..
     } = measured;
     state
         .history()
@@ -4603,6 +4647,7 @@ fn card_records<'a>(
                 .iter()
                 .any(|record| record.lifecycle.id == entry.id),
             expanded: expanded.contains(&entry.id),
+            arrival: 1.0,
         })
         .collect()
 }
@@ -6162,6 +6207,7 @@ mod tests {
             actionable: true,
             body_lines: 1,
             expanded: false,
+            arrival: 1.0,
         }
     }
 

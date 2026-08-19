@@ -14,6 +14,9 @@ use std::time::Duration;
 /// finding the new state already there. The reference uses the same number.
 pub(crate) const SHORT: Duration = Duration::from_millis(120);
 
+/// Something arriving under its own steam, where the length is what makes it read as having
+/// come from somewhere rather than as having always been there.
+pub(crate) const NORMAL: Duration = Duration::from_millis(220);
 /// One turn of something that is still working.
 ///
 /// Slow enough to read as deliberate work rather than a stutter, quick enough that it is plainly
