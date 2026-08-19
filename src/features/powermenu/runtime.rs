@@ -9,7 +9,7 @@ use crate::runtime::overlay::{
     OverlayEffect, OverlayFeature, OverlayScene, OverlaySession, PointerCursor, SessionInputEvent,
 };
 use crate::shared::ui::Rect;
-use crate::theme::{Theme, ThemeId};
+use crate::theme::Theme;
 
 pub(crate) struct PowerMenuFeature {
     model: PowerMenuModel,
@@ -27,7 +27,7 @@ impl Default for PowerMenuFeature {
     fn default() -> Self {
         Self {
             model: PowerMenuModel::default(),
-            theme: preferences::theme().map_or(Theme::DEFAULT, ThemeId::theme),
+            theme: preferences::current_theme(),
             width: 0,
             height: 0,
         }

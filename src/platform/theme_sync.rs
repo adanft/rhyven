@@ -18,7 +18,7 @@ use super::secure_dir::{
     DirectoryAccess, create_private_file, open_or_create_directory, open_root_path, rename_child,
 };
 use crate::shared::ui::Color;
-use crate::theme::ThemeId;
+use crate::theme::{CatalogueTheme, ThemeId};
 use std::env;
 use std::io::Write;
 use std::os::fd::{AsRawFd, FromRawFd, IntoRawFd, OwnedFd};
@@ -40,7 +40,7 @@ const GHOSTTY_MARKER: &str = "# wayface managed theme";
 /// Hyprland's own syntax: `$name = rgb(rrggbb)`. Each variable is named for the job it does
 /// rather than the shade it is, exactly as the palette is — so a config that reads `$primary`
 /// keeps meaning the same thing when the theme changes under it.
-pub(crate) fn hyprland_variables(theme: ThemeId) -> String {
+pub(crate) fn hyprland_variables(theme: &CatalogueTheme) -> String {
     let palette = theme.palette();
     let mut out = String::new();
     out.push_str("# Written by wayface. Edits are lost on the next theme change.\n");
@@ -159,7 +159,7 @@ pub(crate) fn ghostty_config(existing: &str, theme: ThemeId) -> String {
 /// Reports whether the file was written. The reload is best-effort and its outcome is not part of
 /// that answer: a compositor that is not running is an ordinary state for a shell that can also
 /// be started before it, and the file is still correct for the next time it starts.
-pub(crate) fn publish(theme: ThemeId) -> bool {
+pub(crate) fn publish(theme: &CatalogueTheme) -> bool {
     let Some(directory) = open_hypr_directory() else {
         return false;
     };
@@ -167,7 +167,12 @@ pub(crate) fn publish(theme: ThemeId) -> bool {
         return false;
     }
     request_reload();
-    publish_ghostty(theme);
+    // Only a theme this shell ships has a terminal theme to name. One that arrived from a
+    // catalogue is a palette and nothing else — there is no Ghostty theme of that name to point
+    // at, and inventing one would leave a terminal set to something that does not exist.
+    if let Some(built_in) = ThemeId::parse(theme.key()) {
+        publish_ghostty(built_in);
+    }
     true
 }
 
@@ -272,9 +277,14 @@ fn ghostty_missing(name: &str) -> bool {
 mod tests {
     use super::*;
 
+    /// One built-in as the catalogue entry the publisher now takes.
+    fn entry(id: ThemeId) -> CatalogueTheme {
+        CatalogueTheme::new(id.key().to_owned(), id.label().to_owned(), id.palette())
+    }
+
     #[test]
     fn every_variable_is_written_in_the_compositors_own_syntax() {
-        let rendered = hyprland_variables(ThemeId::CatppuccinMocha);
+        let rendered = hyprland_variables(&entry(ThemeId::CatppuccinMocha));
 
         assert!(rendered.contains("$primary = rgb(cba6f7)"));
         assert!(rendered.contains("$surface = rgb(1e1e2e)"));
@@ -287,7 +297,7 @@ mod tests {
 
     #[test]
     fn the_file_says_who_wrote_it_and_which_theme_it_is() {
-        let rendered = hyprland_variables(ThemeId::KanagawaWave);
+        let rendered = hyprland_variables(&entry(ThemeId::KanagawaWave));
 
         // A managed file that did not announce itself would look hand-written to whoever opens
         // it next, and their edits would vanish without explanation.
@@ -300,7 +310,7 @@ mod tests {
         // A missing variable is worse than a wrong colour: the compositor fails to parse a
         // config that references it, and the failure lands on the whole desktop.
         for theme in ThemeId::ALL {
-            let rendered = hyprland_variables(theme);
+            let rendered = hyprland_variables(&entry(theme));
             for name in [
                 "primary",
                 "secondary",
@@ -333,8 +343,8 @@ mod tests {
     #[test]
     fn two_themes_never_render_the_same_file() {
         // Otherwise publishing would be a no-op the user could see was wrong.
-        let mocha = hyprland_variables(ThemeId::CatppuccinMocha);
-        let latte = hyprland_variables(ThemeId::CatppuccinLatte);
+        let mocha = hyprland_variables(&entry(ThemeId::CatppuccinMocha));
+        let latte = hyprland_variables(&entry(ThemeId::CatppuccinLatte));
 
         assert_ne!(mocha, latte);
     }

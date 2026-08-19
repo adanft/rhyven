@@ -9,7 +9,7 @@ use crate::shared::ui::{
     Border, Color, CornerRadii, FontStack, LineMetrics, Rect, RoundedRect, TextAlignment,
     TextConstraint, TextCursorMap, TextInput, TextOverflow, TextStyle,
 };
-use crate::theme::{Theme, ThemeId};
+use crate::theme::{CatalogueTheme, Theme};
 
 pub(super) const COLUMNS: usize = 3;
 const ROWS: usize = 2;
@@ -87,7 +87,7 @@ impl Variant {
     }
 
     /// Which variant a theme is, decided by whether its own backdrop is dark.
-    pub(crate) fn of(theme: ThemeId) -> Self {
+    pub(crate) fn of(theme: &CatalogueTheme) -> Self {
         if theme.is_dark() {
             Self::Dark
         } else {
@@ -118,7 +118,7 @@ pub(crate) fn scroll_to_reveal(scroll: usize, index: usize) -> usize {
 ///
 /// An empty set admits everything. Pressing every chip and pressing none therefore show the same
 /// gallery, which is the honest answer: both mean "no variant has been ruled out".
-pub(crate) fn admits(variants: &[Variant], theme: ThemeId) -> bool {
+pub(crate) fn admits(variants: &[Variant], theme: &CatalogueTheme) -> bool {
     variants.is_empty() || variants.contains(&Variant::of(theme))
 }
 
@@ -222,7 +222,7 @@ impl Layout {
 
 /// Draws the chooser.
 pub(crate) struct View<'a> {
-    pub themes: &'a [ThemeId],
+    pub themes: &'a [CatalogueTheme],
     pub selected: usize,
     pub hovered: Option<usize>,
     pub hovered_chip: Option<usize>,
@@ -231,7 +231,7 @@ pub(crate) struct View<'a> {
     /// Which variants the chips admit. Empty means every one of them.
     pub variants: &'a [Variant],
     /// The theme already in force, which the chooser marks so you can see where you started.
-    pub applied: ThemeId,
+    pub applied: &'a CatalogueTheme,
     pub query: &'a TextInput,
     pub line_metrics: Option<LineMetrics>,
     pub cursor_map: Option<&'a TextCursorMap>,
@@ -307,7 +307,7 @@ pub(crate) fn compose(view: View<'_>) -> OverlayScene {
         .visible_indices(themes.len(), view.scroll)
         .enumerate()
     {
-        let theme = themes[index];
+        let theme = &themes[index];
         draw_card(
             &mut scene,
             layout.card(slot),
@@ -315,7 +315,9 @@ pub(crate) fn compose(view: View<'_>) -> OverlayScene {
             CardState {
                 selected: index == selected,
                 hovered: hovered == Some(index),
-                applied: theme == view.applied,
+                // By stored name, not by value: two entries can paint identically and still be
+                // two entries, and the mark belongs on the one actually in force.
+                applied: theme.key() == view.applied.key(),
             },
             current,
         );
@@ -335,7 +337,7 @@ struct CardState {
 fn draw_card(
     scene: &mut OverlayScene,
     bounds: Rect,
-    theme: ThemeId,
+    theme: &CatalogueTheme,
     state: CardState,
     current: &Theme,
 ) {
@@ -554,8 +556,17 @@ mod tests {
     use super::*;
     use crate::shared::ui::CursorStop;
 
+    /// The built-in catalogue, which is what a chooser lists when nothing else is installed.
+    fn catalogue() -> Vec<CatalogueTheme> {
+        crate::theme::Catalogue::built_in().themes().to_vec()
+    }
+
     /// The chooser as it opens: nothing typed, no variant ruled out.
-    fn view<'a>(themes: &'a [ThemeId], current: &'a Theme, query: &'a TextInput) -> View<'a> {
+    fn view<'a>(
+        themes: &'a [CatalogueTheme],
+        current: &'a Theme,
+        query: &'a TextInput,
+    ) -> View<'a> {
         View {
             themes,
             selected: 0,
@@ -563,7 +574,7 @@ mod tests {
             hovered_chip: None,
             scroll: 0,
             variants: &[],
-            applied: ThemeId::ALL[0],
+            applied: &themes[0],
             query,
             line_metrics: None,
             cursor_map: None,
@@ -636,12 +647,12 @@ mod tests {
     #[test]
     fn every_card_is_painted_in_the_palette_it_offers() {
         let query = TextInput::default();
-        let scene = compose(view(&ThemeId::ALL, &Theme::DEFAULT, &query));
+        let scene = compose(view(&catalogue(), &Theme::DEFAULT, &query));
 
         // A chooser that drew every option in today's colours would be asking the user to pick a
         // name rather than a look. Only the first page is drawn, so only those are asserted.
         let fills: Vec<_> = scene.shapes.iter().map(|shape| shape.fill).collect();
-        for theme in ThemeId::ALL.iter().take(COLUMNS * ROWS) {
+        for theme in catalogue().iter().take(COLUMNS * ROWS) {
             assert!(
                 fills.contains(&theme.palette().surface),
                 "{} is drawn in its own surface",
@@ -653,10 +664,10 @@ mod tests {
     #[test]
     fn a_label_reads_in_its_own_palettes_text_colour() {
         let query = TextInput::default();
-        let scene = compose(view(&ThemeId::ALL, &Theme::DEFAULT, &query));
+        let scene = compose(view(&catalogue(), &Theme::DEFAULT, &query));
 
         let inks: Vec<_> = scene.text.iter().map(|text| text.style.color).collect();
-        for theme in ThemeId::ALL.iter().take(COLUMNS * ROWS) {
+        for theme in catalogue().iter().take(COLUMNS * ROWS) {
             assert!(
                 inks.contains(&theme.palette().text),
                 "{} names itself in its own text colour",
@@ -667,7 +678,7 @@ mod tests {
 
     #[test]
     fn a_variant_is_decided_by_the_themes_own_backdrop() {
-        for theme in ThemeId::ALL {
+        for theme in &catalogue() {
             let expected = if theme.is_dark() {
                 Variant::Dark
             } else {
@@ -679,7 +690,7 @@ mod tests {
 
     #[test]
     fn an_empty_variant_set_admits_everything_and_so_does_a_full_one() {
-        for theme in ThemeId::ALL {
+        for theme in &catalogue() {
             assert!(admits(&[], theme));
             assert!(admits(&Variant::ALL, theme));
             assert_eq!(admits(&[Variant::Dark], theme), theme.is_dark());
@@ -690,7 +701,7 @@ mod tests {
     #[test]
     fn the_grid_scrolls_far_enough_to_reach_every_theme() {
         let layout = Layout::centered(1920, 1080);
-        let count = ThemeId::ALL.len();
+        let count = catalogue().len();
 
         // Thirteen themes into six slots: without a scroll the last seven could be selected but
         // never seen. The furthest scroll must reach the final one.
@@ -749,7 +760,8 @@ mod tests {
             Some(0..query.text().len()),
             vec![0.0..80.0],
         );
-        let mut view = view(&ThemeId::ALL, &Theme::DEFAULT, &query);
+        let themes = catalogue();
+        let mut view = view(&themes, &Theme::DEFAULT, &query);
         view.line_metrics = Some(LineMetrics {
             ascender: 15.0,
             descender: -4.0,

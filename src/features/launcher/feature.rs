@@ -9,7 +9,7 @@ use crate::runtime::overlay::{
     OverlayScene, PointerCursor, SessionInputEvent, TextCursorMapFeedback, TextLineMetricsFeedback,
 };
 use crate::shared::ui::{EditAction, InputViewport, LineMetrics, Rect, TextCursorMap, TextInput};
-use crate::theme::{Theme, ThemeId};
+use crate::theme::Theme;
 
 const DOUBLE_CLICK_INTERVAL_MILLIS: u32 = 400;
 const DOUBLE_CLICK_DISTANCE: i32 = 4;
@@ -159,7 +159,7 @@ pub(super) struct LauncherFeature {
 impl LauncherFeature {
     pub(super) fn new(apps: Vec<AppEntry>) -> Self {
         Self {
-            theme: preferences::theme().map_or(Theme::DEFAULT, ThemeId::theme),
+            theme: preferences::current_theme(),
             apps,
             query: TextInput::default(),
             cursor_map: None,

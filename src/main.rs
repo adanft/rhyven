@@ -104,27 +104,34 @@ fn main() {
             }
         }
         cli::Command::ThemeList => {
-            let selected = platform::preferences::theme();
-            for theme in theme::ThemeId::ALL {
+            let selected = platform::preferences::theme_key();
+            for theme in platform::preferences::catalogue().themes() {
                 // The selected one is marked rather than listed separately, so the output stays
                 // one line per theme and remains readable by a script.
-                let marker = if Some(theme) == selected { "*" } else { " " };
+                let marker = if selected.as_deref() == Some(theme.key()) {
+                    "*"
+                } else {
+                    " "
+                };
                 println!("{marker} {}\t{}", theme.key(), theme.label());
             }
         }
-        cli::Command::ThemeSet(name) => match theme::ThemeId::parse(&name) {
-            Some(theme) if platform::preferences::apply_theme(theme).is_some() => {
-                println!("{}", theme.key());
+        cli::Command::ThemeSet(name) => {
+            let catalogue = platform::preferences::catalogue();
+            match catalogue.find(&name) {
+                Some(theme) if platform::preferences::apply_theme(theme).is_some() => {
+                    println!("{}", theme.key());
+                }
+                Some(_) => {
+                    eprintln!("wayface: unable to write the theme preference");
+                    std::process::exit(1);
+                }
+                None => {
+                    eprintln!("wayface: unknown theme `{name}`; run `wayface theme` to list them");
+                    std::process::exit(1);
+                }
             }
-            Some(_) => {
-                eprintln!("wayface: unable to write the theme preference");
-                std::process::exit(1);
-            }
-            None => {
-                eprintln!("wayface: unknown theme `{name}`; run `wayface theme` to list them");
-                std::process::exit(1);
-            }
-        },
+        }
         cli::Command::ResolveIcon(icon_name) => match platform::icon::resolve(&icon_name, 40) {
             Ok(Some(path)) => println!("{}", path.display()),
             Ok(None) => std::process::exit(2),

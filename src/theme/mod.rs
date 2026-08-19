@@ -9,9 +9,12 @@
 //! and impossible to vary per output later. Passing a theme costs a reference and keeps both
 //! doors open.
 
+pub(crate) mod catalogue;
+pub(crate) mod catalogue_file;
 pub(crate) mod metrics;
 pub(crate) mod palette;
 
+pub(crate) use catalogue::{Catalogue, CatalogueTheme};
 pub(crate) use metrics::Metrics;
 pub(crate) use palette::Palette;
 
@@ -28,6 +31,21 @@ impl Theme {
         palette: Palette::CATPPUCCIN_MOCHA,
         metrics: Metrics::DEFAULT,
     };
+}
+
+/// The contrast ratio between two colours, as accessibility guidance defines it.
+///
+/// Lives here rather than in a test so one definition answers both questions: whether a palette
+/// compiled into the shell is readable, and whether one that arrived at run time may be offered
+/// at all.
+pub(crate) fn contrast(a: crate::shared::ui::Color, b: crate::shared::ui::Color) -> f32 {
+    let (first, second) = (relative_luminance(a), relative_luminance(b));
+    let (lighter, darker) = if first > second {
+        (first, second)
+    } else {
+        (second, first)
+    };
+    (lighter + 0.05) / (darker + 0.05)
 }
 
 /// Relative luminance, the measure contrast ratios are defined against.
@@ -123,15 +141,6 @@ impl ThemeId {
         }
     }
 
-    /// Whether this theme is dark, measured from its own backdrop rather than declared.
-    ///
-    /// Derived, not stored: a flag beside the palette is a second place for the same fact, and
-    /// the two drift the first time a palette is adjusted without anyone remembering to update
-    /// it. The threshold is the midpoint of relative luminance, which is what "dark" means here.
-    pub(crate) fn is_dark(self) -> bool {
-        relative_luminance(self.palette().background) < 0.5
-    }
-
     pub(crate) fn parse(name: &str) -> Option<Self> {
         Self::ALL
             .into_iter()
@@ -153,15 +162,6 @@ impl ThemeId {
             Self::KanagawaDragon => Palette::KANAGAWA_DRAGON,
             Self::AtomOneLight => Palette::ATOM_ONE_LIGHT,
             Self::KanagawaLotus => Palette::KANAGAWA_LOTUS,
-        }
-    }
-
-    /// The complete theme. Metrics are shared across every palette: a theme changes what the
-    /// shell looks like, never how big it is, so switching one never reflows a layout.
-    pub(crate) const fn theme(self) -> Theme {
-        Theme {
-            palette: self.palette(),
-            metrics: Metrics::DEFAULT,
         }
     }
 }
@@ -206,8 +206,8 @@ mod tests {
         for theme in ThemeId::ALL {
             assert_eq!(ThemeId::parse(theme.key()), Some(theme));
             assert_eq!(
-                ThemeId::parse(theme.key()).map(ThemeId::theme),
-                Some(theme.theme())
+                ThemeId::parse(theme.key()).map(ThemeId::palette),
+                Some(theme.palette())
             );
         }
         // Whitespace from a hand-edited settings file is not a different theme.
@@ -223,32 +223,15 @@ mod tests {
         // from rendering.
         assert!(ThemeId::parse("nonexistent").is_none());
         assert!(ThemeId::parse("").is_none());
-        // Whatever the stored name, a resolver falls back to something drawable.
-        assert_eq!(
-            ThemeId::parse("nonexistent").map_or(Theme::DEFAULT, ThemeId::theme),
-            Theme::DEFAULT
-        );
     }
 
     #[test]
     fn switching_theme_never_changes_a_size() {
         // A theme changes what the shell looks like, never how big it is — otherwise choosing one
         // would reflow every layout in the process.
-        for theme in ThemeId::ALL {
+        for theme in Catalogue::built_in().themes() {
             assert_eq!(theme.theme().metrics, Metrics::DEFAULT);
         }
-    }
-
-    use super::relative_luminance as luminance;
-
-    fn contrast(a: crate::shared::ui::Color, b: crate::shared::ui::Color) -> f32 {
-        let (first, second) = (luminance(a), luminance(b));
-        let (lighter, darker) = if first > second {
-            (first, second)
-        } else {
-            (second, first)
-        };
-        (lighter + 0.05) / (darker + 0.05)
     }
 
     #[test]
@@ -285,18 +268,30 @@ mod tests {
     #[test]
     fn a_themes_darkness_comes_from_its_own_backdrop() {
         // Derived rather than declared, so it cannot disagree with the palette it describes.
-        assert!(ThemeId::CatppuccinMocha.is_dark());
-        assert!(!ThemeId::CatppuccinLatte.is_dark());
+        let catalogue = Catalogue::built_in();
+        assert!(
+            catalogue
+                .find("catppuccin-mocha")
+                .expect("a built-in")
+                .is_dark()
+        );
+        assert!(
+            !catalogue
+                .find("catppuccin-latte")
+                .expect("a built-in")
+                .is_dark()
+        );
         // Every theme lands on one side or the other, and the set has both.
-        assert!(ThemeId::ALL.iter().any(|theme| theme.is_dark()));
-        assert!(ThemeId::ALL.iter().any(|theme| !theme.is_dark()));
+        assert!(catalogue.themes().iter().any(CatalogueTheme::is_dark));
+        assert!(catalogue.themes().iter().any(|theme| !theme.is_dark()));
     }
 
     #[test]
     fn the_default_is_one_of_the_selectable_themes() {
         // Otherwise the chooser would open with nothing highlighted.
         assert!(
-            ThemeId::ALL
+            Catalogue::built_in()
+                .themes()
                 .iter()
                 .any(|theme| theme.theme() == Theme::DEFAULT)
         );

@@ -10,7 +10,7 @@ use crate::runtime::overlay::{
     PointerCursor, SessionInputEvent,
 };
 use crate::shared::ui::Rect;
-use crate::theme::{Theme, ThemeId};
+use crate::theme::Theme;
 
 pub(crate) struct ScreenshotFeature {
     model: ScreenshotModel,
@@ -28,7 +28,7 @@ impl Default for ScreenshotFeature {
     fn default() -> Self {
         Self {
             model: ScreenshotModel::default(),
-            theme: preferences::theme().map_or(Theme::DEFAULT, ThemeId::theme),
+            theme: preferences::current_theme(),
             width: 0,
             height: 0,
             pending_request: None,

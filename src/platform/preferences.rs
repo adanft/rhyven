@@ -11,11 +11,13 @@
 //! unreadable or unrecognised file is not an error worth reporting — the shell falls back to its
 //! default and keeps going.
 
+use super::log::{self, Level};
 use super::secure_dir::{
-    DirectoryAccess, create_private_file, open_or_create_directory, open_private_file,
-    open_root_path, rename_child,
+    DirectoryAccess, create_private_file, open_or_create_directory, open_owned_file,
+    open_private_file, open_root_path, rename_child,
 };
-use crate::theme::ThemeId;
+use crate::theme::catalogue_file;
+use crate::theme::{Catalogue, CatalogueTheme, Theme};
 use std::env;
 use std::io::{Read, Write};
 use std::os::fd::{AsRawFd, FromRawFd, IntoRawFd, OwnedFd};
@@ -25,14 +27,69 @@ use std::path::{Path, PathBuf};
 const CONFIG_HOME_FALLBACK: &str = ".config";
 const WAYFACE_DIRECTORY: &str = "wayface";
 const THEME_FILE: &str = "theme";
+/// The catalogue of selectable themes, in the reference rice's own format. Absent on most
+/// machines: the shell ships its own and nobody has to write one.
+const THEMES_FILE: &str = "themes.json";
 const WALLPAPER_FILE: &str = "wallpaper";
 /// A preference is short — a theme key, a path. The cap exists so a file replaced by something
 /// enormous cannot be read into memory before being rejected.
 const MAX_BYTES: usize = 4096;
 
-/// Reads the stored theme, or `None` when nothing valid is stored.
-pub(crate) fn theme() -> Option<ThemeId> {
+/// The themes this shell can be set to.
+///
+/// Read here rather than in the theme module because a catalogue is something the machine has,
+/// and finding out what a machine has is what this module does. What makes one valid, and what
+/// to do when it is not, belongs to the catalogue itself.
+///
+/// A file that is absent, unreadable, or refused leaves the built-ins standing. That is not a
+/// failure state worth interrupting anyone over: a shell with the themes it shipped with is a
+/// working shell, and the diagnostic says which file to look at.
+pub(crate) fn catalogue() -> Catalogue {
+    let Some(directory) = open_directory() else {
+        return Catalogue::built_in();
+    };
+    let Some(text) = read_bounded(&directory, THEMES_FILE, catalogue_file::MAX_BYTES) else {
+        return Catalogue::built_in();
+    };
+    match Catalogue::parse(&text) {
+        Ok((catalogue, dropped)) => {
+            // Named one by one rather than counted. A user who wrote a theme and cannot find it
+            // in the chooser needs to know which one went and why, not that "some" did.
+            for defect in dropped {
+                log::line(
+                    Level::State,
+                    "theme.catalogue",
+                    &format!("{THEMES_FILE} left out a theme: {defect}"),
+                );
+            }
+            catalogue
+        }
+        Err(error) => {
+            log::line(
+                Level::State,
+                "theme.catalogue",
+                &format!("{THEMES_FILE} was not used: {error}"),
+            );
+            Catalogue::built_in()
+        }
+    }
+}
+
+/// The name a theme is stored under, exactly as it was written.
+///
+/// A name, not a theme: what that name resolves to depends on the catalogue in force, and a
+/// stored name that is no longer in one is not an error — it is a theme that was removed.
+pub(crate) fn theme_key() -> Option<String> {
     theme_in(&open_directory()?)
+}
+
+/// The theme in force: what is stored, resolved against the catalogue.
+///
+/// One place rather than each surface repeating the fallback for itself. A stored name that
+/// names nothing lands on the catalogue's own first entry, which is deterministic — a panel with
+/// no colours at all is the alternative.
+pub(crate) fn current_theme() -> Theme {
+    catalogue().resolve(theme_key().as_deref()).theme()
 }
 
 /// Remembers a theme choice, and nothing else.
@@ -41,7 +98,7 @@ pub(crate) fn theme() -> Option<ThemeId> {
 /// restarts its config parse. A test that exercised the round trip through this module would
 /// otherwise rewrite the user's Hyprland theme and reload their session once per theme — which
 /// is exactly what it did before this split existed.
-pub(crate) fn set_theme(theme: ThemeId) -> Option<()> {
+pub(crate) fn set_theme(theme: &CatalogueTheme) -> Option<()> {
     set_theme_in(&open_directory()?, theme)
 }
 
@@ -51,7 +108,7 @@ pub(crate) fn set_theme(theme: ThemeId) -> Option<()> {
 /// look like a bug rather than a choice. Publishing is best-effort and does not decide the
 /// answer: the preference is what persists, and a machine without Hyprland still gets its shell
 /// recoloured.
-pub(crate) fn apply_theme(theme: ThemeId) -> Option<()> {
+pub(crate) fn apply_theme(theme: &CatalogueTheme) -> Option<()> {
     let stored = set_theme(theme);
     super::theme_sync::publish(theme);
     stored
@@ -78,11 +135,13 @@ pub(crate) fn set_wallpaper(path: &Path) -> Option<()> {
 // restoring it afterwards, and two of them running at once was enough to leave a machine on a
 // theme its owner never picked.
 
-fn theme_in(directory: &Directory) -> Option<ThemeId> {
-    ThemeId::parse(&read(directory, THEME_FILE)?)
+fn theme_in(directory: &Directory) -> Option<String> {
+    let stored = read(directory, THEME_FILE)?;
+    let trimmed = stored.trim();
+    (!trimmed.is_empty()).then(|| trimmed.to_owned())
 }
 
-fn set_theme_in(directory: &Directory, theme: ThemeId) -> Option<()> {
+fn set_theme_in(directory: &Directory, theme: &CatalogueTheme) -> Option<()> {
     write(directory, THEME_FILE, theme.key())
 }
 
@@ -94,6 +153,22 @@ fn wallpaper_in(directory: &Directory) -> Option<PathBuf> {
 fn set_wallpaper_in(directory: &Directory, path: &Path) -> Option<()> {
     let path = path.to_str().filter(|path| path.starts_with('/'))?;
     write(directory, WALLPAPER_FILE, path)
+}
+
+/// Reads one file under the preference directory, up to `limit` bytes, untrimmed.
+///
+/// Separate from [`read`] because a catalogue is not a preference: it is far larger than one, and
+/// its own whitespace is the parser's business rather than this module's.
+fn read_bounded(directory: &Directory, name: &str, limit: usize) -> Option<String> {
+    let file = open_owned_file(directory.as_raw(), name).ok()?;
+    let mut contents = String::new();
+    // SAFETY: the descriptor is owned here and given up exactly once to the reader.
+    let mut reader = unsafe { std::fs::File::from_raw_fd(file.into_raw_fd()) };
+    Read::by_ref(&mut reader)
+        .take(limit as u64)
+        .read_to_string(&mut contents)
+        .ok()?;
+    (!contents.trim().is_empty()).then_some(contents)
 }
 
 /// Reads one preference file's contents, trimmed.
@@ -226,12 +301,13 @@ mod tests {
 
     #[test]
     fn the_stored_form_is_the_key_and_nothing_else() {
-        // What `store` writes must be exactly what `ThemeId::parse` accepts, or a round trip
-        // silently resets the user's choice on next start.
-        for theme in ThemeId::ALL {
-            assert_eq!(ThemeId::parse(theme.key()), Some(theme));
-            // The trailing newline `store` appends must survive parsing.
-            assert_eq!(ThemeId::parse(&format!("{}\n", theme.key())), Some(theme));
+        // What `set_theme_in` writes must be exactly what the catalogue resolves, or a round trip
+        // silently resets the user's choice on next start. The trailing newline it appends is
+        // part of that: it has to survive the read.
+        let catalogue = Catalogue::built_in();
+        for theme in catalogue.themes() {
+            assert_eq!(catalogue.find(theme.key()), Some(theme));
+            assert_eq!(catalogue.find(&format!("{}\n", theme.key())), Some(theme));
         }
     }
 
@@ -253,7 +329,8 @@ mod tests {
         };
         let before = std::fs::metadata(hypr_theme_path()).ok().map(|m| m.len());
 
-        set_theme_in(&directory, ThemeId::CatppuccinLatte);
+        let catalogue = Catalogue::built_in();
+        set_theme_in(&directory, catalogue.first());
 
         let after = std::fs::metadata(hypr_theme_path()).ok().map(|m| m.len());
         assert_eq!(before, after);
@@ -289,7 +366,7 @@ mod tests {
 
     #[test]
     fn the_read_cap_still_admits_every_real_key() {
-        for theme in ThemeId::ALL {
+        for theme in Catalogue::built_in().themes() {
             assert!(theme.key().len() < MAX_BYTES);
         }
     }
@@ -330,9 +407,9 @@ mod tests {
             return;
         };
 
-        for candidate in ThemeId::ALL {
+        for candidate in Catalogue::built_in().themes() {
             assert!(set_theme_in(&directory, candidate).is_some());
-            assert_eq!(theme_in(&directory), Some(candidate));
+            assert_eq!(theme_in(&directory).as_deref(), Some(candidate.key()));
         }
     }
 

@@ -27,7 +27,7 @@ use crate::runtime::overlay::{
 };
 use crate::shared::ui::Rect;
 use crate::shared::ui::{EditAction, TextInput};
-use crate::theme::{Theme, ThemeId};
+use crate::theme::Theme;
 use std::time::Duration;
 
 /// The longest legacy Bluetooth PIN. A passkey is six digits and fits well inside it.
@@ -209,7 +209,7 @@ impl Default for ControlCenterFeature {
             rows: Vec::new(),
             hovered: None,
             dragging: None,
-            theme: preferences::theme().map_or(Theme::DEFAULT, ThemeId::theme),
+            theme: preferences::current_theme(),
             width: 0,
             height: 0,
         };

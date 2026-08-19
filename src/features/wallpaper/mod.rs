@@ -74,7 +74,7 @@ const FIELD_ICON_SLOT_WIDTH: f32 = 24.0;
 const FIELD_TEXT_INSET: f32 = FIELD_ICON_INSET + FIELD_ICON_SLOT_WIDTH;
 const CARET_WIDTH: f32 = 1.5;
 use crate::platform::preferences;
-use crate::theme::{Palette, Theme, ThemeId};
+use crate::theme::{Palette, Theme};
 
 /// Every colour this panel draws, resolved from one palette.
 ///
@@ -180,7 +180,7 @@ impl WallpaperFeature {
         let directory_watcher = DirectoryWatcher::open(wallpaper_directory.as_path())?;
         let gallery_worker = GalleryWorker::start(wallpaper_directory.clone())?;
         Ok(Self {
-            theme: preferences::theme().map_or(Theme::DEFAULT, ThemeId::theme),
+            theme: preferences::current_theme(),
             wallpaper_directory,
             entries: None,
             visible: Vec::new(),

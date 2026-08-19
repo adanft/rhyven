@@ -9,7 +9,7 @@ use crate::runtime::overlay::{
     OverlayEffect, OverlayFeature, OverlayScene, OverlaySession, PointerCursor, SessionInputEvent,
 };
 use crate::shared::ui::Rect;
-use crate::theme::{Theme, ThemeId};
+use crate::theme::Theme;
 
 /// The level `GetLayout` calls the top of a menu.
 const ROOT: i32 = 0;
@@ -66,7 +66,7 @@ impl TrayMenuFeature {
             title: title(bus.as_ref(), &target),
             anchor: target.anchor,
             service: target.service,
-            theme: preferences::theme().map_or(Theme::DEFAULT, ThemeId::theme),
+            theme: preferences::current_theme(),
             bus,
             menu,
             entries,

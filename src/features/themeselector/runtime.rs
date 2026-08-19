@@ -9,14 +9,14 @@ use crate::runtime::overlay::{
     TextLineMetricsFeedback,
 };
 use crate::shared::ui::{EditAction, LineMetrics, Rect, TextCursorMap, TextInput};
-use crate::theme::{Theme, ThemeId};
+use crate::theme::{CatalogueTheme, Theme};
 
 pub(crate) struct ThemeSelectorFeature {
     /// Every theme, in declaration order. The filter narrows what is shown without losing what
     /// exists, so switching views never has to re-read anything.
-    all: Vec<ThemeId>,
+    all: Vec<CatalogueTheme>,
     /// What the current filter admits, which is what the grid draws and what a press indexes.
-    themes: Vec<ThemeId>,
+    themes: Vec<CatalogueTheme>,
     /// Which variants the chips admit. Empty means every one of them.
     variants: Vec<Variant>,
     /// What has been typed. Narrows by name alongside the chips rather than instead of them.
@@ -25,7 +25,7 @@ pub(crate) struct ThemeSelectorFeature {
     search_cursor_map: Option<TextCursorMap>,
     /// The theme in force when the chooser opened, marked so you can see where you started even
     /// after arrowing away from it.
-    applied: ThemeId,
+    applied: CatalogueTheme,
     selected: usize,
     hovered: Option<usize>,
     hovered_chip: Option<usize>,
@@ -46,16 +46,19 @@ pub(crate) struct ThemeSelectorFeature {
 
 impl Default for ThemeSelectorFeature {
     fn default() -> Self {
-        let stored = preferences::theme();
-        let themes = ThemeId::ALL.to_vec();
+        let catalogue = preferences::catalogue();
+        let stored = preferences::theme_key();
+        let applied = catalogue.resolve(stored.as_deref()).clone();
+        let themes = catalogue.themes().to_vec();
         Self {
             // Opens on whatever is in force, so the first arrow key moves from where you are
             // rather than from the top of the list.
-            selected: stored
-                .and_then(|stored| themes.iter().position(|theme| *theme == stored))
+            selected: themes
+                .iter()
+                .position(|theme| theme.key() == applied.key())
                 .unwrap_or(0),
-            current: stored.map_or(Theme::DEFAULT, ThemeId::theme),
-            applied: stored.unwrap_or(ThemeId::ALL[0]),
+            current: applied.theme(),
+            applied,
             all: themes.clone(),
             themes,
             variants: Vec::new(),
@@ -94,18 +97,21 @@ impl ThemeSelectorFeature {
     /// same theme when that theme survives — narrowing must not silently move what you were about
     /// to pick.
     fn refilter(&mut self) {
-        let previous = self.themes.get(self.selected).copied();
+        let previous = self
+            .themes
+            .get(self.selected)
+            .map(|theme| theme.key().to_owned());
         let needle = self.query.text().trim().to_lowercase();
         let variants = self.variants.clone();
         self.themes = self
             .all
             .iter()
-            .copied()
-            .filter(|theme| scene::admits(&variants, *theme))
+            .filter(|theme| scene::admits(&variants, theme))
             .filter(|theme| needle.is_empty() || theme.label().to_lowercase().contains(&needle))
+            .cloned()
             .collect();
         self.selected = previous
-            .and_then(|previous| self.themes.iter().position(|theme| *theme == previous))
+            .and_then(|previous| self.themes.iter().position(|theme| theme.key() == previous))
             .unwrap_or(0);
         self.scroll =
             scene::scroll_to_reveal(0, self.selected).min(scene::max_scroll(self.themes.len()));
@@ -171,8 +177,8 @@ impl ThemeSelectorFeature {
     /// Split from [`Self::choose`] so the decision can be exercised without writing to the user's
     /// real configuration directory. A unit test that persisted would change the machine it ran
     /// on, which is not something a test gets to do.
-    fn select(&mut self, index: usize) -> Option<ThemeId> {
-        let theme = self.themes.get(index).copied()?;
+    fn select(&mut self, index: usize) -> Option<CatalogueTheme> {
+        let theme = self.themes.get(index).cloned()?;
         self.selected = index;
         self.current = theme.theme();
         Some(theme)
@@ -189,11 +195,15 @@ impl ThemeSelectorFeature {
 
     /// The persistence-free half of [`Self::choose`], so a test can exercise the decision
     /// without writing to the machine it runs on.
-    fn choose_with(&mut self, index: usize, persist: impl FnOnce(ThemeId)) -> OverlayEffect {
+    fn choose_with(
+        &mut self,
+        index: usize,
+        persist: impl FnOnce(&CatalogueTheme),
+    ) -> OverlayEffect {
         let Some(theme) = self.select(index) else {
             return OverlayEffect::None;
         };
-        persist(theme);
+        persist(&theme);
         self.query.clear();
         self.pending_clipboard = None;
         // Applying is the chooser's whole job, so doing it also finishes it — staying open
@@ -373,7 +383,7 @@ impl OverlayFeature for ThemeSelectorFeature {
             hovered_chip: self.hovered_chip,
             scroll: self.scroll,
             variants: &self.variants,
-            applied: self.applied,
+            applied: &self.applied,
             query: &self.query,
             line_metrics: self.search_line_metrics,
             cursor_map: self.search_cursor_map.as_ref(),
@@ -406,14 +416,14 @@ mod tests {
 
         // Applying and closing are one gesture; picking is the chooser's whole job.
         assert_eq!(
-            feature.choose_with(0, |theme| applied.push(theme)),
+            feature.choose_with(0, |theme| applied.push(theme.key().to_owned())),
             OverlayEffect::Dismiss
         );
         assert_eq!(applied.len(), 1);
         // An index past the grid applies nothing and keeps the chooser open.
         let count = feature.themes.len();
         assert_eq!(
-            feature.choose_with(count, |theme| applied.push(theme)),
+            feature.choose_with(count, |theme| applied.push(theme.key().to_owned())),
             OverlayEffect::None
         );
         assert_eq!(applied.len(), 1);
@@ -562,7 +572,7 @@ mod tests {
 
     #[test]
     fn the_chooser_offers_every_selectable_theme() {
-        assert_eq!(sized().themes, ThemeId::ALL.to_vec());
+        assert_eq!(sized().themes, preferences::catalogue().themes().to_vec());
     }
 
     #[test]
@@ -575,24 +585,24 @@ mod tests {
 
         // Bounded by the list itself, not a number that quietly stops being enough as themes
         // are added.
-        for _ in 0..ThemeId::ALL.len() {
+        for _ in 0..feature.themes.len() {
             feature.move_selection(1);
         }
-        assert_eq!(feature.selected, ThemeId::ALL.len() - 1);
+        assert_eq!(feature.selected, feature.themes.len() - 1);
         assert_eq!(feature.move_selection(1), OverlayEffect::None);
     }
 
     #[test]
     fn choosing_repaints_in_the_theme_being_picked() {
         let mut feature = sized();
-        let target = ThemeId::ALL.len() - 1;
+        let target = feature.themes.len() - 1;
 
         // The chooser has to show the change where it was made, not only after it closes.
         // `select` rather than `choose`: persistence is covered by the store's own round trip,
         // and a unit test must not write the real configuration directory.
         feature.select(target);
 
-        assert_eq!(feature.current, ThemeId::ALL[target].theme());
+        assert_eq!(feature.current, feature.themes[target].theme());
         assert_eq!(feature.selected, target);
     }
 
@@ -633,12 +643,14 @@ mod tests {
     fn filtering_keeps_the_selection_on_the_same_theme() {
         let mut feature = sized();
         // Land on a dark theme that is not the first one.
-        let dark = ThemeId::ALL
+        let first = feature.themes[0].key().to_owned();
+        let dark = feature
+            .themes
             .iter()
-            .position(|theme| theme.is_dark() && *theme != ThemeId::ALL[0])
+            .position(|theme| theme.is_dark() && theme.key() != first)
             .expect("more than one dark theme");
         feature.selected = dark;
-        let picked = feature.themes[dark];
+        let picked = feature.themes[dark].clone();
 
         feature.toggle_variant(Variant::Dark);
 
@@ -649,9 +661,10 @@ mod tests {
     #[test]
     fn filtering_to_a_view_without_the_selection_falls_to_the_first() {
         let mut feature = sized();
-        let dark = ThemeId::ALL
+        let dark = feature
+            .themes
             .iter()
-            .position(|theme| theme.is_dark())
+            .position(CatalogueTheme::is_dark)
             .expect("a dark theme");
         feature.selected = dark;
 
@@ -673,13 +686,13 @@ mod tests {
 
         // A second variant joins the first rather than replacing it.
         feature.toggle_variant(Variant::Light);
-        assert_eq!(feature.themes.len(), ThemeId::ALL.len());
+        assert_eq!(feature.themes.len(), feature.all.len());
 
         // And pressing both off says the same thing as never pressing either.
         feature.toggle_variant(Variant::Dark);
         feature.toggle_variant(Variant::Light);
         assert!(feature.variants.is_empty());
-        assert_eq!(feature.themes.len(), ThemeId::ALL.len());
+        assert_eq!(feature.themes.len(), feature.all.len());
     }
 
     #[test]

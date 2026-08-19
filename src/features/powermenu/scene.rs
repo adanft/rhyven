@@ -408,8 +408,24 @@ mod tests {
     #[test]
     fn the_chosen_theme_reaches_the_drawn_colours() {
         let model = PowerMenuModel::default();
-        let dark = compose(&model, &ThemeId::CatppuccinMocha.theme(), 1920, 1080);
-        let light = compose(&model, &ThemeId::CatppuccinLatte.theme(), 1920, 1080);
+        let dark = compose(
+            &model,
+            &Theme {
+                palette: ThemeId::CatppuccinMocha.palette(),
+                ..Theme::DEFAULT
+            },
+            1920,
+            1080,
+        );
+        let light = compose(
+            &model,
+            &Theme {
+                palette: ThemeId::CatppuccinLatte.palette(),
+                ..Theme::DEFAULT
+            },
+            1920,
+            1080,
+        );
 
         // The whole point of threading a theme: the same model draws differently under a
         // different palette, rather than every surface baking the default in at compile time.

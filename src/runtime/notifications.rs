@@ -56,7 +56,7 @@ use crate::shared::ui::{
     Color, CornerRadii, FontStack, FontWeight, IconGlyph, Rect, RoundedRect, Text, TextAlignment,
     TextConstraint, TextCursorMap, TextOverflow, TextStyle,
 };
-use crate::theme::{Theme, ThemeId};
+use crate::theme::{CatalogueTheme, Theme};
 use std::collections::HashSet;
 use std::ffi::{CStr, c_char, c_void};
 use std::ptr;
@@ -527,7 +527,7 @@ impl NotificationRuntime {
             stats: SystemStats::default(),
             backlight: None,
             battery: None,
-            theme: preferences::theme().map_or(Theme::DEFAULT, ThemeId::theme),
+            theme: preferences::current_theme(),
             traffic: NetworkTraffic::default(),
             system_bus: None,
             session_bus: None,
@@ -917,7 +917,11 @@ impl NotificationRuntime {
         if let Some(watch) = self.theme_watch.as_mut() {
             watch.recover();
         }
-        self.adopt_theme(preferences::theme());
+        let catalogue = preferences::catalogue();
+        // Looked up rather than resolved: a name that is no longer in the catalogue is not a
+        // change to make. Falling back here would recolour a running shell because someone
+        // edited a file that never mentioned the theme it is wearing.
+        self.adopt_theme(catalogue.find(preferences::theme_key().unwrap_or_default().as_str()));
     }
 
     /// Adopts what a re-read produced, and reports whether anything had to be redrawn.
@@ -927,11 +931,11 @@ impl NotificationRuntime {
     /// theme that did parse rather than snapping to a default nobody chose. A theme that comes
     /// back the same as the one already showing costs no repaint either, which is what makes a
     /// wallpaper written into the same directory free.
-    fn adopt_theme(&mut self, stored: Option<ThemeId>) -> bool {
-        let Some(id) = stored else {
+    fn adopt_theme(&mut self, stored: Option<&CatalogueTheme>) -> bool {
+        let Some(entry) = stored else {
             return false;
         };
-        let theme = id.theme();
+        let theme = entry.theme();
         if theme == self.theme {
             return false;
         }
@@ -943,7 +947,7 @@ impl NotificationRuntime {
         self.center.pacing.mark_dirty();
         self.try_render();
         self.log
-            .state("theme", &format!("panels adopted {}", id.label()));
+            .state("theme", &format!("panels adopted {}", entry.label()));
         true
     }
 
@@ -1096,7 +1100,7 @@ impl NotificationRuntime {
         // Both samplers run unconditionally: each must fold in every interval to keep its delta
         // meaningful, whether or not anything else moved.
         let traffic_changed = self.traffic.sample(STATS_INTERVAL);
-        let theme = preferences::theme().map_or(Theme::DEFAULT, ThemeId::theme);
+        let theme = preferences::current_theme();
         let theme_changed = theme != self.theme;
         self.theme = theme;
         let tray_changed = self.refresh_tray();
@@ -4661,10 +4665,11 @@ mod tests {
             toast.surface.pacing.mark_render_succeeded();
         }
         let before = runtime.theme;
-        let other = ThemeId::ALL
+        let catalogue = preferences::catalogue();
+        let other = catalogue
+            .themes()
             .iter()
-            .copied()
-            .find(|id| id.theme() != before)
+            .find(|entry| entry.theme() != before)
             .expect("the catalogue holds more than one theme");
 
         assert!(runtime.adopt_theme(Some(other)));
@@ -4685,10 +4690,11 @@ mod tests {
     #[test]
     fn a_preference_that_does_not_parse_leaves_the_panels_on_the_one_that_did() {
         let mut runtime = runtime_with_notification();
-        let chosen = ThemeId::ALL
+        let catalogue = preferences::catalogue();
+        let chosen = catalogue
+            .themes()
             .iter()
-            .copied()
-            .find(|id| id.theme() != runtime.theme)
+            .find(|entry| entry.theme() != runtime.theme)
             .expect("the catalogue holds more than one theme");
         runtime.adopt_theme(Some(chosen));
         runtime.center.pacing.mark_render_succeeded();
@@ -4696,8 +4702,8 @@ mod tests {
         // What a truncated write, an empty file, or a name from a future version comes back as.
         // Snapping to a default nobody chose would make a half-finished write look like a theme
         // change, and the next repaint would be the one that put it right.
-        assert_eq!(ThemeId::parse(""), None);
-        assert_eq!(ThemeId::parse("catppuccin-mo"), None);
+        assert_eq!(catalogue.find(""), None);
+        assert_eq!(catalogue.find("catppuccin-mo"), None);
         assert!(!runtime.adopt_theme(None));
 
         assert_eq!(runtime.theme, chosen.theme());

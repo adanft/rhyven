@@ -219,6 +219,26 @@ pub(crate) fn is_safe_regular_metadata(metadata: &Metadata, uid: u32) -> bool {
     metadata.is_file() && metadata.uid() == uid && metadata.mode() & 0o077 == 0
 }
 
+/// Opens a file this process reads but never wrote, inside a directory it already trusts.
+///
+/// Ownership is still required — nobody else's file gets to decide what this shell does — but the
+/// mode is not. [`open_private_file`] demands 0600 because what it opens is something Wayface
+/// wrote and nothing else has any business reading. A file a person hand-edits or a tool installs
+/// arrives with whatever umask made it, and refusing the world-readable 0644 that every editor
+/// produces would reject essentially every real one. The directory above it is already private,
+/// so the permissions on the file inside add nothing this check would gain.
+pub(crate) fn open_owned_file(dirfd: RawFd, name: &str) -> Result<OwnedFd, io::Error> {
+    let fd = open_child(dirfd, name, O_RDONLY, 0)?;
+    let metadata = metadata_for(&fd)?;
+    if !metadata.is_file() || metadata.uid() != effective_uid() {
+        return Err(io::Error::new(
+            io::ErrorKind::PermissionDenied,
+            "a read file must be a regular file this user owns",
+        ));
+    }
+    Ok(fd)
+}
+
 pub(crate) fn openat2(
     dirfd: RawFd,
     path: &CString,
