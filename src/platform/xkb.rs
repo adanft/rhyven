@@ -33,6 +33,8 @@ const XKB_KEY_HOME: u32 = 0xff50;
 const XKB_KEY_END: u32 = 0xff57;
 const XKB_KEY_ESCAPE: u32 = 0xff1b;
 const XKB_KEY_TAB: u32 = 0xff09;
+/// What Shift+Tab arrives as under XKB: its own keysym, not Tab with a modifier.
+const XKB_KEY_ISO_LEFT_TAB: u32 = 0xfe20;
 const XKB_KEY_RETURN: u32 = 0xff0d;
 const XKB_KEY_A: u32 = 0x0061;
 const XKB_KEY_A_UPPER: u32 = 0x0041;
@@ -138,14 +140,30 @@ unsafe extern "C" {
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum KeyAction {
     Tab,
-    Backspace { by_word: bool },
-    Delete { by_word: bool },
-    Left { extend: bool, by_word: bool },
-    Right { extend: bool, by_word: bool },
+    /// Shift+Tab: the same walk, backwards.
+    Backtab,
+    Backspace {
+        by_word: bool,
+    },
+    Delete {
+        by_word: bool,
+    },
+    Left {
+        extend: bool,
+        by_word: bool,
+    },
+    Right {
+        extend: bool,
+        by_word: bool,
+    },
     Up,
     Down,
-    Home { extend: bool },
-    End { extend: bool },
+    Home {
+        extend: bool,
+    },
+    End {
+        extend: bool,
+    },
     SelectAll,
     Copy,
     Cut,
@@ -423,7 +441,9 @@ impl Keyboard {
         let shift = self.shift_active();
         let action = match keysym {
             XKB_KEY_ESCAPE => Some(KeyAction::Dismiss),
+            XKB_KEY_TAB if shift => Some(KeyAction::Backtab),
             XKB_KEY_TAB => Some(KeyAction::Tab),
+            XKB_KEY_ISO_LEFT_TAB => Some(KeyAction::Backtab),
             XKB_KEY_BACKSPACE => Some(KeyAction::Backspace { by_word: control }),
             XKB_KEY_DELETE => Some(KeyAction::Delete { by_word: control }),
             XKB_KEY_LEFT => Some(KeyAction::Left {

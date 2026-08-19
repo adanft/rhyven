@@ -373,7 +373,7 @@ impl LauncherFeature {
                     intent: None,
                 };
             }
-            KeyAction::Tab => false,
+            KeyAction::Tab | KeyAction::Backtab => false,
             KeyAction::Backspace { by_word } => self
                 .query
                 .apply_with_cursor_map(EditAction::Backspace { by_word }, self.cursor_map.as_ref()),

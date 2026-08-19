@@ -23,12 +23,9 @@ pub(crate) fn pointer_press(
         return OverlayEffect::Dismiss;
     }
     if let Some(target) = layout.target_at(x, y) {
-        // The first press picks, the second fires. A row of four where any press captured would
-        // make choosing a target and taking the shot the same irreversible gesture.
-        if model.target != target {
-            model.target = target;
-            return OverlayEffect::Redraw;
-        }
+        // One press picks AND fires, exactly as the reference's tiles do: the tile already says
+        // what it captures, and Escape still cancels a staged or waiting capture.
+        model.target = target;
         model.request_capture();
         return OverlayEffect::Redraw;
     }
@@ -105,8 +102,10 @@ pub(crate) fn key_action(model: &mut ScreenshotModel, action: KeyAction) -> Over
             OverlayEffect::Redraw
         }
         // Tab steps the delay, wrapping — so pressing it enough times reaches every option and
-        // then returns where it started, which is the whole row from one key.
+        // then returns where it started, which is the whole row from one key. Shift+Tab walks
+        // the same circle the other way.
         KeyAction::Tab => redraw_if(model.cycle_delay(1)),
+        KeyAction::Backtab => redraw_if(model.cycle_delay(-1)),
         _ => OverlayEffect::None,
     }
 }
@@ -159,18 +158,15 @@ mod tests {
     }
 
     #[test]
-    fn the_first_press_on_a_target_picks_and_the_second_fires() {
+    fn one_press_on_a_target_picks_and_fires() {
         let mut model = ScreenshotModel::default();
         let window = layout().targets[2];
         assert_ne!(model.target, Target::Window);
 
+        // The tile already says what it captures, so pressing it is the whole gesture —
+        // exactly as the reference's tiles behave. Escape still cancels a staged capture.
         press(&mut model, window.bounds);
         assert_eq!(model.target, Target::Window);
-        // Picking is not capturing: a row where any press fired would make choosing a target and
-        // taking the shot the same irreversible gesture.
-        assert!(!model.capture_requested);
-
-        press(&mut model, window.bounds);
         assert!(model.capture_requested);
     }
 
