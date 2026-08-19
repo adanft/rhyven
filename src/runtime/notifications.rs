@@ -3148,6 +3148,9 @@ impl NotificationRuntime {
             &self.expanded,
             self.center_focus,
         );
+        // Scratch for the counted title; the scene borrows it for this frame, like the bar's
+        // pill labels.
+        let mut title_scratch = String::new();
         let composed = CenterLayout::new().scene(
             &records,
             self.state.dnd_enabled(),
@@ -3155,6 +3158,7 @@ impl NotificationRuntime {
             self.center_hover,
             self.center.scale.factor(),
             CenterPalette::resolve(&self.theme.palette),
+            &mut title_scratch,
         );
         let mut shapes = composed.shapes;
         // Underlines are the only part of the center that needs measurement, so they are added

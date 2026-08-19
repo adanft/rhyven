@@ -4,12 +4,10 @@
 //! the controls that belong to the center itself rather than to any one notification.
 
 use super::card::{
-    CARD_GAP, CARD_WIDTH, Card, CardColors, CardIntent, CardRecord, CardZone, LABEL_SIZE, label,
+    CARD_GAP, CARD_WIDTH, Card, CardColors, CardIntent, CardRecord, CardZone, label,
 };
 use super::model::NotificationId;
-use crate::shared::ui::{
-    Border, Color, CornerRadii, Rect, RoundedRect, Text, TextAlignment, ToggleSwitch,
-};
+use crate::shared::ui::{Border, Color, CornerRadii, Rect, RoundedRect, Text, TextAlignment};
 use crate::theme::Palette;
 
 /// Every colour the centre's own chrome draws — its panel, header, and do-not-disturb switch.
@@ -20,10 +18,9 @@ use crate::theme::Palette;
 pub(crate) struct CenterColors {
     pub panel_background: Color,
     pub panel_border: Color,
-    pub toggle_on_track: Color,
-    pub toggle_off_track: Color,
-    pub toggle_on_thumb: Color,
-    pub toggle_off_thumb: Color,
+    /// The header's do-not-disturb circle while it is in force, and the ink on it.
+    pub dnd_active: Color,
+    pub dnd_active_ink: Color,
 }
 
 /// Both colour sets the centre needs: its own chrome, and the cards it hosts.
@@ -52,34 +49,36 @@ impl CenterColors {
         Self {
             panel_background: palette.background,
             panel_border: palette.border,
-            toggle_on_track: palette.info,
-            toggle_off_track: palette.surface,
-            toggle_on_thumb: palette.background,
-            toggle_off_thumb: palette.text_muted,
+            // The header's do-not-disturb circle, filled while in force.
+            dnd_active: palette.primary,
+            dnd_active_ink: palette.on_accent,
         }
     }
 }
 
-pub(crate) const PANEL_WIDTH: u32 = 420;
-pub(crate) const PANEL_HEIGHT: u32 = 640;
+pub(crate) const PANEL_WIDTH: u32 = 412;
+/// The reference sizes the centre at min(720, 75% of the screen); a fixed-size layer surface
+/// cannot follow the screen, so this takes the 720 every display this shell targets can hold.
+pub(crate) const PANEL_HEIGHT: u32 = 720;
 
 const PANEL_RADIUS: f32 = 16.0;
 const OUTER_PADDING: f32 = 16.0;
 const SECTION_GAP: f32 = 12.0;
-const HEADER_HEIGHT: f32 = 28.0;
+const HEADER_HEIGHT: f32 = 30.0;
 const CLEAR_WIDTH: f32 = 72.0;
-const CLEAR_RADIUS: f32 = 8.0;
-const DND_ROW_HEIGHT: f32 = 24.0;
-const TOGGLE_WIDTH: f32 = 36.0;
-const TOGGLE_HEIGHT: f32 = 20.0;
+/// The two header controls share a height and sit centred in the header row.
+const HEADER_CONTROL: f32 = 26.0;
 const PANEL_BORDER_WIDTH: f32 = 1.0;
 
-const TITLE_SIZE: f32 = 17.0;
+const TITLE_SIZE: f32 = 16.0;
 const TITLE_BASELINE: f32 = 20.0;
-const LABEL_BASELINE: f32 = 18.0;
 const TITLE_LABEL: &str = "Notifications";
-const CLEAR_LABEL: &str = "Clear";
-const DND_LABEL: &str = "Do Not Disturb";
+/// A trash can and a sweep: the clear control says what it does without a word.
+const CLEAR_LABEL: &str = "\u{f48e} \u{f036}";
+const CLEAR_GLYPH_SIZE: f32 = 16.0;
+const EMPTY_SIZE: f32 = 14.0;
+/// The crossed-out bell, on the header's own do-not-disturb button.
+const DND_GLYPH: &str = "\u{f009b}";
 const EMPTY_LABEL: &str = "No Notifications";
 
 /// Everything the center draws for one frame, already scaled to physical pixels.
@@ -162,55 +161,29 @@ impl CenterLayout {
 
     /// Where the clear control sits, with no opinion about how it is painted. Hit testing wants
     /// geometry and nothing else, so asking it for a palette would be asking the wrong question.
-    pub(crate) fn clear_bounds(self) -> Rect {
+    pub(crate) const fn clear_bounds(self) -> Rect {
         Rect::new(
             PANEL_WIDTH as f32 - OUTER_PADDING - CLEAR_WIDTH,
-            OUTER_PADDING,
+            OUTER_PADDING + (HEADER_HEIGHT - HEADER_CONTROL) * 0.5,
             CLEAR_WIDTH,
-            HEADER_HEIGHT,
+            HEADER_CONTROL,
         )
     }
 
-    pub(crate) fn clear_button(self, colors: CardColors) -> RoundedRect {
-        RoundedRect::new(
-            self.clear_bounds(),
-            CornerRadii::all(CLEAR_RADIUS),
-            colors.action_background,
-        )
-    }
-
-    pub(crate) const fn dnd_label(self) -> Rect {
-        Rect::new(
-            OUTER_PADDING,
-            Self::DND_ROW_TOP,
-            PANEL_WIDTH as f32 - OUTER_PADDING * 2.0 - TOGGLE_WIDTH - SECTION_GAP,
-            DND_ROW_HEIGHT,
-        )
-    }
-
+    /// The do-not-disturb button: a circle in the header, left of the clear pill — the row it
+    /// used to occupy gave a whole line to a control the header holds in 26 pixels.
     pub(crate) const fn dnd_bounds(self) -> Rect {
         Rect::new(
-            PANEL_WIDTH as f32 - OUTER_PADDING - TOGGLE_WIDTH,
-            Self::DND_ROW_TOP + (DND_ROW_HEIGHT - TOGGLE_HEIGHT) * 0.5,
-            TOGGLE_WIDTH,
-            TOGGLE_HEIGHT,
-        )
-    }
-
-    pub(crate) fn dnd_switch(self, enabled: bool, chrome: CenterColors) -> ToggleSwitch {
-        ToggleSwitch::new(
-            self.dnd_bounds(),
-            enabled,
-            chrome.toggle_on_track,
-            chrome.toggle_off_track,
-            chrome.toggle_on_thumb,
-            chrome.toggle_off_thumb,
+            PANEL_WIDTH as f32 - OUTER_PADDING - CLEAR_WIDTH - SECTION_GAP - HEADER_CONTROL,
+            OUTER_PADDING + (HEADER_HEIGHT - HEADER_CONTROL) * 0.5,
+            HEADER_CONTROL,
+            HEADER_CONTROL,
         )
     }
 
     /// The scrolling card region. Cards are placed from its top edge.
     pub(crate) const fn viewport(self) -> Rect {
-        let top = Self::DND_ROW_TOP + DND_ROW_HEIGHT + SECTION_GAP;
+        let top = OUTER_PADDING + HEADER_HEIGHT + SECTION_GAP;
         Rect::new(
             OUTER_PADDING,
             top,
@@ -303,6 +276,7 @@ impl CenterLayout {
     /// existing fill, like a card's own controls; the DND toggle has no fill of its own to swap
     /// (its track already carries the on/off state), so hovering it adds one rect sized to
     /// exactly the bounds [`Self::hover`] tests, never more or less than what actually responds.
+    #[allow(clippy::too_many_arguments)]
     pub(crate) fn scene<'a>(
         self,
         records: &[CardRecord<'a>],
@@ -311,63 +285,103 @@ impl CenterLayout {
         hover: Option<CenterZone>,
         factor: f32,
         palette: CenterPalette,
+        title_scratch: &'a mut String,
     ) -> CenterScene<'a> {
         let CenterPalette {
             chrome,
             cards: colors,
         } = palette;
         let rows = self.rows(records, scroll_rows);
-        let switch = self.dnd_switch(dnd_enabled, chrome);
         let mut shapes = Vec::with_capacity(5 + rows.len() * 4);
         shapes.push(self.panel(chrome).scaled(factor));
-        let mut clear = self.clear_button(colors);
-        if hover == Some(CenterZone::ClearButton) {
-            clear.fill = colors.control_hover;
-        }
-        shapes.push(clear.scaled(factor));
-        if hover == Some(CenterZone::Dnd) {
+        // The clear pill rests transparent and only takes a fill under the pointer — and it is
+        // not offered at all over an empty list, a control that could only ever do nothing.
+        if !rows.is_empty() && hover == Some(CenterZone::ClearButton) {
             shapes.push(
                 RoundedRect::new(
-                    self.dnd_bounds(),
-                    CornerRadii::all(TOGGLE_HEIGHT * 0.5),
+                    self.clear_bounds(),
+                    CornerRadii::all(HEADER_CONTROL * 0.5),
                     colors.control_hover,
                 )
                 .scaled(factor),
             );
         }
-        shapes.push(switch.track.scaled(factor));
-        shapes.push(switch.thumb.scaled(factor));
+        // The do-not-disturb circle is filled while it is in force — the button IS the state —
+        // and otherwise takes a fill only under the pointer.
+        if dnd_enabled || hover == Some(CenterZone::Dnd) {
+            shapes.push(
+                RoundedRect::new(
+                    self.dnd_bounds(),
+                    CornerRadii::all(HEADER_CONTROL * 0.5),
+                    if dnd_enabled {
+                        chrome.dnd_active
+                    } else {
+                        colors.control_hover
+                    },
+                )
+                .scaled(factor),
+            );
+        }
 
         let title = self.title();
         let clear = self.clear_bounds();
-        let dnd = self.dnd_label();
+        let dnd = self.dnd_bounds();
         let viewport = self.viewport();
         let mut text = Vec::with_capacity(4 + rows.len() * 4);
-        text.push(label(
-            TITLE_LABEL,
+        // The count rides the title: how much the centre holds, without opening anything.
+        // Written into caller-owned scratch, exactly as the bar writes its pill labels.
+        *title_scratch = if records.is_empty() {
+            TITLE_LABEL.to_owned()
+        } else {
+            format!("{TITLE_LABEL} ({})", records.len())
+        };
+        let mut heading = label(
+            title_scratch.as_str(),
             (title.x, title.y + TITLE_BASELINE),
             TITLE_SIZE,
             colors.text_primary,
             title.width,
             TextAlignment::Start,
             factor,
-        ));
+        );
+        heading.style = heading
+            .style
+            .with_weight(crate::shared::ui::FontWeight::Semibold);
+        text.push(heading);
+        if !rows.is_empty() {
+            text.push(label(
+                CLEAR_LABEL,
+                (
+                    clear.x,
+                    clear.y + HEADER_CONTROL * 0.5 + CLEAR_GLYPH_SIZE * 0.35,
+                ),
+                CLEAR_GLYPH_SIZE,
+                if hover == Some(CenterZone::ClearButton) {
+                    colors.control_hover_ink
+                } else {
+                    colors.text_muted
+                },
+                clear.width,
+                TextAlignment::Center,
+                factor,
+            ));
+        }
         text.push(label(
-            CLEAR_LABEL,
-            (clear.x, clear.y + LABEL_BASELINE),
-            LABEL_SIZE,
-            colors.text_primary,
-            clear.width,
-            TextAlignment::Center,
-            factor,
-        ));
-        text.push(label(
-            DND_LABEL,
-            (dnd.x, dnd.y + LABEL_BASELINE),
-            LABEL_SIZE,
-            colors.text_muted,
+            DND_GLYPH,
+            (
+                dnd.x,
+                dnd.y + HEADER_CONTROL * 0.5 + CLEAR_GLYPH_SIZE * 0.35,
+            ),
+            CLEAR_GLYPH_SIZE,
+            if dnd_enabled {
+                chrome.dnd_active_ink
+            } else if hover == Some(CenterZone::Dnd) {
+                colors.control_hover_ink
+            } else {
+                colors.text_muted
+            },
             dnd.width,
-            TextAlignment::Start,
+            TextAlignment::Center,
             factor,
         ));
         if rows.is_empty() {
@@ -377,9 +391,9 @@ impl CenterLayout {
                 EMPTY_LABEL,
                 (
                     viewport.x,
-                    viewport.y + viewport.height * 0.5 + LABEL_SIZE * 0.35,
+                    viewport.y + viewport.height * 0.5 + EMPTY_SIZE * 0.35,
                 ),
-                LABEL_SIZE,
+                EMPTY_SIZE,
                 colors.text_muted,
                 viewport.width,
                 TextAlignment::Center,
@@ -411,7 +425,7 @@ impl CenterLayout {
         records: &[CardRecord<'_>],
         scroll_rows: usize,
     ) -> Option<CenterIntent> {
-        if self.clear_bounds().contains(x, y) {
+        if !records.is_empty() && self.clear_bounds().contains(x, y) {
             return Some(CenterIntent::ClearHistory);
         }
         if self.dnd_bounds().contains(x, y) {
@@ -444,7 +458,7 @@ impl CenterLayout {
         records: &[CardRecord<'_>],
         scroll_rows: usize,
     ) -> Option<CenterZone> {
-        if self.clear_bounds().contains(x, y) {
+        if !records.is_empty() && self.clear_bounds().contains(x, y) {
             return Some(CenterZone::ClearButton);
         }
         if self.dnd_bounds().contains(x, y) {
@@ -456,8 +470,6 @@ impl CenterLayout {
                 .map(|zone| CenterZone::Card(row.index, zone))
         })
     }
-
-    const DND_ROW_TOP: f32 = OUTER_PADDING + HEADER_HEIGHT + SECTION_GAP;
 }
 
 #[cfg(test)]
@@ -529,14 +541,14 @@ mod tests {
 
         assert_eq!(
             layout.panel(CHROME).bounds,
-            Rect::new(0.0, 0.0, 420.0, 640.0)
+            Rect::new(0.0, 0.0, 412.0, 720.0)
         );
-        assert_eq!(layout.title(), Rect::new(16.0, 16.0, 304.0, 28.0));
-        assert_eq!(layout.clear_bounds(), Rect::new(332.0, 16.0, 72.0, 28.0));
-        assert_eq!(layout.dnd_label(), Rect::new(16.0, 56.0, 340.0, 24.0));
-        assert_eq!(layout.dnd_bounds(), Rect::new(368.0, 58.0, 36.0, 20.0));
+        assert_eq!(layout.title(), Rect::new(16.0, 16.0, 296.0, 30.0));
+        // Both header controls sit centred in the header row, the circle left of the pill.
+        assert_eq!(layout.clear_bounds(), Rect::new(324.0, 18.0, 72.0, 26.0));
+        assert_eq!(layout.dnd_bounds(), Rect::new(286.0, 18.0, 26.0, 26.0));
         // The viewport is exactly one card wide, so the shared card needs no center-specific size.
-        assert_eq!(layout.viewport(), Rect::new(16.0, 92.0, CARD_WIDTH, 532.0));
+        assert_eq!(layout.viewport(), Rect::new(16.0, 58.0, CARD_WIDTH, 646.0));
     }
 
     #[test]
@@ -714,35 +726,27 @@ mod tests {
     }
 
     #[test]
-    fn hovering_the_clear_button_or_dnd_swaps_or_adds_exactly_one_shape() {
+    fn header_controls_rest_bare_and_light_up_under_the_pointer() {
         let layout = CenterLayout::new();
+        let mut a = String::new();
+        let mut b = String::new();
+        let unhovered = layout.scene(&[], false, 0, None, 1.0, PALETTE, &mut a);
+        let dnd_hovered = layout.scene(&[], false, 0, Some(CenterZone::Dnd), 1.0, PALETTE, &mut b);
 
-        let unhovered = layout.scene(&[], false, 0, None, 1.0, PALETTE);
-        let clear_hovered =
-            layout.scene(&[], false, 0, Some(CenterZone::ClearButton), 1.0, PALETTE);
-        let dnd_hovered = layout.scene(&[], false, 0, Some(CenterZone::Dnd), 1.0, PALETTE);
-
-        // Panel, clear, track, thumb: hovering the clear button swaps its fill in place.
-        assert_eq!(clear_hovered.shapes.len(), unhovered.shapes.len());
-        assert_eq!(clear_hovered.shapes[1].fill, COLORS.control_hover);
-        assert_ne!(unhovered.shapes[1].fill, COLORS.control_hover);
-        // Everything but the clear button is untouched by hovering it.
-        assert_eq!(clear_hovered.shapes[0], unhovered.shapes[0]);
-        assert_eq!(clear_hovered.shapes[2..], unhovered.shapes[2..]);
-
-        // The DND toggle has no fill of its own to swap, so hovering it adds one shape.
+        // Both header controls rest with no fill of their own; hovering one adds exactly its
+        // own shape. The clear control is not offered at all over an empty list.
         assert_eq!(dnd_hovered.shapes.len(), unhovered.shapes.len() + 1);
+        assert_eq!(dnd_hovered.shapes[1].fill, COLORS.control_hover);
     }
 
     #[test]
     fn an_empty_center_draws_its_header_and_an_empty_state_instead_of_cards() {
-        let scene = CenterLayout::new().scene(&[], false, 0, None, 1.0, PALETTE);
+        let mut scratch = String::new();
+        let scene = CenterLayout::new().scene(&[], false, 0, None, 1.0, PALETTE, &mut scratch);
 
-        assert_eq!(
-            contents(&scene),
-            vec![TITLE_LABEL, CLEAR_LABEL, DND_LABEL, EMPTY_LABEL]
-        );
-        assert_eq!(scene.shapes.len(), 4);
+        // No clear control over an empty list: it could only ever do nothing.
+        assert_eq!(contents(&scene), vec![TITLE_LABEL, DND_GLYPH, EMPTY_LABEL]);
+        assert_eq!(scene.shapes.len(), 1);
     }
 
     #[test]
@@ -750,10 +754,12 @@ mod tests {
         let entries = entries(2);
         let records = records(&entries);
 
-        let scene = CenterLayout::new().scene(&records, false, 0, None, 1.0, PALETTE);
+        let mut scratch1 = String::new();
+        let scene =
+            CenterLayout::new().scene(&records, false, 0, None, 1.0, PALETTE, &mut scratch1);
 
-        // Panel, clear, and the two switch parts, plus three shapes per card.
-        assert_eq!(scene.shapes.len(), 4 + 2 * 3);
+        // The panel alone, plus three shapes per card: the header controls rest bare.
+        assert_eq!(scene.shapes.len(), 1 + 2 * 3);
         assert!(contents(&scene).contains(&"summary 2"));
         assert!(contents(&scene).contains(&"body 2"));
         assert!(!contents(&scene).contains(&EMPTY_LABEL));
@@ -765,26 +771,31 @@ mod tests {
         let entries = entries(40);
         let records = records(&entries);
 
-        let scene = layout.scene(&records, false, 10, None, 1.0, PALETTE);
+        let mut scratch2 = String::new();
+        let scene = layout.scene(&records, false, 10, None, 1.0, PALETTE, &mut scratch2);
 
         assert_eq!(
             scene.shapes.len(),
-            4 + layout.capacity_from(&records, 0) * 3
+            1 + layout.capacity_from(&records, 0) * 3
         );
         assert!(contents(&scene).contains(&"summary 30"));
         assert!(!contents(&scene).contains(&"summary 40"));
     }
 
     #[test]
-    fn the_dnd_switch_reflects_state_and_the_scene_follows_the_scale_factor() {
+    fn the_dnd_button_reflects_state_and_the_scene_follows_the_scale_factor() {
         let layout = CenterLayout::new();
 
-        let off = layout.scene(&[], false, 0, None, 1.0, PALETTE);
-        let on = layout.scene(&[], true, 0, None, 1.0, PALETTE);
-        let scaled = layout.scene(&[], false, 0, None, 2.0, PALETTE);
+        let mut scratch3 = String::new();
+        let off = layout.scene(&[], false, 0, None, 1.0, PALETTE, &mut scratch3);
+        let mut scratch4 = String::new();
+        let on = layout.scene(&[], true, 0, None, 1.0, PALETTE, &mut scratch4);
+        let mut scratch5 = String::new();
+        let scaled = layout.scene(&[], false, 0, None, 2.0, PALETTE, &mut scratch5);
 
-        assert_ne!(off.shapes[2].fill, on.shapes[2].fill);
-        assert_ne!(off.shapes[3].bounds.x, on.shapes[3].bounds.x);
+        // In force, the button is a filled circle; at rest it draws nothing at all.
+        assert_eq!(on.shapes.len(), off.shapes.len() + 1);
+        assert_eq!(on.shapes[1].fill, CHROME.dnd_active);
         assert_eq!(
             scaled.shapes[0].bounds.width,
             off.shapes[0].bounds.width * 2.0
