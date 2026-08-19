@@ -1,11 +1,11 @@
 //! Direct local wallpaper gallery.
 
+use crate::platform::directory_watch::{DirectoryWatcher, RefreshDebounce};
 use crate::platform::icon::IconPixels;
 use crate::platform::wallpaper::{
     Entry, GalleryUpdate, GalleryWorker, ImageFormat, PAGE_SIZE, WallpaperDirectory, apply_async,
     wallpaper_directory,
 };
-use crate::platform::wallpaper_watch::{DirectoryWatcher, RefreshDebounce};
 use crate::platform::xkb::{KeyAction, KeyInput};
 use crate::runtime::overlay::{
     FeatureSources, OverlayClipboardCompletion, OverlayClipboardIntent, OverlayEffect,

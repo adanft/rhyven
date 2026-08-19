@@ -1,4 +1,8 @@
-//! Bounded inotify hints for the wallpaper gallery.
+//! Bounded inotify hints for one directory.
+//!
+//! A hint, never an answer: what comes back says only that something under the directory moved,
+//! and the caller re-reads whatever it actually cares about. That is what lets one watcher serve
+//! a wallpaper gallery and a preference file without knowing anything about either.
 
 use std::ffi::{CString, OsStr, OsString};
 use std::os::fd::{AsRawFd, FromRawFd, OwnedFd, RawFd};
@@ -99,7 +103,7 @@ impl DirectoryWatcher {
         let fd = unsafe { inotify_init1(IN_CLOEXEC | IN_NONBLOCK) };
         if fd < 0 {
             return Err(format!(
-                "unable to watch wallpaper directory: {}",
+                "unable to watch a directory: {}",
                 std::io::Error::last_os_error()
             ));
         }
@@ -239,7 +243,7 @@ mod tests {
 
     fn temporary_directory(name: &str) -> PathBuf {
         let path = std::env::temp_dir().join(format!(
-            "wayface-wallpaper-watch-{name}-{}",
+            "wayface-directory-watch-{name}-{}",
             SystemTime::now()
                 .duration_since(UNIX_EPOCH)
                 .unwrap_or_default()
