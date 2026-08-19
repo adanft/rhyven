@@ -1,4 +1,3 @@
-use std::io::Read;
 use std::path::{Path, PathBuf};
 use std::process::{Child, Command, Stdio};
 use std::sync::OnceLock;
@@ -8,7 +7,13 @@ use std::time::{Duration, Instant};
 
 const NOTIFICATION_CAPACITY: usize = 4;
 const NOTIFICATION_TIMEOUT: Duration = Duration::from_secs(35);
-const OPEN_TIMEOUT: Duration = Duration::from_secs(10);
+/// The hint that names the capture, which is what makes the buttons outlive this process.
+///
+/// The buttons used to belong to `notify-send`: it stayed alive holding them, and thirty-five
+/// seconds later it exited and took them with it. The shell that receives this hint is the one
+/// that is still running an hour later, so the offer to open a capture is still there when
+/// somebody scrolls back to it.
+const FILE_HINT: &str = "x-wayface-file";
 
 static NOTIFICATIONS: OnceLock<SyncSender<Notification>> = OnceLock::new();
 
@@ -44,41 +49,29 @@ fn start_notification_manager() -> SyncSender<Notification> {
 }
 
 fn show_notification(notification: Notification) {
-    let action = match run_notification(&notification) {
-        NotificationResult::Completed(action) => action,
-        // Older notify-send implementations and servers can reject image/action hints. A plain
-        // notification still reports capture success without retrying a timed-out request.
-        NotificationResult::Failed if notification.image.is_some() => {
-            run_notification(&Notification {
-                summary: notification.summary.clone(),
-                body: notification.body.clone(),
-                image: None,
-            })
-            .into_action()
-        }
-        NotificationResult::Failed => None,
-    };
-    if let Some(path) = notification.image {
-        match action.as_deref() {
-            Some("open") => open_capture(&path),
-            Some("folder") => open_capture_location(&path),
-            _ => {}
-        }
+    // Nothing waits for an answer any more. What the user presses is answered by the shell that
+    // stored the capture's path, so this process has only to announce it and stop.
+    if matches!(run_notification(&notification), NotificationResult::Failed)
+        && notification.image.is_some()
+    {
+        // Older notify-send implementations and servers can reject hints. A plain notification
+        // still reports capture success without retrying a timed-out request; it loses the
+        // buttons, because the server was never told which file they would be about.
+        run_notification(&Notification {
+            summary: notification.summary.clone(),
+            body: notification.body.clone(),
+            image: None,
+        });
     }
 }
 
+/// Whether the notification was delivered.
+///
+/// It used to carry which action the user pressed, back when this process stayed alive holding
+/// them. Nothing here waits for an answer any more, so there is nothing to carry.
 enum NotificationResult {
-    Completed(Option<String>),
+    Completed,
     Failed,
-}
-
-impl NotificationResult {
-    fn into_action(self) -> Option<String> {
-        match self {
-            Self::Completed(action) => action,
-            Self::Failed => None,
-        }
-    }
 }
 
 fn run_notification(notification: &Notification) -> NotificationResult {
@@ -94,13 +87,16 @@ fn notification_command(notification: &Notification) -> Command {
         .arg("-a")
         .arg("Wayface")
         .stdin(Stdio::null())
-        .stdout(Stdio::piped())
+        // Nothing reads it any more: the answer this used to wait for is now the shell's, and a
+        // pipe nobody drains is a child that can block writing to it.
+        .stdout(Stdio::null())
         .stderr(Stdio::null());
-    if notification.image.is_some() {
+    if let Some(path) = notification.image.as_deref().and_then(Path::to_str) {
+        // A literal argument, never a shell line: a capture's name comes from a timestamp this
+        // shell writes, but the directory it lands in is the user's and nothing here parses it.
         command
             .arg("--icon=image")
-            .arg("--action=open=Open image")
-            .arg("--action=folder=Show in Files");
+            .arg(format!("--hint=string:{FILE_HINT}:{path}"));
     }
     command.arg(&notification.summary).arg(&notification.body);
     command
@@ -110,56 +106,15 @@ fn wait_notification(child: &mut Child) -> NotificationResult {
     let deadline = Instant::now() + NOTIFICATION_TIMEOUT;
     loop {
         match child.try_wait() {
-            Ok(Some(status)) if status.success() => {
-                let mut output = String::new();
-                let _ = child
-                    .stdout
-                    .take()
-                    .and_then(|mut stdout| stdout.read_to_string(&mut output).ok());
-                return NotificationResult::Completed(output.lines().next().map(str::to_owned));
-            }
+            Ok(Some(status)) if status.success() => return NotificationResult::Completed,
             Ok(Some(_)) | Err(_) => return NotificationResult::Failed,
             Ok(None) if Instant::now() >= deadline => {
                 terminate_and_wait(child);
-                return NotificationResult::Completed(None);
+                return NotificationResult::Completed;
             }
             Ok(None) => thread::sleep(Duration::from_millis(10)),
         }
     }
-}
-
-fn open_capture(path: &Path) {
-    let Ok(mut child) = open_capture_command(path).spawn() else {
-        return;
-    };
-    let deadline = Instant::now() + OPEN_TIMEOUT;
-    loop {
-        match child.try_wait() {
-            Ok(Some(_)) | Err(_) => return,
-            Ok(None) if Instant::now() >= deadline => {
-                terminate_and_wait(&mut child);
-                return;
-            }
-            Ok(None) => thread::sleep(Duration::from_millis(10)),
-        }
-    }
-}
-
-fn open_capture_command(path: &Path) -> Command {
-    let mut command = Command::new("xdg-open");
-    command
-        .arg(path)
-        .stdin(Stdio::null())
-        .stdout(Stdio::null())
-        .stderr(Stdio::null());
-    command
-}
-
-fn open_capture_location(path: &Path) {
-    let Some(parent) = path.parent() else {
-        return;
-    };
-    open_capture(parent);
 }
 
 fn terminate_and_wait(child: &mut Child) {
@@ -169,12 +124,12 @@ fn terminate_and_wait(child: &mut Child) {
 
 #[cfg(test)]
 mod tests {
-    use super::{Notification, notification_command, open_capture_command};
+    use super::{Notification, notification_command};
     use std::ffi::OsString;
     use std::path::Path;
 
     #[test]
-    fn saved_capture_notification_uses_literal_image_and_open_action_arguments() {
+    fn a_saved_capture_names_its_file_as_one_literal_argument() {
         let path = Path::new("/tmp/capture;$(ignored).png");
         let notification = Notification {
             summary: "Saved".into(),
@@ -193,8 +148,10 @@ mod tests {
                 OsString::from("-a"),
                 OsString::from("Wayface"),
                 OsString::from("--icon=image"),
-                OsString::from("--action=open=Open image"),
-                OsString::from("--action=folder=Show in Files"),
+                // The path travels as a hint rather than as two actions this process would have
+                // to stay alive to answer. Semicolons and substitutions inside it are characters
+                // in an argument, because nothing here builds a shell line.
+                OsString::from("--hint=string:x-wayface-file:/tmp/capture;$(ignored).png"),
                 OsString::from("Saved"),
                 OsString::from("Saved capture"),
             ]
@@ -202,17 +159,28 @@ mod tests {
     }
 
     #[test]
-    fn capture_opener_receives_the_image_path_as_a_literal_argument() {
-        let path = Path::new("/tmp/capture;$(ignored).png");
-        let command = open_capture_command(path);
+    fn a_capture_with_no_file_offers_nothing_to_open() {
+        // Without a path there is nothing for the shell to reconstruct a button from, so none of
+        // the hint arguments are sent at all.
+        let notification = Notification {
+            summary: "Copied".into(),
+            body: "Copied to the clipboard".into(),
+            image: None,
+        };
+
+        let arguments: Vec<_> = notification_command(&notification)
+            .get_args()
+            .map(OsString::from)
+            .collect();
 
         assert_eq!(
-            OsString::from(command.get_program()),
-            OsString::from("xdg-open")
-        );
-        assert_eq!(
-            command.get_args().map(OsString::from).collect::<Vec<_>>(),
-            [OsString::from("/tmp/capture;$(ignored).png")]
+            arguments,
+            [
+                OsString::from("-a"),
+                OsString::from("Wayface"),
+                OsString::from("Copied"),
+                OsString::from("Copied to the clipboard"),
+            ]
         );
     }
 }

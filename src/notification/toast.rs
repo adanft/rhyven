@@ -179,6 +179,7 @@ mod tests {
             timeout: deadline,
             deadline,
             paused_remaining: None,
+            file: None,
         }
     }
 

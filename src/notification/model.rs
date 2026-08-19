@@ -92,6 +92,12 @@ pub(crate) struct NotificationRequest {
     /// notification is about — usually a person. It is why a message from one contact should not
     /// look like a message from another.
     pub(crate) image: Option<IconPixels>,
+    /// A file on this machine the notification is about, when the sender named one.
+    ///
+    /// Kept because it outlives the sender. A screenshot tool announces a capture and exits; its
+    /// actions die with it, but the file it wrote is still there — and "open it" is the one thing
+    /// a person wants from that notification an hour later.
+    pub(crate) file: Option<String>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -119,6 +125,12 @@ pub(crate) struct NotificationRecord {
     /// the full timeout.
     pub(crate) paused_remaining: Option<Duration>,
     pub(crate) image: Option<IconPixels>,
+    /// A file on this machine the notification is about, when the sender named one.
+    ///
+    /// Kept because it outlives the sender. A screenshot tool announces a capture and exits; its
+    /// actions die with it, but the file it wrote is still there — and "open it" is the one thing
+    /// a person wants from that notification an hour later.
+    pub(crate) file: Option<String>,
 }
 
 /// Snapshot retained for the notification center independently of active delivery.
@@ -142,4 +154,98 @@ pub(crate) struct HistoryRecord {
     /// can read, and a bitmap per record would turn it into a picture archive. A record whose
     /// sidecar is missing or unreadable shows its application's icon instead.
     pub(crate) image: Option<IconPixels>,
+    /// A file on this machine the notification is about, when the sender named one.
+    ///
+    /// Kept because it outlives the sender. A screenshot tool announces a capture and exits; its
+    /// actions die with it, but the file it wrote is still there — and "open it" is the one thing
+    /// a person wants from that notification an hour later.
+    pub(crate) file: Option<String>,
+}
+
+/// The one thing this shell will do with a file a notification named.
+///
+/// A closed set, and both of them open something rather than change it. Nothing here deletes,
+/// moves, or writes: a button on a notification is pressed by people who are not reading it
+/// carefully, and the worst outcome of a mis-press has to be a window they did not want.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum FileAction {
+    Open,
+    ShowInFolder,
+}
+
+impl FileAction {
+    /// Every one of them, in the order a card offers them.
+    pub(crate) const ALL: [Self; 2] = [Self::Open, Self::ShowInFolder];
+
+    /// The key this action is carried under.
+    ///
+    /// Namespaced so it cannot collide with a sender's own. A sender that names an action `open`
+    /// means its own `open`, and answering that by opening a file this shell chose would be
+    /// doing something nobody asked for.
+    pub(crate) const fn key(self) -> &'static str {
+        match self {
+            Self::Open => "wayface.file.open",
+            Self::ShowInFolder => "wayface.file.folder",
+        }
+    }
+
+    pub(crate) const fn label(self) -> &'static str {
+        match self {
+            Self::Open => "Open",
+            Self::ShowInFolder => "Show in Files",
+        }
+    }
+
+    pub(crate) fn parse(key: &str) -> Option<Self> {
+        Self::ALL.into_iter().find(|action| action.key() == key)
+    }
+}
+
+/// Whether a path is one this shell will offer to open.
+///
+/// Absolute, and nothing else. A relative path resolves against a working directory nothing here
+/// controls; anything carrying a scheme is a URL rather than a file. Handing either to an opener
+/// is asking it to reach somewhere the notification did not name.
+pub(crate) fn openable_path(path: &str) -> bool {
+    let path = path.trim();
+    path.starts_with('/') && !path.contains("://") && !path.contains('\u{0}')
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn only_an_absolute_local_path_is_ever_offered() {
+        // What this becomes is a button that hands the value to an opener. A relative path
+        // resolves against a working directory nothing here controls, and anything carrying a
+        // scheme is a URL rather than a file — either one reaches somewhere the notification
+        // did not name.
+        assert!(openable_path("/home/someone/Pictures/capture.png"));
+        assert!(openable_path("/tmp/a file; with $(characters).png"));
+
+        assert!(!openable_path("captures/one.png"));
+        assert!(!openable_path("~/one.png"));
+        assert!(!openable_path(""));
+        assert!(!openable_path("file:///etc/passwd"));
+        assert!(!openable_path("https://example.invalid/x"));
+        assert!(!openable_path("/tmp/ok.png\u{0}/../../etc/passwd"));
+    }
+
+    #[test]
+    fn a_file_action_cannot_be_mistaken_for_a_senders_own() {
+        // A sender that names an action `open` means its own `open`. Answering that by opening a
+        // file this shell chose would be doing something nobody asked for.
+        for action in FileAction::ALL {
+            assert_eq!(FileAction::parse(action.key()), Some(action));
+            assert!(action.key().starts_with("wayface."));
+            assert!(!action.label().is_empty());
+        }
+        assert_eq!(FileAction::parse("open"), None);
+        assert_eq!(FileAction::parse("folder"), None);
+        assert_eq!(FileAction::parse(""), None);
+        // And the two are distinct in both what they are stored as and what they say.
+        assert_ne!(FileAction::Open.key(), FileAction::ShowInFolder.key());
+        assert_ne!(FileAction::Open.label(), FileAction::ShowInFolder.label());
+    }
 }

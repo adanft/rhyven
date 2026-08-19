@@ -4,7 +4,9 @@
 //! leaves notification delivery untouched. There is deliberately no `/tmp` fallback, because a
 //! world-writable directory cannot hold private notification content.
 
-use crate::notification::model::{HistoryRecord, NotificationAction, NotificationId, Urgency};
+use crate::notification::model::{
+    HistoryRecord, NotificationAction, NotificationId, Urgency, openable_path,
+};
 use crate::platform::icon::IconPixels;
 use crate::platform::secure_dir::{
     DirectoryAccess, create_private_file, open_or_create_directory, open_private_file,
@@ -33,7 +35,10 @@ const MAXIMUM_IMAGE_BYTES: usize = 64 * 64 * 4 + IMAGE_HEADER_BYTES;
 /// v3 added the icon identity, v2 the application name and wall-clock receipt time. A v1 file is refused whole
 /// rather than half-restored: the store predates any release, so there is no history worth a
 /// compatibility path that would then be carried forever.
-const FORMAT_HEADER: &str = "wayface-notifications v3";
+/// Bumped whenever a field is added, which is what makes an older store fail its header check
+/// and be discarded whole rather than parsed with its columns one position out. History is the
+/// one thing here that is cheap to lose and expensive to misread.
+const FORMAT_HEADER: &str = "wayface-notifications v4";
 /// The plan's retention budget: at most 500 records OR 64 MiB of stored bytes, whichever binds
 /// first. Image sidecars will draw from this same budget when they land. It doubles as the read
 /// bound, because a file larger than anything we would ever write is corrupt by definition.
@@ -322,6 +327,10 @@ fn encode(snapshot: &Snapshot) -> String {
         text.push_str(&escape(&record.summary));
         text.push(' ');
         text.push_str(&escape(&record.body));
+        text.push(' ');
+        // An empty field is how "no file" is spelled: the column is always there, so the action
+        // pairs that follow it always start in the same place.
+        text.push_str(&escape(record.file.as_deref().unwrap_or_default()));
         for action in record.actions.iter().take(MAXIMUM_ACTIONS) {
             text.push(' ');
             text.push_str(&escape(&action.key));
@@ -371,6 +380,8 @@ fn encoded_record_len(record: &HistoryRecord) -> usize {
         + escaped_len(&record.summary)
         + 1
         + escaped_len(&record.body)
+        + 1
+        + escaped_len(record.file.as_deref().unwrap_or_default())
         + "\n".len();
     for action in record.actions.iter().take(MAXIMUM_ACTIONS) {
         length += 1 + escaped_len(&action.key) + 1 + escaped_len(&action.label);
@@ -442,6 +453,12 @@ fn decode_record(line: &str) -> Result<HistoryRecord, String> {
     let desktop_entry = unescape(next()?)?;
     let summary = unescape(next()?)?;
     let body = unescape(next()?)?;
+    // Re-checked on the way in, not only on the way out. The file it names is a path this shell
+    // will hand to an opener, and what is on disk between one run and the next is not something
+    // this process wrote.
+    let file = unescape(next()?)
+        .ok()
+        .filter(|path| !path.is_empty() && openable_path(path));
     let mut actions = Vec::new();
     while let Some(key) = fields.next() {
         let label = fields
@@ -459,6 +476,7 @@ fn decode_record(line: &str) -> Result<HistoryRecord, String> {
         // The durable format has no room for a bitmap, so a restored record shows its
         // application's icon — which is what every record showed before images existed.
         image: None,
+        file,
         id,
         app_name,
         app_icon,
@@ -603,6 +621,7 @@ mod tests {
             urgency: Urgency::Normal,
             unread: true,
             received_unix: 1_700_000_000 + u64::from(id),
+            file: None,
         }
     }
 
@@ -611,6 +630,9 @@ mod tests {
         let mut awkward = record(7, "line\nbreak", "tabs\tand  spaces \\ backslash\r");
         awkward.urgency = Urgency::Critical;
         awkward.unread = false;
+        // A capture's directory is the user's, so its name is text nobody promised anything
+        // about — spaces and all — and it has to come back as the same path it went in as.
+        awkward.file = Some("/home/someone/Pictures/a capture \\ 2.png".to_owned());
         awkward.actions = vec![
             NotificationAction {
                 key: "open url".into(),
@@ -634,6 +656,30 @@ mod tests {
     }
 
     #[test]
+    fn a_stored_path_that_is_not_one_this_shell_would_open_never_comes_back() {
+        // Re-checked on the way in, not only on the way out. What is on disk between one run and
+        // the next is not something this process wrote, and the value becomes a button that
+        // hands a path to an opener.
+        let valid = encode(&Snapshot {
+            dnd_enabled: false,
+            records: Vec::new(),
+        });
+        for path in ["relative/one.png", "file:///etc/passwd", "~/one.png"] {
+            let line = format!("{valid}record 3 1 1 1700000000 app icon entry s b {path}\n");
+            let restored = decode(&line).expect("the record itself is well formed");
+            assert_eq!(restored.records[0].file, None, "{path} came back");
+        }
+        // And one that is stays.
+        let line = format!("{valid}record 3 1 1 1700000000 app icon entry s b /tmp/one.png\n");
+        assert_eq!(
+            decode(&line).expect("well formed").records[0]
+                .file
+                .as_deref(),
+            Some("/tmp/one.png")
+        );
+    }
+
+    #[test]
     fn an_empty_history_round_trips_and_keeps_its_dnd_state() {
         for dnd_enabled in [false, true] {
             let snapshot = Snapshot {
@@ -653,10 +699,10 @@ mod tests {
 
         assert!(decode("").is_err());
         // Neither an older nor a newer format is half-trusted: only this exact one is read.
-        assert!(decode("wayface-notifications v2\ndnd 0\n").is_err());
-        assert!(decode("wayface-notifications v4\ndnd 0\n").is_err());
-        assert!(decode("wayface-notifications v3\n").is_err());
-        assert!(decode("wayface-notifications v3\ndnd maybe\n").is_err());
+        assert!(decode("wayface-notifications v3\ndnd 0\n").is_err());
+        assert!(decode("wayface-notifications v5\ndnd 0\n").is_err());
+        assert!(decode("wayface-notifications v4\n").is_err());
+        assert!(decode("wayface-notifications v4\ndnd maybe\n").is_err());
         // One bad entry invalidates the file: a partial restore would silently lose records
         // with no way to tell which ones.
         assert!(
@@ -680,7 +726,7 @@ mod tests {
         assert!(decode(&format!("{valid}record 2 1 1 1700000000\n")).is_err());
         assert!(
             decode(&format!(
-                "{valid}record 2 1 1 1700000000 app icon entry s b key\n"
+                "{valid}record 2 1 1 1700000000 app icon entry s b file key\n"
             ))
             .is_err()
         );

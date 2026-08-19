@@ -38,6 +38,23 @@ struct HistoryState {
 }
 
 impl HistoryState {
+    fn entry_mut(&mut self, id: NotificationId) -> Option<&mut HistoryRecord> {
+        self.records.iter_mut().find(|entry| entry.id == id)
+    }
+
+    /// Drops every stored path that no longer names a file.
+    fn prune_missing_files(&mut self) {
+        for entry in &mut self.records {
+            if entry
+                .file
+                .as_deref()
+                .is_some_and(|path| !std::path::Path::new(path).is_file())
+            {
+                entry.file = None;
+            }
+        }
+    }
+
     fn record(&mut self, record: &NotificationRecord) {
         let snapshot = HistoryRecord {
             id: record.lifecycle.id,
@@ -49,6 +66,7 @@ impl HistoryState {
             actions: record.actions.clone(),
             body_links: record.body_links.clone(),
             image: record.image.clone(),
+            file: record.file.clone(),
             urgency: record.urgency,
             unread: true,
             received_unix: record.received_unix,
@@ -406,6 +424,25 @@ impl NotificationState {
         self.history.clear();
     }
 
+    /// Drops the file one record named, keeping the record itself.
+    ///
+    /// What a button that no longer works looks like from the inside: the notification is still
+    /// history worth reading, and the only part of it that stopped being true is the path.
+    pub(crate) fn forget_file(&mut self, id: NotificationId) {
+        if let Some(entry) = self.history.entry_mut(id) {
+            entry.file = None;
+        }
+    }
+
+    /// Drops every stored path that no longer names a file.
+    ///
+    /// Bounded and deliberate: run when history is restored and when the centre opens, not on
+    /// every paint. A file deleted while the panel is already up keeps its button until one of
+    /// those, and pressing it says so rather than doing nothing.
+    pub(crate) fn prune_missing_files(&mut self) {
+        self.history.prune_missing_files();
+    }
+
     /// Removes one stored record. Like clearing, it never closes an active notification.
     pub(crate) fn dismiss_history(&mut self, id: NotificationId) {
         self.history.dismiss(id);
@@ -456,6 +493,7 @@ impl NotificationState {
             body_links: request.body_links,
             resident: request.resident,
             image: request.image,
+            file: request.file,
             received_at: now,
             received_unix,
             timeout,
@@ -560,6 +598,7 @@ mod tests {
             transient: false,
             sound_name: None,
             suppress_sound: false,
+            file: None,
         }
     }
 
@@ -1026,6 +1065,7 @@ mod tests {
             urgency: Urgency::Critical,
             unread: true,
             received_unix: 0,
+            file: None,
         };
 
         state.restore(vec![restored.clone()], true);
@@ -1057,6 +1097,7 @@ mod tests {
                 urgency: Urgency::Normal,
                 unread: false,
                 received_unix: 0,
+                file: None,
             })
             .collect();
 

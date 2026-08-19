@@ -1,7 +1,9 @@
 //! Bounded, same-thread GDBus adapter for the notification protocol.
 
 use super::markup;
-use super::model::{NotificationAction, NotificationId, NotificationRequest, Timeout, Urgency};
+use super::model::{
+    NotificationAction, NotificationId, NotificationRequest, Timeout, Urgency, openable_path,
+};
 use crate::platform::glib_context::{GlibContext, GlibPoll};
 use crate::platform::icon::IconPixels;
 use std::cell::{Cell, RefCell};
@@ -23,6 +25,12 @@ const INTROSPECTION_XML: &CStr = c"<node><interface name='org.freedesktop.Notifi
 const BUS_NAME: &CStr = c"org.freedesktop.Notifications";
 const OBJECT_PATH: &CStr = c"/org/freedesktop/Notifications";
 const INTERFACE: &CStr = c"org.freedesktop.Notifications";
+/// The hint naming a local file the notification is about.
+///
+/// Wayface's own, rather than one of the specification's. Nothing standard means "this
+/// notification is about this file", and reading a value that means something else — an icon
+/// path, say — would put an Open button on every notification that happened to carry one.
+const FILE_HINT: &CStr = c"x-wayface-file";
 
 #[repr(C)]
 struct GDbusInterfaceVTable {
@@ -566,30 +574,35 @@ fn parse_notify(parameters: *mut c_void) -> Result<NotificationRequest, ()> {
     let timeout = valid.then(|| unsafe { g_variant_get_int32(timeout_value) });
     // SAFETY: `hints` is a live a{sv} dictionary for the rest of this scope.
     // SAFETY: `hints` is a live a{sv} dictionary for the rest of this scope.
-    let (urgency, resident, transient, sound_name, suppress_sound, desktop_entry, image) = if valid
-    {
-        unsafe {
+    let (urgency, resident, transient, sound_name, suppress_sound, desktop_entry, image, file) =
+        if valid {
+            unsafe {
+                (
+                    parse_urgency(hints),
+                    parse_flag(hints, c"resident"),
+                    parse_flag(hints, c"transient"),
+                    parse_sound_name(hints),
+                    parse_flag(hints, c"suppress-sound"),
+                    parse_text_hint(hints, c"desktop-entry").unwrap_or_default(),
+                    parse_image(hints),
+                    // A path only, never a URL: what this becomes is a button that hands the value
+                    // to an opener, and an opener told to reach a scheme reaches somewhere the
+                    // notification did not name.
+                    parse_text_hint(hints, FILE_HINT).filter(|path| openable_path(path)),
+                )
+            }
+        } else {
             (
-                parse_urgency(hints),
-                parse_flag(hints, c"resident"),
-                parse_flag(hints, c"transient"),
-                parse_sound_name(hints),
-                parse_flag(hints, c"suppress-sound"),
-                parse_text_hint(hints, c"desktop-entry").unwrap_or_default(),
-                parse_image(hints),
+                Urgency::Normal,
+                false,
+                false,
+                None,
+                false,
+                String::new(),
+                None,
+                None,
             )
-        }
-    } else {
-        (
-            Urgency::Normal,
-            false,
-            false,
-            None,
-            false,
-            String::new(),
-            None,
-        )
-    };
+        };
     let parsed_actions = if valid {
         parse_actions(actions)
     } else {
@@ -619,6 +632,7 @@ fn parse_notify(parameters: *mut c_void) -> Result<NotificationRequest, ()> {
         sound_name,
         suppress_sound,
         image,
+        file,
     })
 }
 

@@ -20,7 +20,9 @@ use crate::notification::center::{
 };
 use crate::notification::dbus::{DbusRequest, NotificationDbus};
 use crate::notification::markup::BodyLink;
-use crate::notification::model::{CloseReason, LifecycleToken, NotificationAction, NotificationId};
+use crate::notification::model::{
+    CloseReason, FileAction, LifecycleToken, NotificationAction, NotificationId, openable_path,
+};
 use crate::notification::state::{NotificationEffect, NotificationState};
 use crate::notification::toast_stack::{
     SURFACE_HEIGHT as TOAST_HEIGHT, SURFACE_WIDTH as TOAST_WIDTH, ToastStack,
@@ -498,6 +500,14 @@ struct NotificationRuntime {
     /// buttons the user never saw.
     toast_action_widths: Vec<Vec<f32>>,
     center_action_widths: Vec<Vec<f32>>,
+    /// Each visible card's own action list, from that host's last paint.
+    ///
+    /// Cached for the same reason the widths beside it are. A card's buttons are not always the
+    /// ones its sender sent — a closed record keeps the ones that open the file it named and
+    /// loses the rest — so a press resolved against the sender's list would be testing against
+    /// buttons that are not on screen.
+    toast_actions: Vec<Vec<NotificationAction>>,
+    center_actions: Vec<Vec<NotificationAction>>,
     /// Watches the preference directory so a theme chosen anywhere else reaches this process.
     ///
     /// A signal, never the value: what arrives says only that something under the directory
@@ -645,6 +655,8 @@ impl NotificationRuntime {
             center_body_lines: Vec::new(),
             toast_action_widths: Vec::new(),
             center_action_widths: Vec::new(),
+            toast_actions: Vec::new(),
+            center_actions: Vec::new(),
             theme_watch: preferences::directory_path()
                 .and_then(|path| DirectoryWatcher::open(&path).ok()),
             theme_settle: RefreshDebounce::default(),
@@ -878,7 +890,11 @@ impl NotificationRuntime {
             return;
         };
         match store.load() {
-            Ok(snapshot) => self.state.restore(snapshot.records, snapshot.dnd_enabled),
+            Ok(snapshot) => {
+                self.state.restore(snapshot.records, snapshot.dnd_enabled);
+                // A capture the user deleted between sessions is not a button worth restoring.
+                self.state.prune_missing_files();
+            }
             Err(error) => self.log.state(
                 "notifications.storage",
                 &format!("stored history was discarded: {error}"),
@@ -1795,6 +1811,9 @@ impl NotificationRuntime {
         } else {
             // A reopened center always starts at the newest record.
             self.center_scroll = 0;
+            // Checked as it opens, which is the one moment somebody is about to read the list.
+            // Doing it per paint would be a stat per record per frame.
+            self.state.prune_missing_files();
             self.state.open_center(self.now());
             // The toast column just emptied: its surfaces have to repaint before the panel
             // covers a card that is no longer part of the presentation.
@@ -1924,10 +1943,13 @@ impl NotificationRuntime {
         let lines = body_line_counts(self.center.renderer.as_mut(), &bodies);
         let records = card_records(
             &self.state,
-            &ages,
-            &[],
-            &lines,
-            &self.center_action_widths,
+            Measured {
+                ages: &ages,
+                lines: &lines,
+                action_widths: &self.center_action_widths,
+                actions: &self.center_actions,
+                ..Measured::default()
+            },
             &self.expanded,
             self.center_focus,
         );
@@ -1994,10 +2016,13 @@ impl NotificationRuntime {
         let lines = body_line_counts(self.toasts.measuring_renderer(), &bodies);
         let region = ToastStack::new().input_region(&toast_records(
             &self.state,
-            &ages,
-            &[],
-            &lines,
-            &self.toast_action_widths,
+            Measured {
+                ages: &ages,
+                lines: &lines,
+                action_widths: &self.toast_action_widths,
+                actions: &self.toast_actions,
+                ..Measured::default()
+            },
         ));
         let Some(surface) = self
             .toasts
@@ -2452,10 +2477,13 @@ impl NotificationRuntime {
         let ages = toast_ages(&self.state, wall_clock_seconds());
         let records = toast_records(
             &self.state,
-            &ages,
-            &[],
-            &self.toast_body_lines,
-            &self.toast_action_widths,
+            Measured {
+                ages: &ages,
+                lines: &self.toast_body_lines,
+                action_widths: &self.toast_action_widths,
+                actions: &self.toast_actions,
+                ..Measured::default()
+            },
         );
         let stack = ToastStack::new();
         let hover = stack.hover(x, y, &records);
@@ -2500,10 +2528,13 @@ impl NotificationRuntime {
         let ages = card_ages(&self.state, wall_clock_seconds());
         let records = card_records(
             &self.state,
-            &ages,
-            &[],
-            &self.center_body_lines,
-            &self.center_action_widths,
+            Measured {
+                ages: &ages,
+                lines: &self.center_body_lines,
+                action_widths: &self.center_action_widths,
+                actions: &self.center_actions,
+                ..Measured::default()
+            },
             &self.expanded,
             self.center_focus,
         );
@@ -2616,7 +2647,16 @@ impl NotificationRuntime {
         let ages = toast_ages(&self.state, wall_clock_seconds());
         let bodies = toast_bodies(&self.state);
         let lines = body_line_counts(self.toasts.measuring_renderer(), &bodies);
-        let records = toast_records(&self.state, &ages, &[], &lines, &self.toast_action_widths);
+        let records = toast_records(
+            &self.state,
+            Measured {
+                ages: &ages,
+                lines: &lines,
+                action_widths: &self.toast_action_widths,
+                actions: &self.toast_actions,
+                ..Measured::default()
+            },
+        );
         let hit = ToastStack::new().hit(x, y, &records);
         drop(records);
         let Some((index, intent)) = hit else {
@@ -2635,6 +2675,10 @@ impl NotificationRuntime {
                     .effects
             }
             CardIntent::InvokeAction { key } => {
+                if let Some(action) = FileAction::parse(&key) {
+                    self.open_record_file(lifecycle.id, action);
+                    return;
+                }
                 self.state
                     .invoke_action(lifecycle, &key, self.now())
                     .effects
@@ -2692,10 +2736,13 @@ impl NotificationRuntime {
         let lines = body_line_counts(self.center.renderer.as_mut(), &bodies);
         let records = card_records(
             &self.state,
-            &ages,
-            &[],
-            &lines,
-            &self.center_action_widths,
+            Measured {
+                ages: &ages,
+                lines: &lines,
+                action_widths: &self.center_action_widths,
+                actions: &self.center_actions,
+                ..Measured::default()
+            },
             &self.expanded,
             self.center_focus,
         );
@@ -2752,10 +2799,13 @@ impl NotificationRuntime {
                 let lines = body_line_counts(self.center.renderer.as_mut(), &bodies);
                 let remaining = card_records(
                     &self.state,
-                    &ages,
-                    &[],
-                    &lines,
-                    &self.center_action_widths,
+                    Measured {
+                        ages: &ages,
+                        lines: &lines,
+                        action_widths: &self.center_action_widths,
+                        actions: &self.center_actions,
+                        ..Measured::default()
+                    },
                     &self.expanded,
                     self.center_focus,
                 );
@@ -2778,10 +2828,13 @@ impl NotificationRuntime {
                 let lines = body_line_counts(self.center.renderer.as_mut(), &bodies);
                 let records = card_records(
                     &self.state,
-                    &ages,
-                    &[],
-                    &lines,
-                    &self.center_action_widths,
+                    Measured {
+                        ages: &ages,
+                        lines: &lines,
+                        action_widths: &self.center_action_widths,
+                        actions: &self.center_actions,
+                        ..Measured::default()
+                    },
                     &self.expanded,
                     self.center_focus,
                 );
@@ -2790,6 +2843,12 @@ impl NotificationRuntime {
             CenterIntent::PressBody { index, offset } => self.open_body_link(index, offset),
             // A history entry whose record already closed or expired has nothing to invoke.
             CenterIntent::InvokeAction { id, key } => {
+                // Before the live-record check, because this is the whole point: the sender is
+                // long gone and the file it wrote is still there.
+                if let Some(action) = FileAction::parse(&key) {
+                    self.open_record_file(id, action);
+                    return;
+                }
                 let Some(lifecycle) = self.lifecycle_for(id.get()) else {
                     return;
                 };
@@ -2846,10 +2905,13 @@ impl NotificationRuntime {
         let lines = body_line_counts(self.center.renderer.as_mut(), &bodies);
         let records = card_records(
             &self.state,
-            &ages,
-            &[],
-            &lines,
-            &self.center_action_widths,
+            Measured {
+                ages: &ages,
+                lines: &lines,
+                action_widths: &self.center_action_widths,
+                actions: &self.center_actions,
+                ..Measured::default()
+            },
             &self.expanded,
             self.center_focus,
         );
@@ -3441,7 +3503,13 @@ impl NotificationRuntime {
         let ages = toast_ages(&self.state, wall_clock_seconds());
         let names = toast_names(&self.state);
         let bodies = toast_bodies(&self.state);
-        let labels = toast_action_labels(&self.state);
+        // A toast is a live record by definition, so its sender's actions stand — and a record
+        // that named a file offers to open it beside them.
+        let actions: Vec<_> = toast_files(&self.state)
+            .into_iter()
+            .map(|(sender, file)| card_actions(sender, file, true))
+            .collect();
+        let labels = action_labels_of(&actions);
         let widths = app_name_widths(self.toasts.measuring_renderer(), &names);
         let lines = body_line_counts(self.toasts.measuring_renderer(), &bodies);
         let action_widths = action_label_widths(self.toasts.measuring_renderer(), &labels);
@@ -3450,8 +3518,9 @@ impl NotificationRuntime {
         // is computed once and shared rather than re-measured per output.
         self.toast_body_lines = lines.clone();
         self.toast_action_widths = action_widths.clone();
+        self.toast_actions = actions.clone();
         for index in 0..self.toasts.toasts().len() {
-            self.render_toast(index, &ages, &widths, &lines, &action_widths);
+            self.render_toast(index, &ages, &widths, &lines, &action_widths, &actions);
         }
     }
 
@@ -3462,6 +3531,7 @@ impl NotificationRuntime {
         widths: &[f32],
         lines: &[u16],
         action_widths: &[Vec<f32>],
+        actions: &[Vec<NotificationAction>],
     ) {
         let data = (self as *mut Self).cast();
         let listener = &self.frame_listener;
@@ -3492,7 +3562,16 @@ impl NotificationRuntime {
         // region set on one instance's surface has zero effect on another's.
         self.apply_toast_input_region_for(index);
         let hover = self.hover_for(index);
-        let records = toast_records(&self.state, ages, widths, lines, action_widths);
+        let records = toast_records(
+            &self.state,
+            Measured {
+                ages,
+                widths,
+                lines,
+                action_widths,
+                actions,
+            },
+        );
         let records = records.as_slice();
         let stack = ToastStack::new();
         let composed = stack.scene(
@@ -3590,7 +3669,8 @@ impl NotificationRuntime {
         let ages = card_ages(&self.state, wall_clock_seconds());
         let names = card_names(&self.state);
         let bodies = card_bodies(&self.state);
-        let labels = card_action_labels(&self.state);
+        let actions = card_action_lists(&self.state);
+        let labels = action_labels_of(&actions);
         let widths = app_name_widths(self.center.renderer.as_mut(), &names);
         let lines = body_line_counts(self.center.renderer.as_mut(), &bodies);
         let action_widths = action_label_widths(self.center.renderer.as_mut(), &labels);
@@ -3598,12 +3678,16 @@ impl NotificationRuntime {
         // re-shape text on a motion event.
         self.center_body_lines = lines.clone();
         self.center_action_widths = action_widths.clone();
+        self.center_actions = actions.clone();
         let records = card_records(
             &self.state,
-            &ages,
-            &widths,
-            &lines,
-            &action_widths,
+            Measured {
+                ages: &ages,
+                widths: &widths,
+                lines: &lines,
+                action_widths: &action_widths,
+                actions: &actions,
+            },
             &self.expanded,
             self.center_focus,
         );
@@ -3713,6 +3797,50 @@ impl NotificationRuntime {
         self.reconcile_toast_hover();
         Ok(())
     }
+    /// Opens the file one record named, or says why it could not.
+    ///
+    /// Re-checked here rather than trusted from when it was stored. What is on disk between one
+    /// press and the next is not something this process wrote, and a path that no longer names a
+    /// file is one the button should stop offering — so it is dropped from the record as well as
+    /// refused, and the button goes with it.
+    fn open_record_file(&mut self, id: NotificationId, action: FileAction) {
+        let Some(path) = self
+            .state
+            .history()
+            .iter()
+            .find(|entry| entry.id == id)
+            .and_then(|entry| entry.file.clone())
+        else {
+            return;
+        };
+        if !openable_path(&path) || !std::path::Path::new(&path).is_file() {
+            self.log.state(
+                "notifications.file",
+                &format!("{path} is no longer there, so the notification stopped offering it"),
+            );
+            self.state.forget_file(id);
+            self.history_dirty = true;
+            self.center.pacing.mark_dirty();
+            self.toasts.mark_all_dirty();
+            self.try_render();
+            return;
+        }
+        let target = match action {
+            FileAction::Open => path.clone(),
+            // The folder holding it, which is what "show in files" means. An absolute path
+            // always has one, and it is handed over as a literal argument like everything else
+            // this shell opens — never a shell line with a file name interpolated into it.
+            FileAction::ShowInFolder => match std::path::Path::new(&path)
+                .parent()
+                .and_then(std::path::Path::to_str)
+            {
+                Some(parent) => parent.to_owned(),
+                None => return,
+            },
+        };
+        open_target(&target);
+    }
+
     fn emit_effects(&self, effects: Vec<NotificationEffect>) -> Result<(), String> {
         for effect in effects {
             match effect {
@@ -4193,8 +4321,38 @@ fn app_name_widths(renderer: Option<&mut Renderer>, names: &[&str]) -> Vec<f32> 
         .collect()
 }
 
-/// The action labels of the visible toasts, index-parallel to [`toast_records`].
-fn toast_action_labels(state: &NotificationState) -> Vec<Vec<&str>> {
+/// The actions one card offers, which is not always the ones its sender sent.
+///
+/// Two rules meet here. A sender's actions die with the sender: a record that has closed cannot
+/// invoke one without emitting `ActionInvoked` after `NotificationClosed`, so a card that is no
+/// longer actionable offers none of them. A file does not die with the sender — it is still on
+/// disk — so a record that named one offers to open it whether or not anything is left to answer.
+fn card_actions(
+    sender: &[NotificationAction],
+    file: Option<&str>,
+    actionable: bool,
+) -> Vec<NotificationAction> {
+    let mut actions = if actionable {
+        sender.to_vec()
+    } else {
+        Vec::new()
+    };
+    if file.is_some() {
+        actions.extend(
+            FileAction::ALL
+                .into_iter()
+                .map(|action| NotificationAction {
+                    key: action.key().to_owned(),
+                    label: action.label().to_owned(),
+                }),
+        );
+    }
+    actions
+}
+
+/// Each visible toast's sender actions and the file it named, index-parallel to
+/// [`toast_records`].
+fn toast_files(state: &NotificationState) -> Vec<(&[NotificationAction], Option<&str>)> {
     state
         .visible_toasts()
         .iter()
@@ -4204,21 +4362,31 @@ fn toast_action_labels(state: &NotificationState) -> Vec<Vec<&str>> {
                 .iter()
                 .find(|record| record.lifecycle == *token)
         })
-        .map(|record| action_labels(&record.actions))
+        .map(|record| (record.actions.as_slice(), record.file.as_deref()))
         .collect()
 }
 
-/// The action labels of every card in history, index-parallel to [`card_records`].
-fn card_action_labels(state: &NotificationState) -> Vec<Vec<&str>> {
+/// Each card in history and what it offers, index-parallel to [`card_records`].
+fn card_action_lists(state: &NotificationState) -> Vec<Vec<NotificationAction>> {
     state
         .history()
         .iter()
-        .map(|entry| action_labels(&entry.actions))
+        .map(|entry| {
+            let actionable = state
+                .records()
+                .iter()
+                .any(|record| record.lifecycle.id == entry.id);
+            card_actions(&entry.actions, entry.file.as_deref(), actionable)
+        })
         .collect()
 }
 
-fn action_labels(actions: &[NotificationAction]) -> Vec<&str> {
-    actions.iter().map(|action| action.label.as_str()).collect()
+/// The labels to measure, index-parallel to the lists they came from.
+fn action_labels_of(actions: &[Vec<NotificationAction>]) -> Vec<Vec<&str>> {
+    actions
+        .iter()
+        .map(|record| record.iter().map(|action| action.label.as_str()).collect())
+        .collect()
 }
 
 /// Measures every action label at the size and weight its button draws it.
@@ -4254,6 +4422,39 @@ fn action_label_style() -> TextStyle {
     TextStyle::new(FontStack::UI, HEADER_SIZE, Color::TRANSPARENT).with_weight(FontWeight::Medium)
 }
 
+/// What one paint measured, index-parallel to the records it measured.
+///
+/// Passed as one value because these five are one fact: the shaping the last frame did. Hover
+/// and press resolution test against exactly this, so a caller that took some of them and
+/// defaulted the rest would be resolving against a card nobody drew.
+#[derive(Clone, Copy, Default)]
+struct Measured<'a> {
+    /// How long ago each record arrived, already formatted.
+    ages: &'a [String],
+    /// Each sender name's drawn width.
+    widths: &'a [f32],
+    /// How many lines each body wraps onto.
+    lines: &'a [u16],
+    /// Each action label's drawn width.
+    action_widths: &'a [Vec<f32>],
+    /// The actions each card actually offers, which are not always its sender's.
+    actions: &'a [Vec<NotificationAction>],
+}
+
+/// One card's own action list, or the sender's when nothing built one.
+///
+/// The fallback matters: several paths build records only to measure heights or resolve a press,
+/// and none of them needs the file buttons. What they must not do is disagree with the paint
+/// about how many buttons there are — so the fallback is exactly what the sender sent, which is
+/// what those paths saw before this existed.
+fn actions_at<'a>(
+    actions: &'a [Vec<NotificationAction>],
+    index: usize,
+    fallback: &'a [NotificationAction],
+) -> &'a [NotificationAction] {
+    actions.get(index).map_or(fallback, Vec::as_slice)
+}
+
 /// One card's measured action widths, or an empty slice when nothing measured it. The card falls
 /// back to its minimum button width, which is a narrow button rather than a missing one.
 fn action_widths_at(widths: &[Vec<f32>], index: usize) -> &[f32] {
@@ -4287,13 +4488,14 @@ fn card_ages(state: &NotificationState, now_unix: u64) -> Vec<String> {
         .collect()
 }
 
-fn toast_records<'a>(
-    state: &'a NotificationState,
-    ages: &'a [String],
-    widths: &[f32],
-    lines: &[u16],
-    action_widths: &'a [Vec<f32>],
-) -> Vec<CardRecord<'a>> {
+fn toast_records<'a>(state: &'a NotificationState, measured: Measured<'a>) -> Vec<CardRecord<'a>> {
+    let Measured {
+        ages,
+        widths,
+        lines,
+        action_widths,
+        actions,
+    } = measured;
     state
         .visible_toasts()
         .iter()
@@ -4317,7 +4519,7 @@ fn toast_records<'a>(
             desktop_entry: record.desktop_entry.as_str(),
             summary: record.summary.as_str(),
             body: record.body.as_str(),
-            actions: record.actions.as_slice(),
+            actions: actions_at(actions, index, record.actions.as_slice()),
             action_widths: action_widths_at(action_widths, index),
             links: record.body_links.as_slice(),
             urgency: record.urgency,
@@ -4332,13 +4534,17 @@ fn toast_records<'a>(
 
 fn card_records<'a>(
     state: &'a NotificationState,
-    ages: &'a [String],
-    widths: &[f32],
-    lines: &[u16],
-    action_widths: &'a [Vec<f32>],
+    measured: Measured<'a>,
     expanded: &HashSet<NotificationId>,
     focused: Option<NotificationId>,
 ) -> Vec<CardRecord<'a>> {
+    let Measured {
+        ages,
+        widths,
+        lines,
+        action_widths,
+        actions,
+    } = measured;
     state
         .history()
         .iter()
@@ -4355,7 +4561,7 @@ fn card_records<'a>(
             desktop_entry: entry.desktop_entry.as_str(),
             summary: entry.summary.as_str(),
             body: entry.body.as_str(),
-            actions: entry.actions.as_slice(),
+            actions: actions_at(actions, index, entry.actions.as_slice()),
             action_widths: action_widths_at(action_widths, index),
             links: entry.body_links.as_slice(),
             urgency: entry.urgency,
@@ -5110,10 +5316,10 @@ mod tests {
         // Leaking the ages keeps the borrow simple in a test helper; the process is about to end.
         card_records(
             &runtime.state,
-            Box::leak(ages.into_boxed_slice()),
-            &[],
-            &[],
-            &[],
+            Measured {
+                ages: Box::leak(ages.into_boxed_slice()),
+                ..Measured::default()
+            },
             &runtime.expanded,
             runtime.center_focus,
         )
@@ -5194,6 +5400,7 @@ mod tests {
     }
 
     use crate::bluetooth::pairing::PairingRequest;
+    use crate::notification::model::HistoryRecord;
 
     fn asking(runtime: &mut NotificationRuntime, prompt: PairingPrompt) {
         assert!(runtime.pairing.ask(PairingRequest {
@@ -5317,6 +5524,71 @@ mod tests {
         assert!(runtime.prompt.surface.is_null());
     }
 
+    #[test]
+    fn a_file_outlives_the_sender_that_named_it() {
+        let sender = [NotificationAction {
+            key: "reply".to_owned(),
+            label: "Reply".to_owned(),
+        }];
+
+        // While the record is live the sender's actions stand, and the file adds to them.
+        let live = card_actions(&sender, Some("/tmp/capture.png"), true);
+        assert_eq!(live.len(), 1 + FileAction::ALL.len());
+        assert_eq!(live[0].key, "reply");
+
+        // Once it has closed, the sender's actions go: invoking one would emit `ActionInvoked`
+        // after `NotificationClosed`, to a sender that is not there. The file is still on disk,
+        // so what it offers stays.
+        let closed = card_actions(&sender, Some("/tmp/capture.png"), false);
+        assert_eq!(closed.len(), FileAction::ALL.len());
+        assert!(
+            closed
+                .iter()
+                .all(|action| FileAction::parse(&action.key).is_some())
+        );
+
+        // And a record that named no file offers nothing once it has closed.
+        assert!(card_actions(&sender, None, false).is_empty());
+        assert_eq!(card_actions(&sender, None, true).len(), 1);
+    }
+
+    #[test]
+    fn a_file_that_is_gone_stops_being_offered() {
+        // What is on disk between one press and the next is not something this process wrote, so
+        // the path is re-checked rather than trusted from when it was stored — and a path that
+        // no longer names a file is dropped from the record, which takes the button with it.
+        let mut runtime = runtime_with_notification();
+        let id = runtime.state.history()[0].id;
+        runtime.state.restore(
+            vec![HistoryRecord {
+                file: Some("/nonexistent/wayface/capture.png".to_owned()),
+                ..runtime.state.history()[0].clone()
+            }],
+            false,
+        );
+
+        runtime.open_record_file(id, FileAction::Open);
+
+        assert_eq!(runtime.state.history()[0].file, None);
+        assert!(card_actions(&[], runtime.state.history()[0].file.as_deref(), false).is_empty());
+    }
+
+    #[test]
+    fn a_capture_deleted_between_sessions_is_not_restored_as_a_button() {
+        let mut runtime = runtime_with_notification();
+        runtime.state.restore(
+            vec![HistoryRecord {
+                file: Some("/nonexistent/wayface/capture.png".to_owned()),
+                ..runtime.state.history()[0].clone()
+            }],
+            false,
+        );
+
+        runtime.state.prune_missing_files();
+
+        assert_eq!(runtime.state.history()[0].file, None);
+    }
+
     fn runtime_with_notifications(count: usize) -> NotificationRuntime {
         let mut runtime = runtime_with_notification();
         for index in 1..count {
@@ -5337,6 +5609,7 @@ mod tests {
                     transient: false,
                     sound_name: None,
                     suppress_sound: false,
+                    file: None,
                 },
                 Duration::ZERO,
                 TEST_WALL_CLOCK,
@@ -5371,6 +5644,7 @@ mod tests {
                 transient: false,
                 sound_name: None,
                 suppress_sound: false,
+                file: None,
             },
             Duration::ZERO,
             TEST_WALL_CLOCK,
@@ -5682,6 +5956,7 @@ mod tests {
                     transient: false,
                     sound_name: None,
                     suppress_sound: false,
+                    file: None,
                 },
                 Duration::ZERO,
                 TEST_WALL_CLOCK,
@@ -5725,10 +6000,10 @@ mod tests {
         let ages = card_ages(&runtime.state, wall_clock_seconds());
         let records = card_records(
             &runtime.state,
-            &ages,
-            &[],
-            &[],
-            &[],
+            Measured {
+                ages: &ages,
+                ..Measured::default()
+            },
             &runtime.expanded,
             runtime.center_focus,
         );
@@ -6026,7 +6301,13 @@ mod tests {
         press_key(&mut runtime, KeyAction::Down);
         let ages = toast_ages(&runtime.state, 0);
 
-        let toasts = toast_records(&runtime.state, &ages, &[], &[], &[]);
+        let toasts = toast_records(
+            &runtime.state,
+            Measured {
+                ages: &ages,
+                ..Measured::default()
+            },
+        );
 
         assert!(toasts.iter().all(|record| !record.focused));
     }
@@ -6073,7 +6354,14 @@ mod tests {
         let runtime = runtime_with_notification();
         let ages = toast_ages(&runtime.state, 0);
 
-        let records = toast_records(&runtime.state, &ages, &[], &[u16::MAX], &[]);
+        let records = toast_records(
+            &runtime.state,
+            Measured {
+                ages: &ages,
+                lines: &[u16::MAX],
+                ..Measured::default()
+            },
+        );
 
         assert!(!records.is_empty());
         assert!(records.iter().all(|record| !record.expanded));
@@ -6099,7 +6387,13 @@ mod tests {
         let mut runtime = runtime_with_notification();
         let lifecycle = runtime.state.records()[0].lifecycle;
         let ages = toast_ages(&runtime.state, wall_clock_seconds());
-        let records = toast_records(&runtime.state, &ages, &[], &[], &[]);
+        let records = toast_records(
+            &runtime.state,
+            Measured {
+                ages: &ages,
+                ..Measured::default()
+            },
+        );
         let dismiss = ToastStack::new().cards(&records)[0].dismiss;
         drop(records);
         let surface = runtime.toasts.toasts()[0].surface.surface;
@@ -6136,7 +6430,13 @@ mod tests {
             toast.surface.pacing.mark_render_succeeded();
         }
         let ages = toast_ages(&runtime.state, wall_clock_seconds());
-        let records = toast_records(&runtime.state, &ages, &[], &[], &[]);
+        let records = toast_records(
+            &runtime.state,
+            Measured {
+                ages: &ages,
+                ..Measured::default()
+            },
+        );
         let dismiss = ToastStack::new().cards(&records)[0].dismiss;
         drop(records);
         let surface = runtime.toasts.toasts()[0].surface.surface;
@@ -6178,7 +6478,13 @@ mod tests {
     fn a_toast_press_between_cards_changes_nothing() {
         let mut runtime = runtime_with_notification();
         let ages = toast_ages(&runtime.state, wall_clock_seconds());
-        let records = toast_records(&runtime.state, &ages, &[], &[], &[]);
+        let records = toast_records(
+            &runtime.state,
+            Measured {
+                ages: &ages,
+                ..Measured::default()
+            },
+        );
         let card = ToastStack::new().cards(&records)[0].layout.bounds;
         drop(records);
         let surface = runtime.toasts.toasts()[0].surface.surface;
@@ -6195,13 +6501,19 @@ mod tests {
         let mut runtime = runtime_with_notification();
         let toast_age = toast_ages(&runtime.state, wall_clock_seconds());
         let center_age = card_ages(&runtime.state, wall_clock_seconds());
-        let toast = toast_records(&runtime.state, &toast_age, &[], &[], &[]);
+        let toast = toast_records(
+            &runtime.state,
+            Measured {
+                ages: &toast_age,
+                ..Measured::default()
+            },
+        );
         let center = card_records(
             &runtime.state,
-            &center_age,
-            &[],
-            &[],
-            &[],
+            Measured {
+                ages: &center_age,
+                ..Measured::default()
+            },
             &runtime.expanded,
             runtime.center_focus,
         );
@@ -6242,6 +6554,7 @@ mod tests {
                     transient: false,
                     sound_name: None,
                     suppress_sound: false,
+                    file: None,
                 },
                 Duration::ZERO,
                 TEST_WALL_CLOCK,
@@ -6252,10 +6565,10 @@ mod tests {
         let ages = card_ages(&runtime.state, wall_clock_seconds());
         let records = card_records(
             &runtime.state,
-            &ages,
-            &[],
-            &[],
-            &[],
+            Measured {
+                ages: &ages,
+                ..Measured::default()
+            },
             &runtime.expanded,
             runtime.center_focus,
         );
@@ -6297,10 +6610,10 @@ mod tests {
         let ages = card_ages(&runtime.state, wall_clock_seconds());
         let records = card_records(
             &runtime.state,
-            &ages,
-            &[],
-            &[],
-            &[],
+            Measured {
+                ages: &ages,
+                ..Measured::default()
+            },
             &runtime.expanded,
             runtime.center_focus,
         );
