@@ -50,7 +50,9 @@ pub(super) fn scene(view: LauncherView<'_>, caret_visible: bool) -> OverlayScene
         text.push(OverlayText {
             content: app.name.clone(),
             baseline: (content.label_bounds.x, content.label_baseline_y),
-            style: TextStyle::new(FontStack::UI, theme::APP_CARD_LABEL_SIZE, ink),
+            // The reference's card label defaults to Semibold; Medium reads a weight lighter.
+            style: TextStyle::new(FontStack::UI, theme::APP_CARD_LABEL_SIZE, ink)
+                .with_weight(crate::shared::ui::FontWeight::Semibold),
             constraint: Some(TextConstraint {
                 maximum_width: content.label_bounds.width,
                 maximum_lines: 1,

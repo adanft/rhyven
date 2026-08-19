@@ -32,7 +32,7 @@ impl Colors {
             hover: palette.secondary,
             accent: palette.primary,
             on_accent: palette.on_accent,
-            track_off: palette.surface_raised,
+            track_off: palette.surface_hover,
             text: palette.text,
             icon: palette.info,
         }
@@ -55,7 +55,7 @@ mod tests {
         assert_eq!(colors.hover, palette.secondary);
         assert_eq!(colors.accent, palette.primary);
         assert_eq!(colors.on_accent, palette.on_accent);
-        assert_eq!(colors.track_off, palette.surface_raised);
+        assert_eq!(colors.track_off, palette.surface_hover);
         assert_eq!(colors.text, palette.text);
         assert_eq!(colors.icon, palette.info);
     }

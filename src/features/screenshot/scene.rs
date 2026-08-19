@@ -152,6 +152,10 @@ fn append_row(
     if let Some(constraint) = label.constraint.as_mut() {
         constraint.alignment = TextAlignment::Start;
     }
+    // Row names carry their rows, the weight the reference gives them.
+    label.style = label
+        .style
+        .with_weight(crate::shared::ui::FontWeight::Semibold);
     text.push(label);
 }
 

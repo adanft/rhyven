@@ -106,7 +106,7 @@ impl Colors {
             panel: palette.background,
             panel_border: palette.border,
             row: palette.surface,
-            row_hover: palette.surface_hover,
+            row_hover: palette.secondary,
             text: palette.text,
             text_muted: palette.text_muted,
             // The reference's accent for lit badges, lit subtitles and slider fills is its
