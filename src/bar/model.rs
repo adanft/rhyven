@@ -114,6 +114,12 @@ pub(crate) enum ModuleTint {
     Danger,
     /// Deliberately highlighted, such as unread notifications.
     Accent,
+    /// Actively engaged: a connected radio, a charging battery. The shell's strongest hue,
+    /// because "working for you right now" outranks every other announcement a module makes.
+    Engaged,
+    /// A deliberately gentler stance, such as the power profile that slows the machine on
+    /// purpose — chosen, quiet, and not a warning.
+    Calm,
 }
 
 /// One formatted reading drawn beside a module's glyph, wearing its own tint.
@@ -216,26 +222,32 @@ impl ModuleContent {
 
 /// What the notification indicator is telling the user.
 ///
-/// The states answer questions that would otherwise require opening the center, which is why
-/// there are exactly three and no count: a number invites reading it precisely, and precision
-/// here has no use the center does not serve better.
+/// Keyed on what history *holds*, not on what is unread: the bell's badge answers "is there
+/// anything in the center", which is the question the bell exists for. There is no count — a
+/// number invites reading it precisely, and precision here has no use the center does not
+/// serve better.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) enum IndicatorState {
-    Idle,
-    Unread,
-    DoNotDisturb,
+    /// Nothing held: the bell rests dim, with nothing to announce.
+    Empty,
+    /// History holds notifications: ordinary ink and the badge.
+    Holding,
+    /// Do-not-disturb. Dim — a state the user chose reads as quiet, not as an alarm — and
+    /// still badged when history holds something, because silencing arrivals does not erase
+    /// what already arrived.
+    Silenced { holding: bool },
 }
 
 impl IndicatorState {
-    /// Do-not-disturb wins over unread: a user who silenced notifications needs to see that
-    /// first, and unread history is still one click away.
-    pub(crate) const fn resolve(dnd_enabled: bool, unread: bool) -> Self {
+    /// Do-not-disturb wins visually: a user who silenced notifications needs to see that
+    /// first, and what history holds is still one click away.
+    pub(crate) const fn resolve(dnd_enabled: bool, holding: bool) -> Self {
         if dnd_enabled {
-            Self::DoNotDisturb
-        } else if unread {
-            Self::Unread
+            Self::Silenced { holding }
+        } else if holding {
+            Self::Holding
         } else {
-            Self::Idle
+            Self::Empty
         }
     }
 }
@@ -273,16 +285,19 @@ mod tests {
 
     #[test]
     fn do_not_disturb_outranks_unread() {
-        assert_eq!(IndicatorState::resolve(false, false), IndicatorState::Idle);
-        assert_eq!(IndicatorState::resolve(false, true), IndicatorState::Unread);
+        assert_eq!(IndicatorState::resolve(false, false), IndicatorState::Empty);
+        assert_eq!(
+            IndicatorState::resolve(false, true),
+            IndicatorState::Holding
+        );
         assert_eq!(
             IndicatorState::resolve(true, false),
-            IndicatorState::DoNotDisturb
+            IndicatorState::Silenced { holding: false }
         );
-        // Silenced and unread at once still reports silenced.
+        // Silenced with held history reports both facts: quiet, but not empty.
         assert_eq!(
             IndicatorState::resolve(true, true),
-            IndicatorState::DoNotDisturb
+            IndicatorState::Silenced { holding: true }
         );
     }
 

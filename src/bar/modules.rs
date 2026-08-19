@@ -16,10 +16,12 @@ use crate::platform::network::{Throughput, format_rate};
 use crate::platform::system_services::{BluetoothState, Link, PowerProfile};
 use crate::platform::tray::{ItemStatus, TrayItem};
 
-/// A bell. The notification indicator has kept this glyph since the bar first existed.
-const GLYPH_NOTIFICATIONS: &str = "\u{f0f3}";
+/// A bell.
+const GLYPH_NOTIFICATIONS: &str = "\u{f009a}";
+/// The bell with a line through it: do-not-disturb wears its own mark, not just a tint.
+const GLYPH_NOTIFICATIONS_DND: &str = "\u{f009b}";
 /// A calendar page.
-const GLYPH_DATE: &str = "\u{f073}";
+const GLYPH_DATE: &str = "\u{f0a33}";
 /// A processor die.
 const GLYPH_PROCESSOR: &str = "\u{f04c5}";
 /// A memory module.
@@ -53,9 +55,9 @@ fn load_tint(percentage: u8, warning: u8, danger: u8) -> ModuleTint {
 const GLYPH_VOLUME_LOW: &str = "\u{f026}";
 const GLYPH_VOLUME_MEDIUM: &str = "\u{f027}";
 const GLYPH_VOLUME_HIGH: &str = "\u{f028}";
-const GLYPH_VOLUME_MUTED: &str = "\u{f6a9}";
+const GLYPH_VOLUME_MUTED: &str = "\u{eee8}";
 /// A microphone, and the crossed-out microphone that means silence.
-const GLYPH_MICROPHONE: &str = "\u{f130}";
+const GLYPH_MICROPHONE: &str = "\u{ed03}";
 const GLYPH_MICROPHONE_MUTED: &str = "\u{f131}";
 
 /// Where the speaker glyph gains another wave. Thirds, so each of the three glyphs covers an
@@ -142,10 +144,10 @@ pub(crate) fn network_throughput(throughput: Throughput) -> ModuleContent {
     content
 }
 
-/// A leaf for power-saving, a gauge for balanced, a rocket for performance.
-const GLYPH_POWER_SAVER: &str = "\u{f06c}";
-const GLYPH_BALANCED: &str = "\u{f0e4}";
-const GLYPH_PERFORMANCE: &str = "\u{f135}";
+/// A leaf for power-saving, a scale for balanced, a speedometer for performance.
+const GLYPH_POWER_SAVER: &str = "\u{f1906}";
+const GLYPH_BALANCED: &str = "\u{f0680}";
+const GLYPH_PERFORMANCE: &str = "\u{f1807}";
 
 /// The wireless radio carrying traffic, idle but on, and switched off.
 const GLYPH_WIFI_CONNECTED: &str = "\u{f0928}";
@@ -174,14 +176,14 @@ pub(crate) fn control_center() -> ModuleContent {
 
 /// The power profile the system is running under.
 ///
-/// Only power-saving is tinted, and only as a warning: it is the profile that makes the machine
-/// deliberately slower, which is worth knowing when something feels sluggish. Balanced and
-/// performance are both ordinary states nobody needs alerting to.
+/// Every profile is tinted, the way the reference tints them: this module is a stance the whole
+/// machine has taken, and each stance gets its own hue — performance runs hot, balanced is the
+/// steady accent, and saving is the deliberately gentle one.
 pub(crate) fn power_profile(profile: PowerProfile) -> ModuleContent {
     let (glyph, tint) = match profile {
-        PowerProfile::PowerSaver => (GLYPH_POWER_SAVER, ModuleTint::Warning),
-        PowerProfile::Balanced => (GLYPH_BALANCED, ModuleTint::Normal),
-        PowerProfile::Performance => (GLYPH_PERFORMANCE, ModuleTint::Normal),
+        PowerProfile::PowerSaver => (GLYPH_POWER_SAVER, ModuleTint::Calm),
+        PowerProfile::Balanced => (GLYPH_BALANCED, ModuleTint::Accent),
+        PowerProfile::Performance => (GLYPH_PERFORMANCE, ModuleTint::Danger),
     };
     ModuleContent::glyph(ModuleId::PowerProfile, glyph, tint)
 }
@@ -198,7 +200,7 @@ pub(crate) fn wifi(link: Option<&Link>, wireless_enabled: Option<bool>) -> Optio
             ModuleId::Wifi,
             GLYPH_WIFI_CONNECTED,
             format!("{strength}%"),
-            ModuleTint::Accent,
+            ModuleTint::Engaged,
         ));
     }
     Some(if enabled {
@@ -217,7 +219,9 @@ pub(crate) fn wifi(link: Option<&Link>, wireless_enabled: Option<bool>) -> Optio
 pub(crate) fn bluetooth(state: BluetoothState, connected: u32) -> ModuleContent {
     let (glyph, tint) = match state {
         BluetoothState::Off => (GLYPH_BLUETOOTH_OFF, ModuleTint::Muted),
-        BluetoothState::Powered if connected > 0 => (GLYPH_BLUETOOTH_CONNECTED, ModuleTint::Accent),
+        BluetoothState::Powered if connected > 0 => {
+            (GLYPH_BLUETOOTH_CONNECTED, ModuleTint::Engaged)
+        }
         BluetoothState::Powered => (GLYPH_BLUETOOTH, ModuleTint::Normal),
     };
     ModuleContent::valued(ModuleId::Bluetooth, glyph, connected.to_string(), tint)
@@ -251,18 +255,37 @@ pub(crate) fn tray(handle: usize, item: &TrayItem) -> ModuleContent {
     }
 }
 
-/// A sun, for display brightness.
-const GLYPH_BACKLIGHT: &str = "\u{f185}";
+/// The screen's brightness in nine steps, from nearly dark to full sun.
+const GLYPH_BACKLIGHT_LEVELS: [&str; 9] = [
+    "\u{e3d5}", "\u{e3d3}", "\u{e3d1}", "\u{e3cf}", "\u{e3ce}", "\u{e3cd}", "\u{e3cb}", "\u{e3c8}",
+    "\u{e3e3}",
+];
 
-/// A battery filling up in five steps, from empty to full.
+/// A battery filling up in nine steps, from empty to full.
 ///
-/// Five rather than a continuous bar because a glyph is a glyph: the level is stated exactly by
-/// the percentage beside it, and the icon only has to convey roughly how much is left.
-const GLYPH_BATTERY_LEVELS: [&str; 5] =
-    ["\u{f244}", "\u{f243}", "\u{f242}", "\u{f241}", "\u{f240}"];
+/// The level is stated exactly by the percentage beside it; the icon only has to convey roughly
+/// how much is left, and nine steps is what the icon font ships.
+const GLYPH_BATTERY_LEVELS: [&str; 9] = [
+    "\u{f007a}",
+    "\u{f007b}",
+    "\u{f007c}",
+    "\u{f007d}",
+    "\u{f007e}",
+    "\u{f007f}",
+    "\u{f0080}",
+    "\u{f0081}",
+    "\u{f0082}",
+];
 /// A bolt: charging replaces the level entirely, because what matters while plugged in is that
 /// it is going up.
-const GLYPH_BATTERY_CHARGING: &str = "\u{f0e7}";
+const GLYPH_BATTERY_CHARGING: &str = "\u{f1616}";
+/// The full battery's own mark, distinct from the last step of the ramp.
+const GLYPH_BATTERY_FULL: &str = "\u{f10cc}";
+/// The two marks a draining battery earns on its way down: worth a glance, then urgent.
+const GLYPH_BATTERY_WARNING: &str = "\u{f0083}";
+const GLYPH_BATTERY_CRITICAL: &str = "\u{f10cd}";
+/// A battery with a question mark, for a charge nothing can read.
+const GLYPH_BATTERY_UNKNOWN: &str = "\u{f0091}";
 /// A plug: connected but deliberately held at its current charge, which a charge-limit threshold
 /// does on purpose. Distinct from the bolt, since "rising" and "held" are different answers to
 /// the only question a plugged-in battery raises.
@@ -272,40 +295,41 @@ const GLYPH_BATTERY_HELD: &str = "\u{f1e6}";
 const BATTERY_LOW: u8 = 30;
 const BATTERY_CRITICAL: u8 = 15;
 
-/// Display brightness as a whole percentage.
+/// Which of a nine-step ramp a percentage falls in, 0% landing on the first step.
+fn ramp_glyph(levels: &[&'static str; 9], percentage: u8) -> &'static str {
+    let index = (usize::from(percentage) * levels.len()).div_ceil(100);
+    levels[index.saturating_sub(1).min(levels.len() - 1)]
+}
+
+/// Display brightness as a whole percentage, its glyph following the level.
 pub(crate) fn backlight(brightness: Brightness) -> ModuleContent {
     ModuleContent::valued(
         ModuleId::Backlight,
-        GLYPH_BACKLIGHT,
+        ramp_glyph(&GLYPH_BACKLIGHT_LEVELS, brightness.percentage),
         format!("{}%", brightness.percentage),
         ModuleTint::Normal,
     )
 }
 
-/// Which of the five level glyphs a remaining charge falls in.
-fn battery_glyph(percentage: u8) -> &'static str {
-    // Each glyph covers an equal share of the range, and 0% still lands on the first rather than
-    // underflowing out of the array.
-    let index = (usize::from(percentage) * GLYPH_BATTERY_LEVELS.len()).div_ceil(100);
-    GLYPH_BATTERY_LEVELS[index.saturating_sub(1).min(GLYPH_BATTERY_LEVELS.len() - 1)]
-}
-
 /// Remaining charge, and what the battery is doing about it.
 ///
 /// Charging outranks a low reading. A battery at 5% that is plugged in and rising is not a
-/// problem the user needs to act on, and colouring it red would be crying wolf.
+/// problem the user needs to act on, and colouring it red would be crying wolf. A charge nobody
+/// can read states a bare `%`: printing a number would invent one.
 pub(crate) fn battery(battery: Battery) -> ModuleContent {
+    if battery.state == ChargeState::Unknown {
+        return ModuleContent::valued(
+            ModuleId::Battery,
+            GLYPH_BATTERY_UNKNOWN,
+            "%",
+            ModuleTint::Muted,
+        );
+    }
     let (glyph, tint) = match battery.state {
-        ChargeState::Charging => (GLYPH_BATTERY_CHARGING, ModuleTint::Accent),
-        ChargeState::Full => (
-            GLYPH_BATTERY_LEVELS[GLYPH_BATTERY_LEVELS.len() - 1],
-            ModuleTint::Accent,
-        ),
+        ChargeState::Charging => (GLYPH_BATTERY_CHARGING, ModuleTint::Engaged),
+        ChargeState::Full => (GLYPH_BATTERY_FULL, ModuleTint::Engaged),
         ChargeState::NotCharging => (GLYPH_BATTERY_HELD, ModuleTint::Normal),
-        ChargeState::Discharging | ChargeState::Unknown => (
-            battery_glyph(battery.percentage),
-            discharge_tint(battery.percentage),
-        ),
+        ChargeState::Discharging | ChargeState::Unknown => discharging_presentation(&battery),
     };
     ModuleContent::valued(
         ModuleId::Battery,
@@ -315,14 +339,19 @@ pub(crate) fn battery(battery: Battery) -> ModuleContent {
     )
 }
 
-/// How alarming a remaining charge is while nothing is replenishing it.
-fn discharge_tint(percentage: u8) -> ModuleTint {
-    if percentage <= BATTERY_CRITICAL {
-        ModuleTint::Danger
-    } else if percentage <= BATTERY_LOW {
-        ModuleTint::Warning
+/// What a draining battery wears: its own alarm marks in the low bands, the ramp above them.
+/// Both low bands read as danger — a battery that will strand you soon and one that will strand
+/// you now are the same instruction.
+fn discharging_presentation(battery: &Battery) -> (&'static str, ModuleTint) {
+    if battery.percentage <= BATTERY_CRITICAL {
+        (GLYPH_BATTERY_CRITICAL, ModuleTint::Danger)
+    } else if battery.percentage <= BATTERY_LOW {
+        (GLYPH_BATTERY_WARNING, ModuleTint::Danger)
     } else {
-        ModuleTint::Normal
+        (
+            ramp_glyph(&GLYPH_BATTERY_LEVELS, battery.percentage),
+            ModuleTint::Normal,
+        )
     }
 }
 
@@ -357,17 +386,19 @@ pub(crate) fn date(formatted: &str) -> ModuleContent {
 
 /// The notification indicator.
 ///
-/// Do-not-disturb reads as danger rather than muted: it is a state the user chose and needs to
-/// see, not an absence. Only unread carries the badge — do-not-disturb is already distinct by
-/// color, and idle has nothing to announce.
+/// The badge answers "is there anything in the center" — held history, not unread — and it
+/// stays under do-not-disturb, because silencing arrivals does not erase what already arrived.
+/// Do-not-disturb dims the bell and crosses it out: a state the user chose reads as quiet, not
+/// as an alarm.
 pub(crate) fn notifications(state: IndicatorState) -> ModuleContent {
-    let tint = match state {
-        IndicatorState::Idle => ModuleTint::Muted,
-        IndicatorState::Unread => ModuleTint::Accent,
-        IndicatorState::DoNotDisturb => ModuleTint::Danger,
+    let (glyph, tint, badge) = match state {
+        IndicatorState::Empty => (GLYPH_NOTIFICATIONS, ModuleTint::Muted, false),
+        IndicatorState::Holding => (GLYPH_NOTIFICATIONS, ModuleTint::Normal, true),
+        IndicatorState::Silenced { holding } => {
+            (GLYPH_NOTIFICATIONS_DND, ModuleTint::Muted, holding)
+        }
     };
-    ModuleContent::glyph(ModuleId::Notifications, GLYPH_NOTIFICATIONS, tint)
-        .with_badge(state == IndicatorState::Unread)
+    ModuleContent::glyph(ModuleId::Notifications, glyph, tint).with_badge(badge)
 }
 
 #[cfg(test)]
@@ -376,10 +407,10 @@ mod tests {
 
     #[test]
     fn only_unread_notifications_carry_a_badge() {
-        assert!(!notifications(IndicatorState::Idle).badge);
-        assert!(notifications(IndicatorState::Unread).badge);
+        assert!(!notifications(IndicatorState::Empty).badge);
+        assert!(notifications(IndicatorState::Holding).badge);
         // Do-not-disturb is loud enough by color; a badge on top would say nothing new.
-        assert!(!notifications(IndicatorState::DoNotDisturb).badge);
+        assert!(!notifications(IndicatorState::Silenced { holding: false }).badge);
     }
 
     /// A working endpoint at the given volume.
@@ -438,16 +469,29 @@ mod tests {
     }
 
     #[test]
-    fn the_battery_glyph_fills_across_the_whole_range_without_leaving_the_array() {
+    fn the_ramp_glyph_fills_across_the_whole_range_without_leaving_the_array() {
         // Every percentage must land on a glyph — the ends included, which is where an
         // off-by-one index would either underflow or run past the array.
         for percentage in 0..=100_u8 {
-            assert!(GLYPH_BATTERY_LEVELS.contains(&battery_glyph(percentage)));
+            assert!(GLYPH_BATTERY_LEVELS.contains(&ramp_glyph(&GLYPH_BATTERY_LEVELS, percentage)));
         }
-        assert_eq!(battery_glyph(0), GLYPH_BATTERY_LEVELS[0]);
-        assert_eq!(battery_glyph(100), GLYPH_BATTERY_LEVELS[4]);
-        // The glyph advances as the charge does.
-        assert_ne!(battery_glyph(10), battery_glyph(90));
+        assert_eq!(
+            ramp_glyph(&GLYPH_BATTERY_LEVELS, 0),
+            GLYPH_BATTERY_LEVELS[0]
+        );
+        assert_eq!(
+            ramp_glyph(&GLYPH_BATTERY_LEVELS, 100),
+            GLYPH_BATTERY_LEVELS[GLYPH_BATTERY_LEVELS.len() - 1]
+        );
+        // The glyph advances as the charge does, on both ramps.
+        assert_ne!(
+            ramp_glyph(&GLYPH_BATTERY_LEVELS, 40),
+            ramp_glyph(&GLYPH_BATTERY_LEVELS, 90)
+        );
+        assert_ne!(
+            ramp_glyph(&GLYPH_BACKLIGHT_LEVELS, 10),
+            ramp_glyph(&GLYPH_BACKLIGHT_LEVELS, 90)
+        );
     }
 
     #[test]
@@ -464,7 +508,7 @@ mod tests {
         // Five percent and falling is a problem; five percent and rising is not, and colouring
         // the second red would be crying wolf.
         assert_eq!(battery(dying).tint, ModuleTint::Danger);
-        assert_eq!(battery(recovering).tint, ModuleTint::Accent);
+        assert_eq!(battery(recovering).tint, ModuleTint::Engaged);
         // Charging replaces the level glyph entirely: what matters is that it is going up.
         assert_eq!(battery(recovering).glyph, GLYPH_BATTERY_CHARGING);
     }
@@ -481,10 +525,21 @@ mod tests {
 
         assert_eq!(at(100), ModuleTint::Normal);
         assert_eq!(at(31), ModuleTint::Normal);
-        assert_eq!(at(30), ModuleTint::Warning);
-        assert_eq!(at(16), ModuleTint::Warning);
+        // Both low bands read as danger — soon-stranded and now-stranded are one instruction —
+        // but each band wears its own mark.
+        assert_eq!(at(30), ModuleTint::Danger);
+        assert_eq!(at(16), ModuleTint::Danger);
         assert_eq!(at(15), ModuleTint::Danger);
         assert_eq!(at(0), ModuleTint::Danger);
+        let glyph_at = |percentage| {
+            battery(Battery {
+                percentage,
+                state: ChargeState::Discharging,
+            })
+            .glyph
+        };
+        assert_eq!(glyph_at(30), GLYPH_BATTERY_WARNING);
+        assert_eq!(glyph_at(15), GLYPH_BATTERY_CRITICAL);
     }
 
     #[test]
@@ -513,14 +568,17 @@ mod tests {
     }
 
     #[test]
-    fn an_unknown_state_is_read_as_conservatively_as_a_discharging_one() {
-        // The firmware has not answered yet. Treating that as charging would hide a real fall.
+    fn an_unknown_charge_states_a_bare_percent_sign() {
+        // The firmware has not answered. Printing a number would invent one; the module states
+        // the unit alone, under its own question-mark glyph, quietly.
         let unknown = Battery {
             percentage: 10,
             state: ChargeState::Unknown,
         };
 
-        assert_eq!(battery(unknown).tint, ModuleTint::Danger);
+        assert_eq!(battery(unknown).glyph, GLYPH_BATTERY_UNKNOWN);
+        assert_eq!(battery(unknown).value(), Some("%"));
+        assert_eq!(battery(unknown).tint, ModuleTint::Muted);
     }
 
     fn tray_item(id: &str, title: &str, status: ItemStatus) -> TrayItem {
@@ -589,7 +647,7 @@ mod tests {
         )
         .expect("a carrying radio shows");
         assert_eq!(carrying.value(), Some("76%"));
-        assert_eq!(carrying.tint, ModuleTint::Accent);
+        assert_eq!(carrying.tint, ModuleTint::Engaged);
     }
 
     #[test]
@@ -604,7 +662,7 @@ mod tests {
         assert_eq!(busy.value(), Some("2"));
         assert_eq!(off.tint, ModuleTint::Muted);
         assert_eq!(idle.tint, ModuleTint::Normal);
-        assert_eq!(busy.tint, ModuleTint::Accent);
+        assert_eq!(busy.tint, ModuleTint::Engaged);
         assert_ne!(idle.glyph, busy.glyph);
     }
 
@@ -638,15 +696,21 @@ mod tests {
     }
 
     #[test]
-    fn the_indicator_tints_by_state() {
-        assert_eq!(notifications(IndicatorState::Idle).tint, ModuleTint::Muted);
+    fn the_bell_answers_what_the_center_holds() {
+        // Empty rests dim; holding wears ordinary ink and the badge.
+        assert_eq!(notifications(IndicatorState::Empty).tint, ModuleTint::Muted);
+        assert!(!notifications(IndicatorState::Empty).badge);
         assert_eq!(
-            notifications(IndicatorState::Unread).tint,
-            ModuleTint::Accent
+            notifications(IndicatorState::Holding).tint,
+            ModuleTint::Normal
         );
-        assert_eq!(
-            notifications(IndicatorState::DoNotDisturb).tint,
-            ModuleTint::Danger
-        );
+        assert!(notifications(IndicatorState::Holding).badge);
+        // Silencing dims the bell and swaps its mark, but held history keeps its badge:
+        // silencing arrivals does not erase what already arrived.
+        let silenced_holding = notifications(IndicatorState::Silenced { holding: true });
+        assert_eq!(silenced_holding.tint, ModuleTint::Muted);
+        assert_eq!(silenced_holding.glyph, GLYPH_NOTIFICATIONS_DND);
+        assert!(silenced_holding.badge);
+        assert!(!notifications(IndicatorState::Silenced { holding: false }).badge);
     }
 }

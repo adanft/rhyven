@@ -2614,7 +2614,7 @@ impl NotificationRuntime {
         right.push(bar_modules::microphone(self.audio.source));
         right.push(bar_modules::notifications(IndicatorState::resolve(
             self.state.dnd_enabled(),
-            self.state.history().iter().any(|entry| entry.unread),
+            !self.state.history().is_empty(),
         )));
         right.push(bar_modules::date(self.bars.date()));
         // Stamped as the lists leave, so the render, press, and hover paths all budget the same

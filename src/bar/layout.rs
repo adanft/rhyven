@@ -110,6 +110,10 @@ pub(crate) struct BarColors {
     text_on_focus: Color,
     text_muted: Color,
     module_accent: Color,
+    /// A connected radio, a charging battery: the strongest hue the shell has.
+    module_engaged: Color,
+    /// The deliberately gentle stance — the power profile that slows the machine on purpose.
+    module_calm: Color,
     module_warning: Color,
     module_danger: Color,
     module_badge: Color,
@@ -129,6 +133,8 @@ impl BarColors {
             text_on_focus: palette.on_accent,
             text_muted: palette.text_muted,
             module_accent: palette.info,
+            module_engaged: palette.primary,
+            module_calm: palette.secondary,
             module_warning: palette.warning,
             module_danger: palette.danger,
             module_badge: palette.danger,
@@ -833,6 +839,8 @@ const fn tint_color(tint: ModuleTint, colors: BarColors) -> Color {
         ModuleTint::Warning => colors.module_warning,
         ModuleTint::Danger => colors.module_danger,
         ModuleTint::Accent => colors.module_accent,
+        ModuleTint::Engaged => colors.module_engaged,
+        ModuleTint::Calm => colors.module_calm,
     }
 }
 
@@ -1017,7 +1025,7 @@ mod tests {
     fn modules_claim_their_own_edges_without_overlapping() {
         let layout = BarLayout::new(1920.0);
         let clock = layout.clock();
-        let row = bell(IndicatorState::Idle);
+        let row = bell(IndicatorState::Empty);
         let indicator = nth_module(layout, &row, 0);
         let list = workspaces(1, 0);
         let first = nth_pill(layout, &list, 0);
@@ -1047,7 +1055,7 @@ mod tests {
         let layout = BarLayout::new(1920.0);
         let row = vec![
             crate::bar::modules::date("08-12"),
-            crate::bar::modules::notifications(IndicatorState::Idle),
+            crate::bar::modules::notifications(IndicatorState::Empty),
         ];
 
         let placed = layout.right_row(right(&row));
@@ -1128,7 +1136,7 @@ mod tests {
     fn both_clusters_resolve_a_press_and_never_collide() {
         let layout = BarLayout::new(1920.0);
         let load = vec![crate::bar::modules::processor(12)];
-        let row = bell(IndicatorState::Idle);
+        let row = bell(IndicatorState::Empty);
         let modules = BarModules {
             left: &load,
             right: &row,
@@ -1162,7 +1170,7 @@ mod tests {
             crate::bar::modules::processor(12),
             crate::bar::modules::ram(40),
         ];
-        let row = bell(IndicatorState::Idle);
+        let row = bell(IndicatorState::Empty);
         let modules = BarModules {
             left: &load,
             right: &row,
@@ -1199,7 +1207,7 @@ mod tests {
 
     #[test]
     fn a_module_with_a_reading_is_wider_than_a_glyph_alone() {
-        let bare = crate::bar::modules::notifications(IndicatorState::Idle);
+        let bare = crate::bar::modules::notifications(IndicatorState::Empty);
         let valued = crate::bar::modules::date("08-12");
 
         assert!(module_width(&valued) > module_width(&bare));
@@ -1245,7 +1253,7 @@ mod tests {
     fn a_narrow_bar_drops_modules_leftward_but_never_the_indicator() {
         let row = vec![
             crate::bar::modules::date("08-12"),
-            crate::bar::modules::notifications(IndicatorState::Idle),
+            crate::bar::modules::notifications(IndicatorState::Empty),
         ];
 
         // Wide enough for both.
@@ -1272,7 +1280,7 @@ mod tests {
 
     #[test]
     fn the_clock_stays_put_as_workspaces_come_and_go() {
-        let row = bell(IndicatorState::Idle);
+        let row = bell(IndicatorState::Empty);
         let layout = BarLayout::new(1920.0);
         let mut labels = Vec::new();
 
@@ -1312,7 +1320,7 @@ mod tests {
 
     #[test]
     fn a_narrow_bar_drops_pills_rather_than_drawing_under_the_clock() {
-        let row = bell(IndicatorState::Idle);
+        let row = bell(IndicatorState::Empty);
         let wide = BarLayout::new(1920.0);
         let narrow = BarLayout::new(200.0);
         let many = workspaces(20, 0);
@@ -1394,7 +1402,7 @@ mod tests {
 
     #[test]
     fn exactly_one_pill_is_focused_and_it_reads_differently() {
-        let row = bell(IndicatorState::Idle);
+        let row = bell(IndicatorState::Empty);
         let layout = BarLayout::new(1920.0);
         let list = workspaces(3, 1);
         let mut labels = Vec::new();
@@ -1433,7 +1441,7 @@ mod tests {
 
     #[test]
     fn a_workspace_shows_its_numeric_id_even_when_renamed() {
-        let row = bell(IndicatorState::Idle);
+        let row = bell(IndicatorState::Empty);
         let layout = BarLayout::new(1920.0);
         let mut list = workspaces(1, 0);
         list[0].name = "web".into();
@@ -1456,7 +1464,7 @@ mod tests {
 
     #[test]
     fn active_is_its_own_hue_and_empty_dims_occupieds() {
-        let row = bell(IndicatorState::Idle);
+        let row = bell(IndicatorState::Empty);
         let layout = BarLayout::new(1920.0);
         let list = vec![
             Workspace {
@@ -1512,7 +1520,7 @@ mod tests {
 
     #[test]
     fn an_urgent_pill_reads_in_the_danger_color_and_stays_legible() {
-        let row = bell(IndicatorState::Idle);
+        let row = bell(IndicatorState::Empty);
         let layout = BarLayout::new(1920.0);
         let mut list = workspaces(1, 0);
         list[0].focused = false;
@@ -1537,7 +1545,7 @@ mod tests {
 
     #[test]
     fn focus_still_outranks_urgency_in_the_rendered_fill() {
-        let row = bell(IndicatorState::Idle);
+        let row = bell(IndicatorState::Empty);
         let layout = BarLayout::new(1920.0);
         // Defense-in-depth: `Bars::mark_urgent` refuses this combination, but the renderer
         // should still resolve it sanely if it ever occurred.
@@ -1580,10 +1588,13 @@ mod tests {
             scene.text[scene.text.len() - 1].style.color
         };
 
-        assert_ne!(colour(IndicatorState::Idle), colour(IndicatorState::Unread));
         assert_ne!(
-            colour(IndicatorState::Unread),
-            colour(IndicatorState::DoNotDisturb)
+            colour(IndicatorState::Empty),
+            colour(IndicatorState::Holding)
+        );
+        assert_ne!(
+            colour(IndicatorState::Holding),
+            colour(IndicatorState::Silenced { holding: false })
         );
     }
 
@@ -1608,16 +1619,16 @@ mod tests {
                 .len()
         };
 
-        let idle = shape_count(IndicatorState::Idle);
-        let unread = shape_count(IndicatorState::Unread);
-        let silenced = shape_count(IndicatorState::DoNotDisturb);
+        let idle = shape_count(IndicatorState::Empty);
+        let unread = shape_count(IndicatorState::Holding);
+        let silenced = shape_count(IndicatorState::Silenced { holding: false });
 
         // Idle and do-not-disturb draw the same two shapes (background, indicator); unread draws
         // one more — the badge.
         assert_eq!(idle, silenced);
         assert_eq!(unread, idle + 1);
 
-        let unread_row = bell(IndicatorState::Unread);
+        let unread_row = bell(IndicatorState::Holding);
         let mut labels = Vec::new();
         let scene = layout.scene(
             BarContent {
@@ -1648,7 +1659,7 @@ mod tests {
     fn each_control_resolves_its_own_intent_and_bare_bar_is_inert() {
         let layout = BarLayout::new(1920.0);
         let list = workspaces(3, 0);
-        let row = bell(IndicatorState::Idle);
+        let row = bell(IndicatorState::Empty);
         let indicator = nth_module(layout, &row, 0);
         let second = nth_pill(layout, &list, 1);
 
@@ -1674,7 +1685,7 @@ mod tests {
         let layout = BarLayout::new(1920.0);
         let row = vec![
             crate::bar::modules::date("08-12"),
-            crate::bar::modules::notifications(IndicatorState::Idle),
+            crate::bar::modules::notifications(IndicatorState::Empty),
         ];
         let date = nth_module(layout, &row, 0);
 
@@ -1690,7 +1701,7 @@ mod tests {
     fn hover_mirrors_hit_for_every_control() {
         let layout = BarLayout::new(1920.0);
         let list = workspaces(3, 0);
-        let row = bell(IndicatorState::Idle);
+        let row = bell(IndicatorState::Empty);
         let indicator = nth_module(layout, &row, 0);
         let second = nth_pill(layout, &list, 1);
 
@@ -1707,7 +1718,7 @@ mod tests {
 
     #[test]
     fn hovering_any_pill_or_the_indicator_tints_it_the_active_pill_included() {
-        let row = bell(IndicatorState::Idle);
+        let row = bell(IndicatorState::Empty);
         let layout = BarLayout::new(1920.0);
         let list = workspaces(3, 1);
 
@@ -1793,7 +1804,7 @@ mod tests {
 
     #[test]
     fn hover_still_wins_over_an_urgent_pill() {
-        let row = bell(IndicatorState::Idle);
+        let row = bell(IndicatorState::Empty);
         let layout = BarLayout::new(1920.0);
         let mut list = workspaces(2, 0);
         list[1].focused = false;
@@ -1817,7 +1828,7 @@ mod tests {
 
     #[test]
     fn the_pill_after_the_active_one_starts_past_its_wider_width() {
-        let row = bell(IndicatorState::Idle);
+        let row = bell(IndicatorState::Empty);
         let layout = BarLayout::new(1920.0);
         // The focused workspace sits first, so its neighbour's position depends on the wider
         // width rather than a fixed grid slot.
@@ -1858,7 +1869,7 @@ mod tests {
 
     #[test]
     fn the_scene_follows_the_scale_factor() {
-        let row = bell(IndicatorState::Idle);
+        let row = bell(IndicatorState::Empty);
         let layout = BarLayout::new(1920.0);
         let list = workspaces(2, 0);
 
