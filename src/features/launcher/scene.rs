@@ -50,9 +50,9 @@ pub(super) fn scene(view: LauncherView<'_>, caret_visible: bool) -> OverlayScene
         text.push(OverlayText {
             content: app.name.clone(),
             baseline: (content.label_bounds.x, content.label_baseline_y),
-            // The reference's card label defaults to Semibold; Medium reads a weight lighter.
+            // The reference's card label uses Medium rather than the heavier Semibold.
             style: TextStyle::new(FontStack::UI, theme::APP_CARD_LABEL_SIZE, ink)
-                .with_weight(crate::shared::ui::FontWeight::Semibold),
+                .with_weight(crate::shared::ui::FontWeight::Medium),
             constraint: Some(TextConstraint {
                 maximum_width: content.label_bounds.width,
                 maximum_lines: 1,
@@ -246,8 +246,26 @@ fn editor_line_rect(
 mod tests {
     use super::*;
     use crate::features::launcher::feature::LauncherFeature;
+    use crate::platform::apps::AppEntry;
     use crate::runtime::overlay::{OverlayFeature, TextLineMetricsFeedback};
-    use crate::shared::ui::{CursorStop, TextCursorMap};
+    use crate::shared::ui::{CursorStop, FontWeight, TextCursorMap};
+    use std::path::PathBuf;
+
+    fn app() -> AppEntry {
+        AppEntry {
+            comment: String::new(),
+            id: "org.example.Terminal.desktop".into(),
+            name: "Terminal".into(),
+            generic_name: String::new(),
+            exec: Some(vec!["terminal".into()]),
+            terminal: false,
+            dbus_activatable: false,
+            icon: None,
+            working_dir: None,
+            desktop_path: PathBuf::from("terminal.desktop"),
+            keywords: String::new(),
+        }
+    }
 
     fn supply_search_line_metrics(feature: &mut LauncherFeature) {
         feature.text_line_metrics_feedback(TextLineMetricsFeedback {
@@ -280,6 +298,25 @@ mod tests {
         assert_eq!(empty.baseline.0, grid.bounds.x);
         assert!(empty.baseline.1 > grid.bounds.y + grid.bounds.height * 0.4);
         assert!(empty.baseline.1 < grid.bounds.y + grid.bounds.height * 0.6);
+    }
+
+    #[test]
+    fn app_card_labels_use_the_reference_medium_weight() {
+        let mut feature = LauncherFeature::new(vec![app()]);
+        feature.handle(super::super::feature::LauncherInput::Resized {
+            width: 1280,
+            height: 720,
+        });
+        supply_search_line_metrics(&mut feature);
+
+        let composed = scene(feature.view(), false);
+        let label = composed
+            .text
+            .iter()
+            .find(|text| text.content == "Terminal")
+            .expect("the visible app has a card label");
+
+        assert_eq!(label.style.weight, FontWeight::Medium);
     }
 
     #[test]
