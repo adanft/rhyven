@@ -366,10 +366,11 @@ impl WallpaperFeature {
         if let Some(selection) = self.query.selection()
             && let Some(intervals) = cursor_map.and_then(|map| map.selection_intervals(selection))
         {
-            scene
-                .underlays
-                .extend(intervals.into_iter().filter_map(|interval| {
-                    (interval.end > interval.start).then(|| {
+            scene.underlays.extend(
+                intervals
+                    .iter()
+                    .filter(|interval| interval.end > interval.start)
+                    .map(|interval| {
                         editor_line_rect(
                             viewport,
                             viewport.clip_bounds.x - scroll + interval.start,
@@ -377,8 +378,8 @@ impl WallpaperFeature {
                             2.0,
                             colors.accent,
                         )
-                    })
-                }));
+                    }),
+            );
         }
 
         if caret_visible {

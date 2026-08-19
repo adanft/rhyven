@@ -474,10 +474,11 @@ fn append_search_field(scene: &mut OverlayScene, layout: Layout, view: &View<'_>
     if let Some(selection) = view.query.selection()
         && let Some(intervals) = cursor_map.and_then(|map| map.selection_intervals(selection))
     {
-        scene
-            .underlays
-            .extend(intervals.into_iter().filter_map(|interval| {
-                (interval.end > interval.start).then(|| {
+        scene.underlays.extend(
+            intervals
+                .iter()
+                .filter(|interval| interval.end > interval.start)
+                .map(|interval| {
                     editor_line_rect(
                         viewport,
                         viewport.clip_bounds.x - scroll + interval.start,
@@ -485,8 +486,8 @@ fn append_search_field(scene: &mut OverlayScene, layout: Layout, view: &View<'_>
                         2.0,
                         palette.primary,
                     )
-                })
-            }));
+                }),
+        );
     }
 
     if view.caret_visible {
