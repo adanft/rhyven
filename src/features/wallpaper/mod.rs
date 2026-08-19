@@ -457,16 +457,16 @@ impl WallpaperFeature {
     }
 
     /// Scrolls the grid to a given row, clamped to what there is to show.
+    ///
+    /// The selection stays where it was, even off screen: scrolling is looking, not choosing,
+    /// and a wheel nudge that silently re-aimed Enter would apply a wallpaper nobody picked.
+    /// The theme chooser already behaves this way; now the two agree.
     fn set_scroll(&mut self, scroll: usize) -> OverlayEffect {
         let scroll = clamp_scroll(scroll, self.entries().len());
         if self.scroll == scroll {
             return OverlayEffect::None;
         }
         self.scroll = scroll;
-        let first = scroll.saturating_mul(COLUMNS);
-        if first < self.entries().len() {
-            self.selected = first;
-        }
         self.request_visible_thumbnails();
         OverlayEffect::Redraw
     }
