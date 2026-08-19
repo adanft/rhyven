@@ -1,9 +1,9 @@
 //! The control centre as an overlay feature: reads on open, writes on press.
 
 use super::model::{
-    AudioInputs, BluetoothInputs, Control, ControlId, ControlIntent, Section, adapter_control,
-    bluetooth_adapter_control, controls, enterprise_control, ethernet_control, pairing_control,
-    secret_control, sectioned, wired_profiles_control,
+    AudioInputs, BluetoothInputs, Control, ControlId, ControlIntent, ControlKind, Section,
+    adapter_control, bluetooth_adapter_control, controls, enterprise_control, ethernet_control,
+    pairing_control, secret_control, sectioned, wired_profiles_control,
 };
 use super::scene::{self, ControlTarget, Layout};
 use crate::bluetooth::pairing::{
@@ -48,6 +48,42 @@ const UPTIME_POLL: Duration = Duration::from_secs(60);
 /// would return the same list it already had, and then the next read would be a full interval
 /// away — a scan whose results show up later than if none had been asked for.
 const SCAN_SETTLE: Duration = Duration::from_millis(1_500);
+/// The longest a slider goes without sending the value it is showing.
+///
+/// A drag produces a pointer event per frame. Each one used to spawn a process or write a file
+/// and then re-read the whole machine — every audio endpoint, every network property, the
+/// Bluetooth listing — which made moving a volume slider by far the most expensive thing this
+/// panel does. Seventy-five milliseconds is under what anyone feels as lag on a slider and an
+/// order of magnitude fewer writes.
+const SLIDER_WRITE: Duration = Duration::from_millis(75);
+/// How long after the last write the reading is checked against what was asked for.
+///
+/// A write is a request, not a result: a daemon can clamp it, a device can refuse it, and a
+/// backlight can have no permission to be written at all. This is how long the machine is given
+/// to answer before the panel shows what it actually did.
+const SLIDER_SETTLE: Duration = Duration::from_millis(250);
+
+/// A slider value the user is holding that the machine has not confirmed yet.
+///
+/// The panel draws this rather than the last reading: a slider that snapped back between the
+/// pointer moving and the write landing is one that stutters under the hand holding it, and the
+/// three-second poll would otherwise overwrite a drag in progress with a value from before it
+/// started.
+#[derive(Debug, Clone, Copy)]
+struct SliderDraft {
+    /// Which control it belongs to, by identity rather than by row: rows are rebuilt constantly,
+    /// and an index would address a different control the moment one appeared above it.
+    id: ControlId,
+    /// What the panel is showing under the hand.
+    percent: u8,
+    /// The last value actually sent, so a release with nothing new does not send it twice.
+    sent: Option<u8>,
+    /// When the next write may go out.
+    next_write: Instant,
+    /// When the reading is checked against what was asked for. Set only once the hand lets go:
+    /// checking mid-drag would compare against a value the user has already moved past.
+    settles_at: Option<Instant>,
+}
 
 /// What a field looks like on screen: its own text or its marks, with the caret in it.
 ///
@@ -155,6 +191,8 @@ pub(crate) struct ControlCenterFeature {
     hovered: Option<ControlTarget>,
     /// True while a press is held on a slider, so dragging across the track keeps setting it.
     dragging: Option<usize>,
+    /// The slider value being held, if one is. At most one: a pointer can only drag one track.
+    draft: Option<SliderDraft>,
     /// The pairing agent this shell exports, absent when there is no bus to export it on.
     ///
     /// Registered when the panel opens and unregistered when it closes, which is exactly as long
@@ -251,6 +289,7 @@ impl Default for ControlCenterFeature {
             rows: Vec::new(),
             hovered: None,
             dragging: None,
+            draft: None,
             theme: preferences::current_theme(),
             width: 0,
             height: 0,
@@ -323,7 +362,10 @@ impl ControlCenterFeature {
     /// Re-reads whatever has fallen due, and redraws only if the panel changed.
     fn reconcile(&mut self) -> OverlayEffect {
         let now = Instant::now();
-        let mut due = false;
+        // The slider's own deadlines first: what the user is holding is more urgent than
+        // anything on a three-second clock, and settling one changes what the rows say.
+        let mut due = self.flush_draft(now);
+        due |= self.settle_draft(now);
         if now >= self.next_network {
             self.next_network = now + NETWORK_POLL;
             if let Some(bus) = self.bus.as_ref() {
@@ -373,6 +415,144 @@ impl ControlCenterFeature {
         self.redraw_if(changed)
     }
 
+    /// Moves one slider, drawing the new value at once and sending it at most so often.
+    ///
+    /// The draft is what makes the two independent. What the user is holding shows immediately,
+    /// because that is the whole point of dragging something; what the machine is told catches
+    /// up on its own rhythm.
+    fn slide_to(&mut self, index: usize, percent: u8) -> OverlayEffect {
+        let Some(id) = self.rows.get(index).map(|row| row.id) else {
+            return OverlayEffect::None;
+        };
+        if self.rows[index].slide_intent(percent).is_none() {
+            return OverlayEffect::None;
+        }
+        let now = Instant::now();
+        let draft = self.draft.take().filter(|draft| draft.id == id);
+        self.draft = Some(SliderDraft {
+            id,
+            percent,
+            // A slider the user picked up again is not settling any more, and what was already
+            // sent still counts: moving back onto a value that has already gone out must not
+            // send it a second time.
+            settles_at: None,
+            sent: draft.and_then(|draft| draft.sent),
+            next_write: draft.map_or(now, |draft| draft.next_write),
+        });
+        self.flush_draft(now);
+        let changed = self.rebuilt_changed();
+        self.redraw_if(changed)
+    }
+
+    /// Sends what the draft is showing, if it is due and is not what already went out.
+    ///
+    /// Reports whether anything was written, so a caller can tell a slider that moved from one
+    /// that only looks like it did.
+    fn flush_draft(&mut self, now: Instant) -> bool {
+        let Some(draft) = self.draft else {
+            return false;
+        };
+        if now < draft.next_write || draft.sent == Some(draft.percent) {
+            return false;
+        }
+        let Some(index) = self.rows.iter().position(|row| row.id == draft.id) else {
+            return false;
+        };
+        let Some(intent) = self.rows[index].slide_intent(draft.percent) else {
+            return false;
+        };
+        self.write_slider(intent);
+        if let Some(held) = self.draft.as_mut() {
+            held.sent = Some(draft.percent);
+            held.next_write = now + SLIDER_WRITE;
+        }
+        true
+    }
+
+    /// Sends one slider's value and nothing else.
+    ///
+    /// Split from [`Self::perform`] because that ends in a full re-read: every audio endpoint,
+    /// every network property, the Bluetooth listing. Doing that between one pointer event and
+    /// the next is what made a drag the most expensive gesture in this panel.
+    fn write_slider(&mut self, intent: ControlIntent) {
+        match intent {
+            ControlIntent::SetVolume { direction, percent } => {
+                audio::set_volume(self.audio.sink, direction, percent);
+            }
+            ControlIntent::SetStreamVolume { id, percent } => {
+                audio::set_stream_volume(id, percent);
+            }
+            ControlIntent::SetBrightness { percent } => {
+                // Floored the same way the wheel is: a screen taken to zero is one the user
+                // cannot find their way back from, because the slider goes with it.
+                backlight::set(percent.max(1));
+            }
+            _ => {}
+        }
+    }
+
+    /// Lets go of a slider: the final value goes out now, whatever the throttle said.
+    ///
+    /// The last thing the user did is the one value that must not be dropped. Everything before
+    /// it was a position on the way there.
+    fn release_draft(&mut self) {
+        let now = Instant::now();
+        // The throttle exists to thin out the positions on the way to a value. It does not apply
+        // to the value itself, so the deadline is brought forward rather than waited on.
+        if let Some(draft) = self.draft.as_mut() {
+            draft.next_write = now;
+        }
+        self.flush_draft(now);
+        if let Some(draft) = self.draft.as_mut() {
+            draft.settles_at = Some(now + SLIDER_SETTLE);
+        }
+    }
+
+    /// Drops a draft without sending it.
+    ///
+    /// What the panel goes back to showing is the last value that actually went out, which is
+    /// what the machine is doing — not the position the pointer happened to be at when it left.
+    fn cancel_draft(&mut self) {
+        self.draft = None;
+    }
+
+    /// Reads back what the machine actually did with what it was told, once the hand has let go.
+    ///
+    /// A write is a request. A daemon can clamp it, a device can refuse it, and a backlight can
+    /// have no permission to be written at all — so the draft ends here, at whatever the reading
+    /// says, rather than leaving the panel showing a value nothing agreed to.
+    fn settle_draft(&mut self, now: Instant) -> bool {
+        let Some(draft) = self
+            .draft
+            .filter(|draft| draft.settles_at.is_some_and(|at| now >= at))
+        else {
+            return false;
+        };
+        self.draft = None;
+        self.audio = audio::query();
+        self.streams = audio::streams();
+        self.brightness = backlight::read();
+        let actual = self
+            .rows_for_state()
+            .into_iter()
+            .find(|row| row.id == draft.id)
+            .and_then(|row| match row.kind {
+                ControlKind::Slider { value, .. } => Some(value),
+                _ => None,
+            });
+        if let Some(actual) = actual.filter(|actual| *actual != draft.percent) {
+            crate::platform::log::line(
+                crate::platform::log::Level::State,
+                "controlcenter.slider",
+                &format!(
+                    "asked for {}% and the machine reports {actual}%",
+                    draft.percent
+                ),
+            );
+        }
+        true
+    }
+
     /// Asks the adapter to look again, and brings the read-back forward to meet the answer.
     ///
     /// Nothing waits for the scan. Its results arrive as access points appearing, which the
@@ -389,9 +569,19 @@ impl ControlCenterFeature {
 
     /// How long this cycle may wait before something the panel polls falls due.
     fn until_due(&self, now: Instant) -> Duration {
-        self.next_network
-            .min(self.next_uptime)
-            .saturating_duration_since(now)
+        let mut due = self.next_network.min(self.next_uptime);
+        // A held slider has deadlines of its own: the write it owes and, once released, the
+        // reading it has to check itself against. A cycle that slept past either would leave a
+        // value the user chose unsent.
+        if let Some(draft) = self.draft {
+            if draft.sent != Some(draft.percent) {
+                due = due.min(draft.next_write);
+            }
+            if let Some(settles_at) = draft.settles_at {
+                due = due.min(settles_at);
+            }
+        }
+        due.saturating_duration_since(now)
     }
 
     fn rows_for_state(&self) -> Vec<Control> {
@@ -441,6 +631,15 @@ impl ControlCenterFeature {
                 .count();
             rows.push(bluetooth_adapter_control(adapter, connected));
         }
+        // A value the user is holding outranks the last reading. This is also what keeps the
+        // three-second poll from overwriting a drag in progress with a level from before it
+        // started — a stale answer cannot reach the screen because it is not what is drawn.
+        if let Some(draft) = self.draft
+            && let Some(row) = rows.iter_mut().find(|row| row.id == draft.id)
+            && let ControlKind::Slider { value, .. } = &mut row.kind
+        {
+            *value = draft.percent;
+        }
         rows
     }
 
@@ -469,8 +668,14 @@ impl ControlCenterFeature {
 
     fn perform(&mut self, intent: ControlIntent) -> OverlayEffect {
         match intent {
-            ControlIntent::SetVolume { direction, percent } => {
-                audio::set_volume(self.audio.sink, direction, percent);
+            // The three slider intents write and stop there. Their read-back is the draft's own,
+            // which happens once the hand lets go rather than between pointer events.
+            intent @ (ControlIntent::SetVolume { .. }
+            | ControlIntent::SetStreamVolume { .. }
+            | ControlIntent::SetBrightness { .. }) => {
+                self.write_slider(intent);
+                let changed = self.rebuilt_changed();
+                return self.redraw_if(changed);
             }
             ControlIntent::ToggleMute { direction } => {
                 audio::toggle_mute(direction);
@@ -521,9 +726,6 @@ impl ControlCenterFeature {
                 }
                 wifi::join(&ssid, None);
             }
-            ControlIntent::SetStreamVolume { id, percent } => {
-                audio::set_stream_volume(id, percent);
-            }
             ControlIntent::ToggleStreamMute { id } => {
                 audio::toggle_stream_mute(id);
             }
@@ -539,11 +741,6 @@ impl ControlCenterFeature {
             ControlIntent::AnswerPairing { accept } => return self.answer_pairing(accept),
             ControlIntent::AnswerSecret { accept } => return self.answer_secret(accept),
             ControlIntent::AnswerEnterprise { accept } => return self.answer_enterprise(accept),
-            ControlIntent::SetBrightness { percent } => {
-                // Floored the same way the wheel is: a screen taken to zero is one the user
-                // cannot find their way back from, because the slider goes with it.
-                backlight::set(percent.max(1));
-            }
             ControlIntent::SetBluetoothScanning(scanning) => {
                 let Some(bus) = self.bus.as_ref() else {
                     return OverlayEffect::None;
@@ -572,10 +769,7 @@ impl ControlCenterFeature {
             Some(ControlTarget::Track(index)) => {
                 self.dragging = Some(index);
                 let percent = layout.percent_at(&self.rows, index, x);
-                match self.rows[index].slide_intent(percent) {
-                    Some(intent) => self.perform(intent),
-                    None => OverlayEffect::None,
-                }
+                self.slide_to(index, percent)
             }
             Some(ControlTarget::Remove { row, option }) => {
                 match self.rows[row].remove_intent(option) {
@@ -1058,9 +1252,7 @@ impl OverlayFeature for ControlCenterFeature {
                 // rather than like a series of separate clicks.
                 if let Some(index) = self.dragging {
                     let percent = self.layout().percent_at(&self.rows, index, x as f32);
-                    if let Some(intent) = self.rows[index].slide_intent(percent) {
-                        return self.perform(intent);
-                    }
+                    return self.slide_to(index, percent);
                 }
                 let hovered = self.layout().target_at(x as f32, y as f32, &self.rows);
                 if std::mem::replace(&mut self.hovered, hovered) == hovered {
@@ -1069,7 +1261,9 @@ impl OverlayFeature for ControlCenterFeature {
                 OverlayEffect::Redraw
             }
             SessionInputEvent::PointerReleased { .. } => {
-                self.dragging = None;
+                if self.dragging.take().is_some() {
+                    self.release_draft();
+                }
                 OverlayEffect::None
             }
             SessionInputEvent::PointerScrolled { rows } if rows != 0 => {
@@ -1084,8 +1278,15 @@ impl OverlayFeature for ControlCenterFeature {
                 OverlayEffect::Redraw
             }
             SessionInputEvent::PointerLeft => {
-                self.dragging = None;
-                if self.hovered.take().is_none() {
+                // The pointer leaving mid-drag is not a choice, so nothing new is sent. What the
+                // panel goes back to showing is the last value that actually went out, which is
+                // what the machine is doing.
+                let dragged = self.dragging.take().is_some();
+                if dragged {
+                    self.cancel_draft();
+                }
+                let changed = dragged && self.rebuilt_changed();
+                if self.hovered.take().is_none() && !changed {
                     return OverlayEffect::None;
                 }
                 OverlayEffect::Redraw
@@ -1135,6 +1336,7 @@ mod tests {
         let mut feature = ControlCenterFeature {
             scroll: 0,
             uptime: None,
+            draft: None,
             // No subscription and no deadline that will ever come due: a unit test must not
             // spawn a PulseAudio client, and nothing here is measuring real time.
             audio_events: None,
@@ -1233,6 +1435,119 @@ mod tests {
 
         assert_eq!(feature.press(0.0, 0.0), OverlayEffect::None);
         assert!(feature.dragging.is_none());
+    }
+
+    /// Which row the fixture's own volume slider is, since the panel builds its rows from what
+    /// the machine has rather than from a fixed list.
+    fn slider_row(feature: &ControlCenterFeature) -> usize {
+        feature
+            .rows
+            .iter()
+            .position(|row| row.id == ControlId::OutputVolume)
+            .expect("the fixture has an output volume slider")
+    }
+
+    fn drafted(feature: &ControlCenterFeature) -> Option<u8> {
+        feature.draft.map(|draft| draft.percent)
+    }
+
+    #[test]
+    fn a_hundred_movements_do_not_become_a_hundred_writes() {
+        let mut feature = fixture();
+        let row = slider_row(&feature);
+
+        // Every position shows at once — that is what dragging something means — but the machine
+        // is told at most once per interval. Without this, each of these was a process spawned
+        // and a full re-read of every audio endpoint and network property behind it.
+        for percent in 1..=100_u8 {
+            feature.slide_to(row, percent);
+        }
+
+        assert_eq!(drafted(&feature), Some(100));
+        assert_eq!(feature.draft.and_then(|draft| draft.sent), Some(1));
+        // And what the panel draws is the value under the hand, not the one that went out.
+        assert!(matches!(
+            feature.rows[row].kind,
+            ControlKind::Slider { value: 100, .. }
+        ));
+    }
+
+    #[test]
+    fn letting_go_always_sends_the_value_it_was_let_go_at() {
+        let mut feature = fixture();
+        let row = slider_row(&feature);
+        feature.dragging = Some(row);
+        feature.slide_to(row, 10);
+        feature.slide_to(row, 90);
+        // Throttled: 90 has not gone out.
+        assert_eq!(feature.draft.and_then(|draft| draft.sent), Some(10));
+
+        feature.handle_input(SessionInputEvent::PointerReleased {
+            serial: 0,
+            time_millis: 0,
+            x: 0,
+            y: 0,
+        });
+
+        // The last thing the user did is the one value that must not be dropped; everything
+        // before it was a position on the way there.
+        assert_eq!(feature.draft.and_then(|draft| draft.sent), Some(90));
+        assert!(feature.draft.and_then(|draft| draft.settles_at).is_some());
+        assert!(feature.dragging.is_none());
+    }
+
+    #[test]
+    fn a_pointer_that_leaves_mid_drag_goes_back_to_what_actually_went_out() {
+        let mut feature = fixture();
+        let row = slider_row(&feature);
+        feature.dragging = Some(row);
+        feature.slide_to(row, 10);
+        feature.slide_to(row, 90);
+
+        feature.handle_input(SessionInputEvent::PointerLeft);
+
+        // The pointer leaving is not a choice, so 90 is never sent and never shown. What the
+        // panel goes back to is what the machine is actually doing.
+        assert!(feature.draft.is_none());
+        assert!(feature.dragging.is_none());
+        assert!(!matches!(
+            feature.rows[row].kind,
+            ControlKind::Slider { value: 90, .. }
+        ));
+    }
+
+    #[test]
+    fn a_reading_from_before_the_drag_cannot_overwrite_what_is_being_held() {
+        let mut feature = fixture();
+        let row = slider_row(&feature);
+        feature.slide_to(row, 90);
+        // What the three-second poll would have found: the level from before the drag started.
+        feature.next_uptime = Instant::now();
+
+        feature.reconcile();
+
+        assert_eq!(drafted(&feature), Some(90));
+        assert!(matches!(
+            feature.rows[slider_row(&feature)].kind,
+            ControlKind::Slider { value: 90, .. }
+        ));
+    }
+
+    #[test]
+    fn a_held_slider_is_a_deadline_the_cycle_cannot_sleep_past() {
+        let mut feature = fixture();
+        let row = slider_row(&feature);
+        feature.slide_to(row, 10);
+        // Throttled and unsent, so the cycle owes it a wake-up.
+        feature.slide_to(row, 90);
+        assert_ne!(feature.draft.and_then(|draft| draft.sent), Some(90));
+
+        let due = feature.until_due(Instant::now());
+
+        assert!(due <= SLIDER_WRITE);
+        // Nothing held means nothing owed, and the panel goes back to its own slow clock.
+        feature.cancel_draft();
+        assert!(feature.until_due(Instant::now()) > SLIDER_WRITE);
     }
 
     #[test]
