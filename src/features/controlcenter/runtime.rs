@@ -22,6 +22,7 @@ use crate::runtime::overlay::{
     OverlayFeature, OverlayScene, OverlaySession, PointerCursor, SessionInputEvent,
 };
 use crate::shared::ui::Rect;
+use crate::shared::ui::motion;
 use crate::shared::ui::{EditAction, TextInput};
 use crate::theme::Theme;
 use std::time::{Duration, Instant};
@@ -180,6 +181,10 @@ pub(crate) struct ControlCenterFeature {
     /// panel somebody is typing into would poll far more often than one nobody is touching.
     next_network: Instant,
     next_uptime: Instant,
+    /// This panel's own clock, started when it opened. What a scan indicator's phase is measured
+    /// against: whether an adapter is scanning is a fact about the machine, and how far round the
+    /// dot has got is a fact about this frame.
+    opened: Instant,
     rows: Vec<Control>,
     hovered: Option<ControlTarget>,
     /// True while a press is held on a slider, so dragging across the track keeps setting it.
@@ -252,6 +257,7 @@ impl Default for ControlCenterFeature {
             // whose only effect is a second of latency on the first real one.
             next_network: Instant::now() + NETWORK_POLL,
             next_uptime: Instant::now() + UPTIME_POLL,
+            opened: Instant::now(),
             bus,
             context,
             plan: None,
@@ -539,6 +545,13 @@ impl ControlCenterFeature {
         if wifi::request_scan(bus) {
             self.next_network = Instant::now() + SCAN_SETTLE;
         }
+    }
+
+    /// Whether an adapter is looking for something right now.
+    fn scanning(&self) -> bool {
+        self.bluetooth_adapter
+            .as_ref()
+            .is_some_and(|adapter| adapter.discovering)
     }
 
     /// How long this cycle may wait before something the panel polls falls due.
@@ -1032,7 +1045,13 @@ impl OverlayFeature for ControlCenterFeature {
         });
         // Whichever comes first: the bus has its own deadlines, and so does this panel. Taking
         // the later of the two would let one of them run late for the length of the other.
-        let due = self.until_due(Instant::now());
+        let mut due = self.until_due(Instant::now());
+        // A scan indicator has to keep moving while the adapter is looking. Bounded to the rate a
+        // travelling dot still reads as travelling: every frame is a whole panel repainted, and
+        // something that only says "working" does not earn sixty of those a second.
+        if self.scanning() {
+            due = due.min(motion::SPIN_FRAME);
+        }
         sources.timeout = Some(sources.timeout.map_or(due, |bus| bus.min(due)));
         sources
     }
@@ -1048,12 +1067,18 @@ impl OverlayFeature for ControlCenterFeature {
             _ => OverlayEffect::None,
         };
         let polled = self.reconcile();
+        // Redrawn on its own clock rather than waiting for a reading to change: the whole point
+        // of the indicator is that it moves while nothing else does.
+        let spinning = self.scanning();
         // The strongest answer wins: three sources looked at, and any one of them having moved
         // the panel is a reason to draw it.
         for effect in [bus, audio, polled] {
             if matches!(effect, OverlayEffect::Redraw) {
                 return effect;
             }
+        }
+        if spinning {
+            return OverlayEffect::Redraw;
         }
         OverlayEffect::None
     }
@@ -1137,6 +1162,7 @@ impl OverlayFeature for ControlCenterFeature {
             controls: &self.rows,
             open: self.open_section,
             hovered: self.hovered,
+            spin: motion::turn(self.opened.elapsed(), motion::SPIN),
             avatar: self.services.avatar.as_deref(),
             name: self.services.name.as_deref(),
             uptime: self.uptime.as_deref(),
@@ -1180,6 +1206,7 @@ mod tests {
             bus_sources: 0,
             next_network: Instant::now() + Duration::from_secs(3_600),
             next_uptime: Instant::now() + Duration::from_secs(3_600),
+            opened: Instant::now(),
             joining: None,
             identity: TextInput::default(),
             typing_password: false,

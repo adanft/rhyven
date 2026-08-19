@@ -1,6 +1,6 @@
 //! Pure geometry and drawing for the control centre.
 
-use super::model::{self, Control, ControlKind, Section};
+use super::model::{self, Control, ControlId, ControlKind, Section};
 use crate::runtime::overlay::{OverlayImage, OverlayScene, OverlayText};
 use crate::shared::ui::{
     Border, Color, CornerRadii, FontStack, Rect, RoundedRect, TextAlignment, TextConstraint,
@@ -22,6 +22,34 @@ const INFO_HEIGHT: f32 = 64.0;
 /// A card standing in for a list with nothing in it. Two lines and no control, so it needs less
 /// room than an info row and more than one line of text.
 const EMPTY_HEIGHT: f32 = 58.0;
+/// Where the travelling dot is right now.
+///
+/// A circle inside the badge, one turn per period. The phase starts at the top and runs
+/// clockwise, which is the direction every other indicator anyone has seen turns.
+fn spinner_dot(badge: Rect, spin: f32) -> Rect {
+    let radius = badge.width.min(badge.height) * 0.5 * SPINNER_ORBIT;
+    let angle = std::f32::consts::TAU * spin - std::f32::consts::FRAC_PI_2;
+    let centre = (
+        badge.x + badge.width * 0.5 + radius * angle.cos(),
+        badge.y + badge.height * 0.5 + radius * angle.sin(),
+    );
+    Rect::new(
+        centre.0 - SPINNER_DOT * 0.5,
+        centre.1 - SPINNER_DOT * 0.5,
+        SPINNER_DOT,
+        SPINNER_DOT,
+    )
+}
+
+/// The dot that travels around a badge while a scan is running.
+///
+/// A dot on a circle rather than a rotated glyph: nothing in this renderer rotates, and adding a
+/// transform to draw one indicator would be paying for a whole capability to say "working". Two
+/// numbers of trigonometry buy the same sentence.
+const SPINNER_DOT: f32 = 4.0;
+/// How far the dot orbits from the badge's centre, as a share of the badge's own half-width.
+/// Outside the glyph it circles, and inside the badge it belongs to.
+const SPINNER_ORBIT: f32 = 0.72;
 const ROW_GAP: f32 = 6.0;
 const ROW_RADIUS: f32 = 12.0;
 /// The card across the top: who is logged in, and how long the machine has been up.
@@ -673,6 +701,10 @@ pub(crate) struct View<'a> {
     /// Which list is showing, so its own control can point the other way.
     pub open: Option<Section>,
     pub hovered: Option<ControlTarget>,
+    /// How far through one turn a scan indicator is, from zero to one. Supplied by the host,
+    /// which has the clock: whether an adapter is scanning is a fact about the machine, and how
+    /// far round the dot has got is a fact about this frame.
+    pub spin: f32,
     pub avatar: Option<&'a std::path::Path>,
     pub name: Option<&'a str>,
     pub uptime: Option<&'a str>,
@@ -687,6 +719,7 @@ pub(crate) fn compose(view: View<'_>) -> OverlayScene {
         controls,
         open,
         hovered,
+        spin,
         avatar,
         name,
         uptime,
@@ -800,7 +833,18 @@ pub(crate) fn compose(view: View<'_>) -> OverlayScene {
         // Nothing off the panel is drawn. Overlay text carries no clip, so a row that started
         // above the fold would paint its name straight across the card at the top.
         if layout.is_visible(controls, index) {
-            draw_row(&mut scene, layout, index, controls, open, hovered, colors);
+            draw_row(
+                &mut scene,
+                layout,
+                index,
+                controls,
+                RowPaint {
+                    open,
+                    hovered,
+                    colors,
+                    spin,
+                },
+            );
         }
     }
     scene
@@ -843,15 +887,33 @@ fn card_is_lit(control: &Control) -> bool {
     }
 }
 
+/// What one frame draws a row with, as opposed to what the row is.
+///
+/// Bundled because the four travel together to every row and none of them is a property of the
+/// row itself: which list is unfolded, where the pointer is, the palette in force, and how far
+/// through its turn anything still working is.
+#[derive(Debug, Clone, Copy)]
+struct RowPaint {
+    open: Option<Section>,
+    hovered: Option<ControlTarget>,
+    colors: Colors,
+    /// How far through one turn a scan indicator is, from zero to one.
+    spin: f32,
+}
+
 fn draw_row(
     scene: &mut OverlayScene,
     layout: Layout,
     index: usize,
     all: &[Control],
-    open: Option<Section>,
-    hovered: Option<ControlTarget>,
-    colors: Colors,
+    paint: RowPaint,
 ) {
+    let RowPaint {
+        open,
+        hovered,
+        colors,
+        spin,
+    } = paint;
     let control = &all[index];
     let bounds = layout.row_for(all, index);
     // A card answers a press anywhere past its badge, so the whole card is what lights up —
@@ -917,6 +979,25 @@ fn draw_row(
                 colors.accent
             } else {
                 colors.track
+            },
+        ));
+    }
+    // A scan in progress is the one state here that is not a fact about the machine but a fact
+    // about right now, and the only honest way to say "still looking" is with something that
+    // keeps moving. A badge that only changed colour would look the same whether the adapter
+    // was working or had quietly stopped.
+    // Only the control that scans. Every other switch is a fact about the machine that stays
+    // true until something changes it.
+    let busy = control.id == ControlId::BluetoothScan
+        && matches!(control.kind, ControlKind::Switch { on: true, .. });
+    if busy {
+        scene.shapes.push(RoundedRect::new(
+            spinner_dot(glyph_bounds, spin),
+            CornerRadii::all(SPINNER_DOT * 0.5),
+            if glyph_hovered || lit {
+                colors.on_accent
+            } else {
+                colors.accent
             },
         ));
     }
@@ -1328,6 +1409,7 @@ mod tests {
             controls,
             open: None,
             hovered: None,
+            spin: 0.0,
             avatar: None,
             name: None,
             uptime: None,
@@ -2009,6 +2091,66 @@ mod tests {
         let row = list_layout.row_for(&listed, 0);
         let glyph = list_layout.glyph_for(&listed, 0);
         assert!(glyph.y + glyph.height < row.y + row.height * 0.5);
+    }
+
+    #[test]
+    fn only_a_scan_that_is_running_says_it_is_running() {
+        // The dot is the one thing on this panel that is not a fact about the machine but a fact
+        // about right now, so it exists exactly while the adapter is looking.
+        let scanning = [scan_switch(true)];
+        let idle = [scan_switch(false)];
+        let layout = Layout::centered(600, 600, &scanning, 0);
+        let badge = layout.glyph_for(&scanning, 0);
+
+        let dots = |controls: &[Control], spin: f32| {
+            compose(View {
+                spin,
+                width: 600,
+                height: 600,
+                ..view(controls)
+            })
+            .shapes
+            .into_iter()
+            .filter(|shape| shape.bounds.width == SPINNER_DOT)
+            .collect::<Vec<_>>()
+        };
+
+        assert_eq!(dots(&scanning, 0.0).len(), 1);
+        assert!(dots(&idle, 0.0).is_empty());
+
+        // It travels around the badge, staying inside it the whole way.
+        let mut seen = Vec::new();
+        for step in 0..8 {
+            let dot = dots(&scanning, step as f32 / 8.0)[0].bounds;
+            assert!(dot.x >= badge.x && dot.x + dot.width <= badge.x + badge.width);
+            assert!(dot.y >= badge.y && dot.y + dot.height <= badge.y + badge.height);
+            seen.push((dot.x, dot.y));
+        }
+        // Eight positions around a circle are eight different places. A dot that stood still
+        // would be an indicator saying nothing while claiming to.
+        for (index, position) in seen.iter().enumerate() {
+            for other in &seen[index + 1..] {
+                assert_ne!(position, other);
+            }
+        }
+        // And it comes back where it started, because a turn is a turn.
+        let start = dots(&scanning, 0.0)[0].bounds;
+        let round = dots(&scanning, 1.0)[0].bounds;
+        assert!((start.x - round.x).abs() < 0.001);
+        assert!((start.y - round.y).abs() < 0.001);
+    }
+
+    fn scan_switch(discovering: bool) -> Control {
+        Control {
+            id: ControlId::BluetoothScan,
+            section: None,
+            glyph: "",
+            label: "Scan for devices".into(),
+            kind: ControlKind::Switch {
+                on: discovering,
+                state: if discovering { "Scanning" } else { "Idle" }.into(),
+            },
+        }
     }
 
     #[test]
