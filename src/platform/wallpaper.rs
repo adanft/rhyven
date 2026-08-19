@@ -160,8 +160,12 @@ fn absolute_environment_path(value: &OsStr) -> Option<PathBuf> {
 
 /// A bounded, generation-tagged gallery update produced away from the Wayland thread.
 pub(crate) enum GalleryUpdate {
-    Discovered(Result<Vec<Entry>, String>),
+    Discovered {
+        generation: u64,
+        entries: Result<Vec<Entry>, String>,
+    },
     Thumbnail {
+        discovery_generation: u64,
         generation: u64,
         path: PathBuf,
         pixels: Result<IconPixels, String>,
@@ -170,6 +174,7 @@ pub(crate) enum GalleryUpdate {
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 struct ThumbnailDemand {
+    discovery_generation: u64,
     generation: u64,
     entries: Vec<PathBuf>,
     width: u32,
@@ -178,18 +183,25 @@ struct ThumbnailDemand {
 
 struct DemandSlot {
     latest: Option<ThumbnailDemand>,
+    discovery: Option<u64>,
+    current_discovery: u64,
+    current_thumbnail: u64,
     stopped: bool,
 }
 
 struct ResultQueue {
-    discovery: Option<Result<Vec<Entry>, String>>,
+    discovery: Option<(u64, Result<Vec<Entry>, String>)>,
     updates: std::collections::VecDeque<GalleryUpdate>,
 }
 
 impl ResultQueue {
     fn push(&mut self, update: GalleryUpdate) {
-        if let GalleryUpdate::Discovered(discovery) = update {
-            self.discovery = Some(discovery);
+        if let GalleryUpdate::Discovered {
+            generation,
+            entries,
+        } = update
+        {
+            self.discovery = Some((generation, entries));
             return;
         }
         if self.updates.len() == THUMBNAIL_QUEUE_CAPACITY {
@@ -201,7 +213,10 @@ impl ResultQueue {
     fn drain(&mut self) -> Vec<GalleryUpdate> {
         self.discovery
             .take()
-            .map(GalleryUpdate::Discovered)
+            .map(|(generation, entries)| GalleryUpdate::Discovered {
+                generation,
+                entries,
+            })
             .into_iter()
             .chain(self.updates.drain(..))
             .collect()
@@ -719,6 +734,9 @@ impl GalleryWorker {
         let demand = Arc::new((
             Mutex::new(DemandSlot {
                 latest: None,
+                discovery: None,
+                current_discovery: 0,
+                current_thumbnail: 0,
                 stopped: false,
             }),
             Condvar::new(),
@@ -761,6 +779,7 @@ impl GalleryWorker {
     /// Replaces any not-yet-started page with the newest visible card demand.
     pub(crate) fn request_thumbnails(
         &self,
+        discovery_generation: u64,
         generation: u64,
         entries: impl IntoIterator<Item = PathBuf>,
         width: u32,
@@ -771,8 +790,11 @@ impl GalleryWorker {
         let (slot, ready) = &*self.demand;
         if let Ok(mut slot) = slot.lock()
             && !slot.stopped
+            && slot.current_discovery == discovery_generation
         {
+            slot.current_thumbnail = generation;
             slot.latest = Some(ThumbnailDemand {
+                discovery_generation,
                 generation,
                 entries,
                 width,
@@ -784,6 +806,19 @@ impl GalleryWorker {
                 // Start before waking the worker so its first decode belongs to this page.
                 timing.begin_page(generation, expected);
             }
+            ready.notify_one();
+        }
+    }
+
+    /// Coalesces pending rescans and invalidates thumbnail work from the previous directory view.
+    pub(crate) fn request_discovery(&self, generation: u64) {
+        let (slot, ready) = &*self.demand;
+        if let Ok(mut slot) = slot.lock()
+            && !slot.stopped
+        {
+            slot.current_discovery = generation;
+            slot.discovery = Some(generation);
+            slot.latest = None;
             ready.notify_one();
         }
     }
@@ -810,6 +845,7 @@ impl GalleryWorker {
         if let Ok(mut slot) = slot.lock() {
             slot.stopped = true;
             slot.latest = None;
+            slot.discovery = None;
             ready.notify_one();
         }
         if let Some(thread) = self.thread.take() {
@@ -831,71 +867,143 @@ fn run_gallery_worker(
     wake: Arc<OwnedFd>,
     timing: Option<Arc<Mutex<ThumbnailTiming>>>,
 ) {
-    let discovery_started = timing.as_ref().map(|_| Instant::now());
-    let discovery = discover_in(directory.as_path());
     let cache = ThumbnailCache::open();
-    if let Some(started) = discovery_started {
-        report_discovery(
-            started.elapsed(),
-            discovery.as_ref().map_or(0, Vec::len),
-            discovery.is_err(),
-        );
-    }
-    publish_gallery_update(
+    run_discovery(
+        0,
+        &directory,
+        &shared_demand,
         &updates,
         wake.as_raw_fd(),
-        GalleryUpdate::Discovered(discovery),
+        timing.as_ref(),
     );
     loop {
-        let Some(demand) = take_latest_demand(&shared_demand) else {
+        let Some(demand) = take_next_demand(&shared_demand) else {
             return;
         };
-        for path in demand.entries {
-            if !generation_is_current(&shared_demand, demand.generation) {
-                break;
-            }
-            let decode_started = timing.as_ref().map(|_| Instant::now());
-            let pixels =
-                thumbnail_from_cache_or_decode(cache.as_ref(), &path, demand.width, demand.height);
-            if let (Some(started), Some(timing)) = (decode_started, &timing)
-                && let Ok(mut timing) = timing.lock()
-            {
-                timing.record_decode(demand.generation, started.elapsed(), pixels.is_ok());
-            }
-            if !generation_is_current(&shared_demand, demand.generation) {
-                break;
-            }
-            publish_gallery_update(
+        match demand {
+            WorkerDemand::Discover(generation) => run_discovery(
+                generation,
+                &directory,
+                &shared_demand,
                 &updates,
                 wake.as_raw_fd(),
-                GalleryUpdate::Thumbnail {
-                    generation: demand.generation,
-                    path,
-                    pixels,
-                },
-            );
+                timing.as_ref(),
+            ),
+            WorkerDemand::Thumbnails(demand) => {
+                let discovery_generation = demand.discovery_generation;
+                let generation = demand.generation;
+                for path in demand.entries {
+                    if !thumbnail_generation_is_current(
+                        &shared_demand,
+                        discovery_generation,
+                        generation,
+                    ) {
+                        break;
+                    }
+                    let decode_started = timing.as_ref().map(|_| Instant::now());
+                    let pixels = thumbnail_from_cache_or_decode(
+                        cache.as_ref(),
+                        &path,
+                        demand.width,
+                        demand.height,
+                    );
+                    if let (Some(started), Some(timing)) = (decode_started, &timing)
+                        && let Ok(mut timing) = timing.lock()
+                    {
+                        timing.record_decode(generation, started.elapsed(), pixels.is_ok());
+                    }
+                    if !thumbnail_generation_is_current(
+                        &shared_demand,
+                        discovery_generation,
+                        generation,
+                    ) {
+                        break;
+                    }
+                    publish_gallery_update(
+                        &updates,
+                        wake.as_raw_fd(),
+                        GalleryUpdate::Thumbnail {
+                            discovery_generation,
+                            generation,
+                            path,
+                            pixels,
+                        },
+                    );
+                }
+            }
         }
     }
 }
 
-fn generation_is_current(demand: &Arc<(Mutex<DemandSlot>, Condvar)>, generation: u64) -> bool {
+fn run_discovery(
+    generation: u64,
+    directory: &WallpaperDirectory,
+    demand: &Arc<(Mutex<DemandSlot>, Condvar)>,
+    updates: &Arc<Mutex<ResultQueue>>,
+    wake: RawFd,
+    timing: Option<&Arc<Mutex<ThumbnailTiming>>>,
+) {
+    let started = timing.map(|_| Instant::now());
+    let entries = discover_in(directory.as_path());
+    if let Some(started) = started {
+        report_discovery(
+            started.elapsed(),
+            entries.as_ref().map_or(0, Vec::len),
+            entries.is_err(),
+        );
+    }
+    if discovery_generation_is_current(demand, generation) {
+        publish_gallery_update(
+            updates,
+            wake,
+            GalleryUpdate::Discovered {
+                generation,
+                entries,
+            },
+        );
+    }
+}
+
+fn discovery_generation_is_current(
+    demand: &Arc<(Mutex<DemandSlot>, Condvar)>,
+    generation: u64,
+) -> bool {
+    let (slot, _) = &**demand;
+    slot.lock()
+        .is_ok_and(|slot| !slot.stopped && slot.current_discovery == generation)
+}
+
+fn thumbnail_generation_is_current(
+    demand: &Arc<(Mutex<DemandSlot>, Condvar)>,
+    discovery_generation: u64,
+    generation: u64,
+) -> bool {
     let (slot, _) = &**demand;
     slot.lock().is_ok_and(|slot| {
         !slot.stopped
-            && slot
-                .latest
-                .as_ref()
-                .is_none_or(|latest| latest.generation == generation)
+            && slot.current_discovery == discovery_generation
+            && slot.current_thumbnail == generation
     })
 }
 
-fn take_latest_demand(demand: &Arc<(Mutex<DemandSlot>, Condvar)>) -> Option<ThumbnailDemand> {
+enum WorkerDemand {
+    Discover(u64),
+    Thumbnails(ThumbnailDemand),
+}
+
+fn take_next_demand(demand: &Arc<(Mutex<DemandSlot>, Condvar)>) -> Option<WorkerDemand> {
     let (slot, ready) = &**demand;
     let mut slot = slot.lock().ok()?;
-    while slot.latest.is_none() && !slot.stopped {
+    while slot.discovery.is_none() && slot.latest.is_none() && !slot.stopped {
         slot = ready.wait(slot).ok()?;
     }
-    (!slot.stopped).then(|| slot.latest.take()).flatten()
+    if slot.stopped {
+        None
+    } else if let Some(generation) = slot.discovery.take() {
+        Some(WorkerDemand::Discover(generation))
+    } else {
+        slot.latest.take().map(WorkerDemand::Thumbnails)
+    }
 }
 
 fn publish_gallery_update(updates: &Arc<Mutex<ResultQueue>>, wake: RawFd, update: GalleryUpdate) {
@@ -953,14 +1061,19 @@ mod gallery_worker_tests {
     fn latest_thumbnail_demand_replaces_the_previous_page() {
         let mut slot = DemandSlot {
             latest: Some(ThumbnailDemand {
+                discovery_generation: 1,
                 generation: 1,
                 entries: vec![PathBuf::from("/one.png")],
                 width: 100,
                 height: 60,
             }),
+            discovery: None,
+            current_discovery: 1,
+            current_thumbnail: 1,
             stopped: false,
         };
         slot.latest = Some(ThumbnailDemand {
+            discovery_generation: 1,
             generation: 2,
             entries: vec![PathBuf::from("/two.png")],
             width: 100,
@@ -985,6 +1098,7 @@ mod gallery_worker_tests {
         };
         for generation in 0..=THUMBNAIL_QUEUE_CAPACITY {
             queue.push(GalleryUpdate::Thumbnail {
+                discovery_generation: 0,
                 generation: generation as u64,
                 path: PathBuf::from(format!("/{generation}.png")),
                 pixels: Err("failed".into()),
@@ -1004,9 +1118,13 @@ mod gallery_worker_tests {
             discovery: None,
             updates: std::collections::VecDeque::with_capacity(THUMBNAIL_QUEUE_CAPACITY),
         };
-        queue.push(GalleryUpdate::Discovered(Ok(Vec::new())));
+        queue.push(GalleryUpdate::Discovered {
+            generation: 3,
+            entries: Ok(Vec::new()),
+        });
         for generation in 0..THUMBNAIL_QUEUE_CAPACITY {
             queue.push(GalleryUpdate::Thumbnail {
+                discovery_generation: 3,
                 generation: generation as u64,
                 path: PathBuf::from(format!("/{generation}.png")),
                 pixels: Err("failed".into()),
@@ -1016,8 +1134,28 @@ mod gallery_worker_tests {
         let updates = queue.drain();
         assert_eq!(updates.len(), THUMBNAIL_QUEUE_CAPACITY + 1);
         assert!(
-            matches!(updates.first(), Some(GalleryUpdate::Discovered(Ok(entries))) if entries.is_empty())
+            matches!(updates.first(), Some(GalleryUpdate::Discovered { generation: 3, entries: Ok(entries) }) if entries.is_empty())
         );
+    }
+
+    #[test]
+    fn discovery_and_thumbnail_generations_reject_stale_work() {
+        let demand = Arc::new((
+            Mutex::new(DemandSlot {
+                latest: None,
+                discovery: None,
+                current_discovery: 5,
+                current_thumbnail: 8,
+                stopped: false,
+            }),
+            Condvar::new(),
+        ));
+
+        assert!(!discovery_generation_is_current(&demand, 4));
+        assert!(discovery_generation_is_current(&demand, 5));
+        assert!(!thumbnail_generation_is_current(&demand, 4, 8));
+        assert!(!thumbnail_generation_is_current(&demand, 5, 7));
+        assert!(thumbnail_generation_is_current(&demand, 5, 8));
     }
 
     #[test]

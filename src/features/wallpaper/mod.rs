@@ -5,11 +5,12 @@ use crate::platform::wallpaper::{
     Entry, GalleryUpdate, GalleryWorker, ImageFormat, PAGE_SIZE, WallpaperDirectory, apply_async,
     wallpaper_directory,
 };
+use crate::platform::wallpaper_watch::{DirectoryWatcher, RefreshDebounce};
 use crate::platform::xkb::{KeyAction, KeyInput};
 use crate::runtime::overlay::{
-    OverlayClipboardCompletion, OverlayClipboardIntent, OverlayEffect, OverlayFeature,
-    OverlayImage, OverlayScene, OverlaySession, OverlayText, PointerCursor, SessionInputEvent,
-    TextCursorMapFeedback, TextCursorMapRequest, TextLineMetricsFeedback,
+    FeatureSources, OverlayClipboardCompletion, OverlayClipboardIntent, OverlayEffect,
+    OverlayFeature, OverlayImage, OverlayScene, OverlaySession, OverlayText, PointerCursor,
+    SessionInputEvent, TextCursorMapFeedback, TextCursorMapRequest, TextLineMetricsFeedback,
 };
 use crate::shared::ui::input::{InputInsets, InputLayout};
 use crate::shared::ui::{
@@ -19,9 +20,11 @@ use crate::shared::ui::{
 use std::collections::HashMap;
 use std::os::fd::RawFd;
 use std::sync::Arc;
+use std::time::{Duration, Instant};
 
 const COLUMNS: usize = 4;
 const ROWS: usize = 3;
+const DIRECTORY_REFRESH_DELAY: Duration = Duration::from_millis(100);
 
 /// One thumbnail, at the aspect ratio a monitor has. The label sits under it rather than over it:
 /// a filename burned into the corner of a picture obscures the one thing the card is for.
@@ -156,10 +159,14 @@ struct WallpaperFeature {
     scroll: usize,
     width: i32,
     height: i32,
+    directory_watcher: DirectoryWatcher,
+    refresh: RefreshDebounce,
+    clock_started: Instant,
     gallery_worker: GalleryWorker,
     thumbnails: HashMap<std::path::PathBuf, Arc<IconPixels>>,
     thumbnail_generation: u64,
     thumbnails_pending: usize,
+    discovery_generation: u64,
     discovery_pending: bool,
     selection_started: bool,
     /// Where the pointer last was, kept for the cursor shape: the search field is not a hover
@@ -170,6 +177,7 @@ struct WallpaperFeature {
 
 impl WallpaperFeature {
     fn new(wallpaper_directory: WallpaperDirectory) -> Result<Self, String> {
+        let directory_watcher = DirectoryWatcher::open(wallpaper_directory.as_path())?;
         let gallery_worker = GalleryWorker::start(wallpaper_directory.clone())?;
         Ok(Self {
             theme: preferences::theme().map_or(Theme::DEFAULT, ThemeId::theme),
@@ -187,10 +195,14 @@ impl WallpaperFeature {
             scroll: 0,
             width: 0,
             height: 0,
+            directory_watcher,
+            refresh: RefreshDebounce::default(),
+            clock_started: Instant::now(),
             gallery_worker,
             thumbnails: HashMap::new(),
             thumbnail_generation: 0,
             thumbnails_pending: 0,
+            discovery_generation: 0,
             discovery_pending: true,
             selection_started: false,
             pointer: (-1.0, -1.0),
@@ -246,9 +258,13 @@ impl WallpaperFeature {
     /// The only way `entries` is set. Assigning it without refiltering would leave the visible
     /// set empty while the gallery believed it had wallpapers — which is exactly what happened
     /// the first time this was two steps.
-    fn adopt_entries(&mut self, entries: Result<Vec<Entry>, String>) {
+    fn adopt_entries(&mut self, entries: Result<Vec<Entry>, String>) -> bool {
+        if entries.is_err() && matches!(self.entries, Some(Ok(_))) {
+            return false;
+        }
         self.entries = Some(entries);
         self.refilter();
+        true
     }
 
     /// Rebuilds the visible set and puts the selection somewhere valid inside it.
@@ -270,9 +286,10 @@ impl WallpaperFeature {
             .collect();
         // The same wallpaper stays selected when it survives the change. Narrowing a gallery
         // should not quietly move what you were about to pick.
+        let previous_index = self.selected;
         self.selected = previous
             .and_then(|path| self.visible.iter().position(|entry| entry.path == path))
-            .unwrap_or(0);
+            .unwrap_or_else(|| previous_index.min(self.visible.len().saturating_sub(1)));
         self.scroll = scroll_to_reveal(0, self.selected);
         self.hovered = None;
     }
@@ -538,6 +555,9 @@ impl WallpaperFeature {
     }
 
     fn request_visible_thumbnails(&mut self) {
+        if self.discovery_pending {
+            return;
+        }
         let layout = self.layout();
         // The picture's own bounds, not the card's. A card is taller than its thumbnail by the
         // label under it, and decoding to that height would stretch every preview.
@@ -554,8 +574,22 @@ impl WallpaperFeature {
         self.thumbnail_generation = self.thumbnail_generation.saturating_add(1);
         self.thumbnails.clear();
         self.thumbnails_pending = paths.len();
+        self.gallery_worker.request_thumbnails(
+            self.discovery_generation,
+            self.thumbnail_generation,
+            paths,
+            width,
+            height,
+        );
+    }
+
+    fn request_discovery(&mut self) {
+        self.discovery_generation = self.discovery_generation.saturating_add(1);
+        self.thumbnail_generation = self.thumbnail_generation.saturating_add(1);
+        self.thumbnails_pending = 0;
+        self.discovery_pending = true;
         self.gallery_worker
-            .request_thumbnails(self.thumbnail_generation, paths, width, height);
+            .request_discovery(self.discovery_generation);
     }
 
     fn update_hover(&mut self, x: i32, y: i32) -> OverlayEffect {
@@ -579,6 +613,39 @@ impl WallpaperFeature {
 }
 
 impl OverlayFeature for WallpaperFeature {
+    fn prepare_sources(&mut self) -> FeatureSources {
+        FeatureSources {
+            fds: vec![(self.directory_watcher.fd(), crate::platform::timer::POLLIN)],
+            timeout: self.refresh.timeout(self.clock_started.elapsed()),
+        }
+    }
+
+    fn sources_ready(&mut self, revents: &[i16]) -> OverlayEffect {
+        let ready = revents.first().copied().unwrap_or_default();
+        let failed = ready
+            & (crate::platform::timer::POLLERR
+                | crate::platform::timer::POLLHUP
+                | crate::platform::timer::POLLNVAL)
+            != 0;
+        if ready & crate::platform::timer::POLLIN != 0 {
+            let decision = self.directory_watcher.drain();
+            if decision.rescan {
+                self.refresh
+                    .hint(self.clock_started.elapsed(), DIRECTORY_REFRESH_DELAY);
+            }
+        }
+        if failed {
+            self.directory_watcher.recover();
+            self.refresh
+                .hint(self.clock_started.elapsed(), DIRECTORY_REFRESH_DELAY);
+        }
+        if self.refresh.take_due(self.clock_started.elapsed()) {
+            self.directory_watcher.recover();
+            self.request_discovery();
+        }
+        OverlayEffect::None
+    }
+
     fn take_clipboard_intent(&mut self) -> Option<OverlayClipboardIntent> {
         self.pending_clipboard.take()
     }
@@ -854,17 +921,29 @@ impl OverlayFeature for WallpaperFeature {
         let mut redraw = false;
         for update in self.gallery_worker.drain() {
             match update {
-                GalleryUpdate::Discovered(entries) => {
+                GalleryUpdate::Discovered {
+                    generation,
+                    entries,
+                } if discovery_result_is_current(generation, self.discovery_generation) => {
                     self.discovery_pending = false;
-                    self.adopt_entries(entries);
-                    self.request_visible_thumbnails();
+                    if self.adopt_entries(entries) {
+                        self.request_visible_thumbnails();
+                    }
                     redraw = true;
                 }
+                GalleryUpdate::Discovered { .. } => {}
                 GalleryUpdate::Thumbnail {
+                    discovery_generation,
                     generation,
                     path,
                     pixels,
-                } if thumbnail_result_is_current(generation, self.thumbnail_generation) => {
+                } if thumbnail_result_is_current(
+                    discovery_generation,
+                    self.discovery_generation,
+                    generation,
+                    self.thumbnail_generation,
+                ) =>
+                {
                     self.thumbnails_pending = self.thumbnails_pending.saturating_sub(1);
                     if let Ok(pixels) = pixels {
                         self.thumbnails.insert(path, Arc::new(pixels));
@@ -967,8 +1046,17 @@ fn thumbnail_dimensions(bounds: Rect) -> Option<(u32, u32)> {
     Some((bounds.width.ceil() as u32, bounds.height.ceil() as u32))
 }
 
-fn thumbnail_result_is_current(result_generation: u64, generation: u64) -> bool {
+fn discovery_result_is_current(result_generation: u64, generation: u64) -> bool {
     result_generation == generation
+}
+
+fn thumbnail_result_is_current(
+    result_discovery_generation: u64,
+    discovery_generation: u64,
+    result_generation: u64,
+    generation: u64,
+) -> bool {
+    result_discovery_generation == discovery_generation && result_generation == generation
 }
 
 /// The size a status line is stated in — "Loading", "No Wallpapers", an error.
@@ -1639,9 +1727,12 @@ mod tests {
     }
 
     #[test]
-    fn stale_thumbnail_generation_is_rejected() {
-        assert!(thumbnail_result_is_current(3, 3));
-        assert!(!thumbnail_result_is_current(2, 3));
+    fn stale_discovery_and_thumbnail_generations_are_rejected() {
+        assert!(discovery_result_is_current(3, 3));
+        assert!(!discovery_result_is_current(2, 3));
+        assert!(thumbnail_result_is_current(3, 3, 5, 5));
+        assert!(!thumbnail_result_is_current(2, 3, 5, 5));
+        assert!(!thumbnail_result_is_current(3, 3, 4, 5));
     }
 
     #[test]
@@ -1754,6 +1845,52 @@ mod tests {
         // past the end of a shorter list.
         assert_eq!(feature.selected, 0);
         assert!(feature.selected < feature.entries().len());
+    }
+
+    #[test]
+    fn discovery_removal_keeps_the_nearest_valid_selection() {
+        let mut feature = gallery_of(&["a.png", "b.png", "c.png"]);
+        feature.selected = 2;
+
+        feature.adopt_entries(Ok(vec![
+            Entry {
+                path: "/w/a.png".into(),
+                format: ImageFormat::Png,
+            },
+            Entry {
+                path: "/w/b.png".into(),
+                format: ImageFormat::Png,
+            },
+        ]));
+
+        assert_eq!(feature.selected, 1);
+        assert_eq!(
+            feature.entries()[feature.selected].path,
+            std::path::Path::new("/w/b.png")
+        );
+        assert_eq!(feature.scroll, 0);
+    }
+
+    #[test]
+    fn transient_discovery_error_preserves_the_last_valid_view() {
+        let mut feature = gallery_of(&["a.png", "b.png"]);
+        feature.selected = 1;
+        let selected = feature.entries()[1].path.clone();
+        feature.thumbnails.insert(
+            selected.clone(),
+            Arc::new(IconPixels {
+                width: 1,
+                height: 1,
+                pixels: vec![0; 4],
+            }),
+        );
+
+        assert!(!feature.adopt_entries(Err("directory temporarily unavailable".into())));
+
+        assert_eq!(feature.entries().len(), 2);
+        assert_eq!(feature.selected, 1);
+        assert_eq!(feature.entries()[1].path, selected);
+        assert_eq!(feature.thumbnails.len(), 1);
     }
 
     #[test]

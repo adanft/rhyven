@@ -36,6 +36,7 @@ pub mod timer;
 pub mod tray;
 pub mod tray_watcher;
 pub mod wallpaper;
+pub mod wallpaper_watch;
 pub mod wayland;
 pub mod wifi;
 pub mod xkb;
