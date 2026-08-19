@@ -3,7 +3,7 @@
 /// One workspace as the bar knows it. Identity is the compositor's id, which is also the only
 /// thing ever drawn — the name is kept only because it is otherwise-authoritative compositor
 /// truth that costs nothing to retain, not because anything reads it today.
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq)]
 pub(crate) struct Workspace {
     pub id: i32,
     pub name: String,
@@ -11,6 +11,14 @@ pub(crate) struct Workspace {
     pub output: String,
     /// Whether this is the active workspace on its output. This controls the wider pill geometry.
     pub focused: bool,
+    /// How much of the active pill's extra width this workspace currently has, from zero to one.
+    ///
+    /// Joined in afterwards by `Bars::workspaces_for`, the same way `urgent` is, because it is
+    /// the only place that knows when focus last moved. Neither IPC reply the parsers read
+    /// carries anything about motion, so a freshly built workspace is wherever `focused` says it
+    /// belongs — which is what makes a bar that has never seen a focus change draw the same
+    /// picture it always did.
+    pub growth: f32,
     /// Whether this workspace's output owns the compositor's global focus.
     pub output_focused: bool,
     /// How many windows this workspace holds. The only thing that separates "occupied" from

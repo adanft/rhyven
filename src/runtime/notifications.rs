@@ -874,6 +874,7 @@ impl NotificationRuntime {
             }
             self.settle_theme();
             self.drain_pairing();
+            self.advance_bar_motion();
             self.retry_compositor();
             self.retry_audio();
             self.refresh_system_services();
@@ -958,6 +959,20 @@ impl NotificationRuntime {
     /// Caps the poll so a pending reconnection actually gets a turn. With no deadline the loop
     /// would sleep until unrelated traffic woke it.
     fn bounded_timeout(&self, timeout: i32) -> i32 {
+        // A pill part-way through changing width is a frame owed. Without this the movement
+        // finishes on whatever unrelated event happens next, which is a jump with a delay in
+        // front of it rather than an animation.
+        let timeout = self
+            .bars
+            .motion_remaining(self.now())
+            .map_or(timeout, |left| {
+                let deadline = i32::try_from(left.as_millis().max(1)).unwrap_or(i32::MAX);
+                if timeout < 0 {
+                    deadline
+                } else {
+                    timeout.min(deadline)
+                }
+            });
         // A question that nobody is going to answer has to give up on its own, so the cycle
         // cannot sleep past the moment it does.
         let timeout = self
@@ -995,6 +1010,19 @@ impl NotificationRuntime {
         } else {
             timeout.min(deadline)
         }
+    }
+
+    /// Redraws the bars while a pill is still changing width.
+    ///
+    /// Marked dirty rather than rendered directly: pacing decides whether this frame is one the
+    /// compositor is ready for, and a movement that drew regardless would be one that queues
+    /// frames nobody asked for on a surface that has not finished the last.
+    fn advance_bar_motion(&mut self) {
+        if self.bars.motion_remaining(self.now()).is_none() {
+            return;
+        }
+        self.bars.mark_all_dirty();
+        self.try_render();
     }
 
     /// Notes that something under the preference directory moved.
@@ -1166,9 +1194,12 @@ impl NotificationRuntime {
             return;
         };
         let focused_output = focused_connector_name(&monitors);
-        let changed = self
-            .bars
-            .adopt_workspaces(&workspaces, &monitors, focused_output.as_deref());
+        let changed = self.bars.adopt_workspaces(
+            &workspaces,
+            &monitors,
+            focused_output.as_deref(),
+            self.now(),
+        );
         // The same reply that names each monitor's active workspace also names the focused one,
         // which is exactly what toast placement needs. One request, two consumers.
         let focus_changed = self.hypr_json.as_deref() != Some(monitors.as_str());
@@ -2241,7 +2272,7 @@ impl NotificationRuntime {
         let layout = BarLayout::new(bar.surface.width as f32);
         let workspaces = self
             .bars
-            .workspaces_for(&self.output_name(bar.output_global));
+            .workspaces_for(&self.output_name(bar.output_global), self.now());
         let (left, right) = self.bar_modules();
         let (before_clock, after_clock) = self.bar_flanks();
         let modules = BarModules {
@@ -2266,7 +2297,7 @@ impl NotificationRuntime {
         let layout = BarLayout::new(bar.surface.width as f32);
         let workspaces = self
             .bars
-            .workspaces_for(&self.output_name(bar.output_global));
+            .workspaces_for(&self.output_name(bar.output_global), self.now());
         let (left, right) = self.bar_modules();
         let (before_clock, after_clock) = self.bar_flanks();
         let modules = BarModules {
@@ -2561,7 +2592,9 @@ impl NotificationRuntime {
         };
         let output_global = bar.output_global;
         let layout = BarLayout::new(bar.surface.width as f32);
-        let workspaces = self.bars.workspaces_for(&self.output_name(output_global));
+        let workspaces = self
+            .bars
+            .workspaces_for(&self.output_name(output_global), self.now());
         let (left, right) = self.bar_modules();
         let (before_clock, after_clock) = self.bar_flanks();
         let hover = layout
@@ -3166,7 +3199,7 @@ impl NotificationRuntime {
         // The clock is cloned for this frame so the scene's borrow does not outlive the
         // mutable renderer borrow taken immediately after it.
         let clock = self.bars.clock().to_owned();
-        let workspaces = self.bars.workspaces_for(&output_name);
+        let workspaces = self.bars.workspaces_for(&output_name, self.now());
         let hover = self.bars.hover_for(output_global);
         let mut labels = Vec::new();
         let composed = layout.scene(
@@ -6695,13 +6728,14 @@ mod tests {
             r#"[{"id": 1, "name": "1", "monitor": "DP-1"}, {"id": 2, "name": "2", "monitor": "DP-1"}]"#,
             r#"[{"name": "DP-1", "activeWorkspace": {"id": 2}}]"#,
             Some("DP-1"),
+            Duration::ZERO,
         );
 
         // A `j/clients` request that can never succeed must not panic, and must leave the
         // unfocused workspace's urgency untouched rather than guessing.
         runtime.handle_urgent("deadbeef");
 
-        assert!(!runtime.bars.workspaces_for("DP-1")[0].urgent);
+        assert!(!runtime.bars.workspaces_for("DP-1", Duration::ZERO)[0].urgent);
     }
 
     #[test]
@@ -6715,6 +6749,7 @@ mod tests {
             r#"[{"id": 1, "name": "1", "monitor": "DP-1"}, {"id": 2, "name": "2", "monitor": "DP-1"}]"#,
             r#"[{"name": "DP-1", "activeWorkspace": {"id": 2}}]"#,
             Some("DP-1"),
+            Duration::ZERO,
         );
 
         // No `StateChanged` in this batch — dispatch must not skip the urgent event just because
@@ -6723,7 +6758,7 @@ mod tests {
             address: "deadbeef".into(),
         }]);
 
-        assert!(!runtime.bars.workspaces_for("DP-1")[0].urgent);
+        assert!(!runtime.bars.workspaces_for("DP-1", Duration::ZERO)[0].urgent);
     }
 
     #[test]

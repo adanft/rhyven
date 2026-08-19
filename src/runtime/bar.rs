@@ -9,6 +9,8 @@ use crate::platform::hyprland_ipc::{parse_active_workspaces, parse_workspaces};
 use crate::platform::local_time::{local_time, seconds_to_next_minute};
 use crate::platform::wayland::*;
 use crate::runtime::layer_surface::LayerSurface;
+use crate::shared::ui::Motion;
+use crate::shared::ui::motion;
 use std::time::Duration;
 
 /// Anchoring to three edges makes the compositor stretch the surface across the output, so the
@@ -44,6 +46,69 @@ pub(crate) struct Bars {
     /// the two back together for a renderer.
     urgent_workspaces: std::collections::HashSet<i32>,
     hover: Option<(u32, BarZone)>,
+    /// The pill that is growing, the one giving the width up, and how far through they are.
+    ///
+    /// One movement at a time. Focus is one thing: two pills change and no third does, so a
+    /// movement per workspace would be a list whose entries are all finished except two.
+    focus_motion: FocusMotion,
+}
+
+/// The width change one focus move causes.
+#[derive(Debug, Clone, Copy, Default)]
+struct FocusMotion {
+    /// The workspace taking the width, if focus landed on one.
+    entering: Option<i32>,
+    /// The one giving it up.
+    leaving: Option<i32>,
+    motion: Option<Motion>,
+}
+
+impl FocusMotion {
+    /// Notes where focus is now, and reports whether anything has to be redrawn for it.
+    ///
+    /// A move that arrives while the last one is still running replaces it rather than queueing
+    /// behind it: the user has already moved on, and a pill still catching up to a workspace
+    /// they left is a bar reporting the past. What it replaces snaps to where it was going,
+    /// which is the same place it would have reached.
+    fn focus(&mut self, focused: Option<i32>, now: Duration) -> bool {
+        if self.entering == focused {
+            return false;
+        }
+        // The first time focus is learned there is nowhere to move from. The bar is being drawn
+        // for the first time, and a pill grown out of nothing on every login would be motion
+        // reporting a change that did not happen.
+        let known = self.entering.is_some() || self.motion.is_some();
+        self.leaving = self.entering;
+        self.entering = focused;
+        self.motion = known.then(|| Motion::starting(now, motion::SHORT));
+        known
+    }
+
+    /// How much of the extra width one workspace has right now.
+    fn growth(&self, workspace: &Workspace, now: Duration) -> f32 {
+        let Some(motion) = self.motion else {
+            // Nothing has moved since this bar started, so every pill is wherever focus says it
+            // belongs. A bar that animated its first paint would grow a pill out of nothing on
+            // every login.
+            return f32::from(u8::from(workspace.focused));
+        };
+        let id = Some(workspace.id);
+        if id == self.entering {
+            motion.at(now)
+        } else if id == self.leaving {
+            1.0 - motion.at(now)
+        } else {
+            // Untouched by this move, so it is wherever it belongs. A pill that is somehow both
+            // focused and not the one entering is one the compositor moved without telling us,
+            // and the honest answer there is its resting width.
+            f32::from(u8::from(workspace.focused))
+        }
+    }
+
+    /// How long until there is nothing left to draw, or nothing when there already is not.
+    fn remaining(&self, now: Duration) -> Option<Duration> {
+        self.motion.and_then(|motion| motion.remaining(now))
+    }
 }
 
 impl Bars {
@@ -134,7 +199,7 @@ impl Bars {
     }
 
     /// The workspaces of one output, in ascending id order.
-    pub(crate) fn workspaces_for(&self, output: &str) -> Vec<Workspace> {
+    pub(crate) fn workspaces_for(&self, output: &str, now: Duration) -> Vec<Workspace> {
         let mut owned: Vec<_> = self
             .workspaces
             .iter()
@@ -142,6 +207,7 @@ impl Bars {
             .cloned()
             .map(|workspace| Workspace {
                 urgent: self.urgent_workspaces.contains(&workspace.id),
+                growth: self.focus_motion.growth(&workspace, now),
                 ..workspace
             })
             .collect();
@@ -163,6 +229,7 @@ impl Bars {
         workspaces: &str,
         monitors: &str,
         focused_output: Option<&str>,
+        now: Duration,
     ) -> bool {
         let active = parse_active_workspaces(monitors);
         let next: Vec<_> = parse_workspaces(workspaces)
@@ -172,6 +239,9 @@ impl Bars {
                     .iter()
                     .any(|(monitor, active_id)| *monitor == output && *active_id == id),
                 output_focused: focused_output == Some(output.as_str()),
+                // At rest. The animated value is joined in by `workspaces_for`, which is the
+                // only place that knows when focus last moved.
+                growth: 0.0,
                 id,
                 name,
                 output,
@@ -184,12 +254,28 @@ impl Bars {
         for workspace in next.iter().filter(|workspace| workspace.focused) {
             urgency_cleared |= self.urgent_workspaces.remove(&workspace.id);
         }
+        // Only the focused workspace on the focused output moves a pill. Every output has an
+        // active workspace of its own, and growing a pill on a monitor nobody is looking at
+        // would be the bar reporting somewhere else.
+        let focused = next
+            .iter()
+            .find(|workspace| workspace.focused && workspace.output_focused)
+            .map(|workspace| workspace.id);
+        let moved = self.focus_motion.focus(focused, now);
 
-        if next == self.workspaces && !urgency_cleared {
+        if next == self.workspaces && !urgency_cleared && !moved {
             return false;
         }
         self.workspaces = next;
         true
+    }
+
+    /// How long until the pills have stopped moving, or nothing when they already have.
+    ///
+    /// What the runtime bounds its next wait by. A movement nobody wakes up for finishes on
+    /// whatever unrelated event happens next — a jump with a delay in front of it.
+    pub(crate) fn motion_remaining(&self, now: Duration) -> Option<Duration> {
+        self.focus_motion.remaining(now)
     }
 
     /// Marks a workspace urgent from a resolved `urgent>>ADDRESS` event. Refuses one already
@@ -312,9 +398,9 @@ mod tests {
     fn each_bar_gets_its_own_output_in_id_order() {
         let mut bars = Bars::default();
 
-        assert!(bars.adopt_workspaces(WORKSPACES, MONITORS, Some("DP-1")));
+        assert!(bars.adopt_workspaces(WORKSPACES, MONITORS, Some("DP-1"), Duration::ZERO));
 
-        let first = bars.workspaces_for("DP-1");
+        let first = bars.workspaces_for("DP-1", Duration::ZERO);
         assert_eq!(
             first
                 .iter()
@@ -329,37 +415,37 @@ mod tests {
         );
         assert!(first[1].focused);
         assert!(first.iter().all(|workspace| workspace.output_focused));
-        let second = bars.workspaces_for("HDMI-A-1");
+        let second = bars.workspaces_for("HDMI-A-1", Duration::ZERO);
         assert_eq!(second.len(), 1);
         assert!(second[0].focused);
         assert!(!second[0].output_focused);
-        assert!(bars.workspaces_for("absent").is_empty());
+        assert!(bars.workspaces_for("absent", Duration::ZERO).is_empty());
     }
 
     #[test]
     fn focus_changes_move_accent_eligibility_between_outputs() {
         let mut bars = Bars::default();
-        bars.adopt_workspaces(WORKSPACES, MONITORS, Some("DP-1"));
+        bars.adopt_workspaces(WORKSPACES, MONITORS, Some("DP-1"), Duration::ZERO);
 
-        assert!(bars.workspaces_for("DP-1")[1].output_focused);
-        assert!(!bars.workspaces_for("HDMI-A-1")[0].output_focused);
+        assert!(bars.workspaces_for("DP-1", Duration::ZERO)[1].output_focused);
+        assert!(!bars.workspaces_for("HDMI-A-1", Duration::ZERO)[0].output_focused);
 
-        assert!(bars.adopt_workspaces(WORKSPACES, MONITORS, Some("HDMI-A-1")));
-        assert!(!bars.workspaces_for("DP-1")[1].output_focused);
-        assert!(bars.workspaces_for("HDMI-A-1")[0].output_focused);
+        assert!(bars.adopt_workspaces(WORKSPACES, MONITORS, Some("HDMI-A-1"), Duration::ZERO));
+        assert!(!bars.workspaces_for("DP-1", Duration::ZERO)[1].output_focused);
+        assert!(bars.workspaces_for("HDMI-A-1", Duration::ZERO)[0].output_focused);
     }
 
     #[test]
     fn missing_or_unknown_focus_leaves_every_output_unaccented() {
         let mut bars = Bars::default();
-        assert!(bars.adopt_workspaces(WORKSPACES, MONITORS, None));
+        assert!(bars.adopt_workspaces(WORKSPACES, MONITORS, None, Duration::ZERO));
         assert!(
             bars.workspaces
                 .iter()
                 .all(|workspace| !workspace.output_focused)
         );
 
-        assert!(!bars.adopt_workspaces(WORKSPACES, MONITORS, Some("unknown")));
+        assert!(!bars.adopt_workspaces(WORKSPACES, MONITORS, Some("unknown"), Duration::ZERO));
         assert!(
             bars.workspaces
                 .iter()
@@ -370,10 +456,10 @@ mod tests {
     #[test]
     fn unchanged_state_reports_no_change_so_nothing_redraws() {
         let mut bars = Bars::default();
-        assert!(bars.adopt_workspaces(WORKSPACES, MONITORS, Some("DP-1")));
+        assert!(bars.adopt_workspaces(WORKSPACES, MONITORS, Some("DP-1"), Duration::ZERO));
 
         // Events fire far more often than the state behind them actually differs.
-        assert!(!bars.adopt_workspaces(WORKSPACES, MONITORS, Some("DP-1")));
+        assert!(!bars.adopt_workspaces(WORKSPACES, MONITORS, Some("DP-1"), Duration::ZERO));
         assert!(bars.clear_workspaces());
         assert!(!bars.clear_workspaces());
     }
@@ -381,51 +467,130 @@ mod tests {
     #[test]
     fn an_urgent_workspace_survives_an_unrelated_refresh() {
         let mut bars = Bars::default();
-        bars.adopt_workspaces(WORKSPACES, MONITORS, Some("DP-1"));
+        bars.adopt_workspaces(WORKSPACES, MONITORS, Some("DP-1"), Duration::ZERO);
 
         // Workspace 1 is not the focused one on DP-1.
         assert!(bars.mark_urgent(1));
         // An unrelated refresh (same reply, nothing actually changed) must not drop it.
-        bars.adopt_workspaces(WORKSPACES, MONITORS, Some("DP-1"));
+        bars.adopt_workspaces(WORKSPACES, MONITORS, Some("DP-1"), Duration::ZERO);
 
-        assert!(bars.workspaces_for("DP-1")[0].urgent);
+        assert!(bars.workspaces_for("DP-1", Duration::ZERO)[0].urgent);
     }
 
     #[test]
     fn focusing_an_urgent_workspace_clears_it() {
         let mut bars = Bars::default();
-        bars.adopt_workspaces(WORKSPACES, MONITORS, Some("DP-1"));
+        bars.adopt_workspaces(WORKSPACES, MONITORS, Some("DP-1"), Duration::ZERO);
         bars.mark_urgent(1);
 
         const REFOCUSED: &str = r#"[{"name": "DP-1", "activeWorkspace": {"id": 1}},
             {"name": "HDMI-A-1", "activeWorkspace": {"id": 5}}]"#;
-        bars.adopt_workspaces(WORKSPACES, REFOCUSED, Some("DP-1"));
+        bars.adopt_workspaces(WORKSPACES, REFOCUSED, Some("DP-1"), Duration::ZERO);
 
-        let workspace = &bars.workspaces_for("DP-1")[0];
+        let workspace = &bars.workspaces_for("DP-1", Duration::ZERO)[0];
         assert!(workspace.focused);
         assert!(!workspace.urgent);
     }
 
     #[test]
+    fn the_active_pill_grows_into_its_width_rather_than_jumping_to_it() {
+        // The active pill is the widest thing on the bar, and everything to its right sits after
+        // it. A width that switched between two values on every workspace change is a bar that
+        // flinches, and the eye reads the flinch as the whole island moving.
+        let mut bars = Bars::default();
+        bars.adopt_workspaces(WORKSPACES, MONITORS, Some("DP-1"), Duration::ZERO);
+        let start = Duration::from_secs(10);
+        // The fixture starts focused on 2; focus moves back to 1 on the same output.
+        assert!(bars.adopt_workspaces(
+            WORKSPACES,
+            r#"[{"name": "DP-1", "activeWorkspace": {"id": 1}},
+        {"name": "HDMI-A-1", "activeWorkspace": {"id": 5}}]"#,
+            Some("DP-1"),
+            start,
+        ));
+
+        let growth = |now| {
+            bars.workspaces_for("DP-1", now)
+                .into_iter()
+                .map(|workspace| workspace.growth)
+                .collect::<Vec<_>>()
+        };
+
+        // At the start the one arriving has none of the width and the one leaving has all of it.
+        assert_eq!(growth(start), vec![0.0, 1.0]);
+        // Part way, both are somewhere in between and they always add up to one — the island
+        // keeps its width, so nothing to the right of it slides.
+        let middle = growth(start + motion::SHORT / 2);
+        assert!(middle[0] > 0.0 && middle[0] < 1.0);
+        assert!((middle[0] + middle[1] - 1.0).abs() < f32::EPSILON);
+        // And it stops where it was going.
+        assert_eq!(growth(start + motion::SHORT), vec![1.0, 0.0]);
+        assert_eq!(growth(start + motion::SHORT * 4), vec![1.0, 0.0]);
+
+        assert_eq!(bars.motion_remaining(start), Some(motion::SHORT));
+        assert_eq!(bars.motion_remaining(start + motion::SHORT), None);
+    }
+
+    #[test]
+    fn a_bar_that_has_never_seen_focus_move_draws_what_it_always_did() {
+        // Nothing animates into existence. A pill grown out of nothing on every login would be
+        // motion reporting a change that did not happen.
+        let mut bars = Bars::default();
+        bars.adopt_workspaces(WORKSPACES, MONITORS, Some("HDMI-A-1"), Duration::ZERO);
+
+        for workspace in bars.workspaces_for("DP-1", Duration::ZERO) {
+            assert_eq!(workspace.growth, f32::from(u8::from(workspace.focused)));
+        }
+        assert_eq!(bars.motion_remaining(Duration::ZERO), None);
+    }
+
+    #[test]
+    fn a_second_move_replaces_the_first_rather_than_queueing_behind_it() {
+        // The user has already moved on. A pill still catching up to a workspace they left is a
+        // bar reporting the past.
+        let mut bars = Bars::default();
+        let start = Duration::from_secs(10);
+        bars.adopt_workspaces(WORKSPACES, MONITORS, Some("DP-1"), start);
+        let interrupted = start + motion::SHORT / 3;
+        assert!(bars.adopt_workspaces(
+            WORKSPACES,
+            r#"[{"name": "DP-1", "activeWorkspace": {"id": 1}},
+        {"name": "HDMI-A-1", "activeWorkspace": {"id": 5}}]"#,
+            Some("DP-1"),
+            interrupted,
+        ));
+
+        // The clock restarts from the interruption, so the new move gets its whole length.
+        assert_eq!(bars.motion_remaining(interrupted), Some(motion::SHORT));
+        assert_eq!(
+            bars.workspaces_for("DP-1", interrupted + motion::SHORT)
+                .into_iter()
+                .map(|workspace| workspace.growth)
+                .collect::<Vec<_>>(),
+            vec![1.0, 0.0]
+        );
+    }
+
+    #[test]
     fn a_workspace_already_focused_cannot_be_marked_urgent() {
         let mut bars = Bars::default();
-        bars.adopt_workspaces(WORKSPACES, MONITORS, Some("DP-1"));
+        bars.adopt_workspaces(WORKSPACES, MONITORS, Some("DP-1"), Duration::ZERO);
 
         // Workspace 2 is the focused one on DP-1.
         assert!(!bars.mark_urgent(2));
-        assert!(!bars.workspaces_for("DP-1")[1].urgent);
+        assert!(!bars.workspaces_for("DP-1", Duration::ZERO)[1].urgent);
     }
 
     #[test]
     fn losing_the_compositor_stream_forgets_urgency_too() {
         let mut bars = Bars::default();
-        bars.adopt_workspaces(WORKSPACES, MONITORS, Some("DP-1"));
+        bars.adopt_workspaces(WORKSPACES, MONITORS, Some("DP-1"), Duration::ZERO);
         bars.mark_urgent(1);
 
         assert!(bars.clear_workspaces());
-        bars.adopt_workspaces(WORKSPACES, MONITORS, Some("DP-1"));
+        bars.adopt_workspaces(WORKSPACES, MONITORS, Some("DP-1"), Duration::ZERO);
 
-        assert!(!bars.workspaces_for("DP-1")[0].urgent);
+        assert!(!bars.workspaces_for("DP-1", Duration::ZERO)[0].urgent);
     }
 
     #[test]

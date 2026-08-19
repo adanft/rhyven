@@ -889,13 +889,13 @@ struct PillGeometry<'a> {
     workspace: &'a Workspace,
 }
 
+/// How wide one pill is drawn.
+///
+/// Interpolated rather than switched. The active pill is the widest thing on the bar, and a
+/// width that jumped between two values on every workspace change is a bar that flinches — the
+/// eye reads the jump as the whole island moving, because everything to the right of it does.
 fn pill_width(workspace: &Workspace) -> f32 {
-    PILL_HEIGHT
-        * if workspace.focused {
-            PILL_ACTIVE_WIDTH_FACTOR
-        } else {
-            1.0
-        }
+    PILL_HEIGHT * (1.0 + workspace.growth.clamp(0.0, 1.0) * (PILL_ACTIVE_WIDTH_FACTOR - 1.0))
 }
 
 /// The style module values are drawn in, at logical scale, for the host to measure them with.
@@ -946,6 +946,7 @@ mod tests {
                 name: format!("{}", index + 1),
                 output: "DP-1".into(),
                 focused: index == focused,
+                growth: f32::from(u8::from(index == focused)),
                 output_focused: true,
                 windows: 1,
                 urgent: false,
@@ -963,6 +964,7 @@ mod tests {
             name: "1".into(),
             output: output.into(),
             focused: true,
+            growth: 1.0,
             output_focused,
             windows,
             urgent: false,
@@ -1545,6 +1547,7 @@ mod tests {
                 name: "1".into(),
                 output: "DP-1".into(),
                 focused: true,
+                growth: 1.0,
                 output_focused: true,
                 windows: 0,
                 urgent: false,
@@ -1554,6 +1557,7 @@ mod tests {
                 name: "2".into(),
                 output: "DP-1".into(),
                 focused: false,
+                growth: 0.0,
                 output_focused: true,
                 windows: 2,
                 urgent: false,
@@ -1563,6 +1567,7 @@ mod tests {
                 name: "3".into(),
                 output: "DP-1".into(),
                 focused: false,
+                growth: 0.0,
                 output_focused: true,
                 windows: 0,
                 urgent: false,
