@@ -77,12 +77,31 @@ impl Panel {
     /// nothing else. Asking them for a colour would make them depend on a palette to answer a
     /// question that has never involved one.
     pub fn bounds(self, output_width: i32, output_height: i32) -> Rect {
+        let available_width =
+            (output_width.max(0) as f32 - theme::PANEL_OUTPUT_MARGIN * 2.0).max(0.0);
+        let available_height =
+            (output_height.max(0) as f32 - theme::PANEL_OUTPUT_MARGIN * 2.0).max(0.0);
         Rect::centered(
-            output_width as f32,
-            output_height as f32,
-            self.width as f32,
-            self.height as f32,
+            output_width.max(0) as f32,
+            output_height.max(0) as f32,
+            (self.width as f32).min(available_width),
+            (self.height as f32).min(available_height),
         )
+    }
+
+    fn grid_dimensions(self, output_width: i32, output_height: i32) -> (usize, usize) {
+        let panel = self.bounds(output_width, output_height);
+        let content_width = (panel.width - theme::LAUNCHER_OUTER_SPACING * 2.0).max(0.0);
+        let content_height = (panel.height
+            - theme::LAUNCHER_OUTER_SPACING * 2.0
+            - theme::INPUT_HEIGHT
+            - theme::LAUNCHER_SECTION_GAP)
+            .max(0.0);
+        let columns = ((content_width / theme::APP_GRID_CELL_HEIGHT).floor() as usize)
+            .clamp(1, theme::APP_GRID_COLUMNS);
+        let rows = ((content_height / theme::APP_GRID_CELL_HEIGHT).floor() as usize)
+            .clamp(1, theme::APP_GRID_ROWS);
+        (columns, rows)
     }
 
     pub fn rounded_rect(
@@ -101,10 +120,12 @@ impl Panel {
     /// Places the launcher-owned search field within this panel.
     pub(crate) fn search_input(self, output_width: i32, output_height: i32) -> LauncherSearchField {
         let panel = self.bounds(output_width, output_height);
+        let (columns, _) = self.grid_dimensions(output_width, output_height);
+        let width = theme::APP_GRID_CELL_HEIGHT * columns as f32;
         LauncherSearchField::new(Rect::new(
-            panel.x + theme::LAUNCHER_OUTER_SPACING,
+            panel.x + (panel.width - width) * 0.5,
             panel.y + theme::LAUNCHER_OUTER_SPACING,
-            panel.width - theme::LAUNCHER_OUTER_SPACING * 2.0,
+            width,
             theme::INPUT_HEIGHT,
         ))
     }
@@ -112,15 +133,16 @@ impl Panel {
     pub fn app_grid(self, output_width: i32, output_height: i32, scroll_rows: usize) -> AppGrid {
         let panel = self.bounds(output_width, output_height);
         let input = self.search_input(output_width, output_height);
-        let grid_width = theme::APP_GRID_CELL_HEIGHT * theme::APP_GRID_COLUMNS as f32;
+        let (columns, rows) = self.grid_dimensions(output_width, output_height);
+        let grid_width = theme::APP_GRID_CELL_HEIGHT * columns as f32;
         AppGrid {
             bounds: Rect::new(
                 panel.x + (panel.width - grid_width) * 0.5,
                 input.bounds.y + input.bounds.height + theme::LAUNCHER_SECTION_GAP,
                 grid_width,
-                theme::APP_GRID_CELL_HEIGHT * theme::APP_GRID_ROWS as f32,
+                theme::APP_GRID_CELL_HEIGHT * rows as f32,
             ),
-            columns: theme::APP_GRID_COLUMNS,
+            columns,
             scroll_rows,
         }
     }
@@ -186,6 +208,72 @@ mod tests {
         assert_eq!(grid.cell(0).width, 110.0);
         assert_eq!(grid.cell(0).height, 110.0);
         assert_eq!(grid.visible_rows(), theme::APP_GRID_ROWS);
+    }
+
+    #[test]
+    fn launcher_derives_one_to_three_columns_from_narrow_outputs() {
+        let panel = Panel::launcher();
+
+        for (output_width, expected_panel_width, expected_columns) in
+            [(274, 146.0, 1), (384, 256.0, 2), (494, 366.0, 3)]
+        {
+            let bounds = panel.bounds(output_width, 720);
+            let input = panel.search_input(output_width, 720);
+            let grid = panel.app_grid(output_width, 720, 0);
+
+            assert_eq!(bounds, Rect::new(64.0, 92.0, expected_panel_width, 536.0));
+            assert_eq!(grid.columns, expected_columns);
+            assert_eq!(grid.bounds.width, expected_columns as f32 * 110.0);
+            assert_eq!(input.bounds.width, grid.bounds.width);
+            assert_eq!(input.bounds.x, grid.bounds.x);
+        }
+    }
+
+    #[test]
+    fn short_output_reduces_visible_rows_and_scroll_range() {
+        let panel = Panel::launcher();
+        let bounds = panel.bounds(1280, 444);
+        let grid = panel.app_grid(1280, 444, 0);
+
+        assert_eq!(bounds, Rect::new(402.0, 64.0, 476.0, 316.0));
+        assert_eq!(grid.columns, 4);
+        assert_eq!(grid.visible_rows(), 2);
+        assert_eq!(grid.max_scroll_rows(12), 1);
+        assert_eq!(
+            grid.bounds.y + grid.bounds.height,
+            bounds.y + bounds.height - 18.0
+        );
+    }
+
+    #[test]
+    fn minimal_supported_output_fits_one_complete_cell_inside_safe_margins() {
+        let panel = Panel::launcher();
+        let bounds = panel.bounds(274, 334);
+        let input = panel.search_input(274, 334);
+        let grid = panel.app_grid(274, 334, 0);
+
+        assert_eq!(bounds, Rect::new(64.0, 64.0, 146.0, 206.0));
+        assert_eq!(input.bounds, Rect::new(82.0, 82.0, 110.0, 42.0));
+        assert_eq!(grid.bounds, Rect::new(82.0, 142.0, 110.0, 110.0));
+        assert_eq!(grid.columns, 1);
+        assert_eq!(grid.visible_rows(), 1);
+    }
+
+    #[test]
+    fn adaptive_grid_hit_testing_uses_the_derived_columns() {
+        let grid = Panel::launcher().app_grid(384, 720, 0);
+        let second = grid.card(1);
+
+        assert_eq!(grid.columns, 2);
+        assert_eq!(
+            grid.hit(
+                second.x + second.width * 0.5,
+                second.y + second.height * 0.5,
+                3,
+            ),
+            Some(1)
+        );
+        assert_eq!(grid.hit(grid.bounds.x - 1.0, grid.bounds.y, 3), None);
     }
 
     #[test]

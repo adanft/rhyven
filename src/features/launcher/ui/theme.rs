@@ -12,6 +12,8 @@ const METRICS: Metrics = Theme::DEFAULT.metrics;
 pub const PANEL_WIDTH: i32 = 476;
 pub const PANEL_HEIGHT: i32 = 536;
 pub const PANEL_RADIUS: f32 = METRICS.radius.xl;
+/// Space kept between the panel and every output edge while the output can fit one grid cell.
+pub const PANEL_OUTPUT_MARGIN: f32 = 64.0;
 
 /// The panel's own margin, and the gap between the field and the grid: one distance, because the
 /// grid should sit as far from the field as it does from the edge. Written as a sum because the

@@ -204,6 +204,8 @@ impl LauncherFeature {
                 self.width = width;
                 self.height = height;
                 self.cursor_map = None;
+                let count = self.visible_apps().len();
+                self.reveal_selected_app(count);
                 self.update_hovered_app();
                 LauncherOutput::redraw()
             }
@@ -477,8 +479,18 @@ impl LauncherFeature {
             return false;
         };
         self.selected_app = selected;
+        self.reveal_selected_app(count);
+        true
+    }
+
+    fn reveal_selected_app(&mut self, count: usize) {
         let grid = self.app_grid();
-        let selected_row = selected / grid.columns;
+        if count == 0 {
+            self.app_scroll_rows = 0;
+            return;
+        }
+        self.app_scroll_rows = self.app_scroll_rows.min(grid.max_scroll_rows(count));
+        let selected_row = self.selected_app / grid.columns;
         if selected_row < self.app_scroll_rows {
             self.app_scroll_rows = selected_row;
         } else if selected_row >= self.app_scroll_rows.saturating_add(grid.visible_rows()) {
@@ -487,7 +499,6 @@ impl LauncherFeature {
                 .saturating_sub(grid.visible_rows())
                 .min(grid.max_scroll_rows(count));
         }
-        true
     }
 
     fn apply_output(&mut self, output: LauncherOutput) -> OverlayEffect {
@@ -806,6 +817,43 @@ mod tests {
             feature.panel_bounds(1280, 720),
             Panel::launcher().bounds(1280, 720)
         );
+    }
+
+    #[test]
+    fn vertical_keyboard_movement_uses_the_adaptive_column_stride() {
+        let mut feature = LauncherFeature::new(vec![app(); 6]);
+        feature.handle(LauncherInput::Resized {
+            width: 384,
+            height: 720,
+        });
+
+        feature.handle(LauncherInput::Key(KeyInput::Action(KeyAction::Down)));
+
+        assert_eq!(feature.selected_app, 2);
+        assert_eq!(feature.app_grid().columns, 2);
+    }
+
+    #[test]
+    fn selected_card_remains_visible_after_output_reflow() {
+        let mut feature = LauncherFeature::new(vec![app(); 16]);
+        feature.handle(LauncherInput::Resized {
+            width: 1280,
+            height: 720,
+        });
+        for _ in 0..3 {
+            feature.handle(LauncherInput::Key(KeyInput::Action(KeyAction::Down)));
+        }
+        assert_eq!(feature.selected_app, 12);
+
+        feature.handle(LauncherInput::Resized {
+            width: 384,
+            height: 444,
+        });
+
+        let grid = feature.app_grid();
+        assert_eq!((grid.columns, grid.visible_rows()), (2, 2));
+        assert!(grid.visible_range(16).contains(&feature.selected_app));
+        assert_eq!(feature.app_scroll_rows, 5);
     }
 
     #[test]
