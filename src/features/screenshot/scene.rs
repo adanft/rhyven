@@ -28,8 +28,14 @@ const fn target_content(target: Target) -> (&'static str, &'static str) {
     }
 }
 
+/// Draws the panel.
+///
+/// `cursor_thrown` is how far the cursor switch's knob is across, from fully off to fully on.
+/// Passed in rather than derived from the model: what the switch is set to is a fact about the
+/// capture, and where its knob is right now is a fact about this frame.
 pub(crate) fn scene(
     model: &ScreenshotModel,
+    cursor_thrown: f32,
     current: &Theme,
     width: i32,
     height: i32,
@@ -107,7 +113,7 @@ pub(crate) fn scene(
             colors.track_off
         },
     ));
-    let knob = layout.cursor_knob(model.include_cursor);
+    let knob = layout.cursor_knob(cursor_thrown);
     shapes.push(RoundedRect::new(
         knob,
         CornerRadii::all(knob.height * 0.5),
@@ -206,8 +212,14 @@ mod tests {
 
     const COLORS: Colors = Colors::resolve(&Theme::DEFAULT.palette);
 
+    /// The panel with its switch at rest, which is where every frame but the hundred and twenty
+    /// milliseconds after a press finds it.
     fn drawn(model: &ScreenshotModel) -> OverlayScene {
-        scene(model, &Theme::DEFAULT, 1920, 1080)
+        thrown(model, f32::from(u8::from(model.include_cursor)))
+    }
+
+    fn thrown(model: &ScreenshotModel, cursor_thrown: f32) -> OverlayScene {
+        scene(model, cursor_thrown, &Theme::DEFAULT, 1920, 1080)
     }
 
     #[test]
@@ -293,7 +305,7 @@ mod tests {
         assert!(
             off.shapes
                 .iter()
-                .any(|shape| shape.bounds == layout.cursor_knob(false))
+                .any(|shape| shape.bounds == layout.cursor_knob(0.0))
         );
 
         model.include_cursor = true;
@@ -309,9 +321,38 @@ mod tests {
         assert!(
             on.shapes
                 .iter()
-                .any(|shape| shape.bounds == layout.cursor_knob(true))
+                .any(|shape| shape.bounds == layout.cursor_knob(1.0))
         );
-        assert_ne!(layout.cursor_knob(true), layout.cursor_knob(false));
+        assert_ne!(layout.cursor_knob(1.0), layout.cursor_knob(0.0));
+    }
+
+    #[test]
+    fn the_knob_slides_across_rather_than_appearing_at_the_other_end() {
+        // A control whose only moving part teleports says the state changed without ever showing
+        // it change, which is the difference between a switch and two pictures of one.
+        let model = ScreenshotModel {
+            include_cursor: true,
+            ..ScreenshotModel::default()
+        };
+        let layout = Layout::centered(1920, 1080);
+        let off = layout.cursor_knob(0.0);
+        let on = layout.cursor_knob(1.0);
+
+        let middle = thrown(&model, 0.5);
+        let knob = middle
+            .shapes
+            .iter()
+            .find(|shape| shape.bounds.width == on.width && shape.bounds != on)
+            .expect("the switch draws its knob part way across");
+        assert!(knob.bounds.x > off.x && knob.bounds.x < on.x);
+        // It only ever travels along the track: a knob that drifted would be leaving the control
+        // it belongs to.
+        assert_eq!(knob.bounds.y, on.y);
+        assert_eq!(knob.bounds.height, on.height);
+
+        // And a value past either end is clamped rather than sliding out of the track.
+        assert_eq!(layout.cursor_knob(-1.0), off);
+        assert_eq!(layout.cursor_knob(2.0), on);
     }
 
     #[test]

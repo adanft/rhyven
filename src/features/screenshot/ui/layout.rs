@@ -160,17 +160,17 @@ impl Layout {
         }
     }
 
-    /// Where the switch's knob sits for a given state.
+    /// Where the switch's knob sits, from fully off at zero to fully on at one.
     ///
     /// Derived from the track rather than stored, because the knob has no position of its own —
-    /// it is one of exactly two, and which one is the whole content of the control.
-    pub(crate) fn cursor_knob(self, on: bool) -> Rect {
+    /// it is somewhere between exactly two, and where it is is the whole content of the control.
+    /// A fraction rather than a flag because the knob slides: a control whose only moving part
+    /// teleports says the state changed without ever showing it change.
+    pub(crate) fn cursor_knob(self, thrown: f32) -> Rect {
         let track = self.cursor_switch;
-        let x = if on {
-            track.x + track.width - SWITCH_INSET - SWITCH_KNOB
-        } else {
-            track.x + SWITCH_INSET
-        };
+        let off = track.x + SWITCH_INSET;
+        let on = track.x + track.width - SWITCH_INSET - SWITCH_KNOB;
+        let x = off + (on - off) * thrown.clamp(0.0, 1.0);
         Rect::new(
             x,
             track.y + (track.height - SWITCH_KNOB) * 0.5,
@@ -268,18 +268,27 @@ mod tests {
     }
 
     #[test]
-    fn the_knob_sits_at_one_end_or_the_other_and_never_leaves_its_track() {
+    fn the_knob_never_leaves_its_track_anywhere_along_it() {
+        // Checked all the way across rather than at the two ends, because the knob is now
+        // somewhere between them for a tenth of a second every time it is thrown.
         let layout = Layout::centered(1920, 1080);
         let track = layout.cursor_switch;
 
-        for on in [false, true] {
-            let knob = layout.cursor_knob(on);
+        for step in 0..=10 {
+            let knob = layout.cursor_knob(step as f32 / 10.0);
             assert!(knob.x >= track.x);
             assert!(knob.x + knob.width <= track.x + track.width);
             // Centred vertically whatever the two heights are.
             assert_eq!(knob.y + knob.height * 0.5, track.y + track.height * 0.5);
         }
-        assert!(layout.cursor_knob(true).x > layout.cursor_knob(false).x);
+        assert!(layout.cursor_knob(1.0).x > layout.cursor_knob(0.0).x);
+        // Monotonic: a knob that went backwards partway would read as a bounce nobody asked for.
+        let mut previous = f32::NEG_INFINITY;
+        for step in 0..=10 {
+            let x = layout.cursor_knob(step as f32 / 10.0).x;
+            assert!(x >= previous);
+            previous = x;
+        }
     }
 
     #[test]

@@ -6,11 +6,13 @@ use crate::platform::preferences;
 use crate::platform::screenshot::{self, Completion, Request, Worker};
 use crate::platform::xkb::{KeyAction, KeyInput};
 use crate::runtime::overlay::{
-    OverlayBackgroundStart, OverlayEffect, OverlayFeature, OverlayScene, OverlaySession,
-    PointerCursor, SessionInputEvent,
+    FeatureSources, OverlayBackgroundStart, OverlayEffect, OverlayFeature, OverlayScene,
+    OverlaySession, PointerCursor, SessionInputEvent,
 };
-use crate::shared::ui::Rect;
+use crate::shared::ui::motion;
+use crate::shared::ui::{Motion, Rect};
 use crate::theme::Theme;
+use std::time::{Duration, Instant};
 
 pub(crate) struct ScreenshotFeature {
     model: ScreenshotModel,
@@ -22,6 +24,15 @@ pub(crate) struct ScreenshotFeature {
     worker: Option<Worker>,
     cancellation_requested: bool,
     generation: u64,
+    /// This overlay's own clock. Started when it opens, which is also the last moment before
+    /// anything on it can move.
+    opened: Instant,
+    /// The switch being thrown, while it is still travelling.
+    ///
+    /// Held here rather than on the model so the model stays a value with no clock in it: what
+    /// the switch *is* set to is a fact about the capture, and where its knob happens to be is a
+    /// fact about this second.
+    cursor_motion: Option<Motion>,
 }
 
 impl Default for ScreenshotFeature {
@@ -35,6 +46,8 @@ impl Default for ScreenshotFeature {
             worker: None,
             cancellation_requested: false,
             generation: 0,
+            opened: Instant::now(),
+            cursor_motion: None,
         }
     }
 }
@@ -57,37 +70,40 @@ impl OverlayFeature for ScreenshotFeature {
     }
 
     fn handle_input(&mut self, event: SessionInputEvent) -> OverlayEffect {
-        if matches!(
-            event,
-            SessionInputEvent::Key {
-                input: KeyInput::Action(KeyAction::Dismiss),
-                ..
-            }
-        ) && (self.pending_request.is_some() || self.worker.is_some())
-        {
-            return self.cancel_capture();
+        let before = self.model.include_cursor;
+        let effect = self.dispatch_input(event);
+        // Noticed here rather than reported by the input handlers: every one of them that can
+        // throw the switch would otherwise have to carry a clock it has no other use for.
+        if self.model.include_cursor != before {
+            self.cursor_motion = Some(Motion::starting(self.now(), motion::SHORT));
         }
-        match event {
-            SessionInputEvent::PointerMoved { x, y } => input::pointer_motion(
-                &mut self.model,
-                Layout::centered(self.width, self.height),
-                x,
-                y,
-            ),
-            SessionInputEvent::PointerLeft => input::pointer_leave(&mut self.model),
-            SessionInputEvent::PointerPressed { x, y, .. } => input::pointer_press(
-                &mut self.model,
-                Layout::centered(self.width, self.height),
-                x,
-                y,
-            ),
-            SessionInputEvent::Key { input, .. } => input::key_input(&mut self.model, &input),
-            _ => OverlayEffect::None,
+        effect
+    }
+
+    fn prepare_sources(&mut self) -> FeatureSources {
+        FeatureSources {
+            fds: Vec::new(),
+            // A knob part-way across is a frame owed. Without this the movement finishes on
+            // whatever unrelated event happens next, which is a jump with a delay in front of it.
+            timeout: self.cursor_remaining(),
         }
     }
 
+    fn sources_ready(&mut self, _: &[i16]) -> OverlayEffect {
+        if self.cursor_remaining().is_none() {
+            return OverlayEffect::None;
+        }
+        OverlayEffect::Redraw
+    }
+
     fn scene(&self, width: i32, height: i32, _caret_visible: bool) -> OverlayScene {
-        scene::scene(&self.model, &self.theme, width, height)
+        scene::scene(
+            &self.model,
+            self.cursor_thrown(),
+            &self.theme,
+            width,
+            height,
+        )
     }
 
     fn start_background(&mut self, output_name: Option<&str>) -> OverlayBackgroundStart {
@@ -212,6 +228,59 @@ fn file_name(path: &std::path::Path) -> String {
 
 pub(crate) fn run(control: crate::platform::control::Server) -> Result<(), String> {
     OverlaySession::with_control(ScreenshotFeature::default(), control).run()
+}
+
+impl ScreenshotFeature {
+    fn now(&self) -> Duration {
+        self.opened.elapsed()
+    }
+
+    /// How much of the way across the knob is, from fully off to fully on.
+    fn cursor_thrown(&self) -> f32 {
+        let (from, to) = if self.model.include_cursor {
+            (0.0, 1.0)
+        } else {
+            (1.0, 0.0)
+        };
+        self.cursor_motion
+            .map_or(to, |motion| motion.between(from, to, self.now()))
+    }
+
+    /// How long until the knob has arrived, or nothing when it already has.
+    fn cursor_remaining(&self) -> Option<Duration> {
+        self.cursor_motion
+            .and_then(|motion| motion.remaining(self.now()))
+    }
+
+    fn dispatch_input(&mut self, event: SessionInputEvent) -> OverlayEffect {
+        if matches!(
+            event,
+            SessionInputEvent::Key {
+                input: KeyInput::Action(KeyAction::Dismiss),
+                ..
+            }
+        ) && (self.pending_request.is_some() || self.worker.is_some())
+        {
+            return self.cancel_capture();
+        }
+        match event {
+            SessionInputEvent::PointerMoved { x, y } => input::pointer_motion(
+                &mut self.model,
+                Layout::centered(self.width, self.height),
+                x,
+                y,
+            ),
+            SessionInputEvent::PointerLeft => input::pointer_leave(&mut self.model),
+            SessionInputEvent::PointerPressed { x, y, .. } => input::pointer_press(
+                &mut self.model,
+                Layout::centered(self.width, self.height),
+                x,
+                y,
+            ),
+            SessionInputEvent::Key { input, .. } => input::key_input(&mut self.model, &input),
+            _ => OverlayEffect::None,
+        }
+    }
 }
 
 #[cfg(test)]

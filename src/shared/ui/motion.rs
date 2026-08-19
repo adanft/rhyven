@@ -48,6 +48,11 @@ impl Motion {
         ease_out_cubic((elapsed / self.duration.as_secs_f32()).clamp(0.0, 1.0))
     }
 
+    /// The value between two endpoints at `now`.
+    pub(crate) fn between(self, from: f32, to: f32, now: Duration) -> f32 {
+        from + (to - from) * self.at(now)
+    }
+
     /// How long until it is over, or nothing when it already is.
     ///
     /// What a caller bounds its next wait by: a movement nobody wakes up for is a movement that
@@ -85,6 +90,11 @@ mod tests {
         assert_eq!(motion.at(START + SHORT), 1.0);
         // And stays there. A clock that keeps running is not a movement that keeps going.
         assert_eq!(motion.at(START + SHORT * 4), 1.0);
+
+        assert_eq!(motion.between(4.0, 20.0, START), 4.0);
+        assert_eq!(motion.between(4.0, 20.0, START + SHORT), 20.0);
+        // And backwards is the same movement with its ends swapped, never a special case.
+        assert_eq!(motion.between(20.0, 4.0, START + SHORT), 4.0);
     }
 
     #[test]
