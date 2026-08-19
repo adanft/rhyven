@@ -1470,6 +1470,18 @@ mod tests {
     }
 
     #[test]
+    fn catppuccin_occupied_pills_use_the_reference_secondary_colors() {
+        assert_eq!(
+            BarColors::resolve(&Palette::CATPPUCCIN_MOCHA).pill_occupied,
+            Color::srgb8(0xfa, 0xb3, 0x87)
+        );
+        assert_eq!(
+            BarColors::resolve(&Palette::CATPPUCCIN_LATTE).pill_occupied,
+            Color::srgb8(0xfe, 0x64, 0x0b)
+        );
+    }
+
+    #[test]
     fn a_workspace_shows_its_numeric_id_even_when_renamed() {
         let row = bell(IndicatorState::Empty);
         let layout = BarLayout::new(1920.0);

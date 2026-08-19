@@ -60,7 +60,7 @@ impl Palette {
         secondary: Color::srgb8(0x94, 0xe2, 0xd5),
         info: Color::srgb8(0x89, 0xb4, 0xfa),
         success: Color::srgb8(0xa6, 0xe3, 0xa1),
-        warning: Color::srgb8(0xf9, 0xe2, 0xaf),
+        warning: Color::srgb8(0xfa, 0xb3, 0x87),
         danger: Color::srgb8(0xf3, 0x8b, 0xa8),
     };
 
@@ -87,7 +87,7 @@ impl Palette {
         secondary: Color::srgb8(0x17, 0x92, 0x99),
         info: Color::srgb8(0x1e, 0x66, 0xf5),
         success: Color::srgb8(0x40, 0xa0, 0x2b),
-        warning: Color::srgb8(0xdf, 0x8e, 0x1d),
+        warning: Color::srgb8(0xfe, 0x64, 0x0b),
         danger: Color::srgb8(0xd2, 0x0f, 0x39),
     };
     // The palettes below are imported from the reference rice's own role table rather than

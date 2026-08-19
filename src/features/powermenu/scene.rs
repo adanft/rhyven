@@ -394,6 +394,18 @@ mod tests {
     }
 
     #[test]
+    fn catppuccin_lock_uses_the_reference_secondary_colors() {
+        assert_eq!(
+            action_accent(SessionAction::Lock, &Palette::CATPPUCCIN_MOCHA),
+            Color::srgb8(0xfa, 0xb3, 0x87)
+        );
+        assert_eq!(
+            action_accent(SessionAction::Lock, &Palette::CATPPUCCIN_LATTE),
+            Color::srgb8(0xfe, 0x64, 0x0b)
+        );
+    }
+
+    #[test]
     fn the_chosen_theme_reaches_the_drawn_colours() {
         let model = PowerMenuModel::default();
         let dark = compose(&model, &ThemeId::CatppuccinMocha.theme(), 1920, 1080);
