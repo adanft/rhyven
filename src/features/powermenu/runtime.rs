@@ -119,9 +119,9 @@ impl PowerMenuFeature {
                     self.model.ask(SessionAction::ALL[index]);
                     OverlayEffect::Redraw
                 }
-                // A press on the panel's own background is inert; the session handles a press
-                // outside the panel as a dismissal.
-                None => OverlayEffect::None,
+                // The scrim covers the whole screen, so a release anywhere off the tiles is the
+                // closing gesture.
+                None => OverlayEffect::Dismiss,
             },
             Step::Confirming(pending) => match layout.confirm_button_at(x, y) {
                 Some(ConfirmChoice::Proceed) => self.perform(pending),
@@ -129,7 +129,12 @@ impl PowerMenuFeature {
                     self.model.abandon();
                     OverlayEffect::Redraw
                 }
-                None => OverlayEffect::None,
+                // While a confirmation is open, the scrim cancels the question rather than the
+                // menu: nobody dismisses a "are you sure?" meaning "yes, and also go away".
+                None => {
+                    self.model.abandon();
+                    OverlayEffect::Redraw
+                }
             },
         }
     }
@@ -141,8 +146,10 @@ impl OverlayFeature for PowerMenuFeature {
         self.height = height;
     }
 
-    fn panel_bounds(&self, width: i32, height: i32) -> Rect {
-        Layout::centered(width, height).panel
+    fn panel_bounds(&self, _width: i32, _height: i32) -> Rect {
+        // The scrim is the panel: input lands everywhere, so the closing click is absorbed here
+        // rather than falling through to whatever window sits underneath.
+        Rect::new(0.0, 0.0, _width as f32, _height as f32)
     }
 
     fn hovered_cursor(&self) -> Option<PointerCursor> {
@@ -272,11 +279,12 @@ mod tests {
     }
 
     #[test]
-    fn releasing_outside_a_control_commits_nothing() {
+    fn releasing_on_the_scrim_cancels_the_confirmation_not_the_menu() {
         let mut feature = sized();
         feature.handle_input(key(KeyAction::Activate));
 
-        // Pressing a button and releasing off it is how a user takes back a click.
+        // Releasing on the scrim while a confirmation is open cancels the question, never the
+        // menu: nobody dismisses "are you sure?" meaning "yes, and also go away".
         let effect = feature.handle_input(SessionInputEvent::PointerReleased {
             serial: 0,
             time_millis: 0,
@@ -284,8 +292,8 @@ mod tests {
             y: 0,
         });
 
-        assert_eq!(effect, OverlayEffect::None);
-        assert_eq!(feature.model.step, Step::Confirming(SessionAction::Lock));
+        assert_eq!(effect, OverlayEffect::Redraw);
+        assert_eq!(feature.model.step, Step::Choosing);
     }
 
     #[test]
@@ -298,10 +306,13 @@ mod tests {
     }
 
     #[test]
-    fn the_panel_the_session_clips_to_is_the_one_hit_testing_uses() {
+    fn the_session_clips_to_the_whole_screen_so_the_scrim_takes_the_click() {
         let feature = sized();
 
-        assert_eq!(feature.panel_bounds(1920, 1080), feature.layout().panel);
+        assert_eq!(
+            feature.panel_bounds(1920, 1080),
+            Rect::new(0.0, 0.0, 1920.0, 1080.0)
+        );
     }
 
     #[test]
