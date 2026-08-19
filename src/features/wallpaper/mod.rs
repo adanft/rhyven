@@ -2,7 +2,8 @@
 
 use crate::platform::icon::IconPixels;
 use crate::platform::wallpaper::{
-    Entry, GalleryUpdate, GalleryWorker, ImageFormat, PAGE_SIZE, apply_async,
+    Entry, GalleryUpdate, GalleryWorker, ImageFormat, PAGE_SIZE, WallpaperDirectory, apply_async,
+    wallpaper_directory,
 };
 use crate::platform::xkb::{KeyAction, KeyInput};
 use crate::runtime::overlay::{
@@ -118,13 +119,14 @@ impl Colors {
 }
 
 pub(crate) fn run(control: crate::platform::control::Server) -> Result<(), String> {
-    OverlaySession::with_control(WallpaperFeature::new()?, control).run()
+    OverlaySession::with_control(WallpaperFeature::new(wallpaper_directory()?)?, control).run()
 }
 
 struct WallpaperFeature {
     /// Resolved once, when the overlay starts. An overlay is a short-lived process, so there is
     /// nothing to re-read: it opens, is looked at, and exits.
     theme: Theme,
+    wallpaper_directory: WallpaperDirectory,
     entries: Option<Result<Vec<Entry>, String>>,
     /// What the filter admits, which is what every index in this feature refers to.
     visible: Vec<Entry>,
@@ -167,9 +169,11 @@ struct WallpaperFeature {
 }
 
 impl WallpaperFeature {
-    fn new() -> Result<Self, String> {
+    fn new(wallpaper_directory: WallpaperDirectory) -> Result<Self, String> {
+        let gallery_worker = GalleryWorker::start(wallpaper_directory.clone())?;
         Ok(Self {
             theme: preferences::theme().map_or(Theme::DEFAULT, ThemeId::theme),
+            wallpaper_directory,
             entries: None,
             visible: Vec::new(),
             formats: Vec::new(),
@@ -183,7 +187,7 @@ impl WallpaperFeature {
             scroll: 0,
             width: 0,
             height: 0,
-            gallery_worker: GalleryWorker::start()?,
+            gallery_worker,
             thumbnails: HashMap::new(),
             thumbnail_generation: 0,
             thumbnails_pending: 0,
@@ -735,7 +739,10 @@ impl OverlayFeature for WallpaperFeature {
             }
             Some(Err(error)) => scene.text.push(message(error, layout.panel, colors)),
             Some(Ok(entries)) if entries.is_empty() => scene.text.push(message(
-                "No supported wallpapers in ~/Wallpapers",
+                &format!(
+                    "No supported wallpapers in {}",
+                    self.wallpaper_directory.as_path().display()
+                ),
                 layout.panel,
                 colors,
             )),
@@ -1186,6 +1193,14 @@ mod tests {
     use crate::platform::wallpaper::ImageFormat;
     use crate::shared::ui::CursorStop;
 
+    fn feature() -> WallpaperFeature {
+        WallpaperFeature::new(
+            WallpaperDirectory::new(std::path::PathBuf::from("/tmp/wayface-wallpapers"))
+                .expect("absolute test directory"),
+        )
+        .expect("gallery worker starts")
+    }
+
     fn key(action: KeyAction) -> SessionInputEvent {
         SessionInputEvent::Key {
             serial: 0,
@@ -1205,7 +1220,7 @@ mod tests {
     #[test]
     fn selecting_valid_entry_launches_once_and_dismisses() {
         let path = std::path::PathBuf::from("/wallpaper.png");
-        let mut feature = WallpaperFeature::new().expect("gallery worker starts");
+        let mut feature = feature();
         feature.adopt_entries(Ok(vec![Entry {
             path: path.clone(),
             format: ImageFormat::Png,
@@ -1231,7 +1246,7 @@ mod tests {
 
     #[test]
     fn the_scene_draws_the_filtered_view_and_says_so_when_it_is_empty() {
-        let mut feature = WallpaperFeature::new().expect("gallery worker starts");
+        let mut feature = feature();
         feature.resized(1920, 1080);
         feature.adopt_entries(Ok(vec![
             Entry {
@@ -1266,7 +1281,7 @@ mod tests {
 
     #[test]
     fn the_cursor_states_what_a_press_would_do() {
-        let mut feature = WallpaperFeature::new().expect("gallery worker starts");
+        let mut feature = feature();
         feature.resized(1920, 1080);
         feature.adopt_entries(Ok(vec![Entry {
             path: std::path::PathBuf::from("/wallpaper.png"),
@@ -1294,7 +1309,7 @@ mod tests {
 
     #[test]
     fn panel_bounds_matches_the_rect_hit_testing_already_uses() {
-        let feature = WallpaperFeature::new().expect("gallery worker starts");
+        let feature = feature();
 
         assert_eq!(
             feature.panel_bounds(1920, 1080),
@@ -1307,7 +1322,7 @@ mod tests {
         // The panel is its grid plus its header, and neither depends on how many wallpapers were
         // found. A gallery that resized as entries arrived would move under a pointer already
         // hovering a card, which is the one moment it must not.
-        let mut feature = WallpaperFeature::new().expect("gallery worker starts");
+        let mut feature = feature();
         let before = feature.panel_bounds(1920, 1080);
 
         feature.adopt_entries(Ok(vec![
@@ -1680,7 +1695,7 @@ mod tests {
 
     /// A gallery holding one entry per named format.
     fn mixed() -> WallpaperFeature {
-        let mut feature = WallpaperFeature::new().expect("feature");
+        let mut feature = feature();
         feature.resized(1920, 1080);
         feature.adopt_entries(Ok(vec![
             Entry {
@@ -1743,7 +1758,7 @@ mod tests {
 
     #[test]
     fn one_format_offers_no_chips_to_press() {
-        let mut feature = WallpaperFeature::new().expect("feature");
+        let mut feature = feature();
         feature.adopt_entries(Ok(vec![Entry {
             path: "/w/only.png".into(),
             format: ImageFormat::Png,
@@ -1780,7 +1795,7 @@ mod tests {
 
     /// A gallery holding the given names, all of one format, ready to be searched.
     fn gallery_of(names: &[&str]) -> WallpaperFeature {
-        let mut feature = WallpaperFeature::new().expect("gallery worker starts");
+        let mut feature = feature();
         feature.adopt_entries(Ok(names
             .iter()
             .map(|name| Entry {
@@ -1828,7 +1843,7 @@ mod tests {
 
     #[test]
     fn a_search_and_a_format_chip_narrow_together_rather_than_replacing_each_other() {
-        let mut feature = WallpaperFeature::new().expect("gallery worker starts");
+        let mut feature = feature();
         feature.adopt_entries(Ok(vec![
             Entry {
                 path: std::path::PathBuf::from("/w/sunset.png"),

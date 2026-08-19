@@ -2,7 +2,7 @@
 
 use super::preferences;
 use crate::platform::icon::{IconPixels, decode_wallpaper_thumbnail};
-use std::ffi::OsString;
+use std::ffi::{OsStr, OsString};
 use std::fs::{self, File, OpenOptions};
 use std::io::{Read, Write};
 use std::os::fd::{AsRawFd, FromRawFd, OwnedFd, RawFd};
@@ -109,6 +109,53 @@ impl ImageFormat {
 pub(crate) struct Entry {
     pub(crate) path: PathBuf,
     pub(crate) format: ImageFormat,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct WallpaperDirectory(PathBuf);
+
+impl WallpaperDirectory {
+    pub(crate) fn new(path: PathBuf) -> Result<Self, String> {
+        if path.is_absolute() {
+            Ok(Self(path))
+        } else {
+            Err("wallpaper directory must be an absolute path".into())
+        }
+    }
+
+    pub(crate) fn as_path(&self) -> &Path {
+        &self.0
+    }
+}
+
+/// Resolves the wallpaper root once at overlay startup.
+pub(crate) fn wallpaper_directory() -> Result<WallpaperDirectory, String> {
+    wallpaper_directory_from(
+        std::env::var_os("AWWW_WALLPAPERS_DIR").as_deref(),
+        std::env::var_os("HOME").as_deref(),
+    )
+}
+
+fn wallpaper_directory_from(
+    configured: Option<&OsStr>,
+    home: Option<&OsStr>,
+) -> Result<WallpaperDirectory, String> {
+    if let Some(path) = configured.and_then(absolute_environment_path) {
+        return WallpaperDirectory::new(path);
+    }
+    let home = home
+        .and_then(absolute_environment_path)
+        .ok_or("HOME must be a nonempty absolute path to locate ~/Wallpapers")?;
+    WallpaperDirectory::new(home.join("Wallpapers"))
+}
+
+fn absolute_environment_path(value: &OsStr) -> Option<PathBuf> {
+    let value = value.to_str()?;
+    if value.is_empty() || value.as_bytes().contains(&0) {
+        return None;
+    }
+    let path = PathBuf::from(value);
+    path.is_absolute().then_some(path)
 }
 
 /// A bounded, generation-tagged gallery update produced away from the Wayland thread.
@@ -658,7 +705,7 @@ pub(crate) struct GalleryWorker {
 }
 
 impl GalleryWorker {
-    pub(crate) fn start() -> Result<Self, String> {
+    pub(crate) fn start(directory: WallpaperDirectory) -> Result<Self, String> {
         // SAFETY: eventfd has no pointer arguments and returns a newly owned descriptor.
         let wake = unsafe { eventfd(0, EFD_CLOEXEC | EFD_NONBLOCK) };
         if wake < 0 {
@@ -689,7 +736,13 @@ impl GalleryWorker {
         let thread = thread::Builder::new()
             .name("wayface-wallpaper".into())
             .spawn(move || {
-                run_gallery_worker(worker_demand, worker_updates, worker_wake, worker_timing)
+                run_gallery_worker(
+                    directory,
+                    worker_demand,
+                    worker_updates,
+                    worker_wake,
+                    worker_timing,
+                )
             })
             .map_err(|error| format!("unable to start wallpaper worker: {error}"))?;
         Ok(Self {
@@ -772,13 +825,14 @@ impl Drop for GalleryWorker {
 }
 
 fn run_gallery_worker(
+    directory: WallpaperDirectory,
     shared_demand: Arc<(Mutex<DemandSlot>, Condvar)>,
     updates: Arc<Mutex<ResultQueue>>,
     wake: Arc<OwnedFd>,
     timing: Option<Arc<Mutex<ThumbnailTiming>>>,
 ) {
     let discovery_started = timing.as_ref().map(|_| Instant::now());
-    let discovery = discover();
+    let discovery = discover_in(directory.as_path());
     let cache = ThumbnailCache::open();
     if let Some(started) = discovery_started {
         report_discovery(
@@ -991,15 +1045,6 @@ mod gallery_worker_tests {
     }
 }
 
-pub(crate) fn discover() -> Result<Vec<Entry>, String> {
-    let home = std::env::var_os("HOME").ok_or("HOME is required to locate ~/Wallpapers")?;
-    let home = PathBuf::from(home);
-    if !home.is_absolute() {
-        return Err("HOME must be an absolute path to locate ~/Wallpapers".into());
-    }
-    discover_in(&home.join("Wallpapers"))
-}
-
 fn discover_in(directory: &Path) -> Result<Vec<Entry>, String> {
     let metadata = fs::symlink_metadata(directory).map_err(|error| {
         format!(
@@ -1065,9 +1110,9 @@ pub(crate) fn command_arguments(path: &Path) -> Result<[OsString; 8], String> {
         OsString::from("img"),
         path.as_os_str().to_owned(),
         OsString::from("--transition-type"),
-        OsString::from("random"),
+        OsString::from("center"),
         OsString::from("--transition-duration"),
-        OsString::from("1"),
+        OsString::from("1.0"),
         OsString::from("--transition-fps"),
         OsString::from("60"),
     ])
@@ -1190,6 +1235,7 @@ fn terminate_and_wait(child: &mut std::process::Child) {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::os::unix::ffi::OsStringExt;
     use std::time::{SystemTime, UNIX_EPOCH};
 
     fn temporary_directory(name: &str) -> PathBuf {
@@ -1256,6 +1302,45 @@ mod tests {
     }
 
     #[test]
+    fn wallpaper_directory_prefers_a_nonempty_absolute_override() {
+        assert_eq!(
+            wallpaper_directory_from(
+                Some(OsStr::new("/srv/wallpapers")),
+                Some(OsStr::new("/home/test")),
+            )
+            .unwrap()
+            .as_path(),
+            Path::new("/srv/wallpapers")
+        );
+    }
+
+    #[test]
+    fn wallpaper_directory_rejects_invalid_overrides_and_falls_back_to_home() {
+        let malformed = OsString::from_vec(vec![b'/', 0xff]);
+        for configured in [
+            Some(OsStr::new("")),
+            Some(OsStr::new("relative")),
+            Some(malformed.as_os_str()),
+        ] {
+            assert_eq!(
+                wallpaper_directory_from(configured, Some(OsStr::new("/home/test")))
+                    .unwrap()
+                    .as_path(),
+                Path::new("/home/test/Wallpapers")
+            );
+        }
+    }
+
+    #[test]
+    fn wallpaper_directory_requires_a_valid_absolute_home_for_fallback() {
+        assert!(wallpaper_directory_from(None, None).is_err());
+        assert!(
+            wallpaper_directory_from(Some(OsStr::new("relative")), Some(OsStr::new("home")))
+                .is_err()
+        );
+    }
+
+    #[test]
     fn command_uses_literal_awww_arguments_for_an_absolute_regular_file() {
         let root = temporary_directory("command");
         let path = root.join("space name.png");
@@ -1266,9 +1351,9 @@ mod tests {
                 "img",
                 path.to_str().unwrap(),
                 "--transition-type",
-                "random",
+                "center",
                 "--transition-duration",
-                "1",
+                "1.0",
                 "--transition-fps",
                 "60",
             ]
