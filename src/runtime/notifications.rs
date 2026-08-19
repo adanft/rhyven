@@ -24,6 +24,7 @@ use crate::notification::toast_stack::{
 use crate::platform::audio::{self, AudioEvents, AudioState};
 use crate::platform::backlight::{self, Brightness};
 use crate::platform::battery::{self, Battery};
+use crate::platform::directory_watch::{DirectoryWatcher, RefreshDebounce};
 use crate::platform::hyprland_ipc::{self, EventStream, HyprEvent, SocketPaths};
 use crate::platform::icon_worker::{Admission, IconBitmapKey, IconRequest, IconWorker};
 use crate::platform::local_time::relative_age;
@@ -78,6 +79,13 @@ const ANCHOR_RIGHT: u32 = 8;
 const CENTER_ANCHOR: u32 = ANCHOR_TOP | ANCHOR_RIGHT;
 const CENTER_MARGIN: i32 = 24;
 /// How long to wait before retrying a dropped compositor stream.
+/// How long the preference directory must go quiet before the theme is re-read.
+///
+/// A preference is written under a sibling name and renamed over the real one, so the shortest
+/// deliberate change is already two events. Long enough to swallow that, short enough that
+/// picking a theme still feels like pressing a button.
+const THEME_SETTLE: Duration = Duration::from_millis(60);
+
 /// Logical pixels added over a measured reading, absorbing per-output scale rounding.
 const VALUE_MEASURE_SLACK: f32 = 2.0;
 /// Distinct measured strings kept before the width cache starts over.
@@ -426,6 +434,17 @@ struct NotificationRuntime {
     /// buttons the user never saw.
     toast_action_widths: Vec<Vec<f32>>,
     center_action_widths: Vec<Vec<f32>>,
+    /// Watches the preference directory so a theme chosen anywhere else reaches this process.
+    ///
+    /// A signal, never the value: what arrives says only that something under the directory
+    /// moved. The preference is re-read and re-validated before anything is recoloured, so a
+    /// file being rewritten, truncated, or replaced with nonsense cannot recolour a panel from
+    /// a state that was never stored.
+    theme_watch: Option<DirectoryWatcher>,
+    /// Coalesces a write's several events into one re-read. A preference is written under a
+    /// sibling name and renamed over the real one, so even one deliberate change arrives as
+    /// more than one hint.
+    theme_settle: RefreshDebounce,
     /// Which notifications the user opened to read in full.
     ///
     /// Kept by identity rather than by position: history shifts as notifications arrive and are
@@ -552,6 +571,9 @@ impl NotificationRuntime {
             center_body_lines: Vec::new(),
             toast_action_widths: Vec::new(),
             center_action_widths: Vec::new(),
+            theme_watch: preferences::directory_path()
+                .and_then(|path| DirectoryWatcher::open(&path).ok()),
+            theme_settle: RefreshDebounce::default(),
             expanded: HashSet::new(),
             center_focus: None,
             toast_hover: None,
@@ -697,6 +719,15 @@ impl NotificationRuntime {
                 });
                 index
             });
+            let theme_index = self.theme_watch.as_ref().map(|watch| {
+                let index = fds.len();
+                fds.push(PollFd {
+                    fd: watch.fd(),
+                    events: POLLIN,
+                    revents: 0,
+                });
+                index
+            });
             let timeout = self.bounded_timeout(plan.timeout());
             // SAFETY: all descriptors are live for this one poll transaction.
             let result = unsafe { poll(fds.as_mut_ptr(), fds.len(), timeout) };
@@ -751,6 +782,10 @@ impl NotificationRuntime {
             if icon_index.is_some_and(|index| fds[index].revents & POLLIN != 0) {
                 self.drain_icons();
             }
+            if theme_index.is_some_and(|index| fds[index].revents != 0) {
+                self.hint_theme_reload();
+            }
+            self.settle_theme();
             self.retry_compositor();
             self.retry_audio();
             self.refresh_system_services();
@@ -831,6 +866,17 @@ impl NotificationRuntime {
     /// Caps the poll so a pending reconnection actually gets a turn. With no deadline the loop
     /// would sleep until unrelated traffic woke it.
     fn bounded_timeout(&self, timeout: i32) -> i32 {
+        let timeout = self
+            .theme_settle
+            .timeout(self.now())
+            .map_or(timeout, |left| {
+                let deadline = i32::try_from(left.as_millis()).unwrap_or(i32::MAX);
+                if timeout < 0 {
+                    deadline
+                } else {
+                    timeout.min(deadline)
+                }
+            });
         if self.hypr_events.is_some() || self.hypr_sockets.is_none() {
             return timeout;
         }
@@ -844,6 +890,61 @@ impl NotificationRuntime {
         } else {
             timeout.min(deadline)
         }
+    }
+
+    /// Notes that something under the preference directory moved.
+    ///
+    /// Nothing is read here. A write arrives as a create and a rename, and a directory that was
+    /// replaced wholesale arrives as more still — collapsing them into one deadline is what
+    /// keeps a theme change from costing one full repaint per inotify event.
+    fn hint_theme_reload(&mut self) {
+        let now = self.now();
+        let Some(watch) = self.theme_watch.as_mut() else {
+            return;
+        };
+        if watch.drain().rescan {
+            self.theme_settle.hint(now, THEME_SETTLE);
+        }
+    }
+
+    /// Re-reads the stored theme once the hints have stopped.
+    fn settle_theme(&mut self) {
+        if !self.theme_settle.take_due(self.now()) {
+            return;
+        }
+        // The directory may have been replaced rather than written into, in which case the
+        // watch is on an inode nothing will ever touch again.
+        if let Some(watch) = self.theme_watch.as_mut() {
+            watch.recover();
+        }
+        self.adopt_theme(preferences::theme());
+    }
+
+    /// Adopts what a re-read produced, and reports whether anything had to be redrawn.
+    ///
+    /// The file is a signal, not the truth. `None` is what an unreadable, half-written, or
+    /// unrecognised preference comes back as, and it is not a change: the panels keep the last
+    /// theme that did parse rather than snapping to a default nobody chose. A theme that comes
+    /// back the same as the one already showing costs no repaint either, which is what makes a
+    /// wallpaper written into the same directory free.
+    fn adopt_theme(&mut self, stored: Option<ThemeId>) -> bool {
+        let Some(id) = stored else {
+            return false;
+        };
+        let theme = id.theme();
+        if theme == self.theme {
+            return false;
+        }
+        self.theme = theme;
+        // Every surface draws its colours from the palette on the frame it draws them, and no
+        // cache is keyed by one, so a repaint is the whole of adopting a theme.
+        self.bars.mark_all_dirty();
+        self.toasts.mark_all_dirty();
+        self.center.pacing.mark_dirty();
+        self.try_render();
+        self.log
+            .state("theme", &format!("panels adopted {}", id.label()));
+        true
     }
 
     /// Retries a dropped stream on a bounded interval, so a compositor restart brings the
@@ -4551,6 +4652,58 @@ mod tests {
     }
 
     /// A runtime holding `count` notifications, newest first, for the navigation tests.
+    #[test]
+    fn a_theme_chosen_elsewhere_repaints_every_surface_exactly_once() {
+        let mut runtime = runtime_with_notification();
+        // A clean slate: whatever the fixture marked on its way up is not what this asserts.
+        runtime.center.pacing.mark_render_succeeded();
+        for toast in runtime.toasts.toasts_mut() {
+            toast.surface.pacing.mark_render_succeeded();
+        }
+        let before = runtime.theme;
+        let other = ThemeId::ALL
+            .iter()
+            .copied()
+            .find(|id| id.theme() != before)
+            .expect("the catalogue holds more than one theme");
+
+        assert!(runtime.adopt_theme(Some(other)));
+
+        assert_eq!(runtime.theme, other.theme());
+        assert!(runtime.center.pacing.can_render(400, 400));
+        for toast in runtime.toasts.toasts() {
+            assert!(toast.surface.pacing.can_render(400, 400));
+        }
+
+        // The same theme again is not a change. Every preference lives in one directory, so a
+        // wallpaper written beside the theme must not cost a repaint of the whole shell.
+        runtime.center.pacing.mark_render_succeeded();
+        assert!(!runtime.adopt_theme(Some(other)));
+        assert!(!runtime.center.pacing.can_render(400, 400));
+    }
+
+    #[test]
+    fn a_preference_that_does_not_parse_leaves_the_panels_on_the_one_that_did() {
+        let mut runtime = runtime_with_notification();
+        let chosen = ThemeId::ALL
+            .iter()
+            .copied()
+            .find(|id| id.theme() != runtime.theme)
+            .expect("the catalogue holds more than one theme");
+        runtime.adopt_theme(Some(chosen));
+        runtime.center.pacing.mark_render_succeeded();
+
+        // What a truncated write, an empty file, or a name from a future version comes back as.
+        // Snapping to a default nobody chose would make a half-finished write look like a theme
+        // change, and the next repaint would be the one that put it right.
+        assert_eq!(ThemeId::parse(""), None);
+        assert_eq!(ThemeId::parse("catppuccin-mo"), None);
+        assert!(!runtime.adopt_theme(None));
+
+        assert_eq!(runtime.theme, chosen.theme());
+        assert!(!runtime.center.pacing.can_render(400, 400));
+    }
+
     fn runtime_with_notifications(count: usize) -> NotificationRuntime {
         let mut runtime = runtime_with_notification();
         for index in 1..count {

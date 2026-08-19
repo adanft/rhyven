@@ -158,6 +158,24 @@ fn config_root_from(config_home: Option<&str>, home: Option<&str>) -> Option<Con
         .map(|home| ConfigRoot::HomeRelative(home.to_owned()))
 }
 
+/// Where the preference files live, as a path.
+///
+/// Separate from [`open_directory`], which hands back a descriptor: a watcher has to give the
+/// kernel a name, and deriving it from the same root selection keeps the two answers from
+/// drifting apart. Nothing is created or opened here — a directory that does not exist yet is
+/// still the right one to watch for, because that is where it will appear.
+pub(crate) fn directory_path() -> Option<PathBuf> {
+    let root = config_root_from(
+        env::var("XDG_CONFIG_HOME").ok().as_deref(),
+        env::var("HOME").ok().as_deref(),
+    )?;
+    let config = match root {
+        ConfigRoot::Explicit(path) => PathBuf::from(path),
+        ConfigRoot::HomeRelative(home) => PathBuf::from(home).join(CONFIG_HOME_FALLBACK),
+    };
+    Some(config.join(WAYFACE_DIRECTORY))
+}
+
 fn open_directory() -> Option<Directory> {
     let root = config_root_from(
         env::var("XDG_CONFIG_HOME").ok().as_deref(),
