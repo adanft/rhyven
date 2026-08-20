@@ -133,18 +133,106 @@ impl TrayMenuFeature {
         let Some(index) = self.layout().entry_at(&self.entries, x, y) else {
             return OverlayEffect::None;
         };
-        match self.entries[index].kind {
+        self.activate(index)
+    }
+
+    /// Acts on one entry, however it was reached — pointer or keyboard.
+    fn activate(&mut self, index: usize) -> OverlayEffect {
+        let Some(entry) = self.entries.get(index) else {
+            return OverlayEffect::None;
+        };
+        match entry.kind {
             EntryKind::Back => return self.ascend(),
-            EntryKind::Submenu => return self.descend(self.entries[index].id),
-            _ => {}
+            EntryKind::Submenu => return self.descend(entry.id),
+            // A rule between groups is not something a press can mean.
+            EntryKind::Separator => return OverlayEffect::None,
+            EntryKind::Command => {}
         }
+        // Drawn so the user can see the thing exists and is unavailable, which is the whole
+        // reason it is still in the list. Sending its press anyway would make the greying a lie.
+        if !entry.enabled {
+            return OverlayEffect::None;
+        }
+        let id = entry.id;
         if let (Some(bus), Some(menu)) = (self.bus.as_ref(), self.menu.as_ref()) {
             // A zero timestamp is what this shell has: the press arrived on a Wayland surface,
             // whose serial is not the X11 timestamp the protocol asks for. Applications treat
             // zero as "now", which is what it is.
-            dbusmenu::click(bus, &self.service, menu, self.entries[index].id, 0);
+            dbusmenu::click(bus, &self.service, menu, id, 0);
         }
         OverlayEffect::Dismiss
+    }
+
+    /// Every entry the highlight is allowed to rest on, top to bottom.
+    ///
+    /// A separator is a rule between groups and a disabled entry does nothing, so neither is
+    /// somewhere walking the menu should stop. The pointer may still sit on either — it goes
+    /// where it is put — but a key that landed there would look like the menu had stopped
+    /// responding.
+    fn walkable(&self) -> Vec<usize> {
+        self.entries
+            .iter()
+            .enumerate()
+            .filter(|(_, entry)| entry.kind != EntryKind::Separator && entry.enabled)
+            .map(|(index, _)| index)
+            .collect()
+    }
+
+    /// Moves the highlight by one entry, wrapping at the ends.
+    ///
+    /// Wrapping because a menu is a short list: without it, reaching the last entry from the
+    /// first means holding a key down rather than pressing one twice.
+    fn move_highlight(&mut self, delta: isize) -> OverlayEffect {
+        let walkable = self.walkable();
+        let Some(count) = isize::try_from(walkable.len())
+            .ok()
+            .filter(|count| *count > 0)
+        else {
+            return OverlayEffect::None;
+        };
+        let at = self
+            .hovered
+            .and_then(|current| walkable.iter().position(|index| *index == current));
+        let next = match at {
+            Some(position) => {
+                let position = isize::try_from(position).unwrap_or(0);
+                (position + delta).rem_euclid(count)
+            }
+            // Nothing highlighted yet, so the first press enters from the end it came from:
+            // down lands on the top entry, up on the bottom one.
+            None if delta < 0 => count - 1,
+            None => 0,
+        };
+        let next = usize::try_from(next).unwrap_or(0);
+        self.hovered = walkable.get(next).copied();
+        OverlayEffect::Redraw
+    }
+
+    /// Puts the highlight on the first or last entry it may rest on.
+    fn highlight_edge(&mut self, first: bool) -> OverlayEffect {
+        let walkable = self.walkable();
+        let index = if first {
+            walkable.first().copied()
+        } else {
+            walkable.last().copied()
+        };
+        if index.is_none() || self.hovered == index {
+            return OverlayEffect::None;
+        }
+        self.hovered = index;
+        OverlayEffect::Redraw
+    }
+
+    /// Enters the highlighted submenu, and nothing at all on anything else.
+    fn enter_submenu(&mut self) -> OverlayEffect {
+        let Some(entry) = self.hovered.and_then(|index| self.entries.get(index)) else {
+            return OverlayEffect::None;
+        };
+        if entry.kind != EntryKind::Submenu {
+            return OverlayEffect::None;
+        }
+        let id = entry.id;
+        self.descend(id)
     }
 }
 
@@ -197,6 +285,41 @@ impl OverlayFeature for TrayMenuFeature {
                 input: KeyInput::Action(KeyAction::Dismiss),
                 ..
             } => OverlayEffect::Dismiss,
+            // Walking the list. The same highlight the pointer sets, so a menu driven both ways
+            // never shows two places at once.
+            SessionInputEvent::Key {
+                input: KeyInput::Action(KeyAction::Down | KeyAction::Tab),
+                ..
+            } => self.move_highlight(1),
+            SessionInputEvent::Key {
+                input: KeyInput::Action(KeyAction::Up | KeyAction::Backtab),
+                ..
+            } => self.move_highlight(-1),
+            SessionInputEvent::Key {
+                input: KeyInput::Action(KeyAction::Home { .. }),
+                ..
+            } => self.highlight_edge(true),
+            SessionInputEvent::Key {
+                input: KeyInput::Action(KeyAction::End { .. }),
+                ..
+            } => self.highlight_edge(false),
+            SessionInputEvent::Key {
+                input: KeyInput::Action(KeyAction::Activate),
+                ..
+            } => match self.hovered {
+                Some(index) => self.activate(index),
+                None => OverlayEffect::None,
+            },
+            // The two directions a menu goes. Right opens what is under the highlight, left
+            // leaves the level — the same pair every menu on every desktop uses.
+            SessionInputEvent::Key {
+                input: KeyInput::Action(KeyAction::Right { .. }),
+                ..
+            } => self.enter_submenu(),
+            SessionInputEvent::Key {
+                input: KeyInput::Action(KeyAction::Left { .. }),
+                ..
+            } if !self.trail.is_empty() => self.ascend(),
             SessionInputEvent::PointerReleased { x, y, .. } => self.press(x as f32, y as f32),
             SessionInputEvent::PointerMoved { x, y } => {
                 let hovered = self.layout().entry_at(&self.entries, x as f32, y as f32);
@@ -257,6 +380,127 @@ mod tests {
         };
         feature.resized(1920, 1080);
         feature
+    }
+
+    /// A menu with everything a walk has to step over in it.
+    fn walkable_menu() -> Vec<MenuEntry> {
+        vec![
+            entry(1, "Open", EntryKind::Command, true),
+            entry(2, "", EntryKind::Separator, true),
+            entry(3, "Unavailable", EntryKind::Command, false),
+            entry(4, "Settings", EntryKind::Submenu, true),
+            entry(5, "Quit", EntryKind::Command, true),
+        ]
+    }
+
+    fn press_key(feature: &mut TrayMenuFeature, action: KeyAction) -> OverlayEffect {
+        feature.handle_input(SessionInputEvent::Key {
+            serial: 0,
+            input: KeyInput::Action(action),
+            reset_caret: false,
+        })
+    }
+
+    #[test]
+    fn the_menu_can_be_walked_from_the_keyboard() {
+        let mut feature = detached(walkable_menu());
+
+        // Nothing highlighted yet, so down enters at the top.
+        press_key(&mut feature, KeyAction::Down);
+        assert_eq!(feature.hovered, Some(0));
+        // A rule between groups and a greyed entry are both stepped over: a key that landed on
+        // either would look like the menu had stopped responding.
+        press_key(&mut feature, KeyAction::Down);
+        assert_eq!(feature.hovered, Some(3));
+        press_key(&mut feature, KeyAction::Down);
+        assert_eq!(feature.hovered, Some(4));
+        // A menu is a short list, so it wraps rather than making the user hold a key.
+        press_key(&mut feature, KeyAction::Down);
+        assert_eq!(feature.hovered, Some(0));
+        press_key(&mut feature, KeyAction::Up);
+        assert_eq!(feature.hovered, Some(4));
+    }
+
+    #[test]
+    fn up_from_nothing_enters_at_the_bottom() {
+        let mut feature = detached(walkable_menu());
+
+        press_key(&mut feature, KeyAction::Up);
+
+        assert_eq!(feature.hovered, Some(4));
+    }
+
+    #[test]
+    fn home_and_end_reach_the_ends_a_walk_would() {
+        let mut feature = detached(walkable_menu());
+
+        press_key(&mut feature, KeyAction::End { extend: false });
+        assert_eq!(feature.hovered, Some(4));
+        press_key(&mut feature, KeyAction::Home { extend: false });
+        assert_eq!(feature.hovered, Some(0));
+    }
+
+    #[test]
+    fn the_keyboard_shares_the_pointers_highlight() {
+        // One highlight, not two. A menu driven both ways must never show the keyboard in one
+        // place and the pointer in another.
+        let mut feature = detached(walkable_menu());
+        let row = feature.layout().row(&feature.entries, 4);
+
+        feature.handle_input(SessionInputEvent::PointerMoved {
+            x: (row.x + row.width * 0.5) as i32,
+            y: (row.y + row.height * 0.5) as i32,
+        });
+        assert_eq!(feature.hovered, Some(4));
+
+        // Walking on from where the pointer left it, rather than starting over at the top.
+        press_key(&mut feature, KeyAction::Up);
+        assert_eq!(feature.hovered, Some(3));
+    }
+
+    #[test]
+    fn right_opens_a_submenu_and_left_leaves_it() {
+        let mut feature = detached(walkable_menu());
+        feature.hovered = Some(0);
+
+        // Right on anything but a submenu does nothing at all.
+        assert_eq!(
+            press_key(
+                &mut feature,
+                KeyAction::Right {
+                    extend: false,
+                    by_word: false
+                }
+            ),
+            OverlayEffect::None
+        );
+        assert!(feature.trail.is_empty());
+
+        // With no bus behind it a descent cannot read the level, so what this pins down is that
+        // left is refused at the top — the level a menu must not be able to leave.
+        assert_eq!(
+            press_key(
+                &mut feature,
+                KeyAction::Left {
+                    extend: false,
+                    by_word: false
+                }
+            ),
+            OverlayEffect::None
+        );
+    }
+
+    #[test]
+    fn a_greyed_entry_stays_greyed_when_it_is_pressed() {
+        // Drawn so the user can see the thing exists and is unavailable. Sending its press
+        // anyway would make the greying a lie.
+        let mut feature = detached(walkable_menu());
+        feature.hovered = Some(2);
+
+        assert_eq!(
+            press_key(&mut feature, KeyAction::Activate),
+            OverlayEffect::None
+        );
     }
 
     fn entry(id: i32, label: &str, kind: EntryKind, enabled: bool) -> MenuEntry {
