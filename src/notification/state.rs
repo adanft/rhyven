@@ -1846,6 +1846,31 @@ mod tests {
     }
 
     #[test]
+    fn the_newest_toast_is_always_at_the_top_of_the_column() {
+        let mut state = NotificationState::default();
+        let mut arrivals = Vec::new();
+        for turn in 0..state.visible_capacity() {
+            arrivals.push(accepted(state.receive(
+                request(Urgency::Normal, Timeout::SenderDefault),
+                Duration::from_millis(turn as u64),
+                TEST_WALL_CLOCK,
+            )));
+            // Checked after every single arrival, not only at the end: the point is that the
+            // one that just landed is the one the user's eye goes to.
+            assert_eq!(
+                state.visible_toasts().first(),
+                arrivals.last(),
+                "after {} arrivals",
+                arrivals.len()
+            );
+        }
+
+        // And the whole column reads newest to oldest, top to bottom.
+        arrivals.reverse();
+        assert_eq!(state.visible_toasts(), arrivals);
+    }
+
+    #[test]
     fn enabling_dnd_clears_the_column_as_well_as_the_queue() {
         let mut state = NotificationState::default();
         for _ in 0..5 {

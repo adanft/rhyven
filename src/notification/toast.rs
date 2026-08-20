@@ -42,11 +42,14 @@ impl ToastState {
         now: Duration,
     ) {
         self.capacity = capacity.max(1);
-        while self.visible.len() > self.capacity {
-            let Some(demoted) = self.visible.pop() else {
-                break;
-            };
-            self.pending.insert(0, demoted);
+        if self.visible.len() > self.capacity {
+            // The column is newest first, so what no longer fits is its oldest tail. The queue
+            // is read from the front, and these are older than everything already waiting in
+            // it, so they go back in front of it — in arrival order, not the order they were
+            // lifted off in.
+            let overflow = self.visible.split_off(self.capacity);
+            let oldest_first: Vec<_> = overflow.into_iter().rev().collect();
+            self.pending.splice(0..0, oldest_first);
         }
         self.remove_stale(records, now);
         self.promote(records, now);
@@ -68,7 +71,7 @@ impl ToastState {
             return;
         }
         if self.visible.len() < self.capacity {
-            self.visible.push(lifecycle);
+            self.place_visible(lifecycle, records);
             return;
         }
         if self.pending.len() < PENDING_CAPACITY {
@@ -168,9 +171,26 @@ impl ToastState {
             };
             self.pending.remove(0);
             if is_active(lifecycle, records, now) {
-                self.visible.push(lifecycle);
+                self.place_visible(lifecycle, records);
             }
         }
+    }
+
+    /// Puts a toast in the column where it belongs, which is above everything older than it.
+    ///
+    /// The newest notification is the one nobody has read yet, so it goes on top and the rest
+    /// move down under it. Decided from when each one arrived rather than from a convention
+    /// about which end of the list is which: a toast can join the column from a fresh delivery,
+    /// from the queue behind a full column, or from a screen that just got taller, and only its
+    /// arrival is the same answer in all three.
+    fn place_visible(&mut self, lifecycle: LifecycleToken, records: &[NotificationRecord]) {
+        let arrival = arrival_of(lifecycle, records);
+        let at = self
+            .visible
+            .iter()
+            .position(|token| arrival_of(*token, records) <= arrival)
+            .unwrap_or(self.visible.len());
+        self.visible.insert(at, lifecycle);
     }
 }
 
@@ -178,6 +198,17 @@ fn is_active(lifecycle: LifecycleToken, records: &[NotificationRecord], now: Dur
     records.iter().any(|record| {
         record.lifecycle == lifecycle && record.deadline.is_none_or(|deadline| deadline > now)
     })
+}
+
+/// When a toast arrived, which is what orders the column.
+///
+/// Monotonic, so it is immune to the clock changing under a running shell, and never compared
+/// across a restart — nothing in a column outlives one.
+fn arrival_of(lifecycle: LifecycleToken, records: &[NotificationRecord]) -> Duration {
+    records
+        .iter()
+        .find(|record| record.lifecycle == lifecycle)
+        .map_or(Duration::ZERO, |record| record.received_at)
 }
 
 fn urgency_for(lifecycle: LifecycleToken, records: &[NotificationRecord]) -> Urgency {
@@ -223,7 +254,9 @@ mod tests {
             urgency,
             body_links: Vec::new(),
             resident: false,
-            received_at: Duration::ZERO,
+            // Distinct and increasing with the id, because the column is ordered by arrival
+            // and a fixture where everything arrived at once could not tell right from wrong.
+            received_at: Duration::from_millis(u64::from(id)),
             received_unix: 0,
             timeout: deadline,
             deadline,
@@ -269,15 +302,23 @@ mod tests {
 
         state.set_capacity(2, &records, Duration::ZERO);
 
-        // Nothing is dropped: a monitor that changed shape under the shell must not swallow a
-        // notification the user never saw. The order is kept too, so the next one back on
-        // screen is the one that just left it.
-        assert_eq!(state.visible().len(), 2);
-        assert_eq!(state.pending().len(), TEST_VISIBLE - 2);
-        assert_eq!(state.pending()[0], records[2].lifecycle);
+        // The two newest stay on screen, and nothing is dropped: a monitor that changed shape
+        // under the shell must not swallow a notification the user never saw.
         assert_eq!(
-            state.pending().last(),
-            Some(&records[TEST_VISIBLE - 1].lifecycle)
+            state.visible(),
+            &[
+                records[TEST_VISIBLE - 1].lifecycle,
+                records[TEST_VISIBLE - 2].lifecycle
+            ]
+        );
+        // The rest go back in front of the queue in arrival order, not in the order they were
+        // lifted off the bottom of the column.
+        assert_eq!(
+            state.pending(),
+            &records[..TEST_VISIBLE - 2]
+                .iter()
+                .map(|record| record.lifecycle)
+                .collect::<Vec<_>>()
         );
     }
 
@@ -309,7 +350,7 @@ mod tests {
     }
 
     #[test]
-    fn the_column_fills_before_anything_queues() {
+    fn the_column_fills_before_anything_queues_and_reads_newest_first() {
         let records: Vec<_> = (1..=TEST_VISIBLE as u32 + 1)
             .map(|id| record(id, Urgency::Normal, None))
             .collect();
@@ -317,10 +358,12 @@ mod tests {
 
         admit_all(&mut state, &records);
 
+        // Top of the column first: the newest is the one nobody has read yet.
         assert_eq!(
             state.visible(),
             records[..TEST_VISIBLE]
                 .iter()
+                .rev()
                 .map(|record| record.lifecycle)
                 .collect::<Vec<_>>()
         );
@@ -337,10 +380,9 @@ mod tests {
 
         state.remove(records[1].lifecycle, &records, Duration::ZERO);
 
-        assert_eq!(
-            state.visible()[TEST_VISIBLE - 1],
-            records[TEST_VISIBLE].lifecycle
-        );
+        // The oldest queued one takes the freed slot, and lands above every card older than it
+        // — which, since it arrived after all of them, is the top.
+        assert_eq!(state.visible()[0], records[TEST_VISIBLE].lifecycle);
         assert_eq!(state.pending(), &[records[TEST_VISIBLE + 1].lifecycle]);
     }
 
@@ -361,10 +403,7 @@ mod tests {
         state.remove(records[0].lifecycle, &records, Duration::from_secs(1));
 
         assert!(!state.visible().contains(&records[TEST_VISIBLE].lifecycle));
-        assert_eq!(
-            state.visible()[TEST_VISIBLE - 1],
-            records[TEST_VISIBLE + 1].lifecycle
-        );
+        assert_eq!(state.visible()[0], records[TEST_VISIBLE + 1].lifecycle);
         assert!(state.pending().is_empty());
     }
 
@@ -487,7 +526,13 @@ mod tests {
             Duration::ZERO,
         );
 
-        assert_eq!(state.visible()[1], visible_replacement);
+        // A replacement keeps the place its predecessor held: the user is looking at that card,
+        // and moving it under them would be a different notification arriving.
+        assert_eq!(
+            state.visible()[TEST_VISIBLE - 2],
+            visible_replacement,
+            "the column reads newest first, so record 2 is second from the bottom"
+        );
         assert_eq!(state.pending()[1], pending_replacement);
         let members: Vec<_> = state.visible().iter().chain(state.pending()).collect();
         assert_eq!(members.len(), total as usize);
