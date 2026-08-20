@@ -1,5 +1,6 @@
 //! Bounded system icon lookup and raster decoding.
 
+mod bmp;
 mod decode;
 mod theme;
 

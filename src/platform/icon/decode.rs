@@ -26,6 +26,10 @@ const MAX_WALLPAPER_THUMBNAIL_SOURCE_PIXELS: u64 = 8192 * 8192;
 const MAX_GIF_THUMBNAIL_SOURCE_PIXELS: u64 = MAX_SOURCE_ICON_PIXELS as u64;
 const PNG_SIGNATURE: [u8; 8] = [137, 80, 78, 71, 13, 10, 26, 10];
 const JPEG_SIGNATURE: [u8; 3] = [255, 216, 255];
+/// The two bytes every BMP starts with. Sniffed like the rest: a wallpaper directory is the
+/// user's, and a file named for one format holding another is a mislabelled file rather than a
+/// reason to refuse a picture that is plainly there.
+const BMP_SIGNATURE: [u8; 2] = *b"BM";
 const GIF87A_SIGNATURE: [u8; 6] = *b"GIF87a";
 const GIF89A_SIGNATURE: [u8; 6] = *b"GIF89a";
 const GIF_MAX_COLOR_MAP_ENTRIES: usize = 256;
@@ -294,6 +298,11 @@ pub fn decode_local_image(
         Some(extension) if extension.eq_ignore_ascii_case("svg") => {
             decode_svg(&bytes, requested_width, requested_height)
         }
+        Some(extension) if extension.eq_ignore_ascii_case("bmp") => decode_raster_preview(
+            super::bmp::decode_bmp_source(&bytes)?,
+            requested_width,
+            requested_height,
+        ),
         Some(extension) if extension.eq_ignore_ascii_case("gif") => {
             Err("GIF previews are not supported".into())
         }
@@ -323,6 +332,13 @@ pub fn decode_wallpaper_thumbnail(
     }
     if is_gif(&bytes) {
         return decode_gif_thumbnail(&bytes, requested_width, requested_height);
+    }
+    if bytes.starts_with(&BMP_SIGNATURE) {
+        return decode_raster_preview(
+            super::bmp::decode_bmp_source(&bytes)?,
+            requested_width,
+            requested_height,
+        );
     }
     decode_local_image(path, requested_width, requested_height)
 }
@@ -1343,7 +1359,7 @@ fn thumbnail_target_size(
     Ok((width.min(source_width), height.min(source_height)))
 }
 
-fn validate_source_size(width: u32, height: u32) -> Result<(), String> {
+pub(super) fn validate_source_size(width: u32, height: u32) -> Result<(), String> {
     let pixels = width
         .checked_mul(height)
         .ok_or("source icon dimensions overflow")?;
@@ -1409,7 +1425,7 @@ fn rgba_byte_len(width: u32, height: u32) -> Result<usize, String> {
         .ok_or("icon byte length overflows".into())
 }
 
-fn allocate_zeroed(length: usize) -> Result<Vec<u8>, String> {
+pub(super) fn allocate_zeroed(length: usize) -> Result<Vec<u8>, String> {
     let mut bytes = Vec::new();
     bytes
         .try_reserve_exact(length)
@@ -1418,7 +1434,11 @@ fn allocate_zeroed(length: usize) -> Result<Vec<u8>, String> {
     Ok(bytes)
 }
 
-fn icon_from_straight_rgba(width: u32, height: u32, pixels: Vec<u8>) -> Result<IconPixels, String> {
+pub(super) fn icon_from_straight_rgba(
+    width: u32,
+    height: u32,
+    pixels: Vec<u8>,
+) -> Result<IconPixels, String> {
     if pixels.len() != rgba_byte_len(width, height)? {
         return Err("icon pixel data has an unexpected size".into());
     }

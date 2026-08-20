@@ -49,6 +49,7 @@ pub(crate) enum ImageFormat {
     Webp,
     Gif,
     Svg,
+    Bmp,
 }
 
 impl ImageFormat {
@@ -61,6 +62,7 @@ impl ImageFormat {
             Self::Webp => "WEBP",
             Self::Gif => "GIF",
             Self::Svg => "SVG",
+            Self::Bmp => "BMP",
         }
     }
 
@@ -80,6 +82,7 @@ impl ImageFormat {
             Self::Gif => "\u{F0D78}",
             Self::Webp => "\u{F021F}",
             Self::Svg => "\u{F0721}",
+            Self::Bmp => "\u{F0721}",
         }
     }
 
@@ -95,6 +98,8 @@ impl ImageFormat {
             Some(Self::Gif)
         } else if extension.eq_ignore_ascii_case("svg") {
             Some(Self::Svg)
+        } else if extension.eq_ignore_ascii_case("bmp") {
+            Some(Self::Bmp)
         } else {
             None
         }
