@@ -266,6 +266,7 @@ mod tests {
             kind,
             enabled,
             toggle: None,
+            icon: None,
         }
     }
 

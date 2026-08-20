@@ -76,6 +76,7 @@ pub(crate) fn back_entry() -> MenuEntry {
         kind: EntryKind::Back,
         enabled: true,
         toggle: None,
+        icon: None,
     }
 }
 
@@ -94,6 +95,13 @@ pub(crate) struct MenuEntry {
     /// The state it carries, for an entry that is a switch rather than a command. Absent for
     /// every ordinary entry, which is most of them.
     pub toggle: Option<Toggle>,
+    /// The name of an icon the entry wants beside its label, when it names one.
+    ///
+    /// A name only. The protocol also allows raw `icon-data`, which almost nothing sends for a
+    /// menu entry and which would need its own path from the wire to the renderer — a named
+    /// icon goes through the same lookup and decode worker every other icon in the shell uses,
+    /// and an entry naming an icon nobody has simply draws no icon.
+    pub icon: Option<String>,
 }
 
 /// The object path an item publishes its menu at, or `None` when it publishes none.
@@ -134,6 +142,7 @@ pub(crate) fn entries(bus: &SystemBus, service: &str, menu: &str, parent: i32) -
                 "children-display",
                 "toggle-type",
                 "toggle-state",
+                "icon-name",
             ],
         ),
     ) else {
@@ -189,6 +198,10 @@ fn entry(item: &super::system_bus::Variant) -> Option<MenuEntry> {
             .and_then(|value| value.as_bool())
             .unwrap_or(true),
         toggle: toggle(&properties),
+        icon: properties
+            .lookup("icon-name")
+            .and_then(|value| value.as_string())
+            .filter(|name| !name.is_empty()),
         id,
         kind,
     })

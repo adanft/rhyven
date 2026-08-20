@@ -1,7 +1,9 @@
 //! Pure geometry and drawing for a tray item's menu.
 
 use crate::platform::dbusmenu::{EntryKind, MenuEntry, ToggleKind, ToggleState};
-use crate::runtime::overlay::{OverlayScene, OverlayText};
+use crate::runtime::overlay::{
+    BitmapIconRequest, BitmapIconSlot, OverlayIcon, OverlayIconGlyph, OverlayScene, OverlayText,
+};
 use crate::shared::ui::{
     Border, Color, CornerRadii, FontStack, Rect, RoundedRect, TextAlignment, TextConstraint,
     TextOverflow, TextStyle,
@@ -37,6 +39,12 @@ const TOGGLE_GAP: f32 = 8.0;
 const TOGGLE_ON: &str = "\u{2713}";
 const TOGGLE_MIXED: &str = "\u{2013}";
 const TOGGLE_MARK_SIZE: f32 = 11.0;
+/// The leading column, wide enough for either thing that can sit in it — an entry's own icon or
+/// its state box. One width for both, so a menu carrying a mix of them still has one column.
+const LEADING_SLOT: f32 = 16.0;
+/// Drawn when an entry names an icon that could not be found. A tile rather than nothing: the
+/// entry asked for a mark, and a blank where one was promised reads as a menu still loading.
+const ICON_FALLBACK: &str = "\u{f0eb}";
 /// How far the menu sits from the icon that opened it, and from the edges of the display.
 const ANCHOR_GAP: f32 = 6.0;
 const SCREEN_MARGIN: f32 = 8.0;
@@ -199,8 +207,11 @@ pub(crate) fn compose(
     // Reserved for the whole menu rather than per row, so every label starts at the same place.
     // A gutter that appeared only on the rows that use it would step the text in and out down
     // the list, and a menu where half the entries are switches would read as two menus.
-    let gutter = if entries.iter().any(|entry| entry.toggle.is_some()) {
-        TOGGLE_SIZE + TOGGLE_GAP
+    let gutter = if entries
+        .iter()
+        .any(|entry| entry.toggle.is_some() || entry.icon.is_some())
+    {
+        LEADING_SLOT + TOGGLE_GAP
     } else {
         0.0
     };
@@ -226,9 +237,15 @@ pub(crate) fn compose(
                 colors.row_hover,
             ));
         }
+        let slot = Rect::new(
+            bounds.x + LABEL_INSET,
+            bounds.y + (ROW_HEIGHT - LEADING_SLOT) * 0.5,
+            LEADING_SLOT,
+            LEADING_SLOT,
+        );
         if let Some(toggle) = entry.toggle {
             let box_bounds = Rect::new(
-                bounds.x + LABEL_INSET,
+                slot.x + (LEADING_SLOT - TOGGLE_SIZE) * 0.5,
                 bounds.y + (ROW_HEIGHT - TOGGLE_SIZE) * 0.5,
                 TOGGLE_SIZE,
                 TOGGLE_SIZE,
@@ -269,6 +286,41 @@ pub(crate) fn compose(
                     },
                     TextAlignment::Center,
                 ));
+            }
+        } else if let Some(icon) = entry.icon.as_deref() {
+            // Only where no box sits. An entry that is both a switch and carries a mark of its
+            // own gets the switch: what a press is about to do outranks what it is about, and
+            // two columns of ornament in three hundred pixels crowd out the label that says
+            // which entry this is.
+            let ink = if entry.enabled {
+                colors.text
+            } else {
+                colors.text_muted
+            };
+            scene.icons.push(OverlayIcon {
+                bitmap: Some(BitmapIconSlot {
+                    // A menu entry belongs to no application of its own — the name it gives is
+                    // the whole of what there is to look up.
+                    desktop_entry: String::new(),
+                    icon_name: icon.to_owned(),
+                }),
+                bounds: slot,
+                fallback: OverlayIconGlyph {
+                    content: ICON_FALLBACK.into(),
+                    visual_bounds: slot,
+                    style: TextStyle::new(FontStack::SYMBOLS, LEADING_SLOT, ink),
+                },
+            });
+            let request = BitmapIconRequest {
+                bitmap: BitmapIconSlot {
+                    desktop_entry: String::new(),
+                    icon_name: icon.to_owned(),
+                },
+                width: LEADING_SLOT,
+                height: LEADING_SLOT,
+            };
+            if !scene.icon_requests.contains(&request) {
+                scene.icon_requests.push(request);
             }
         }
         let label_x = if entry.kind == EntryKind::Back {
@@ -357,6 +409,7 @@ mod tests {
             kind,
             enabled,
             toggle: None,
+            icon: None,
         }
     }
 
@@ -447,16 +500,7 @@ mod tests {
         let plain = scene_of(&[entry(1, "Open", EntryKind::Command, true)]);
         let switched = scene_of(&[toggle_entry(1, "Open", ToggleKind::Check, ToggleState::Off)]);
 
-        let x = |scene: &OverlayScene| {
-            scene
-                .text
-                .iter()
-                .find(|text| text.content == "Open")
-                .expect("the label is drawn")
-                .baseline
-                .0
-        };
-        assert!(x(&plain) < x(&switched));
+        assert!(label_x(&plain, "Open") < label_x(&switched, "Open"));
     }
 
     /// How many state boxes a scene drew, told apart from panel and hover fills by their size.
@@ -476,6 +520,73 @@ mod tests {
             .expect("the state box is drawn")
             .radii
             .top_left
+    }
+
+    fn icon_entry(id: i32, label: &str, icon: &str) -> MenuEntry {
+        MenuEntry {
+            icon: Some(icon.into()),
+            ..entry(id, label, EntryKind::Command, true)
+        }
+    }
+
+    #[test]
+    fn an_entry_that_names_an_icon_asks_for_it_and_reserves_room_for_it() {
+        let scene = scene_of(&[icon_entry(1, "Open Discord", "discord")]);
+
+        assert_eq!(scene.icons.len(), 1);
+        assert_eq!(
+            scene.icons[0].bitmap.as_ref().map(|slot| &slot.icon_name),
+            Some(&"discord".to_owned())
+        );
+        // Asked for at the size it is drawn at, so the decode is not thrown away and redone.
+        assert_eq!(scene.icon_requests.len(), 1);
+        assert_eq!(scene.icon_requests[0].width, LEADING_SLOT);
+        assert_eq!(scene.icons[0].bounds.width, LEADING_SLOT);
+    }
+
+    #[test]
+    fn the_same_icon_named_twice_is_decoded_once() {
+        let scene = scene_of(&[
+            icon_entry(1, "Open", "discord"),
+            icon_entry(2, "Open again", "discord"),
+        ]);
+
+        assert_eq!(scene.icons.len(), 2);
+        assert_eq!(scene.icon_requests.len(), 1);
+    }
+
+    #[test]
+    fn a_switch_keeps_the_column_when_the_entry_also_names_an_icon() {
+        // What a press is about to do outranks what it is about, and two columns of ornament in
+        // three hundred pixels crowd out the label that says which entry this is.
+        let both = MenuEntry {
+            icon: Some("discord".into()),
+            ..toggle_entry(1, "Mute", ToggleKind::Check, ToggleState::On)
+        };
+        let scene = scene_of(&[both]);
+
+        assert!(scene.icons.is_empty());
+        assert_eq!(box_count(&scene), 1);
+    }
+
+    #[test]
+    fn an_icon_alone_reserves_the_same_column_a_switch_would() {
+        // Otherwise a menu of icons and a menu of switches would indent their labels
+        // differently, and one carrying both would indent them twice.
+        let with_icon = scene_of(&[icon_entry(1, "Open", "discord")]);
+        let with_switch = scene_of(&[toggle_entry(1, "Open", ToggleKind::Check, ToggleState::Off)]);
+
+        assert_eq!(label_x(&with_icon, "Open"), label_x(&with_switch, "Open"));
+    }
+
+    fn label_x(scene: &OverlayScene, content: &str) -> f32 {
+        scene
+            .text
+            .iter()
+            .find(|text| text.content == content)
+            .expect("the label is drawn")
+            .baseline
+            .0
     }
 
     fn menu() -> Vec<MenuEntry> {
