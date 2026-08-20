@@ -380,6 +380,42 @@ impl WallpaperFeature {
     }
 
     /// Applies one edit to the query and narrows the gallery to match.
+    /// One key, given to the field first and to the gallery when the field had no use for it.
+    fn edit_with_key(&mut self, input: &KeyInput) -> OverlayEffect {
+        let revision = self.query.revision();
+        let outcome = editor::edit(
+            &mut self.query,
+            self.search_cursor_map.as_ref(),
+            input,
+            editor::EditPolicy::FULL,
+        );
+        match outcome {
+            editor::EditOutcome::Edited => {
+                if self.query.revision() == revision {
+                    OverlayEffect::Redraw
+                } else {
+                    self.refilter();
+                    OverlayEffect::Redraw
+                }
+            }
+            editor::EditOutcome::Took => OverlayEffect::None,
+            editor::EditOutcome::Copy { text, cut } => {
+                self.pending_clipboard = Some(OverlayClipboardIntent::Write { text, cut });
+                OverlayEffect::None
+            }
+            editor::EditOutcome::Paste => {
+                self.pending_clipboard = Some(OverlayClipboardIntent::Read);
+                OverlayEffect::None
+            }
+            // The field had nothing to do with it, so the gallery may.
+            editor::EditOutcome::Passed => match input {
+                KeyInput::Action(KeyAction::Left { .. }) => self.move_selection(Direction::Left),
+                KeyInput::Action(KeyAction::Right { .. }) => self.move_selection(Direction::Right),
+                _ => OverlayEffect::None,
+            },
+        }
+    }
+
     fn edit_query(&mut self, action: EditAction) -> OverlayEffect {
         let revision = self.query.revision();
         if !self
@@ -393,31 +429,6 @@ impl WallpaperFeature {
         } else {
             self.requery()
         }
-    }
-
-    fn move_query_or_grid(
-        &mut self,
-        action: EditAction,
-        direction: Direction,
-        extend: bool,
-        by_word: bool,
-    ) -> OverlayEffect {
-        let edited = self.edit_query(action);
-        if edited == OverlayEffect::Redraw {
-            edited
-        } else if !extend && !by_word {
-            self.move_selection(direction)
-        } else {
-            OverlayEffect::None
-        }
-    }
-
-    fn request_clipboard_write(&mut self, cut: bool) -> OverlayEffect {
-        let Some(text) = self.query.selected_text().map(str::to_owned) else {
-            return OverlayEffect::None;
-        };
-        self.pending_clipboard = Some(OverlayClipboardIntent::Write { text, cut });
-        OverlayEffect::None
     }
 
     fn close(&mut self) -> OverlayEffect {
@@ -708,42 +719,11 @@ impl OverlayFeature for WallpaperFeature {
             SessionInputEvent::Key { input, .. } => match input {
                 KeyInput::Action(KeyAction::Dismiss) => self.close(),
                 KeyInput::Action(KeyAction::Activate) => self.select(self.selected),
-                KeyInput::Action(KeyAction::Left { extend, by_word }) => self.move_query_or_grid(
-                    EditAction::MoveLeft { extend, by_word },
-                    Direction::Left,
-                    extend,
-                    by_word,
-                ),
-                KeyInput::Action(KeyAction::Right { extend, by_word }) => self.move_query_or_grid(
-                    EditAction::MoveRight { extend, by_word },
-                    Direction::Right,
-                    extend,
-                    by_word,
-                ),
                 KeyInput::Action(KeyAction::Tab) => self.move_selection(Direction::Right),
                 KeyInput::Action(KeyAction::Up) => self.move_selection(Direction::Up),
                 KeyInput::Action(KeyAction::Down) => self.move_selection(Direction::Down),
-                KeyInput::Action(KeyAction::Backspace { by_word }) => {
-                    self.edit_query(EditAction::Backspace { by_word })
-                }
-                KeyInput::Action(KeyAction::Delete { by_word }) => {
-                    self.edit_query(EditAction::Delete { by_word })
-                }
-                KeyInput::Action(KeyAction::Home { extend }) => {
-                    self.edit_query(EditAction::Home { extend })
-                }
-                KeyInput::Action(KeyAction::End { extend }) => {
-                    self.edit_query(EditAction::End { extend })
-                }
-                KeyInput::Action(KeyAction::SelectAll) => self.edit_query(EditAction::SelectAll),
-                KeyInput::Action(KeyAction::Copy) => self.request_clipboard_write(false),
-                KeyInput::Action(KeyAction::Cut) => self.request_clipboard_write(true),
-                KeyInput::Action(KeyAction::Paste) => {
-                    self.pending_clipboard = Some(OverlayClipboardIntent::Read);
-                    OverlayEffect::None
-                }
-                KeyInput::Text(text) | KeyInput::ComposedText(text) => self.type_into_query(&text),
-                _ => OverlayEffect::None,
+                // Everything else is the field's, answered the same way in every panel with one.
+                input => self.edit_with_key(&input),
             },
             _ => OverlayEffect::None,
         }

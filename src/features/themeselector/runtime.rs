@@ -9,7 +9,7 @@ use crate::runtime::overlay::{
     OverlayScene, OverlaySession, PointerCursor, SessionInputEvent, TextCursorMapFeedback,
     TextLineMetricsFeedback,
 };
-use crate::shared::ui::{EditAction, LineMetrics, Rect, TextCursorMap, TextInput};
+use crate::shared::ui::{LineMetrics, Rect, TextCursorMap, TextInput};
 use crate::theme::{CatalogueTheme, Theme};
 
 pub(crate) struct ThemeSelectorFeature {
@@ -132,43 +132,50 @@ impl ThemeSelectorFeature {
         OverlayEffect::Redraw
     }
 
-    fn edit_query(&mut self, action: EditAction) -> OverlayEffect {
+    /// One key, given to the field first and to the grid when the field had no use for it.
+    ///
+    /// Walking off the end of the text is how the arrows reach the grid — one rule, rather than
+    /// a condition each panel spells out slightly differently.
+    fn edit_with_key(&mut self, input: &KeyInput) -> OverlayEffect {
         let revision = self.query.revision();
-        if !self
-            .query
-            .apply_with_cursor_map(action, self.search_cursor_map.as_ref())
-        {
-            return OverlayEffect::None;
+        let outcome = editor::edit(
+            &mut self.query,
+            self.search_cursor_map.as_ref(),
+            input,
+            editor::EditPolicy {
+                ends_move_the_caret: false,
+                ..editor::EditPolicy::FULL
+            },
+        );
+        match outcome {
+            editor::EditOutcome::Edited => {
+                if self.query.revision() != revision {
+                    self.refilter();
+                }
+                OverlayEffect::Redraw
+            }
+            editor::EditOutcome::Took => OverlayEffect::None,
+            editor::EditOutcome::Copy { text, cut } => {
+                self.pending_clipboard = Some(OverlayClipboardIntent::Write { text, cut });
+                OverlayEffect::None
+            }
+            editor::EditOutcome::Paste => {
+                self.pending_clipboard = Some(OverlayClipboardIntent::Read);
+                OverlayEffect::None
+            }
+            // The field had nothing to do with it, so the grid may.
+            editor::EditOutcome::Passed => match input {
+                KeyInput::Action(KeyAction::Left { .. }) => self.move_selection(-1),
+                KeyInput::Action(KeyAction::Right { .. }) => self.move_selection(1),
+                KeyInput::Action(KeyAction::Home { .. }) => {
+                    self.move_selection(-(self.themes.len() as i32))
+                }
+                KeyInput::Action(KeyAction::End { .. }) => {
+                    self.move_selection(self.themes.len() as i32)
+                }
+                _ => OverlayEffect::None,
+            },
         }
-        if self.query.revision() != revision {
-            self.refilter();
-        }
-        OverlayEffect::Redraw
-    }
-
-    fn move_query_or_grid(
-        &mut self,
-        action: EditAction,
-        grid_delta: i32,
-        extend: bool,
-        by_word: bool,
-    ) -> OverlayEffect {
-        let edited = self.edit_query(action);
-        if edited == OverlayEffect::Redraw {
-            edited
-        } else if !extend && !by_word {
-            self.move_selection(grid_delta)
-        } else {
-            OverlayEffect::None
-        }
-    }
-
-    fn request_clipboard_write(&mut self, cut: bool) -> OverlayEffect {
-        let Some(text) = self.query.selected_text().map(str::to_owned) else {
-            return OverlayEffect::None;
-        };
-        self.pending_clipboard = Some(OverlayClipboardIntent::Write { text, cut });
-        OverlayEffect::None
     }
 
     fn close(&mut self) -> OverlayEffect {
@@ -266,7 +273,7 @@ impl OverlayFeature for ThemeSelectorFeature {
             OverlayClipboardCompletion::Write {
                 cut: true,
                 succeeded: true,
-            } => self.edit_query(EditAction::Delete { by_word: false }),
+            } => self.edit_with_key(&KeyInput::Action(KeyAction::Delete { by_word: false })),
             OverlayClipboardCompletion::Read(Some(text)) => self.type_into_query(&text),
             _ => OverlayEffect::None,
         }
@@ -297,51 +304,17 @@ impl OverlayFeature for ThemeSelectorFeature {
         match event {
             SessionInputEvent::Key { input, .. } => match input {
                 KeyInput::Action(KeyAction::Dismiss) => self.close(),
-                KeyInput::Action(KeyAction::Left { extend, by_word }) => self.move_query_or_grid(
-                    EditAction::MoveLeft { extend, by_word },
-                    -1,
-                    extend,
-                    by_word,
-                ),
-                KeyInput::Action(KeyAction::Right { extend, by_word }) => self.move_query_or_grid(
-                    EditAction::MoveRight { extend, by_word },
-                    1,
-                    extend,
-                    by_word,
-                ),
                 KeyInput::Action(KeyAction::Tab) => self.move_selection(1),
                 KeyInput::Action(KeyAction::Up) => self.move_selection(-(scene::COLUMNS as i32)),
                 KeyInput::Action(KeyAction::Down) => self.move_selection(scene::COLUMNS as i32),
-                // Home and End are grid jumps, mirroring the reference: the ends of a short
-                // list are destinations someone actually means.
-                KeyInput::Action(KeyAction::Home { .. }) => {
-                    self.move_selection(-(self.themes.len() as i32))
-                }
-                KeyInput::Action(KeyAction::End { .. }) => {
-                    self.move_selection(self.themes.len() as i32)
-                }
                 KeyInput::Action(KeyAction::Activate) => self.choose(self.selected),
-                // The arrows above belong to the grid, so the caret cannot be moved and there is
-                // nothing to select. Typing appends and backspace removes; that is the whole
-                // editor, and the whole editor a chooser's filter needs.
-                KeyInput::Action(KeyAction::Backspace { by_word }) => {
-                    self.edit_query(EditAction::Backspace { by_word })
-                }
-                KeyInput::Action(KeyAction::Delete { by_word }) => {
-                    self.edit_query(EditAction::Delete { by_word })
-                }
-                KeyInput::Action(KeyAction::SelectAll) => self.edit_query(EditAction::SelectAll),
-                KeyInput::Action(KeyAction::Copy) => self.request_clipboard_write(false),
-                KeyInput::Action(KeyAction::Cut) => self.request_clipboard_write(true),
-                KeyInput::Action(KeyAction::Paste) => {
-                    self.pending_clipboard = Some(OverlayClipboardIntent::Read);
-                    OverlayEffect::None
-                }
                 // A bare space applies, exactly as the reference binds it: no theme's name needs
                 // one to be found, and "pick the one I am on" is what the key means in a grid.
                 KeyInput::Text(text) if text == " " => self.choose(self.selected),
-                KeyInput::Text(text) | KeyInput::ComposedText(text) => self.type_into_query(&text),
-                _ => OverlayEffect::None,
+                // Everything else is the field's, answered the same way in every panel that has
+                // one. Home and End are the grid's here — the reference gives them to it, and
+                // the ends of a short list are destinations somebody actually means.
+                input => self.edit_with_key(&input),
             },
             SessionInputEvent::PointerMoved { x, y } => {
                 self.pointer = (x as f32, y as f32);
@@ -456,6 +429,7 @@ pub(crate) fn run(control: crate::platform::control::Server) -> Result<(), Strin
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::shared::ui::EditAction;
 
     fn sized() -> ThemeSelectorFeature {
         let mut feature = ThemeSelectorFeature::default();
@@ -790,7 +764,7 @@ mod tests {
                 .all(|theme| !theme.is_dark() && theme.label().to_lowercase().contains("kanagawa"))
         );
 
-        feature.edit_query(EditAction::Backspace { by_word: true });
+        feature.handle_input(key(KeyAction::Backspace { by_word: true }));
         assert!(feature.themes.iter().all(|theme| !theme.is_dark()));
     }
 

@@ -335,6 +335,58 @@ impl LauncherFeature {
         }
     }
 
+    /// One key, given to the field first and to the grid when the field had no use for it.
+    fn edit_with_key(&mut self, input: &KeyInput) -> LauncherOutput {
+        let outcome = editor::edit(
+            &mut self.query,
+            self.cursor_map.as_ref(),
+            input,
+            editor::EditPolicy::FULL,
+        );
+        match outcome {
+            editor::EditOutcome::Edited => {
+                // What was typed narrows the grid, so the selection cannot stay where it was
+                // pointing — there may be nothing there any more.
+                if matches!(
+                    input,
+                    KeyInput::Text(_)
+                        | KeyInput::ComposedText(_)
+                        | KeyInput::Action(KeyAction::Backspace { .. } | KeyAction::Delete { .. })
+                ) {
+                    self.reset_app_selection();
+                }
+                self.update_hovered_app();
+                LauncherOutput::redraw()
+            }
+            editor::EditOutcome::Took => LauncherOutput::none(),
+            editor::EditOutcome::Copy { text, cut } => LauncherOutput {
+                effect: OverlayEffect::None,
+                intent: Some(LauncherIntent::WriteClipboard { text, cut }),
+            },
+            editor::EditOutcome::Paste => LauncherOutput {
+                effect: OverlayEffect::None,
+                intent: Some(LauncherIntent::ReadClipboard),
+            },
+            // The field had nothing to do with it, so the grid may.
+            editor::EditOutcome::Passed => {
+                let moved = match input {
+                    KeyInput::Action(KeyAction::Left { .. }) => {
+                        self.move_selected(GridDirection::Left)
+                    }
+                    KeyInput::Action(KeyAction::Right { .. }) => {
+                        self.move_selected(GridDirection::Right)
+                    }
+                    _ => false,
+                };
+                if moved {
+                    LauncherOutput::redraw()
+                } else {
+                    LauncherOutput::none()
+                }
+            }
+        }
+    }
+
     fn key_action(&mut self, action: KeyAction) -> LauncherOutput {
         let changed = match action {
             KeyAction::Dismiss => {
@@ -344,48 +396,11 @@ impl LauncherFeature {
                 };
             }
             KeyAction::Tab | KeyAction::Backtab => false,
-            KeyAction::Backspace { by_word } => self
-                .query
-                .apply_with_cursor_map(EditAction::Backspace { by_word }, self.cursor_map.as_ref()),
-            KeyAction::Delete { by_word } => self
-                .query
-                .apply_with_cursor_map(EditAction::Delete { by_word }, self.cursor_map.as_ref()),
-            KeyAction::Left { extend, by_word } => {
-                self.query.apply_with_cursor_map(
-                    EditAction::MoveLeft { extend, by_word },
-                    self.cursor_map.as_ref(),
-                ) || self.move_selected(GridDirection::Left)
-            }
-            KeyAction::Right { extend, by_word } => {
-                self.query.apply_with_cursor_map(
-                    EditAction::MoveRight { extend, by_word },
-                    self.cursor_map.as_ref(),
-                ) || self.move_selected(GridDirection::Right)
-            }
             KeyAction::Up => self.move_selected(GridDirection::Up),
             KeyAction::Down => self.move_selected(GridDirection::Down),
-            KeyAction::Home { extend } => self.query.apply(EditAction::Home { extend }),
-            KeyAction::End { extend } => self.query.apply(EditAction::End { extend }),
-            KeyAction::SelectAll => self.query.apply(EditAction::SelectAll),
-            KeyAction::Copy | KeyAction::Cut => {
-                let Some(text) = self.query.selected_text().map(str::to_owned) else {
-                    return LauncherOutput::none();
-                };
-                return LauncherOutput {
-                    effect: OverlayEffect::None,
-                    intent: Some(LauncherIntent::WriteClipboard {
-                        text,
-                        cut: matches!(action, KeyAction::Cut),
-                    }),
-                };
-            }
-            KeyAction::Paste => {
-                return LauncherOutput {
-                    effect: OverlayEffect::None,
-                    intent: Some(LauncherIntent::ReadClipboard),
-                };
-            }
             KeyAction::Activate => return self.launch_selected(),
+            // Everything else is the field's, answered the same way in every panel with one.
+            other => return self.edit_with_key(&KeyInput::Action(other)),
         };
         if changed {
             if matches!(

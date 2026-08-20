@@ -8,6 +8,7 @@
 //!
 //! What differs between them is a colour, a size and a placeholder. Those are arguments.
 
+use crate::platform::xkb::{KeyAction, KeyInput};
 use crate::runtime::overlay::scene::OverlayText;
 use crate::runtime::overlay::scene::{OverlayScene, TextCursorMapRequest};
 use crate::shared::ui::{
@@ -277,6 +278,109 @@ mod tests {
         input
     }
 
+    fn key(action: KeyAction) -> KeyInput {
+        KeyInput::Action(action)
+    }
+
+    #[test]
+    fn an_arrow_that_cannot_move_the_caret_is_handed_back() {
+        // Walking off the end of the text is how a panel's own list is reached. One rule, so a
+        // grid behind a field is reachable the same way from every panel that has one.
+        let mut query = typed("ab");
+        query.apply(EditAction::Home { extend: false });
+
+        let outcome = edit(
+            &mut query,
+            None,
+            &key(KeyAction::Left {
+                extend: false,
+                by_word: false,
+            }),
+            EditPolicy::FULL,
+        );
+
+        assert_eq!(outcome, EditOutcome::Passed);
+    }
+
+    #[test]
+    fn a_modified_arrow_keeps_the_key_even_when_the_caret_cannot_move() {
+        // Shift+Left means "extend the selection" and Ctrl+Left means "back a word". At the
+        // start of the text there is nothing to extend and no word to reach, and moving a list
+        // because of it answers a question nobody asked.
+        for modifier in [(true, false), (false, true)] {
+            let mut query = typed("ab");
+            query.apply(EditAction::Home { extend: false });
+
+            let outcome = edit(
+                &mut query,
+                None,
+                &key(KeyAction::Left {
+                    extend: modifier.0,
+                    by_word: modifier.1,
+                }),
+                EditPolicy::FULL,
+            );
+
+            assert_eq!(outcome, EditOutcome::Took, "{modifier:?}");
+        }
+    }
+
+    #[test]
+    fn a_field_whose_text_may_not_leave_refuses_rather_than_passing_it_on() {
+        // Handed back, the panel behind could answer for it — and a panel that copied out a
+        // password because the field declined to would be worse than one that never asked.
+        let mut query = typed("hunter2");
+        query.apply(EditAction::SelectAll);
+        let guarded = EditPolicy {
+            text_may_leave: false,
+            ..EditPolicy::FULL
+        };
+
+        assert_eq!(
+            edit(&mut query, None, &key(KeyAction::Copy), guarded),
+            EditOutcome::Took
+        );
+        assert_eq!(
+            edit(&mut query, None, &key(KeyAction::Cut), guarded),
+            EditOutcome::Took
+        );
+        // Filling it is the other direction, and stays allowed everywhere.
+        assert_eq!(
+            edit(&mut query, None, &key(KeyAction::Paste), guarded),
+            EditOutcome::Paste
+        );
+    }
+
+    #[test]
+    fn the_ends_belong_to_the_list_when_the_panel_says_so() {
+        let grid = EditPolicy {
+            ends_move_the_caret: false,
+            ..EditPolicy::FULL
+        };
+        let mut query = typed("ab");
+        // At the start, so End has somewhere to go when the field is the one that owns it.
+        query.apply(EditAction::Home { extend: false });
+
+        assert_eq!(
+            edit(
+                &mut query,
+                None,
+                &key(KeyAction::End { extend: false }),
+                grid
+            ),
+            EditOutcome::Passed
+        );
+        assert_eq!(
+            edit(
+                &mut query,
+                None,
+                &key(KeyAction::End { extend: false }),
+                EditPolicy::FULL
+            ),
+            EditOutcome::Edited
+        );
+    }
+
     #[test]
     fn one_press_places_the_caret_and_starts_a_drag() {
         let mut pointer = EditorPointer::default();
@@ -347,5 +451,123 @@ mod tests {
         // A pointer crossing the field with no button down is not selecting anything.
         assert!(!pointer.moved(&mut query, Some(9)));
         assert!(query.selection().is_none());
+    }
+}
+
+/// Whether an arrow that could not move the caret is the panel's to act on.
+fn handed_back(outcome: EditOutcome, modified: bool) -> EditOutcome {
+    match outcome {
+        EditOutcome::Edited => EditOutcome::Edited,
+        _ if modified => EditOutcome::Took,
+        _ => EditOutcome::Passed,
+    }
+}
+
+/// What a key did to a field, and what is left over for whatever is behind it.
+#[derive(Debug, PartialEq, Eq)]
+pub(crate) enum EditOutcome {
+    /// The field changed.
+    Edited,
+    /// The field took the key, and nothing changed by it. Nobody else should act on it either:
+    /// pressing left at the start of a word is still a caret key, not a spare one.
+    Took,
+    /// The field had no use for it. The panel behind may act on it.
+    Passed,
+    /// The field wants its selection on the clipboard. Only a caller with one can answer.
+    Copy { text: String, cut: bool },
+    /// The field wants whatever is on the clipboard.
+    Paste,
+}
+
+/// The two things a field is allowed to differ about, both of them because of what is behind it.
+#[derive(Debug, Clone, Copy)]
+pub(crate) struct EditPolicy {
+    /// Whether Home and End move the caret, or belong to the list under the field.
+    ///
+    /// A launcher's field owns them; a chooser laid out as a grid gives them to the grid, which
+    /// is what the reference does and what "go to the first theme" means to somebody holding a
+    /// short list.
+    pub ends_move_the_caret: bool,
+    /// Whether this field's text may leave it — copy and cut.
+    ///
+    /// A passkey somebody is comparing and a password about to be sent may not. Pasting in is
+    /// the other direction and stays allowed everywhere: what is guarded is the secret getting
+    /// out, not the field being filled.
+    pub text_may_leave: bool,
+}
+
+impl EditPolicy {
+    /// A field that owns everything typed at it.
+    pub(crate) const FULL: Self = Self {
+        ends_move_the_caret: true,
+        text_may_leave: true,
+    };
+}
+
+/// Applies one key to a field, the same way in every panel that has one.
+///
+/// Arrow keys report `Passed` when the caret could not move, so a panel with a grid behind its
+/// field can carry on to it — walking off the end of the text is how you reach the list, and it
+/// is one rule rather than four slightly different ones.
+pub(crate) fn edit(
+    query: &mut TextInput,
+    cursor_map: Option<&TextCursorMap>,
+    input: &KeyInput,
+    policy: EditPolicy,
+) -> EditOutcome {
+    let action = match input {
+        KeyInput::Text(text) | KeyInput::ComposedText(text) => {
+            return if query.insert(text) {
+                EditOutcome::Edited
+            } else {
+                EditOutcome::Took
+            };
+        }
+        KeyInput::Action(action) => *action,
+    };
+    let applied = |query: &mut TextInput, action| {
+        if query.apply_with_cursor_map(action, cursor_map) {
+            EditOutcome::Edited
+        } else {
+            EditOutcome::Took
+        }
+    };
+    match action {
+        KeyAction::Backspace { by_word } => applied(query, EditAction::Backspace { by_word }),
+        KeyAction::Delete { by_word } => applied(query, EditAction::Delete { by_word }),
+        // Given back when the caret had nowhere to go, so a panel with a list behind its field
+        // can move that instead: walking off the end of the text is how the list is reached.
+        //
+        // A modified arrow never gives itself back. Shift+Left means "extend the selection" and
+        // Ctrl+Left means "back a word"; at the start of the text there is simply nothing to
+        // extend and no word to reach, and moving a list because of it answers a question the
+        // user did not ask.
+        KeyAction::Left { extend, by_word } => {
+            let moved = applied(query, EditAction::MoveLeft { extend, by_word });
+            handed_back(moved, extend || by_word)
+        }
+        KeyAction::Right { extend, by_word } => {
+            let moved = applied(query, EditAction::MoveRight { extend, by_word });
+            handed_back(moved, extend || by_word)
+        }
+        KeyAction::Home { extend } if policy.ends_move_the_caret => {
+            applied(query, EditAction::Home { extend })
+        }
+        KeyAction::End { extend } if policy.ends_move_the_caret => {
+            applied(query, EditAction::End { extend })
+        }
+        KeyAction::SelectAll => applied(query, EditAction::SelectAll),
+        KeyAction::Copy | KeyAction::Cut if policy.text_may_leave => {
+            let cut = matches!(action, KeyAction::Cut);
+            query
+                .selected_text()
+                .map(str::to_owned)
+                .map_or(EditOutcome::Took, |text| EditOutcome::Copy { text, cut })
+        }
+        // Refused rather than passed on: a field that will not let its text out must not let the
+        // panel behind it answer for it either.
+        KeyAction::Copy | KeyAction::Cut => EditOutcome::Took,
+        KeyAction::Paste => EditOutcome::Paste,
+        _ => EditOutcome::Passed,
     }
 }

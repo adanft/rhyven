@@ -25,7 +25,7 @@ use crate::runtime::overlay::{
 };
 use crate::shared::ui::Rect;
 use crate::shared::ui::motion;
-use crate::shared::ui::{EditAction, LineMetrics, TextCursorMap, TextInput};
+use crate::shared::ui::{LineMetrics, TextCursorMap, TextInput};
 use crate::theme::Theme;
 use std::time::{Duration, Instant};
 
@@ -93,24 +93,6 @@ struct SliderDraft {
 /// without it a user pressing left would see nothing happen at all.
 fn shown(field: &TextInput) -> String {
     field.display_text()
-}
-
-/// The edit one key means, or `None` when it means nothing to a single-line field.
-///
-/// Copy and cut are deliberately absent. These fields hold a passkey somebody is comparing and a
-/// password somebody is about to send, and neither is worth putting on a clipboard every other
-/// application in the session can read.
-fn edit_action(action: KeyAction) -> Option<EditAction> {
-    Some(match action {
-        KeyAction::Backspace { by_word } => EditAction::Backspace { by_word },
-        KeyAction::Delete { by_word } => EditAction::Delete { by_word },
-        KeyAction::Left { extend, by_word } => EditAction::MoveLeft { extend, by_word },
-        KeyAction::Right { extend, by_word } => EditAction::MoveRight { extend, by_word },
-        KeyAction::Home { extend } => EditAction::Home { extend },
-        KeyAction::End { extend } => EditAction::End { extend },
-        KeyAction::SelectAll => EditAction::SelectAll,
-        _ => return None,
-    })
 }
 
 pub(crate) struct ControlCenterFeature {
@@ -941,15 +923,8 @@ impl ControlCenterFeature {
         match input {
             KeyInput::Action(KeyAction::Dismiss) => self.answer_secret(false),
             KeyInput::Action(KeyAction::Activate) => self.answer_secret(true),
-            KeyInput::Action(KeyAction::Paste) => self.request_paste(),
-            KeyInput::Action(action) => {
-                let Some(action) = edit_action(*action) else {
-                    return OverlayEffect::None;
-                };
-                let changed = self.typed.apply(action);
-                self.redraw_if(changed)
-            }
             KeyInput::Text(text) | KeyInput::ComposedText(text) => self.insert_capped(text, 0),
+            input => self.edit_prompt(input),
         }
     }
 
@@ -1012,15 +987,38 @@ impl ControlCenterFeature {
                 self.rebuild();
                 OverlayEffect::Redraw
             }
-            KeyInput::Action(KeyAction::Paste) => self.request_paste(),
-            KeyInput::Action(action) => {
-                let Some(action) = edit_action(*action) else {
-                    return OverlayEffect::None;
-                };
-                let changed = self.typed_field().apply(action);
-                self.redraw_if(changed)
-            }
             KeyInput::Text(text) | KeyInput::ComposedText(text) => self.insert_capped(text, 0),
+            input => self.edit_prompt(input),
+        }
+    }
+
+    /// One key, given to whichever field the question is being answered in.
+    ///
+    /// The same handling every other field in the shell gets, with one thing refused: this text
+    /// may not leave. A passkey somebody is comparing and a password about to be sent do not
+    /// belong on a clipboard. Pasting in is the other direction and stays allowed.
+    fn edit_prompt(&mut self, input: &KeyInput) -> OverlayEffect {
+        let cursor_map = self.field_cursor_map.take();
+        let outcome = editor::edit(
+            self.typed_field(),
+            cursor_map.as_ref(),
+            input,
+            editor::EditPolicy {
+                text_may_leave: false,
+                ..editor::EditPolicy::FULL
+            },
+        );
+        self.field_cursor_map = cursor_map;
+        match outcome {
+            editor::EditOutcome::Edited => {
+                self.rebuild();
+                OverlayEffect::Redraw
+            }
+            editor::EditOutcome::Paste => self.request_paste(),
+            // Nothing behind an open question may answer a key meant for it.
+            editor::EditOutcome::Took
+            | editor::EditOutcome::Passed
+            | editor::EditOutcome::Copy { .. } => OverlayEffect::None,
         }
     }
 
