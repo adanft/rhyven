@@ -771,6 +771,16 @@ impl Renderer {
         if text.style.size <= 0.0 || !text.style.size.is_finite() {
             return Ok(());
         }
+        // A run with no room draws nothing. Layouts produce zero-width slots for ordinary
+        // reasons — a name nothing measured yet, a column squeezed to nothing by what is beside
+        // it — and treating one as a failure took the whole surface down with it: every
+        // notification on screen removed because one sender left its application name blank.
+        //
+        // Not finite is different and stays an error. A width of zero is an answer; a width of
+        // NaN is a bug, and swallowing it here would hide the thing worth finding.
+        if has_no_room(text) {
+            return Ok(());
+        }
         if self.text_program == 0 {
             self.text_program = unsafe { create_text_program()? };
         }
@@ -1766,6 +1776,20 @@ impl Drop for Renderer {
     }
 }
 
+/// Whether a run has been given no room to draw in.
+///
+/// A layout produces a zero-width slot for ordinary reasons: a sender name nothing has measured
+/// yet, a column squeezed to nothing by what sits beside it. Treating one as a failure took the
+/// whole surface down with it — every notification on screen removed because one sender left its
+/// application name blank.
+///
+/// Not finite is deliberately not this. A width of zero is an answer; a width of NaN is a bug,
+/// and swallowing it here would hide the thing worth finding.
+fn has_no_room(text: Text<'_>) -> bool {
+    text.constraint
+        .is_some_and(|constraint| constraint.maximum_width <= 0.0)
+}
+
 fn text_width_constraint(maximum_width: Option<f32>) -> Result<Option<i32>, String> {
     let Some(width) = maximum_width else {
         return Ok(None);
@@ -1873,6 +1897,52 @@ const fn should_evict_text_run_cache(entry_count: usize) -> bool {
 
 #[cfg(test)]
 mod tests {
+
+    /// One run, constrained to `maximum_width`.
+    fn run(maximum_width: f32) -> Text<'static> {
+        Text {
+            content: "Example",
+            baseline: (0.0, 0.0),
+            style: TextStyle::new(FontStack::UI, 13.0, Color::TRANSPARENT),
+            constraint: Some(TextConstraint {
+                maximum_width,
+                maximum_lines: 1,
+                alignment: TextAlignment::Start,
+                overflow: TextOverflow::EndEllipsis,
+            }),
+        }
+    }
+
+    #[test]
+    fn a_run_with_no_room_draws_nothing_rather_than_failing_the_surface() {
+        // A layout produces a zero-width slot for ordinary reasons: a sender name nothing has
+        // measured yet, a column squeezed to nothing by what sits beside it. Treating one as a
+        // failure took the whole surface down — every notification on screen removed because one
+        // sender left its application name blank.
+        assert!(has_no_room(run(0.0)));
+        assert!(has_no_room(run(-4.0)));
+
+        assert!(!has_no_room(run(1.0)));
+        assert!(!has_no_room(run(320.0)));
+        // Not finite is a bug rather than an answer, so it is not swallowed here: it reaches the
+        // constraint below and fails there, where somebody will see it.
+        assert!(!has_no_room(run(f32::NAN)));
+        assert!(!has_no_room(Text {
+            constraint: None,
+            ..run(0.0)
+        }));
+    }
+
+    #[test]
+    fn a_width_that_is_not_a_number_stays_an_error() {
+        // A width of zero is an answer. A width of NaN is a bug, and swallowing it here would
+        // hide the thing worth finding.
+        assert!(text_width_constraint(Some(f32::NAN)).is_err());
+        assert!(text_width_constraint(Some(f32::INFINITY)).is_err());
+        // And an ordinary one still comes back as itself.
+        assert_eq!(text_width_constraint(Some(120.4)), Ok(Some(120)));
+        assert_eq!(text_width_constraint(None), Ok(None));
+    }
     use super::*;
     use crate::platform::icon_worker::IconRequest;
     use crate::shared::ui::{FontStack, TextConstraint, TextStyle};
