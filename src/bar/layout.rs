@@ -81,6 +81,12 @@ const MODULE_BADGE_SIZE: f32 = 6.0;
 const MODULE_BADGE_INSET: f32 = 6.0;
 /// Every module reading and glyph, at the reference bar's own text size.
 const LABEL_SIZE: f32 = 16.0;
+/// The number inside a workspace pill, which is smaller than every other label on the bar.
+///
+/// The pill is eighteen across at rest, and a body-sized number inside it leaves almost no ring
+/// of colour around the digit — the shape stops reading as a pill and starts reading as a
+/// number with a smudge behind it. The reference makes the same exception for the same slot.
+const WORKSPACE_LABEL_SIZE: f32 = 12.0;
 const CLOCK_SIZE: f32 = 16.0;
 /// A clock face, drawn beside the time inside its plate.
 const GLYPH_CLOCK: &str = "\u{f1442}";
@@ -513,9 +519,9 @@ impl BarLayout {
                 &labels[index],
                 (
                     pill.bounds.x,
-                    pill.bounds.y + PILL_HEIGHT * 0.5 + LABEL_SIZE * 0.35,
+                    pill.bounds.y + PILL_HEIGHT * 0.5 + WORKSPACE_LABEL_SIZE * 0.35,
                 ),
-                LABEL_SIZE,
+                WORKSPACE_LABEL_SIZE,
                 colors.text_on_focus,
                 pill.bounds.width,
                 TextAlignment::Center,

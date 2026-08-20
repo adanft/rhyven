@@ -127,7 +127,12 @@ const EXPAND_GAP: f32 = 6.0;
 /// never drawn as a button: the card *is* its button.
 pub(crate) const DEFAULT_ACTION: &str = "default";
 
-pub(crate) const LABEL_SIZE: f32 = 13.0;
+/// The text on an action button, and the one label on a card smaller than its body.
+///
+/// A button's label is not prose: it is a word the eye lands on, and it sits in a row that has
+/// to hold up to three of them across the text column. The reference sizes it at the same step
+/// it uses for the sender's name above.
+pub(crate) const LABEL_SIZE: f32 = 12.0;
 pub(crate) const UNDERLINE_OFFSET: f32 = 18.0;
 pub(crate) const UNDERLINE_HEIGHT: f32 = 1.0;
 
