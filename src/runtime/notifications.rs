@@ -1017,6 +1017,13 @@ impl NotificationRuntime {
             .chain(self.center_opening_remaining())
             .min()
             .map_or(timeout, |left| {
+                // One frame, not the rest of the movement. What is left says when the movement
+                // ENDS, and sleeping that long owes the whole thing exactly two frames — the one
+                // that started it and the one that finishes it. Everything between them would
+                // depend on unrelated traffic happening to wake the loop, which is smooth right
+                // up until it is not: an occluded surface gets no frame callbacks at all, and a
+                // pill would then sit still for a tenth of a second and jump.
+                let left = left.min(motion::FRAME);
                 let deadline = i32::try_from(left.as_millis().max(1)).unwrap_or(i32::MAX);
                 if timeout < 0 {
                     deadline
@@ -7394,6 +7401,42 @@ mod tests {
         // With no compositor configured at all there is nothing to wait for.
         runtime.hypr_sockets = None;
         assert_eq!(runtime.bounded_timeout(-1), -1);
+    }
+
+    #[test]
+    fn a_movement_is_given_frames_rather_than_one_wait_the_length_of_itself() {
+        let mut runtime = runtime_with_notification();
+        // Nothing else pending, so the movement is the only thing bounding the wait.
+        runtime.hypr_sockets = None;
+        let spaces = r#"[{"id": 1, "name": "1", "monitor": "DP-1"}, {"id": 2, "name": "2", "monitor": "DP-1"}]"#;
+        runtime.bars.adopt_workspaces(
+            spaces,
+            r#"[{"name": "DP-1", "activeWorkspace": {"id": 1}}]"#,
+            Some("DP-1"),
+            runtime.now(),
+        );
+        runtime.bars.adopt_workspaces(
+            spaces,
+            r#"[{"name": "DP-1", "activeWorkspace": {"id": 2}}]"#,
+            Some("DP-1"),
+            runtime.now(),
+        );
+
+        let left = runtime
+            .bars
+            .motion_remaining(runtime.now())
+            .expect("the pill is moving");
+        let timeout = runtime.bounded_timeout(-1);
+
+        // The movement is far longer than a frame, and the loop must not be told it may sleep
+        // through it: that owes the whole thing two frames, and everything between them would
+        // depend on unrelated traffic happening to wake the loop.
+        assert!(left > motion::FRAME * 2, "{left:?}");
+        assert!(timeout > 0);
+        assert!(
+            timeout <= motion::FRAME.as_millis() as i32,
+            "a {left:?} movement was given a {timeout}ms wait"
+        );
     }
 
     #[test]

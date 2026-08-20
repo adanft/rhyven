@@ -29,6 +29,17 @@ pub(crate) const SPIN: Duration = Duration::from_millis(1_100);
 /// only says "working" does not earn sixty of those a second.
 pub(crate) const SPIN_FRAME: Duration = Duration::from_millis(33);
 
+/// The longest a loop may sleep while something is actually moving.
+///
+/// Frames come from the compositor's own callbacks, which arrive at the rate the output really
+/// refreshes and stop when nobody can see the surface. This is the floor under that, not a
+/// replacement for it: a callback that arrives late, is coalesced, or never comes at all —
+/// which is what an occluded surface gets — must not be able to hold a movement still.
+///
+/// Waking is not drawing. A surface still renders only when it is dirty and its last frame has
+/// been acknowledged, so on a healthy output this costs a poll that returns nothing.
+pub(crate) const FRAME: Duration = Duration::from_millis(16);
+
 /// How far through one turn a repeating movement is, from zero at the start to one at the end.
 ///
 /// Not eased, and never finished. Something still working has no end to decelerate into, and an

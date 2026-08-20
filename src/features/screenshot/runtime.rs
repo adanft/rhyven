@@ -85,7 +85,7 @@ impl OverlayFeature for ScreenshotFeature {
             fds: Vec::new(),
             // A knob part-way across is a frame owed. Without this the movement finishes on
             // whatever unrelated event happens next, which is a jump with a delay in front of it.
-            timeout: self.cursor_remaining(),
+            timeout: self.cursor_frame(),
         }
     }
 
@@ -252,6 +252,16 @@ impl ScreenshotFeature {
             .and_then(|motion| motion.remaining(self.now()))
     }
 
+    /// How long the cycle may wait while the knob is still crossing.
+    ///
+    /// One frame, never the rest of the movement. What is left says when the knob ARRIVES, and
+    /// waiting that long owes the whole crossing two frames — the one that started it and the
+    /// one that lands it. Everything between them would depend on unrelated traffic happening
+    /// to wake the loop.
+    fn cursor_frame(&self) -> Option<Duration> {
+        self.cursor_remaining().map(|left| left.min(motion::FRAME))
+    }
+
     fn dispatch_input(&mut self, event: SessionInputEvent) -> OverlayEffect {
         if matches!(
             event,
@@ -297,6 +307,22 @@ mod tests {
             feature.panel_bounds(1920, 1080),
             Layout::centered(1920, 1080).modal
         );
+    }
+
+    #[test]
+    fn a_crossing_knob_is_given_frames_rather_than_one_wait_the_length_of_itself() {
+        let mut feature = ScreenshotFeature::default();
+        feature.resized(1920, 1080);
+        feature.model.include_cursor = false;
+        feature.cursor_motion = Some(Motion::starting(feature.now(), motion::SHORT));
+
+        let left = feature.cursor_remaining().expect("the knob is crossing");
+        let wait = feature.cursor_frame().expect("so the cycle has a deadline");
+
+        // Waiting out the whole crossing owes it two frames — the one that starts it and the one
+        // that lands it — and leaves everything between them to unrelated traffic.
+        assert!(left > motion::FRAME * 2, "{left:?}");
+        assert!(wait <= motion::FRAME, "a {left:?} crossing waits {wait:?}");
     }
 
     #[test]
