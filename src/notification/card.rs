@@ -118,7 +118,9 @@ const ACTION_MIN_WIDTH: f32 = 68.0;
 const ACTION_PADDING: f32 = 16.0;
 const ACTION_GAP: f32 = 6.0;
 const ACTION_LABEL_BASELINE: f32 = 16.0;
+/// The cross that puts a toast away, and the bin that throws a record out.
 const DISMISS_LABEL: &str = "\u{f0156}";
+const DELETE_LABEL: &str = "\u{f48e}";
 /// The control that opens and closes a long body. Chevrons, from the same icon font every other
 /// glyph in this shell comes from.
 const EXPAND_LABEL: &str = "\u{f0140}";
@@ -267,6 +269,13 @@ pub(crate) struct CardRecord<'a> {
     /// The host owns it, not the card: the centre remembers which record has the keyboard across
     /// repaints, and a toast takes no focus at all.
     pub focused: bool,
+    /// Whether pressing this card's dismiss control deletes the record rather than ending the
+    /// presentation of it.
+    ///
+    /// The two are different acts, and the mark says which: a cross puts a toast away and leaves
+    /// the record in the centre to come back to, a bin throws it out. Drawn the same, the centre
+    /// would be offering to close something that is not open.
+    pub deletes: bool,
     /// How far this card has left, from fully present at zero to gone at one.
     ///
     /// A card on its way out is still drawn and is no longer a control: it answers no press,
@@ -786,7 +795,11 @@ impl Card {
             record.visible_body_lines(),
         ));
         text.push(label(
-            DISMISS_LABEL,
+            if record.deletes {
+                DELETE_LABEL
+            } else {
+                DISMISS_LABEL
+            },
             (self.dismiss.x, self.dismiss.y + DISMISS_BASELINE),
             LABEL_SIZE,
             if hover == Some(CardZone::Dismiss) {
@@ -1010,6 +1023,7 @@ mod tests {
 
     fn record<'a>(actions: &'a [NotificationAction], links: &'a [BodyLink]) -> CardRecord<'a> {
         CardRecord {
+            deletes: false,
             focused: false,
             app_name: "Example App",
             age: "2m",

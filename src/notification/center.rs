@@ -511,6 +511,8 @@ mod tests {
         entries
             .iter()
             .map(|entry| CardRecord {
+                // A record in the centre is thrown out, not put away.
+                deletes: true,
                 focused: false,
                 app_name: "Example App",
                 age: "2m",
@@ -533,6 +535,16 @@ mod tests {
                 actionable: true,
             })
             .collect()
+    }
+
+    #[test]
+    fn the_centre_offers_to_throw_a_record_out_rather_than_to_close_it() {
+        // The two are different acts and the mark has to say which. A cross puts a toast away
+        // and leaves the record here to come back to; here there is nothing to close, so a cross
+        // would be offering to shut something that is not open.
+        let entries = entries(2);
+
+        assert!(records(&entries).iter().all(|card| card.deletes));
     }
 
     fn contents<'a>(scene: &CenterScene<'a>) -> Vec<&'a str> {

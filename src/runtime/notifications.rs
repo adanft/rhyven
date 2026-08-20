@@ -4940,6 +4940,8 @@ fn toast_card(record: &NotificationRecord) -> CardRecord<'_> {
         image: record.image.as_ref(),
         // A toast takes no keyboard focus: it is not a list, and nothing can be aimed at it.
         focused: false,
+        // Its cross puts the toast away. The record stays, in the centre, to come back to.
+        deletes: false,
         desktop_entry: record.desktop_entry.as_str(),
         summary: record.summary.as_str(),
         body: record.body.as_str(),
@@ -4986,6 +4988,8 @@ fn card_records<'a>(
             icon_name: entry.app_icon.as_str(),
             image: entry.image.as_ref(),
             focused: focused == Some(entry.id),
+            // In the centre there is nothing to close — the record itself is what goes.
+            deletes: true,
             desktop_entry: entry.desktop_entry.as_str(),
             summary: entry.summary.as_str(),
             body: entry.body.as_str(),
@@ -6826,6 +6830,7 @@ mod tests {
     /// A record with nothing attached, for the two tests above.
     fn sample_card_record() -> CardRecord<'static> {
         CardRecord {
+            deletes: false,
             focused: false,
             id: NotificationId::new(1).expect("nonzero identifier"),
             app_name: "Example App",

@@ -305,6 +305,8 @@ mod tests {
         entries
             .iter()
             .map(|entry| CardRecord {
+                // A toast is put away, not thrown out.
+                deletes: false,
                 focused: false,
                 app_name: "Example App",
                 age: "2m",
