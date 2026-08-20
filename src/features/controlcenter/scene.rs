@@ -971,15 +971,21 @@ fn draw_row(
     // list underneath them.
     let band = layout.band(all, index);
     let body_hovered = card && hovered == Some(ControlTarget::Chevron(index));
-    scene.shapes.push(RoundedRect::new(
-        bounds,
-        CornerRadii::all(ROW_RADIUS),
-        if body_hovered {
-            colors.row_hover
-        } else {
-            colors.row
-        },
-    ));
+    // A quick slider sits on the panel with nothing behind it, the way the reference draws the
+    // two at the top. A plate under a track is a surface with no edge of its own to justify it:
+    // the track already says where the control is, and the panel is the only thing the eye has
+    // to separate the row from.
+    if !is_quick(Some(control)) {
+        scene.shapes.push(RoundedRect::new(
+            bounds,
+            CornerRadii::all(ROW_RADIUS),
+            if body_hovered {
+                colors.row_hover
+            } else {
+                colors.row
+            },
+        ));
+    }
 
     if let Some(chevron) = layout.chevron(all, index) {
         let chevron_hovered = hovered == Some(ControlTarget::Chevron(index));
