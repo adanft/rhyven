@@ -849,18 +849,19 @@ pub(crate) fn controls(
             },
         });
     }
-    // Only offered when there is a choice to make: a machine with one sound card gains nothing
-    // from a list of one.
-    if outputs.len() > 1 {
-        controls.push(Control {
-            id: ControlId::OutputDevice,
-            section: None,
-            glyph: GLYPH_OUTPUT_DEVICE,
-            label: "Output".to_owned(),
-            kind: ControlKind::Devices {
-                options: outputs.into_iter().map(DeviceOption::from).collect(),
-            },
-        });
+    // Always, whatever the count, because this is a card's whole contents rather than a row in
+    // a list of rows. A card that opened onto nothing is a control that does nothing, and a list
+    // of one still answers the question the card asks — what is this going to. An empty one says
+    // the sound server named no devices, which is a different thing from a panel that broke.
+    if audio.sink.available {
+        controls.push(device_list(
+            ControlId::OutputDevice,
+            GLYPH_OUTPUT_DEVICE,
+            "Output",
+            "No outputs",
+            "The sound server named no output devices",
+            outputs,
+        ));
     }
     // Per-application levels sit under the output they mix into. Every stream gets a row, even
     // two from one program: they are separate sounds, and moving both because they share a name
@@ -893,18 +894,51 @@ pub(crate) fn controls(
             },
         });
     }
-    if inputs.len() > 1 {
-        controls.push(Control {
-            id: ControlId::InputDevice,
-            section: None,
-            glyph: GLYPH_INPUT,
-            label: "Input".to_owned(),
-            kind: ControlKind::Devices {
-                options: inputs.into_iter().map(DeviceOption::from).collect(),
-            },
-        });
+    if audio.source.available {
+        controls.push(device_list(
+            ControlId::InputDevice,
+            GLYPH_INPUT,
+            "Input",
+            "No inputs",
+            "The sound server named no input devices",
+            inputs,
+        ));
     }
     controls
+}
+
+/// One list of devices, or the reason there is none.
+///
+/// The empty case is a row rather than an absence, the same way an empty list of networks is:
+/// a card that opened onto nothing would look like a panel that stopped working, and the one
+/// thing the user is owed there is the difference.
+fn device_list(
+    id: ControlId,
+    glyph: &'static str,
+    label: &str,
+    empty_label: &str,
+    empty_detail: &str,
+    devices: Vec<Device>,
+) -> Control {
+    Control {
+        id,
+        section: None,
+        glyph,
+        label: if devices.is_empty() {
+            empty_label.to_owned()
+        } else {
+            label.to_owned()
+        },
+        kind: if devices.is_empty() {
+            ControlKind::Empty {
+                detail: empty_detail.to_owned(),
+            }
+        } else {
+            ControlKind::Devices {
+                options: devices.into_iter().map(DeviceOption::from).collect(),
+            }
+        },
+    }
 }
 
 /// What a card names itself: the device in use, or the direction when nothing says otherwise.
@@ -1152,7 +1186,9 @@ mod tests {
                 // A powered radio always offers to scan, whether or not it has found anything.
                 ControlId::BluetoothScan,
                 ControlId::BluetoothDevices,
+                ControlId::OutputDevice,
                 ControlId::InputVolume,
+                ControlId::InputDevice,
             ]
         );
     }
@@ -1258,25 +1294,34 @@ mod tests {
     }
 
     #[test]
-    fn one_device_is_no_choice_and_gets_no_list() {
-        // A machine with a single sound card gains nothing from a list of one.
-        let rows = controls(
-            AudioInputs {
-                state: audio(live(40, false), Endpoint::default()),
-                outputs: vec![device("only", "Only Card", true)],
-                inputs: Vec::new(),
-                streams: Vec::new(),
-            },
-            None,
-            &SystemServices::default(),
-            Vec::new(),
-            BluetoothInputs::default(),
+    fn one_device_still_opens_its_card() {
+        // A list of one still answers the question the card asks — what is this going to — and
+        // the card is a control that has to do something when it is pressed. Withheld, it was a
+        // chevron that did nothing on exactly the machines with a single sound card.
+        let rows = sectioned(
+            controls(
+                AudioInputs {
+                    state: audio(live(40, false), Endpoint::default()),
+                    outputs: vec![device("only", "Only Card", true)],
+                    inputs: Vec::new(),
+                    streams: Vec::new(),
+                },
+                None,
+                &SystemServices::default(),
+                Vec::new(),
+                BluetoothInputs::default(),
+            ),
+            Some(Section::Output),
         );
 
+        assert_eq!(
+            row_with(&rows, ControlId::Output).section,
+            Some(Section::Output)
+        );
         assert!(
-            !rows
-                .iter()
-                .any(|row| matches!(row.kind, ControlKind::Devices { .. }))
+            rows.iter().any(|row| row.id == ControlId::OutputDevice),
+            "{:?}",
+            ids_of(&rows)
         );
     }
 
@@ -1530,10 +1575,15 @@ mod tests {
             BluetoothInputs::default(),
         );
 
-        // Nothing playing means nothing to mix, not an empty section announcing itself.
+        // Nothing playing means no stream rows. The card still opens onto the list of devices
+        // sound could go to, because that is the question the card asks.
         assert_eq!(
             ids_of(&rows),
-            vec![ControlId::OutputVolume, ControlId::Output]
+            vec![
+                ControlId::OutputVolume,
+                ControlId::Output,
+                ControlId::OutputDevice
+            ]
         );
     }
 

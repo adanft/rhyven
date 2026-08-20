@@ -1623,7 +1623,9 @@ mod tests {
 
     #[test]
     fn no_two_controls_ever_overlap_and_all_of_them_fit() {
-        let controls = every_control();
+        // Folded, because that is the only list the panel ever draws: every section's contents
+        // are in the list unfolded, and together they are longer than a panel by design.
+        let controls = super::super::model::sectioned(every_control(), None);
         let layout = Layout::centered(1920, 1080, &controls, 0);
         let placed: Vec<_> = (0..controls.len())
             .map(|index| layout.row_for(&controls, index))

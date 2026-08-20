@@ -1532,6 +1532,48 @@ mod tests {
     }
 
     #[test]
+    fn every_card_opens_something() {
+        // A card is a control, and a control that does nothing when it is pressed is worse than
+        // one that is not there. Whatever the machine has, each card the panel draws has to have
+        // a body to show — even if that body is a list of one or a single line of diagnostics.
+        let mut feature = fixture();
+        let adapter = |interface: &str, kind| NetworkDevice {
+            interface: interface.into(),
+            adapter: kind,
+            state: network_devices::LinkState::Disconnected,
+            address: None,
+            carrier: false,
+        };
+        feature.adapters = vec![
+            adapter("enp6s0", Adapter::Wired),
+            adapter("wlo1", Adapter::Wireless),
+        ];
+        feature.services.wireless_enabled = Some(false);
+        feature.services.bluetooth = Some(BluetoothState::Off);
+        feature.bluetooth_adapter = Some(AdapterInfo {
+            name: "diobyos".into(),
+            powered: false,
+            discoverable: false,
+            discovering: false,
+        });
+        feature.rebuild();
+
+        for id in [
+            ControlId::Wireless,
+            ControlId::Ethernet,
+            ControlId::Output,
+            ControlId::Bluetooth,
+        ] {
+            let card = feature.rows.iter().find(|row| row.id == id);
+            assert!(
+                card.is_some_and(|row| row.section.is_some()),
+                "{id:?} draws no chevron in {:?}",
+                feature.rows.iter().map(|row| row.id).collect::<Vec<_>>()
+            );
+        }
+    }
+
+    #[test]
     fn the_panel_offers_only_what_this_machine_has() {
         let feature = fixture();
 
