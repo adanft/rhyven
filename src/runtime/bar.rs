@@ -11,6 +11,7 @@ use crate::platform::wayland::*;
 use crate::runtime::layer_surface::LayerSurface;
 use crate::shared::ui::Motion;
 use crate::shared::ui::motion;
+use std::collections::HashMap;
 use std::time::Duration;
 
 /// Anchoring to three edges makes the compositor stretch the surface across the output, so the
@@ -53,10 +54,23 @@ pub(crate) struct Bars {
     focus_motion: FocusMotion,
 }
 
-/// The width change one focus move causes.
-#[derive(Debug, Clone, Copy, Default)]
+/// The width changes the bars are part-way through, one output at a time.
+#[derive(Debug, Clone, Default)]
 struct FocusMotion {
-    /// The workspace taking the width, if focus landed on one.
+    /// One movement per output.
+    ///
+    /// A pill is wide because its workspace is the active one on its own monitor, not because
+    /// anyone is currently looking at that monitor. Focus crossing from one screen to another
+    /// changes the active workspace on neither of them, so it must start no movement on either
+    /// — a bar that shrank its pill when you looked away would be reporting that you had closed
+    /// the workspace you left open there.
+    outputs: HashMap<String, OutputFocus>,
+}
+
+/// What one output's active workspace last did.
+#[derive(Debug, Clone, Copy, Default)]
+struct OutputFocus {
+    /// The workspace taking the width on this output.
     entering: Option<i32>,
     /// The one giving it up.
     leaving: Option<i32>,
@@ -64,50 +78,80 @@ struct FocusMotion {
 }
 
 impl FocusMotion {
-    /// Notes where focus is now, and reports whether anything has to be redrawn for it.
+    /// Notes which workspace is active on each output, and reports whether anything has to be
+    /// redrawn for it.
+    fn focus(&mut self, next: &[Workspace], now: Duration) -> bool {
+        let mut moved = false;
+        for workspace in next {
+            let active = next
+                .iter()
+                .find(|other| other.output == workspace.output && other.focused)
+                .map(|other| other.id);
+            moved |= self.settle(&workspace.output, active, now);
+        }
+        // A monitor that went away takes its movement with it, so one plugged back in later
+        // starts from rest rather than resuming a movement nobody saw.
+        self.outputs
+            .retain(|output, _| next.iter().any(|workspace| workspace.output == *output));
+        moved
+    }
+
+    /// Moves one output's pill, and reports whether that is worth a redraw.
     ///
     /// A move that arrives while the last one is still running replaces it rather than queueing
     /// behind it: the user has already moved on, and a pill still catching up to a workspace
     /// they left is a bar reporting the past. What it replaces snaps to where it was going,
     /// which is the same place it would have reached.
-    fn focus(&mut self, focused: Option<i32>, now: Duration) -> bool {
-        if self.entering == focused {
+    fn settle(&mut self, output: &str, active: Option<i32>, now: Duration) -> bool {
+        let entry = self.outputs.entry(output.to_owned()).or_default();
+        if entry.entering == active {
             return false;
         }
-        // The first time focus is learned there is nowhere to move from. The bar is being drawn
-        // for the first time, and a pill grown out of nothing on every login would be motion
-        // reporting a change that did not happen.
-        let known = self.entering.is_some() || self.motion.is_some();
-        self.leaving = self.entering;
-        self.entering = focused;
-        self.motion = known.then(|| Motion::starting(now, motion::SHORT));
+        // The first time an output's active workspace is learned there is nowhere to move from.
+        // That is a bar being drawn for the first time, or a monitor that just appeared, and a
+        // pill grown out of nothing there would be motion reporting a change that did not
+        // happen.
+        let known = entry.entering.is_some() || entry.motion.is_some();
+        entry.leaving = entry.entering;
+        entry.entering = active;
+        entry.motion = known.then(|| Motion::starting(now, motion::SHORT));
         known
     }
 
     /// How much of the extra width one workspace has right now.
     fn growth(&self, workspace: &Workspace, now: Duration) -> f32 {
-        let Some(motion) = self.motion else {
-            // Nothing has moved since this bar started, so every pill is wherever focus says it
-            // belongs. A bar that animated its first paint would grow a pill out of nothing on
-            // every login.
-            return f32::from(u8::from(workspace.focused));
+        // Where it belongs when nothing is moving it: wide if it is the active workspace on its
+        // own output, and that is a fact about the monitor rather than about where focus is.
+        let resting = f32::from(u8::from(workspace.focused));
+        let Some(motion) = self
+            .outputs
+            .get(&workspace.output)
+            .and_then(|entry| entry.motion)
+        else {
+            // Nothing has moved on this output since the bar started. A bar that animated its
+            // first paint would grow a pill out of nothing on every login.
+            return resting;
         };
+        let entry = &self.outputs[&workspace.output];
         let id = Some(workspace.id);
-        if id == self.entering {
+        if id == entry.entering {
             motion.at(now)
-        } else if id == self.leaving {
+        } else if id == entry.leaving {
             1.0 - motion.at(now)
         } else {
             // Untouched by this move, so it is wherever it belongs. A pill that is somehow both
             // focused and not the one entering is one the compositor moved without telling us,
             // and the honest answer there is its resting width.
-            f32::from(u8::from(workspace.focused))
+            resting
         }
     }
 
     /// How long until there is nothing left to draw, or nothing when there already is not.
     fn remaining(&self, now: Duration) -> Option<Duration> {
-        self.motion.and_then(|motion| motion.remaining(now))
+        self.outputs
+            .values()
+            .filter_map(|entry| entry.motion?.remaining(now))
+            .max()
     }
 }
 
@@ -254,14 +298,9 @@ impl Bars {
         for workspace in next.iter().filter(|workspace| workspace.focused) {
             urgency_cleared |= self.urgent_workspaces.remove(&workspace.id);
         }
-        // Only the focused workspace on the focused output moves a pill. Every output has an
-        // active workspace of its own, and growing a pill on a monitor nobody is looking at
-        // would be the bar reporting somewhere else.
-        let focused = next
-            .iter()
-            .find(|workspace| workspace.focused && workspace.output_focused)
-            .map(|workspace| workspace.id);
-        let moved = self.focus_motion.focus(focused, now);
+        // Every output moves its own pill, and only when the active workspace on that output
+        // actually changed. Focus crossing between monitors changes neither one's.
+        let moved = self.focus_motion.focus(&next, now);
 
         if next == self.workspaces && !urgency_cleared && !moved {
             return false;
@@ -529,6 +568,96 @@ mod tests {
 
         assert_eq!(bars.motion_remaining(start), Some(motion::SHORT));
         assert_eq!(bars.motion_remaining(start + motion::SHORT), None);
+    }
+
+    #[test]
+    fn a_monitor_losing_focus_keeps_its_own_pill_wide() {
+        // A pill is wide because its workspace is the active one on ITS OWN monitor, not because
+        // the pointer happens to be over that monitor. Looking away from a screen does not close
+        // the workspace you left open on it, and a bar that shrank the pill would be reporting
+        // that it did.
+        let mut bars = Bars::default();
+        bars.adopt_workspaces(WORKSPACES, MONITORS, Some("DP-1"), Duration::ZERO);
+        let start = Duration::from_secs(10);
+
+        // Nothing changes but which monitor the focus is on. Both monitors keep the workspace
+        // they already had.
+        bars.adopt_workspaces(WORKSPACES, MONITORS, Some("HDMI-A-1"), start);
+
+        let widths = |output, now| {
+            bars.workspaces_for(output, now)
+                .into_iter()
+                .map(|workspace| workspace.growth)
+                .collect::<Vec<_>>()
+        };
+
+        // Workspace 2 is still the active one on DP-1, so it is still the wide one there — now,
+        // part way through anything that might have started, and after.
+        assert_eq!(widths("DP-1", start), vec![0.0, 1.0]);
+        assert_eq!(widths("DP-1", start + motion::SHORT / 2), vec![0.0, 1.0]);
+        assert_eq!(widths("DP-1", start + motion::SHORT), vec![0.0, 1.0]);
+        // And the monitor that gained focus has the pill it already had, at full width too.
+        assert_eq!(widths("HDMI-A-1", start + motion::SHORT), vec![1.0]);
+    }
+
+    #[test]
+    fn each_monitor_moves_its_own_pill_and_leaves_the_others_alone() {
+        // The other half of the same rule: a workspace change on one screen is that screen's
+        // business. One movement shared between every output could only ever be right about one
+        // of them at a time.
+        let mut bars = Bars::default();
+        bars.adopt_workspaces(WORKSPACES, MONITORS, Some("DP-1"), Duration::ZERO);
+        let start = Duration::from_secs(10);
+
+        // DP-1 switches from 2 to 1. HDMI-A-1 keeps 5 and never had a second workspace to
+        // switch to.
+        bars.adopt_workspaces(
+            WORKSPACES,
+            r#"[{"name": "DP-1", "activeWorkspace": {"id": 1}},
+        {"name": "HDMI-A-1", "activeWorkspace": {"id": 5}}]"#,
+            Some("DP-1"),
+            start,
+        );
+
+        let widths = |output, now| {
+            bars.workspaces_for(output, now)
+                .into_iter()
+                .map(|workspace| workspace.growth)
+                .collect::<Vec<_>>()
+        };
+
+        // DP-1 is part way through its own crossing.
+        let middle = widths("DP-1", start + motion::SHORT / 2);
+        assert!(middle[0] > 0.0 && middle[0] < 1.0, "{middle:?}");
+        // And the other screen has not so much as flickered.
+        assert_eq!(widths("HDMI-A-1", start), vec![1.0]);
+        assert_eq!(widths("HDMI-A-1", start + motion::SHORT / 2), vec![1.0]);
+    }
+
+    #[test]
+    fn a_monitor_that_is_unplugged_takes_its_movement_with_it() {
+        let mut bars = Bars::default();
+        bars.adopt_workspaces(WORKSPACES, MONITORS, Some("DP-1"), Duration::ZERO);
+        let start = Duration::from_secs(10);
+        bars.adopt_workspaces(
+            WORKSPACES,
+            r#"[{"name": "DP-1", "activeWorkspace": {"id": 1}},
+        {"name": "HDMI-A-1", "activeWorkspace": {"id": 5}}]"#,
+            Some("DP-1"),
+            start,
+        );
+        assert!(bars.motion_remaining(start).is_some());
+
+        // DP-1 goes away mid-movement, and takes the only movement there was with it. Left
+        // behind, it would still be holding the loop awake for a screen nobody can see.
+        bars.adopt_workspaces(
+            r#"[{"id": 5, "name": "5", "monitor": "HDMI-A-1"}]"#,
+            r#"[{"name": "HDMI-A-1", "activeWorkspace": {"id": 5}}]"#,
+            Some("HDMI-A-1"),
+            start,
+        );
+
+        assert_eq!(bars.motion_remaining(start), None);
     }
 
     #[test]
