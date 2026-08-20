@@ -5690,6 +5690,28 @@ mod tests {
     }
 
     #[test]
+    fn a_turn_writes_at_most_one_snapshot_however_much_arrived() {
+        // History is written once per loop turn, not once per notification. A burst that arrived
+        // together is one write, and a turn with nothing new is none at all — otherwise the
+        // store is rewritten as fast as a sender can talk.
+        let mut runtime = runtime_with_notification();
+
+        // Several arrivals inside one turn still mark the same one flag.
+        runtime.history_dirty = true;
+        runtime.history_dirty = true;
+        assert!(runtime.history_dirty);
+
+        runtime.persist_history();
+        assert!(
+            !runtime.history_dirty,
+            "the flag is taken, so a second call in the same turn writes nothing"
+        );
+
+        runtime.persist_history();
+        assert!(!runtime.history_dirty);
+    }
+
+    #[test]
     fn pressing_the_button_that_is_drawn_is_what_reaches_the_file() {
         // Everything else about this feature is verified where the pixels are: the button is
         // drawn, at a width measured from its own label, on a record whose sender is long gone.

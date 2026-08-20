@@ -500,7 +500,7 @@ unsafe extern "C" fn method_call(
         _ => Err(()),
     };
     match request {
-        Ok(request) if state.mailbox.borrow().len() < MAX_MAILBOX => push(state, request),
+        Ok(request) if admits(state.mailbox.borrow().len()) => push(state, request),
         _ => unsafe {
             if state.admit_refusal(std::time::Instant::now()) {
                 crate::platform::log::line(
@@ -634,6 +634,15 @@ fn parse_notify(parameters: *mut c_void) -> Result<NotificationRequest, ()> {
         image,
         file,
     })
+}
+
+/// Whether one more request may be admitted.
+///
+/// The mailbox is the whole backpressure story. It bounds what one loop turn can do, because a
+/// turn drains exactly what was admitted and nothing larger can have entered — so this number is
+/// the ingress cap and the per-turn cap at once, rather than two that could drift apart.
+const fn admits(queued: usize) -> bool {
+    queued < MAX_MAILBOX
 }
 
 /// Decodes the flat `[key, label, key, label, ...]` action array into validated pairs.
@@ -945,7 +954,7 @@ fn bounded_string(parameters: *mut c_void, index: usize) -> Result<String, ()> {
 #[cfg(test)]
 mod tests {
 
-    use super::INTROSPECTION_XML;
+    use super::{INTROSPECTION_XML, admits};
 
     /// The interface this server exports, against the specification it claims to implement.
     ///
@@ -1082,6 +1091,52 @@ mod tests {
         assert!(keys("['orphan']").is_empty());
         // An empty key could never be matched by an invocation.
         assert_eq!(keys("['', 'Nameless', 'real', 'Real']"), vec!["real"]);
+    }
+
+    #[test]
+    fn every_text_field_is_bounded_and_an_over_long_one_costs_the_notification() {
+        // The bound exists so a sender cannot make this process retain what it likes. Refusing
+        // the notification is the honest answer for a field: a summary truncated to eight
+        // kilobytes is a different summary, and showing one nobody wrote is worse than showing
+        // none.
+        let long = "a".repeat(MAX_NOTIFY_STRING_BYTES + 1);
+        let fits = "a".repeat(MAX_NOTIFY_STRING_BYTES);
+        let notify = |app: &str, icon: &str, summary: &str, body: &str| {
+            let expression = format!(
+                "('{app}', uint32 0, '{icon}', '{summary}', '{body}', @as [], @a{{sv}} {{}}, int32 -1)"
+            );
+            parsed(&CString::new(expression).expect("no NUL")).is_ok()
+        };
+
+        assert!(notify("app", "icon", "summary", "body"));
+        // Every one of the four, not just the two anyone thinks of.
+        assert!(!notify(&long, "icon", "summary", "body"));
+        assert!(!notify("app", &long, "summary", "body"));
+        assert!(!notify("app", "icon", &long, "body"));
+        assert!(!notify("app", "icon", "summary", &long));
+        // And exactly at the bound is inside it, so the number means what it says.
+        assert!(notify("app", "icon", &fits, "body"));
+    }
+
+    #[test]
+    fn an_over_long_action_string_costs_only_its_own_button() {
+        // Unlike a field. Losing one button is the smaller failure, and rejecting the whole
+        // notification for it would cost the user the summary and body as well.
+        let long = "a".repeat(MAX_NOTIFY_STRING_BYTES + 1);
+
+        let kept = keys(&format!("['first', 'First', '{long}', 'Second']"));
+
+        assert_eq!(kept, vec!["first"]);
+    }
+
+    #[test]
+    fn the_mailbox_is_the_ingress_cap_and_the_per_turn_cap_at_once() {
+        // A turn drains exactly what was admitted, so one number bounds both. Two numbers could
+        // drift apart, and the one that drifted would be the one nobody was watching.
+        assert!(admits(0));
+        assert!(admits(MAX_MAILBOX - 1));
+        assert!(!admits(MAX_MAILBOX));
+        assert!(!admits(usize::MAX));
     }
 
     #[test]
