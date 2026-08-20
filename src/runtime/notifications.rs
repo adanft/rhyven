@@ -67,6 +67,7 @@ use crate::shared::ui::{
     TextAlignment, TextConstraint, TextCursorMap, TextInput, TextOverflow, TextStyle,
 };
 use crate::theme::{CatalogueTheme, Theme};
+use std::cmp::Reverse;
 use std::collections::{HashMap, HashSet};
 use std::ffi::{CStr, c_char, c_void};
 use std::ptr;
@@ -4808,19 +4809,42 @@ enum ColumnEntry {
     Departing(usize),
 }
 
-/// The column's order, top to bottom, with each leaving toast back in the slot it left from.
+/// The column's order, top to bottom, with each leaving toast back among the ones it left from.
 ///
 /// One function, because the records that get drawn and the tokens a press resolves to have to
 /// be the same list. Two lists built to agree are still two lists that can stop agreeing, and
 /// the day they did, a press would dismiss the notification above the one under the pointer.
+///
+/// A leaving toast is placed by when it arrived, the same rule the column itself is ordered by,
+/// rather than by the index it happened to hold on the frame it left. The two agree right up
+/// until a toast arrives during an exit: the arrival goes on top and pushes every card below it
+/// down, and a card holding a frozen index would stay where it was and stand on its neighbour
+/// for as long as the exit lasts.
 fn toast_order(state: &NotificationState, departing: &[DepartingToast]) -> Vec<ColumnEntry> {
-    let mut order: Vec<_> = (0..state.visible_toasts().len())
-        .map(ColumnEntry::Visible)
-        .collect();
-    // Sorted by slot already, so each insertion lands after the ones before it.
-    for (index, leaving) in departing.iter().enumerate() {
-        let at = leaving.slot.min(order.len());
-        order.insert(at, ColumnEntry::Departing(index));
+    let visible = state.visible_toasts();
+    let records = state.records();
+    let arrival_of = |entry: &ColumnEntry| match entry {
+        ColumnEntry::Visible(index) => visible
+            .get(*index)
+            .and_then(|token| records.iter().find(|record| record.lifecycle == *token))
+            .map_or(Duration::ZERO, |record| record.received_at),
+        ColumnEntry::Departing(index) => departing
+            .get(*index)
+            .map_or(Duration::ZERO, |leaving| leaving.record.received_at),
+    };
+    let mut order: Vec<_> = (0..visible.len()).map(ColumnEntry::Visible).collect();
+    // Newest first, so each insertion lands below the ones already placed rather than
+    // displacing them.
+    let mut leaving: Vec<_> = (0..departing.len()).collect();
+    leaving.sort_by_key(|index| Reverse(departing[*index].record.received_at));
+    for index in leaving {
+        let entry = ColumnEntry::Departing(index);
+        let arrival = arrival_of(&entry);
+        let at = order
+            .iter()
+            .position(|placed| arrival_of(placed) <= arrival)
+            .unwrap_or(order.len());
+        order.insert(at, entry);
     }
     order.truncate(state.visible_capacity());
     order
@@ -6007,6 +6031,63 @@ mod tests {
     }
 
     #[test]
+    fn a_toast_arriving_during_an_exit_pushes_the_leaving_one_down() {
+        let mut runtime = runtime_with_notifications(3);
+        let visible = runtime.state.visible_toasts().to_vec();
+        // Newest first, so the fixture's last arrival is at the top.
+        assert_eq!(visible.len(), 3);
+        // One pass so the column is known: only a toast that has been seen on screen can be
+        // noticed leaving it.
+        runtime.settle_toast_departures();
+
+        // The middle one goes, and holds its place while it does.
+        let _ = runtime
+            .state
+            .close(visible[1], CloseReason::Dismissed, runtime.now());
+        runtime.settle_toast_departures();
+        assert_eq!(runtime.lifecycle_for_toast(0), Some(visible[0]));
+        assert_eq!(runtime.lifecycle_for_toast(1), None);
+        assert_eq!(runtime.lifecycle_for_toast(2), Some(visible[2]));
+
+        // A new one lands on top mid-exit. Everything under it moves down a place — the card on
+        // its way out included, because it is still part of the column somebody is looking at.
+        // Held to the index it left from, it would stand on the card below it until it faded.
+        let outcome = runtime.state.receive(
+            arriving_request(),
+            Duration::from_millis(500),
+            TEST_WALL_CLOCK,
+        );
+        let arrived = outcome.accepted.expect("the arrival is accepted");
+        runtime.settle_toast_departures();
+
+        assert_eq!(runtime.lifecycle_for_toast(0), Some(arrived));
+        assert_eq!(runtime.lifecycle_for_toast(1), Some(visible[0]));
+        assert_eq!(runtime.lifecycle_for_toast(2), None);
+        assert_eq!(runtime.lifecycle_for_toast(3), Some(visible[2]));
+    }
+
+    fn arriving_request() -> NotificationRequest {
+        NotificationRequest {
+            image: None,
+            replaces_id: None,
+            app_name: "test app".into(),
+            app_icon: "example".into(),
+            desktop_entry: "org.example.App".into(),
+            summary: "the newest".into(),
+            body: "body".into(),
+            actions: Vec::new(),
+            urgency: Urgency::Normal,
+            timeout: Timeout::SenderDefault,
+            body_links: Vec::new(),
+            resident: false,
+            transient: false,
+            sound_name: None,
+            suppress_sound: false,
+            file: None,
+        }
+    }
+
+    #[test]
     fn a_toast_that_left_is_kept_only_until_it_has_finished_leaving() {
         // It belongs to the runtime and not to the state, because the state is right that it is
         // gone: nothing about it can be answered or expire. What is left is a picture, and a
@@ -6188,7 +6269,10 @@ mod tests {
                     suppress_sound: false,
                     file: None,
                 },
-                Duration::ZERO,
+                // Distinct and increasing, because the column is ordered by arrival: a fixture
+                // where everything landed at the same instant could not express an order, let
+                // alone tell a right one from a wrong one.
+                Duration::from_millis(index as u64),
                 TEST_WALL_CLOCK,
             );
             assert!(outcome.accepted.is_some());
