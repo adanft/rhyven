@@ -352,6 +352,20 @@ pub(crate) fn parse_devices(listing: &str, default_name: &str) -> Vec<Device> {
                 name,
                 description: description.to_owned(),
             });
+        } else if let Some(nickname) = line.strip_prefix("node.nick = ")
+            && let Some(device) = devices.last_mut()
+        {
+            // The short name the sound server gives the same device: "ALC897 Analog" where the
+            // description says "Built-in Audio Analog Stereo". It arrives after the description
+            // in the same block, so it replaces one already taken rather than waiting for one.
+            //
+            // Preferred because a card names the device in use and has half a panel to do it in.
+            // The long form is the card plus the profile spelled out, and what a reader loses to
+            // that is the end of the name — which is the half that says which device it is.
+            let nickname = nickname.trim().trim_matches('"').trim();
+            if !nickname.is_empty() {
+                device.description = nickname.to_owned();
+            }
         }
     }
     devices
@@ -547,6 +561,31 @@ fn set_nonblocking(fd: RawFd) -> Option<()> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_device_takes_the_short_name_the_server_gives_it() {
+        // "ALC897 Analog" is what a card has room to say. The description is the card plus its
+        // profile spelled out, and a slot that has to cut it loses the end — which is the half
+        // that says which device this is.
+        let listing = "Sink #57\n\tName: alsa_output.pci-0000_00_1f.3.analog-stereo\n\t\
+Description: Built-in Audio Analog Stereo\n\tProperties:\n\t\tnode.nick = \"ALC897 Analog\"\n";
+
+        let devices = parse_devices(listing, "alsa_output.pci-0000_00_1f.3.analog-stereo");
+
+        assert_eq!(devices.len(), 1);
+        assert_eq!(devices[0].description, "ALC897 Analog");
+        assert!(devices[0].is_default);
+    }
+
+    #[test]
+    fn a_device_with_no_short_name_keeps_its_description() {
+        let listing = "Sink #1\n\tName: only\n\tDescription: Some Long Device Name\n";
+
+        let devices = parse_devices(listing, "other");
+
+        assert_eq!(devices[0].description, "Some Long Device Name");
+        assert!(!devices[0].is_default);
+    }
 
     #[test]
     fn the_first_channels_percentage_is_the_modules_reading() {
