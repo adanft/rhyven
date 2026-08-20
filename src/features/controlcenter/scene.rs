@@ -573,6 +573,90 @@ impl Layout {
     }
 
     /// What the pointer is over, if anything.
+    /// Every control the keyboard may land on, in the order the eye reads them.
+    ///
+    /// Built from the same geometry and in the same per-row priority [`Self::target_at`]
+    /// resolves a press with, so pointing at the panel and walking it can never disagree about
+    /// what a row offers. A test holds the two to that: every target this yields must hit-test
+    /// back to itself.
+    ///
+    /// Scrolled-past rows are included. A walk that stopped at the fold could not reach the
+    /// controls below it, and the caller scrolls the one it lands on back into view.
+    pub(crate) fn targets(self, controls: &[Control]) -> Vec<ControlTarget> {
+        let mut targets = Vec::new();
+        for (index, control) in controls.iter().enumerate().take(self.rows) {
+            if self.chevron(controls, index).is_some() {
+                targets.push(ControlTarget::Chevron(index));
+            }
+            if matches!(
+                control.kind,
+                ControlKind::Slider { .. } | ControlKind::Switch { .. }
+            ) {
+                targets.push(ControlTarget::Glyph(index));
+            }
+            match &control.kind {
+                ControlKind::Slider { .. } => targets.push(ControlTarget::Track(index)),
+                ControlKind::Switch { .. }
+                    if card_state(control).is_some() && control.section.is_some() =>
+                {
+                    targets.push(ControlTarget::Chevron(index));
+                }
+                ControlKind::Switch { .. } => {}
+                ControlKind::Choice { options, .. } => {
+                    for option in 0..options.len() {
+                        targets.push(ControlTarget::Option { row: index, option });
+                    }
+                }
+                ControlKind::Devices { options } => {
+                    for option in 0..options.len() {
+                        if self.remove(controls, index, option).is_some() {
+                            targets.push(ControlTarget::Remove { row: index, option });
+                        }
+                        targets.push(ControlTarget::Option { row: index, option });
+                    }
+                }
+                ControlKind::Info { .. } | ControlKind::Empty { .. } => {}
+                ControlKind::Prompt { .. } => {
+                    for option in 0..2 {
+                        targets.push(ControlTarget::Option { row: index, option });
+                    }
+                }
+            }
+        }
+        // A card's body and its own chevron are the same control reached two ways, and the row
+        // above may have offered one already.
+        targets.dedup();
+        targets
+    }
+
+    /// Which row a target belongs to, for scrolling it back into view.
+    pub(crate) const fn target_row(target: ControlTarget) -> usize {
+        match target {
+            ControlTarget::Glyph(index)
+            | ControlTarget::Chevron(index)
+            | ControlTarget::Track(index) => index,
+            ControlTarget::Remove { row, .. } | ControlTarget::Option { row, .. } => row,
+        }
+    }
+
+    /// Which line a row sits on, counting the way scrolling does.
+    pub(crate) fn line_of(controls: &[Control], index: usize) -> Option<usize> {
+        model::lines(controls)
+            .iter()
+            .scan(0usize, |line, (at, column, _)| {
+                if *column == 0 && *at > 0 {
+                    *line += 1;
+                }
+                Some((*at, *line))
+            })
+            .find_map(|(at, line)| (at == index).then_some(line))
+    }
+
+    /// How many lines fit on the panel at once.
+    pub(crate) fn lines_on_screen(controls: &[Control]) -> usize {
+        Self::visible_lines(controls)
+    }
+
     pub(crate) fn target_at(self, x: f32, y: f32, controls: &[Control]) -> Option<ControlTarget> {
         for (index, control) in controls.iter().enumerate().take(self.rows) {
             // A row off the panel answers nothing. One that did would act on something the
@@ -1422,6 +1506,89 @@ mod tests {
     use crate::features::controlcenter::model::{ControlId, DeviceOption};
     use crate::platform::audio::{AudioState, Endpoint};
     use crate::platform::system_services::{BluetoothState, PowerProfile, SystemServices};
+
+    /// The centre of one target's own rectangle, which is where a press aimed at it would land.
+    fn centre_of(layout: Layout, controls: &[Control], target: ControlTarget) -> Option<Rect> {
+        Some(match target {
+            ControlTarget::Chevron(index) => layout.chevron(controls, index)?,
+            ControlTarget::Track(index) => layout.track(controls, index),
+            ControlTarget::Glyph(index) => match controls[index].kind {
+                ControlKind::Switch { .. } if card_state(&controls[index]).is_none() => {
+                    layout.switch(controls, index)
+                }
+                _ => layout.glyph_for(controls, index),
+            },
+            ControlTarget::Remove { row, option } => layout.remove(controls, row, option)?,
+            ControlTarget::Option { row, option } => match &controls[row].kind {
+                ControlKind::Choice { options, .. } => {
+                    layout.option(controls, row, option, options.len())
+                }
+                ControlKind::Devices { .. } => layout.device(controls, row, option),
+                ControlKind::Prompt { .. } => layout.action(controls, row, option),
+                _ => return None,
+            },
+        })
+    }
+
+    #[test]
+    fn walking_the_panel_and_pointing_at_it_agree_about_every_control() {
+        // The one thing that could go wrong here and not be visible: the walk is a second list
+        // built to match the hit test, and two lists built to agree are two lists that can stop
+        // agreeing. Every target the walk yields has to hit-test back to itself, or a key would
+        // light one control up and act on another.
+        let controls = every_control();
+        let layout = Layout::centered(1920, 1080, &controls, 0);
+
+        let targets = layout.targets(&controls);
+        assert!(targets.len() > 5, "{} targets", targets.len());
+
+        for target in targets {
+            let row = Layout::target_row(target);
+            // Only what is on the panel can be hit-tested; the walk deliberately reaches past
+            // the fold, and the runtime scrolls what it lands on into view.
+            if !layout.is_visible(&controls, row) {
+                continue;
+            }
+            let Some(bounds) = centre_of(layout, &controls, target) else {
+                panic!("{target:?} has no rectangle of its own");
+            };
+            let hit = layout.target_at(
+                bounds.x + bounds.width * 0.5,
+                bounds.y + bounds.height * 0.5,
+                &controls,
+            );
+            assert_eq!(
+                hit,
+                Some(target),
+                "aiming at {target:?} resolved to {hit:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn the_walk_reaches_every_row_that_answers_a_press() {
+        // A control the walk cannot reach is one the keyboard cannot use at all.
+        let controls = every_control();
+        let layout = Layout::centered(1920, 1080, &controls, 0);
+        let reached: std::collections::HashSet<usize> = layout
+            .targets(&controls)
+            .into_iter()
+            .map(Layout::target_row)
+            .collect();
+
+        for (index, control) in controls.iter().enumerate() {
+            let answers = !matches!(
+                control.kind,
+                ControlKind::Info { .. } | ControlKind::Empty { .. }
+            );
+            assert_eq!(
+                reached.contains(&index),
+                answers,
+                "row {index} ({:?})",
+                control.id
+            );
+        }
+    }
 
     fn every_control() -> Vec<Control> {
         super::super::model::controls(

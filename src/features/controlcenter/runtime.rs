@@ -56,6 +56,11 @@ const SLIDER_WRITE: Duration = Duration::from_millis(75);
 /// backlight can have no permission to be written at all. This is how long the machine is given
 /// to answer before the panel shows what it actually did.
 const SLIDER_SETTLE: Duration = Duration::from_millis(250);
+/// How far one arrow key moves a slider.
+///
+/// Five, because a hundred steps to cross a track is a key held down rather than pressed, and a
+/// coarser step cannot reach the round numbers people actually aim for.
+const SLIDER_STEP: i16 = 5;
 
 /// A slider value the user is holding that the machine has not confirmed yet.
 ///
@@ -763,21 +768,8 @@ impl ControlCenterFeature {
                     None => OverlayEffect::None,
                 }
             }
-            Some(ControlTarget::Chevron(index)) => {
-                let section = self.rows[index].section;
-                // Pressing the open one closes it, and opening another closes the first.
-                let before = self.open_section;
-                self.open_section = if self.open_section == section {
-                    None
-                } else {
-                    section
-                };
-                if reveals_networks(before, self.open_section) {
-                    self.rescan_wifi();
-                }
-                self.rebuild();
-                OverlayEffect::Redraw
-            }
+            // Pressing the open one closes it, and opening another closes the first.
+            Some(ControlTarget::Chevron(index)) => self.fold(index),
             Some(ControlTarget::Glyph(index)) => match self.rows[index].press_intent(None) {
                 Some(intent) => self.perform(intent),
                 None => OverlayEffect::None,
@@ -790,6 +782,131 @@ impl ControlCenterFeature {
             }
             None => OverlayEffect::None,
         }
+    }
+
+    /// Acts on the highlighted control, which is what a press on it would have done.
+    ///
+    /// A slider is the one exception: there is no place on its track a key aimed at, so Enter
+    /// leaves it alone and the arrows move it instead.
+    fn activate_highlight(&mut self) -> OverlayEffect {
+        match self.hovered {
+            Some(ControlTarget::Track(_)) | None => OverlayEffect::None,
+            Some(ControlTarget::Chevron(index)) => self.fold(index),
+            Some(ControlTarget::Glyph(index)) => match self.rows[index].press_intent(None) {
+                Some(intent) => self.perform(intent),
+                None => OverlayEffect::None,
+            },
+            Some(ControlTarget::Remove { row, option }) => {
+                match self.rows[row].remove_intent(option) {
+                    Some(intent) => self.perform(intent),
+                    None => OverlayEffect::None,
+                }
+            }
+            Some(ControlTarget::Option { row, option }) => {
+                match self.rows[row].press_intent(Some(option)) {
+                    Some(intent) => self.perform(intent),
+                    None => OverlayEffect::None,
+                }
+            }
+        }
+    }
+
+    /// Moves the highlight by one control, wrapping at the ends, and scrolls it into view.
+    fn move_highlight(&mut self, delta: isize) -> OverlayEffect {
+        let layout = self.layout();
+        let targets = layout.targets(&self.rows);
+        let Some(count) = isize::try_from(targets.len())
+            .ok()
+            .filter(|count| *count > 0)
+        else {
+            return OverlayEffect::None;
+        };
+        let at = self
+            .hovered
+            .and_then(|current| targets.iter().position(|target| *target == current));
+        let next = match at {
+            Some(position) => (isize::try_from(position).unwrap_or(0) + delta).rem_euclid(count),
+            // Nothing highlighted yet, so the first press enters from the end it came from.
+            None if delta < 0 => count - 1,
+            None => 0,
+        };
+        let Some(target) = targets.get(usize::try_from(next).unwrap_or(0)).copied() else {
+            return OverlayEffect::None;
+        };
+        self.hovered = Some(target);
+        self.reveal(Layout::target_row(target));
+        OverlayEffect::Redraw
+    }
+
+    /// Puts the highlight on the first or last control the walk reaches.
+    fn highlight_edge(&mut self, first: bool) -> OverlayEffect {
+        let targets = self.layout().targets(&self.rows);
+        let target = if first {
+            targets.first().copied()
+        } else {
+            targets.last().copied()
+        };
+        let Some(target) = target else {
+            return OverlayEffect::None;
+        };
+        self.hovered = Some(target);
+        self.reveal(Layout::target_row(target));
+        OverlayEffect::Redraw
+    }
+
+    /// Scrolls just far enough that one row is on the panel.
+    ///
+    /// Just far enough, and only when it has to: a walk that recentred the list on every step
+    /// would move everything the user is reading to keep one row still.
+    fn reveal(&mut self, index: usize) {
+        let Some(line) = Layout::line_of(&self.rows, index) else {
+            return;
+        };
+        let on_screen = Layout::lines_on_screen(&self.rows);
+        if line < self.scroll {
+            self.scroll = line;
+        } else if on_screen > 0 && line >= self.scroll + on_screen {
+            self.scroll = line + 1 - on_screen;
+        }
+        self.scroll = self.scroll.min(Layout::max_scroll(&self.rows));
+    }
+
+    /// Opens or closes the section one row heads, which is what pressing its chevron does.
+    fn fold(&mut self, index: usize) -> OverlayEffect {
+        let section = self.rows[index].section;
+        let before = self.open_section;
+        self.open_section = if self.open_section == section {
+            None
+        } else {
+            section
+        };
+        if reveals_networks(before, self.open_section) {
+            self.rescan_wifi();
+        }
+        self.rebuild();
+        OverlayEffect::Redraw
+    }
+
+    /// Nudges the highlighted slider, and nothing else.
+    fn nudge(&mut self, delta: i16) -> OverlayEffect {
+        let Some(ControlTarget::Track(index)) = self.hovered else {
+            return OverlayEffect::None;
+        };
+        let Some(ControlKind::Slider { value, .. }) = self.rows.get(index).map(|row| &row.kind)
+        else {
+            return OverlayEffect::None;
+        };
+        let percent = *value;
+        let next = (i16::from(percent) + delta).clamp(0, 100);
+        let next = u8::try_from(next).unwrap_or(0);
+        if next == percent {
+            return OverlayEffect::None;
+        }
+        let effect = self.slide_to(index, next);
+        // Nothing holds the track between key presses, so each one is its own whole gesture and
+        // has to be released the way a click is.
+        self.release_draft();
+        effect
     }
 }
 
@@ -1108,6 +1225,38 @@ impl OverlayFeature for ControlCenterFeature {
                 input: KeyInput::Action(KeyAction::Dismiss),
                 ..
             } => OverlayEffect::Dismiss,
+            // Walking the panel. The same highlight the pointer sets, so the two can never show
+            // two places at once, and a key carries on from wherever the pointer left off.
+            SessionInputEvent::Key {
+                input: KeyInput::Action(KeyAction::Down | KeyAction::Tab),
+                ..
+            } => self.move_highlight(1),
+            SessionInputEvent::Key {
+                input: KeyInput::Action(KeyAction::Up | KeyAction::Backtab),
+                ..
+            } => self.move_highlight(-1),
+            SessionInputEvent::Key {
+                input: KeyInput::Action(KeyAction::Home { .. }),
+                ..
+            } => self.highlight_edge(true),
+            SessionInputEvent::Key {
+                input: KeyInput::Action(KeyAction::End { .. }),
+                ..
+            } => self.highlight_edge(false),
+            SessionInputEvent::Key {
+                input: KeyInput::Action(KeyAction::Activate),
+                ..
+            } => self.activate_highlight(),
+            // A slider has no place on it a key can aim at, so the arrows move it in steps
+            // instead. On anything else they mean nothing, which is what they do.
+            SessionInputEvent::Key {
+                input: KeyInput::Action(KeyAction::Right { .. }),
+                ..
+            } => self.nudge(SLIDER_STEP),
+            SessionInputEvent::Key {
+                input: KeyInput::Action(KeyAction::Left { .. }),
+                ..
+            } => self.nudge(-SLIDER_STEP),
             SessionInputEvent::PointerPressed { x, y, .. } => self.press(x as f32, y as f32),
             SessionInputEvent::PointerMoved { x, y } => {
                 // A held press on a track keeps setting it, so a drag behaves like a slider
@@ -1191,6 +1340,133 @@ mod tests {
         let mut input = TextInput::default();
         input.insert(text);
         input
+    }
+
+    fn press_key(feature: &mut ControlCenterFeature, action: KeyAction) -> OverlayEffect {
+        feature.handle_input(SessionInputEvent::Key {
+            serial: 0,
+            input: KeyInput::Action(action),
+            reset_caret: false,
+        })
+    }
+
+    #[test]
+    fn the_panel_can_be_walked_and_acted_on_from_the_keyboard() {
+        let mut feature = fixture();
+        feature.resized(1920, 1080);
+        assert!(feature.hovered.is_none());
+
+        // Nothing highlighted yet, so down enters at the first control.
+        press_key(&mut feature, KeyAction::Down);
+        let first = feature.hovered.expect("the walk landed somewhere");
+        press_key(&mut feature, KeyAction::Down);
+        assert_ne!(feature.hovered, Some(first));
+        // And back is back, not somewhere new.
+        press_key(&mut feature, KeyAction::Up);
+        assert_eq!(feature.hovered, Some(first));
+        // Tab is the same walk, which is what it is everywhere else.
+        press_key(&mut feature, KeyAction::Tab);
+        press_key(&mut feature, KeyAction::Backtab);
+        assert_eq!(feature.hovered, Some(first));
+    }
+
+    #[test]
+    fn the_arrows_move_the_highlighted_slider_and_nothing_else() {
+        let mut feature = fixture();
+        feature.resized(1920, 1080);
+        let track = feature
+            .layout()
+            .targets(&feature.rows)
+            .into_iter()
+            .find(|target| matches!(target, ControlTarget::Track(_)))
+            .expect("the panel has a slider");
+        let ControlTarget::Track(index) = track else {
+            unreachable!("filtered above")
+        };
+        let before = match feature.rows[index].kind {
+            ControlKind::Slider { value, .. } => value,
+            _ => unreachable!("a track belongs to a slider"),
+        };
+
+        feature.hovered = Some(track);
+        press_key(
+            &mut feature,
+            KeyAction::Right {
+                extend: false,
+                by_word: false,
+            },
+        );
+        let after = match feature.rows[index].kind {
+            ControlKind::Slider { value, .. } => value,
+            _ => unreachable!("a track belongs to a slider"),
+        };
+        assert!(after > before, "{before} -> {after}");
+
+        // A slider has no place a key can aim at, so Enter leaves it alone rather than guessing.
+        assert_eq!(
+            press_key(&mut feature, KeyAction::Activate),
+            OverlayEffect::None
+        );
+
+        // And on anything that is not a slider the arrows mean nothing.
+        feature.hovered = feature
+            .layout()
+            .targets(&feature.rows)
+            .into_iter()
+            .find(|target| matches!(target, ControlTarget::Glyph(_)));
+        assert_eq!(
+            press_key(
+                &mut feature,
+                KeyAction::Left {
+                    extend: false,
+                    by_word: false
+                }
+            ),
+            OverlayEffect::None
+        );
+    }
+
+    #[test]
+    fn home_and_end_reach_the_ends_the_walk_would() {
+        let mut feature = fixture();
+        feature.resized(1920, 1080);
+        let targets = feature.layout().targets(&feature.rows);
+
+        press_key(&mut feature, KeyAction::End { extend: false });
+        assert_eq!(feature.hovered, targets.last().copied());
+        press_key(&mut feature, KeyAction::Home { extend: false });
+        assert_eq!(feature.hovered, targets.first().copied());
+    }
+
+    #[test]
+    fn walking_past_the_fold_scrolls_what_it_lands_on_into_view() {
+        // A walk that stopped at the fold could not reach the controls under it, and one that
+        // moved the highlight without moving the panel would be acting on something the person
+        // pressing cannot see.
+        let mut feature = fixture();
+        feature.resized(1920, 1080);
+        // Enough controls to overflow. The panel's height is capped whatever the screen is, so
+        // whether it scrolls is a question about how many rows there are.
+        let base = feature.rows.clone();
+        for _ in 0..8 {
+            if Layout::max_scroll(&feature.rows) > 0 {
+                break;
+            }
+            feature.rows.extend(base.iter().cloned());
+        }
+        assert!(Layout::max_scroll(&feature.rows) > 0, "the panel scrolls");
+
+        press_key(&mut feature, KeyAction::End { extend: false });
+
+        let row = Layout::target_row(feature.hovered.expect("the walk landed somewhere"));
+        let line = Layout::line_of(&feature.rows, row).expect("the row is on a line");
+        let on_screen = Layout::lines_on_screen(&feature.rows);
+        assert!(
+            line >= feature.scroll && line < feature.scroll + on_screen,
+            "line {line} is highlighted off a panel showing {}..{}",
+            feature.scroll,
+            feature.scroll + on_screen
+        );
     }
 
     /// A feature with a known state and no bus, so nothing here can reach a real daemon.
