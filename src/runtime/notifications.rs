@@ -4607,7 +4607,11 @@ fn app_name_widths(renderer: Option<&mut Renderer>, names: &[&str]) -> Vec<f32> 
             }
             renderer
                 .constrained_cursor_map(app_name_text(name))
-                .map_or(0.0, |map| map.advance())
+                // Whole pixels with a hair of slack, the same as the bar's own readings. The
+                // card draws the name in a slot exactly this wide, so a fraction lost to the
+                // output's scale rounding is enough to ellipsize a name that plainly fits —
+                // which is what put "notify-send …" on a card with most of its header empty.
+                .map_or(0.0, |map| map.advance().ceil() + VALUE_MEASURE_SLACK)
         })
         .collect()
 }

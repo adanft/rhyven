@@ -107,7 +107,7 @@ impl ThemeId {
     /// resets every user who had it selected.
     pub(crate) const fn key(self) -> &'static str {
         match self {
-            Self::CatppuccinMocha => "catppuccin-mocha",
+            Self::CatppuccinMocha => "catppuccin",
             Self::CatppuccinLatte => "catppuccin-latte",
             Self::RosePine => "rose-pine",
             Self::AyuDark => "ayu-dark",
@@ -128,7 +128,7 @@ impl ThemeId {
     /// wording.
     pub(crate) const fn label(self) -> &'static str {
         match self {
-            Self::CatppuccinMocha => "Catppuccin Mocha",
+            Self::CatppuccinMocha => "Catppuccin",
             Self::CatppuccinLatte => "Catppuccin Latte",
             Self::RosePine => "Rose Pine",
             Self::AyuDark => "Ayu Dark",
@@ -266,12 +266,7 @@ mod tests {
     fn a_themes_darkness_comes_from_its_own_backdrop() {
         // Derived rather than declared, so it cannot disagree with the palette it describes.
         let catalogue = Catalogue::built_in();
-        assert!(
-            catalogue
-                .find("catppuccin-mocha")
-                .expect("a built-in")
-                .is_dark()
-        );
+        assert!(catalogue.find("catppuccin").expect("a built-in").is_dark());
         assert!(
             !catalogue
                 .find("catppuccin-latte")

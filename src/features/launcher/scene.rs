@@ -157,11 +157,11 @@ pub(super) fn scene(view: LauncherView<'_>, caret_visible: bool) -> OverlayScene
                     .into_iter()
                     .collect();
                 let editor_text = OverlayText::new(
-                    if query.is_empty() {
-                        "Search Apps"
-                    } else {
-                        query
-                    },
+                    // The same words the wallpaper and theme pickers use, and the same the
+                    // reference uses in all three. A field that is named differently on every
+                    // panel makes the reader check what this one searches, which is the one
+                    // thing a search field never has to explain.
+                    if query.is_empty() { "Search..." } else { query },
                     (viewport.clip_bounds.x - scroll, viewport.baseline_y),
                     TextStyle::new(
                         FontStack::UI,

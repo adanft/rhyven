@@ -74,7 +74,13 @@ const HEADER_BASELINE: f32 = HEADER_TOP + 16.0;
 const AGE_WIDTH: f32 = 44.0;
 /// Between the sender and the age, drawn only when there is something on both sides of it.
 const HEADER_SEPARATOR: &str = "\u{2022}";
-const SEPARATOR_WIDTH: f32 = 4.0;
+/// Room for the separator glyph itself, derived from the size it is set at rather than fixed.
+///
+/// What has to fit is one character at [`HEADER_SIZE`]. A slot pinned to a number that happened
+/// to hold it once is a slot the text engine ellipsizes the moment the glyph is a hair wider —
+/// and an ellipsized separator is what put "notify-send …now" in every card header, which reads
+/// as a truncated sender name rather than as the bullet it is.
+const SEPARATOR_WIDTH: f32 = HEADER_SIZE * 0.5;
 const SEPARATOR_GAP: f32 = 5.0;
 /// Gap, glyph, gap: what the separator costs the sender's slot.
 const SEPARATOR_SPAN: f32 = SEPARATOR_GAP * 2.0 + SEPARATOR_WIDTH;

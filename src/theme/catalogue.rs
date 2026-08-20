@@ -197,6 +197,21 @@ mod tests {
     use super::*;
     use crate::shared::ui::Color;
 
+    #[test]
+    fn the_name_this_theme_used_to_persist_as_still_lands_on_it() {
+        // Its key was `catppuccin-mocha` before it was renamed to match the reference. A key is
+        // written to disk, so renaming one usually resets whoever had it selected — this one
+        // does not, because an unknown name falls to the catalogue's first entry and this theme
+        // is that entry. Pinned down here so a reordering cannot quietly change that.
+        let catalogue = Catalogue::built_in();
+
+        assert!(catalogue.find("catppuccin-mocha").is_none());
+        assert_eq!(
+            catalogue.resolve(Some("catppuccin-mocha")).key(),
+            "catppuccin"
+        );
+    }
+
     fn sample(key: &str, label: &str) -> CatalogueTheme {
         CatalogueTheme::new(key.to_owned(), label.to_owned(), Palette::CATPPUCCIN_MOCHA)
     }
@@ -216,9 +231,7 @@ mod tests {
         assert_eq!(built_in.themes().len(), ThemeId::ALL.len());
         assert_eq!(built_in.first().key(), ThemeId::ALL[0].key());
         assert_eq!(
-            built_in
-                .find("catppuccin-mocha")
-                .map(CatalogueTheme::palette),
+            built_in.find("catppuccin").map(CatalogueTheme::palette),
             Some(ThemeId::CatppuccinMocha.palette())
         );
         assert_eq!(built_in.find("nothing-stored-here"), None);
