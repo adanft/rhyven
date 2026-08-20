@@ -518,6 +518,7 @@ mod tests {
                 body_lines: BODY_LINES,
                 expanded: false,
                 arrival: 1.0,
+                departure: 0.0,
                 opening: 1.0,
                 id: entry.id,
                 icon_name: "example",

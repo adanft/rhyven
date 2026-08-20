@@ -256,6 +256,13 @@ pub(crate) struct CardRecord<'a> {
     /// The host owns it, not the card: the centre remembers which record has the keyboard across
     /// repaints, and a toast takes no focus at all.
     pub focused: bool,
+    /// How far this card has left, from fully present at zero to gone at one.
+    ///
+    /// A card on its way out is still drawn and is no longer a control: it answers no press,
+    /// because a card the user is watching leave is not one they are choosing. The host owns it
+    /// for the same reason it owns the arrival — a record that has left the presentation is one
+    /// only the host still has anything to say about.
+    pub departure: f32,
     /// How far this card has arrived, from nothing at zero to fully in place at one.
     ///
     /// The host owns it, not the card: only the host knows when this record became visible, and
@@ -999,6 +1006,7 @@ mod tests {
             body_lines: BODY_LINES,
             expanded: false,
             arrival: 1.0,
+            departure: 0.0,
             opening: 1.0,
             id: NotificationId::new(1).expect("nonzero identifier"),
             icon_name: "example",

@@ -21,11 +21,12 @@ use crate::notification::center::{
 use crate::notification::dbus::{DbusRequest, NotificationDbus};
 use crate::notification::markup::BodyLink;
 use crate::notification::model::{
-    CloseReason, FileAction, LifecycleToken, NotificationAction, NotificationId, openable_path,
+    CloseReason, FileAction, LifecycleToken, NotificationAction, NotificationId,
+    NotificationRecord, openable_path,
 };
 use crate::notification::state::{NotificationEffect, NotificationState};
 use crate::notification::toast_stack::{
-    SURFACE_HEIGHT as TOAST_HEIGHT, SURFACE_WIDTH as TOAST_WIDTH, ToastStack,
+    SURFACE_HEIGHT as TOAST_HEIGHT, SURFACE_WIDTH as TOAST_WIDTH, ToastStack, VISIBLE_CARDS,
 };
 use crate::platform::audio::{self, AudioEvents, AudioState};
 use crate::platform::backlight::{self, Brightness};
@@ -500,6 +501,10 @@ struct NotificationRuntime {
     /// Cached for the same reason the body-line counts beside it are: a button is now as wide as
     /// its own label, so a press resolved against unmeasured widths would be testing against
     /// buttons the user never saw.
+    /// Each visible toast's measured sender width, from the last paint. Kept for the same
+    /// reason the body-line counts beside it are: a toast that leaves has to take the
+    /// measurements it was drawn with, and by then it is out of the list they came from.
+    toast_name_widths: Vec<f32>,
     toast_action_widths: Vec<Vec<f32>>,
     center_action_widths: Vec<Vec<f32>>,
     /// Each visible card's own action list, from that host's last paint.
@@ -515,6 +520,18 @@ struct NotificationRuntime {
     /// Keyed by lifecycle rather than by id: a replacement reuses the id, and a replaced toast
     /// that inherited the original's arrival would be a new message that never announced itself.
     toast_arrivals: HashMap<LifecycleToken, Duration>,
+    /// What each visible toast is, kept so it can still be drawn after it stops being one.
+    ///
+    /// Cloned once when a toast appears rather than once per frame: a record carries an image,
+    /// and copying five of those sixty times a second to be ready for a departure that may never
+    /// come is paying continuously for something that happens once.
+    toast_content: HashMap<LifecycleToken, (usize, NotificationRecord)>,
+    /// The toasts that have left the presentation and are still on their way off the surface.
+    ///
+    /// They belong to the runtime and not to the state, because the state is right that they are
+    /// gone: nothing here can be answered, expire, or be counted against the visible capacity.
+    /// All that is left of them is a picture finishing a movement.
+    departing_toasts: Vec<DepartingToast>,
     /// When each card in the centre was last opened or closed, while it is still moving.
     ///
     /// Only the ones in flight. A card that has finished has nothing left to remember, and
@@ -666,11 +683,14 @@ impl NotificationRuntime {
             center_scroll: 0,
             toast_body_lines: Vec::new(),
             center_body_lines: Vec::new(),
+            toast_name_widths: Vec::new(),
             toast_action_widths: Vec::new(),
             center_action_widths: Vec::new(),
             toast_actions: Vec::new(),
             center_actions: Vec::new(),
             toast_arrivals: HashMap::new(),
+            toast_content: HashMap::new(),
+            departing_toasts: Vec::new(),
             center_openings: HashMap::new(),
             theme_watch: preferences::directory_path()
                 .and_then(|path| DirectoryWatcher::open(&path).ok()),
@@ -889,6 +909,10 @@ impl NotificationRuntime {
             }
             self.settle_theme();
             self.drain_pairing();
+            // Before anything reads the column: a toast that stopped being visible this turn has
+            // to already be a leaving one by the time it is drawn, or it blinks out for the frame
+            // between the two.
+            self.settle_toast_departures();
             self.advance_bar_motion();
             self.retry_compositor();
             self.retry_audio();
@@ -982,6 +1006,7 @@ impl NotificationRuntime {
             .motion_remaining(self.now())
             .into_iter()
             .chain(self.toast_arrival_remaining())
+            .chain(self.toast_departure_remaining())
             .chain(self.center_opening_remaining())
             .min()
             .map_or(timeout, |left| {
@@ -1051,6 +1076,74 @@ impl NotificationRuntime {
             .collect()
     }
 
+    /// Notices which toasts have left, and keeps them on screen long enough to leave.
+    ///
+    /// Run before anything reads the column, so a toast that stopped being visible this turn is
+    /// already a departing one by the time it is drawn — otherwise it vanishes for the frame
+    /// between leaving and being noticed, which is the flicker this exists to prevent.
+    fn settle_toast_departures(&mut self) {
+        let now = self.now();
+        let visible = self.state.visible_toasts().to_vec();
+
+        // What is on screen now is what can leave later, so its content is kept while it is
+        // there and dropped once it has finished going. The slot is kept with it, because where
+        // a card was is the only thing about it the state stops being able to answer.
+        let ages = toast_ages(&self.state, wall_clock_seconds());
+        for (slot, token) in visible.iter().enumerate() {
+            if let Some(record) = self
+                .state
+                .records()
+                .iter()
+                .find(|record| record.lifecycle == *token)
+            {
+                let held = self
+                    .toast_content
+                    .entry(*token)
+                    .or_insert_with(|| (slot, record.clone()));
+                held.0 = slot;
+            }
+        }
+
+        let left: Vec<_> = self
+            .toast_content
+            .keys()
+            .copied()
+            .filter(|token| !visible.contains(token))
+            .collect();
+        for token in left {
+            let Some((slot, record)) = self.toast_content.remove(&token) else {
+                continue;
+            };
+            self.departing_toasts.push(DepartingToast {
+                record,
+                // Its age and width where it was, not where the list is now: both are
+                // index-parallel to what is still visible, and this one no longer is.
+                age: ages.get(slot).cloned().unwrap_or_default(),
+                app_name_width: width_at(&self.toast_name_widths, slot),
+                body_lines: lines_at(&self.toast_body_lines, slot),
+                slot,
+                motion: Motion::starting(now, motion::SHORT),
+            });
+        }
+        // Earliest slot first, so inserting them back into the column is one pass in order.
+        self.departing_toasts
+            .sort_by_key(|departing| departing.slot);
+
+        // Gone once the movement is: a card past the edge is one nothing is left to draw.
+        self.departing_toasts
+            .retain(|departing| departing.motion.remaining(now).is_some());
+        self.toast_content
+            .retain(|token, _| visible.contains(token));
+    }
+
+    /// How long until every leaving toast is gone, or nothing when they all are.
+    fn toast_departure_remaining(&self) -> Option<Duration> {
+        self.departing_toasts
+            .iter()
+            .filter_map(|departing| departing.motion.remaining(self.now()))
+            .max()
+    }
+
     /// How far each card in the centre has opened, index-parallel to the history.
     fn center_openings(&mut self) -> Vec<f32> {
         let now = self.now();
@@ -1102,7 +1195,7 @@ impl NotificationRuntime {
         if self.bars.motion_remaining(self.now()).is_some() {
             self.bars.mark_all_dirty();
         }
-        if self.toast_arrival_remaining().is_some() {
+        if self.toast_arrival_remaining().is_some() || self.toast_departure_remaining().is_some() {
             self.toasts.mark_all_dirty();
         }
         if self.center_opening_remaining().is_some() {
@@ -2133,6 +2226,7 @@ impl NotificationRuntime {
         let lines = body_line_counts(self.toasts.measuring_renderer(), &bodies);
         let region = ToastStack::new().input_region(&toast_records(
             &self.state,
+            &self.departing_toasts,
             Measured {
                 ages: &ages,
                 lines: &lines,
@@ -2594,6 +2688,7 @@ impl NotificationRuntime {
         let ages = toast_ages(&self.state, wall_clock_seconds());
         let records = toast_records(
             &self.state,
+            &self.departing_toasts,
             Measured {
                 ages: &ages,
                 lines: &self.toast_body_lines,
@@ -2632,8 +2727,17 @@ impl NotificationRuntime {
         self.try_render();
     }
 
+    /// The notification at one place in the drawn column.
+    ///
+    /// Resolved through the column's own order rather than through the visible list, because a
+    /// toast on its way out still occupies a place. Counting only the visible ones would hand a
+    /// press meant for the card under the pointer to the one above it, for as long as anything
+    /// was leaving.
     fn lifecycle_for_toast(&self, index: usize) -> Option<LifecycleToken> {
-        self.state.visible_toasts().get(index).copied()
+        toast_tokens(&self.state, &self.departing_toasts)
+            .get(index)
+            .copied()
+            .flatten()
     }
 
     /// Tests hover against `center_body_lines`, for the same reason [`Self::resolve_toast_hover`]
@@ -2768,6 +2872,7 @@ impl NotificationRuntime {
         let lines = body_line_counts(self.toasts.measuring_renderer(), &bodies);
         let records = toast_records(
             &self.state,
+            &self.departing_toasts,
             Measured {
                 ages: &ages,
                 lines: &lines,
@@ -2781,7 +2886,7 @@ impl NotificationRuntime {
         let Some((index, intent)) = hit else {
             return;
         };
-        let Some(lifecycle) = self.state.visible_toasts().get(index).copied() else {
+        let Some(lifecycle) = self.lifecycle_for_toast(index) else {
             return;
         };
         let effects = match intent {
@@ -3639,9 +3744,11 @@ impl NotificationRuntime {
         // re-shape text on a motion event. Measurement is identical across every instance, so it
         // is computed once and shared rather than re-measured per output.
         self.toast_body_lines = lines.clone();
+        self.toast_name_widths = widths.clone();
         self.toast_action_widths = action_widths.clone();
         self.toast_actions = actions.clone();
         let arrivals = self.toast_arrival_progress();
+        let now = self.now();
         for index in 0..self.toasts.toasts().len() {
             self.render_toast(
                 index,
@@ -3652,6 +3759,7 @@ impl NotificationRuntime {
                     action_widths: &action_widths,
                     actions: &actions,
                     arrivals: &arrivals,
+                    now,
                     // Nothing on a toast opens: a toast is a glance that leaves on its own, and
                     // a control that grew one on its way out would offer what will not be there.
                     openings: &[],
@@ -3690,7 +3798,7 @@ impl NotificationRuntime {
         // region set on one instance's surface has zero effect on another's.
         self.apply_toast_input_region_for(index);
         let hover = self.hover_for(index);
-        let records = toast_records(&self.state, measured);
+        let records = toast_records(&self.state, &self.departing_toasts, measured);
         let records = records.as_slice();
         let stack = ToastStack::new();
         let composed = stack.scene(
@@ -3809,6 +3917,7 @@ impl NotificationRuntime {
                 actions: &actions,
                 arrivals: &[],
                 openings: &openings,
+                ..Measured::default()
             },
             &self.expanded,
             self.center_focus,
@@ -4544,6 +4653,28 @@ fn action_label_style() -> TextStyle {
     TextStyle::new(FontStack::UI, HEADER_SIZE, Color::TRANSPARENT).with_weight(FontWeight::Medium)
 }
 
+/// One toast that has left, still finishing its way off the surface.
+struct DepartingToast {
+    /// The whole record as it was, because everything the card draws is read from it and the
+    /// state no longer has any of it.
+    record: NotificationRecord,
+    /// Its age at the moment it left. Frozen: a card on its way out reporting a fresher age
+    /// every frame would be a notification still happening.
+    age: String,
+    /// The sender's drawn width when it was last measured.
+    ///
+    /// Carried for the same reason the age is. The measurements a frame takes are parallel to
+    /// what is visible, and this card is not — so it keeps the width it had rather than being
+    /// drawn as though nothing had ever measured it.
+    app_name_width: f32,
+    /// How many lines its body wrapped onto, so it keeps the height it had rather than
+    /// collapsing to one line on its way out.
+    body_lines: u16,
+    /// Where in the column it was, so the stack it is leaving closes from the right place.
+    slot: usize,
+    motion: Motion,
+}
+
 /// What one paint measured, index-parallel to the records it measured.
 ///
 /// Passed as one value because these five are one fact: the shaping the last frame did. Hover
@@ -4566,6 +4697,9 @@ struct Measured<'a> {
     arrivals: &'a [f32],
     /// How far each card has opened. Empty where nothing is opening.
     openings: &'a [f32],
+    /// When this frame is, for the cards whose position is a function of it rather than of the
+    /// state. Zero everywhere nothing is moving, which is every path that only measures.
+    now: Duration,
 }
 
 /// One card's own action list, or the sender's when nothing built one.
@@ -4615,7 +4749,51 @@ fn card_ages(state: &NotificationState, now_unix: u64) -> Vec<String> {
         .collect()
 }
 
-fn toast_records<'a>(state: &'a NotificationState, measured: Measured<'a>) -> Vec<CardRecord<'a>> {
+/// One place in the toast column: a toast that is there, or one that is leaving.
+#[derive(Clone, Copy)]
+enum ColumnEntry {
+    Visible(usize),
+    Departing(usize),
+}
+
+/// The column's order, top to bottom, with each leaving toast back in the slot it left from.
+///
+/// One function, because the records that get drawn and the tokens a press resolves to have to
+/// be the same list. Two lists built to agree are still two lists that can stop agreeing, and
+/// the day they did, a press would dismiss the notification above the one under the pointer.
+fn toast_order(state: &NotificationState, departing: &[DepartingToast]) -> Vec<ColumnEntry> {
+    let mut order: Vec<_> = (0..state.visible_toasts().len())
+        .map(ColumnEntry::Visible)
+        .collect();
+    // Sorted by slot already, so each insertion lands after the ones before it.
+    for (index, leaving) in departing.iter().enumerate() {
+        let at = leaving.slot.min(order.len());
+        order.insert(at, ColumnEntry::Departing(index));
+    }
+    order.truncate(VISIBLE_CARDS);
+    order
+}
+
+/// What a press at each place in the column resolves to, or nothing where a leaving toast sits.
+fn toast_tokens(
+    state: &NotificationState,
+    departing: &[DepartingToast],
+) -> Vec<Option<LifecycleToken>> {
+    toast_order(state, departing)
+        .into_iter()
+        .map(|entry| match entry {
+            ColumnEntry::Visible(index) => state.visible_toasts().get(index).copied(),
+            // A leaving toast is not a notification any more, so nothing a press could name.
+            ColumnEntry::Departing(_) => None,
+        })
+        .collect()
+}
+
+fn toast_records<'a>(
+    state: &'a NotificationState,
+    departing: &'a [DepartingToast],
+    measured: Measured<'a>,
+) -> Vec<CardRecord<'a>> {
     let Measured {
         ages,
         widths,
@@ -4625,42 +4803,72 @@ fn toast_records<'a>(state: &'a NotificationState, measured: Measured<'a>) -> Ve
         arrivals,
         ..
     } = measured;
-    state
-        .visible_toasts()
-        .iter()
-        .filter_map(|token| {
-            state
-                .records()
-                .iter()
-                .find(|record| record.lifecycle == *token)
-        })
-        .enumerate()
-        .map(|(index, record)| CardRecord {
-            id: record.lifecycle.id,
-            app_name: record.app_name.as_str(),
-            age: age_at(ages, index),
-            app_name_width: width_at(widths, index),
-            body_lines: lines_at(lines, index),
-            icon_name: record.app_icon.as_str(),
-            image: record.image.as_ref(),
-            // A toast takes no keyboard focus: it is not a list, and nothing can be aimed at it.
-            focused: false,
-            desktop_entry: record.desktop_entry.as_str(),
-            summary: record.summary.as_str(),
-            body: record.body.as_str(),
-            actions: actions_at(actions, index, record.actions.as_slice()),
-            action_widths: action_widths_at(action_widths, index),
-            arrival: arrivals.get(index).copied().unwrap_or(1.0),
-            opening: 1.0,
-            links: record.body_links.as_slice(),
-            urgency: record.urgency,
-            // A toast is a live record by definition: always actionable.
-            actionable: true,
-            // Never. A toast leaves on its own, and a control that grew one on its way out would
-            // be offering something that will not be there to read.
-            expanded: false,
+    let now = measured.now;
+    toast_order(state, departing)
+        .into_iter()
+        .filter_map(|entry| match entry {
+            ColumnEntry::Visible(index) => {
+                let token = state.visible_toasts().get(index)?;
+                let record = state
+                    .records()
+                    .iter()
+                    .find(|record| record.lifecycle == *token)?;
+                Some(CardRecord {
+                    age: age_at(ages, index),
+                    app_name_width: width_at(widths, index),
+                    body_lines: lines_at(lines, index),
+                    actions: actions_at(actions, index, record.actions.as_slice()),
+                    action_widths: action_widths_at(action_widths, index),
+                    arrival: arrivals.get(index).copied().unwrap_or(1.0),
+                    departure: 0.0,
+                    ..toast_card(record)
+                })
+            }
+            ColumnEntry::Departing(index) => {
+                let leaving = departing.get(index)?;
+                Some(CardRecord {
+                    age: leaving.age.as_str(),
+                    app_name_width: leaving.app_name_width,
+                    body_lines: leaving.body_lines,
+                    actions: &[],
+                    action_widths: &[],
+                    arrival: 1.0,
+                    departure: leaving.motion.at(now),
+                    ..toast_card(&leaving.record)
+                })
+            }
         })
         .collect()
+}
+
+/// Everything a toast card reads straight off its record.
+fn toast_card(record: &NotificationRecord) -> CardRecord<'_> {
+    CardRecord {
+        id: record.lifecycle.id,
+        app_name: record.app_name.as_str(),
+        age: "",
+        app_name_width: 0.0,
+        body_lines: 0,
+        icon_name: record.app_icon.as_str(),
+        image: record.image.as_ref(),
+        // A toast takes no keyboard focus: it is not a list, and nothing can be aimed at it.
+        focused: false,
+        desktop_entry: record.desktop_entry.as_str(),
+        summary: record.summary.as_str(),
+        body: record.body.as_str(),
+        actions: record.actions.as_slice(),
+        action_widths: &[],
+        arrival: 1.0,
+        departure: 0.0,
+        opening: 1.0,
+        links: record.body_links.as_slice(),
+        urgency: record.urgency,
+        // A toast is a live record by definition: always actionable.
+        actionable: true,
+        // Never. A toast leaves on its own, and a control that grew one on its way out would
+        // be offering something that will not be there to read.
+        expanded: false,
+    }
 }
 
 fn card_records<'a>(
@@ -4706,6 +4914,7 @@ fn card_records<'a>(
             // Nothing in the centre arrives: it is a list somebody opened, and every card in it
             // was already there.
             arrival: 1.0,
+            departure: 0.0,
             opening: openings.get(index).copied().unwrap_or(1.0),
         })
         .collect()
@@ -5690,6 +5899,79 @@ mod tests {
     }
 
     #[test]
+    fn a_press_names_the_card_under_it_even_while_one_is_leaving() {
+        // The one thing that can go wrong here and not be visible: a leaving toast still
+        // occupies a place in the column, so counting only the visible ones would hand a press
+        // meant for the card under the pointer to the one above it, for as long as anything was
+        // on its way out.
+        let mut runtime = runtime_with_notifications(3);
+        let visible = runtime.state.visible_toasts().to_vec();
+        assert_eq!(visible.len(), 3);
+
+        // Nothing leaving: each place is the toast that is there.
+        assert_eq!(
+            (0..3)
+                .map(|index| runtime.lifecycle_for_toast(index))
+                .collect::<Vec<_>>(),
+            visible.iter().copied().map(Some).collect::<Vec<_>>()
+        );
+
+        // The middle one leaves, and keeps its place while it goes.
+        let leaving = runtime
+            .state
+            .records()
+            .iter()
+            .find(|record| record.lifecycle == visible[1])
+            .expect("the record is live")
+            .clone();
+        runtime.departing_toasts.push(DepartingToast {
+            record: leaving,
+            age: "now".to_owned(),
+            app_name_width: 64.0,
+            body_lines: 1,
+            slot: 1,
+            motion: Motion::starting(runtime.now(), motion::SHORT),
+        });
+
+        // Its place answers nothing, and every other place still answers what is drawn there —
+        // not what would be there if the leaving one had already gone.
+        assert_eq!(runtime.lifecycle_for_toast(0), Some(visible[0]));
+        assert_eq!(runtime.lifecycle_for_toast(1), None);
+        assert_eq!(runtime.lifecycle_for_toast(2), Some(visible[1]));
+        assert_eq!(runtime.lifecycle_for_toast(3), Some(visible[2]));
+    }
+
+    #[test]
+    fn a_toast_that_left_is_kept_only_until_it_has_finished_leaving() {
+        // It belongs to the runtime and not to the state, because the state is right that it is
+        // gone: nothing about it can be answered or expire. What is left is a picture, and a
+        // picture nobody is drawing any more is a leak.
+        let mut runtime = runtime_with_notification();
+        let token = runtime.state.visible_toasts()[0];
+
+        runtime.settle_toast_departures();
+        assert!(runtime.toast_content.contains_key(&token));
+        assert!(runtime.departing_toasts.is_empty());
+
+        // Closed, so the state drops it and this is the turn that notices.
+        let outcome = runtime
+            .state
+            .close(token, CloseReason::Dismissed, runtime.now());
+        drop(outcome);
+        runtime.settle_toast_departures();
+
+        assert_eq!(runtime.departing_toasts.len(), 1);
+        assert!(!runtime.toast_content.contains_key(&token));
+        assert!(runtime.toast_departure_remaining().is_some());
+
+        // And once the movement is over it is gone, rather than kept for a session.
+        runtime.started = std::time::Instant::now() - motion::SHORT * 4;
+        runtime.settle_toast_departures();
+        assert!(runtime.departing_toasts.is_empty());
+        assert_eq!(runtime.toast_departure_remaining(), None);
+    }
+
+    #[test]
     fn a_turn_writes_at_most_one_snapshot_however_much_arrived() {
         // History is written once per loop turn, not once per notification. A burst that arrived
         // together is one write, and a turn with nothing new is none at all — otherwise the
@@ -6360,6 +6642,7 @@ mod tests {
             body_lines: 1,
             expanded: false,
             arrival: 1.0,
+            departure: 0.0,
             opening: 1.0,
         }
     }
@@ -6535,6 +6818,7 @@ mod tests {
 
         let toasts = toast_records(
             &runtime.state,
+            &runtime.departing_toasts,
             Measured {
                 ages: &ages,
                 ..Measured::default()
@@ -6588,6 +6872,7 @@ mod tests {
 
         let records = toast_records(
             &runtime.state,
+            &runtime.departing_toasts,
             Measured {
                 ages: &ages,
                 lines: &[u16::MAX],
@@ -6621,6 +6906,7 @@ mod tests {
         let ages = toast_ages(&runtime.state, wall_clock_seconds());
         let records = toast_records(
             &runtime.state,
+            &runtime.departing_toasts,
             Measured {
                 ages: &ages,
                 ..Measured::default()
@@ -6664,6 +6950,7 @@ mod tests {
         let ages = toast_ages(&runtime.state, wall_clock_seconds());
         let records = toast_records(
             &runtime.state,
+            &runtime.departing_toasts,
             Measured {
                 ages: &ages,
                 ..Measured::default()
@@ -6712,6 +6999,7 @@ mod tests {
         let ages = toast_ages(&runtime.state, wall_clock_seconds());
         let records = toast_records(
             &runtime.state,
+            &runtime.departing_toasts,
             Measured {
                 ages: &ages,
                 ..Measured::default()
@@ -6735,6 +7023,7 @@ mod tests {
         let center_age = card_ages(&runtime.state, wall_clock_seconds());
         let toast = toast_records(
             &runtime.state,
+            &runtime.departing_toasts,
             Measured {
                 ages: &toast_age,
                 ..Measured::default()

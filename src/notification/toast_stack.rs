@@ -26,9 +26,21 @@ pub(crate) const SURFACE_HEIGHT: u32 = (TOP_PADDING * 2.0
     + MAX_CARD_HEIGHT * VISIBLE_CARDS as f32
     + CARD_GAP * (VISIBLE_CARDS as f32 - 1.0)) as u32;
 
-/// How far right of its resting place a card still is.
-fn arrival_offset(arrival: f32) -> f32 {
-    (1.0 - arrival.clamp(0.0, 1.0)) * ARRIVAL_SLIDE
+/// Whether this card has stopped being a control.
+///
+/// The moment it starts leaving, not the moment it finishes: a card sliding away is one the user
+/// has already been answered about, and the whole stack is moving past the pointer while it goes.
+fn leaving(record: &CardRecord<'_>) -> bool {
+    record.departure > 0.0
+}
+
+/// How far right of its resting place a card is, arriving or leaving.
+///
+/// One number for both, because they are the same movement in opposite directions: a card
+/// arrives from the edge it leaves by, so nothing has to decide which of the two it is watching.
+fn slide_offset(record: &CardRecord<'_>) -> f32 {
+    let away = (1.0 - record.arrival.clamp(0.0, 1.0)).max(record.departure.clamp(0.0, 1.0));
+    away * ARRIVAL_SLIDE
 }
 
 /// Everything the toast surface draws for one frame, already scaled to physical pixels.
@@ -62,8 +74,12 @@ impl ToastStack {
             .iter()
             .take(VISIBLE_CARDS)
             .scan(TOP_PADDING, |top, record| {
-                let card = Card::new(OUTER_PADDING + arrival_offset(record.arrival), *top, record);
-                *top += card.layout.bounds.height + CARD_GAP;
+                let card = Card::new(OUTER_PADDING + slide_offset(record), *top, record);
+                // The room a card takes closes as it leaves, which is the whole of the reflow:
+                // every card after it is placed against this running total, so they rise into
+                // the gap rather than jumping into it once it is empty.
+                let share = 1.0 - record.departure.clamp(0.0, 1.0);
+                *top += (card.layout.bounds.height + CARD_GAP) * share;
                 Some(card)
             })
             .collect()
@@ -96,6 +112,10 @@ impl ToastStack {
     }
 
     /// Resolves a press to the card that owns it. The surface between cards stays inert.
+    ///
+    /// A card on its way out answers nothing at all. It is still drawn, and it is no longer a
+    /// control: a card the user is watching leave is not one they are choosing, and the stack
+    /// rising past the pointer must not hand a press to whatever slid under it.
     pub(crate) fn hit(
         self,
         x: f32,
@@ -106,7 +126,9 @@ impl ToastStack {
             .into_iter()
             .enumerate()
             .find_map(|(index, card)| {
-                card.hit(x, y, &records[index])
+                leaving(&records[index])
+                    .then_some(())
+                    .map_or_else(|| card.hit(x, y, &records[index]), |()| None)
                     .map(|intent| (index, intent))
             })
     }
@@ -123,7 +145,12 @@ impl ToastStack {
         self.cards(records)
             .into_iter()
             .enumerate()
-            .find_map(|(index, card)| card.locate(x, y, &records[index]).map(|zone| (index, zone)))
+            .find_map(|(index, card)| {
+                (!leaving(&records[index]))
+                    .then(|| card.locate(x, y, &records[index]))
+                    .flatten()
+                    .map(|zone| (index, zone))
+            })
     }
 
     /// Which card's own bounds contain a point, regardless of whether anything inside it is
@@ -133,7 +160,9 @@ impl ToastStack {
     pub(crate) fn card_at(self, x: f32, y: f32, records: &[CardRecord<'_>]) -> Option<usize> {
         self.cards(records)
             .into_iter()
-            .position(|card| card.layout.bounds.contains(x, y))
+            .enumerate()
+            .find(|(index, card)| !leaving(&records[*index]) && card.layout.bounds.contains(x, y))
+            .map(|(index, _)| index)
     }
 
     /// The only part of the surface that may accept input.
@@ -191,6 +220,7 @@ mod tests {
                 body_lines: BODY_LINES,
                 expanded: false,
                 arrival: 1.0,
+                departure: 0.0,
                 opening: 1.0,
                 id: entry.id,
                 icon_name: "example",
@@ -205,6 +235,75 @@ mod tests {
                 actionable: true,
             })
             .collect()
+    }
+
+    #[test]
+    fn a_leaving_card_closes_its_own_room_and_the_stack_rises_into_it() {
+        // The reflow is the point. A card that vanished and left the ones below it to jump is
+        // the whole column moving at once, which reads as the list being rebuilt rather than as
+        // one notification going away.
+        let entries = entries(3);
+        let mut records = records(&entries);
+        let settled = ToastStack::new().cards(&records);
+
+        records[0].departure = 1.0;
+        let closed = ToastStack::new().cards(&records);
+
+        // Everything below has risen by exactly the room the first one gave up.
+        let freed = settled[1].layout.bounds.y - settled[0].layout.bounds.y;
+        assert_eq!(
+            closed[1].layout.bounds.y,
+            settled[1].layout.bounds.y - freed
+        );
+        assert_eq!(
+            closed[2].layout.bounds.y,
+            settled[2].layout.bounds.y - freed
+        );
+
+        // Half way, they are half way. A gap that closed in one step would be the jump again,
+        // just later.
+        records[0].departure = 0.5;
+        let halfway = ToastStack::new().cards(&records);
+        assert!(halfway[1].layout.bounds.y < settled[1].layout.bounds.y);
+        assert!(halfway[1].layout.bounds.y > closed[1].layout.bounds.y);
+
+        // And it leaves the way it arrived, by the same edge.
+        assert!(halfway[0].layout.bounds.x > settled[0].layout.bounds.x);
+    }
+
+    #[test]
+    fn a_card_on_its_way_out_answers_nothing() {
+        // A card the user is watching leave is not one they are choosing, and the stack is
+        // rising past the pointer the whole time it goes. Anything it still accepted would be a
+        // press landing on a notification that has already been answered.
+        let entries = entries(2);
+        let mut records = records(&entries);
+        let stack = ToastStack::new();
+        let card = stack.cards(&records)[0];
+        // The one control every toast has, so the baseline below is a press that really would
+        // have done something.
+        let dismiss = (
+            card.dismiss.x + card.dismiss.width * 0.5,
+            card.dismiss.y + card.dismiss.height * 0.5,
+        );
+
+        assert!(stack.card_at(dismiss.0, dismiss.1, &records).is_some());
+        assert!(stack.hover(dismiss.0, dismiss.1, &records).is_some());
+        assert!(stack.hit(dismiss.0, dismiss.1, &records).is_some());
+
+        // The moment it starts leaving, not the moment it finishes.
+        records[0].departure = 0.01;
+        assert!(stack.hit(dismiss.0, dismiss.1, &records).is_none());
+        assert!(stack.hover(dismiss.0, dismiss.1, &records).is_none());
+        assert!(stack.card_at(dismiss.0, dismiss.1, &records).is_none());
+
+        // The one below it is still a control, and still where it is drawn.
+        let below = stack.cards(&records)[1];
+        let under = (
+            below.layout.bounds.x + below.layout.bounds.width * 0.5,
+            below.layout.bounds.y + 8.0,
+        );
+        assert_eq!(stack.card_at(under.0, under.1, &records), Some(1));
     }
 
     #[test]
