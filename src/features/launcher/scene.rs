@@ -3,13 +3,12 @@
 use super::feature::LauncherView;
 use super::ui::theme;
 use super::ui::theme::Colors;
+use crate::runtime::overlay::editor;
 use crate::runtime::overlay::{
     BitmapIconRequest, BitmapIconSlot, OverlayIcon, OverlayIconGlyph, OverlayScene, OverlayText,
-    TextCursorMapRequest,
 };
 use crate::shared::ui::{
-    CornerRadii, FontStack, LineMetrics, Rect, RoundedRect, TextAlignment, TextConstraint,
-    TextOverflow, TextStyle,
+    FontStack, LineMetrics, TextAlignment, TextConstraint, TextOverflow, TextStyle,
 };
 use std::collections::HashSet;
 
@@ -114,84 +113,7 @@ pub(super) fn scene(view: LauncherView<'_>, caret_visible: bool) -> OverlayScene
             icon_requests.push(request);
         }
     }
-    let query = view.query.text();
-    let cursor_map = view
-        .cursor_map
-        .filter(|map| map.valid_for(query, view.query.revision()));
-    let caret_x = cursor_map
-        .and_then(|map| map.caret_x(view.query.cursor()))
-        .unwrap_or(0.0);
-    let caret_width = 1.5;
-    let (editor_clip, clipped_text, underlays, editor_overlays, text_cursor_map) =
-        view.search_viewport().map_or_else(
-            || (None, Vec::new(), Vec::new(), Vec::new(), None),
-            |viewport| {
-                let scroll = (caret_x + caret_width - viewport.clip_bounds.width).max(0.0);
-                let mut underlays = Vec::new();
-                if let Some(selection) = view.query.selection()
-                    && let Some(intervals) =
-                        cursor_map.and_then(|map| map.selection_intervals(selection))
-                {
-                    for interval in intervals {
-                        if interval.end > interval.start {
-                            underlays.push(editor_line_rect(
-                                viewport,
-                                viewport.clip_bounds.x - scroll + interval.start,
-                                interval.end - interval.start,
-                                2.0,
-                                colors.input_selection,
-                            ));
-                        }
-                    }
-                }
-                let overlays = caret_visible
-                    .then(|| {
-                        editor_line_rect(
-                            viewport,
-                            viewport.clip_bounds.x - scroll + caret_x,
-                            caret_width,
-                            0.0,
-                            colors.input_caret,
-                        )
-                    })
-                    .into_iter()
-                    .collect();
-                let editor_text = OverlayText::new(
-                    // The same words the wallpaper and theme pickers use, and the same the
-                    // reference uses in all three. A field that is named differently on every
-                    // panel makes the reader check what this one searches, which is the one
-                    // thing a search field never has to explain.
-                    if query.is_empty() { "Search..." } else { query },
-                    (viewport.clip_bounds.x - scroll, viewport.baseline_y),
-                    TextStyle::new(
-                        FontStack::UI,
-                        theme::INPUT_TEXT_SIZE,
-                        if query.is_empty() {
-                            colors.input_placeholder
-                        } else {
-                            colors.input_text
-                        },
-                    ),
-                );
-                let text_cursor_map = (!query.is_empty()).then_some(TextCursorMapRequest {
-                    text: OverlayText::new(
-                        query,
-                        (viewport.clip_bounds.x, viewport.baseline_y),
-                        TextStyle::new(FontStack::UI, theme::INPUT_TEXT_SIZE, colors.input_text),
-                    ),
-                    revision: view.query.revision(),
-                    selection: view.query.selection(),
-                });
-                (
-                    Some(viewport.clip_bounds),
-                    vec![editor_text],
-                    underlays,
-                    overlays,
-                    text_cursor_map,
-                )
-            },
-        );
-    OverlayScene {
+    let mut scene = OverlayScene {
         shapes,
         text,
         icon_glyphs: vec![OverlayIconGlyph {
@@ -212,34 +134,32 @@ pub(super) fn scene(view: LauncherView<'_>, caret_visible: bool) -> OverlayScene
             ),
         }],
         icons,
-        images: Vec::new(),
         icon_requests,
-        editor_clip,
-        clipped_text,
-        underlays,
-        editor_overlays,
-        overlays: Vec::new(),
-        text_cursor_map,
+        ..OverlayScene::default()
+    };
+    // Drawn into the scene rather than assembled beside it, because the field is the one part of
+    // this panel that four other panels also have — and one drawing of it is what keeps them from
+    // behaving differently.
+    if let Some(viewport) = view.search_viewport() {
+        editor::compose(
+            &mut scene,
+            editor::Editor {
+                viewport,
+                query: view.query,
+                cursor_map: view.cursor_map,
+                caret_visible,
+                placeholder: "Search...",
+                size: theme::INPUT_TEXT_SIZE,
+                colors: editor::EditorColors {
+                    text: colors.input_text,
+                    placeholder: colors.input_placeholder,
+                    selection: colors.input_selection,
+                    caret: colors.input_caret,
+                },
+            },
+        );
     }
-}
-
-fn editor_line_rect(
-    viewport: crate::shared::ui::InputViewport,
-    x: f32,
-    width: f32,
-    radius: f32,
-    color: crate::shared::ui::Color,
-) -> RoundedRect {
-    RoundedRect::new(
-        Rect::new(
-            x,
-            viewport.line_bounds.y,
-            width,
-            viewport.line_bounds.height,
-        ),
-        CornerRadii::all(radius),
-        color,
-    )
+    scene
 }
 
 #[cfg(test)]

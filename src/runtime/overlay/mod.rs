@@ -1,6 +1,7 @@
 //! Shared ownership boundary for transient layer-shell overlays.
 
 mod clipboard_state;
+pub(crate) mod editor;
 mod input;
 pub(crate) mod pacing;
 mod pump;
@@ -11,7 +12,6 @@ pub(crate) use input::SessionInputEvent;
 pub(crate) use scene::OverlayImage;
 pub(crate) use scene::{
     BitmapIconRequest, BitmapIconSlot, OverlayIcon, OverlayIconGlyph, OverlayScene, OverlayText,
-    TextCursorMapRequest,
 };
 pub(crate) use session::{
     FeatureSources, OverlayBackgroundStart, OverlayClipboardCompletion, OverlayClipboardIntent,

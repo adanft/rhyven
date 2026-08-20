@@ -3,7 +3,8 @@
 //! Every card is painted in the palette it offers, not in the current one. A chooser that drew
 //! all its options in today's colours would be asking the user to pick a name rather than a look.
 
-use crate::runtime::overlay::{OverlayScene, OverlayText, TextCursorMapRequest};
+use crate::runtime::overlay::editor;
+use crate::runtime::overlay::{OverlayScene, OverlayText};
 use crate::shared::ui::input::{InputInsets, InputLayout};
 use crate::shared::ui::{
     Border, Color, CornerRadii, FontStack, LineMetrics, Rect, RoundedRect, TextAlignment,
@@ -55,7 +56,6 @@ const FIELD_ICON_INSET: f32 = 16.0;
 const FIELD_ICON_SIZE: f32 = FIELD_TEXT_SIZE;
 const FIELD_ICON_SLOT_WIDTH: f32 = 24.0;
 const FIELD_TEXT_INSET: f32 = FIELD_ICON_INSET + FIELD_ICON_SLOT_WIDTH;
-const CARET_WIDTH: f32 = 1.5;
 
 /// A filled circle from the icon font.
 const DOT_GLYPH: &str = "\u{F111}";
@@ -426,100 +426,23 @@ fn append_search_field(scene: &mut OverlayScene, layout: Layout, view: &View<'_>
     let Some(metrics) = view.line_metrics else {
         return;
     };
-    let viewport = input.viewport(metrics);
-    let empty = view.query.text().is_empty();
-    let cursor_map = view
-        .cursor_map
-        .filter(|map| map.valid_for(view.query.text(), view.query.revision()));
-    let caret_x = cursor_map
-        .and_then(|map| map.caret_x(view.query.cursor()))
-        .unwrap_or(0.0);
-    let scroll = (caret_x + CARET_WIDTH - viewport.clip_bounds.width).max(0.0);
-    let text = OverlayText {
-        content: if empty {
-            "Search...".to_owned()
-        } else {
-            view.query.text().to_owned()
+    editor::compose(
+        scene,
+        editor::Editor {
+            viewport: input.viewport(metrics),
+            query: view.query,
+            cursor_map: view.cursor_map,
+            caret_visible: view.caret_visible,
+            placeholder: "Search...",
+            size: FIELD_TEXT_SIZE,
+            colors: editor::EditorColors {
+                text: palette.text,
+                placeholder: palette.text_muted,
+                selection: palette.primary,
+                caret: palette.text,
+            },
         },
-        baseline: (viewport.clip_bounds.x - scroll, viewport.baseline_y),
-        style: TextStyle::new(
-            FontStack::UI,
-            FIELD_TEXT_SIZE,
-            if empty {
-                palette.text_muted
-            } else {
-                palette.text
-            },
-        ),
-        constraint: Some(TextConstraint {
-            maximum_width: viewport.clip_bounds.width,
-            maximum_lines: 1,
-            alignment: TextAlignment::Start,
-            overflow: TextOverflow::EndEllipsis,
-        }),
-    };
-    if !empty {
-        // Only what was typed is measured. Asking for a map of the prompt would return caret
-        // positions inside a string nobody is editing.
-        scene.text_cursor_map = Some(TextCursorMapRequest {
-            text: OverlayText {
-                baseline: (viewport.clip_bounds.x, viewport.baseline_y),
-                ..text.clone()
-            },
-            revision: view.query.revision(),
-            selection: view.query.selection(),
-        });
-    }
-    scene.editor_clip = Some(viewport.clip_bounds);
-    scene.clipped_text.push(text);
-
-    if let Some(selection) = view.query.selection()
-        && let Some(intervals) = cursor_map.and_then(|map| map.selection_intervals(selection))
-    {
-        scene.underlays.extend(
-            intervals
-                .iter()
-                .filter(|interval| interval.end > interval.start)
-                .map(|interval| {
-                    editor_line_rect(
-                        viewport,
-                        viewport.clip_bounds.x - scroll + interval.start,
-                        interval.end - interval.start,
-                        2.0,
-                        palette.primary,
-                    )
-                }),
-        );
-    }
-
-    if view.caret_visible {
-        scene.editor_overlays.push(editor_line_rect(
-            viewport,
-            viewport.clip_bounds.x - scroll + caret_x,
-            CARET_WIDTH,
-            0.0,
-            palette.text,
-        ));
-    }
-}
-
-fn editor_line_rect(
-    viewport: crate::shared::ui::InputViewport,
-    x: f32,
-    width: f32,
-    radius: f32,
-    color: Color,
-) -> RoundedRect {
-    RoundedRect::new(
-        Rect::new(
-            x,
-            viewport.line_bounds.y,
-            width,
-            viewport.line_bounds.height,
-        ),
-        CornerRadii::all(radius),
-        color,
-    )
+    );
 }
 
 /// A mark from the icon font, centred in `within`.
