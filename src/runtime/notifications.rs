@@ -515,6 +515,12 @@ struct NotificationRuntime {
     /// Keyed by lifecycle rather than by id: a replacement reuses the id, and a replaced toast
     /// that inherited the original's arrival would be a new message that never announced itself.
     toast_arrivals: HashMap<LifecycleToken, Duration>,
+    /// When each card in the centre was last opened or closed, while it is still moving.
+    ///
+    /// Only the ones in flight. A card that has finished has nothing left to remember, and
+    /// keeping every card anyone ever opened would be a set bounded by a session rather than by
+    /// what is on screen.
+    center_openings: HashMap<NotificationId, Duration>,
     /// Watches the preference directory so a theme chosen anywhere else reaches this process.
     ///
     /// A signal, never the value: what arrives says only that something under the directory
@@ -665,6 +671,7 @@ impl NotificationRuntime {
             toast_actions: Vec::new(),
             center_actions: Vec::new(),
             toast_arrivals: HashMap::new(),
+            center_openings: HashMap::new(),
             theme_watch: preferences::directory_path()
                 .and_then(|path| DirectoryWatcher::open(&path).ok()),
             theme_settle: RefreshDebounce::default(),
@@ -975,6 +982,7 @@ impl NotificationRuntime {
             .motion_remaining(self.now())
             .into_iter()
             .chain(self.toast_arrival_remaining())
+            .chain(self.center_opening_remaining())
             .min()
             .map_or(timeout, |left| {
                 let deadline = i32::try_from(left.as_millis().max(1)).unwrap_or(i32::MAX);
@@ -1043,6 +1051,35 @@ impl NotificationRuntime {
             .collect()
     }
 
+    /// How far each card in the centre has opened, index-parallel to the history.
+    fn center_openings(&mut self) -> Vec<f32> {
+        let now = self.now();
+        // A card that has finished is dropped, and so is one history has evicted: what is left
+        // is only what is still moving.
+        self.center_openings.retain(|_, started| {
+            Motion::starting(*started, motion::SHORT)
+                .remaining(now)
+                .is_some()
+        });
+        self.state
+            .history()
+            .iter()
+            .map(|entry| {
+                self.center_openings.get(&entry.id).map_or(1.0, |started| {
+                    Motion::starting(*started, motion::SHORT).at(now)
+                })
+            })
+            .collect()
+    }
+
+    /// How long until every card has finished opening, or nothing when they all have.
+    fn center_opening_remaining(&self) -> Option<Duration> {
+        self.center_openings
+            .values()
+            .filter_map(|started| Motion::starting(*started, motion::SHORT).remaining(self.now()))
+            .max()
+    }
+
     /// How long until every toast has finished arriving, or nothing when they all have.
     fn toast_arrival_remaining(&self) -> Option<Duration> {
         self.toast_arrivals
@@ -1056,12 +1093,20 @@ impl NotificationRuntime {
     /// Marked dirty rather than rendered directly: pacing decides whether this frame is one the
     /// compositor is ready for, and a movement that drew regardless would be one that queues
     /// frames nobody asked for on a surface that has not finished the last.
+    /// Draws whatever is still moving.
+    ///
+    /// Marked dirty rather than rendered directly: pacing decides whether this frame is one the
+    /// compositor is ready for, and a movement that drew regardless would queue frames nobody
+    /// asked for on a surface that has not finished the last.
     fn advance_bar_motion(&mut self) {
         if self.bars.motion_remaining(self.now()).is_some() {
             self.bars.mark_all_dirty();
         }
         if self.toast_arrival_remaining().is_some() {
             self.toasts.mark_all_dirty();
+        }
+        if self.center_opening_remaining().is_some() {
+            self.center.pacing.mark_dirty();
         }
         self.try_render();
     }
@@ -2889,6 +2934,9 @@ impl NotificationRuntime {
                 if !self.expanded.remove(&id) {
                     self.expanded.insert(id);
                 }
+                // Restarted from now rather than reversed from where it was: pressing the
+                // control twice quickly is two decisions, and the second one is the answer.
+                self.center_openings.insert(id, self.now());
                 // History also evicts its oldest silently, which reaches no handler. Pruning
                 // against what history actually holds is what bounds this set by history's own
                 // cap rather than by how many cards were ever opened.
@@ -3604,6 +3652,9 @@ impl NotificationRuntime {
                     action_widths: &action_widths,
                     actions: &actions,
                     arrivals: &arrivals,
+                    // Nothing on a toast opens: a toast is a glance that leaves on its own, and
+                    // a control that grew one on its way out would offer what will not be there.
+                    openings: &[],
                 },
             );
         }
@@ -3747,6 +3798,7 @@ impl NotificationRuntime {
         self.center_body_lines = lines.clone();
         self.center_action_widths = action_widths.clone();
         self.center_actions = actions.clone();
+        let openings = self.center_openings();
         let records = card_records(
             &self.state,
             Measured {
@@ -3755,9 +3807,8 @@ impl NotificationRuntime {
                 lines: &lines,
                 action_widths: &action_widths,
                 actions: &actions,
-                // Nothing in the centre arrives: it is a list somebody opened, and every card in
-                // it was already there.
                 arrivals: &[],
+                openings: &openings,
             },
             &self.expanded,
             self.center_focus,
@@ -4513,6 +4564,8 @@ struct Measured<'a> {
     /// How far each card has arrived. Empty where nothing is arriving, which is every frame but
     /// the fifth of a second after a toast appears.
     arrivals: &'a [f32],
+    /// How far each card has opened. Empty where nothing is opening.
+    openings: &'a [f32],
 }
 
 /// One card's own action list, or the sender's when nothing built one.
@@ -4570,6 +4623,7 @@ fn toast_records<'a>(state: &'a NotificationState, measured: Measured<'a>) -> Ve
         action_widths,
         actions,
         arrivals,
+        ..
     } = measured;
     state
         .visible_toasts()
@@ -4597,6 +4651,7 @@ fn toast_records<'a>(state: &'a NotificationState, measured: Measured<'a>) -> Ve
             actions: actions_at(actions, index, record.actions.as_slice()),
             action_widths: action_widths_at(action_widths, index),
             arrival: arrivals.get(index).copied().unwrap_or(1.0),
+            opening: 1.0,
             links: record.body_links.as_slice(),
             urgency: record.urgency,
             // A toast is a live record by definition: always actionable.
@@ -4620,6 +4675,7 @@ fn card_records<'a>(
         lines,
         action_widths,
         actions,
+        openings,
         ..
     } = measured;
     state
@@ -4647,7 +4703,10 @@ fn card_records<'a>(
                 .iter()
                 .any(|record| record.lifecycle.id == entry.id),
             expanded: expanded.contains(&entry.id),
+            // Nothing in the centre arrives: it is a list somebody opened, and every card in it
+            // was already there.
             arrival: 1.0,
+            opening: openings.get(index).copied().unwrap_or(1.0),
         })
         .collect()
 }
@@ -6208,6 +6267,7 @@ mod tests {
             body_lines: 1,
             expanded: false,
             arrival: 1.0,
+            opening: 1.0,
         }
     }
 

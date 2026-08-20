@@ -262,6 +262,12 @@ pub(crate) struct CardRecord<'a> {
     /// only the host has a clock. Everything that is already here reads one — a card that
     /// animated on every repaint would be arriving over and over.
     pub arrival: f32,
+    /// How far this card has opened, from fully collapsed at zero to fully expanded at one.
+    ///
+    /// The host owns it, not the card: only the host knows when the control was pressed and only
+    /// the host has a clock. A card nobody is opening reads whichever end `expanded` names, so
+    /// every other frame draws exactly what it always did.
+    pub opening: f32,
     /// Whether the user asked to see the whole body.
     ///
     /// The host owns this, not the card: the centre remembers which notifications are open across
@@ -304,13 +310,31 @@ impl<'a> CardRecord<'a> {
             .any(|action| action.key == DEFAULT_ACTION)
     }
 
-    /// How many body lines this card draws.
-    pub(crate) fn visible_body_lines(&self) -> u16 {
-        self.body_lines.min(if self.expanded {
-            EXPANDED_BODY_LINES
+    /// How tall the body band is, in lines.
+    ///
+    /// Fractional while a card is opening, because that is what a card growing means: the band
+    /// is the only part whose size changes, and everything below it in the list moves with it.
+    pub(crate) fn body_band_lines(&self) -> f32 {
+        let collapsed = f32::from(self.body_lines.min(BODY_LINES));
+        let expanded = f32::from(self.body_lines.min(EXPANDED_BODY_LINES));
+        let opening = if self.expanded {
+            self.opening
         } else {
-            BODY_LINES
-        })
+            1.0 - self.opening
+        };
+        collapsed + (expanded - collapsed) * opening.clamp(0.0, 1.0)
+    }
+
+    /// How many body lines this card draws.
+    ///
+    /// What fits in the band rather than what the card is entitled to. A notification card
+    /// carries no clip of its own, so a line drawn into room that has not arrived yet would be
+    /// painted straight across the card below it.
+    pub(crate) fn visible_body_lines(&self) -> u16 {
+        let fits = self.body_band_lines().floor().max(0.0);
+        // Saturating rather than casting: the count is bounded by `body_lines` above, and a cast
+        // is the wrong tool for a bound this already has.
+        self.body_lines.min(fits.min(f32::from(u16::MAX)) as u16)
     }
 
     /// Whether there is more body than the collapsed card shows.
@@ -333,7 +357,7 @@ impl<'a> CardRecord<'a> {
     /// The height this card needs. Every host asks before placing it, which is what lets a card
     /// grow with its message instead of reserving room for the longest one it might hold.
     pub(crate) fn height(&self) -> f32 {
-        let body = f32::from(self.visible_body_lines()) * BODY_LINE_HEIGHT;
+        let body = self.body_band_lines() * BODY_LINE_HEIGHT;
         // The bottom margin answers to whatever the last band is: a control matches the control
         // at the top, text matches the text at the top.
         let (actions, bottom) = if self.visible_action_count() > 0 {
@@ -434,10 +458,7 @@ impl CardLayout {
             height,
         );
         let row = |top: f32, height: f32| Rect::new(text_left, y + top, text_column.width, height);
-        let body_row = row(
-            BODY_TOP,
-            f32::from(record.visible_body_lines()) * BODY_LINE_HEIGHT,
-        );
+        let body_row = row(BODY_TOP, record.body_band_lines() * BODY_LINE_HEIGHT);
         Self {
             bounds,
             icon_column,
@@ -978,6 +999,7 @@ mod tests {
             body_lines: BODY_LINES,
             expanded: false,
             arrival: 1.0,
+            opening: 1.0,
             id: NotificationId::new(1).expect("nonzero identifier"),
             icon_name: "example",
             image: None,
@@ -1388,6 +1410,54 @@ mod tests {
         let mut subject = record(actions, &[]);
         subject.action_widths = widths;
         subject
+    }
+
+    #[test]
+    fn a_card_grows_into_its_expansion_rather_than_snapping_open() {
+        // The band is the only part whose size changes, and everything below it in the list
+        // moves with it. Snapping means every card under the one being read jumps at once.
+        let mut subject = sized(EXPANDED_BODY_LINES);
+        subject.expanded = true;
+        let collapsed = f32::from(BODY_LINES);
+        let expanded = f32::from(EXPANDED_BODY_LINES);
+
+        subject.opening = 0.0;
+        assert_eq!(subject.body_band_lines(), collapsed);
+        subject.opening = 1.0;
+        assert_eq!(subject.body_band_lines(), expanded);
+        subject.opening = 0.5;
+        let halfway = subject.body_band_lines();
+        assert!(halfway > collapsed && halfway < expanded);
+
+        // Closing runs the same movement the other way rather than being its own case.
+        subject.expanded = false;
+        subject.opening = 0.0;
+        assert_eq!(subject.body_band_lines(), expanded);
+        subject.opening = 1.0;
+        assert_eq!(subject.body_band_lines(), collapsed);
+    }
+
+    #[test]
+    fn a_line_is_only_drawn_once_there_is_room_for_it() {
+        // A notification card carries no clip of its own, so a line drawn into room that has not
+        // arrived yet would be painted straight across the card below it.
+        let mut subject = sized(EXPANDED_BODY_LINES);
+        subject.expanded = true;
+
+        for step in 0..=10 {
+            subject.opening = step as f32 / 10.0;
+            let band = subject.body_band_lines();
+            let drawn = f32::from(subject.visible_body_lines());
+            assert!(drawn <= band, "drew {drawn} lines into room for {band}");
+        }
+
+        // And a body shorter than the collapsed budget never grows at all: there is nothing
+        // behind the fold for the card to open onto.
+        let mut short = sized(1);
+        short.expanded = true;
+        short.opening = 0.5;
+        assert_eq!(short.body_band_lines(), 1.0);
+        assert_eq!(short.visible_body_lines(), 1);
     }
 
     #[test]
