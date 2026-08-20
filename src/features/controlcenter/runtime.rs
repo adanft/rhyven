@@ -724,12 +724,6 @@ impl ControlCenterFeature {
             ControlIntent::SetDefaultDevice { direction, name } => {
                 audio::set_default_device(direction, &name);
             }
-            ControlIntent::SetPowerProfile(profile) => {
-                let Some(bus) = self.bus.as_ref() else {
-                    return OverlayEffect::None;
-                };
-                system_services::set_power_profile(bus, profile);
-            }
             ControlIntent::AnswerSecret { accept } => return self.answer_secret(accept),
             ControlIntent::AnswerEnterprise { accept } => return self.answer_enterprise(accept),
             ControlIntent::SetBluetoothScanning(scanning) => {
@@ -1547,7 +1541,6 @@ mod tests {
                 super::super::model::ControlId::OutputVolume,
                 super::super::model::ControlId::Wireless,
                 super::super::model::ControlId::Bluetooth,
-                super::super::model::ControlId::PowerProfile,
             ]
         );
     }

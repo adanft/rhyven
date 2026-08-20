@@ -12,7 +12,7 @@ use crate::platform::bluetooth::{AdapterInfo, Device as BluetoothDevice};
 #[cfg(test)]
 use crate::platform::network_devices::LinkState;
 use crate::platform::network_devices::{Adapter, NetworkDevice, Profile};
-use crate::platform::system_services::{BluetoothState, Link, PowerProfile, SystemServices};
+use crate::platform::system_services::{BluetoothState, Link, SystemServices};
 use crate::platform::wifi::Network;
 
 /// A control the panel can offer, in the order they are laid out.
@@ -37,7 +37,6 @@ pub(crate) enum ControlId {
     BluetoothScan,
     /// The devices the adapter knows about, when it is on.
     BluetoothDevices,
-    PowerProfile,
     /// A network asking for its password. The same row shape, a different question.
     Secret,
     /// A network asking for an account, which is a name and a secret rather than one field.
@@ -67,16 +66,10 @@ pub(crate) enum ControlKind {
         /// joined and the reason it cannot join one are both more use than the word "Enabled".
         state: String,
     },
-    /// A short list of mutually exclusive options, one of them current.
-    Choice {
-        options: Vec<&'static str>,
-        selected: usize,
-    },
     /// A list of devices, one of them the current default.
     ///
-    /// Separate from `Choice` because the labels are long — a device is called "AD107 High
-    /// Definition Audio Controller Digital Stereo (HDMI)" — and will not fit in the chips a
-    /// choice draws. They stack instead.
+    /// The labels are long — a device is called "AD107 High Definition Audio Controller Digital
+    /// Stereo (HDMI)" — so they stack rather than sitting side by side.
     Devices { options: Vec<DeviceOption> },
     /// A list that has nothing in it yet, as a card saying so.
     ///
@@ -256,7 +249,6 @@ pub(crate) enum ControlIntent {
     },
     SetWireless(bool),
     SetBluetooth(bool),
-    SetPowerProfile(PowerProfile),
     /// Carries the device's internal name, which is what the sound server addresses it by. The
     /// description is only ever for the user.
     SetDefaultDevice {
@@ -322,10 +314,6 @@ const GLYPH_BLUETOOTH: &str = "\u{f00af}";
 const GLYPH_BLUETOOTH_OFF: &str = "\u{f00b2}";
 const GLYPH_BLUETOOTH_CONNECTED: &str = "\u{f00b1}";
 const GLYPH_BLUETOOTH_ADAPTER: &str = "\u{f00b3}";
-/// A leaf, a scale, a speedometer: one mark per power profile.
-const GLYPH_PROFILE_SAVER: &str = "\u{f1906}";
-const GLYPH_PROFILE_BALANCED: &str = "\u{f0680}";
-const GLYPH_PROFILE_PERFORMANCE: &str = "\u{f1807}";
 /// The rescan arrow, and the spinner it becomes while a scan runs.
 const GLYPH_SCAN_IDLE: &str = "\u{f0453}";
 const GLYPH_SCAN_BUSY: &str = "\u{f110}";
@@ -827,25 +815,6 @@ pub(crate) fn controls(
             },
         });
     }
-    if let Some(profile) = services.power_profile {
-        controls.push(Control {
-            id: ControlId::PowerProfile,
-            section: None,
-            glyph: match profile {
-                PowerProfile::PowerSaver => GLYPH_PROFILE_SAVER,
-                PowerProfile::Balanced => GLYPH_PROFILE_BALANCED,
-                PowerProfile::Performance => GLYPH_PROFILE_PERFORMANCE,
-            },
-            label: "Power".to_owned(),
-            kind: ControlKind::Choice {
-                options: PowerProfile::ALL.iter().map(|p| p.label()).collect(),
-                selected: PowerProfile::ALL
-                    .iter()
-                    .position(|candidate| *candidate == profile)
-                    .unwrap_or(0),
-            },
-        });
-    }
     controls
 }
 
@@ -922,10 +891,6 @@ impl Control {
             (ControlId::BluetoothScan, ControlKind::Switch { on, .. }) => {
                 Some(ControlIntent::SetBluetoothScanning(!on))
             }
-            (ControlId::PowerProfile, ControlKind::Choice { .. }) => PowerProfile::ALL
-                .get(option?)
-                .copied()
-                .map(ControlIntent::SetPowerProfile),
             (ControlId::BluetoothDevices, ControlKind::Devices { options }) => {
                 let device = options.get(option?)?;
                 // One press does whatever this device needs next — pair it, connect it, or drop
@@ -977,6 +942,16 @@ impl Control {
 mod tests {
     use super::*;
     use crate::platform::audio::Endpoint;
+    use crate::platform::system_services::PowerProfile;
+
+    fn stream(id: u32, name: &str, volume: u8, muted: bool) -> Stream {
+        Stream {
+            id,
+            name: name.into(),
+            volume,
+            muted,
+        }
+    }
 
     fn live(volume: u8, muted: bool) -> Endpoint {
         Endpoint {
@@ -1051,7 +1026,6 @@ mod tests {
                 // A powered radio always offers to scan, whether or not it has found anything.
                 ControlId::BluetoothScan,
                 ControlId::BluetoothDevices,
-                ControlId::PowerProfile,
             ]
         );
     }
@@ -1309,42 +1283,6 @@ mod tests {
                 percent: 10
             })
         );
-    }
-
-    #[test]
-    fn choosing_a_profile_names_the_option_pressed_not_the_current_one() {
-        let services = SystemServices {
-            power_profile: Some(PowerProfile::Balanced),
-            ..SystemServices::default()
-        };
-        let rows = controls(
-            AudioInputs {
-                state: audio(Endpoint::default(), Endpoint::default()),
-                outputs: Vec::new(),
-                inputs: Vec::new(),
-                streams: Vec::new(),
-            },
-            None,
-            &services,
-            Vec::new(),
-            BluetoothInputs::default(),
-        );
-
-        assert_eq!(
-            rows[0].press_intent(Some(2)),
-            Some(ControlIntent::SetPowerProfile(PowerProfile::Performance))
-        );
-        // An option that does not exist resolves to nothing rather than the nearest one.
-        assert_eq!(rows[0].press_intent(Some(9)), None);
-    }
-
-    fn stream(id: u32, name: &str, volume: u8, muted: bool) -> Stream {
-        Stream {
-            id,
-            name: name.into(),
-            volume,
-            muted,
-        }
     }
 
     #[test]
@@ -1868,7 +1806,7 @@ mod tests {
     fn nothing_outside_a_section_is_touched() {
         // The panel is mostly rows that hide nothing, and this pass must leave them alone.
         let rows = sectioned(
-            vec![row(ControlId::Brightness), row(ControlId::PowerProfile)],
+            vec![row(ControlId::Brightness), row(ControlId::Adapter)],
             Some(Section::Wifi),
         );
 

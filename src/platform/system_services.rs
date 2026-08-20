@@ -46,14 +46,6 @@ impl PowerProfile {
         }
     }
 
-    pub(crate) const fn label(self) -> &'static str {
-        match self {
-            Self::PowerSaver => "Power saver",
-            Self::Balanced => "Balanced",
-            Self::Performance => "Performance",
-        }
-    }
-
     fn parse(name: &str) -> Option<Self> {
         match name {
             "power-saver" => Some(Self::PowerSaver),

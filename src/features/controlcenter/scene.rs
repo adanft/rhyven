@@ -92,7 +92,6 @@ const QUICK_HANDLE: f32 = 14.0;
 const TRACK_INSET: f32 = 12.0;
 const SWITCH_WIDTH: f32 = 44.0;
 const SWITCH_HEIGHT: f32 = 24.0;
-const OPTION_HEIGHT: f32 = 24.0;
 const OPTION_GAP: f32 = 6.0;
 /// A fixed box at a row's right edge for a slider's percentage. Fixed rather than measured so the
 /// track's length never changes as the number goes from `9%` to `100%` — a track that shortened
@@ -550,28 +549,6 @@ impl Layout {
         )
     }
 
-    /// One option chip in a choice row.
-    pub(crate) fn option(
-        self,
-        controls: &[Control],
-        index: usize,
-        option: usize,
-        count: usize,
-    ) -> Rect {
-        let row = self.row_for(controls, index);
-        let left = self.glyph_for(controls, index);
-        let available = row.x + row.width - (left.x + left.width) - TRACK_INSET * 2.0;
-        let width = ((available - OPTION_GAP * (count.saturating_sub(1)) as f32)
-            / count.max(1) as f32)
-            .max(0.0);
-        Rect::new(
-            left.x + left.width + TRACK_INSET + option as f32 * (width + OPTION_GAP),
-            row.y + (ROW_HEIGHT - OPTION_HEIGHT) * 0.5,
-            width,
-            OPTION_HEIGHT,
-        )
-    }
-
     /// What the pointer is over, if anything.
     /// Every control the keyboard may land on, in the order the eye reads them.
     ///
@@ -602,11 +579,6 @@ impl Layout {
                     targets.push(ControlTarget::Chevron(index));
                 }
                 ControlKind::Switch { .. } => {}
-                ControlKind::Choice { options, .. } => {
-                    for option in 0..options.len() {
-                        targets.push(ControlTarget::Option { row: index, option });
-                    }
-                }
                 ControlKind::Devices { options } => {
                     for option in 0..options.len() {
                         if self.remove(controls, index, option).is_some() {
@@ -706,16 +678,6 @@ impl Layout {
                         }
                     } else if self.switch(controls, index).contains(x, y) {
                         return Some(ControlTarget::Glyph(index));
-                    }
-                }
-                ControlKind::Choice { options, .. } => {
-                    for option in 0..options.len() {
-                        if self
-                            .option(controls, index, option, options.len())
-                            .contains(x, y)
-                        {
-                            return Some(ControlTarget::Option { row: index, option });
-                        }
                     }
                 }
                 ControlKind::Devices { options } => {
@@ -1432,36 +1394,6 @@ fn draw_row(
                 ));
             }
         }
-        ControlKind::Choice { options, selected } => {
-            for (option, label) in options.iter().enumerate() {
-                let chip = layout.option(all, index, option, options.len());
-                let active = option == *selected;
-                let chip_hovered = hovered == Some(ControlTarget::Option { row: index, option });
-                scene.shapes.push(RoundedRect::new(
-                    chip,
-                    CornerRadii::all(OPTION_HEIGHT * 0.5),
-                    if active {
-                        colors.accent
-                    } else if chip_hovered {
-                        colors.row_hover
-                    } else {
-                        colors.track
-                    },
-                ));
-                scene.text.push(text(
-                    label,
-                    chip,
-                    chip.y + OPTION_HEIGHT * 0.5 + VALUE_SIZE * 0.35,
-                    VALUE_SIZE,
-                    if active {
-                        colors.on_accent
-                    } else {
-                        colors.text
-                    },
-                    TextAlignment::Center,
-                ));
-            }
-        }
     }
 }
 
@@ -1525,9 +1457,6 @@ mod tests {
             },
             ControlTarget::Remove { row, option } => layout.remove(controls, row, option)?,
             ControlTarget::Option { row, option } => match &controls[row].kind {
-                ControlKind::Choice { options, .. } => {
-                    layout.option(controls, row, option, options.len())
-                }
                 ControlKind::Devices { .. } => layout.device(controls, row, option),
                 ControlKind::Prompt { .. } => layout.action(controls, row, option),
                 _ => return None,
@@ -2083,27 +2012,6 @@ mod tests {
             layout.target_at(badge.x + 1.0, badge.y + 1.0, &controls),
             Some(ControlTarget::Glyph(wireless))
         );
-    }
-
-    #[test]
-    fn each_profile_chip_is_its_own_target() {
-        let controls = every_control();
-        let layout = Layout::centered(1920, 1080, &controls, 0);
-        let row = controls
-            .iter()
-            .position(|control| matches!(control.kind, ControlKind::Choice { .. }))
-            .expect("a choice exists");
-        let ControlKind::Choice { options, .. } = &controls[row].kind else {
-            unreachable!()
-        };
-
-        for option in 0..options.len() {
-            let chip = layout.option(&controls, row, option, options.len());
-            assert_eq!(
-                layout.target_at(chip.x + 1.0, chip.y + 1.0, &controls),
-                Some(ControlTarget::Option { row, option })
-            );
-        }
     }
 
     #[test]
