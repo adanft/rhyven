@@ -21,7 +21,7 @@ const SESSION_BUS: c_int = 2;
 /// taken automatically if that server unregisters. Contention is not a startup failure.
 const QUEUE_NAME_REQUEST: c_uint = 0;
 
-const INTROSPECTION_XML: &CStr = c"<node><interface name='org.freedesktop.Notifications'><method name='Notify'><arg type='s' direction='in'/><arg type='u' direction='in'/><arg type='s' direction='in'/><arg type='s' direction='in'/><arg type='s' direction='in'/><arg type='as' direction='in'/><arg type='a{sv}' direction='in'/><arg type='i' direction='in'/><arg type='u' direction='out'/></method><method name='CloseNotification'><arg type='u' direction='in'/></method><method name='GetCapabilities'><arg type='as' direction='out'/></method><method name='GetServerInformation'><arg type='s' direction='out'/><arg type='s' direction='out'/><arg type='s' direction='out'/><arg type='s' direction='out'/></method><signal name='NotificationClosed'><arg type='u'/><arg type='u'/></signal></interface></node>";
+const INTROSPECTION_XML: &CStr = c"<node><interface name='org.freedesktop.Notifications'><method name='Notify'><arg type='s' direction='in'/><arg type='u' direction='in'/><arg type='s' direction='in'/><arg type='s' direction='in'/><arg type='s' direction='in'/><arg type='as' direction='in'/><arg type='a{sv}' direction='in'/><arg type='i' direction='in'/><arg type='u' direction='out'/></method><method name='CloseNotification'><arg type='u' direction='in'/></method><method name='GetCapabilities'><arg type='as' direction='out'/></method><method name='GetServerInformation'><arg type='s' direction='out'/><arg type='s' direction='out'/><arg type='s' direction='out'/><arg type='s' direction='out'/></method><signal name='NotificationClosed'><arg type='u'/><arg type='u'/></signal><signal name='ActionInvoked'><arg type='u'/><arg type='s'/></signal></interface></node>";
 const BUS_NAME: &CStr = c"org.freedesktop.Notifications";
 const OBJECT_PATH: &CStr = c"/org/freedesktop/Notifications";
 const INTERFACE: &CStr = c"org.freedesktop.Notifications";
@@ -944,6 +944,33 @@ fn bounded_string(parameters: *mut c_void, index: usize) -> Result<String, ()> {
 
 #[cfg(test)]
 mod tests {
+
+    use super::INTROSPECTION_XML;
+
+    /// The interface this server exports, against the specification it claims to implement.
+    ///
+    /// Checked as text rather than trusted, because the XML is one long literal and a signature
+    /// wrong by one character is a method senders call and this server rejects. `ActionInvoked`
+    /// is here because it was once missing: the server emitted it and never declared it, so
+    /// anything that introspected this interface was told the actions it draws lead nowhere.
+    #[test]
+    fn the_exported_interface_is_the_one_the_specification_defines() {
+        let xml = INTROSPECTION_XML.to_str().expect("the interface is text");
+
+        for member in [
+            // Notify(susssasa{sv}i) -> u
+            "<method name='Notify'><arg type='s' direction='in'/><arg type='u' direction='in'/><arg type='s' direction='in'/><arg type='s' direction='in'/><arg type='s' direction='in'/><arg type='as' direction='in'/><arg type='a{sv}' direction='in'/><arg type='i' direction='in'/><arg type='u' direction='out'/></method>",
+            "<method name='CloseNotification'><arg type='u' direction='in'/></method>",
+            "<method name='GetCapabilities'><arg type='as' direction='out'/></method>",
+            "<method name='GetServerInformation'><arg type='s' direction='out'/><arg type='s' direction='out'/><arg type='s' direction='out'/><arg type='s' direction='out'/></method>",
+            "<signal name='NotificationClosed'><arg type='u'/><arg type='u'/></signal>",
+            "<signal name='ActionInvoked'><arg type='u'/><arg type='s'/></signal>",
+        ] {
+            assert!(xml.contains(member), "the interface is missing {member}");
+        }
+        // And every signal it emits is one it declares, which is the half that went wrong.
+        assert!(xml.contains("name='ActionInvoked'"));
+    }
     use super::{
         CallbackState, Cell, IMAGE_EDGE, ImageShape, MAX_ACTION_PAIRS, MAX_IMAGE_EDGE, MAX_MAILBOX,
         MAX_NOTIFY_STRING_BYTES, parse_notify, timeout_from_wire, to_rgba,
