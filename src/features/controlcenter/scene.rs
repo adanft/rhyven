@@ -1,12 +1,18 @@
 //! Pure geometry and drawing for the control centre.
 
 use super::model::{self, Control, ControlId, ControlKind, Section};
+use crate::runtime::overlay::editor;
 use crate::runtime::overlay::{OverlayImage, OverlayScene, OverlayText};
 use crate::shared::ui::{
-    Border, Color, CornerRadii, FontStack, Rect, RoundedRect, TextAlignment, TextConstraint,
-    TextOverflow, TextStyle, ToggleSwitch,
+    Border, Color, CornerRadii, FontStack, InputInsets, InputLayout, LineMetrics, Rect,
+    RoundedRect, TextAlignment, TextConstraint, TextCursorMap, TextInput, TextOverflow, TextStyle,
+    ToggleSwitch,
 };
 use crate::theme::{Palette, Theme};
+
+/// How far a typed field's text sits inside its band. The same air the reference leaves, and
+/// enough on the right that a caret at the end is not against the edge.
+const FIELD_INSETS: InputInsets = InputInsets::new(12.0, 4.0, 12.0, 4.0);
 
 const PANEL_WIDTH: f32 = 420.0;
 const PANEL_PADDING: f32 = 12.0;
@@ -756,8 +762,24 @@ pub(crate) struct View<'a> {
     pub uptime: Option<&'a str>,
     pub theme: &'a Theme,
     pub scroll: usize,
+    /// The field a prompt is being typed into, when one is up.
+    ///
+    /// Carried rather than derived, because a caret and a selection are drawn from what the
+    /// renderer measured last frame and only the host has that.
+    pub editing: Option<EditingField<'a>>,
     pub width: i32,
     pub height: i32,
+}
+
+/// The one field on this panel that takes typing, and what is needed to draw it.
+#[derive(Debug)]
+pub(crate) struct EditingField<'a> {
+    /// Which of a prompt's two bands it is: the first, or the one under it.
+    pub band: usize,
+    pub query: &'a TextInput,
+    pub cursor_map: Option<&'a TextCursorMap>,
+    pub caret_visible: bool,
+    pub metrics: Option<LineMetrics>,
 }
 
 pub(crate) fn compose(view: View<'_>) -> OverlayScene {
@@ -770,6 +792,7 @@ pub(crate) fn compose(view: View<'_>) -> OverlayScene {
         name,
         uptime,
         theme,
+        editing,
         width,
         height,
         ..
@@ -889,6 +912,7 @@ pub(crate) fn compose(view: View<'_>) -> OverlayScene {
                     hovered,
                     colors,
                     spin,
+                    editing: editing.as_ref(),
                 },
             );
         }
@@ -939,12 +963,14 @@ fn card_is_lit(control: &Control) -> bool {
 /// row itself: which list is unfolded, where the pointer is, the palette in force, and how far
 /// through its turn anything still working is.
 #[derive(Debug, Clone, Copy)]
-struct RowPaint {
+struct RowPaint<'a> {
     open: Option<Section>,
     hovered: Option<ControlTarget>,
     colors: Colors,
     /// How far through one turn a scan indicator is, from zero to one.
     spin: f32,
+    /// The field taking typing, when this row is the prompt that owns it.
+    editing: Option<&'a EditingField<'a>>,
 }
 
 fn draw_row(
@@ -952,13 +978,14 @@ fn draw_row(
     layout: Layout,
     index: usize,
     all: &[Control],
-    paint: RowPaint,
+    paint: RowPaint<'_>,
 ) {
     let RowPaint {
         open,
         hovered,
         colors,
         spin,
+        editing,
     } = paint;
     let control = &all[index];
     let bounds = layout.row_for(all, index);
@@ -1360,6 +1387,33 @@ fn draw_row(
                     CornerRadii::all(ROW_RADIUS),
                     colors.track,
                 ));
+                // The band being typed into is a text field like every other one in the shell,
+                // so it is drawn by the same function: a measured caret, and a selection that
+                // shows. Set as a centred line it had neither — a caret was a bar wedged into
+                // the string and a selection was nothing at all.
+                let typed = editing
+                    .and_then(|editing| editing.metrics.map(|metrics| (editing, metrics)))
+                    .filter(|(editing, _)| editing.band == offset);
+                if let Some((editing, metrics)) = typed {
+                    editor::compose(
+                        scene,
+                        editor::Editor {
+                            viewport: InputLayout::new(band, FIELD_INSETS).viewport(metrics),
+                            query: editing.query,
+                            cursor_map: editing.cursor_map,
+                            caret_visible: editing.caret_visible,
+                            placeholder: "",
+                            size: DETAIL_SIZE,
+                            colors: editor::EditorColors {
+                                text: colors.text,
+                                placeholder: colors.text_muted,
+                                selection: colors.accent,
+                                caret: colors.text,
+                            },
+                        },
+                    );
+                    continue;
+                }
                 scene.text.push(text(
                     field,
                     band,
@@ -1433,6 +1487,7 @@ mod tests {
     /// The panel as it opens: nothing hovered, no list unfolded, no picture set.
     fn view<'a>(controls: &'a [Control]) -> View<'a> {
         View {
+            editing: None,
             controls,
             open: None,
             hovered: None,

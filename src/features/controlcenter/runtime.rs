@@ -20,10 +20,11 @@ use crate::platform::xkb::{KeyAction, KeyInput};
 use crate::runtime::overlay::{
     FeatureSources, OverlayClipboardCompletion, OverlayClipboardIntent, OverlayEffect,
     OverlayFeature, OverlayScene, OverlaySession, PointerCursor, SessionInputEvent,
+    TextCursorMapFeedback, TextLineMetricsFeedback,
 };
 use crate::shared::ui::Rect;
 use crate::shared::ui::motion;
-use crate::shared::ui::{EditAction, TextInput};
+use crate::shared::ui::{EditAction, LineMetrics, TextCursorMap, TextInput};
 use crate::theme::Theme;
 use std::time::{Duration, Instant};
 
@@ -89,22 +90,9 @@ struct SliderDraft {
 /// The caret is drawn at the character the cursor is on rather than always at the end, which is
 /// the only thing that makes moving it visible in a masked field — every mark looks the same, so
 /// without it a user pressing left would see nothing happen at all.
-fn shown(field: &TextInput, focused: bool) -> String {
-    let text = field.display_text();
-    if !focused {
-        return text;
-    }
-    // The cursor indexes the real text in bytes; the marks are one per character, so the caret
-    // goes after however many characters precede it.
-    let before = field.text()[..field.cursor()].chars().count();
-    let mut shown: String = text.chars().take(before).collect();
-    shown.push(CARET);
-    shown.extend(text.chars().skip(before));
-    shown
+fn shown(field: &TextInput) -> String {
+    field.display_text()
 }
-
-/// What marks where typing lands.
-const CARET: char = '\u{2502}';
 
 /// The edit one key means, or `None` when it means nothing to a single-line field.
 ///
@@ -167,6 +155,11 @@ pub(crate) struct ControlCenterFeature {
     scroll: usize,
     /// How long the machine has been up.
     uptime: Option<String>,
+    /// Last frame's measurement of the field being typed into, and the font's own line metrics.
+    /// A caret and a selection are drawn from where the glyphs actually landed, so both arrive
+    /// from the renderer rather than being assumed here.
+    field_cursor_map: Option<TextCursorMap>,
+    field_metrics: Option<LineMetrics>,
     /// The audio subscription, so a level changed by anything else reaches the panel without it
     /// having to ask. Absent where there is no PulseAudio client to subscribe with.
     ///
@@ -235,6 +228,8 @@ impl Default for ControlCenterFeature {
             None => None,
         };
         let mut feature = Self {
+            field_cursor_map: None,
+            field_metrics: None,
             audio: audio::query(),
             outputs: audio::devices(audio::Direction::Output),
             inputs: audio::devices(audio::Direction::Input),
@@ -318,16 +313,12 @@ impl ControlCenterFeature {
         if let Some(pending) = self.pending_secret.as_ref() {
             self.rows.insert(
                 0,
-                secret_control(&pending.request.name, &shown(&self.typed, true)),
+                secret_control(&pending.request.name, &shown(&self.typed)),
             );
         } else if let Some(ssid) = self.joining.as_ref() {
             self.rows.insert(
                 0,
-                enterprise_control(
-                    ssid,
-                    &shown(&self.identity, !self.typing_password),
-                    &shown(&self.typed, self.typing_password),
-                ),
+                enterprise_control(ssid, &shown(&self.identity), &shown(&self.typed)),
             );
         }
     }
@@ -1033,6 +1024,32 @@ impl ControlCenterFeature {
     ///
     /// The account form has two; every other question has one, and there `typing_password` is
     /// never set — so the same accessor serves all three.
+    /// The field a prompt is being typed into right now, and everything needed to draw it.
+    ///
+    /// Nothing when no question is up. A secret asks for one thing and puts it in the first
+    /// band; an account asks for two and the answer moves between them, so which band is being
+    /// edited is a fact the panel has to state rather than assume.
+    fn editing_field(&self, caret_visible: bool) -> Option<scene::EditingField<'_>> {
+        let (band, query) = if self.pending_secret.is_some() {
+            (0, &self.typed)
+        } else if self.joining.is_some() {
+            if self.typing_password {
+                (1, &self.typed)
+            } else {
+                (0, &self.identity)
+            }
+        } else {
+            return None;
+        };
+        Some(scene::EditingField {
+            band,
+            query,
+            cursor_map: self.field_cursor_map.as_ref(),
+            caret_visible,
+            metrics: self.field_metrics,
+        })
+    }
+
     fn typed_field(&mut self) -> &mut TextInput {
         if self.joining.is_some() && !self.typing_password {
             &mut self.identity
@@ -1302,7 +1319,15 @@ impl OverlayFeature for ControlCenterFeature {
         }
     }
 
-    fn scene(&self, width: i32, height: i32, _caret_visible: bool) -> OverlayScene {
+    fn text_line_metrics_feedback(&mut self, feedback: TextLineMetricsFeedback) {
+        self.field_metrics = Some(feedback.metrics);
+    }
+
+    fn text_cursor_map_feedback(&mut self, feedback: TextCursorMapFeedback) {
+        self.field_cursor_map = Some(feedback.into_cursor_map());
+    }
+
+    fn scene(&self, width: i32, height: i32, caret_visible: bool) -> OverlayScene {
         scene::compose(scene::View {
             controls: &self.rows,
             open: self.open_section,
@@ -1313,6 +1338,7 @@ impl OverlayFeature for ControlCenterFeature {
             uptime: self.uptime.as_deref(),
             theme: &self.theme,
             scroll: self.scroll,
+            editing: self.editing_field(caret_visible),
             width,
             height,
         })
@@ -1344,6 +1370,36 @@ mod tests {
             input: KeyInput::Action(action),
             reset_caret: false,
         })
+    }
+
+    #[test]
+    fn a_prompt_names_the_band_it_is_typed_into() {
+        // A secret asks for one thing; an account asks for two and the answer moves between
+        // them. Which band the caret belongs to is a fact the panel has to state, because the
+        // field is drawn where it says and nowhere else.
+        let mut feature = fixture();
+        assert!(feature.editing_field(true).is_none());
+
+        feature.joining = Some("Network".into());
+        feature.typing_password = false;
+        assert_eq!(feature.editing_field(true).map(|field| field.band), Some(0));
+        feature.typing_password = true;
+        assert_eq!(feature.editing_field(true).map(|field| field.band), Some(1));
+    }
+
+    #[test]
+    fn a_field_shows_what_it_holds_and_no_caret_of_its_own() {
+        // The caret is a rule drawn over the text now, from where the glyphs actually landed.
+        // It used to be a bar wedged into the string, which is a caret that cannot be measured,
+        // cannot be selected around, and turns up in the text a test reads back.
+        let mut secret = field("abcd");
+        secret.set_password(true);
+
+        let drawn = shown(&secret);
+
+        assert_eq!(drawn.chars().count(), 4);
+        assert!(!drawn.contains("abcd"));
+        assert!(!drawn.contains('\u{2502}'));
     }
 
     #[test]
@@ -1468,6 +1524,8 @@ mod tests {
     /// A feature with a known state and no bus, so nothing here can reach a real daemon.
     pub(super) fn fixture() -> ControlCenterFeature {
         let mut feature = ControlCenterFeature {
+            field_cursor_map: None,
+            field_metrics: None,
             scroll: 0,
             uptime: None,
             draft: None,
@@ -1782,7 +1840,7 @@ mod tests {
 
         feature.rebuild();
 
-        assert!(!shown(&feature.typed, false).contains("hunter2"));
+        assert!(!shown(&feature.typed).contains("hunter2"));
     }
 
     #[test]
@@ -1792,7 +1850,7 @@ mod tests {
         let mut secret = field("hunter2");
         secret.set_password(true);
 
-        let drawn = shown(&secret, false);
+        let drawn = shown(&secret);
 
         assert!(!drawn.contains("hunter2"));
         assert!(!drawn.contains('h'));
@@ -1807,31 +1865,7 @@ mod tests {
         let mut secret = field("contraseña");
         secret.set_password(true);
 
-        assert_eq!(shown(&secret, false).chars().count(), 10);
-    }
-
-    #[test]
-    fn the_caret_sits_where_typing_will_land_and_not_always_at_the_end() {
-        // In a masked field every mark looks the same, so without this a user pressing left
-        // would see nothing happen at all.
-        let mut secret = field("abcd");
-        secret.set_password(true);
-        secret.apply(EditAction::MoveLeft {
-            extend: false,
-            by_word: false,
-        });
-
-        let drawn = shown(&secret, true);
-
-        let caret = drawn.chars().position(|character| character == CARET);
-        assert_eq!(caret, Some(3));
-        assert_eq!(drawn.chars().count(), 5);
-    }
-
-    #[test]
-    fn a_field_nobody_is_typing_into_shows_no_caret() {
-        // The account form has two, and two carets would say typing lands in both.
-        assert!(!shown(&field("student"), false).contains(CARET));
+        assert_eq!(shown(&secret).chars().count(), 10);
     }
 
     #[test]
