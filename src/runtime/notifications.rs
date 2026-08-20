@@ -5690,6 +5690,77 @@ mod tests {
     }
 
     #[test]
+    fn pressing_the_button_that_is_drawn_is_what_reaches_the_file() {
+        // Everything else about this feature is verified where the pixels are: the button is
+        // drawn, at a width measured from its own label, on a record whose sender is long gone.
+        // What that cannot show is that the rectangle under the pointer is the one wired to the
+        // action — so this presses exactly where the paint put it and follows what happens.
+        let mut runtime = runtime_with_notification();
+        let entry = runtime.state.history()[0].clone();
+        runtime.state.restore(
+            vec![HistoryRecord {
+                // Absent on purpose: pressing a button whose file has gone is the one outcome
+                // this path can observe without opening something on somebody's desktop.
+                file: Some("/nonexistent/wayface/capture.png".to_owned()),
+                ..entry
+            }],
+            false,
+        );
+        let id = runtime.state.history()[0].id;
+
+        // Built the way a paint builds them, so the buttons are the ones a frame would draw.
+        let actions = card_action_lists(&runtime.state);
+        runtime.center_actions.clone_from(&actions);
+        let records = card_records(
+            &runtime.state,
+            Measured {
+                actions: &actions,
+                ..Measured::default()
+            },
+            &runtime.expanded,
+            None,
+        );
+        let row = CenterLayout::new()
+            .rows(&records, 0)
+            .into_iter()
+            .find(|row| row.id == id)
+            .expect("the record has a row");
+        let open = row
+            .card
+            .actions()
+            .iter()
+            .find(|action| {
+                FileAction::parse(&records[row.index].actions[action.index].key)
+                    == Some(FileAction::Open)
+            })
+            .expect("a record that named a file offers to open it")
+            .bounds;
+        drop(records);
+
+        // The middle of the button, which is where a person aims.
+        runtime.press_center(open.x + open.width * 0.5, open.y + open.height * 0.5);
+
+        // The press reached the file, found it gone, and stopped offering it — which is only
+        // reachable through `open_record_file`.
+        assert_eq!(runtime.state.history()[0].file, None);
+
+        // And a press just outside the same button reaches nothing, so the hitbox is the button
+        // rather than the card it sits on.
+        runtime.state.restore(
+            vec![HistoryRecord {
+                file: Some("/nonexistent/wayface/capture.png".to_owned()),
+                ..runtime.state.history()[0].clone()
+            }],
+            false,
+        );
+        runtime.press_center(open.x - 4.0, open.y + open.height * 0.5);
+        assert_eq!(
+            runtime.state.history()[0].file.as_deref(),
+            Some("/nonexistent/wayface/capture.png")
+        );
+    }
+
+    #[test]
     fn a_file_that_is_gone_stops_being_offered() {
         // What is on disk between one press and the next is not something this process wrote, so
         // the path is re-checked rather than trusted from when it was stored — and a path that
