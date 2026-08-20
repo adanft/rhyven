@@ -220,6 +220,39 @@ else
     printf '  skip  hyprctl is not installed\n\n'
 fi
 
+if command -v pactl >/dev/null 2>&1 && command -v pgrep >/dev/null 2>&1; then
+    printf 'a shell that is killed outright\n'
+    # The one scenario about what a shell leaves behind rather than what it does. The audio
+    # subscription is a client of the sound server, the server admits a fixed number of clients,
+    # and one left behind holds its slot for as long as it lives. Enough of them and the server
+    # refuses every client on the machine — every application's audio, not only this shell's,
+    # and it stays broken until somebody finds the orphans and kills them.
+    #
+    # Killed with SIGKILL on purpose: that is how a shell usually stops, and it is the one way
+    # that runs no destructor at all. A cleanup that only works on a clean exit is a cleanup for
+    # the case that does not happen.
+    # Counted by lines rather than by `pgrep -c`, which exits non-zero on a count of zero and
+    # would need an `|| echo 0` that then prints a second number beside the one pgrep already
+    # printed. This one always prints exactly one number and always succeeds.
+    subscribers() { pgrep -f 'pactl subscribe' 2>/dev/null | wc -l; }
+    before=$(subscribers)
+    dbus-run-session -- sh -c "
+        XDG_STATE_HOME='$WORK/killed' '$BINARY' > '$WORK/killed.log' 2>&1 &
+        shell=\$!
+        sleep 4
+        kill -9 \$shell 2>/dev/null || true
+        wait \$shell 2>/dev/null || true
+    "
+    sleep 2
+    [ "$(subscribers)" -le "$before" ] &&
+        check 'the audio subscription died with the shell' 'yes' ||
+        check 'the audio subscription died with the shell' 'no'
+    printf '\n'
+else
+    printf 'a shell that is killed outright\n'
+    printf '  skip  pactl or pgrep is not installed\n\n'
+fi
+
 printf 'not covered here, and still owed a manual proof:\n'
 printf '  the absence of zwlr_layer_shell_v1, which needs a compositor without it\n'
 printf '  what any of this looks like, which is why the plan asks for eyes as well\n\n'

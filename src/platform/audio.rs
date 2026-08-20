@@ -12,6 +12,7 @@
 
 use std::io::{self, Read};
 use std::os::fd::{AsRawFd, RawFd};
+use std::os::unix::process::CommandExt;
 use std::process::{Child, ChildStdout, Command, Stdio};
 
 /// The longest event line worth keeping. Real lines are far shorter; the cap only exists so a
@@ -22,6 +23,10 @@ const MAX_BUFFER_BYTES: usize = 8 * 1024;
 /// The default sink and source, named the way PulseAudio's own client resolves them.
 const DEFAULT_SINK: &str = "@DEFAULT_SINK@";
 const DEFAULT_SOURCE: &str = "@DEFAULT_SOURCE@";
+
+/// Asks the kernel to signal a child when its parent dies, whatever kills the parent.
+const PR_SET_PDEATHSIG: i32 = 1;
+const SIGTERM: i32 = 15;
 
 /// One endpoint's state: how loud it is, whether it is silenced, and whether it exists at all.
 ///
@@ -90,6 +95,11 @@ pub(crate) fn is_relevant(line: &str) -> bool {
     matches!(object, "sink" | "source" | "server")
 }
 
+unsafe extern "C" {
+    fn prctl(option: i32, argument: i32) -> i32;
+    fn getppid() -> i32;
+}
+
 /// A live subscription to PulseAudio's change events.
 pub(crate) struct AudioEvents {
     child: Child,
@@ -101,14 +111,42 @@ pub(crate) struct AudioEvents {
 
 impl AudioEvents {
     /// Starts the subscription, or `None` when there is no PulseAudio client to start.
+    ///
+    /// The child is tied to this process's lifetime before it ever runs `pactl`. It has to be:
+    /// a subscription is a client of the sound server, the server admits a fixed number of
+    /// clients, and one left behind holds its slot for as long as it lives. Enough of them and
+    /// the server refuses every client on the machine — which is every application's audio, not
+    /// only this shell's, and it stays broken until somebody finds the orphans and kills them.
     pub(crate) fn start() -> Option<Self> {
-        let mut child = Command::new("pactl")
+        // Read before the fork, so the child can tell "still ours" from "already reparented"
+        // exactly, rather than by guessing at which process adopts an orphan on this machine.
+        let parent = std::process::id();
+        let mut command = Command::new("pactl");
+        command
             .arg("subscribe")
             .stdin(Stdio::null())
             .stdout(Stdio::piped())
-            .stderr(Stdio::null())
-            .spawn()
-            .ok()?;
+            .stderr(Stdio::null());
+        // SAFETY: this runs in the forked child, between fork and exec, where only
+        // async-signal-safe calls are allowed. Both of these are single syscalls and nothing
+        // else happens here.
+        unsafe {
+            command.pre_exec(move || {
+                if prctl(PR_SET_PDEATHSIG, SIGTERM) != 0 {
+                    return Err(io::Error::last_os_error());
+                }
+                // The parent can already have died in the moment between the fork and the line
+                // above, and the signal just asked for would then never come. Checked rather
+                // than assumed: being sure nothing outlives the shell is the entire point.
+                if getppid() as u32 != parent {
+                    return Err(io::Error::other(
+                        "the shell exited before the child started",
+                    ));
+                }
+                Ok(())
+            });
+        }
+        let mut child = command.spawn().ok()?;
         let stdout = child.stdout.take()?;
         set_nonblocking(stdout.as_raw_fd())?;
         Some(Self {
@@ -176,6 +214,11 @@ impl AudioEvents {
 impl Drop for AudioEvents {
     /// The subscription is a child of this process and must not outlive it. Killing before
     /// reaping keeps a shutdown from blocking on a process that would otherwise never exit.
+    ///
+    /// This covers the ordinary ways a subscription ends — one dropped to be restarted, and a
+    /// shell that returns from its own main loop. It cannot cover the common one: a shell is
+    /// usually stopped by a signal, and a signalled process runs no destructor at all. That is
+    /// what the kernel-side tie in [`AudioEvents::start`] is for.
     fn drop(&mut self) {
         let _ = self.child.kill();
         let _ = self.child.wait();
