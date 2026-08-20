@@ -1333,6 +1333,11 @@ fn draw_row(
         }
         // Everything an empty card draws is its own stack above; there is no control beside it.
         ControlKind::Empty { .. } => {}
+        // A compact report is drawn as a card, and a card already says its one fact under its
+        // own name. Drawing it again here put the state twice on the same row — once beside the
+        // title and once under it, overlapping — which is what an Ethernet card reading
+        // "Ethernet Connected / Connected" was.
+        ControlKind::Info { .. } if card_state(control).is_some() => {}
         ControlKind::Info {
             detail,
             state,
@@ -1528,6 +1533,62 @@ mod tests {
                 _ => return None,
             },
         })
+    }
+
+    #[test]
+    fn a_card_says_its_state_once() {
+        // A compact report is drawn as a card, which already says its one fact under its own
+        // name. Said again in the column a switch would occupy, it landed beside the title and
+        // under it at the same time: "Ethernet Connected / Connected", overlapping.
+        let controls = vec![Control {
+            id: ControlId::Ethernet,
+            section: None,
+            glyph: "\u{f0200}",
+            label: "Ethernet".into(),
+            kind: ControlKind::Info {
+                detail: None,
+                state: "Connected",
+                healthy: true,
+            },
+        }];
+
+        let scene = compose(view(&controls));
+
+        let said = scene
+            .text
+            .iter()
+            .filter(|text| text.content == "Connected")
+            .count();
+        assert_eq!(said, 1, "the card states itself {said} times");
+    }
+
+    #[test]
+    fn a_full_width_report_still_says_its_state() {
+        // The other half of the same rule: a row too wide to be a card has no subtitle of its
+        // own, so the column a switch would occupy is the only place its state is said at all.
+        let controls = vec![Control {
+            id: ControlId::Adapter,
+            section: None,
+            glyph: "\u{f0200}",
+            label: "enp6s0".into(),
+            kind: ControlKind::Info {
+                detail: Some("192.168.1.12".into()),
+                state: "Connected",
+                healthy: true,
+            },
+        }];
+
+        let scene = compose(view(&controls));
+
+        assert_eq!(
+            scene
+                .text
+                .iter()
+                .filter(|text| text.content == "Connected")
+                .count(),
+            1
+        );
+        assert!(scene.text.iter().any(|text| text.content == "192.168.1.12"));
     }
 
     #[test]
