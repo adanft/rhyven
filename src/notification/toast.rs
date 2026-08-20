@@ -74,12 +74,17 @@ impl ToastState {
         self.promote(records, now);
     }
 
-    pub(super) fn suppress_pending_noncritical(
-        &mut self,
-        records: &[NotificationRecord],
-        now: Duration,
-    ) {
+    /// Drops everything that is not critical, column and queue alike.
+    ///
+    /// Do not disturb asks for silence, not for a shorter queue. A normal notification already
+    /// on screen when it goes on is exactly as unwanted as the one that would have arrived a
+    /// second later, and leaving the column standing would make turning it on do nothing until
+    /// the last card happened to expire. Criticals survive in both, because outranking this is
+    /// the whole meaning of the urgency.
+    pub(super) fn suppress_noncritical(&mut self, records: &[NotificationRecord], now: Duration) {
         self.remove_stale(records, now);
+        self.visible
+            .retain(|token| urgency_for(*token, records) == Urgency::Critical);
         self.pending
             .retain(|token| urgency_for(*token, records) == Urgency::Critical);
         self.promote(records, now);

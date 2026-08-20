@@ -332,11 +332,23 @@ impl NotificationState {
 
     pub(crate) fn set_dnd_enabled(&mut self, enabled: bool, now: Duration) {
         self.dnd_enabled = enabled;
-        if enabled {
-            let was_visible: Vec<_> = self.toasts.visible().to_vec();
-            let was_pending: Vec<_> = self.toasts.pending().to_vec();
-            self.toasts.suppress_pending_noncritical(&self.records, now);
-            self.sync_toast_membership(&was_visible, &was_pending, now);
+        if !enabled {
+            return;
+        }
+        let was_visible: Vec<_> = self.toasts.visible().to_vec();
+        let was_pending: Vec<_> = self.toasts.pending().to_vec();
+        self.toasts.suppress_noncritical(&self.records, now);
+        self.sync_toast_membership(&was_visible, &was_pending, now);
+        // Anything dropped for not being critical has left the presentation for good. A queued
+        // one had its expiry frozen so a full column could not let it die unseen; with no toast
+        // left to ever thaw it, its clock starts again here — the same reason the center does
+        // it. Records that were never frozen are untouched by this.
+        for lifecycle in was_visible.into_iter().chain(was_pending) {
+            if !self.toasts.visible().contains(&lifecycle)
+                && !self.toasts.pending().contains(&lifecycle)
+            {
+                self.resume_expiry(lifecycle, now);
+            }
         }
     }
 
@@ -1793,18 +1805,32 @@ mod tests {
         );
     }
 
+    fn paused_remaining(state: &NotificationState, lifecycle: LifecycleToken) -> Option<Duration> {
+        state
+            .records
+            .iter()
+            .find(|record| record.lifecycle == lifecycle)
+            .and_then(|record| record.paused_remaining)
+    }
+
+    fn deadline(state: &NotificationState, lifecycle: LifecycleToken) -> Option<Duration> {
+        state
+            .records
+            .iter()
+            .find(|record| record.lifecycle == lifecycle)
+            .and_then(|record| record.deadline)
+    }
+
     #[test]
-    fn enabling_dnd_drops_pending_noncritical_toasts_but_keeps_visible_cards() {
+    fn enabling_dnd_clears_the_column_as_well_as_the_queue() {
         let mut state = NotificationState::default();
-        let visible: Vec<_> = (0..5)
-            .map(|_| {
-                accepted(state.receive(
-                    request(Urgency::Normal, Timeout::SenderDefault),
-                    Duration::ZERO,
-                    TEST_WALL_CLOCK,
-                ))
-            })
-            .collect();
+        for _ in 0..5 {
+            accepted(state.receive(
+                request(Urgency::Normal, Timeout::SenderDefault),
+                Duration::ZERO,
+                TEST_WALL_CLOCK,
+            ));
+        }
         let pending_normal = accepted(state.receive(
             request(Urgency::Normal, Timeout::SenderDefault),
             Duration::ZERO,
@@ -1818,9 +1844,37 @@ mod tests {
 
         state.set_dnd_enabled(true, Duration::ZERO);
 
-        assert_eq!(state.visible_toasts(), visible);
-        assert!(!state.toasts.pending().contains(&pending_normal));
-        assert_eq!(state.toasts.pending(), &[pending_critical]);
+        // Silence means silence: a normal card already on screen is exactly as unwanted as the
+        // one that would have arrived a second later. Leaving the column standing would make
+        // turning it on look like it did nothing.
+        assert_eq!(state.visible_toasts(), vec![pending_critical]);
+        assert!(state.toasts.pending().is_empty());
+        assert!(!state.toasts.visible().contains(&pending_normal));
+    }
+
+    #[test]
+    fn a_toast_dnd_drops_from_the_queue_gets_its_clock_back() {
+        let mut state = NotificationState::default();
+        for _ in 0..5 {
+            accepted(state.receive(
+                request(Urgency::Normal, Timeout::SenderDefault),
+                Duration::ZERO,
+                TEST_WALL_CLOCK,
+            ));
+        }
+        // Queued behind a full column, so its expiry is frozen rather than running unseen.
+        let queued = accepted(state.receive(
+            request(Urgency::Normal, Timeout::SenderDefault),
+            Duration::ZERO,
+            TEST_WALL_CLOCK,
+        ));
+        assert!(paused_remaining(&state, queued).is_some());
+
+        state.set_dnd_enabled(true, Duration::ZERO);
+
+        // Nothing is left to ever thaw it, so leaving it frozen would keep it unread forever.
+        assert!(paused_remaining(&state, queued).is_none());
+        assert!(deadline(&state, queued).is_some());
     }
 
     #[test]
