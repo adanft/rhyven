@@ -610,9 +610,10 @@ impl ControlCenterFeature {
                 .unwrap_or(rows.len());
             rows.insert(before_wireless, ethernet_control(wired));
         }
-        // Underneath everything that can be changed. A user scanning the panel is looking for a
-        // control; the readings are what they come back for when the control did not help.
-        let mut rows = sectioned(rows, self.open_section);
+        // The readings go in before the fold, not after, because each one belongs to a card:
+        // the wired diagnostics under the cable, the wireless under the radio, the adapter's own
+        // report under Bluetooth. Appended afterwards they could only ever hang loose at the
+        // bottom of the panel, three rows of detail with nothing saying what they were detail of.
         rows.extend(self.adapters.iter().map(adapter_control));
         rows.extend(wired_profiles_control(&self.wired_profiles));
         if let Some(adapter) = self.bluetooth_adapter.as_ref() {
@@ -623,6 +624,7 @@ impl ControlCenterFeature {
                 .count();
             rows.push(bluetooth_adapter_control(adapter, connected));
         }
+        let mut rows = sectioned(rows, self.open_section);
         // A value the user is holding outranks the last reading. This is also what keeps the
         // three-second poll from overwriting a drag in progress with a level from before it
         // started — a stale answer cannot reach the screen because it is not what is drawn.
@@ -1540,6 +1542,9 @@ mod tests {
             vec![
                 super::super::model::ControlId::OutputVolume,
                 super::super::model::ControlId::Wireless,
+                // The card that names the output in use, which the fixture has even with one
+                // device: there is always something sound is going to.
+                super::super::model::ControlId::Output,
                 super::super::model::ControlId::Bluetooth,
             ]
         );

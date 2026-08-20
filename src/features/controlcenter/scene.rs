@@ -1448,6 +1448,7 @@ mod tests {
     }
     use crate::features::controlcenter::model::{ControlId, DeviceOption};
     use crate::platform::audio::{AudioState, Endpoint};
+    use crate::platform::network_devices::Adapter;
     use crate::platform::system_services::{BluetoothState, PowerProfile, SystemServices};
 
     /// The centre of one target's own rectangle, which is where a press aimed at it would land.
@@ -1482,7 +1483,7 @@ mod tests {
             label: "Ethernet".into(),
             kind: ControlKind::Info {
                 detail: None,
-                state: "Connected",
+                state: "Connected".to_owned(),
                 healthy: true,
             },
         }];
@@ -1502,13 +1503,13 @@ mod tests {
         // The other half of the same rule: a row too wide to be a card has no subtitle of its
         // own, so the column a switch would occupy is the only place its state is said at all.
         let controls = vec![Control {
-            id: ControlId::Adapter,
+            id: ControlId::Adapter(Adapter::Wired),
             section: None,
             glyph: "\u{f0200}",
             label: "enp6s0".into(),
             kind: ControlKind::Info {
                 detail: Some("192.168.1.12".into()),
-                state: "Connected",
+                state: "Connected".to_owned(),
                 healthy: true,
             },
         }];
@@ -1889,13 +1890,13 @@ mod tests {
     fn tall() -> Vec<Control> {
         (0..24)
             .map(|index| Control {
-                id: ControlId::Adapter,
+                id: ControlId::Adapter(Adapter::Wired),
                 section: None,
                 glyph: "",
                 label: format!("row {index}"),
                 kind: ControlKind::Info {
                     detail: None,
-                    state: "on",
+                    state: "on".to_owned(),
                     healthy: true,
                 },
             })
@@ -2058,15 +2059,26 @@ mod tests {
 
         // The microphone is muted at eighty percent: the mark says silenced, and the level it
         // comes back to on unmute is still drawn — dimmed, but there.
+        let muted = controls
+            .iter()
+            .position(|control| control.id == ControlId::InputVolume)
+            .expect("the fixture has a microphone level");
+        let layout = Layout::centered(1920, 1080, &controls, 0);
+        // Found by where it sits, not only by what it says: the card that names the microphone
+        // carries the same mark, and it is drawn lit rather than dimmed.
+        let row = layout.row_for(&controls, muted);
         let glyph = scene
             .text
             .iter()
-            .find(|text| text.content == controls[1].glyph)
+            .find(|text| {
+                text.content == controls[muted].glyph
+                    && text.baseline.1 >= row.y
+                    && text.baseline.1 <= row.y + row.height
+            })
             .expect("the muted glyph is drawn");
         assert_eq!(glyph.style.color, colors.text_muted);
 
-        let layout = Layout::centered(1920, 1080, &controls, 0);
-        let handle = layout.handle(&controls, 1, 80);
+        let handle = layout.handle(&controls, muted, 80);
         let drawn = scene
             .shapes
             .iter()
@@ -2075,7 +2087,7 @@ mod tests {
         assert_eq!(drawn.fill, colors.text_muted);
         // And it is somewhere along the track rather than at either end, which is what "eighty
         // percent, dimmed" has to look like for the number to have survived the mute.
-        let track = layout.track(&controls, 1);
+        let track = layout.track(&controls, muted);
         assert!(handle.x > track.x);
         assert!(handle.x + handle.width <= track.x + track.width);
     }
@@ -2369,13 +2381,13 @@ mod tests {
 
     fn info() -> Control {
         Control {
-            id: ControlId::Adapter,
+            id: ControlId::Adapter(Adapter::Wired),
             section: None,
             glyph: "",
             label: "enp6s0".into(),
             kind: ControlKind::Info {
                 detail: Some("192.168.1.12".into()),
-                state: "Connected",
+                state: "Connected".to_owned(),
                 healthy: true,
             },
         }
@@ -2403,7 +2415,7 @@ mod tests {
             id: ControlId::BluetoothDevices,
             ..heading(ControlKind::Info {
                 detail: None,
-                state: "on",
+                state: "on".to_owned(),
                 healthy: true,
             })
         }];

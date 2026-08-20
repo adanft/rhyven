@@ -24,6 +24,11 @@ pub(crate) enum ControlId {
     OutputVolume,
     InputVolume,
     Brightness,
+    /// The device sound is going to right now, as a card. It names what is in use and heads the
+    /// list of what it could be switched to — the level above is a different question, and a
+    /// panel that made one control answer both had nowhere to say which device it meant.
+    Output,
+    Input,
     /// The list of devices one direction can be switched between.
     OutputDevice,
     InputDevice,
@@ -41,10 +46,10 @@ pub(crate) enum ControlId {
     Secret,
     /// A network asking for an account, which is a name and a secret rather than one field.
     Enterprise,
-    /// One adapter, reported rather than controlled. Carries no interface name because nothing
-    /// addresses one of these: an info row has nothing to press, and the panel already
-    /// distinguishes rows by position.
-    Adapter,
+    /// One adapter, reported rather than controlled. It carries which kind it is so the panel
+    /// can file it under the card that heads it — a wired reading belongs with the cable, a
+    /// wireless one with the radio, and nothing else about the row tells them apart.
+    Adapter(Adapter),
     /// The wired link, as a card. Separate from [`Self::Adapter`], which reports any adapter as a
     /// line of diagnostics — this one is the tile beside Wi-Fi that says whether the cable is
     /// doing anything.
@@ -85,8 +90,11 @@ pub(crate) enum ControlKind {
     Info {
         /// The line under the label — an address, a count. Absent when there is nothing to add.
         detail: Option<String>,
-        /// The trailing word: connected, not connected, unavailable.
-        state: &'static str,
+        /// The trailing word: connected, not connected, unavailable — or, on a card that names
+        /// a device, the level it is running at. Owned because a level is a number the row has
+        /// to spell out, and a word borrowed from a table could only ever say it to the nearest
+        /// ten percent.
+        state: String,
         /// Whether the thing is actually working, which is the one bit of colour this row carries.
         healthy: bool,
     },
@@ -202,7 +210,18 @@ impl Control {
                 | ControlId::Wireless
                 | ControlId::Bluetooth
                 | ControlId::Ethernet
+                | ControlId::Output
+                | ControlId::Input
         )
+    }
+
+    /// Whether this is one of the bare levels rather than a card.
+    ///
+    /// The two never share a line. A track beside a card is two different things pretending to
+    /// be a pair, and on a machine with no backlight the level would reach across and take
+    /// whichever card happened to follow it.
+    fn is_level(&self) -> bool {
+        self.is_compact() && matches!(self.kind, ControlKind::Slider { .. })
     }
 }
 
@@ -223,9 +242,12 @@ pub(crate) fn lines(controls: &[Control]) -> Vec<(usize, usize, usize)> {
         // A compact control keeps half the width whether or not it found a partner. The last one
         // of an odd run sits alone on the left rather than stretching, so the column it is in
         // stays the column its neighbours were in.
+        // Paired by shape alone. It used to also demand the same `section`, which meant "both
+        // outside a section" back when only a level ever headed one; now every card heads its
+        // own, and that test could never be true of two of them again.
         let paired = controls
             .get(index + 1)
-            .is_some_and(|next| next.is_compact() && next.section == controls[index].section);
+            .is_some_and(|next| next.is_compact() && next.is_level() == controls[index].is_level());
         placed.push((index, 0, 2));
         if paired {
             placed.push((index + 1, 1, 2));
@@ -353,6 +375,7 @@ pub(crate) enum Section {
     Output,
     Input,
     Wifi,
+    Ethernet,
     Bluetooth,
 }
 
@@ -361,28 +384,58 @@ pub(crate) enum Section {
 /// A section hides a list, and Bluetooth's also hides the scan switch that fills it — a control
 /// for finding devices belongs with the devices, not above a fold where it reads as a second
 /// power switch.
-const SECTIONS: [(ControlId, &[ControlId], Section); 4] = [
-    (
-        ControlId::OutputVolume,
-        &[ControlId::OutputDevice],
-        Section::Output,
-    ),
-    (
-        ControlId::InputVolume,
-        &[ControlId::InputDevice],
-        Section::Input,
-    ),
-    (
-        ControlId::Wireless,
-        &[ControlId::WifiNetworks],
-        Section::Wifi,
-    ),
+/// One entry of [`SECTIONS`]: the card that heads a section, what it hides, and which it is.
+type SectionRule = (ControlId, fn(ControlId) -> bool, Section);
+
+const SECTIONS: [SectionRule; 5] = [
+    (ControlId::Output, is_output_detail, Section::Output),
+    (ControlId::Input, is_input_detail, Section::Input),
+    (ControlId::Wireless, is_wifi_detail, Section::Wifi),
+    (ControlId::Ethernet, is_ethernet_detail, Section::Ethernet),
     (
         ControlId::Bluetooth,
-        &[ControlId::BluetoothScan, ControlId::BluetoothDevices],
+        is_bluetooth_detail,
         Section::Bluetooth,
     ),
 ];
+
+/// What the output card hides: the devices sound could go to instead, and every application
+/// mixing into it. A stream is matched by shape rather than by name, because its identifier
+/// carries the number the sound server gave it.
+fn is_output_detail(id: ControlId) -> bool {
+    matches!(id, ControlId::OutputDevice | ControlId::Stream(_))
+}
+
+/// What the microphone card hides: its own level, and the sources it could listen to instead.
+///
+/// The level is down here rather than beside the master one at the top. There is one thing a
+/// person reaches for without looking, and it is not the microphone.
+fn is_input_detail(id: ControlId) -> bool {
+    matches!(id, ControlId::InputVolume | ControlId::InputDevice)
+}
+
+/// What the Wi-Fi card hides: what is in range, and what the radio itself reports.
+fn is_wifi_detail(id: ControlId) -> bool {
+    matches!(
+        id,
+        ControlId::WifiNetworks | ControlId::Adapter(Adapter::Wireless)
+    )
+}
+
+/// What the Ethernet card hides: the saved profiles, and what the cable itself reports.
+fn is_ethernet_detail(id: ControlId) -> bool {
+    matches!(
+        id,
+        ControlId::WiredProfiles | ControlId::Adapter(Adapter::Wired)
+    )
+}
+
+fn is_bluetooth_detail(id: ControlId) -> bool {
+    matches!(
+        id,
+        ControlId::BluetoothScan | ControlId::BluetoothDevices | ControlId::BluetoothAdapter
+    )
+}
 
 /// Folds each list into the row above it, leaving only the open one showing.
 ///
@@ -394,14 +447,14 @@ const SECTIONS: [(ControlId, &[ControlId], Section); 4] = [
 /// telling the user there is more when the radio is off and there is not.
 pub(crate) fn sectioned(mut rows: Vec<Control>, open: Option<Section>) -> Vec<Control> {
     for (header, hidden, section) in SECTIONS {
-        if !rows.iter().any(|row| hidden.contains(&row.id)) {
+        if !rows.iter().any(|row| hidden(row.id)) {
             continue;
         }
         if let Some(row) = rows.iter_mut().find(|row| row.id == header) {
             row.section = Some(section);
         }
         if open != Some(section) {
-            rows.retain(|row| !hidden.contains(&row.id));
+            rows.retain(|row| !hidden(row.id));
         }
     }
     rows
@@ -452,7 +505,7 @@ pub(crate) fn ethernet_control(device: &NetworkDevice) -> Control {
         label: "Ethernet".to_owned(),
         kind: ControlKind::Info {
             detail: None,
-            state: wired_state(device),
+            state: wired_state(device).to_owned(),
             healthy: device.state.is_connected(),
         },
     }
@@ -480,13 +533,13 @@ pub(crate) fn adapter_control(device: &NetworkDevice) -> Control {
         device.state.label()
     };
     Control {
-        id: ControlId::Adapter,
+        id: ControlId::Adapter(device.adapter),
         section: None,
         glyph: device.adapter.glyph(device.state.is_connected()),
         label: device.interface.clone(),
         kind: ControlKind::Info {
             detail: device.address.clone(),
-            state,
+            state: state.to_owned(),
             healthy: device.state.is_connected(),
         },
     }
@@ -509,11 +562,11 @@ pub(crate) fn bluetooth_adapter_control(adapter: &AdapterInfo, connected: usize)
             // Discoverable is worth saying out loud: it is the state where anything nearby can
             // see this machine, and it is meant to last a minute rather than a session.
             state: if !adapter.powered {
-                "Off"
+                "Off".to_owned()
             } else if adapter.discoverable {
-                "Discoverable"
+                "Discoverable".to_owned()
             } else {
-                "On"
+                "On".to_owned()
             },
             healthy: adapter.powered,
         },
@@ -635,62 +688,6 @@ pub(crate) fn controls(
             },
         });
     }
-    // The device list sits directly under the level it belongs to, so switching output and
-    // setting its volume are one place rather than two. Only offered when there is a choice to
-    // make: a machine with one sound card gains nothing from a list of one.
-    if outputs.len() > 1 {
-        controls.push(Control {
-            id: ControlId::OutputDevice,
-            section: None,
-            glyph: GLYPH_OUTPUT_DEVICE,
-            label: "Output".to_owned(),
-            kind: ControlKind::Devices {
-                options: outputs.into_iter().map(DeviceOption::from).collect(),
-            },
-        });
-    }
-    // Per-application levels sit under the output they mix into. Every stream gets a row, even
-    // two from one program: they are separate sounds, and moving both because they share a name
-    // is exactly the thing a mixer exists to avoid.
-    for stream in streams {
-        controls.push(Control {
-            id: ControlId::Stream(stream.id),
-            section: None,
-            glyph: GLYPH_STREAM,
-            label: stream.name,
-            kind: ControlKind::Slider {
-                value: stream.volume,
-                muted: stream.muted,
-            },
-        });
-    }
-    if audio.source.available {
-        controls.push(Control {
-            id: ControlId::InputVolume,
-            section: None,
-            glyph: if audio.source.muted {
-                GLYPH_INPUT_MUTED
-            } else {
-                GLYPH_INPUT
-            },
-            label: "Microphone".to_owned(),
-            kind: ControlKind::Slider {
-                value: audio.source.volume,
-                muted: audio.source.muted,
-            },
-        });
-    }
-    if inputs.len() > 1 {
-        controls.push(Control {
-            id: ControlId::InputDevice,
-            section: None,
-            glyph: GLYPH_INPUT,
-            label: "Input".to_owned(),
-            kind: ControlKind::Devices {
-                options: inputs.into_iter().map(DeviceOption::from).collect(),
-            },
-        });
-    }
     if let Some(brightness) = brightness {
         controls.push(Control {
             id: ControlId::Brightness,
@@ -716,6 +713,63 @@ pub(crate) fn controls(
             },
         });
     }
+    // What sound is going to and coming from, each naming the device in use with its level
+    // under it. The card is the way into the list of alternatives; the master level at the top
+    // is the thing reached for without looking.
+    if audio.sink.available {
+        controls.push(Control {
+            id: ControlId::Output,
+            section: None,
+            glyph: GLYPH_OUTPUT_DEVICE,
+            label: default_device_label(&outputs, "Output"),
+            kind: ControlKind::Info {
+                detail: None,
+                state: level_state(audio.sink.volume, audio.sink.muted),
+                healthy: !audio.sink.muted && audio.sink.volume > 0,
+            },
+        });
+    }
+    if audio.source.available {
+        controls.push(Control {
+            id: ControlId::Input,
+            section: None,
+            glyph: if audio.source.muted {
+                GLYPH_INPUT_MUTED
+            } else {
+                GLYPH_INPUT
+            },
+            label: default_device_label(&inputs, "Microphone"),
+            kind: ControlKind::Info {
+                detail: None,
+                state: level_state(audio.source.volume, audio.source.muted),
+                healthy: !audio.source.muted && audio.source.volume > 0,
+            },
+        });
+    }
+    if let Some(bluetooth) = services.bluetooth {
+        controls.push(Control {
+            id: ControlId::Bluetooth,
+            section: None,
+            glyph: if bluetooth == BluetoothState::Powered {
+                GLYPH_BLUETOOTH
+            } else {
+                GLYPH_BLUETOOTH_OFF
+            },
+            label: "Bluetooth".to_owned(),
+            kind: ControlKind::Switch {
+                on: bluetooth == BluetoothState::Powered,
+                state: if bluetooth == BluetoothState::Powered {
+                    "Enabled".to_owned()
+                } else {
+                    "Disabled".to_owned()
+                },
+            },
+        });
+    }
+    // Everything below here is a section's own contents. It sits under the whole fixed panel
+    // rather than under the card that opens it, because only one section is ever open: a detail
+    // area in one place is a panel that keeps its shape whichever card was pressed.
+    //
     // The list sits under the switch that turns the radio on, and only appears when it is: a
     // list of networks beside a radio that is off would be showing what cannot be joined. With
     // the radio on it is always there, even empty — a user who just turned it on is owed the
@@ -738,26 +792,6 @@ pub(crate) fn controls(
                 ControlKind::Devices {
                     options: networks.into_iter().map(DeviceOption::from).collect(),
                 }
-            },
-        });
-    }
-    if let Some(bluetooth) = services.bluetooth {
-        controls.push(Control {
-            id: ControlId::Bluetooth,
-            section: None,
-            glyph: if bluetooth == BluetoothState::Powered {
-                GLYPH_BLUETOOTH
-            } else {
-                GLYPH_BLUETOOTH_OFF
-            },
-            label: "Bluetooth".to_owned(),
-            kind: ControlKind::Switch {
-                on: bluetooth == BluetoothState::Powered,
-                state: if bluetooth == BluetoothState::Powered {
-                    "Enabled".to_owned()
-                } else {
-                    "Disabled".to_owned()
-                },
             },
         });
     }
@@ -815,7 +849,83 @@ pub(crate) fn controls(
             },
         });
     }
+    // Only offered when there is a choice to make: a machine with one sound card gains nothing
+    // from a list of one.
+    if outputs.len() > 1 {
+        controls.push(Control {
+            id: ControlId::OutputDevice,
+            section: None,
+            glyph: GLYPH_OUTPUT_DEVICE,
+            label: "Output".to_owned(),
+            kind: ControlKind::Devices {
+                options: outputs.into_iter().map(DeviceOption::from).collect(),
+            },
+        });
+    }
+    // Per-application levels sit under the output they mix into. Every stream gets a row, even
+    // two from one program: they are separate sounds, and moving both because they share a name
+    // is exactly the thing a mixer exists to avoid.
+    for stream in streams {
+        controls.push(Control {
+            id: ControlId::Stream(stream.id),
+            section: None,
+            glyph: GLYPH_STREAM,
+            label: stream.name,
+            kind: ControlKind::Slider {
+                value: stream.volume,
+                muted: stream.muted,
+            },
+        });
+    }
+    if audio.source.available {
+        controls.push(Control {
+            id: ControlId::InputVolume,
+            section: None,
+            glyph: if audio.source.muted {
+                GLYPH_INPUT_MUTED
+            } else {
+                GLYPH_INPUT
+            },
+            label: "Level".to_owned(),
+            kind: ControlKind::Slider {
+                value: audio.source.volume,
+                muted: audio.source.muted,
+            },
+        });
+    }
+    if inputs.len() > 1 {
+        controls.push(Control {
+            id: ControlId::InputDevice,
+            section: None,
+            glyph: GLYPH_INPUT,
+            label: "Input".to_owned(),
+            kind: ControlKind::Devices {
+                options: inputs.into_iter().map(DeviceOption::from).collect(),
+            },
+        });
+    }
     controls
+}
+
+/// What a card names itself: the device in use, or the direction when nothing says otherwise.
+fn default_device_label(devices: &[Device], fallback: &str) -> String {
+    devices
+        .iter()
+        .find(|device| device.is_default)
+        .map(|device| device.description.clone())
+        .filter(|description| !description.trim().is_empty())
+        .unwrap_or_else(|| fallback.to_owned())
+}
+
+/// What a card says under the device's name.
+///
+/// Muted is its own answer rather than a number, because a muted output at eighty percent is not
+/// a loud one — the number would be reporting a level nothing is coming out at.
+fn level_state(percent: u8, muted: bool) -> String {
+    if muted {
+        return "Muted".to_owned();
+    }
+    format!("{percent}%")
 }
 
 impl Control {
@@ -944,6 +1054,18 @@ mod tests {
     use crate::platform::audio::Endpoint;
     use crate::platform::system_services::PowerProfile;
 
+    /// The row with this identity, because an index is a fact about the order rather than about
+    /// which control a test means.
+    fn row_with(rows: &[Control], id: ControlId) -> &Control {
+        rows.iter()
+            .find(|row| row.id == id)
+            .unwrap_or_else(|| panic!("no {id:?} row in {:?}", ids_of(rows)))
+    }
+
+    fn ids_of(rows: &[Control]) -> Vec<ControlId> {
+        rows.iter().map(|row| row.id).collect()
+    }
+
     fn stream(id: u32, name: &str, volume: u8, muted: bool) -> Stream {
         Stream {
             id,
@@ -1014,18 +1136,23 @@ mod tests {
         assert_eq!(
             ids,
             vec![
+                // The fixed panel: the master level, then a card per thing that has a section.
                 ControlId::OutputVolume,
-                ControlId::InputVolume,
                 ControlId::Brightness,
                 ControlId::Wireless,
+                ControlId::Output,
+                ControlId::Input,
+                ControlId::Bluetooth,
+                // Then the detail area, which is every section's contents in one place.
+                //
                 // A radio that is on always says what it found, even when that is nothing: the
                 // user who just turned it on is owed the difference between an empty room and a
                 // panel that stopped working.
                 ControlId::WifiNetworks,
-                ControlId::Bluetooth,
                 // A powered radio always offers to scan, whether or not it has found anything.
                 ControlId::BluetoothScan,
                 ControlId::BluetoothDevices,
+                ControlId::InputVolume,
             ]
         );
     }
@@ -1171,9 +1298,27 @@ mod tests {
             BluetoothInputs::default(),
         );
 
-        // Switching output and setting its volume are one place rather than two.
+        // The master level is the panel's own control; the card names the device in use, and the
+        // list of alternatives is what that card opens.
         let ids: Vec<_> = rows.iter().map(|row| row.id).collect();
-        assert_eq!(ids, vec![ControlId::OutputVolume, ControlId::OutputDevice]);
+        assert_eq!(
+            ids,
+            vec![
+                ControlId::OutputVolume,
+                ControlId::Output,
+                ControlId::OutputDevice
+            ]
+        );
+        // The list is the card's, not the level's.
+        let folded = sectioned(rows, None);
+        assert!(!folded.iter().any(|row| row.id == ControlId::OutputDevice));
+        assert_eq!(
+            folded
+                .iter()
+                .find(|row| row.id == ControlId::Output)
+                .and_then(|row| row.section),
+            Some(Section::Output)
+        );
     }
 
     #[test]
@@ -1197,7 +1342,7 @@ mod tests {
         // The sound server addresses a device by its internal name; the description is only ever
         // for the user.
         assert_eq!(
-            rows[1].press_intent(Some(1)),
+            row_with(&rows, ControlId::OutputDevice).press_intent(Some(1)),
             Some(ControlIntent::SetDefaultDevice {
                 direction: Direction::Output,
                 name: "alsa_output.usb".into()
@@ -1246,7 +1391,7 @@ mod tests {
         );
 
         assert_eq!(
-            rows[1].press_intent(Some(1)),
+            row_with(&rows, ControlId::InputDevice).press_intent(Some(1)),
             Some(ControlIntent::SetDefaultDevice {
                 direction: Direction::Input,
                 name: "b".into()
@@ -1270,14 +1415,14 @@ mod tests {
         );
 
         assert_eq!(
-            rows[0].slide_intent(75),
+            row_with(&rows, ControlId::OutputVolume).slide_intent(75),
             Some(ControlIntent::SetVolume {
                 direction: Direction::Output,
                 percent: 75
             })
         );
         assert_eq!(
-            rows[1].slide_intent(10),
+            row_with(&rows, ControlId::InputVolume).slide_intent(10),
             Some(ControlIntent::SetVolume {
                 direction: Direction::Input,
                 percent: 10
@@ -1300,11 +1445,10 @@ mod tests {
             BluetoothInputs::default(),
         );
 
-        assert_eq!(rows.len(), 3);
-        assert_eq!(rows[1].label, "Firefox");
-        assert_eq!(rows[2].label, "mpv");
+        assert_eq!(row_with(&rows, ControlId::Stream(1)).label, "Firefox");
+        assert_eq!(row_with(&rows, ControlId::Stream(2)).label, "mpv");
         assert_eq!(
-            rows[2].kind,
+            row_with(&rows, ControlId::Stream(2)).kind,
             ControlKind::Slider {
                 value: 100,
                 muted: true
@@ -1334,14 +1478,14 @@ mod tests {
         // Addressed by stream id, never by name — moving both because they share one is exactly
         // what a mixer exists to avoid.
         assert_eq!(
-            rows[1].slide_intent(30),
+            row_with(&rows, ControlId::Stream(10)).slide_intent(30),
             Some(ControlIntent::SetStreamVolume {
                 id: 10,
                 percent: 30
             })
         );
         assert_eq!(
-            rows[2].slide_intent(30),
+            row_with(&rows, ControlId::Stream(11)).slide_intent(30),
             Some(ControlIntent::SetStreamVolume {
                 id: 11,
                 percent: 30
@@ -1366,7 +1510,7 @@ mod tests {
         );
 
         assert_eq!(
-            rows[1].press_intent(None),
+            row_with(&rows, ControlId::Stream(7)).press_intent(None),
             Some(ControlIntent::ToggleStreamMute { id: 7 })
         );
     }
@@ -1387,8 +1531,10 @@ mod tests {
         );
 
         // Nothing playing means nothing to mix, not an empty section announcing itself.
-        assert_eq!(rows.len(), 1);
-        assert_eq!(rows[0].id, ControlId::OutputVolume);
+        assert_eq!(
+            ids_of(&rows),
+            vec![ControlId::OutputVolume, ControlId::Output]
+        );
     }
 
     fn wifi(ssid: &str, strength: u8, secured: bool, active: bool) -> Network {
@@ -1803,10 +1949,54 @@ mod tests {
     }
 
     #[test]
+    fn the_panel_reads_as_the_reference_does() {
+        // The whole shape in one assertion: a master level on its own line, then the cards two
+        // to a line, then the detail area. A level and a card never share a line — a track
+        // beside a card is two different things pretending to be a pair.
+        let rows = sectioned(
+            controls(
+                AudioInputs {
+                    state: audio(live(40, false), live(80, false)),
+                    outputs: vec![device("a", "Speakers", true)],
+                    inputs: vec![device("m", "Microphone", true)],
+                    streams: Vec::new(),
+                },
+                Some(Brightness { percentage: 50 }),
+                &SystemServices {
+                    wireless_enabled: Some(false),
+                    bluetooth: Some(BluetoothState::Off),
+                    ..SystemServices::default()
+                },
+                Vec::new(),
+                BluetoothInputs::default(),
+            ),
+            None,
+        );
+
+        let packed: Vec<_> = lines(&rows)
+            .into_iter()
+            .map(|(at, column, of)| (rows[at].id, column, of))
+            .collect();
+        assert_eq!(
+            packed,
+            vec![
+                // The two master levels, paired with each other and nothing else.
+                (ControlId::OutputVolume, 0, 2),
+                (ControlId::Brightness, 1, 2),
+                // Then a card per thing that has a section, two to a line.
+                (ControlId::Wireless, 0, 2),
+                (ControlId::Output, 1, 2),
+                (ControlId::Input, 0, 2),
+                (ControlId::Bluetooth, 1, 2),
+            ]
+        );
+    }
+
+    #[test]
     fn nothing_outside_a_section_is_touched() {
         // The panel is mostly rows that hide nothing, and this pass must leave them alone.
         let rows = sectioned(
-            vec![row(ControlId::Brightness), row(ControlId::Adapter)],
+            vec![row(ControlId::Brightness), row(ControlId::OutputVolume)],
             Some(Section::Wifi),
         );
 
