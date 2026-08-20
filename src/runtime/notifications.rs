@@ -3514,9 +3514,14 @@ impl NotificationRuntime {
                     .tray
                     .iter()
                     .find(|item| self.tray_handles.get(&item.key()) == Some(handle))?;
+                // A named icon is decoded into the shared cache and drawn from there, under the
+                // key it was decoded for. An item that published raw pixels instead carries them
+                // itself and has no name to key a texture on. The tray used to hand over the
+                // key of one and the pixels of the other, so neither kind was ever drawn.
+                let decoded = key.as_ref().and_then(|key| self.icon_cache.pixels(key));
                 Some(RenderIcon {
-                    bitmap: key.as_ref(),
-                    pixels: item.icon_pixels.as_ref(),
+                    bitmap: decoded.is_some().then_some(key.as_ref()).flatten(),
+                    pixels: decoded.or(item.icon_pixels.as_ref()),
                     bounds: scaled_rect(*slot, factor),
                     fallback: IconGlyph {
                         content: ICON_FALLBACK,

@@ -1010,30 +1010,59 @@ impl Renderer {
         if !icon_is_ready(icon) {
             return Ok(false);
         }
-        let Some(bitmap) = icon.bitmap else {
-            return Ok(false);
-        };
+        // Which `icon_is_ready` just answered; this binds what it found.
         let Some(pixels) = icon.pixels else {
             return Ok(false);
         };
-        let key = IconTextureKey::new(bitmap);
-        if !self.icons.contains_key(&key) {
-            if self.icons.len() >= 64 {
-                unsafe { self.clear_icon_textures() };
-            }
-            match unsafe { upload_icon_texture(pixels) } {
-                Ok(texture) => {
-                    self.icons.insert(key.clone(), Some(texture));
+        // A named icon has a key to cache its texture under, and is worth caching: the same
+        // name at the same size is asked for on every frame it is on screen. Pixels an
+        // application published itself have no such name, so they are uploaded for this draw
+        // and released after it — they live on the item that published them and change only
+        // when it does, which already forces a redraw, so a cache entry would save nothing and
+        // could go stale under a fixed key.
+        let (texture, cached) = match icon.bitmap {
+            Some(bitmap) => {
+                let key = IconTextureKey::new(bitmap);
+                if !self.icons.contains_key(&key) {
+                    if self.icons.len() >= 64 {
+                        unsafe { self.clear_icon_textures() };
+                    }
+                    match unsafe { upload_icon_texture(pixels) } {
+                        Ok(texture) => {
+                            self.icons.insert(key.clone(), Some(texture));
+                        }
+                        Err(error) => {
+                            self.icons.insert(key.clone(), None);
+                            return Err(error);
+                        }
+                    }
                 }
-                Err(error) => {
-                    self.icons.insert(key.clone(), None);
-                    return Err(error);
-                }
+                let Some(texture) = self.icons.get(&key).and_then(Option::as_ref) else {
+                    return Ok(false);
+                };
+                (texture.texture, true)
             }
-        }
-        let Some(texture) = self.icons.get(&key).and_then(Option::as_ref) else {
-            return Ok(false);
+            None => (unsafe { upload_icon_texture(pixels) }?.texture, false),
         };
+        // Released on every path out, including the error ones: a texture uploaded for one draw
+        // and left behind is a leak that grows with every frame the icon is on screen.
+        let drawn =
+            unsafe { self.draw_icon_texture(surface_width, surface_height, icon, pixels, texture) };
+        if !cached && texture != 0 {
+            // SAFETY: the EGL context is current for this render call and owns this texture.
+            unsafe { glDeleteTextures(1, &texture) };
+        }
+        drawn
+    }
+
+    unsafe fn draw_icon_texture(
+        &mut self,
+        surface_width: i32,
+        surface_height: i32,
+        icon: &RenderIcon<'_>,
+        pixels: &IconPixels,
+        texture: u32,
+    ) -> Result<bool, String> {
         if self.image_program == 0 {
             self.image_program = unsafe { create_image_program() }
                 .map_err(|error| format!("image program failure: {error}"))?;
@@ -1093,7 +1122,7 @@ impl Renderer {
             glUniform1f(corner_radius, icon_corner_radius);
             glUniform1i(image, 0);
             glActiveTexture(GL_TEXTURE0);
-            glBindTexture(GL_TEXTURE_2D, texture.texture);
+            glBindTexture(GL_TEXTURE_2D, texture);
             glVertexAttribPointer(
                 position as u32,
                 2,
@@ -1236,8 +1265,15 @@ impl Renderer {
     }
 }
 
+/// Whether there is anything to draw for this icon yet.
+///
+/// The pixels alone decide it. A cache key is how a texture is *kept*, not what makes one
+/// drawable — and demanding both meant an icon could never be drawn at all: a named icon has
+/// its pixels in the shared cache and none of its own, while one an application published as
+/// raw pixels has no name to key on. Every icon in the shell had one half or the other, and the
+/// glyph fallback stood in for all of them.
 fn icon_is_ready(icon: &RenderIcon<'_>) -> bool {
-    icon.bitmap.is_some() && icon.pixels.is_some()
+    icon.pixels.is_some()
 }
 
 fn image_texture_key(image: &RenderImage<'_>) -> Option<ImageTextureKey> {
@@ -1984,8 +2020,19 @@ mod tests {
             ..pending
         };
 
+        // Pixels an application published itself, with no name to key a texture on. This is
+        // how most tray items arrive, and demanding a key as well left every one of them
+        // standing behind the glyph fallback forever.
+        let keyless = RenderIcon {
+            bitmap: None,
+            pixels: Some(&pixels),
+            bounds: Rect::new(0.0, 0.0, 48.0, 48.0),
+            fallback: fallback(),
+        };
+
         assert!(!icon_is_ready(&pending));
         assert!(icon_is_ready(&ready));
+        assert!(icon_is_ready(&keyless));
     }
 
     #[test]
