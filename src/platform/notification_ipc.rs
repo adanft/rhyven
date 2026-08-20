@@ -478,11 +478,24 @@ fn wait(fd: RawFd, events: i16) -> Result<(), String> {
         revents: 0,
     }];
     let result = unsafe { poll(fds.as_mut_ptr(), fds.len(), CLIENT_TIMEOUT_MS) };
-    if result == 1 && fds[0].revents & (POLLERR | POLLHUP | POLLNVAL) == 0 {
+    if poll_result_is_usable(result, fds[0].revents) {
         Ok(())
     } else {
         Err("notification service is unavailable".into())
     }
+}
+
+/// Whether a poll result is one the syscall after it can act on.
+///
+/// A hang-up is not a failure here, and treating it as one lost every reply this protocol sends.
+/// The server answers and closes in the same turn, so by the time the client polls, the peer is
+/// already gone and the result is `POLLIN | POLLHUP` — a readable packet beside a closed
+/// connection. Refusing that threw away the answer that was sitting in the receive queue.
+///
+/// A hang-up with nothing readable still fails, but it fails at the read: `recv` returns zero and
+/// the caller reports the same thing it always did, for the reason it actually happened.
+fn poll_result_is_usable(ready: c_int, revents: i16) -> bool {
+    ready == 1 && revents & (POLLERR | POLLNVAL) == 0
 }
 
 fn lock_listener(lock: &OwnedFd) -> Result<(), String> {
@@ -533,6 +546,29 @@ fn socket_address(path: &str) -> Result<SockAddrUn, String> {
 
 #[cfg(test)]
 mod tests {
+
+    #[test]
+    fn a_reply_beside_a_closed_connection_is_still_a_reply() {
+        // The server answers and closes in the same turn, so by the time the client polls, the
+        // peer is already gone and the result is a readable packet beside a hang-up. Refusing
+        // that threw away the answer sitting in the receive queue — every reply this protocol
+        // sends, on any machine where the server got there first.
+        assert!(poll_result_is_usable(1, POLLIN | POLLHUP));
+        assert!(poll_result_is_usable(1, POLLIN));
+        assert!(poll_result_is_usable(1, POLLOUT | POLLHUP));
+
+        // A hang-up with nothing readable still gets through here and fails at the read instead,
+        // where `recv` returns zero and the caller reports what actually happened.
+        assert!(poll_result_is_usable(1, POLLHUP));
+
+        // What is genuinely broken stays broken: a descriptor in error, and one that is not a
+        // descriptor at all.
+        assert!(!poll_result_is_usable(1, POLLIN | POLLERR));
+        assert!(!poll_result_is_usable(1, POLLNVAL));
+        // And a timeout is not an answer, however the events are set.
+        assert!(!poll_result_is_usable(0, POLLIN));
+        assert!(!poll_result_is_usable(-1, POLLIN));
+    }
     use super::*;
     use std::os::unix::fs::PermissionsExt;
     use std::os::unix::net::UnixDatagram;
