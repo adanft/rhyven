@@ -144,12 +144,6 @@ impl ThemeId {
         }
     }
 
-    pub(crate) fn parse(name: &str) -> Option<Self> {
-        Self::ALL
-            .into_iter()
-            .find(|candidate| candidate.key() == name.trim())
-    }
-
     pub(crate) const fn palette(self) -> Palette {
         match self {
             Self::CatppuccinMocha => Palette::CATPPUCCIN_MOCHA,
@@ -202,30 +196,6 @@ mod tests {
                 assert_ne!(theme.palette(), other.palette());
             }
         }
-    }
-
-    #[test]
-    fn a_stored_key_round_trips_back_to_its_own_theme() {
-        for theme in ThemeId::ALL {
-            assert_eq!(ThemeId::parse(theme.key()), Some(theme));
-            assert_eq!(
-                ThemeId::parse(theme.key()).map(ThemeId::palette),
-                Some(theme.palette())
-            );
-        }
-        // Whitespace from a hand-edited settings file is not a different theme.
-        assert_eq!(
-            ThemeId::parse("  catppuccin-latte \n"),
-            Some(ThemeId::CatppuccinLatte)
-        );
-    }
-
-    #[test]
-    fn an_unknown_name_still_leaves_the_shell_drawing_something() {
-        // A settings file written by a newer build, or edited by hand, must not stop the shell
-        // from rendering.
-        assert!(ThemeId::parse("nonexistent").is_none());
-        assert!(ThemeId::parse("").is_none());
     }
 
     #[test]
