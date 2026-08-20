@@ -771,6 +771,16 @@ pub(crate) struct View<'a> {
     pub height: i32,
 }
 
+/// How far the second band of a prompt sits below the first.
+pub(crate) fn band_step() -> f32 {
+    DETAIL_HEIGHT + DEVICE_GAP
+}
+
+/// The insets a typed band's text sits inside, so a press and the caret agree on where it is.
+pub(crate) fn field_layout(band: Rect) -> InputLayout {
+    InputLayout::new(band, FIELD_INSETS)
+}
+
 /// The one field on this panel that takes typing, and what is needed to draw it.
 #[derive(Debug)]
 pub(crate) struct EditingField<'a> {
@@ -1381,7 +1391,7 @@ fn draw_row(
         } => {
             for (offset, field) in [detail, secondary].into_iter().flatten().enumerate() {
                 let mut band = layout.detail(all, index);
-                band.y += offset as f32 * (DETAIL_HEIGHT + DEVICE_GAP);
+                band.y += offset as f32 * band_step();
                 scene.shapes.push(RoundedRect::new(
                     band,
                     CornerRadii::all(ROW_RADIUS),
@@ -1398,7 +1408,7 @@ fn draw_row(
                     editor::compose(
                         scene,
                         editor::Editor {
-                            viewport: InputLayout::new(band, FIELD_INSETS).viewport(metrics),
+                            viewport: field_layout(band).viewport(metrics),
                             query: editing.query,
                             cursor_map: editing.cursor_map,
                             caret_visible: editing.caret_visible,

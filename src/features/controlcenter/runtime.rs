@@ -17,6 +17,7 @@ use crate::platform::system_bus::SystemBus;
 use crate::platform::system_services::{self, SystemServices};
 use crate::platform::wifi::{self, Network};
 use crate::platform::xkb::{KeyAction, KeyInput};
+use crate::runtime::overlay::editor;
 use crate::runtime::overlay::{
     FeatureSources, OverlayClipboardCompletion, OverlayClipboardIntent, OverlayEffect,
     OverlayFeature, OverlayScene, OverlaySession, PointerCursor, SessionInputEvent,
@@ -160,6 +161,8 @@ pub(crate) struct ControlCenterFeature {
     /// from the renderer rather than being assumed here.
     field_cursor_map: Option<TextCursorMap>,
     field_metrics: Option<LineMetrics>,
+    /// What the pointer is doing to a prompt's field, when one is up.
+    pointer_edit: editor::EditorPointer,
     /// The audio subscription, so a level changed by anything else reaches the panel without it
     /// having to ask. Absent where there is no PulseAudio client to subscribe with.
     ///
@@ -230,6 +233,7 @@ impl Default for ControlCenterFeature {
         let mut feature = Self {
             field_cursor_map: None,
             field_metrics: None,
+            pointer_edit: editor::EditorPointer::default(),
             audio: audio::query(),
             outputs: audio::devices(audio::Direction::Output),
             inputs: audio::devices(audio::Direction::Input),
@@ -1024,6 +1028,26 @@ impl ControlCenterFeature {
     ///
     /// The account form has two; every other question has one, and there `typing_password` is
     /// never set — so the same accessor serves all three.
+    /// Which offset in the typed field a pointer here lands on, or nothing when it is elsewhere.
+    fn field_boundary(&self, x: i32, y: i32) -> Option<usize> {
+        let editing = self.editing_field(false)?;
+        let metrics = editing.metrics?;
+        let index = self
+            .rows
+            .iter()
+            .position(|row| matches!(row.id, ControlId::Secret | ControlId::Enterprise))?;
+        let layout = self.layout();
+        let mut band = layout.detail(&self.rows, index);
+        band.y += editing.band as f32 * scene::band_step();
+        editor::text_boundary(
+            band,
+            scene::field_layout(band).viewport(metrics),
+            editing.query,
+            self.field_cursor_map.as_ref(),
+            (x, y),
+        )
+    }
+
     /// The field a prompt is being typed into right now, and everything needed to draw it.
     ///
     /// Nothing when no question is up. A secret asks for one thing and puts it in the first
@@ -1270,7 +1294,35 @@ impl OverlayFeature for ControlCenterFeature {
                 input: KeyInput::Action(KeyAction::Left { .. }),
                 ..
             } => self.nudge(-SLIDER_STEP),
-            SessionInputEvent::PointerPressed { x, y, .. } => self.press(x as f32, y as f32),
+            SessionInputEvent::PointerPressed {
+                x, y, time_millis, ..
+            } => {
+                // A press in an open question's field edits it and does nothing else. Checked
+                // first, so a press there can never also reach a control behind the prompt.
+                if let Some(at) = self.field_boundary(x, y) {
+                    // Lifted out and put back so the gesture and the field it edits are not two
+                    // borrows of the same value at once.
+                    let mut gesture = std::mem::take(&mut self.pointer_edit);
+                    let cursor_map = self.field_cursor_map.take();
+                    let changed = gesture.pressed(
+                        self.typed_field(),
+                        cursor_map.as_ref(),
+                        at,
+                        time_millis,
+                        x,
+                        y,
+                    );
+                    self.field_cursor_map = cursor_map;
+                    self.pointer_edit = gesture;
+                    return if changed {
+                        OverlayEffect::Redraw
+                    } else {
+                        OverlayEffect::None
+                    };
+                }
+                self.pointer_edit.cancel();
+                self.press(x as f32, y as f32)
+            }
             SessionInputEvent::PointerMoved { x, y } => {
                 // A held press on a track keeps setting it, so a drag behaves like a slider
                 // rather than like a series of separate clicks.
@@ -1526,6 +1578,7 @@ mod tests {
         let mut feature = ControlCenterFeature {
             field_cursor_map: None,
             field_metrics: None,
+            pointer_edit: editor::EditorPointer::default(),
             scroll: 0,
             uptime: None,
             draft: None,

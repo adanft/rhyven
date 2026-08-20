@@ -147,6 +147,9 @@ struct WallpaperFeature {
     /// an x offset within it. Both arrive as feedback after a frame is shaped, so both are absent
     /// until the panel has been drawn once.
     search_line_metrics: Option<LineMetrics>,
+    /// What the pointer is doing to the search field. The panel already shows a beam over it,
+    /// which is a promise that a press there edits text; this is what keeps it.
+    pointer_edit: editor::EditorPointer,
     search_cursor_map: Option<TextCursorMap>,
     selected: usize,
     hovered: Option<usize>,
@@ -188,6 +191,7 @@ impl WallpaperFeature {
             applied: preferences::wallpaper(),
             query: TextInput::default(),
             search_line_metrics: None,
+            pointer_edit: editor::EditorPointer::default(),
             search_cursor_map: None,
             selected: 0,
             hovered: None,
@@ -299,6 +303,19 @@ impl WallpaperFeature {
         InputLayout::new(
             layout.search_field(self.chips().len()),
             InputInsets::new(FIELD_TEXT_INSET, 0.0, FIELD_ICON_INSET, 0.0),
+        )
+    }
+
+    /// Which offset in the query a pointer here lands on, or nothing when it is not in the field.
+    fn text_boundary(&self, x: i32, y: i32) -> Option<usize> {
+        let layout = self.layout();
+        let metrics = self.search_line_metrics?;
+        editor::text_boundary(
+            layout.search_field(self.chips().len()),
+            self.search_layout(&layout).viewport(metrics),
+            &self.query,
+            self.search_cursor_map.as_ref(),
+            (x, y),
         )
     }
 
@@ -633,7 +650,13 @@ impl OverlayFeature for WallpaperFeature {
 
     fn handle_input(&mut self, event: SessionInputEvent) -> OverlayEffect {
         match event {
-            SessionInputEvent::PointerMoved { x, y } => self.update_hover(x, y),
+            SessionInputEvent::PointerMoved { x, y } => {
+                let boundary = self.text_boundary(x, y);
+                if self.pointer_edit.moved(&mut self.query, boundary) {
+                    return OverlayEffect::Redraw;
+                }
+                self.update_hover(x, y)
+            }
             SessionInputEvent::PointerLeft => {
                 self.pointer = (-1.0, -1.0);
                 if self.hovered.take().is_some() | self.hovered_chip.take().is_some() {
@@ -642,7 +665,29 @@ impl OverlayFeature for WallpaperFeature {
                     OverlayEffect::None
                 }
             }
-            SessionInputEvent::PointerPressed { x, y, .. } => {
+            SessionInputEvent::PointerPressed {
+                x, y, time_millis, ..
+            } => {
+                // A press in the field is a text gesture and nothing else. Checked first so one
+                // that started there cannot also be read as picking whatever is behind it.
+                if let Some(at) = self.text_boundary(x, y) {
+                    let cursor_map = self.search_cursor_map.take();
+                    let changed = self.pointer_edit.pressed(
+                        &mut self.query,
+                        cursor_map.as_ref(),
+                        at,
+                        time_millis,
+                        x,
+                        y,
+                    );
+                    self.search_cursor_map = cursor_map;
+                    return if changed {
+                        OverlayEffect::Redraw
+                    } else {
+                        OverlayEffect::None
+                    };
+                }
+                self.pointer_edit.cancel();
                 let layout = self.layout();
                 if !layout.panel.contains(x as f32, y as f32) {
                     return OverlayEffect::Dismiss;

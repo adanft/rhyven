@@ -11,8 +11,8 @@
 use crate::runtime::overlay::scene::OverlayText;
 use crate::runtime::overlay::scene::{OverlayScene, TextCursorMapRequest};
 use crate::shared::ui::{
-    Color, CornerRadii, FontStack, InputViewport, Rect, RoundedRect, TextAlignment, TextConstraint,
-    TextCursorMap, TextInput, TextOverflow, TextStyle,
+    Color, CornerRadii, EditAction, FontStack, InputViewport, Rect, RoundedRect, TextAlignment,
+    TextConstraint, TextCursorMap, TextInput, TextOverflow, TextStyle,
 };
 
 /// How wide the caret is drawn. Thin enough to sit between two glyphs rather than over one.
@@ -154,4 +154,198 @@ fn line_rect(
         CornerRadii::all(radius),
         color,
     )
+}
+
+/// How long two presses may be apart, and how far, and still count as one gesture.
+const DOUBLE_CLICK_INTERVAL_MILLIS: u32 = 400;
+const DOUBLE_CLICK_DISTANCE: i32 = 4;
+
+/// One press, remembered so the next one can tell whether it continues the gesture.
+#[derive(Debug, Clone, Copy)]
+struct Click {
+    time_millis: u32,
+    x: i32,
+    y: i32,
+    count: u8,
+}
+
+/// What the pointer is doing to a field.
+///
+/// A field is not finished when it can be typed into. Placing the caret where you looked,
+/// double-clicking a word, dragging across a phrase — those are how text is actually edited, and
+/// a field without them is one the user has to fix with the arrow keys.
+#[derive(Debug, Default)]
+pub(crate) struct EditorPointer {
+    previous: Option<Click>,
+    dragging: bool,
+}
+
+impl EditorPointer {
+    /// A press that landed in the field, at the offset the text under it starts at.
+    ///
+    /// One press places the caret, two take the word, three take the line. Only the first starts
+    /// a drag: a double-click that then dragged would fight the selection it just made.
+    pub(crate) fn pressed(
+        &mut self,
+        query: &mut TextInput,
+        cursor_map: Option<&TextCursorMap>,
+        at: usize,
+        time_millis: u32,
+        x: i32,
+        y: i32,
+    ) -> bool {
+        let count = self.next_count(time_millis, x, y);
+        self.previous = Some(Click {
+            time_millis,
+            x,
+            y,
+            count,
+        });
+        self.dragging = count == 1;
+        match count {
+            1 => query.place_caret(at),
+            2 => query.select_word_at_with_cursor_map(at, cursor_map),
+            _ => query.apply(EditAction::SelectAll),
+        }
+    }
+
+    /// The pointer moved. Extends the selection only while a press is still down, and only when
+    /// the pointer is still over text — off the end of the field it holds what it had.
+    pub(crate) fn moved(&mut self, query: &mut TextInput, at: Option<usize>) -> bool {
+        self.dragging && at.is_some_and(|at| query.move_to(at, true))
+    }
+
+    pub(crate) fn released(&mut self) {
+        self.dragging = false;
+    }
+
+    /// Forgets the gesture entirely, for a field that is going away or losing the pointer.
+    pub(crate) fn cancel(&mut self) -> bool {
+        self.previous = None;
+        std::mem::take(&mut self.dragging)
+    }
+
+    fn next_count(&self, time_millis: u32, x: i32, y: i32) -> u8 {
+        let Some(previous) = self.previous else {
+            return 1;
+        };
+        let nearby = time_millis.wrapping_sub(previous.time_millis) <= DOUBLE_CLICK_INTERVAL_MILLIS
+            && x.saturating_sub(previous.x).unsigned_abs() <= DOUBLE_CLICK_DISTANCE as u32
+            && y.saturating_sub(previous.y).unsigned_abs() <= DOUBLE_CLICK_DISTANCE as u32;
+        if nearby && previous.count < 3 {
+            previous.count + 1
+        } else {
+            1
+        }
+    }
+}
+
+/// Which offset in the text a pointer at this position lands on.
+///
+/// Nothing when the pointer is outside the field. Zero for an empty one, because a press in a
+/// field with nothing in it still means "type here".
+pub(crate) fn text_boundary(
+    bounds: Rect,
+    viewport: InputViewport,
+    query: &TextInput,
+    cursor_map: Option<&TextCursorMap>,
+    pointer: (i32, i32),
+) -> Option<usize> {
+    if !bounds.contains(pointer.0 as f32, pointer.1 as f32) {
+        return None;
+    }
+    if query.text().is_empty() {
+        return Some(0);
+    }
+    let shown = query.display_text();
+    let map = cursor_map.filter(|map| map.valid_for(&shown, query.revision()))?;
+    // The same scroll the field is drawn at, so a press lands on the glyph under it rather than
+    // on the one that would be there if the text had never moved.
+    let scroll = (map.caret_x(query.cursor()).unwrap_or(0.0) + CARET_WIDTH
+        - viewport.clip_bounds.width)
+        .max(0.0);
+    map.pointer_stop(pointer.0 as f32 - viewport.clip_bounds.x + scroll)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn typed(text: &str) -> TextInput {
+        let mut input = TextInput::default();
+        input.insert(text);
+        input
+    }
+
+    #[test]
+    fn one_press_places_the_caret_and_starts_a_drag() {
+        let mut pointer = EditorPointer::default();
+        let mut query = typed("hello world");
+
+        assert!(pointer.pressed(&mut query, None, 4, 0, 10, 10));
+
+        assert_eq!(query.cursor(), 4);
+        assert!(query.selection().is_none());
+        // Only the first press drags: the pointer is down and the next move extends from here.
+        assert!(pointer.moved(&mut query, Some(8)));
+        assert_eq!(query.selection(), Some(4..8));
+    }
+
+    #[test]
+    fn three_presses_take_the_whole_line() {
+        let mut pointer = EditorPointer::default();
+        let mut query = typed("hello world");
+
+        pointer.pressed(&mut query, None, 4, 0, 10, 10);
+        pointer.pressed(&mut query, None, 4, 100, 10, 10);
+        pointer.pressed(&mut query, None, 4, 200, 10, 10);
+
+        assert_eq!(query.selection(), Some(0..query.text().len()));
+        // And a multiple press does not drag: it would fight the selection it just made.
+        assert!(!pointer.moved(&mut query, Some(2)));
+    }
+
+    #[test]
+    fn a_press_far_from_the_last_one_starts_over() {
+        let mut pointer = EditorPointer::default();
+        let mut query = typed("hello world");
+
+        pointer.pressed(&mut query, None, 0, 0, 10, 10);
+        // Same instant, but a long way off — a second click somewhere else is a first click.
+        pointer.pressed(&mut query, None, 6, 10, 400, 10);
+
+        assert_eq!(query.cursor(), 6);
+        assert!(query.selection().is_none());
+    }
+
+    #[test]
+    fn a_press_long_after_the_last_one_starts_over() {
+        let mut pointer = EditorPointer::default();
+        let mut query = typed("hello world");
+
+        pointer.pressed(&mut query, None, 0, 0, 10, 10);
+        pointer.pressed(
+            &mut query,
+            None,
+            6,
+            DOUBLE_CLICK_INTERVAL_MILLIS + 1,
+            10,
+            10,
+        );
+
+        assert!(query.selection().is_none());
+    }
+
+    #[test]
+    fn nothing_moves_once_the_press_is_up() {
+        let mut pointer = EditorPointer::default();
+        let mut query = typed("hello world");
+        pointer.pressed(&mut query, None, 4, 0, 10, 10);
+
+        pointer.released();
+
+        // A pointer crossing the field with no button down is not selecting anything.
+        assert!(!pointer.moved(&mut query, Some(9)));
+        assert!(query.selection().is_none());
+    }
 }

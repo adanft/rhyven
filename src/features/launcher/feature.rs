@@ -4,15 +4,13 @@ use crate::features::launcher::ui::{AppGrid, Panel};
 use crate::platform::apps::AppEntry;
 use crate::platform::preferences;
 use crate::platform::xkb::{KeyAction, KeyInput};
+use crate::runtime::overlay::editor;
 use crate::runtime::overlay::{
     OverlayClipboardCompletion, OverlayClipboardIntent, OverlayEffect, OverlayFeature,
     OverlayScene, PointerCursor, SessionInputEvent, TextCursorMapFeedback, TextLineMetricsFeedback,
 };
 use crate::shared::ui::{EditAction, InputViewport, LineMetrics, Rect, TextCursorMap, TextInput};
 use crate::theme::Theme;
-
-const DOUBLE_CLICK_INTERVAL_MILLIS: u32 = 400;
-const DOUBLE_CLICK_DISTANCE: i32 = 4;
 
 #[derive(Debug)]
 pub(super) enum LauncherInput {
@@ -91,14 +89,6 @@ impl LauncherOutput {
     }
 }
 
-#[derive(Debug, Clone, Copy)]
-struct PointerClick {
-    time_millis: u32,
-    x: i32,
-    y: i32,
-    count: u8,
-}
-
 /// Read-only launcher state consumed by the scene adapter.
 pub(super) struct LauncherView<'a> {
     /// The palette this frame draws with. It rides the view because the view is already
@@ -151,8 +141,7 @@ pub(super) struct LauncherFeature {
     search_line_metrics: Option<LineMetrics>,
     pointer_x: i32,
     pointer_y: i32,
-    previous_pointer_click: Option<PointerClick>,
-    pointer_drag_active: bool,
+    pointer: editor::EditorPointer,
     pending_clipboard: Option<OverlayClipboardIntent>,
 }
 
@@ -171,8 +160,7 @@ impl LauncherFeature {
             search_line_metrics: None,
             pointer_x: -1,
             pointer_y: -1,
-            previous_pointer_click: None,
-            pointer_drag_active: false,
+            pointer: editor::EditorPointer::default(),
             pending_clipboard: None,
         }
     }
@@ -193,8 +181,7 @@ impl LauncherFeature {
     }
 
     pub(super) fn clear_pointer_interaction(&mut self) -> bool {
-        self.pointer_drag_active = false;
-        self.previous_pointer_click = None;
+        self.pointer.cancel();
         self.hovered_app.take().is_some()
     }
 
@@ -217,8 +204,7 @@ impl LauncherFeature {
                 self.pointer_x = x;
                 self.pointer_y = y;
                 let hovered_changed = self.update_hovered_app();
-                let changed = self.pointer_drag_active
-                    && text_boundary.is_some_and(|boundary| self.query.move_to(boundary, true));
+                let changed = self.pointer.moved(&mut self.query, text_boundary);
                 if changed || hovered_changed {
                     LauncherOutput::redraw()
                 } else {
@@ -230,7 +216,7 @@ impl LauncherFeature {
                 text_boundary,
             } => self.pointer_pressed(time_millis, text_boundary),
             LauncherInput::PointerReleased => {
-                self.pointer_drag_active = false;
+                self.pointer.released();
                 LauncherOutput::none()
             }
             LauncherInput::PointerScroll { rows } => {
@@ -297,7 +283,7 @@ impl LauncherFeature {
         let panel = Panel::launcher();
         let input = panel.search_input(self.width, self.height);
         if !panel.contains(self.width, self.height, self.pointer_x, self.pointer_y) {
-            self.previous_pointer_click = None;
+            self.pointer.cancel();
             return LauncherOutput {
                 effect: OverlayEffect::Dismiss,
                 intent: None,
@@ -312,7 +298,7 @@ impl LauncherFeature {
                 self.pointer_y as f32,
                 self.visible_apps().len(),
             );
-            self.previous_pointer_click = None;
+            self.pointer.cancel();
             return selected.map_or_else(LauncherOutput::none, |index| {
                 self.selected_app = index;
                 self.launch_selected()
@@ -321,32 +307,14 @@ impl LauncherFeature {
         let Some(boundary) = text_boundary else {
             return LauncherOutput::none();
         };
-        self.pointer_drag_active = true;
-        let count = next_click_count(
-            self.previous_pointer_click,
+        let changed = self.pointer.pressed(
+            &mut self.query,
+            self.cursor_map.as_ref(),
+            boundary,
             time_millis,
             self.pointer_x,
             self.pointer_y,
         );
-        self.previous_pointer_click = Some(PointerClick {
-            time_millis,
-            x: self.pointer_x,
-            y: self.pointer_y,
-            count,
-        });
-        let changed = match count {
-            1 => self.query.place_caret(boundary),
-            2 => {
-                self.pointer_drag_active = false;
-                self.query
-                    .select_word_at_with_cursor_map(boundary, self.cursor_map.as_ref())
-            }
-            3 => {
-                self.pointer_drag_active = false;
-                self.query.apply(EditAction::SelectAll)
-            }
-            _ => unreachable!(),
-        };
         changed
             .then(LauncherOutput::redraw)
             .unwrap_or_else(LauncherOutput::none)
@@ -653,20 +621,6 @@ fn move_grid_selection(
         GridDirection::Up => (selected > 0).then_some(0),
         GridDirection::Down => (selected + 1 < count).then_some(count - 1),
         _ => None,
-    }
-}
-
-fn next_click_count(previous: Option<PointerClick>, time_millis: u32, x: i32, y: i32) -> u8 {
-    let Some(previous) = previous else {
-        return 1;
-    };
-    let nearby = time_millis.wrapping_sub(previous.time_millis) <= DOUBLE_CLICK_INTERVAL_MILLIS
-        && x.saturating_sub(previous.x).unsigned_abs() <= DOUBLE_CLICK_DISTANCE as u32
-        && y.saturating_sub(previous.y).unsigned_abs() <= DOUBLE_CLICK_DISTANCE as u32;
-    if nearby && previous.count < 3 {
-        previous.count + 1
-    } else {
-        1
     }
 }
 

@@ -3,6 +3,7 @@
 use super::scene::{self, Layout, Variant, View};
 use crate::platform::preferences;
 use crate::platform::xkb::{KeyAction, KeyInput};
+use crate::runtime::overlay::editor;
 use crate::runtime::overlay::{
     OverlayClipboardCompletion, OverlayClipboardIntent, OverlayEffect, OverlayFeature,
     OverlayScene, OverlaySession, PointerCursor, SessionInputEvent, TextCursorMapFeedback,
@@ -22,6 +23,10 @@ pub(crate) struct ThemeSelectorFeature {
     /// What has been typed. Narrows by name alongside the chips rather than instead of them.
     query: TextInput,
     search_line_metrics: Option<LineMetrics>,
+    /// What the pointer is doing to the search field: placing a caret, taking a word, dragging
+    /// across a phrase. The same gestures the launcher's field answers, because it is the same
+    /// field.
+    pointer_edit: editor::EditorPointer,
     search_cursor_map: Option<TextCursorMap>,
     /// The theme in force when the chooser opened, marked so you can see where you started even
     /// after arrowing away from it.
@@ -64,6 +69,7 @@ impl Default for ThemeSelectorFeature {
             variants: Vec::new(),
             query: TextInput::default(),
             search_line_metrics: None,
+            pointer_edit: editor::EditorPointer::default(),
             search_cursor_map: None,
             hovered: None,
             hovered_chip: None,
@@ -235,6 +241,21 @@ impl ThemeSelectorFeature {
     }
 }
 
+impl ThemeSelectorFeature {
+    /// Which offset in the query a pointer here lands on, or nothing when it is not in the field.
+    fn text_boundary(&self, x: i32, y: i32) -> Option<usize> {
+        let layout = self.layout();
+        let metrics = self.search_line_metrics?;
+        editor::text_boundary(
+            layout.search_field(),
+            layout.search_input().viewport(metrics),
+            &self.query,
+            self.search_cursor_map.as_ref(),
+            (x, y),
+        )
+    }
+}
+
 impl OverlayFeature for ThemeSelectorFeature {
     fn take_clipboard_intent(&mut self) -> Option<OverlayClipboardIntent> {
         self.pending_clipboard.take()
@@ -324,6 +345,10 @@ impl OverlayFeature for ThemeSelectorFeature {
             },
             SessionInputEvent::PointerMoved { x, y } => {
                 self.pointer = (x as f32, y as f32);
+                let boundary = self.text_boundary(x, y);
+                if self.pointer_edit.moved(&mut self.query, boundary) {
+                    return OverlayEffect::Redraw;
+                }
                 let layout = self.layout();
                 let chip = layout.filter_at(x as f32, y as f32);
                 // The header sits above the grid, so a chip and a card can never both be under
@@ -340,7 +365,36 @@ impl OverlayFeature for ThemeSelectorFeature {
                 self.hovered_chip = chip;
                 OverlayEffect::Redraw
             }
+            // A press in the field is a text gesture; anywhere else it is not, and the release
+            // is what chooses a theme. Kept apart so a press that started in the field cannot
+            // pick whatever card the pointer happened to end up over.
+            SessionInputEvent::PointerPressed {
+                x, y, time_millis, ..
+            } => match self.text_boundary(x, y) {
+                Some(at) => {
+                    let cursor_map = self.search_cursor_map.take();
+                    let changed = self.pointer_edit.pressed(
+                        &mut self.query,
+                        cursor_map.as_ref(),
+                        at,
+                        time_millis,
+                        x,
+                        y,
+                    );
+                    self.search_cursor_map = cursor_map;
+                    if changed {
+                        OverlayEffect::Redraw
+                    } else {
+                        OverlayEffect::None
+                    }
+                }
+                None => {
+                    self.pointer_edit.cancel();
+                    OverlayEffect::None
+                }
+            },
             SessionInputEvent::PointerReleased { x, y, .. } => {
+                self.pointer_edit.released();
                 let layout = self.layout();
                 // Chips are checked first. They sit in the header, where no card ever does, so
                 // the order only starts to matter if the header ever grows into the grid.
@@ -407,6 +461,25 @@ mod tests {
         let mut feature = ThemeSelectorFeature::default();
         feature.resized(1920, 1080);
         feature
+    }
+
+    #[test]
+    fn a_press_in_the_search_field_edits_it_and_picks_no_theme() {
+        // The field and the grid share a panel. A press that landed in the field has to mean
+        // "type here" and nothing else, or choosing where to fix a typo would apply a theme.
+        let mut feature = sized();
+        feature.query.insert("kana");
+        let field = feature.layout().search_field();
+        let effect = feature.handle_input(SessionInputEvent::PointerPressed {
+            serial: 0,
+            time_millis: 0,
+            x: (field.x + field.width * 0.5) as i32,
+            y: (field.y + field.height * 0.5) as i32,
+        });
+
+        // Nothing was chosen: the panel is still open.
+        assert_ne!(effect, OverlayEffect::Dismiss);
+        assert_eq!(feature.query.text(), "kana");
     }
 
     #[test]
