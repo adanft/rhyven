@@ -31,6 +31,13 @@ const INTERFACE: &CStr = c"org.freedesktop.Notifications";
 /// notification is about this file", and reading a value that means something else — an icon
 /// path, say — would put an Open button on every notification that happened to carry one.
 const FILE_HINT: &CStr = c"x-wayface-file";
+/// The notification's own picture, named rather than attached.
+///
+/// Two spellings, because the hyphenated one is the specification's and the underscored one is
+/// what older senders still write — the same split `image-data` and `icon_data` already carry.
+const IMAGE_PATH_HINTS: [&CStr; 2] = [c"image-path", c"image_path"];
+/// The one URI scheme the specification allows wherever an icon may be named.
+const FILE_URI_PREFIX: &str = "file://";
 
 #[repr(C)]
 struct GDbusInterfaceVTable {
@@ -574,35 +581,46 @@ fn parse_notify(parameters: *mut c_void) -> Result<NotificationRequest, ()> {
     let timeout = valid.then(|| unsafe { g_variant_get_int32(timeout_value) });
     // SAFETY: `hints` is a live a{sv} dictionary for the rest of this scope.
     // SAFETY: `hints` is a live a{sv} dictionary for the rest of this scope.
-    let (urgency, resident, transient, sound_name, suppress_sound, desktop_entry, image, file) =
-        if valid {
-            unsafe {
-                (
-                    parse_urgency(hints),
-                    parse_flag(hints, c"resident"),
-                    parse_flag(hints, c"transient"),
-                    parse_sound_name(hints),
-                    parse_flag(hints, c"suppress-sound"),
-                    parse_text_hint(hints, c"desktop-entry").unwrap_or_default(),
-                    parse_image(hints),
-                    // A path only, never a URL: what this becomes is a button that hands the value
-                    // to an opener, and an opener told to reach a scheme reaches somewhere the
-                    // notification did not name.
-                    parse_text_hint(hints, FILE_HINT).filter(|path| openable_path(path)),
-                )
-            }
-        } else {
+    let (
+        urgency,
+        resident,
+        transient,
+        sound_name,
+        suppress_sound,
+        desktop_entry,
+        image,
+        image_path,
+        file,
+    ) = if valid {
+        unsafe {
             (
-                Urgency::Normal,
-                false,
-                false,
-                None,
-                false,
-                String::new(),
-                None,
-                None,
+                parse_urgency(hints),
+                parse_flag(hints, c"resident"),
+                parse_flag(hints, c"transient"),
+                parse_sound_name(hints),
+                parse_flag(hints, c"suppress-sound"),
+                parse_text_hint(hints, c"desktop-entry").unwrap_or_default(),
+                parse_image(hints),
+                parse_image_path(hints),
+                // A path only, never a URL: what this becomes is a button that hands the value
+                // to an opener, and an opener told to reach a scheme reaches somewhere the
+                // notification did not name.
+                parse_text_hint(hints, FILE_HINT).filter(|path| openable_path(path)),
             )
-        };
+        }
+    } else {
+        (
+            Urgency::Normal,
+            false,
+            false,
+            None,
+            false,
+            String::new(),
+            None,
+            None,
+            None,
+        )
+    };
     let parsed_actions = if valid {
         parse_actions(actions)
     } else {
@@ -616,6 +634,12 @@ fn parse_notify(parameters: *mut c_void) -> Result<NotificationRequest, ()> {
         g_variant_unref(timeout_value);
     }
     let timeout = timeout.ok_or(())?;
+    // The specification's own order of precedence, settled here rather than carried onward as a
+    // second field: attached pixels outrank a named picture, a named picture outranks the
+    // application's own icon, and what comes out is the one thing there is to draw. Kept as two
+    // fields it would be an order every reader had to remember, and the one that forgot would
+    // draw the sender's logo over the picture the notification was sent to show.
+    let app_icon = image_path.unwrap_or_else(|| icon_source(app_icon));
     Ok(NotificationRequest {
         replaces_id,
         app_name,
@@ -900,6 +924,63 @@ unsafe fn parse_text_hint(hints: *mut c_void, key: &CStr) -> Option<String> {
     (!value.is_empty()).then_some(value)
 }
 
+/// The picture a notification names for itself, ready for the icon lookup to take.
+///
+/// # Safety
+/// `hints` must be a live `a{sv}` dictionary.
+unsafe fn parse_image_path(hints: *mut c_void) -> Option<String> {
+    IMAGE_PATH_HINTS
+        .into_iter()
+        .find_map(|key| unsafe { parse_text_hint(hints, key) })
+        .map(icon_source)
+}
+
+/// Reduces one named icon to something the lookup understands.
+///
+/// A sender may name an icon three ways: a theme icon name, an absolute path, or a `file://`
+/// URI. The lookup takes the first two, so the third is turned into the second here rather than
+/// teaching every reader downstream about a scheme.
+///
+/// Percent escapes are undone with it, because a URI is where they come from: a path with a
+/// space in it arrives as `%20`, and looking for a file whose name literally contains `%20`
+/// finds nothing. Anything that is not a local absolute path after that is handed back
+/// untouched, to be looked up as a name and to fail as one — this is not the place to decide
+/// that a sender is wrong.
+fn icon_source(value: String) -> String {
+    let Some(rest) = value.strip_prefix(FILE_URI_PREFIX) else {
+        return value;
+    };
+    let path = percent_decoded(rest);
+    if path.starts_with('/') { path } else { value }
+}
+
+/// Undoes the `%XX` escapes a URI carries, leaving anything malformed exactly as it came.
+fn percent_decoded(value: &str) -> String {
+    let bytes = value.as_bytes();
+    let mut out = Vec::with_capacity(bytes.len());
+    let mut index = 0;
+    while index < bytes.len() {
+        if bytes[index] == b'%'
+            && let Some(byte) = bytes.get(index + 1..index + 3).and_then(hex_byte)
+        {
+            out.push(byte);
+            index += 3;
+            continue;
+        }
+        out.push(bytes[index]);
+        index += 1;
+    }
+    // A path is bytes, and a sender is free to send ones no encoding explains. Undoing the
+    // escapes must not be able to invent a different string than the one that arrived.
+    String::from_utf8(out).unwrap_or_else(|_| value.to_owned())
+}
+
+/// One escape's byte, when both digits are actually hexadecimal.
+fn hex_byte(pair: &[u8]) -> Option<u8> {
+    let digit = |byte: &u8| char::from(*byte).to_digit(16).map(|value| value as u8);
+    Some(digit(pair.first()?)? * 16 + digit(pair.get(1)?)?)
+}
+
 /// # Safety
 /// `hints` must be a live `a{sv}` dictionary.
 unsafe fn parse_flag(hints: *mut c_void, key: &CStr) -> bool {
@@ -954,7 +1035,7 @@ fn bounded_string(parameters: *mut c_void, index: usize) -> Result<String, ()> {
 #[cfg(test)]
 mod tests {
 
-    use super::{INTROSPECTION_XML, admits};
+    use super::{INTROSPECTION_XML, admits, percent_decoded};
 
     /// The interface this server exports, against the specification it claims to implement.
     ///
@@ -1194,6 +1275,61 @@ mod tests {
             "the site"
         );
         assert_eq!(request.body_links[0].target, "https://example.com");
+    }
+
+    #[test]
+    fn a_named_picture_outranks_the_applications_own_icon() {
+        // The specification's order: a notification that names a picture is showing that
+        // picture, not the logo of whatever sent it.
+        let request = with_hints("{'image-path': <'/usr/share/pixmaps/example.png'>}");
+        assert_eq!(request.app_icon, "/usr/share/pixmaps/example.png");
+
+        // The spelling older senders still use answers the same.
+        assert_eq!(
+            with_hints("{'image_path': <'/usr/share/pixmaps/example.png'>}").app_icon,
+            "/usr/share/pixmaps/example.png"
+        );
+
+        // With none of it, the application's icon is what there is.
+        assert_eq!(with_hints("@a{sv} {}").app_icon, "icon");
+        // And a hint of the wrong type is not a picture.
+        assert_eq!(with_hints("{'image-path': <uint32 1>}").app_icon, "icon");
+    }
+
+    #[test]
+    fn a_picture_named_as_a_uri_arrives_as_a_path() {
+        assert_eq!(
+            with_hints("{'image-path': <'file:///usr/share/pixmaps/example.png'>}").app_icon,
+            "/usr/share/pixmaps/example.png"
+        );
+        // A path with a space in it is where the escapes come from, and looking for a file whose
+        // name literally contains `%20` finds nothing.
+        assert_eq!(
+            with_hints("{'image-path': <'file:///home/a/My%20Pictures/a.png'>}").app_icon,
+            "/home/a/My Pictures/a.png"
+        );
+        // Not a local path once the scheme is off, so it is handed on as the name it looks like
+        // and fails as one. Deciding a sender is wrong is not this function's job.
+        assert_eq!(
+            with_hints("{'image-path': <'file://example.com/a.png'>}").app_icon,
+            "file://example.com/a.png"
+        );
+        // A theme icon name passes straight through, which is the third form the hint allows.
+        assert_eq!(
+            with_hints("{'image-path': <'face-smile'>}").app_icon,
+            "face-smile"
+        );
+    }
+
+    #[test]
+    fn a_malformed_escape_is_left_exactly_as_it_arrived() {
+        // Undoing escapes must never be able to invent a different string than the one sent.
+        assert_eq!(percent_decoded("100%"), "100%");
+        assert_eq!(percent_decoded("%zz"), "%zz");
+        assert_eq!(percent_decoded("%2"), "%2");
+        assert_eq!(percent_decoded("a%2Fb"), "a/b");
+        // Bytes no encoding explains come back untouched rather than half-decoded.
+        assert_eq!(percent_decoded("%ff"), "%ff");
     }
 
     #[test]
