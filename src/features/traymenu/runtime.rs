@@ -265,6 +265,7 @@ mod tests {
             label: label.into(),
             kind,
             enabled,
+            toggle: None,
         }
     }
 

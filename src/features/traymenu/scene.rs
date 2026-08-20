@@ -1,10 +1,10 @@
 //! Pure geometry and drawing for a tray item's menu.
 
-use crate::platform::dbusmenu::{EntryKind, MenuEntry};
+use crate::platform::dbusmenu::{EntryKind, MenuEntry, ToggleKind, ToggleState};
 use crate::runtime::overlay::{OverlayScene, OverlayText};
 use crate::shared::ui::{
-    Color, CornerRadii, FontStack, Rect, RoundedRect, TextAlignment, TextConstraint, TextOverflow,
-    TextStyle,
+    Border, Color, CornerRadii, FontStack, Rect, RoundedRect, TextAlignment, TextConstraint,
+    TextOverflow, TextStyle,
 };
 use crate::theme::{Palette, Theme};
 
@@ -25,6 +25,18 @@ const LABEL_INSET: f32 = 10.0;
 const SUBMENU_MARKER: &str = "\u{203a}";
 const BACK_MARKER: &str = "\u{2039}";
 const MARKER_WIDTH: f32 = 20.0;
+/// The box that carries an entry's own state, and the air between it and the label.
+const TOGGLE_SIZE: f32 = 14.0;
+const TOGGLE_BORDER: f32 = 1.0;
+/// Square for a check, a full circle for a radio. The shape is the difference between "this is
+/// on" and "this is the one that is on", so it is the thing that has to be legible at a glance.
+const TOGGLE_RADIUS: f32 = 3.0;
+const TOGGLE_GAP: f32 = 8.0;
+/// What is drawn inside the box, and only when there is something to say. An empty box is an
+/// entry that is off, which is exactly as much as it should claim.
+const TOGGLE_ON: &str = "\u{2713}";
+const TOGGLE_MIXED: &str = "\u{2013}";
+const TOGGLE_MARK_SIZE: f32 = 11.0;
 /// How far the menu sits from the icon that opened it, and from the edges of the display.
 const ANCHOR_GAP: f32 = 6.0;
 const SCREEN_MARGIN: f32 = 8.0;
@@ -36,6 +48,10 @@ struct Colors {
     text: Color,
     text_muted: Color,
     separator: Color,
+    /// The edge of a state box. Its own tone rather than the separator's: a rule between groups
+    /// and the outline of a control are different weights of the same idea, and at fourteen
+    /// pixels the fainter of the two disappears.
+    toggle_outline: Color,
 }
 
 impl Colors {
@@ -46,6 +62,7 @@ impl Colors {
             text: palette.text,
             text_muted: palette.text_muted,
             separator: palette.surface_raised,
+            toggle_outline: palette.border,
         }
     }
 }
@@ -179,6 +196,14 @@ pub(crate) fn compose(
         return scene;
     }
 
+    // Reserved for the whole menu rather than per row, so every label starts at the same place.
+    // A gutter that appeared only on the rows that use it would step the text in and out down
+    // the list, and a menu where half the entries are switches would read as two menus.
+    let gutter = if entries.iter().any(|entry| entry.toggle.is_some()) {
+        TOGGLE_SIZE + TOGGLE_GAP
+    } else {
+        0.0
+    };
     for (index, entry) in entries.iter().enumerate() {
         let bounds = layout.row(entries, index);
         if entry.kind == EntryKind::Separator {
@@ -201,17 +226,63 @@ pub(crate) fn compose(
                 colors.row_hover,
             ));
         }
+        if let Some(toggle) = entry.toggle {
+            let box_bounds = Rect::new(
+                bounds.x + LABEL_INSET,
+                bounds.y + (ROW_HEIGHT - TOGGLE_SIZE) * 0.5,
+                TOGGLE_SIZE,
+                TOGGLE_SIZE,
+            );
+            let mut outline = RoundedRect::new(
+                box_bounds,
+                CornerRadii::all(match toggle.kind {
+                    ToggleKind::Check => TOGGLE_RADIUS,
+                    ToggleKind::Radio => TOGGLE_SIZE * 0.5,
+                }),
+                Color::TRANSPARENT,
+            );
+            outline.border = Some(Border {
+                width: TOGGLE_BORDER,
+                color: if entry.enabled {
+                    colors.toggle_outline
+                } else {
+                    colors.separator
+                },
+            });
+            scene.shapes.push(outline);
+            let mark = match toggle.state {
+                ToggleState::On => Some(TOGGLE_ON),
+                ToggleState::Mixed => Some(TOGGLE_MIXED),
+                // An empty box, which is the whole of what "off" has to say.
+                ToggleState::Off => None,
+            };
+            if let Some(mark) = mark {
+                scene.text.push(text(
+                    mark,
+                    box_bounds,
+                    box_bounds.y + TOGGLE_SIZE * 0.5 + TOGGLE_MARK_SIZE * 0.35,
+                    TOGGLE_MARK_SIZE,
+                    if entry.enabled {
+                        colors.text
+                    } else {
+                        colors.text_muted
+                    },
+                    TextAlignment::Center,
+                ));
+            }
+        }
+        let label_x = if entry.kind == EntryKind::Back {
+            // A back row's own marker takes the space its label would start in.
+            bounds.x + LABEL_INSET + MARKER_WIDTH
+        } else {
+            bounds.x + LABEL_INSET + gutter
+        };
         scene.text.push(text(
             &entry.label,
             Rect::new(
-                // A back row's own marker takes the space its label would start in.
-                if entry.kind == EntryKind::Back {
-                    bounds.x + LABEL_INSET + MARKER_WIDTH
-                } else {
-                    bounds.x + LABEL_INSET
-                },
+                label_x,
                 bounds.y,
-                bounds.width - LABEL_INSET * 2.0 - MARKER_WIDTH,
+                bounds.x + bounds.width - LABEL_INSET - MARKER_WIDTH - label_x,
                 ROW_HEIGHT,
             ),
             bounds.y + ROW_HEIGHT * 0.5 + LABEL_SIZE * 0.35,
@@ -277,6 +348,7 @@ fn text(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::platform::dbusmenu::Toggle;
 
     fn entry(id: i32, label: &str, kind: EntryKind, enabled: bool) -> MenuEntry {
         MenuEntry {
@@ -284,7 +356,126 @@ mod tests {
             label: label.into(),
             kind,
             enabled,
+            toggle: None,
         }
+    }
+
+    /// One menu composed on a fixed surface, which is all these tests vary anything against.
+    fn scene_of(entries: &[MenuEntry]) -> OverlayScene {
+        compose("Example", entries, None, None, &Theme::DEFAULT, 1920, 1080)
+    }
+
+    fn toggle_entry(id: i32, label: &str, kind: ToggleKind, state: ToggleState) -> MenuEntry {
+        MenuEntry {
+            toggle: Some(Toggle { kind, state }),
+            ..entry(id, label, EntryKind::Command, true)
+        }
+    }
+
+    #[test]
+    fn a_switch_that_is_on_does_not_look_like_one_that_is_off() {
+        // The whole point of the feature: before this, a checked entry and an unchecked one were
+        // the same row with the same ink, and a menu of toggles said nothing about its own state.
+        let on = scene_of(&[toggle_entry(1, "Mute", ToggleKind::Check, ToggleState::On)]);
+        let off = scene_of(&[toggle_entry(1, "Mute", ToggleKind::Check, ToggleState::Off)]);
+
+        assert!(on.text.iter().any(|text| text.content == TOGGLE_ON));
+        assert!(!off.text.iter().any(|text| text.content == TOGGLE_ON));
+        // Both still draw the box: an empty one is what "off" looks like, and no box at all
+        // would read as an ordinary command.
+        assert_eq!(box_count(&on), 1);
+        assert_eq!(box_count(&off), 1);
+    }
+
+    #[test]
+    fn a_radio_is_round_and_a_checkbox_is_not() {
+        // Not decoration: a check says "this is on", a radio says "this is the one that is on".
+        // Drawn the same, the menu would be wrong about what a press is going to do.
+        let check = scene_of(&[toggle_entry(1, "Bold", ToggleKind::Check, ToggleState::On)]);
+        let radio = scene_of(&[toggle_entry(
+            1,
+            "Medium",
+            ToggleKind::Radio,
+            ToggleState::On,
+        )]);
+
+        assert_eq!(toggle_radius(&check), TOGGLE_RADIUS);
+        assert_eq!(toggle_radius(&radio), TOGGLE_SIZE * 0.5);
+    }
+
+    #[test]
+    fn a_toggle_declared_without_a_state_says_neither() {
+        // The specification's default is indeterminate, not off. Guessing off would draw a
+        // definite answer to a question the application declined to answer.
+        let mixed = scene_of(&[toggle_entry(
+            1,
+            "Partly",
+            ToggleKind::Check,
+            ToggleState::Mixed,
+        )]);
+
+        assert!(mixed.text.iter().any(|text| text.content == TOGGLE_MIXED));
+        assert!(!mixed.text.iter().any(|text| text.content == TOGGLE_ON));
+    }
+
+    #[test]
+    fn every_label_starts_in_the_same_place_once_one_entry_is_a_switch() {
+        // A gutter that appeared only on the rows that use it would step the text in and out
+        // down the list, and a menu half of whose entries are switches would read as two menus.
+        let mixed_menu = [
+            toggle_entry(1, "Mute", ToggleKind::Check, ToggleState::On),
+            entry(2, "Open", EntryKind::Command, true),
+        ];
+        let scene = scene_of(&mixed_menu);
+        let labels: Vec<f32> = scene
+            .text
+            .iter()
+            .filter(|text| text.content == "Mute" || text.content == "Open")
+            .map(|text| text.baseline.0)
+            .collect();
+
+        assert_eq!(labels.len(), 2);
+        assert_eq!(labels[0], labels[1]);
+        // And it is inset past the box rather than sitting on top of it.
+        assert!(labels[0] >= LABEL_INSET + TOGGLE_SIZE);
+    }
+
+    #[test]
+    fn a_menu_with_no_switches_reserves_nothing() {
+        // Most menus have none, and paying a gutter for a control nobody published would push
+        // every label of every ordinary menu to the right for no reason.
+        let plain = scene_of(&[entry(1, "Open", EntryKind::Command, true)]);
+        let switched = scene_of(&[toggle_entry(1, "Open", ToggleKind::Check, ToggleState::Off)]);
+
+        let x = |scene: &OverlayScene| {
+            scene
+                .text
+                .iter()
+                .find(|text| text.content == "Open")
+                .expect("the label is drawn")
+                .baseline
+                .0
+        };
+        assert!(x(&plain) < x(&switched));
+    }
+
+    /// How many state boxes a scene drew, told apart from panel and hover fills by their size.
+    fn box_count(scene: &OverlayScene) -> usize {
+        scene
+            .shapes
+            .iter()
+            .filter(|shape| shape.bounds.width == TOGGLE_SIZE && shape.border.is_some())
+            .count()
+    }
+
+    fn toggle_radius(scene: &OverlayScene) -> f32 {
+        scene
+            .shapes
+            .iter()
+            .find(|shape| shape.bounds.width == TOGGLE_SIZE && shape.border.is_some())
+            .expect("the state box is drawn")
+            .radii
+            .top_left
     }
 
     fn menu() -> Vec<MenuEntry> {

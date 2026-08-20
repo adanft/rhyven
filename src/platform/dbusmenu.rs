@@ -37,6 +37,37 @@ pub(crate) enum EntryKind {
 /// them and start at zero, so nothing real can collide with it.
 pub(crate) const BACK_ID: i32 = -1;
 
+/// Whether an entry carries a state of its own, and which shape says so.
+///
+/// The two are drawn differently on purpose, and the difference is not decoration: a check says
+/// "this is on, and turning it off changes nothing else", a radio says "this is the one of the
+/// set that is on, and turning another on turns this off". A menu that drew them the same would
+/// be telling the user the wrong thing about what a press is about to do.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum ToggleKind {
+    Check,
+    Radio,
+}
+
+/// What that state currently is.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum ToggleState {
+    Off,
+    On,
+    /// Neither, which the protocol allows and a sender uses for a group that is partly on. Also
+    /// what an entry that declares a toggle and never says more than that is: the specification
+    /// puts the default here rather than at off, and guessing off would draw a definite answer
+    /// to a question the application declined to answer.
+    Mixed,
+}
+
+/// The state an entry carries, for the entries that carry one.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) struct Toggle {
+    pub kind: ToggleKind,
+    pub state: ToggleState,
+}
+
 /// The row that leaves a submenu.
 pub(crate) fn back_entry() -> MenuEntry {
     MenuEntry {
@@ -44,6 +75,7 @@ pub(crate) fn back_entry() -> MenuEntry {
         label: "Back".to_owned(),
         kind: EntryKind::Back,
         enabled: true,
+        toggle: None,
     }
 }
 
@@ -59,6 +91,9 @@ pub(crate) struct MenuEntry {
     /// Whether it can be pressed. A greyed entry is still shown: it tells the user the thing
     /// exists and is unavailable, which is more than leaving it out does.
     pub enabled: bool,
+    /// The state it carries, for an entry that is a switch rather than a command. Absent for
+    /// every ordinary entry, which is most of them.
+    pub toggle: Option<Toggle>,
 }
 
 /// The object path an item publishes its menu at, or `None` when it publishes none.
@@ -92,7 +127,14 @@ pub(crate) fn entries(bus: &SystemBus, service: &str, menu: &str, parent: i32) -
         SystemBus::layout_argument(
             parent,
             DEPTH,
-            &["label", "type", "enabled", "children-display"],
+            &[
+                "label",
+                "type",
+                "enabled",
+                "children-display",
+                "toggle-type",
+                "toggle-state",
+            ],
         ),
     ) else {
         return Vec::new();
@@ -146,9 +188,36 @@ fn entry(item: &super::system_bus::Variant) -> Option<MenuEntry> {
             .lookup("enabled")
             .and_then(|value| value.as_bool())
             .unwrap_or(true),
+        toggle: toggle(&properties),
         id,
         kind,
     })
+}
+
+/// The state an entry carries, when it declares that it carries one.
+///
+/// The kind decides whether there is a state at all: an entry with no `toggle-type` is a command
+/// however its `toggle-state` reads, and one that names a type nothing here draws is treated the
+/// same way rather than guessed at.
+fn toggle(properties: &super::system_bus::Variant) -> Option<Toggle> {
+    let kind = match properties
+        .lookup("toggle-type")
+        .and_then(|value| value.as_string())
+        .as_deref()
+    {
+        Some("checkmark") => ToggleKind::Check,
+        Some("radio") => ToggleKind::Radio,
+        _ => return None,
+    };
+    let state = match properties
+        .lookup("toggle-state")
+        .and_then(|value| value.as_i32())
+    {
+        Some(1) => ToggleState::On,
+        Some(0) => ToggleState::Off,
+        _ => ToggleState::Mixed,
+    };
+    Some(Toggle { kind, state })
 }
 
 fn label(properties: &super::system_bus::Variant, id: i32, kind: EntryKind) -> String {
