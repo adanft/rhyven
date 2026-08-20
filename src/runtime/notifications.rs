@@ -72,9 +72,6 @@ use std::ffi::{CStr, c_char, c_void};
 use std::ptr;
 use std::time::{Duration, Instant};
 
-/// How far the toast column sits below the screen's top edge — under the bar, with the
-/// reference's own clearance.
-const TOP_MARGIN: i32 = 52;
 /// The bar's own layer. `bottom`, matching the reference: a fullscreen window is asking to be
 /// the whole screen, and a bar that stayed painted over it would be refusing.
 const LAYER_BOTTOM: u32 = 1;
@@ -87,6 +84,10 @@ const ANCHOR_RIGHT: u32 = 8;
 /// The center is anchored to two edges, so it sits in the corner instead of being centered
 /// along one edge like the toast column.
 const CENTER_ANCHOR: u32 = ANCHOR_TOP | ANCHOR_RIGHT;
+/// The toast column is anchored to the same corner as the center, and for the same reason: it is
+/// the corner the panel it belongs to lives in, and a column down the middle of the screen sits
+/// over whatever the user is actually looking at.
+const TOAST_ANCHOR: u32 = ANCHOR_TOP | ANCHOR_RIGHT;
 const CENTER_MARGIN: i32 = 24;
 /// How long a pairing question waits before it gives up on its own.
 ///
@@ -1966,8 +1967,10 @@ impl NotificationRuntime {
                 return;
             }
             layer_set_size(surface.layer, TOAST_WIDTH, TOAST_HEIGHT);
-            layer_set_anchor(surface.layer, ANCHOR_TOP);
-            layer_set_margin(surface.layer, TOP_MARGIN, 0, 0, 0);
+            layer_set_anchor(surface.layer, TOAST_ANCHOR);
+            // Flush into the corner the compositor offers, which is already below the bar's
+            // reserved strip. Every gap the design asks for is padding inside the surface.
+            layer_set_margin(surface.layer, 0, 0, 0, 0);
             layer_set_exclusive_zone(surface.layer, 0);
             layer_set_keyboard_interactivity(surface.layer, 0);
             surface_set_buffer_scale(surface.surface, surface.scale.buffer_scale());

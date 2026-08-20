@@ -10,6 +10,12 @@ use super::card::{
 };
 use crate::shared::ui::{Rect, RoundedRect, Text};
 
+/// How far in from the right edge of the output the cards sit.
+///
+/// Expressed as padding inside the surface rather than as a margin asked of the compositor, and
+/// the two are the same thing here: the surface is transparent, anchored flush into the corner,
+/// and draws nothing outside the cards. Splitting one gap across both would only make it
+/// possible for them to disagree.
 const OUTER_PADDING: f32 = 12.0;
 /// How far off its resting place a card starts.
 ///
@@ -17,7 +23,12 @@ const OUTER_PADDING: f32 = 12.0;
 /// drawn half-clipped by it — a toast that faded in from the middle of the column would read as
 /// something appearing rather than as something arriving.
 const ARRIVAL_SLIDE: f32 = CARD_WIDTH + OUTER_PADDING;
-const TOP_PADDING: f32 = 12.0;
+/// How far below the bar the first card's top edge sits.
+///
+/// Counted from what the compositor hands this surface, not from the top of the output. The bar
+/// reserves its own height through its exclusive zone, so a margin measured from the screen edge
+/// would spend that height a second time and push the whole column down by a bar.
+const TOP_PADDING: f32 = 10.0;
 /// The same five cards the admission policy keeps visible.
 pub(crate) const VISIBLE_CARDS: usize = 5;
 
