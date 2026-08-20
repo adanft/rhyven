@@ -29,13 +29,42 @@ const ARRIVAL_SLIDE: f32 = CARD_WIDTH + OUTER_PADDING;
 /// reserves its own height through its exclusive zone, so a margin measured from the screen edge
 /// would spend that height a second time and push the whole column down by a bar.
 const TOP_PADDING: f32 = 10.0;
-/// The same five cards the admission policy keeps visible.
-pub(crate) const VISIBLE_CARDS: usize = 5;
+/// How much room the column leaves above the bottom of the output.
+const BOTTOM_MARGIN: f32 = 12.0;
+/// What one more card costs: its own worst-case height and the gap above it.
+const CARD_STEP: u32 = MAX_CARD_HEIGHT as u32 + CARD_GAP as u32;
+/// How many cards to keep before any output has said how tall it is.
+///
+/// Only ever used for the moment between the shell starting and the compositor answering, and
+/// for the pure tests that have no compositor to ask. The reference stands on the same number
+/// for the same reason.
+pub(crate) const DEFAULT_VISIBLE_CARDS: usize = 4;
 
 pub(crate) const SURFACE_WIDTH: u32 = (CARD_WIDTH + OUTER_PADDING * 2.0) as u32;
-pub(crate) const SURFACE_HEIGHT: u32 = (TOP_PADDING * 2.0
-    + MAX_CARD_HEIGHT * VISIBLE_CARDS as f32
-    + CARD_GAP * (VISIBLE_CARDS as f32 - 1.0)) as u32;
+
+/// How many cards an output this tall has room for, and never fewer than one.
+///
+/// A column is as long as the screen it is on: a laptop panel should not be asked to draw past
+/// its own edge, and a tall monitor has no reason to stop at four when it could show ten. The
+/// count is measured against the tallest a card can be rather than a typical one, because every
+/// card is drawn inside the surface this number sizes — counting against an average would clip
+/// exactly the cards that earned their height.
+///
+/// One card is the floor. A screen too short to fit even that is a screen the column is
+/// unreadable on either way, and showing nothing would lose the notification instead.
+pub(crate) const fn visible_cards(output_height: u32) -> usize {
+    let available = output_height.saturating_sub(TOP_PADDING as u32 + BOTTOM_MARGIN as u32);
+    // The gap is added back because the last card in a column has no gap under it, so N cards
+    // cost `N * CARD_STEP - CARD_GAP` rather than `N * CARD_STEP`.
+    let fits = (available + CARD_GAP as u32) / CARD_STEP;
+    if fits < 1 { 1 } else { fits as usize }
+}
+
+/// How tall the surface must be to hold that many cards at their worst.
+pub(crate) const fn surface_height(visible: usize) -> u32 {
+    let visible = if visible < 1 { 1 } else { visible as u32 };
+    TOP_PADDING as u32 + visible * CARD_STEP - CARD_GAP as u32 + BOTTOM_MARGIN as u32
+}
 
 /// Whether this card has stopped being a control.
 ///
@@ -61,13 +90,24 @@ pub(crate) struct ToastScene<'a> {
     pub text: Vec<Text<'a>>,
 }
 
-/// Fixed toast-surface geometry in logical surface coordinates.
-#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
-pub(crate) struct ToastStack;
+/// Toast-surface geometry in logical surface coordinates, for a surface holding this many cards.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) struct ToastStack {
+    /// However many the output this is drawn on has room for. Carried rather than read from a
+    /// constant so the placement, the hit test and the surface's own height cannot disagree
+    /// about how long the column is.
+    visible: usize,
+}
+
+impl Default for ToastStack {
+    fn default() -> Self {
+        Self::new(DEFAULT_VISIBLE_CARDS)
+    }
+}
 
 impl ToastStack {
-    pub(crate) const fn new() -> Self {
-        Self
+    pub(crate) const fn new(visible: usize) -> Self {
+        Self { visible }
     }
 
     /// Places the visible cards top down. Anything past the visible bound is not drawn, because
@@ -83,7 +123,7 @@ impl ToastStack {
     pub(crate) fn cards(self, records: &[CardRecord<'_>]) -> Vec<Card> {
         records
             .iter()
-            .take(VISIBLE_CARDS)
+            .take(self.visible)
             .scan(TOP_PADDING, |top, record| {
                 let card = Card::new(OUTER_PADDING + slide_offset(record), *top, record);
                 // The room a card takes closes as it leaves, which is the whole of the reflow:
@@ -200,6 +240,47 @@ mod tests {
     use crate::notification::markup::BodyLink;
     use crate::notification::model::{NotificationAction, NotificationId, Urgency};
 
+    #[test]
+    fn a_taller_screen_holds_a_longer_column() {
+        // A laptop panel, a common desktop monitor, and a tall one, at the heights they
+        // actually report.
+        let short = visible_cards(1080);
+        let ordinary = visible_cards(1440);
+        let tall = visible_cards(2160);
+
+        assert!(short < ordinary, "{short} < {ordinary}");
+        assert!(ordinary < tall, "{ordinary} < {tall}");
+    }
+
+    #[test]
+    fn every_column_it_reports_fits_the_screen_it_was_measured_from() {
+        // The whole point of the count: the surface sized for it must not reach past the output
+        // it is drawn on, or the last card would be drawn into nothing.
+        for height in [240, 600, 720, 768, 800, 1080, 1200, 1440, 1600, 2160, 4320] {
+            let visible = visible_cards(height);
+            let surface = surface_height(visible);
+            assert!(
+                surface <= height || visible == 1,
+                "{visible} cards need {surface} on a screen of {height}"
+            );
+            // And it takes every card the screen has room for, rather than stopping short.
+            assert!(
+                surface_height(visible + 1) > height,
+                "{} cards would still have fit in {height}",
+                visible + 1
+            );
+        }
+    }
+
+    #[test]
+    fn a_screen_with_no_room_still_shows_one() {
+        // Showing nothing would lose the notification outright, which is worse than a column
+        // that runs past the edge of a screen it was never going to be readable on.
+        assert_eq!(visible_cards(0), 1);
+        assert_eq!(visible_cards(1), 1);
+        assert_eq!(visible_cards(MAX_CARD_HEIGHT as u32), 1);
+    }
+
     struct Entry {
         id: NotificationId,
         summary: String,
@@ -255,10 +336,10 @@ mod tests {
         // one notification going away.
         let entries = entries(3);
         let mut records = records(&entries);
-        let settled = ToastStack::new().cards(&records);
+        let settled = ToastStack::default().cards(&records);
 
         records[0].departure = 1.0;
-        let closed = ToastStack::new().cards(&records);
+        let closed = ToastStack::default().cards(&records);
 
         // Everything below has risen by exactly the room the first one gave up.
         let freed = settled[1].layout.bounds.y - settled[0].layout.bounds.y;
@@ -274,7 +355,7 @@ mod tests {
         // Half way, they are half way. A gap that closed in one step would be the jump again,
         // just later.
         records[0].departure = 0.5;
-        let halfway = ToastStack::new().cards(&records);
+        let halfway = ToastStack::default().cards(&records);
         assert!(halfway[1].layout.bounds.y < settled[1].layout.bounds.y);
         assert!(halfway[1].layout.bounds.y > closed[1].layout.bounds.y);
 
@@ -289,7 +370,7 @@ mod tests {
         // press landing on a notification that has already been answered.
         let entries = entries(2);
         let mut records = records(&entries);
-        let stack = ToastStack::new();
+        let stack = ToastStack::default();
         let card = stack.cards(&records)[0];
         // The one control every toast has, so the baseline below is a press that really would
         // have done something.
@@ -323,10 +404,10 @@ mod tests {
         // reading, which is the one thing a notification must not do to the one before it.
         let entries = entries(2);
         let mut records = records(&entries);
-        let settled = ToastStack::new().cards(&records);
+        let settled = ToastStack::default().cards(&records);
 
         records[0].arrival = 0.0;
-        let arriving = ToastStack::new().cards(&records);
+        let arriving = ToastStack::default().cards(&records);
 
         // The new card starts entirely past the edge, never half-clipped by it.
         assert!(arriving[0].layout.bounds.x >= SURFACE_WIDTH as f32);
@@ -339,12 +420,12 @@ mod tests {
 
         // And it travels the whole way, arriving exactly where a settled card sits.
         records[0].arrival = 0.5;
-        let halfway = ToastStack::new().cards(&records)[0].layout.bounds.x;
+        let halfway = ToastStack::default().cards(&records)[0].layout.bounds.x;
         assert!(halfway > settled[0].layout.bounds.x);
         assert!(halfway < arriving[0].layout.bounds.x);
         records[0].arrival = 1.0;
         assert_eq!(
-            ToastStack::new().cards(&records)[0].layout.bounds.x,
+            ToastStack::default().cards(&records)[0].layout.bounds.x,
             settled[0].layout.bounds.x
         );
     }
@@ -356,18 +437,18 @@ mod tests {
         let entries = entries(1);
         let mut records = records(&entries);
         records[0].arrival = 0.25;
-        let card = ToastStack::new().cards(&records)[0];
+        let card = ToastStack::default().cards(&records)[0];
         let inside = (card.layout.bounds.x + 4.0, card.layout.bounds.y + 4.0);
         let resting = (OUTER_PADDING + 4.0, card.layout.bounds.y + 4.0);
 
         assert!(
-            ToastStack::new()
+            ToastStack::default()
                 .card_at(inside.0, inside.1, &records)
                 .is_some()
         );
         // Where it will be is not where it is.
         assert!(
-            ToastStack::new()
+            ToastStack::default()
                 .card_at(resting.0, resting.1, &records)
                 .is_none()
         );
@@ -375,33 +456,35 @@ mod tests {
 
     #[test]
     fn the_surface_holds_a_full_stack_of_the_tallest_cards() {
-        let entries = entries(VISIBLE_CARDS);
+        let entries = entries(DEFAULT_VISIBLE_CARDS);
         let mut records = records(&entries);
-        let cards = ToastStack::new().cards(&records);
-        let last = cards[VISIBLE_CARDS - 1].layout.bounds;
+        let cards = ToastStack::default().cards(&records);
+        let last = cards[DEFAULT_VISIBLE_CARDS - 1].layout.bounds;
 
         assert_eq!(SURFACE_WIDTH, 404);
-        assert_eq!(cards.len(), VISIBLE_CARDS);
+        assert_eq!(cards.len(), DEFAULT_VISIBLE_CARDS);
         assert_eq!(cards[0].layout.bounds.y, TOP_PADDING);
         assert_eq!(cards[0].layout.bounds.x, OUTER_PADDING);
         assert_eq!(SURFACE_WIDTH as f32 - (last.x + last.width), OUTER_PADDING);
         // Ordinary cards leave the surface with room to spare — it is allocated once for the
         // worst case rather than resized every time a body grows.
-        assert!(last.y + last.height < SURFACE_HEIGHT as f32 - TOP_PADDING);
+        assert!(last.y + last.height < surface_height(DEFAULT_VISIBLE_CARDS) as f32 - TOP_PADDING);
 
         // And the worst case is a full stack of cards at the body cap, which still fits.
         for record in &mut records {
             record.body_lines = u16::MAX;
         }
-        let tallest = ToastStack::new().cards(&records);
-        let bottom = tallest[VISIBLE_CARDS - 1].layout.bounds;
-        assert!(bottom.y + bottom.height <= SURFACE_HEIGHT as f32 - TOP_PADDING);
+        let tallest = ToastStack::default().cards(&records);
+        let bottom = tallest[DEFAULT_VISIBLE_CARDS - 1].layout.bounds;
+        assert!(
+            bottom.y + bottom.height <= surface_height(DEFAULT_VISIBLE_CARDS) as f32 - TOP_PADDING
+        );
     }
 
     #[test]
     fn cards_stack_downward_without_touching() {
         let entries = entries(3);
-        let cards = ToastStack::new().cards(&records(&entries));
+        let cards = ToastStack::default().cards(&records(&entries));
 
         assert_eq!(
             cards[1].layout.bounds.y - (cards[0].layout.bounds.y + cards[0].layout.bounds.height),
@@ -416,19 +499,19 @@ mod tests {
 
     #[test]
     fn the_stack_never_draws_past_its_visible_bound() {
-        let entries = entries(VISIBLE_CARDS + 4);
+        let entries = entries(DEFAULT_VISIBLE_CARDS + 4);
 
-        let cards = ToastStack::new().cards(&records(&entries));
+        let cards = ToastStack::default().cards(&records(&entries));
 
-        assert_eq!(cards.len(), VISIBLE_CARDS);
-        let last = cards[VISIBLE_CARDS - 1].layout.bounds;
-        assert!(last.y + last.height <= SURFACE_HEIGHT as f32);
+        assert_eq!(cards.len(), DEFAULT_VISIBLE_CARDS);
+        let last = cards[DEFAULT_VISIBLE_CARDS - 1].layout.bounds;
+        assert!(last.y + last.height <= surface_height(DEFAULT_VISIBLE_CARDS) as f32);
     }
 
     #[test]
     fn the_input_region_covers_the_cards_and_nothing_else() {
         let entries = entries(2);
-        let stack = ToastStack::new();
+        let stack = ToastStack::default();
         let records = records(&entries);
 
         let region = stack.input_region(&records);
@@ -440,7 +523,7 @@ mod tests {
         let gap_y = region[0].y + region[0].height + CARD_GAP * 0.5;
         assert!(!region.iter().any(|rect| rect.contains(region[0].x, gap_y)));
         assert!(!region.iter().any(|rect| rect.contains(1.0, 1.0)));
-        assert!(ToastStack::new().input_region(&[]).is_empty());
+        assert!(ToastStack::default().input_region(&[]).is_empty());
     }
 
     #[test]
@@ -450,7 +533,7 @@ mod tests {
             key: "open".into(),
             label: "Open".into(),
         }];
-        let stack = ToastStack::new();
+        let stack = ToastStack::default();
         let records = records(&entries);
         let cards = stack.cards(&records);
 
@@ -482,7 +565,7 @@ mod tests {
             key: "open".into(),
             label: "Open".into(),
         }];
-        let stack = ToastStack::new();
+        let stack = ToastStack::default();
         let records = records(&entries);
         let cards = stack.cards(&records);
 
@@ -510,7 +593,7 @@ mod tests {
     #[test]
     fn card_at_finds_plain_body_text_that_hover_would_ignore() {
         let entries = entries(2);
-        let stack = ToastStack::new();
+        let stack = ToastStack::default();
         let records = records(&entries);
         let cards = stack.cards(&records);
         let body = cards[0].layout.bounds;
@@ -540,8 +623,9 @@ mod tests {
         // Hovering card 0's dismiss must not tint card 1's, and vice versa: each scene call only
         // ever carries one (index, zone) pair, so this is really checking the routing, not the
         // per-card fill logic already covered in card.rs's own tests.
-        let hovered = ToastStack::new().scene(&records, Some((0, CardZone::Dismiss)), 1.0, COLORS);
-        let unhovered = ToastStack::new().scene(&records, None, 1.0, COLORS);
+        let hovered =
+            ToastStack::default().scene(&records, Some((0, CardZone::Dismiss)), 1.0, COLORS);
+        let unhovered = ToastStack::default().scene(&records, None, 1.0, COLORS);
 
         assert_ne!(hovered.shapes, unhovered.shapes);
         // Card 1's shapes (surface, accent, dismiss) sit right after card 0's in the flat list.
@@ -557,7 +641,7 @@ mod tests {
         let entries = entries(2);
         let records = records(&entries);
 
-        let scene = ToastStack::new().scene(&records, None, 1.0, COLORS);
+        let scene = ToastStack::default().scene(&records, None, 1.0, COLORS);
 
         assert_eq!(scene.shapes.len(), 2 * 3);
         let contents: Vec<_> = scene.text.iter().map(|item| item.content).collect();

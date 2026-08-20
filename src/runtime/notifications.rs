@@ -26,7 +26,7 @@ use crate::notification::model::{
 };
 use crate::notification::state::{NotificationEffect, NotificationState};
 use crate::notification::toast_stack::{
-    SURFACE_HEIGHT as TOAST_HEIGHT, SURFACE_WIDTH as TOAST_WIDTH, ToastStack, VISIBLE_CARDS,
+    DEFAULT_VISIBLE_CARDS, SURFACE_WIDTH as TOAST_WIDTH, ToastStack, surface_height, visible_cards,
 };
 use crate::platform::audio::{self, AudioEvents, AudioState};
 use crate::platform::backlight::{self, Brightness};
@@ -157,6 +157,8 @@ const KEYBOARD_NONE: u32 = 0;
 const WL_POINTER_BUTTON_STATE_PRESSED: u32 = 1;
 const WL_POINTER_AXIS_VERTICAL_SCROLL: u32 = 0;
 const BTN_LEFT: u32 = 0x110;
+/// The one mode flag that matters here: the mode the output is actually running.
+const WL_OUTPUT_MODE_CURRENT: u32 = 1;
 const BTN_RIGHT: u32 = 0x111;
 const BTN_MIDDLE: u32 = 0x112;
 /// Wayland delivers pointer coordinates as 24.8 fixed point in surface-local logical pixels,
@@ -169,6 +171,9 @@ struct NamedOutput {
     proxy: *mut wl_output,
     name: String,
     scale: i32,
+    /// The current mode's height in physical pixels, or zero until the compositor has said.
+    /// Physical rather than logical because the scale can arrive after it and change under it.
+    height: i32,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -1888,6 +1893,43 @@ impl NotificationRuntime {
         self.try_render();
     }
 
+    /// How long the column may be, given the screens it is actually drawn on.
+    ///
+    /// The shortest live output decides, because every output draws the same column: sizing to
+    /// the tallest would let a card fall off the bottom of the smallest screen, and the column
+    /// is one presentation rather than one per monitor.
+    ///
+    /// An output that has not reported a mode yet is skipped rather than counted as zero — its
+    /// height arrives moments later and this runs again when it does.
+    fn toast_capacity(&self) -> usize {
+        self.outputs
+            .iter()
+            .filter(|output| output.height > 0)
+            .map(|output| visible_cards(output.height as u32 / output.scale.max(1) as u32))
+            .min()
+            .unwrap_or(DEFAULT_VISIBLE_CARDS)
+    }
+
+    /// Applies that length to the admission policy and to every surface already on screen.
+    ///
+    /// The surface has to follow the count: it is allocated once for the worst case, so a column
+    /// that grew past what its surface can hold would simply draw its last cards into nothing.
+    fn resolve_toast_capacity(&mut self) {
+        let capacity = self.toast_capacity();
+        if capacity == self.state.visible_capacity() {
+            return;
+        }
+        let now = self.now();
+        self.state.set_visible_capacity(capacity, now);
+        for index in 0..self.toasts.toasts().len() {
+            let toast = &mut self.toasts.toasts_mut()[index];
+            // SAFETY: an already-live toast surface owned by this runtime.
+            unsafe { layer_set_size(toast.surface.layer, TOAST_WIDTH, surface_height(capacity)) };
+            toast.surface.pacing.mark_dirty();
+        }
+        self.reconcile_toast_hover();
+    }
+
     /// Gives every live output a toast column and takes it from every output that left. Every
     /// instance draws the same content — `NotificationState` is the only source of truth — so
     /// this only ever differs by which outputs currently exist, exactly like `resolve_bars`.
@@ -1895,6 +1937,7 @@ impl NotificationRuntime {
         if self.presentation_disabled || self.display.is_null() || self.layer_shell.is_null() {
             return;
         }
+        self.resolve_toast_capacity();
         let live: Vec<_> = self
             .outputs
             .iter()
@@ -1940,6 +1983,7 @@ impl NotificationRuntime {
 
     fn create_toast(&mut self, output_global: u32, scale: i32) {
         let output = self.output_proxy(output_global);
+        let visible = self.state.visible_capacity();
         let mut surface = LayerSurface {
             scale: SurfaceScale::Integer(scale),
             ..LayerSurface::default()
@@ -1966,7 +2010,7 @@ impl NotificationRuntime {
                 surface.destroy(synthetic);
                 return;
             }
-            layer_set_size(surface.layer, TOAST_WIDTH, TOAST_HEIGHT);
+            layer_set_size(surface.layer, TOAST_WIDTH, surface_height(visible));
             layer_set_anchor(surface.layer, TOAST_ANCHOR);
             // Flush into the corner the compositor offers, which is already below the bar's
             // reserved strip. Every gap the design asks for is padding inside the surface.
@@ -2227,7 +2271,7 @@ impl NotificationRuntime {
         let ages = toast_ages(&self.state, wall_clock_seconds());
         let bodies = toast_bodies(&self.state);
         let lines = body_line_counts(self.toasts.measuring_renderer(), &bodies);
-        let region = ToastStack::new().input_region(&toast_records(
+        let region = ToastStack::new(self.state.visible_capacity()).input_region(&toast_records(
             &self.state,
             &self.departing_toasts,
             Measured {
@@ -2700,7 +2744,7 @@ impl NotificationRuntime {
                 ..Measured::default()
             },
         );
-        let stack = ToastStack::new();
+        let stack = ToastStack::new(self.state.visible_capacity());
         let hover = stack.hover(x, y, &records);
         // Pausing is unconditional — any part of the card, actionable or not, same as Noctalia:
         // the cursor only becomes a pointer over a default action, but hovering plain body text
@@ -2884,7 +2928,7 @@ impl NotificationRuntime {
                 ..Measured::default()
             },
         );
-        let hit = ToastStack::new().hit(x, y, &records);
+        let hit = ToastStack::new(self.state.visible_capacity()).hit(x, y, &records);
         drop(records);
         let Some((index, intent)) = hit else {
             return;
@@ -3803,7 +3847,7 @@ impl NotificationRuntime {
         let hover = self.hover_for(index);
         let records = toast_records(&self.state, &self.departing_toasts, measured);
         let records = records.as_slice();
-        let stack = ToastStack::new();
+        let stack = ToastStack::new(self.state.visible_capacity());
         let composed = stack.scene(
             records,
             hover,
@@ -4773,7 +4817,7 @@ fn toast_order(state: &NotificationState, departing: &[DepartingToast]) -> Vec<C
         let at = leaving.slot.min(order.len());
         order.insert(at, ColumnEntry::Departing(index));
     }
-    order.truncate(VISIBLE_CARDS);
+    order.truncate(state.visible_capacity());
     order
 }
 
@@ -5227,6 +5271,7 @@ unsafe extern "C" fn registry_global(
                         proxy,
                         name: String::new(),
                         scale: 1,
+                        height: 0,
                     });
                 }
             }
@@ -5298,14 +5343,26 @@ unsafe extern "C" fn output_geometry(
     _: i32,
 ) {
 }
+/// Records the height of an output's current mode, which is how long its toast column can be.
+///
+/// Only the current mode: a compositor advertises every mode it can drive, and the others are a
+/// list of what the screen could be rather than what it is.
 unsafe extern "C" fn output_mode(
-    _: *mut c_void,
-    _: *mut wl_output,
-    _: u32,
+    data: *mut c_void,
+    output: *mut wl_output,
+    flags: u32,
     _: i32,
-    _: i32,
+    height: i32,
     _: i32,
 ) {
+    if flags & WL_OUTPUT_MODE_CURRENT == 0 {
+        return;
+    }
+    if let Some(app) = unsafe { app(data) }
+        && let Some(entry) = app.outputs.iter_mut().find(|entry| entry.proxy == output)
+    {
+        entry.height = height.max(0);
+    }
 }
 unsafe extern "C" fn output_done(data: *mut c_void, _: *mut wl_output) {
     if let Some(app) = unsafe { app(data) } {
@@ -6252,12 +6309,14 @@ mod tests {
                 proxy: ptr::null_mut(),
                 name: "DP-1".into(),
                 scale: 1,
+                height: 1080,
             },
             NamedOutput {
                 global: 2,
                 proxy: ptr::null_mut(),
                 name: "HDMI-A-1".into(),
                 scale: 2,
+                height: 2880,
             },
         ]
     }
@@ -6351,6 +6410,46 @@ mod tests {
         pacing.mark_dirty();
         assert!(!pacing.can_render(0, 0));
         assert_eq!(SurfaceScale::Integer(2).buffer_scale(), 2);
+    }
+
+    #[test]
+    fn the_column_is_as_long_as_the_shortest_screen_it_is_drawn_on() {
+        let mut runtime = runtime_with_notification();
+        runtime.outputs = outputs();
+
+        // Both outputs report physical pixels: 1080 at scale 1, and 2880 at scale 2, which is
+        // 1440 logical. Every column is the same column, so the smaller screen decides.
+        assert_eq!(runtime.toast_capacity(), visible_cards(1080));
+        assert!(visible_cards(1080) < visible_cards(1440));
+
+        // With the short one gone, the tall one gets the length it has room for.
+        runtime.outputs.retain(|output| output.name != "DP-1");
+        assert_eq!(runtime.toast_capacity(), visible_cards(1440));
+    }
+
+    #[test]
+    fn an_output_that_has_not_named_its_mode_yet_does_not_shorten_the_column() {
+        let mut runtime = runtime_with_notification();
+        runtime.outputs = outputs();
+        runtime.outputs.push(NamedOutput {
+            global: 3,
+            proxy: ptr::null_mut(),
+            name: "DP-2".into(),
+            scale: 1,
+            height: 0,
+        });
+
+        // Its height arrives moments later, and this runs again when it does. Counting the zero
+        // would collapse the column to one card for that moment.
+        assert_eq!(runtime.toast_capacity(), visible_cards(1080));
+    }
+
+    #[test]
+    fn a_shell_that_has_seen_no_screen_yet_still_has_a_column() {
+        let mut runtime = runtime_with_notification();
+        runtime.outputs.clear();
+
+        assert_eq!(runtime.toast_capacity(), DEFAULT_VISIBLE_CARDS);
     }
 
     #[test]
@@ -6915,7 +7014,7 @@ mod tests {
                 ..Measured::default()
             },
         );
-        let dismiss = ToastStack::new().cards(&records)[0].dismiss;
+        let dismiss = ToastStack::default().cards(&records)[0].dismiss;
         drop(records);
         let surface = runtime.toasts.toasts()[0].surface.surface;
 
@@ -6959,7 +7058,7 @@ mod tests {
                 ..Measured::default()
             },
         );
-        let dismiss = ToastStack::new().cards(&records)[0].dismiss;
+        let dismiss = ToastStack::default().cards(&records)[0].dismiss;
         drop(records);
         let surface = runtime.toasts.toasts()[0].surface.surface;
 
@@ -7008,7 +7107,7 @@ mod tests {
                 ..Measured::default()
             },
         );
-        let card = ToastStack::new().cards(&records)[0].layout.bounds;
+        let card = ToastStack::default().cards(&records)[0].layout.bounds;
         drop(records);
         let surface = runtime.toasts.toasts()[0].surface.surface;
 

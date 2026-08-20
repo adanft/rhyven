@@ -330,6 +330,26 @@ impl NotificationState {
         record.deadline = Some(now.saturating_add(remaining));
     }
 
+    /// Tells the presentation how many cards the screen turned out to have room for.
+    ///
+    /// The column's length is a property of the output, not of this policy, so it arrives from
+    /// the runtime once the compositor has said how tall its screens are. Anything demoted by a
+    /// shrink goes back to the front of the queue with its clock frozen again, exactly as if it
+    /// had never been promoted.
+    pub(crate) fn set_visible_capacity(&mut self, capacity: usize, now: Duration) {
+        if capacity == self.toasts.capacity() {
+            return;
+        }
+        let was_visible: Vec<_> = self.toasts.visible().to_vec();
+        let was_pending: Vec<_> = self.toasts.pending().to_vec();
+        self.toasts.set_capacity(capacity, &self.records, now);
+        self.sync_toast_membership(&was_visible, &was_pending, now);
+    }
+
+    pub(crate) fn visible_capacity(&self) -> usize {
+        self.toasts.capacity()
+    }
+
     pub(crate) fn set_dnd_enabled(&mut self, enabled: bool, now: Duration) {
         self.dnd_enabled = enabled;
         if !enabled {
@@ -575,6 +595,7 @@ impl NotificationState {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::notification::toast::PENDING_CAPACITY;
 
     /// Fixtures pin the wall clock so an assertion never depends on when the suite ran.
     const TEST_WALL_CLOCK: u64 = 1_700_000_000;
@@ -1712,8 +1733,9 @@ mod tests {
     #[test]
     fn removals_keep_toast_membership_free_of_stale_lifecycles() {
         let mut state = NotificationState::default();
+        let capacity = state.visible_capacity();
         let mut lifecycles = Vec::new();
-        for _ in 0..7 {
+        for _ in 0..capacity + 3 {
             lifecycles.push(accepted(state.receive(
                 request(Urgency::Normal, Timeout::SenderDefault),
                 Duration::ZERO,
@@ -1722,13 +1744,15 @@ mod tests {
         }
 
         let _ = state.close(lifecycles[0], CloseReason::Requested, Duration::ZERO);
-        let _ = state.expire(lifecycles[5], Duration::from_secs(10));
+        // The one promoted into the gap the close left, so this expires a card on screen. A
+        // queued one could not: its clock is frozen precisely so it cannot die unseen.
+        let _ = state.expire(lifecycles[capacity], Duration::from_secs(10));
 
         assert!(!state.toasts.visible().contains(&lifecycles[0]));
-        assert!(!state.toasts.visible().contains(&lifecycles[5]));
-        assert!(!state.toasts.pending().contains(&lifecycles[5]));
-        assert!(state.toasts.visible().len() <= 5);
-        assert!(state.toasts.pending().len() <= 50);
+        assert!(!state.toasts.visible().contains(&lifecycles[capacity]));
+        assert!(!state.toasts.pending().contains(&lifecycles[capacity]));
+        assert!(state.toasts.visible().len() <= capacity);
+        assert!(state.toasts.pending().len() <= PENDING_CAPACITY);
     }
 
     #[test]

@@ -1,17 +1,61 @@
 use super::model::{LifecycleToken, NotificationRecord, Urgency};
+use super::toast_stack::DEFAULT_VISIBLE_CARDS;
 use std::time::Duration;
 
-const VISIBLE_CAPACITY: usize = 5;
-const PENDING_CAPACITY: usize = 50;
+/// How deep the queue behind the column goes.
+///
+/// A bound rather than a promise: past this, an arriving notification only displaces one the
+/// urgency policy below ranks under it. The record itself is kept regardless — this governs the
+/// presentation, never the history.
+pub(super) const PENDING_CAPACITY: usize = 32;
 
 /// Pure presentation membership for accepted toast-eligible notifications.
-#[derive(Debug, Default)]
+#[derive(Debug)]
 pub(super) struct ToastState {
     visible: Vec<LifecycleToken>,
     pending: Vec<LifecycleToken>,
+    /// How many the column has room for, which is a property of the screen rather than of this
+    /// policy. Held here so admission and drawing agree on one number.
+    capacity: usize,
+}
+
+impl Default for ToastState {
+    fn default() -> Self {
+        Self {
+            visible: Vec::new(),
+            pending: Vec::new(),
+            capacity: DEFAULT_VISIBLE_CARDS,
+        }
+    }
 }
 
 impl ToastState {
+    /// Resizes the column to what the screen turned out to have room for.
+    ///
+    /// Growing pulls from the queue; shrinking pushes back onto the front of it rather than
+    /// dropping anything, so a monitor that changed shape under the shell cannot swallow a
+    /// notification the user never saw.
+    pub(super) fn set_capacity(
+        &mut self,
+        capacity: usize,
+        records: &[NotificationRecord],
+        now: Duration,
+    ) {
+        self.capacity = capacity.max(1);
+        while self.visible.len() > self.capacity {
+            let Some(demoted) = self.visible.pop() else {
+                break;
+            };
+            self.pending.insert(0, demoted);
+        }
+        self.remove_stale(records, now);
+        self.promote(records, now);
+    }
+
+    pub(super) fn capacity(&self) -> usize {
+        self.capacity
+    }
+
     pub(super) fn admit(
         &mut self,
         lifecycle: LifecycleToken,
@@ -23,7 +67,7 @@ impl ToastState {
         if self.contains(lifecycle) || !is_active(lifecycle, records, now) {
             return;
         }
-        if self.visible.len() < VISIBLE_CAPACITY {
+        if self.visible.len() < self.capacity {
             self.visible.push(lifecycle);
             return;
         }
@@ -118,7 +162,7 @@ impl ToastState {
     }
 
     fn promote(&mut self, records: &[NotificationRecord], now: Duration) {
-        while self.visible.len() < VISIBLE_CAPACITY {
+        while self.visible.len() < self.capacity {
             let Some(lifecycle) = self.pending.first().copied() else {
                 break;
             };
@@ -188,6 +232,27 @@ mod tests {
         }
     }
 
+    /// A column of a length the test fixes itself.
+    ///
+    /// The real one follows the screen, and a test that read it from the default would start
+    /// failing the day a different screen size became the sensible thing to assume.
+    const TEST_VISIBLE: usize = 5;
+    /// The point past which an arrival can only displace something ranked under it.
+    const FULL: usize = TEST_VISIBLE + PENDING_CAPACITY;
+
+    /// A column and a queue both filled to the brim, every record at the same urgency.
+    fn filled(urgency: Urgency) -> Vec<NotificationRecord> {
+        (1..=FULL as u32)
+            .map(|id| record(id, urgency, None))
+            .collect()
+    }
+
+    fn state_holding(visible: usize) -> ToastState {
+        let mut state = ToastState::default();
+        state.set_capacity(visible, &[], Duration::ZERO);
+        state
+    }
+
     fn admit_all(state: &mut ToastState, records: &[NotificationRecord]) {
         for record in records {
             state.admit(record.lifecycle, records, Duration::ZERO);
@@ -195,176 +260,237 @@ mod tests {
     }
 
     #[test]
-    fn first_five_are_visible_and_sixth_is_pending() {
-        let records: Vec<_> = (1..=6)
+    fn a_shorter_column_puts_what_no_longer_fits_back_at_the_front_of_the_queue() {
+        let records: Vec<_> = (1..=TEST_VISIBLE as u32)
             .map(|id| record(id, Urgency::Normal, None))
             .collect();
-        let mut state = ToastState::default();
+        let mut state = state_holding(TEST_VISIBLE);
+        admit_all(&mut state, &records);
+
+        state.set_capacity(2, &records, Duration::ZERO);
+
+        // Nothing is dropped: a monitor that changed shape under the shell must not swallow a
+        // notification the user never saw. The order is kept too, so the next one back on
+        // screen is the one that just left it.
+        assert_eq!(state.visible().len(), 2);
+        assert_eq!(state.pending().len(), TEST_VISIBLE - 2);
+        assert_eq!(state.pending()[0], records[2].lifecycle);
+        assert_eq!(
+            state.pending().last(),
+            Some(&records[TEST_VISIBLE - 1].lifecycle)
+        );
+    }
+
+    #[test]
+    fn a_longer_column_fills_itself_from_the_queue() {
+        let records: Vec<_> = (1..=TEST_VISIBLE as u32)
+            .map(|id| record(id, Urgency::Normal, None))
+            .collect();
+        let mut state = state_holding(2);
+        admit_all(&mut state, &records);
+        assert_eq!(state.pending().len(), TEST_VISIBLE - 2);
+
+        state.set_capacity(TEST_VISIBLE, &records, Duration::ZERO);
+
+        assert_eq!(state.visible().len(), TEST_VISIBLE);
+        assert!(state.pending().is_empty());
+    }
+
+    #[test]
+    fn a_column_is_never_shortened_below_one() {
+        let records = vec![record(1, Urgency::Normal, None)];
+        let mut state = state_holding(TEST_VISIBLE);
+        admit_all(&mut state, &records);
+
+        state.set_capacity(0, &records, Duration::ZERO);
+
+        assert_eq!(state.capacity(), 1);
+        assert_eq!(state.visible(), &[records[0].lifecycle]);
+    }
+
+    #[test]
+    fn the_column_fills_before_anything_queues() {
+        let records: Vec<_> = (1..=TEST_VISIBLE as u32 + 1)
+            .map(|id| record(id, Urgency::Normal, None))
+            .collect();
+        let mut state = state_holding(TEST_VISIBLE);
 
         admit_all(&mut state, &records);
 
         assert_eq!(
             state.visible(),
-            records[..5]
+            records[..TEST_VISIBLE]
                 .iter()
                 .map(|record| record.lifecycle)
                 .collect::<Vec<_>>()
         );
-        assert_eq!(state.pending(), &[records[5].lifecycle]);
+        assert_eq!(state.pending(), &[records[TEST_VISIBLE].lifecycle]);
     }
 
     #[test]
     fn close_promotes_the_oldest_pending_record() {
-        let records: Vec<_> = (1..=7)
+        let records: Vec<_> = (1..=TEST_VISIBLE as u32 + 2)
             .map(|id| record(id, Urgency::Normal, None))
             .collect();
-        let mut state = ToastState::default();
+        let mut state = state_holding(TEST_VISIBLE);
         admit_all(&mut state, &records);
 
         state.remove(records[1].lifecycle, &records, Duration::ZERO);
 
-        assert_eq!(state.visible()[4], records[5].lifecycle);
-        assert_eq!(state.pending(), &[records[6].lifecycle]);
+        assert_eq!(
+            state.visible()[TEST_VISIBLE - 1],
+            records[TEST_VISIBLE].lifecycle
+        );
+        assert_eq!(state.pending(), &[records[TEST_VISIBLE + 1].lifecycle]);
     }
 
     #[test]
     fn expired_pending_record_is_never_promoted() {
-        let mut records: Vec<_> = (1..=5)
+        let mut records: Vec<_> = (1..=TEST_VISIBLE as u32)
             .map(|id| record(id, Urgency::Normal, None))
             .collect();
-        records.push(record(6, Urgency::Normal, Some(Duration::from_secs(1))));
-        records.push(record(7, Urgency::Normal, None));
-        let mut state = ToastState::default();
+        records.push(record(
+            TEST_VISIBLE as u32 + 1,
+            Urgency::Normal,
+            Some(Duration::from_secs(1)),
+        ));
+        records.push(record(TEST_VISIBLE as u32 + 2, Urgency::Normal, None));
+        let mut state = state_holding(TEST_VISIBLE);
         admit_all(&mut state, &records);
 
         state.remove(records[0].lifecycle, &records, Duration::from_secs(1));
 
-        assert!(!state.visible().contains(&records[5].lifecycle));
-        assert_eq!(state.visible()[4], records[6].lifecycle);
+        assert!(!state.visible().contains(&records[TEST_VISIBLE].lifecycle));
+        assert_eq!(
+            state.visible()[TEST_VISIBLE - 1],
+            records[TEST_VISIBLE + 1].lifecycle
+        );
         assert!(state.pending().is_empty());
     }
 
     #[test]
-    fn pending_queue_is_capped_at_fifty() {
-        let records: Vec<_> = (1..=56)
-            .map(|id| record(id, Urgency::Normal, None))
+    fn the_pending_queue_is_capped() {
+        let total = FULL + 4;
+        let records: Vec<_> = (1..=total)
+            .map(|id| record(id as u32, Urgency::Normal, None))
             .collect();
-        let mut state = ToastState::default();
+        let mut state = state_holding(TEST_VISIBLE);
         admit_all(&mut state, &records);
 
-        assert_eq!(state.visible().len(), VISIBLE_CAPACITY);
+        assert_eq!(state.visible().len(), TEST_VISIBLE);
         assert_eq!(state.pending().len(), PENDING_CAPACITY);
-        assert!(!state.pending().contains(&records[55].lifecycle));
+        // The last four arrived with nowhere to go, and nothing under them to displace.
+        assert!(!state.pending().contains(&records[total - 1].lifecycle));
     }
 
     #[test]
     fn critical_overflow_evicts_normal_then_low_then_critical() {
-        let mut records: Vec<_> = (1..=5)
-            .map(|id| record(id, Urgency::Normal, None))
-            .collect();
-        records.extend((6..=55).map(|id| record(id, Urgency::Critical, None)));
-        records[5].urgency = Urgency::Normal;
-        records[6].urgency = Urgency::Low;
-        records.push(record(56, Urgency::Critical, None));
-        let mut state = ToastState::default();
-        admit_all(&mut state, &records[..55]);
+        // A full column and a full queue behind it, then one more critical.
+        let mut records = filled(Urgency::Critical);
+        records[TEST_VISIBLE].urgency = Urgency::Normal;
+        records[TEST_VISIBLE + 1].urgency = Urgency::Low;
+        records.push(record(FULL as u32 + 1, Urgency::Critical, None));
+        let mut state = state_holding(TEST_VISIBLE);
+        admit_all(&mut state, &records[..FULL]);
 
-        state.admit(records[55].lifecycle, &records, Duration::ZERO);
+        state.admit(records[FULL].lifecycle, &records, Duration::ZERO);
 
-        assert!(!state.pending().contains(&records[5].lifecycle));
-        assert!(state.pending().contains(&records[55].lifecycle));
+        // The normal goes first, before the low that sits right behind it.
+        assert!(!state.pending().contains(&records[TEST_VISIBLE].lifecycle));
+        assert!(state.pending().contains(&records[FULL].lifecycle));
 
-        let mut low_fallback_records: Vec<_> = (1..=5)
-            .map(|id| record(id, Urgency::Normal, None))
-            .collect();
-        low_fallback_records.extend((6..=55).map(|id| record(id, Urgency::Critical, None)));
-        low_fallback_records[5].urgency = Urgency::Low;
-        low_fallback_records.push(record(56, Urgency::Critical, None));
-        let mut low_fallback_state = ToastState::default();
-        admit_all(&mut low_fallback_state, &low_fallback_records[..55]);
+        // With no normal to take, the low is next.
+        let mut low_fallback_records = filled(Urgency::Critical);
+        low_fallback_records[TEST_VISIBLE].urgency = Urgency::Low;
+        low_fallback_records.push(record(FULL as u32 + 1, Urgency::Critical, None));
+        let mut low_fallback_state = state_holding(TEST_VISIBLE);
+        admit_all(&mut low_fallback_state, &low_fallback_records[..FULL]);
         low_fallback_state.admit(
-            low_fallback_records[55].lifecycle,
+            low_fallback_records[FULL].lifecycle,
             &low_fallback_records,
             Duration::ZERO,
         );
         assert!(
             !low_fallback_state
                 .pending()
-                .contains(&low_fallback_records[5].lifecycle)
+                .contains(&low_fallback_records[TEST_VISIBLE].lifecycle)
         );
 
-        let critical_records: Vec<_> = (1..=56)
-            .map(|id| record(id, Urgency::Critical, None))
-            .collect();
-        let mut critical_state = ToastState::default();
-        admit_all(&mut critical_state, &critical_records[..55]);
+        // And with nothing but criticals, the oldest one gives way rather than the new one
+        // being dropped: a critical is never the notification that goes unshown.
+        let mut critical_records = filled(Urgency::Critical);
+        critical_records.push(record(FULL as u32 + 1, Urgency::Critical, None));
+        let mut critical_state = state_holding(TEST_VISIBLE);
+        admit_all(&mut critical_state, &critical_records[..FULL]);
         critical_state.admit(
-            critical_records[55].lifecycle,
+            critical_records[FULL].lifecycle,
             &critical_records,
             Duration::ZERO,
         );
         assert!(
             !critical_state
                 .pending()
-                .contains(&critical_records[5].lifecycle)
+                .contains(&critical_records[TEST_VISIBLE].lifecycle)
         );
     }
 
     #[test]
     fn normal_overflow_evicts_low_and_low_overflow_is_dropped() {
-        let mut records: Vec<_> = (1..=5)
-            .map(|id| record(id, Urgency::Normal, None))
-            .collect();
-        records.extend((6..=55).map(|id| record(id, Urgency::Critical, None)));
-        records[5].urgency = Urgency::Low;
-        records.push(record(56, Urgency::Normal, None));
-        records.push(record(57, Urgency::Low, None));
-        let mut state = ToastState::default();
-        admit_all(&mut state, &records[..55]);
+        let mut records = filled(Urgency::Critical);
+        records[TEST_VISIBLE].urgency = Urgency::Low;
+        records.push(record(FULL as u32 + 1, Urgency::Normal, None));
+        records.push(record(FULL as u32 + 2, Urgency::Low, None));
+        let mut state = state_holding(TEST_VISIBLE);
+        admit_all(&mut state, &records[..FULL]);
 
-        state.admit(records[55].lifecycle, &records, Duration::ZERO);
-        state.admit(records[56].lifecycle, &records, Duration::ZERO);
+        state.admit(records[FULL].lifecycle, &records, Duration::ZERO);
+        state.admit(records[FULL + 1].lifecycle, &records, Duration::ZERO);
 
-        assert!(!state.pending().contains(&records[5].lifecycle));
-        assert!(state.pending().contains(&records[55].lifecycle));
-        assert!(!state.pending().contains(&records[56].lifecycle));
+        // A normal takes the low's place, and the low behind it takes nobody's.
+        assert!(!state.pending().contains(&records[TEST_VISIBLE].lifecycle));
+        assert!(state.pending().contains(&records[FULL].lifecycle));
+        assert!(!state.pending().contains(&records[FULL + 1].lifecycle));
 
-        let mut no_low_records: Vec<_> = (1..=55)
-            .map(|id| record(id, Urgency::Critical, None))
-            .collect();
-        no_low_records.push(record(56, Urgency::Normal, None));
-        let mut no_low_state = ToastState::default();
-        admit_all(&mut no_low_state, &no_low_records[..55]);
+        let mut no_low_records = filled(Urgency::Critical);
+        no_low_records.push(record(FULL as u32 + 1, Urgency::Normal, None));
+        let mut no_low_state = state_holding(TEST_VISIBLE);
+        admit_all(&mut no_low_state, &no_low_records[..FULL]);
         no_low_state.admit(
-            no_low_records[55].lifecycle,
+            no_low_records[FULL].lifecycle,
             &no_low_records,
             Duration::ZERO,
         );
         assert!(
             !no_low_state
                 .pending()
-                .contains(&no_low_records[55].lifecycle)
+                .contains(&no_low_records[FULL].lifecycle)
         );
     }
 
     #[test]
     fn replacement_preserves_visible_or_pending_position_without_duplicates() {
-        let mut records: Vec<_> = (1..=7)
+        let total = TEST_VISIBLE as u32 + 2;
+        let mut records: Vec<_> = (1..=total)
             .map(|id| record(id, Urgency::Normal, None))
             .collect();
-        let mut state = ToastState::default();
+        let mut state = state_holding(TEST_VISIBLE);
         admit_all(&mut state, &records);
         let visible_replacement = token(2, 2);
         records[1].lifecycle = visible_replacement;
         state.replace(token(2, 1), visible_replacement, &records, Duration::ZERO);
-        let pending_replacement = token(7, 2);
-        records[6].lifecycle = pending_replacement;
-        state.replace(token(7, 1), pending_replacement, &records, Duration::ZERO);
+        let pending_replacement = token(total, 2);
+        records[total as usize - 1].lifecycle = pending_replacement;
+        state.replace(
+            token(total, 1),
+            pending_replacement,
+            &records,
+            Duration::ZERO,
+        );
 
         assert_eq!(state.visible()[1], visible_replacement);
         assert_eq!(state.pending()[1], pending_replacement);
         let members: Vec<_> = state.visible().iter().chain(state.pending()).collect();
-        assert_eq!(members.len(), 7);
+        assert_eq!(members.len(), total as usize);
         assert_eq!(
             members
                 .iter()
