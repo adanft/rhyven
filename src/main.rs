@@ -94,6 +94,14 @@ fn main() {
                 std::process::exit(1);
             }
         }
+        cli::Command::ScreenshotCapture {
+            target,
+            include_cursor,
+            delay_seconds,
+            output_name,
+        } => {
+            features::screenshot::run_capture(&target, include_cursor, delay_seconds, output_name);
+        }
         cli::Command::ThemeSelector => {
             if let Err(error) = run_overlay(
                 platform::control::Command::ThemeSelector,

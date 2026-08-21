@@ -24,6 +24,14 @@ pub(crate) enum Command {
     ThemeList,
     /// Select a theme by its stored key.
     ThemeSet(String),
+    /// The detached half of a screenshot capture, spawned by the overlay for itself. Internal:
+    /// not in the usage text, because no person composes it — the overlay does.
+    ScreenshotCapture {
+        target: String,
+        include_cursor: bool,
+        delay_seconds: u8,
+        output_name: Option<String>,
+    },
     ResolveIcon(String),
     DecodeIcon(PathBuf),
     ListApps,
@@ -95,6 +103,15 @@ pub(crate) fn parse(arguments: impl IntoIterator<Item = String>) -> Result<Comma
             anchor: x.parse().ok().zip(y.parse().ok()),
         }),
         [command] if command == "controlcenter" => Ok(Command::ControlCenter),
+        [command, rest @ ..] if command == "screenshot-capture" => match rest {
+            [target, cursor, delay] | [target, cursor, delay, _] => Ok(Command::ScreenshotCapture {
+                target: target.clone(),
+                include_cursor: cursor == "1",
+                delay_seconds: delay.parse().unwrap_or(0),
+                output_name: rest.get(3).cloned(),
+            }),
+            _ => Err(ParseError::UnknownCommand(command.clone())),
+        },
         [command] if command == "theme" => Ok(Command::ThemeSelector),
         // `list` before the name arm, so it can never be read as a theme called "list" — no
         // theme is keyed that, and the listing is what scripts were reading from bare `theme`

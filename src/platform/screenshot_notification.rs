@@ -1,11 +1,8 @@
 use std::path::{Path, PathBuf};
 use std::process::{Child, Command, Stdio};
-use std::sync::OnceLock;
-use std::sync::mpsc::{self, SyncSender};
 use std::thread;
 use std::time::{Duration, Instant};
 
-const NOTIFICATION_CAPACITY: usize = 4;
 const NOTIFICATION_TIMEOUT: Duration = Duration::from_secs(35);
 /// The hint that names the capture, which is what makes the buttons outlive this process.
 ///
@@ -15,16 +12,17 @@ const NOTIFICATION_TIMEOUT: Duration = Duration::from_secs(35);
 /// somebody scrolls back to it.
 const FILE_HINT: &str = "x-wayface-file";
 
-static NOTIFICATIONS: OnceLock<SyncSender<Notification>> = OnceLock::new();
-
-pub(super) fn notify(summary: &str, body: &str, image: Option<&Path>) {
-    let notification = Notification {
+/// Shows the notification before returning.
+///
+/// Blocking on purpose: every announcer of a capture is a process about to exit, so work handed
+/// to a background thread — as an earlier revision did through a channel — would die unspoken,
+/// its main returning before the thread ever ran.
+pub(super) fn notify_blocking(summary: &str, body: &str, image: Option<&Path>) {
+    show_notification(Notification {
         summary: summary.into(),
         body: body.into(),
         image: image.map(Path::to_path_buf),
-    };
-    let sender = NOTIFICATIONS.get_or_init(start_notification_manager);
-    let _ = sender.try_send(notification);
+    });
 }
 
 #[derive(Debug)]
@@ -32,20 +30,6 @@ struct Notification {
     summary: String,
     body: String,
     image: Option<PathBuf>,
-}
-
-fn start_notification_manager() -> SyncSender<Notification> {
-    let (sender, receiver) = mpsc::sync_channel(NOTIFICATION_CAPACITY);
-    // The manager owns and reaps every notification and opener child. It is intentionally
-    // detached because it must remain available after the overlay closes for an action click.
-    let _ = thread::Builder::new()
-        .name("wayface-notify".into())
-        .spawn(move || {
-            while let Ok(notification) = receiver.recv() {
-                show_notification(notification);
-            }
-        });
-    sender
 }
 
 fn show_notification(notification: Notification) {

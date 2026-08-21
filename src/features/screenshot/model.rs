@@ -6,6 +6,24 @@ pub(crate) enum Target {
     Area,
 }
 
+impl Target {
+    /// The name a target travels under between the overlay and its detached capture process.
+    pub(crate) const fn key(self) -> &'static str {
+        match self {
+            Self::All => "all",
+            Self::Monitor => "monitor",
+            Self::Window => "window",
+            Self::Area => "area",
+        }
+    }
+
+    pub(crate) fn parse(value: &str) -> Option<Self> {
+        [Self::All, Self::Monitor, Self::Window, Self::Area]
+            .into_iter()
+            .find(|target| target.key() == value)
+    }
+}
+
 /// The delays the tool offers.
 ///
 /// A short fixed list rather than a free number. A capture delay exists to get whoever pressed the

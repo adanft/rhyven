@@ -3,7 +3,7 @@ use super::model::ScreenshotModel;
 use super::scene;
 use super::ui::layout::Layout;
 use crate::platform::preferences;
-use crate::platform::screenshot::{self, Completion, Request, Worker};
+use crate::platform::screenshot::{self, Completion, Request};
 use crate::platform::xkb::{KeyAction, KeyInput};
 use crate::runtime::overlay::{
     FeatureSources, OverlayBackgroundStart, OverlayEffect, OverlayFeature, OverlayScene,
@@ -21,9 +21,6 @@ pub(crate) struct ScreenshotFeature {
     width: i32,
     height: i32,
     pending_request: Option<Request>,
-    worker: Option<Worker>,
-    cancellation_requested: bool,
-    generation: u64,
     /// This overlay's own clock. Started when it opens, which is also the last moment before
     /// anything on it can move.
     opened: Instant,
@@ -43,9 +40,6 @@ impl Default for ScreenshotFeature {
             width: 0,
             height: 0,
             pending_request: None,
-            worker: None,
-            cancellation_requested: false,
-            generation: 0,
             opened: Instant::now(),
             cursor_motion: None,
         }
@@ -107,14 +101,11 @@ impl OverlayFeature for ScreenshotFeature {
     }
 
     fn start_background(&mut self, output_name: Option<&str>) -> OverlayBackgroundStart {
-        if !self.model.capture_requested || self.pending_request.is_some() || self.worker.is_some()
-        {
+        if !self.model.capture_requested || self.pending_request.is_some() {
             return OverlayBackgroundStart::None;
         }
         self.model.capture_requested = false;
-        self.generation = self.generation.saturating_add(1);
         let request = Request {
-            generation: self.generation,
             target: self.model.target,
             include_cursor: self.model.include_cursor,
             delay_seconds: self.model.delay_seconds(),
@@ -128,76 +119,30 @@ impl OverlayFeature for ScreenshotFeature {
         let Some(request) = self.pending_request.take() else {
             return OverlayEffect::None;
         };
-        match Worker::start(request) {
-            Ok(worker) => {
-                self.worker = Some(worker);
-                OverlayEffect::None
-            }
-            Err(error) => {
-                screenshot::notify("Unavailable", &error, None);
-                self.model.dismissed = true;
-                OverlayEffect::Dismiss
-            }
+        // Launched detached and forgotten, then this session leaves. The capture must not be
+        // ours to kill: the reference learnt that a capture owned by its panel dies with the
+        // panel, and this session's teardown was killing the selection mid-drag the same way.
+        // The failure announcement blocks, because this session exits right after it.
+        if let Err(error) = screenshot::spawn_detached(&request) {
+            screenshot::notify_blocking("Unavailable", &error, None);
         }
-    }
-
-    fn background_active(&self) -> bool {
-        self.worker.is_some()
-    }
-
-    fn poll_background(&mut self) -> OverlayEffect {
-        let Some(worker) = &self.worker else {
-            return OverlayEffect::None;
-        };
-        let Some((generation, completion)) = worker.try_take() else {
-            return OverlayEffect::None;
-        };
-        self.worker = None;
-        if self.cancellation_requested {
-            screenshot::notify("Cancelled", "No screenshot was captured", None);
-            self.model.dismissed = true;
-            return OverlayEffect::Dismiss;
-        }
-        if !completion_is_current(generation, self.generation, self.model.dismissed) {
-            return OverlayEffect::None;
-        }
-        let (summary, body) = completion_notification(&completion);
-        screenshot::notify(summary, &body, completion_path(&completion));
         self.model.dismissed = true;
         OverlayEffect::Dismiss
-    }
-
-    fn cancel_background(&mut self) {
-        if self.pending_request.take().is_some() {
-            self.model.dismissed = true;
-        }
-        if let Some(worker) = &self.worker {
-            worker.cancel();
-            self.cancellation_requested = true;
-        }
     }
 }
 
 impl ScreenshotFeature {
-    /// Cancels staged or running capture without remapping the hidden overlay.
+    /// Abandons a staged capture without remapping the hidden overlay.
     fn cancel_capture(&mut self) -> OverlayEffect {
         if self.pending_request.take().is_some() {
             self.model.dismissed = true;
             return OverlayEffect::Dismiss;
         }
-        if let Some(worker) = &self.worker {
-            worker.cancel();
-            self.cancellation_requested = true;
-        }
         OverlayEffect::None
     }
 }
 
-fn completion_is_current(generation: u64, current_generation: u64, dismissed: bool) -> bool {
-    generation == current_generation && !dismissed
-}
-
-fn completion_notification(completion: &Completion) -> (&'static str, String) {
+pub(super) fn completion_notification(completion: &Completion) -> (&'static str, String) {
     match completion {
         Completion::Saved(path) => ("Screenshot captured", file_name(path)),
         Completion::SavedButNotCopied { path, error } => (
@@ -212,7 +157,7 @@ fn completion_notification(completion: &Completion) -> (&'static str, String) {
     }
 }
 
-fn completion_path(completion: &Completion) -> Option<&std::path::Path> {
+pub(super) fn completion_path(completion: &Completion) -> Option<&std::path::Path> {
     match completion {
         Completion::Saved(path) | Completion::SavedButNotCopied { path, .. } => Some(path),
         Completion::Cancelled | Completion::Failed(_) => None,
@@ -263,15 +208,21 @@ impl ScreenshotFeature {
     }
 
     fn dispatch_input(&mut self, event: SessionInputEvent) -> OverlayEffect {
-        if matches!(
-            event,
-            SessionInputEvent::Key {
-                input: KeyInput::Action(KeyAction::Dismiss),
-                ..
+        // While a capture is staged the overlay is already hiding, and the only input that
+        // still means anything is Escape: abandon it. Anything else arriving in that window is
+        // a stray, and read as "a press outside the panel" it would dismiss the session with
+        // the request still unlaunched.
+        if self.pending_request.is_some() {
+            if matches!(
+                event,
+                SessionInputEvent::Key {
+                    input: KeyInput::Action(KeyAction::Dismiss),
+                    ..
+                }
+            ) {
+                return self.cancel_capture();
             }
-        ) && (self.pending_request.is_some() || self.worker.is_some())
-        {
-            return self.cancel_capture();
+            return OverlayEffect::None;
         }
         match event {
             SessionInputEvent::PointerMoved { x, y } => input::pointer_motion(
@@ -298,6 +249,38 @@ mod tests {
     use super::*;
     use crate::features::screenshot::model::Target;
     use std::path::Path;
+
+    #[test]
+    fn a_stray_press_cannot_kill_a_staged_capture() {
+        // A press arriving while the overlay hides would read as "a press outside the panel"
+        // and dismiss the session with the request still unlaunched.
+        let mut feature = ScreenshotFeature::default();
+        feature.resized(1920, 1080);
+        feature.pending_request = Some(Request {
+            target: Target::Area,
+            include_cursor: false,
+            delay_seconds: 0,
+            output_name: None,
+        });
+
+        let effect = feature.handle_input(SessionInputEvent::PointerPressed {
+            serial: 0,
+            time_millis: 0,
+            x: 0,
+            y: 0,
+        });
+
+        assert_eq!(effect, OverlayEffect::None);
+        assert!(feature.pending_request.is_some(), "the capture survives");
+        // Escape remains the one input that still means something: cancel.
+        let effect = feature.handle_input(SessionInputEvent::Key {
+            serial: 0,
+            input: KeyInput::Action(KeyAction::Dismiss),
+            reset_caret: false,
+        });
+        assert_eq!(effect, OverlayEffect::Dismiss);
+        assert!(feature.pending_request.is_none());
+    }
 
     #[test]
     fn panel_bounds_matches_the_rect_hit_testing_already_uses() {
@@ -386,7 +369,9 @@ mod tests {
     }
 
     #[test]
-    fn capture_worker_is_staged_until_the_overlay_unmap_completes() {
+    fn a_capture_is_staged_until_the_overlay_unmap_completes() {
+        // The request waits for the compositor to acknowledge the unmap; only then is the
+        // detached process launched, from `overlay_unmapped`.
         let mut feature = ScreenshotFeature::default();
         feature.model.capture_requested = true;
 
@@ -395,7 +380,6 @@ mod tests {
             OverlayBackgroundStart::Hide
         );
         assert!(feature.pending_request.is_some());
-        assert!(feature.worker.is_none());
     }
 
     #[test]
@@ -409,29 +393,8 @@ mod tests {
 
         assert_eq!(feature.handle_input(dismiss_key()), OverlayEffect::Dismiss);
         assert!(feature.pending_request.is_none());
-        assert!(feature.worker.is_none());
+        // Nothing left to launch: the unmap acknowledgement finds no staged request.
         assert_eq!(feature.overlay_unmapped(), OverlayEffect::None);
-    }
-
-    #[test]
-    fn escape_signals_a_running_worker_without_dismissing_the_session() {
-        let mut feature = ScreenshotFeature {
-            worker: Some(
-                Worker::start(Request {
-                    generation: 1,
-                    target: Target::All,
-                    include_cursor: false,
-                    delay_seconds: 99,
-                    output_name: None,
-                })
-                .unwrap(),
-            ),
-            ..Default::default()
-        };
-
-        assert_eq!(feature.handle_input(dismiss_key()), OverlayEffect::None);
-        assert!(feature.cancellation_requested);
-        assert!(feature.worker.as_ref().is_some_and(Worker::is_cancelled));
     }
 
     fn dismiss_key() -> SessionInputEvent {
@@ -440,13 +403,6 @@ mod tests {
             input: KeyInput::Action(KeyAction::Dismiss),
             reset_caret: false,
         }
-    }
-
-    #[test]
-    fn stale_or_dismissed_completion_is_discarded() {
-        assert!(completion_is_current(3, 3, false));
-        assert!(!completion_is_current(2, 3, false));
-        assert!(!completion_is_current(3, 3, true));
     }
 
     #[test]

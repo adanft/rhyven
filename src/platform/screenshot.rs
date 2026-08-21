@@ -11,13 +11,18 @@ use std::os::unix::ffi::OsStrExt;
 use std::os::unix::process::CommandExt;
 use std::path::{Component, Path, PathBuf};
 use std::process::{Child, ChildStdin, Command, Stdio};
-use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::mpsc::{self, Receiver};
-use std::thread::{self, JoinHandle};
+use std::thread;
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 const HELPER_TIMEOUT: Duration = Duration::from_secs(30);
+/// How long the reference waits between resolving the active window and capturing it: focus has
+/// just returned from the closed overlay, and the compositor animates that return.
+const WINDOW_SETTLE: Duration = Duration::from_millis(500);
+/// How long the overlay takes to be off the screen after its unmap is accepted — the layer
+/// fades out on the compositor's clock, and every capture fired inside that fade holds the
+/// tool itself. The same 220ms the shell's own motion uses, which is also the reference's.
+const OVERLAY_SETTLE: Duration = crate::shared::ui::motion::NORMAL;
 const MAX_HELPER_OUTPUT: usize = 16 * 1024;
 const MAX_PNG_BYTES: u64 = 64 * 1024 * 1024;
 const WRITE_POLL_INTERVAL: Duration = Duration::from_millis(10);
@@ -83,7 +88,6 @@ unsafe extern "C" {
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) struct Request {
-    pub(crate) generation: u64,
     pub(crate) target: Target,
     pub(crate) include_cursor: bool,
     pub(crate) delay_seconds: u8,
@@ -106,65 +110,66 @@ enum CaptureStep {
     Grim,
 }
 
-pub(crate) struct Worker {
-    receiver: Receiver<(u64, Completion)>,
-    cancelled: Arc<AtomicBool>,
-    thread: Option<JoinHandle<()>>,
+/// Launches the capture as its own detached process and returns at once.
+///
+/// The reference learnt this placement the hard way and wrote it down: the overlay that asks
+/// for a capture closes to get out of the shot, and anything the capture still needs from that
+/// side dies with it — a timer that never fires there, a worker thread here. A process with
+/// its own group outlives the session, the seat's stray events, and whatever else ends the
+/// panel, which is everything a selection someone is still dragging needs.
+pub(crate) fn spawn_detached(request: &Request) -> Result<(), String> {
+    let exe = env::current_exe()
+        .map_err(|error| format!("unable to locate the wayface binary: {error}"))?;
+    let mut command = Command::new(exe);
+    command
+        .arg("screenshot-capture")
+        .arg(request.target.key())
+        .arg(if request.include_cursor { "1" } else { "0" })
+        .arg(request.delay_seconds.to_string());
+    if let Some(name) = &request.output_name {
+        command.arg(name);
+    }
+    command
+        .process_group(0)
+        .stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .spawn()
+        .map_err(|error| format!("unable to start the screenshot capture: {error}"))?;
+    Ok(())
 }
 
-impl Worker {
-    pub(crate) fn start(request: Request) -> Result<Self, String> {
-        let (sender, receiver) = mpsc::sync_channel(1);
-        let cancelled = Arc::new(AtomicBool::new(false));
-        let worker_cancelled = Arc::clone(&cancelled);
-        let thread = thread::Builder::new()
-            .name("wayface-screenshot".into())
-            .spawn(move || {
-                let generation = request.generation;
-                let completion = capture(request, &worker_cancelled);
-                let _ = sender.send((generation, completion));
-            })
-            .map_err(|error| format!("unable to start screenshot worker: {error}"))?;
-        Ok(Self {
-            receiver,
-            cancelled,
-            thread: Some(thread),
-        })
-    }
-
-    pub(crate) fn try_take(&self) -> Option<(u64, Completion)> {
-        self.receiver.try_recv().ok()
-    }
-
-    pub(crate) fn cancel(&self) {
-        self.cancelled.store(true, Ordering::Release);
-    }
-
-    #[cfg(test)]
-    pub(crate) fn is_cancelled(&self) -> bool {
-        self.cancelled.load(Ordering::Acquire)
-    }
+/// Runs one capture to completion in this process. The detached half of [`spawn_detached`].
+pub(crate) fn capture_blocking(request: Request) -> Completion {
+    // Nothing can cancel a detached capture from outside; slurp's own Escape still can.
+    let never = AtomicBool::new(false);
+    capture(request, &never)
 }
 
-impl Drop for Worker {
-    fn drop(&mut self) {
-        self.cancel();
-        if let Some(thread) = self.thread.take() {
-            let _ = thread.join();
-        }
-    }
+/// Delivers the notification before returning. Every announcer of a capture is a process about
+/// to exit — the detached capture itself, or the session leaving after a failed launch — so a
+/// notification handed to a background thread would die unspoken.
+pub(crate) fn notify_blocking(summary: &str, body: &str, image: Option<&Path>) {
+    super::screenshot_notification::notify_blocking(summary, body, image);
 }
 
-pub(crate) fn notify(summary: &str, body: &str, image: Option<&Path>) {
-    super::screenshot_notification::notify(summary, body, image);
-}
 
 fn capture(request: Request, cancelled: &AtomicBool) -> Completion {
+    // The unmap this worker was started on is the compositor ACCEPTING the close, not a frame
+    // drawn without the overlay: the pixels stay while the layer animates out. The reference
+    // measured it — reported gone ~30ms in, actually gone ~240ms — so no signal that reports
+    // the close is the thing to wait for. What has a duration is the animation, so the wait is
+    // a duration: the shell's own motion token, not a number invented here. The deterministic
+    // fix is a Hyprland layerrule turning the animation off for the `wayface` namespace, which
+    // is the user's config to change, never this shell's.
+    if wait(OVERLAY_SETTLE, cancelled) {
+        return Completion::Cancelled;
+    }
     let output = match output_path(request.target) {
         Ok(path) => path,
         Err(error) => return Completion::Failed(error),
     };
-    let mut geometry = None;
+    let mut selection = None;
     let mut result = Ok(());
     for step in capture_plan(request.target) {
         result = match step {
@@ -172,11 +177,19 @@ fn capture(request: Request, cancelled: &AtomicBool) -> Completion {
                 Err(HelperError::Cancelled)
             }
             CaptureStep::Delay => Ok(()),
-            CaptureStep::SelectArea => match helper_output("slurp", &["-f", "%x,%y %wx%h"], cancelled)
-            {
+            // No deadline: slurp is waiting for a human to drag a region, and killing it on a
+            // machine's clock is a selection that vanishes mid-thought. Escape inside slurp and
+            // this worker's own cancellation both still end it.
+            CaptureStep::SelectArea => match helper_output(
+                helper_command("slurp"),
+                "slurp",
+                &["-f", "%x,%y %wx%h"],
+                cancelled,
+                None,
+            ) {
                 Ok(value) => match area_geometry(&value) {
                     Some(value) => {
-                        geometry = Some(value);
+                        selection = Some(value);
                         Ok(())
                     }
                     None => Err(HelperError::Cancelled),
@@ -188,34 +201,46 @@ fn capture(request: Request, cancelled: &AtomicBool) -> Completion {
                 }
                 Err(HelperError::Failed(error)) => Err(HelperError::Failed(error)),
             },
-            CaptureStep::SelectWindow => match helper_output("hyprctl", &["activewindow", "-j"], cancelled)
-            {
-                Ok(value) => match hyprland_geometry(&value) {
+            CaptureStep::SelectWindow => match helper_output(
+                hyprctl_command(),
+                "hyprctl",
+                &["activewindow", "-j"],
+                cancelled,
+                Some(Instant::now() + HELPER_TIMEOUT),
+            ) {
+                Ok(value) => match hyprland_toplevel(&value) {
                     Some(value) => {
-                        geometry = Some(value);
-                        Ok(())
+                        selection = Some(value);
+                        // The reference waits this long between resolving the window and firing:
+                        // closing the overlay hands focus back, and the compositor animates that
+                        // return — capture at once and the shot holds the window mid-transition.
+                        if wait(WINDOW_SETTLE, cancelled) {
+                            Err(HelperError::Cancelled)
+                        } else {
+                            Ok(())
+                        }
                     }
                     None => return Completion::Cancelled,
                 },
                 Err(error) => Err(error),
             },
-            CaptureStep::Grim => match request.target {
-                Target::All => grim(&output, request.include_cursor, None, None, cancelled),
-                Target::Monitor => match request.output_name.as_deref() {
-                    Some(name) => grim(&output, request.include_cursor, Some(name), None, cancelled),
-                    None => Err(HelperError::Failed(
-                        "Monitor capture is unavailable because the active wl_output name is not available"
-                            .into(),
-                    )),
-                },
-                Target::Window | Target::Area => grim(
-                    &output,
-                    request.include_cursor,
-                    None,
-                    geometry.as_deref(),
-                    cancelled,
-                ),
-            },
+            CaptureStep::Grim => {
+                let scope = match request.target {
+                    Target::All => Ok(GrimScope::Everything),
+                    Target::Monitor => match request.output_name.as_deref() {
+                        Some(name) => Ok(GrimScope::Output(name)),
+                        None => Err(HelperError::Failed(
+                            "Monitor capture is unavailable because the active wl_output name is not available"
+                                .into(),
+                        )),
+                    },
+                    Target::Area => Ok(GrimScope::Region(selection.as_deref().unwrap_or_default())),
+                    Target::Window => {
+                        Ok(GrimScope::Toplevel(selection.as_deref().unwrap_or_default()))
+                    }
+                };
+                scope.and_then(|scope| grim(&output, request.include_cursor, scope, cancelled))
+            }
         };
         if result.is_err() {
             break;
@@ -262,46 +287,54 @@ fn capture_plan(target: Target) -> &'static [CaptureStep] {
             CaptureStep::SelectWindow,
             CaptureStep::Grim,
         ],
-        // Area is the one target the delay makes sense to run *after*: the picker UI is
-        // already gone by the time this plan runs (`overlay_unmapped` starts the worker only
-        // once the surface is unmapped), so a delay before the crosshair appeared was a silent
-        // wait with nothing on screen to show for it. Cropping first means the delay counts
-        // down against a region the user already committed to, exactly the part `Grim` goes on
-        // to capture.
+        // The delay runs first for every target, the picker included — the reference's order,
+        // and the one the user asked for by name: a three-second timer means the crosshair
+        // appears in three seconds, over whatever the wait was for, and the capture fires the
+        // moment the selection is let go.
         Target::Area => &[
-            CaptureStep::SelectArea,
             CaptureStep::Delay,
+            CaptureStep::SelectArea,
             CaptureStep::Grim,
         ],
     }
 }
 
+/// What one grim run is aimed at. An enum rather than optional arguments, because a capture
+/// aimed at both a monitor and a region is not a screenshot anybody asked for.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum GrimScope<'a> {
+    /// Every output, stitched — what the tool means by "All".
+    Everything,
+    /// One named output, whole.
+    Output(&'a str),
+    /// A region in layout coordinates, as slurp reports one.
+    Region(&'a str),
+    /// One window's own content, by the foreign-toplevel identifier Hyprland calls `stableId`.
+    /// The identifier rather than the window's rectangle: a rectangle also captures whatever
+    /// happens to overlap it, and that is never what "this window" means.
+    Toplevel(&'a str),
+}
+
 fn grim(
     output: &Path,
     cursor: bool,
-    monitor: Option<&str>,
-    geometry: Option<&str>,
+    scope: GrimScope<'_>,
     cancelled: &AtomicBool,
 ) -> Result<(), HelperError> {
-    let arguments = grim_arguments(output, cursor, monitor, geometry);
+    let arguments = grim_arguments(output, cursor, scope);
     helper("grim", &arguments, Stdio::null(), cancelled).map(|_| ())
 }
 
-fn grim_arguments(
-    output: &Path,
-    cursor: bool,
-    monitor: Option<&str>,
-    geometry: Option<&str>,
-) -> Vec<String> {
+fn grim_arguments(output: &Path, cursor: bool, scope: GrimScope<'_>) -> Vec<String> {
     let mut arguments = Vec::new();
     if cursor {
         arguments.push("-c".into());
     }
-    if let Some(monitor) = monitor {
-        arguments.extend(["-o".into(), monitor.into()]);
-    }
-    if let Some(geometry) = geometry {
-        arguments.extend(["-g".into(), geometry.into()]);
+    match scope {
+        GrimScope::Everything => {}
+        GrimScope::Output(name) => arguments.extend(["-o".into(), name.into()]),
+        GrimScope::Region(geometry) => arguments.extend(["-g".into(), geometry.into()]),
+        GrimScope::Toplevel(identifier) => arguments.extend(["-T".into(), identifier.into()]),
     }
     arguments.push(output.display().to_string());
     arguments
@@ -348,7 +381,7 @@ fn copy_png(path: &Path, cancelled: &AtomicBool) -> Result<(), HelperError> {
         terminate_and_wait(&mut child);
         return Err(error);
     }
-    wait_child_until(&mut child, cancelled, deadline).map(|_| ())
+    wait_child_until(&mut child, cancelled, Some(deadline)).map(|_| ())
 }
 
 fn write_png_to_child(
@@ -451,15 +484,17 @@ fn poll_timeout_millis(now: Instant, deadline: Instant) -> i32 {
 }
 
 fn helper_output(
+    command: Command,
     program: &str,
     arguments: &[&str],
     cancelled: &AtomicBool,
+    deadline: Option<Instant>,
 ) -> Result<String, HelperError> {
     let arguments = arguments
         .iter()
         .map(|value| (*value).to_owned())
         .collect::<Vec<_>>();
-    let output = helper(program, &arguments, Stdio::null(), cancelled)?;
+    let output = helper_with(command, program, &arguments, Stdio::null(), cancelled, deadline)?;
     String::from_utf8(output)
         .map_err(|_| HelperError::Failed(format!("{program} returned non-UTF-8 output")))
 }
@@ -470,7 +505,25 @@ fn helper(
     stdin: Stdio,
     cancelled: &AtomicBool,
 ) -> Result<Vec<u8>, HelperError> {
-    let mut child = helper_command(program)
+    helper_with(
+        helper_command(program),
+        program,
+        arguments,
+        stdin,
+        cancelled,
+        Some(Instant::now() + HELPER_TIMEOUT),
+    )
+}
+
+fn helper_with(
+    mut command: Command,
+    program: &str,
+    arguments: &[String],
+    stdin: Stdio,
+    cancelled: &AtomicBool,
+    deadline: Option<Instant>,
+) -> Result<Vec<u8>, HelperError> {
+    let mut child = command
         .args(arguments)
         .stdin(stdin)
         .stdout(Stdio::piped())
@@ -490,7 +543,7 @@ fn helper(
             .read_to_end(&mut bytes)
             .map(|_| bytes)
     });
-    let status = wait_child(&mut child, cancelled)?;
+    let status = wait_child_until(&mut child, cancelled, deadline)?;
     let bytes = reader
         .join()
         .map_err(|_| HelperError::Failed(format!("{program} output reader failed")))?
@@ -510,17 +563,12 @@ fn helper(
     Ok(bytes)
 }
 
-fn wait_child(
-    child: &mut Child,
-    cancelled: &AtomicBool,
-) -> Result<std::process::ExitStatus, HelperError> {
-    wait_child_until(child, cancelled, Instant::now() + HELPER_TIMEOUT)
-}
-
+/// Waits a helper out. No deadline means only cancellation ends the wait — the shape a helper
+/// that is waiting for a human takes, because no machine deadline says how long a human thinks.
 fn wait_child_until(
     child: &mut Child,
     cancelled: &AtomicBool,
-    deadline: Instant,
+    deadline: Option<Instant>,
 ) -> Result<std::process::ExitStatus, HelperError> {
     loop {
         if cancelled.load(Ordering::Acquire) {
@@ -533,7 +581,7 @@ fn wait_child_until(
         {
             return Ok(status);
         }
-        if Instant::now() >= deadline {
+        if deadline.is_some_and(|deadline| Instant::now() >= deadline) {
             terminate_and_wait(child);
             return Err(HelperError::Failed("screenshot helper timed out".into()));
         }
@@ -545,6 +593,57 @@ fn helper_command(program: &str) -> Command {
     let mut command = Command::new(program);
     command.process_group(0);
     command
+}
+
+/// A hyprctl aimed at the instance that is actually alive.
+///
+/// The inherited signature names the instance this process's ancestors were started under.
+/// After a compositor restart the desktop carries on — the display socket is recreated under
+/// the same name — but the dead instance's directory is not, so every inherited hyprctl points
+/// at a socket nothing answers while the rest of the session works. The live instance is the
+/// one whose directory still holds a socket.
+fn hyprctl_command() -> Command {
+    let mut command = helper_command("hyprctl");
+    if let Some(signature) = live_hyprland_instance() {
+        command.env("HYPRLAND_INSTANCE_SIGNATURE", signature);
+    }
+    command
+}
+
+fn live_hyprland_instance() -> Option<String> {
+    let root = PathBuf::from(env::var_os("XDG_RUNTIME_DIR")?).join("hypr");
+    let inherited = env::var("HYPRLAND_INSTANCE_SIGNATURE").ok();
+    instance_with_live_socket(&root, inherited.as_deref())
+}
+
+/// The inherited instance while its socket still exists, else the newest instance that has one.
+fn instance_with_live_socket(root: &Path, inherited: Option<&str>) -> Option<String> {
+    let lives = |signature: &str| root.join(signature).join(".socket.sock").exists();
+    if let Some(signature) = inherited
+        && lives(signature)
+    {
+        return Some(signature.to_owned());
+    }
+    let mut newest: Option<(SystemTime, String)> = None;
+    for entry in fs::read_dir(root).ok()?.flatten() {
+        let Ok(name) = entry.file_name().into_string() else {
+            continue;
+        };
+        if !lives(&name) {
+            continue;
+        }
+        let modified = entry
+            .metadata()
+            .and_then(|metadata| metadata.modified())
+            .unwrap_or(UNIX_EPOCH);
+        if newest
+            .as_ref()
+            .is_none_or(|(newest_at, _)| modified > *newest_at)
+        {
+            newest = Some((modified, name));
+        }
+    }
+    newest.map(|(_, name)| name)
 }
 
 fn terminate_and_wait(child: &mut Child) {
@@ -564,7 +663,12 @@ fn helper_process_group(process_id: u32) -> Option<i32> {
 }
 
 fn wait_delay(seconds: u8, cancelled: &AtomicBool) -> bool {
-    let deadline = Instant::now() + Duration::from_secs(u64::from(seconds));
+    wait(Duration::from_secs(u64::from(seconds)), cancelled)
+}
+
+/// Sleeps the duration out in small steps, reporting whether cancellation cut it short.
+fn wait(duration: Duration, cancelled: &AtomicBool) -> bool {
+    let deadline = Instant::now() + duration;
     while Instant::now() < deadline {
         if cancelled.load(Ordering::Acquire) {
             return true;
@@ -761,21 +865,18 @@ fn target_name(target: Target) -> &'static str {
     }
 }
 
-fn hyprland_geometry(json: &str) -> Option<String> {
-    let at = json_array(json, "at")?;
-    let size = json_array(json, "size")?;
-    Some(format!("{},{} {}x{}", at.0, at.1, size.0, size.1))
-}
-
-fn json_array(json: &str, name: &str) -> Option<(i32, i32)> {
+/// The active window's foreign-toplevel identifier, or nothing when no window is focused.
+///
+/// A field split rather than a JSON parser, exactly as the geometry read before it: the value is
+/// hexadecimal digits Hyprland minted itself, so no escape can appear inside the quotes.
+fn hyprland_toplevel(json: &str) -> Option<String> {
     let value = json
-        .split_once(&format!("\"{name}\":"))?
+        .split_once("\"stableId\":")?
         .1
         .trim_start()
-        .strip_prefix('[')?;
-    let (left, value) = value.split_once(',')?;
-    let (right, _) = value.split_once(']')?;
-    Some((left.trim().parse().ok()?, right.trim().parse().ok()?))
+        .strip_prefix('"')?;
+    let (value, _) = value.split_once('"')?;
+    (!value.is_empty()).then(|| value.to_owned())
 }
 
 fn area_geometry(value: &str) -> Option<String> {
@@ -798,7 +899,7 @@ mod tests {
     use super::{
         CaptureStep, Completion, HelperError, LocalTimestamp, absolute_path_components,
         area_geometry, capture_plan, check_copy_deadline, copy_completion, finish_capture,
-        grim_arguments, helper_process_group, hyprland_geometry, output_file_name, output_path,
+        GrimScope, grim_arguments, helper_process_group, hyprland_toplevel, instance_with_live_socket, output_file_name, output_path,
         poll_timeout_millis, reserve_output_path, slurp_error_is_cancellation,
     };
     use crate::features::screenshot::model::Target;
@@ -810,25 +911,42 @@ mod tests {
     #[test]
     fn grim_arguments_are_literal_and_target_specific() {
         assert_eq!(
-            grim_arguments(Path::new("/tmp/capture.png"), true, Some("DP-1"), None),
+            grim_arguments(Path::new("/tmp/capture.png"), true, GrimScope::Output("DP-1")),
             ["-c", "-o", "DP-1", "/tmp/capture.png"]
         );
         assert_eq!(
-            grim_arguments(Path::new("/tmp/capture.png"), false, None, Some("1,2 3x4")),
+            grim_arguments(
+                Path::new("/tmp/capture.png"),
+                false,
+                GrimScope::Region("1,2 3x4")
+            ),
             ["-g", "1,2 3x4", "/tmp/capture.png"]
+        );
+        // A window is captured by its own identity, never by the rectangle under it — the
+        // rectangle also holds whatever happens to overlap it.
+        assert_eq!(
+            grim_arguments(
+                Path::new("/tmp/capture.png"),
+                false,
+                GrimScope::Toplevel("18000003")
+            ),
+            ["-T", "18000003", "/tmp/capture.png"]
+        );
+        assert_eq!(
+            grim_arguments(Path::new("/tmp/capture.png"), false, GrimScope::Everything),
+            ["/tmp/capture.png"]
         );
     }
 
     #[test]
-    fn area_plan_crops_before_the_delay_and_capture() {
-        // The delay is only meaningful once a region is already committed to — it counts down
-        // against the part `Grim` goes on to capture, not against a picker the user hasn't seen
-        // yet.
+    fn the_delay_runs_before_the_area_picker() {
+        // A three-second timer means the crosshair appears in three seconds — over whatever
+        // the wait was for — and the capture fires the moment the selection is let go.
         assert_eq!(
             capture_plan(Target::Area),
             [
-                CaptureStep::SelectArea,
                 CaptureStep::Delay,
+                CaptureStep::SelectArea,
                 CaptureStep::Grim,
             ]
         );
@@ -854,15 +972,39 @@ mod tests {
         );
     }
     #[test]
-    fn parses_hyprland_window_geometry() {
+    fn a_dead_inherited_instance_falls_back_to_the_one_with_a_socket() {
+        // After a compositor restart the environment still names the dead instance; hyprctl
+        // must be aimed at whichever instance actually has a socket, or window capture fails
+        // in every process started before the restart.
+        let root = std::env::temp_dir().join(format!("wayface-hypr-{}", std::process::id()));
+        fs::create_dir_all(root.join("dead")).unwrap();
+        fs::create_dir_all(root.join("live")).unwrap();
+        fs::write(root.join("live").join(".socket.sock"), b"").unwrap();
+
         assert_eq!(
-            hyprland_geometry(r#"{"at":[10,20],"size":[300,400]}"#),
-            Some("10,20 300x400".into())
+            instance_with_live_socket(&root, Some("dead")),
+            Some("live".into())
+        );
+        // An inherited signature that still lives is kept: it is the instance that started us.
+        assert_eq!(
+            instance_with_live_socket(&root, Some("live")),
+            Some("live".into())
+        );
+        fs::remove_dir_all(&root).unwrap();
+        assert_eq!(instance_with_live_socket(&root, None), None);
+    }
+
+    #[test]
+    fn parses_the_active_window_identity() {
+        assert_eq!(
+            hyprland_toplevel(r#"{"class":"ghostty","stableId": "18000003","at":[10,20]}"#),
+            Some("18000003".into())
         );
     }
     #[test]
-    fn rejects_missing_hyprland_window_geometry() {
-        assert_eq!(hyprland_geometry(r#"{"at":[10,20]}"#), None);
+    fn no_focused_window_reads_as_nothing_to_capture() {
+        assert_eq!(hyprland_toplevel(r#"{"at":[10,20]}"#), None);
+        assert_eq!(hyprland_toplevel(r#"{"stableId": ""}"#), None);
     }
     #[test]
     fn empty_area_selection_is_cancellation() {
