@@ -154,6 +154,7 @@ pub(super) fn scene(view: LauncherView<'_>, caret_visible: bool) -> OverlayScene
                     text: colors.input_text,
                     placeholder: colors.input_placeholder,
                     selection: colors.input_selection,
+                    selected_text: colors.input_selected_text,
                     caret: colors.input_caret,
                 },
             },

@@ -1418,6 +1418,7 @@ fn draw_row(
                                 text: colors.text,
                                 placeholder: colors.text_muted,
                                 selection: colors.accent,
+                                selected_text: colors.on_accent,
                                 caret: colors.text,
                             },
                         },

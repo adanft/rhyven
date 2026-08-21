@@ -29,6 +29,10 @@ pub(crate) struct EditorColors {
     /// The prompt shown when nothing has been typed.
     pub placeholder: Color,
     pub selection: Color,
+    /// The ink of the glyphs inside the selection. The highlight is the accent, so the text on
+    /// it takes the accent's own foreground rather than the field's — the same pairing every
+    /// selected card and chip already wears.
+    pub selected_text: Color,
     pub caret: Color,
 }
 
@@ -105,26 +109,35 @@ pub(crate) fn compose(scene: &mut OverlayScene, editor: Editor<'_>) {
         });
     }
     scene.editor_clip = Some(viewport.clip_bounds);
-    scene.clipped_text.push(text);
 
     if let Some(selection) = query.selection()
         && let Some(intervals) = cursor_map.and_then(|map| map.selection_intervals(selection))
     {
-        scene.underlays.extend(
-            intervals
-                .iter()
-                .filter(|interval| interval.end > interval.start)
-                .map(|interval| {
-                    line_rect(
-                        viewport,
-                        viewport.clip_bounds.x - scroll + interval.start,
-                        interval.end - interval.start,
-                        SELECTION_RADIUS,
-                        colors.selection,
-                    )
-                }),
-        );
+        for interval in intervals
+            .iter()
+            .filter(|interval| interval.end > interval.start)
+        {
+            let highlight = line_rect(
+                viewport,
+                viewport.clip_bounds.x - scroll + interval.start,
+                interval.end - interval.start,
+                SELECTION_RADIUS,
+                colors.selection,
+            );
+            // Clamped to the field, so a run the scroll pushed past the edge cannot paint
+            // selected glyphs outside it.
+            let clip = clamped(highlight.bounds, viewport.clip_bounds);
+            scene.underlays.push(highlight);
+            scene.selection_text.push((
+                clip,
+                OverlayText {
+                    style: TextStyle::new(FontStack::UI, size, colors.selected_text),
+                    ..text.clone()
+                },
+            ));
+        }
     }
+    scene.clipped_text.push(text);
 
     if caret_visible {
         scene.editor_overlays.push(line_rect(
@@ -135,6 +148,15 @@ pub(crate) fn compose(scene: &mut OverlayScene, editor: Editor<'_>) {
             colors.caret,
         ));
     }
+}
+
+/// The part of `inner` that lies within `outer`.
+fn clamped(inner: Rect, outer: Rect) -> Rect {
+    let x = inner.x.max(outer.x);
+    let y = inner.y.max(outer.y);
+    let right = (inner.x + inner.width).min(outer.x + outer.width);
+    let bottom = (inner.y + inner.height).min(outer.y + outer.height);
+    Rect::new(x, y, (right - x).max(0.0), (bottom - y).max(0.0))
 }
 
 /// One rule the height of the field's own line: a caret, or one run of its selection.

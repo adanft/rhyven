@@ -131,6 +131,10 @@ pub(crate) struct OverlayScene {
     pub(crate) editor_clip: Option<Rect>,
     pub(crate) underlays: Vec<RoundedRect>,
     pub(crate) clipped_text: Vec<OverlayText>,
+    /// The field's text drawn once more over a selection run, scissored to that run: the glyphs
+    /// inside the highlight, in the highlight's own ink. The whole line is repeated rather than
+    /// the selected substring shaped alone, so kerning cannot shift a glyph at the boundary.
+    pub(crate) selection_text: Vec<(Rect, OverlayText)>,
     pub(crate) editor_overlays: Vec<RoundedRect>,
     pub(crate) overlays: Vec<RoundedRect>,
     pub(crate) text_cursor_map: Option<TextCursorMapRequest>,

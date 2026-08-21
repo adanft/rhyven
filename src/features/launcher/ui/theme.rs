@@ -88,6 +88,8 @@ pub struct Colors {
     pub input_placeholder: Color,
     pub input_text: Color,
     pub input_selection: Color,
+    /// The ink of the glyphs inside the selection, sitting on the accent highlight.
+    pub input_selected_text: Color,
     pub input_caret: Color,
     /// The picked card, filled solid rather than outlined. A border would put the mark on the
     /// edge of the tile, where it competes with the three neighbours' edges; a fill puts it on
@@ -108,7 +110,8 @@ impl Colors {
             input_background: palette.surface,
             input_placeholder: palette.text_muted,
             input_text: palette.text,
-            input_selection: palette.primary.with_alpha(0.35),
+            input_selection: palette.primary,
+            input_selected_text: palette.on_accent,
             input_caret: palette.text,
             app_grid_selected_fill: palette.primary,
             app_grid_hover_fill: palette.secondary,

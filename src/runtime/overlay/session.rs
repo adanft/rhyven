@@ -1089,6 +1089,18 @@ impl<F: OverlayFeature> OverlaySession<F> {
             .map(|shape| shape.scaled(scale))
             .collect();
         let clipped_text = physical_text(&scene.clipped_text, scale);
+        let selection_clips: Vec<_> = scene
+            .selection_text
+            .iter()
+            .map(|(clip, _)| scale_rect(*clip, scale))
+            .collect();
+        let selection_runs: Vec<_> = scene
+            .selection_text
+            .iter()
+            .map(|(_, text)| text.clone())
+            .collect();
+        let selection_runs = physical_text(&selection_runs, scale);
+        let selection_text: Vec<_> = selection_clips.into_iter().zip(selection_runs).collect();
         let editor_overlays: Vec<_> = scene
             .editor_overlays
             .iter()
@@ -1118,6 +1130,7 @@ impl<F: OverlayFeature> OverlaySession<F> {
                     editor_clip,
                     underlays: &underlays,
                     clipped_text: &clipped_text,
+                    selection_text: &selection_text,
                     editor_overlays: &editor_overlays,
                     overlays: &overlays,
                 },

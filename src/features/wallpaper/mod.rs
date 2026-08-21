@@ -365,6 +365,7 @@ impl WallpaperFeature {
                     text: colors.text,
                     placeholder: colors.placeholder,
                     selection: colors.accent,
+                    selected_text: colors.on_accent,
                     caret: colors.text,
                 },
             },
@@ -1581,6 +1582,10 @@ mod tests {
         assert_eq!(scene.underlays.len(), 1);
         assert_eq!(scene.editor_overlays.len(), 1);
         assert_eq!(scene.clipped_text[0].content, "wall");
+        // The glyphs inside the highlight repeat in the accent's own ink, scissored to the run.
+        assert_eq!(scene.selection_text.len(), 1);
+        assert_eq!(scene.selection_text[0].1.style.color, COLORS.on_accent);
+        assert!(scene.selection_text[0].0.width > 0.0);
         assert_eq!(
             scene.text_cursor_map.unwrap().selection,
             Some(0..feature.query.text().len())

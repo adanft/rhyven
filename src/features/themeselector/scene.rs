@@ -439,6 +439,7 @@ fn append_search_field(scene: &mut OverlayScene, layout: Layout, view: &View<'_>
                 text: palette.text,
                 placeholder: palette.text_muted,
                 selection: palette.primary,
+                selected_text: palette.on_accent,
                 caret: palette.text,
             },
         },

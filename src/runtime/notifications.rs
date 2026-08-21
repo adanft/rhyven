@@ -3552,6 +3552,7 @@ impl NotificationRuntime {
             editor_clip: None,
             underlays: &[],
             clipped_text: &[],
+            selection_text: &[],
             editor_overlays: &[],
             overlays: &[],
         };
@@ -3744,6 +3745,7 @@ impl NotificationRuntime {
             editor_clip: None,
             underlays: &[],
             clipped_text: &[],
+            selection_text: &[],
             editor_overlays: &[],
             overlays: &[],
         };
@@ -3912,6 +3914,7 @@ impl NotificationRuntime {
             editor_clip: None,
             underlays: &[],
             clipped_text: &[],
+            selection_text: &[],
             editor_overlays: &[],
             overlays: &[],
         };
@@ -4040,6 +4043,7 @@ impl NotificationRuntime {
             editor_clip: None,
             underlays: &[],
             clipped_text: &[],
+            selection_text: &[],
             editor_overlays: &[],
             overlays: &[],
         };

@@ -295,6 +295,8 @@ pub struct RenderScene<'a> {
     pub editor_clip: Option<Rect>,
     pub underlays: &'a [RoundedRect],
     pub clipped_text: &'a [Text<'a>],
+    /// The field's text repeated over each selection run, scissored to that run's own bounds.
+    pub selection_text: &'a [(Rect, Text<'a>)],
     /// Editor affordances drawn within `editor_clip`.
     pub editor_overlays: &'a [RoundedRect],
     pub overlays: &'a [RoundedRect],
@@ -464,10 +466,20 @@ impl Renderer {
             for text_run in scene.clipped_text {
                 self.draw_text(width, height, *text_run)?;
             }
+            for (clip, text_run) in scene.selection_text {
+                set_scissor(*clip, width, height);
+                self.draw_text(width, height, *text_run)?;
+            }
+            // The selection runs narrowed the scissor; the caret still owns the whole field.
+            if !scene.selection_text.is_empty()
+                && let Some(clip) = scene.editor_clip
+            {
+                set_scissor(clip, width, height);
+            }
             for overlay in scene.editor_overlays {
                 self.draw_rounded_rect(width, height, *overlay)?;
             }
-            if scene.editor_clip.is_some() {
+            if scene.editor_clip.is_some() || !scene.selection_text.is_empty() {
                 glDisable(GL_SCISSOR_TEST);
             }
             for overlay in scene.overlays {
