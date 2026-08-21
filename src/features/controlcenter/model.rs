@@ -1175,12 +1175,12 @@ impl Control {
                     accept: option? == 0,
                 })
             }
-            (ControlId::OutputVolume | ControlId::OutputLevel, _) => {
+            (ControlId::OutputVolume | ControlId::OutputLevel | ControlId::Output, _) => {
                 Some(ControlIntent::ToggleMute {
                     direction: Direction::Output,
                 })
             }
-            (ControlId::InputVolume, _) => Some(ControlIntent::ToggleMute {
+            (ControlId::InputVolume | ControlId::Input, _) => Some(ControlIntent::ToggleMute {
                 direction: Direction::Input,
             }),
             (ControlId::Stream(id), _) => Some(ControlIntent::ToggleStreamMute { id }),

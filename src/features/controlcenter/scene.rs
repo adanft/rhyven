@@ -607,9 +607,17 @@ impl Layout {
             ) {
                 targets.push(ControlTarget::Glyph(index));
             }
+            // The audio cards' badges are the mute switches the reference wires them as.
+            if matches!(control.id, ControlId::Output | ControlId::Input)
+                && matches!(control.kind, ControlKind::Info { .. })
+            {
+                targets.push(ControlTarget::Glyph(index));
+            }
             match &control.kind {
                 ControlKind::Slider { .. } => targets.push(ControlTarget::Track(index)),
-                ControlKind::Switch { .. }
+                // A card's body opens what it heads whether the card switches or reports:
+                // the reference's Ethernet, output and microphone cards all expand on a press.
+                ControlKind::Switch { .. } | ControlKind::Info { .. }
                     if card_state(control).is_some() && control.section.is_some() =>
                 {
                     targets.push(ControlTarget::Chevron(index));
@@ -694,7 +702,9 @@ impl Layout {
                 control.kind,
                 ControlKind::Slider { .. } | ControlKind::Switch { .. }
             );
-            if pressable && self.glyph_for(controls, index).contains(x, y) {
+            let mutes = matches!(control.id, ControlId::Output | ControlId::Input)
+                && matches!(control.kind, ControlKind::Info { .. });
+            if (pressable || mutes) && self.glyph_for(controls, index).contains(x, y) {
                 return Some(ControlTarget::Glyph(index));
             }
             match &control.kind {
@@ -745,6 +755,15 @@ impl Layout {
                     if glyph.contains(x, y) {
                         return Some(ControlTarget::Glyph(index));
                     }
+                }
+                // An info CARD is as pressable as a switch card: its body opens its section,
+                // exactly as the reference's Ethernet, output and microphone cards expand.
+                ControlKind::Info { .. }
+                    if card_state(control).is_some()
+                        && control.section.is_some()
+                        && self.card_body(controls, index).contains(x, y) =>
+                {
+                    return Some(ControlTarget::Chevron(index));
                 }
                 ControlKind::Info { .. } | ControlKind::Empty { .. } | ControlKind::Heading => {}
                 ControlKind::Prompt { .. } => {
@@ -1754,6 +1773,38 @@ mod tests {
     }
 
     #[test]
+    fn a_reporting_card_is_as_pressable_as_a_switching_one() {
+        // Ethernet, the output and the microphone are cards that report rather than switch —
+        // and their bodies still open their sections, exactly as the reference's cards expand.
+        let mut card = Control {
+            id: ControlId::Ethernet,
+            section: Some(Section::Ethernet),
+            glyph: "\u{f0201}",
+            label: "Ethernet".into(),
+            kind: ControlKind::Info {
+                detail: None,
+                state: "Connected".to_owned(),
+                healthy: true,
+            },
+        };
+        card.section = Some(Section::Ethernet);
+        let cards = [card];
+        let layout = Layout::anchored(1920, 1080, 960.0, &cards, 0);
+
+        assert!(
+            layout
+                .targets(&cards)
+                .contains(&ControlTarget::Chevron(0)),
+            "the card's body answers"
+        );
+        let body = layout.card_body(&cards, 0);
+        assert_eq!(
+            layout.target_at(body.x + body.width * 0.5, body.y + body.height * 0.5, &cards),
+            Some(ControlTarget::Chevron(0))
+        );
+    }
+
+    #[test]
     fn the_walk_reaches_every_row_that_answers_a_press() {
         // A control the walk cannot reach is one the keyboard cannot use at all.
         let controls = every_control();
@@ -1765,10 +1816,18 @@ mod tests {
             .collect();
 
         for (index, control) in controls.iter().enumerate() {
-            let answers = !matches!(
-                control.kind,
-                ControlKind::Info { .. } | ControlKind::Empty { .. } | ControlKind::Heading
-            );
+            let answers = match &control.kind {
+                // A report answers when it doubles as a control: the audio cards' badges mute,
+                // the adapter's flips visibility, and any sectioned card's body opens it.
+                ControlKind::Info { .. } => {
+                    matches!(
+                        control.id,
+                        ControlId::BluetoothAdapter | ControlId::Output | ControlId::Input
+                    ) || control.section.is_some()
+                }
+                ControlKind::Empty { .. } | ControlKind::Heading => false,
+                _ => true,
+            };
             assert_eq!(
                 reached.contains(&index),
                 answers,
