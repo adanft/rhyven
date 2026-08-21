@@ -596,12 +596,28 @@ impl ControlCenterFeature {
         // report under Bluetooth. Appended afterwards they could only ever hang loose at the
         // bottom of the panel, three rows of detail with nothing saying what they were detail of.
         for device in &self.adapters {
-            // The reference heads each stretch of the expanded section, and the wired report is
-            // the first one under the Ethernet card.
-            if device.adapter == Adapter::Wired {
-                rows.push(heading_control("Ethernet info"));
+            // The reference heads each stretch of the expanded section, and each adapter's own
+            // report opens its section: the info card first, the lists after.
+            match device.adapter {
+                Adapter::Wired => {
+                    rows.push(heading_control("Ethernet info"));
+                    rows.push(adapter_control(device));
+                }
+                Adapter::Wireless => {
+                    let at = rows
+                        .iter()
+                        .position(|row| row.id == ControlId::WifiNetworks)
+                        .unwrap_or(rows.len());
+                    let radio_on = at < rows.len();
+                    rows.insert(at, heading_control("Wi-Fi info"));
+                    rows.insert(at + 1, adapter_control(device));
+                    // Headed only while the radio is on: "Available networks" over a section
+                    // that already says the radio is off would argue with it.
+                    if radio_on {
+                        rows.insert(at + 2, heading_control("Available networks"));
+                    }
+                }
             }
-            rows.push(adapter_control(device));
         }
         if let Some(profiles) = wired_profiles_control(&self.wired_profiles) {
             rows.push(heading_control("Connection profiles"));
@@ -613,7 +629,14 @@ impl ControlCenterFeature {
                 .iter()
                 .filter(|device| device.connected)
                 .count();
-            rows.push(bluetooth_adapter_control(adapter, connected));
+            // The adapter's own report opens the section, as the reference's info card does —
+            // pushed to the back it could only hang under the lists it explains.
+            let at = rows
+                .iter()
+                .position(|row| row.id == ControlId::BluetoothScan)
+                .unwrap_or(rows.len());
+            rows.insert(at, heading_control("Bluetooth info"));
+            rows.insert(at + 1, bluetooth_adapter_control(adapter, connected));
         }
         let mut rows = sectioned(rows, self.open_section);
         // A value the user is holding outranks the last reading. This is also what keeps the

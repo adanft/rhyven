@@ -32,6 +32,12 @@ pub(crate) enum ControlId {
     /// panel that made one control answer both had nowhere to say which device it meant.
     Output,
     Input,
+    /// The master output level again, inside the output section — the reference shows the same
+    /// level in both places, and a section about sound that hid its own volume would send the
+    /// hand back up to the top.
+    OutputLevel,
+    /// The empty card where the playback streams would be.
+    Streams,
     /// The list of devices one direction can be switched between.
     OutputDevice,
     InputDevice,
@@ -133,46 +139,63 @@ pub(crate) struct DeviceOption {
     /// Only a remembered Bluetooth device does. A sound card is not something a shell gets to
     /// delete, and a network in range is not something it can make go away.
     pub removable: bool,
-    /// Which trailing word the row offers, spelled as the reference spells it: a device is
-    /// picked — "Use", "Active" — where a profile is switched — "Enable", "Disable".
-    pub toggles: bool,
+    /// The line under the name — "Secured · 78%", "Paired · Disconnected", "Active". Absent
+    /// when the name is the whole story, and the row centres it.
+    pub meta: Option<String>,
+    /// Which trailing word the row offers, spelled as the reference spells it.
+    pub action: RowAction,
+}
+
+/// The pair of words a row's trailing action speaks, one per thing a row can be.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum RowAction {
+    /// "Use" / "Active": picking the device sound goes to or comes from.
+    Pick,
+    /// "Enable" / "Disable": switching a profile.
+    Switch,
+    /// "Connect" / "Disconnect" — or "Pair", for a device the adapter does not know yet.
+    Link { pair: bool },
 }
 
 impl From<BluetoothDevice> for DeviceOption {
-    /// A device becomes a row like any other. Its state rides in the label rather than a column,
-    /// because "connected" and "paired" are things a user reads rather than compares.
+    /// A device becomes a row with its state as the line under its name, in the reference's own
+    /// words — read, not decoded from a suffix.
     fn from(device: BluetoothDevice) -> Self {
-        let state = if device.connected {
-            "  connected"
+        let meta = if device.connected {
+            "Connected"
         } else if device.paired {
-            "  paired"
+            "Paired · Disconnected"
         } else {
-            ""
+            "Available"
         };
         Self {
-            description: format!("{}{state}", device.name),
+            description: device.name,
+            meta: Some(meta.to_owned()),
             // Only what the adapter remembers. An unpaired device in range has no pairing to
             // remove, and a control offering to remove one would be offering nothing.
             removable: device.paired,
+            action: RowAction::Link {
+                pair: !device.paired && !device.connected,
+            },
             name: device.path,
             is_default: device.connected,
-            toggles: false,
         }
     }
 }
 
 impl From<Network> for DeviceOption {
-    /// A network becomes a row like any other selectable thing. The strength rides in the label
-    /// rather than in a field of its own, because a list of names is already what the user is
-    /// reading and a second column would only compete with it.
+    /// A network becomes a row whose name is only its name. Security and strength go in the
+    /// line under it as words — "Secured · 78%" — exactly as the reference writes them, because
+    /// a glyph in a list of names is a symbol standing where a reader expects reading.
     fn from(network: Network) -> Self {
-        let lock = if network.secured { " \u{f023}" } else { "" };
+        let security = if network.secured { "Secured" } else { "Open" };
         Self {
-            description: format!("{}{lock}  {}%", network.ssid, network.strength),
+            description: network.ssid.clone(),
+            meta: Some(format!("{security} · {}%", network.strength)),
             name: network.ssid,
             is_default: network.active,
             removable: false,
-            toggles: false,
+            action: RowAction::Link { pair: false },
         }
     }
 }
@@ -182,9 +205,10 @@ impl From<Device> for DeviceOption {
         Self {
             name: device.name,
             description: device.description,
+            meta: None,
             is_default: device.is_default,
             removable: false,
-            toggles: false,
+            action: RowAction::Pick,
         }
     }
 }
@@ -217,6 +241,7 @@ impl Control {
             self.id,
             ControlId::OutputVolume
                 | ControlId::InputVolume
+                | ControlId::OutputLevel
                 | ControlId::Brightness
                 | ControlId::Wireless
                 | ControlId::Bluetooth
@@ -414,7 +439,14 @@ const SECTIONS: [SectionRule; 5] = [
 /// mixing into it. A stream is matched by shape rather than by name, because its identifier
 /// carries the number the sound server gave it.
 fn is_output_detail(id: ControlId) -> bool {
-    matches!(id, ControlId::OutputDevice | ControlId::Stream(_))
+    matches!(
+        id,
+        ControlId::OutputLevel
+            | ControlId::OutputDevice
+            | ControlId::Stream(_)
+            | ControlId::Streams
+            | ControlId::Heading("Output volume" | "Playback streams")
+    )
 }
 
 /// What the microphone card hides: its own level, and the sources it could listen to instead.
@@ -422,11 +454,17 @@ fn is_output_detail(id: ControlId) -> bool {
 /// The level is down here rather than beside the master one at the top. There is one thing a
 /// person reaches for without looking, and it is not the microphone.
 fn is_input_detail(id: ControlId) -> bool {
-    matches!(id, ControlId::InputVolume | ControlId::InputDevice)
+    matches!(
+        id,
+        ControlId::InputVolume | ControlId::InputDevice | ControlId::Heading("Input volume")
+    )
 }
 
 /// What the Wi-Fi card hides: what is in range, and what the radio itself reports.
 fn is_wifi_detail(id: ControlId) -> bool {
+    if matches!(id, ControlId::Heading("Wi-Fi info" | "Available networks")) {
+        return true;
+    }
     matches!(
         id,
         ControlId::WifiNetworks | ControlId::Adapter(Adapter::Wireless)
@@ -446,7 +484,12 @@ fn is_ethernet_detail(id: ControlId) -> bool {
 fn is_bluetooth_detail(id: ControlId) -> bool {
     matches!(
         id,
-        ControlId::BluetoothScan | ControlId::BluetoothDevices | ControlId::BluetoothAdapter
+        ControlId::BluetoothScan
+            | ControlId::BluetoothDevices
+            | ControlId::BluetoothAdapter
+            | ControlId::Heading(
+                "Bluetooth info" | "Connected devices" | "Known devices" | "Available devices"
+            )
     )
 }
 
@@ -491,10 +534,11 @@ pub(crate) fn wired_profiles_control(profiles: &[Profile]) -> Option<Control> {
                 .iter()
                 .map(|profile| DeviceOption {
                     description: profile.name.clone(),
+                    meta: Some(if profile.active { "Active" } else { "Available" }.to_owned()),
                     name: profile.path.clone(),
                     is_default: profile.active,
                     removable: false,
-                    toggles: true,
+                    action: RowAction::Switch,
                 })
                 .collect(),
         },
@@ -574,7 +618,12 @@ pub(crate) fn adapter_control(device: &NetworkDevice) -> Control {
     Control {
         id: ControlId::Adapter(device.adapter),
         section: None,
-        glyph: device.adapter.glyph(device.state.is_connected()),
+        // One glyph in every state — the reference's port and antenna marks — because the tone
+        // and the trailing word already say twice over whether the link is up.
+        glyph: match device.adapter {
+            Adapter::Wired => "\u{f0200}",
+            Adapter::Wireless => "\u{f0a69}",
+        },
         label: device.interface.clone(),
         kind: ControlKind::Info {
             detail: device.address.clone(),
@@ -600,12 +649,14 @@ pub(crate) fn bluetooth_adapter_control(adapter: &AdapterInfo, connected: usize)
             detail,
             // Discoverable is worth saying out loud: it is the state where anything nearby can
             // see this machine, and it is meant to last a minute rather than a session.
+            // The reference's words: a powered adapter reports whether anything nearby can
+            // see it, which is the one state here that is meant to last a minute, not a session.
             state: if !adapter.powered {
                 "Off".to_owned()
             } else if adapter.discoverable {
-                "Discoverable".to_owned()
+                "Visible".to_owned()
             } else {
-                "On".to_owned()
+                "Hidden".to_owned()
             },
             healthy: adapter.powered,
         },
@@ -862,54 +913,93 @@ pub(crate) fn controls(
             },
         });
     }
-    // A device list beside a radio that is off would be offering what cannot be reached. With
-    // the radio on the row is always there, because an open section with nothing under it reads
-    // as a panel that failed rather than as an adapter that has not found anything.
+    // The reference splits the devices by what each one can do next — disconnect, connect,
+    // pair — and heads each stretch. Deliberately no empty state: the heading, the scan and the
+    // rows are the whole story, and a box that appears only when the list is empty shows up
+    // exactly when there is least to look at.
     if services.bluetooth == Some(BluetoothState::Powered) {
-        controls.push(Control {
-            id: ControlId::BluetoothDevices,
-            section: None,
-            glyph: GLYPH_BLUETOOTH_CONNECTED,
-            label: if bluetooth_devices.is_empty() {
-                "No devices found".to_owned()
-            } else {
-                "Devices".to_owned()
-            },
-            kind: if bluetooth_devices.is_empty() {
-                ControlKind::Empty {
-                    detail: if discovering {
-                        "Looking for devices nearby".to_owned()
-                    } else {
-                        "Turn on scanning to find devices nearby".to_owned()
+        let (connected, rest): (Vec<_>, Vec<_>) = bluetooth_devices
+            .into_iter()
+            .partition(|device| device.connected);
+        let (known, available): (Vec<_>, Vec<_>) =
+            rest.into_iter().partition(|device| device.paired);
+        for (heading, devices) in [
+            ("Connected devices", connected),
+            ("Known devices", known),
+            ("Available devices", available),
+        ] {
+            // "Available devices" stays even empty: it heads the scan that fills it.
+            if devices.is_empty() && heading != "Available devices" {
+                continue;
+            }
+            controls.push(heading_control(heading));
+            if heading == "Available devices" {
+                // The scan control lives with the list it refreshes, as the reference puts its
+                // rescan beside this same heading.
+                if let Some(at) = controls
+                    .iter()
+                    .position(|row| row.id == ControlId::BluetoothScan)
+                {
+                    let scan = controls.remove(at);
+                    controls.push(scan);
+                }
+            }
+            if !devices.is_empty() {
+                controls.push(Control {
+                    id: ControlId::BluetoothDevices,
+                    section: None,
+                    glyph: GLYPH_BLUETOOTH_CONNECTED,
+                    label: heading.to_owned(),
+                    kind: ControlKind::Devices {
+                        options: devices.into_iter().map(DeviceOption::from).collect(),
                     },
-                }
-            } else {
-                ControlKind::Devices {
-                    options: bluetooth_devices
-                        .into_iter()
-                        .map(DeviceOption::from)
-                        .collect(),
-                }
-            },
-        });
+                });
+            }
+        }
     }
     // Always, whatever the count, because this is a card's whole contents rather than a row in
     // a list of rows. A card that opened onto nothing is a control that does nothing, and a list
     // of one still answers the question the card asks — what is this going to. An empty one says
     // the sound server named no devices, which is a different thing from a panel that broke.
     if audio.sink.available {
+        // The section restates the master level under its own heading, exactly as the
+        // reference's mixer does: a section about sound that hid its volume would send the
+        // hand back up to the top of the panel.
+        controls.push(heading_control("Output volume"));
+        controls.push(Control {
+            id: ControlId::OutputLevel,
+            section: None,
+            glyph: volume_glyph(audio.sink.volume, audio.sink.muted),
+            label: "Output volume".to_owned(),
+            kind: ControlKind::Slider {
+                value: audio.sink.volume,
+                muted: audio.sink.muted,
+            },
+        });
         controls.push(device_list(
             ControlId::OutputDevice,
             GLYPH_OUTPUT_DEVICE,
-            "Output",
-            "No outputs",
-            "The sound server named no output devices",
+            "Output devices",
+            "No audio outputs",
+            "Connect an output device to select it here",
             outputs,
         ));
+        controls.push(heading_control("Playback streams"));
     }
     // Per-application levels sit under the output they mix into. Every stream gets a row, even
     // two from one program: they are separate sounds, and moving both because they share a name
     // is exactly the thing a mixer exists to avoid.
+    if audio.sink.available && streams.is_empty() {
+        controls.push(Control {
+            id: ControlId::Streams,
+            section: None,
+            glyph: GLYPH_STREAM,
+            label: "No active playback streams".to_owned(),
+            kind: ControlKind::Empty {
+                detail: "Applications playing audio appear here".to_owned(),
+            },
+        });
+    }
     for stream in streams {
         controls.push(Control {
             id: ControlId::Stream(stream.id),
@@ -923,6 +1013,7 @@ pub(crate) fn controls(
         });
     }
     if audio.source.available {
+        controls.push(heading_control("Input volume"));
         controls.push(Control {
             id: ControlId::InputVolume,
             section: None,
@@ -931,7 +1022,7 @@ pub(crate) fn controls(
             } else {
                 GLYPH_INPUT
             },
-            label: "Level".to_owned(),
+            label: "Input volume".to_owned(),
             kind: ControlKind::Slider {
                 value: audio.source.volume,
                 muted: audio.source.muted,
@@ -942,9 +1033,9 @@ pub(crate) fn controls(
         controls.push(device_list(
             ControlId::InputDevice,
             GLYPH_INPUT,
-            "Input",
-            "No inputs",
-            "The sound server named no input devices",
+            "Input devices",
+            "No additional microphone inputs",
+            "The active microphone is already selected",
             inputs,
         ));
     }
@@ -1022,6 +1113,12 @@ impl Control {
                     percent,
                 })
             }
+            (ControlId::OutputLevel, ControlKind::Slider { .. }) => {
+                Some(ControlIntent::SetVolume {
+                    direction: Direction::Output,
+                    percent,
+                })
+            }
             // Addressed by stream id, never by name: two windows of one program share a name,
             // and moving both is exactly what a mixer exists to avoid.
             (ControlId::Stream(id), ControlKind::Slider { .. }) => {
@@ -1063,9 +1160,11 @@ impl Control {
                     accept: option? == 0,
                 })
             }
-            (ControlId::OutputVolume, _) => Some(ControlIntent::ToggleMute {
-                direction: Direction::Output,
-            }),
+            (ControlId::OutputVolume | ControlId::OutputLevel, _) => {
+                Some(ControlIntent::ToggleMute {
+                    direction: Direction::Output,
+                })
+            }
             (ControlId::InputVolume, _) => Some(ControlIntent::ToggleMute {
                 direction: Direction::Input,
             }),
@@ -1238,10 +1337,16 @@ mod tests {
                 // user who just turned it on is owed the difference between an empty room and a
                 // panel that stopped working.
                 ControlId::WifiNetworks,
-                // A powered radio always offers to scan, whether or not it has found anything.
+                // A powered radio always heads its available list and offers to scan, whether
+                // or not it has found anything; the found devices ride under their headings.
+                ControlId::Heading("Available devices"),
                 ControlId::BluetoothScan,
-                ControlId::BluetoothDevices,
+                ControlId::Heading("Output volume"),
+                ControlId::OutputLevel,
                 ControlId::OutputDevice,
+                ControlId::Heading("Playback streams"),
+                ControlId::Streams,
+                ControlId::Heading("Input volume"),
                 ControlId::InputVolume,
                 ControlId::InputDevice,
             ]
@@ -1407,7 +1512,11 @@ mod tests {
                 ControlId::OutputVolume,
                 ControlId::Brightness,
                 ControlId::Output,
-                ControlId::OutputDevice
+                ControlId::Heading("Output volume"),
+                ControlId::OutputLevel,
+                ControlId::OutputDevice,
+                ControlId::Heading("Playback streams"),
+                ControlId::Streams
             ]
         );
         // The list is the card's, not the level's.
@@ -1639,7 +1748,11 @@ mod tests {
                 ControlId::OutputVolume,
                 ControlId::Brightness,
                 ControlId::Output,
-                ControlId::OutputDevice
+                ControlId::Heading("Output volume"),
+                ControlId::OutputLevel,
+                ControlId::OutputDevice,
+                ControlId::Heading("Playback streams"),
+                ControlId::Streams
             ]
         );
     }
@@ -1705,11 +1818,13 @@ mod tests {
         let ControlKind::Devices { options } = &row.kind else {
             unreachable!()
         };
-        assert!(options[0].description.contains("Home"));
-        assert!(options[0].description.contains("80%"));
+        // The name is only the name; security and strength are words on the line under it,
+        // exactly as the reference writes them — never a glyph in a list of names.
+        assert_eq!(options[0].description, "Home");
+        assert_eq!(options[0].meta.as_deref(), Some("Secured · 80%"));
         assert!(options[0].is_default);
-        // The open network carries no lock.
-        assert!(!options[1].description.contains('\u{f023}'));
+        assert_eq!(options[1].meta.as_deref(), Some("Open · 40%"));
+        assert_eq!(options[1].action, RowAction::Link { pair: false });
     }
 
     #[test]
@@ -1883,7 +1998,8 @@ mod tests {
         let ControlKind::Info { state, .. } = row.kind else {
             panic!("the adapter must draw as an info row");
         };
-        assert_eq!(state, "Discoverable");
+        // The reference's word for it.
+        assert_eq!(state, "Visible");
     }
 
     #[test]
@@ -1942,7 +2058,11 @@ mod tests {
         let ControlKind::Devices { options } = &row.kind else {
             panic!("profiles must draw as a device list");
         };
-        assert!(options[0].toggles, "a profile row switches, never merely picks");
+        assert_eq!(
+            options[0].action,
+            RowAction::Switch,
+            "a profile row switches, never merely picks"
+        );
     }
 
     #[test]

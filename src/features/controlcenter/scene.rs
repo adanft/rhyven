@@ -1,6 +1,6 @@
 //! Pure geometry and drawing for the control centre.
 
-use super::model::{self, Control, ControlId, ControlKind, Section};
+use super::model::{self, Control, ControlId, ControlKind, RowAction, Section};
 use crate::runtime::overlay::editor;
 use crate::runtime::overlay::{OverlayImage, OverlayScene, OverlayText};
 use crate::shared::ui::{
@@ -121,9 +121,11 @@ const CHEVRON_SIZE: f32 = 20.0;
 const CHEVRON_GAP: f32 = 8.0;
 const CHEVRON_BASELINE: f32 = 14.0;
 /// The control that removes a device entry, and the room it takes from that entry's label.
-const REMOVE_SIZE: f32 = 18.0;
-const REMOVE_BASELINE: f32 = 13.0;
-const REMOVE_LABEL: &str = "\u{00d7}";
+/// The forget pill: the reference's word, never a bare ×.
+const REMOVE_WIDTH: f32 = 52.0;
+const REMOVE_SIZE: f32 = 22.0;
+const REMOVE_BASELINE: f32 = 15.0;
+const REMOVE_LABEL: &str = "Forget";
 /// One device entry in a list row. Shorter than a control row: it carries a name and nothing to
 /// adjust, so the height a slider needs would only be empty space.
 const DEVICE_HEIGHT: f32 = 48.0;
@@ -333,9 +335,9 @@ impl Layout {
         }
         let entry = self.device(controls, index, option);
         Some(Rect::new(
-            entry.x + entry.width - TRACK_INSET - REMOVE_SIZE,
+            entry.x + entry.width - TRACK_INSET - REMOVE_WIDTH,
             entry.y + (entry.height - REMOVE_SIZE) * 0.5,
-            REMOVE_SIZE,
+            REMOVE_WIDTH,
             REMOVE_SIZE,
         ))
     }
@@ -1140,6 +1142,10 @@ fn draw_row(
     // An empty card carries no mark. The reference draws none either: a badge beside a sentence
     // saying nothing was found would be labelling an absence.
     if !matches!(control.kind, ControlKind::Empty { .. }) {
+        // An info report wears the reference's tone: the accent while the thing is working,
+        // the muted ink while it is not — the glyph and the trailing word say it together.
+        let info_tone = matches!(control.kind, ControlKind::Info { .. })
+            .then(|| if lit { colors.accent } else { colors.text_muted });
         scene.text.push(text(
             control.glyph,
             glyph_bounds,
@@ -1149,6 +1155,8 @@ fn draw_row(
                 colors.on_accent
             } else if muted {
                 colors.text_muted
+            } else if let Some(tone) = info_tone.filter(|_| !card) {
+                tone
             } else {
                 colors.text
             },
@@ -1334,22 +1342,22 @@ fn draw_row(
                         colors.track
                     },
                 ));
-                // The trailing word, spelled and toned as the reference spells it: what turning
-                // a profile off would do is red, what pressing anything else would do is accent,
-                // and the state that is merely already true is quiet.
-                let word = if device.toggles {
-                    if device.is_default { "Disable" } else { "Enable" }
-                } else if device.is_default {
-                    "Active"
-                } else {
-                    "Use"
+                // The trailing word, spelled and toned as the reference spells it: what turns
+                // something off or drops a link is red, what pressing anything else would do is
+                // accent, and the state that is merely already true is quiet.
+                let word = match (device.action, device.is_default) {
+                    (RowAction::Pick, true) => "Active",
+                    (RowAction::Pick, false) => "Use",
+                    (RowAction::Switch, true) => "Disable",
+                    (RowAction::Switch, false) => "Enable",
+                    (RowAction::Link { .. }, true) => "Disconnect",
+                    (RowAction::Link { pair: true }, false) => "Pair",
+                    (RowAction::Link { pair: false }, false) => "Connect",
                 };
-                let word_color = if device.toggles && device.is_default {
-                    colors.danger
-                } else if device.is_default {
-                    colors.text_muted
-                } else {
-                    colors.accent
+                let word_color = match (device.action, device.is_default) {
+                    (RowAction::Switch | RowAction::Link { .. }, true) => colors.danger,
+                    (RowAction::Pick, true) => colors.text_muted,
+                    (_, false) => colors.accent,
                 };
                 let word_area = Rect::new(
                     entry.x + entry.width - TRACK_INSET - ACTION_WORD_WIDTH,
@@ -1368,40 +1376,52 @@ fn draw_row(
                 if let Some(remove) = layout.remove(all, index, option) {
                     let remove_hovered =
                         hovered == Some(ControlTarget::Remove { row: index, option });
-                    scene.shapes.push(RoundedRect::new(
-                        remove,
-                        CornerRadii::all(REMOVE_SIZE * 0.5),
-                        if remove_hovered {
-                            colors.row_hover
-                        } else {
-                            colors.track
-                        },
-                    ));
+                    // A word, as the reference offers it — "Forget", in the danger tone — on a
+                    // pill that only surfaces under the pointer.
+                    if remove_hovered {
+                        scene.shapes.push(RoundedRect::new(
+                            remove,
+                            CornerRadii::all(REMOVE_SIZE * 0.5),
+                            colors.row_hover,
+                        ));
+                    }
                     scene.text.push(text(
                         REMOVE_LABEL,
                         remove,
                         remove.y + REMOVE_BASELINE,
                         VALUE_SIZE,
-                        colors.text_muted,
+                        if remove_hovered {
+                            colors.text
+                        } else {
+                            colors.danger
+                        },
                         TextAlignment::Center,
                     ));
                 }
+                // The label gives up its own room to the control rather than running under
+                // it, so a long device name is cut short instead of drawn over.
+                let label_area = Rect::new(
+                    entry.x + TRACK_INSET,
+                    entry.y,
+                    entry.width
+                        - TRACK_INSET * 2.0
+                        - ACTION_WORD_WIDTH
+                        - layout
+                            .remove(all, index, option)
+                            .map_or(0.0, |remove| remove.width + TRACK_INSET),
+                    DEVICE_HEIGHT,
+                );
+                // Two lines when the row has a state to report, one centred line when the name
+                // is the whole story — the same 48px card either way, as the reference sizes it.
+                let name_baseline = if device.meta.is_some() {
+                    entry.y + DEVICE_HEIGHT * 0.5 - 2.0
+                } else {
+                    entry.y + DEVICE_HEIGHT * 0.5 + VALUE_SIZE * 0.35
+                };
                 scene.text.push(text(
                     &device.description,
-                    Rect::new(
-                        entry.x + TRACK_INSET,
-                        entry.y,
-                        // The label gives up its own room to the control rather than running
-                        // under it, so a long device name is cut short instead of drawn over.
-                        entry.width
-                            - TRACK_INSET * 2.0
-                            - ACTION_WORD_WIDTH
-                            - layout
-                                .remove(all, index, option)
-                                .map_or(0.0, |remove| remove.width + TRACK_INSET),
-                        DEVICE_HEIGHT,
-                    ),
-                    entry.y + DEVICE_HEIGHT * 0.5 + VALUE_SIZE * 0.35,
+                    label_area,
+                    name_baseline,
                     VALUE_SIZE,
                     if device.is_default {
                         colors.accent
@@ -1410,6 +1430,20 @@ fn draw_row(
                     },
                     TextAlignment::Start,
                 ));
+                if let Some(meta) = &device.meta {
+                    scene.text.push(text(
+                        meta,
+                        label_area,
+                        entry.y + DEVICE_HEIGHT * 0.5 + VALUE_SIZE + 2.0,
+                        VALUE_SIZE - 1.0,
+                        if device.is_default {
+                            colors.accent
+                        } else {
+                            colors.text_muted
+                        },
+                        TextAlignment::Start,
+                    ));
+                }
             }
         }
         // Everything an empty card draws is its own stack above; there is no control beside it.
@@ -1591,7 +1625,7 @@ mod tests {
             anchor_x: 960.0,
         }
     }
-    use crate::features::controlcenter::model::{ControlId, DeviceOption};
+    use crate::features::controlcenter::model::{ControlId, DeviceOption, RowAction};
     use crate::platform::audio::{AudioState, Endpoint};
     use crate::platform::network_devices::Adapter;
     use crate::platform::system_services::{BluetoothState, PowerProfile, SystemServices};
@@ -1721,7 +1755,7 @@ mod tests {
         for (index, control) in controls.iter().enumerate() {
             let answers = !matches!(
                 control.kind,
-                ControlKind::Info { .. } | ControlKind::Empty { .. }
+                ControlKind::Info { .. } | ControlKind::Empty { .. } | ControlKind::Heading
             );
             assert_eq!(
                 reached.contains(&index),
@@ -2197,10 +2231,14 @@ mod tests {
     #[test]
     fn a_muted_slider_dims_its_glyph_without_losing_its_level() {
         let controls = every_control();
+        // Scrolled to the tail: the input rows sit past the fold now that the audio sections
+        // carry their headings, and a row past the fold is not drawn at all.
+        let scroll = Layout::max_scroll(&controls);
         let scene = compose(View {
             open: None,
             hovered: None,
             avatar: None,
+            scroll,
             ..view(&controls)
         });
         let colors = Colors::resolve(&Theme::DEFAULT.palette);
@@ -2211,7 +2249,7 @@ mod tests {
             .iter()
             .position(|control| control.id == ControlId::InputVolume)
             .expect("the fixture has a microphone level");
-        let layout = Layout::anchored(1920, 1080, 960.0, &controls, 0);
+        let layout = Layout::anchored(1920, 1080, 960.0, &controls, scroll);
         // Found by where it sits, not only by what it says: the card that names the microphone
         // carries the same mark, and it is drawn lit rather than dimmed.
         let row = layout.row_for(&controls, muted);
@@ -2668,17 +2706,19 @@ mod tests {
                 options: vec![
                     DeviceOption {
                         name: "/dev/known".into(),
-                        description: "Headphones  paired".into(),
+                        description: "Headphones".into(),
+                        meta: Some("Paired · Disconnected".into()),
                         is_default: false,
                         removable: true,
-                        toggles: false,
+                        action: RowAction::Link { pair: false },
                     },
                     DeviceOption {
                         name: "/dev/stranger".into(),
                         description: "Somebody's phone".into(),
+                        meta: Some("Available".into()),
                         is_default: false,
                         removable: false,
-                        toggles: false,
+                        action: RowAction::Link { pair: true },
                     },
                 ],
             },
