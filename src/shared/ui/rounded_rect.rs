@@ -29,6 +29,25 @@ impl Rect {
     pub fn contains(self, x: f32, y: f32) -> bool {
         x >= self.x && x < self.x + self.width && y >= self.y && y < self.y + self.height
     }
+
+    /// The baseline that visually centres one line of UI text of `size` in this rect.
+    ///
+    /// A line reads centred when its cap band sits mid-rect, which puts the baseline half a
+    /// cap below the middle — and a cap is close enough to 0.7 em across the text faces this
+    /// shell ships. One rule here instead of a magic `* 0.35` at every call site, so every
+    /// centred line in the shell is centred the same way.
+    pub fn text_baseline(self, size: f32) -> f32 {
+        self.y + (self.height + size * 0.7) * 0.5
+    }
+
+    /// The baseline that visually centres one symbol glyph of `size` in this rect.
+    ///
+    /// Measured, not derived: the symbols face carries line metrics far taller than its ink,
+    /// so the text rule lands a glyph visibly low. The factor was read off a screenshot with
+    /// a ruler — the only authority a visual centre answers to.
+    pub fn glyph_baseline(self, size: f32) -> f32 {
+        self.y + (self.height + size * 0.55) * 0.5
+    }
 }
 
 /// RGBA color in straight-alpha form. The renderer converts it to premultiplied alpha.

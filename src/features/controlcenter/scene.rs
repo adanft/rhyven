@@ -119,12 +119,10 @@ const STATE_WIDTH: f32 = 92.0;
 /// The control that opens a row's list, and the room it takes from that row's own control.
 const CHEVRON_SIZE: f32 = 20.0;
 const CHEVRON_GAP: f32 = 8.0;
-const CHEVRON_BASELINE: f32 = 14.0;
 /// The control that removes a device entry, and the room it takes from that entry's label.
 /// The forget pill: the reference's word, never a bare ×.
 const REMOVE_WIDTH: f32 = 52.0;
 const REMOVE_SIZE: f32 = 22.0;
-const REMOVE_BASELINE: f32 = 15.0;
 const REMOVE_LABEL: &str = "Forget";
 /// One device entry in a list row. Shorter than a control row: it carries a name and nothing to
 /// adjust, so the height a slider needs would only be empty space.
@@ -1067,7 +1065,7 @@ fn draw_row(
         scene.text.push(text(
             &control.label,
             Rect::new(bounds.x, bounds.y, bounds.width, bounds.height),
-            bounds.y + bounds.height * 0.5 + LABEL_SIZE * 0.35,
+            bounds.text_baseline(LABEL_SIZE),
             LABEL_SIZE,
             colors.text_muted,
             TextAlignment::Start,
@@ -1117,7 +1115,7 @@ fn draw_row(
                 "\u{f0140}"
             },
             chevron,
-            chevron.y + CHEVRON_BASELINE,
+            chevron.glyph_baseline(VALUE_SIZE),
             VALUE_SIZE,
             colors.text,
             TextAlignment::Center,
@@ -1180,7 +1178,7 @@ fn draw_row(
         scene.text.push(text(
             control.glyph,
             glyph_bounds,
-            glyph_bounds.y + GLYPH_BOX * 0.62,
+            glyph_bounds.glyph_baseline(BADGE_GLYPH_SIZE),
             BADGE_GLYPH_SIZE,
             if glyph_hovered || (card && lit) {
                 colors.on_accent
@@ -1399,7 +1397,7 @@ fn draw_row(
                 scene.text.push(text(
                     word,
                     word_area,
-                    entry.y + DEVICE_HEIGHT * 0.5 + VALUE_SIZE * 0.35,
+                    word_area.text_baseline(VALUE_SIZE),
                     VALUE_SIZE,
                     word_color,
                     TextAlignment::End,
@@ -1419,7 +1417,7 @@ fn draw_row(
                     scene.text.push(text(
                         REMOVE_LABEL,
                         remove,
-                        remove.y + REMOVE_BASELINE,
+                        remove.text_baseline(VALUE_SIZE),
                         VALUE_SIZE,
                         if remove_hovered {
                             colors.text
@@ -1447,7 +1445,7 @@ fn draw_row(
                 let name_baseline = if device.meta.is_some() {
                     entry.y + DEVICE_HEIGHT * 0.5 - 2.0
                 } else {
-                    entry.y + DEVICE_HEIGHT * 0.5 + VALUE_SIZE * 0.35
+                    label_area.text_baseline(VALUE_SIZE)
                 };
                 scene.text.push(text(
                     &device.description,
@@ -1509,15 +1507,16 @@ fn draw_row(
             // In the column a switch would occupy, so a panel of mixed rows still reads as one
             // list rather than as two things stacked. Fixed width and centred, the same way the
             // slider's percentage is placed — there is no end-aligned text in this shell.
+            let state_area = Rect::new(
+                bounds.x + bounds.width - TRACK_INSET - STATE_WIDTH,
+                bounds.y,
+                STATE_WIDTH,
+                band,
+            );
             scene.text.push(text(
                 state,
-                Rect::new(
-                    bounds.x + bounds.width - TRACK_INSET - STATE_WIDTH,
-                    bounds.y,
-                    STATE_WIDTH,
-                    band,
-                ),
-                bounds.y + band * 0.5 + VALUE_SIZE * 0.35,
+                state_area,
+                state_area.text_baseline(VALUE_SIZE),
                 VALUE_SIZE,
                 if *healthy {
                     colors.accent
@@ -1571,7 +1570,7 @@ fn draw_row(
                 scene.text.push(text(
                     field,
                     band,
-                    band.y + DETAIL_HEIGHT * 0.5 + DETAIL_SIZE * 0.35,
+                    band.text_baseline(DETAIL_SIZE),
                     DETAIL_SIZE,
                     colors.text,
                     TextAlignment::Center,
@@ -1597,7 +1596,7 @@ fn draw_row(
                 scene.text.push(text(
                     label,
                     button,
-                    button.y + ACTION_HEIGHT * 0.5 + VALUE_SIZE * 0.35,
+                    button.text_baseline(VALUE_SIZE),
                     VALUE_SIZE,
                     if accepting {
                         colors.on_accent
