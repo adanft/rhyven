@@ -301,6 +301,7 @@ impl Direction {
 
 /// Runs one `pactl` command with literal arguments. No shell, and the only caller-supplied part
 /// is a percentage this module formatted itself.
+#[cfg(not(test))]
 fn run_command(command: &str, target: &str, value: &str) -> Option<()> {
     let mut process = Command::new("pactl");
     process.arg(command).arg(target);
@@ -315,6 +316,22 @@ fn run_command(command: &str, target: &str, value: &str) -> Option<()> {
         .status()
         .ok()?;
     status.success().then_some(())
+}
+
+/// What the test build runs instead: the command is recorded, and the machine is never touched.
+///
+/// Every write this module makes funnels through here, so this one swap is what keeps a unit
+/// test that drags a slider from dragging the developer's actual volume with it. The listings
+/// are deliberately not swapped — reading changes nothing, and the live probes depend on them.
+#[cfg(test)]
+fn run_command(command: &str, target: &str, value: &str) -> Option<()> {
+    let mut line = format!("pactl {command} {target}");
+    if !value.is_empty() {
+        line.push(' ');
+        line.push_str(value);
+    }
+    super::machine_writes::record(line);
+    Some(())
 }
 
 /// One selectable audio device.

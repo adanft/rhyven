@@ -8,6 +8,7 @@
 //! audio on `pactl` and the wallpaper on its own tool.
 
 use super::system_bus::{Call, Property, SystemBus};
+#[cfg(not(test))]
 use std::process::{Command, Stdio};
 
 const NM: &str = "org.freedesktop.NetworkManager";
@@ -199,6 +200,11 @@ pub(crate) fn join(ssid: &str, password: Option<&str>) -> bool {
     if ssid.is_empty() {
         return false;
     }
+    spawn_join(ssid, password)
+}
+
+#[cfg(not(test))]
+fn spawn_join(ssid: &str, password: Option<&str>) -> bool {
     let mut command = Command::new("nmcli");
     command.args(["device", "wifi", "connect", ssid]);
     if let Some(password) = password.filter(|password| !password.is_empty()) {
@@ -210,6 +216,14 @@ pub(crate) fn join(ssid: &str, password: Option<&str>) -> bool {
         .stderr(Stdio::null())
         .spawn()
         .is_ok()
+}
+
+/// What the test build runs instead: the command is recorded, and no network is joined. The
+/// password is dropped, not recorded — a secret must not travel into a value a test can hold.
+#[cfg(test)]
+fn spawn_join(ssid: &str, _password: Option<&str>) -> bool {
+    crate::platform::machine_writes::record(format!("nmcli device wifi connect {ssid}"));
+    true
 }
 
 /// Creates a profile for a network that authenticates against an account, and brings it up.
@@ -225,6 +239,11 @@ pub(crate) fn join_enterprise(ssid: &str, identity: &str, password: &str) -> boo
     if ssid.is_empty() || identity.is_empty() || password.is_empty() {
         return false;
     }
+    spawn_join_enterprise(ssid, identity, password)
+}
+
+#[cfg(not(test))]
+fn spawn_join_enterprise(ssid: &str, identity: &str, password: &str) -> bool {
     let added = Command::new("nmcli")
         .args([
             "connection",
@@ -261,6 +280,15 @@ pub(crate) fn join_enterprise(ssid: &str, identity: &str, password: &str) -> boo
         .stderr(Stdio::null())
         .spawn()
         .is_ok()
+}
+
+/// What the test build runs instead: the command is recorded, and no profile is created. The
+/// identity and password are dropped, not recorded — a secret must not travel into a value a
+/// test can hold.
+#[cfg(test)]
+fn spawn_join_enterprise(ssid: &str, _identity: &str, _password: &str) -> bool {
+    crate::platform::machine_writes::record(format!("nmcli connection add+up {ssid}"));
+    true
 }
 
 #[cfg(test)]

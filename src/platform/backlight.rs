@@ -12,6 +12,7 @@
 
 use std::fs::{read_dir, read_to_string};
 use std::path::{Path, PathBuf};
+#[cfg(not(test))]
 use std::process::{Command, Stdio};
 
 const BACKLIGHT_ROOT: &str = "/sys/class/backlight";
@@ -62,6 +63,7 @@ pub(crate) fn read_from(root: &Path) -> Option<Brightness> {
 /// simply shows the level it still has.
 ///
 /// Every value is passed as its own argument to a process, never interpolated into a shell.
+#[cfg(not(test))]
 pub(crate) fn set(percentage: u8) -> bool {
     let Some(device) = device_name(Path::new(BACKLIGHT_ROOT)) else {
         return false;
@@ -78,6 +80,16 @@ pub(crate) fn set(percentage: u8) -> bool {
         .stderr(Stdio::null())
         .status()
         .is_ok_and(|status| status.success())
+}
+
+/// What the test build runs instead: the command is recorded, and the screen is never touched.
+///
+/// Recorded without resolving a device, because whether the machine running the tests has a
+/// backlight at all is a fact about that machine, not about the code under test.
+#[cfg(test)]
+pub(crate) fn set(percentage: u8) -> bool {
+    crate::platform::machine_writes::record(format!("brightnessctl set {}%", percentage.min(100)));
+    true
 }
 
 /// The name of the device this shell reads and writes.

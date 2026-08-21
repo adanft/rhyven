@@ -17,6 +17,8 @@ pub mod icon;
 pub mod icon_worker;
 pub mod local_time;
 pub mod log;
+#[cfg(test)]
+pub mod machine_writes;
 pub mod network;
 pub mod network_devices;
 pub mod notification_ipc;

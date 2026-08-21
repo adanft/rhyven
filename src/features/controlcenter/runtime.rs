@@ -1749,6 +1749,11 @@ mod tests {
         }
 
         assert_eq!(drafted(&feature), Some(100));
+        // And the machine really was told exactly once — the recorded write is the whole list.
+        assert_eq!(
+            crate::platform::machine_writes::taken(),
+            ["pactl set-sink-volume @DEFAULT_SINK@ 1%"]
+        );
         assert_eq!(feature.draft.and_then(|draft| draft.sent), Some(1));
         // And what the panel draws is the value under the hand, not the one that went out.
         assert!(matches!(
@@ -1778,6 +1783,13 @@ mod tests {
         // before it was a position on the way there.
         assert_eq!(feature.draft.and_then(|draft| draft.sent), Some(90));
         assert!(feature.draft.and_then(|draft| draft.settles_at).is_some());
+        assert_eq!(
+            crate::platform::machine_writes::taken(),
+            [
+                "pactl set-sink-volume @DEFAULT_SINK@ 10%",
+                "pactl set-sink-volume @DEFAULT_SINK@ 90%",
+            ]
+        );
         assert!(feature.dragging.is_none());
     }
 
