@@ -45,7 +45,9 @@ impl SessionAction {
     ///
     /// Locking and suspending both leave everything running and are recoverable by typing a
     /// password. The other three end processes, which is the difference the confirmation step
-    /// exists to protect — and what puts them at the far end of the row.
+    /// exists to protect — and what puts them at the far end of the row, which is the ordering
+    /// the tests hold `ALL` to.
+    #[cfg(test)]
     pub(crate) const fn discards_work(self) -> bool {
         match self {
             Self::Lock | Self::Suspend => false,
