@@ -1186,7 +1186,7 @@ fn draw_row(
         // the muted ink while it is not — the glyph and the trailing word say it together.
         let info_tone = matches!(control.kind, ControlKind::Info { .. })
             .then(|| if lit { colors.accent } else { colors.text_muted });
-        scene.text.push(text(
+        scene.text.push(glyph_text(
             control.glyph,
             glyph_bounds,
             glyph_bounds.glyph_baseline(BADGE_GLYPH_SIZE),
@@ -1200,7 +1200,6 @@ fn draw_row(
             } else {
                 colors.text
             },
-            TextAlignment::Center,
         ));
     }
 
@@ -1619,6 +1618,16 @@ fn draw_row(
             }
         }
     }
+}
+
+/// One symbol glyph, clipped and never ellipsized: the wide three-wave speaker must overflow
+/// its narrow box by a pixel of air, not turn into the three dots that mean cut text.
+fn glyph_text(content: &str, within: Rect, baseline: f32, size: f32, color: Color) -> OverlayText {
+    let mut run = text(content, within, baseline, size, color, TextAlignment::Center);
+    if let Some(constraint) = run.constraint.as_mut() {
+        constraint.overflow = TextOverflow::Clip;
+    }
+    run
 }
 
 fn text(
