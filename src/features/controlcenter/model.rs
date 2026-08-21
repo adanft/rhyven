@@ -21,6 +21,9 @@ use crate::platform::wifi::Network;
 /// profile sits last because it is the one choice that is not a simple on/off.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) enum ControlId {
+    /// A muted line naming the stretch of detail under it, as the reference heads its expanded
+    /// sections. It carries its text so two headings are two different rows.
+    Heading(&'static str),
     OutputVolume,
     InputVolume,
     Brightness,
@@ -62,6 +65,8 @@ pub(crate) enum ControlId {
 /// What a control looks like, without saying what it controls.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) enum ControlKind {
+    /// A muted line of text and nothing else: no card, no control, no press.
+    Heading,
     /// A level from 0 to 100, with a mute state that is not the same as zero.
     Slider { value: u8, muted: bool },
     Switch {
@@ -128,6 +133,9 @@ pub(crate) struct DeviceOption {
     /// Only a remembered Bluetooth device does. A sound card is not something a shell gets to
     /// delete, and a network in range is not something it can make go away.
     pub removable: bool,
+    /// Which trailing word the row offers, spelled as the reference spells it: a device is
+    /// picked — "Use", "Active" — where a profile is switched — "Enable", "Disable".
+    pub toggles: bool,
 }
 
 impl From<BluetoothDevice> for DeviceOption {
@@ -148,6 +156,7 @@ impl From<BluetoothDevice> for DeviceOption {
             removable: device.paired,
             name: device.path,
             is_default: device.connected,
+            toggles: false,
         }
     }
 }
@@ -163,6 +172,7 @@ impl From<Network> for DeviceOption {
             name: network.ssid,
             is_default: network.active,
             removable: false,
+            toggles: false,
         }
     }
 }
@@ -174,6 +184,7 @@ impl From<Device> for DeviceOption {
             description: device.description,
             is_default: device.is_default,
             removable: false,
+            toggles: false,
         }
     }
 }
@@ -426,7 +437,9 @@ fn is_wifi_detail(id: ControlId) -> bool {
 fn is_ethernet_detail(id: ControlId) -> bool {
     matches!(
         id,
-        ControlId::WiredProfiles | ControlId::Adapter(Adapter::Wired)
+        ControlId::WiredProfiles
+            | ControlId::Adapter(Adapter::Wired)
+            | ControlId::Heading("Ethernet info" | "Connection profiles")
     )
 }
 
@@ -462,10 +475,10 @@ pub(crate) fn sectioned(mut rows: Vec<Control>, open: Option<Section>) -> Vec<Co
 
 /// The saved wired profiles, as one list row.
 ///
-/// Absent when there is one profile or none: a list of alternatives with no alternative in it is
-/// a row that only restates what the adapter above it already said.
+/// Every profile is listed, one included — the reference lists whatever the device has, and a
+/// single profile still carries the one control this section owns: turning it off and on.
 pub(crate) fn wired_profiles_control(profiles: &[Profile]) -> Option<Control> {
-    if profiles.len() < 2 {
+    if profiles.is_empty() {
         return None;
     }
     Some(Control {
@@ -481,6 +494,7 @@ pub(crate) fn wired_profiles_control(profiles: &[Profile]) -> Option<Control> {
                     name: profile.path.clone(),
                     is_default: profile.active,
                     removable: false,
+                    toggles: true,
                 })
                 .collect(),
         },
@@ -505,22 +519,47 @@ pub(crate) fn ethernet_control(device: &NetworkDevice) -> Control {
         label: "Ethernet".to_owned(),
         kind: ControlKind::Info {
             detail: None,
-            state: wired_state(device).to_owned(),
+            state: wired_card_state(device).to_owned(),
             healthy: device.state.is_connected(),
         },
     }
 }
 
-/// What the Ethernet card says under its name.
+/// What the Ethernet card says under its name — the reference's own three words for it.
 ///
 /// A cable that is out is its own answer, and the one the person can do something about — it
 /// reads differently from a cable that is in and idle, which is the machine's problem rather
 /// than theirs.
-fn wired_state(device: &NetworkDevice) -> &'static str {
-    if !device.carrier && !device.state.is_connected() {
-        "Cable unplugged"
+fn wired_card_state(device: &NetworkDevice) -> &'static str {
+    if device.state.is_connected() {
+        "Connected"
+    } else if device.carrier {
+        "Disconnected"
     } else {
-        device.state.label()
+        "Cable unplugged"
+    }
+}
+
+/// The trailing word on the wired adapter's own report, which the reference spells differently
+/// from the card above it: the card judges the connection, this line reports the port.
+fn wired_info_state(device: &NetworkDevice) -> &'static str {
+    if device.state.is_connected() {
+        "Connected"
+    } else if device.carrier {
+        "Cable in"
+    } else {
+        "No cable"
+    }
+}
+
+/// One muted line naming the stretch of detail under it.
+pub(crate) fn heading_control(label: &'static str) -> Control {
+    Control {
+        id: ControlId::Heading(label),
+        section: None,
+        glyph: "",
+        label: label.to_owned(),
+        kind: ControlKind::Heading,
     }
 }
 
@@ -528,7 +567,7 @@ pub(crate) fn adapter_control(device: &NetworkDevice) -> Control {
     // A wired adapter with no cable is a distinct situation from one that has a cable and is not
     // connected, and it is the one the user can do something about.
     let state = if device.adapter == Adapter::Wired {
-        wired_state(device)
+        wired_info_state(device)
     } else {
         device.state.label()
     };
@@ -688,19 +727,20 @@ pub(crate) fn controls(
             },
         });
     }
-    if let Some(brightness) = brightness {
-        controls.push(Control {
-            id: ControlId::Brightness,
-            section: None,
-            glyph: GLYPH_BRIGHTNESS,
-            label: "Brightness".to_owned(),
-            kind: ControlKind::Slider {
-                value: brightness.percentage,
-                // A backlight has no mute; the field exists for the sliders that do.
-                muted: false,
-            },
-        });
-    }
+    // Always present, exactly as the reference draws it: the volume and brightness levels are a
+    // pair sharing one line, and a machine without a backlight shows the slider dimmed at zero
+    // rather than handing the whole line to the volume. `muted` doubles as the dimming here —
+    // a backlight has no mute of its own, and the dimmed glyph is what "unavailable" looks like.
+    controls.push(Control {
+        id: ControlId::Brightness,
+        section: None,
+        glyph: GLYPH_BRIGHTNESS,
+        label: "Brightness".to_owned(),
+        kind: ControlKind::Slider {
+            value: brightness.as_ref().map_or(0, |brightness| brightness.percentage),
+            muted: brightness.is_none(),
+        },
+    });
     if let Some(enabled) = services.wireless_enabled {
         controls.push(Control {
             id: ControlId::Wireless,
@@ -758,10 +798,14 @@ pub(crate) fn controls(
             label: "Bluetooth".to_owned(),
             kind: ControlKind::Switch {
                 on: bluetooth == BluetoothState::Powered,
-                state: if bluetooth == BluetoothState::Powered {
-                    "Enabled".to_owned()
-                } else {
-                    "Disabled".to_owned()
+                // The reference's words exactly: "Off" for an unpowered adapter, and a powered
+                // one reports its connections before it reports merely being on.
+                state: match bluetooth {
+                    BluetoothState::Powered if services.bluetooth_connected > 0 => {
+                        format!("{} connected", services.bluetooth_connected)
+                    }
+                    BluetoothState::Powered => "Enabled".to_owned(),
+                    _ => "Off".to_owned(),
                 },
             },
         });
@@ -1123,8 +1167,9 @@ mod tests {
 
     #[test]
     fn absent_hardware_offers_no_control_at_all() {
-        // A desktop has no backlight and may have no Bluetooth. Offering a slider that cannot
-        // work is worse than offering nothing.
+        // A desktop has no backlight and may have no Bluetooth. Offering a control that cannot
+        // work is worse than offering nothing — except the brightness slider, which the
+        // reference always draws, dimmed, so the level line keeps its two-to-a-row shape.
         let empty = controls(
             AudioInputs {
                 state: audio(Endpoint::default(), Endpoint::default()),
@@ -1138,7 +1183,17 @@ mod tests {
             BluetoothInputs::default(),
         );
 
-        assert!(empty.is_empty());
+        assert_eq!(
+            empty.iter().map(|row| row.id).collect::<Vec<_>>(),
+            [ControlId::Brightness]
+        );
+        assert!(matches!(
+            empty[0].kind,
+            ControlKind::Slider {
+                value: 0,
+                muted: true
+            }
+        ));
     }
 
     #[test]
@@ -1350,6 +1405,7 @@ mod tests {
             ids,
             vec![
                 ControlId::OutputVolume,
+                ControlId::Brightness,
                 ControlId::Output,
                 ControlId::OutputDevice
             ]
@@ -1581,6 +1637,7 @@ mod tests {
             ids_of(&rows),
             vec![
                 ControlId::OutputVolume,
+                ControlId::Brightness,
                 ControlId::Output,
                 ControlId::OutputDevice
             ]
@@ -1718,13 +1775,18 @@ mod tests {
     #[test]
     fn an_unplugged_cable_says_so_rather_than_saying_not_connected() {
         // Two different situations, and only one of them is something the user can fix by
-        // standing up.
+        // standing up. The report spells them the reference's way: the port's own words.
         let row = adapter_control(&wired(false, LinkState::Disconnected, None));
-
         let ControlKind::Info { state, .. } = row.kind else {
             panic!("an adapter must draw as an info row");
         };
-        assert_eq!(state, "Cable unplugged");
+        assert_eq!(state, "No cable");
+
+        let idle = adapter_control(&wired(true, LinkState::Disconnected, None));
+        let ControlKind::Info { state, .. } = idle.kind else {
+            panic!("an adapter must draw as an info row");
+        };
+        assert_eq!(state, "Cable in");
     }
 
     #[test]
@@ -1749,15 +1811,15 @@ mod tests {
         assert_eq!(state, LinkState::Connected.label());
         assert!(healthy);
 
-        // The card and the diagnostics row below it say the same thing about the same cable.
-        // Two sentences for one fact is one of them waiting to go stale.
+        // The card judges the connection and the report below it describes the port — two
+        // different sentences on purpose, each the reference's own for its place.
         let ControlKind::Info {
             state: row_state, ..
         } = adapter_control(&wired(false, LinkState::Disconnected, None)).kind
         else {
             panic!("an adapter draws as an info row");
         };
-        assert_eq!(row_state, "Cable unplugged");
+        assert_eq!(row_state, "No cable");
     }
 
     #[test]
@@ -1872,11 +1934,15 @@ mod tests {
     }
 
     #[test]
-    fn one_profile_is_not_a_choice_and_gets_no_row() {
-        // A list of alternatives with no alternative in it only restates what the adapter row
-        // above it already said.
+    fn one_profile_is_still_a_row_and_none_is_none() {
+        // The reference lists whatever the device has: a single profile still carries the one
+        // control this section owns — turning it off and on.
         assert!(wired_profiles_control(&[]).is_none());
-        assert!(wired_profiles_control(&[profile("Home", true)]).is_none());
+        let row = wired_profiles_control(&[profile("Home", true)]).expect("one profile lists");
+        let ControlKind::Devices { options } = &row.kind else {
+            panic!("profiles must draw as a device list");
+        };
+        assert!(options[0].toggles, "a profile row switches, never merely picks");
     }
 
     #[test]

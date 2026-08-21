@@ -2542,7 +2542,13 @@ impl NotificationRuntime {
             after_clock: after_clock.as_ref(),
         };
         match layout.hit(x, y, &workspaces, modules) {
-            Some(BarIntent::ActivateModule(id)) => self.press_bar_module(id),
+            Some(BarIntent::ActivateModule(id)) => {
+                // Where the pressed module sits, so a panel it opens can hang under it.
+                let anchor_x = self
+                    .bar_module_geometry_at(surface, x, y)
+                    .map(|(_, bounds)| (bounds.x + bounds.width * 0.5).round() as i32);
+                self.press_bar_module(id, anchor_x)
+            }
             Some(BarIntent::ActivateWorkspace(id)) => self.activate_workspace(id),
             None => {}
         }
@@ -2550,7 +2556,7 @@ impl NotificationRuntime {
 
     /// What pressing each right-side module does. The layout reports only which module was
     /// pressed; every behavior a module has lives here, so adding one never touches geometry.
-    fn press_bar_module(&mut self, id: ModuleId) {
+    fn press_bar_module(&mut self, id: ModuleId, anchor_x: Option<i32>) {
         match id {
             ModuleId::Notifications => self.toggle_center(),
             // A tray press is sent back to the application that published the item. The
@@ -2568,7 +2574,7 @@ impl NotificationRuntime {
             | ModuleId::Wifi
             | ModuleId::Bluetooth
             | ModuleId::Sound
-            | ModuleId::Microphone => self.open_control_centre(),
+            | ModuleId::Microphone => self.open_control_centre(anchor_x),
             // Readings with nothing behind them. Throughput, load, and the date are facts rather
             // than settings, and a panel opened from one would have nothing in it about the thing
             // that was pressed. The backlight sits here too: the reference gives it the wheel
@@ -2621,14 +2627,19 @@ impl NotificationRuntime {
     /// The binary is found by asking the running process where it lives rather than by name on
     /// `PATH`: a shell started from a build directory has to open its own panel, not whichever
     /// older copy happens to be installed.
-    fn open_control_centre(&mut self) {
+    fn open_control_centre(&mut self, anchor_x: Option<i32>) {
         let Ok(executable) = std::env::current_exe() else {
             return;
         };
         let Some(executable) = executable.to_str() else {
             return;
         };
-        let argv = [executable.to_owned(), "controlcenter".to_owned()];
+        // Where the pressed module sits goes along, the same way the tray menu's anchor does:
+        // the overlay is its own process, and its arguments are the only way across.
+        let mut argv = vec![executable.to_owned(), "controlcenter".to_owned()];
+        if let Some(anchor_x) = anchor_x {
+            argv.push(anchor_x.to_string());
+        }
         if let Ok(command) = process::command_for(&argv, false, None) {
             let _ = process::spawn(command);
         }

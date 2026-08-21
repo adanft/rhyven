@@ -85,10 +85,10 @@ fn main() {
                 std::process::exit(1);
             }
         }
-        cli::Command::ControlCenter => {
+        cli::Command::ControlCenter { anchor_x } => {
             if let Err(error) = run_overlay(
                 platform::control::Command::ControlCenter,
-                features::controlcenter::run,
+                move |control| features::controlcenter::run(anchor_x, control),
             ) {
                 eprintln!("wayface: {error}");
                 std::process::exit(1);

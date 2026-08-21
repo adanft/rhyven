@@ -3,7 +3,7 @@
 use super::model::{
     AudioInputs, BluetoothInputs, Control, ControlId, ControlIntent, ControlKind, Section,
     adapter_control, bluetooth_adapter_control, controls, enterprise_control, ethernet_control,
-    secret_control, sectioned, wired_profiles_control,
+    heading_control, secret_control, sectioned, wired_profiles_control,
 };
 use super::scene::{self, ControlTarget, Layout};
 use crate::platform::audio::{self, AudioEvents, AudioState, Device, Stream};
@@ -201,6 +201,9 @@ pub(crate) struct ControlCenterFeature {
     theme: Theme,
     width: i32,
     height: i32,
+    /// The screen x the panel centres itself on: the middle of the bar module that opened it.
+    /// Zero when nothing said — the panel then sits at the left margin, as the reference's does.
+    anchor_x: f32,
 }
 
 impl Default for ControlCenterFeature {
@@ -262,6 +265,7 @@ impl Default for ControlCenterFeature {
             theme: preferences::current_theme(),
             width: 0,
             height: 0,
+            anchor_x: 0.0,
         };
         // Registered after the first read, so a question that arrives immediately finds a panel
         // whose rows already exist to be drawn beside. Only the secret agent: pairing is answered
@@ -283,7 +287,7 @@ fn reveals_networks(before: Option<Section>, after: Option<Section>) -> bool {
 
 impl ControlCenterFeature {
     fn layout(&self) -> Layout {
-        Layout::centered(self.width, self.height, &self.rows, self.scroll)
+        Layout::anchored(self.width, self.height, self.anchor_x, &self.rows, self.scroll)
     }
 
     fn rebuild(&mut self) {
@@ -591,8 +595,18 @@ impl ControlCenterFeature {
         // the wired diagnostics under the cable, the wireless under the radio, the adapter's own
         // report under Bluetooth. Appended afterwards they could only ever hang loose at the
         // bottom of the panel, three rows of detail with nothing saying what they were detail of.
-        rows.extend(self.adapters.iter().map(adapter_control));
-        rows.extend(wired_profiles_control(&self.wired_profiles));
+        for device in &self.adapters {
+            // The reference heads each stretch of the expanded section, and the wired report is
+            // the first one under the Ethernet card.
+            if device.adapter == Adapter::Wired {
+                rows.push(heading_control("Ethernet info"));
+            }
+            rows.push(adapter_control(device));
+        }
+        if let Some(profiles) = wired_profiles_control(&self.wired_profiles) {
+            rows.push(heading_control("Connection profiles"));
+            rows.push(profiles);
+        }
         if let Some(adapter) = self.bluetooth_adapter.as_ref() {
             let connected = self
                 .bluetooth_devices
@@ -1240,7 +1254,7 @@ impl OverlayFeature for ControlCenterFeature {
     }
 
     fn panel_bounds(&self, width: i32, height: i32) -> Rect {
-        Layout::centered(width, height, &self.rows, self.scroll).panel
+        Layout::anchored(width, height, self.anchor_x, &self.rows, self.scroll).panel
     }
 
     fn hovered_cursor(&self) -> Option<PointerCursor> {
@@ -1390,12 +1404,20 @@ impl OverlayFeature for ControlCenterFeature {
             editing: self.editing_field(caret_visible),
             width,
             height,
+            anchor_x: self.anchor_x,
         })
     }
 }
 
-pub(crate) fn run(control: crate::platform::control::Server) -> Result<(), String> {
-    OverlaySession::with_control(ControlCenterFeature::default(), control).run()
+pub(crate) fn run(
+    anchor_x: Option<i32>,
+    control: crate::platform::control::Server,
+) -> Result<(), String> {
+    let mut feature = ControlCenterFeature::default();
+    if let Some(anchor_x) = anchor_x {
+        feature.anchor_x = anchor_x as f32;
+    }
+    OverlaySession::with_control(feature, control).run()
 }
 
 #[cfg(test)]
@@ -1630,6 +1652,7 @@ mod tests {
             theme: Theme::DEFAULT,
             width: 1920,
             height: 1080,
+            anchor_x: 960.0,
         };
         // Registered after the first read, so a question that arrives immediately finds a panel
         // whose rows already exist to be drawn beside. Only the secret agent: pairing is answered
@@ -1691,6 +1714,8 @@ mod tests {
             ids,
             vec![
                 super::super::model::ControlId::OutputVolume,
+                // Present even with no backlight, dimmed: the reference always draws the pair.
+                super::super::model::ControlId::Brightness,
                 super::super::model::ControlId::Wireless,
                 // The card that names the output in use, which the fixture has even with one
                 // device: there is always something sound is going to.

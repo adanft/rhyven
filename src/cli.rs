@@ -1,6 +1,6 @@
 use std::path::PathBuf;
 
-pub(crate) const USAGE: &str = "Usage: wayface [command]\n\nWithout a command, run the resident notification service.\n\nCommands:\n  notifications         Open the resident notification center\n  launcher              Show the application launcher\n  screenshot            Show local screenshot options\n  wallpaper             Show local wallpaper selection\n  powermenu             Show session and power actions\n  controlcenter         Show quick controls\n  theme                 Show the theme chooser\n  theme list            List themes\n  theme NAME            Select a theme\n  traymenu SVC PATH [X Y]  Show a tray item's own menu\n\nLegacy utility flags:\n  --resolve-icon=NAME   Print the resolved icon path\n  --decode-icon=PATH    Validate and decode an icon\n  --list-apps           List discovered applications";
+pub(crate) const USAGE: &str = "Usage: wayface [command]\n\nWithout a command, run the resident notification service.\n\nCommands:\n  notifications         Open the resident notification center\n  launcher              Show the application launcher\n  screenshot            Show local screenshot options\n  wallpaper             Show local wallpaper selection\n  powermenu             Show session and power actions\n  controlcenter [X]     Show quick controls, centred on screen x X\n  theme                 Show the theme chooser\n  theme list            List themes\n  theme NAME            Select a theme\n  traymenu SVC PATH [X Y]  Show a tray item's own menu\n\nLegacy utility flags:\n  --resolve-icon=NAME   Print the resolved icon path\n  --decode-icon=PATH    Validate and decode an icon\n  --list-apps           List discovered applications";
 
 #[derive(Debug, PartialEq, Eq)]
 pub(crate) enum Command {
@@ -18,9 +18,11 @@ pub(crate) enum Command {
         /// command was typed rather than pressed, and the menu centres itself instead.
         anchor: Option<(i32, i32)>,
     },
-    /// Print the available themes and which one is selected.
-    ControlCenter,
+    /// Carries the screen x of the bar module that opened it, so the panel hangs under that
+    /// module rather than in the middle of the screen. Absent when typed by hand.
+    ControlCenter { anchor_x: Option<i32> },
     ThemeSelector,
+    /// Print the available themes and which one is selected.
     ThemeList,
     /// Select a theme by its stored key.
     ThemeSet(String),
@@ -102,7 +104,12 @@ pub(crate) fn parse(arguments: impl IntoIterator<Item = String>) -> Result<Comma
             path: path.to_string(),
             anchor: x.parse().ok().zip(y.parse().ok()),
         }),
-        [command] if command == "controlcenter" => Ok(Command::ControlCenter),
+        [command] if command == "controlcenter" => Ok(Command::ControlCenter { anchor_x: None }),
+        // A coordinate that will not parse is dropped rather than refused, exactly as the tray
+        // menu's is: the panel is still worth opening, just at its resting place.
+        [command, x] if command == "controlcenter" => Ok(Command::ControlCenter {
+            anchor_x: x.parse().ok(),
+        }),
         [command, rest @ ..] if command == "screenshot-capture" => match rest {
             [target, cursor, delay] | [target, cursor, delay, _] => Ok(Command::ScreenshotCapture {
                 target: target.clone(),

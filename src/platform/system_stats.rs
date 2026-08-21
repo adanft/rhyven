@@ -34,25 +34,19 @@ fn parse_uptime_seconds(uptime: &str) -> Option<u64> {
     (seconds.is_finite() && seconds >= 0.0).then_some(seconds as u64)
 }
 
-/// Days, hours and minutes, each named and each singular when it is one.
+/// Days, hours and minutes, each named — and each always plural, the reference's own spelling.
 ///
 /// Every unit is shown even at zero. "up 0 days, 5 hours, 21 minutes" reads as a machine that has
 /// been on a while; dropping the leading zeros would make the sentence change shape as the
-/// numbers grow, which is exactly what makes a value hard to read at a glance.
+/// numbers grow, which is exactly what makes a value hard to read at a glance. "1 days" is what
+/// the reference prints, and two shells reporting the same machine should say the same sentence.
 fn format_uptime(seconds: u64) -> String {
     let minutes = seconds / 60;
-    let plural = |value: u64, unit: &str| {
-        if value == 1 {
-            format!("{value} {unit}")
-        } else {
-            format!("{value} {unit}s")
-        }
-    };
     format!(
-        "up {}, {}, {}",
-        plural(minutes / (60 * 24), "day"),
-        plural(minutes / 60 % 24, "hour"),
-        plural(minutes % 60, "minute")
+        "up {} days, {} hours, {} minutes",
+        minutes / (60 * 24),
+        minutes / 60 % 24,
+        minutes % 60
     )
 }
 
@@ -236,10 +230,12 @@ mod tests {
     }
 
     #[test]
-    fn one_of_anything_drops_its_plural() {
+    fn one_of_anything_stays_plural_like_the_reference() {
+        // "1 days" is the reference's own spelling, and two shells reporting the same machine
+        // should say the same sentence.
         assert_eq!(
             format_uptime(60 * 60 * 24 + 60 * 60 + 60),
-            "up 1 day, 1 hour, 1 minute"
+            "up 1 days, 1 hours, 1 minutes"
         );
     }
 
