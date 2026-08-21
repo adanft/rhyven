@@ -29,7 +29,7 @@ const EDGE_MARGIN: f32 = 8.0;
 const PANEL_MAX_HEIGHT: f32 = 624.0;
 const ROW_HEIGHT: f32 = 54.0;
 /// A heading is one muted line: barely taller than its own text.
-const HEADING_HEIGHT: f32 = 24.0;
+const HEADING_HEIGHT: f32 = 18.0;
 /// Room reserved at a device row's right edge for its trailing word.
 const ACTION_WORD_WIDTH: f32 = 64.0;
 /// An info row is taller than a control row. It stacks a name over a reading where a control
@@ -128,6 +128,8 @@ const REMOVE_LABEL: &str = "Forget";
 /// adjust, so the height a slider needs would only be empty space.
 const DEVICE_HEIGHT: f32 = 48.0;
 const DEVICE_GAP: f32 = 4.0;
+const AUDIO_DEVICE_GAP: f32 = 6.0;
+const AUDIO_DEVICE_GLYPH_SIZE: f32 = 16.0;
 /// The band under a prompt's question, holding the code or the field being typed into.
 const DETAIL_HEIGHT: f32 = 30.0;
 /// A code has to be read off one screen and compared against another, so it is set larger than
@@ -263,10 +265,19 @@ impl Layout {
 
     /// How tall a row is, which a device list grows with its entries.
     fn row_height(self, controls: &[Control], index: usize) -> f32 {
+        let is_audio = controls.get(index).is_some_and(|control| {
+            matches!(control.id, ControlId::OutputDevice | ControlId::InputDevice)
+        });
         match controls.get(index).map(|control| &control.kind) {
             Some(ControlKind::Devices { options }) => {
                 let count = options.len().max(1) as f32;
-                DEVICE_HEIGHT * count + DEVICE_GAP * (count - 1.0) + DEVICE_GAP * 2.0
+                DEVICE_HEIGHT * count
+                    + if is_audio {
+                        AUDIO_DEVICE_GAP * (count - 1.0)
+                    } else {
+                        DEVICE_GAP * (count - 1.0)
+                    }
+                    + if is_audio { 0.0 } else { DEVICE_GAP * 2.0 }
             }
             Some(ControlKind::Prompt {
                 detail, secondary, ..
@@ -347,10 +358,23 @@ impl Layout {
     /// One device entry inside a list row.
     pub(crate) fn device(self, controls: &[Control], index: usize, option: usize) -> Rect {
         let row = self.row_for(controls, index);
+        let is_audio = controls.get(index).is_some_and(|control| {
+            matches!(control.id, ControlId::OutputDevice | ControlId::InputDevice)
+        });
         Rect::new(
-            row.x + DEVICE_GAP,
-            row.y + DEVICE_GAP + option as f32 * (DEVICE_HEIGHT + DEVICE_GAP),
-            row.width - DEVICE_GAP * 2.0,
+            row.x + if is_audio { 0.0 } else { DEVICE_GAP },
+            row.y
+                + if is_audio { 0.0 } else { DEVICE_GAP }
+                + option as f32
+                    * (DEVICE_HEIGHT
+                        + if controls.get(index).is_some_and(|control| {
+                            matches!(control.id, ControlId::OutputDevice | ControlId::InputDevice)
+                        }) {
+                            AUDIO_DEVICE_GAP
+                        } else {
+                            DEVICE_GAP
+                        }),
+            row.width - if is_audio { 0.0 } else { DEVICE_GAP * 2.0 },
             DEVICE_HEIGHT,
         )
     }
@@ -646,8 +670,7 @@ impl Layout {
             // no press, nothing but the level beside it. A stream's mark still mutes that
             // stream, and a switch's glyph is the switch.
             if matches!(control.kind, ControlKind::Switch { .. })
-                || (matches!(control.kind, ControlKind::Slider { .. })
-                    && !is_quick(Some(control)))
+                || (matches!(control.kind, ControlKind::Slider { .. }) && !is_quick(Some(control)))
             {
                 targets.push(ControlTarget::Glyph(index));
             }
@@ -1050,7 +1073,13 @@ pub(crate) fn compose(view: View<'_>) -> OverlayScene {
 /// name, because down there it is one of several and the name is what tells them apart.
 fn is_quick(control: Option<&Control>) -> bool {
     control.is_some_and(|control| {
-        control.is_compact() && matches!(control.kind, ControlKind::Slider { .. })
+        matches!(
+            control.id,
+            ControlId::OutputVolume
+                | ControlId::Brightness
+                | ControlId::OutputLevel
+                | ControlId::InputVolume
+        ) && matches!(control.kind, ControlKind::Slider { .. })
     })
 }
 
@@ -1424,9 +1453,7 @@ fn draw_row(
                     CornerRadii::all(ROW_RADIUS),
                     colors.row,
                 ));
-                if action_hovered
-                    && let Some(action) = layout.device_action(all, index, option)
-                {
+                if action_hovered && let Some(action) = layout.device_action(all, index, option) {
                     scene.shapes.push(RoundedRect::new(
                         action,
                         CornerRadii::all(ACTION_HEIGHT * 0.5),
@@ -1489,10 +1516,37 @@ fn draw_row(
                         TextAlignment::Center,
                     ));
                 }
+                let audio_entry =
+                    matches!(control.id, ControlId::OutputDevice | ControlId::InputDevice);
+                let icon_width = if audio_entry {
+                    QUICK_ICON_WIDTH + TRACK_INSET
+                } else {
+                    0.0
+                };
+                if audio_entry {
+                    let icon_bounds = Rect::new(
+                        entry.x + TRACK_INSET,
+                        entry.y + (entry.height - QUICK_ICON_WIDTH) * 0.5,
+                        QUICK_ICON_WIDTH,
+                        QUICK_ICON_WIDTH,
+                    );
+                    scene.text.push(glyph_text(
+                        control.glyph,
+                        icon_bounds,
+                         icon_bounds.glyph_baseline(AUDIO_DEVICE_GLYPH_SIZE),
+                         AUDIO_DEVICE_GLYPH_SIZE,
+
+                        if device.is_default {
+                            colors.accent
+                        } else {
+                            colors.text
+                        },
+                    ));
+                }
                 // The label gives up its own room to the control rather than running under
                 // it, so a long device name is cut short instead of drawn over.
                 let label_area = Rect::new(
-                    entry.x + TRACK_INSET,
+                    entry.x + TRACK_INSET + icon_width,
                     entry.y,
                     entry.width
                         - TRACK_INSET * 2.0
@@ -1509,7 +1563,7 @@ fn draw_row(
                 } else {
                     label_area.text_baseline(VALUE_SIZE)
                 };
-                scene.text.push(text(
+                let mut name = text(
                     &device.description,
                     label_area,
                     name_baseline,
@@ -1520,7 +1574,11 @@ fn draw_row(
                         colors.text
                     },
                     TextAlignment::Start,
-                ));
+                );
+                name.style = name
+                    .style
+                    .with_weight(crate::shared::ui::FontWeight::Semibold);
+                scene.text.push(name);
                 if let Some(meta) = &device.meta {
                     scene.text.push(text(
                         meta,
@@ -1727,7 +1785,7 @@ mod tests {
             anchor_x: 960.0,
         }
     }
-    use crate::features::controlcenter::model::{ControlId, DeviceOption, RowAction};
+    use crate::features::controlcenter::model::{heading_control, ControlId, DeviceOption, RowAction};
     use crate::platform::audio::{AudioState, Endpoint};
     use crate::platform::network_devices::Adapter;
     use crate::platform::system_services::{BluetoothState, PowerProfile, SystemServices};
@@ -1757,7 +1815,7 @@ mod tests {
         // A compact report is drawn as a card, which already says its one fact under its own
         // name. Said again in the column a switch would occupy, it landed beside the title and
         // under it at the same time: "Ethernet Connected / Connected", overlapping.
-        let controls = vec![Control {
+        let controls = [Control {
             id: ControlId::Ethernet,
             section: None,
             glyph: "\u{f0200}",
@@ -1873,14 +1931,16 @@ mod tests {
         let layout = Layout::anchored(1920, 1080, 960.0, &cards, 0);
 
         assert!(
-            layout
-                .targets(&cards)
-                .contains(&ControlTarget::Chevron(0)),
+            layout.targets(&cards).contains(&ControlTarget::Chevron(0)),
             "the card's body answers"
         );
         let body = layout.card_body(&cards, 0);
         assert_eq!(
-            layout.target_at(body.x + body.width * 0.5, body.y + body.height * 0.5, &cards),
+            layout.target_at(
+                body.x + body.width * 0.5,
+                body.y + body.height * 0.5,
+                &cards
+            ),
             Some(ControlTarget::Chevron(0))
         );
     }
@@ -2163,10 +2223,13 @@ mod tests {
 
     #[test]
     fn a_quick_level_is_a_mark_and_a_track_and_nothing_else() {
-        let quick = [heading(ControlKind::Slider {
-            value: 50,
-            muted: false,
-        })];
+        let quick = [Control {
+            id: ControlId::Brightness,
+            ..heading(ControlKind::Slider {
+                value: 50,
+                muted: false,
+            })
+        }];
         let scene = compose(View {
             open: None,
             ..view(&quick)
@@ -2310,7 +2373,10 @@ mod tests {
 
         // A bare slider's mark is decoration, exactly as the reference draws it: pressing it
         // does nothing, and muting lives on the card badges. The bar still sets the level.
-        assert_eq!(layout.target_at(glyph.x + 1.0, glyph.y + 1.0, &controls), None);
+        assert_eq!(
+            layout.target_at(glyph.x + 1.0, glyph.y + 1.0, &controls),
+            None
+        );
         assert_eq!(
             layout.target_at(track.x + 1.0, track.y + 1.0, &controls),
             Some(ControlTarget::Track(0))
@@ -2849,6 +2915,132 @@ mod tests {
     }
 
     #[test]
+    fn output_level_is_a_full_width_quick_slider_row() {
+        let controls = [Control {
+            id: ControlId::OutputLevel,
+            section: None,
+            glyph: "\u{f028}",
+            label: "Output level".into(),
+            kind: ControlKind::Slider {
+                value: 50,
+                muted: false,
+            },
+        }];
+        let layout = Layout::anchored(1920, 1080, 960.0, &controls, 0);
+        let row = layout.row_for(&controls, 0);
+        let track = layout.track(&controls, 0);
+        let handle = layout.handle(&controls, 0, 50);
+        let scene = compose(view(&controls));
+        let colors = Colors::resolve(&Theme::DEFAULT.palette);
+
+        assert_eq!(row.width, layout.panel.width - PANEL_PADDING * 2.0);
+        assert_eq!(track.x + track.width, row.x + row.width - TRACK_INSET);
+        assert!(scene.shapes.iter().any(|shape| shape.bounds == handle));
+        assert!(!scene.text.iter().any(|run| run.content == "50%"));
+        assert!(
+            !scene
+                .shapes
+                .iter()
+                .any(|shape| { shape.bounds == row && shape.fill == colors.row })
+        );
+    }
+
+    #[test]
+    fn output_device_entries_draw_audio_identity_and_state() {
+        let controls = vec![Control {
+            id: ControlId::OutputDevice,
+            section: None,
+            glyph: "\u{f028}",
+            label: "Devices".into(),
+            kind: ControlKind::Devices {
+                options: vec![
+                    DeviceOption {
+                        name: "sink-active".into(),
+                        description: "Speakers".into(),
+                        meta: Some("Active".into()),
+                        is_default: true,
+                        removable: false,
+                        action: RowAction::Pick,
+                    },
+                    DeviceOption {
+                        name: "sink-idle".into(),
+                        description: "Headphones".into(),
+                        meta: Some("Idle".into()),
+                        is_default: false,
+                        removable: false,
+                        action: RowAction::Pick,
+                    },
+                ],
+            },
+        }];
+        let layout = Layout::anchored(1920, 1080, 960.0, &controls, 0);
+        let scene = compose(view(&controls));
+        let colors = Colors::resolve(&Theme::DEFAULT.palette);
+        let icon_width = QUICK_ICON_WIDTH + TRACK_INSET;
+
+        for (option, (name, meta, is_default)) in
+            [("Speakers", "Active", true), ("Headphones", "Idle", false)]
+                .into_iter()
+                .enumerate()
+        {
+            let entry = layout.device(&controls, 0, option);
+            let identity_x = entry.x + TRACK_INSET + icon_width;
+            let icon = scene
+                .text
+                .iter()
+                .filter(|run| run.content == controls[0].glyph)
+                .nth(option)
+                .expect("audio control glyph is drawn inside the entry");
+            let identity = scene
+                .text
+                .iter()
+                .find(|run| run.content == name)
+                .expect("device identity is drawn");
+            let metadata = scene
+                .text
+                .iter()
+                .filter(|run| run.content == meta && run.baseline.1 > identity.baseline.1)
+                .max_by(|left, right| left.baseline.1.total_cmp(&right.baseline.1))
+                .expect("device metadata is drawn");
+            let action = scene
+                .text
+                .iter()
+                .find(|run| run.content == if is_default { "Active" } else { "Use" })
+                .expect("device action state is drawn");
+
+            assert_eq!(identity.baseline.0, identity_x);
+            assert!(identity.baseline.1 < metadata.baseline.1);
+            assert!(action.baseline.0 > identity.baseline.0);
+            assert!(action.baseline.0 >= entry.x + entry.width - TRACK_INSET - ACTION_WORD_WIDTH);
+            assert!(icon.baseline.0 >= entry.x + TRACK_INSET);
+            assert_eq!(
+                icon.style.color,
+                if is_default {
+                    colors.accent
+                } else {
+                    colors.text
+                }
+            );
+            assert_eq!(
+                identity.style.color,
+                if is_default {
+                    colors.accent
+                } else {
+                    colors.text
+                }
+            );
+            assert_eq!(
+                metadata.style.color,
+                if is_default {
+                    colors.accent
+                } else {
+                    colors.text_muted
+                }
+            );
+        }
+    }
+
+    #[test]
     fn a_device_list_draws_only_its_entries() {
         let controls = [Control {
             id: ControlId::WiredProfiles,
@@ -3034,9 +3226,11 @@ mod tests {
         let layout = Layout::anchored(600, 600, 300.0, &controls, 0);
         let entry = layout.device(&controls, 0, 0);
 
-        assert!(!layout
-            .targets(&controls)
-            .contains(&ControlTarget::Option { row: 0, option: 0 }));
+        assert!(
+            !layout
+                .targets(&controls)
+                .contains(&ControlTarget::Option { row: 0, option: 0 })
+        );
         assert_eq!(
             layout.target_at(
                 entry.x + entry.width - TRACK_INSET - ACTION_WORD_WIDTH * 0.5,
@@ -3064,14 +3258,18 @@ mod tests {
             ..view(&controls)
         });
 
-        assert!(scene
-            .shapes
-            .iter()
-            .any(|shape| shape.bounds == entry && shape.fill == colors.row));
-        assert!(scene
-            .shapes
-            .iter()
-            .any(|shape| shape.bounds == action && shape.fill == colors.row_hover));
+        assert!(
+            scene
+                .shapes
+                .iter()
+                .any(|shape| shape.bounds == entry && shape.fill == colors.row)
+        );
+        assert!(
+            scene
+                .shapes
+                .iter()
+                .any(|shape| shape.bounds == action && shape.fill == colors.row_hover)
+        );
         let action_word = scene
             .text
             .iter()
@@ -3079,4 +3277,59 @@ mod tests {
             .expect("the action word is drawn");
         assert_eq!(action_word.style.color, colors.on_accent);
     }
+
+    #[test]
+    fn expanded_audio_layout_fits_and_draws_three_devices() {
+        let compact = |id: ControlId, glyph: &'static str, label: &'static str, kind: ControlKind| Control {
+            id,
+            section: None,
+            glyph,
+            label: label.into(),
+            kind,
+        };
+        let devices = (0..3)
+            .map(|index| DeviceOption {
+                name: format!("sink-{index}"),
+                description: ["Built-in Speakers", "USB Headset", "HDMI Monitor"][index].to_owned(),
+                meta: Some(if index == 0 { "Active output" } else { "Available" }.into()),
+                is_default: index == 0,
+                removable: false,
+                action: RowAction::Pick,
+            })
+            .collect();
+        let controls = vec![
+            compact(ControlId::OutputVolume, "", "Volume", ControlKind::Slider { value: 50, muted: false }),
+            compact(ControlId::Brightness, "", "Brightness", ControlKind::Slider { value: 50, muted: false }),
+            compact(ControlId::Ethernet, "", "Ethernet", ControlKind::Info { detail: None, state: "Connected".into(), healthy: true }),
+            compact(ControlId::Wireless, "", "Wi-Fi", ControlKind::Switch { on: true, state: "Connected".into() }),
+            compact(ControlId::Output, "\u{f04c3}", "Built-in Speakers", ControlKind::Info { detail: None, state: "50%".into(), healthy: true }),
+            compact(ControlId::Input, "\u{ed03}", "Microphone", ControlKind::Info { detail: None, state: "50%".into(), healthy: true }),
+            compact(ControlId::Bluetooth, "", "Bluetooth", ControlKind::Switch { on: true, state: "Enabled".into() }),
+            heading_control("Output volume"),
+            compact(ControlId::OutputLevel, "\u{f028}", "Output volume", ControlKind::Slider { value: 50, muted: false }),
+            heading_control("Output devices"),
+            Control { id: ControlId::OutputDevice, section: None, glyph: "\u{f04c3}", label: "Output devices".into(), kind: ControlKind::Devices { options: devices } },
+        ];
+        assert_eq!(HEADING_HEIGHT, 18.0);
+        let layout = Layout::anchored(1920, 1080, 960.0, &controls, 0);
+        let device_row = controls.iter().position(|control| control.id == ControlId::OutputDevice).unwrap();
+        assert!(Layout::visible_lines(&controls) > Layout::line_of(&controls, device_row).unwrap());
+        let scene = compose(View { controls: &controls, ..view(&controls) });
+        for name in ["Built-in Speakers", "USB Headset", "HDMI Monitor"] {
+            assert!(scene.text.iter().any(|text| text.content == name));
+        }
+        assert!(scene.text.iter().filter(|text| text.content == "\u{f04c3}").count() >= 3);
+        assert_eq!(layout.row_height(&controls, device_row), 156.0);
+        let first = layout.device(&controls, device_row, 0);
+        let row = layout.row_for(&controls, device_row);
+        assert_eq!((first.x, first.y, first.width), (row.x, row.y, row.width));
+        assert_eq!(layout.device(&controls, device_row, 1).y - first.y - first.height, 6.0);
+        let glyph = scene
+            .text
+            .iter()
+            .find(|text| text.content == "\u{f04c3}" && text.style.size == AUDIO_DEVICE_GLYPH_SIZE)
+            .expect("audio entry glyph");
+        assert_eq!(glyph.style.size, AUDIO_DEVICE_GLYPH_SIZE);
+    }
+
 }

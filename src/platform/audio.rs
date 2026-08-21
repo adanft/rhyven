@@ -478,10 +478,27 @@ pub(crate) fn toggle_stream_mute(id: u32) -> bool {
 pub(crate) fn devices(kind: Direction) -> Vec<Device> {
     let default = run(kind.default_query(), "").unwrap_or_default();
     let listing = run_list(kind.list_command()).unwrap_or_default();
-    parse_devices(&listing, default.trim())
+    let mut devices: Vec<_> = parse_devices(&listing, default.trim())
         .into_iter()
         .filter(|device| kind != Direction::Input || is_capture_source(&device.name))
-        .collect()
+        .collect();
+    if kind == Direction::Output {
+        sort_output_devices(&mut devices);
+    }
+
+    devices
+}
+
+/// Orders output devices with the active device first, then a stable human-readable order.
+fn sort_output_devices(devices: &mut [Device]) {
+    devices.sort_by(|left, right| {
+        right.is_default.cmp(&left.is_default).then_with(|| {
+            left.description
+                .to_ascii_lowercase()
+                .cmp(&right.description.to_ascii_lowercase())
+                .then_with(|| left.name.cmp(&right.name))
+        })
+    });
 }
 
 /// Makes a device the default for its direction.
@@ -578,6 +595,22 @@ fn set_nonblocking(fd: RawFd) -> Option<()> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn output_devices_sort_active_then_description_then_name() {
+        let mut outputs = vec![
+            Device { name: "zeta".into(), description: "speakers".into(), is_default: false },
+            Device { name: "beta".into(), description: "alpha".into(), is_default: false },
+            Device { name: "alpha".into(), description: "ALPHA".into(), is_default: false },
+            Device { name: "active".into(), description: "zzz".into(), is_default: true },
+        ];
+        sort_output_devices(&mut outputs);
+
+        assert_eq!(
+            outputs.iter().map(|device| device.name.as_str()).collect::<Vec<_>>(),
+            ["active", "alpha", "beta", "zeta"]
+        );
+    }
 
     #[test]
     fn a_device_takes_the_short_name_the_server_gives_it() {

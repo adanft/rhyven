@@ -242,8 +242,6 @@ impl Control {
         matches!(
             self.id,
             ControlId::OutputVolume
-                | ControlId::InputVolume
-                | ControlId::OutputLevel
                 | ControlId::Brightness
                 | ControlId::Wireless
                 | ControlId::Bluetooth
@@ -456,7 +454,7 @@ fn is_output_detail(id: ControlId) -> bool {
             | ControlId::OutputDevice
             | ControlId::Stream(_)
             | ControlId::Streams
-            | ControlId::Heading("Output volume" | "Playback streams")
+            | ControlId::Heading("Output volume" | "Output devices" | "Playback streams")
     )
 }
 
@@ -467,7 +465,9 @@ fn is_output_detail(id: ControlId) -> bool {
 fn is_input_detail(id: ControlId) -> bool {
     matches!(
         id,
-        ControlId::InputVolume | ControlId::InputDevice | ControlId::Heading("Input volume")
+        ControlId::InputVolume
+            | ControlId::InputDevice
+            | ControlId::Heading("Input volume" | "Input devices")
     )
 }
 
@@ -830,7 +830,7 @@ pub(crate) fn controls(
         controls.push(Control {
             id: ControlId::Output,
             section: None,
-            glyph: GLYPH_OUTPUT_DEVICE,
+            glyph: volume_glyph(audio.sink.volume, audio.sink.muted),
             label: default_device_label(&outputs, "Output"),
             kind: ControlKind::Info {
                 detail: None,
@@ -995,6 +995,7 @@ pub(crate) fn controls(
                 muted: audio.sink.muted,
             },
         });
+        controls.push(heading_control("Output devices"));
         controls.push(device_list(
             ControlId::OutputDevice,
             GLYPH_OUTPUT_DEVICE,
@@ -1049,6 +1050,7 @@ pub(crate) fn controls(
         });
     }
     if audio.source.available {
+        controls.push(heading_control("Input devices"));
         controls.push(device_list(
             ControlId::InputDevice,
             GLYPH_INPUT,
@@ -1089,10 +1091,32 @@ fn device_list(
             }
         } else {
             ControlKind::Devices {
-                options: devices.into_iter().map(DeviceOption::from).collect(),
+                options: devices
+                    .into_iter()
+                    .map(|device| audio_device_option(id, device))
+                    .collect(),
             }
         },
     }
+}
+
+fn audio_device_option(id: ControlId, device: Device) -> DeviceOption {
+    let active_label = match id {
+        ControlId::OutputDevice => "Active output",
+        ControlId::InputDevice => "Active input",
+        _ => return DeviceOption::from(device),
+    };
+    let is_default = device.is_default;
+    let mut option = DeviceOption::from(device);
+    option.meta = Some(
+        if is_default {
+            active_label
+        } else {
+            "Available"
+        }
+        .to_owned(),
+    );
+    option
 }
 
 /// What a card names itself: the device in use, or the direction when nothing says otherwise.
@@ -1379,11 +1403,13 @@ mod tests {
                 ControlId::BluetoothScan,
                 ControlId::Heading("Output volume"),
                 ControlId::OutputLevel,
+                ControlId::Heading("Output devices"),
                 ControlId::OutputDevice,
                 ControlId::Heading("Playback streams"),
                 ControlId::Streams,
                 ControlId::Heading("Input volume"),
                 ControlId::InputVolume,
+                ControlId::Heading("Input devices"),
                 ControlId::InputDevice,
             ]
         );
@@ -1413,6 +1439,32 @@ mod tests {
                 muted: true
             }
         );
+    }
+
+    #[test]
+    fn the_output_card_uses_the_same_volume_glyph_as_the_status_level() {
+        for (volume, muted) in [(20, false), (50, false), (80, false), (60, true)] {
+            let rows = controls(
+                AudioInputs {
+                    state: audio(live(volume, muted), Endpoint::default()),
+                    outputs: vec![device("sink", "Speakers", true)],
+                    inputs: Vec::new(),
+                    streams: Vec::new(),
+                },
+                None,
+                &SystemServices::default(),
+                Vec::new(),
+                BluetoothInputs::default(),
+            );
+
+            let card = row_with(&rows, ControlId::Output);
+            assert_eq!(card.glyph, volume_glyph(volume, muted));
+            assert_eq!(card.glyph, row_with(&rows, ControlId::OutputLevel).glyph);
+            assert_eq!(
+                row_with(&rows, ControlId::OutputDevice).glyph,
+                GLYPH_OUTPUT_DEVICE
+            );
+        }
     }
 
     #[test]
@@ -1550,6 +1602,7 @@ mod tests {
                 ControlId::Output,
                 ControlId::Heading("Output volume"),
                 ControlId::OutputLevel,
+                ControlId::Heading("Output devices"),
                 ControlId::OutputDevice,
                 ControlId::Heading("Playback streams"),
                 ControlId::Streams
@@ -1786,6 +1839,7 @@ mod tests {
                 ControlId::Output,
                 ControlId::Heading("Output volume"),
                 ControlId::OutputLevel,
+                ControlId::Heading("Output devices"),
                 ControlId::OutputDevice,
                 ControlId::Heading("Playback streams"),
                 ControlId::Streams
