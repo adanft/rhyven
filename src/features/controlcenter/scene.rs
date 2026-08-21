@@ -277,6 +277,10 @@ impl Layout {
                 let bands = fields as f32 * (DETAIL_HEIGHT + DEVICE_GAP);
                 ROW_HEIGHT * 0.7 + bands + ACTION_HEIGHT + DEVICE_GAP * 3.0
             }
+            // A compact report is a card among cards and takes the card height — the reference
+            // sizes every card the same 54. The taller info height belongs to the detail
+            // reports, which stack a name over an address.
+            Some(ControlKind::Info { .. }) if controls[index].is_compact() => ROW_HEIGHT,
             Some(ControlKind::Info { .. }) => INFO_HEIGHT,
             Some(ControlKind::Heading) => HEADING_HEIGHT,
             Some(ControlKind::Empty { .. }) => EMPTY_HEIGHT,
