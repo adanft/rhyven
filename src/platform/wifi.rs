@@ -8,7 +8,6 @@
 //! audio on `pactl` and the wallpaper on its own tool.
 
 use super::system_bus::{Call, Property, SystemBus};
-#[cfg(not(test))]
 use std::process::{Command, Stdio};
 
 const NM: &str = "org.freedesktop.NetworkManager";
@@ -42,6 +41,9 @@ pub(crate) struct Network {
     pub enterprise: bool,
     /// Whether this is the network currently carrying traffic.
     pub active: bool,
+    /// Whether NetworkManager has a saved profile for it: joining asks no password, and there
+    /// is something to forget.
+    pub known: bool,
 }
 
 /// Every network in range, strongest first and without duplicates.
@@ -55,6 +57,7 @@ pub(crate) fn networks(bus: &SystemBus) -> Vec<Network> {
         return Vec::new();
     };
     let active = active_access_point(bus, &device);
+    let known = known_networks();
     let mut networks: Vec<Network> = Vec::new();
 
     for path in bus.path_array(Property {
@@ -101,6 +104,7 @@ pub(crate) fn networks(bus: &SystemBus) -> Vec<Network> {
                 .is_some_and(|flags| flags & AP_SEC_KEY_MGMT_802_1X != 0)
             }),
             active: active.as_deref() == Some(path.as_str()),
+            known: known.contains(&ssid),
             ssid,
         };
         merge(&mut networks, candidate);
@@ -196,6 +200,58 @@ fn active_access_point(bus: &SystemBus, device: &str) -> Option<String> {
 /// The SSID and password are passed as separate arguments to a process, never interpolated into a
 /// shell — a network name is chosen by whoever runs the access point, and treating one as text to
 /// be parsed would put that choice inside this machine's command line.
+/// The names of the wireless profiles NetworkManager has saved.
+///
+/// What "known" means for a network in range: joining it again needs no password, and there is
+/// a profile to forget. Read through nmcli rather than another page of D-Bus plumbing, exactly
+/// as joining already goes through it.
+pub(crate) fn known_networks() -> Vec<String> {
+    let output = Command::new("nmcli")
+        .args(["-t", "-f", "NAME,TYPE", "connection", "show"])
+        .stdin(Stdio::null())
+        .stderr(Stdio::null())
+        .output();
+    let Ok(output) = output else {
+        return Vec::new();
+    };
+    let Ok(listing) = String::from_utf8(output.stdout) else {
+        return Vec::new();
+    };
+    listing
+        .lines()
+        .filter_map(|line| {
+            let (name, kind) = line.rsplit_once(':')?;
+            kind.contains("wireless").then(|| name.to_owned())
+        })
+        .collect()
+}
+
+/// Forgets a saved network: the profile is deleted, and joining again asks for the key.
+pub(crate) fn forget(ssid: &str) -> bool {
+    if ssid.is_empty() {
+        return false;
+    }
+    spawn_forget(ssid)
+}
+
+#[cfg(not(test))]
+fn spawn_forget(ssid: &str) -> bool {
+    Command::new("nmcli")
+        .args(["connection", "delete", "id", ssid])
+        .stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .status()
+        .is_ok_and(|status| status.success())
+}
+
+/// What the test build runs instead: the command is recorded, and no profile is deleted.
+#[cfg(test)]
+fn spawn_forget(ssid: &str) -> bool {
+    crate::platform::machine_writes::record(format!("nmcli connection delete id {ssid}"));
+    true
+}
+
 pub(crate) fn join(ssid: &str, password: Option<&str>) -> bool {
     if ssid.is_empty() {
         return false;
@@ -299,6 +355,7 @@ mod tests {
         Network {
             enterprise: false,
             ssid: ssid.into(),
+            known: false,
             strength,
             secured: true,
             active,

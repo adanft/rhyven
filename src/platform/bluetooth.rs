@@ -207,6 +207,22 @@ pub(crate) fn disconnect(bus: &SystemBus, path: &str) -> bool {
 /// the same question every time the device comes back into range. Independent of whether pairing
 /// then succeeds: BlueZ keeps the flag on the device object either way, and a device that never
 /// pairs never gets to use it.
+/// Whether anything nearby may see this machine.
+///
+/// The one adapter state meant to last a minute rather than a session, which is why the panel
+/// offers it as a press on the state itself rather than as a switch among switches.
+pub(crate) fn set_discoverable(bus: &SystemBus, on: bool) -> bool {
+    bus.set_bool(
+        Property {
+            service: BLUEZ,
+            path: ADAPTER_PATH,
+            interface: ADAPTER,
+            name: "Discoverable",
+        },
+        on,
+    )
+}
+
 pub(crate) fn trust(bus: &SystemBus, path: &str) -> bool {
     bus.set_bool(
         Property {

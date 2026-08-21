@@ -740,6 +740,15 @@ impl ControlCenterFeature {
             ControlIntent::SetDefaultDevice { direction, name } => {
                 audio::set_default_device(direction, &name);
             }
+            ControlIntent::SetBluetoothDiscoverable(on) => {
+                let Some(bus) = self.bus.as_ref() else {
+                    return OverlayEffect::None;
+                };
+                bluetooth::set_discoverable(bus, on);
+            }
+            ControlIntent::ForgetNetwork { ssid } => {
+                wifi::forget(&ssid);
+            }
             ControlIntent::AnswerSecret { accept } => return self.answer_secret(accept),
             ControlIntent::AnswerEnterprise { accept } => return self.answer_enterprise(accept),
             ControlIntent::SetBluetoothScanning(scanning) => {
@@ -2088,6 +2097,7 @@ mod tests {
         feature.networks = vec![Network {
             enterprise: false,
             ssid: "Home".into(),
+            known: false,
             strength: 70,
             secured: true,
             active: false,

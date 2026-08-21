@@ -192,9 +192,11 @@ impl From<Network> for DeviceOption {
         Self {
             description: network.ssid.clone(),
             meta: Some(format!("{security} · {}%", network.strength)),
+            // Exactly the reference's rule: only a saved network that is not in use offers to
+            // be forgotten — dropping the one carrying traffic is a different button.
+            removable: network.known && !network.active,
             name: network.ssid,
             is_default: network.active,
-            removable: false,
             action: RowAction::Link { pair: false },
         }
     }
@@ -337,6 +339,13 @@ pub(crate) enum ControlIntent {
         accept: bool,
     },
     SetBluetoothScanning(bool),
+    /// Whether anything nearby may see this machine — the state on the adapter card doubles as
+    /// its own switch, as the reference has it.
+    SetBluetoothDiscoverable(bool),
+    /// Deletes a saved network's profile, so joining it again asks for the key.
+    ForgetNetwork {
+        ssid: String,
+    },
     SetBrightness {
         percent: u8,
     },
@@ -1137,16 +1146,22 @@ impl Control {
     /// of using, and folding them together would make the difference between connecting to a
     /// device and forgetting it a matter of which number arrived.
     pub(crate) fn remove_intent(&self, option: usize) -> Option<ControlIntent> {
-        let (ControlId::BluetoothDevices, ControlKind::Devices { options }) = (self.id, &self.kind)
-        else {
+        let ControlKind::Devices { options } = &self.kind else {
             return None;
         };
         let device = options.get(option)?;
-        device
-            .removable
-            .then(|| ControlIntent::ForgetBluetoothDevice {
+        if !device.removable {
+            return None;
+        }
+        match self.id {
+            ControlId::BluetoothDevices => Some(ControlIntent::ForgetBluetoothDevice {
                 path: device.name.clone(),
-            })
+            }),
+            ControlId::WifiNetworks => Some(ControlIntent::ForgetNetwork {
+                ssid: device.name.clone(),
+            }),
+            _ => None,
+        }
     }
 
     /// What pressing this control's glyph or switch means.
@@ -1177,6 +1192,12 @@ impl Control {
             }
             (ControlId::BluetoothScan, ControlKind::Switch { on, .. }) => {
                 Some(ControlIntent::SetBluetoothScanning(!on))
+            }
+            // The adapter card's press flips whether this machine can be seen. The current
+            // state travels in the words the card already shows, because that is the one place
+            // the panel keeps it.
+            (ControlId::BluetoothAdapter, ControlKind::Info { state, .. }) => {
+                Some(ControlIntent::SetBluetoothDiscoverable(state != "Visible"))
             }
             (ControlId::BluetoothDevices, ControlKind::Devices { options }) => {
                 let device = options.get(option?)?;
@@ -1761,6 +1782,7 @@ mod tests {
         Network {
             enterprise: false,
             ssid: ssid.into(),
+            known: false,
             strength,
             secured,
             active,
@@ -1987,6 +2009,56 @@ mod tests {
             discoverable,
             discovering: false,
         }
+    }
+
+    #[test]
+    fn only_a_saved_idle_network_offers_to_be_forgotten() {
+        // The reference's rule exactly: known and not connected. Dropping the network carrying
+        // traffic is a different button, and an unknown one has no profile to delete.
+        let saved = DeviceOption::from(Network {
+            known: true,
+            ..wifi("Cafe", 40, true, false)
+        });
+        assert!(saved.removable);
+
+        let carrying = DeviceOption::from(Network {
+            known: true,
+            ..wifi("Home", 80, true, true)
+        });
+        assert!(!carrying.removable);
+        assert!(!DeviceOption::from(wifi("Stranger", 20, true, false)).removable);
+
+        let row = Control {
+            id: ControlId::WifiNetworks,
+            section: None,
+            glyph: "",
+            label: "Networks".into(),
+            kind: ControlKind::Devices {
+                options: vec![saved],
+            },
+        };
+        assert_eq!(
+            row.remove_intent(0),
+            Some(ControlIntent::ForgetNetwork {
+                ssid: "Cafe".into()
+            })
+        );
+    }
+
+    #[test]
+    fn pressing_the_adapter_card_flips_whether_this_machine_is_visible() {
+        // The state doubles as its own switch, as the reference has it: Visible offers Hidden,
+        // and anything else offers Visible.
+        let visible = bluetooth_adapter_control(&radio(true, true), 0);
+        assert_eq!(
+            visible.press_intent(None),
+            Some(ControlIntent::SetBluetoothDiscoverable(false))
+        );
+        let hidden = bluetooth_adapter_control(&radio(true, false), 0);
+        assert_eq!(
+            hidden.press_intent(None),
+            Some(ControlIntent::SetBluetoothDiscoverable(true))
+        );
     }
 
     #[test]
@@ -2305,6 +2377,7 @@ mod tests {
                 options: vec![DeviceOption::from(Network {
                     enterprise: false,
                     ssid: "Home".into(),
+                    known: false,
                     strength: 70,
                     secured: true,
                     active: false,

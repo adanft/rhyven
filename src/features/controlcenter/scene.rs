@@ -623,6 +623,11 @@ impl Layout {
                         targets.push(ControlTarget::Option { row: index, option });
                     }
                 }
+                // The Bluetooth adapter's report is the one info row that answers a press:
+                // its glyph flips whether this machine is visible, the reference's own toggle.
+                ControlKind::Info { .. } if control.id == ControlId::BluetoothAdapter => {
+                    targets.push(ControlTarget::Glyph(index));
+                }
                 ControlKind::Info { .. } | ControlKind::Empty { .. } | ControlKind::Heading => {}
                 ControlKind::Prompt { .. } => {
                     for option in 0..2 {
@@ -732,8 +737,15 @@ impl Layout {
                         }
                     }
                 }
-                // Nothing on an info row answers a press. It reports; it does not control. An
-                // empty card has even less: it exists to say a list found nothing.
+                // Nothing on an info row answers a press — except the Bluetooth adapter's
+                // glyph, which flips whether this machine is visible, the reference's own
+                // toggle. An empty card has even less: it exists to say a list found nothing.
+                ControlKind::Info { .. } if control.id == ControlId::BluetoothAdapter => {
+                    let glyph = self.glyph_for(controls, index);
+                    if glyph.contains(x, y) {
+                        return Some(ControlTarget::Glyph(index));
+                    }
+                }
                 ControlKind::Info { .. } | ControlKind::Empty { .. } | ControlKind::Heading => {}
                 ControlKind::Prompt { .. } => {
                     // Only the two buttons answer. The rest of the row — the question, the code —
