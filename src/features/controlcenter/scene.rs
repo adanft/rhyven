@@ -603,10 +603,13 @@ impl Layout {
             if self.chevron(controls, index).is_some() {
                 targets.push(ControlTarget::Chevron(index));
             }
-            if matches!(
-                control.kind,
-                ControlKind::Slider { .. } | ControlKind::Switch { .. }
-            ) {
+            // A bare slider's mark is decoration, exactly as the reference draws it: no hover,
+            // no press, nothing but the level beside it. A stream's mark still mutes that
+            // stream, and a switch's glyph is the switch.
+            if matches!(control.kind, ControlKind::Switch { .. })
+                || (matches!(control.kind, ControlKind::Slider { .. })
+                    && !is_quick(Some(control)))
+            {
                 targets.push(ControlTarget::Glyph(index));
             }
             // The audio cards' badges are the mute switches the reference wires them as, and
@@ -703,10 +706,9 @@ impl Layout {
             // Only a slider's and a switch's glyph mean anything — muting, and toggling. On a
             // list or a set of chips it is decoration, and it sits over the left edge of the
             // first entry: letting it win there made that entry's leading inches inert.
-            let pressable = matches!(
-                control.kind,
-                ControlKind::Slider { .. } | ControlKind::Switch { .. }
-            );
+            let pressable = matches!(control.kind, ControlKind::Switch { .. })
+                || (matches!(control.kind, ControlKind::Slider { .. })
+                    && !is_quick(Some(control)));
             let mutes = matches!(
                 control.id,
                 ControlId::Output | ControlId::Input | ControlId::Ethernet
@@ -2235,12 +2237,9 @@ mod tests {
         let glyph = layout.glyph_for(&controls, 0);
         let track = layout.track(&controls, 0);
 
-        // Pressing the speaker mutes and pressing the bar sets a level. Collapsing them would
-        // make muting impossible without also moving the volume.
-        assert_eq!(
-            layout.target_at(glyph.x + 1.0, glyph.y + 1.0, &controls),
-            Some(ControlTarget::Glyph(0))
-        );
+        // A bare slider's mark is decoration, exactly as the reference draws it: pressing it
+        // does nothing, and muting lives on the card badges. The bar still sets the level.
+        assert_eq!(layout.target_at(glyph.x + 1.0, glyph.y + 1.0, &controls), None);
         assert_eq!(
             layout.target_at(track.x + 1.0, track.y + 1.0, &controls),
             Some(ControlTarget::Track(0))
