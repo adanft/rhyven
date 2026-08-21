@@ -306,6 +306,18 @@ pub fn decode_local_image(
         Some(extension) if extension.eq_ignore_ascii_case("gif") => {
             Err("GIF previews are not supported".into())
         }
+        // A file with no extension still has a format — it is in the bytes, exactly where the
+        // wallpaper decoder already reads it. AccountsService hands out `~/.face`, which is how
+        // most machines name their avatar, and refusing it by its name kept every avatar blank.
+        _ if bytes.starts_with(&JPEG_SIGNATURE) => {
+            decode_jpeg_preview(&bytes, requested_width, requested_height)
+        }
+        _ if bytes.starts_with(&PNG_SIGNATURE) => decode_raster_preview(
+            decode_png_source(&bytes)?,
+            requested_width,
+            requested_height,
+        ),
+        _ if is_webp(&bytes) => decode_webp_preview(&bytes, requested_width, requested_height),
         _ => Err("image format is unsupported".into()),
     }
 }
