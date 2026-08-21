@@ -713,6 +713,13 @@ impl OverlayFeature for WallpaperFeature {
                     .card_hit(x as f32, y as f32, self.entries().len(), self.scroll)
                     .map_or(OverlayEffect::None, |index| self.select(index))
             }
+            // Letting go is what ends a text drag. Without this, one press in the field leaves
+            // the gesture live, and every later movement over the text keeps extending the
+            // selection with no button held.
+            SessionInputEvent::PointerReleased { .. } => {
+                self.pointer_edit.released();
+                OverlayEffect::None
+            }
             SessionInputEvent::PointerScrolled { rows } if rows != 0 => {
                 self.set_scroll(self.scroll.saturating_add_signed(rows.signum() as isize))
             }
@@ -1584,6 +1591,62 @@ mod tests {
     fn selection_scroll_is_derived_from_the_selected_index() {
         assert_eq!(scroll_to_reveal(0, PAGE_SIZE), 1);
         assert_eq!(scroll_to_reveal(0, 108), row_for_index(108) + 1 - ROWS);
+    }
+
+    #[test]
+    fn a_release_ends_a_text_drag() {
+        // Without the release, one press in the field leaves the gesture live, and every later
+        // movement over the text keeps extending the selection with no button held.
+        let mut feature = gallery_of(&["wall.png"]);
+        feature.resized(1920, 1080);
+        feature.search_line_metrics = Some(LineMetrics {
+            ascender: 15.0,
+            descender: -4.0,
+            line_height: 19.0,
+        });
+        feature.handle_input(text("wall"));
+        feature.search_cursor_map = Some(TextCursorMap::from_shaped(
+            feature.query.revision(),
+            feature.query.text().len(),
+            vec![
+                CursorStop {
+                    byte: 0,
+                    strong_x: 0.0,
+                    visual_left: 0,
+                    visual_right: feature.query.text().len(),
+                },
+                CursorStop {
+                    byte: feature.query.text().len(),
+                    strong_x: 80.0,
+                    visual_left: 0,
+                    visual_right: feature.query.text().len(),
+                },
+            ],
+            vec![0, feature.query.text().len()],
+            None,
+            vec![0.0..80.0],
+        ));
+        let field = GalleryLayout::centered(1920, 1080).search_field(feature.chips().len());
+        let y = (field.y + field.height * 0.5) as i32;
+
+        feature.handle_input(SessionInputEvent::PointerPressed {
+            serial: 0,
+            time_millis: 0,
+            x: field.x as i32 + 2,
+            y,
+        });
+        feature.handle_input(SessionInputEvent::PointerReleased {
+            serial: 0,
+            time_millis: 0,
+            x: field.x as i32 + 2,
+            y,
+        });
+        feature.handle_input(SessionInputEvent::PointerMoved {
+            x: (field.x + field.width) as i32 - 2,
+            y,
+        });
+
+        assert!(feature.query.selection().is_none());
     }
 
     #[test]

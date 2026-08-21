@@ -142,10 +142,7 @@ impl ThemeSelectorFeature {
             &mut self.query,
             self.search_cursor_map.as_ref(),
             input,
-            editor::EditPolicy {
-                ends_move_the_caret: false,
-                ..editor::EditPolicy::FULL
-            },
+            editor::EditPolicy::FULL,
         );
         match outcome {
             editor::EditOutcome::Edited => {
@@ -167,12 +164,6 @@ impl ThemeSelectorFeature {
             editor::EditOutcome::Passed => match input {
                 KeyInput::Action(KeyAction::Left { .. }) => self.move_selection(-1),
                 KeyInput::Action(KeyAction::Right { .. }) => self.move_selection(1),
-                KeyInput::Action(KeyAction::Home { .. }) => {
-                    self.move_selection(-(self.themes.len() as i32))
-                }
-                KeyInput::Action(KeyAction::End { .. }) => {
-                    self.move_selection(self.themes.len() as i32)
-                }
                 _ => OverlayEffect::None,
             },
         }
@@ -308,12 +299,9 @@ impl OverlayFeature for ThemeSelectorFeature {
                 KeyInput::Action(KeyAction::Up) => self.move_selection(-(scene::COLUMNS as i32)),
                 KeyInput::Action(KeyAction::Down) => self.move_selection(scene::COLUMNS as i32),
                 KeyInput::Action(KeyAction::Activate) => self.choose(self.selected),
-                // A bare space applies, exactly as the reference binds it: no theme's name needs
-                // one to be found, and "pick the one I am on" is what the key means in a grid.
-                KeyInput::Text(text) if text == " " => self.choose(self.selected),
                 // Everything else is the field's, answered the same way in every panel that has
-                // one. Home and End are the grid's here — the reference gives them to it, and
-                // the ends of a short list are destinations somebody actually means.
+                // one — space included, because "Rose Pine" and "Catppuccin Latte" cannot be
+                // typed into a field that spends it on applying.
                 input => self.edit_with_key(&input),
             },
             SessionInputEvent::PointerMoved { x, y } => {
@@ -429,7 +417,6 @@ pub(crate) fn run(control: crate::platform::control::Server) -> Result<(), Strin
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::shared::ui::EditAction;
 
     fn sized() -> ThemeSelectorFeature {
         let mut feature = ThemeSelectorFeature::default();
@@ -477,12 +464,37 @@ mod tests {
     }
 
     #[test]
-    fn home_and_end_jump_to_the_grid_ends() {
+    fn home_and_end_move_the_caret_not_the_grid() {
+        // The same field behaves the same way in every panel: the launcher's ends move its
+        // caret, so this one's do too. The grid keeps Tab and the vertical arrows.
         let mut feature = sized();
-        feature.handle_input(key(KeyAction::End { extend: false }));
-        assert_eq!(feature.selected, feature.themes.len() - 1);
+        feature.handle_input(text("kana"));
+        let grid_before = feature.selected;
+
         feature.handle_input(key(KeyAction::Home { extend: false }));
-        assert_eq!(feature.selected, 0);
+        assert_eq!(feature.query.cursor(), 0);
+        feature.handle_input(key(KeyAction::End { extend: false }));
+        assert_eq!(feature.query.cursor(), "kana".len());
+        assert_eq!(feature.selected, grid_before);
+    }
+
+    #[test]
+    fn a_space_is_text_because_theme_names_contain_them() {
+        // "Rose Pine" cannot be typed into a field that spends the space on applying; the key
+        // means the same thing here as in every other field.
+        let mut feature = sized();
+        feature.handle_input(text("rose"));
+        let effect = feature.handle_input(text(" "));
+        assert_ne!(effect, OverlayEffect::Dismiss);
+        feature.handle_input(text("pine"));
+
+        assert_eq!(feature.query.text(), "rose pine");
+        assert!(
+            feature
+                .themes
+                .iter()
+                .any(|theme| theme.label() == "Rose Pine")
+        );
     }
 
     fn key(action: KeyAction) -> SessionInputEvent {
@@ -540,9 +552,8 @@ mod tests {
         assert_eq!(feature.query.cursor(), 1);
         assert_eq!(feature.selected, 1);
         feature.handle_input(key(KeyAction::Home { extend: false }));
-        assert_eq!(feature.selected, 0, "Home retains its grid meaning");
-        feature.selected = 1;
-        feature.query.apply(EditAction::Home { extend: false });
+        assert_eq!(feature.query.cursor(), 0, "Home moves the caret, as everywhere");
+        assert_eq!(feature.selected, 1);
         feature.handle_input(key(KeyAction::Left {
             extend: false,
             by_word: false,

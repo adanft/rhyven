@@ -1005,7 +1005,6 @@ impl ControlCenterFeature {
             input,
             editor::EditPolicy {
                 text_may_leave: false,
-                ..editor::EditPolicy::FULL
             },
         );
         self.field_cursor_map = cursor_map;

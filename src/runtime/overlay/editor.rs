@@ -333,7 +333,6 @@ mod tests {
         query.apply(EditAction::SelectAll);
         let guarded = EditPolicy {
             text_may_leave: false,
-            ..EditPolicy::FULL
         };
 
         assert_eq!(
@@ -352,24 +351,12 @@ mod tests {
     }
 
     #[test]
-    fn the_ends_belong_to_the_list_when_the_panel_says_so() {
-        let grid = EditPolicy {
-            ends_move_the_caret: false,
-            ..EditPolicy::FULL
-        };
+    fn the_ends_always_belong_to_the_field() {
+        // Every panel wires this same field, so there is no policy for a panel to claim Home
+        // and End for its grid: the ends of the text are where they go, in every panel alike.
         let mut query = typed("ab");
-        // At the start, so End has somewhere to go when the field is the one that owns it.
         query.apply(EditAction::Home { extend: false });
 
-        assert_eq!(
-            edit(
-                &mut query,
-                None,
-                &key(KeyAction::End { extend: false }),
-                grid
-            ),
-            EditOutcome::Passed
-        );
         assert_eq!(
             edit(
                 &mut query,
@@ -482,12 +469,6 @@ pub(crate) enum EditOutcome {
 /// The two things a field is allowed to differ about, both of them because of what is behind it.
 #[derive(Debug, Clone, Copy)]
 pub(crate) struct EditPolicy {
-    /// Whether Home and End move the caret, or belong to the list under the field.
-    ///
-    /// A launcher's field owns them; a chooser laid out as a grid gives them to the grid, which
-    /// is what the reference does and what "go to the first theme" means to somebody holding a
-    /// short list.
-    pub ends_move_the_caret: bool,
     /// Whether this field's text may leave it — copy and cut.
     ///
     /// A passkey somebody is comparing and a password about to be sent may not. Pasting in is
@@ -499,7 +480,6 @@ pub(crate) struct EditPolicy {
 impl EditPolicy {
     /// A field that owns everything typed at it.
     pub(crate) const FULL: Self = Self {
-        ends_move_the_caret: true,
         text_may_leave: true,
     };
 }
@@ -550,12 +530,8 @@ pub(crate) fn edit(
             let moved = applied(query, EditAction::MoveRight { extend, by_word });
             handed_back(moved, extend || by_word)
         }
-        KeyAction::Home { extend } if policy.ends_move_the_caret => {
-            applied(query, EditAction::Home { extend })
-        }
-        KeyAction::End { extend } if policy.ends_move_the_caret => {
-            applied(query, EditAction::End { extend })
-        }
+        KeyAction::Home { extend } => applied(query, EditAction::Home { extend }),
+        KeyAction::End { extend } => applied(query, EditAction::End { extend }),
         KeyAction::SelectAll => applied(query, EditAction::SelectAll),
         KeyAction::Copy | KeyAction::Cut if policy.text_may_leave => {
             let cut = matches!(action, KeyAction::Cut);
