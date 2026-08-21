@@ -26,15 +26,10 @@ const TILE_RADIUS: f32 = Theme::DEFAULT.metrics.radius.xxxl;
 /// The tile's border carries the whole state: it rests quiet and takes the action's own accent
 /// when the tile is the one about to be pressed.
 const TILE_BORDER: f32 = 6.0;
-/// How far the confirmation prompt floats above its two tiles.
-const PROMPT_GAP: f32 = 24.0;
-
 /// Half the tile. Stated against the tile rather than as a size of its own, because that ratio is
 /// the whole look: the glyph is the button, and a tile this large with a text-sized glyph in the
 /// middle reads as an empty box somebody forgot to fill.
 const GLYPH_SIZE: f32 = TILE_SIZE * 0.5;
-const PROMPT_SIZE: f32 = 16.0;
-const DETAIL_SIZE: f32 = 13.0;
 
 /// How much of the screen the scrim keeps: enough to hush everything behind the tiles without
 /// hiding where you are.
@@ -53,8 +48,6 @@ struct Colors {
     tile: Color,
     /// The border and glyph at rest, before any tile is the chosen one.
     quiet: Color,
-    text: Color,
-    text_muted: Color,
 }
 
 impl Colors {
@@ -63,8 +56,6 @@ impl Colors {
             scrim: palette.background.multiplied_alpha(SCRIM_ALPHA),
             tile: palette.background,
             quiet: palette.surface,
-            text: palette.text,
-            text_muted: palette.text_muted,
         }
     }
 }
@@ -177,8 +168,8 @@ pub(crate) fn compose(
 
     match model.step {
         Step::Choosing => draw_choices(&mut scene, layout, model, colors, &theme.palette),
-        Step::Confirming(action) => {
-            draw_confirmation(&mut scene, layout, model, action, colors, &theme.palette);
+        Step::Confirming(_) => {
+            draw_confirmation(&mut scene, layout, model, colors, &theme.palette);
         }
     }
     scene
@@ -225,30 +216,9 @@ fn draw_confirmation(
     scene: &mut OverlayScene,
     layout: Layout,
     model: &PowerMenuModel,
-    action: SessionAction,
     colors: Colors,
     palette: &Palette,
 ) {
-    let prompt_y = layout.panel.y - PROMPT_GAP - PROMPT_SIZE;
-    scene.text.push(centered(
-        &format!("{}?", action.label()),
-        layout.panel,
-        prompt_y,
-        PROMPT_SIZE,
-        colors.text,
-    ));
-    // Only the actions that end processes say so. Telling a user that locking the screen will
-    // close their applications would be false, and a warning that is sometimes false is noise.
-    if action.discards_work() {
-        scene.text.push(centered(
-            "Unsaved work will be lost.",
-            layout.panel,
-            prompt_y + PROMPT_SIZE * 1.6,
-            DETAIL_SIZE,
-            colors.text_muted,
-        ));
-    }
-
     for choice in [ConfirmChoice::Cancel, ConfirmChoice::Proceed] {
         let bounds = layout.confirm_button(choice);
         let focused = model
@@ -277,11 +247,13 @@ fn draw_confirmation(
     }
 }
 
+/// One glyph centred in its tile. The symbols stack, because everything this menu says, it says
+/// in icons — a mark drawn through the UI face falls back to whatever font claims the codepoint.
 fn centered(content: &str, within: Rect, baseline: f32, size: f32, color: Color) -> OverlayText {
     OverlayText {
         content: content.to_owned(),
         baseline: (within.x, baseline),
-        style: TextStyle::new(FontStack::UI, size, color),
+        style: TextStyle::new(FontStack::SYMBOLS, size, color),
         constraint: Some(TextConstraint {
             maximum_width: within.width,
             maximum_lines: 1,
@@ -369,28 +341,18 @@ mod tests {
     }
 
     #[test]
-    fn only_destructive_actions_warn_about_losing_work() {
-        let text_of = |action| {
-            let mut model = PowerMenuModel::default();
-            model.ask(action);
-            compose(&model, &Theme::DEFAULT, 1920, 1080)
-                .text
-                .iter()
-                .map(|text| text.content.clone())
-                .collect::<Vec<_>>()
-        };
-
-        let warning = "Unsaved work will be lost.";
-        assert!(
-            text_of(SessionAction::PowerOff)
-                .iter()
-                .any(|t| t == warning)
-        );
-        assert!(text_of(SessionAction::Reboot).iter().any(|t| t == warning));
-        assert!(text_of(SessionAction::LogOut).iter().any(|t| t == warning));
-        // Locking closes nothing. A warning that is sometimes false is noise.
-        assert!(!text_of(SessionAction::Lock).iter().any(|t| t == warning));
-        assert!(!text_of(SessionAction::Suspend).iter().any(|t| t == warning));
+    fn the_menu_speaks_only_in_icons() {
+        // No captions, no prompt, no warning line: every mark in both steps is one symbol
+        // glyph on a tile, and a word appearing anywhere is a regression.
+        let mut model = PowerMenuModel::default();
+        for step in 0..2 {
+            let scene = compose(&model, &Theme::DEFAULT, 1920, 1080);
+            for text in &scene.text {
+                assert_eq!(text.content.chars().count(), 1, "step {step}: {}", text.content);
+                assert_eq!(text.style.font_stack, FontStack::SYMBOLS);
+            }
+            model.ask(SessionAction::PowerOff);
+        }
     }
 
     #[test]

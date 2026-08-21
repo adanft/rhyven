@@ -45,21 +45,11 @@ impl SessionAction {
     ///
     /// Locking and suspending both leave everything running and are recoverable by typing a
     /// password. The other three end processes, which is the difference the confirmation step
-    /// exists to protect — and which the prompt says out loud.
+    /// exists to protect — and what puts them at the far end of the row.
     pub(crate) const fn discards_work(self) -> bool {
         match self {
             Self::Lock | Self::Suspend => false,
             Self::LogOut | Self::Reboot | Self::PowerOff => true,
-        }
-    }
-
-    pub(crate) const fn label(self) -> &'static str {
-        match self {
-            Self::Lock => "Lock",
-            Self::Suspend => "Suspend",
-            Self::LogOut => "Log out",
-            Self::Reboot => "Restart",
-            Self::PowerOff => "Power off",
         }
     }
 }
