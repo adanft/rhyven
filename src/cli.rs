@@ -20,7 +20,9 @@ pub(crate) enum Command {
     },
     /// Carries the screen x of the bar module that opened it, so the panel hangs under that
     /// module rather than in the middle of the screen. Absent when typed by hand.
-    ControlCenter { anchor_x: Option<i32> },
+    ControlCenter {
+        anchor_x: Option<i32>,
+    },
     ThemeSelector,
     /// Print the available themes and which one is selected.
     ThemeList,
@@ -111,12 +113,14 @@ pub(crate) fn parse(arguments: impl IntoIterator<Item = String>) -> Result<Comma
             anchor_x: x.parse().ok(),
         }),
         [command, rest @ ..] if command == "screenshot-capture" => match rest {
-            [target, cursor, delay] | [target, cursor, delay, _] => Ok(Command::ScreenshotCapture {
-                target: target.clone(),
-                include_cursor: cursor == "1",
-                delay_seconds: delay.parse().unwrap_or(0),
-                output_name: rest.get(3).cloned(),
-            }),
+            [target, cursor, delay] | [target, cursor, delay, _] => {
+                Ok(Command::ScreenshotCapture {
+                    target: target.clone(),
+                    include_cursor: cursor == "1",
+                    delay_seconds: delay.parse().unwrap_or(0),
+                    output_name: rest.get(3).cloned(),
+                })
+            }
             _ => Err(ParseError::UnknownCommand(command.clone())),
         },
         [command] if command == "theme" => Ok(Command::ThemeSelector),
@@ -139,7 +143,7 @@ pub(crate) fn parse(arguments: impl IntoIterator<Item = String>) -> Result<Comma
 
 #[cfg(test)]
 mod tests {
-    use super::{Command, ParseError, parse};
+    use super::{parse, Command, ParseError};
     use std::path::PathBuf;
 
     #[test]
@@ -172,7 +176,10 @@ mod tests {
         // One word for the visual thing, as every other panel gets; the machine-readable
         // listing and the direct selection ride behind it as arguments.
         assert_eq!(parse(["theme".into()]), Ok(Command::ThemeSelector));
-        assert_eq!(parse(["theme".into(), "list".into()]), Ok(Command::ThemeList));
+        assert_eq!(
+            parse(["theme".into(), "list".into()]),
+            Ok(Command::ThemeList)
+        );
         assert_eq!(
             parse(["theme".into(), "rose-pine".into()]),
             Ok(Command::ThemeSet("rose-pine".into()))

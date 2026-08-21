@@ -489,12 +489,10 @@ mod tests {
         feature.handle_input(text("pine"));
 
         assert_eq!(feature.query.text(), "rose pine");
-        assert!(
-            feature
-                .themes
-                .iter()
-                .any(|theme| theme.label() == "Rose Pine")
-        );
+        assert!(feature
+            .themes
+            .iter()
+            .any(|theme| theme.label() == "Rose Pine"));
     }
 
     fn key(action: KeyAction) -> SessionInputEvent {
@@ -531,12 +529,10 @@ mod tests {
         feature.handle_input(key(KeyAction::Delete { by_word: false }));
 
         assert_eq!(feature.query.text(), "aéword");
-        assert!(
-            feature
-                .query
-                .text()
-                .is_char_boundary(feature.query.cursor())
-        );
+        assert!(feature
+            .query
+            .text()
+            .is_char_boundary(feature.query.cursor()));
     }
 
     #[test]
@@ -552,7 +548,11 @@ mod tests {
         assert_eq!(feature.query.cursor(), 1);
         assert_eq!(feature.selected, 1);
         feature.handle_input(key(KeyAction::Home { extend: false }));
-        assert_eq!(feature.query.cursor(), 0, "Home moves the caret, as everywhere");
+        assert_eq!(
+            feature.query.cursor(),
+            0,
+            "Home moves the caret, as everywhere"
+        );
         assert_eq!(feature.selected, 1);
         feature.handle_input(key(KeyAction::Left {
             extend: false,
@@ -759,21 +759,17 @@ mod tests {
 
         feature.type_into_query("kanagawa");
         assert!(!feature.themes.is_empty());
-        assert!(
-            feature
-                .themes
-                .iter()
-                .all(|theme| theme.label().to_lowercase().contains("kanagawa"))
-        );
+        assert!(feature
+            .themes
+            .iter()
+            .all(|theme| theme.label().to_lowercase().contains("kanagawa")));
 
         // Both questions still hold: one name, one variant.
         feature.toggle_variant(Variant::Light);
-        assert!(
-            feature
-                .themes
-                .iter()
-                .all(|theme| !theme.is_dark() && theme.label().to_lowercase().contains("kanagawa"))
-        );
+        assert!(feature
+            .themes
+            .iter()
+            .all(|theme| !theme.is_dark() && theme.label().to_lowercase().contains("kanagawa")));
 
         feature.handle_input(key(KeyAction::Backspace { by_word: true }));
         assert!(feature.themes.iter().all(|theme| !theme.is_dark()));

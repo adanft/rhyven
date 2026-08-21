@@ -545,7 +545,14 @@ pub(crate) fn wired_profiles_control(profiles: &[Profile]) -> Option<Control> {
                 .iter()
                 .map(|profile| DeviceOption {
                     description: profile.name.clone(),
-                    meta: Some(if profile.active { "Active" } else { "Available" }.to_owned()),
+                    meta: Some(
+                        if profile.active {
+                            "Active"
+                        } else {
+                            "Available"
+                        }
+                        .to_owned(),
+                    ),
                     name: profile.path.clone(),
                     is_default: profile.active,
                     removable: false,
@@ -798,7 +805,9 @@ pub(crate) fn controls(
         glyph: GLYPH_BRIGHTNESS,
         label: "Brightness".to_owned(),
         kind: ControlKind::Slider {
-            value: brightness.as_ref().map_or(0, |brightness| brightness.percentage),
+            value: brightness
+                .as_ref()
+                .map_or(0, |brightness| brightness.percentage),
             muted: brightness.is_none(),
         },
     });
@@ -2056,9 +2065,15 @@ mod tests {
         // The reference's onToggled exactly: connected offers to take the link down, and
         // disconnected to bring it up.
         let up = ethernet_control(&wired(true, LinkState::Connected, None));
-        assert_eq!(up.press_intent(None), Some(ControlIntent::SetEthernet(false)));
+        assert_eq!(
+            up.press_intent(None),
+            Some(ControlIntent::SetEthernet(false))
+        );
         let down = ethernet_control(&wired(true, LinkState::Disconnected, None));
-        assert_eq!(down.press_intent(None), Some(ControlIntent::SetEthernet(true)));
+        assert_eq!(
+            down.press_intent(None),
+            Some(ControlIntent::SetEthernet(true))
+        );
     }
 
     #[test]

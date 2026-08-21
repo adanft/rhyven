@@ -393,8 +393,8 @@ fn is_absent_server(error: &std::io::Error) -> bool {
 #[cfg(test)]
 mod tests {
     use super::{
-        APPLICATION_DIRECTORY, CLIENT_TIMEOUT, Command, HANDOFF_RETRY_INTERVAL, Response,
-        MENU_SOCKET_NAME, SOCKET_NAME, handoff_retry_delay, runtime_socket_path,
+        handoff_retry_delay, runtime_socket_path, Command, Response, APPLICATION_DIRECTORY,
+        CLIENT_TIMEOUT, HANDOFF_RETRY_INTERVAL, MENU_SOCKET_NAME, SOCKET_NAME,
     };
     use std::path::Path;
     use std::time::Duration;

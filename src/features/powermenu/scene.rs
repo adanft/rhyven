@@ -348,7 +348,12 @@ mod tests {
         for step in 0..2 {
             let scene = compose(&model, &Theme::DEFAULT, 1920, 1080);
             for text in &scene.text {
-                assert_eq!(text.content.chars().count(), 1, "step {step}: {}", text.content);
+                assert_eq!(
+                    text.content.chars().count(),
+                    1,
+                    "step {step}: {}",
+                    text.content
+                );
                 assert_eq!(text.style.font_stack, FontStack::SYMBOLS);
             }
             model.ask(SessionAction::PowerOff);
