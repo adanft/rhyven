@@ -110,7 +110,6 @@ pub fn stable_baseline_in_box(bounds: Rect, metrics: LineMetrics) -> f32 {
 pub enum TextAlignment {
     Start,
     Center,
-    End,
 }
 
 /// Display-only overflow policy. The original content remains available to UI state.

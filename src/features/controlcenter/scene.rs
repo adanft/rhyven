@@ -355,6 +355,45 @@ impl Layout {
         )
     }
 
+    /// The trailing word's bounds, shifted left when a separate Forget button follows it.
+    fn device_word(self, controls: &[Control], index: usize, option: usize) -> Option<Rect> {
+        let ControlKind::Devices { options } = &controls.get(index)?.kind else {
+            return None;
+        };
+        options.get(option)?;
+        let entry = self.device(controls, index, option);
+        let right = self.remove(controls, index, option).map_or(
+            entry.x + entry.width - TRACK_INSET,
+            |remove| remove.x - DEVICE_GAP,
+        );
+        Some(Rect::new(
+            right - ACTION_WORD_WIDTH,
+            entry.y + (entry.height - ACTION_HEIGHT) * 0.5,
+            ACTION_WORD_WIDTH,
+            ACTION_HEIGHT,
+        ))
+    }
+
+    /// The interactive primary action inside a device entry.
+    ///
+    /// `Active` is a state label in the reference, not a disabled whole-row button. Every other
+    /// trailing word is the exact pill that receives hover and presses.
+    pub(crate) fn device_action(
+        self,
+        controls: &[Control],
+        index: usize,
+        option: usize,
+    ) -> Option<Rect> {
+        let ControlKind::Devices { options } = &controls.get(index)?.kind else {
+            return None;
+        };
+        let device = options.get(option)?;
+        if matches!((device.action, device.is_default), (RowAction::Pick, true)) {
+            return None;
+        }
+        self.device_word(controls, index, option)
+    }
+
     /// A row's bounds, accounting for every row above it that may be taller than the default.
     /// Where one control sits, given that compact ones share their line with a neighbour.
     ///
@@ -636,7 +675,9 @@ impl Layout {
                         if self.remove(controls, index, option).is_some() {
                             targets.push(ControlTarget::Remove { row: index, option });
                         }
-                        targets.push(ControlTarget::Option { row: index, option });
+                        if self.device_action(controls, index, option).is_some() {
+                            targets.push(ControlTarget::Option { row: index, option });
+                        }
                     }
                 }
                 // The Bluetooth adapter's report is the one info row that answers a press:
@@ -707,8 +748,7 @@ impl Layout {
             // list or a set of chips it is decoration, and it sits over the left edge of the
             // first entry: letting it win there made that entry's leading inches inert.
             let pressable = matches!(control.kind, ControlKind::Switch { .. })
-                || (matches!(control.kind, ControlKind::Slider { .. })
-                    && !is_quick(Some(control)));
+                || (matches!(control.kind, ControlKind::Slider { .. }) && !is_quick(Some(control)));
             let mutes = matches!(
                 control.id,
                 ControlId::Output | ControlId::Input | ControlId::Ethernet
@@ -742,16 +782,18 @@ impl Layout {
                 }
                 ControlKind::Devices { options } => {
                     for option in 0..options.len() {
-                        // Checked before the entry it sits on: using a device and forgetting one
-                        // are different enough that the smaller control has to win where they
-                        // overlap.
+                        // Forget and the primary action are separate pills. The name and state
+                        // are inert, matching the reference's button-sized MouseAreas.
                         if self
                             .remove(controls, index, option)
                             .is_some_and(|remove| remove.contains(x, y))
                         {
                             return Some(ControlTarget::Remove { row: index, option });
                         }
-                        if self.device(controls, index, option).contains(x, y) {
+                        if self
+                            .device_action(controls, index, option)
+                            .is_some_and(|action| action.contains(x, y))
+                        {
                             return Some(ControlTarget::Option { row: index, option });
                         }
                     }
@@ -1096,7 +1138,7 @@ fn draw_row(
     // two at the top. A plate under a track is a surface with no edge of its own to justify it:
     // the track already says where the control is, and the panel is the only thing the eye has
     // to separate the row from.
-    if !is_quick(Some(control)) {
+    if !is_quick(Some(control)) && !matches!(control.kind, ControlKind::Devices { .. }) {
         scene.shapes.push(RoundedRect::new(
             bounds,
             CornerRadii::all(ROW_RADIUS),
@@ -1181,7 +1223,10 @@ fn draw_row(
     let muted = matches!(control.kind, ControlKind::Slider { muted: true, .. });
     // An empty card carries no mark. The reference draws none either: a badge beside a sentence
     // saying nothing was found would be labelling an absence.
-    if !matches!(control.kind, ControlKind::Empty { .. }) {
+    if !matches!(
+        control.kind,
+        ControlKind::Empty { .. } | ControlKind::Devices { .. }
+    ) {
         // An info report wears the reference's tone: the accent while the thing is working,
         // the muted ink while it is not — the glyph and the trailing word say it together.
         let info_tone = matches!(control.kind, ControlKind::Info { .. })
@@ -1208,9 +1253,10 @@ fn draw_row(
     // as a labelled row rather than as a hole.
     let text_x = glyph_bounds.x + glyph_bounds.width + TRACK_INSET * 0.5;
     let text_width = (bounds.x + bounds.width - TRACK_INSET - text_x).max(0.0);
-    if is_quick(Some(control)) {
-        // Nothing. The mark is the name and the fill is the reading, so a word and a percentage
-        // beside them would be the same two facts said twice in a narrower space.
+    if is_quick(Some(control)) || matches!(control.kind, ControlKind::Devices { .. }) {
+        // Quick controls carry their meaning in the mark and track. Device lists are only their
+        // entry cards: the section heading already names the list, and the reference adds no
+        // parent card, glyph, or label around those entries.
     } else if let ControlKind::Empty { detail } = &control.kind {
         // Its own stack, across the whole row: with no mark and no control there is nothing for
         // it to line up beside, and a sentence indented to a badge that is not there reads as a
@@ -1369,18 +1415,24 @@ fn draw_row(
         ControlKind::Devices { options } => {
             for (option, device) in options.iter().enumerate() {
                 let entry = layout.device(all, index, option);
-                let entry_hovered = hovered == Some(ControlTarget::Option { row: index, option });
-                // A quiet card in every state, as the reference draws its rows: the active one
-                // speaks through its ink and its trailing word, never through a filled slab.
+                let action_hovered = hovered == Some(ControlTarget::Option { row: index, option })
+                    && layout.device_action(all, index, option).is_some();
+                // The entry itself never hovers. Hyprshell leaves the subcard quiet and gives
+                // feedback only to the trailing action pill that will receive the press.
                 scene.shapes.push(RoundedRect::new(
                     entry,
                     CornerRadii::all(ROW_RADIUS),
-                    if entry_hovered {
-                        colors.row_hover
-                    } else {
-                        colors.track
-                    },
+                    colors.row,
                 ));
+                if action_hovered
+                    && let Some(action) = layout.device_action(all, index, option)
+                {
+                    scene.shapes.push(RoundedRect::new(
+                        action,
+                        CornerRadii::all(ACTION_HEIGHT * 0.5),
+                        colors.row_hover,
+                    ));
+                }
                 // The trailing word, spelled and toned as the reference spells it: what turns
                 // something off or drops a link is red, what pressing anything else would do is
                 // accent, and the state that is merely already true is quiet.
@@ -1393,25 +1445,25 @@ fn draw_row(
                     (RowAction::Link { pair: true }, false) => "Pair",
                     (RowAction::Link { pair: false }, false) => "Connect",
                 };
-                let word_color = match (device.action, device.is_default) {
-                    (RowAction::Switch | RowAction::Link { .. }, true) => colors.danger,
-                    (RowAction::Pick, true) => colors.text_muted,
-                    (_, false) => colors.accent,
+                let word_color = if action_hovered {
+                    colors.on_accent
+                } else {
+                    match (device.action, device.is_default) {
+                        (RowAction::Switch | RowAction::Link { .. }, true) => colors.danger,
+                        (RowAction::Pick, true) => colors.text_muted,
+                        (_, false) => colors.accent,
+                    }
                 };
-                let word_area = Rect::new(
-                    entry.x + entry.width - TRACK_INSET - ACTION_WORD_WIDTH,
-                    entry.y,
-                    ACTION_WORD_WIDTH,
-                    DEVICE_HEIGHT,
-                );
-                scene.text.push(text(
-                    word,
-                    word_area,
-                    word_area.text_baseline(VALUE_SIZE),
-                    VALUE_SIZE,
-                    word_color,
-                    TextAlignment::End,
-                ));
+                if let Some(word_area) = layout.device_word(all, index, option) {
+                    scene.text.push(text(
+                        word,
+                        word_area,
+                        word_area.text_baseline(VALUE_SIZE),
+                        VALUE_SIZE,
+                        word_color,
+                        TextAlignment::Center,
+                    ));
+                }
                 if let Some(remove) = layout.remove(all, index, option) {
                     let remove_hovered =
                         hovered == Some(ControlTarget::Remove { row: index, option });
@@ -1430,7 +1482,7 @@ fn draw_row(
                         remove.text_baseline(VALUE_SIZE),
                         VALUE_SIZE,
                         if remove_hovered {
-                            colors.text
+                            colors.on_accent
                         } else {
                             colors.danger
                         },
@@ -1503,7 +1555,7 @@ fn draw_row(
                 scene.text.push(text(
                     detail,
                     Rect::new(
-                        glyph_bounds.x + glyph_bounds.width + TRACK_INSET,
+                        text_x,
                         bounds.y,
                         bounds.width,
                         band,
@@ -1693,7 +1745,7 @@ mod tests {
             },
             ControlTarget::Remove { row, option } => layout.remove(controls, row, option)?,
             ControlTarget::Option { row, option } => match &controls[row].kind {
-                ControlKind::Devices { .. } => layout.device(controls, row, option),
+                ControlKind::Devices { .. } => layout.device_action(controls, row, option)?,
                 ControlKind::Prompt { .. } => layout.action(controls, row, option),
                 _ => return None,
             },
@@ -1753,7 +1805,17 @@ mod tests {
                 .count(),
             1
         );
-        assert!(scene.text.iter().any(|text| text.content == "192.168.1.12"));
+        let interface = scene
+            .text
+            .iter()
+            .find(|text| text.content == "enp6s0")
+            .expect("the interface name is drawn");
+        let address = scene
+            .text
+            .iter()
+            .find(|text| text.content == "192.168.1.12")
+            .expect("the address is drawn");
+        assert_eq!(address.baseline.0, interface.baseline.0);
     }
 
     #[test]
@@ -2786,6 +2848,43 @@ mod tests {
         }
     }
 
+    #[test]
+    fn a_device_list_draws_only_its_entries() {
+        let controls = [Control {
+            id: ControlId::WiredProfiles,
+            section: None,
+            glyph: "\u{f0200}",
+            label: "Wired profile".into(),
+            kind: ControlKind::Devices {
+                options: vec![DeviceOption {
+                    name: "/profile/wired".into(),
+                    description: "Wired connection".into(),
+                    meta: Some("Active".into()),
+                    is_default: true,
+                    removable: false,
+                    action: RowAction::Switch,
+                }],
+            },
+        }];
+        let layout = Layout::anchored(1920, 1080, 960.0, &controls, 0);
+        let parent = layout.row_for(&controls, 0);
+        let entry = layout.device(&controls, 0, 0);
+        let scene = compose(view(&controls));
+        let words = scene
+            .text
+            .iter()
+            .map(|text| text.content.as_str())
+            .collect::<Vec<_>>();
+
+        assert!(!words.contains(&"Wired profile"));
+        assert!(!words.contains(&"\u{f0200}"));
+        assert!(words.contains(&"Wired connection"));
+        assert!(words.contains(&"Active"));
+        assert!(words.contains(&"Disable"));
+        assert!(!scene.shapes.iter().any(|shape| shape.bounds == parent));
+        assert!(scene.shapes.iter().any(|shape| shape.bounds == entry));
+    }
+
     fn remembered() -> Vec<Control> {
         vec![Control {
             id: ControlId::BluetoothDevices,
@@ -2851,31 +2950,133 @@ mod tests {
     }
 
     #[test]
-    fn an_entry_that_cannot_be_forgotten_has_no_control_and_stays_pressable() {
+    fn only_an_entrys_action_button_is_pressable() {
         let controls = remembered();
         let layout = Layout::anchored(600, 600, 300.0, &controls, 0);
         let entry = layout.device(&controls, 0, 1);
+        let action = Rect::new(
+            entry.x + entry.width - TRACK_INSET - ACTION_WORD_WIDTH,
+            entry.y + (entry.height - ACTION_HEIGHT) * 0.5,
+            ACTION_WORD_WIDTH,
+            ACTION_HEIGHT,
+        );
 
         assert!(layout.remove(&controls, 0, 1).is_none());
         assert_eq!(
             layout.target_at(
-                entry.x + entry.width - 4.0,
-                entry.y + entry.height * 0.5,
+                action.x + action.width * 0.5,
+                action.y + action.height * 0.5,
                 &controls
             ),
             Some(ControlTarget::Option { row: 0, option: 1 })
         );
+        assert_eq!(
+            layout.target_at(entry.x + 4.0, entry.y + entry.height * 0.5, &controls),
+            None
+        );
     }
 
     #[test]
-    fn the_rest_of_a_removable_entry_still_uses_the_device() {
+    fn primary_and_forget_buttons_are_separate_targets() {
         let controls = remembered();
         let layout = Layout::anchored(600, 600, 300.0, &controls, 0);
         let entry = layout.device(&controls, 0, 0);
+        let remove = layout
+            .remove(&controls, 0, 0)
+            .expect("a remembered device offers Forget");
+        let primary = Rect::new(
+            remove.x - DEVICE_GAP - ACTION_WORD_WIDTH,
+            entry.y + (entry.height - ACTION_HEIGHT) * 0.5,
+            ACTION_WORD_WIDTH,
+            ACTION_HEIGHT,
+        );
 
         assert_eq!(
-            layout.target_at(entry.x + 4.0, entry.y + entry.height * 0.5, &controls),
+            layout.target_at(
+                primary.x + primary.width * 0.5,
+                primary.y + primary.height * 0.5,
+                &controls
+            ),
             Some(ControlTarget::Option { row: 0, option: 0 })
         );
+        assert_eq!(
+            layout.target_at(
+                remove.x + remove.width * 0.5,
+                remove.y + remove.height * 0.5,
+                &controls
+            ),
+            Some(ControlTarget::Remove { row: 0, option: 0 })
+        );
+        assert_eq!(
+            layout.target_at(entry.x + 4.0, entry.y + entry.height * 0.5, &controls),
+            None
+        );
+    }
+
+    #[test]
+    fn active_is_a_quiet_state_and_not_an_action() {
+        let controls = [Control {
+            id: ControlId::OutputDevice,
+            section: None,
+            glyph: "",
+            label: "Devices".into(),
+            kind: ControlKind::Devices {
+                options: vec![DeviceOption {
+                    name: "sink".into(),
+                    description: "Speakers".into(),
+                    meta: Some("Active".into()),
+                    is_default: true,
+                    removable: false,
+                    action: RowAction::Pick,
+                }],
+            },
+        }];
+        let layout = Layout::anchored(600, 600, 300.0, &controls, 0);
+        let entry = layout.device(&controls, 0, 0);
+
+        assert!(!layout
+            .targets(&controls)
+            .contains(&ControlTarget::Option { row: 0, option: 0 }));
+        assert_eq!(
+            layout.target_at(
+                entry.x + entry.width - TRACK_INSET - ACTION_WORD_WIDTH * 0.5,
+                entry.y + entry.height * 0.5,
+                &controls
+            ),
+            None
+        );
+    }
+
+    #[test]
+    fn hovering_an_option_lights_only_its_action_button() {
+        let controls = remembered();
+        let layout = Layout::anchored(1920, 1080, 960.0, &controls, 0);
+        let entry = layout.device(&controls, 0, 1);
+        let action = Rect::new(
+            entry.x + entry.width - TRACK_INSET - ACTION_WORD_WIDTH,
+            entry.y + (entry.height - ACTION_HEIGHT) * 0.5,
+            ACTION_WORD_WIDTH,
+            ACTION_HEIGHT,
+        );
+        let colors = Colors::resolve(&Theme::DEFAULT.palette);
+        let scene = compose(View {
+            hovered: Some(ControlTarget::Option { row: 0, option: 1 }),
+            ..view(&controls)
+        });
+
+        assert!(scene
+            .shapes
+            .iter()
+            .any(|shape| shape.bounds == entry && shape.fill == colors.row));
+        assert!(scene
+            .shapes
+            .iter()
+            .any(|shape| shape.bounds == action && shape.fill == colors.row_hover));
+        let action_word = scene
+            .text
+            .iter()
+            .find(|text| text.content == "Pair")
+            .expect("the action word is drawn");
+        assert_eq!(action_word.style.color, colors.on_accent);
     }
 }
