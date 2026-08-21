@@ -167,6 +167,10 @@ struct WallpaperFeature {
     clock_started: Instant,
     gallery_worker: GalleryWorker,
     thumbnails: HashMap<std::path::PathBuf, Arc<IconPixels>>,
+    /// The size every cached thumbnail was decoded at. A cache decoded at another size is no
+    /// cache at all — each kept picture would draw stretched — so a resize empties it, and
+    /// nothing else does.
+    thumbnail_dims: Option<(u32, u32)>,
     thumbnail_generation: u64,
     thumbnails_pending: usize,
     discovery_generation: u64,
@@ -204,6 +208,7 @@ impl WallpaperFeature {
             clock_started: Instant::now(),
             gallery_worker,
             thumbnails: HashMap::new(),
+            thumbnail_dims: None,
             thumbnail_generation: 0,
             thumbnails_pending: 0,
             discovery_generation: 0,
@@ -395,8 +400,7 @@ impl WallpaperFeature {
                 if self.query.revision() == revision {
                     OverlayEffect::Redraw
                 } else {
-                    self.refilter();
-                    OverlayEffect::Redraw
+                    self.requery()
                 }
             }
             editor::EditOutcome::Took => OverlayEffect::None,
@@ -438,12 +442,13 @@ impl WallpaperFeature {
         OverlayEffect::Dismiss
     }
 
-    /// Rebuilds the visible set after the query changed, and asks for the thumbnails the new
-    /// first page needs. Without the refresh a search would show cards with nothing in them: the
-    /// entries at those slots are not the ones whose pictures were already fetched.
+    /// Rebuilds the visible set after the filter changed, and asks for the thumbnails the new
+    /// page needs. The one path for every filter change — a keystroke, a paste, a chip — because
+    /// filtering without re-requesting showed cards with nothing in them: the entries at those
+    /// slots are not the ones whose pictures were already fetched. The scroll is wherever
+    /// `refilter` put it, which is the page holding the surviving selection.
     fn requery(&mut self) -> OverlayEffect {
         self.refilter();
-        self.scroll = 0;
         self.request_visible_thumbnails();
         OverlayEffect::Redraw
     }
@@ -460,10 +465,7 @@ impl WallpaperFeature {
         } else {
             self.formats.push(format);
         }
-        self.refilter();
-        self.scroll = 0;
-        self.request_visible_thumbnails();
-        OverlayEffect::Redraw
+        self.requery()
     }
 
     fn layout(&self) -> GalleryLayout {
@@ -533,20 +535,49 @@ impl WallpaperFeature {
         let Some((width, height)) = thumbnail_dimensions(layout.thumbnail(0)) else {
             return;
         };
-        let paths: Vec<_> = layout
+        if self.thumbnail_dims != Some((width, height)) {
+            self.thumbnail_dims = Some((width, height));
+            self.thumbnails.clear();
+        }
+        let visible: Vec<_> = layout
             .visible_indices(self.entries().len(), self.scroll)
             .filter_map(|index| {
                 let entry = &self.entries()[index];
                 entry.format.supports_preview().then(|| entry.path.clone())
             })
             .collect();
+        // Only what the page is missing. Re-requesting what it already shows is what made every
+        // keystroke flicker: each kept card's picture was thrown away and decoded again only to
+        // arrive at itself.
+        let missing: Vec<_> = visible
+            .iter()
+            .filter(|path| !self.thumbnails.contains_key(*path))
+            .cloned()
+            .collect();
+        // Pictures the page no longer shows go first once the cache outgrows its budget, so what
+        // one more letter — or erasing one — brings back is usually still here.
+        if self.thumbnails.len() > THUMBNAIL_CACHE_BUDGET {
+            let spare: Vec<_> = self
+                .thumbnails
+                .keys()
+                .filter(|path| !visible.contains(*path))
+                .take(self.thumbnails.len() - THUMBNAIL_CACHE_BUDGET)
+                .cloned()
+                .collect();
+            for path in spare {
+                self.thumbnails.remove(&path);
+            }
+        }
+        if missing.is_empty() {
+            self.thumbnails_pending = 0;
+            return;
+        }
         self.thumbnail_generation = self.thumbnail_generation.saturating_add(1);
-        self.thumbnails.clear();
-        self.thumbnails_pending = paths.len();
+        self.thumbnails_pending = missing.len();
         self.gallery_worker.request_thumbnails(
             self.discovery_generation,
             self.thumbnail_generation,
-            paths,
+            missing,
             width,
             height,
         );
@@ -556,6 +587,9 @@ impl WallpaperFeature {
         self.discovery_generation = self.discovery_generation.saturating_add(1);
         self.thumbnail_generation = self.thumbnail_generation.saturating_add(1);
         self.thumbnails_pending = 0;
+        // A rescan can find the same path holding a different picture, so the cache does not
+        // survive it: a name is only a name.
+        self.thumbnails.clear();
         self.discovery_pending = true;
         self.gallery_worker
             .request_discovery(self.discovery_generation);
@@ -1012,6 +1046,11 @@ fn thumbnail_result_is_current(
 ) -> bool {
     result_discovery_generation == discovery_generation && result_generation == generation
 }
+
+/// How many thumbnails the cache may hold beyond the visible page before the rest are let go.
+/// Three pages: enough that typing a letter and erasing it lands on pictures still held, small
+/// enough that a thousand-wallpaper directory cannot turn browsing into a memory bill.
+const THUMBNAIL_CACHE_BUDGET: usize = 3 * PAGE_SIZE;
 
 /// The size a status line is stated in — "Loading", "No Wallpapers", an error.
 const MESSAGE_SIZE: f32 = 14.0;
@@ -1596,6 +1635,58 @@ mod tests {
     fn selection_scroll_is_derived_from_the_selected_index() {
         assert_eq!(scroll_to_reveal(0, PAGE_SIZE), 1);
         assert_eq!(scroll_to_reveal(0, 108), row_for_index(108) + 1 - ROWS);
+    }
+
+    #[test]
+    fn typing_a_filter_asks_for_the_thumbnails_the_new_page_needs() {
+        // The visible set changes with every keystroke, and the pictures must chase it. Left to
+        // the scroll alone, a narrowed gallery showed blank cards until the user happened to
+        // move — the slots held entries whose thumbnails were never fetched.
+        let mut feature = gallery_of(&["forest.png", "ocean.png"]);
+        // What receiving the discovery result leaves behind, which the fixture's direct
+        // adoption skips: thumbnails are only requested once discovery has answered.
+        feature.discovery_pending = false;
+        feature.resized(1920, 1080);
+        let generation = feature.thumbnail_generation;
+
+        feature.handle_input(text("ocean"));
+
+        assert!(feature.thumbnail_generation > generation);
+        assert_eq!(feature.thumbnails_pending, 1);
+    }
+
+    #[test]
+    fn typing_keeps_the_thumbnails_the_page_still_shows() {
+        // Narrowing the gallery must not repaint a surviving card through a blank frame. The
+        // request used to empty the whole cache first, so every keystroke threw each visible
+        // picture away and decoded it again only to arrive at itself.
+        let mut feature = gallery_of(&["alpha.png", "ocean.png"]);
+        feature.discovery_pending = false;
+        feature.resized(1920, 1080);
+        feature.request_visible_thumbnails();
+        let pixels = Arc::new(IconPixels {
+            width: 1,
+            height: 1,
+            pixels: vec![0; 4],
+        });
+        for name in ["alpha.png", "ocean.png"] {
+            feature.thumbnails.insert(
+                std::path::PathBuf::from(format!("/home/someone/Wallpapers/{name}")),
+                Arc::clone(&pixels),
+            );
+        }
+        let generation = feature.thumbnail_generation;
+
+        feature.handle_input(text("ocean"));
+
+        // The surviving card kept its picture, and nothing new was asked for: the page is whole.
+        assert!(
+            feature
+                .thumbnails
+                .contains_key(std::path::Path::new("/home/someone/Wallpapers/ocean.png"))
+        );
+        assert_eq!(feature.thumbnails_pending, 0);
+        assert_eq!(feature.thumbnail_generation, generation);
     }
 
     #[test]
