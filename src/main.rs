@@ -127,7 +127,9 @@ fn main() {
                     std::process::exit(1);
                 }
                 None => {
-                    eprintln!("wayface: unknown theme `{name}`; run `wayface theme` to list them");
+                    eprintln!(
+                        "wayface: unknown theme `{name}`; run `wayface theme list` to list them"
+                    );
                     std::process::exit(1);
                 }
             }

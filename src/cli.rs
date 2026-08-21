@@ -1,6 +1,6 @@
 use std::path::PathBuf;
 
-pub(crate) const USAGE: &str = "Usage: wayface [command]\n\nWithout a command, run the resident notification service.\n\nCommands:\n  notifications         Open the resident notification center\n  launcher              Show the application launcher\n  screenshot            Show local screenshot options\n  wallpaper             Show local wallpaper selection\n  powermenu             Show session and power actions\n  controlcenter         Show quick controls\n  themeselector         Show the theme chooser\n  theme [NAME]          List themes, or select one\n  traymenu SVC PATH [X Y]  Show a tray item's own menu\n\nLegacy utility flags:\n  --resolve-icon=NAME   Print the resolved icon path\n  --decode-icon=PATH    Validate and decode an icon\n  --list-apps           List discovered applications";
+pub(crate) const USAGE: &str = "Usage: wayface [command]\n\nWithout a command, run the resident notification service.\n\nCommands:\n  notifications         Open the resident notification center\n  launcher              Show the application launcher\n  screenshot            Show local screenshot options\n  wallpaper             Show local wallpaper selection\n  powermenu             Show session and power actions\n  controlcenter         Show quick controls\n  theme                 Show the theme chooser\n  theme list            List themes\n  theme NAME            Select a theme\n  traymenu SVC PATH [X Y]  Show a tray item's own menu\n\nLegacy utility flags:\n  --resolve-icon=NAME   Print the resolved icon path\n  --decode-icon=PATH    Validate and decode an icon\n  --list-apps           List discovered applications";
 
 #[derive(Debug, PartialEq, Eq)]
 pub(crate) enum Command {
@@ -95,8 +95,11 @@ pub(crate) fn parse(arguments: impl IntoIterator<Item = String>) -> Result<Comma
             anchor: x.parse().ok().zip(y.parse().ok()),
         }),
         [command] if command == "controlcenter" => Ok(Command::ControlCenter),
-        [command] if command == "themeselector" => Ok(Command::ThemeSelector),
-        [command] if command == "theme" => Ok(Command::ThemeList),
+        [command] if command == "theme" => Ok(Command::ThemeSelector),
+        // `list` before the name arm, so it can never be read as a theme called "list" — no
+        // theme is keyed that, and the listing is what scripts were reading from bare `theme`
+        // before the chooser took that spelling.
+        [command, name] if command == "theme" && name == "list" => Ok(Command::ThemeList),
         [command, name] if command == "theme" => Ok(Command::ThemeSet(name.clone())),
         [command, ..]
             if matches!(
@@ -138,6 +141,23 @@ mod tests {
     #[test]
     fn wallpaper_command_is_recognized() {
         assert_eq!(parse(["wallpaper".into()]), Ok(Command::Wallpaper));
+    }
+
+    #[test]
+    fn theme_opens_the_chooser_and_its_arguments_list_or_select() {
+        // One word for the visual thing, as every other panel gets; the machine-readable
+        // listing and the direct selection ride behind it as arguments.
+        assert_eq!(parse(["theme".into()]), Ok(Command::ThemeSelector));
+        assert_eq!(parse(["theme".into(), "list".into()]), Ok(Command::ThemeList));
+        assert_eq!(
+            parse(["theme".into(), "rose-pine".into()]),
+            Ok(Command::ThemeSet("rose-pine".into()))
+        );
+        // The old spelling is gone, not quietly aliased.
+        assert_eq!(
+            parse(["themeselector".into()]),
+            Err(ParseError::UnknownCommand("themeselector".into()))
+        );
     }
 
     #[test]
