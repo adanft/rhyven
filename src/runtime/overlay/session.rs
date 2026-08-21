@@ -582,6 +582,13 @@ impl<F: OverlayFeature> OverlaySession<F> {
     }
 
     fn handle_input(&mut self, event: SessionInputEvent) {
+        // The blink is this session's own clock ticking, so the repaint is decided here and the
+        // event goes no further. Handed to the features instead, every panel had to remember the
+        // same redraw arm — and three of the four forgot, leaving their carets frozen.
+        if matches!(event, SessionInputEvent::CaretVisibilityChanged) {
+            self.apply_effect(OverlayEffect::Redraw);
+            return;
+        }
         match &event {
             SessionInputEvent::PointerPressed { serial, .. }
             | SessionInputEvent::KeyboardFocused { serial }
