@@ -339,6 +339,8 @@ pub(crate) enum ControlIntent {
         accept: bool,
     },
     SetBluetoothScanning(bool),
+    /// Brings the wired link up or takes it down, through its saved profile.
+    SetEthernet(bool),
     /// Whether anything nearby may see this machine — the state on the adapter card doubles as
     /// its own switch, as the reference has it.
     SetBluetoothDiscoverable(bool),
@@ -561,9 +563,8 @@ pub(crate) fn wired_profiles_control(profiles: &[Profile]) -> Option<Control> {
 /// disagrees — which is the opposite of useful when somebody is trying to work out what is wrong.
 /// The wired link as a card, beside the Wi-Fi one.
 ///
-/// Read-only. qsrice's card can also switch the link off, but that means deactivating a
-/// connection, and a control that might drop somebody's only route is not one to add on a guess
-/// about which profile it meant. The card reports; the profiles row below it decides.
+/// Its badge toggles the link through the saved profile, exactly as the reference's card does:
+/// connected takes the active profile down, disconnected brings the first one up.
 pub(crate) fn ethernet_control(device: &NetworkDevice) -> Control {
     Control {
         id: ControlId::Ethernet,
@@ -1192,6 +1193,11 @@ impl Control {
             }
             (ControlId::BluetoothScan, ControlKind::Switch { on, .. }) => {
                 Some(ControlIntent::SetBluetoothScanning(!on))
+            }
+            // The Ethernet badge is the link's own toggle, exactly the reference's onToggled:
+            // connected offers to take it down, disconnected to bring it up.
+            (ControlId::Ethernet, ControlKind::Info { healthy, .. }) => {
+                Some(ControlIntent::SetEthernet(!healthy))
             }
             // The adapter card's press flips whether this machine can be seen. The current
             // state travels in the words the card already shows, because that is the one place
@@ -2043,6 +2049,16 @@ mod tests {
                 ssid: "Cafe".into()
             })
         );
+    }
+
+    #[test]
+    fn the_ethernet_badge_toggles_the_link_it_reports() {
+        // The reference's onToggled exactly: connected offers to take the link down, and
+        // disconnected to bring it up.
+        let up = ethernet_control(&wired(true, LinkState::Connected, None));
+        assert_eq!(up.press_intent(None), Some(ControlIntent::SetEthernet(false)));
+        let down = ethernet_control(&wired(true, LinkState::Disconnected, None));
+        assert_eq!(down.press_intent(None), Some(ControlIntent::SetEthernet(true)));
     }
 
     #[test]

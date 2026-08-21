@@ -749,6 +749,21 @@ impl ControlCenterFeature {
             ControlIntent::ForgetNetwork { ssid } => {
                 wifi::forget(&ssid);
             }
+            ControlIntent::SetEthernet(up) => {
+                let Some(bus) = self.bus.as_ref() else {
+                    return OverlayEffect::None;
+                };
+                // Down means the active profile; up means the first one saved. A machine with
+                // several profiles picks among them in the section below, not from the badge.
+                let profile = if up {
+                    self.wired_profiles.first()
+                } else {
+                    self.wired_profiles.iter().find(|profile| profile.active)
+                };
+                if let Some(profile) = profile {
+                    network_devices::set_profile_active(bus, &profile.path, up);
+                }
+            }
             ControlIntent::AnswerSecret { accept } => return self.answer_secret(accept),
             ControlIntent::AnswerEnterprise { accept } => return self.answer_enterprise(accept),
             ControlIntent::SetBluetoothScanning(scanning) => {

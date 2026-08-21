@@ -609,9 +609,12 @@ impl Layout {
             ) {
                 targets.push(ControlTarget::Glyph(index));
             }
-            // The audio cards' badges are the mute switches the reference wires them as.
-            if matches!(control.id, ControlId::Output | ControlId::Input)
-                && matches!(control.kind, ControlKind::Info { .. })
+            // The audio cards' badges are the mute switches the reference wires them as, and
+            // the Ethernet badge is its link toggle.
+            if matches!(
+                control.id,
+                ControlId::Output | ControlId::Input | ControlId::Ethernet
+            ) && matches!(control.kind, ControlKind::Info { .. })
             {
                 targets.push(ControlTarget::Glyph(index));
             }
@@ -704,8 +707,10 @@ impl Layout {
                 control.kind,
                 ControlKind::Slider { .. } | ControlKind::Switch { .. }
             );
-            let mutes = matches!(control.id, ControlId::Output | ControlId::Input)
-                && matches!(control.kind, ControlKind::Info { .. });
+            let mutes = matches!(
+                control.id,
+                ControlId::Output | ControlId::Input | ControlId::Ethernet
+            ) && matches!(control.kind, ControlKind::Info { .. });
             if (pressable || mutes) && self.glyph_for(controls, index).contains(x, y) {
                 return Some(ControlTarget::Glyph(index));
             }
@@ -1825,7 +1830,10 @@ mod tests {
                 ControlKind::Info { .. } => {
                     matches!(
                         control.id,
-                        ControlId::BluetoothAdapter | ControlId::Output | ControlId::Input
+                        ControlId::BluetoothAdapter
+                            | ControlId::Output
+                            | ControlId::Input
+                            | ControlId::Ethernet
                     ) || control.section.is_some()
                 }
                 ControlKind::Empty { .. } | ControlKind::Heading => false,
