@@ -111,6 +111,17 @@ pub(crate) trait OverlayFeature: 'static {
     /// every implementor has a real panel, and there is no safe rect to fall back to.
     fn panel_bounds(&self, width: i32, height: i32) -> Rect;
 
+    /// Whether this overlay is a modal, holding the compositor's focus grab — or a menu.
+    ///
+    /// A modal takes the Hyprland focus grab, and the grab being cleared dismisses it — which
+    /// catches the outside click, and also means another overlay opening takes it down. A menu
+    /// must survive that: it takes no grab, keeps its whole surface as input so an outside
+    /// press still reaches it to dismiss, and simply loses the keyboard while something else
+    /// holds it — the reference's own words for its control centre: a menu, not a modal.
+    fn is_modal(&self) -> bool {
+        true
+    }
+
     /// What the pointer currently sits over, for cursor feedback. `None` by default: most
     /// overlay content is not itself interactive the way a tile, button, or text field is.
     fn hovered_cursor(&self) -> Option<PointerCursor> {
@@ -957,6 +968,12 @@ impl<F: OverlayFeature> OverlaySession<F> {
         if self.surface.is_null() || self.compositor.is_null() {
             return;
         }
+        // A menu keeps its whole surface as input: with no focus grab to catch an outside
+        // press, the surface itself has to see it to dismiss — exactly the reference's
+        // full-screen close area.
+        if !self.feature.is_modal() {
+            return;
+        }
         let bounds = self.feature.panel_bounds(self.width, self.height);
         // SAFETY: the compositor and surface are live, and the region is destroyed after the
         // compositor has copied it.
@@ -1437,6 +1454,11 @@ impl<F: OverlayFeature> OverlaySession<F> {
     /// exists (from `run()`'s setup) and, separately, whenever the manager global arrives later
     /// (from `registry_global`) — whichever happens second is the one that actually creates it.
     unsafe fn grab_focus_for_panel(&mut self) {
+        // A menu holds no grab: the grab's clearing is a dismissal, and a menu must survive
+        // another overlay opening. Its outside click arrives through its own full input region.
+        if !self.feature.is_modal() {
+            return;
+        }
         if self.focus_grab_manager.is_null() || !self.focus_grab.is_null() || self.surface.is_null()
         {
             return;

@@ -11,6 +11,8 @@ use std::thread;
 use std::time::{Duration, Instant};
 
 const APPLICATION_DIRECTORY: &str = "wayface";
+/// The menu slot's own socket, beside the modal one.
+const MENU_SOCKET_NAME: &str = "control-center.sock";
 const SOCKET_NAME: &str = "control.sock";
 const CLIENT_TIMEOUT: Duration = Duration::from_secs(2);
 const HANDOFF_RETRY_INTERVAL: Duration = Duration::from_millis(10);
@@ -30,6 +32,15 @@ pub(crate) enum Command {
 }
 
 impl Command {
+    /// Whether this overlay is a menu that coexists with the modal overlays.
+    ///
+    /// The modals share one slot, and acquiring it closes whichever holds it — one overlay at
+    /// a time. A menu lives outside that: it keeps a socket of its own, so opening a modal
+    /// neither closes it nor waits on it, and a second press still toggles it.
+    const fn coexists(self) -> bool {
+        matches!(self, Self::ControlCenter)
+    }
+
     fn byte(self) -> u8 {
         match self {
             Self::Launcher => b'L',
@@ -95,7 +106,7 @@ pub(crate) enum Acquire {
 
 /// Acquires the per-session socket or asks its current owner to dismiss or hand off.
 pub(crate) fn acquire(command: Command) -> Result<Acquire, String> {
-    let socket_path = socket_path()?;
+    let socket_path = socket_path(command)?;
     match request_existing(&socket_path, command) {
         Ok(Response::Toggle) => Ok(Acquire::Existing),
         Ok(Response::Handoff) => Server::bind_after_handoff(&socket_path, command),
@@ -287,7 +298,7 @@ fn handoff_retry_delay(elapsed: Duration) -> Option<Duration> {
     (elapsed < CLIENT_TIMEOUT).then(|| HANDOFF_RETRY_INTERVAL.min(CLIENT_TIMEOUT - elapsed))
 }
 
-fn socket_path() -> Result<PathBuf, String> {
+fn socket_path(command: Command) -> Result<PathBuf, String> {
     let runtime = env::var_os("XDG_RUNTIME_DIR")
         .map(PathBuf::from)
         .ok_or_else(|| "XDG_RUNTIME_DIR is required for runtime control".to_string())?;
@@ -308,11 +319,16 @@ fn socket_path() -> Result<PathBuf, String> {
     fs::set_permissions(&application, fs::Permissions::from_mode(0o700))
         .map_err(|error| format!("unable to secure runtime application directory: {error}"))?;
     validate_runtime_directory(&application)?;
-    Ok(runtime_socket_path(&application))
+    Ok(runtime_socket_path(&application, command))
 }
 
-fn runtime_socket_path(application_directory: &Path) -> PathBuf {
-    application_directory.join(SOCKET_NAME)
+fn runtime_socket_path(application_directory: &Path, command: Command) -> PathBuf {
+    // A menu's socket is its own: the modal slot must not reach it.
+    if command.coexists() {
+        application_directory.join(MENU_SOCKET_NAME)
+    } else {
+        application_directory.join(SOCKET_NAME)
+    }
 }
 
 fn validate_runtime_directory(path: &Path) -> Result<(), String> {
@@ -378,7 +394,7 @@ fn is_absent_server(error: &std::io::Error) -> bool {
 mod tests {
     use super::{
         APPLICATION_DIRECTORY, CLIENT_TIMEOUT, Command, HANDOFF_RETRY_INTERVAL, Response,
-        SOCKET_NAME, handoff_retry_delay, runtime_socket_path,
+        MENU_SOCKET_NAME, SOCKET_NAME, handoff_retry_delay, runtime_socket_path,
     };
     use std::path::Path;
     use std::time::Duration;
@@ -435,8 +451,13 @@ mod tests {
     fn socket_path_stays_under_the_application_runtime_directory() {
         let application = Path::new("/run/user/1000").join(APPLICATION_DIRECTORY);
         assert_eq!(
-            runtime_socket_path(&application),
+            runtime_socket_path(&application, Command::Launcher),
             application.join(SOCKET_NAME)
+        );
+        // A menu keeps a socket of its own, so the modal slot can never close it.
+        assert_eq!(
+            runtime_socket_path(&application, Command::ControlCenter),
+            application.join(MENU_SOCKET_NAME)
         );
     }
 }

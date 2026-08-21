@@ -775,6 +775,11 @@ impl ControlCenterFeature {
 
     fn press(&mut self, x: f32, y: f32) -> OverlayEffect {
         let layout = self.layout();
+        // The one dismissal a menu keeps for itself: with no focus grab held, an outside press
+        // arrives here rather than clearing a grab, and it means close.
+        if !layout.panel.contains(x, y) {
+            return OverlayEffect::Dismiss;
+        }
         match layout.target_at(x, y, &self.rows) {
             Some(ControlTarget::Track(index)) => {
                 self.dragging = Some(index);
@@ -1289,6 +1294,12 @@ impl OverlayFeature for ControlCenterFeature {
         Layout::anchored(width, height, self.anchor_x, &self.rows, self.scroll).panel
     }
 
+    /// A menu, not a modal — the reference's own words for this panel. It survives another
+    /// overlay opening, and closes itself on an outside press or Escape.
+    fn is_modal(&self) -> bool {
+        false
+    }
+
     fn hovered_cursor(&self) -> Option<PointerCursor> {
         self.hovered.map(|_| PointerCursor::Pointer)
     }
@@ -1771,10 +1782,17 @@ mod tests {
     }
 
     #[test]
-    fn a_press_outside_every_control_is_inert() {
+    fn a_press_outside_the_panel_closes_the_menu() {
+        // A menu holds no focus grab, so the outside press is its own to answer — and it means
+        // close. Inside the panel, a press on nothing at all stays inert.
         let mut feature = fixture();
 
-        assert_eq!(feature.press(0.0, 0.0), OverlayEffect::None);
+        assert_eq!(feature.press(0.0, 0.0), OverlayEffect::Dismiss);
+        let panel = feature.layout().panel;
+        assert_eq!(
+            feature.press(panel.x + panel.width - 1.0, panel.y + 1.0),
+            OverlayEffect::None
+        );
         assert!(feature.dragging.is_none());
     }
 
