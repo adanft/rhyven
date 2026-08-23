@@ -43,6 +43,25 @@ pub(crate) struct OverlayIconGlyph {
     pub(crate) style: TextStyle,
 }
 
+#[derive(Debug, Clone)]
+pub(crate) struct OverlayRotatedIconGlyph {
+    pub(crate) glyph: OverlayIconGlyph,
+    pub(crate) turns: f32,
+}
+
+impl OverlayRotatedIconGlyph {
+    pub(crate) fn new(glyph: OverlayIconGlyph, turns: f32) -> Self {
+        Self {
+            glyph,
+            turns: if turns.is_finite() {
+                turns.rem_euclid(1.0)
+            } else {
+                0.0
+            },
+        }
+    }
+}
+
 /// Identifies a bitmap icon without transferring renderer or worker ownership.
 #[derive(Debug, Clone, PartialEq, Eq, Hash)]
 pub(crate) struct BitmapIconSlot {
@@ -125,6 +144,7 @@ pub(crate) struct OverlayScene {
     pub(crate) shapes: Vec<RoundedRect>,
     pub(crate) text: Vec<OverlayText>,
     pub(crate) icon_glyphs: Vec<OverlayIconGlyph>,
+    pub(crate) rotated_icon_glyphs: Vec<OverlayRotatedIconGlyph>,
     pub(crate) icons: Vec<OverlayIcon>,
     pub(crate) images: Vec<OverlayImage>,
     pub(crate) icon_requests: Vec<BitmapIconRequest>,
@@ -144,6 +164,28 @@ pub(crate) struct OverlayScene {
 mod tests {
     use super::*;
     use crate::shared::ui::{Color, FontStack};
+
+    #[test]
+    fn rotated_overlay_glyph_preserves_sanitized_turns() {
+        let glyph = OverlayIconGlyph {
+            content: "x".into(),
+            visual_bounds: Rect::new(0.0, 0.0, 1.0, 1.0),
+            style: TextStyle::new(FontStack::UI, 1.0, Color::TRANSPARENT),
+        };
+        assert_eq!(
+            OverlayRotatedIconGlyph::new(glyph.clone(), 1.25).turns,
+            0.25
+        );
+        assert_eq!(
+            OverlayRotatedIconGlyph::new(glyph.clone(), -0.25).turns,
+            0.75
+        );
+        assert_eq!(
+            OverlayRotatedIconGlyph::new(glyph.clone(), f32::NAN).turns,
+            0.0
+        );
+        assert!(OverlayScene::default().rotated_icon_glyphs.is_empty());
+    }
 
     #[test]
     fn scene_preserves_the_editor_layer_order_and_bitmap_fallback() {

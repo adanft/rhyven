@@ -40,18 +40,6 @@ pub(crate) const SPIN_FRAME: Duration = Duration::from_millis(33);
 /// been acknowledged, so on a healthy output this costs a poll that returns nothing.
 pub(crate) const FRAME: Duration = Duration::from_millis(16);
 
-/// How far through one turn a repeating movement is, from zero at the start to one at the end.
-///
-/// Not eased, and never finished. Something still working has no end to decelerate into, and an
-/// indicator that slowed at the top of every turn would be reporting progress it does not have.
-pub(crate) fn turn(now: Duration, period: Duration) -> f32 {
-    if period.is_zero() {
-        return 0.0;
-    }
-    let period = period.as_secs_f32();
-    (now.as_secs_f32() % period) / period
-}
-
 /// One movement, measured against a clock its owner supplies.
 ///
 /// Small on purpose. Each animation in this shell keeps its own endpoints and decides what a
@@ -119,21 +107,6 @@ mod tests {
     use super::*;
 
     const START: Duration = Duration::from_secs(10);
-
-    #[test]
-    fn a_turn_repeats_rather_than_finishing() {
-        // Something still working has no end to arrive at. An indicator that stopped at the top
-        // of its first turn would be reporting that the work finished.
-        assert_eq!(turn(Duration::ZERO, SPIN), 0.0);
-        assert!((turn(SPIN / 2, SPIN) - 0.5).abs() < 0.001);
-        assert!(turn(SPIN, SPIN) < 0.001);
-        assert!((turn(SPIN * 3 + SPIN / 4, SPIN) - 0.25).abs() < 0.001);
-    }
-
-    #[test]
-    fn a_turn_with_no_length_stands_still_rather_than_dividing_by_it() {
-        assert_eq!(turn(START, Duration::ZERO), 0.0);
-    }
 
     #[test]
     fn a_movement_runs_from_one_end_to_the_other_and_stops() {

@@ -11,7 +11,8 @@ mod session;
 pub(crate) use input::SessionInputEvent;
 pub(crate) use scene::OverlayImage;
 pub(crate) use scene::{
-    BitmapIconRequest, BitmapIconSlot, OverlayIcon, OverlayIconGlyph, OverlayScene, OverlayText,
+    BitmapIconRequest, BitmapIconSlot, OverlayIcon, OverlayIconGlyph, OverlayRotatedIconGlyph,
+    OverlayScene, OverlayText,
 };
 pub(crate) use session::{
     FeatureSources, OverlayBackgroundStart, OverlayClipboardCompletion, OverlayClipboardIntent,

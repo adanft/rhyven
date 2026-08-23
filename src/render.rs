@@ -957,22 +957,14 @@ impl Renderer {
         if position < 0 || texcoord < 0 || surface_size < 0 || color < 0 || text_texture < 0 {
             return Err("text shader is missing an expected attribute or uniform".into());
         }
-        let x = bounds.x;
-        let y = bounds.y;
-        let positions = [
-            x,
-            y,
-            x + bounds.width,
-            y,
-            x,
-            y + bounds.height,
-            x,
-            y + bounds.height,
-            x + bounds.width,
-            y,
-            x + bounds.width,
-            y + bounds.height,
-        ];
+        let positions = rotated_quad(
+            bounds,
+            (
+                icon_glyph.visual_bounds.x + icon_glyph.visual_bounds.width * 0.5,
+                icon_glyph.visual_bounds.y + icon_glyph.visual_bounds.height * 0.5,
+            ),
+            icon_glyph.rotation,
+        );
         let texcoords = [
             0.0_f32, 0.0, 1.0, 0.0, 0.0, 1.0, 0.0, 1.0, 1.0, 0.0, 1.0, 1.0,
         ];
@@ -1872,6 +1864,59 @@ fn text_run_request<'a>(text: Text<'a>, pixel_size: u32) -> Result<TextRunReques
     })
 }
 
+fn rotated_quad(bounds: Rect, pivot: (f32, f32), turns: f32) -> [f32; 12] {
+    let turns = if turns.is_finite() {
+        turns.rem_euclid(1.0)
+    } else {
+        0.0
+    };
+    if turns == 0.0 {
+        let x = bounds.x;
+        let y = bounds.y;
+        return [
+            x,
+            y,
+            x + bounds.width,
+            y,
+            x,
+            y + bounds.height,
+            x,
+            y + bounds.height,
+            x + bounds.width,
+            y,
+            x + bounds.width,
+            y + bounds.height,
+        ];
+    }
+    let angle = std::f32::consts::TAU * turns;
+    let (sin, cos) = angle.sin_cos();
+    let rotate = |x: f32, y: f32| {
+        let dx = x - pivot.0;
+        let dy = y - pivot.1;
+        [pivot.0 + cos * dx - sin * dy, pivot.1 + sin * dx + cos * dy]
+    };
+    let corners = [
+        rotate(bounds.x, bounds.y),
+        rotate(bounds.x + bounds.width, bounds.y),
+        rotate(bounds.x, bounds.y + bounds.height),
+        rotate(bounds.x + bounds.width, bounds.y + bounds.height),
+    ];
+    [
+        corners[0][0],
+        corners[0][1],
+        corners[1][0],
+        corners[1][1],
+        corners[2][0],
+        corners[2][1],
+        corners[2][0],
+        corners[2][1],
+        corners[1][0],
+        corners[1][1],
+        corners[3][0],
+        corners[3][1],
+    ]
+}
+
 fn icon_glyph_run_key(icon_glyph: IconGlyph<'_>, pixel_size: u32) -> TextRunKey {
     TextRunKey {
         font_stack: icon_glyph.style.font_stack,
@@ -1945,6 +1990,27 @@ const fn should_evict_text_run_cache(entry_count: usize) -> bool {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn zero_turn_preserves_axis_aligned_icon_quad() {
+        let bounds = Rect::new(10.0, 20.0, 4.0, 2.0);
+        assert_eq!(
+            rotated_quad(bounds, (12.0, 21.0), 0.0),
+            [
+                10.0, 20.0, 14.0, 20.0, 10.0, 22.0, 10.0, 22.0, 14.0, 20.0, 14.0, 22.0,
+            ]
+        );
+    }
+
+    #[test]
+    fn quarter_turn_rotates_icon_quad_clockwise_about_visual_center() {
+        let actual = rotated_quad(Rect::new(10.0, 20.0, 4.0, 2.0), (12.0, 21.0), 0.25);
+        let expected = [
+            13.0, 19.0, 13.0, 23.0, 11.0, 19.0, 11.0, 19.0, 13.0, 23.0, 11.0, 23.0,
+        ];
+        for (actual, expected) in actual.into_iter().zip(expected) {
+            assert!((actual - expected).abs() < 1e-5);
+        }
+    }
 
     /// One run, constrained to `maximum_width`.
     fn run(maximum_width: f32) -> Text<'static> {

@@ -151,6 +151,7 @@ pub struct IconGlyph<'a> {
     pub content: &'a str,
     pub visual_bounds: Rect,
     pub style: TextStyle,
+    pub rotation: f32,
 }
 
 impl<'a> IconGlyph<'a> {
@@ -159,13 +160,37 @@ impl<'a> IconGlyph<'a> {
             content,
             visual_bounds,
             style,
+            rotation: 0.0,
         }
+    }
+
+    #[must_use]
+    pub fn rotated(mut self, turns: f32) -> Self {
+        self.rotation = if turns.is_finite() {
+            turns.rem_euclid(1.0)
+        } else {
+            0.0
+        };
+        self
     }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn icon_glyph_rotation_defaults_to_zero_and_sanitizes_turns() {
+        let glyph = IconGlyph::new(
+            "x",
+            Rect::new(0.0, 0.0, 1.0, 1.0),
+            TextStyle::new(FontStack::UI, 1.0, Color::TRANSPARENT),
+        );
+        assert_eq!(glyph.rotation, 0.0);
+        assert_eq!(glyph.rotated(1.25).rotation, 0.25);
+        assert_eq!(glyph.rotated(-0.25).rotation, 0.75);
+        assert_eq!(glyph.rotated(f32::NAN).rotation, 0.0);
+    }
 
     #[test]
     fn ui_stack_keeps_the_declared_fallback_order() {

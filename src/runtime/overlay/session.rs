@@ -6,7 +6,8 @@ use super::input::SessionInput;
 use super::pacing::RenderPacing;
 use super::pump::{PumpSource, SessionPump};
 use super::scene::{
-    OverlayIconGlyph, OverlayImage, OverlayScene, OverlayText, TextCursorMapRequest,
+    OverlayIconGlyph, OverlayImage, OverlayRotatedIconGlyph, OverlayScene, OverlayText,
+    TextCursorMapRequest,
 };
 use crate::platform::clipboard::{ClipboardRead, ClipboardWrite, ReadProgress};
 use crate::platform::control::{Response as ControlResponse, Server as ControlServer};
@@ -1047,7 +1048,11 @@ impl<F: OverlayFeature> OverlaySession<F> {
             .map(|shape| shape.scaled(scale))
             .collect();
         let text = physical_text(&scene.text, scale);
-        let icon_glyphs = physical_icon_glyphs(&scene.icon_glyphs, scale);
+        let mut icon_glyphs = physical_icon_glyphs(&scene.icon_glyphs, scale);
+        icon_glyphs.extend(physical_rotated_icon_glyphs(
+            &scene.rotated_icon_glyphs,
+            scale,
+        ));
         let icon_keys: Vec<_> = scene
             .icons
             .iter()
@@ -1668,6 +1673,25 @@ fn physical_icon_glyphs(entries: &[OverlayIconGlyph], scale: f32) -> Vec<IconGly
                 scale_rect(entry.visual_bounds, scale),
                 style,
             )
+        })
+        .collect()
+}
+
+fn physical_rotated_icon_glyphs(
+    entries: &[OverlayRotatedIconGlyph],
+    scale: f32,
+) -> Vec<IconGlyph<'_>> {
+    entries
+        .iter()
+        .map(|entry| {
+            let mut style = entry.glyph.style;
+            style.size *= scale;
+            IconGlyph::new(
+                &entry.glyph.content,
+                scale_rect(entry.glyph.visual_bounds, scale),
+                style,
+            )
+            .rotated(entry.turns)
         })
         .collect()
 }
@@ -2539,15 +2563,31 @@ unsafe extern "C" fn data_source_cancelled<F: OverlayFeature>(
 mod tests {
     use super::{
         ClipboardOffer, ClipboardSerialTransition, ClipboardSource, OverlayEffect, OverlayFeature,
-        OverlayScene, OverlaySession, SurfaceMapping, bounded_deadline, continuous_scroll_rows,
-        icon_dimension, physical_images, registry_remove, wl_callback,
+        OverlayIconGlyph, OverlayRotatedIconGlyph, OverlayScene, OverlaySession, SurfaceMapping,
+        bounded_deadline, continuous_scroll_rows, icon_dimension, physical_images,
+        physical_rotated_icon_glyphs, registry_remove, wl_callback,
     };
     use crate::{
         runtime::overlay::{OverlayImage, SessionInputEvent},
-        shared::ui::Rect,
+        shared::ui::{Color, FontStack, Rect, TextStyle},
     };
     use std::ptr;
     use std::time::Duration;
+
+    #[test]
+    fn physical_rotated_icon_glyph_scaling_preserves_turns() {
+        let glyph = OverlayIconGlyph {
+            content: "x".into(),
+            visual_bounds: Rect::new(1.0, 2.0, 3.0, 4.0),
+            style: TextStyle::new(FontStack::UI, 5.0, Color::TRANSPARENT),
+        };
+        let entry = OverlayRotatedIconGlyph::new(glyph, 0.25);
+        let entries = [entry];
+        let physical = physical_rotated_icon_glyphs(&entries, 2.0);
+        assert_eq!(physical[0].rotation, 0.25);
+        assert_eq!(physical[0].visual_bounds, Rect::new(2.0, 4.0, 6.0, 8.0));
+        assert_eq!(physical[0].style.size, 10.0);
+    }
 
     #[test]
     fn a_feature_timeout_only_ever_shortens_the_wait() {
@@ -2677,7 +2717,7 @@ mod tests {
             OverlayImage::new("preview.png", Rect::new(1.0, 2.0, 30.0, 40.0))
                 .with_corner_radius(6.0),
         ];
-        let images = physical_images(&source, 2.0);
+        let images = physical_images(&source[..], 2.0);
 
         assert_eq!(images[0].bounds, Rect::new(2.0, 4.0, 60.0, 80.0));
         assert_eq!(images[0].corner_radius, 12.0);

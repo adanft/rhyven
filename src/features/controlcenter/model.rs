@@ -46,6 +46,8 @@ pub(crate) enum ControlId {
     Wireless,
     /// The networks in range, when the radio is on.
     WifiNetworks,
+    /// Refreshes the available network list; disabled while a bounded scan is active.
+    WifiScan,
     Bluetooth,
     /// Whether the adapter is scanning, which is what makes an unpaired device appear at all.
     BluetoothScan,
@@ -82,6 +84,8 @@ pub(crate) enum ControlKind {
         /// joined and the reason it cannot join one are both more use than the word "Enabled".
         state: String,
     },
+    /// The Wi-Fi scan action, which is unavailable while its bounded burst is active.
+    WifiScan { busy: bool },
     /// A list of devices, one of them the current default.
     ///
     /// The labels are long — a device is called "AD107 High Definition Audio Controller Digital
@@ -155,6 +159,8 @@ pub(crate) enum RowAction {
     Switch,
     /// "Connect" / "Disconnect" — or "Pair", for a device the adapter does not know yet.
     Link { pair: bool },
+    /// An interaction is in flight for this row.
+    Busy,
 }
 
 impl From<BluetoothDevice> for DeviceOption {
@@ -320,6 +326,9 @@ pub(crate) enum ControlIntent {
     JoinNetwork {
         ssid: String,
     },
+    DisconnectNetwork {
+        ssid: String,
+    },
     /// Pair, connect, or disconnect — whichever this device is not yet.
     UseBluetoothDevice {
         path: String,
@@ -337,6 +346,7 @@ pub(crate) enum ControlIntent {
         accept: bool,
     },
     SetBluetoothScanning(bool),
+    RescanWifi,
     /// Brings the wired link up or takes it down, through its saved profile.
     SetEthernet(bool),
     /// Whether anything nearby may see this machine — the state on the adapter card doubles as
@@ -478,7 +488,7 @@ fn is_wifi_detail(id: ControlId) -> bool {
     }
     matches!(
         id,
-        ControlId::WifiNetworks | ControlId::Adapter(Adapter::Wireless)
+        ControlId::WifiNetworks | ControlId::WifiScan | ControlId::Adapter(Adapter::Wireless)
     )
 }
 
@@ -512,6 +522,13 @@ fn is_bluetooth_detail(id: ControlId) -> bool {
 ///
 /// A header whose list is absent gets no control at all. A chevron that opened nothing would be
 /// telling the user there is more when the radio is off and there is not.
+pub(crate) fn is_section_detail(id: ControlId, section: Section) -> bool {
+    SECTIONS
+        .iter()
+        .find(|(_, _, candidate)| *candidate == section)
+        .is_some_and(|(_, hidden, _)| hidden(id))
+}
+
 pub(crate) fn sectioned(mut rows: Vec<Control>, open: Option<Section>) -> Vec<Control> {
     for (header, hidden, section) in SECTIONS {
         if !rows.iter().any(|row| hidden(row.id)) {
@@ -893,19 +910,9 @@ pub(crate) fn controls(
             id: ControlId::WifiNetworks,
             section: None,
             glyph: GLYPH_WIFI_ENABLED,
-            label: if networks.is_empty() {
-                "No networks found".to_owned()
-            } else {
-                "Networks".to_owned()
-            },
-            kind: if networks.is_empty() {
-                ControlKind::Empty {
-                    detail: "Nothing in range answered the last scan".to_owned(),
-                }
-            } else {
-                ControlKind::Devices {
-                    options: networks.into_iter().map(DeviceOption::from).collect(),
-                }
+            label: "Networks".to_owned(),
+            kind: ControlKind::Devices {
+                options: networks.into_iter().map(DeviceOption::from).collect(),
             },
         });
     }
@@ -1227,6 +1234,10 @@ impl Control {
             (ControlId::BluetoothScan, ControlKind::Switch { on, .. }) => {
                 Some(ControlIntent::SetBluetoothScanning(!on))
             }
+            (ControlId::WifiScan, ControlKind::WifiScan { busy: false }) => {
+                Some(ControlIntent::RescanWifi)
+            }
+            (ControlId::WifiScan, ControlKind::WifiScan { busy: true }) => None,
             // The Ethernet badge is the link's own toggle, exactly the reference's onToggled:
             // connected offers to take it down, disconnected to bring it up.
             (ControlId::Ethernet, ControlKind::Info { healthy, .. }) => {
@@ -1258,11 +1269,18 @@ impl Control {
             }
             (ControlId::WifiNetworks, ControlKind::Devices { options }) => {
                 let network = options.get(option?)?;
-                // Joining what is already connected asks NetworkManager to re-associate with the
-                // network it is on, which drops the link to rebuild the same one.
-                (!network.is_default).then(|| ControlIntent::JoinNetwork {
-                    ssid: network.name.clone(),
-                })
+                match network.action {
+                    RowAction::Busy => None,
+                    RowAction::Link { .. } if network.is_default => {
+                        Some(ControlIntent::DisconnectNetwork {
+                            ssid: network.name.clone(),
+                        })
+                    }
+                    RowAction::Link { .. } => Some(ControlIntent::JoinNetwork {
+                        ssid: network.name.clone(),
+                    }),
+                    _ => None,
+                }
             }
             (
                 ControlId::OutputDevice | ControlId::InputDevice,
@@ -1919,7 +1937,7 @@ mod tests {
     }
 
     #[test]
-    fn joining_sends_the_name_and_never_the_label() {
+    fn active_wifi_row_requests_disconnect() {
         let on = SystemServices {
             wireless_enabled: Some(true),
             ..SystemServices::default()
@@ -1947,8 +1965,14 @@ mod tests {
                 ssid: "Cafe".to_owned()
             })
         );
-        // Re-joining what is already connected would drop the link to rebuild the same one.
-        assert_eq!(row.press_intent(Some(0)), None);
+        // The connected row follows the reference's Disconnect action rather than pretending its
+        // primary button is inert.
+        assert_eq!(
+            row.press_intent(Some(0)),
+            Some(ControlIntent::DisconnectNetwork {
+                ssid: "Home".to_owned()
+            })
+        );
     }
 
     #[test]
@@ -2627,5 +2651,65 @@ mod tests {
             row.press_intent(Some(1)),
             Some(ControlIntent::AnswerEnterprise { accept: false })
         );
+    }
+
+    #[test]
+    fn wifi_scan_action_is_idle_only() {
+        let idle = Control {
+            id: ControlId::WifiScan,
+            section: None,
+            glyph: "\u{f0453}",
+            label: "Available networks".into(),
+            kind: ControlKind::WifiScan { busy: false },
+        };
+        assert_eq!(idle.press_intent(None), Some(ControlIntent::RescanWifi));
+        let busy = Control {
+            glyph: "\u{f110}",
+            kind: ControlKind::WifiScan { busy: true },
+            ..idle
+        };
+        assert_eq!(busy.press_intent(None), None);
+    }
+
+    #[test]
+    fn wifi_has_no_false_empty_state_before_scan_answers() {
+        let on = SystemServices {
+            wireless_enabled: Some(true),
+            ..SystemServices::default()
+        };
+        let rows = controls(
+            AudioInputs {
+                state: audio(Endpoint::default(), Endpoint::default()),
+                outputs: Vec::new(),
+                inputs: Vec::new(),
+                streams: Vec::new(),
+            },
+            None,
+            &on,
+            Vec::new(),
+            BluetoothInputs::default(),
+        );
+        let wifi = rows
+            .iter()
+            .find(|row| row.id == ControlId::WifiNetworks)
+            .expect("wifi list");
+        assert!(matches!(wifi.kind, ControlKind::Devices { ref options } if options.is_empty()));
+        let off = SystemServices {
+            wireless_enabled: Some(false),
+            ..SystemServices::default()
+        };
+        let rows = controls(
+            AudioInputs {
+                state: audio(Endpoint::default(), Endpoint::default()),
+                outputs: Vec::new(),
+                inputs: Vec::new(),
+                streams: Vec::new(),
+            },
+            None,
+            &off,
+            Vec::new(),
+            BluetoothInputs::default(),
+        );
+        assert!(!rows.iter().any(|row| row.id == ControlId::WifiNetworks));
     }
 }

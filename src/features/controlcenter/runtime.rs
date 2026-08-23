@@ -1,9 +1,9 @@
 //! The control centre as an overlay feature: reads on open, writes on press.
 
 use super::model::{
-    AudioInputs, BluetoothInputs, Control, ControlId, ControlIntent, ControlKind, Section,
-    adapter_control, bluetooth_adapter_control, controls, enterprise_control, ethernet_control,
-    heading_control, secret_control, sectioned, wired_profiles_control,
+    AudioInputs, BluetoothInputs, Control, ControlId, ControlIntent, ControlKind, RowAction,
+    Section, adapter_control, bluetooth_adapter_control, controls, enterprise_control,
+    ethernet_control, heading_control, secret_control, sectioned, wired_profiles_control,
 };
 use super::scene::{self, ControlTarget, Layout};
 use crate::platform::audio::{self, AudioEvents, AudioState, Device, Stream};
@@ -44,6 +44,50 @@ const UPTIME_POLL: Duration = Duration::from_secs(60);
 /// would return the same list it already had, and then the next read would be a full interval
 /// away — a scan whose results show up later than if none had been asked for.
 const SCAN_SETTLE: Duration = Duration::from_millis(1_500);
+const SCAN_BURST: Duration = Duration::from_secs(25);
+
+fn wifi_scan_available(
+    wireless_enabled: Option<bool>,
+    adapters: &[network_devices::NetworkDevice],
+    scanning: bool,
+) -> bool {
+    wireless_enabled == Some(true)
+        && adapters
+            .iter()
+            .any(|device| device.adapter == Adapter::Wireless)
+        && !scanning
+}
+
+fn wifi_scan_eligible(
+    before: Option<Section>,
+    after: Option<Section>,
+    wireless_enabled: Option<bool>,
+    adapters: &[network_devices::NetworkDevice],
+    scanning: bool,
+) -> bool {
+    reveals_networks(before, after) && wifi_scan_available(wireless_enabled, adapters, scanning)
+}
+
+fn retain_wifi_answer(
+    retained: &mut Vec<Network>,
+    displayed: &mut Vec<Network>,
+    fresh: Vec<Network>,
+    scanning: bool,
+) {
+    if scanning && !fresh.is_empty() {
+        *retained = fresh.clone();
+        *displayed = fresh;
+    } else if !fresh.is_empty() {
+        for old in retained.iter_mut() {
+            if let Some(new) = fresh.iter().find(|network| network.ssid == old.ssid) {
+                *old = new.clone();
+            }
+        }
+        *displayed = retained.clone();
+    } else {
+        *displayed = retained.clone();
+    }
+}
 /// The longest a slider goes without sending the value it is showing.
 ///
 /// A drag produces a pointer event per frame. Each one used to spawn a process or write a file
@@ -118,6 +162,11 @@ pub(crate) struct ControlCenterFeature {
     streams: Vec<Stream>,
     /// What is in range. Empty when the radio is off, which is also when the list is not offered.
     networks: Vec<Network>,
+    wifi_scanning: bool,
+    /// Bounded frame phase owned by the feature; the scene never derives animation from wall time.
+    spin_phase: f32,
+    scan_deadline: Option<Instant>,
+    last_nonempty_networks: Vec<Network>,
     /// What the adapter knows about. Empty when the radio is off, which is also when it is not
     /// offered.
     bluetooth_devices: Vec<BluetoothDevice>,
@@ -167,7 +216,6 @@ pub(crate) struct ControlCenterFeature {
     /// This panel's own clock, started when it opened. What a scan indicator's phase is measured
     /// against: whether an adapter is scanning is a fact about the machine, and how far round the
     /// dot has got is a fact about this frame.
-    opened: Instant,
     rows: Vec<Control>,
     hovered: Option<ControlTarget>,
     /// True while a press is held on a slider, so dragging across the track keeps setting it.
@@ -188,6 +236,8 @@ pub(crate) struct ControlCenterFeature {
     secret_agent: Option<SecretAgent>,
     /// The network asking for its password, and the reply NetworkManager is waiting on.
     pending_secret: Option<PendingSecret>,
+    pending_wifi_password: Option<String>,
+    pending_wifi_attempt: Option<(String, bool, Instant)>,
     /// The enterprise network being joined, if one is. Started by pressing it rather than by
     /// anything asking: there is no profile yet for NetworkManager to request secrets against.
     joining: Option<String>,
@@ -206,6 +256,10 @@ pub(crate) struct ControlCenterFeature {
     anchor_x: f32,
 }
 
+fn reveals_networks(before: Option<Section>, after: Option<Section>) -> bool {
+    after == Some(Section::Wifi) && before != after
+}
+
 impl Default for ControlCenterFeature {
     fn default() -> Self {
         let context = GlibContext::new();
@@ -215,6 +269,7 @@ impl Default for ControlCenterFeature {
             Some(context) => context.with_thread_default(SystemBus::connect),
             None => None,
         };
+        let networks = bus.as_ref().map(wifi::networks).unwrap_or_default();
         let mut feature = Self {
             field_cursor_map: None,
             field_metrics: None,
@@ -223,7 +278,11 @@ impl Default for ControlCenterFeature {
             outputs: audio::devices(audio::Direction::Output),
             inputs: audio::devices(audio::Direction::Input),
             streams: audio::streams(),
-            networks: bus.as_ref().map(wifi::networks).unwrap_or_default(),
+            networks: networks.clone(),
+            wifi_scanning: false,
+            spin_phase: 0.0,
+            scan_deadline: None,
+            last_nonempty_networks: networks,
             bluetooth_devices: bluetooth::devices(),
             adapters: bus
                 .as_ref()
@@ -246,13 +305,14 @@ impl Default for ControlCenterFeature {
             // whose only effect is a second of latency on the first real one.
             next_network: Instant::now() + NETWORK_POLL,
             next_uptime: Instant::now() + UPTIME_POLL,
-            opened: Instant::now(),
             bus,
             context,
             plan: None,
             typed: TextInput::default(),
             secret_agent: None,
             pending_secret: None,
+            pending_wifi_password: None,
+            pending_wifi_attempt: None,
             joining: None,
             identity: TextInput::default(),
             typing_password: false,
@@ -281,20 +341,25 @@ impl Default for ControlCenterFeature {
 /// Opening the network list is the one moment somebody is definitely looking at it. Closing it is
 /// not, and neither is opening any other section: a scan keeps the radio busy, and running one to
 /// refresh a list nobody can see is battery spent on nothing.
-fn reveals_networks(before: Option<Section>, after: Option<Section>) -> bool {
-    after == Some(Section::Wifi) && before != after
-}
-
 impl ControlCenterFeature {
     fn layout(&self) -> Layout {
-        Layout::anchored(self.width, self.height, self.anchor_x, &self.rows, self.scroll)
+        Layout::anchored_open(
+            self.width,
+            self.height,
+            self.anchor_x,
+            &self.rows,
+            self.scroll,
+            self.open_section,
+        )
     }
 
     fn rebuild(&mut self) {
         // Derived from whichever question is open rather than set when each one arrives. Three
         // paths open a question and only one of them used to remember; the one that forgot drew
         // a wireless passphrase in clear text on a panel open in whatever room the user is in.
-        let secret = self.pending_secret.is_some() || self.joining.is_some();
+        let secret = self.pending_secret.is_some()
+            || self.pending_wifi_password.is_some()
+            || self.joining.is_some();
         self.typed.set_password(secret);
         self.rows = self.rows_for_state();
         // An open question goes at the top, above everything the panel is reporting. It is the
@@ -305,6 +370,9 @@ impl ControlCenterFeature {
                 0,
                 secret_control(&pending.request.name, &shown(&self.typed)),
             );
+        } else if let Some(ssid) = self.pending_wifi_password.as_ref() {
+            self.rows
+                .insert(0, secret_control(ssid, &shown(&self.typed)));
         } else if let Some(ssid) = self.joining.as_ref() {
             self.rows.insert(
                 0,
@@ -325,22 +393,65 @@ impl ControlCenterFeature {
         self.rows != before
     }
 
+    fn settle_wifi_attempt(&mut self, now: Instant) -> bool {
+        let settled =
+            self.pending_wifi_attempt
+                .as_ref()
+                .is_some_and(|(ssid, desired, deadline)| {
+                    self.networks
+                        .iter()
+                        .any(|network| network.ssid == *ssid && network.active == *desired)
+                        || now >= *deadline
+                });
+        if settled {
+            self.pending_wifi_attempt = None;
+        }
+        settled
+    }
+
     /// Re-reads whatever has fallen due, and redraws only if the panel changed.
     fn reconcile(&mut self) -> OverlayEffect {
         let now = Instant::now();
-        // The slider's own deadlines first: what the user is holding is more urgent than
-        // anything on a three-second clock, and settling one changes what the rows say.
         let mut due = self.flush_draft(now);
         due |= self.settle_draft(now);
+        // The slider's own deadlines first: what the user is holding is more urgent than
+        // anything on a three-second clock, and settling one changes what the rows say.
         if now >= self.next_network {
             self.next_network = now + NETWORK_POLL;
             if let Some(bus) = self.bus.as_ref() {
                 self.services = system_services::read(bus);
-                self.networks = wifi::networks(bus);
+                let fresh = wifi::networks(bus);
+                // Refresh authoritative adapter presence before deciding whether retained
+                // networks are still valid; otherwise a removed radio survives one poll.
                 self.adapters = network_devices::devices(bus);
+                let usable = self.services.wireless_enabled == Some(true)
+                    && self
+                        .adapters
+                        .iter()
+                        .any(|device| device.adapter == Adapter::Wireless);
+                if !usable {
+                    self.wifi_scanning = false;
+                    self.scan_deadline = None;
+                    self.networks.clear();
+                    self.last_nonempty_networks.clear();
+                    self.pending_wifi_attempt.take();
+                } else {
+                    retain_wifi_answer(
+                        &mut self.last_nonempty_networks,
+                        &mut self.networks,
+                        fresh,
+                        self.wifi_scanning,
+                    );
+                }
+                if self.wifi_scanning && self.scan_deadline.is_some_and(|deadline| now >= deadline)
+                {
+                    self.wifi_scanning = false;
+                    self.scan_deadline = None;
+                }
                 self.bluetooth_adapter = bluetooth::adapter(bus);
                 self.wired_profiles = network_devices::profiles(bus);
             }
+            self.settle_wifi_attempt(now);
             self.bluetooth_devices = bluetooth::devices();
             due = true;
         }
@@ -528,21 +639,37 @@ impl ControlCenterFeature {
         let Some(bus) = self.bus.as_ref() else {
             return;
         };
+        if !wifi_scan_available(
+            self.services.wireless_enabled,
+            &self.adapters,
+            self.wifi_scanning,
+        ) {
+            return;
+        }
         if wifi::request_scan(bus) {
-            self.next_network = Instant::now() + SCAN_SETTLE;
+            let now = Instant::now();
+            self.wifi_scanning = true;
+            self.spin_phase = 0.0;
+            self.scan_deadline = Some(now + SCAN_BURST);
+            self.next_network = now + SCAN_SETTLE;
         }
     }
 
     /// Whether an adapter is looking for something right now.
     fn scanning(&self) -> bool {
-        self.bluetooth_adapter
-            .as_ref()
-            .is_some_and(|adapter| adapter.discovering)
+        self.wifi_scanning
+            || self
+                .bluetooth_adapter
+                .as_ref()
+                .is_some_and(|adapter| adapter.discovering)
     }
 
     /// How long this cycle may wait before something the panel polls falls due.
     fn until_due(&self, now: Instant) -> Duration {
         let mut due = self.next_network.min(self.next_uptime);
+        if let Some((_, _, deadline)) = self.pending_wifi_attempt {
+            due = due.min(deadline);
+        }
         // A held slider has deadlines of its own: the write it owes and, once released, the
         // reading it has to check itself against. A cycle that slept past either would leave a
         // value the user chose unsent.
@@ -614,7 +741,22 @@ impl ControlCenterFeature {
                     // Headed only while the radio is on: "Available networks" over a section
                     // that already says the radio is off would argue with it.
                     if radio_on {
-                        rows.insert(at + 2, heading_control("Available networks"));
+                        rows.insert(
+                            at + 2,
+                            Control {
+                                id: ControlId::WifiScan,
+                                section: None,
+                                glyph: if self.wifi_scanning {
+                                    "\u{f110}"
+                                } else {
+                                    "\u{f0453}"
+                                },
+                                label: "Available networks".to_owned(),
+                                kind: ControlKind::WifiScan {
+                                    busy: self.wifi_scanning,
+                                },
+                            },
+                        );
                     }
                 }
             }
@@ -639,6 +781,15 @@ impl ControlCenterFeature {
             rows.insert(at + 1, bluetooth_adapter_control(adapter, connected));
         }
         let mut rows = sectioned(rows, self.open_section);
+        if let Some((ssid, _, _)) = self.pending_wifi_attempt.as_ref()
+            && let Some(row) = rows
+                .iter_mut()
+                .find(|row| row.id == ControlId::WifiNetworks)
+            && let ControlKind::Devices { options } = &mut row.kind
+            && let Some(option) = options.iter_mut().find(|option| &option.name == ssid)
+        {
+            option.action = RowAction::Busy;
+        }
         // A value the user is holding outranks the last reading. This is also what keeps the
         // three-second poll from overwriting a drag in progress with a level from before it
         // started — a stale answer cannot reach the screen because it is not what is drawn.
@@ -664,7 +815,13 @@ impl ControlCenterFeature {
         self.brightness = backlight::read();
         if let Some(bus) = self.bus.as_ref() {
             self.services = system_services::read(bus);
-            self.networks = wifi::networks(bus);
+            let fresh = wifi::networks(bus);
+            retain_wifi_answer(
+                &mut self.last_nonempty_networks,
+                &mut self.networks,
+                fresh,
+                self.wifi_scanning,
+            );
             self.adapters = network_devices::devices(bus);
             self.bluetooth_adapter = bluetooth::adapter(bus);
             self.wired_profiles = network_devices::profiles(bus);
@@ -676,6 +833,10 @@ impl ControlCenterFeature {
 
     fn perform(&mut self, intent: ControlIntent) -> OverlayEffect {
         match intent {
+            ControlIntent::RescanWifi => {
+                self.rescan_wifi();
+                return OverlayEffect::Redraw;
+            }
             // The three slider intents write and stop there. Their read-back is the draft's own,
             // which happens once the hand lets go rather than between pointer events.
             intent @ (ControlIntent::SetVolume { .. }
@@ -717,6 +878,12 @@ impl ControlCenterFeature {
                     None => false,
                 };
             }
+            ControlIntent::DisconnectNetwork { ssid } => {
+                if self.pending_wifi_attempt.is_none() && wifi::disconnect(&ssid) {
+                    self.pending_wifi_attempt =
+                        Some((ssid, false, Instant::now() + Duration::from_secs(20)));
+                }
+            }
             ControlIntent::JoinNetwork { ssid } => {
                 // An enterprise network has nothing for a secret agent to answer yet: there is no
                 // profile, so nothing asks. It is set up here instead.
@@ -732,7 +899,17 @@ impl ControlCenterFeature {
                     self.rebuild();
                     return OverlayEffect::Redraw;
                 }
-                wifi::join(&ssid, None);
+                let network = self.networks.iter().find(|network| network.ssid == ssid);
+                if network.is_some_and(|network| network.secured && !network.known) {
+                    self.pending_wifi_password = Some(ssid);
+                    self.typed.clear();
+                    self.rebuild();
+                    return OverlayEffect::Redraw;
+                }
+                if wifi::join(&ssid, None) {
+                    self.pending_wifi_attempt =
+                        Some((ssid, true, Instant::now() + Duration::from_secs(20)));
+                }
             }
             ControlIntent::ToggleStreamMute { id } => {
                 audio::toggle_stream_mute(id);
@@ -767,6 +944,9 @@ impl ControlCenterFeature {
             ControlIntent::AnswerSecret { accept } => return self.answer_secret(accept),
             ControlIntent::AnswerEnterprise { accept } => return self.answer_enterprise(accept),
             ControlIntent::SetBluetoothScanning(scanning) => {
+                if scanning {
+                    self.spin_phase = 0.0;
+                }
                 let Some(bus) = self.bus.as_ref() else {
                     return OverlayEffect::None;
                 };
@@ -907,7 +1087,7 @@ impl ControlCenterFeature {
         } else if on_screen > 0 && line >= self.scroll + on_screen {
             self.scroll = line + 1 - on_screen;
         }
-        self.scroll = self.scroll.min(Layout::max_scroll(&self.rows));
+        self.scroll = self.scroll.min(self.layout().max_scroll_for(&self.rows));
     }
 
     /// Opens or closes the section one row heads, which is what pressing its chevron does.
@@ -919,8 +1099,18 @@ impl ControlCenterFeature {
         } else {
             section
         };
-        if reveals_networks(before, self.open_section) {
+        if wifi_scan_eligible(
+            before,
+            self.open_section,
+            self.services.wireless_enabled,
+            &self.adapters,
+            self.wifi_scanning,
+        ) {
             self.rescan_wifi();
+        }
+        if before == Some(Section::Wifi) && self.open_section != before {
+            self.wifi_scanning = false;
+            self.scan_deadline = None;
         }
         self.rebuild();
         OverlayEffect::Redraw
@@ -1000,6 +1190,28 @@ impl ControlCenterFeature {
     /// again — which reads as the shell losing the keystrokes rather than as the network refusing
     /// an empty key.
     fn answer_secret(&mut self, accept: bool) -> OverlayEffect {
+        if self.pending_secret.is_none() {
+            let Some(ssid) = self.pending_wifi_password.take() else {
+                return OverlayEffect::None;
+            };
+            if !accept {
+                self.typed.clear();
+                self.rebuild();
+                return OverlayEffect::Redraw;
+            }
+            if self.typed.text().is_empty() {
+                self.pending_wifi_password = Some(ssid);
+                return OverlayEffect::None;
+            }
+            let password = self.typed.text().to_owned();
+            self.typed.clear();
+            if wifi::join(&ssid, Some(&password)) {
+                self.pending_wifi_attempt =
+                    Some((ssid, true, Instant::now() + Duration::from_secs(20)));
+            }
+            self.rebuild();
+            return OverlayEffect::Redraw;
+        }
         let Some(pending) = self.pending_secret.take() else {
             return OverlayEffect::None;
         };
@@ -1287,6 +1499,11 @@ impl OverlayFeature for ControlCenterFeature {
         // Redrawn on its own clock rather than waiting for a reading to change: the whole point
         // of the indicator is that it moves while nothing else does.
         let spinning = self.scanning();
+        if spinning {
+            self.spin_phase = (self.spin_phase
+                + motion::SPIN_FRAME.as_secs_f32() / motion::SPIN.as_secs_f32())
+            .fract();
+        }
         // The strongest answer wins: three sources looked at, and any one of them having moved
         // the panel is a reason to draw it.
         for effect in [bus, audio, polled] {
@@ -1306,7 +1523,15 @@ impl OverlayFeature for ControlCenterFeature {
     }
 
     fn panel_bounds(&self, width: i32, height: i32) -> Rect {
-        Layout::anchored(width, height, self.anchor_x, &self.rows, self.scroll).panel
+        Layout::anchored_open(
+            width,
+            height,
+            self.anchor_x,
+            &self.rows,
+            self.scroll,
+            self.open_section,
+        )
+        .panel
     }
 
     /// A menu, not a modal — the reference's own words for this panel. It survives another
@@ -1415,7 +1640,7 @@ impl OverlayFeature for ControlCenterFeature {
                 let next = self
                     .scroll
                     .saturating_add_signed(rows.signum() as isize)
-                    .min(Layout::max_scroll(&self.rows));
+                    .min(self.layout().max_scroll_for(&self.rows));
                 if next == self.scroll {
                     return OverlayEffect::None;
                 }
@@ -1453,7 +1678,7 @@ impl OverlayFeature for ControlCenterFeature {
             controls: &self.rows,
             open: self.open_section,
             hovered: self.hovered,
-            spin: motion::turn(self.opened.elapsed(), motion::SPIN),
+            spin: self.spin_phase,
             avatar: self.services.avatar.as_deref(),
             name: self.services.name.as_deref(),
             uptime: self.uptime.as_deref(),
@@ -1666,7 +1891,6 @@ mod tests {
             bus_sources: 0,
             next_network: Instant::now() + Duration::from_secs(3_600),
             next_uptime: Instant::now() + Duration::from_secs(3_600),
-            opened: Instant::now(),
             joining: None,
             identity: TextInput::default(),
             typing_password: false,
@@ -1677,6 +1901,8 @@ mod tests {
             typed: TextInput::default(),
             secret_agent: None,
             pending_secret: None,
+            pending_wifi_password: None,
+            pending_wifi_attempt: None,
             audio: AudioState {
                 sink: Endpoint {
                     volume: 40,
@@ -1699,6 +1925,10 @@ mod tests {
             inputs: Vec::new(),
             streams: Vec::new(),
             networks: Vec::new(),
+            wifi_scanning: false,
+            spin_phase: 0.0,
+            scan_deadline: None,
+            last_nonempty_networks: Vec::new(),
             bluetooth_devices: Vec::new(),
             adapters: Vec::new(),
             bluetooth_adapter: None,
@@ -2377,6 +2607,137 @@ mod tests {
     }
 
     #[test]
+    fn wifi_scanning_uses_the_animation_clock() {
+        let mut feature = fixture();
+        feature.wifi_scanning = true;
+        feature.bluetooth_adapter = Some(AdapterInfo {
+            name: "bluez".into(),
+            powered: true,
+            discoverable: false,
+            discovering: false,
+        });
+
+        assert!(feature.scanning());
+        assert!(
+            feature
+                .prepare_sources()
+                .timeout
+                .is_some_and(|timeout| timeout <= motion::SPIN_FRAME)
+        );
+    }
+
+    #[test]
+    fn unknown_secured_wifi_opens_password_before_launch() {
+        let mut feature = with_a_network();
+        feature.perform(ControlIntent::JoinNetwork {
+            ssid: "Home".into(),
+        });
+
+        assert_eq!(feature.pending_wifi_password.as_deref(), Some("Home"));
+        assert!(feature.rows.iter().any(|row| row.id == ControlId::Secret));
+        assert!(crate::platform::machine_writes::taken().is_empty());
+        feature.typed = field("secret");
+        feature.rebuild();
+        assert!(!shown(&feature.typed).contains("secret"));
+    }
+
+    #[test]
+    fn wifi_password_submission_starts_one_busy_attempt_and_clears_secret() {
+        let mut feature = with_a_network();
+        feature.perform(ControlIntent::JoinNetwork {
+            ssid: "Home".into(),
+        });
+        feature.typed = field("hunter2");
+        feature.open_section = Some(Section::Wifi);
+
+        feature.perform(ControlIntent::AnswerSecret { accept: true });
+
+        assert_eq!(
+            crate::platform::machine_writes::taken(),
+            ["nmcli device wifi connect Home"]
+        );
+        assert!(feature.typed.text().is_empty());
+        assert!(feature.pending_wifi_password.is_none());
+        assert_eq!(
+            feature.pending_wifi_attempt.map(|(_, desired, _)| desired),
+            Some(true)
+        );
+        let row = feature
+            .rows
+            .iter()
+            .find(|row| row.id == ControlId::WifiNetworks)
+            .expect("wifi row");
+        let options = match &row.kind {
+            ControlKind::Devices { options } => options,
+            _ => panic!("wifi row is not a device list"),
+        };
+        assert_eq!(
+            options
+                .iter()
+                .find(|option| option.name == "Home")
+                .map(|option| option.action),
+            Some(RowAction::Busy)
+        );
+    }
+
+    #[test]
+    fn wifi_attempt_timeout_clears_busy_state() {
+        let mut feature = with_a_network();
+        let now = Instant::now();
+        feature.pending_wifi_attempt = Some(("Home".into(), true, now - Duration::from_secs(1)));
+        feature.open_section = Some(Section::Wifi);
+        feature.rebuild();
+        assert!(feature.rows.iter().any(|row| matches!(&row.kind, ControlKind::Devices { options } if options.iter().any(|option| option.action == RowAction::Busy))));
+        assert!(feature.until_due(now) <= Duration::from_secs(1));
+
+        assert!(feature.settle_wifi_attempt(now));
+        feature.rebuild();
+        let row = feature
+            .rows
+            .iter()
+            .find(|row| row.id == ControlId::WifiNetworks)
+            .expect("wifi row");
+        let options = match &row.kind {
+            ControlKind::Devices { options } => options,
+            _ => panic!("wifi row is not a device list"),
+        };
+        assert_eq!(
+            options
+                .iter()
+                .find(|option| option.name == "Home")
+                .map(|option| option.action),
+            Some(RowAction::Link { pair: false })
+        );
+    }
+
+    #[test]
+    fn wifi_scan_tick_advances_rendered_spinner() {
+        let mut feature = with_a_network();
+        feature.adapters.push(network_devices::NetworkDevice {
+            adapter: Adapter::Wireless,
+            interface: "wlan0".into(),
+            address: None,
+            state: network_devices::LinkState::Disconnected,
+            carrier: true,
+        });
+        feature.open_section = Some(Section::Wifi);
+        feature.wifi_scanning = true;
+        feature.scan_deadline = Some(Instant::now() + Duration::from_secs(1));
+        feature.rebuild();
+
+        let before = feature.spin_phase;
+        let before_scene = feature.scene(1920, 1080, false);
+        assert!(matches!(feature.sources_ready(&[]), OverlayEffect::Redraw));
+        assert_ne!(feature.spin_phase, before);
+        assert!(feature.spin_phase.is_finite() && (0.0..1.0).contains(&feature.spin_phase));
+        let after_scene = feature.scene(1920, 1080, false);
+        assert_ne!(
+            before_scene.rotated_icon_glyphs[0].turns,
+            after_scene.rotated_icon_glyphs[0].turns
+        );
+    }
+
+    #[test]
     fn without_a_context_the_panel_watches_nothing_but_keeps_its_own_clock() {
         // A machine with no bus still opens the panel. Naming a descriptor there would have the
         // session poll something nobody reads — but the deadline stays, because what this panel
@@ -2422,5 +2783,123 @@ mod live_probe {
         // The plan is consumed, so the next cycle acquires cleanly rather than finding it held.
         assert!(feature.plan.is_none());
         assert!(!feature.prepare_sources().fds.is_empty());
+    }
+
+    #[test]
+    fn wifi_scan_eligibility_only_opens_one_burst() {
+        let adapter = network_devices::NetworkDevice {
+            adapter: Adapter::Wireless,
+            interface: "wlan0".into(),
+            address: None,
+            state: network_devices::LinkState::Disconnected,
+            carrier: true,
+        };
+        let adapters = std::slice::from_ref(&adapter);
+
+        assert!(wifi_scan_available(Some(true), adapters, false));
+        assert!(!wifi_scan_available(Some(false), adapters, false));
+        assert!(!wifi_scan_available(Some(true), &[], false));
+        assert!(!wifi_scan_available(Some(true), adapters, true));
+
+        assert!(wifi_scan_eligible(
+            None,
+            Some(Section::Wifi),
+            Some(true),
+            adapters,
+            false
+        ));
+        assert!(!wifi_scan_eligible(
+            Some(Section::Wifi),
+            Some(Section::Wifi),
+            Some(true),
+            adapters,
+            false
+        ));
+        assert!(!wifi_scan_eligible(
+            None,
+            Some(Section::Wifi),
+            Some(false),
+            adapters,
+            false
+        ));
+        assert!(!wifi_scan_eligible(
+            None,
+            Some(Section::Wifi),
+            Some(true),
+            &[],
+            false
+        ));
+        assert!(!wifi_scan_eligible(
+            None,
+            Some(Section::Wifi),
+            Some(true),
+            &[adapter],
+            true
+        ));
+    }
+
+    #[test]
+    fn refresh_never_collapses_retained_wifi_membership() {
+        let mut retained = vec![
+            Network {
+                ssid: "A".into(),
+                strength: 50,
+                secured: true,
+                enterprise: false,
+                active: false,
+                known: false,
+            },
+            Network {
+                ssid: "B".into(),
+                strength: 40,
+                secured: false,
+                enterprise: false,
+                active: false,
+                known: false,
+            },
+        ];
+        let mut displayed = retained.clone();
+        retain_wifi_answer(
+            &mut retained,
+            &mut displayed,
+            vec![Network {
+                ssid: "A".into(),
+                strength: 90,
+                secured: true,
+                enterprise: false,
+                active: true,
+                known: false,
+            }],
+            false,
+        );
+        assert_eq!(
+            displayed
+                .iter()
+                .map(|network| network.ssid.as_str())
+                .collect::<Vec<_>>(),
+            ["A", "B"]
+        );
+        assert!(displayed[0].active);
+        retain_wifi_answer(&mut retained, &mut displayed, Vec::new(), false);
+        assert_eq!(displayed, retained);
+        assert_eq!(displayed.len(), 2);
+    }
+
+    #[test]
+    fn wifi_loss_clears_retained_rows_but_section_close_does_not() {
+        let mut retained = vec![Network {
+            ssid: "Home".into(),
+            strength: 80,
+            secured: true,
+            enterprise: false,
+            active: false,
+            known: false,
+        }];
+        let mut displayed = retained.clone();
+        retain_wifi_answer(&mut retained, &mut displayed, Vec::new(), false);
+        assert_eq!(displayed, retained);
+        retained.clear();
+        displayed.clear();
+        assert!(retained.is_empty() && displayed.is_empty());
     }
 }

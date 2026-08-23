@@ -2,9 +2,11 @@
 
 use super::model::{self, Control, ControlId, ControlKind, RowAction, Section};
 use crate::runtime::overlay::editor;
-use crate::runtime::overlay::{OverlayImage, OverlayScene, OverlayText};
+use crate::runtime::overlay::{
+    OverlayIconGlyph, OverlayImage, OverlayRotatedIconGlyph, OverlayScene, OverlayText,
+};
 use crate::shared::ui::{
-    Border, Color, CornerRadii, FontStack, InputInsets, InputLayout, LineMetrics, Rect,
+    Border, Clip, Color, CornerRadii, FontStack, InputInsets, InputLayout, LineMetrics, Rect,
     RoundedRect, TextAlignment, TextConstraint, TextCursorMap, TextInput, TextOverflow, TextStyle,
     ToggleSwitch,
 };
@@ -39,34 +41,6 @@ const INFO_HEIGHT: f32 = 64.0;
 /// A card standing in for a list with nothing in it. Two lines and no control, so it needs less
 /// room than an info row and more than one line of text.
 const EMPTY_HEIGHT: f32 = 58.0;
-/// Where the travelling dot is right now.
-///
-/// A circle inside the badge, one turn per period. The phase starts at the top and runs
-/// clockwise, which is the direction every other indicator anyone has seen turns.
-fn spinner_dot(badge: Rect, spin: f32) -> Rect {
-    let radius = badge.width.min(badge.height) * 0.5 * SPINNER_ORBIT;
-    let angle = std::f32::consts::TAU * spin - std::f32::consts::FRAC_PI_2;
-    let centre = (
-        badge.x + badge.width * 0.5 + radius * angle.cos(),
-        badge.y + badge.height * 0.5 + radius * angle.sin(),
-    );
-    Rect::new(
-        centre.0 - SPINNER_DOT * 0.5,
-        centre.1 - SPINNER_DOT * 0.5,
-        SPINNER_DOT,
-        SPINNER_DOT,
-    )
-}
-
-/// The dot that travels around a badge while a scan is running.
-///
-/// A dot on a circle rather than a rotated glyph: nothing in this renderer rotates, and adding a
-/// transform to draw one indicator would be paying for a whole capability to say "working". Two
-/// numbers of trigonometry buy the same sentence.
-const SPINNER_DOT: f32 = 4.0;
-/// How far the dot orbits from the badge's centre, as a share of the badge's own half-width.
-/// Outside the glyph it circles, and inside the badge it belongs to.
-const SPINNER_ORBIT: f32 = 0.72;
 const ROW_GAP: f32 = 6.0;
 const ROW_RADIUS: f32 = 12.0;
 /// The card across the top: who is logged in, and how long the machine has been up.
@@ -210,6 +184,7 @@ pub(crate) struct Layout {
     /// whole lines means every row is either wholly on screen or not drawn at all, and the panel
     /// needs no clipping to be correct.
     scroll: usize,
+    open: Option<Section>,
 }
 
 impl Layout {
@@ -220,6 +195,7 @@ impl Layout {
     ///
     /// Up to a ceiling. Past that the body scrolls: a panel taller than the screen it opened on
     /// has controls at the bottom that nobody can reach by any means at all.
+    #[allow(dead_code)]
     pub(crate) fn anchored(
         width: i32,
         height: i32,
@@ -227,12 +203,28 @@ impl Layout {
         controls: &[Control],
         scroll: usize,
     ) -> Self {
+        Self::anchored_open(width, height, anchor_x, controls, scroll, None)
+    }
+
+    pub(crate) fn anchored_open(
+        width: i32,
+        height: i32,
+        anchor_x: f32,
+        controls: &[Control],
+        scroll: usize,
+        open: Option<Section>,
+    ) -> Self {
         let rows = controls.len();
-        let scroll = scroll.min(Self::max_scroll(controls));
+        let scroll = if open.is_some() {
+            scroll
+        } else {
+            scroll.min(Self::max_scroll(controls))
+        };
         let probe = Self {
             panel: Rect::new(0.0, 0.0, PANEL_WIDTH, 0.0),
             rows,
             scroll,
+            open,
         };
         let measured = if controls.is_empty() {
             ROW_HEIGHT
@@ -240,14 +232,29 @@ impl Layout {
             // Only what is on screen. Sizing to everything would leave the panel reaching past
             // the display for rows it is not currently drawing.
             let heights = probe.line_heights(controls);
-            let showing: Vec<f32> = heights
-                .into_iter()
-                .skip(scroll)
-                .take(Self::visible_lines(controls))
-                .collect();
+            let showing: Vec<f32> = if open.is_some()
+                || controls
+                    .iter()
+                    .any(|control| matches!(control.kind, ControlKind::Devices { .. }))
+            {
+                heights
+            } else {
+                heights
+                    .into_iter()
+                    .skip(scroll)
+                    .take(Self::visible_lines(controls))
+                    .collect()
+            };
             showing.iter().sum::<f32>() + ROW_GAP * (showing.len().saturating_sub(1)) as f32
         };
-        let panel_height = HEADER_HEIGHT + ROW_GAP + measured + PANEL_PADDING * 2.0;
+        let safe_available = (height as f32 - 16.0).clamp(0.0, PANEL_MAX_HEIGHT);
+        let natural = HEADER_HEIGHT + ROW_GAP + measured + PANEL_PADDING * 2.0;
+        let active_cap = (height as f32 * 0.7).min(safe_available);
+        let panel_height = if open.is_some() {
+            natural.min(active_cap.max(0.0))
+        } else {
+            natural.max(360.0).min(safe_available)
+        };
         // The reference's clamps exactly: x follows the anchor's centre until an edge pushes
         // back, and y is the fixed under-bar offset unless the screen is shorter than the panel.
         let x = (anchor_x - PANEL_WIDTH * 0.5)
@@ -256,10 +263,19 @@ impl Layout {
         let y = PANEL_TOP
             .min(height as f32 - panel_height - EDGE_MARGIN)
             .max(EDGE_MARGIN);
-        Self {
-            panel: Rect::new(x, y, PANEL_WIDTH, panel_height),
+        let panel = Rect::new(x, y, PANEL_WIDTH, panel_height);
+        let unscrolled = Self {
+            panel,
             rows,
-            scroll,
+            scroll: 0,
+            open,
+        };
+        let max_scroll = unscrolled.detail_max_scroll(controls, open);
+        Self {
+            panel,
+            rows,
+            scroll: scroll.min(max_scroll),
+            open,
         }
     }
 
@@ -270,14 +286,18 @@ impl Layout {
         });
         match controls.get(index).map(|control| &control.kind) {
             Some(ControlKind::Devices { options }) => {
-                let count = options.len().max(1) as f32;
-                DEVICE_HEIGHT * count
-                    + if is_audio {
-                        AUDIO_DEVICE_GAP * (count - 1.0)
-                    } else {
-                        DEVICE_GAP * (count - 1.0)
-                    }
-                    + if is_audio { 0.0 } else { DEVICE_GAP * 2.0 }
+                let count = options.len() as f32;
+                if count == 0.0 {
+                    0.0
+                } else {
+                    DEVICE_HEIGHT * count
+                        + if is_audio {
+                            AUDIO_DEVICE_GAP * (count - 1.0)
+                        } else {
+                            ROW_GAP * (count - 1.0)
+                        }
+                        + if is_audio { 0.0 } else { DEVICE_GAP * 2.0 }
+                }
             }
             Some(ControlKind::Prompt {
                 detail, secondary, ..
@@ -293,7 +313,7 @@ impl Layout {
             // reports, which stack a name over an address.
             Some(ControlKind::Info { .. }) if controls[index].is_compact() => ROW_HEIGHT,
             Some(ControlKind::Info { .. }) => INFO_HEIGHT,
-            Some(ControlKind::Heading) => HEADING_HEIGHT,
+            Some(ControlKind::Heading | ControlKind::WifiScan { .. }) => HEADING_HEIGHT,
             Some(ControlKind::Empty { .. }) => EMPTY_HEIGHT,
             _ => ROW_HEIGHT,
         }
@@ -372,7 +392,7 @@ impl Layout {
                         }) {
                             AUDIO_DEVICE_GAP
                         } else {
-                            DEVICE_GAP
+                            ROW_GAP
                         }),
             row.width - if is_audio { 0.0 } else { DEVICE_GAP * 2.0 },
             DEVICE_HEIGHT,
@@ -386,10 +406,11 @@ impl Layout {
         };
         options.get(option)?;
         let entry = self.device(controls, index, option);
-        let right = self.remove(controls, index, option).map_or(
-            entry.x + entry.width - TRACK_INSET,
-            |remove| remove.x - DEVICE_GAP,
-        );
+        let right = self
+            .remove(controls, index, option)
+            .map_or(entry.x + entry.width - TRACK_INSET, |remove| {
+                remove.x - DEVICE_GAP
+            });
         Some(Rect::new(
             right - ACTION_WORD_WIDTH,
             entry.y + (entry.height - ACTION_HEIGHT) * 0.5,
@@ -412,7 +433,9 @@ impl Layout {
             return None;
         };
         let device = options.get(option)?;
-        if matches!((device.action, device.is_default), (RowAction::Pick, true)) {
+        if matches!(device.action, RowAction::Busy)
+            || matches!((device.action, device.is_default), (RowAction::Pick, true))
+        {
             return None;
         }
         self.device_word(controls, index, option)
@@ -426,31 +449,33 @@ impl Layout {
     /// under the pointer, and only on the lines where the two disagreed.
     pub(crate) fn row_for(self, controls: &[Control], index: usize) -> Rect {
         let content_width = self.panel.width - PANEL_PADDING * 2.0;
-        let mut y =
-            self.panel.y + PANEL_PADDING + HEADER_HEIGHT + ROW_GAP - self.scroll_offset(controls);
-        let mut line_height = 0.0_f32;
-        for (at, column, of) in model::lines(controls) {
-            let width = if of > 1 {
-                (content_width - ROW_GAP) * 0.5
-            } else {
-                content_width
-            };
-            if column == 0 && line_height > 0.0 {
-                y += line_height + ROW_GAP;
-                line_height = 0.0;
-            }
-            let height = self.row_height(controls, at);
-            line_height = line_height.max(height);
-            if at == index {
-                return Rect::new(
-                    self.panel.x + PANEL_PADDING + column as f32 * (width + ROW_GAP),
-                    y,
-                    width,
-                    height,
-                );
-            }
-        }
-        Rect::new(self.panel.x + PANEL_PADDING, y, content_width, ROW_HEIGHT)
+        let line = Self::line_of(controls, index).unwrap_or(0);
+        let base_y = self.panel.y
+            + PANEL_PADDING
+            + HEADER_HEIGHT
+            + ROW_GAP
+            + self
+                .line_heights(controls)
+                .into_iter()
+                .take(line)
+                .map(|height| height + ROW_GAP)
+                .sum::<f32>();
+        let y = base_y - self.scroll_offset(controls, index);
+        let (column, of) = model::lines(controls)
+            .into_iter()
+            .find_map(|(at, column, of)| (at == index).then_some((column, of)))
+            .unwrap_or((0, 1));
+        let width = if of > 1 {
+            (content_width - ROW_GAP) * 0.5
+        } else {
+            content_width
+        };
+        Rect::new(
+            self.panel.x + PANEL_PADDING + column as f32 * (width + ROW_GAP),
+            y,
+            width,
+            self.row_height(controls, index),
+        )
     }
 
     /// Each line's height, in order.
@@ -462,6 +487,17 @@ impl Layout {
                 heights.push(line_height);
                 line_height = 0.0;
             }
+            if let ControlKind::Devices { options } = &controls[at].kind {
+                if !options.is_empty() {
+                    if line_height > 0.0 {
+                        heights.push(line_height);
+                        line_height = 0.0;
+                    }
+                    heights.extend(options.iter().map(|_| DEVICE_HEIGHT));
+                    continue;
+                }
+                continue;
+            }
             line_height = line_height.max(self.row_height(controls, at));
         }
         if line_height > 0.0 {
@@ -471,12 +507,50 @@ impl Layout {
     }
 
     /// How far down the content the visible part starts.
-    fn scroll_offset(self, controls: &[Control]) -> f32 {
+    fn scroll_offset(self, controls: &[Control], index: usize) -> f32 {
+        let Some(open) = self.open_section(controls) else {
+            return 0.0;
+        };
+        if !model::is_section_detail(controls[index].id, open) {
+            return 0.0;
+        }
+        let detail = controls
+            .iter()
+            .position(|control| model::is_section_detail(control.id, open));
+        let Some(detail) = detail else {
+            return 0.0;
+        };
         self.line_heights(controls)
             .into_iter()
+            .skip(Self::line_of(controls, detail).unwrap_or(0))
             .take(self.scroll)
             .map(|height| height + ROW_GAP)
             .sum()
+    }
+
+    fn open_section(self, controls: &[Control]) -> Option<Section> {
+        self.open
+            .or_else(|| controls.iter().find_map(|control| control.section))
+    }
+
+    pub(crate) fn detail_viewport(self, controls: &[Control]) -> Option<Rect> {
+        let open = self.open_section(controls)?;
+        let first = controls
+            .iter()
+            .position(|control| model::is_section_detail(control.id, open))?;
+        let top = self.row_for_unscrolled(controls, first).y;
+        Some(Rect::new(
+            self.panel.x + PANEL_PADDING,
+            top,
+            self.panel.width - PANEL_PADDING * 2.0,
+            (self.panel.y + self.panel.height - PANEL_PADDING - top).max(0.0),
+        ))
+    }
+
+    fn row_for_unscrolled(self, controls: &[Control], index: usize) -> Rect {
+        let mut copy = self;
+        copy.scroll = 0;
+        copy.row_for(controls, index)
     }
 
     /// How many lines fit under the card, given the panel's own ceiling.
@@ -488,6 +562,7 @@ impl Layout {
             panel: Rect::new(0.0, 0.0, PANEL_WIDTH, 0.0),
             rows: controls.len(),
             scroll: 0,
+            open: None,
         };
         let room = PANEL_MAX_HEIGHT - HEADER_HEIGHT - ROW_GAP - PANEL_PADDING * 2.0;
         let mut used = 0.0;
@@ -507,12 +582,61 @@ impl Layout {
         fit.max(1)
     }
 
-    /// The furthest the panel can be scrolled before it would show nothing new.
+    fn detail_max_scroll(self, controls: &[Control], open: Option<Section>) -> usize {
+        let Some(open) = open else {
+            return self
+                .line_heights(controls)
+                .len()
+                .saturating_sub(Self::visible_lines(controls));
+        };
+        let Some(first) = controls
+            .iter()
+            .position(|control| model::is_section_detail(control.id, open))
+        else {
+            return 0;
+        };
+        let first_line = Self::line_of(controls, first).unwrap_or(0);
+        let lines: Vec<f32> = self
+            .line_heights(controls)
+            .into_iter()
+            .skip(first_line)
+            .collect();
+        let viewport = self
+            .detail_viewport(controls)
+            .map_or(0.0, |rect| rect.height);
+        let mut used = 0.0;
+        let mut fit = 0;
+        for height in lines.iter().copied() {
+            let next = if fit == 0 {
+                height
+            } else {
+                used + ROW_GAP + height
+            };
+            if next > viewport && fit > 0 {
+                break;
+            }
+            used = next;
+            fit += 1;
+        }
+        lines.len().saturating_sub(fit.max(1))
+    }
+
+    pub(crate) fn max_scroll_for(self, controls: &[Control]) -> usize {
+        if self.open.is_none() {
+            return self
+                .line_heights(controls)
+                .len()
+                .saturating_sub(Self::visible_lines(controls));
+        }
+        self.detail_max_scroll(controls, self.open)
+    }
+
     pub(crate) fn max_scroll(controls: &[Control]) -> usize {
         let probe = Self {
-            panel: Rect::new(0.0, 0.0, PANEL_WIDTH, 0.0),
+            panel: Rect::new(0.0, 0.0, PANEL_WIDTH, PANEL_MAX_HEIGHT),
             rows: controls.len(),
             scroll: 0,
+            open: None,
         };
         probe
             .line_heights(controls)
@@ -523,19 +647,33 @@ impl Layout {
     /// Whether a control is on screen at all. Anything else is neither drawn nor pressable — a
     /// row that answered a press from off the panel would act on something nobody could see.
     fn is_visible(self, controls: &[Control], index: usize) -> bool {
-        let Some(line) = model::lines(controls)
-            .iter()
-            .scan(0usize, |line, (at, column, _)| {
-                if *column == 0 && *at > 0 {
-                    *line += 1;
-                }
-                Some((*at, *line))
-            })
-            .find_map(|(at, line)| (at == index).then_some(line))
-        else {
+        let Some(line) = Self::line_of(controls, index) else {
             return false;
         };
-        line >= self.scroll && line < self.scroll + Self::visible_lines(controls)
+        let Some(open) = self.open_section(controls) else {
+            let count = match &controls[index].kind {
+                ControlKind::Devices { options } => options.len(),
+                _ => 1,
+            };
+            return line < self.scroll + Self::visible_lines(controls)
+                && line.saturating_add(count) > self.scroll;
+        };
+        let row = self.row_for(controls, index);
+        if model::is_section_detail(controls[index].id, open) {
+            return self.detail_viewport(controls).is_some_and(|viewport| {
+                if let ControlKind::Devices { options } = &controls[index].kind {
+                    options.iter().enumerate().any(|(option, _)| {
+                        let entry = self.device(controls, index, option);
+                        entry.y < viewport.y + viewport.height
+                            && entry.y + entry.height > viewport.y
+                    })
+                } else {
+                    row.y < viewport.y + viewport.height && row.y + row.height > viewport.y
+                }
+            });
+        }
+        row.y < self.panel.y + self.panel.height - PANEL_PADDING
+            && row.y + row.height > self.panel.y + PANEL_PADDING
     }
 
     /// The glyph box at a row's left edge.
@@ -663,6 +801,9 @@ impl Layout {
     pub(crate) fn targets(self, controls: &[Control]) -> Vec<ControlTarget> {
         let mut targets = Vec::new();
         for (index, control) in controls.iter().enumerate().take(self.rows) {
+            if matches!(control.kind, ControlKind::WifiScan { busy: false }) {
+                targets.push(ControlTarget::Glyph(index));
+            }
             if self.chevron(controls, index).is_some() {
                 targets.push(ControlTarget::Chevron(index));
             }
@@ -692,7 +833,7 @@ impl Layout {
                 {
                     targets.push(ControlTarget::Chevron(index));
                 }
-                ControlKind::Switch { .. } => {}
+                ControlKind::Switch { .. } | ControlKind::WifiScan { .. } => {}
                 ControlKind::Devices { options } => {
                     for option in 0..options.len() {
                         if self.remove(controls, index, option).is_some() {
@@ -734,15 +875,22 @@ impl Layout {
 
     /// Which line a row sits on, counting the way scrolling does.
     pub(crate) fn line_of(controls: &[Control], index: usize) -> Option<usize> {
-        model::lines(controls)
-            .iter()
-            .scan(0usize, |line, (at, column, _)| {
-                if *column == 0 && *at > 0 {
-                    *line += 1;
-                }
-                Some((*at, *line))
-            })
-            .find_map(|(at, line)| (at == index).then_some(line))
+        let mut line = 0;
+        let mut group_lines = 0;
+        for (at, column, _) in model::lines(controls) {
+            if column == 0 && group_lines > 0 {
+                line += group_lines;
+                group_lines = 0;
+            }
+            if at == index {
+                return Some(line);
+            }
+            group_lines = group_lines.max(match &controls[at].kind {
+                ControlKind::Devices { options } => options.len(),
+                _ => 1,
+            });
+        }
+        None
     }
 
     /// How many lines fit on the panel at once.
@@ -761,6 +909,11 @@ impl Layout {
             // for a press that goes on to do nothing.
             // Checked before the row's own control: the two never overlap, but a chevron that
             // lost a tie would be unreachable on exactly the rows that hide the most.
+            if matches!(control.kind, ControlKind::WifiScan { busy: false })
+                && wifi_scan_action(self.row_for(controls, index)).contains(x, y)
+            {
+                return Some(ControlTarget::Glyph(index));
+            }
             if self
                 .chevron(controls, index)
                 .is_some_and(|chevron| chevron.contains(x, y))
@@ -805,17 +958,20 @@ impl Layout {
                 }
                 ControlKind::Devices { options } => {
                     for option in 0..options.len() {
+                        let viewport = self.detail_viewport(controls);
                         // Forget and the primary action are separate pills. The name and state
                         // are inert, matching the reference's button-sized MouseAreas.
-                        if self
-                            .remove(controls, index, option)
-                            .is_some_and(|remove| remove.contains(x, y))
+                        if viewport.is_none_or(|viewport| viewport.contains(x, y))
+                            && self
+                                .remove(controls, index, option)
+                                .is_some_and(|remove| remove.contains(x, y))
                         {
                             return Some(ControlTarget::Remove { row: index, option });
                         }
-                        if self
-                            .device_action(controls, index, option)
-                            .is_some_and(|action| action.contains(x, y))
+                        if viewport.is_none_or(|viewport| viewport.contains(x, y))
+                            && self
+                                .device_action(controls, index, option)
+                                .is_some_and(|action| action.contains(x, y))
                         {
                             return Some(ControlTarget::Option { row: index, option });
                         }
@@ -839,7 +995,10 @@ impl Layout {
                 {
                     return Some(ControlTarget::Chevron(index));
                 }
-                ControlKind::Info { .. } | ControlKind::Empty { .. } | ControlKind::Heading => {}
+                ControlKind::Info { .. }
+                | ControlKind::Empty { .. }
+                | ControlKind::Heading
+                | ControlKind::WifiScan { .. } => {}
                 ControlKind::Prompt { .. } => {
                     // Only the two buttons answer. The rest of the row — the question, the code —
                     // is deliberately inert: a stray press anywhere near a pairing dialog must not
@@ -944,7 +1103,7 @@ pub(crate) fn compose(view: View<'_>) -> OverlayScene {
         height,
         ..
     } = view;
-    let layout = Layout::anchored(width, height, view.anchor_x, controls, view.scroll);
+    let layout = Layout::anchored_open(width, height, view.anchor_x, controls, view.scroll, open);
     let colors = Colors::resolve(&theme.palette);
     let mut scene = OverlayScene::default();
 
@@ -1049,6 +1208,9 @@ pub(crate) fn compose(view: View<'_>) -> OverlayScene {
         // Nothing off the panel is drawn. Overlay text carries no clip, so a row that started
         // above the fold would paint its name straight across the card at the top.
         if layout.is_visible(controls, index) {
+            let shapes_before = scene.shapes.len();
+            let text_before = scene.text.len();
+            let rotated_before = scene.rotated_icon_glyphs.len();
             draw_row(
                 &mut scene,
                 layout,
@@ -1062,6 +1224,35 @@ pub(crate) fn compose(view: View<'_>) -> OverlayScene {
                     editing: editing.as_ref(),
                 },
             );
+            if let Some(viewport) = layout.detail_viewport(controls)
+                && open.is_some_and(|section| model::is_section_detail(controls[index].id, section))
+                && layout.row_for(controls, index).y >= viewport.y - ROW_HEIGHT
+            {
+                for shape in &mut scene.shapes[shapes_before..] {
+                    shape.clip = Some(Clip {
+                        bounds: viewport,
+                        radii: CornerRadii::all(0.0),
+                    });
+                }
+                let kept: Vec<_> = scene.text[text_before..]
+                    .iter()
+                    .filter(|item| {
+                        item.baseline.1 >= viewport.y
+                            && item.baseline.1 <= viewport.y + viewport.height
+                    })
+                    .cloned()
+                    .collect();
+                scene.text.truncate(text_before);
+                scene.text.extend(kept);
+                let rotated = scene.rotated_icon_glyphs.split_off(rotated_before);
+                scene
+                    .rotated_icon_glyphs
+                    .extend(rotated.into_iter().filter(|item| {
+                        let bounds = item.glyph.visual_bounds;
+                        bounds.y >= viewport.y
+                            && bounds.y + bounds.height <= viewport.y + viewport.height
+                    }));
+            }
         }
     }
     scene
@@ -1126,6 +1317,16 @@ struct RowPaint<'a> {
     editing: Option<&'a EditingField<'a>>,
 }
 
+fn wifi_scan_action(row: Rect) -> Rect {
+    let size = 22.0;
+    Rect::new(
+        row.x + row.width - size,
+        row.y + (row.height - size) * 0.5,
+        size,
+        size,
+    )
+}
+
 fn draw_row(
     scene: &mut OverlayScene,
     layout: Layout,
@@ -1143,7 +1344,10 @@ fn draw_row(
     let control = &all[index];
     let bounds = layout.row_for(all, index);
     // A heading is words on the panel and nothing else: no card, no badge, nothing to press.
-    if matches!(control.kind, ControlKind::Heading) {
+    if matches!(
+        control.kind,
+        ControlKind::Heading | ControlKind::WifiScan { .. }
+    ) {
         scene.text.push(text(
             &control.label,
             Rect::new(bounds.x, bounds.y, bounds.width, bounds.height),
@@ -1152,6 +1356,35 @@ fn draw_row(
             colors.text_muted,
             TextAlignment::Start,
         ));
+        if let ControlKind::WifiScan { busy } = control.kind {
+            let action = wifi_scan_action(bounds);
+            let hovered = hovered == Some(ControlTarget::Glyph(index));
+            if hovered {
+                scene.shapes.push(RoundedRect::new(
+                    action,
+                    CornerRadii::all(action.width * 0.5),
+                    colors.row_hover,
+                ));
+            }
+            if busy {
+                scene.rotated_icon_glyphs.push(OverlayRotatedIconGlyph::new(
+                    OverlayIconGlyph {
+                        content: "\u{f110}".to_owned(),
+                        visual_bounds: action,
+                        style: TextStyle::new(FontStack::SYMBOLS, BADGE_GLYPH_SIZE, colors.text),
+                    },
+                    spin,
+                ));
+            } else {
+                scene.text.push(glyph_text(
+                    "\u{f0453}",
+                    action,
+                    action.glyph_baseline(BADGE_GLYPH_SIZE),
+                    BADGE_GLYPH_SIZE,
+                    colors.text,
+                ));
+            }
+        }
         return;
     }
     // A card answers a press anywhere past its badge, so the whole card is what lights up —
@@ -1228,25 +1461,6 @@ fn draw_row(
             },
         ));
     }
-    // A scan in progress is the one state here that is not a fact about the machine but a fact
-    // about right now, and the only honest way to say "still looking" is with something that
-    // keeps moving. A badge that only changed colour would look the same whether the adapter
-    // was working or had quietly stopped.
-    // Only the control that scans. Every other switch is a fact about the machine that stays
-    // true until something changes it.
-    let busy = control.id == ControlId::BluetoothScan
-        && matches!(control.kind, ControlKind::Switch { on: true, .. });
-    if busy {
-        scene.shapes.push(RoundedRect::new(
-            spinner_dot(glyph_bounds, spin),
-            CornerRadii::all(SPINNER_DOT * 0.5),
-            if glyph_hovered || lit {
-                colors.on_accent
-            } else {
-                colors.accent
-            },
-        ));
-    }
     // A muted slider dims its own glyph, which is the one place the state is unambiguous: the
     // level beside it keeps the value the user gets back on unmute.
     let muted = matches!(control.kind, ControlKind::Slider { muted: true, .. });
@@ -1258,23 +1472,42 @@ fn draw_row(
     ) {
         // An info report wears the reference's tone: the accent while the thing is working,
         // the muted ink while it is not — the glyph and the trailing word say it together.
-        let info_tone = matches!(control.kind, ControlKind::Info { .. })
-            .then(|| if lit { colors.accent } else { colors.text_muted });
-        scene.text.push(glyph_text(
-            control.glyph,
-            glyph_bounds,
-            glyph_bounds.glyph_baseline(BADGE_GLYPH_SIZE),
-            BADGE_GLYPH_SIZE,
-            if glyph_hovered || (card && lit) {
-                colors.on_accent
-            } else if muted {
-                colors.text_muted
-            } else if let Some(tone) = info_tone.filter(|_| !card) {
-                tone
+        let info_tone = matches!(control.kind, ControlKind::Info { .. }).then(|| {
+            if lit {
+                colors.accent
             } else {
-                colors.text
-            },
-        ));
+                colors.text_muted
+            }
+        });
+        let glyph_color = if glyph_hovered || (card && lit) {
+            colors.on_accent
+        } else if muted {
+            colors.text_muted
+        } else if let Some(tone) = info_tone.filter(|_| !card) {
+            tone
+        } else {
+            colors.text
+        };
+        let bluetooth_scanning = control.id == ControlId::BluetoothScan
+            && matches!(control.kind, ControlKind::Switch { on: true, .. });
+        if bluetooth_scanning {
+            scene.rotated_icon_glyphs.push(OverlayRotatedIconGlyph::new(
+                OverlayIconGlyph {
+                    content: control.glyph.to_owned(),
+                    visual_bounds: glyph_bounds,
+                    style: TextStyle::new(FontStack::SYMBOLS, BADGE_GLYPH_SIZE, glyph_color),
+                },
+                spin,
+            ));
+        } else {
+            scene.text.push(glyph_text(
+                control.glyph,
+                glyph_bounds,
+                glyph_bounds.glyph_baseline(BADGE_GLYPH_SIZE),
+                BADGE_GLYPH_SIZE,
+                glyph_color,
+            ));
+        }
     }
 
     // A card stacks its name over its state; everything else keeps one centred line. The two
@@ -1444,6 +1677,17 @@ fn draw_row(
         ControlKind::Devices { options } => {
             for (option, device) in options.iter().enumerate() {
                 let entry = layout.device(all, index, option);
+                let viewport_top = layout.panel.y + PANEL_PADDING + HEADER_HEIGHT + ROW_GAP;
+                let viewport_bottom = layout.panel.y + layout.panel.height - PANEL_PADDING;
+                let viewport = layout.detail_viewport(all).unwrap_or(Rect::new(
+                    entry.x,
+                    viewport_top,
+                    entry.width,
+                    (viewport_bottom - viewport_top).max(0.0),
+                ));
+                if entry.y >= viewport.y + viewport.height || entry.y + entry.height <= viewport.y {
+                    continue;
+                }
                 let action_hovered = hovered == Some(ControlTarget::Option { row: index, option })
                     && layout.device_action(all, index, option).is_some();
                 // The entry itself never hovers. Hyprshell leaves the subcard quiet and gives
@@ -1471,13 +1715,14 @@ fn draw_row(
                     (RowAction::Link { .. }, true) => "Disconnect",
                     (RowAction::Link { pair: true }, false) => "Pair",
                     (RowAction::Link { pair: false }, false) => "Connect",
+                    (RowAction::Busy, _) => "Please wait…",
                 };
                 let word_color = if action_hovered {
                     colors.on_accent
                 } else {
                     match (device.action, device.is_default) {
                         (RowAction::Switch | RowAction::Link { .. }, true) => colors.danger,
-                        (RowAction::Pick, true) => colors.text_muted,
+                        (RowAction::Pick, true) | (RowAction::Busy, _) => colors.text_muted,
                         (_, false) => colors.accent,
                     }
                 };
@@ -1533,9 +1778,8 @@ fn draw_row(
                     scene.text.push(glyph_text(
                         control.glyph,
                         icon_bounds,
-                         icon_bounds.glyph_baseline(AUDIO_DEVICE_GLYPH_SIZE),
-                         AUDIO_DEVICE_GLYPH_SIZE,
-
+                        icon_bounds.glyph_baseline(AUDIO_DEVICE_GLYPH_SIZE),
+                        AUDIO_DEVICE_GLYPH_SIZE,
                         if device.is_default {
                             colors.accent
                         } else {
@@ -1598,7 +1842,7 @@ fn draw_row(
         // Everything an empty card draws is its own stack above; there is no control beside it.
         ControlKind::Empty { .. } => {}
         // A heading already returned before any of this: it draws its words and nothing else.
-        ControlKind::Heading => {}
+        ControlKind::Heading | ControlKind::WifiScan { .. } => {}
         // A compact report is drawn as a card, and a card already says its one fact under its
         // own name. Drawing it again here put the state twice on the same row — once beside the
         // title and once under it, overlapping — which is what an Ethernet card reading
@@ -1612,12 +1856,7 @@ fn draw_row(
             if let Some(detail) = detail {
                 scene.text.push(text(
                     detail,
-                    Rect::new(
-                        text_x,
-                        bounds.y,
-                        bounds.width,
-                        band,
-                    ),
+                    Rect::new(text_x, bounds.y, bounds.width, band),
                     bounds.y + band * 0.68,
                     VALUE_SIZE,
                     colors.text_muted,
@@ -1733,7 +1972,14 @@ fn draw_row(
 /// One symbol glyph, clipped and never ellipsized: the wide three-wave speaker must overflow
 /// its narrow box by a pixel of air, not turn into the three dots that mean cut text.
 fn glyph_text(content: &str, within: Rect, baseline: f32, size: f32, color: Color) -> OverlayText {
-    let mut run = text(content, within, baseline, size, color, TextAlignment::Center);
+    let mut run = text(
+        content,
+        within,
+        baseline,
+        size,
+        color,
+        TextAlignment::Center,
+    );
     if let Some(constraint) = run.constraint.as_mut() {
         constraint.overflow = TextOverflow::Clip;
     }
@@ -1785,7 +2031,9 @@ mod tests {
             anchor_x: 960.0,
         }
     }
-    use crate::features::controlcenter::model::{heading_control, ControlId, DeviceOption, RowAction};
+    use crate::features::controlcenter::model::{
+        ControlId, DeviceOption, RowAction, heading_control,
+    };
     use crate::platform::audio::{AudioState, Endpoint};
     use crate::platform::network_devices::Adapter;
     use crate::platform::system_services::{BluetoothState, PowerProfile, SystemServices};
@@ -1799,6 +2047,7 @@ mod tests {
                 ControlKind::Switch { .. } if card_state(&controls[index]).is_none() => {
                     layout.switch(controls, index)
                 }
+                ControlKind::WifiScan { .. } => wifi_scan_action(layout.row_for(controls, index)),
                 _ => layout.glyph_for(controls, index),
             },
             ControlTarget::Remove { row, option } => layout.remove(controls, row, option)?,
@@ -1808,6 +2057,317 @@ mod tests {
                 _ => return None,
             },
         })
+    }
+
+    fn wifi_control(options: Vec<DeviceOption>) -> Control {
+        Control {
+            id: ControlId::WifiNetworks,
+            section: None,
+            glyph: "wifi",
+            label: "Networks".into(),
+            kind: ControlKind::Devices { options },
+        }
+    }
+
+    fn wifi_option(name: &str) -> DeviceOption {
+        DeviceOption {
+            name: name.into(),
+            description: name.into(),
+            is_default: false,
+            removable: false,
+            meta: Some("Available".into()),
+            action: RowAction::Link { pair: false },
+        }
+    }
+
+    #[test]
+    fn inactive_control_center_respects_reference_minimum_height() {
+        let layout = Layout::anchored_open(1920, 1080, 960.0, &[], 0, None);
+        assert_eq!(layout.panel.height, 360.0);
+
+        let short = Layout::anchored_open(1920, 360, 960.0, &[], 0, None);
+        assert_eq!(short.panel.height, 344.0);
+    }
+
+    #[test]
+    fn active_control_center_uses_reference_cap() {
+        let controls = [wifi_control(
+            (0..10)
+                .map(|i| wifi_option(&format!("Network {i}")))
+                .collect(),
+        )];
+        let layout = Layout::anchored_open(1920, 1080, 960.0, &controls, 0, Some(Section::Wifi));
+        assert!(layout.panel.height <= 624.0);
+
+        let short = Layout::anchored_open(1920, 600, 960.0, &controls, 0, Some(Section::Wifi));
+        assert!(short.panel.height <= 420.0);
+        assert!(short.panel.y + short.panel.height <= 600.0 - EDGE_MARGIN);
+    }
+
+    #[test]
+    fn scrolling_keeps_detail_sections_in_one_coordinate_space() {
+        let controls = [wifi_control(
+            (0..10)
+                .map(|i| wifi_option(&format!("Network {i}")))
+                .collect(),
+        )];
+        let open = Some(Section::Wifi);
+        let zero = Layout::anchored_open(648, 648, 324.0, &controls, 0, open);
+        let max = zero.max_scroll_for(&controls);
+        assert!(max > 0);
+
+        for scroll in [0, max] {
+            let layout = Layout::anchored_open(648, 648, 324.0, &controls, scroll, open);
+            let row = layout.row_for(&controls, 0);
+            for option in 0..10 {
+                let entry = layout.device(&controls, 0, option);
+                let expected = row.y + DEVICE_GAP + option as f32 * (DEVICE_HEIGHT + ROW_GAP);
+                assert!((entry.y - expected).abs() < f32::EPSILON);
+            }
+        }
+    }
+
+    #[test]
+    fn long_wifi_list_draws_before_scrolling_and_reaches_its_last_entry() {
+        let controls = [wifi_control(
+            (0..10)
+                .map(|i| wifi_option(&format!("Network {i}")))
+                .collect(),
+        )];
+        let mut initial = view(&controls);
+        initial.open = Some(Section::Wifi);
+        let first = compose(initial);
+        assert!(first.text.iter().any(|text| text.content == "Network 0"));
+        assert!(
+            first
+                .text
+                .iter()
+                .any(|text| text.content.starts_with("Network "))
+        );
+        let first_layout =
+            Layout::anchored_open(1920, 1080, 960.0, &controls, 0, Some(Section::Wifi));
+        assert_eq!(
+            first_layout.device(&controls, 0, 1).y - first_layout.device(&controls, 0, 0).y,
+            DEVICE_HEIGHT + ROW_GAP
+        );
+        let max_scroll =
+            Layout::anchored_open(1920, 1080, 960.0, &controls, 0, Some(Section::Wifi))
+                .max_scroll_for(&controls);
+        assert!(max_scroll > 0);
+        let last_layout = Layout::anchored_open(
+            1920,
+            1080,
+            960.0,
+            &controls,
+            max_scroll,
+            Some(Section::Wifi),
+        );
+        let mut last = view(&controls);
+        last.open = Some(Section::Wifi);
+        last.scroll = max_scroll;
+        let last_scene = compose(last);
+        assert!(
+            last_scene
+                .text
+                .iter()
+                .any(|text| text.content == "Network 9")
+        );
+        let action = last_layout
+            .device_action(&controls, 0, 9)
+            .expect("last action is targetable");
+        assert_eq!(
+            last_layout.target_at(
+                action.x + action.width * 0.5,
+                action.y + action.height * 0.5,
+                &controls
+            ),
+            Some(ControlTarget::Option { row: 0, option: 9 })
+        );
+        assert!(
+            !last_scene
+                .text
+                .iter()
+                .any(|text| text.content == "Network 0")
+        );
+        assert!(last_layout.is_visible(&controls, 0));
+    }
+
+    #[test]
+    fn scrolling_detail_never_moves_primary_controls() {
+        let controls = [
+            heading(ControlKind::Switch {
+                on: true,
+                state: "Enabled".into(),
+            }),
+            wifi_control(
+                (0..10)
+                    .map(|i| wifi_option(&format!("Network {i}")))
+                    .collect(),
+            ),
+            Control {
+                id: ControlId::OutputLevel,
+                section: None,
+                glyph: "volume",
+                label: "Output level".into(),
+                kind: ControlKind::Slider {
+                    value: 50,
+                    muted: false,
+                },
+            },
+        ];
+        let open = Some(Section::Wifi);
+        let zero = Layout::anchored_open(648, 648, 324.0, &controls, 0, open);
+        let max = zero.max_scroll_for(&controls);
+        let scrolled = Layout::anchored_open(648, 648, 324.0, &controls, max, open);
+        assert_eq!(zero.row_for(&controls, 0), scrolled.row_for(&controls, 0));
+        assert_eq!(zero.row_for(&controls, 2), scrolled.row_for(&controls, 2));
+    }
+
+    #[test]
+    fn scrolling_moves_only_open_detail_rows() {
+        let controls = [
+            heading(ControlKind::Switch {
+                on: true,
+                state: "Enabled".into(),
+            }),
+            wifi_control(
+                (0..10)
+                    .map(|i| wifi_option(&format!("Network {i}")))
+                    .collect(),
+            ),
+        ];
+        let open = Some(Section::Wifi);
+        let zero = Layout::anchored_open(648, 648, 324.0, &controls, 0, open);
+        let max = zero.max_scroll_for(&controls);
+        let scrolled = Layout::anchored_open(648, 648, 324.0, &controls, max, open);
+        assert_eq!(zero.row_for(&controls, 0), scrolled.row_for(&controls, 0));
+        assert!(scrolled.device(&controls, 1, 0).y < zero.device(&controls, 1, 0).y);
+    }
+
+    #[test]
+    fn partial_wifi_card_fills_the_detail_viewport_bottom() {
+        let controls = [
+            heading(ControlKind::Switch {
+                on: true,
+                state: "Enabled".into(),
+            }),
+            wifi_control(
+                (0..10)
+                    .map(|i| wifi_option(&format!("Network {i}")))
+                    .collect(),
+            ),
+        ];
+        let mut view = view(&controls);
+        view.open = Some(Section::Wifi);
+        view.width = 648;
+        view.height = 648;
+        view.anchor_x = 324.0;
+        let layout = Layout::anchored_open(648, 648, 324.0, &controls, 0, Some(Section::Wifi));
+        let viewport = layout
+            .detail_viewport(&controls)
+            .expect("wifi detail viewport");
+        let last = (0..10)
+            .find(|&i| {
+                let card = layout.device(&controls, 1, i);
+                card.y < viewport.y + viewport.height
+                    && card.y + card.height > viewport.y + viewport.height
+            })
+            .expect("partial card");
+        let scene = compose(view);
+        let card = layout.device(&controls, 1, last);
+        assert!(
+            card.x < viewport.x + viewport.width
+                && card.x + card.width > viewport.x
+                && card.y < viewport.y + viewport.height
+                && card.y + card.height > viewport.y
+        );
+        assert!(
+            scene.shapes.iter().any(|shape| shape.bounds == card
+                && shape.clip.is_some_and(|clip| clip.bounds == viewport))
+        );
+        assert!(
+            (viewport.y + viewport.height)
+                - (card.y + card.height).min(viewport.y + viewport.height)
+                < ROW_GAP + 1.0
+        );
+    }
+
+    #[test]
+    fn partial_detail_content_never_paints_or_targets_outside_viewport() {
+        let controls = [
+            heading(ControlKind::Switch {
+                on: true,
+                state: "Enabled".into(),
+            }),
+            wifi_control(
+                (0..10)
+                    .map(|i| wifi_option(&format!("Network {i}")))
+                    .collect(),
+            ),
+        ];
+        let layout = Layout::anchored_open(648, 648, 324.0, &controls, 0, Some(Section::Wifi));
+        let viewport = layout
+            .detail_viewport(&controls)
+            .expect("wifi detail viewport");
+        let scene = compose({
+            let mut v = view(&controls);
+            v.open = Some(Section::Wifi);
+            v.width = 648;
+            v.height = 648;
+            v.anchor_x = 324.0;
+            v
+        });
+        for option in 0..10 {
+            let card = layout.device(&controls, 1, option);
+            if card.y < viewport.y + viewport.height && card.y + card.height > viewport.y {
+                assert!(scene.shapes.iter().any(|shape| shape.bounds == card
+                    && shape.clip.is_some_and(|clip| clip.bounds == viewport)));
+            }
+        }
+        for text in scene
+            .text
+            .iter()
+            .filter(|text| text.content.starts_with("Network "))
+        {
+            assert!(
+                text.baseline.1 >= viewport.y && text.baseline.1 <= viewport.y + viewport.height
+            );
+        }
+        assert!(
+            layout
+                .target_at(viewport.x + 2.0, viewport.y - 1.0, &controls)
+                .is_none()
+        );
+        assert!(
+            layout
+                .target_at(
+                    viewport.x + 2.0,
+                    viewport.y + viewport.height + 1.0,
+                    &controls
+                )
+                .is_none()
+        );
+    }
+
+    #[test]
+    fn empty_wifi_list_adds_no_placeholder_height() {
+        let controls = [wifi_control(Vec::new())];
+        assert_eq!(Layout::max_scroll(&controls), 0);
+        assert_eq!(Layout::visible_lines(&controls), 1);
+        let layout = Layout::anchored_open(1920, 1080, 960.0, &controls, 0, Some(Section::Wifi));
+        assert_eq!(layout.row_height(&controls, 0), 0.0);
+        let scene = compose({
+            let mut view = view(&controls);
+            view.open = Some(Section::Wifi);
+            view
+        });
+        assert!(!scene.text.iter().any(|text| text.content == "Network 0"));
+        assert!(
+            !scene
+                .shapes
+                .iter()
+                .any(|shape| shape.bounds == layout.device(&controls, 0, 0))
+        );
     }
 
     #[test]
@@ -1970,6 +2530,8 @@ mod tests {
                     ) || control.section.is_some()
                 }
                 ControlKind::Empty { .. } | ControlKind::Heading => false,
+                ControlKind::Devices { options } => !options.is_empty(),
+                ControlKind::WifiScan { busy } => !busy,
                 _ => true,
             };
             assert_eq!(
@@ -2653,50 +3215,29 @@ mod tests {
 
     #[test]
     fn only_a_scan_that_is_running_says_it_is_running() {
-        // The dot is the one thing on this panel that is not a fact about the machine but a fact
-        // about right now, so it exists exactly while the adapter is looking.
         let scanning = [scan_switch(true)];
         let idle = [scan_switch(false)];
         let layout = Layout::anchored(600, 600, 300.0, &scanning, 0);
         let badge = layout.glyph_for(&scanning, 0);
 
-        let dots = |controls: &[Control], spin: f32| {
-            compose(View {
-                spin,
-                width: 600,
-                height: 600,
-                anchor_x: 300.0,
-                ..view(controls)
-            })
-            .shapes
-            .into_iter()
-            .filter(|shape| shape.bounds.width == SPINNER_DOT)
-            .collect::<Vec<_>>()
-        };
+        let scene = compose(View {
+            spin: 0.25,
+            width: 600,
+            height: 600,
+            anchor_x: 300.0,
+            ..view(&scanning)
+        });
+        assert_eq!(scene.rotated_icon_glyphs.len(), 1);
+        assert_eq!(scene.rotated_icon_glyphs[0].turns, 0.25);
+        assert_eq!(scene.rotated_icon_glyphs[0].glyph.visual_bounds, badge);
 
-        assert_eq!(dots(&scanning, 0.0).len(), 1);
-        assert!(dots(&idle, 0.0).is_empty());
-
-        // It travels around the badge, staying inside it the whole way.
-        let mut seen = Vec::new();
-        for step in 0..8 {
-            let dot = dots(&scanning, step as f32 / 8.0)[0].bounds;
-            assert!(dot.x >= badge.x && dot.x + dot.width <= badge.x + badge.width);
-            assert!(dot.y >= badge.y && dot.y + dot.height <= badge.y + badge.height);
-            seen.push((dot.x, dot.y));
-        }
-        // Eight positions around a circle are eight different places. A dot that stood still
-        // would be an indicator saying nothing while claiming to.
-        for (index, position) in seen.iter().enumerate() {
-            for other in &seen[index + 1..] {
-                assert_ne!(position, other);
-            }
-        }
-        // And it comes back where it started, because a turn is a turn.
-        let start = dots(&scanning, 0.0)[0].bounds;
-        let round = dots(&scanning, 1.0)[0].bounds;
-        assert!((start.x - round.x).abs() < 0.001);
-        assert!((start.y - round.y).abs() < 0.001);
+        let idle = compose(View {
+            width: 600,
+            height: 600,
+            anchor_x: 300.0,
+            ..view(&idle)
+        });
+        assert!(idle.rotated_icon_glyphs.is_empty());
     }
 
     fn scan_switch(discovering: bool) -> Control {
@@ -3169,6 +3710,63 @@ mod tests {
     }
 
     #[test]
+    fn wifi_row_reports_please_wait_and_rejects_second_press() {
+        let controls = [wifi_control(vec![DeviceOption {
+            name: "Home Network".into(),
+            description: "Home Network".into(),
+            meta: Some("Connecting".into()),
+            is_default: false,
+            removable: true,
+            action: RowAction::Busy,
+        }])];
+        let layout = Layout::anchored(600, 600, 300.0, &controls[..], 0);
+        let mut panel = view(&controls[..]);
+        panel.width = 600;
+        panel.height = 600;
+        let scene = compose(panel);
+        let waiting = scene
+            .text
+            .iter()
+            .find(|text| text.content == "Please wait…")
+            .expect("busy wifi rows explain that a connection is in progress");
+        assert_eq!(
+            waiting.style.color,
+            Colors::resolve(&Theme::DEFAULT.palette).text_muted
+        );
+        assert!(controls[0].press_intent(Some(0)).is_none());
+
+        let primary = layout.device_action(&controls[..], 0, 0);
+        assert!(primary.is_none());
+        let entry = layout.device(&controls[..], 0, 0);
+        let would_be_primary = Rect::new(
+            entry.x + entry.width - TRACK_INSET - ACTION_WORD_WIDTH,
+            entry.y + (entry.height - ACTION_HEIGHT) * 0.5,
+            ACTION_WORD_WIDTH,
+            ACTION_HEIGHT,
+        );
+        assert_ne!(
+            layout.target_at(
+                would_be_primary.x + would_be_primary.width * 0.5,
+                would_be_primary.y + would_be_primary.height * 0.5,
+                &controls
+            ),
+            Some(ControlTarget::Option { row: 0, option: 0 })
+        );
+
+        let remove = layout
+            .remove(&controls[..], 0, 0)
+            .expect("Forget remains visible");
+        assert_eq!(
+            layout.target_at(
+                remove.x + remove.width * 0.5,
+                remove.y + remove.height * 0.5,
+                &controls
+            ),
+            Some(ControlTarget::Remove { row: 0, option: 0 })
+        );
+    }
+
+    #[test]
     fn primary_and_forget_buttons_are_separate_targets() {
         let controls = remembered();
         let layout = Layout::anchored(600, 600, 300.0, &controls, 0);
@@ -3280,50 +3878,147 @@ mod tests {
 
     #[test]
     fn expanded_audio_layout_fits_and_draws_three_devices() {
-        let compact = |id: ControlId, glyph: &'static str, label: &'static str, kind: ControlKind| Control {
-            id,
-            section: None,
-            glyph,
-            label: label.into(),
-            kind,
-        };
+        let compact =
+            |id: ControlId, glyph: &'static str, label: &'static str, kind: ControlKind| Control {
+                id,
+                section: None,
+                glyph,
+                label: label.into(),
+                kind,
+            };
         let devices = (0..3)
             .map(|index| DeviceOption {
                 name: format!("sink-{index}"),
                 description: ["Built-in Speakers", "USB Headset", "HDMI Monitor"][index].to_owned(),
-                meta: Some(if index == 0 { "Active output" } else { "Available" }.into()),
+                meta: Some(
+                    if index == 0 {
+                        "Active output"
+                    } else {
+                        "Available"
+                    }
+                    .into(),
+                ),
                 is_default: index == 0,
                 removable: false,
                 action: RowAction::Pick,
             })
             .collect();
         let controls = vec![
-            compact(ControlId::OutputVolume, "", "Volume", ControlKind::Slider { value: 50, muted: false }),
-            compact(ControlId::Brightness, "", "Brightness", ControlKind::Slider { value: 50, muted: false }),
-            compact(ControlId::Ethernet, "", "Ethernet", ControlKind::Info { detail: None, state: "Connected".into(), healthy: true }),
-            compact(ControlId::Wireless, "", "Wi-Fi", ControlKind::Switch { on: true, state: "Connected".into() }),
-            compact(ControlId::Output, "\u{f04c3}", "Built-in Speakers", ControlKind::Info { detail: None, state: "50%".into(), healthy: true }),
-            compact(ControlId::Input, "\u{ed03}", "Microphone", ControlKind::Info { detail: None, state: "50%".into(), healthy: true }),
-            compact(ControlId::Bluetooth, "", "Bluetooth", ControlKind::Switch { on: true, state: "Enabled".into() }),
+            compact(
+                ControlId::OutputVolume,
+                "",
+                "Volume",
+                ControlKind::Slider {
+                    value: 50,
+                    muted: false,
+                },
+            ),
+            compact(
+                ControlId::Brightness,
+                "",
+                "Brightness",
+                ControlKind::Slider {
+                    value: 50,
+                    muted: false,
+                },
+            ),
+            compact(
+                ControlId::Ethernet,
+                "",
+                "Ethernet",
+                ControlKind::Info {
+                    detail: None,
+                    state: "Connected".into(),
+                    healthy: true,
+                },
+            ),
+            compact(
+                ControlId::Wireless,
+                "",
+                "Wi-Fi",
+                ControlKind::Switch {
+                    on: true,
+                    state: "Connected".into(),
+                },
+            ),
+            compact(
+                ControlId::Output,
+                "\u{f04c3}",
+                "Built-in Speakers",
+                ControlKind::Info {
+                    detail: None,
+                    state: "50%".into(),
+                    healthy: true,
+                },
+            ),
+            compact(
+                ControlId::Input,
+                "\u{ed03}",
+                "Microphone",
+                ControlKind::Info {
+                    detail: None,
+                    state: "50%".into(),
+                    healthy: true,
+                },
+            ),
+            compact(
+                ControlId::Bluetooth,
+                "",
+                "Bluetooth",
+                ControlKind::Switch {
+                    on: true,
+                    state: "Enabled".into(),
+                },
+            ),
             heading_control("Output volume"),
-            compact(ControlId::OutputLevel, "\u{f028}", "Output volume", ControlKind::Slider { value: 50, muted: false }),
+            compact(
+                ControlId::OutputLevel,
+                "\u{f028}",
+                "Output volume",
+                ControlKind::Slider {
+                    value: 50,
+                    muted: false,
+                },
+            ),
             heading_control("Output devices"),
-            Control { id: ControlId::OutputDevice, section: None, glyph: "\u{f04c3}", label: "Output devices".into(), kind: ControlKind::Devices { options: devices } },
+            Control {
+                id: ControlId::OutputDevice,
+                section: None,
+                glyph: "\u{f04c3}",
+                label: "Output devices".into(),
+                kind: ControlKind::Devices { options: devices },
+            },
         ];
         assert_eq!(HEADING_HEIGHT, 18.0);
         let layout = Layout::anchored(1920, 1080, 960.0, &controls, 0);
-        let device_row = controls.iter().position(|control| control.id == ControlId::OutputDevice).unwrap();
+        let device_row = controls
+            .iter()
+            .position(|control| control.id == ControlId::OutputDevice)
+            .unwrap();
         assert!(Layout::visible_lines(&controls) > Layout::line_of(&controls, device_row).unwrap());
-        let scene = compose(View { controls: &controls, ..view(&controls) });
+        let scene = compose(View {
+            controls: &controls,
+            ..view(&controls)
+        });
         for name in ["Built-in Speakers", "USB Headset", "HDMI Monitor"] {
             assert!(scene.text.iter().any(|text| text.content == name));
         }
-        assert!(scene.text.iter().filter(|text| text.content == "\u{f04c3}").count() >= 3);
+        assert!(
+            scene
+                .text
+                .iter()
+                .filter(|text| text.content == "\u{f04c3}")
+                .count()
+                >= 3
+        );
         assert_eq!(layout.row_height(&controls, device_row), 156.0);
         let first = layout.device(&controls, device_row, 0);
         let row = layout.row_for(&controls, device_row);
         assert_eq!((first.x, first.y, first.width), (row.x, row.y, row.width));
-        assert_eq!(layout.device(&controls, device_row, 1).y - first.y - first.height, 6.0);
+        assert_eq!(
+            layout.device(&controls, device_row, 1).y - first.y - first.height,
+            6.0
+        );
         let glyph = scene
             .text
             .iter()
@@ -3332,4 +4027,50 @@ mod tests {
         assert_eq!(glyph.style.size, AUDIO_DEVICE_GLYPH_SIZE);
     }
 
+    #[test]
+    fn wifi_scan_action_shares_the_available_networks_heading() {
+        let controls = vec![Control {
+            id: ControlId::WifiScan,
+            section: None,
+            glyph: "\u{f0453}",
+            label: "Available networks".into(),
+            kind: ControlKind::WifiScan { busy: false },
+        }];
+        let layout = Layout::anchored(1920, 1080, 960.0, &controls, 0);
+        assert_eq!(layout.row_for(&controls, 0).height, HEADING_HEIGHT);
+        assert_eq!(wifi_scan_action(layout.row_for(&controls, 0)).width, 22.0);
+        let scene = compose(view(&controls));
+        assert!(
+            scene
+                .text
+                .iter()
+                .any(|text| text.content == "Available networks")
+        );
+        assert!(scene.text.iter().any(|text| text.content == "\u{f0453}"));
+    }
+
+    #[test]
+    fn busy_wifi_scan_spins_without_accepting_input() {
+        let controls = vec![Control {
+            id: ControlId::WifiScan,
+            section: None,
+            glyph: "\u{f110}",
+            label: "Available networks".into(),
+            kind: ControlKind::WifiScan { busy: true },
+        }];
+        let layout = Layout::anchored(1920, 1080, 960.0, &controls, 0);
+        let action = wifi_scan_action(layout.row_for(&controls, 0));
+        assert!(!layout.targets(&controls).contains(&ControlTarget::Glyph(0)));
+        assert_eq!(
+            layout.target_at(
+                action.x + action.width / 2.0,
+                action.y + action.height / 2.0,
+                &controls
+            ),
+            None
+        );
+        let glyphs = compose(view(&controls)).rotated_icon_glyphs;
+        assert_eq!(glyphs.len(), 1);
+        assert_eq!(glyphs[0].glyph.content, "\u{f110}");
+    }
 }

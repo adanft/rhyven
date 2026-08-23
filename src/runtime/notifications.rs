@@ -3543,6 +3543,7 @@ impl NotificationRuntime {
                     pixels: decoded.or(item.icon_pixels.as_ref()),
                     bounds: scaled_rect(*slot, factor),
                     fallback: IconGlyph {
+                        rotation: 0.0,
                         content: ICON_FALLBACK,
                         visual_bounds: scaled_rect(*slot, factor),
                         style: TextStyle::new(
@@ -5175,6 +5176,7 @@ fn render_icons<'a>(
             },
             bounds: scaled_rect(*bounds, factor),
             fallback: IconGlyph {
+                rotation: 0.0,
                 content: ICON_FALLBACK,
                 visual_bounds: scaled_rect(*bounds, factor),
                 style: TextStyle::new(

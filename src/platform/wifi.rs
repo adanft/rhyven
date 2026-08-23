@@ -252,6 +252,30 @@ fn spawn_forget(ssid: &str) -> bool {
     true
 }
 
+pub(crate) fn disconnect(ssid: &str) -> bool {
+    if ssid.is_empty() {
+        return false;
+    }
+    spawn_disconnect(ssid)
+}
+
+#[cfg(not(test))]
+fn spawn_disconnect(ssid: &str) -> bool {
+    Command::new("nmcli")
+        .args(["connection", "down", "id", ssid])
+        .stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .spawn()
+        .is_ok()
+}
+
+#[cfg(test)]
+fn spawn_disconnect(ssid: &str) -> bool {
+    crate::platform::machine_writes::record(format!("nmcli connection down id {ssid}"));
+    true
+}
+
 pub(crate) fn join(ssid: &str, password: Option<&str>) -> bool {
     if ssid.is_empty() {
         return false;
@@ -393,6 +417,20 @@ mod tests {
         merge(&mut networks, network("Cafe", 40, false));
 
         assert_eq!(networks.len(), 2);
+    }
+
+    #[test]
+    fn disconnecting_uses_the_saved_connection_name() {
+        crate::platform::machine_writes::taken();
+
+        assert!(disconnect("Home Network"));
+        assert_eq!(
+            crate::platform::machine_writes::taken(),
+            vec!["nmcli connection down id Home Network"]
+        );
+
+        assert!(!disconnect(""));
+        assert!(crate::platform::machine_writes::taken().is_empty());
     }
 
     #[test]
