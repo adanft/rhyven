@@ -153,7 +153,6 @@ pub(crate) fn notify_blocking(summary: &str, body: &str, image: Option<&Path>) {
     super::screenshot_notification::notify_blocking(summary, body, image);
 }
 
-
 fn capture(request: Request, cancelled: &AtomicBool) -> Completion {
     // The unmap this worker was started on is the compositor ACCEPTING the close, not a frame
     // drawn without the overlay: the pixels stay while the layer animates out. The reference
@@ -494,7 +493,14 @@ fn helper_output(
         .iter()
         .map(|value| (*value).to_owned())
         .collect::<Vec<_>>();
-    let output = helper_with(command, program, &arguments, Stdio::null(), cancelled, deadline)?;
+    let output = helper_with(
+        command,
+        program,
+        &arguments,
+        Stdio::null(),
+        cancelled,
+        deadline,
+    )?;
     String::from_utf8(output)
         .map_err(|_| HelperError::Failed(format!("{program} returned non-UTF-8 output")))
 }
@@ -897,10 +903,11 @@ enum HelperError {
 #[cfg(test)]
 mod tests {
     use super::{
-        CaptureStep, Completion, HelperError, LocalTimestamp, absolute_path_components,
+        CaptureStep, Completion, GrimScope, HelperError, LocalTimestamp, absolute_path_components,
         area_geometry, capture_plan, check_copy_deadline, copy_completion, finish_capture,
-        GrimScope, grim_arguments, helper_process_group, hyprland_toplevel, instance_with_live_socket, output_file_name, output_path,
-        poll_timeout_millis, reserve_output_path, slurp_error_is_cancellation,
+        grim_arguments, helper_process_group, hyprland_toplevel, instance_with_live_socket,
+        output_file_name, output_path, poll_timeout_millis, reserve_output_path,
+        slurp_error_is_cancellation,
     };
     use crate::features::screenshot::model::Target;
     use std::fs;
@@ -911,7 +918,11 @@ mod tests {
     #[test]
     fn grim_arguments_are_literal_and_target_specific() {
         assert_eq!(
-            grim_arguments(Path::new("/tmp/capture.png"), true, GrimScope::Output("DP-1")),
+            grim_arguments(
+                Path::new("/tmp/capture.png"),
+                true,
+                GrimScope::Output("DP-1")
+            ),
             ["-c", "-o", "DP-1", "/tmp/capture.png"]
         );
         assert_eq!(

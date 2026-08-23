@@ -6,9 +6,9 @@
 //! produces bounded grayscale-alpha bitmaps on the renderer thread.
 
 use super::cairo::{
-    cairo_create, cairo_destroy, cairo_image_surface_create, cairo_image_surface_get_data,
-    cairo_image_surface_get_stride, cairo_status, cairo_surface_destroy, cairo_surface_flush,
-    cairo_surface_status, CairoContext, CairoSurface,
+    CairoContext, CairoSurface, cairo_create, cairo_destroy, cairo_image_surface_create,
+    cairo_image_surface_get_data, cairo_image_surface_get_stride, cairo_status,
+    cairo_surface_destroy, cairo_surface_flush, cairo_surface_status,
 };
 use crate::shared::ui::{
     CursorStop, FontStack, FontWeight, LineMetrics, TextAlignment, TextCursorMap, TextOverflow,
@@ -650,11 +650,7 @@ const fn pango_alignment(alignment: TextAlignment) -> c_int {
 /// newline cannot silently make it taller than its caller reserved space for. A run allowed to
 /// wrap must not be, or the paragraph break it was given would be ignored.
 const fn single_paragraph(maximum_lines: u16) -> c_int {
-    if maximum_lines <= 1 {
-        1
-    } else {
-        0
-    }
+    if maximum_lines <= 1 { 1 } else { 0 }
 }
 
 const fn pango_lines(maximum_lines: u16) -> c_int {
@@ -692,7 +688,7 @@ fn validate_bitmap_bounds(width: i32, height: i32) -> Result<(), String> {
 
 #[cfg(test)]
 mod tests {
-    use super::{pango_lines, pango_width, FontRasterizer, TextRunRequest};
+    use super::{FontRasterizer, TextRunRequest, pango_lines, pango_width};
     use crate::shared::ui::{FontStack, FontWeight, TextAlignment, TextOverflow};
 
     #[test]

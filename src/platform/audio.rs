@@ -599,15 +599,34 @@ mod tests {
     #[test]
     fn output_devices_sort_active_then_description_then_name() {
         let mut outputs = vec![
-            Device { name: "zeta".into(), description: "speakers".into(), is_default: false },
-            Device { name: "beta".into(), description: "alpha".into(), is_default: false },
-            Device { name: "alpha".into(), description: "ALPHA".into(), is_default: false },
-            Device { name: "active".into(), description: "zzz".into(), is_default: true },
+            Device {
+                name: "zeta".into(),
+                description: "speakers".into(),
+                is_default: false,
+            },
+            Device {
+                name: "beta".into(),
+                description: "alpha".into(),
+                is_default: false,
+            },
+            Device {
+                name: "alpha".into(),
+                description: "ALPHA".into(),
+                is_default: false,
+            },
+            Device {
+                name: "active".into(),
+                description: "zzz".into(),
+                is_default: true,
+            },
         ];
         sort_output_devices(&mut outputs);
 
         assert_eq!(
-            outputs.iter().map(|device| device.name.as_str()).collect::<Vec<_>>(),
+            outputs
+                .iter()
+                .map(|device| device.name.as_str())
+                .collect::<Vec<_>>(),
             ["active", "alpha", "beta", "zeta"]
         );
     }

@@ -143,7 +143,7 @@ pub(crate) fn parse(arguments: impl IntoIterator<Item = String>) -> Result<Comma
 
 #[cfg(test)]
 mod tests {
-    use super::{parse, Command, ParseError};
+    use super::{Command, ParseError, parse};
     use std::path::PathBuf;
 
     #[test]
