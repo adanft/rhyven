@@ -124,7 +124,9 @@ pub(crate) struct Variant(*mut c_void);
 impl Variant {
     /// Wraps a pointer GLib has just given us ownership of.
     fn own(raw: *mut c_void) -> Option<Self> {
-        (!raw.is_null()).then_some(Self(raw))
+        // `then`, not `then_some`: the eager form would build a `Variant(null)` whose drop
+        // hands the null to `g_variant_unref`.
+        (!raw.is_null()).then(|| Self(raw))
     }
 
     /// One element of a tuple or the value inside a variant box.
