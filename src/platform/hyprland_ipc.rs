@@ -59,35 +59,134 @@ pub(crate) enum HyprEvent {
 
 /// Resolves the socket directory, preferring the runtime directory and falling back to `/tmp`
 /// exactly as Hyprland itself does.
+///
+/// The environment's signature is only a hint. A process launched from something older than the
+/// current compositor — a terminal multiplexer's server, typically — carries the signature of an
+/// instance that no longer exists, and Hyprland leaves the dead instance's directory behind. So
+/// the named directory only counts when its request socket is actually present, and when it is
+/// not, the remaining instances are searched — the one whose lock file names the display this
+/// process draws on first, because the compositor painting these surfaces is by definition the
+/// one whose workspaces belong on this bar.
 pub(crate) fn socket_paths() -> Option<SocketPaths> {
-    let signature = env::var_os("HYPRLAND_INSTANCE_SIGNATURE")?
-        .into_string()
-        .ok()?;
+    let signature =
+        env::var_os("HYPRLAND_INSTANCE_SIGNATURE").and_then(|raw| raw.into_string().ok());
     let runtime = env::var_os("XDG_RUNTIME_DIR").map(PathBuf::from);
-    resolve_paths(&signature, runtime.as_deref(), |path| path.is_dir())
+    let display = env::var_os("WAYLAND_DISPLAY").and_then(|raw| raw.into_string().ok());
+    resolve_paths(
+        signature.as_deref(),
+        runtime.as_deref(),
+        // A connection, not existence: a compositor killed outright leaves its socket file
+        // behind, and a file nobody listens on would win over the instance actually running.
+        |directory| UnixStream::connect(directory.join(".socket.sock")).is_ok(),
+        |base| {
+            prioritize_instances(
+                discover_instances(base),
+                display.as_deref().map(socket_name),
+            )
+        },
+    )
 }
 
-/// The pure half of resolution. It takes the environment and the directory test as arguments so
-/// a test never has to mutate process-wide state to exercise it.
+/// The pure half of resolution. It takes the environment, the socket test, and the instance
+/// listing as arguments so a test never has to mutate process-wide state to exercise it.
 pub(crate) fn resolve_paths(
-    signature: &str,
+    signature: Option<&str>,
     runtime_dir: Option<&std::path::Path>,
-    is_directory: impl Fn(&std::path::Path) -> bool,
+    has_socket: impl Fn(&std::path::Path) -> bool,
+    instances: impl Fn(&std::path::Path) -> Vec<PathBuf>,
 ) -> Option<SocketPaths> {
-    if signature.is_empty() {
-        return None;
-    }
-    let directory = runtime_dir
-        .map(|base| base.join("hypr").join(signature))
-        .filter(|path| is_directory(path))
-        .or_else(|| {
-            let legacy = PathBuf::from("/tmp/hypr").join(signature);
-            is_directory(&legacy).then_some(legacy)
-        })?;
+    let bases: Vec<PathBuf> = runtime_dir
+        .map(|base| base.join("hypr"))
+        .into_iter()
+        .chain(std::iter::once(PathBuf::from("/tmp/hypr")))
+        .collect();
+    let named = signature
+        .filter(|signature| !signature.is_empty())
+        .and_then(|signature| {
+            bases
+                .iter()
+                .map(|base| base.join(signature))
+                .find(|directory| has_socket(directory))
+        });
+    let directory = named.or_else(|| {
+        bases
+            .iter()
+            .flat_map(|base| instances(base))
+            .find(|directory| has_socket(directory))
+    })?;
     Some(SocketPaths {
         request: directory.join(".socket.sock"),
         event: directory.join(".socket2.sock"),
     })
+}
+
+/// One discovered instance directory and the facts that order it.
+#[derive(Debug)]
+pub(crate) struct InstanceCandidate {
+    pub directory: PathBuf,
+    /// The Wayland display named by the instance's lock file, when readable.
+    pub display: Option<String>,
+    /// When the instance's request socket was created.
+    pub modified: std::time::SystemTime,
+}
+
+/// Every instance directory under one base that has a request socket at all.
+fn discover_instances(base: &std::path::Path) -> Vec<InstanceCandidate> {
+    let Ok(entries) = std::fs::read_dir(base) else {
+        return Vec::new();
+    };
+    entries
+        .flatten()
+        .map(|entry| entry.path())
+        .filter_map(|path| {
+            let modified = std::fs::metadata(path.join(".socket.sock"))
+                .ok()?
+                .modified()
+                .ok()?;
+            Some(InstanceCandidate {
+                display: lock_display(&path),
+                directory: path,
+                modified,
+            })
+        })
+        .collect()
+}
+
+/// The display an instance serves, from the second line of its lock file. Bounded, like every
+/// other read in this module, though a legitimate lock is two short lines.
+fn lock_display(directory: &std::path::Path) -> Option<String> {
+    let file = std::fs::File::open(directory.join("hyprland.lock")).ok()?;
+    let mut text = String::new();
+    file.take(MAX_LINE_BYTES as u64)
+        .read_to_string(&mut text)
+        .ok()?;
+    let name = text.lines().nth(1)?.trim();
+    (!name.is_empty()).then(|| name.to_owned())
+}
+
+/// Orders discovered instances: the one serving this process's own display first — that
+/// compositor paints these very surfaces, so the pairing is a fact rather than a guess — and
+/// newest first among the rest, which is only reached when no lock file settles it.
+pub(crate) fn prioritize_instances(
+    mut candidates: Vec<InstanceCandidate>,
+    display: Option<&str>,
+) -> Vec<PathBuf> {
+    candidates.sort_by_key(|candidate| {
+        let mismatched = match (display, candidate.display.as_deref()) {
+            (Some(ours), Some(theirs)) => ours != theirs,
+            _ => true,
+        };
+        (mismatched, std::cmp::Reverse(candidate.modified))
+    });
+    candidates
+        .into_iter()
+        .map(|candidate| candidate.directory)
+        .collect()
+}
+
+/// `WAYLAND_DISPLAY` may be an absolute path, but a lock file always names the bare socket.
+fn socket_name(display: &str) -> &str {
+    display.rsplit('/').next().unwrap_or(display)
 }
 
 /// Classifies one event line. Unknown events are ignored without diagnostics: Hyprland emits
@@ -502,20 +601,35 @@ mod tests {
         }
     }
 
+    /// No instance listing, so only the environment's signature can resolve.
+    fn no_instances(_: &std::path::Path) -> Vec<PathBuf> {
+        Vec::new()
+    }
+
     #[test]
     fn resolution_prefers_the_runtime_directory_and_falls_back_to_tmp() {
         let runtime = std::path::Path::new("/run/user/1000");
         let expected = runtime.join("hypr").join("abc");
 
-        let paths = resolve_paths("abc", Some(runtime), |path| path == expected)
-            .expect("the runtime directory resolves");
+        let paths = resolve_paths(
+            Some("abc"),
+            Some(runtime),
+            |path| path == expected,
+            no_instances,
+        )
+        .expect("the runtime directory resolves");
         assert_eq!(paths.event, expected.join(".socket2.sock"));
         assert_eq!(paths.request, expected.join(".socket.sock"));
 
         // With no runtime directory present, Hyprland's own legacy location is used.
         let legacy = PathBuf::from("/tmp/hypr/abc");
-        let fallen_back = resolve_paths("abc", Some(runtime), |path| path == legacy)
-            .expect("the legacy directory resolves");
+        let fallen_back = resolve_paths(
+            Some("abc"),
+            Some(runtime),
+            |path| path == legacy,
+            no_instances,
+        )
+        .expect("the legacy directory resolves");
         assert_eq!(fallen_back.event, legacy.join(".socket2.sock"));
     }
 
@@ -524,13 +638,155 @@ mod tests {
         // An absent or empty signature is not an error: it means no Hyprland, and the bar keeps
         // its clock and indicator.
         assert_eq!(
-            resolve_paths("", Some(std::path::Path::new("/run")), |_| true),
+            resolve_paths(
+                Some(""),
+                Some(std::path::Path::new("/run")),
+                |_| true,
+                no_instances
+            ),
             None
         );
-        assert_eq!(resolve_paths("abc", None, |_| false), None);
         assert_eq!(
-            resolve_paths("abc", Some(std::path::Path::new("/run")), |_| false),
+            resolve_paths(Some("abc"), None, |_| false, no_instances),
             None
         );
+        assert_eq!(
+            resolve_paths(
+                Some("abc"),
+                Some(std::path::Path::new("/run")),
+                |_| false,
+                no_instances
+            ),
+            None
+        );
+        assert_eq!(
+            resolve_paths(
+                None,
+                Some(std::path::Path::new("/run")),
+                |_| true,
+                no_instances
+            ),
+            None
+        );
+    }
+
+    #[test]
+    fn a_dead_signature_falls_back_to_the_live_instance() {
+        // The environment names an instance whose directory is still on disk but whose socket is
+        // gone — the compositor restarted, and this process was launched from something older.
+        // The one directory that still has a socket wins over the named one.
+        let runtime = std::path::Path::new("/run/user/1000");
+        let dead = runtime.join("hypr").join("dead");
+        let live = runtime.join("hypr").join("live");
+
+        let paths = resolve_paths(
+            Some("dead"),
+            Some(runtime),
+            |path| path == live,
+            |base| vec![base.join("live"), base.join("dead")],
+        )
+        .expect("the live instance resolves");
+
+        assert_eq!(paths.request, live.join(".socket.sock"));
+        assert_ne!(paths.request, dead.join(".socket.sock"));
+    }
+
+    #[test]
+    fn discovery_works_without_any_signature_at_all() {
+        // Launched from an environment that never saw Hyprland — a bare TTY service, a stale
+        // multiplexer scrubbed of the variable — the bar still finds the live instance.
+        let runtime = std::path::Path::new("/run/user/1000");
+        let live = runtime.join("hypr").join("live");
+
+        let paths = resolve_paths(
+            None,
+            Some(runtime),
+            |path| path == live,
+            |base| vec![base.join("live")],
+        )
+        .expect("discovery resolves");
+
+        assert_eq!(paths.event, live.join(".socket2.sock"));
+    }
+
+    fn candidate(directory: &str, display: Option<&str>, age_seconds: u64) -> InstanceCandidate {
+        InstanceCandidate {
+            directory: directory.into(),
+            display: display.map(str::to_owned),
+            modified: std::time::UNIX_EPOCH + std::time::Duration::from_secs(age_seconds),
+        }
+    }
+
+    #[test]
+    fn the_instance_serving_this_display_beats_a_newer_one() {
+        // A nested compositor is newer, but it is not the one painting these surfaces. The
+        // pairing through the lock file is a fact; recency is only a guess.
+        let ordered = prioritize_instances(
+            vec![
+                candidate("/run/hypr/nested", Some("wayland-2"), 100),
+                candidate("/run/hypr/mine", Some("wayland-1"), 1),
+            ],
+            Some("wayland-1"),
+        );
+
+        assert_eq!(ordered[0], PathBuf::from("/run/hypr/mine"));
+    }
+
+    #[test]
+    fn without_a_display_to_match_the_newest_instance_wins() {
+        let ordered = prioritize_instances(
+            vec![
+                candidate("/run/hypr/old", None, 1),
+                candidate("/run/hypr/new", None, 100),
+            ],
+            None,
+        );
+
+        assert_eq!(ordered[0], PathBuf::from("/run/hypr/new"));
+    }
+
+    #[test]
+    fn an_unreadable_lock_defers_to_an_instance_that_names_the_display() {
+        // A candidate whose lock could not be read might still be the right one, so it stays in
+        // the list — but one that provably serves this display is asked first.
+        let ordered = prioritize_instances(
+            vec![
+                candidate("/run/hypr/lockless", None, 100),
+                candidate("/run/hypr/mine", Some("wayland-1"), 1),
+            ],
+            Some("wayland-1"),
+        );
+
+        assert_eq!(
+            ordered,
+            vec![
+                PathBuf::from("/run/hypr/mine"),
+                PathBuf::from("/run/hypr/lockless"),
+            ]
+        );
+    }
+
+    #[test]
+    fn an_absolute_display_still_matches_the_lock_files_bare_name() {
+        assert_eq!(socket_name("/run/user/1000/wayland-1"), "wayland-1");
+        assert_eq!(socket_name("wayland-1"), "wayland-1");
+    }
+
+    #[test]
+    fn a_live_named_instance_is_never_second_guessed() {
+        // Discovery is a fallback, not an override: when the environment's signature still has a
+        // live socket, another live instance — a nested compositor, say — must not steal it.
+        let runtime = std::path::Path::new("/run/user/1000");
+        let named = runtime.join("hypr").join("mine");
+
+        let paths = resolve_paths(
+            Some("mine"),
+            Some(runtime),
+            |_| true,
+            |base| vec![base.join("other")],
+        )
+        .expect("the named instance resolves");
+
+        assert_eq!(paths.request, named.join(".socket.sock"));
     }
 }

@@ -370,6 +370,9 @@ struct NotificationRuntime {
     store: Option<StoreRoot>,
     bars: Bars,
     hypr_sockets: Option<SocketPaths>,
+    /// How a retry re-resolves the sockets. A function pointer rather than a direct call, so a
+    /// test can retry against paths of its own without a live compositor stealing them.
+    hypr_resolve: fn() -> Option<SocketPaths>,
     hypr_events: Option<EventStream>,
     /// When a dropped stream may be retried. Without a deadline the poll would block forever and
     /// the workspaces would never come back.
@@ -634,6 +637,7 @@ impl NotificationRuntime {
             store: open_store(),
             bars: Bars::default(),
             hypr_sockets: hyprland_ipc::socket_paths(),
+            hypr_resolve: hyprland_ipc::socket_paths,
             hypr_events: None,
             hypr_retry_at: Instant::now(),
             clock: TimerFd::new()?,
@@ -1285,6 +1289,12 @@ impl NotificationRuntime {
         }
         if Instant::now() < self.hypr_retry_at {
             return;
+        }
+        // A restarted compositor listens in a fresh instance directory, so reconnecting to the
+        // remembered paths would wait forever. The remembered paths only stand while nothing
+        // fresher resolves.
+        if let Some(fresh) = (self.hypr_resolve)() {
+            self.hypr_sockets = Some(fresh);
         }
         self.connect_compositor();
     }
@@ -7427,6 +7437,53 @@ mod tests {
         // With no compositor configured at all there is nothing to wait for.
         runtime.hypr_sockets = None;
         assert_eq!(runtime.bounded_timeout(-1), -1);
+    }
+
+    #[test]
+    fn a_retry_adopts_the_freshly_resolved_instance() {
+        // The compositor restarted: the remembered paths point into its old instance directory,
+        // and the new one resolves somewhere else. A retry that reconnected to the remembered
+        // paths would wait forever on a socket nothing listens to.
+        fn fresh_paths() -> Option<crate::platform::hyprland_ipc::SocketPaths> {
+            Some(crate::platform::hyprland_ipc::SocketPaths {
+                request: "/fresh/.socket.sock".into(),
+                event: "/fresh/.socket2.sock".into(),
+            })
+        }
+        let mut runtime = runtime_with_notification();
+        runtime.hypr_sockets = Some(crate::platform::hyprland_ipc::SocketPaths {
+            request: "/stale/.socket.sock".into(),
+            event: "/stale/.socket2.sock".into(),
+        });
+        runtime.hypr_resolve = fresh_paths;
+        runtime.hypr_events = None;
+        runtime.hypr_retry_at = Instant::now() - Duration::from_millis(1);
+
+        runtime.retry_compositor();
+
+        assert_eq!(runtime.hypr_sockets, fresh_paths());
+    }
+
+    #[test]
+    fn a_retry_that_resolves_nothing_keeps_the_remembered_paths() {
+        // Resolution failing outright — the instance directory momentarily gone mid-restart —
+        // must not throw away the only paths there are; the next retry may still find them live.
+        fn no_paths() -> Option<crate::platform::hyprland_ipc::SocketPaths> {
+            None
+        }
+        let remembered = crate::platform::hyprland_ipc::SocketPaths {
+            request: "/remembered/.socket.sock".into(),
+            event: "/remembered/.socket2.sock".into(),
+        };
+        let mut runtime = runtime_with_notification();
+        runtime.hypr_sockets = Some(remembered.clone());
+        runtime.hypr_resolve = no_paths;
+        runtime.hypr_events = None;
+        runtime.hypr_retry_at = Instant::now() - Duration::from_millis(1);
+
+        runtime.retry_compositor();
+
+        assert_eq!(runtime.hypr_sockets, Some(remembered));
     }
 
     #[test]
