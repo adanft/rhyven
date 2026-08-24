@@ -13,6 +13,7 @@ pub mod font;
 pub mod gio;
 pub mod glib_context;
 pub mod hyprland_ipc;
+pub mod hyprland_snapshot_worker;
 pub mod icon;
 pub mod icon_worker;
 pub mod local_time;

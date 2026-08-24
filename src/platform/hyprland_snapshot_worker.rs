@@ -1,0 +1,340 @@
+//! Bounded off-thread Hyprland snapshot requests.
+
+use super::hyprland_ipc::{self, SocketPaths};
+use std::collections::VecDeque;
+use std::os::fd::{AsRawFd, FromRawFd, OwnedFd, RawFd};
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{mpsc, Arc, Mutex};
+use std::thread::{self, JoinHandle, Thread};
+
+const EFD_CLOEXEC: i32 = 0o2000000;
+const EFD_NONBLOCK: i32 = 0o4000;
+
+unsafe extern "C" {
+    fn eventfd(init: u32, flags: i32) -> i32;
+    fn read(fd: i32, buffer: *mut u8, count: usize) -> isize;
+    fn write(fd: i32, buffer: *const u8, count: usize) -> isize;
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum SnapshotKind {
+    Monitors,
+    Full,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct SnapshotDemand {
+    pub(crate) kind: SnapshotKind,
+    pub(crate) epoch: u64,
+    pub(crate) connection_epoch: u64,
+    pub(crate) paths: SocketPaths,
+}
+
+impl SnapshotDemand {
+    pub(crate) fn monitors(epoch: u64) -> Self {
+        Self {
+            kind: SnapshotKind::Monitors,
+            epoch,
+            connection_epoch: 0,
+            paths: SocketPaths {
+                request: "".into(),
+                event: "".into(),
+            },
+        }
+    }
+    pub(crate) fn full(epoch: u64) -> Self {
+        Self {
+            kind: SnapshotKind::Full,
+            epoch,
+            connection_epoch: 0,
+            paths: SocketPaths {
+                request: "".into(),
+                event: "".into(),
+            },
+        }
+    }
+
+    pub(crate) fn merge(&mut self, newer: Self) {
+        if newer.kind == SnapshotKind::Full {
+            self.kind = SnapshotKind::Full;
+        }
+        self.epoch = self.epoch.max(newer.epoch);
+        self.connection_epoch = self.connection_epoch.max(newer.connection_epoch);
+        if newer.epoch >= self.epoch {
+            self.paths = newer.paths;
+        }
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct HyprlandSnapshot {
+    pub(crate) workspaces: Option<String>,
+    pub(crate) monitors: Option<String>,
+    pub(crate) epoch: u64,
+    pub(crate) connection_epoch: u64,
+    pub(crate) failed: bool,
+}
+
+struct RequestState {
+    queued: Option<SnapshotDemand>,
+}
+type Requester = Box<dyn Fn(&SocketPaths, &str) -> Option<String> + Send + 'static>;
+
+pub(crate) struct HyprlandSnapshotWorker {
+    state: Arc<Mutex<RequestState>>,
+    wake: Arc<OwnedFd>,
+    cancelled: Arc<AtomicBool>,
+    parker: Thread,
+    result: Arc<Mutex<VecDeque<HyprlandSnapshot>>>,
+    thread: Option<JoinHandle<()>>,
+}
+
+impl HyprlandSnapshotWorker {
+    pub(crate) fn new() -> Result<Self, String> {
+        Self::with_requester(Box::new(|paths, command| {
+            hyprland_ipc::request(paths, command)
+        }))
+    }
+
+    fn with_requester(requester: Requester) -> Result<Self, String> {
+        // SAFETY: eventfd takes no pointers and returns a newly owned descriptor.
+        let fd = unsafe { eventfd(0, EFD_CLOEXEC | EFD_NONBLOCK) };
+        if fd < 0 {
+            return Err(std::io::Error::last_os_error().to_string());
+        }
+        // SAFETY: fd is a valid, uniquely owned descriptor returned by eventfd above.
+        let wake = Arc::new(unsafe { OwnedFd::from_raw_fd(fd) });
+        let state = Arc::new(Mutex::new(RequestState { queued: None }));
+        let cancelled = Arc::new(AtomicBool::new(false));
+        let result = Arc::new(Mutex::new(VecDeque::with_capacity(2)));
+        let (parker_sender, parker_receiver) = mpsc::sync_channel(1);
+        let thread = thread::Builder::new()
+            .name("wayface-hyprland".into())
+            .spawn({
+                let state = Arc::clone(&state);
+                let wake = Arc::clone(&wake);
+                let cancelled = Arc::clone(&cancelled);
+                let result = Arc::clone(&result);
+                move || {
+                    parker_sender
+                        .send(thread::current().clone())
+                        .expect("snapshot worker startup receiver must be available");
+                    run(state, wake, cancelled, result, requester)
+                }
+            })
+            .map_err(|error| error.to_string())?;
+        let parker = parker_receiver
+            .recv()
+            .map_err(|_| "snapshot worker failed during startup".to_owned())?;
+        Ok(Self {
+            state,
+            wake,
+            cancelled,
+            parker,
+            result,
+            thread: Some(thread),
+        })
+    }
+
+    pub(crate) fn fd(&self) -> RawFd {
+        self.wake.as_raw_fd()
+    }
+
+    pub(crate) fn submit(&self, demand: SnapshotDemand) -> bool {
+        let Ok(mut state) = self.state.try_lock() else {
+            // Admission must stay nonblocking, but a failed try_lock still needs to wake the
+            // owner of the queued demand so it can retry after contention clears.
+            signal(self.wake.as_raw_fd());
+            return false;
+        };
+        match state.queued.as_mut() {
+            Some(existing) => existing.merge(demand),
+            None => state.queued = Some(demand),
+        }
+        drop(state);
+        self.parker.unpark();
+        true
+    }
+
+    pub(crate) fn drain(&self) -> Vec<HyprlandSnapshot> {
+        consume(self.fd());
+        self.result
+            .try_lock()
+            .map(|mut result| result.drain(..).collect())
+            .unwrap_or_default()
+    }
+
+    pub(crate) fn shutdown(&mut self) {
+        self.cancelled.store(true, Ordering::Release);
+        self.parker.unpark();
+        if let Some(thread) = self.thread.take() {
+            let _ = thread.join();
+        }
+    }
+}
+
+impl Drop for HyprlandSnapshotWorker {
+    fn drop(&mut self) {
+        self.shutdown();
+    }
+}
+
+fn run(
+    state: Arc<Mutex<RequestState>>,
+    wake: Arc<OwnedFd>,
+    cancelled: Arc<AtomicBool>,
+    result: Arc<Mutex<VecDeque<HyprlandSnapshot>>>,
+    request: Requester,
+) {
+    loop {
+        let demand = state.lock().ok().and_then(|mut state| state.queued.take());
+        let Some(demand) = demand else {
+            if cancelled.load(Ordering::Acquire) {
+                break;
+            }
+            thread::park();
+            continue;
+        };
+        if cancelled.load(Ordering::Acquire) {
+            break;
+        }
+        let monitors = request(&demand.paths, "j/monitors");
+        let workspaces = if demand.kind == SnapshotKind::Full {
+            request(&demand.paths, "j/workspaces")
+        } else {
+            None
+        };
+        let snapshot = HyprlandSnapshot {
+            workspaces,
+            monitors,
+            epoch: demand.epoch,
+            connection_epoch: demand.connection_epoch,
+            failed: false,
+        };
+        let failed = snapshot.monitors.is_none()
+            || (demand.kind == SnapshotKind::Full && snapshot.workspaces.is_none());
+        publish(&result, HyprlandSnapshot { failed, ..snapshot });
+        signal(wake.as_raw_fd());
+    }
+}
+
+fn publish(slot: &Arc<Mutex<VecDeque<HyprlandSnapshot>>>, incoming: HyprlandSnapshot) {
+    let Ok(mut slot) = slot.lock() else { return };
+    if incoming.failed {
+        if slot.iter().any(|old| !old.failed) {
+            return;
+        }
+        if slot.len() == 2 {
+            slot.pop_front();
+        }
+        slot.push_back(incoming);
+        return;
+    }
+    if incoming.workspaces.is_some() {
+        slot.clear();
+        slot.push_back(incoming);
+    } else {
+        slot.retain(|old| old.workspaces.is_some());
+        if slot.len() == 2 {
+            slot.pop_front();
+        }
+        slot.push_back(incoming);
+    }
+}
+
+fn signal(fd: RawFd) {
+    let value = 1u64; // SAFETY: value is a valid 8-byte input and fd is this worker's eventfd.
+    let _ = unsafe { write(fd, (&value as *const u64).cast(), 8) };
+}
+fn consume(fd: RawFd) {
+    let mut value = 0u64;
+    loop {
+        // SAFETY: value is valid writable storage for the eventfd counter.
+        if unsafe { read(fd, (&mut value as *mut u64).cast(), 8) } != 8 {
+            break;
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    #[test]
+    fn demand_merge_preserves_full() {
+        let mut demand = SnapshotDemand::monitors(1);
+        demand.merge(SnapshotDemand::full(2));
+        demand.merge(SnapshotDemand::monitors(3));
+        assert_eq!(demand.kind, SnapshotKind::Full);
+        assert_eq!(demand.epoch, 3);
+    }
+    #[test]
+    fn submit_wakes_worker_and_shutdown_joins() {
+        let (commands, invoked) = mpsc::sync_channel(2);
+        let mut worker =
+            HyprlandSnapshotWorker::with_requester(Box::new(move |_paths, command| {
+                commands.send(command.to_owned()).unwrap();
+                Some(
+                    if command == "j/monitors" {
+                        "monitors"
+                    } else {
+                        "workspaces"
+                    }
+                    .into(),
+                )
+            }))
+            .unwrap();
+
+        while !worker.submit(SnapshotDemand::monitors(1)) {
+            std::thread::yield_now();
+        }
+        assert_eq!(
+            invoked
+                .recv_timeout(std::time::Duration::from_secs(2))
+                .unwrap(),
+            "j/monitors"
+        );
+        let mut result = None;
+        for _ in 0..10_000 {
+            if let Some(snapshot) = worker.drain().into_iter().next() {
+                result = Some(snapshot);
+                break;
+            }
+            std::thread::yield_now();
+        }
+        let result = result.expect("worker result should be delivered");
+        assert_eq!(result.monitors.as_deref(), Some("monitors"));
+        assert!(result.workspaces.is_none());
+        worker.shutdown();
+    }
+
+    #[test]
+    fn result_queue_preserves_snapshot_generations() {
+        let slot = Arc::new(Mutex::new(VecDeque::new()));
+        publish(
+            &slot,
+            HyprlandSnapshot {
+                workspaces: Some("w".into()),
+                monitors: Some("m1".into()),
+                epoch: 1,
+                connection_epoch: 1,
+                failed: false,
+            },
+        );
+        publish(
+            &slot,
+            HyprlandSnapshot {
+                workspaces: None,
+                monitors: Some("m2".into()),
+                epoch: 2,
+                connection_epoch: 1,
+                failed: false,
+            },
+        );
+        let result = slot.lock().unwrap().pop_front().unwrap();
+        assert_eq!(result.workspaces.as_deref(), Some("w"));
+        assert_eq!(result.monitors.as_deref(), Some("m1"));
+        let result = slot.lock().unwrap().pop_front().unwrap();
+        assert!(result.workspaces.is_none());
+        assert_eq!(result.monitors.as_deref(), Some("m2"));
+    }
+}

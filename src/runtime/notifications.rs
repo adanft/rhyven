@@ -34,6 +34,7 @@ use crate::platform::battery::{self, Battery};
 use crate::platform::bluetooth_agent::{AgentEvent, BluetoothAgent, PendingCall};
 use crate::platform::directory_watch::{DirectoryWatcher, RefreshDebounce};
 use crate::platform::hyprland_ipc::{self, EventStream, HyprEvent, SocketPaths};
+use crate::platform::hyprland_snapshot_worker::{HyprlandSnapshotWorker, SnapshotDemand};
 use crate::platform::icon_worker::{Admission, IconBitmapKey, IconRequest, IconWorker};
 use crate::platform::local_time::relative_age;
 use crate::platform::log::{self, Level, Log};
@@ -377,6 +378,12 @@ struct NotificationRuntime {
     /// test can retry against paths of its own without a live compositor stealing them.
     hypr_resolve: fn() -> Option<SocketPaths>,
     hypr_events: Option<EventStream>,
+    hypr_worker: Option<HyprlandSnapshotWorker>,
+    hypr_connection_epoch: u64,
+    hypr_focus_epoch: u64,
+    pending_hypr_demand: Option<SnapshotDemand>,
+    latest_focus: HashMap<String, (i32, u64)>,
+    latest_focused_output: Option<(String, u64)>,
     /// When a dropped stream may be retried. Without a deadline the poll would block forever and
     /// the workspaces would never come back.
     hypr_retry_at: Instant,
@@ -719,6 +726,12 @@ impl NotificationRuntime {
             hypr_sockets: hyprland_ipc::socket_paths(),
             hypr_resolve: hyprland_ipc::socket_paths,
             hypr_events: None,
+            hypr_worker: None,
+            hypr_connection_epoch: 0,
+            hypr_focus_epoch: 0,
+            pending_hypr_demand: None,
+            latest_focus: HashMap::new(),
+            latest_focused_output: None,
             hypr_retry_at: Instant::now(),
             clock: TimerFd::new()?,
             stats_timer: TimerFd::new()?,
@@ -935,6 +948,15 @@ impl NotificationRuntime {
                 });
                 index
             });
+            let hypr_worker_index = self.hypr_worker.as_ref().map(|worker| {
+                let index = fds.len();
+                fds.push(PollFd {
+                    fd: worker.fd(),
+                    events: POLLIN,
+                    revents: 0,
+                });
+                index
+            });
             let tray_index = self.tray_worker.as_ref().map(|worker| {
                 let index = fds.len();
                 fds.push(PollFd {
@@ -1021,6 +1043,9 @@ impl NotificationRuntime {
             }
             if hypr_index.is_some_and(|index| fds[index].revents != 0) {
                 self.drain_compositor_events();
+            }
+            if hypr_worker_index.is_some_and(|index| fds[index].revents & POLLIN != 0) {
+                self.drain_hypr_snapshots();
             }
             if tray_index.is_some_and(|index| fds[index].revents & POLLIN != 0) {
                 self.drain_tray();
@@ -1133,7 +1158,16 @@ impl NotificationRuntime {
         if self.hypr_events.is_some() {
             self.log
                 .state("bar.compositor", "connected to the compositor event stream");
-            self.refresh_workspaces();
+            self.refresh_workspaces_startup(&paths);
+            if self.hypr_worker.is_none() {
+                match HyprlandSnapshotWorker::new() {
+                    Ok(worker) => self.hypr_worker = Some(worker),
+                    Err(error) => self.log.error(
+                        "bar.compositor",
+                        &format!("could not start snapshot worker: {error}"),
+                    ),
+                }
+            }
         }
     }
 
@@ -1462,6 +1496,7 @@ impl NotificationRuntime {
             Some(events) => self.handle_compositor_events(&events),
             // The stream ended, most likely because the compositor restarted.
             None => {
+                self.hypr_connection_epoch = self.hypr_connection_epoch.wrapping_add(1);
                 self.hypr_events = None;
                 self.hypr_retry_at = Instant::now() + HYPR_RETRY_INTERVAL;
                 self.log.state(
@@ -1486,6 +1521,15 @@ impl NotificationRuntime {
             WorkspaceEventRoute::MonitorsOnly => self.refresh_monitor_focus(),
             WorkspaceEventRoute::EventLocal => {
                 let batch = collect_focus_batch(events);
+                self.hypr_focus_epoch = self.hypr_focus_epoch.wrapping_add(1);
+                for (output, workspace) in &batch.latest {
+                    self.latest_focus
+                        .insert(output.clone(), (*workspace, self.hypr_focus_epoch));
+                }
+                self.latest_focused_output = batch
+                    .focused_output
+                    .clone()
+                    .map(|output| (output, self.hypr_focus_epoch));
                 let mut changed = false;
                 let mut adoptions = Vec::with_capacity(batch.latest.len());
                 for (output, workspace) in &batch.latest {
@@ -1521,7 +1565,6 @@ impl NotificationRuntime {
     /// Resolves one urgent client to its workspace via `j/clients`. A missing socket, a failed
     /// or timed-out request, or an address `j/clients` doesn't report all degrade to doing
     /// nothing — urgency is a hint the bar can afford to miss, not a fact anything else depends
-    /// on.
     fn handle_urgent(&mut self, address: &str) {
         let Some(paths) = self.hypr_sockets.as_ref() else {
             return;
@@ -1542,60 +1585,135 @@ impl NotificationRuntime {
         }
     }
 
-    fn refresh_monitor_focus(&mut self) {
-        let Some(paths) = self.hypr_sockets.as_ref() else {
-            return;
-        };
-        let Some(monitors) = hyprland_ipc::request(paths, "j/monitors") else {
-            return;
-        };
-        let focused_output = focused_connector_name(&monitors);
-        let adoption =
-            self.bars
-                .adopt_monitor_focus(&monitors, focused_output.as_deref(), self.now());
-        if self.hypr_json.as_deref() != Some(monitors.as_str()) {
-            self.hypr_json = Some(monitors);
-            self.resolve_presentation();
-        }
-        match adoption {
-            FocusAdoption::NeedsReconciliation => self.refresh_workspaces(),
-            FocusAdoption::Changed => {
-                // SAFETY: production callbacks are live and owned by each bar surface.
-                unsafe { self.bars.mark_workspaces_dirty(false) };
-                self.try_render();
-            }
-            FocusAdoption::Unchanged => {}
-        }
-    }
-
-    fn refresh_workspaces(&mut self) {
-        let Some(paths) = self.hypr_sockets.as_ref() else {
-            return;
-        };
+    fn refresh_workspaces_startup(&mut self, paths: &SocketPaths) {
         let (Some(workspaces), Some(monitors)) = (
             hyprland_ipc::request(paths, "j/workspaces"),
             hyprland_ipc::request(paths, "j/monitors"),
         ) else {
             return;
         };
-        let focused_output = focused_connector_name(&monitors);
-        let changed = self.bars.adopt_workspaces(
-            &workspaces,
-            &monitors,
-            focused_output.as_deref(),
-            self.now(),
-        );
-        // The same reply that names each monitor's active workspace also names the focused one,
-        // which is exactly what toast placement needs. One request, two consumers.
-        let focus_changed = self.hypr_json.as_deref() != Some(monitors.as_str());
-        if focus_changed {
-            self.hypr_json = Some(monitors);
-            self.resolve_presentation();
-        }
+        let focused = focused_connector_name(&monitors);
+        let changed =
+            self.bars
+                .adopt_workspaces(&workspaces, &monitors, focused.as_deref(), self.now());
+        self.hypr_json = Some(monitors);
+        self.resolve_presentation();
         if changed {
-            // SAFETY: production callbacks are live and owned by each bar surface.
-            unsafe { self.bars.mark_workspaces_dirty(false) };
+            self.bars.mark_all_dirty();
             self.try_render();
+        }
+    }
+
+    fn submit_hypr_demand(&mut self, demand: SnapshotDemand) {
+        match self.pending_hypr_demand.as_mut() {
+            Some(pending) => pending.merge(demand),
+            None => self.pending_hypr_demand = Some(demand),
+        }
+        let Some(worker) = self.hypr_worker.as_ref() else {
+            return;
+        };
+        let Some(demand) = self.pending_hypr_demand.take() else {
+            return;
+        };
+        if !worker.submit(demand.clone()) {
+            self.pending_hypr_demand = Some(demand);
+        }
+    }
+
+    fn refresh_monitor_focus(&mut self) {
+        let Some(paths) = self.hypr_sockets.clone() else {
+            return;
+        };
+        let mut demand = SnapshotDemand::monitors(self.hypr_focus_epoch);
+        demand.connection_epoch = self.hypr_connection_epoch;
+        demand.paths = paths;
+        self.hypr_focus_epoch = demand.epoch;
+        self.submit_hypr_demand(demand);
+    }
+
+    fn refresh_workspaces(&mut self) {
+        let Some(paths) = self.hypr_sockets.clone() else {
+            return;
+        };
+        let mut demand = SnapshotDemand::full(self.hypr_focus_epoch);
+        demand.connection_epoch = self.hypr_connection_epoch;
+        demand.paths = paths;
+        self.submit_hypr_demand(demand);
+    }
+
+    fn replay_latest_focus(&mut self, snapshot_epoch: u64) -> bool {
+        self.latest_focus
+            .retain(|_, (_, epoch)| *epoch > snapshot_epoch);
+        if self
+            .latest_focused_output
+            .as_ref()
+            .is_some_and(|(_, epoch)| *epoch <= snapshot_epoch)
+        {
+            self.latest_focused_output = None;
+        }
+        let focused_output = self
+            .latest_focused_output
+            .as_ref()
+            .map(|(output, _)| output.as_str());
+        let mut changed = false;
+        for (output, (workspace, _epoch)) in &self.latest_focus {
+            changed |= self
+                .bars
+                .adopt_focus_event(output, *workspace, focused_output, self.now())
+                == FocusAdoption::Changed;
+        }
+        changed
+    }
+
+    fn drain_hypr_snapshots(&mut self) {
+        let snapshots = self
+            .hypr_worker
+            .as_ref()
+            .map(HyprlandSnapshotWorker::drain)
+            .unwrap_or_default();
+        if let Some(demand) = self.pending_hypr_demand.take() {
+            self.submit_hypr_demand(demand);
+        }
+        for snapshot in snapshots {
+            if snapshot.connection_epoch != self.hypr_connection_epoch {
+                continue;
+            }
+            if snapshot.failed {
+                continue;
+            }
+            if let (Some(workspaces), Some(monitors)) =
+                (snapshot.workspaces.as_deref(), snapshot.monitors.as_deref())
+            {
+                let focused = focused_connector_name(monitors);
+                let changed = self.bars.adopt_workspaces(
+                    workspaces,
+                    monitors,
+                    focused.as_deref(),
+                    self.now(),
+                );
+                self.hypr_json = Some(monitors.to_owned());
+                self.resolve_presentation();
+                let replayed = self.replay_latest_focus(snapshot.epoch);
+                if changed || replayed {
+                    self.bars.mark_all_dirty();
+                    self.try_render();
+                }
+            } else if let Some(monitors) = snapshot.monitors.as_deref() {
+                let focused = focused_connector_name(monitors);
+                let adoption =
+                    self.bars
+                        .adopt_monitor_focus(monitors, focused.as_deref(), self.now());
+                self.hypr_json = Some(monitors.to_owned());
+                self.resolve_presentation();
+                if adoption == FocusAdoption::NeedsReconciliation {
+                    self.refresh_workspaces();
+                }
+                let replayed = self.replay_latest_focus(snapshot.epoch);
+                if adoption == FocusAdoption::Changed || replayed {
+                    self.bars.mark_all_dirty();
+                    self.try_render();
+                }
+            }
         }
     }
 
@@ -7859,7 +7977,9 @@ mod tests {
 
         // A `j/clients` request that can never succeed must not panic, and must leave the
         // unfocused workspace's urgency untouched rather than guessing.
-        runtime.handle_urgent("deadbeef");
+        runtime.handle_compositor_events(&[HyprEvent::Urgent {
+            address: "deadbeef".into(),
+        }]);
 
         assert!(!runtime.bars.workspaces_for("DP-1", Duration::ZERO)[0].urgent);
     }
