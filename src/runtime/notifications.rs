@@ -50,6 +50,7 @@ use crate::platform::preferences;
 use crate::platform::process;
 use crate::platform::system_bus::SystemBus;
 use crate::platform::system_services::{self, SystemServices};
+use crate::platform::system_services_worker::{Demand as ServicesDemand, SystemServicesWorker};
 use crate::platform::system_stats::SystemStats;
 use crate::platform::timer::{POLLERR, POLLHUP, POLLIN, POLLNVAL, PollFd, TimerFd, poll};
 use crate::platform::tray::{self, TrayItem};
@@ -417,6 +418,9 @@ struct NotificationRuntime {
     /// system bus to reach, which leaves those three modules out and nothing else affected.
     system_bus: Option<SystemBus>,
     services: SystemServices,
+    services_worker: Option<SystemServicesWorker>,
+    services_generation: u64,
+    pending_services: Option<ServicesDemand>,
     /// The session bus, used only for the tray. Separate from the system bus because the tray's
     /// protocol lives beside the user's own applications rather than beside the machine's
     /// daemons.
@@ -755,6 +759,9 @@ impl NotificationRuntime {
             bar_value_widths: std::collections::HashMap::new(),
             next_tray_handle: 0,
             services: SystemServices::default(),
+            services_worker: None,
+            services_generation: 0,
+            pending_services: None,
             services_dirty: Box::new(false),
             audio_events: None,
             audio: AudioState::default(),
@@ -979,6 +986,15 @@ impl NotificationRuntime {
                 });
                 index
             });
+            let services_worker_index = self.services_worker.as_ref().map(|worker| {
+                let index = fds.len();
+                fds.push(PollFd {
+                    fd: worker.fd(),
+                    events: POLLIN,
+                    revents: 0,
+                });
+                index
+            });
             let icon_index = self.icons.as_ref().map(|icons| {
                 let index = fds.len();
                 fds.push(PollFd {
@@ -1060,9 +1076,13 @@ impl NotificationRuntime {
                     self.apply_save_result(result);
                 }
             }
+            if services_worker_index.is_some_and(|index| fds[index].revents & POLLIN != 0) {
+                self.drain_system_services();
+            }
             if icon_index.is_some_and(|index| fds[index].revents & POLLIN != 0) {
                 self.drain_icons();
             }
+
             if theme_index.is_some_and(|index| fds[index].revents != 0) {
                 self.hint_theme_reload();
             }
@@ -1788,6 +1808,13 @@ impl NotificationRuntime {
             bus.watch_properties(service, flag);
         }
         self.services = system_services::read(&bus);
+        match SystemServicesWorker::new() {
+            Ok(worker) => self.services_worker = Some(worker),
+            Err(error) => self.log.error(
+                "system.services",
+                &format!("could not start worker: {error}"),
+            ),
+        }
         // Exported under this loop's own context, so everything BlueZ later calls on the agent
         // lands in the poll cycle that can draw the question rather than in a default context
         // nothing here iterates.
@@ -2001,16 +2028,47 @@ impl NotificationRuntime {
             return;
         }
         *self.services_dirty = false;
-        let Some(bus) = self.system_bus.as_ref() else {
+        self.services_generation = self.services_generation.wrapping_add(1);
+        self.pending_services = Some(ServicesDemand {
+            generation: self.services_generation,
+        });
+        self.submit_pending_services();
+    }
+
+    fn submit_pending_services(&mut self) {
+        let Some(demand) = self.pending_services else {
             return;
         };
-        let next = system_services::read(bus);
-        if next == self.services {
+        let Some(worker) = self.services_worker.as_ref() else {
             return;
+        };
+        if matches!(
+            worker.submit(demand),
+            crate::platform::system_services_worker::Admission::Accepted
+        ) {
+            self.pending_services = None;
         }
-        self.services = next;
-        self.bars.mark_all_dirty();
-        self.try_render();
+    }
+
+    fn drain_system_services(&mut self) {
+        let results = self
+            .services_worker
+            .as_ref()
+            .map(|worker| worker.drain())
+            .unwrap_or_default();
+        for result in results {
+            if result.generation != self.services_generation {
+                continue;
+            }
+            if let Ok(next) = result.services
+                && next != self.services
+            {
+                self.services = next;
+                self.bars.mark_all_dirty();
+                self.try_render();
+            }
+        }
+        self.submit_pending_services();
     }
 
     /// Reads whatever the subscription has to say and refreshes once if any of it mattered.
@@ -2940,15 +2998,9 @@ impl NotificationRuntime {
         }
     }
 
-    /// Re-reads the system-bus services immediately after a bar-issued write.
-    ///
-    /// The change signal will arrive too, but a press wants its answer on this frame, not on
-    /// the next loop turn — the module under the pointer should read back what was just done.
+    /// Schedules a post-write read without doing D-Bus work on the event loop.
     fn refresh_services_now(&mut self) {
-        let services = self.system_bus.as_ref().map(system_services::read);
-        if let Some(services) = services {
-            self.services = services;
-        }
+        *self.services_dirty = true;
         self.bars.mark_all_dirty();
         self.try_render();
     }

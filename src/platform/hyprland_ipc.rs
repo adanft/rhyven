@@ -260,7 +260,11 @@ impl EventStream {
         loop {
             match self.stream.read(&mut chunk) {
                 Ok(0) => return None,
-                Ok(count) => self.absorb(&chunk[..count]),
+                Ok(count) => {
+                    if let Some(bytes) = chunk.get(..count) {
+                        self.absorb(bytes);
+                    }
+                }
                 Err(error) if error.kind() == io::ErrorKind::WouldBlock => break,
                 Err(error) if error.kind() == io::ErrorKind::Interrupted => continue,
                 Err(_) => return None,

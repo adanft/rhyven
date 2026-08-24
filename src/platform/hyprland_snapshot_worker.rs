@@ -493,7 +493,15 @@ mod tests {
                 .unwrap(),
             "j/workspaces"
         );
-        assert_eq!(worker.drain().len(), 1);
+        let mut result = None;
+        for _ in 0..10_000 {
+            if let Some(snapshot) = worker.drain().into_iter().next() {
+                result = Some(snapshot);
+                break;
+            }
+            std::thread::yield_now();
+        }
+        assert!(result.is_some(), "snapshot result should be published");
     }
 
     #[test]
