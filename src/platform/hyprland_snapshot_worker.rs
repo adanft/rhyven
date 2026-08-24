@@ -4,7 +4,7 @@ use super::hyprland_ipc::{self, SocketPaths};
 use std::collections::VecDeque;
 use std::os::fd::{AsRawFd, FromRawFd, OwnedFd, RawFd};
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::{mpsc, Arc, Mutex};
+use std::sync::{Arc, Mutex, mpsc};
 use std::thread::{self, JoinHandle, Thread};
 
 const EFD_CLOEXEC: i32 = 0o2000000;
@@ -20,6 +20,7 @@ unsafe extern "C" {
 pub(crate) enum SnapshotKind {
     Monitors,
     Full,
+    Urgent,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -28,6 +29,7 @@ pub(crate) struct SnapshotDemand {
     pub(crate) epoch: u64,
     pub(crate) connection_epoch: u64,
     pub(crate) paths: SocketPaths,
+    pub(crate) urgent: bool,
 }
 
 impl SnapshotDemand {
@@ -40,6 +42,19 @@ impl SnapshotDemand {
                 request: "".into(),
                 event: "".into(),
             },
+            urgent: false,
+        }
+    }
+    pub(crate) fn urgent(epoch: u64) -> Self {
+        Self {
+            kind: SnapshotKind::Urgent,
+            epoch,
+            connection_epoch: 0,
+            paths: SocketPaths {
+                request: "".into(),
+                event: "".into(),
+            },
+            urgent: true,
         }
     }
     pub(crate) fn full(epoch: u64) -> Self {
@@ -51,6 +66,7 @@ impl SnapshotDemand {
                 request: "".into(),
                 event: "".into(),
             },
+            urgent: false,
         }
     }
 
@@ -58,6 +74,7 @@ impl SnapshotDemand {
         if newer.kind == SnapshotKind::Full {
             self.kind = SnapshotKind::Full;
         }
+        self.urgent |= newer.urgent;
         self.epoch = self.epoch.max(newer.epoch);
         self.connection_epoch = self.connection_epoch.max(newer.connection_epoch);
         if newer.epoch >= self.epoch {
@@ -70,6 +87,7 @@ impl SnapshotDemand {
 pub(crate) struct HyprlandSnapshot {
     pub(crate) workspaces: Option<String>,
     pub(crate) monitors: Option<String>,
+    pub(crate) clients: Option<String>,
     pub(crate) epoch: u64,
     pub(crate) connection_epoch: u64,
     pub(crate) failed: bool,
@@ -198,21 +216,29 @@ fn run(
         if cancelled.load(Ordering::Acquire) {
             break;
         }
-        let monitors = request(&demand.paths, "j/monitors");
+        let monitors = (demand.kind != SnapshotKind::Urgent)
+            .then(|| request(&demand.paths, "j/monitors"))
+            .flatten();
         let workspaces = if demand.kind == SnapshotKind::Full {
             request(&demand.paths, "j/workspaces")
         } else {
             None
         };
+        let clients = demand
+            .urgent
+            .then(|| request(&demand.paths, "j/clients"))
+            .flatten();
         let snapshot = HyprlandSnapshot {
             workspaces,
             monitors,
+            clients,
             epoch: demand.epoch,
             connection_epoch: demand.connection_epoch,
             failed: false,
         };
-        let failed = snapshot.monitors.is_none()
-            || (demand.kind == SnapshotKind::Full && snapshot.workspaces.is_none());
+        let failed = (demand.kind != SnapshotKind::Urgent && snapshot.monitors.is_none())
+            || (demand.kind == SnapshotKind::Full && snapshot.workspaces.is_none())
+            || (demand.urgent && snapshot.clients.is_none());
         publish(&result, HyprlandSnapshot { failed, ..snapshot });
         signal(wake.as_raw_fd());
     }
@@ -230,16 +256,17 @@ fn publish(slot: &Arc<Mutex<VecDeque<HyprlandSnapshot>>>, incoming: HyprlandSnap
         slot.push_back(incoming);
         return;
     }
-    if incoming.workspaces.is_some() {
-        slot.clear();
-        slot.push_back(incoming);
-    } else {
-        slot.retain(|old| old.workspaces.is_some());
-        if slot.len() == 2 {
-            slot.pop_front();
-        }
-        slot.push_back(incoming);
+    if slot.len() == 4 {
+        let evict = if incoming.clients.is_some() {
+            slot.iter()
+                .position(|old| old.workspaces.is_none())
+                .unwrap_or(0)
+        } else {
+            0
+        };
+        slot.remove(evict);
     }
+    slot.push_back(incoming);
 }
 
 fn signal(fd: RawFd) {
@@ -315,6 +342,7 @@ mod tests {
             HyprlandSnapshot {
                 workspaces: Some("w".into()),
                 monitors: Some("m1".into()),
+                clients: None,
                 epoch: 1,
                 connection_epoch: 1,
                 failed: false,
@@ -325,6 +353,7 @@ mod tests {
             HyprlandSnapshot {
                 workspaces: None,
                 monitors: Some("m2".into()),
+                clients: None,
                 epoch: 2,
                 connection_epoch: 1,
                 failed: false,
@@ -336,5 +365,65 @@ mod tests {
         let result = slot.lock().unwrap().pop_front().unwrap();
         assert!(result.workspaces.is_none());
         assert_eq!(result.monitors.as_deref(), Some("m2"));
+    }
+
+    #[test]
+    fn saturated_queue_keeps_full_topology_and_distinct_newer_results() {
+        let slot = Arc::new(Mutex::new(VecDeque::new()));
+        let snapshot = |epoch: u64,
+                        workspaces: Option<&str>,
+                        monitors: Option<&str>,
+                        clients: Option<&str>| HyprlandSnapshot {
+            workspaces: workspaces.map(str::to_owned),
+            monitors: monitors.map(str::to_owned),
+            clients: clients.map(str::to_owned),
+            epoch,
+            connection_epoch: 2,
+            failed: false,
+        };
+        publish(&slot, snapshot(1, Some("full"), Some("m1"), None));
+        publish(&slot, snapshot(2, None, Some("m2"), None));
+        publish(&slot, snapshot(3, None, Some("m3"), None));
+        publish(&slot, snapshot(4, None, Some("m4"), None));
+        publish(&slot, snapshot(5, None, None, Some("clients")));
+        let results: Vec<_> = slot.lock().unwrap().iter().cloned().collect();
+
+        assert!(
+            results
+                .iter()
+                .any(|result| result.workspaces.as_deref() == Some("full"))
+        );
+        assert!(!results.iter().any(|result| result.epoch == 2));
+        assert!(
+            results.iter().any(|result| result.epoch == 3)
+                && results.iter().any(|result| result.epoch == 4)
+        );
+
+        assert_eq!(
+            results.last().and_then(|result| result.clients.as_deref()),
+            Some("clients")
+        );
+    }
+
+    #[test]
+    fn busy_submit_signals_and_retry_runs_request_once() {
+        let worker = HyprlandSnapshotWorker::with_requester(Box::new(|_, command| {
+            assert_eq!(command, "j/clients");
+            Some("clients".into())
+        }))
+        .unwrap();
+        let guard = worker.state.lock().unwrap();
+        assert!(!worker.submit(SnapshotDemand::urgent(7)));
+        drop(guard);
+        assert!(worker.submit(SnapshotDemand::urgent(7)));
+        for _ in 0..10_000 {
+            if let Some(result) = worker.drain().into_iter().next() {
+                assert_eq!(result.clients.as_deref(), Some("clients"));
+                assert_eq!(result.epoch, 7);
+                return;
+            }
+            std::thread::yield_now();
+        }
+        panic!("retried urgent request was not delivered");
     }
 }

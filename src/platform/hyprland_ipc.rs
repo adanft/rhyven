@@ -376,6 +376,25 @@ pub(crate) fn parse_active_workspaces(reply: &str) -> Vec<(String, i32)> {
 ///
 /// A `j/clients` reply's own `address` field carries a `0x` prefix the event socket's bare-hex
 /// form does not, so both sides are normalized before comparing.
+pub(crate) fn parse_client_urgencies(reply: &str) -> Vec<(i32, bool)> {
+    reply
+        .split("\"address\":")
+        .skip(1)
+        .filter_map(|segment| {
+            let urgent = segment
+                .split("\"urgent\":")
+                .nth(1)?
+                .split([',', '}'])
+                .next()?
+                .trim()
+                == "true";
+            let workspace = field(segment, "\"id\":")?.trim().parse().ok()?;
+            Some((workspace, urgent))
+        })
+        .collect()
+}
+
+#[cfg(test)]
 pub(crate) fn parse_client_workspace(reply: &str, address: &str) -> Option<i32> {
     let address = address.trim_start_matches("0x");
     reply.split("\"address\":").skip(1).find_map(|segment| {
@@ -630,6 +649,12 @@ mod tests {
     #[test]
     fn an_unknown_address_resolves_to_nothing() {
         assert_eq!(parse_client_workspace(CLIENTS, "deadbeef"), None);
+    }
+
+    #[test]
+    fn client_snapshot_preserves_true_and_false_urgency() {
+        let clients = r#"[{"address":"0x1","workspace":{"id":3},"urgent":true},{"address":"0x2","workspace":{"id":4},"urgent":false}]"#;
+        assert_eq!(parse_client_urgencies(clients), vec![(3, true), (4, false)]);
     }
 
     #[test]

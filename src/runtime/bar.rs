@@ -421,6 +421,23 @@ impl Bars {
     /// focused, so a resolved event can never fight the invariant that a workspace you're
     /// looking at is never also urgent. Returns whether anything actually changed, so the caller
     /// knows whether to redraw.
+    pub(crate) fn replace_urgent(&mut self, urgency: &[(i32, bool)]) -> bool {
+        let before = self.urgent_workspaces.clone();
+        self.urgent_workspaces.clear();
+        for (workspace_id, urgent) in urgency {
+            if *urgent
+                && !self
+                    .workspaces
+                    .iter()
+                    .any(|workspace| workspace.id == *workspace_id && workspace.focused)
+            {
+                self.urgent_workspaces.insert(*workspace_id);
+            }
+        }
+        before != self.urgent_workspaces
+    }
+
+    #[cfg(test)]
     pub(crate) fn mark_urgent(&mut self, workspace_id: i32) -> bool {
         if self
             .workspaces

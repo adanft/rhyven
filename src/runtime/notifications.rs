@@ -34,7 +34,9 @@ use crate::platform::battery::{self, Battery};
 use crate::platform::bluetooth_agent::{AgentEvent, BluetoothAgent, PendingCall};
 use crate::platform::directory_watch::{DirectoryWatcher, RefreshDebounce};
 use crate::platform::hyprland_ipc::{self, EventStream, HyprEvent, SocketPaths};
-use crate::platform::hyprland_snapshot_worker::{HyprlandSnapshotWorker, SnapshotDemand};
+use crate::platform::hyprland_snapshot_worker::{
+    HyprlandSnapshot, HyprlandSnapshotWorker, SnapshotDemand,
+};
 use crate::platform::icon_worker::{Admission, IconBitmapKey, IconRequest, IconWorker};
 use crate::platform::local_time::relative_age;
 use crate::platform::log::{self, Level, Log};
@@ -1565,24 +1567,14 @@ impl NotificationRuntime {
     /// Resolves one urgent client to its workspace via `j/clients`. A missing socket, a failed
     /// or timed-out request, or an address `j/clients` doesn't report all degrade to doing
     /// nothing — urgency is a hint the bar can afford to miss, not a fact anything else depends
-    fn handle_urgent(&mut self, address: &str) {
-        let Some(paths) = self.hypr_sockets.as_ref() else {
+    fn handle_urgent(&mut self, _address: &str) {
+        let Some(paths) = self.hypr_sockets.clone() else {
             return;
         };
-        let Some(reply) = hyprland_ipc::request(paths, "j/clients") else {
-            self.log.error(
-                "bar.urgent",
-                &format!("could not resolve urgent client {address}"),
-            );
-            return;
-        };
-        let Some(workspace_id) = hyprland_ipc::parse_client_workspace(&reply, address) else {
-            return;
-        };
-        if self.bars.mark_urgent(workspace_id) {
-            self.bars.mark_all_dirty();
-            self.try_render();
-        }
+        let mut demand = SnapshotDemand::urgent(self.hypr_focus_epoch);
+        demand.connection_epoch = self.hypr_connection_epoch;
+        demand.paths = paths;
+        self.submit_hypr_demand(demand);
     }
 
     fn refresh_workspaces_startup(&mut self, paths: &SocketPaths) {
@@ -1675,11 +1667,19 @@ impl NotificationRuntime {
             self.submit_hypr_demand(demand);
         }
         for snapshot in snapshots {
-            if snapshot.connection_epoch != self.hypr_connection_epoch {
+            if !snapshot_matches_connection(&snapshot, self.hypr_connection_epoch) {
                 continue;
             }
             if snapshot.failed {
                 continue;
+            }
+            if let Some(clients) = snapshot.clients.as_deref()
+                && self
+                    .bars
+                    .replace_urgent(&hyprland_ipc::parse_client_urgencies(clients))
+            {
+                self.bars.mark_all_dirty();
+                self.try_render();
             }
             if let (Some(workspaces), Some(monitors)) =
                 (snapshot.workspaces.as_deref(), snapshot.monitors.as_deref())
@@ -6120,10 +6120,28 @@ unsafe extern "C" fn frame_done(data: *mut c_void, callback: *mut wl_callback, _
     }
 }
 
+fn snapshot_matches_connection(snapshot: &HyprlandSnapshot, connection_epoch: u64) -> bool {
+    snapshot.connection_epoch == connection_epoch
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
     use crate::platform::icon::IconPixels;
+
+    #[test]
+    fn stale_snapshot_epoch_is_rejected_after_reconnect() {
+        let snapshot = HyprlandSnapshot {
+            workspaces: Some("old".into()),
+            monitors: Some("old".into()),
+            clients: Some("old".into()),
+            epoch: 1,
+            connection_epoch: 3,
+            failed: false,
+        };
+        assert!(!snapshot_matches_connection(&snapshot, 4));
+        assert!(snapshot_matches_connection(&snapshot, 3));
+    }
 
     #[test]
     fn compositor_batch_routing_prefers_structural_events() {
