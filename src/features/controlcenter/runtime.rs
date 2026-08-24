@@ -6,6 +6,7 @@ use super::model::{
     ethernet_control, heading_control, secret_control, sectioned, wired_profiles_control,
 };
 use super::scene::{self, ControlTarget, Layout};
+use super::worker::{RefreshAdmission, RefreshWorker};
 use crate::platform::audio::{self, AudioEvents, AudioState, Device, Stream};
 use crate::platform::backlight::{self, Brightness};
 use crate::platform::bluetooth::{self, AdapterInfo, Device as BluetoothDevice};
@@ -139,6 +140,23 @@ fn shown(field: &TextInput) -> String {
     field.display_text()
 }
 
+#[derive(Clone)]
+pub(crate) struct ControlCenterSnapshot {
+    pub(crate) bus_available: bool,
+    pub(crate) audio: AudioState,
+    pub(crate) outputs: Vec<Device>,
+    pub(crate) inputs: Vec<Device>,
+    pub(crate) streams: Vec<Stream>,
+    pub(crate) networks: Vec<Network>,
+    pub(crate) adapters: Vec<NetworkDevice>,
+    pub(crate) bluetooth_adapter: Option<AdapterInfo>,
+    pub(crate) wired_profiles: Vec<Profile>,
+    pub(crate) bluetooth_devices: Vec<BluetoothDevice>,
+    pub(crate) brightness: Option<Brightness>,
+    pub(crate) services: SystemServices,
+    pub(crate) uptime: Option<String>,
+}
+
 pub(crate) struct ControlCenterFeature {
     /// The main context the bus dispatches through, and which this overlay's poll cycle drives.
     ///
@@ -151,6 +169,9 @@ pub(crate) struct ControlCenterFeature {
     /// `sources_ready`. Held rather than passed, because the session hands descriptors around by
     /// index and knows nothing about what produced them.
     plan: Option<GlibPoll>,
+    worker: Option<RefreshWorker>,
+    applied_generation: u64,
+    pending_refresh: bool,
     /// The system bus, absent when there is none to reach. Without it the network, Bluetooth,
     /// and power rows simply do not appear — the panel still offers whatever else it can.
     bus: Option<SystemBus>,
@@ -308,6 +329,9 @@ impl Default for ControlCenterFeature {
             bus,
             context,
             plan: None,
+            worker: RefreshWorker::new(),
+            applied_generation: 0,
+            pending_refresh: false,
             typed: TextInput::default(),
             secret_agent: None,
             pending_secret: None,
@@ -416,48 +440,52 @@ impl ControlCenterFeature {
         due |= self.settle_draft(now);
         // The slider's own deadlines first: what the user is holding is more urgent than
         // anything on a three-second clock, and settling one changes what the rows say.
-        if now >= self.next_network {
+        if now >= self.next_network || now >= self.next_uptime {
             self.next_network = now + NETWORK_POLL;
-            if let Some(bus) = self.bus.as_ref() {
-                self.services = system_services::read(bus);
-                let fresh = wifi::networks(bus);
-                // Refresh authoritative adapter presence before deciding whether retained
-                // networks are still valid; otherwise a removed radio survives one poll.
-                self.adapters = network_devices::devices(bus);
-                let usable = self.services.wireless_enabled == Some(true)
-                    && self
-                        .adapters
-                        .iter()
-                        .any(|device| device.adapter == Adapter::Wireless);
-                if !usable {
-                    self.wifi_scanning = false;
-                    self.scan_deadline = None;
-                    self.networks.clear();
-                    self.last_nonempty_networks.clear();
-                    self.pending_wifi_attempt.take();
-                } else {
-                    retain_wifi_answer(
-                        &mut self.last_nonempty_networks,
-                        &mut self.networks,
-                        fresh,
-                        self.wifi_scanning,
-                    );
-                }
-                if self.wifi_scanning && self.scan_deadline.is_some_and(|deadline| now >= deadline)
-                {
-                    self.wifi_scanning = false;
-                    self.scan_deadline = None;
-                }
-                self.bluetooth_adapter = bluetooth::adapter(bus);
-                self.wired_profiles = network_devices::profiles(bus);
-            }
-            self.settle_wifi_attempt(now);
-            self.bluetooth_devices = bluetooth::devices();
+            self.next_uptime = now + UPTIME_POLL;
+            self.pending_refresh = true;
             due = true;
         }
-        if now >= self.next_uptime {
-            self.next_uptime = now + UPTIME_POLL;
-            self.uptime = crate::platform::system_stats::uptime();
+        if self.pending_refresh
+            && let Some(worker) = self.worker.as_ref()
+            && matches!(
+                worker.submit(),
+                RefreshAdmission::Accepted | RefreshAdmission::Coalesced
+            )
+        {
+            self.pending_refresh = false;
+        }
+        if let Some(worker) = self.worker.as_ref()
+            && let Some((generation, snapshot)) = worker.take()
+            && generation > self.applied_generation
+        {
+            self.applied_generation = generation;
+            self.audio = snapshot.audio;
+            self.outputs = snapshot.outputs;
+            self.inputs = snapshot.inputs;
+            self.streams = snapshot.streams;
+            if snapshot.bus_available {
+                self.services = snapshot.services;
+                self.adapters = snapshot.adapters;
+                self.bluetooth_adapter = snapshot.bluetooth_adapter;
+                self.wired_profiles = snapshot.wired_profiles;
+                self.bluetooth_devices = snapshot.bluetooth_devices;
+            }
+            self.brightness = snapshot.brightness;
+            retain_wifi_answer(
+                &mut self.last_nonempty_networks,
+                &mut self.networks,
+                snapshot.networks,
+                self.wifi_scanning,
+            );
+            self.uptime = snapshot.uptime;
+            self.pending_refresh = false;
+            self.settle_wifi_attempt(now);
+            due = true;
+        }
+        if self.wifi_scanning && self.scan_deadline.is_some_and(|deadline| now >= deadline) {
+            self.wifi_scanning = false;
+            self.scan_deadline = None;
             due = true;
         }
         if !due {
@@ -1465,6 +1493,11 @@ impl OverlayFeature for ControlCenterFeature {
 
     fn prepare_sources(&mut self) -> FeatureSources {
         let mut sources = self.prepare_bus();
+        if let Some(worker) = self.worker.as_ref() {
+            sources
+                .fds
+                .push((worker.fd(), crate::platform::timer::POLLIN));
+        }
         self.audio_source = self.audio_events.as_ref().map(|events| {
             let index = sources.fds.len();
             sources
@@ -1489,6 +1522,9 @@ impl OverlayFeature for ControlCenterFeature {
     /// subscription said moved, and whatever fell due while this cycle was waiting.
     fn sources_ready(&mut self, revents: &[i16]) -> OverlayEffect {
         let bus = self.dispatch_bus(revents);
+        if let Some(worker) = self.worker.as_ref() {
+            worker.drain_event();
+        }
         let audio = match self.audio_source {
             Some(index) if revents.get(index).is_some_and(|ready| *ready != 0) => {
                 self.drain_audio()
@@ -1697,6 +1733,9 @@ pub(crate) fn run(
     control: crate::platform::control::Server,
 ) -> Result<(), String> {
     let mut feature = ControlCenterFeature::default();
+    if feature.worker.is_none() {
+        return Err("control center refresh worker is unavailable".into());
+    }
     if let Some(anchor_x) = anchor_x {
         feature.anchor_x = anchor_x as f32;
     }
@@ -1898,6 +1937,9 @@ mod tests {
             bus: None,
             context: None,
             plan: None,
+            worker: None,
+            applied_generation: 0,
+            pending_refresh: false,
             typed: TextInput::default(),
             secret_agent: None,
             pending_secret: None,
