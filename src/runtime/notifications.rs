@@ -35,7 +35,7 @@ use crate::platform::bluetooth_agent::{AgentEvent, BluetoothAgent, PendingCall};
 use crate::platform::directory_watch::{DirectoryWatcher, RefreshDebounce};
 use crate::platform::hyprland_ipc::{self, EventStream, HyprEvent, SocketPaths};
 use crate::platform::hyprland_snapshot_worker::{
-    HyprlandSnapshot, HyprlandSnapshotWorker, SnapshotDemand,
+    DispatchDemand, HyprlandSnapshot, HyprlandSnapshotWorker, SnapshotDemand,
 };
 use crate::platform::icon_worker::{Admission, IconBitmapKey, IconRequest, IconWorker};
 use crate::platform::local_time::relative_age;
@@ -384,6 +384,7 @@ struct NotificationRuntime {
     hypr_connection_epoch: u64,
     hypr_focus_epoch: u64,
     pending_hypr_demand: Option<SnapshotDemand>,
+    pending_hypr_dispatch: Option<DispatchDemand>,
     latest_focus: HashMap<String, (i32, u64)>,
     latest_focused_output: Option<(String, u64)>,
     /// When a dropped stream may be retried. Without a deadline the poll would block forever and
@@ -732,6 +733,7 @@ impl NotificationRuntime {
             hypr_connection_epoch: 0,
             hypr_focus_epoch: 0,
             pending_hypr_demand: None,
+            pending_hypr_dispatch: None,
             latest_focus: HashMap::new(),
             latest_focused_output: None,
             hypr_retry_at: Instant::now(),
@@ -1665,6 +1667,9 @@ impl NotificationRuntime {
             .unwrap_or_default();
         if let Some(demand) = self.pending_hypr_demand.take() {
             self.submit_hypr_demand(demand);
+        }
+        if let Some(dispatch) = self.pending_hypr_dispatch.take() {
+            self.submit_hypr_dispatch(dispatch);
         }
         for snapshot in snapshots {
             if !snapshot_matches_connection(&snapshot, self.hypr_connection_epoch) {
@@ -3039,15 +3044,24 @@ impl NotificationRuntime {
     /// `workspace N` form Hyprland's stock dispatch grammar accepts — this build routes every
     /// dispatch through a Lua config layer that rejects the plain form outright.
     fn activate_workspace(&mut self, id: i32) {
-        let Some(paths) = self.hypr_sockets.as_ref() else {
+        let Some(paths) = self.hypr_sockets.clone() else {
             return;
         };
-        let command = format!("dispatch hl.dsp.focus({{ workspace = {id} }})");
-        if hyprland_ipc::request(paths, &command).is_none() {
-            self.log.error(
-                "bar.workspace-switch",
-                &format!("the compositor did not accept a switch to workspace {id}"),
-            );
+        let dispatch = DispatchDemand {
+            id,
+            connection_epoch: self.hypr_connection_epoch,
+            paths,
+        };
+        self.submit_hypr_dispatch(dispatch);
+    }
+
+    fn submit_hypr_dispatch(&mut self, dispatch: DispatchDemand) {
+        let Some(worker) = self.hypr_worker.as_ref() else {
+            self.pending_hypr_dispatch = Some(dispatch);
+            return;
+        };
+        if !worker.submit_dispatch(dispatch.clone()) {
+            self.pending_hypr_dispatch = Some(dispatch);
         }
     }
 

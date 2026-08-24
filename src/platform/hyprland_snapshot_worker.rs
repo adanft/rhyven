@@ -24,6 +24,13 @@ pub(crate) enum SnapshotKind {
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct DispatchDemand {
+    pub(crate) id: i32,
+    pub(crate) connection_epoch: u64,
+    pub(crate) paths: SocketPaths,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) struct SnapshotDemand {
     pub(crate) kind: SnapshotKind,
     pub(crate) epoch: u64,
@@ -95,6 +102,7 @@ pub(crate) struct HyprlandSnapshot {
 
 struct RequestState {
     queued: Option<SnapshotDemand>,
+    dispatch: Option<DispatchDemand>,
 }
 type Requester = Box<dyn Fn(&SocketPaths, &str) -> Option<String> + Send + 'static>;
 
@@ -122,7 +130,10 @@ impl HyprlandSnapshotWorker {
         }
         // SAFETY: fd is a valid, uniquely owned descriptor returned by eventfd above.
         let wake = Arc::new(unsafe { OwnedFd::from_raw_fd(fd) });
-        let state = Arc::new(Mutex::new(RequestState { queued: None }));
+        let state = Arc::new(Mutex::new(RequestState {
+            queued: None,
+            dispatch: None,
+        }));
         let cancelled = Arc::new(AtomicBool::new(false));
         let result = Arc::new(Mutex::new(VecDeque::with_capacity(2)));
         let (parker_sender, parker_receiver) = mpsc::sync_channel(1);
@@ -174,6 +185,18 @@ impl HyprlandSnapshotWorker {
         true
     }
 
+    /// Queues the latest workspace dispatch without sharing snapshot capacity.
+    pub(crate) fn submit_dispatch(&self, demand: DispatchDemand) -> bool {
+        let Ok(mut state) = self.state.try_lock() else {
+            signal(self.wake.as_raw_fd());
+            return false;
+        };
+        state.dispatch = Some(demand);
+        drop(state);
+        self.parker.unpark();
+        true
+    }
+
     pub(crate) fn drain(&self) -> Vec<HyprlandSnapshot> {
         consume(self.fd());
         self.result
@@ -204,8 +227,33 @@ fn run(
     result: Arc<Mutex<VecDeque<HyprlandSnapshot>>>,
     request: Requester,
 ) {
+    // Alternate when both slots are ready so continuous clicks cannot starve snapshots.
+    let mut prefer_dispatch = true;
     loop {
-        let demand = state.lock().ok().and_then(|mut state| state.queued.take());
+        let (dispatch, demand) = state.lock().ok().map_or((None, None), |mut state| {
+            let both_ready = state.dispatch.is_some() && state.queued.is_some();
+            if both_ready && prefer_dispatch {
+                prefer_dispatch = false;
+                (state.dispatch.take(), None)
+            } else if both_ready {
+                prefer_dispatch = true;
+                (None, state.queued.take())
+            } else if state.dispatch.is_some() {
+                (state.dispatch.take(), None)
+            } else {
+                (None, state.queued.take())
+            }
+        });
+        if let Some(dispatch) = dispatch {
+            let command = format!("dispatch hl.dsp.focus({{ workspace = {} }})", dispatch.id);
+            if request(&dispatch.paths, &command).is_none() {
+                eprintln!(
+                    "wayface: compositor rejected workspace dispatch {}",
+                    dispatch.id
+                );
+            }
+            continue;
+        }
         let Some(demand) = demand else {
             if cancelled.load(Ordering::Acquire) {
                 break;
@@ -403,6 +451,81 @@ mod tests {
             results.last().and_then(|result| result.clients.as_deref()),
             Some("clients")
         );
+    }
+
+    #[test]
+    fn dispatch_and_snapshot_both_run_with_dispatch_first_fairness() {
+        let (commands, invoked) = mpsc::sync_channel(4);
+        let worker = HyprlandSnapshotWorker::with_requester(Box::new(move |_, command| {
+            commands.send(command.to_owned()).unwrap();
+            Some("ok".into())
+        }))
+        .unwrap();
+        let paths = SocketPaths {
+            request: "request".into(),
+            event: "event".into(),
+        };
+        {
+            let mut state = worker.state.lock().unwrap();
+            state.queued = Some(SnapshotDemand::full(1));
+            state.dispatch = Some(DispatchDemand {
+                id: 7,
+                connection_epoch: 3,
+                paths,
+            });
+        }
+        worker.parker.unpark();
+        assert_eq!(
+            invoked
+                .recv_timeout(std::time::Duration::from_secs(2))
+                .unwrap(),
+            "dispatch hl.dsp.focus({ workspace = 7 })"
+        );
+        assert_eq!(
+            invoked
+                .recv_timeout(std::time::Duration::from_secs(2))
+                .unwrap(),
+            "j/monitors"
+        );
+        assert_eq!(
+            invoked
+                .recv_timeout(std::time::Duration::from_secs(2))
+                .unwrap(),
+            "j/workspaces"
+        );
+        assert_eq!(worker.drain().len(), 1);
+    }
+
+    #[test]
+    fn dispatch_is_coalesced_and_does_not_publish_snapshot_results() {
+        let (commands, invoked) = mpsc::sync_channel(2);
+        let worker = HyprlandSnapshotWorker::with_requester(Box::new(move |_, command| {
+            commands.send(command.to_owned()).unwrap();
+            Some("ok".into())
+        }))
+        .unwrap();
+        let paths = SocketPaths {
+            request: "request".into(),
+            event: "event".into(),
+        };
+        assert!(worker.submit_dispatch(DispatchDemand {
+            id: 1,
+            connection_epoch: 4,
+            paths: paths.clone()
+        }));
+        assert!(worker.submit_dispatch(DispatchDemand {
+            id: 2,
+            connection_epoch: 4,
+            paths
+        }));
+        assert_eq!(
+            invoked
+                .recv_timeout(std::time::Duration::from_secs(2))
+                .unwrap(),
+            "dispatch hl.dsp.focus({ workspace = 2 })"
+        );
+        std::thread::sleep(std::time::Duration::from_millis(1));
+        assert!(worker.drain().is_empty());
     }
 
     #[test]
