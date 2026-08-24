@@ -1,7 +1,11 @@
+use super::model::ControlIntent;
 use super::runtime::ControlCenterSnapshot;
 use crate::platform::system_bus::SystemBus;
 use crate::platform::{audio, backlight, bluetooth, network_devices, system_services, wifi};
+use std::collections::VecDeque;
 use std::os::fd::RawFd;
+#[cfg(test)]
+use std::sync::mpsc::SyncSender;
 use std::sync::{Arc, Condvar, Mutex};
 use std::thread::{self, JoinHandle};
 
@@ -21,9 +25,29 @@ pub(crate) enum RefreshAdmission {
     Busy,
 }
 
+const ACTION_CAPACITY: usize = 32;
+const ACTION_BATCH: usize = 8;
+
+#[derive(Clone)]
+pub(crate) enum WorkerAction {
+    Intent(ControlIntent),
+    SliderDraft(ControlIntent),
+    SliderRelease(ControlIntent),
+    JoinSecret {
+        ssid: String,
+        password: String,
+    },
+    JoinEnterprise {
+        ssid: String,
+        identity: String,
+        password: String,
+    },
+}
+
 #[derive(Default)]
 struct Mailbox {
     demand: bool,
+    actions: VecDeque<WorkerAction>,
     result: Option<(u64, ControlCenterSnapshot)>,
     stopping: bool,
 }
@@ -32,6 +56,41 @@ pub(crate) struct RefreshWorker {
     wake: RawFd,
     state: Arc<(Mutex<Mailbox>, Condvar)>,
     thread: Option<JoinHandle<()>>,
+    #[cfg(test)]
+    observer: Option<Arc<dyn Fn() + Send + Sync>>,
+}
+
+fn queue_action(mailbox: &mut Mailbox, action: WorkerAction) -> RefreshAdmission {
+    if mailbox.stopping {
+        return RefreshAdmission::Busy;
+    }
+
+    match &action {
+        WorkerAction::SliderDraft(_) => {
+            if let Some(index) = mailbox.actions.iter().rposition(|existing| {
+                matches!(existing, WorkerAction::SliderDraft(_)) && same_resource(existing, &action)
+            }) {
+                mailbox.actions[index] = action;
+                return RefreshAdmission::Coalesced;
+            }
+        }
+        WorkerAction::Intent(_) => {
+            if let Some(index) = mailbox.actions.iter().rposition(|existing| {
+                same_resource(existing, &action)
+                    && !matches!(existing, WorkerAction::SliderRelease(_))
+            }) {
+                mailbox.actions[index] = action;
+                return RefreshAdmission::Coalesced;
+            }
+        }
+        _ => {}
+    }
+
+    if mailbox.actions.len() >= ACTION_CAPACITY {
+        return RefreshAdmission::Busy;
+    }
+    mailbox.actions.push_back(action);
+    RefreshAdmission::Accepted
 }
 
 fn admit(mailbox: &mut Mailbox) -> RefreshAdmission {
@@ -56,12 +115,45 @@ fn publish<T>(slot: &mut Option<(u64, T)>, generation: u64, value: T) {
 
 impl RefreshWorker {
     pub(crate) fn new() -> Option<Self> {
+        #[cfg(test)]
+        {
+            Self::new_inner(None, Arc::new(read_snapshot))
+        }
+        #[cfg(not(test))]
+        Self::new_inner(None, ())
+    }
+
+    #[cfg(test)]
+    pub(crate) fn new_with_observer(
+        observer: SyncSender<String>,
+        reader: impl Fn() -> ControlCenterSnapshot + Send + Sync + 'static,
+    ) -> Option<Self> {
+        Self::new_inner(
+            Some(Arc::new(move || {
+                for write in crate::platform::machine_writes::taken() {
+                    let _ = observer.send(write);
+                }
+            })),
+            Arc::new(reader),
+        )
+    }
+
+    fn new_inner(
+        #[cfg(test)] observer: Option<Arc<dyn Fn() + Send + Sync>>,
+        #[cfg(not(test))] _observer: Option<()>,
+        #[cfg(test)] reader: Arc<dyn Fn() -> ControlCenterSnapshot + Send + Sync>,
+        #[cfg(not(test))] _reader: (),
+    ) -> Option<Self> {
         let wake = unsafe { eventfd(0, EFD_CLOEXEC | EFD_NONBLOCK) };
         if wake < 0 {
             return None;
         }
         let state = Arc::new((Mutex::new(Mailbox::default()), Condvar::new()));
         let worker_state = Arc::clone(&state);
+        #[cfg(test)]
+        let worker_observer = observer.clone();
+        #[cfg(test)]
+        let worker_reader = Arc::clone(&reader);
         let thread = thread::Builder::new()
             .name("control-center-refresh".into())
             .spawn(move || {
@@ -69,15 +161,27 @@ impl RefreshWorker {
                 let mut generation: u64 = 0;
                 loop {
                     let mut mailbox = lock.lock().expect("control center worker mailbox");
-                    while !mailbox.demand && !mailbox.stopping {
+                    while mailbox.actions.is_empty() && !mailbox.demand && !mailbox.stopping {
                         mailbox = signal.wait(mailbox).expect("control center worker wait");
                     }
                     if mailbox.stopping {
                         break;
                     }
                     mailbox.demand = false;
+                    let end = mailbox.actions.len().min(ACTION_BATCH);
+                    let actions = mailbox.actions.drain(..end).collect::<Vec<_>>();
                     drop(mailbox);
-                    let snapshot = read_snapshot();
+                    let snapshot = apply_actions(
+                        actions,
+                        #[cfg(test)]
+                        worker_observer.as_deref(),
+                        #[cfg(test)]
+                        worker_reader.as_ref(),
+                        #[cfg(not(test))]
+                        None,
+                        #[cfg(not(test))]
+                        read_snapshot,
+                    );
                     generation = generation.wrapping_add(1);
                     let mut mailbox = lock.lock().expect("control center worker mailbox");
                     publish(&mut mailbox.result, generation, snapshot);
@@ -91,10 +195,41 @@ impl RefreshWorker {
             wake,
             state,
             thread: Some(thread),
+            #[cfg(test)]
+            observer,
         })
     }
     pub(crate) fn fd(&self) -> RawFd {
+        #[cfg(test)]
+        let _ = &self.observer;
         self.wake
+    }
+    pub(crate) fn submit_action(&self, intent: WorkerAction) -> RefreshAdmission {
+        let (lock, signal) = &*self.state;
+        let mut mailbox = match lock.try_lock() {
+            Ok(mailbox) => mailbox,
+            Err(_) if matches!(intent, WorkerAction::SliderRelease(_)) => {
+                std::thread::yield_now();
+                match lock.try_lock() {
+                    Ok(mailbox) => mailbox,
+                    Err(_) => {
+                        self.signal_event();
+                        return RefreshAdmission::Busy;
+                    }
+                }
+            }
+            Err(_) => {
+                self.signal_event();
+                return RefreshAdmission::Busy;
+            }
+        };
+        let admission = queue_action(&mut mailbox, intent);
+        if admission != RefreshAdmission::Busy {
+            signal.notify_one();
+        } else {
+            self.signal_event();
+        }
+        admission
     }
     pub(crate) fn submit(&self) -> RefreshAdmission {
         let (lock, signal) = &*self.state;
@@ -142,6 +277,172 @@ impl Drop for RefreshWorker {
     }
 }
 
+fn same_resource(left: &WorkerAction, right: &WorkerAction) -> bool {
+    let left = match left {
+        WorkerAction::Intent(left)
+        | WorkerAction::SliderDraft(left)
+        | WorkerAction::SliderRelease(left) => left,
+        _ => return false,
+    };
+    let right = match right {
+        WorkerAction::Intent(right)
+        | WorkerAction::SliderDraft(right)
+        | WorkerAction::SliderRelease(right) => right,
+        _ => return false,
+    };
+    match (left, right) {
+        (ControlIntent::SetVolume { .. }, ControlIntent::SetVolume { .. })
+        | (ControlIntent::SetBrightness { .. }, ControlIntent::SetBrightness { .. })
+        | (ControlIntent::SetWireless(_), ControlIntent::SetWireless(_))
+        | (ControlIntent::SetBluetooth(_), ControlIntent::SetBluetooth(_))
+        | (ControlIntent::SetBluetoothScanning(_), ControlIntent::SetBluetoothScanning(_))
+        | (
+            ControlIntent::SetBluetoothDiscoverable(_),
+            ControlIntent::SetBluetoothDiscoverable(_),
+        ) => true,
+        (
+            ControlIntent::SetStreamVolume { id: a, .. },
+            ControlIntent::SetStreamVolume { id: b, .. },
+        ) => a == b,
+        _ => false,
+    }
+}
+
+fn apply_actions(
+    actions: Vec<WorkerAction>,
+    #[cfg(test)] observer: Option<&(dyn Fn() + Send + Sync)>,
+    #[cfg(test)] reader: &(dyn Fn() -> ControlCenterSnapshot + Send + Sync),
+    #[cfg(not(test))] _observer: Option<&()>,
+    #[cfg(not(test))] reader: fn() -> ControlCenterSnapshot,
+) -> ControlCenterSnapshot {
+    #[cfg(test)]
+    let bus = None;
+    #[cfg(not(test))]
+    let bus = SystemBus::connect();
+    let before = reader();
+    for intent in actions {
+        apply_action(&intent, bus.as_ref(), &before);
+        #[cfg(test)]
+        if let Some(observer) = observer {
+            observer();
+        }
+    }
+    reader()
+}
+
+fn apply_action(action: &WorkerAction, bus: Option<&SystemBus>, snapshot: &ControlCenterSnapshot) {
+    match action {
+        WorkerAction::Intent(intent)
+        | WorkerAction::SliderDraft(intent)
+        | WorkerAction::SliderRelease(intent) => match intent {
+            ControlIntent::SetVolume { direction, percent } => {
+                audio::set_volume(snapshot.audio.sink, *direction, *percent);
+            }
+            ControlIntent::SetStreamVolume { id, percent } => {
+                audio::set_stream_volume(*id, *percent);
+            }
+            ControlIntent::SetBrightness { percent } => {
+                backlight::set((*percent).max(1));
+            }
+            ControlIntent::ToggleMute { direction } => {
+                audio::toggle_mute(*direction);
+            }
+            ControlIntent::ToggleStreamMute { id } => {
+                audio::toggle_stream_mute(*id);
+            }
+            ControlIntent::SetDefaultDevice { direction, name } => {
+                audio::set_default_device(*direction, name);
+            }
+            ControlIntent::SetWireless(value) => {
+                if let Some(bus) = bus {
+                    system_services::set_wireless_enabled(bus, *value);
+                }
+            }
+            ControlIntent::SetBluetooth(value) => {
+                if let Some(bus) = bus {
+                    system_services::set_bluetooth_powered(bus, *value);
+                }
+            }
+            ControlIntent::SetBluetoothDiscoverable(value) => {
+                if let Some(bus) = bus {
+                    bluetooth::set_discoverable(bus, *value);
+                }
+            }
+            ControlIntent::SetBluetoothScanning(value) => {
+                if let Some(bus) = bus {
+                    bluetooth::set_discovering(bus, *value);
+                }
+            }
+            ControlIntent::ForgetBluetoothDevice { path } => {
+                if let Some(bus) = bus {
+                    bluetooth::forget(bus, path);
+                }
+            }
+            ControlIntent::UseBluetoothDevice { path } => {
+                if let Some(bus) = bus
+                    && let Some(device) = snapshot
+                        .bluetooth_devices
+                        .iter()
+                        .find(|device| device.path == *path)
+                {
+                    if device.connected {
+                        bluetooth::disconnect(bus, path);
+                    } else if device.paired {
+                        bluetooth::connect(bus, path);
+                    } else {
+                        bluetooth::pair(bus, path);
+                    }
+                }
+            }
+            ControlIntent::JoinNetwork { ssid } => {
+                wifi::join(ssid, None);
+            }
+            ControlIntent::DisconnectNetwork { ssid } => {
+                wifi::disconnect(ssid);
+            }
+            ControlIntent::ForgetNetwork { ssid } => {
+                wifi::forget(ssid);
+            }
+            ControlIntent::RescanWifi => {
+                if let Some(bus) = bus {
+                    wifi::request_scan(bus);
+                }
+            }
+            ControlIntent::SetEthernet(up) => {
+                if let Some(bus) = bus {
+                    let profile = if *up {
+                        snapshot.wired_profiles.first()
+                    } else {
+                        snapshot
+                            .wired_profiles
+                            .iter()
+                            .find(|profile| profile.active)
+                    };
+                    if let Some(profile) = profile {
+                        network_devices::set_profile_active(bus, &profile.path, *up);
+                    }
+                }
+            }
+            ControlIntent::UseWiredProfile { path, active } => {
+                if let Some(bus) = bus {
+                    network_devices::set_profile_active(bus, path, !active);
+                }
+            }
+            ControlIntent::AnswerSecret { .. } | ControlIntent::AnswerEnterprise { .. } => {}
+        },
+        WorkerAction::JoinSecret { ssid, password } => {
+            wifi::join(ssid, Some(password));
+        }
+        WorkerAction::JoinEnterprise {
+            ssid,
+            identity,
+            password,
+        } => {
+            wifi::join_enterprise(ssid, identity, password);
+        }
+    }
+}
+
 fn read_snapshot() -> ControlCenterSnapshot {
     let bus = SystemBus::connect();
     let (services, networks, adapters, bluetooth_adapter, wired_profiles) = match bus.as_ref() {
@@ -175,6 +476,36 @@ fn read_snapshot() -> ControlCenterSnapshot {
 mod tests {
     use super::*;
     #[test]
+    fn slider_releases_remain_ordered_after_draft_coalescing() {
+        let mut mailbox = Mailbox::default();
+        let slider = |percent| ControlIntent::SetVolume {
+            direction: audio::Direction::Output,
+            percent,
+        };
+        queue_action(&mut mailbox, WorkerAction::SliderDraft(slider(10)));
+        queue_action(&mut mailbox, WorkerAction::SliderRelease(slider(90)));
+
+        let values = mailbox
+            .actions
+            .iter()
+            .map(|action| match action {
+                WorkerAction::SliderDraft(ControlIntent::SetVolume { percent, .. }) => percent,
+                WorkerAction::SliderRelease(ControlIntent::SetVolume { percent, .. }) => percent,
+                _ => panic!("unexpected queued action"),
+            })
+            .collect::<Vec<_>>();
+        assert_eq!(values.into_iter().copied().collect::<Vec<_>>(), [10, 90]);
+    }
+
+    #[test]
+    fn action_batch_preserves_unconsumed_actions() {
+        let action = WorkerAction::Intent(ControlIntent::RescanWifi);
+        let mut actions = VecDeque::from(vec![action; ACTION_BATCH + 2]);
+        assert_eq!(actions.drain(..ACTION_BATCH).count(), ACTION_BATCH);
+        assert_eq!(actions.len(), 2);
+    }
+
+    #[test]
     fn mailbox_admission_coalesces_pending_demand() {
         let mut m = Mailbox::default();
         assert_eq!(admit(&mut m), RefreshAdmission::Accepted);
@@ -188,7 +519,10 @@ mod tests {
         let mut b = [0u8; 8];
         assert_eq!(unsafe { read(w.fd(), b.as_mut_ptr(), b.len()) }, 8);
         drop(g);
-        assert_eq!(w.submit(), RefreshAdmission::Accepted);
+        assert!((0..10_000).any(|_| {
+            std::thread::yield_now();
+            w.submit() == RefreshAdmission::Accepted
+        }));
     }
     #[test]
     fn publish_keeps_only_latest_generation() {

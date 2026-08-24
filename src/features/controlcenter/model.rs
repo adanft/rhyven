@@ -341,10 +341,12 @@ pub(crate) enum ControlIntent {
     AnswerSecret {
         accept: bool,
     },
+
     /// The answer to a network that wants an account. Same rule: only the decision travels.
     AnswerEnterprise {
         accept: bool,
     },
+
     SetBluetoothScanning(bool),
     RescanWifi,
     /// Brings the wired link up or takes it down, through its saved profile.

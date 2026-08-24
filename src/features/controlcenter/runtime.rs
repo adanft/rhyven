@@ -6,7 +6,7 @@ use super::model::{
     ethernet_control, heading_control, secret_control, sectioned, wired_profiles_control,
 };
 use super::scene::{self, ControlTarget, Layout};
-use super::worker::{RefreshAdmission, RefreshWorker};
+use super::worker::{RefreshAdmission, RefreshWorker, WorkerAction};
 use crate::platform::audio::{self, AudioEvents, AudioState, Device, Stream};
 use crate::platform::backlight::{self, Brightness};
 use crate::platform::bluetooth::{self, AdapterInfo, Device as BluetoothDevice};
@@ -28,6 +28,7 @@ use crate::shared::ui::Rect;
 use crate::shared::ui::motion;
 use crate::shared::ui::{LineMetrics, TextCursorMap, TextInput};
 use crate::theme::Theme;
+use std::collections::VecDeque;
 use std::time::{Duration, Instant};
 
 /// How often the panel asks again for what nothing tells it about.
@@ -172,6 +173,7 @@ pub(crate) struct ControlCenterFeature {
     worker: Option<RefreshWorker>,
     applied_generation: u64,
     pending_refresh: bool,
+    pending_actions: VecDeque<WorkerAction>,
     /// The system bus, absent when there is none to reach. Without it the network, Bluetooth,
     /// and power rows simply do not appear — the panel still offers whatever else it can.
     bus: Option<SystemBus>,
@@ -332,6 +334,7 @@ impl Default for ControlCenterFeature {
             worker: RefreshWorker::new(),
             applied_generation: 0,
             pending_refresh: false,
+            pending_actions: VecDeque::new(),
             typed: TextInput::default(),
             secret_agent: None,
             pending_secret: None,
@@ -365,6 +368,23 @@ impl Default for ControlCenterFeature {
 /// Opening the network list is the one moment somebody is definitely looking at it. Closing it is
 /// not, and neither is opening any other section: a scan keeps the radio busy, and running one to
 /// refresh a list nobody can see is battery spent on nothing.
+fn same_action_resource(left: &WorkerAction, right: &WorkerAction) -> bool {
+    let (WorkerAction::Intent(left), WorkerAction::Intent(right)) = (left, right) else {
+        return false;
+    };
+    match (left, right) {
+        (ControlIntent::SetVolume { .. }, ControlIntent::SetVolume { .. })
+        | (ControlIntent::SetBrightness { .. }, ControlIntent::SetBrightness { .. })
+        | (ControlIntent::SetWireless(_), ControlIntent::SetWireless(_))
+        | (ControlIntent::SetBluetooth(_), ControlIntent::SetBluetooth(_)) => true,
+        (
+            ControlIntent::SetStreamVolume { id: a, .. },
+            ControlIntent::SetStreamVolume { id: b, .. },
+        ) => a == b,
+        _ => false,
+    }
+}
+
 impl ControlCenterFeature {
     fn layout(&self) -> Layout {
         Layout::anchored_open(
@@ -436,7 +456,7 @@ impl ControlCenterFeature {
     /// Re-reads whatever has fallen due, and redraws only if the panel changed.
     fn reconcile(&mut self) -> OverlayEffect {
         let now = Instant::now();
-        let mut due = self.flush_draft(now);
+        let mut due = self.flush_draft(now, false);
         due |= self.settle_draft(now);
         // The slider's own deadlines first: what the user is holding is more urgent than
         // anything on a three-second clock, and settling one changes what the rows say.
@@ -446,15 +466,7 @@ impl ControlCenterFeature {
             self.pending_refresh = true;
             due = true;
         }
-        if self.pending_refresh
-            && let Some(worker) = self.worker.as_ref()
-            && matches!(
-                worker.submit(),
-                RefreshAdmission::Accepted | RefreshAdmission::Coalesced
-            )
-        {
-            self.pending_refresh = false;
-        }
+        self.flush_pending_actions();
         if let Some(worker) = self.worker.as_ref()
             && let Some((generation, snapshot)) = worker.take()
             && generation > self.applied_generation
@@ -544,7 +556,7 @@ impl ControlCenterFeature {
             sent: draft.and_then(|draft| draft.sent),
             next_write: draft.map_or(now, |draft| draft.next_write),
         });
-        self.flush_draft(now);
+        self.flush_draft(now, false);
         let changed = self.rebuilt_changed();
         self.redraw_if(changed)
     }
@@ -553,7 +565,7 @@ impl ControlCenterFeature {
     ///
     /// Reports whether anything was written, so a caller can tell a slider that moved from one
     /// that only looks like it did.
-    fn flush_draft(&mut self, now: Instant) -> bool {
+    fn flush_draft(&mut self, now: Instant, committed: bool) -> bool {
         let Some(draft) = self.draft else {
             return false;
         };
@@ -566,7 +578,7 @@ impl ControlCenterFeature {
         let Some(intent) = self.rows[index].slide_intent(draft.percent) else {
             return false;
         };
-        self.write_slider(intent);
+        self.write_slider(intent, committed);
         if let Some(held) = self.draft.as_mut() {
             held.sent = Some(draft.percent);
             held.next_write = now + SLIDER_WRITE;
@@ -579,20 +591,59 @@ impl ControlCenterFeature {
     /// Split from [`Self::perform`] because that ends in a full re-read: every audio endpoint,
     /// every network property, the Bluetooth listing. Doing that between one pointer event and
     /// the next is what made a drag the most expensive gesture in this panel.
-    fn write_slider(&mut self, intent: ControlIntent) {
-        match intent {
-            ControlIntent::SetVolume { direction, percent } => {
-                audio::set_volume(self.audio.sink, direction, percent);
+    fn write_slider(&mut self, intent: ControlIntent, committed: bool) {
+        let action = if committed {
+            WorkerAction::SliderRelease(intent)
+        } else {
+            WorkerAction::SliderDraft(intent)
+        };
+        let Some(worker) = self.worker.as_ref() else {
+            return;
+        };
+        match worker.submit_action(action.clone()) {
+            RefreshAdmission::Accepted | RefreshAdmission::Coalesced => {
+                self.pending_refresh = true;
             }
-            ControlIntent::SetStreamVolume { id, percent } => {
-                audio::set_stream_volume(id, percent);
+            RefreshAdmission::Busy => self.enqueue_pending_action(action),
+        }
+    }
+
+    fn enqueue_pending_action(&mut self, action: WorkerAction) {
+        if let WorkerAction::SliderDraft(_) = &action
+            && let Some(existing) = self.pending_actions.iter_mut().rev().find(|existing| {
+                matches!(existing, WorkerAction::SliderDraft(_))
+                    && same_action_resource(existing, &action)
+            })
+        {
+            *existing = action;
+            return;
+        }
+        if self.pending_actions.len() < 32 {
+            self.pending_actions.push_back(action);
+        }
+    }
+
+    fn flush_pending_actions(&mut self) {
+        let Some(worker) = self.worker.as_ref() else {
+            return;
+        };
+        if self.pending_refresh
+            && matches!(
+                worker.submit(),
+                RefreshAdmission::Accepted | RefreshAdmission::Coalesced
+            )
+        {
+            self.pending_refresh = false;
+        }
+        if let Some(intent) = self.pending_actions.pop_front() {
+            if matches!(
+                worker.submit_action(intent.clone()),
+                RefreshAdmission::Accepted | RefreshAdmission::Coalesced
+            ) {
+                self.pending_refresh = true;
+            } else {
+                self.pending_actions.push_front(intent);
             }
-            ControlIntent::SetBrightness { percent } => {
-                // Floored the same way the wheel is: a screen taken to zero is one the user
-                // cannot find their way back from, because the slider goes with it.
-                backlight::set(percent.max(1));
-            }
-            _ => {}
         }
     }
 
@@ -607,7 +658,7 @@ impl ControlCenterFeature {
         if let Some(draft) = self.draft.as_mut() {
             draft.next_write = now;
         }
-        self.flush_draft(now);
+        self.flush_draft(now, true);
         if let Some(draft) = self.draft.as_mut() {
             draft.settles_at = Some(now + SLIDER_SETTLE);
         }
@@ -664,9 +715,6 @@ impl ControlCenterFeature {
     /// panel's own clock already re-reads — this only moves that read close enough to the scan
     /// that the user sees the result of the thing they just did.
     fn rescan_wifi(&mut self) {
-        let Some(bus) = self.bus.as_ref() else {
-            return;
-        };
         if !wifi_scan_available(
             self.services.wireless_enabled,
             &self.adapters,
@@ -674,13 +722,11 @@ impl ControlCenterFeature {
         ) {
             return;
         }
-        if wifi::request_scan(bus) {
-            let now = Instant::now();
-            self.wifi_scanning = true;
-            self.spin_phase = 0.0;
-            self.scan_deadline = Some(now + SCAN_BURST);
-            self.next_network = now + SCAN_SETTLE;
-        }
+        let now = Instant::now();
+        self.wifi_scanning = true;
+        self.spin_phase = 0.0;
+        self.scan_deadline = Some(now + SCAN_BURST);
+        self.next_network = now + SCAN_SETTLE;
     }
 
     /// Whether an adapter is looking for something right now.
@@ -859,62 +905,26 @@ impl ControlCenterFeature {
         OverlayEffect::Redraw
     }
 
+    fn submit_external(&mut self, action: WorkerAction) -> OverlayEffect {
+        let admission = self
+            .worker
+            .as_ref()
+            .map(|worker| worker.submit_action(action.clone()));
+        match admission {
+            Some(RefreshAdmission::Accepted | RefreshAdmission::Coalesced) => {
+                self.pending_refresh = true;
+                OverlayEffect::Redraw
+            }
+            Some(RefreshAdmission::Busy) | None => {
+                self.enqueue_pending_action(action);
+                OverlayEffect::None
+            }
+        }
+    }
+
     fn perform(&mut self, intent: ControlIntent) -> OverlayEffect {
         match intent {
-            ControlIntent::RescanWifi => {
-                self.rescan_wifi();
-                return OverlayEffect::Redraw;
-            }
-            // The three slider intents write and stop there. Their read-back is the draft's own,
-            // which happens once the hand lets go rather than between pointer events.
-            intent @ (ControlIntent::SetVolume { .. }
-            | ControlIntent::SetStreamVolume { .. }
-            | ControlIntent::SetBrightness { .. }) => {
-                self.write_slider(intent);
-                let changed = self.rebuilt_changed();
-                return self.redraw_if(changed);
-            }
-            ControlIntent::ToggleMute { direction } => {
-                audio::toggle_mute(direction);
-            }
-            ControlIntent::SetWireless(enabled) => {
-                let Some(bus) = self.bus.as_ref() else {
-                    return OverlayEffect::None;
-                };
-                system_services::set_wireless_enabled(bus, enabled);
-            }
-            ControlIntent::SetBluetooth(powered) => {
-                let Some(bus) = self.bus.as_ref() else {
-                    return OverlayEffect::None;
-                };
-                system_services::set_bluetooth_powered(bus, powered);
-            }
-            ControlIntent::UseBluetoothDevice { path } => {
-                let Some(bus) = self.bus.as_ref() else {
-                    return OverlayEffect::None;
-                };
-                // Whatever this device needs next. Pairing is the only one that opens a
-                // conversation; the other two are immediate.
-                let device = self
-                    .bluetooth_devices
-                    .iter()
-                    .find(|device| device.path == path);
-                match device {
-                    Some(device) if device.connected => bluetooth::disconnect(bus, &path),
-                    Some(device) if device.paired => bluetooth::connect(bus, &path),
-                    Some(_) => bluetooth::pair(bus, &path),
-                    None => false,
-                };
-            }
-            ControlIntent::DisconnectNetwork { ssid } => {
-                if self.pending_wifi_attempt.is_none() && wifi::disconnect(&ssid) {
-                    self.pending_wifi_attempt =
-                        Some((ssid, false, Instant::now() + Duration::from_secs(20)));
-                }
-            }
             ControlIntent::JoinNetwork { ssid } => {
-                // An enterprise network has nothing for a secret agent to answer yet: there is no
-                // profile, so nothing asks. It is set up here instead.
                 if self
                     .networks
                     .iter()
@@ -927,73 +937,44 @@ impl ControlCenterFeature {
                     self.rebuild();
                     return OverlayEffect::Redraw;
                 }
-                let network = self.networks.iter().find(|network| network.ssid == ssid);
-                if network.is_some_and(|network| network.secured && !network.known) {
+                if self
+                    .networks
+                    .iter()
+                    .find(|network| network.ssid == ssid)
+                    .is_some_and(|network| network.secured && !network.known)
+                {
                     self.pending_wifi_password = Some(ssid);
                     self.typed.clear();
                     self.rebuild();
                     return OverlayEffect::Redraw;
                 }
-                if wifi::join(&ssid, None) {
+                if self.pending_wifi_attempt.is_none() {
                     self.pending_wifi_attempt =
-                        Some((ssid, true, Instant::now() + Duration::from_secs(20)));
+                        Some((ssid.clone(), true, Instant::now() + Duration::from_secs(20)));
                 }
+                let effect =
+                    self.submit_external(WorkerAction::Intent(ControlIntent::JoinNetwork { ssid }));
+                self.rebuild();
+                effect
             }
-            ControlIntent::ToggleStreamMute { id } => {
-                audio::toggle_stream_mute(id);
+            ControlIntent::AnswerSecret { accept } => self.answer_secret(accept),
+            ControlIntent::AnswerEnterprise { accept } => self.answer_enterprise(accept),
+            ControlIntent::RescanWifi => {
+                self.rescan_wifi();
+                let effect = self.submit_external(WorkerAction::Intent(ControlIntent::RescanWifi));
+                self.rebuild();
+                effect
             }
-            ControlIntent::SetDefaultDevice { direction, name } => {
-                audio::set_default_device(direction, &name);
-            }
-            ControlIntent::SetBluetoothDiscoverable(on) => {
-                let Some(bus) = self.bus.as_ref() else {
-                    return OverlayEffect::None;
-                };
-                bluetooth::set_discoverable(bus, on);
-            }
-            ControlIntent::ForgetNetwork { ssid } => {
-                wifi::forget(&ssid);
-            }
-            ControlIntent::SetEthernet(up) => {
-                let Some(bus) = self.bus.as_ref() else {
-                    return OverlayEffect::None;
-                };
-                // Down means the active profile; up means the first one saved. A machine with
-                // several profiles picks among them in the section below, not from the badge.
-                let profile = if up {
-                    self.wired_profiles.first()
-                } else {
-                    self.wired_profiles.iter().find(|profile| profile.active)
-                };
-                if let Some(profile) = profile {
-                    network_devices::set_profile_active(bus, &profile.path, up);
-                }
-            }
-            ControlIntent::AnswerSecret { accept } => return self.answer_secret(accept),
-            ControlIntent::AnswerEnterprise { accept } => return self.answer_enterprise(accept),
             ControlIntent::SetBluetoothScanning(scanning) => {
                 if scanning {
                     self.spin_phase = 0.0;
                 }
-                let Some(bus) = self.bus.as_ref() else {
-                    return OverlayEffect::None;
-                };
-                bluetooth::set_discovering(bus, scanning);
+                self.submit_external(WorkerAction::Intent(ControlIntent::SetBluetoothScanning(
+                    scanning,
+                )))
             }
-            ControlIntent::ForgetBluetoothDevice { path } => {
-                let Some(bus) = self.bus.as_ref() else {
-                    return OverlayEffect::None;
-                };
-                bluetooth::forget(bus, &path);
-            }
-            ControlIntent::UseWiredProfile { path, active } => {
-                let Some(bus) = self.bus.as_ref() else {
-                    return OverlayEffect::None;
-                };
-                network_devices::set_profile_active(bus, &path, !active);
-            }
+            intent => self.submit_external(WorkerAction::Intent(intent)),
         }
-        self.refresh()
     }
 
     fn press(&mut self, x: f32, y: f32) -> OverlayEffect {
@@ -1233,10 +1214,12 @@ impl ControlCenterFeature {
             }
             let password = self.typed.text().to_owned();
             self.typed.clear();
-            if wifi::join(&ssid, Some(&password)) {
-                self.pending_wifi_attempt =
-                    Some((ssid, true, Instant::now() + Duration::from_secs(20)));
-            }
+            self.submit_external(WorkerAction::JoinSecret {
+                ssid: ssid.clone(),
+                password,
+            });
+            self.pending_wifi_attempt =
+                Some((ssid, true, Instant::now() + Duration::from_secs(20)));
             self.rebuild();
             return OverlayEffect::Redraw;
         }
@@ -1272,7 +1255,11 @@ impl ControlCenterFeature {
                 self.joining = Some(ssid);
                 return OverlayEffect::None;
             }
-            wifi::join_enterprise(&ssid, self.identity.text(), self.typed.text());
+            self.submit_external(WorkerAction::JoinEnterprise {
+                ssid: ssid.clone(),
+                identity: self.identity.text().to_owned(),
+                password: self.typed.text().to_owned(),
+            });
         }
         // Cleared the moment they leave, so neither sits in this process waiting for the panel
         // to be closed.
@@ -1940,6 +1927,7 @@ mod tests {
             worker: None,
             applied_generation: 0,
             pending_refresh: false,
+            pending_actions: VecDeque::new(),
             typed: TextInput::default(),
             secret_agent: None,
             pending_secret: None,
@@ -2097,9 +2085,51 @@ mod tests {
         feature.draft.map(|draft| draft.percent)
     }
 
+    fn observed_fixture() -> (ControlCenterFeature, std::sync::mpsc::Receiver<String>) {
+        let (sender, receiver) = std::sync::mpsc::sync_channel(8);
+        let _ = crate::platform::machine_writes::taken();
+        let mut feature = fixture();
+        let snapshot = ControlCenterSnapshot {
+            bus_available: true,
+            audio: feature.audio,
+            outputs: feature.outputs.clone(),
+            inputs: feature.inputs.clone(),
+            streams: feature.streams.clone(),
+            networks: feature.networks.clone(),
+            adapters: feature.adapters.clone(),
+            bluetooth_adapter: feature.bluetooth_adapter.clone(),
+            wired_profiles: feature.wired_profiles.clone(),
+            bluetooth_devices: feature.bluetooth_devices.clone(),
+            brightness: feature.brightness,
+            services: feature.services.clone(),
+            uptime: feature.uptime.clone(),
+        };
+        feature.worker = RefreshWorker::new_with_observer(sender, move || snapshot.clone());
+        (feature, receiver)
+    }
+
+    fn recv_worker_write(
+        feature: &mut ControlCenterFeature,
+        receiver: &std::sync::mpsc::Receiver<String>,
+    ) -> String {
+        for _ in 0..100_000_000 {
+            match receiver.try_recv() {
+                Ok(write) => return write,
+                Err(std::sync::mpsc::TryRecvError::Empty) => {
+                    feature.flush_pending_actions();
+                    std::thread::yield_now();
+                }
+                Err(std::sync::mpsc::TryRecvError::Disconnected) => {
+                    panic!("worker write observer disconnected")
+                }
+            }
+        }
+        panic!("worker write did not arrive within the bounded reconciliation loop")
+    }
+
     #[test]
     fn a_hundred_movements_do_not_become_a_hundred_writes() {
-        let mut feature = fixture();
+        let (mut feature, writes) = observed_fixture();
         let row = slider_row(&feature);
 
         // Every position shows at once — that is what dragging something means — but the machine
@@ -2112,7 +2142,7 @@ mod tests {
         assert_eq!(drafted(&feature), Some(100));
         // And the machine really was told exactly once — the recorded write is the whole list.
         assert_eq!(
-            crate::platform::machine_writes::taken(),
+            [recv_worker_write(&mut feature, &writes)],
             ["pactl set-sink-volume @DEFAULT_SINK@ 1%"]
         );
         assert_eq!(feature.draft.and_then(|draft| draft.sent), Some(1));
@@ -2125,7 +2155,7 @@ mod tests {
 
     #[test]
     fn letting_go_always_sends_the_value_it_was_let_go_at() {
-        let mut feature = fixture();
+        let (mut feature, writes) = observed_fixture();
         let row = slider_row(&feature);
         feature.dragging = Some(row);
         feature.slide_to(row, 10);
@@ -2145,7 +2175,10 @@ mod tests {
         assert_eq!(feature.draft.and_then(|draft| draft.sent), Some(90));
         assert!(feature.draft.and_then(|draft| draft.settles_at).is_some());
         assert_eq!(
-            crate::platform::machine_writes::taken(),
+            [
+                recv_worker_write(&mut feature, &writes),
+                recv_worker_write(&mut feature, &writes),
+            ],
             [
                 "pactl set-sink-volume @DEFAULT_SINK@ 10%",
                 "pactl set-sink-volume @DEFAULT_SINK@ 90%",
@@ -2685,7 +2718,9 @@ mod tests {
 
     #[test]
     fn wifi_password_submission_starts_one_busy_attempt_and_clears_secret() {
-        let mut feature = with_a_network();
+        let (mut feature, writes) = observed_fixture();
+        feature.networks = with_a_network().networks;
+        feature.rebuild();
         feature.perform(ControlIntent::JoinNetwork {
             ssid: "Home".into(),
         });
@@ -2695,7 +2730,7 @@ mod tests {
         feature.perform(ControlIntent::AnswerSecret { accept: true });
 
         assert_eq!(
-            crate::platform::machine_writes::taken(),
+            [recv_worker_write(&mut feature, &writes)],
             ["nmcli device wifi connect Home"]
         );
         assert!(feature.typed.text().is_empty());
