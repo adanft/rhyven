@@ -15,7 +15,10 @@ use crate::platform::secure_dir::{
 use std::env;
 use std::fs::File;
 use std::io::{Read, Write};
-use std::os::fd::{AsRawFd, OwnedFd};
+use std::os::fd::{AsRawFd, FromRawFd, OwnedFd, RawFd};
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, Mutex};
+use std::thread::{self, JoinHandle};
 
 const APPLICATION_DIRECTORY: &str = "wayface";
 const STORE_DIRECTORY: &str = "notifications";
@@ -224,6 +227,194 @@ impl StoreRoot {
     }
 }
 
+const EFD_CLOEXEC: i32 = 0o2000000;
+const EFD_NONBLOCK: i32 = 0o4000;
+
+unsafe extern "C" {
+    fn eventfd(initval: u32, flags: i32) -> i32;
+    fn read(fd: i32, buffer: *mut u8, count: usize) -> isize;
+    fn write(fd: i32, buffer: *const u8, count: usize) -> isize;
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct SaveResult {
+    pub(crate) generation: u64,
+    pub(crate) retained: usize,
+    pub(crate) requested: usize,
+    pub(crate) error: Option<String>,
+}
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum SaveAdmission {
+    Accepted,
+    Busy,
+    Disabled,
+}
+#[derive(Debug)]
+struct Request {
+    generation: u64,
+    snapshot: Snapshot,
+}
+#[derive(Debug)]
+pub(crate) struct NotificationStoreWorker {
+    request: Arc<Mutex<Option<Request>>>,
+    results: Arc<Mutex<Option<SaveResult>>>,
+    wake: Arc<OwnedFd>,
+    stop: Arc<AtomicBool>,
+    parker: thread::Thread,
+    thread: Option<JoinHandle<()>>,
+    disabled: bool,
+}
+impl NotificationStoreWorker {
+    pub(crate) fn new(store: StoreRoot) -> Result<Self, String> {
+        Self::new_with_saver(move |snapshot| store.save(snapshot))
+    }
+
+    fn new_with_saver(
+        saver: impl Fn(&Snapshot) -> Result<usize, String> + Send + Sync + 'static,
+    ) -> Result<Self, String> {
+        // SAFETY: eventfd is called with valid flags and an initial counter of zero.
+        let fd = unsafe { eventfd(0, EFD_CLOEXEC | EFD_NONBLOCK) };
+        if fd < 0 {
+            return Err(std::io::Error::last_os_error().to_string());
+        }
+        // SAFETY: fd is a unique, successfully-created eventfd whose ownership transfers here.
+        let wake = Arc::new(unsafe { OwnedFd::from_raw_fd(fd) });
+        let request = Arc::new(Mutex::new(None));
+        let results = Arc::new(Mutex::new(None));
+        let stop = Arc::new(AtomicBool::new(false));
+        let (thread_sender, thread_receiver) = std::sync::mpsc::sync_channel(1);
+        let r = Arc::clone(&request);
+        let o = Arc::clone(&results);
+        let s = Arc::clone(&stop);
+        let w = Arc::clone(&wake);
+        let saver = Arc::new(saver);
+        let thread = thread::spawn(move || {
+            let current = thread::current();
+            thread_sender.send(current.clone()).ok();
+            run_store_worker(r, o, s, w, saver);
+        });
+        let parker = thread_receiver
+            .recv()
+            .map_err(|_| "notification store worker exited during startup".to_string())?;
+        Ok(Self {
+            request,
+            results,
+            wake,
+            stop,
+            parker,
+            thread: Some(thread),
+            disabled: false,
+        })
+    }
+    pub(crate) fn fd(&self) -> RawFd {
+        self.wake.as_raw_fd()
+    }
+    pub(crate) fn submit(&mut self, generation: u64, snapshot: Snapshot) -> SaveAdmission {
+        if self.disabled {
+            return SaveAdmission::Disabled;
+        }
+        let Ok(mut slot) = self.request.try_lock() else {
+            return SaveAdmission::Busy;
+        };
+        *slot = Some(Request {
+            generation,
+            snapshot,
+        });
+        drop(slot);
+        self.parker.unpark();
+        SaveAdmission::Accepted
+    }
+    pub(crate) fn drain(&mut self) -> Option<SaveResult> {
+        let mut value = 0u64;
+        loop {
+            // SAFETY: the eventfd is nonblocking and the pointer references a valid 8-byte u64.
+            let read = unsafe { read(self.fd(), &mut value as *mut u64 as *mut u8, 8) };
+            if read < 0 {
+                if std::io::Error::last_os_error().kind() == std::io::ErrorKind::WouldBlock {
+                    break;
+                }
+                break;
+            }
+        }
+        let result = self.results.try_lock().ok().and_then(|mut s| s.take());
+        if result.as_ref().is_some_and(|r| r.error.is_some()) {
+            self.disabled = true;
+        }
+        result
+    }
+    pub(crate) fn shutdown_with_latest(
+        &mut self,
+        latest: Option<(u64, Snapshot)>,
+    ) -> Option<SaveResult> {
+        self.disabled = true;
+        if let Some((generation, snapshot)) = latest
+            && let Ok(mut slot) = self.request.lock()
+        {
+            *slot = Some(Request {
+                generation,
+                snapshot,
+            });
+        }
+        self.stop.store(true, Ordering::Release);
+        self.parker.unpark();
+        if let Some(t) = self.thread.take() {
+            let _ = t.join();
+        }
+        self.results
+            .lock()
+            .ok()
+            .and_then(|mut result| result.take())
+    }
+    pub(crate) fn shutdown(&mut self) {
+        let _ = self.shutdown_with_latest(None);
+    }
+}
+impl Drop for NotificationStoreWorker {
+    fn drop(&mut self) {
+        self.shutdown()
+    }
+}
+fn run_store_worker(
+    request: Arc<Mutex<Option<Request>>>,
+    results: Arc<Mutex<Option<SaveResult>>>,
+    stop: Arc<AtomicBool>,
+    wake: Arc<OwnedFd>,
+    saver: Arc<impl Fn(&Snapshot) -> Result<usize, String> + Send + Sync>,
+) {
+    loop {
+        if let Some(r) = request.lock().ok().and_then(|mut s| s.take()) {
+            let requested = r.snapshot.records.len();
+            let result = match saver(&r.snapshot) {
+                Ok(retained) => SaveResult {
+                    generation: r.generation,
+                    retained,
+                    requested,
+                    error: None,
+                },
+                Err(error) => SaveResult {
+                    generation: r.generation,
+                    retained: 0,
+                    requested,
+                    error: Some(error),
+                },
+            };
+            let terminal = result.error.is_some();
+            if let Ok(mut s) = results.lock() {
+                *s = Some(result);
+            }
+            // SAFETY: the eventfd is nonblocking and the pointer references a valid 8-byte u64.
+            let _ = unsafe { write(wake.as_raw_fd(), &1u64 as *const u64 as *const u8, 8) };
+            if terminal {
+                break;
+            }
+            continue;
+        }
+        if stop.load(Ordering::Acquire) {
+            break;
+        }
+        thread::park();
+    }
+}
 /// A sidecar's bytes: its dimensions, then its pixels.
 ///
 /// Its own two numbers rather than a picture format: the pixels are already straight RGBA by the
@@ -591,6 +782,102 @@ mod tests {
     use super::*;
     use std::fs;
     use std::os::unix::fs::PermissionsExt;
+
+    #[test]
+    fn store_worker_keeps_latest_request_and_flushes_on_shutdown() {
+        let entered = Arc::new(std::sync::Barrier::new(2));
+        let release = Arc::new(std::sync::Barrier::new(2));
+        let saved = Arc::new(Mutex::new(Vec::new()));
+        let saver_saved = Arc::clone(&saved);
+        let saver_entered = Arc::clone(&entered);
+        let saver_release = Arc::clone(&release);
+        let mut worker = NotificationStoreWorker::new_with_saver(move |snapshot| {
+            let id = snapshot.records[0].id.get();
+            saver_saved.lock().unwrap().push(id);
+            if id == 1 {
+                saver_entered.wait();
+                saver_release.wait();
+            }
+            Ok(snapshot.records.len())
+        })
+        .expect("test worker starts");
+        assert_eq!(
+            worker.submit(
+                1,
+                Snapshot {
+                    records: vec![record(1, "one", "")],
+                    ..Snapshot::default()
+                }
+            ),
+            SaveAdmission::Accepted
+        );
+        entered.wait();
+        assert_eq!(
+            worker.submit(
+                2,
+                Snapshot {
+                    records: vec![record(2, "two", "")],
+                    ..Snapshot::default()
+                }
+            ),
+            SaveAdmission::Accepted
+        );
+        assert_eq!(
+            worker.submit(
+                3,
+                Snapshot {
+                    records: vec![record(3, "three", "")],
+                    ..Snapshot::default()
+                }
+            ),
+            SaveAdmission::Accepted
+        );
+        release.wait();
+        worker.shutdown();
+        assert_eq!(*saved.lock().unwrap(), vec![1, 3]);
+    }
+
+    #[test]
+    fn store_worker_busy_admission_never_waits() {
+        let mut worker =
+            NotificationStoreWorker::new_with_saver(|snapshot| Ok(snapshot.records.len())).unwrap();
+        let request = Arc::clone(&worker.request);
+        let guard = request.lock().unwrap();
+        assert_eq!(worker.submit(1, Snapshot::default()), SaveAdmission::Busy);
+        drop(guard);
+    }
+
+    #[test]
+    fn store_worker_failure_is_terminal_and_reported_once() {
+        let calls = Arc::new(Mutex::new(0));
+        let saver_calls = Arc::clone(&calls);
+        let mut worker = NotificationStoreWorker::new_with_saver(move |_| {
+            *saver_calls.lock().unwrap() += 1;
+            Err("save failed".to_owned())
+        })
+        .unwrap();
+        assert_eq!(
+            worker.submit(
+                1,
+                Snapshot {
+                    records: vec![record(1, "one", "")],
+                    ..Snapshot::default()
+                }
+            ),
+            SaveAdmission::Accepted
+        );
+        let result = worker
+            .shutdown_with_latest(None)
+            .expect("failure is reported");
+        assert_eq!(result.generation, 1);
+        assert_eq!(result.error.as_deref(), Some("save failed"));
+        assert_eq!(*calls.lock().unwrap(), 1);
+        assert_eq!(worker.drain(), None);
+        assert_eq!(
+            worker.submit(2, Snapshot::default()),
+            SaveAdmission::Disabled
+        );
+    }
 
     fn temporary_root(label: &str) -> std::path::PathBuf {
         let root = std::env::temp_dir().join(format!(

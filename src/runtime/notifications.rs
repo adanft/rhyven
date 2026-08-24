@@ -42,7 +42,7 @@ use crate::platform::notification_ipc::{
     Action as NotificationIpcAction, Server as NotificationIpc,
 };
 use crate::platform::notification_sound::{self, DEFAULT_SOUND};
-use crate::platform::notification_store::{Snapshot, StoreRoot};
+use crate::platform::notification_store::{NotificationStoreWorker, Snapshot, StoreRoot};
 use crate::platform::preferences;
 use crate::platform::process;
 use crate::platform::system_bus::SystemBus;
@@ -369,6 +369,8 @@ struct NotificationRuntime {
     notification_ipc: Option<NotificationIpc>,
     /// Absent when the state path is unusable, in which case history lives only in memory.
     store: Option<StoreRoot>,
+    store_worker: Option<NotificationStoreWorker>,
+    history_generation: u64,
     bars: Bars,
     hypr_sockets: Option<SocketPaths>,
     /// How a retry re-resolves the sockets. A function pointer rather than a direct call, so a
@@ -681,6 +683,29 @@ fn focus_requires_reconciliation(adoptions: impl IntoIterator<Item = FocusAdopti
         .any(|adoption| adoption == FocusAdoption::NeedsReconciliation)
 }
 
+impl Drop for NotificationRuntime {
+    fn drop(&mut self) {
+        let latest = self.history_dirty.then(|| {
+            (
+                self.history_generation.wrapping_add(1),
+                Snapshot {
+                    dnd_enabled: self.state.dnd_enabled(),
+                    records: self.state.history().to_vec(),
+                },
+            )
+        });
+        if let Some(worker) = self.store_worker.as_mut()
+            && let Some(result) = worker.shutdown_with_latest(latest)
+            && let Some(error) = result.error
+        {
+            self.log.error(
+                "notifications.storage",
+                &format!("history is no longer persisted: {error}"),
+            );
+        }
+    }
+}
+
 impl NotificationRuntime {
     fn new() -> Result<Self, String> {
         Ok(Self {
@@ -688,6 +713,8 @@ impl NotificationRuntime {
             dbus: NotificationDbus::new()?,
             notification_ipc: None,
             store: open_store(),
+            store_worker: None,
+            history_generation: 0,
             bars: Bars::default(),
             hypr_sockets: hyprland_ipc::socket_paths(),
             hypr_resolve: hyprland_ipc::socket_paths,
@@ -828,6 +855,15 @@ impl NotificationRuntime {
 
     fn run(&mut self) -> Result<(), String> {
         self.restore_history();
+        if let Some(store) = self.store.take() {
+            match NotificationStoreWorker::new(store) {
+                Ok(worker) => self.store_worker = Some(worker),
+                Err(error) => self.log.error(
+                    "notifications.storage",
+                    &format!("history persistence is unavailable and disabled: {error}"),
+                ),
+            }
+        }
         crate::platform::wallpaper::restore();
         self.advance_clock()?;
         self.advance_stats()?;
@@ -908,6 +944,15 @@ impl NotificationRuntime {
                 });
                 index
             });
+            let store_index = self.store_worker.as_ref().map(|worker| {
+                let index = fds.len();
+                fds.push(PollFd {
+                    fd: worker.fd(),
+                    events: POLLIN,
+                    revents: 0,
+                });
+                index
+            });
             let icon_index = self.icons.as_ref().map(|icons| {
                 let index = fds.len();
                 fds.push(PollFd {
@@ -980,6 +1025,12 @@ impl NotificationRuntime {
             if tray_index.is_some_and(|index| fds[index].revents & POLLIN != 0) {
                 self.drain_tray();
             }
+            if store_index.is_some_and(|index| fds[index].revents & POLLIN != 0) {
+                let result = self.store_worker.as_mut().and_then(|worker| worker.drain());
+                if let Some(result) = result {
+                    self.apply_save_result(result);
+                }
+            }
             if icon_index.is_some_and(|index| fds[index].revents & POLLIN != 0) {
                 self.drain_icons();
             }
@@ -1023,35 +1074,47 @@ impl NotificationRuntime {
 
     /// Writes at most one snapshot per loop turn, and disables persistence on the first
     /// failure so a broken store cannot retry on every turn.
+    fn apply_save_result(&mut self, result: crate::platform::notification_store::SaveResult) {
+        if let Some(error) = result.error.as_ref() {
+            self.log.error(
+                "notifications.storage",
+                &format!("history is no longer persisted: {error}"),
+            );
+            self.history_dirty = true;
+        } else {
+            if result.retained < result.requested {
+                self.log.state(
+                    "notifications.retention",
+                    &format!(
+                        "notification history kept {} of {} records within its retention budget",
+                        result.retained, result.requested
+                    ),
+                );
+            }
+            // A completion only acknowledges the generation it saved.
+            if result.generation == self.history_generation {
+                self.history_dirty = false;
+            }
+        }
+    }
+
     fn persist_history(&mut self) {
-        if !std::mem::take(&mut self.history_dirty) {
+        if !self.history_dirty {
             return;
         }
-        let Some(store) = self.store.as_ref() else {
-            return;
-        };
         let snapshot = Snapshot {
             dnd_enabled: self.state.dnd_enabled(),
             records: self.state.history().to_vec(),
         };
-        match store.save(&snapshot) {
-            // Retention is never silent: a user who sees more records in the center than the
-            // store keeps deserves to know which number survives a restart.
-            Ok(persisted) if persisted < snapshot.records.len() => self.log.state(
-                "notifications.retention",
-                &format!(
-                    "notification history kept {persisted} of {} records within its retention budget",
-                    snapshot.records.len()
-                ),
-            ),
-            Ok(_) => {}
-            Err(error) => {
-                self.log.error(
-                    "notifications.storage",
-                    &format!("history is no longer persisted: {error}"),
-                );
-                self.store = None;
-            }
+        let generation = self.history_generation.wrapping_add(1);
+        let Some(worker) = self.store_worker.as_mut() else {
+            return;
+        };
+        if matches!(
+            worker.submit(generation, snapshot),
+            crate::platform::notification_store::SaveAdmission::Accepted
+        ) {
+            self.history_generation = generation;
         }
     }
 
@@ -6389,12 +6452,12 @@ mod tests {
 
         runtime.persist_history();
         assert!(
-            !runtime.history_dirty,
-            "the flag is taken, so a second call in the same turn writes nothing"
+            runtime.history_dirty,
+            "dirty remains set until the matching asynchronous completion"
         );
 
         runtime.persist_history();
-        assert!(!runtime.history_dirty);
+        assert!(runtime.history_dirty);
     }
 
     #[test]
