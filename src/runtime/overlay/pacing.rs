@@ -23,6 +23,10 @@ impl RenderPacing {
         self.dirty && self.frame_ready && width > 0 && height > 0
     }
 
+    pub(crate) fn is_dirty(&self) -> bool {
+        self.dirty
+    }
+
     pub(crate) fn mark_frame_submitted(&mut self) {
         self.frame_ready = false;
     }

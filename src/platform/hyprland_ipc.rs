@@ -50,6 +50,11 @@ pub(crate) struct SocketPaths {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) enum HyprEvent {
     StateChanged,
+    WorkspaceChanged,
+    FocusedWorkspace {
+        output: String,
+        workspace: i32,
+    },
     /// A client requested attention while unfocused. `address` is Hyprland's bare hex form (no
     /// `0x`) — the same shape the event socket uses for every address-carrying event.
     Urgent {
@@ -212,6 +217,16 @@ pub(crate) fn classify(line: &str) -> Option<HyprEvent> {
     // Focus landing on nothing is reported by its own event with no payload to read.
     if name == "closewindow" || name == "activewindowv2" {
         return Some(HyprEvent::StateChanged);
+    }
+    if name == "focusedmonv2" {
+        let (output, workspace) = payload.split_once(',')?;
+        return Some(HyprEvent::FocusedWorkspace {
+            output: (!output.is_empty()).then(|| output.to_owned())?,
+            workspace: workspace.trim().parse().ok()?,
+        });
+    }
+    if name == "workspacev2" {
+        return Some(HyprEvent::WorkspaceChanged);
     }
     WATCHED.contains(&name).then_some(HyprEvent::StateChanged)
 }
@@ -448,7 +463,15 @@ mod tests {
             "monitoraddedv2>>1,DP-2,Example",
             "monitorremoved>>DP-2",
         ] {
-            assert_eq!(classify(line), Some(HyprEvent::StateChanged), "{line}");
+            let expected = match line {
+                "workspacev2>>3,three" => HyprEvent::WorkspaceChanged,
+                "focusedmonv2>>DP-1,3" => HyprEvent::FocusedWorkspace {
+                    output: "DP-1".into(),
+                    workspace: 3,
+                },
+                _ => HyprEvent::StateChanged,
+            };
+            assert_eq!(classify(line), Some(expected), "{line}");
         }
 
         // Hyprland emits many events a bar has no use for. Ignoring them silently is the point.
@@ -458,6 +481,24 @@ mod tests {
             "",
             ">>orphan",
             "workspace>>3",
+        ] {
+            assert_eq!(classify(line), None, "{line}");
+        }
+    }
+
+    #[test]
+    fn focusedmonv2_requires_a_typed_output_and_workspace_payload() {
+        assert_eq!(
+            classify("focusedmonv2>>DP-1,3"),
+            Some(HyprEvent::FocusedWorkspace {
+                output: "DP-1".into(),
+                workspace: 3
+            })
+        );
+        for line in [
+            "focusedmonv2>>DP-1",
+            "focusedmonv2>>,3",
+            "focusedmonv2>>DP-1,nope",
         ] {
             assert_eq!(classify(line), None, "{line}");
         }
@@ -480,7 +521,7 @@ mod tests {
         assert_eq!(classify("workspace>>3"), None);
         assert_eq!(
             classify("workspacev2>>3,three"),
-            Some(HyprEvent::StateChanged)
+            Some(HyprEvent::WorkspaceChanged)
         );
     }
 

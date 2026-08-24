@@ -51,12 +51,13 @@ use crate::platform::system_stats::SystemStats;
 use crate::platform::timer::{POLLERR, POLLHUP, POLLIN, POLLNVAL, PollFd, TimerFd, poll};
 use crate::platform::tray::{self, TrayItem};
 use crate::platform::tray_watcher::TrayWatcher;
+use crate::platform::tray_worker::{TraySnapshotRequest, TrayWorker};
 use crate::platform::wayland::*;
 use crate::platform::xkb::{KeyAction, KeyInput, Keyboard as XkbKeyboard};
 use crate::render::RenderIcon;
 use crate::render::RenderScene;
 use crate::render::Renderer;
-use crate::runtime::bar::{BAR_ANCHOR, BAR_EXCLUSIVE_ZONE, BAR_SIZE, Bar, Bars};
+use crate::runtime::bar::{BAR_ANCHOR, BAR_EXCLUSIVE_ZONE, BAR_SIZE, Bar, Bars, FocusAdoption};
 use crate::runtime::icon_cache::IconCache;
 use crate::runtime::layer_surface::{FramePrep, LayerSurface, prepare_frame};
 use crate::runtime::surface_scale::SurfaceScale;
@@ -408,6 +409,9 @@ struct NotificationRuntime {
     /// protocol lives beside the user's own applications rather than beside the machine's
     /// daemons.
     session_bus: Option<SystemBus>,
+    tray_worker: Option<TrayWorker>,
+    tray_generation: u64,
+    tray_refresh_pending: bool,
     tray: Vec<TrayItem>,
     /// This shell's claim on the watcher name. With another watcher alive the claim stays
     /// queued and the remote one is read like any host would; alone, this process becomes the
@@ -628,6 +632,55 @@ fn open_store() -> Option<StoreRoot> {
     }
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum WorkspaceEventRoute {
+    Full,
+    MonitorsOnly,
+    EventLocal,
+}
+
+fn workspace_event_route(events: &[HyprEvent]) -> WorkspaceEventRoute {
+    if events
+        .iter()
+        .any(|event| matches!(event, HyprEvent::StateChanged))
+    {
+        WorkspaceEventRoute::Full
+    } else if events
+        .iter()
+        .any(|event| matches!(event, HyprEvent::WorkspaceChanged))
+    {
+        WorkspaceEventRoute::MonitorsOnly
+    } else {
+        WorkspaceEventRoute::EventLocal
+    }
+}
+
+struct FocusBatch {
+    latest: HashMap<String, i32>,
+    focused_output: Option<String>,
+}
+
+fn collect_focus_batch(events: &[HyprEvent]) -> FocusBatch {
+    let mut latest = HashMap::new();
+    let mut focused_output = None;
+    for event in events {
+        if let HyprEvent::FocusedWorkspace { output, workspace } = event {
+            latest.insert(output.clone(), *workspace);
+            focused_output = Some(output.clone());
+        }
+    }
+    FocusBatch {
+        latest,
+        focused_output,
+    }
+}
+
+fn focus_requires_reconciliation(adoptions: impl IntoIterator<Item = FocusAdoption>) -> bool {
+    adoptions
+        .into_iter()
+        .any(|adoption| adoption == FocusAdoption::NeedsReconciliation)
+}
+
 impl NotificationRuntime {
     fn new() -> Result<Self, String> {
         Ok(Self {
@@ -649,6 +702,9 @@ impl NotificationRuntime {
             traffic: NetworkTraffic::default(),
             system_bus: None,
             session_bus: None,
+            tray_worker: TrayWorker::new().ok(),
+            tray_generation: 0,
+            tray_refresh_pending: false,
             tray: Vec::new(),
             tray_watcher: None,
             tray_handles: std::collections::HashMap::new(),
@@ -843,6 +899,15 @@ impl NotificationRuntime {
                 });
                 index
             });
+            let tray_index = self.tray_worker.as_ref().map(|worker| {
+                let index = fds.len();
+                fds.push(PollFd {
+                    fd: worker.fd(),
+                    events: POLLIN,
+                    revents: 0,
+                });
+                index
+            });
             let icon_index = self.icons.as_ref().map(|icons| {
                 let index = fds.len();
                 fds.push(PollFd {
@@ -911,6 +976,9 @@ impl NotificationRuntime {
             }
             if hypr_index.is_some_and(|index| fds[index].revents != 0) {
                 self.drain_compositor_events();
+            }
+            if tray_index.is_some_and(|index| fds[index].revents & POLLIN != 0) {
+                self.drain_tray();
             }
             if icon_index.is_some_and(|index| fds[index].revents & POLLIN != 0) {
                 self.drain_icons();
@@ -1016,6 +1084,7 @@ impl NotificationRuntime {
             .bars
             .motion_remaining(self.now())
             .into_iter()
+            .chain(self.bars.frame_recovery_remaining(self.now()))
             .chain(self.toast_arrival_remaining())
             .chain(self.toast_departure_remaining())
             .chain(self.center_opening_remaining())
@@ -1337,7 +1406,8 @@ impl NotificationRuntime {
                     "lost the compositor event stream; workspaces are empty until it returns",
                 );
                 if self.bars.clear_workspaces() {
-                    self.bars.mark_all_dirty();
+                    // SAFETY: production callbacks are live and owned by each bar surface.
+                    unsafe { self.bars.mark_workspaces_dirty(false) };
                     self.try_render();
                 }
             }
@@ -1348,16 +1418,39 @@ impl NotificationRuntime {
     /// `StateChanged` events landed in the batch — so an urgent client resolved afterward sees
     /// already-current focus state.
     fn handle_compositor_events(&mut self, events: &[HyprEvent]) {
-        if events
-            .iter()
-            .any(|event| matches!(event, HyprEvent::StateChanged))
-        {
-            self.refresh_workspaces();
+        match workspace_event_route(events) {
+            WorkspaceEventRoute::Full => self.refresh_workspaces(),
+            WorkspaceEventRoute::MonitorsOnly => self.refresh_monitor_focus(),
+            WorkspaceEventRoute::EventLocal => {
+                let batch = collect_focus_batch(events);
+                let mut changed = false;
+                let mut adoptions = Vec::with_capacity(batch.latest.len());
+                for (output, workspace) in &batch.latest {
+                    let adoption = self.bars.adopt_focus_event(
+                        output,
+                        *workspace,
+                        batch.focused_output.as_deref(),
+                        self.now(),
+                    );
+                    changed |= adoption == FocusAdoption::Changed;
+                    adoptions.push(adoption);
+                }
+                if focus_requires_reconciliation(adoptions) {
+                    self.log.state(
+                        "bar.compositor",
+                        "focus event did not match cached workspaces; authoritative reconciliation needed",
+                    );
+                    self.refresh_workspaces();
+                } else if changed {
+                    // SAFETY: production callbacks are live and owned by each bar surface.
+                    unsafe { self.bars.mark_workspaces_dirty(false) };
+                    self.try_render();
+                }
+            }
         }
         for event in events {
-            match event {
-                HyprEvent::Urgent { address } => self.handle_urgent(address),
-                HyprEvent::StateChanged => {}
+            if let HyprEvent::Urgent { address } = event {
+                self.handle_urgent(address);
             }
         }
     }
@@ -1386,6 +1479,32 @@ impl NotificationRuntime {
         }
     }
 
+    fn refresh_monitor_focus(&mut self) {
+        let Some(paths) = self.hypr_sockets.as_ref() else {
+            return;
+        };
+        let Some(monitors) = hyprland_ipc::request(paths, "j/monitors") else {
+            return;
+        };
+        let focused_output = focused_connector_name(&monitors);
+        let adoption =
+            self.bars
+                .adopt_monitor_focus(&monitors, focused_output.as_deref(), self.now());
+        if self.hypr_json.as_deref() != Some(monitors.as_str()) {
+            self.hypr_json = Some(monitors);
+            self.resolve_presentation();
+        }
+        match adoption {
+            FocusAdoption::NeedsReconciliation => self.refresh_workspaces(),
+            FocusAdoption::Changed => {
+                // SAFETY: production callbacks are live and owned by each bar surface.
+                unsafe { self.bars.mark_workspaces_dirty(false) };
+                self.try_render();
+            }
+            FocusAdoption::Unchanged => {}
+        }
+    }
+
     fn refresh_workspaces(&mut self) {
         let Some(paths) = self.hypr_sockets.as_ref() else {
             return;
@@ -1411,7 +1530,8 @@ impl NotificationRuntime {
             self.resolve_presentation();
         }
         if changed {
-            self.bars.mark_all_dirty();
+            // SAFETY: production callbacks are live and owned by each bar surface.
+            unsafe { self.bars.mark_workspaces_dirty(false) };
             self.try_render();
         }
     }
@@ -1442,13 +1562,9 @@ impl NotificationRuntime {
         let theme = preferences::current_theme();
         let theme_changed = theme != self.theme;
         self.theme = theme;
-        let tray_changed = self.refresh_tray();
-        if self.stats.sample()
-            || hardware_changed
-            || traffic_changed
-            || theme_changed
-            || tray_changed
-        {
+        self.submit_tray_snapshot();
+
+        if self.stats.sample() || hardware_changed || traffic_changed || theme_changed {
             self.bars.mark_all_dirty();
             self.try_render();
         }
@@ -1646,29 +1762,32 @@ impl NotificationRuntime {
         // thread-default at registration, and the global default one is iterated by nobody here.
         self.tray_watcher = self.dbus.with_thread_default(|| TrayWatcher::claim(&bus));
         self.session_bus = Some(bus);
-        self.refresh_tray();
+        self.submit_tray_snapshot();
     }
 
-    /// Re-reads the tray on the tick the process already wakes for.
-    ///
-    /// The watcher publishes signals for items appearing and leaving, but subscribing to them
-    /// means one subscription per item for their own property changes as well. Re-reading a list
-    /// that is almost always two entries long costs less than that bookkeeping, and it rides a
-    /// wakeup that already happens.
-    fn refresh_tray(&mut self) -> bool {
-        let Some(bus) = self.session_bus.as_ref() else {
-            return false;
+    /// Requests one off-thread, coalesced snapshot of the current watcher state.
+    fn submit_tray_snapshot(&mut self) {
+        let Some(worker) = self.tray_worker.as_ref() else {
+            return;
         };
-        // Our own watcher's list is read directly — a bus call to a name this same thread
-        // answers for would wait on itself — and a remote watcher's over the bus, as ever.
-        let next = match self
+        let generation = self.tray_generation.wrapping_add(1);
+        let local_entries = self
             .tray_watcher
             .as_ref()
             .filter(|watcher| watcher.active())
-        {
-            Some(watcher) => tray::read_entries(bus, &watcher.items()),
-            None => tray::read(bus),
-        };
+            .map(|watcher| watcher.items());
+        if worker.submit(TraySnapshotRequest {
+            generation,
+            local_entries,
+        }) {
+            self.tray_generation = generation;
+            self.tray_refresh_pending = false;
+        } else {
+            self.tray_refresh_pending = true;
+        }
+    }
+
+    fn apply_tray_snapshot(&mut self, next: Vec<TrayItem>) -> bool {
         if next == self.tray {
             return false;
         }
@@ -2258,6 +2377,26 @@ impl NotificationRuntime {
 
     /// Publishes finished bitmaps into the cache. Results for a cleared generation are stale by
     /// definition and only mark their request complete.
+    fn drain_tray(&mut self) {
+        let results = self.tray_worker.as_ref().map(TrayWorker::drain);
+        let Some(results) = results else {
+            return;
+        };
+        for result in results {
+            if !self.tray_refresh_pending
+                && result.generation == self.tray_generation
+                && let Ok(items) = result.items
+                && self.apply_tray_snapshot(items)
+            {
+                self.bars.mark_all_dirty();
+                self.try_render();
+            }
+        }
+        if self.tray_refresh_pending {
+            self.submit_tray_snapshot();
+        }
+    }
+
     fn drain_icons(&mut self) {
         let Some(icons) = self.icons.as_ref() else {
             return;
@@ -3441,15 +3580,18 @@ impl NotificationRuntime {
     }
 
     fn render_bar(&mut self, index: usize, modules: BarModules<'_>) {
+        let now = self.now();
         let data = (self as *mut Self).cast();
         let listener = &self.frame_listener;
         let display = self.display;
         let Some(bar) = self.bars.bars_mut().get_mut(index) else {
             return;
         };
+        // SAFETY: production callbacks are live and owned by this layer surface.
+        unsafe { bar.surface.recover_stale_frame(now, false) };
         // SAFETY: the display owns this surface and the runtime outlives its frame listener.
         let (width, height) =
-            match unsafe { prepare_frame(&mut bar.surface, display, listener, data) } {
+            match unsafe { prepare_frame(&mut bar.surface, display, listener, data, now) } {
                 FramePrep::Skip => return,
                 FramePrep::RendererLost => {
                     let global = bar.output_global;
@@ -3728,13 +3870,20 @@ impl NotificationRuntime {
     /// A surface that cannot be drawn takes the question down with it and refuses the pairing:
     /// leaving a device waiting on an answer nobody can be shown is worse than telling it no.
     fn render_prompt(&mut self) {
+        let now = self.now();
         if self.pairing.pending().is_none() {
             return;
         }
         let data = (self as *mut Self).cast();
         // SAFETY: the display owns this surface and the runtime outlives its frame listener.
         let (width, height) = match unsafe {
-            prepare_frame(&mut self.prompt, self.display, &self.frame_listener, data)
+            prepare_frame(
+                &mut self.prompt,
+                self.display,
+                &self.frame_listener,
+                data,
+                now,
+            )
         } {
             FramePrep::Skip => return,
             FramePrep::RendererLost => {
@@ -3853,6 +4002,7 @@ impl NotificationRuntime {
     }
 
     fn render_toast(&mut self, index: usize, measured: Measured<'_>) {
+        let now = self.now();
         let data = (self as *mut Self).cast();
         let listener = &self.frame_listener;
         let display = self.display;
@@ -3861,7 +4011,7 @@ impl NotificationRuntime {
         };
         // SAFETY: the display owns this surface and the runtime outlives its frame listener.
         let (width, height) =
-            match unsafe { prepare_frame(&mut toast.surface, display, listener, data) } {
+            match unsafe { prepare_frame(&mut toast.surface, display, listener, data, now) } {
                 FramePrep::Skip => return,
                 FramePrep::RendererLost => {
                     let global = toast.output_global;
@@ -3966,10 +4116,17 @@ impl NotificationRuntime {
     }
 
     fn render_center(&mut self) {
+        let now = self.now();
         let data = (self as *mut Self).cast();
         // SAFETY: the display owns this surface and the runtime outlives its frame listener.
         let (width, height) = match unsafe {
-            prepare_frame(&mut self.center, self.display, &self.frame_listener, data)
+            prepare_frame(
+                &mut self.center,
+                self.display,
+                &self.frame_listener,
+                data,
+                now,
+            )
         } {
             FramePrep::Skip => return,
             FramePrep::RendererLost => {
@@ -5787,6 +5944,65 @@ mod tests {
     use super::*;
     use crate::platform::icon::IconPixels;
 
+    #[test]
+    fn compositor_batch_routing_prefers_structural_events() {
+        let events = [
+            HyprEvent::FocusedWorkspace {
+                output: "DP-1".into(),
+                workspace: 1,
+            },
+            HyprEvent::WorkspaceChanged,
+            HyprEvent::StateChanged,
+        ];
+        assert_eq!(workspace_event_route(&events), WorkspaceEventRoute::Full);
+    }
+
+    #[test]
+    fn workspace_change_routes_monitor_refresh_without_state_change() {
+        let events = [
+            HyprEvent::FocusedWorkspace {
+                output: "DP-1".into(),
+                workspace: 1,
+            },
+            HyprEvent::WorkspaceChanged,
+        ];
+        assert_eq!(
+            workspace_event_route(&events),
+            WorkspaceEventRoute::MonitorsOnly
+        );
+    }
+
+    #[test]
+    fn focus_batch_keeps_latest_per_output_and_final_global_focus() {
+        let events = [
+            HyprEvent::FocusedWorkspace {
+                output: "DP-1".into(),
+                workspace: 1,
+            },
+            HyprEvent::FocusedWorkspace {
+                output: "HDMI-A-1".into(),
+                workspace: 2,
+            },
+            HyprEvent::FocusedWorkspace {
+                output: "DP-1".into(),
+                workspace: 3,
+            },
+        ];
+        let batch = collect_focus_batch(&events);
+        assert_eq!(batch.latest.get("DP-1"), Some(&3));
+        assert_eq!(batch.latest.get("HDMI-A-1"), Some(&2));
+        assert_eq!(batch.focused_output.as_deref(), Some("DP-1"));
+    }
+
+    #[test]
+    fn unknown_focus_requires_one_full_reconciliation() {
+        assert!(focus_requires_reconciliation([
+            FocusAdoption::Changed,
+            FocusAdoption::NeedsReconciliation,
+            FocusAdoption::Unchanged,
+        ]));
+    }
+
     /// The center's records as a frame would build them, without a renderer to measure with.
     fn center_records(runtime: &NotificationRuntime) -> Vec<CardRecord<'_>> {
         let ages = card_ages(&runtime.state, wall_clock_seconds());
@@ -7416,6 +7632,48 @@ mod tests {
             runtime.center_scroll,
             layout.max_scroll_rows(&center_records(&runtime))
         );
+    }
+
+    #[test]
+    fn a_bar_recovery_deadline_bounds_an_infinite_poll_timeout() {
+        let mut runtime = runtime_with_notification();
+        runtime.bars = crate::runtime::bar::Bars::default();
+        runtime.center_openings.clear();
+        runtime.toast_arrivals.clear();
+        runtime.departing_toasts.clear();
+        runtime.hypr_sockets = None;
+        let mut surface = LayerSurface::default();
+        surface.pacing.mark_dirty();
+        surface.frame_submitted_at = Some(Duration::from_secs(10));
+        runtime.bars.push(crate::runtime::bar::Bar {
+            output_global: 1,
+            surface,
+        });
+        runtime.center.pacing.mark_render_succeeded();
+        runtime.prompt.pacing.mark_render_succeeded();
+        for toast in runtime.toasts.toasts_mut() {
+            toast.surface.pacing.mark_render_succeeded();
+        }
+
+        let timeout = runtime.bounded_timeout(-1);
+        assert!(timeout > 0);
+        assert!(timeout <= 150);
+
+        let mut due_runtime = runtime_with_notification();
+        due_runtime.bars = crate::runtime::bar::Bars::default();
+        due_runtime.center_openings.clear();
+        due_runtime.toast_arrivals.clear();
+        due_runtime.departing_toasts.clear();
+        due_runtime.hypr_sockets = None;
+        let mut due_surface = LayerSurface::default();
+        due_surface.pacing.mark_dirty();
+        due_surface.frame_submitted_at = Some(Duration::ZERO);
+        due_runtime.bars.push(crate::runtime::bar::Bar {
+            output_global: 1,
+            surface: due_surface,
+        });
+        assert!(due_runtime.bounded_timeout(-1) > 0);
+        assert!(due_runtime.bounded_timeout(-1) <= 16);
     }
 
     #[test]

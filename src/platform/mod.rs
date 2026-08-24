@@ -38,6 +38,7 @@ pub mod theme_sync;
 pub mod timer;
 pub mod tray;
 pub mod tray_watcher;
+pub mod tray_worker;
 pub mod wallpaper;
 pub mod wayland;
 pub mod wifi;

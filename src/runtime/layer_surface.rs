@@ -10,6 +10,31 @@ use crate::runtime::overlay::pacing::RenderPacing;
 use crate::runtime::surface_scale::SurfaceScale;
 use std::ffi::c_void;
 use std::ptr;
+use std::time::Duration;
+
+pub(crate) const FRAME_STARVATION_THRESHOLD: Duration = Duration::from_millis(150);
+
+pub(crate) fn frame_recovery_deadline(
+    dirty: bool,
+    submitted_at: Option<Duration>,
+    now: Duration,
+) -> Option<Duration> {
+    if !dirty {
+        return None;
+    }
+    let submitted_at = submitted_at?;
+    Some(
+        submitted_at
+            .saturating_add(FRAME_STARVATION_THRESHOLD)
+            .saturating_sub(now),
+    )
+}
+
+pub(crate) fn frame_is_starved(dirty: bool, submitted_at: Option<Duration>, now: Duration) -> bool {
+    dirty
+        && submitted_at
+            .is_some_and(|submitted| now >= submitted.saturating_add(FRAME_STARVATION_THRESHOLD))
+}
 
 /// One layer-shell surface with its renderer, configure gate, and frame pacing.
 /// The runtime owns every surface; listener callbacks match them by proxy identity.
@@ -23,6 +48,7 @@ pub(crate) struct LayerSurface {
     pub(crate) configured: bool,
     pub(crate) pacing: RenderPacing,
     pub(crate) frame: *mut wl_callback,
+    pub(crate) frame_submitted_at: Option<Duration>,
 }
 
 impl Default for LayerSurface {
@@ -37,6 +63,7 @@ impl Default for LayerSurface {
             configured: false,
             pacing: RenderPacing::default(),
             frame: ptr::null_mut(),
+            frame_submitted_at: None,
         }
     }
 }
@@ -59,6 +86,42 @@ impl LayerSurface {
         !self.layer.is_null() && self.layer == layer
     }
 
+    /// Cancels one owned callback whose pacing feedback has been withheld.
+    ///
+    /// Immediately retires this surface's owned callback for interactive state changes.
+    ///
+    /// # Safety
+    /// `synthetic` is true only for test placeholders; otherwise the callback is live and owned.
+    pub(crate) unsafe fn cancel_pending_frame(&mut self, synthetic: bool) -> bool {
+        let frame = std::mem::replace(&mut self.frame, ptr::null_mut());
+        if frame.is_null() {
+            return false;
+        }
+        self.frame_submitted_at = None;
+        self.pacing.accept_frame_completion();
+        if !synthetic {
+            // SAFETY: this is the callback proxy submitted by this surface and still owned by it.
+            unsafe { proxy_destroy(frame.cast()) };
+        }
+        true
+    }
+
+    /// # Safety
+    /// `synthetic` is true only for test placeholders; otherwise the callback is live and owned.
+    pub(crate) unsafe fn recover_stale_frame(&mut self, now: Duration, synthetic: bool) -> bool {
+        if !frame_is_starved(self.pacing.is_dirty(), self.frame_submitted_at, now) {
+            return false;
+        }
+        let frame = std::mem::replace(&mut self.frame, ptr::null_mut());
+        self.frame_submitted_at = None;
+        self.pacing.accept_frame_completion();
+        if !synthetic {
+            // SAFETY: this is the callback proxy submitted by this surface and still owned by it.
+            unsafe { proxy_destroy(frame.cast()) };
+        }
+        true
+    }
+
     /// # Safety
     /// `self.layer` must be a live layer-surface proxy owned by this client.
     pub(crate) unsafe fn configure(&mut self, serial: u32, width: u32, height: u32) {
@@ -75,6 +138,7 @@ impl LayerSurface {
             return false;
         }
         self.frame = ptr::null_mut();
+        self.frame_submitted_at = None;
         self.pacing.accept_frame_completion();
         true
     }
@@ -84,6 +148,7 @@ impl LayerSurface {
     pub(crate) unsafe fn destroy(&mut self, synthetic: bool) {
         self.renderer.take();
         let frame = std::mem::replace(&mut self.frame, ptr::null_mut());
+        self.frame_submitted_at = None;
         let layer = std::mem::replace(&mut self.layer, ptr::null_mut());
         let surface = std::mem::replace(&mut self.surface, ptr::null_mut());
         self.configured = false;
@@ -118,6 +183,7 @@ pub(crate) unsafe fn prepare_frame(
     display: *mut wl_display,
     listener: &CallbackListener,
     data: *mut c_void,
+    now: Duration,
 ) -> FramePrep {
     if !surface.can_render() {
         return FramePrep::Skip;
@@ -138,6 +204,117 @@ pub(crate) unsafe fn prepare_frame(
         return FramePrep::Skip;
     }
     surface.frame = callback;
+    surface.frame_submitted_at = Some(now);
     surface.pacing.mark_frame_submitted();
     FramePrep::Ready { width, height }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn no_submission_timestamp_has_no_deadline_or_starvation() {
+        assert_eq!(frame_recovery_deadline(true, None, Duration::ZERO), None);
+        assert!(!frame_is_starved(true, None, Duration::from_millis(150)));
+    }
+
+    #[test]
+    fn clean_pending_state_has_no_recovery_deadline() {
+        assert_eq!(
+            frame_recovery_deadline(false, Some(Duration::ZERO), Duration::ZERO),
+            None
+        );
+    }
+
+    #[test]
+    fn dirty_frame_just_before_threshold_has_one_millisecond_remaining() {
+        let now = Duration::from_millis(149);
+        assert_eq!(
+            frame_recovery_deadline(true, Some(Duration::ZERO), now),
+            Some(Duration::from_millis(1))
+        );
+        assert!(!frame_is_starved(true, Some(Duration::ZERO), now));
+    }
+
+    #[test]
+    fn frame_is_due_exactly_at_threshold() {
+        assert_eq!(
+            frame_recovery_deadline(true, Some(Duration::ZERO), FRAME_STARVATION_THRESHOLD),
+            Some(Duration::ZERO)
+        );
+        assert!(frame_is_starved(
+            true,
+            Some(Duration::ZERO),
+            FRAME_STARVATION_THRESHOLD
+        ));
+    }
+
+    #[test]
+    fn frame_stays_due_long_after_threshold_without_underflow() {
+        let now = Duration::from_secs(10);
+        assert_eq!(
+            frame_recovery_deadline(true, Some(Duration::ZERO), now),
+            Some(Duration::ZERO)
+        );
+        assert!(frame_is_starved(true, Some(Duration::ZERO), now));
+    }
+
+    #[test]
+    fn pending_frame_only_21_ms_old_is_not_stale() {
+        assert!(!frame_is_starved(
+            true,
+            Some(Duration::ZERO),
+            Duration::from_millis(21)
+        ));
+    }
+
+    #[test]
+    fn interactive_cancellation_clears_owned_callback_and_restores_readiness() {
+        let mut surface = LayerSurface {
+            frame: std::ptr::NonNull::<wl_callback>::dangling().as_ptr(),
+            frame_submitted_at: Some(Duration::from_millis(21)),
+            ..LayerSurface::default()
+        };
+        surface.pacing.mark_dirty();
+        surface.pacing.mark_frame_submitted();
+
+        assert!(unsafe { surface.cancel_pending_frame(true) });
+        assert!(surface.frame.is_null());
+        assert!(surface.frame_submitted_at.is_none());
+        assert!(surface.pacing.can_render(1, 1));
+        assert!(!unsafe { surface.cancel_pending_frame(true) });
+    }
+
+    #[test]
+    fn clock_before_submission_gets_full_threshold_and_is_not_starved() {
+        let submitted = Duration::from_millis(100);
+        assert_eq!(
+            frame_recovery_deadline(true, Some(submitted), Duration::ZERO),
+            Some(Duration::from_millis(250))
+        );
+        assert!(!frame_is_starved(true, Some(submitted), Duration::ZERO));
+    }
+
+    #[test]
+    fn retiring_owned_callback_clears_identity_timestamp_and_readiness() {
+        let mut surface = LayerSurface::default();
+        let callback = std::ptr::NonNull::<wl_callback>::dangling().as_ptr();
+        let mut foreign_value = 0_u8;
+        let foreign = (&raw mut foreign_value).cast::<wl_callback>();
+        surface.frame = callback;
+        surface.frame_submitted_at = Some(Duration::from_millis(1));
+        surface.pacing.mark_dirty();
+        surface.pacing.mark_frame_submitted();
+
+        assert!(!surface.retire_frame(foreign));
+        assert_eq!(surface.frame, callback);
+        assert!(surface.frame_submitted_at.is_some());
+        assert!(!surface.pacing.can_render(1, 1));
+
+        assert!(surface.retire_frame(callback));
+        assert!(surface.frame.is_null());
+        assert!(surface.frame_submitted_at.is_none());
+        assert!(surface.pacing.can_render(1, 1));
+    }
 }

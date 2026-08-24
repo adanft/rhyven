@@ -22,6 +22,12 @@ pub(crate) const BAR_SIZE: (u32, u32) = (0, BAR_HEIGHT);
 /// Reserving the bar's own height keeps maximized windows from sitting underneath it.
 pub(crate) const BAR_EXCLUSIVE_ZONE: i32 = BAR_HEIGHT as i32;
 
+/// Keep the workspace transition dormant while its pacing is reassessed.
+///
+/// Tests leave the implementation active so its interpolation and ownership rules do not rot while
+/// normal builds snap directly to the compositor's current workspace state.
+const WORKSPACE_FOCUS_MOTION_ENABLED: bool = cfg!(test);
+
 /// One bar, bound to the output it belongs to.
 pub(crate) struct Bar {
     pub output_global: u32,
@@ -155,6 +161,14 @@ impl FocusMotion {
     }
 }
 
+/// Result of applying an event against the cached workspace topology.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum FocusAdoption {
+    Unchanged,
+    Changed,
+    NeedsReconciliation,
+}
+
 impl Bars {
     pub(crate) fn clock(&self) -> &str {
         &self.clock
@@ -251,7 +265,11 @@ impl Bars {
             .cloned()
             .map(|workspace| Workspace {
                 urgent: self.urgent_workspaces.contains(&workspace.id),
-                growth: self.focus_motion.growth(&workspace, now),
+                growth: if WORKSPACE_FOCUS_MOTION_ENABLED {
+                    self.focus_motion.growth(&workspace, now)
+                } else {
+                    f32::from(u8::from(workspace.focused))
+                },
                 ..workspace
             })
             .collect();
@@ -309,12 +327,108 @@ impl Bars {
         true
     }
 
+    /// Applies a focus event without rebuilding workspace topology.
+    pub(crate) fn adopt_focus_event(
+        &mut self,
+        output: &str,
+        workspace_id: i32,
+        focused_output: Option<&str>,
+        now: Duration,
+    ) -> FocusAdoption {
+        if !self
+            .workspaces
+            .iter()
+            .any(|workspace| workspace.output == output && workspace.id == workspace_id)
+        {
+            return FocusAdoption::NeedsReconciliation;
+        }
+        let mut next = self.workspaces.clone();
+        let mut changed = false;
+        for workspace in &mut next {
+            if workspace.output == output {
+                let focused = workspace.id == workspace_id;
+                changed |= workspace.focused != focused;
+                workspace.focused = focused;
+            }
+            let output_focused = focused_output == Some(workspace.output.as_str());
+            changed |= workspace.output_focused != output_focused;
+            workspace.output_focused = output_focused;
+        }
+        if !changed {
+            return FocusAdoption::Unchanged;
+        }
+        for workspace in next.iter().filter(|workspace| workspace.focused) {
+            self.urgent_workspaces.remove(&workspace.id);
+        }
+        let _ = self.focus_motion.focus(&next, now);
+        self.workspaces = next;
+        FocusAdoption::Changed
+    }
+
+    /// Refreshes per-output focus while retaining the cached workspace topology.
+    pub(crate) fn adopt_monitor_focus(
+        &mut self,
+        monitors: &str,
+        focused_output: Option<&str>,
+        now: Duration,
+    ) -> FocusAdoption {
+        let active = parse_active_workspaces(monitors);
+        if self.workspaces.is_empty() {
+            return FocusAdoption::NeedsReconciliation;
+        }
+        let all_outputs_resolved = self.workspaces.iter().all(|workspace| {
+            active.iter().any(|(output, id)| {
+                output == &workspace.output
+                    && self
+                        .workspaces
+                        .iter()
+                        .any(|candidate| candidate.output == *output && candidate.id == *id)
+            })
+        });
+        if !all_outputs_resolved {
+            return FocusAdoption::NeedsReconciliation;
+        }
+        let mut next = self.workspaces.clone();
+        for workspace in &mut next {
+            workspace.focused = active
+                .iter()
+                .any(|(output, id)| output == &workspace.output && *id == workspace.id);
+            workspace.output_focused = focused_output == Some(workspace.output.as_str());
+        }
+        if next == self.workspaces {
+            return FocusAdoption::Unchanged;
+        }
+        for workspace in next.iter().filter(|workspace| workspace.focused) {
+            self.urgent_workspaces.remove(&workspace.id);
+        }
+        let _ = self.focus_motion.focus(&next, now);
+        self.workspaces = next;
+        FocusAdoption::Changed
+    }
+
     /// How long until the pills have stopped moving, or nothing when they already have.
     ///
     /// What the runtime bounds its next wait by. A movement nobody wakes up for finishes on
     /// whatever unrelated event happens next — a jump with a delay in front of it.
+    pub(crate) fn frame_recovery_remaining(&self, now: Duration) -> Option<Duration> {
+        self.bars
+            .iter()
+            .filter_map(|bar| {
+                crate::runtime::layer_surface::frame_recovery_deadline(
+                    bar.surface.pacing.is_dirty(),
+                    bar.surface.frame_submitted_at,
+                    now,
+                )
+            })
+            .min()
+    }
+
     pub(crate) fn motion_remaining(&self, now: Duration) -> Option<Duration> {
-        self.focus_motion.remaining(now)
+        if WORKSPACE_FOCUS_MOTION_ENABLED {
+            self.focus_motion.remaining(now)
+        } else {
+            None
+        }
     }
 
     /// Marks a workspace urgent from a resolved `urgent>>ADDRESS` event. Refuses one already
@@ -339,6 +453,19 @@ impl Bars {
         self.workspaces.clear();
         self.urgent_workspaces.clear();
         had
+    }
+
+    /// Marks compositor-confirmed workspace state interactive by retiring each bar's pending
+    /// callback before admitting exactly one replacement through the normal render path.
+    ///
+    /// # Safety
+    /// `synthetic` is true only for test placeholders; otherwise callbacks are live and owned.
+    pub(crate) unsafe fn mark_workspaces_dirty(&mut self, synthetic: bool) {
+        for bar in &mut self.bars {
+            // SAFETY: each callback belongs to this bar's layer surface.
+            unsafe { bar.surface.cancel_pending_frame(synthetic) };
+            bar.surface.pacing.mark_dirty();
+        }
     }
 
     pub(crate) fn mark_all_dirty(&mut self) {
@@ -462,6 +589,39 @@ mod tests {
     }
 
     #[test]
+    fn focus_event_changes_only_the_named_output_and_clears_urgency() {
+        let mut bars = Bars::default();
+        bars.adopt_workspaces(WORKSPACES, MONITORS, Some("DP-1"), Duration::ZERO);
+        bars.mark_urgent(1);
+
+        assert_eq!(
+            bars.adopt_focus_event("DP-1", 1, Some("HDMI-A-1"), Duration::ZERO),
+            FocusAdoption::Changed
+        );
+        assert!(bars.workspaces_for("DP-1", Duration::ZERO)[0].focused);
+        assert!(bars.workspaces_for("HDMI-A-1", Duration::ZERO)[0].focused);
+        assert!(!bars.workspaces_for("DP-1", Duration::ZERO)[0].urgent);
+        assert!(!bars.workspaces_for("DP-1", Duration::ZERO)[0].output_focused);
+        assert!(bars.workspaces_for("HDMI-A-1", Duration::ZERO)[0].output_focused);
+    }
+
+    #[test]
+    fn duplicate_and_unknown_focus_events_are_explicit_without_corrupting_state() {
+        let mut bars = Bars::default();
+        bars.adopt_workspaces(WORKSPACES, MONITORS, Some("DP-1"), Duration::ZERO);
+        assert_eq!(
+            bars.adopt_focus_event("DP-1", 2, Some("DP-1"), Duration::ZERO),
+            FocusAdoption::Unchanged
+        );
+        assert_eq!(
+            bars.adopt_focus_event("DP-1", 99, Some("DP-1"), Duration::ZERO),
+            FocusAdoption::NeedsReconciliation
+        );
+        assert!(bars.workspaces_for("DP-1", Duration::ZERO)[1].focused);
+        assert!(bars.workspaces_for("HDMI-A-1", Duration::ZERO)[0].focused);
+    }
+
+    #[test]
     fn focus_changes_move_accent_eligibility_between_outputs() {
         let mut bars = Bars::default();
         bars.adopt_workspaces(WORKSPACES, MONITORS, Some("DP-1"), Duration::ZERO);
@@ -490,6 +650,24 @@ mod tests {
                 .iter()
                 .all(|workspace| !workspace.output_focused)
         );
+    }
+
+    #[test]
+    fn transient_monitor_snapshot_without_matching_workspace_preserves_state() {
+        let mut bars = Bars::default();
+        bars.adopt_workspaces(WORKSPACES, MONITORS, Some("DP-1"), Duration::ZERO);
+        let before = bars.workspaces.clone();
+
+        assert_eq!(
+            bars.adopt_monitor_focus(
+                r#"[{"name":"DP-1","activeWorkspace":{"id":1}},
+                    {"name":"HDMI-A-1","activeWorkspace":{"id":99}}]"#,
+                Some("DP-1"),
+                Duration::ZERO,
+            ),
+            FocusAdoption::NeedsReconciliation
+        );
+        assert_eq!(bars.workspaces, before);
     }
 
     #[test]
@@ -763,6 +941,39 @@ mod tests {
 
         // A later bar reusing this output global must not inherit stale hover from before.
         assert_eq!(bars.hover_for(7), None);
+    }
+
+    #[test]
+    fn no_dirty_or_pending_bar_has_no_frame_recovery_deadline() {
+        let bars = Bars::default();
+        assert_eq!(
+            bars.frame_recovery_remaining(Duration::from_millis(1)),
+            None
+        );
+    }
+
+    #[test]
+    fn frame_recovery_uses_the_earliest_eligible_bar_deadline() {
+        let mut bars = Bars::default();
+        let mut first = LayerSurface::default();
+        first.pacing.mark_dirty();
+        first.frame_submitted_at = Some(Duration::ZERO);
+        let mut second = LayerSurface::default();
+        second.pacing.mark_dirty();
+        second.frame_submitted_at = Some(Duration::from_millis(100));
+        bars.push(Bar {
+            output_global: 1,
+            surface: first,
+        });
+        bars.push(Bar {
+            output_global: 2,
+            surface: second,
+        });
+
+        assert_eq!(
+            bars.frame_recovery_remaining(Duration::from_millis(120)),
+            Some(Duration::from_millis(30))
+        );
     }
 
     #[test]
