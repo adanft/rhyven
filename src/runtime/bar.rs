@@ -22,12 +22,6 @@ pub(crate) const BAR_SIZE: (u32, u32) = (0, BAR_HEIGHT);
 /// Reserving the bar's own height keeps maximized windows from sitting underneath it.
 pub(crate) const BAR_EXCLUSIVE_ZONE: i32 = BAR_HEIGHT as i32;
 
-/// Keep the workspace transition dormant while its pacing is reassessed.
-///
-/// Tests leave the implementation active so its interpolation and ownership rules do not rot while
-/// normal builds snap directly to the compositor's current workspace state.
-const WORKSPACE_FOCUS_MOTION_ENABLED: bool = cfg!(test);
-
 /// One bar, bound to the output it belongs to.
 pub(crate) struct Bar {
     pub output_global: u32,
@@ -265,11 +259,7 @@ impl Bars {
             .cloned()
             .map(|workspace| Workspace {
                 urgent: self.urgent_workspaces.contains(&workspace.id),
-                growth: if WORKSPACE_FOCUS_MOTION_ENABLED {
-                    self.focus_motion.growth(&workspace, now)
-                } else {
-                    f32::from(u8::from(workspace.focused))
-                },
+                growth: self.focus_motion.growth(&workspace, now),
                 ..workspace
             })
             .collect();
@@ -424,11 +414,7 @@ impl Bars {
     }
 
     pub(crate) fn motion_remaining(&self, now: Duration) -> Option<Duration> {
-        if WORKSPACE_FOCUS_MOTION_ENABLED {
-            self.focus_motion.remaining(now)
-        } else {
-            None
-        }
+        self.focus_motion.remaining(now)
     }
 
     /// Marks a workspace urgent from a resolved `urgent>>ADDRESS` event. Refuses one already
