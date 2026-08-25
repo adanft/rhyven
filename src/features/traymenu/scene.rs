@@ -5,8 +5,8 @@ use crate::runtime::overlay::{
     BitmapIconRequest, BitmapIconSlot, OverlayIcon, OverlayIconGlyph, OverlayScene, OverlayText,
 };
 use crate::shared::ui::{
-    Border, Color, CornerRadii, FontStack, Rect, RoundedRect, TextAlignment, TextConstraint,
-    TextOverflow, TextStyle,
+    Border, Color, CornerRadii, FontStack, FontWeight, Rect, RoundedRect, TextAlignment,
+    TextConstraint, TextOverflow, TextStyle,
 };
 use crate::theme::{Palette, Theme};
 
@@ -469,7 +469,9 @@ fn text(
     OverlayText {
         content: content.to_owned(),
         baseline: (within.x, baseline),
-        style: TextStyle::new(FontStack::UI, size, color),
+        // Regular, not the shell's default medium: a menu's rows are prose the reference draws
+        // in the text face's own weight, and the heavier default reads as a row of buttons.
+        style: TextStyle::new(FontStack::UI, size, color).with_weight(FontWeight::Regular),
         constraint: Some(TextConstraint {
             maximum_width: within.width.max(0.0),
             maximum_lines: 1,

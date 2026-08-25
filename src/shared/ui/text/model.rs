@@ -30,6 +30,9 @@ impl FontStack {
 /// call sites from carrying magic numbers and keeps the set small enough to stay consistent.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Default)]
 pub enum FontWeight {
+    /// One step down from the default, for running text that should read as prose rather than
+    /// as a label — a menu row, not a control's caption.
+    Regular,
     /// The weight every run used before weights existed, and still the default.
     #[default]
     Medium,
@@ -41,6 +44,7 @@ impl FontWeight {
     /// The numeric weight Pango expects.
     pub const fn pango_weight(self) -> i32 {
         match self {
+            Self::Regular => 400,
             Self::Medium => 500,
             Self::Semibold => 600,
         }
