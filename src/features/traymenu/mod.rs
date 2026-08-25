@@ -2,5 +2,6 @@
 
 mod runtime;
 mod scene;
+mod worker;
 
 pub(crate) use runtime::{MenuTarget, run};

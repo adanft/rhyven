@@ -1,15 +1,18 @@
 //! A tray item's menu as an overlay feature: read once, pressed once, gone.
 
 use super::scene::{self, Layout};
+use super::worker::{Admission, NavigationRequest, NavigationWorker};
 use crate::platform::dbusmenu::{self, EntryKind, MenuEntry};
 use crate::platform::preferences;
 use crate::platform::system_bus::SystemBus;
 use crate::platform::xkb::{KeyAction, KeyInput};
 use crate::runtime::overlay::{
-    OverlayEffect, OverlayFeature, OverlayScene, OverlaySession, PointerCursor, SessionInputEvent,
+    FeatureSources, OverlayEffect, OverlayFeature, OverlayScene, OverlaySession, PointerCursor,
+    SessionInputEvent,
 };
 use crate::shared::ui::Rect;
 use crate::theme::Theme;
+use std::time::Duration;
 
 /// The level `GetLayout` calls the top of a menu.
 const ROOT: i32 = 0;
@@ -48,6 +51,10 @@ pub(crate) struct TrayMenuFeature {
     theme: Theme,
     width: i32,
     height: i32,
+    worker: Option<NavigationWorker>,
+    generation: u64,
+    pending_parent: Option<i32>,
+    pending_navigation: Option<NavigationRequest>,
 }
 
 impl TrayMenuFeature {
@@ -56,6 +63,7 @@ impl TrayMenuFeature {
         let menu = bus
             .as_ref()
             .and_then(|bus| dbusmenu::menu_path(bus, &target.service, &target.path));
+        // Explicit first-frame exception: only the startup root is read synchronously.
         let entries = match (bus.as_ref(), menu.as_ref()) {
             (Some(bus), Some(menu)) => dbusmenu::entries(bus, &target.service, menu, ROOT),
             _ => Vec::new(),
@@ -65,15 +73,35 @@ impl TrayMenuFeature {
             // menu is, so a title survives an item that publishes no entries.
             title: title(bus.as_ref(), &target),
             anchor: target.anchor,
-            service: target.service,
+            service: target.service.clone(),
             theme: preferences::current_theme(),
             bus,
-            menu,
+            menu: menu.clone(),
             entries,
             trail: Vec::new(),
             hovered: None,
             width: 0,
             height: 0,
+            worker: menu
+                .as_ref()
+                .and_then(|menu| NavigationWorker::new(target.service.clone(), menu.clone()).ok()),
+            generation: 0,
+            pending_parent: None,
+            pending_navigation: None,
+        }
+    }
+
+    fn flush_pending_navigation(&mut self) {
+        let Some(worker) = self.worker.as_ref() else {
+            return;
+        };
+        let Some(request) = self.pending_navigation.take() else {
+            return;
+        };
+        match worker.submit(request.clone()) {
+            Admission::Accepted => {}
+            Admission::Full => self.pending_navigation = Some(request),
+            Admission::Disconnected => self.pending_navigation = None,
         }
     }
 
@@ -84,20 +112,20 @@ impl TrayMenuFeature {
     /// application that publishes a submenu with nothing in it would otherwise leave the user
     /// looking at a panel holding only its way out.
     fn descend(&mut self, id: i32) -> OverlayEffect {
-        let (Some(bus), Some(menu)) = (self.bus.as_ref(), self.menu.as_ref()) else {
+        if self.worker.is_none() {
             return OverlayEffect::None;
         };
-        let entries = dbusmenu::entries(bus, &self.service, menu, id);
-        if entries.is_empty() {
-            return OverlayEffect::None;
-        }
-        self.trail.push(id);
-        self.entries = entries;
-        // The way back, which the application never published because the panel replacing itself
-        // is this shell's own idea of a submenu.
-        self.entries.insert(0, dbusmenu::back_entry());
-        self.hovered = None;
-        OverlayEffect::Redraw
+        self.generation = self.generation.wrapping_add(1);
+        let mut trail = self.trail.clone();
+        trail.push(id);
+        self.pending_parent = Some(id);
+        self.pending_navigation = Some(NavigationRequest {
+            generation: self.generation,
+            parent: id,
+            trail,
+        });
+        self.flush_pending_navigation();
+        OverlayEffect::None
     }
 
     /// Goes back a level, re-reading it rather than restoring what was drawn before.
@@ -105,20 +133,19 @@ impl TrayMenuFeature {
         if self.trail.pop().is_none() {
             return OverlayEffect::None;
         }
-        let (Some(bus), Some(menu)) = (self.bus.as_ref(), self.menu.as_ref()) else {
+        if self.worker.is_none() {
             return OverlayEffect::None;
-        };
-        self.entries = dbusmenu::entries(
-            bus,
-            &self.service,
-            menu,
-            self.trail.last().copied().unwrap_or(ROOT),
-        );
-        if !self.trail.is_empty() {
-            self.entries.insert(0, dbusmenu::back_entry());
         }
-        self.hovered = None;
-        OverlayEffect::Redraw
+        self.generation = self.generation.wrapping_add(1);
+        let trail = self.trail.clone();
+        self.pending_parent = trail.last().copied();
+        self.pending_navigation = Some(NavigationRequest {
+            generation: self.generation,
+            parent: self.pending_parent.unwrap_or(ROOT),
+            trail,
+        });
+        self.flush_pending_navigation();
+        OverlayEffect::None
     }
 
     fn layout(&self) -> Layout {
@@ -260,6 +287,53 @@ fn title(bus: Option<&SystemBus>, target: &MenuTarget) -> String {
 }
 
 impl OverlayFeature for TrayMenuFeature {
+    fn prepare_sources(&mut self) -> FeatureSources {
+        FeatureSources {
+            fds: self
+                .worker
+                .as_ref()
+                .map(|worker| vec![(worker.fd(), crate::platform::timer::POLLIN)])
+                .unwrap_or_default(),
+            timeout: Some(Duration::from_millis(250)),
+        }
+    }
+
+    fn sources_ready(&mut self, _events: &[i16]) -> OverlayEffect {
+        let results = self
+            .worker
+            .as_ref()
+            .map(|worker| worker.drain())
+            .unwrap_or_default();
+        let mut redraw = false;
+        for result in results {
+            if result.generation != self.generation {
+                continue;
+            }
+            if let Ok(mut entries) = result.entries {
+                if entries.is_empty() {
+                    self.pending_navigation = None;
+                    continue;
+                }
+                self.trail = result.trail;
+                if !self.trail.is_empty() {
+                    entries.insert(0, dbusmenu::back_entry());
+                }
+                self.entries = entries;
+                self.hovered = None;
+                self.pending_navigation = None;
+                redraw = true;
+            } else {
+                self.pending_navigation = None;
+            }
+        }
+        self.flush_pending_navigation();
+        if redraw {
+            OverlayEffect::Redraw
+        } else {
+            OverlayEffect::None
+        }
+    }
+
     fn resized(&mut self, width: i32, height: i32) {
         self.width = width;
         self.height = height;
@@ -355,7 +429,11 @@ pub(crate) fn run(
     target: MenuTarget,
     control: crate::platform::control::Server,
 ) -> Result<(), String> {
-    OverlaySession::with_control(TrayMenuFeature::new(target), control).run()
+    let feature = TrayMenuFeature::new(target);
+    if feature.menu.is_some() && feature.worker.is_none() {
+        return Err("unable to start tray navigation worker".into());
+    }
+    OverlaySession::with_control(feature, control).run()
 }
 
 #[cfg(test)]
@@ -377,6 +455,10 @@ mod tests {
             theme: Theme::DEFAULT,
             width: 0,
             height: 0,
+            worker: None,
+            generation: 0,
+            pending_parent: None,
+            pending_navigation: None,
         };
         feature.resized(1920, 1080);
         feature
@@ -520,6 +602,18 @@ mod tests {
         feature.trail.push(42);
         feature.entries.insert(0, dbusmenu::back_entry());
         feature
+    }
+
+    #[test]
+    fn ascend_keeps_the_shortened_trail_for_pending_navigation() {
+        let mut feature = detached(Vec::new());
+        feature.worker = NavigationWorker::new("missing.service".into(), "/missing".into()).ok();
+        feature.trail = vec![7, 42];
+
+        feature.ascend();
+
+        assert_eq!(feature.trail, vec![7]);
+        assert_eq!(feature.pending_parent, Some(7));
     }
 
     #[test]
