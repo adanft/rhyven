@@ -116,7 +116,7 @@ pub(super) fn snapshot_matches_connection(
     snapshot.connection_epoch == connection_epoch
 }
 
-impl NotificationRuntime {
+impl ResidentRuntime {
     /// Opens the event stream and takes an initial reading. Without a compositor this leaves the
     /// workspace module empty and touches nothing else.
     pub(super) fn connect_compositor(&mut self) {

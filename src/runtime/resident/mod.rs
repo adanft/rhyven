@@ -1,4 +1,6 @@
-//! Resident notification runtime: one bounded GLib/Wayland/timerfd poll loop.
+//! The shell's resident runtime: notifications, the bars, and the tray, all on one bounded
+//! GLib/Wayland/timerfd poll loop. The bar's hosting lives in [`bar`]; what remains here is
+//! the loop itself and the notification surfaces it owns.
 
 use crate::bar::layout::{
     BarColors, BarContent, BarIntent, BarLayout, BarModules, BarZone, value_measure_style,
@@ -352,7 +354,7 @@ impl Toasts {
 /// the toast/center surfaces that present a record are all one feature. The status bar is a
 /// passenger, not a peer — it has no logic in common with notifications and lives here only
 /// because it shares this runtime's Wayland connection, listener tables, and poll cycle.
-struct NotificationRuntime {
+struct ResidentRuntime {
     state: NotificationState,
     dbus: NotificationDbus,
     notification_ipc: Option<NotificationIpc>,
@@ -614,7 +616,7 @@ struct NotificationRuntime {
 }
 
 pub(crate) fn run() -> Result<(), String> {
-    NotificationRuntime::new()?.run()
+    ResidentRuntime::new()?.run()
 }
 
 /// Storage is feature-local: an unusable state path degrades to in-memory history and never
@@ -633,7 +635,7 @@ fn open_store() -> Option<StoreRoot> {
     }
 }
 
-impl Drop for NotificationRuntime {
+impl Drop for ResidentRuntime {
     fn drop(&mut self) {
         let latest = self.history_dirty.then(|| {
             (
@@ -656,7 +658,7 @@ impl Drop for NotificationRuntime {
     }
 }
 
-impl NotificationRuntime {
+impl ResidentRuntime {
     fn new() -> Result<Self, String> {
         Ok(Self {
             state: NotificationState::default(),
@@ -4204,8 +4206,8 @@ fn close_reason_code(reason: CloseReason) -> u32 {
     }
 }
 
-unsafe fn app(data: *mut c_void) -> Option<&'static mut NotificationRuntime> {
-    unsafe { data.cast::<NotificationRuntime>().as_mut() }
+unsafe fn app(data: *mut c_void) -> Option<&'static mut ResidentRuntime> {
+    unsafe { data.cast::<ResidentRuntime>().as_mut() }
 }
 unsafe extern "C" fn registry_global(
     data: *mut c_void,
@@ -4837,7 +4839,7 @@ mod tests {
     }
 
     /// The center's records as a frame would build them, without a renderer to measure with.
-    fn center_records(runtime: &NotificationRuntime) -> Vec<CardRecord<'_>> {
+    fn center_records(runtime: &ResidentRuntime) -> Vec<CardRecord<'_>> {
         let ages = card_ages(&runtime.state, wall_clock_seconds());
         // Leaking the ages keeps the borrow simple in a test helper; the process is about to end.
         card_records(
@@ -4928,7 +4930,7 @@ mod tests {
     use crate::bluetooth::pairing::PairingRequest;
     use crate::notification::model::HistoryRecord;
 
-    fn asking(runtime: &mut NotificationRuntime, prompt: PairingPrompt) {
+    fn asking(runtime: &mut ResidentRuntime, prompt: PairingPrompt) {
         assert!(runtime.pairing.ask(PairingRequest {
             device: "/org/bluez/hci0/dev_00_11_22_33_44_55".to_owned(),
             prompt,
@@ -5338,7 +5340,7 @@ mod tests {
         assert_eq!(runtime.state.history()[0].file, None);
     }
 
-    fn runtime_with_notifications(count: usize) -> NotificationRuntime {
+    fn runtime_with_notifications(count: usize) -> ResidentRuntime {
         let mut runtime = runtime_with_notification();
         for index in 1..count {
             let outcome = runtime.state.receive(
@@ -5372,8 +5374,8 @@ mod tests {
         runtime
     }
 
-    fn runtime_with_notification() -> NotificationRuntime {
-        let mut runtime = NotificationRuntime::new().expect("test runtime should initialize");
+    fn runtime_with_notification() -> ResidentRuntime {
+        let mut runtime = ResidentRuntime::new().expect("test runtime should initialize");
         runtime.synthetic_proxies = true;
         runtime.toasts.push(Toast {
             output_global: TOAST_OUTPUT_GLOBAL,
@@ -5405,11 +5407,11 @@ mod tests {
         runtime
     }
 
-    fn assert_presentation_torn_down(runtime: &NotificationRuntime) {
+    fn assert_presentation_torn_down(runtime: &ResidentRuntime) {
         assert!(runtime.toasts.toasts().is_empty());
     }
 
-    fn arm_center_surface(runtime: &mut NotificationRuntime) {
+    fn arm_center_surface(runtime: &mut ResidentRuntime) {
         runtime.state.open_center(runtime.now());
         runtime.center.surface = std::ptr::NonNull::<wl_surface>::dangling().as_ptr();
         runtime.center.layer = (&raw mut CENTER_LAYER_PLACEHOLDER).cast::<zwlr_layer_surface_v1>();
@@ -5419,14 +5421,14 @@ mod tests {
     /// A distinct address, so the center layer proxy never aliases the toast placeholder.
     static mut CENTER_LAYER_PLACEHOLDER: u8 = 0;
 
-    fn assert_center_torn_down(runtime: &NotificationRuntime) {
+    fn assert_center_torn_down(runtime: &ResidentRuntime) {
         assert!(runtime.center.surface.is_null());
         assert!(runtime.center.layer.is_null());
         assert!(runtime.center.renderer.is_none());
         assert!(!runtime.center.configured);
     }
 
-    fn assert_toast_presentation_intact(runtime: &NotificationRuntime) {
+    fn assert_toast_presentation_intact(runtime: &ResidentRuntime) {
         let toast = runtime
             .toasts
             .toasts()
@@ -5437,7 +5439,7 @@ mod tests {
         assert!(toast.surface.configured);
     }
 
-    fn assert_notification_runtime_remains_alive(runtime: &mut NotificationRuntime) {
+    fn assert_notification_runtime_remains_alive(runtime: &mut ResidentRuntime) {
         assert_eq!(runtime.state.records().len(), 1);
         let plan = runtime
             .dbus
@@ -5642,7 +5644,7 @@ mod tests {
         // fields are null, so the lifecycle path performs no Wayland request or destruction.
         unsafe {
             registry_remove(
-                (&mut runtime as *mut NotificationRuntime).cast(),
+                (&mut runtime as *mut ResidentRuntime).cast(),
                 ptr::null_mut(),
                 1,
             );
@@ -5663,7 +5665,7 @@ mod tests {
         // SAFETY: The callback receives a valid, exclusively borrowed test runtime with no
         // live Wayland proxies, exercising the terminal layer-surface transition only.
         unsafe {
-            layer_closed((&mut runtime as *mut NotificationRuntime).cast(), layer);
+            layer_closed((&mut runtime as *mut ResidentRuntime).cast(), layer);
         }
 
         // A recognized toast column's own layer closing is scoped to that column: it must not
@@ -5681,7 +5683,7 @@ mod tests {
         // live Wayland proxies, exercising the terminal layer-surface transition only.
         unsafe {
             layer_closed(
-                (&mut runtime as *mut NotificationRuntime).cast(),
+                (&mut runtime as *mut ResidentRuntime).cast(),
                 ptr::null_mut(),
             );
         }
@@ -5701,7 +5703,7 @@ mod tests {
         // live Wayland proxies, exercising layer-shell global removal only.
         unsafe {
             registry_remove(
-                (&mut runtime as *mut NotificationRuntime).cast(),
+                (&mut runtime as *mut ResidentRuntime).cast(),
                 ptr::null_mut(),
                 8,
             );
@@ -5730,7 +5732,7 @@ mod tests {
         assert_notification_runtime_remains_alive(&mut runtime);
     }
 
-    fn receive(runtime: &mut NotificationRuntime, summary: &str) -> LifecycleToken {
+    fn receive(runtime: &mut ResidentRuntime, summary: &str) -> LifecycleToken {
         runtime
             .state
             .receive(
@@ -5931,7 +5933,7 @@ mod tests {
     }
 
     /// Presses one key as the compositor would deliver it.
-    fn press_key(runtime: &mut NotificationRuntime, action: KeyAction) {
+    fn press_key(runtime: &mut ResidentRuntime, action: KeyAction) {
         match action {
             KeyAction::Dismiss => runtime.close_center_presentation(),
             KeyAction::Up => runtime.move_center_focus(-1),
@@ -6765,10 +6767,7 @@ mod tests {
         // SAFETY: The callback receives a valid, exclusively borrowed test runtime whose
         // synthetic proxies are never destroyed or dereferenced.
         unsafe {
-            layer_closed(
-                (&mut runtime as *mut NotificationRuntime).cast(),
-                center_layer,
-            );
+            layer_closed((&mut runtime as *mut ResidentRuntime).cast(), center_layer);
         }
 
         assert!(!runtime.state.center_open());
@@ -6790,7 +6789,7 @@ mod tests {
         // fields are synthetic, so the lifecycle path performs no Wayland request.
         unsafe {
             registry_remove(
-                (&mut runtime as *mut NotificationRuntime).cast(),
+                (&mut runtime as *mut ResidentRuntime).cast(),
                 ptr::null_mut(),
                 1,
             );
@@ -6831,7 +6830,7 @@ mod tests {
         // surface resolves to no pointer focus, which this test does not depend on.
         unsafe {
             pointer_enter(
-                (&mut runtime as *mut NotificationRuntime).cast(),
+                (&mut runtime as *mut ResidentRuntime).cast(),
                 ptr::null_mut(),
                 42,
                 ptr::null_mut(),
@@ -6845,7 +6844,7 @@ mod tests {
         // set_shape: capturing it here would violate the spec on the very next hover change.
         unsafe {
             pointer_button(
-                (&mut runtime as *mut NotificationRuntime).cast(),
+                (&mut runtime as *mut ResidentRuntime).cast(),
                 ptr::null_mut(),
                 99,
                 0,
