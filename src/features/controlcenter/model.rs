@@ -316,20 +316,21 @@ pub(crate) fn lines(controls: &[Control]) -> Vec<(usize, usize, usize)> {
             index += 1;
             continue;
         }
-        // A compact control keeps half the width whether or not it found a partner. The last one
-        // of an odd run sits alone on the left rather than stretching, so the column it is in
-        // stays the column its neighbours were in.
         // Paired by shape alone. It used to also demand the same `section`, which meant "both
         // outside a section" back when only a level ever headed one; now every card heads its
         // own, and that test could never be true of two of them again.
         let paired = controls
             .get(index + 1)
             .is_some_and(|next| next.is_compact() && next.is_level() == controls[index].is_level());
-        placed.push((index, 0, 2));
         if paired {
+            placed.push((index, 0, 2));
             placed.push((index + 1, 1, 2));
             index += 2;
         } else {
+            // The odd one out stretches across the whole line, exactly as the reference spans
+            // its last tile: a half-width card beside an empty half reads as a hole in the
+            // grid, not as a column kept tidy.
+            placed.push((index, 0, 1));
             index += 1;
         }
     }

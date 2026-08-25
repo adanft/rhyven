@@ -2165,6 +2165,15 @@ mod tests {
                 "a shape reaches {shape_bottom} past the panel bottom {bottom} without a clip",
             );
         }
+        // Staying inside the panel must never be achieved by not drawing what fits: the
+        // section's last row is the profile the whole section exists to reach.
+        assert!(
+            scene
+                .text
+                .iter()
+                .any(|text| text.content == "Wired connection 1"),
+            "the connection profile row is missing from a panel with room for it",
+        );
     }
 
     fn observed_fixture() -> (ControlCenterFeature, std::sync::mpsc::Receiver<String>) {

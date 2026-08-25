@@ -503,6 +503,17 @@ impl Layout {
                         line_height = 0.0;
                     }
                     heights.extend(options.iter().map(|_| DEVICE_HEIGHT));
+                    // A non-audio list draws a frame above and below its entries that the
+                    // per-entry lines do not carry. It rides on the last line so the panel is
+                    // measured as tall as the list is actually drawn — without it, every such
+                    // list left its final entry outgrowing the measured height by the frame.
+                    let is_audio = matches!(
+                        controls[at].id,
+                        ControlId::OutputDevice | ControlId::InputDevice
+                    );
+                    if !is_audio && let Some(last) = heights.last_mut() {
+                        *last += DEVICE_GAP * 2.0;
+                    }
                     continue;
                 }
                 continue;
@@ -696,6 +707,20 @@ impl Layout {
                 row.y + (row.height - QUICK_ICON_WIDTH) * 0.5,
                 QUICK_ICON_WIDTH,
                 QUICK_ICON_WIDTH,
+            );
+        }
+        // A plateless report's mark starts where its heading's words do, so the section reads
+        // as one aligned column: heading, then facts. The badge box's own inset belongs to the
+        // cards, whose plate it sits on.
+        let plateless_report = controls.get(index).is_some_and(|control| {
+            matches!(control.kind, ControlKind::Info { .. }) && !control.is_compact()
+        });
+        if plateless_report {
+            return Rect::new(
+                row.x,
+                row.y + (self.band(controls, index) - GLYPH_BOX) * 0.5,
+                QUICK_ICON_WIDTH,
+                GLYPH_BOX,
             );
         }
         Rect::new(
