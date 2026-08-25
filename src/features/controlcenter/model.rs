@@ -169,29 +169,53 @@ pub(crate) enum RowAction {
     Busy,
 }
 
+/// The mark a device's kind draws ahead of its name — BlueZ's own decoding of the device
+/// class, translated to this shell's symbols, with the plain Bluetooth mark for everything
+/// BlueZ could not place.
+fn bluetooth_kind_glyph(icon: Option<&str>) -> &'static str {
+    match icon {
+        Some("audio-headset") => "\u{f02ce}",
+        Some("audio-headphones") => "\u{f02cb}",
+        Some("input-mouse") => "\u{f037d}",
+        Some("input-keyboard") => "\u{f030c}",
+        Some("phone") => "\u{f011c}",
+        Some("computer") => "\u{f0322}",
+        Some("video-display") => "\u{f0379}",
+        Some("input-gaming") => "\u{f0296}",
+        Some("watch") => "\u{f0597}",
+        Some("audio-card" | "audio-speaker" | "multimedia-player") => "\u{f04c3}",
+        _ => GLYPH_BLUETOOTH,
+    }
+}
+
 impl From<BluetoothDevice> for DeviceOption {
-    /// A device becomes a row with its state as the line under its name, in the reference's own
-    /// words — read, not decoded from a suffix.
+    /// A device becomes a row led by its own kind, with its state as the line under its name in
+    /// the reference's own words — and its battery ahead of them, for the devices that report
+    /// one, because a headset about to die is the fact its row most needs to say.
     fn from(device: BluetoothDevice) -> Self {
-        let meta = if device.connected {
+        let state = if device.connected {
             "Connected"
         } else if device.paired {
             "Paired · Disconnected"
         } else {
             "Available"
         };
+        let meta = match device.battery {
+            Some(percent) => format!("{percent}% · {state}"),
+            None => state.to_owned(),
+        };
         Self {
             description: device.name,
-            meta: Some(meta.to_owned()),
+            meta: Some(meta),
             // Only what the adapter remembers. An unpaired device in range has no pairing to
             // remove, and a control offering to remove one would be offering nothing.
             removable: device.paired,
             action: RowAction::Link {
                 pair: !device.paired && !device.connected,
             },
+            glyph: Some(bluetooth_kind_glyph(device.icon.as_deref())),
             name: device.path,
             is_default: device.connected,
-            glyph: None,
             locked: false,
         }
     }
@@ -2637,11 +2661,46 @@ mod tests {
                             name: (*name).to_owned(),
                             paired: *paired,
                             connected: *connected,
+                            icon: None,
+                            battery: None,
                         })
                     })
                     .collect(),
             },
         }
+    }
+
+    #[test]
+    fn a_device_row_leads_with_its_kind_and_says_its_battery_first() {
+        let option = DeviceOption::from(BluetoothDevice {
+            path: "/org/bluez/hci0/dev_AA".into(),
+            name: "Buds".into(),
+            paired: true,
+            connected: true,
+            icon: Some("audio-headset".into()),
+            battery: Some(87),
+        });
+
+        // The kind leads the row and the battery leads the meta line — a headset about to die
+        // is the fact its row most needs to say.
+        assert_eq!(
+            option.glyph,
+            Some(bluetooth_kind_glyph(Some("audio-headset")))
+        );
+        assert_ne!(option.glyph, Some(GLYPH_BLUETOOTH));
+        assert_eq!(option.meta.as_deref(), Some("87% · Connected"));
+
+        // A device that reports neither stays a plain Bluetooth row.
+        let plain = DeviceOption::from(BluetoothDevice {
+            path: "/org/bluez/hci0/dev_BB".into(),
+            name: "Stranger".into(),
+            paired: false,
+            connected: false,
+            icon: None,
+            battery: None,
+        });
+        assert_eq!(plain.glyph, Some(GLYPH_BLUETOOTH));
+        assert_eq!(plain.meta.as_deref(), Some("Available"));
     }
 
     #[test]

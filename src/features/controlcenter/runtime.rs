@@ -306,7 +306,7 @@ impl Default for ControlCenterFeature {
             spin_phase: 0.0,
             scan_deadline: None,
             last_nonempty_networks: networks,
-            bluetooth_devices: bluetooth::devices(),
+            bluetooth_devices: bluetooth::devices(bus.as_ref()),
             adapters: bus
                 .as_ref()
                 .map(network_devices::devices)
@@ -916,7 +916,7 @@ impl ControlCenterFeature {
             self.bluetooth_adapter = bluetooth::adapter(bus);
             self.wired_profiles = network_devices::profiles(bus);
         }
-        self.bluetooth_devices = bluetooth::devices();
+        self.bluetooth_devices = bluetooth::devices(self.bus.as_ref());
         self.rebuild();
         OverlayEffect::Redraw
     }
@@ -2524,6 +2524,8 @@ mod tests {
             name: "Headphones".into(),
             paired: true,
             connected: false,
+            icon: None,
+            battery: None,
         }];
         feature.rebuild();
 

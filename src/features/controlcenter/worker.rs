@@ -465,7 +465,7 @@ fn read_snapshot() -> ControlCenterSnapshot {
         adapters,
         bluetooth_adapter,
         wired_profiles,
-        bluetooth_devices: bluetooth::devices(),
+        bluetooth_devices: bluetooth::devices(bus.as_ref()),
         brightness: backlight::read(),
         services,
         uptime: crate::platform::system_stats::uptime(),

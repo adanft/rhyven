@@ -13,6 +13,9 @@ const BLUEZ: &str = "org.bluez";
 const ADAPTER_PATH: &str = "/org/bluez/hci0";
 const DEVICE: &str = "org.bluez.Device1";
 const ADAPTER: &str = "org.bluez.Adapter1";
+/// BlueZ publishes a device's battery on its own interface, on the same object path, and only
+/// for devices that report one.
+const BATTERY: &str = "org.bluez.Battery1";
 
 /// The adapter itself, as opposed to what it can see.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -120,6 +123,11 @@ pub(crate) struct Device {
     pub name: String,
     pub paired: bool,
     pub connected: bool,
+    /// The kind BlueZ decoded from the device's class — `audio-headset`, `input-mouse` — for
+    /// the mark a list row draws ahead of the name. Absent when BlueZ decoded nothing.
+    pub icon: Option<String>,
+    /// The battery percentage, for the devices that report one.
+    pub battery: Option<u8>,
 }
 
 /// Turns a hardware address into the object path BlueZ publishes it under.
@@ -147,7 +155,11 @@ pub(crate) fn parse_device_line(line: &str) -> Option<(String, String)> {
 }
 
 /// Every device in range or remembered, connected first.
-pub(crate) fn devices() -> Vec<Device> {
+///
+/// The bus, when there is one, adds what `bluetoothctl` does not say: the kind BlueZ decoded
+/// from each device's class and its battery, both read best-effort — a device that publishes
+/// neither costs two absent properties and stays a plain row.
+pub(crate) fn devices(bus: Option<&SystemBus>) -> Vec<Device> {
     let all = list("");
     let paired = list("Paired");
     let connected = list("Connected");
@@ -157,6 +169,22 @@ pub(crate) fn devices() -> Vec<Device> {
         .map(|(path, name)| Device {
             paired: paired.iter().any(|(known, _)| *known == path),
             connected: connected.iter().any(|(known, _)| *known == path),
+            icon: bus.and_then(|bus| {
+                bus.string(Property {
+                    service: BLUEZ,
+                    path: &path,
+                    interface: DEVICE,
+                    name: "Icon",
+                })
+            }),
+            battery: bus.and_then(|bus| {
+                bus.u8(Property {
+                    service: BLUEZ,
+                    path: &path,
+                    interface: BATTERY,
+                    name: "Percentage",
+                })
+            }),
             path,
             name,
         })
@@ -309,18 +337,24 @@ mod tests {
                 name: "Zulu".into(),
                 paired: false,
                 connected: false,
+                icon: None,
+                battery: None,
             },
             Device {
                 path: "/a".into(),
                 name: "Alpha".into(),
                 paired: true,
                 connected: false,
+                icon: None,
+                battery: None,
             },
             Device {
                 path: "/b".into(),
                 name: "Bravo".into(),
                 paired: true,
                 connected: true,
+                icon: None,
+                battery: None,
             },
         ];
         devices.sort_by(|left, right| {
