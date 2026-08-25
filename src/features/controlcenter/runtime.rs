@@ -807,16 +807,26 @@ impl ControlCenterFeature {
                 Adapter::Wireless => {
                     let at = rows
                         .iter()
-                        .position(|row| row.id == ControlId::WifiNetworks)
+                        .position(|row| {
+                            row.id == ControlId::WifiNetworks
+                                || row.id == ControlId::Heading("Saved")
+                        })
                         .unwrap_or(rows.len());
                     let radio_on = at < rows.len();
                     rows.insert(at, heading_control("Wi-Fi info"));
                     rows.insert(at + 1, adapter_control(device));
                     // Headed only while the radio is on: "Available networks" over a section
-                    // that already says the radio is off would argue with it.
+                    // that already says the radio is off would argue with it. The scan heads
+                    // the LAST network list — the available bucket it fills — with the joined
+                    // network and the saved stretch standing above it, as the reference orders
+                    // them.
                     if radio_on {
+                        let available = rows
+                            .iter()
+                            .rposition(|row| row.id == ControlId::WifiNetworks)
+                            .unwrap_or(rows.len());
                         rows.insert(
-                            at + 2,
+                            available,
                             Control {
                                 id: ControlId::WifiScan,
                                 section: None,
@@ -856,14 +866,19 @@ impl ControlCenterFeature {
             rows.insert(at + 1, bluetooth_adapter_control(adapter));
         }
         let mut rows = sectioned(rows, self.open_section);
-        if let Some((ssid, _, _)) = self.pending_wifi_attempt.as_ref()
-            && let Some(row) = rows
+        // Every network list, not the first: the joined, saved and available buckets are each
+        // their own row now, and the attempt may name a network in any of them.
+        if let Some((ssid, _, _)) = self.pending_wifi_attempt.as_ref() {
+            for row in rows
                 .iter_mut()
-                .find(|row| row.id == ControlId::WifiNetworks)
-            && let ControlKind::Devices { options } = &mut row.kind
-            && let Some(option) = options.iter_mut().find(|option| &option.name == ssid)
-        {
-            option.action = RowAction::Busy;
+                .filter(|row| row.id == ControlId::WifiNetworks)
+            {
+                if let ControlKind::Devices { options } = &mut row.kind
+                    && let Some(option) = options.iter_mut().find(|option| &option.name == ssid)
+                {
+                    option.action = RowAction::Busy;
+                }
+            }
         }
         // A value the user is holding outranks the last reading. This is also what keeps the
         // three-second poll from overwriting a drag in progress with a level from before it

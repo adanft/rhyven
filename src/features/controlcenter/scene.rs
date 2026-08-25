@@ -1449,12 +1449,28 @@ fn draw_row(
     // Its hover is its own: the badge turns the thing on and the body opens its details, and a
     // badge that lit with the body would be promising the press it does not take.
     let lit = card_is_lit(control);
+    // A muted endpoint's badge is the reference's destructive button, not merely an unlit one:
+    // red is what "this is deliberately silent" looks like, and pressing it is what ends it.
+    let card_muted = card
+        && matches!(
+            (&control.id, &control.kind),
+            (ControlId::Output | ControlId::Input, ControlKind::Info { state, .. })
+                if state == "Muted"
+        );
+    // The wired card's press means disconnect while the link is up and connect while it is
+    // down, and the badge wears the tone of what the press would do — the reference's own
+    // plug-off-in-red, plug-in-neutral pair, translated to this panel's badge.
+    let wired_card = card && control.id == ControlId::Ethernet;
     if glyph_hovered || card {
         scene.shapes.push(RoundedRect::new(
             glyph_bounds,
             CornerRadii::all(ROW_RADIUS),
             if glyph_hovered {
                 colors.row_hover
+            } else if card_muted || (wired_card && lit) {
+                colors.danger
+            } else if wired_card {
+                colors.accent
             } else if lit {
                 colors.accent
             } else {
@@ -1482,8 +1498,15 @@ fn draw_row(
                 colors.text_muted
             }
         });
-        let glyph_color = if glyph_hovered || (card && lit) {
+        let glyph_color = if glyph_hovered || (card && lit) || card_muted || wired_card {
+            // Every filled badge writes in the fill's own foreground — accent, danger and
+            // hover fills alike drown ordinary ink.
             colors.on_accent
+        } else if muted && !is_quick(Some(control)) {
+            // A pressable muted glyph is the destructive act it offers, as the reference's
+            // mute buttons are; the quick sliders' marks are decoration and merely dim —
+            // brightness borrows `muted` for "no backlight", which is no one's emergency.
+            colors.danger
         } else if muted {
             colors.text_muted
         } else if let Some(tone) = info_tone.filter(|_| !card) {
@@ -2639,6 +2662,64 @@ mod tests {
                 assert!(apart, "{first:?} overlaps {second:?}");
             }
         }
+    }
+
+    #[test]
+    fn a_muted_card_and_a_connected_wire_wear_the_danger_tone() {
+        let card = |id: ControlId, state: &str, healthy: bool| Control {
+            id,
+            section: None,
+            glyph: "\u{eee8}",
+            label: "Output".into(),
+            kind: ControlKind::Info {
+                detail: None,
+                state: state.into(),
+                healthy,
+            },
+        };
+        let colors = Colors::resolve(&Theme::DEFAULT.palette);
+
+        // A muted endpoint's badge is the reference's destructive button, not an unlit hole.
+        let muted = vec![card(ControlId::Output, "Muted", false)];
+        let scene = compose(view(&muted));
+        assert!(scene.shapes.iter().any(|shape| shape.fill == colors.danger));
+
+        // The wired badge wears what its press would do: red to take the link down, accent to
+        // bring it up.
+        let up = vec![card(ControlId::Ethernet, "Connected", true)];
+        let scene = compose(view(&up));
+        assert!(scene.shapes.iter().any(|shape| shape.fill == colors.danger));
+        let down = vec![card(ControlId::Ethernet, "Not connected", false)];
+        let scene = compose(view(&down));
+        assert!(!scene.shapes.iter().any(|shape| shape.fill == colors.danger));
+        assert!(scene.shapes.iter().any(|shape| shape.fill == colors.accent));
+
+        // An ordinary quiet card keeps the hole; nothing red about a working speaker.
+        let healthy = vec![card(ControlId::Output, "50%", true)];
+        let scene = compose(view(&healthy));
+        assert!(!scene.shapes.iter().any(|shape| shape.fill == colors.danger));
+    }
+
+    #[test]
+    fn a_muted_stream_glyph_is_the_destructive_act_it_offers() {
+        let stream = vec![Control {
+            id: ControlId::Stream(7),
+            section: None,
+            glyph: "\u{f0386}",
+            label: "Music".into(),
+            kind: ControlKind::Slider {
+                value: 40,
+                muted: true,
+            },
+        }];
+        let colors = Colors::resolve(&Theme::DEFAULT.palette);
+        let scene = compose(view(&stream));
+        let glyph = scene
+            .text
+            .iter()
+            .find(|run| run.content == "\u{f0386}")
+            .expect("the stream draws its mark");
+        assert_eq!(glyph.style.color, colors.danger);
     }
 
     #[test]

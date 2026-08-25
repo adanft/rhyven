@@ -527,7 +527,10 @@ fn is_input_detail(id: ControlId) -> bool {
 
 /// What the Wi-Fi card hides: what is in range, and what the radio itself reports.
 fn is_wifi_detail(id: ControlId) -> bool {
-    if matches!(id, ControlId::Heading("Wi-Fi info" | "Available networks")) {
+    if matches!(
+        id,
+        ControlId::Heading("Wi-Fi info" | "Available networks" | "Saved")
+    ) {
         return true;
     }
     matches!(
@@ -965,15 +968,39 @@ pub(crate) fn controls(
     // the radio on it is always there, even empty — a user who just turned it on is owed the
     // difference between nothing in range and a panel that stopped working.
     if services.wireless_enabled == Some(true) {
-        controls.push(Control {
+        // The reference's buckets: the joined network first and bare, then what this machine
+        // has saved, then everything else under the scan that finds it. Sorted by signal band
+        // rather than raw percent, then by name — a row that reshuffled every time a reading
+        // moved one point would slide out from under the pointer.
+        let mut networks = networks;
+        networks.sort_by(|left, right| {
+            wifi_band(right.strength)
+                .cmp(&wifi_band(left.strength))
+                .then_with(|| left.ssid.cmp(&right.ssid))
+        });
+        let (active, rest): (Vec<_>, Vec<_>) =
+            networks.into_iter().partition(|network| network.active);
+        let (saved, available): (Vec<_>, Vec<_>) =
+            rest.into_iter().partition(|network| network.known);
+        let network_list = |networks: Vec<Network>, label: &str| Control {
             id: ControlId::WifiNetworks,
             section: None,
             glyph: GLYPH_WIFI_ALERT,
-            label: "Networks".to_owned(),
+            label: label.to_owned(),
             kind: ControlKind::Devices {
                 options: networks.into_iter().map(DeviceOption::from).collect(),
             },
-        });
+        };
+        if !active.is_empty() {
+            controls.push(network_list(active, "Networks"));
+        }
+        if !saved.is_empty() {
+            controls.push(heading_control("Saved"));
+            controls.push(network_list(saved, "Saved"));
+        }
+        // The available list stands even empty — it is what the scan the runtime heads it
+        // with fills, and an empty list of options takes no height at all.
+        controls.push(network_list(available, "Available networks"));
     }
     // Under the switch that powers the radio, and only while it is on. Scanning is what makes a
     // device that has never been paired appear at all, and it is off by default because it keeps
@@ -2034,11 +2061,14 @@ mod tests {
             BluetoothInputs::default(),
         );
 
-        let row = rows
+        // The joined network stands first in its own bare list; everything unknown rides in
+        // the available bucket the scan heads.
+        let lists: Vec<_> = rows
             .iter()
-            .find(|row| row.id == ControlId::WifiNetworks)
-            .expect("a network list");
-        let ControlKind::Devices { options } = &row.kind else {
+            .filter(|row| row.id == ControlId::WifiNetworks)
+            .collect();
+        assert_eq!(lists.len(), 2);
+        let ControlKind::Devices { options } = &lists[0].kind else {
             unreachable!()
         };
         // The arc says how strong and the lock says secured, exactly as the reference draws
@@ -2049,10 +2079,65 @@ mod tests {
         assert_eq!(options[0].glyph, Some(wifi_signal_glyph(80)));
         assert!(options[0].locked);
         assert!(options[0].is_default);
-        assert_eq!(options[1].meta.as_deref(), Some("40%"));
-        assert_eq!(options[1].glyph, Some(wifi_signal_glyph(40)));
-        assert!(!options[1].locked);
-        assert_eq!(options[1].action, RowAction::Link { pair: false });
+        let ControlKind::Devices { options } = &lists[1].kind else {
+            unreachable!()
+        };
+        assert_eq!(options[0].meta.as_deref(), Some("40%"));
+        assert_eq!(options[0].glyph, Some(wifi_signal_glyph(40)));
+        assert!(!options[0].locked);
+        assert_eq!(options[0].action, RowAction::Link { pair: false });
+    }
+
+    #[test]
+    fn networks_bucket_and_sort_the_way_the_reference_does() {
+        let on = SystemServices {
+            wireless_enabled: Some(true),
+            ..SystemServices::default()
+        };
+        let mut saved = wifi("Depot", 20, true, false);
+        saved.known = true;
+        let rows = controls(
+            AudioInputs::default(),
+            None,
+            &on,
+            vec![
+                // Deliberately out of order: same band pairs sort by name, higher bands first.
+                wifi("Weak", 10, false, false),
+                wifi("Bravo", 62, false, false),
+                wifi("Alpha", 61, false, false),
+                saved,
+                wifi("Home", 80, true, true),
+            ],
+            BluetoothInputs::default(),
+        );
+
+        // Joined first and bare, then the saved stretch under its own heading, then the rest.
+        let ids: Vec<_> = rows
+            .iter()
+            .filter(|row| {
+                row.id == ControlId::WifiNetworks || row.id == ControlId::Heading("Saved")
+            })
+            .map(|row| row.label.clone())
+            .collect();
+        assert_eq!(
+            ids,
+            vec!["Networks", "Saved", "Saved", "Available networks"]
+        );
+        let available = rows
+            .iter()
+            .filter(|row| row.id == ControlId::WifiNetworks)
+            .next_back()
+            .expect("an available list");
+        let ControlKind::Devices { options } = &available.kind else {
+            unreachable!()
+        };
+        // Band before raw percent, name inside a band: a row must not slide out from under the
+        // pointer because a reading moved one point.
+        let names: Vec<_> = options
+            .iter()
+            .map(|option| option.description.as_str())
+            .collect();
+        assert_eq!(names, vec!["Alpha", "Bravo", "Weak"]);
     }
 
     #[test]
@@ -2073,13 +2158,14 @@ mod tests {
             vec![wifi("Home", 80, true, true), wifi("Cafe", 40, false, false)],
             BluetoothInputs::default(),
         );
-        let row = rows
+        let lists: Vec<_> = rows
             .iter()
-            .find(|row| row.id == ControlId::WifiNetworks)
-            .expect("a network list");
+            .filter(|row| row.id == ControlId::WifiNetworks)
+            .collect();
 
+        // Each bucket is its own list now, and each answers for its own rows.
         assert_eq!(
-            row.press_intent(Some(1)),
+            lists[1].press_intent(Some(0)),
             Some(ControlIntent::JoinNetwork {
                 ssid: "Cafe".to_owned()
             })
@@ -2087,7 +2173,7 @@ mod tests {
         // The connected row follows the reference's Disconnect action rather than pretending its
         // primary button is inert.
         assert_eq!(
-            row.press_intent(Some(0)),
+            lists[0].press_intent(Some(0)),
             Some(ControlIntent::DisconnectNetwork {
                 ssid: "Home".to_owned()
             })
