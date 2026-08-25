@@ -73,6 +73,9 @@ pub(crate) struct TrayMenuFeature {
     /// rather than redraw what was there when it was passed through.
     trail: Vec<i32>,
     hovered: Option<usize>,
+    /// The first entry the panel draws, for a menu taller than the display. Reset on every
+    /// level change: a scroll position is a fact about one list, not about the menu.
+    scroll: usize,
     /// Resolved once, when the overlay starts. An overlay is opened, looked at, and closed; a
     /// theme that changed halfway through would move things under the pointer.
     theme: Theme,
@@ -115,6 +118,7 @@ impl TrayMenuFeature {
             entries,
             trail: Vec::new(),
             hovered: None,
+            scroll: 0,
             width: 0,
             height: 0,
             worker: menu
@@ -260,7 +264,13 @@ impl TrayMenuFeature {
     }
 
     fn layout(&self) -> Layout {
-        Layout::placed(self.width, self.height, &self.entries, self.anchor)
+        Layout::placed(
+            self.width,
+            self.height,
+            &self.entries,
+            self.anchor,
+            self.scroll,
+        )
     }
 
     /// Sends a press back and closes.
@@ -348,6 +358,7 @@ impl TrayMenuFeature {
         };
         let next = usize::try_from(next).unwrap_or(0);
         self.hovered = walkable.get(next).copied();
+        self.scroll_to_hovered();
         OverlayEffect::Redraw
     }
 
@@ -363,7 +374,39 @@ impl TrayMenuFeature {
             return OverlayEffect::None;
         }
         self.hovered = index;
+        self.scroll_to_hovered();
         OverlayEffect::Redraw
+    }
+
+    /// Scrolls the window by whole entries, clamped to the list's ends.
+    fn scroll_rows(&mut self, rows: i32) -> OverlayEffect {
+        let limit = self.layout().max_scroll(&self.entries);
+        let next = self
+            .scroll
+            .saturating_add_signed(rows.signum() as isize)
+            .min(limit);
+        if next == self.scroll {
+            return OverlayEffect::None;
+        }
+        self.scroll = next;
+        OverlayEffect::Redraw
+    }
+
+    /// Brings the highlighted entry into the scrolled window.
+    ///
+    /// The keyboard walks the whole list; the window follows it, the way every scrolled list
+    /// behaves. Bounded by the list's length, so a row that cannot fit cannot loop this.
+    fn scroll_to_hovered(&mut self) {
+        let Some(index) = self.hovered else {
+            return;
+        };
+        if index < self.scroll {
+            self.scroll = index;
+            return;
+        }
+        while self.scroll < index && !self.layout().row_visible(&self.entries, index) {
+            self.scroll += 1;
+        }
     }
 
     /// Folds one worker answer in, reporting whether anything on screen changed.
@@ -399,6 +442,7 @@ impl TrayMenuFeature {
         self.trail = result.trail;
         self.entries = entries;
         self.hovered = None;
+        self.scroll = 0;
         self.pending_navigation = None;
         if deeper && let Some(&parent) = self.trail.last() {
             // Entries in hand and about to be shown: the moment the level counts as opened,
@@ -531,7 +575,7 @@ impl OverlayFeature for TrayMenuFeature {
     }
 
     fn panel_bounds(&self, width: i32, height: i32) -> Rect {
-        Layout::placed(width, height, &self.entries, self.anchor).panel
+        Layout::placed(width, height, &self.entries, self.anchor, self.scroll).panel
     }
 
     fn hovered_cursor(&self) -> Option<PointerCursor> {
@@ -585,6 +629,9 @@ impl OverlayFeature for TrayMenuFeature {
                 input: KeyInput::Action(KeyAction::Left { .. }),
                 ..
             } if !self.trail.is_empty() => self.ascend(),
+            // The wheel moves the window, not the highlight: a menu taller than the display
+            // scrolls, and one that fits ignores the wheel entirely.
+            SessionInputEvent::PointerScrolled { rows } if rows != 0 => self.scroll_rows(rows),
             SessionInputEvent::PointerReleased { x, y, .. } => self.press(x as f32, y as f32),
             SessionInputEvent::PointerMoved { x, y } => {
                 let hovered = self.layout().entry_at(&self.entries, x as f32, y as f32);
@@ -612,6 +659,7 @@ impl OverlayFeature for TrayMenuFeature {
             &self.theme,
             width,
             height,
+            self.scroll,
         )
     }
 }
@@ -641,6 +689,7 @@ mod tests {
             entries,
             trail: Vec::new(),
             hovered: None,
+            scroll: 0,
             theme: Theme::DEFAULT,
             width: 0,
             height: 0,
@@ -856,6 +905,53 @@ mod tests {
             trail,
             entries,
         }
+    }
+
+    /// A menu long enough that no display holds it.
+    fn long_menu() -> Vec<MenuEntry> {
+        (1..=60)
+            .map(|id| entry(id, &format!("Entry {id}"), EntryKind::Command, true))
+            .collect()
+    }
+
+    fn wheel(feature: &mut TrayMenuFeature, rows: i32) -> OverlayEffect {
+        feature.handle_input(SessionInputEvent::PointerScrolled { rows })
+    }
+
+    #[test]
+    fn the_wheel_scrolls_a_menu_taller_than_the_display() {
+        let mut feature = detached(long_menu());
+
+        assert!(matches!(wheel(&mut feature, 1), OverlayEffect::Redraw));
+        assert_eq!(feature.scroll, 1);
+        assert!(matches!(wheel(&mut feature, -1), OverlayEffect::Redraw));
+        assert_eq!(feature.scroll, 0);
+        // The top is the top: scrolling past it changes nothing and asks for no repaint.
+        assert!(matches!(wheel(&mut feature, -1), OverlayEffect::None));
+    }
+
+    #[test]
+    fn a_menu_that_fits_ignores_the_wheel() {
+        let mut feature = detached(walkable_menu());
+
+        assert!(matches!(wheel(&mut feature, 1), OverlayEffect::None));
+        assert_eq!(feature.scroll, 0);
+    }
+
+    #[test]
+    fn the_keyboard_walk_keeps_its_highlight_on_screen() {
+        // The keyboard walks the whole list; the window follows it, the way every scrolled
+        // list behaves.
+        let mut feature = detached(long_menu());
+        let last = feature.entries.len() - 1;
+
+        press_key(&mut feature, KeyAction::End { extend: false });
+        assert_eq!(feature.hovered, Some(last));
+        assert!(feature.layout().row_visible(&feature.entries, last));
+
+        press_key(&mut feature, KeyAction::Home { extend: false });
+        assert_eq!(feature.hovered, Some(0));
+        assert!(feature.layout().row_visible(&feature.entries, 0));
     }
 
     #[test]

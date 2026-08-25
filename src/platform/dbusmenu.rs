@@ -325,10 +325,41 @@ fn label(properties: &super::system_bus::Variant, id: i32, kind: EntryKind) -> S
         .lookup("label")
         .and_then(|value| value.as_string())
         .map(|label| strip_mnemonics(&label))
+        .filter(|label| !label.is_empty())
+        // An entry that names only an icon still told us what it is — the icon's name is the
+        // application's own word for the action, and prose made from it beats a blank row on
+        // every level of the menu.
+        .or_else(|| {
+            properties
+                .lookup("icon-name")
+                .and_then(|value| value.as_string())
+                .filter(|name| !name.is_empty())
+                .map(|name| label_from_icon(&name))
+        })
         // An entry with no label is still one the application published, and dropping it would
         // silently shorten the menu. Naming it by the identifier it will be pressed with at
         // least leaves something to press.
         .unwrap_or_else(|| format!("Item {id}"))
+}
+
+/// Reads an icon's name as prose: `network-wired-symbolic` becomes `Network Wired`.
+///
+/// The `-symbolic` suffix is a rendering variant rather than part of the meaning, so it goes;
+/// the separators become spaces and each word is capitalised, which is how the names read once
+/// they stop being identifiers.
+fn label_from_icon(name: &str) -> String {
+    name.strip_suffix("-symbolic")
+        .unwrap_or(name)
+        .split(['-', '_'])
+        .filter(|word| !word.is_empty())
+        .map(|word| {
+            let mut characters = word.chars();
+            characters.next().map_or_else(String::new, |first| {
+                first.to_uppercase().chain(characters).collect()
+            })
+        })
+        .collect::<Vec<_>>()
+        .join(" ")
 }
 
 /// Removes the underscores that mark keyboard mnemonics.
@@ -514,6 +545,37 @@ mod tests {
                 .expect("the literal parses");
 
         assert!(entry(&item).is_none());
+    }
+
+    #[test]
+    fn an_unnamed_entry_borrows_its_icons_name() {
+        // The icon's name is the application's own word for the action, and prose made from it
+        // beats a blank row — on every level of the menu, not only the first.
+        use crate::platform::system_bus::Variant;
+        let item =
+            Variant::parsed("(int32 5, @a{sv} {'icon-name': <'network-wired-symbolic'>}, @av [])")
+                .expect("the literal parses");
+
+        let decoded = entry(&item).expect("the entry decodes");
+
+        assert_eq!(decoded.label, "Network Wired");
+    }
+
+    #[test]
+    fn an_icons_name_reads_as_prose() {
+        assert_eq!(label_from_icon("network-wired-symbolic"), "Network Wired");
+        assert_eq!(label_from_icon("user_status"), "User Status");
+        assert_eq!(label_from_icon("quit"), "Quit");
+    }
+
+    #[test]
+    fn an_entry_with_no_name_at_all_is_still_named() {
+        use crate::platform::system_bus::Variant;
+        let item = Variant::parsed("(int32 5, @a{sv} {}, @av [])").expect("the literal parses");
+
+        let decoded = entry(&item).expect("the entry decodes");
+
+        assert_eq!(decoded.label, "Item 5");
     }
 
     #[test]

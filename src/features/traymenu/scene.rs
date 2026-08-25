@@ -75,10 +75,14 @@ impl Colors {
     }
 }
 
-/// The panel's geometry for one surface size and one menu.
+/// The panel's geometry for one surface size, one menu, and one scroll position.
 #[derive(Debug, Clone, Copy)]
 pub(crate) struct Layout {
     pub panel: Rect,
+    /// The first entry drawn. Everything above it has been scrolled off.
+    scroll: usize,
+    /// How tall the entry area is, after clamping to the display.
+    content: f32,
 }
 
 impl Layout {
@@ -88,14 +92,25 @@ impl Layout {
     /// half off the display, so the panel slides back on rather than being drawn where it was
     /// asked for. Nothing about the surface changes — it already covers the output — so this is
     /// only ever arithmetic.
+    ///
+    /// The height is a hint the same way: a menu taller than the display is clamped to it and
+    /// scrolled rather than drawn past the edge, because rows past the edge are rows nobody can
+    /// press. The header stays; only the entries move.
     pub(crate) fn placed(
         width: i32,
         height: i32,
         entries: &[MenuEntry],
         anchor: Option<(i32, i32)>,
+        scroll: usize,
     ) -> Self {
-        let content: f32 = entries.iter().map(row_height).sum();
+        let full: f32 = entries.iter().map(row_height).sum();
+        let most = (height as f32 - SCREEN_MARGIN * 2.0 - HEADER_HEIGHT - PANEL_PADDING * 2.0)
+            .max(ROW_HEIGHT);
+        let content = full.min(most);
         let panel_height = HEADER_HEIGHT + content + PANEL_PADDING * 2.0;
+        // Clamped here rather than trusted: the caller's scroll survives level changes and
+        // resizes, and a stale one past the end would draw an empty window over a full menu.
+        let scroll = scroll.min(Self::last_scroll(entries, content));
         let Some((anchor_x, anchor_y)) = anchor else {
             return Self {
                 panel: Rect::new(
@@ -104,6 +119,8 @@ impl Layout {
                     PANEL_WIDTH,
                     panel_height,
                 ),
+                scroll,
+                content,
             };
         };
         // Centred under the icon, then pushed back inside the display. The margin is what keeps
@@ -121,13 +138,39 @@ impl Layout {
         };
         Self {
             panel: Rect::new(left.max(0.0), top.max(0.0), PANEL_WIDTH, panel_height),
+            scroll,
+            content,
         }
     }
 
-    /// One entry's bounds, accounting for every separator above it being shorter than a row.
+    /// The largest useful scroll: past it the last entry has already reached the window.
+    fn last_scroll(entries: &[MenuEntry], content: f32) -> usize {
+        let mut suffix = 0.0;
+        for (index, entry) in entries.iter().enumerate().rev() {
+            suffix += row_height(entry);
+            if suffix > content {
+                return index + 1;
+            }
+        }
+        0
+    }
+
+    /// The largest scroll this menu can use on this surface.
+    pub(crate) fn max_scroll(self, entries: &[MenuEntry]) -> usize {
+        Self::last_scroll(entries, self.content)
+    }
+
+    /// One entry's bounds, accounting for the scroll and for every separator above it being
+    /// shorter than a row. An entry scrolled off either end lands outside the panel, where
+    /// nothing hits it and nothing draws it.
     pub(crate) fn row(self, entries: &[MenuEntry], index: usize) -> Rect {
-        let mut y = self.panel.y + PANEL_PADDING + HEADER_HEIGHT;
-        for above in entries.iter().take(index) {
+        let top = self.panel.y + PANEL_PADDING + HEADER_HEIGHT;
+        if index < self.scroll {
+            // Above the window. A zero-height rect off the panel's top contains no point.
+            return Rect::new(self.panel.x + PANEL_PADDING, self.panel.y, 0.0, 0.0);
+        }
+        let mut y = top;
+        for above in entries.iter().take(index).skip(self.scroll) {
             y += row_height(above);
         }
         Rect::new(
@@ -138,14 +181,26 @@ impl Layout {
         )
     }
 
+    /// Whether an entry's row sits wholly inside the scrolled window.
+    pub(crate) fn row_visible(self, entries: &[MenuEntry], index: usize) -> bool {
+        if index < self.scroll {
+            return false;
+        }
+        let row = self.row(entries, index);
+        let bottom = self.panel.y + PANEL_PADDING + HEADER_HEIGHT + self.content;
+        row.height > 0.0 && row.y + row.height <= bottom + 0.5
+    }
+
     /// Which entry is under a point, or none where the menu is inert.
     ///
     /// A separator and a disabled entry both resolve to nothing. A separator has nothing to
-    /// invoke, and an entry the application greyed out is one it has said it will refuse.
+    /// invoke, and an entry the application greyed out is one it has said it will refuse. An
+    /// entry scrolled off the window resolves to nothing because it is not on screen to press.
     pub(crate) fn entry_at(self, entries: &[MenuEntry], x: f32, y: f32) -> Option<usize> {
         entries.iter().enumerate().position(|(index, entry)| {
             entry.kind != EntryKind::Separator
                 && entry.enabled
+                && self.row_visible(entries, index)
                 && self.row(entries, index).contains(x, y)
         })
     }
@@ -159,6 +214,7 @@ fn row_height(entry: &MenuEntry) -> f32 {
 }
 
 /// Draws the menu.
+#[allow(clippy::too_many_arguments)]
 pub(crate) fn compose(
     title: &str,
     entries: &[MenuEntry],
@@ -167,8 +223,9 @@ pub(crate) fn compose(
     theme: &Theme,
     width: i32,
     height: i32,
+    scroll: usize,
 ) -> OverlayScene {
-    let layout = Layout::placed(width, height, entries, anchor);
+    let layout = Layout::placed(width, height, entries, anchor, scroll);
     let colors = Colors::resolve(&theme.palette);
     let mut scene = OverlayScene::default();
 
@@ -206,16 +263,26 @@ pub(crate) fn compose(
 
     // Reserved for the whole menu rather than per row, so every label starts at the same place.
     // A gutter that appeared only on the rows that use it would step the text in and out down
-    // the list, and a menu where half the entries are switches would read as two menus.
-    let gutter = if entries
-        .iter()
-        .any(|entry| entry.toggle.is_some() || entry.icon.is_some())
-    {
+    // the list, and a menu where half the entries are switches would read as two menus. The
+    // switch and the icon get columns of their own: what a press is about to do and what it is
+    // about are different facts, and an entry carrying both shows both.
+    let toggle_gutter = if entries.iter().any(|entry| entry.toggle.is_some()) {
         LEADING_SLOT + TOGGLE_GAP
     } else {
         0.0
     };
+    let icon_gutter = if entries.iter().any(|entry| entry.icon.is_some()) {
+        LEADING_SLOT + TOGGLE_GAP
+    } else {
+        0.0
+    };
+    let gutter = toggle_gutter + icon_gutter;
     for (index, entry) in entries.iter().enumerate() {
+        if !layout.row_visible(entries, index) {
+            // Scrolled off the window. Skipped rather than clipped, because nothing here clips:
+            // a row drawn past the panel would paint over whatever sits under it.
+            continue;
+        }
         let bounds = layout.row(entries, index);
         if entry.kind == EntryKind::Separator {
             scene.shapes.push(RoundedRect::new(
@@ -237,15 +304,9 @@ pub(crate) fn compose(
                 colors.row_hover,
             ));
         }
-        let slot = Rect::new(
-            bounds.x + LABEL_INSET,
-            bounds.y + (ROW_HEIGHT - LEADING_SLOT) * 0.5,
-            LEADING_SLOT,
-            LEADING_SLOT,
-        );
         if let Some(toggle) = entry.toggle {
             let box_bounds = Rect::new(
-                slot.x + (LEADING_SLOT - TOGGLE_SIZE) * 0.5,
+                bounds.x + LABEL_INSET + (LEADING_SLOT - TOGGLE_SIZE) * 0.5,
                 bounds.y + (ROW_HEIGHT - TOGGLE_SIZE) * 0.5,
                 TOGGLE_SIZE,
                 TOGGLE_SIZE,
@@ -287,11 +348,17 @@ pub(crate) fn compose(
                     TextAlignment::Center,
                 ));
             }
-        } else if let Some(icon) = entry.icon.as_deref() {
-            // Only where no box sits. An entry that is both a switch and carries a mark of its
-            // own gets the switch: what a press is about to do outranks what it is about, and
-            // two columns of ornament in three hundred pixels crowd out the label that says
-            // which entry this is.
+        }
+        if let Some(icon) = entry.icon.as_deref() {
+            // In its own column, past the switches': an entry that is both a switch and carries
+            // a mark of its own shows both, because what a press is about to do and what it is
+            // about are different facts.
+            let slot = Rect::new(
+                bounds.x + LABEL_INSET + toggle_gutter,
+                bounds.y + (ROW_HEIGHT - LEADING_SLOT) * 0.5,
+                LEADING_SLOT,
+                LEADING_SLOT,
+            );
             let ink = if entry.enabled {
                 colors.text
             } else {
@@ -415,7 +482,16 @@ mod tests {
 
     /// One menu composed on a fixed surface, which is all these tests vary anything against.
     fn scene_of(entries: &[MenuEntry]) -> OverlayScene {
-        compose("Example", entries, None, None, &Theme::DEFAULT, 1920, 1080)
+        compose(
+            "Example",
+            entries,
+            None,
+            None,
+            &Theme::DEFAULT,
+            1920,
+            1080,
+            0,
+        )
     }
 
     fn toggle_entry(id: i32, label: &str, kind: ToggleKind, state: ToggleState) -> MenuEntry {
@@ -556,17 +632,49 @@ mod tests {
     }
 
     #[test]
-    fn a_switch_keeps_the_column_when_the_entry_also_names_an_icon() {
-        // What a press is about to do outranks what it is about, and two columns of ornament in
-        // three hundred pixels crowd out the label that says which entry this is.
+    fn a_switch_and_an_icon_draw_side_by_side() {
+        // What a press is about to do and what it is about are different facts, and an entry
+        // carrying both shows both — the switch in its column, the icon in its own after it.
         let both = MenuEntry {
             icon: Some("discord".into()),
             ..toggle_entry(1, "Mute", ToggleKind::Check, ToggleState::On)
         };
         let scene = scene_of(&[both]);
 
-        assert!(scene.icons.is_empty());
+        assert_eq!(scene.icons.len(), 1);
         assert_eq!(box_count(&scene), 1);
+        // The icon sits past the switch's column rather than on top of it.
+        let box_x = scene
+            .shapes
+            .iter()
+            .find(|shape| shape.bounds.width == TOGGLE_SIZE && shape.border.is_some())
+            .expect("the state box is drawn")
+            .bounds
+            .x;
+        assert!(scene.icons[0].bounds.x > box_x + TOGGLE_SIZE);
+    }
+
+    #[test]
+    fn a_menu_carrying_switches_and_icons_indents_labels_past_both() {
+        // One column each, reserved for the whole menu: labels line up whether a row carries a
+        // switch, an icon, both, or neither.
+        let mixed = [
+            MenuEntry {
+                icon: Some("discord".into()),
+                ..toggle_entry(1, "Mute", ToggleKind::Check, ToggleState::On)
+            },
+            entry(2, "Open", EntryKind::Command, true),
+        ];
+        let scene = scene_of(&mixed);
+
+        assert_eq!(label_x(&scene, "Mute"), label_x(&scene, "Open"));
+        assert!(
+            label_x(&scene, "Open")
+                > label_x(
+                    &scene_of(&[entry(2, "Open", EntryKind::Command, true)]),
+                    "Open"
+                )
+        );
     }
 
     #[test]
@@ -601,7 +709,7 @@ mod tests {
     #[test]
     fn entries_stack_without_overlapping() {
         let entries = menu();
-        let layout = Layout::placed(1920, 1080, &entries, None);
+        let layout = Layout::placed(1920, 1080, &entries, None, 0);
 
         for index in 1..entries.len() {
             let above = layout.row(&entries, index - 1);
@@ -616,7 +724,7 @@ mod tests {
     fn a_separator_is_thinner_than_an_entry() {
         // One the height of an entry would read as a blank entry somebody could try to press.
         let entries = menu();
-        let layout = Layout::placed(1920, 1080, &entries, None);
+        let layout = Layout::placed(1920, 1080, &entries, None, 0);
 
         assert!(layout.row(&entries, 1).height < layout.row(&entries, 0).height);
     }
@@ -624,7 +732,7 @@ mod tests {
     #[test]
     fn a_separator_cannot_be_pressed() {
         let entries = menu();
-        let layout = Layout::placed(1920, 1080, &entries, None);
+        let layout = Layout::placed(1920, 1080, &entries, None, 0);
         let rule = layout.row(&entries, 1);
 
         assert_eq!(
@@ -638,7 +746,7 @@ mod tests {
         // The application has said it will refuse it. Sending the press anyway would be asking
         // for a refusal, and leaving the entry out would hide that the thing exists.
         let entries = menu();
-        let layout = Layout::placed(1920, 1080, &entries, None);
+        let layout = Layout::placed(1920, 1080, &entries, None, 0);
         let row = layout.row(&entries, 3);
 
         assert!(row.height > 0.0);
@@ -651,7 +759,7 @@ mod tests {
     #[test]
     fn an_ordinary_entry_resolves_to_itself() {
         let entries = menu();
-        let layout = Layout::placed(1920, 1080, &entries, None);
+        let layout = Layout::placed(1920, 1080, &entries, None, 0);
         let row = layout.row(&entries, 0);
 
         assert_eq!(
@@ -663,14 +771,14 @@ mod tests {
     #[test]
     fn a_press_outside_the_panel_resolves_to_nothing() {
         let entries = menu();
-        let layout = Layout::placed(1920, 1080, &entries, None);
+        let layout = Layout::placed(1920, 1080, &entries, None, 0);
 
         assert_eq!(layout.entry_at(&entries, 0.0, 0.0), None);
     }
 
     #[test]
     fn an_item_with_no_menu_says_so_rather_than_drawing_an_empty_box() {
-        let scene = compose("Steam", &[], None, None, &Theme::DEFAULT, 1920, 1080);
+        let scene = compose("Steam", &[], None, None, &Theme::DEFAULT, 1920, 1080, 0);
 
         assert!(
             scene
@@ -684,7 +792,16 @@ mod tests {
     fn the_menu_is_titled_with_the_application_it_belongs_to() {
         // A list of "Settings" and "Quit" says nothing about whose they are.
         let entries = menu();
-        let scene = compose("Steam", &entries, None, None, &Theme::DEFAULT, 1920, 1080);
+        let scene = compose(
+            "Steam",
+            &entries,
+            None,
+            None,
+            &Theme::DEFAULT,
+            1920,
+            1080,
+            0,
+        );
 
         assert!(scene.text.iter().any(|text| text.content == "Steam"));
     }
@@ -693,7 +810,16 @@ mod tests {
     fn a_disabled_entry_is_drawn_in_muted_ink() {
         let entries = menu();
         let colors = Colors::resolve(&Theme::DEFAULT.palette);
-        let scene = compose("Steam", &entries, None, None, &Theme::DEFAULT, 1920, 1080);
+        let scene = compose(
+            "Steam",
+            &entries,
+            None,
+            None,
+            &Theme::DEFAULT,
+            1920,
+            1080,
+            0,
+        );
 
         let disabled = scene
             .text
@@ -706,7 +832,16 @@ mod tests {
     #[test]
     fn an_entry_with_its_own_menu_says_so() {
         let entries = menu();
-        let scene = compose("Steam", &entries, None, None, &Theme::DEFAULT, 1920, 1080);
+        let scene = compose(
+            "Steam",
+            &entries,
+            None,
+            None,
+            &Theme::DEFAULT,
+            1920,
+            1080,
+            0,
+        );
 
         assert!(scene.text.iter().any(|text| text.content == SUBMENU_MARKER));
     }
@@ -715,7 +850,7 @@ mod tests {
     fn a_menu_opens_under_the_icon_that_opened_it() {
         let entries = menu();
 
-        let layout = Layout::placed(1920, 1080, &entries, Some((600, 40)));
+        let layout = Layout::placed(1920, 1080, &entries, Some((600, 40)), 0);
 
         // Centred on the icon horizontally, and clear of the bar vertically.
         let centre = layout.panel.x + layout.panel.width * 0.5;
@@ -729,7 +864,7 @@ mod tests {
         // where it was asked for would fall off.
         let entries = menu();
 
-        let layout = Layout::placed(1920, 1080, &entries, Some((1910, 40)));
+        let layout = Layout::placed(1920, 1080, &entries, Some((1910, 40)), 0);
 
         assert!(layout.panel.x + layout.panel.width <= 1920.0);
         assert!(layout.panel.x >= 0.0);
@@ -739,7 +874,7 @@ mod tests {
     fn a_menu_anchored_at_the_left_edge_stays_on_too() {
         let entries = menu();
 
-        let layout = Layout::placed(1920, 1080, &entries, Some((2, 40)));
+        let layout = Layout::placed(1920, 1080, &entries, Some((2, 40)), 0);
 
         assert!(layout.panel.x >= 0.0);
     }
@@ -750,7 +885,7 @@ mod tests {
         // and a bar at the bottom is a configuration this shell supports.
         let entries = menu();
 
-        let layout = Layout::placed(1920, 1080, &entries, Some((600, 1070)));
+        let layout = Layout::placed(1920, 1080, &entries, Some((600, 1070)), 0);
 
         assert!(layout.panel.y + layout.panel.height <= 1080.0);
         assert!(layout.panel.y < 1070.0);
@@ -761,7 +896,7 @@ mod tests {
         // Typed rather than pressed: there is no icon to sit under.
         let entries = menu();
 
-        let layout = Layout::placed(1920, 1080, &entries, None);
+        let layout = Layout::placed(1920, 1080, &entries, None, 0);
 
         let centre = layout.panel.x + layout.panel.width * 0.5;
         assert!((centre - 960.0).abs() < 1.0, "centred at {centre}");
@@ -771,7 +906,7 @@ mod tests {
     fn an_anchored_menu_still_resolves_its_own_entries() {
         // The rows are placed from the panel, so moving the panel must move them with it.
         let entries = menu();
-        let layout = Layout::placed(1920, 1080, &entries, Some((600, 40)));
+        let layout = Layout::placed(1920, 1080, &entries, Some((600, 40)), 0);
         let row = layout.row(&entries, 0);
 
         assert_eq!(
@@ -789,7 +924,16 @@ mod tests {
             entry(3, "Settings", EntryKind::Submenu, true),
         ];
 
-        let scene = compose("Steam", &entries, None, None, &Theme::DEFAULT, 1920, 1080);
+        let scene = compose(
+            "Steam",
+            &entries,
+            None,
+            None,
+            &Theme::DEFAULT,
+            1920,
+            1080,
+            0,
+        );
 
         assert!(scene.text.iter().any(|text| text.content == BACK_MARKER));
         assert!(scene.text.iter().any(|text| text.content == SUBMENU_MARKER));
@@ -803,7 +947,7 @@ mod tests {
         let plain = vec![entry(1, "Back", EntryKind::Command, true)];
 
         let start = |entries: &[MenuEntry]| {
-            compose("Steam", entries, None, None, &Theme::DEFAULT, 1920, 1080)
+            compose("Steam", entries, None, None, &Theme::DEFAULT, 1920, 1080, 0)
                 .text
                 .iter()
                 .find(|text| text.content == "Back")
@@ -815,11 +959,94 @@ mod tests {
         assert!(start(&back) > start(&plain));
     }
 
+    /// A menu long enough that no display holds it.
+    fn long_menu() -> Vec<MenuEntry> {
+        (1..=60)
+            .map(|id| entry(id, &format!("Entry {id}"), EntryKind::Command, true))
+            .collect()
+    }
+
+    #[test]
+    fn a_menu_taller_than_the_display_is_clamped_to_it() {
+        // Rows past the edge are rows nobody can press.
+        let entries = long_menu();
+
+        let layout = Layout::placed(1920, 1080, &entries, Some((600, 40)), 0);
+
+        assert!(layout.panel.y + layout.panel.height <= 1080.0 - SCREEN_MARGIN + 0.5);
+        assert!(layout.max_scroll(&entries) > 0);
+    }
+
+    #[test]
+    fn scrolling_brings_the_far_end_into_reach() {
+        let entries = long_menu();
+        let unscrolled = Layout::placed(1920, 1080, &entries, None, 0);
+        let last = entries.len() - 1;
+        assert!(!unscrolled.row_visible(&entries, last));
+
+        let scrolled = Layout::placed(1920, 1080, &entries, None, unscrolled.max_scroll(&entries));
+
+        // The last entry is on screen and resolves under the pointer; the first has left.
+        assert!(scrolled.row_visible(&entries, last));
+        let row = scrolled.row(&entries, last);
+        assert_eq!(
+            scrolled.entry_at(&entries, row.x + 4.0, row.y + row.height * 0.5),
+            Some(last)
+        );
+        assert!(!scrolled.row_visible(&entries, 0));
+    }
+
+    #[test]
+    fn a_scrolled_off_entry_cannot_be_pressed() {
+        let entries = long_menu();
+        let layout = Layout::placed(1920, 1080, &entries, None, 3);
+
+        // Wherever the first entry claims to be, no point resolves to it.
+        let row = layout.row(&entries, 0);
+        assert_eq!(layout.entry_at(&entries, row.x, row.y), None);
+    }
+
+    #[test]
+    fn a_menu_that_fits_ignores_its_scroll() {
+        // A stale scroll surviving a level change must not draw an empty window over a menu
+        // that fits whole.
+        let entries = menu();
+        let layout = Layout::placed(1920, 1080, &entries, None, 40);
+
+        assert_eq!(layout.max_scroll(&entries), 0);
+        assert!(layout.row_visible(&entries, 0));
+    }
+
+    #[test]
+    fn a_clamped_menu_draws_only_the_window() {
+        // Nothing here clips: a row drawn past the panel would paint over whatever sits under
+        // it, so what is off the window is not drawn at all.
+        let entries = long_menu();
+        let scene = compose(
+            "Steam",
+            &entries,
+            None,
+            None,
+            &Theme::DEFAULT,
+            1920,
+            1080,
+            0,
+        );
+
+        let drawn = scene
+            .text
+            .iter()
+            .filter(|text| text.content.starts_with("Entry"))
+            .count();
+        assert!(drawn < entries.len());
+        assert!(drawn > 0);
+    }
+
     #[test]
     fn a_back_row_can_be_pressed_like_any_other() {
         // It is a row the shell adds, but nothing about hit-testing should know that.
         let entries = vec![entry(-1, "Back", EntryKind::Back, true)];
-        let layout = Layout::placed(1920, 1080, &entries, None);
+        let layout = Layout::placed(1920, 1080, &entries, None, 0);
         let row = layout.row(&entries, 0);
 
         assert_eq!(
