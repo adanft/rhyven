@@ -10,19 +10,22 @@ use crate::shared::ui::{
 };
 use crate::theme::{Palette, Theme};
 
-const PANEL_WIDTH: f32 = 300.0;
-const PANEL_PADDING: f32 = 12.0;
-const PANEL_RADIUS: f32 = 14.0;
-const HEADER_HEIGHT: f32 = 32.0;
-const ROW_HEIGHT: f32 = 32.0;
+const PANEL_WIDTH: f32 = 260.0;
+const PANEL_PADDING: f32 = 8.0;
+const PANEL_RADIUS: f32 = 12.0;
+const PANEL_BORDER: f32 = 1.0;
+/// No menu is drawn shorter than this, so an empty one still reads as a panel rather than a sliver.
+const PANEL_MIN_HEIGHT: f32 = 32.0;
+const ROW_HEIGHT: f32 = 28.0;
 const ROW_RADIUS: f32 = 8.0;
+/// The air between rows: enough to keep hover fills from touching, not enough to read as a gap.
+const ROW_GAP: f32 = 2.0;
 /// A separator is a rule with air around it rather than a row: it is the gap that groups entries,
 /// and one the height of an entry would read as a blank entry somebody could try to press.
-const SEPARATOR_HEIGHT: f32 = 9.0;
+const SEPARATOR_HEIGHT: f32 = 5.0;
 const SEPARATOR_THICKNESS: f32 = 1.0;
-const LABEL_SIZE: f32 = 13.0;
-const TITLE_SIZE: f32 = 14.0;
-const LABEL_INSET: f32 = 10.0;
+const LABEL_SIZE: f32 = 16.0;
+const LABEL_INSET: f32 = 8.0;
 /// The marker on an entry that has its own menu under it, and on the row that leaves one.
 const SUBMENU_MARKER: &str = "\u{203a}";
 const BACK_MARKER: &str = "\u{2039}";
@@ -38,7 +41,7 @@ const TOGGLE_GAP: f32 = 8.0;
 /// entry that is off, which is exactly as much as it should claim.
 const TOGGLE_ON: &str = "\u{2713}";
 const TOGGLE_MIXED: &str = "\u{2013}";
-const TOGGLE_MARK_SIZE: f32 = 11.0;
+const TOGGLE_MARK_SIZE: f32 = 12.0;
 /// The leading column, wide enough for either thing that can sit in it — an entry's own icon or
 /// its state box. One width for both, so a menu carrying a mix of them still has one column.
 const LEADING_SLOT: f32 = 16.0;
@@ -52,25 +55,34 @@ const SCREEN_MARGIN: f32 = 8.0;
 #[derive(Debug, Clone, Copy)]
 struct Colors {
     panel: Color,
+    /// The panel's own edge. On the deepest surface the shell has, a fill alone melts into
+    /// whatever sits behind the menu; the hairline is what says where the menu ends.
+    panel_border: Color,
     row_hover: Color,
     text: Color,
+    /// Everything in a hovered row wears this, the fill's own foreground: the hover fill is an
+    /// accent, and ordinary ink drowns in it.
+    text_hover: Color,
     text_muted: Color,
     separator: Color,
-    /// The edge of a state box. Its own tone rather than the separator's: a rule between groups
-    /// and the outline of a control are different weights of the same idea, and at fourteen
-    /// pixels the fainter of the two disappears.
     toggle_outline: Color,
+    /// The mark inside a state box. An accent rather than ink: the mark is the answer the whole
+    /// box exists to give, and it should not read like one more label.
+    toggle_mark: Color,
 }
 
 impl Colors {
     const fn resolve(palette: &Palette) -> Self {
         Self {
-            panel: palette.surface,
-            row_hover: palette.surface_hover,
+            panel: palette.background,
+            panel_border: palette.border,
+            row_hover: palette.secondary,
             text: palette.text,
+            text_hover: palette.on_accent,
             text_muted: palette.text_muted,
-            separator: palette.surface_raised,
+            separator: palette.border,
             toggle_outline: palette.border,
+            toggle_mark: palette.info,
         }
     }
 }
@@ -95,7 +107,7 @@ impl Layout {
     ///
     /// The height is a hint the same way: a menu taller than the display is clamped to it and
     /// scrolled rather than drawn past the edge, because rows past the edge are rows nobody can
-    /// press. The header stays; only the entries move.
+    /// press.
     pub(crate) fn placed(
         width: i32,
         height: i32,
@@ -103,11 +115,11 @@ impl Layout {
         anchor: Option<(i32, i32)>,
         scroll: usize,
     ) -> Self {
-        let full: f32 = entries.iter().map(row_height).sum();
-        let most = (height as f32 - SCREEN_MARGIN * 2.0 - HEADER_HEIGHT - PANEL_PADDING * 2.0)
-            .max(ROW_HEIGHT);
+        let full: f32 = entries.iter().map(row_height).sum::<f32>()
+            + ROW_GAP * entries.len().saturating_sub(1) as f32;
+        let most = (height as f32 - SCREEN_MARGIN * 2.0 - PANEL_PADDING * 2.0).max(ROW_HEIGHT);
         let content = full.min(most);
-        let panel_height = HEADER_HEIGHT + content + PANEL_PADDING * 2.0;
+        let panel_height = (content + PANEL_PADDING * 2.0).max(PANEL_MIN_HEIGHT);
         // Clamped here rather than trusted: the caller's scroll survives level changes and
         // resizes, and a stale one past the end would draw an empty window over a full menu.
         let scroll = scroll.min(Self::last_scroll(entries, content));
@@ -147,6 +159,9 @@ impl Layout {
     fn last_scroll(entries: &[MenuEntry], content: f32) -> usize {
         let mut suffix = 0.0;
         for (index, entry) in entries.iter().enumerate().rev() {
+            if suffix > 0.0 {
+                suffix += ROW_GAP;
+            }
             suffix += row_height(entry);
             if suffix > content {
                 return index + 1;
@@ -164,14 +179,14 @@ impl Layout {
     /// shorter than a row. An entry scrolled off either end lands outside the panel, where
     /// nothing hits it and nothing draws it.
     pub(crate) fn row(self, entries: &[MenuEntry], index: usize) -> Rect {
-        let top = self.panel.y + PANEL_PADDING + HEADER_HEIGHT;
+        let top = self.panel.y + PANEL_PADDING;
         if index < self.scroll {
             // Above the window. A zero-height rect off the panel's top contains no point.
             return Rect::new(self.panel.x + PANEL_PADDING, self.panel.y, 0.0, 0.0);
         }
         let mut y = top;
         for above in entries.iter().take(index).skip(self.scroll) {
-            y += row_height(above);
+            y += row_height(above) + ROW_GAP;
         }
         Rect::new(
             self.panel.x + PANEL_PADDING,
@@ -187,7 +202,7 @@ impl Layout {
             return false;
         }
         let row = self.row(entries, index);
-        let bottom = self.panel.y + PANEL_PADDING + HEADER_HEIGHT + self.content;
+        let bottom = self.panel.y + PANEL_PADDING + self.content;
         row.height > 0.0 && row.y + row.height <= bottom + 0.5
     }
 
@@ -216,7 +231,6 @@ fn row_height(entry: &MenuEntry) -> f32 {
 /// Draws the menu.
 #[allow(clippy::too_many_arguments)]
 pub(crate) fn compose(
-    title: &str,
     entries: &[MenuEntry],
     anchor: Option<(i32, i32)>,
     hovered: Option<usize>,
@@ -229,25 +243,14 @@ pub(crate) fn compose(
     let colors = Colors::resolve(&theme.palette);
     let mut scene = OverlayScene::default();
 
-    scene.shapes.push(RoundedRect::new(
-        layout.panel,
-        CornerRadii::all(PANEL_RADIUS),
-        colors.panel,
-    ));
-    // The application's own name, so a menu of entries like "Settings" and "Quit" says whose.
-    scene.text.push(text(
-        title,
-        Rect::new(
-            layout.panel.x + PANEL_PADDING + LABEL_INSET,
-            layout.panel.y + PANEL_PADDING,
-            layout.panel.width - PANEL_PADDING * 2.0,
-            HEADER_HEIGHT,
-        ),
-        layout.panel.y + PANEL_PADDING + TITLE_SIZE,
-        TITLE_SIZE,
-        colors.text,
-        TextAlignment::Start,
-    ));
+    // Rows and nothing else: the icon the menu opened from already says whose it is, and a
+    // heading repeating that would be one more thing to read before the first entry.
+    let mut panel = RoundedRect::new(layout.panel, CornerRadii::all(PANEL_RADIUS), colors.panel);
+    panel.border = Some(Border {
+        width: PANEL_BORDER,
+        color: colors.panel_border,
+    });
+    scene.shapes.push(panel);
 
     if entries.is_empty() {
         scene.text.push(text(
@@ -285,11 +288,13 @@ pub(crate) fn compose(
         }
         let bounds = layout.row(entries, index);
         if entry.kind == EntryKind::Separator {
+            // Edge to edge of the content, the way the reference rules its groups: an inset
+            // rule reads as an underline for the row above rather than as a break between two.
             scene.shapes.push(RoundedRect::new(
                 Rect::new(
-                    bounds.x + LABEL_INSET,
+                    bounds.x,
                     bounds.y + (SEPARATOR_HEIGHT - SEPARATOR_THICKNESS) * 0.5,
-                    bounds.width - LABEL_INSET * 2.0,
+                    bounds.width,
                     SEPARATOR_THICKNESS,
                 ),
                 CornerRadii::all(0.0),
@@ -297,7 +302,8 @@ pub(crate) fn compose(
             ));
             continue;
         }
-        if hovered == Some(index) {
+        let is_hovered = hovered == Some(index);
+        if is_hovered {
             scene.shapes.push(RoundedRect::new(
                 bounds,
                 CornerRadii::all(ROW_RADIUS),
@@ -321,10 +327,10 @@ pub(crate) fn compose(
             );
             outline.border = Some(Border {
                 width: TOGGLE_BORDER,
-                color: if entry.enabled {
-                    colors.toggle_outline
+                color: if is_hovered {
+                    colors.text_hover
                 } else {
-                    colors.separator
+                    colors.toggle_outline
                 },
             });
             scene.shapes.push(outline);
@@ -340,10 +346,10 @@ pub(crate) fn compose(
                     box_bounds,
                     box_bounds.y + TOGGLE_SIZE * 0.5 + TOGGLE_MARK_SIZE * 0.35,
                     TOGGLE_MARK_SIZE,
-                    if entry.enabled {
-                        colors.text
+                    if is_hovered {
+                        colors.text_hover
                     } else {
-                        colors.text_muted
+                        colors.toggle_mark
                     },
                     TextAlignment::Center,
                 ));
@@ -359,7 +365,9 @@ pub(crate) fn compose(
                 LEADING_SLOT,
                 LEADING_SLOT,
             );
-            let ink = if entry.enabled {
+            let ink = if is_hovered {
+                colors.text_hover
+            } else if entry.enabled {
                 colors.text
             } else {
                 colors.text_muted
@@ -407,8 +415,11 @@ pub(crate) fn compose(
             bounds.y + ROW_HEIGHT * 0.5 + LABEL_SIZE * 0.35,
             LABEL_SIZE,
             // A disabled entry is drawn in muted ink rather than left out: it tells the user the
-            // thing exists and is unavailable, which is more than an absence does.
-            if entry.enabled {
+            // thing exists and is unavailable, which is more than an absence does. A hovered row
+            // flips whole to the fill's own foreground — ordinary ink drowns in an accent.
+            if is_hovered {
+                colors.text_hover
+            } else if entry.enabled {
                 colors.text
             } else {
                 colors.text_muted
@@ -435,7 +446,11 @@ pub(crate) fn compose(
                 ),
                 bounds.y + ROW_HEIGHT * 0.5 + LABEL_SIZE * 0.35,
                 LABEL_SIZE,
-                colors.text_muted,
+                if is_hovered {
+                    colors.text_hover
+                } else {
+                    colors.text_muted
+                },
                 TextAlignment::Center,
             ));
         }
@@ -482,16 +497,7 @@ mod tests {
 
     /// One menu composed on a fixed surface, which is all these tests vary anything against.
     fn scene_of(entries: &[MenuEntry]) -> OverlayScene {
-        compose(
-            "Example",
-            entries,
-            None,
-            None,
-            &Theme::DEFAULT,
-            1920,
-            1080,
-            0,
-        )
+        compose(entries, None, None, &Theme::DEFAULT, 1920, 1080, 0)
     }
 
     fn toggle_entry(id: i32, label: &str, kind: ToggleKind, state: ToggleState) -> MenuEntry {
@@ -778,7 +784,7 @@ mod tests {
 
     #[test]
     fn an_item_with_no_menu_says_so_rather_than_drawing_an_empty_box() {
-        let scene = compose("Steam", &[], None, None, &Theme::DEFAULT, 1920, 1080, 0);
+        let scene = compose(&[], None, None, &Theme::DEFAULT, 1920, 1080, 0);
 
         assert!(
             scene
@@ -789,37 +795,34 @@ mod tests {
     }
 
     #[test]
-    fn the_menu_is_titled_with_the_application_it_belongs_to() {
-        // A list of "Settings" and "Quit" says nothing about whose they are.
+    fn the_menu_is_rows_and_nothing_else() {
+        // No heading: the icon the menu opened from already says whose it is, and the first
+        // entry starts where the panel's padding ends.
         let entries = menu();
-        let scene = compose(
-            "Steam",
-            &entries,
-            None,
-            None,
-            &Theme::DEFAULT,
-            1920,
-            1080,
-            0,
-        );
+        let layout = Layout::placed(1920, 1080, &entries, None, 0);
 
-        assert!(scene.text.iter().any(|text| text.content == "Steam"));
+        assert_eq!(
+            layout.row(&entries, 0).y,
+            layout.panel.y + PANEL_PADDING,
+            "the first row starts at the panel padding, with nothing above it"
+        );
+        let scene = scene_of(&entries);
+        let labels: Vec<&str> = scene
+            .text
+            .iter()
+            .map(|text| text.content.as_str())
+            .collect();
+        assert!(
+            !labels.iter().any(|content| *content == "Steam"),
+            "no application name is drawn: {labels:?}"
+        );
     }
 
     #[test]
     fn a_disabled_entry_is_drawn_in_muted_ink() {
         let entries = menu();
         let colors = Colors::resolve(&Theme::DEFAULT.palette);
-        let scene = compose(
-            "Steam",
-            &entries,
-            None,
-            None,
-            &Theme::DEFAULT,
-            1920,
-            1080,
-            0,
-        );
+        let scene = scene_of(&entries);
 
         let disabled = scene
             .text
@@ -830,18 +833,38 @@ mod tests {
     }
 
     #[test]
+    fn a_hovered_row_flips_whole_to_the_fills_own_ink() {
+        // The hover fill is an accent, and ordinary ink drowns in it: the label and the marker
+        // both change, or the row reads as half-highlighted.
+        let entries = menu();
+        let colors = Colors::resolve(&Theme::DEFAULT.palette);
+        let scene = compose(&entries, None, Some(2), &Theme::DEFAULT, 1920, 1080, 0);
+
+        let label = scene
+            .text
+            .iter()
+            .find(|text| text.content == "Settings")
+            .expect("the hovered label is drawn");
+        assert_eq!(label.style.color, colors.text_hover);
+        let marker = scene
+            .text
+            .iter()
+            .find(|text| text.content == SUBMENU_MARKER)
+            .expect("the hovered marker is drawn");
+        assert_eq!(marker.style.color, colors.text_hover);
+        // An unhovered row keeps its ordinary ink.
+        let plain = scene
+            .text
+            .iter()
+            .find(|text| text.content == "Open")
+            .expect("the plain label is drawn");
+        assert_eq!(plain.style.color, colors.text);
+    }
+
+    #[test]
     fn an_entry_with_its_own_menu_says_so() {
         let entries = menu();
-        let scene = compose(
-            "Steam",
-            &entries,
-            None,
-            None,
-            &Theme::DEFAULT,
-            1920,
-            1080,
-            0,
-        );
+        let scene = scene_of(&entries);
 
         assert!(scene.text.iter().any(|text| text.content == SUBMENU_MARKER));
     }
@@ -924,16 +947,7 @@ mod tests {
             entry(3, "Settings", EntryKind::Submenu, true),
         ];
 
-        let scene = compose(
-            "Steam",
-            &entries,
-            None,
-            None,
-            &Theme::DEFAULT,
-            1920,
-            1080,
-            0,
-        );
+        let scene = scene_of(&entries);
 
         assert!(scene.text.iter().any(|text| text.content == BACK_MARKER));
         assert!(scene.text.iter().any(|text| text.content == SUBMENU_MARKER));
@@ -947,7 +961,7 @@ mod tests {
         let plain = vec![entry(1, "Back", EntryKind::Command, true)];
 
         let start = |entries: &[MenuEntry]| {
-            compose("Steam", entries, None, None, &Theme::DEFAULT, 1920, 1080, 0)
+            compose(entries, None, None, &Theme::DEFAULT, 1920, 1080, 0)
                 .text
                 .iter()
                 .find(|text| text.content == "Back")
@@ -1022,16 +1036,7 @@ mod tests {
         // Nothing here clips: a row drawn past the panel would paint over whatever sits under
         // it, so what is off the window is not drawn at all.
         let entries = long_menu();
-        let scene = compose(
-            "Steam",
-            &entries,
-            None,
-            None,
-            &Theme::DEFAULT,
-            1920,
-            1080,
-            0,
-        );
+        let scene = scene_of(&entries);
 
         let drawn = scene
             .text

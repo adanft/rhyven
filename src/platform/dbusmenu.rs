@@ -275,17 +275,25 @@ fn entry(item: &super::system_bus::Variant) -> Option<MenuEntry> {
     } else {
         EntryKind::Command
     };
+    let icon = properties
+        .lookup("icon-name")
+        .and_then(|value| value.as_string())
+        .filter(|name| !name.is_empty());
+    let label = label(&properties, kind);
+    // An entry with no label, no icon, and nothing under it gives the user nothing to read and
+    // nothing to recognise. The application published a placeholder, not a menu item, and a row
+    // invented for it would show data the application never wrote.
+    if label.is_empty() && icon.is_none() && kind == EntryKind::Command {
+        return None;
+    }
     Some(MenuEntry {
-        label: label(&properties, id, kind),
+        label,
         enabled: properties
             .lookup("enabled")
             .and_then(|value| value.as_bool())
             .unwrap_or(true),
         toggle: toggle(&properties),
-        icon: properties
-            .lookup("icon-name")
-            .and_then(|value| value.as_string())
-            .filter(|name| !name.is_empty()),
+        icon,
         id,
         kind,
     })
@@ -317,7 +325,7 @@ fn toggle(properties: &super::system_bus::Variant) -> Option<Toggle> {
     Some(Toggle { kind, state })
 }
 
-fn label(properties: &super::system_bus::Variant, id: i32, kind: EntryKind) -> String {
+fn label(properties: &super::system_bus::Variant, kind: EntryKind) -> String {
     if kind == EntryKind::Separator {
         return String::new();
     }
@@ -336,10 +344,7 @@ fn label(properties: &super::system_bus::Variant, id: i32, kind: EntryKind) -> S
                 .filter(|name| !name.is_empty())
                 .map(|name| label_from_icon(&name))
         })
-        // An entry with no label is still one the application published, and dropping it would
-        // silently shorten the menu. Naming it by the identifier it will be pressed with at
-        // least leaves something to press.
-        .unwrap_or_else(|| format!("Item {id}"))
+        .unwrap_or_default()
 }
 
 /// Reads an icon's name as prose: `network-wired-symbolic` becomes `Network Wired`.
@@ -569,13 +574,24 @@ mod tests {
     }
 
     #[test]
-    fn an_entry_with_no_name_at_all_is_still_named() {
+    fn an_entry_with_nothing_to_show_is_dropped() {
+        // No label, no icon, nothing under it: the application published a placeholder, not a
+        // menu item, and a row invented for it would show data the application never wrote.
         use crate::platform::system_bus::Variant;
         let item = Variant::parsed("(int32 5, @a{sv} {}, @av [])").expect("the literal parses");
 
-        let decoded = entry(&item).expect("the entry decodes");
+        assert!(entry(&item).is_none());
+    }
 
-        assert_eq!(decoded.label, "Item 5");
+    #[test]
+    fn a_blank_submenu_still_stands() {
+        // A submenu with no name of its own still holds entries somebody can reach; only a bare
+        // command with nothing to read is a placeholder.
+        use crate::platform::system_bus::Variant;
+        let item = Variant::parsed("(int32 5, @a{sv} {'children-display': <'submenu'>}, @av [])")
+            .expect("the literal parses");
+
+        assert!(entry(&item).is_some());
     }
 
     #[test]

@@ -63,7 +63,6 @@ pub(crate) struct MenuTarget {
 pub(crate) struct TrayMenuFeature {
     /// Where to send a press back. Absent when the item publishes no menu at all.
     menu: Option<String>,
-    title: String,
     anchor: Option<(i32, i32)>,
     entries: Vec<MenuEntry>,
     /// The levels opened to get here, innermost last. Empty at the root.
@@ -96,7 +95,7 @@ pub(crate) struct TrayMenuFeature {
 
 impl TrayMenuFeature {
     pub(crate) fn new(target: MenuTarget) -> Self {
-        let bus = crate::platform::system_bus::SystemBus::connect_session();
+        let bus = SystemBus::connect_session();
         let menu = bus
             .as_ref()
             .and_then(|bus| dbusmenu::menu_path(bus, &target.service, &target.path));
@@ -109,9 +108,6 @@ impl TrayMenuFeature {
             _ => Vec::new(),
         };
         let mut feature = Self {
-            // The application's own name is on the item, not on the menu — and read before the
-            // menu is, so a title survives an item that publishes no entries.
-            title: title(bus.as_ref(), &target),
             anchor: target.anchor,
             theme: preferences::current_theme(),
             menu: menu.clone(),
@@ -504,29 +500,6 @@ impl TrayMenuFeature {
     }
 }
 
-/// The item's own title, falling back to its identifier.
-fn title(bus: Option<&SystemBus>, target: &MenuTarget) -> String {
-    let Some(bus) = bus else {
-        return String::new();
-    };
-    bus.string(crate::platform::system_bus::Property {
-        service: &target.service,
-        path: &target.path,
-        interface: "org.kde.StatusNotifierItem",
-        name: "Title",
-    })
-    .filter(|title| !title.trim().is_empty())
-    .or_else(|| {
-        bus.string(crate::platform::system_bus::Property {
-            service: &target.service,
-            path: &target.path,
-            interface: "org.kde.StatusNotifierItem",
-            name: "Id",
-        })
-    })
-    .unwrap_or_default()
-}
-
 impl OverlayFeature for TrayMenuFeature {
     fn prepare_sources(&mut self) -> FeatureSources {
         FeatureSources {
@@ -652,7 +625,6 @@ impl OverlayFeature for TrayMenuFeature {
 
     fn scene(&self, width: i32, height: i32, _caret_visible: bool) -> OverlayScene {
         scene::compose(
-            &self.title,
             &self.entries,
             self.anchor,
             self.hovered,
@@ -684,7 +656,6 @@ mod tests {
     fn detached(entries: Vec<MenuEntry>) -> TrayMenuFeature {
         let mut feature = TrayMenuFeature {
             menu: None,
-            title: "Steam".into(),
             anchor: None,
             entries,
             trail: Vec::new(),
@@ -1173,9 +1144,9 @@ mod live_probe {
 
     /// Builds the feature against whatever is in this session's tray.
     ///
-    /// Asserts nothing: a session may run no watcher. What it proves is that the title read, the
-    /// menu-path read and the layout walk agree with a real application end to end — three reads
-    /// against three different interfaces on one item.
+    /// Asserts nothing: a session may run no watcher. What it proves is that the menu-path read
+    /// and the layout walk agree with a real application end to end — two reads against two
+    /// different interfaces on one item.
     #[test]
     fn building_a_menu_for_a_live_tray_item_does_not_crash() {
         let Some(bus) = SystemBus::connect_session() else {
@@ -1189,7 +1160,7 @@ mod live_probe {
             });
             println!(
                 "{}: {} entries, menu={:?}",
-                feature.title,
+                item.id,
                 feature.entries.len(),
                 feature.menu
             );
