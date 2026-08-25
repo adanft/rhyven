@@ -156,6 +156,10 @@ impl SessionInput {
         SessionInputEvent::PointerScrolled { rows }
     }
 
+    pub(crate) fn pointer_position(&self) -> Option<(i32, i32)> {
+        self.pointer
+    }
+
     pub(crate) fn keyboard_enter(
         &mut self,
         focused: bool,

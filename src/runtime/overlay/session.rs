@@ -19,6 +19,7 @@ use crate::platform::wayland::*;
 use crate::render::{RenderIcon, RenderImage, RenderScene, Renderer};
 use crate::runtime::icon_cache::IconCache;
 use crate::runtime::overlay::SessionInputEvent;
+use crate::runtime::scroll::AxisStepAccumulator;
 use crate::runtime::surface_scale::{SurfaceScale, select_surface_scale};
 use crate::shared::ui::{
     FontStack, IconGlyph, LineMetrics, Rect, Text, TextConstraint, TextCursorMap, TextStyle,
@@ -334,7 +335,7 @@ pub(crate) struct OverlaySession<F> {
     width: i32,
     height: i32,
     input: SessionInput,
-    pending_pointer_axis: i32,
+    pointer_axis: AxisStepAccumulator,
     frame_callback: *mut wl_callback,
     unmap_callback: *mut wl_callback,
     mapping: SurfaceMapping,
@@ -421,7 +422,7 @@ impl<F: OverlayFeature> OverlaySession<F> {
             width: 0,
             height: 0,
             input: SessionInput::default(),
-            pending_pointer_axis: 0,
+            pointer_axis: AxisStepAccumulator::default(),
             frame_callback: ptr::null_mut(),
             unmap_callback: ptr::null_mut(),
             mapping: SurfaceMapping::default(),
@@ -460,7 +461,7 @@ impl<F: OverlayFeature> OverlaySession<F> {
                 axis: pointer_axis::<F>,
                 frame: pointer_frame::<F>,
                 axis_source: pointer_axis_source,
-                axis_stop: pointer_axis_stop,
+                axis_stop: pointer_axis_stop::<F>,
                 axis_discrete: pointer_axis_discrete::<F>,
             },
             keyboard_listener: KeyboardListener {
@@ -1109,6 +1110,7 @@ impl<F: OverlayFeature> OverlaySession<F> {
                     .as_ref()
                     .and_then(|bitmap| self.icon_cache.pixels(bitmap)),
                 bounds: *bounds,
+                clip: None,
                 fallback: *fallback,
             })
             .collect();
@@ -1161,7 +1163,7 @@ impl<F: OverlayFeature> OverlaySession<F> {
                     editor_clip,
                     underlays: &underlays,
                     clipped_text: &clipped_text,
-                    selection_text: &selection_text,
+                    scissored_text: &selection_text,
                     editor_overlays: &editor_overlays,
                     overlays: &overlays,
                 },
@@ -2110,6 +2112,7 @@ unsafe extern "C" fn seat_capabilities<F: OverlayFeature>(
                 app.sync_cursor_shape_device();
             }
         } else if capabilities & WL_SEAT_CAPABILITY_POINTER == 0 && !app.pointer.is_null() {
+            app.pointer_axis.reset();
             app.destroy_cursor_shape_device();
             proxy_destroy(app.pointer.cast());
             app.pointer = ptr::null_mut();
@@ -2152,6 +2155,7 @@ unsafe extern "C" fn pointer_enter<F: OverlayFeature>(
     if let Some(app) = unsafe { app_from_data::<F>(data) }
         && surface == app.surface
     {
+        app.pointer_axis.reset();
         // The cursor-shape protocol requires the latest *enter* serial specifically; never a
         // later button or axis serial. This is the only place that ever writes it.
         app.pointer_serial = serial;
@@ -2177,6 +2181,7 @@ unsafe extern "C" fn pointer_leave<F: OverlayFeature>(
     _: *mut wl_surface,
 ) {
     if let Some(app) = unsafe { app_from_data::<F>(data) } {
+        app.pointer_axis.reset();
         let event = app.input.pointer_leave();
         app.handle_input(event);
         // Nothing is under the pointer anywhere once it has left this surface. The shape itself
@@ -2237,19 +2242,41 @@ unsafe extern "C" fn pointer_axis<F: OverlayFeature>(
     if axis == WL_POINTER_AXIS_VERTICAL_SCROLL
         && let Some(app) = unsafe { app_from_data::<F>(data) }
     {
-        app.pending_pointer_axis = value;
+        app.pointer_axis.accumulate(value);
     }
 }
 unsafe extern "C" fn pointer_frame<F: OverlayFeature>(data: *mut c_void, _: *mut wl_pointer) {
     if let Some(app) = unsafe { app_from_data::<F>(data) } {
-        let value = std::mem::take(&mut app.pending_pointer_axis);
-        if value != 0 {
-            app.handle_input(app.input.pointer_scroll(continuous_scroll_rows(value)));
+        let rows = app.pointer_axis.frame();
+        if rows != 0 {
+            app.handle_input(app.input.pointer_scroll(rows));
+            if let Some((x, y)) = app.input.pointer_position() {
+                app.handle_input(SessionInputEvent::PointerMoved { x, y });
+            }
+            unsafe { app.sync_cursor_shape() };
         }
     }
 }
 unsafe extern "C" fn pointer_axis_source(_: *mut c_void, _: *mut wl_pointer, _: u32) {}
-unsafe extern "C" fn pointer_axis_stop(_: *mut c_void, _: *mut wl_pointer, _: u32, _: u32) {}
+unsafe extern "C" fn pointer_axis_stop<F: OverlayFeature>(
+    data: *mut c_void,
+    _: *mut wl_pointer,
+    _: u32,
+    axis: u32,
+) {
+    if axis == WL_POINTER_AXIS_VERTICAL_SCROLL
+        && let Some(app) = unsafe { app_from_data::<F>(data) }
+    {
+        let rows = app.pointer_axis.stop();
+        if rows != 0 {
+            app.handle_input(app.input.pointer_scroll(rows));
+            if let Some((x, y)) = app.input.pointer_position() {
+                app.handle_input(SessionInputEvent::PointerMoved { x, y });
+            }
+            unsafe { app.sync_cursor_shape() };
+        }
+    }
+}
 unsafe extern "C" fn pointer_axis_discrete<F: OverlayFeature>(
     data: *mut c_void,
     _: *mut wl_pointer,
@@ -2259,16 +2286,8 @@ unsafe extern "C" fn pointer_axis_discrete<F: OverlayFeature>(
     if axis == WL_POINTER_AXIS_VERTICAL_SCROLL
         && let Some(app) = unsafe { app_from_data::<F>(data) }
     {
-        app.pending_pointer_axis = 0;
-        app.handle_input(app.input.pointer_scroll(discrete));
+        app.pointer_axis.discrete(discrete);
     }
-}
-
-fn continuous_scroll_rows(value: i32) -> i32 {
-    value
-        .checked_div(256)
-        .filter(|rows| *rows != 0)
-        .unwrap_or_else(|| value.signum())
 }
 
 unsafe extern "C" fn keyboard_keymap<F: OverlayFeature>(
@@ -2575,8 +2594,8 @@ mod tests {
     use super::{
         ClipboardOffer, ClipboardSerialTransition, ClipboardSource, OverlayEffect, OverlayFeature,
         OverlayIconGlyph, OverlayRotatedIconGlyph, OverlayScene, OverlaySession, SurfaceMapping,
-        bounded_deadline, continuous_scroll_rows, icon_dimension, physical_images,
-        physical_rotated_icon_glyphs, registry_remove, wl_callback,
+        bounded_deadline, icon_dimension, physical_images, physical_rotated_icon_glyphs,
+        registry_remove, wl_callback,
     };
     use crate::{
         runtime::overlay::{OverlayImage, SessionInputEvent},
@@ -2634,6 +2653,7 @@ mod tests {
     struct Feature {
         size: (i32, i32),
         unmap_completions: usize,
+        scrolls: Vec<i32>,
     }
 
     impl OverlayFeature for Feature {
@@ -2645,6 +2665,10 @@ mod tests {
             match event {
                 SessionInputEvent::PointerPressed { .. } => OverlayEffect::Redraw,
                 SessionInputEvent::Key { .. } => OverlayEffect::Dismiss,
+                SessionInputEvent::PointerScrolled { rows } => {
+                    self.scrolls.push(rows);
+                    OverlayEffect::None
+                }
                 _ => OverlayEffect::None,
             }
         }
@@ -2661,6 +2685,32 @@ mod tests {
             self.unmap_completions += 1;
             OverlayEffect::None
         }
+    }
+
+    #[test]
+    fn coupled_discrete_and_continuous_axis_events_reach_an_overlay_once() {
+        let mut session = OverlaySession::with_optional_control(Feature::default(), None);
+        let data = (&mut session as *mut OverlaySession<Feature>).cast();
+
+        // SAFETY: every callback receives the live test session and null, unused proxy values.
+        unsafe {
+            super::pointer_axis_discrete::<Feature>(
+                data,
+                ptr::null_mut(),
+                super::WL_POINTER_AXIS_VERTICAL_SCROLL,
+                3,
+            );
+            super::pointer_axis::<Feature>(
+                data,
+                ptr::null_mut(),
+                0,
+                super::WL_POINTER_AXIS_VERTICAL_SCROLL,
+                15 * 256,
+            );
+            super::pointer_frame::<Feature>(data, ptr::null_mut());
+        }
+
+        assert_eq!(session.feature.scrolls, vec![3]);
     }
 
     #[test]
@@ -2713,13 +2763,6 @@ mod tests {
 
         assert!(mapping.acknowledge_configure());
         assert!(mapping.can_attach_buffer(false));
-    }
-
-    #[test]
-    fn continuous_scroll_is_normalized_to_row_steps() {
-        assert_eq!(continuous_scroll_rows(128), 1);
-        assert_eq!(continuous_scroll_rows(-128), -1);
-        assert_eq!(continuous_scroll_rows(512), 2);
     }
 
     #[test]

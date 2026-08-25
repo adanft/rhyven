@@ -7,8 +7,8 @@ use crate::runtime::overlay::{
 };
 use crate::shared::ui::{
     Border, Clip, Color, CornerRadii, FontStack, InputInsets, InputLayout, LineMetrics, Rect,
-    RoundedRect, TextAlignment, TextConstraint, TextCursorMap, TextInput, TextOverflow, TextStyle,
-    ToggleSwitch,
+    RoundedRect, RowGeometry, TextAlignment, TextConstraint, TextCursorMap, TextInput,
+    TextOverflow, TextStyle, ToggleSwitch,
 };
 use crate::theme::{Palette, Theme};
 
@@ -166,6 +166,11 @@ pub(crate) enum ControlTarget {
     Glyph(usize),
     /// The control that opens or closes a row's list.
     Chevron(usize),
+    /// A pointer-only device entry surface; presses and keyboard navigation ignore it.
+    Entry {
+        row: usize,
+        option: usize,
+    },
     /// The control that removes one entry of a list.
     Remove {
         row: usize,
@@ -528,9 +533,12 @@ impl Layout {
 
     /// How far down the content the visible part starts.
     fn scroll_offset(self, controls: &[Control], index: usize) -> f32 {
-        let Some(open) = self.open_section(controls) else {
-            return 0.0;
-        };
+        if self.open.is_none() {
+            let lines = self.line_heights(controls);
+            let room = self.panel.height - HEADER_HEIGHT - ROW_GAP - PANEL_PADDING * 2.0;
+            return RowGeometry::new(&lines, room, ROW_GAP).offset(self.scroll);
+        }
+        let Some(open) = self.open else { return 0.0 };
         if !model::is_section_detail(controls[index].id, open) {
             return 0.0;
         }
@@ -540,37 +548,40 @@ impl Layout {
         let Some(detail) = detail else {
             return 0.0;
         };
-        self.line_heights(controls)
-            .into_iter()
-            .skip(Self::line_of(controls, detail).unwrap_or(0))
-            .take(self.scroll)
-            .map(|height| height + ROW_GAP)
-            .sum()
-    }
-
-    fn open_section(self, controls: &[Control]) -> Option<Section> {
-        self.open
-            .or_else(|| controls.iter().find_map(|control| control.section))
+        let first_line = Self::line_of(controls, detail).unwrap_or(0);
+        let lines = self.line_heights(controls);
+        let extents = &lines[first_line.min(lines.len())..];
+        RowGeometry::new(
+            extents,
+            self.detail_viewport(controls)
+                .map_or(0.0, |rect| rect.height),
+            ROW_GAP,
+        )
+        .offset(self.scroll)
     }
 
     pub(crate) fn detail_viewport(self, controls: &[Control]) -> Option<Rect> {
-        let open = self.open_section(controls)?;
+        let open = self.open?;
         let first = controls
             .iter()
             .position(|control| model::is_section_detail(control.id, open))?;
-        let top = self.row_for_unscrolled(controls, first).y;
+        let first_line = Self::line_of(controls, first).unwrap_or(0);
+        let top = self.panel.y
+            + PANEL_PADDING
+            + HEADER_HEIGHT
+            + ROW_GAP
+            + self
+                .line_heights(controls)
+                .into_iter()
+                .take(first_line)
+                .map(|height| height + ROW_GAP)
+                .sum::<f32>();
         Some(Rect::new(
             self.panel.x + PANEL_PADDING,
             top,
             self.panel.width - PANEL_PADDING * 2.0,
             (self.panel.y + self.panel.height - PANEL_PADDING - top).max(0.0),
         ))
-    }
-
-    fn row_for_unscrolled(self, controls: &[Control], index: usize) -> Rect {
-        let mut copy = self;
-        copy.scroll = 0;
-        copy.row_for(controls, index)
     }
 
     /// How many lines fit under the card, given the panel's own ceiling.
@@ -585,29 +596,19 @@ impl Layout {
             open: None,
         };
         let room = PANEL_MAX_HEIGHT - HEADER_HEIGHT - ROW_GAP - PANEL_PADDING * 2.0;
-        let mut used = 0.0;
-        let mut fit = 0;
-        for height in probe.line_heights(controls) {
-            let next = if fit == 0 {
-                height
-            } else {
-                used + ROW_GAP + height
-            };
-            if next > room && fit > 0 {
-                break;
-            }
-            used = next;
-            fit += 1;
-        }
-        fit.max(1)
+        let lines = probe.line_heights(controls);
+        let window = RowGeometry::new(&lines, room, ROW_GAP).window(0);
+        window
+            .fully_visible
+            .len()
+            .max(usize::from(!controls.is_empty()))
     }
 
     fn detail_max_scroll(self, controls: &[Control], open: Option<Section>) -> usize {
         let Some(open) = open else {
-            return self
-                .line_heights(controls)
-                .len()
-                .saturating_sub(Self::visible_lines(controls));
+            let lines = self.line_heights(controls);
+            let room = self.panel.height - HEADER_HEIGHT - ROW_GAP - PANEL_PADDING * 2.0;
+            return RowGeometry::new(&lines, room, ROW_GAP).last_page_first();
         };
         let Some(first) = controls
             .iter()
@@ -621,32 +622,20 @@ impl Layout {
             .into_iter()
             .skip(first_line)
             .collect();
-        let viewport = self
-            .detail_viewport(controls)
-            .map_or(0.0, |rect| rect.height);
-        let mut used = 0.0;
-        let mut fit = 0;
-        for height in lines.iter().copied() {
-            let next = if fit == 0 {
-                height
-            } else {
-                used + ROW_GAP + height
-            };
-            if next > viewport && fit > 0 {
-                break;
-            }
-            used = next;
-            fit += 1;
-        }
-        lines.len().saturating_sub(fit.max(1))
+        RowGeometry::new(
+            &lines,
+            self.detail_viewport(controls)
+                .map_or(0.0, |rect| rect.height),
+            ROW_GAP,
+        )
+        .last_page_first()
     }
 
     pub(crate) fn max_scroll_for(self, controls: &[Control]) -> usize {
         if self.open.is_none() {
-            return self
-                .line_heights(controls)
-                .len()
-                .saturating_sub(Self::visible_lines(controls));
+            let lines = self.line_heights(controls);
+            let room = self.panel.height - HEADER_HEIGHT - ROW_GAP - PANEL_PADDING * 2.0;
+            return RowGeometry::new(&lines, room, ROW_GAP).last_page_first();
         }
         self.detail_max_scroll(controls, self.open)
     }
@@ -658,10 +647,64 @@ impl Layout {
             scroll: 0,
             open: None,
         };
-        probe
-            .line_heights(controls)
-            .len()
-            .saturating_sub(Self::visible_lines(controls))
+        let lines = probe.line_heights(controls);
+        let room = PANEL_MAX_HEIGHT - HEADER_HEIGHT - ROW_GAP - PANEL_PADDING * 2.0;
+        RowGeometry::new(&lines, room, ROW_GAP).last_page_first()
+    }
+
+    pub(crate) fn clamp_scroll(self, controls: &[Control], scroll: usize) -> usize {
+        let mut layout = self;
+        layout.scroll = 0;
+        scroll.min(layout.max_scroll_for(controls))
+    }
+
+    pub(crate) fn scroll_by(self, controls: &[Control], delta: i32) -> usize {
+        let Some(open) = self.open else {
+            let lines = self.line_heights(controls);
+            let room = self.panel.height - HEADER_HEIGHT - ROW_GAP - PANEL_PADDING * 2.0;
+            return RowGeometry::new(&lines, room, ROW_GAP).scroll_by(self.scroll, delta);
+        };
+        let Some(first) = controls
+            .iter()
+            .position(|control| model::is_section_detail(control.id, open))
+        else {
+            return 0;
+        };
+        let first_line = Self::line_of(controls, first).unwrap_or(0);
+        let lines = self.line_heights(controls);
+        RowGeometry::new(
+            &lines[first_line.min(lines.len())..],
+            self.detail_viewport(controls)
+                .map_or(0.0, |rect| rect.height),
+            ROW_GAP,
+        )
+        .scroll_by(self.scroll, delta)
+    }
+
+    pub(crate) fn reveal_target(self, controls: &[Control], target: ControlTarget) -> usize {
+        let target_line = Self::target_line(controls, target);
+        let lines = self.line_heights(controls);
+        let Some(open) = self.open else {
+            let room = self.panel.height - HEADER_HEIGHT - ROW_GAP - PANEL_PADDING * 2.0;
+            return RowGeometry::new(&lines, room, ROW_GAP).reveal(self.scroll, target_line);
+        };
+        let Some(first) = controls
+            .iter()
+            .position(|control| model::is_section_detail(control.id, open))
+        else {
+            return 0;
+        };
+        let first_line = Self::line_of(controls, first).unwrap_or(0);
+        if target_line < first_line {
+            return self.scroll;
+        }
+        RowGeometry::new(
+            &lines[first_line.min(lines.len())..],
+            self.detail_viewport(controls)
+                .map_or(0.0, |rect| rect.height),
+            ROW_GAP,
+        )
+        .reveal(self.scroll, target_line - first_line)
     }
 
     /// Whether a control is on screen at all. Anything else is neither drawn nor pressable — a
@@ -670,7 +713,7 @@ impl Layout {
         let Some(line) = Self::line_of(controls, index) else {
             return false;
         };
-        let Some(open) = self.open_section(controls) else {
+        let Some(open) = self.open else {
             let count = match &controls[index].kind {
                 ControlKind::Devices { options } => options.len(),
                 _ => 1,
@@ -903,7 +946,27 @@ impl Layout {
             ControlTarget::Glyph(index)
             | ControlTarget::Chevron(index)
             | ControlTarget::Track(index) => index,
-            ControlTarget::Remove { row, .. } | ControlTarget::Option { row, .. } => row,
+            ControlTarget::Entry { row, .. }
+            | ControlTarget::Remove { row, .. }
+            | ControlTarget::Option { row, .. } => row,
+        }
+    }
+
+    fn target_line(controls: &[Control], target: ControlTarget) -> usize {
+        let row = Self::target_row(target);
+        let line = Self::line_of(controls, row).unwrap_or(0);
+        match target {
+            ControlTarget::Entry { option, .. }
+            | ControlTarget::Remove { option, .. }
+            | ControlTarget::Option { option, .. }
+                if matches!(
+                    controls.get(row).map(|control| &control.kind),
+                    Some(ControlKind::Devices { .. })
+                ) =>
+            {
+                line.saturating_add(option)
+            }
+            _ => line,
         }
     }
 
@@ -925,11 +988,6 @@ impl Layout {
             });
         }
         None
-    }
-
-    /// How many lines fit on the panel at once.
-    pub(crate) fn lines_on_screen(controls: &[Control]) -> usize {
-        Self::visible_lines(controls)
     }
 
     pub(crate) fn target_at(self, x: f32, y: f32, controls: &[Control]) -> Option<ControlTarget> {
@@ -991,23 +1049,27 @@ impl Layout {
                     }
                 }
                 ControlKind::Devices { options } => {
+                    let viewport = self.detail_viewport(controls);
                     for option in 0..options.len() {
-                        let viewport = self.detail_viewport(controls);
                         // Forget and the primary action are separate pills. The name and state
-                        // are inert, matching the reference's button-sized MouseAreas.
-                        if viewport.is_none_or(|viewport| viewport.contains(x, y))
-                            && self
-                                .remove(controls, index, option)
-                                .is_some_and(|remove| remove.contains(x, y))
+                        // stay inert; the entry fallback exists only to paint pointer hover.
+                        if !viewport.is_none_or(|viewport| viewport.contains(x, y)) {
+                            continue;
+                        }
+                        if self
+                            .remove(controls, index, option)
+                            .is_some_and(|remove| remove.contains(x, y))
                         {
                             return Some(ControlTarget::Remove { row: index, option });
                         }
-                        if viewport.is_none_or(|viewport| viewport.contains(x, y))
-                            && self
-                                .device_action(controls, index, option)
-                                .is_some_and(|action| action.contains(x, y))
+                        if self
+                            .device_action(controls, index, option)
+                            .is_some_and(|action| action.contains(x, y))
                         {
                             return Some(ControlTarget::Option { row: index, option });
+                        }
+                        if self.device(controls, index, option).contains(x, y) {
+                            return Some(ControlTarget::Entry { row: index, option });
                         }
                     }
                 }
@@ -1080,7 +1142,8 @@ pub(crate) struct View<'a> {
     pub controls: &'a [Control],
     /// Which list is showing, so its own control can point the other way.
     pub open: Option<Section>,
-    pub hovered: Option<ControlTarget>,
+    pub pointer_hover: Option<ControlTarget>,
+    pub keyboard_focus: Option<ControlTarget>,
     /// How far through one turn a scan indicator is, from zero to one. Supplied by the host,
     /// which has the clock: whether an adapter is scanning is a fact about the machine, and how
     /// far round the dot has got is a fact about this frame.
@@ -1126,7 +1189,8 @@ pub(crate) fn compose(view: View<'_>) -> OverlayScene {
     let View {
         controls,
         open,
-        hovered,
+        pointer_hover,
+        keyboard_focus,
         spin,
         avatar,
         name,
@@ -1252,7 +1316,8 @@ pub(crate) fn compose(view: View<'_>) -> OverlayScene {
                 controls,
                 RowPaint {
                     open,
-                    hovered,
+                    pointer_hover,
+                    keyboard_focus,
                     colors,
                     spin,
                     editing: editing.as_ref(),
@@ -1357,7 +1422,8 @@ fn card_is_lit(control: &Control) -> bool {
 #[derive(Debug, Clone, Copy)]
 struct RowPaint<'a> {
     open: Option<Section>,
-    hovered: Option<ControlTarget>,
+    pointer_hover: Option<ControlTarget>,
+    keyboard_focus: Option<ControlTarget>,
     colors: Colors,
     /// How far through one turn a scan indicator is, from zero to one.
     spin: f32,
@@ -1384,11 +1450,13 @@ fn draw_row(
 ) {
     let RowPaint {
         open,
-        hovered,
+        pointer_hover,
+        keyboard_focus,
         colors,
         spin,
         editing,
     } = paint;
+    let highlighted = |target| pointer_hover == Some(target) || keyboard_focus == Some(target);
     let control = &all[index];
     let bounds = layout.row_for(all, index);
     // A heading is words on the panel and nothing else: no card, no badge, nothing to press.
@@ -1406,7 +1474,7 @@ fn draw_row(
         ));
         if let ControlKind::WifiScan { busy } = control.kind {
             let action = wifi_scan_action(bounds);
-            let hovered = hovered == Some(ControlTarget::Glyph(index));
+            let hovered = highlighted(ControlTarget::Glyph(index));
             if hovered {
                 scene.shapes.push(RoundedRect::new(
                     action,
@@ -1443,7 +1511,7 @@ fn draw_row(
     // What the row's own marks centre in, which is the whole row except where it grows with a
     // list underneath them.
     let band = layout.band(all, index);
-    let body_hovered = card && hovered == Some(ControlTarget::Chevron(index));
+    let body_hovered = card && highlighted(ControlTarget::Chevron(index));
     // A quick slider sits on the panel with nothing behind it, the way the reference draws the
     // two at the top. A plate under a track is a surface with no edge of its own to justify it:
     // the track already says where the control is, and the panel is the only thing the eye has
@@ -1468,7 +1536,7 @@ fn draw_row(
     }
 
     if let Some(chevron) = layout.chevron(all, index) {
-        let chevron_hovered = hovered == Some(ControlTarget::Chevron(index));
+        let chevron_hovered = highlighted(ControlTarget::Chevron(index));
         scene.shapes.push(RoundedRect::new(
             chevron,
             CornerRadii::all(CHEVRON_SIZE * 0.5),
@@ -1493,7 +1561,7 @@ fn draw_row(
     }
 
     let glyph_bounds = layout.glyph_for(all, index);
-    let glyph_hovered = hovered == Some(ControlTarget::Glyph(index));
+    let glyph_hovered = highlighted(ControlTarget::Glyph(index));
     // On a card the badge is the switch. It fills with the accent when the thing is on, sits on
     // the panel's own floor when it is off, and takes the hover tone under the pointer — three
     // fills for the three things a person can be told about a control they are about to press.
@@ -1766,16 +1834,30 @@ fn draw_row(
                 if entry.y >= viewport.y + viewport.height || entry.y + entry.height <= viewport.y {
                     continue;
                 }
-                let action_hovered = hovered == Some(ControlTarget::Option { row: index, option })
+                let action_hovered = highlighted(ControlTarget::Option { row: index, option })
                     && layout.device_action(all, index, option).is_some();
-                let remove_hovered = hovered == Some(ControlTarget::Remove { row: index, option });
-                // The entry never fills on hover — feedback belongs to the pill that will
-                // receive the press — but while the pointer is on either of its pills the
-                // whole card wears the reference's hovered-row hairline, so the row being
-                // acted on is unmistakable in a long list.
+                let remove_hovered = highlighted(ControlTarget::Remove { row: index, option });
+                let entry_hovered = matches!(
+                    pointer_hover,
+                    Some(
+                        ControlTarget::Entry {
+                            row,
+                            option: hovered_option
+                        } | ControlTarget::Option {
+                            row,
+                            option: hovered_option
+                        } | ControlTarget::Remove {
+                            row,
+                            option: hovered_option
+                        }
+                    ) if row == index && hovered_option == option
+                );
+                // The entry never fills on hover, but its hairline follows the pointer across the
+                // whole card. Action pills retain their stronger fill and remain the only targets
+                // that accept a press.
                 let mut entry_card =
                     RoundedRect::new(entry, CornerRadii::all(ROW_RADIUS), colors.row);
-                if action_hovered || remove_hovered {
+                if entry_hovered {
                     entry_card.border = Some(Border {
                         width: 1.0,
                         color: colors.row_hover,
@@ -2053,7 +2135,7 @@ fn draw_row(
             for (option, label) in [*accept, "Cancel"].into_iter().enumerate() {
                 let button = layout.action(all, index, option);
                 let accepting = option == 0;
-                let button_hovered = hovered == Some(ControlTarget::Option { row: index, option });
+                let button_hovered = highlighted(ControlTarget::Option { row: index, option });
                 scene.shapes.push(RoundedRect::new(
                     button,
                     CornerRadii::all(ACTION_HEIGHT * 0.5),
@@ -2134,7 +2216,8 @@ mod tests {
             editing: None,
             controls,
             open: None,
-            hovered: None,
+            pointer_hover: None,
+            keyboard_focus: None,
             spin: 0.0,
             avatar: None,
             name: None,
@@ -2165,6 +2248,7 @@ mod tests {
                 ControlKind::WifiScan { .. } => wifi_scan_action(layout.row_for(controls, index)),
                 _ => layout.glyph_for(controls, index),
             },
+            ControlTarget::Entry { row, option } => layout.device(controls, row, option),
             ControlTarget::Remove { row, option } => layout.remove(controls, row, option)?,
             ControlTarget::Option { row, option } => match &controls[row].kind {
                 ControlKind::Devices { .. } => layout.device_action(controls, row, option)?,
@@ -2328,6 +2412,47 @@ mod tests {
                 .text
                 .iter()
                 .any(|text| text.content == "Wired connection 5")
+        );
+    }
+
+    #[test]
+    fn maximum_detail_scroll_keeps_the_last_profile_border_inside_the_viewport() {
+        let controls = ethernet_open_controls();
+        let open = Some(Section::Ethernet);
+        let initial = Layout::anchored_open(422, 648, 211.0, &controls, 0, open);
+        let scroll = initial.max_scroll_for(&controls);
+        let layout = Layout::anchored_open(422, 648, 211.0, &controls, scroll, open);
+        let viewport = layout
+            .detail_viewport(&controls)
+            .expect("ethernet detail viewport");
+        let row = controls.len() - 1;
+        let option = 4;
+        let card = layout.device(&controls, row, option);
+
+        assert!(card.y >= viewport.y);
+        assert!(card.y + card.height <= viewport.y + viewport.height);
+
+        let mut scrolled = view(&controls);
+        scrolled.width = 422;
+        scrolled.height = 648;
+        scrolled.anchor_x = 211.0;
+        scrolled.open = open;
+        scrolled.scroll = scroll;
+        scrolled.pointer_hover = Some(ControlTarget::Entry { row, option });
+        let scene = compose(scrolled);
+        let border = scene
+            .shapes
+            .iter()
+            .find(|shape| shape.bounds == card)
+            .expect("last profile card is drawn");
+
+        assert_eq!(border.clip.map(|clip| clip.bounds), Some(viewport));
+        assert_eq!(
+            border.border,
+            Some(Border {
+                width: 1.0,
+                color: COLORS.row_hover,
+            })
         );
     }
 
@@ -2528,6 +2653,28 @@ mod tests {
         let scrolled = Layout::anchored_open(648, 648, 324.0, &controls, max, open);
         assert_eq!(zero.row_for(&controls, 0), scrolled.row_for(&controls, 0));
         assert!(scrolled.device(&controls, 1, 0).y < zero.device(&controls, 1, 0).y);
+    }
+
+    #[test]
+    fn an_oversized_detail_row_stays_top_aligned_when_revealed() {
+        let controls = [
+            heading(ControlKind::Switch {
+                on: true,
+                state: "Enabled".into(),
+            }),
+            wifi_control(vec![wifi_option("Network")]),
+        ];
+        let layout = Layout::anchored_open(648, 220, 324.0, &controls, 0, Some(Section::Wifi));
+        let viewport = layout
+            .detail_viewport(&controls)
+            .expect("wifi detail viewport");
+        let card = layout.device(&controls, 1, 0);
+        assert!(card.height > viewport.height);
+        assert_eq!(card.y, viewport.y + DEVICE_GAP);
+        assert_eq!(
+            layout.reveal_target(&controls, ControlTarget::Option { row: 1, option: 0 }),
+            0
+        );
     }
 
     #[test]
@@ -3064,7 +3211,7 @@ mod tests {
 
         let resting = compose(View { ..view(&card) });
         let hovered = compose(View {
-            hovered: Some(ControlTarget::Chevron(0)),
+            pointer_hover: Some(ControlTarget::Chevron(0)),
             ..view(&card)
         });
 
@@ -3366,7 +3513,7 @@ mod tests {
     fn a_panel_with_nothing_to_control_says_so() {
         let scene = compose(View {
             open: None,
-            hovered: None,
+            pointer_hover: None,
             avatar: None,
             ..view(&[])
         });
@@ -3387,7 +3534,7 @@ mod tests {
         let scroll = Layout::max_scroll(&controls);
         let scene = compose(View {
             open: None,
-            hovered: None,
+            pointer_hover: None,
             avatar: None,
             scroll,
             ..view(&controls)
@@ -3433,13 +3580,13 @@ mod tests {
     fn a_user_with_no_picture_still_gets_the_same_header() {
         let without = compose(View {
             open: None,
-            hovered: None,
+            pointer_hover: None,
             avatar: None,
             ..view(&[])
         });
         let with = compose(View {
             open: None,
-            hovered: None,
+            pointer_hover: None,
             avatar: Some(std::path::Path::new("/home/example/.face")),
             ..view(&[])
         });
@@ -3465,7 +3612,7 @@ mod tests {
     fn the_picture_is_drawn_as_a_circle() {
         let scene = compose(View {
             open: None,
-            hovered: None,
+            pointer_hover: None,
             avatar: Some(std::path::Path::new("/home/example/.face")),
             ..view(&[])
         });
@@ -4074,7 +4221,7 @@ mod tests {
     }
 
     #[test]
-    fn only_an_entrys_action_button_is_pressable() {
+    fn an_entry_body_is_pointer_only_and_its_action_wins() {
         let controls = remembered();
         let layout = Layout::anchored(600, 600, 300.0, &controls, 0);
         let entry = layout.device(&controls, 0, 1);
@@ -4096,7 +4243,12 @@ mod tests {
         );
         assert_eq!(
             layout.target_at(entry.x + 4.0, entry.y + entry.height * 0.5, &controls),
-            None
+            Some(ControlTarget::Entry { row: 0, option: 1 })
+        );
+        assert!(
+            !layout
+                .targets(&controls)
+                .contains(&ControlTarget::Entry { row: 0, option: 1 })
         );
     }
 
@@ -4192,7 +4344,7 @@ mod tests {
         );
         assert_eq!(
             layout.target_at(entry.x + 4.0, entry.y + entry.height * 0.5, &controls),
-            None
+            Some(ControlTarget::Entry { row: 0, option: 0 })
         );
     }
 
@@ -4230,52 +4382,73 @@ mod tests {
                 entry.y + entry.height * 0.5,
                 &controls
             ),
-            None
+            Some(ControlTarget::Entry { row: 0, option: 0 })
         );
     }
 
     #[test]
-    fn hovering_an_option_lights_only_its_action_button() {
+    fn hovering_an_entry_body_draws_its_border_without_button_hover() {
         let controls = remembered();
         let layout = Layout::anchored(1920, 1080, 960.0, &controls, 0);
         let entry = layout.device(&controls, 0, 1);
-        let action = Rect::new(
-            entry.x + entry.width - TRACK_INSET - ACTION_WORD_WIDTH,
-            entry.y + (entry.height - ACTION_HEIGHT) * 0.5,
-            ACTION_WORD_WIDTH,
-            ACTION_HEIGHT,
-        );
+        let action = layout
+            .device_action(&controls, 0, 1)
+            .expect("the entry has a primary action");
         let colors = Colors::resolve(&Theme::DEFAULT.palette);
-        let idle_scene = compose(view(&controls));
         let scene = compose(View {
-            hovered: Some(ControlTarget::Option { row: 0, option: 1 }),
+            pointer_hover: Some(ControlTarget::Entry { row: 0, option: 1 }),
             ..view(&controls)
         });
 
+        assert!(scene.shapes.iter().any(|shape| {
+            shape.bounds == entry
+                && shape
+                    .border
+                    .is_some_and(|border| border.color == colors.row_hover)
+        }));
         assert!(
-            idle_scene
+            scene
                 .shapes
                 .iter()
                 .any(|shape| shape.bounds == action && shape.fill == colors.panel)
         );
-        assert!(
-            scene
-                .shapes
-                .iter()
-                .any(|shape| shape.bounds == entry && shape.fill == colors.row)
-        );
-        assert!(
-            scene
-                .shapes
-                .iter()
-                .any(|shape| shape.bounds == action && shape.fill == colors.row_hover)
-        );
-        let action_word = scene
-            .text
-            .iter()
-            .find(|text| text.content == "Pair")
-            .expect("the action word is drawn");
-        assert_eq!(action_word.style.color, colors.on_accent);
+    }
+
+    #[test]
+    fn hovering_entry_actions_draws_the_button_hover_and_card_border() {
+        let controls = remembered();
+        let layout = Layout::anchored(1920, 1080, 960.0, &controls, 0);
+        let colors = Colors::resolve(&Theme::DEFAULT.palette);
+        let primary = layout
+            .device_action(&controls, 0, 1)
+            .expect("the entry has a primary action");
+        let remove = layout
+            .remove(&controls, 0, 0)
+            .expect("the entry has a remove action");
+
+        for (target, option, button) in [
+            (ControlTarget::Option { row: 0, option: 1 }, 1, primary),
+            (ControlTarget::Remove { row: 0, option: 0 }, 0, remove),
+        ] {
+            let entry = layout.device(&controls, 0, option);
+            let scene = compose(View {
+                pointer_hover: Some(target),
+                ..view(&controls)
+            });
+
+            assert!(scene.shapes.iter().any(|shape| {
+                shape.bounds == entry
+                    && shape
+                        .border
+                        .is_some_and(|border| border.color == colors.row_hover)
+            }));
+            assert!(
+                scene
+                    .shapes
+                    .iter()
+                    .any(|shape| shape.bounds == button && shape.fill == colors.row_hover)
+            );
+        }
     }
 
     #[test]
@@ -4476,5 +4649,110 @@ mod tests {
         let glyphs = compose(view(&controls)).rotated_icon_glyphs;
         assert_eq!(glyphs.len(), 1);
         assert_eq!(glyphs[0].glyph.content, "\u{f110}");
+    }
+
+    #[test]
+    fn terminal_detail_scroll_has_no_card_sized_tail() {
+        let controls = [wifi_control(
+            (0..50)
+                .map(|index| wifi_option(&format!("Network {index}")))
+                .collect(),
+        )];
+        let open = Some(Section::Wifi);
+        let initial = Layout::anchored_open(640, 420, 320.0, &controls, 0, open);
+        let layout = Layout::anchored_open(
+            640,
+            420,
+            320.0,
+            &controls,
+            initial.max_scroll_for(&controls),
+            open,
+        );
+        let viewport = layout.detail_viewport(&controls).expect("detail viewport");
+        let last = layout.device(&controls, 0, 49);
+        let tail = viewport.y + viewport.height - (last.y + last.height);
+
+        assert!(tail >= 0.0);
+        assert!(tail <= DEVICE_GAP + 0.5, "terminal tail was {tail}px");
+    }
+
+    #[test]
+    fn keyboard_reveal_uses_the_device_option_line() {
+        let controls = [wifi_control(
+            (0..12)
+                .map(|index| wifi_option(&format!("Network {index}")))
+                .collect(),
+        )];
+        let open = Some(Section::Wifi);
+        let initial = Layout::anchored_open(640, 360, 320.0, &controls, 0, open);
+        let target = ControlTarget::Option { row: 0, option: 9 };
+        let scroll = initial.reveal_target(&controls, target);
+        let layout = Layout::anchored_open(640, 360, 320.0, &controls, scroll, open);
+        let viewport = layout.detail_viewport(&controls).expect("detail viewport");
+        let entry = layout.device(&controls, 0, 9);
+
+        assert!(scroll > 0);
+        assert!(entry.y >= viewport.y);
+        assert!(entry.y + entry.height <= viewport.y + viewport.height);
+    }
+
+    #[test]
+    fn partial_entry_hover_is_limited_to_the_detail_clip() {
+        let controls = [wifi_control(
+            (0..12)
+                .map(|index| wifi_option(&format!("Network {index}")))
+                .collect(),
+        )];
+        let open = Some(Section::Wifi);
+        let initial = Layout::anchored_open(640, 360, 320.0, &controls, 0, open);
+        let layout = Layout::anchored_open(
+            640,
+            360,
+            320.0,
+            &controls,
+            initial.max_scroll_for(&controls),
+            open,
+        );
+        let viewport = layout.detail_viewport(&controls).expect("detail viewport");
+        let (option, entry) = (0..12)
+            .map(|option| (option, layout.device(&controls, 0, option)))
+            .find(|(_, entry)| entry.y < viewport.y && entry.y + entry.height > viewport.y)
+            .expect("terminal page has one clipped leading entry");
+        let x = entry.x + 2.0;
+
+        assert_eq!(layout.target_at(x, viewport.y - 1.0, &controls), None);
+        assert_eq!(
+            layout.target_at(x, viewport.y + 1.0, &controls),
+            Some(ControlTarget::Entry { row: 0, option })
+        );
+    }
+
+    #[test]
+    fn one_five_and_fifty_detail_items_keep_bounded_windows() {
+        for count in [1, 5, 50] {
+            let controls = [wifi_control(
+                (0..count)
+                    .map(|index| wifi_option(&format!("Network {index}")))
+                    .collect(),
+            )];
+            let open = Some(Section::Wifi);
+            let initial = Layout::anchored_open(420, 180, 210.0, &controls, 0, open);
+            let maximum = initial.max_scroll_for(&controls);
+            for scroll in 0..=maximum {
+                let layout = Layout::anchored_open(420, 180, 210.0, &controls, scroll, open);
+                let viewport = layout.detail_viewport(&controls).expect("detail viewport");
+                let visible: Vec<_> = (0..count)
+                    .filter(|option| {
+                        let entry = layout.device(&controls, 0, *option);
+                        entry.y < viewport.y + viewport.height
+                            && entry.y + entry.height > viewport.y
+                    })
+                    .collect();
+                let unique: std::collections::HashSet<_> = visible.iter().copied().collect();
+                assert!(!visible.is_empty());
+                assert_eq!(unique.len(), visible.len());
+                assert!(visible.iter().all(|option| *option < count));
+            }
+        }
     }
 }

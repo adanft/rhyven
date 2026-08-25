@@ -763,7 +763,7 @@ impl OverlayFeature for WallpaperFeature {
                 OverlayEffect::None
             }
             SessionInputEvent::PointerScrolled { rows } if rows != 0 => {
-                self.set_scroll(self.scroll.saturating_add_signed(rows.signum() as isize))
+                self.set_scroll(self.scroll.saturating_add_signed(rows as isize))
             }
             SessionInputEvent::Key { input, .. } => match input {
                 KeyInput::Action(KeyAction::Dismiss) => self.close(),
@@ -1440,6 +1440,24 @@ mod tests {
         assert_eq!(max_scroll(PAGE_SIZE + 1), 1);
         assert_eq!(clamp_scroll(99, PAGE_SIZE + 1), 1);
         assert_eq!(clamp_scroll(0, 0), 0);
+    }
+
+    #[test]
+    fn a_multi_row_wheel_event_keeps_its_magnitude() {
+        let mut feature = feature();
+        feature.adopt_entries(Ok(vec![
+            Entry {
+                path: std::path::PathBuf::from("/wallpaper.png"),
+                format: ImageFormat::Png,
+            };
+            PAGE_SIZE + COLUMNS * 4
+        ]));
+
+        assert_eq!(
+            feature.handle_input(SessionInputEvent::PointerScrolled { rows: 3 }),
+            OverlayEffect::Redraw
+        );
+        assert_eq!(feature.scroll, 3);
     }
 
     #[test]

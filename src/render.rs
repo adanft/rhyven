@@ -254,6 +254,7 @@ pub struct RenderIcon<'a> {
     pub bitmap: Option<&'a IconBitmapKey>,
     pub pixels: Option<&'a IconPixels>,
     pub bounds: Rect,
+    pub clip: Option<Rect>,
     pub fallback: IconGlyph<'a>,
 }
 
@@ -295,8 +296,8 @@ pub struct RenderScene<'a> {
     pub editor_clip: Option<Rect>,
     pub underlays: &'a [RoundedRect],
     pub clipped_text: &'a [Text<'a>],
-    /// The field's text repeated over each selection run, scissored to that run's own bounds.
-    pub selection_text: &'a [(Rect, Text<'a>)],
+    /// Text runs paired with the physical rectangle that confines each one.
+    pub scissored_text: &'a [(Rect, Text<'a>)],
     /// Editor affordances drawn within `editor_clip`.
     pub editor_overlays: &'a [RoundedRect],
     pub overlays: &'a [RoundedRect],
@@ -448,10 +449,16 @@ impl Renderer {
                 self.draw_icon_glyph(width, height, *icon_glyph)?;
             }
             for icon in scene.icons {
+                if let Some(clip) = icon.clip {
+                    set_scissor(clip, width, height);
+                }
                 match self.draw_icon(width, height, icon) {
                     Ok(true) => {}
                     Ok(false) => self.draw_icon_glyph(width, height, icon.fallback)?,
                     Err(_) => self.draw_icon_glyph(width, height, icon.fallback)?,
+                }
+                if icon.clip.is_some() {
+                    glDisable(GL_SCISSOR_TEST);
                 }
             }
             for image in scene.images {
@@ -466,12 +473,12 @@ impl Renderer {
             for text_run in scene.clipped_text {
                 self.draw_text(width, height, *text_run)?;
             }
-            for (clip, text_run) in scene.selection_text {
+            for (clip, text_run) in scene.scissored_text {
                 set_scissor(*clip, width, height);
                 self.draw_text(width, height, *text_run)?;
             }
             // The selection runs narrowed the scissor; the caret still owns the whole field.
-            if !scene.selection_text.is_empty()
+            if !scene.scissored_text.is_empty()
                 && let Some(clip) = scene.editor_clip
             {
                 set_scissor(clip, width, height);
@@ -479,7 +486,7 @@ impl Renderer {
             for overlay in scene.editor_overlays {
                 self.draw_rounded_rect(width, height, *overlay)?;
             }
-            if scene.editor_clip.is_some() || !scene.selection_text.is_empty() {
+            if scene.editor_clip.is_some() || !scene.scissored_text.is_empty() {
                 glDisable(GL_SCISSOR_TEST);
             }
             for overlay in scene.overlays {
@@ -2086,6 +2093,7 @@ mod tests {
             bitmap: Some(&bitmap),
             pixels: None,
             bounds: Rect::new(0.0, 0.0, 48.0, 48.0),
+            clip: None,
             fallback: fallback(),
         };
         let pixels = IconPixels {
@@ -2105,6 +2113,7 @@ mod tests {
             bitmap: None,
             pixels: Some(&pixels),
             bounds: Rect::new(0.0, 0.0, 48.0, 48.0),
+            clip: None,
             fallback: fallback(),
         };
 

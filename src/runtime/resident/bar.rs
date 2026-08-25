@@ -93,22 +93,6 @@ pub(super) fn stepped_volume(current: u8, notches: i32) -> u8 {
         .clamp(0, 100) as u8
 }
 
-/// A conventional wheel detent's worth of continuous axis travel: fifteen logical pixels, in
-/// the protocol's 24.8 fixed point.
-const AXIS_UNITS_PER_NOTCH: i32 = 15 * 256;
-
-/// Converts an accumulated continuous axis value into wheel notches for a bar level.
-///
-/// Scaled by a detent's travel rather than per pixel: a level moves one percent per notch, and
-/// counting pixels would turn one detent into fifteen. A flick smaller than a detent still
-/// counts as one, so a cautious touchpad gesture moves the level instead of doing nothing.
-pub(super) fn continuous_scroll_notches(value: i32) -> i32 {
-    value
-        .checked_div(AXIS_UNITS_PER_NOTCH)
-        .filter(|notches| *notches != 0)
-        .unwrap_or_else(|| value.signum())
-}
-
 pub(super) fn snapshot_matches_connection(
     snapshot: &HyprlandSnapshot,
     connection_epoch: u64,
@@ -1463,6 +1447,7 @@ impl ResidentRuntime {
                     bitmap: decoded.is_some().then_some(key.as_ref()).flatten(),
                     pixels: decoded.or(item.icon_pixels.as_ref()),
                     bounds: scaled_rect(*slot, factor),
+                    clip: None,
                     fallback: IconGlyph {
                         rotation: 0.0,
                         content: ICON_FALLBACK,
@@ -1485,7 +1470,7 @@ impl ResidentRuntime {
             editor_clip: None,
             underlays: &[],
             clipped_text: &[],
-            selection_text: &[],
+            scissored_text: &[],
             editor_overlays: &[],
             overlays: &[],
         };

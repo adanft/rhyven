@@ -66,12 +66,13 @@ use crate::render::Renderer;
 use crate::runtime::bar::{BAR_ANCHOR, BAR_EXCLUSIVE_ZONE, BAR_SIZE, Bar, Bars, FocusAdoption};
 use crate::runtime::icon_cache::IconCache;
 use crate::runtime::layer_surface::{FramePrep, LayerSurface, prepare_frame};
+use crate::runtime::scroll::AxisStepAccumulator;
 use crate::runtime::surface_scale::SurfaceScale;
 use crate::shared::ui::Motion;
 use crate::shared::ui::motion;
 use crate::shared::ui::{
-    Color, CornerRadii, EditAction, FontStack, FontWeight, IconGlyph, Rect, RoundedRect, Text,
-    TextAlignment, TextConstraint, TextCursorMap, TextInput, TextOverflow, TextStyle,
+    Clip, Color, CornerRadii, EditAction, FontStack, FontWeight, IconGlyph, Rect, RoundedRect,
+    Text, TextAlignment, TextConstraint, TextCursorMap, TextInput, TextOverflow, TextStyle,
 };
 use crate::theme::{CatalogueTheme, Theme};
 use std::cmp::Reverse;
@@ -593,7 +594,7 @@ struct ResidentRuntime {
     /// every `set_shape` call triggered by later motion is exactly what it authorizes. Discarded
     /// on pointer capability loss, alongside the device it would otherwise be used with.
     pointer_serial: u32,
-    pending_axis: i32,
+    pointer_axis: AxisStepAccumulator,
     keyboard: *mut wl_keyboard,
     keyboard_on_center: bool,
     /// Whether the keyboard is on the pairing question rather than the centre. Tracked apart:
@@ -762,7 +763,7 @@ impl ResidentRuntime {
             pointer_focus: PointerFocus::None,
             pointer_position: (0.0, 0.0),
             pointer_serial: 0,
-            pending_axis: 0,
+            pointer_axis: AxisStepAccumulator::default(),
             keyboard: ptr::null_mut(),
             keyboard_on_center: false,
             keyboard_on_prompt: false,
@@ -2016,28 +2017,8 @@ impl ResidentRuntime {
             self.center_focus,
         );
         let layout = CenterLayout::new();
-        let scroll = match id.and_then(|id| records.iter().position(|record| record.id == id)) {
-            // Above the window: the focused card becomes the first one showing. Below it: the
-            // list scrolls until the focused card is the last. Anything already inside the window
-            // leaves the view exactly where the user put it.
-            Some(index) if index < self.center_scroll => index,
-            Some(index) => {
-                let capacity = layout.capacity_from(&records, self.center_scroll).max(1);
-                if index >= self.center_scroll + capacity {
-                    // Walked back from the focused card rather than computed from a capacity
-                    // measured elsewhere in the list: cards are different heights, so how many
-                    // fit depends on which ones.
-                    (0..=index)
-                        .rev()
-                        .find(|first| *first + layout.capacity_from(&records, *first) > index)
-                        .unwrap_or(index)
-                } else {
-                    self.center_scroll
-                }
-            }
-            None => self.center_scroll,
-        };
-        self.center_scroll = layout.clamp_scroll_rows(scroll, &records);
+        self.center_scroll =
+            center_scroll_for_focus(layout, self.center_scroll, &records, self.center_focus);
         drop(records);
         self.center.pacing.mark_dirty();
         self.try_render();
@@ -2401,6 +2382,12 @@ impl ResidentRuntime {
                 self.center_focus = None;
             }
             CenterIntent::Dismiss(id) => {
+                let ids = self.center_ids();
+                let successor = self.focused_index(&ids).and_then(|index| {
+                    ids.get(index + 1)
+                        .or_else(|| index.checked_sub(1).and_then(|previous| ids.get(previous)))
+                        .copied()
+                });
                 self.state.dismiss_history(id);
                 // A notification that is gone cannot be open. Without this the set would keep one
                 // entry per card ever expanded, for as long as the shell runs.
@@ -2408,7 +2395,7 @@ impl ResidentRuntime {
                 // And it cannot hold the keyboard. Left pointing at a deleted record, the next
                 // Enter would invoke an action on a notification the user threw away.
                 if self.center_focus == Some(id) {
-                    self.center_focus = None;
+                    self.center_focus = successor;
                 }
                 // Deleting the record must also end its presentation: a card the user deleted
                 // cannot keep sitting on screen as a toast.
@@ -2441,7 +2428,12 @@ impl ResidentRuntime {
                     &self.expanded,
                     self.center_focus,
                 );
-                self.center_scroll = layout.clamp_scroll_rows(self.center_scroll, &remaining);
+                self.center_scroll = center_scroll_for_focus(
+                    layout,
+                    self.center_scroll,
+                    &remaining,
+                    self.center_focus,
+                );
             }
             CenterIntent::ToggleExpanded(id) => {
                 if !self.expanded.remove(&id) {
@@ -2473,7 +2465,12 @@ impl ResidentRuntime {
                     &self.expanded,
                     self.center_focus,
                 );
-                self.center_scroll = layout.clamp_scroll_rows(self.center_scroll, &records);
+                self.center_scroll = center_scroll_for_focus(
+                    layout,
+                    self.center_scroll,
+                    &records,
+                    self.center_focus,
+                );
             }
             CenterIntent::PressBody { index, offset } => self.open_body_link(index, offset),
             // A history entry whose record already closed or expired has nothing to invoke.
@@ -2557,6 +2554,18 @@ impl ResidentRuntime {
         self.center_scroll = next;
         self.center.pacing.mark_dirty();
         self.try_render();
+    }
+
+    fn apply_axis_steps(&mut self, steps: i32) {
+        if steps == 0 {
+            return;
+        }
+        match self.pointer_focus {
+            PointerFocus::Center => self.scroll_center(steps),
+            // Up raises. Wayland reports downward motion as positive, opposite to a level.
+            PointerFocus::Bar(surface) => self.scroll_bar_module(surface, steps.saturating_neg()),
+            _ => {}
+        }
     }
 
     /// Creates or tears down the center surface to match the authoritative open state.
@@ -2733,7 +2742,7 @@ impl ResidentRuntime {
             editor_clip: None,
             underlays: &[],
             clipped_text: &[],
-            selection_text: &[],
+            scissored_text: &[],
             editor_overlays: &[],
             overlays: &[],
         };
@@ -2903,7 +2912,7 @@ impl ResidentRuntime {
             editor_clip: None,
             underlays: &[],
             clipped_text: &[],
-            selection_text: &[],
+            scissored_text: &[],
             editor_overlays: &[],
             overlays: &[],
         };
@@ -2966,6 +2975,12 @@ impl ResidentRuntime {
         self.center_action_widths = action_widths.clone();
         self.center_actions = actions.clone();
         let openings = self.center_openings();
+        if self
+            .center_focus
+            .is_some_and(|focus| !self.state.history().iter().any(|entry| entry.id == focus))
+        {
+            self.center_focus = self.state.history().last().map(|entry| entry.id);
+        }
         let records = card_records(
             &self.state,
             Measured {
@@ -2981,6 +2996,9 @@ impl ResidentRuntime {
             &self.expanded,
             self.center_focus,
         );
+        let layout = CenterLayout::new();
+        self.center_scroll =
+            center_scroll_for_focus(layout, self.center_scroll, &records, self.center_focus);
         // Scratch for the counted title; the scene borrows it for this frame, like the bar's
         // pill labels.
         let mut title_scratch = String::new();
@@ -2996,9 +3014,9 @@ impl ResidentRuntime {
         let mut shapes = composed.shapes;
         // Underlines are the only part of the center that needs measurement, so they are added
         // here rather than in the pure layout.
-        let layout = CenterLayout::new();
         let factor = self.center.scale.factor();
-        for row in layout.rows(&records, self.center_scroll) {
+        let rows = layout.rows(&records, self.center_scroll);
+        for row in &rows {
             let record = &records[row.index];
             if record.links.is_empty() {
                 continue;
@@ -3009,6 +3027,7 @@ impl ResidentRuntime {
             let Ok(map) = renderer.constrained_cursor_map(body_text(record.body)) else {
                 continue;
             };
+            let first_shape = shapes.len();
             shapes.extend(underlines(
                 &map,
                 record.links,
@@ -3016,20 +3035,31 @@ impl ResidentRuntime {
                 factor,
                 CardColors::resolve(&self.theme.palette),
             ));
+            if let Some(clip) = row.clip {
+                let clip = Clip {
+                    bounds: scaled_rect(clip, factor),
+                    radii: CornerRadii::all(0.0),
+                };
+                for shape in &mut shapes[first_shape..] {
+                    shape.clip = Some(clip);
+                }
+            }
         }
-        let slots: Vec<_> = layout
-            .rows(&records, self.center_scroll)
-            .into_iter()
+        let slots: Vec<_> = rows
+            .iter()
             .map(|row| (row.card.icon, records[row.index]))
             .collect();
         let keys = card_icons(&mut self.icon_cache, self.icons.as_ref(), &slots, factor);
-        let icons = render_icons(
+        let mut icons = render_icons(
             &slots,
             &keys,
             &self.icon_cache,
             factor,
             CardColors::resolve(&self.theme.palette),
         );
+        for (icon, row) in icons.iter_mut().zip(&rows) {
+            icon.clip = row.clip.map(|clip| scaled_rect(clip, factor));
+        }
         let scene = RenderScene {
             shapes: &shapes,
             text: &composed.text,
@@ -3039,7 +3069,7 @@ impl ResidentRuntime {
             editor_clip: None,
             underlays: &[],
             clipped_text: &[],
-            selection_text: &[],
+            scissored_text: &composed.clipped_text,
             editor_overlays: &[],
             overlays: &[],
         };
@@ -3356,7 +3386,7 @@ impl ResidentRuntime {
             self.pointer_focus = PointerFocus::None;
         }
         self.keyboard_on_center = false;
-        self.pending_axis = 0;
+        self.pointer_axis.reset();
         // SAFETY: the center surface owns every proxy it destroys here.
         unsafe { self.center.destroy(synthetic) };
     }
@@ -3370,7 +3400,7 @@ impl ResidentRuntime {
     }
     fn release_pointer(&mut self) {
         self.pointer_focus = PointerFocus::None;
-        self.pending_axis = 0;
+        self.pointer_axis.reset();
         // An enter serial from a focus session whose pointer capability is gone must never be
         // reused for a later re-enter, and the device itself becomes protocol-inert the moment
         // the capability is lost.
@@ -4138,6 +4168,20 @@ fn scaled_rect(rect: Rect, factor: f32) -> Rect {
     )
 }
 
+fn center_scroll_for_focus(
+    layout: CenterLayout,
+    scroll_rows: usize,
+    records: &[CardRecord<'_>],
+    focus: Option<NotificationId>,
+) -> usize {
+    focus
+        .and_then(|focus| records.iter().position(|record| record.id == focus))
+        .map_or_else(
+            || layout.clamp_scroll_rows(scroll_rows, records),
+            |index| layout.reveal(scroll_rows, index, records),
+        )
+}
+
 /// Pairs each reserved slot with whatever the cache has for it. A missing bitmap is normal:
 /// the glyph fallback covers both "still decoding" and "no icon exists".
 fn render_icons<'a>(
@@ -4159,6 +4203,7 @@ fn render_icons<'a>(
                 None => key.as_ref().and_then(|key| cache.pixels(key)),
             },
             bounds: scaled_rect(*bounds, factor),
+            clip: None,
             fallback: IconGlyph {
                 rotation: 0.0,
                 content: ICON_FALLBACK,
@@ -4186,15 +4231,6 @@ fn fixed_point(x: i32, y: i32) -> (f32, f32) {
         (x >> WL_FIXED_FRACTION_BITS) as f32,
         (y >> WL_FIXED_FRACTION_BITS) as f32,
     )
-}
-
-/// Converts an accumulated continuous axis value into whole rows, keeping a small flick
-/// worth exactly one row instead of nothing.
-fn continuous_scroll_rows(value: i32) -> i32 {
-    value
-        .checked_div(256)
-        .filter(|rows| *rows != 0)
-        .unwrap_or_else(|| value.signum())
 }
 
 fn close_reason_code(reason: CloseReason) -> u32 {
@@ -4519,6 +4555,7 @@ unsafe extern "C" fn pointer_enter(
     y: i32,
 ) {
     if let Some(app) = unsafe { app(data) } {
+        app.pointer_axis.reset();
         // The cursor-shape protocol requires the latest *enter* serial specifically; never a
         // later button or axis serial. This is the only place that ever writes it.
         app.pointer_serial = serial;
@@ -4551,7 +4588,7 @@ unsafe extern "C" fn pointer_leave(
     if let Some(app) = unsafe { app(data) } {
         app.clear_hover();
         app.pointer_focus = PointerFocus::None;
-        app.pending_axis = 0;
+        app.pointer_axis.reset();
     }
 }
 unsafe extern "C" fn pointer_motion(data: *mut c_void, _: *mut wl_pointer, _: u32, x: i32, y: i32) {
@@ -4600,30 +4637,28 @@ unsafe extern "C" fn pointer_axis(
             PointerFocus::Center | PointerFocus::Bar(_)
         )
     {
-        app.pending_axis = value;
+        app.pointer_axis.accumulate(value);
     }
 }
 unsafe extern "C" fn pointer_frame(data: *mut c_void, _: *mut wl_pointer) {
     if let Some(app) = unsafe { app(data) } {
-        let value = std::mem::take(&mut app.pending_axis);
-        if value != 0 {
-            match app.pointer_focus {
-                PointerFocus::Center => app.scroll_center(continuous_scroll_rows(value)),
-                // Up raises. The wheel reports downward motion as positive, which is the
-                // opposite of what a level does.
-                PointerFocus::Bar(surface) => {
-                    app.scroll_bar_module(surface, -bar::continuous_scroll_notches(value));
-                }
-                _ => {}
-            }
-        }
+        let steps = app.pointer_axis.frame();
+        app.apply_axis_steps(steps);
         // The coalescing point every motion in this batch settles at, same as scroll above.
         // Resolved after scrolling, so hover reflects the center's post-scroll layout.
         app.resolve_hover();
     }
 }
 unsafe extern "C" fn pointer_axis_source(_: *mut c_void, _: *mut wl_pointer, _: u32) {}
-unsafe extern "C" fn pointer_axis_stop(_: *mut c_void, _: *mut wl_pointer, _: u32, _: u32) {}
+unsafe extern "C" fn pointer_axis_stop(data: *mut c_void, _: *mut wl_pointer, _: u32, axis: u32) {
+    if axis == WL_POINTER_AXIS_VERTICAL_SCROLL
+        && let Some(app) = unsafe { app(data) }
+    {
+        let steps = app.pointer_axis.stop();
+        app.apply_axis_steps(steps);
+        app.resolve_hover();
+    }
+}
 unsafe extern "C" fn pointer_axis_discrete(
     data: *mut c_void,
     _: *mut wl_pointer,
@@ -4633,21 +4668,7 @@ unsafe extern "C" fn pointer_axis_discrete(
     if axis == WL_POINTER_AXIS_VERTICAL_SCROLL
         && let Some(app) = unsafe { app(data) }
     {
-        match app.pointer_focus {
-            // A discrete step supersedes the accumulated continuous value for this frame.
-            PointerFocus::Center => {
-                app.pending_axis = 0;
-                app.scroll_center(discrete);
-            }
-            // The bar too: one detent of a wheel is one notch, and leaving it to the
-            // continuous fallback would count the detent's fifteen pixels of travel as
-            // fifteen notches.
-            PointerFocus::Bar(surface) => {
-                app.pending_axis = 0;
-                app.scroll_bar_module(surface, -discrete);
-            }
-            _ => {}
-        }
+        app.pointer_axis.discrete(discrete);
     }
 }
 /// The compositor reports that a press landed outside every whitelisted surface. That gesture
@@ -5976,10 +5997,36 @@ mod tests {
     fn scrolling_up_raises_and_scrolling_down_lowers() {
         // The wheel reports downward motion as positive, which is the opposite of what a level
         // does — so the sign is flipped exactly once, on the way in.
-        let notches = |value: i32| -continuous_scroll_rows(value);
+        let notches = |value: i32| {
+            let mut axis = AxisStepAccumulator::default();
+            axis.accumulate(value);
+            -axis.frame()
+        };
 
-        assert!(notches(-256) > 0, "a push away from the user raises");
-        assert!(notches(256) < 0, "a pull toward the user lowers");
+        assert!(notches(-15 * 256) > 0, "a push away from the user raises");
+        assert!(notches(15 * 256) < 0, "a pull toward the user lowers");
+    }
+
+    #[test]
+    fn coupled_discrete_and_continuous_axis_events_reach_the_center_once() {
+        let mut runtime = runtime_with_notifications(20);
+        runtime.pointer_focus = PointerFocus::Center;
+        let data = (&mut runtime as *mut ResidentRuntime).cast();
+
+        // SAFETY: every callback receives the live test runtime and null, unused proxy values.
+        unsafe {
+            pointer_axis_discrete(data, ptr::null_mut(), WL_POINTER_AXIS_VERTICAL_SCROLL, 3);
+            pointer_axis(
+                data,
+                ptr::null_mut(),
+                0,
+                WL_POINTER_AXIS_VERTICAL_SCROLL,
+                15 * 256,
+            );
+            pointer_frame(data, ptr::null_mut());
+        }
+
+        assert_eq!(runtime.center_scroll, 3);
     }
 
     #[test]
@@ -6013,6 +6060,24 @@ mod tests {
 
         press_key(&mut runtime, KeyAction::Home { extend: false });
         assert_eq!(runtime.center_focus, Some(ids[0]));
+    }
+
+    #[test]
+    fn home_and_end_leave_the_focused_card_fully_visible() {
+        let mut runtime = runtime_with_notifications(20);
+        let ids = runtime.center_ids();
+        let layout = CenterLayout::new();
+
+        press_key(&mut runtime, KeyAction::End { extend: false });
+        let records = center_records(&runtime);
+        let rows = layout.rows(&records, runtime.center_scroll);
+        assert_eq!(rows.last().map(|row| row.id), ids.last().copied());
+        drop(records);
+
+        press_key(&mut runtime, KeyAction::Home { extend: false });
+        let records = center_records(&runtime);
+        let rows = layout.rows(&records, runtime.center_scroll);
+        assert_eq!(rows.first().map(|row| row.id), ids.first().copied());
     }
 
     #[test]
@@ -6123,6 +6188,41 @@ mod tests {
 
         runtime.apply_center_intent(CenterIntent::ToggleExpanded(id));
         assert!(runtime.expanded.is_empty());
+    }
+
+    #[test]
+    fn every_expansion_frame_keeps_the_focused_terminal_card_visible() {
+        let layout = CenterLayout::new();
+        let mut records: Vec<_> = (1..=20)
+            .map(|id| CardRecord {
+                id: NotificationId::new(id).expect("nonzero identifier"),
+                ..sample_card_record()
+            })
+            .collect();
+        let target = records.len() - 1;
+        let focus = Some(records[target].id);
+        let mut scroll = layout.reveal(0, target, &records);
+        let collapsed_scroll = scroll;
+        records[target].body_lines = 12;
+        records[target].expanded = true;
+
+        for opening in [0.0, 0.25, 0.5, 0.75, 1.0] {
+            records[target].opening = opening;
+            scroll = center_scroll_for_focus(layout, scroll, &records, focus);
+            let row = layout
+                .rows(&records, scroll)
+                .into_iter()
+                .find(|row| row.index == target)
+                .expect("focused card stays in the rendered window");
+            let viewport = layout.viewport();
+            assert!(row.card.layout.bounds.y >= viewport.y);
+            assert!(
+                row.card.layout.bounds.y + row.card.layout.bounds.height
+                    <= viewport.y + viewport.height
+            );
+        }
+
+        assert!(scroll > collapsed_scroll);
     }
 
     #[test]
@@ -6662,11 +6762,7 @@ mod tests {
     }
 
     #[test]
-    fn a_continuous_flick_still_scrolls_exactly_one_row() {
-        assert_eq!(continuous_scroll_rows(0), 0);
-        assert_eq!(continuous_scroll_rows(10), 1);
-        assert_eq!(continuous_scroll_rows(-10), -1);
-        assert_eq!(continuous_scroll_rows(512), 2);
+    fn wayland_fixed_points_are_decoded_to_logical_coordinates() {
         assert_eq!(fixed_point(256, -512), (1.0, -2.0));
     }
 
@@ -6700,13 +6796,13 @@ mod tests {
         arm_center_surface(&mut runtime);
         runtime.pointer_focus = PointerFocus::Center;
         runtime.keyboard_on_center = true;
-        runtime.pending_axis = 400;
+        runtime.pointer_axis.accumulate(400);
 
         runtime.destroy_center();
 
         assert_eq!(runtime.pointer_focus, PointerFocus::None);
         assert!(!runtime.keyboard_on_center);
-        assert_eq!(runtime.pending_axis, 0);
+        assert_eq!(runtime.pointer_axis.stop(), 0);
         assert_center_torn_down(&runtime);
     }
 

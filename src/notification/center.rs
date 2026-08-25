@@ -7,7 +7,9 @@ use super::card::{
     CARD_GAP, CARD_WIDTH, Card, CardColors, CardIntent, CardRecord, CardZone, label,
 };
 use super::model::NotificationId;
-use crate::shared::ui::{Border, Color, CornerRadii, Rect, RoundedRect, Text, TextAlignment};
+use crate::shared::ui::{
+    Border, Clip, Color, CornerRadii, Rect, RoundedRect, RowGeometry, Text, TextAlignment,
+};
 use crate::theme::Palette;
 
 /// Every colour the centre's own chrome draws — its panel, header, and do-not-disturb switch.
@@ -86,6 +88,7 @@ const EMPTY_LABEL: &str = "No Notifications";
 pub(crate) struct CenterScene<'a> {
     pub shapes: Vec<RoundedRect>,
     pub text: Vec<Text<'a>>,
+    pub clipped_text: Vec<(Rect, Text<'a>)>,
 }
 
 /// What a pointer press on the center means. The reducer decides the effect.
@@ -126,6 +129,7 @@ pub(crate) struct CenterRow {
     pub index: usize,
     pub id: NotificationId,
     pub card: Card,
+    pub clip: Option<Rect>,
 }
 
 /// Fixed-size center geometry in logical surface coordinates.
@@ -199,36 +203,26 @@ impl CenterLayout {
     /// capacity of zero and leave the reader looking at an empty panel with no way to fold it
     /// back at all. The panel is sized so the tallest a card can be still fits, and this keeps
     /// that assumption from becoming a blank screen if it ever stops holding.
+    #[cfg(test)]
     pub(crate) fn capacity_from(self, records: &[CardRecord<'_>], first: usize) -> usize {
-        let available = self.viewport().height;
-        let mut used = 0.0;
-        let mut fitted = 0;
-        for record in records.iter().skip(first) {
-            let next = used + record.height() + if fitted > 0 { CARD_GAP } else { 0.0 };
-            if next > available && fitted > 0 {
-                break;
-            }
-            used = next;
-            fitted += 1;
+        let extents: Vec<_> = records.iter().map(CardRecord::height).collect();
+        let rows = RowGeometry::new(&extents, self.viewport().height, CARD_GAP);
+        let window = rows.window(first);
+        let fitted = rows
+            .fully_visible_end(first)
+            .saturating_sub(window.fully_visible.start);
+        if fitted == 0 && !window.visible.is_empty() {
+            1
+        } else {
+            fitted
         }
-        fitted.max(1)
     }
 
     /// The furthest the list can scroll: everything that does not fit once the newest card the
     /// viewport can end on is in view.
     pub(crate) fn max_scroll_rows(self, records: &[CardRecord<'_>]) -> usize {
-        let available = self.viewport().height;
-        let mut used = 0.0;
-        let mut trailing = 0;
-        for record in records.iter().rev() {
-            let next = used + record.height() + if trailing > 0 { CARD_GAP } else { 0.0 };
-            if next > available && trailing > 0 {
-                break;
-            }
-            used = next;
-            trailing += 1;
-        }
-        records.len().saturating_sub(trailing.max(1))
+        let extents: Vec<_> = records.iter().map(CardRecord::height).collect();
+        RowGeometry::new(&extents, self.viewport().height, CARD_GAP).last_page_first()
     }
 
     pub(crate) fn clamp_scroll_rows(self, scroll_rows: usize, records: &[CardRecord<'_>]) -> usize {
@@ -241,31 +235,51 @@ impl CenterLayout {
         delta_rows: i32,
         records: &[CardRecord<'_>],
     ) -> usize {
-        let moved = if delta_rows < 0 {
-            scroll_rows.saturating_sub(delta_rows.unsigned_abs() as usize)
-        } else {
-            scroll_rows.saturating_add(delta_rows as usize)
-        };
-        self.clamp_scroll_rows(moved, records)
+        let extents: Vec<_> = records.iter().map(CardRecord::height).collect();
+        RowGeometry::new(&extents, self.viewport().height, CARD_GAP)
+            .scroll_by(scroll_rows, delta_rows)
+    }
+
+    pub(crate) fn reveal(
+        self,
+        scroll_rows: usize,
+        target: usize,
+        records: &[CardRecord<'_>],
+    ) -> usize {
+        let extents: Vec<_> = records.iter().map(CardRecord::height).collect();
+        RowGeometry::new(&extents, self.viewport().height, CARD_GAP).reveal(scroll_rows, target)
     }
 
     /// Places only the visible window, so a full 500-record history stays bounded work.
     pub(crate) fn rows(self, records: &[CardRecord<'_>], scroll_rows: usize) -> Vec<CenterRow> {
         let viewport = self.viewport();
-        let first = self.clamp_scroll_rows(scroll_rows, records);
-        records
-            .iter()
-            .enumerate()
-            .skip(first)
-            .take(self.capacity_from(records, first))
-            .scan(viewport.y, |top, (index, record)| {
-                let card = Card::new(viewport.x, *top, record);
-                *top += card.layout.bounds.height + CARD_GAP;
-                Some(CenterRow {
+        let extents: Vec<_> = records.iter().map(CardRecord::height).collect();
+        let geometry = RowGeometry::new(&extents, viewport.height, CARD_GAP);
+        let first = geometry.clamp(scroll_rows);
+        let window = geometry.window(first);
+        let range = if window.fully_visible.is_empty() {
+            window.visible.start..window.visible.start.saturating_add(1).min(records.len())
+        } else {
+            window.visible.start..window.fully_visible.end
+        };
+        range
+            .map(|index| {
+                let record = &records[index];
+                let top = if extents[index] > viewport.height {
+                    viewport.y
+                } else {
+                    viewport.y + geometry.item_offset(first, index)
+                };
+                let card = Card::new(viewport.x, top, record);
+                let bottom = card.layout.bounds.y + card.layout.bounds.height;
+                CenterRow {
                     index,
                     id: record.id,
+                    clip: (card.layout.bounds.y < viewport.y
+                        || bottom > viewport.y + viewport.height)
+                        .then_some(viewport),
                     card,
-                })
+                }
             })
             .collect()
     }
@@ -328,6 +342,7 @@ impl CenterLayout {
         let dnd = self.dnd_bounds();
         let viewport = self.viewport();
         let mut text = Vec::with_capacity(4 + rows.len() * 4);
+        let mut clipped_text = Vec::new();
         // The count rides the title: how much the centre holds, without opening anything.
         // Written into caller-owned scratch, exactly as the bar writes its pill labels.
         *title_scratch = if records.is_empty() {
@@ -405,6 +420,8 @@ impl CenterLayout {
                 CenterZone::Card(index, zone) if index == row.index => Some(zone),
                 _ => None,
             });
+            let first_shape = shapes.len();
+            let first_text = text.len();
             row.card.compose(
                 &records[row.index],
                 zone,
@@ -413,8 +430,39 @@ impl CenterLayout {
                 &mut shapes,
                 &mut text,
             );
+            if let Some(clip) = row.clip {
+                let physical_clip = Rect::new(
+                    clip.x * factor,
+                    clip.y * factor,
+                    clip.width * factor,
+                    clip.height * factor,
+                );
+                let shape_clip = Clip {
+                    bounds: physical_clip,
+                    radii: CornerRadii::all(0.0),
+                };
+                for shape in &mut shapes[first_shape..] {
+                    if shape.clip.is_some() {
+                        let left = shape.bounds.x.max(physical_clip.x);
+                        let top = shape.bounds.y.max(physical_clip.y);
+                        let right = (shape.bounds.x + shape.bounds.width)
+                            .min(physical_clip.x + physical_clip.width);
+                        let bottom = (shape.bounds.y + shape.bounds.height)
+                            .min(physical_clip.y + physical_clip.height);
+                        shape.bounds =
+                            Rect::new(left, top, (right - left).max(0.0), (bottom - top).max(0.0));
+                    } else {
+                        shape.clip = Some(shape_clip);
+                    }
+                }
+                clipped_text.extend(text.drain(first_text..).map(|text| (physical_clip, text)));
+            }
         }
-        CenterScene { shapes, text }
+        CenterScene {
+            shapes,
+            text,
+            clipped_text,
+        }
     }
 
     /// Resolves a pointer press. The center's own controls win, then each card resolves its own.
@@ -430,6 +478,9 @@ impl CenterLayout {
         }
         if self.dnd_bounds().contains(x, y) {
             return Some(CenterIntent::ToggleDoNotDisturb);
+        }
+        if !self.viewport().contains(x, y) {
+            return None;
         }
         for row in self.rows(records, scroll_rows) {
             let Some(intent) = row.card.hit(x, y, &records[row.index]) else {
@@ -463,6 +514,9 @@ impl CenterLayout {
         }
         if self.dnd_bounds().contains(x, y) {
             return Some(CenterZone::Dnd);
+        }
+        if !self.viewport().contains(x, y) {
+            return None;
         }
         self.rows(records, scroll_rows).into_iter().find_map(|row| {
             row.card
@@ -548,7 +602,12 @@ mod tests {
     }
 
     fn contents<'a>(scene: &CenterScene<'a>) -> Vec<&'a str> {
-        scene.text.iter().map(|text| text.content).collect()
+        scene
+            .text
+            .iter()
+            .map(|text| text.content)
+            .chain(scene.clipped_text.iter().map(|(_, text)| text.content))
+            .collect()
     }
 
     #[test]
@@ -613,7 +672,7 @@ mod tests {
     }
 
     #[test]
-    fn scrolling_is_bounded_by_the_last_full_page() {
+    fn scrolling_is_bounded_by_the_terminal_page() {
         let layout = CenterLayout::new();
         let entries = entries(8);
         let records = records(&entries);
@@ -627,8 +686,11 @@ mod tests {
         assert_eq!(layout.scroll_by(0, -4, &records), 0);
         assert_eq!(layout.scroll_by(1, 99, &records), last_page);
         assert_eq!(layout.scroll_by(last_page, 1, &records), last_page);
-        assert_eq!(layout.rows(&records, 99).len(), capacity);
-        assert_eq!(layout.rows(&records, 99)[0].index, last_page);
+        let rows = layout.rows(&records, 99);
+        assert_eq!(rows.len(), capacity + 1);
+        assert_eq!(rows[0].index, last_page - 1);
+        assert!(rows[0].clip.is_some());
+        assert_eq!(rows[1].index, last_page);
     }
 
     #[test]
@@ -817,5 +879,107 @@ mod tests {
             off.shapes[0].bounds.width * 2.0
         );
         assert_eq!(scaled.text[0].baseline.1, off.text[0].baseline.1 * 2.0);
+    }
+
+    #[test]
+    fn focus_reveal_moves_minimally_and_leaves_the_target_last() {
+        let layout = CenterLayout::new();
+        let entries = entries(12);
+        let mut records = records(&entries);
+        records[2].body_lines = 10;
+        records[2].expanded = true;
+        records[5].body_lines = 8;
+        records[5].expanded = true;
+        let target = 7;
+
+        let first = layout.reveal(0, target, &records);
+        let rows = layout.rows(&records, first);
+
+        assert!(first < target, "reveal must not jump the target to the top");
+        assert_eq!(rows.last().map(|row| row.index), Some(target));
+        assert_eq!(layout.reveal(first, target, &records), first);
+    }
+
+    #[test]
+    fn mixed_height_windows_have_no_duplicates_or_overflow() {
+        let layout = CenterLayout::new();
+        let entries = entries(50);
+        let mut records = records(&entries);
+        for (index, record) in records.iter_mut().enumerate() {
+            if index % 3 == 0 {
+                record.body_lines = 10;
+                record.expanded = true;
+            }
+        }
+        let viewport = layout.viewport();
+
+        for first in 0..=layout.max_scroll_rows(&records) {
+            let rows = layout.rows(&records, first);
+            let ids: std::collections::HashSet<_> = rows.iter().map(|row| row.id).collect();
+            assert_eq!(ids.len(), rows.len());
+            assert!(rows.iter().all(|row| {
+                let bounds = row.card.layout.bounds;
+                bounds.y < viewport.y + viewport.height
+                    && bounds.y + bounds.height > viewport.y
+                    && row.clip.is_some()
+                        == (bounds.y < viewport.y
+                            || bounds.y + bounds.height > viewport.y + viewport.height)
+            }));
+        }
+    }
+
+    #[test]
+    fn the_terminal_page_keeps_and_clips_its_partially_visible_leading_card() {
+        let layout = CenterLayout::new();
+        let entries = entries(4);
+        let mut records = records(&entries);
+        for record in &mut records[..3] {
+            record.body_lines = 12;
+            record.expanded = true;
+        }
+        let first = layout.max_scroll_rows(&records);
+        let rows = layout.rows(&records, first);
+        let viewport = layout.viewport();
+
+        assert_eq!(
+            rows.iter().map(|row| row.index).collect::<Vec<_>>(),
+            vec![1, 2, 3]
+        );
+        assert!(rows[0].card.layout.bounds.y < viewport.y);
+        assert_eq!(rows[0].clip, Some(viewport));
+        assert!(rows[1..].iter().all(|row| row.clip.is_none()));
+
+        let mut scratch = String::new();
+        let scene = layout.scene(&records, false, first, None, 1.0, PALETTE, &mut scratch);
+        assert!(
+            scene
+                .clipped_text
+                .iter()
+                .any(|(clip, text)| *clip == viewport && text.content == records[1].summary)
+        );
+        assert!(scene.shapes.iter().any(|shape| {
+            shape.bounds == rows[0].card.layout.bounds
+                && shape.clip.is_some_and(|clip| clip.bounds == viewport)
+        }));
+        assert_eq!(
+            layout.hit(viewport.x + 100.0, viewport.y - 1.0, &records, first),
+            None
+        );
+    }
+
+    #[test]
+    fn one_five_and_fifty_records_keep_unique_visible_ids() {
+        let layout = CenterLayout::new();
+        for count in [1, 5, 50] {
+            let entries = entries(count);
+            let records = records(&entries);
+            for first in 0..=layout.max_scroll_rows(&records) {
+                let rows = layout.rows(&records, first);
+                let ids: std::collections::HashSet<_> = rows.iter().map(|row| row.id).collect();
+                assert!(!rows.is_empty());
+                assert_eq!(ids.len(), rows.len());
+                assert!(rows.iter().all(|row| row.index < count));
+            }
+        }
     }
 }

@@ -240,7 +240,8 @@ pub(crate) struct ControlCenterFeature {
     /// against: whether an adapter is scanning is a fact about the machine, and how far round the
     /// dot has got is a fact about this frame.
     rows: Vec<Control>,
-    hovered: Option<ControlTarget>,
+    pointer_hover: Option<ControlTarget>,
+    keyboard_focus: Option<ControlTarget>,
     /// True while a press is held on a slider, so dragging across the track keeps setting it.
     dragging: Option<usize>,
     /// The slider value being held, if one is. At most one: a pointer can only drag one track.
@@ -346,7 +347,8 @@ impl Default for ControlCenterFeature {
             pending_clipboard: None,
             open_section: None,
             rows: Vec::new(),
-            hovered: None,
+            pointer_hover: None,
+            keyboard_focus: None,
             dragging: None,
             draft: None,
             theme: preferences::current_theme(),
@@ -398,6 +400,13 @@ impl ControlCenterFeature {
     }
 
     fn rebuild(&mut self) {
+        let previous_rows = self.rows.clone();
+        let focus_position = self.keyboard_focus.and_then(|focus| {
+            self.layout()
+                .targets(&self.rows)
+                .iter()
+                .position(|target| *target == focus)
+        });
         // Derived from whichever question is open rather than set when each one arrives. Three
         // paths open a question and only one of them used to remember; the one that forgot drew
         // a wireless passphrase in clear text on a panel open in whatever room the user is in.
@@ -423,6 +432,15 @@ impl ControlCenterFeature {
                 enterprise_control(ssid, &shown(&self.identity), &shown(&self.typed)),
             );
         }
+        let layout = self.layout();
+        self.scroll = layout.clamp_scroll(&self.rows, self.scroll);
+        let targets = layout.targets(&self.rows);
+        self.keyboard_focus = focus_position
+            .and_then(|position| targets.get(position.min(targets.len().saturating_sub(1))))
+            .copied();
+        if self.rows != previous_rows {
+            self.pointer_hover = None;
+        }
     }
 
     /// Rebuilds, and reports whether what the panel actually draws moved.
@@ -432,7 +450,7 @@ impl ControlCenterFeature {
     /// megabytes — and repainting on those would fight the hover under the pointer and redraw a
     /// still picture every three seconds.
     fn rebuilt_changed(&mut self) -> bool {
-        let before = std::mem::take(&mut self.rows);
+        let before = self.rows.clone();
         self.rebuild();
         self.rows != before
     }
@@ -1001,6 +1019,7 @@ impl ControlCenterFeature {
             return OverlayEffect::Dismiss;
         }
         match layout.target_at(x, y, &self.rows) {
+            Some(ControlTarget::Entry { .. }) => OverlayEffect::None,
             Some(ControlTarget::Track(index)) => {
                 self.dragging = Some(index);
                 let percent = layout.percent_at(&self.rows, index, x);
@@ -1033,8 +1052,10 @@ impl ControlCenterFeature {
     /// A slider is the one exception: there is no place on its track a key aimed at, so Enter
     /// leaves it alone and the arrows move it instead.
     fn activate_highlight(&mut self) -> OverlayEffect {
-        match self.hovered {
-            Some(ControlTarget::Track(_)) | None => OverlayEffect::None,
+        match self.keyboard_focus {
+            Some(ControlTarget::Entry { .. } | ControlTarget::Track(_)) | None => {
+                OverlayEffect::None
+            }
             Some(ControlTarget::Chevron(index)) => self.fold(index),
             Some(ControlTarget::Glyph(index)) => match self.rows[index].press_intent(None) {
                 Some(intent) => self.perform(intent),
@@ -1066,7 +1087,7 @@ impl ControlCenterFeature {
             return OverlayEffect::None;
         };
         let at = self
-            .hovered
+            .keyboard_focus
             .and_then(|current| targets.iter().position(|target| *target == current));
         let next = match at {
             Some(position) => (isize::try_from(position).unwrap_or(0) + delta).rem_euclid(count),
@@ -1077,8 +1098,8 @@ impl ControlCenterFeature {
         let Some(target) = targets.get(usize::try_from(next).unwrap_or(0)).copied() else {
             return OverlayEffect::None;
         };
-        self.hovered = Some(target);
-        self.reveal(Layout::target_row(target));
+        self.keyboard_focus = Some(target);
+        self.reveal(target);
         OverlayEffect::Redraw
     }
 
@@ -1093,8 +1114,8 @@ impl ControlCenterFeature {
         let Some(target) = target else {
             return OverlayEffect::None;
         };
-        self.hovered = Some(target);
-        self.reveal(Layout::target_row(target));
+        self.keyboard_focus = Some(target);
+        self.reveal(target);
         OverlayEffect::Redraw
     }
 
@@ -1102,17 +1123,8 @@ impl ControlCenterFeature {
     ///
     /// Just far enough, and only when it has to: a walk that recentred the list on every step
     /// would move everything the user is reading to keep one row still.
-    fn reveal(&mut self, index: usize) {
-        let Some(line) = Layout::line_of(&self.rows, index) else {
-            return;
-        };
-        let on_screen = Layout::lines_on_screen(&self.rows);
-        if line < self.scroll {
-            self.scroll = line;
-        } else if on_screen > 0 && line >= self.scroll + on_screen {
-            self.scroll = line + 1 - on_screen;
-        }
-        self.scroll = self.scroll.min(self.layout().max_scroll_for(&self.rows));
+    fn reveal(&mut self, target: ControlTarget) {
+        self.scroll = self.layout().reveal_target(&self.rows, target);
     }
 
     /// Opens or closes the section one row heads, which is what pressing its chevron does.
@@ -1143,7 +1155,7 @@ impl ControlCenterFeature {
 
     /// Nudges the highlighted slider, and nothing else.
     fn nudge(&mut self, delta: i16) -> OverlayEffect {
-        let Some(ControlTarget::Track(index)) = self.hovered else {
+        let Some(ControlTarget::Track(index)) = self.keyboard_focus else {
             return OverlayEffect::None;
         };
         let Some(ControlKind::Slider { value, .. }) = self.rows.get(index).map(|row| &row.kind)
@@ -1580,7 +1592,16 @@ impl OverlayFeature for ControlCenterFeature {
     }
 
     fn hovered_cursor(&self) -> Option<PointerCursor> {
-        self.hovered.map(|_| PointerCursor::Pointer)
+        match self.pointer_hover {
+            Some(
+                ControlTarget::Glyph(_)
+                | ControlTarget::Chevron(_)
+                | ControlTarget::Remove { .. }
+                | ControlTarget::Track(_)
+                | ControlTarget::Option { .. },
+            ) => Some(PointerCursor::Pointer),
+            Some(ControlTarget::Entry { .. }) | None => None,
+        }
     }
 
     fn handle_input(&mut self, event: SessionInputEvent) -> OverlayEffect {
@@ -1595,8 +1616,8 @@ impl OverlayFeature for ControlCenterFeature {
                 input: KeyInput::Action(KeyAction::Dismiss),
                 ..
             } => OverlayEffect::Dismiss,
-            // Walking the panel. The same highlight the pointer sets, so the two can never show
-            // two places at once, and a key carries on from wherever the pointer left off.
+            // Walking the panel owns keyboard focus. Pointer hover remains independent so moving
+            // across an inert card body cannot steal the action the keyboard is prepared to use.
             SessionInputEvent::Key {
                 input: KeyInput::Action(KeyAction::Down | KeyAction::Tab),
                 ..
@@ -1668,7 +1689,7 @@ impl OverlayFeature for ControlCenterFeature {
                     return self.slide_to(index, percent);
                 }
                 let hovered = self.layout().target_at(x as f32, y as f32, &self.rows);
-                if std::mem::replace(&mut self.hovered, hovered) == hovered {
+                if std::mem::replace(&mut self.pointer_hover, hovered) == hovered {
                     return OverlayEffect::None;
                 }
                 OverlayEffect::Redraw
@@ -1683,14 +1704,12 @@ impl OverlayFeature for ControlCenterFeature {
                 OverlayEffect::None
             }
             SessionInputEvent::PointerScrolled { rows } if rows != 0 => {
-                let next = self
-                    .scroll
-                    .saturating_add_signed(rows.signum() as isize)
-                    .min(self.layout().max_scroll_for(&self.rows));
+                let next = self.layout().scroll_by(&self.rows, rows);
                 if next == self.scroll {
                     return OverlayEffect::None;
                 }
                 self.scroll = next;
+                self.pointer_hover = None;
                 OverlayEffect::Redraw
             }
             SessionInputEvent::PointerLeft => {
@@ -1702,7 +1721,7 @@ impl OverlayFeature for ControlCenterFeature {
                     self.cancel_draft();
                 }
                 let changed = dragged && self.rebuilt_changed();
-                if self.hovered.take().is_none() && !changed {
+                if self.pointer_hover.take().is_none() && !changed {
                     return OverlayEffect::None;
                 }
                 OverlayEffect::Redraw
@@ -1723,7 +1742,8 @@ impl OverlayFeature for ControlCenterFeature {
         scene::compose(scene::View {
             controls: &self.rows,
             open: self.open_section,
-            hovered: self.hovered,
+            pointer_hover: self.pointer_hover,
+            keyboard_focus: self.keyboard_focus,
             spin: self.spin_phase,
             avatar: self.services.avatar.as_deref(),
             name: self.services.name.as_deref(),
@@ -1755,7 +1775,7 @@ pub(crate) fn run(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::features::controlcenter::model::{ControlId, ControlKind};
+    use crate::features::controlcenter::model::{ControlId, ControlKind, DeviceOption, RowAction};
     use crate::platform::audio::Endpoint;
     use crate::platform::system_services::{BluetoothState, PowerProfile};
     use crate::platform::wifi::Network;
@@ -1809,20 +1829,20 @@ mod tests {
     fn the_panel_can_be_walked_and_acted_on_from_the_keyboard() {
         let mut feature = fixture();
         feature.resized(1920, 1080);
-        assert!(feature.hovered.is_none());
+        assert!(feature.keyboard_focus.is_none());
 
         // Nothing highlighted yet, so down enters at the first control.
         press_key(&mut feature, KeyAction::Down);
-        let first = feature.hovered.expect("the walk landed somewhere");
+        let first = feature.keyboard_focus.expect("the walk landed somewhere");
         press_key(&mut feature, KeyAction::Down);
-        assert_ne!(feature.hovered, Some(first));
+        assert_ne!(feature.keyboard_focus, Some(first));
         // And back is back, not somewhere new.
         press_key(&mut feature, KeyAction::Up);
-        assert_eq!(feature.hovered, Some(first));
+        assert_eq!(feature.keyboard_focus, Some(first));
         // Tab is the same walk, which is what it is everywhere else.
         press_key(&mut feature, KeyAction::Tab);
         press_key(&mut feature, KeyAction::Backtab);
-        assert_eq!(feature.hovered, Some(first));
+        assert_eq!(feature.keyboard_focus, Some(first));
     }
 
     #[test]
@@ -1843,7 +1863,7 @@ mod tests {
             _ => unreachable!("a track belongs to a slider"),
         };
 
-        feature.hovered = Some(track);
+        feature.keyboard_focus = Some(track);
         press_key(
             &mut feature,
             KeyAction::Right {
@@ -1864,7 +1884,7 @@ mod tests {
         );
 
         // And on anything that is not a slider the arrows mean nothing.
-        feature.hovered = feature
+        feature.keyboard_focus = feature
             .layout()
             .targets(&feature.rows)
             .into_iter()
@@ -1888,9 +1908,9 @@ mod tests {
         let targets = feature.layout().targets(&feature.rows);
 
         press_key(&mut feature, KeyAction::End { extend: false });
-        assert_eq!(feature.hovered, targets.last().copied());
+        assert_eq!(feature.keyboard_focus, targets.last().copied());
         press_key(&mut feature, KeyAction::Home { extend: false });
-        assert_eq!(feature.hovered, targets.first().copied());
+        assert_eq!(feature.keyboard_focus, targets.first().copied());
     }
 
     #[test]
@@ -1913,9 +1933,9 @@ mod tests {
 
         press_key(&mut feature, KeyAction::End { extend: false });
 
-        let row = Layout::target_row(feature.hovered.expect("the walk landed somewhere"));
+        let row = Layout::target_row(feature.keyboard_focus.expect("the walk landed somewhere"));
         let line = Layout::line_of(&feature.rows, row).expect("the row is on a line");
-        let on_screen = Layout::lines_on_screen(&feature.rows);
+        let on_screen = Layout::visible_lines(&feature.rows);
         assert!(
             line >= feature.scroll && line < feature.scroll + on_screen,
             "line {line} is highlighted off a panel showing {}..{}",
@@ -1988,7 +2008,8 @@ mod tests {
             wired_profiles: Vec::new(),
             open_section: None,
             rows: Vec::new(),
-            hovered: None,
+            pointer_hover: None,
+            keyboard_focus: None,
             dragging: None,
             theme: Theme::DEFAULT,
             width: 1920,
@@ -2092,6 +2113,71 @@ mod tests {
             OverlayEffect::None
         );
         assert!(feature.dragging.is_none());
+    }
+
+    #[test]
+    fn an_inert_entry_body_has_no_press_action_or_pointer_cursor() {
+        let mut feature = fixture();
+        feature.rows = vec![Control {
+            id: ControlId::BluetoothDevices,
+            section: None,
+            glyph: "",
+            label: "Devices".into(),
+            kind: ControlKind::Devices {
+                options: vec![DeviceOption {
+                    name: "/device/headphones".into(),
+                    description: "Headphones".into(),
+                    meta: Some("Available".into()),
+                    is_default: false,
+                    removable: false,
+                    action: RowAction::Link { pair: true },
+                    glyph: None,
+                    locked: false,
+                }],
+            },
+        }];
+        let entry = feature.layout().device(&feature.rows, 0, 0);
+        let x = (entry.x + 4.0) as i32;
+        let y = (entry.y + entry.height * 0.5) as i32;
+        let keyboard_focus = ControlTarget::Option { row: 0, option: 0 };
+        feature.keyboard_focus = Some(keyboard_focus);
+
+        assert_eq!(
+            feature.handle_input(SessionInputEvent::PointerMoved { x, y }),
+            OverlayEffect::Redraw
+        );
+        assert_eq!(
+            feature.pointer_hover,
+            Some(ControlTarget::Entry { row: 0, option: 0 })
+        );
+        assert_eq!(feature.keyboard_focus, Some(keyboard_focus));
+        assert_eq!(feature.hovered_cursor(), None);
+        assert_eq!(feature.press(x as f32, y as f32), OverlayEffect::None);
+    }
+
+    #[test]
+    fn rebuild_clamps_scroll_and_keeps_only_live_focus() {
+        let mut feature = with_a_network();
+        feature.open_section = Some(Section::Wifi);
+        feature.resized(420, 220);
+        feature.rebuild();
+        let targets = feature.layout().targets(&feature.rows);
+        feature.keyboard_focus = targets.last().copied();
+        feature.pointer_hover = Some(ControlTarget::Entry { row: 0, option: 0 });
+        feature.scroll = usize::MAX;
+
+        feature.networks.clear();
+        feature.rebuild();
+
+        let layout = feature.layout();
+        assert!(feature.scroll <= layout.max_scroll_for(&feature.rows));
+        assert!(feature.pointer_hover.is_none());
+        let live = layout.targets(&feature.rows);
+        assert!(
+            feature
+                .keyboard_focus
+                .is_none_or(|focus| live.contains(&focus))
+        );
     }
 
     /// Which row the fixture's own volume slider is, since the panel builds its rows from what

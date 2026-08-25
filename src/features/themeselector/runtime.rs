@@ -377,7 +377,7 @@ impl OverlayFeature for ThemeSelectorFeature {
                 }
             }
             SessionInputEvent::PointerScrolled { rows } if rows != 0 => {
-                self.set_scroll(self.scroll.saturating_add_signed(rows.signum() as isize))
+                self.set_scroll(self.scroll.saturating_add_signed(rows as isize))
             }
             SessionInputEvent::PointerLeft => {
                 self.pointer = (-1.0, -1.0);
@@ -645,6 +645,18 @@ mod tests {
     #[test]
     fn the_chooser_offers_every_selectable_theme() {
         assert_eq!(sized().themes, preferences::catalogue().themes().to_vec());
+    }
+
+    #[test]
+    fn a_multi_row_wheel_event_keeps_its_magnitude() {
+        let mut feature = sized();
+        assert!(scene::max_scroll(feature.themes.len()) >= 3);
+
+        assert_eq!(
+            feature.handle_input(SessionInputEvent::PointerScrolled { rows: 3 }),
+            OverlayEffect::Redraw
+        );
+        assert_eq!(feature.scroll, 3);
     }
 
     #[test]

@@ -377,10 +377,7 @@ impl TrayMenuFeature {
     /// Scrolls the window by whole entries, clamped to the list's ends.
     fn scroll_rows(&mut self, rows: i32) -> OverlayEffect {
         let limit = self.layout().max_scroll(&self.entries);
-        let next = self
-            .scroll
-            .saturating_add_signed(rows.signum() as isize)
-            .min(limit);
+        let next = self.scroll.saturating_add_signed(rows as isize).min(limit);
         if next == self.scroll {
             return OverlayEffect::None;
         }
@@ -921,6 +918,14 @@ mod tests {
         assert_eq!(feature.scroll, 0);
         // The top is the top: scrolling past it changes nothing and asks for no repaint.
         assert!(matches!(wheel(&mut feature, -1), OverlayEffect::None));
+    }
+
+    #[test]
+    fn a_multi_row_wheel_event_keeps_its_magnitude() {
+        let mut feature = detached(long_menu());
+
+        assert!(matches!(wheel(&mut feature, 4), OverlayEffect::Redraw));
+        assert_eq!(feature.scroll, 4);
     }
 
     #[test]
