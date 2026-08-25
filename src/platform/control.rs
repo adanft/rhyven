@@ -67,6 +67,71 @@ impl Command {
     }
 }
 
+/// How much identity a tray-menu request may carry. Far beyond any real bus name and object
+/// path, and a bound because the bytes come from another process.
+const IDENTITY_LIMIT: usize = 4096;
+
+/// One request off the wire, as far as the bytes so far allow.
+#[derive(Debug, Clone, PartialEq, Eq)]
+enum ParsedRequest {
+    /// More bytes may still arrive.
+    Incomplete,
+    /// Not a request this protocol knows; the connection is beyond saving.
+    Invalid,
+    Complete {
+        command: Command,
+        identity: Option<String>,
+    },
+}
+
+/// Encodes one request: the command's byte, and for a tray menu the identity of the item whose
+/// menu is wanted — because that slot is shared by every icon, and the identity is what lets
+/// the holder tell "press me again" from "open the other one".
+fn encode_request(command: Command, identity: Option<&str>) -> Vec<u8> {
+    let mut message = vec![command.byte()];
+    if command == Command::TrayMenu {
+        let bytes = identity.unwrap_or("").as_bytes();
+        let taken = bytes.len().min(IDENTITY_LIMIT);
+        message.extend_from_slice(&(taken as u16).to_be_bytes());
+        message.extend_from_slice(&bytes[..taken]);
+    }
+    message
+}
+
+/// Decodes as much of a request as `buffer` holds.
+///
+/// Incremental on purpose: the socket is non-blocking and a framed request may arrive in
+/// pieces, and a parser that treated a partial read as garbage would drop real requests.
+fn parse_request(buffer: &[u8]) -> ParsedRequest {
+    let Some(&first) = buffer.first() else {
+        return ParsedRequest::Incomplete;
+    };
+    let Some(command) = Command::from_byte(first) else {
+        return ParsedRequest::Invalid;
+    };
+    if command != Command::TrayMenu {
+        return ParsedRequest::Complete {
+            command,
+            identity: None,
+        };
+    }
+    if buffer.len() < 3 {
+        return ParsedRequest::Incomplete;
+    }
+    let length = usize::from(u16::from_be_bytes([buffer[1], buffer[2]]));
+    if length > IDENTITY_LIMIT {
+        return ParsedRequest::Invalid;
+    }
+    if buffer.len() < 3 + length {
+        return ParsedRequest::Incomplete;
+    }
+    let identity = std::str::from_utf8(&buffer[3..3 + length])
+        .ok()
+        .filter(|identity| !identity.is_empty())
+        .map(str::to_owned);
+    ParsedRequest::Complete { command, identity }
+}
+
 /// The outcome of a request to the active overlay.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) enum Response {
@@ -75,8 +140,19 @@ pub(crate) enum Response {
 }
 
 impl Response {
-    fn for_request(active: Command, requested: Command) -> Self {
-        if active == requested {
+    /// Toggle only when the request names exactly what is already running.
+    ///
+    /// For every modal the command alone decides, as it always has. For a tray menu the item's
+    /// identity decides too: pressing icon B while icon A's menu is open must close A and open
+    /// B in that one press, and an identity that is missing on either side is treated as a
+    /// different one — replacing is recoverable, refusing to open is not.
+    fn for_request(
+        active: Command,
+        active_identity: Option<&str>,
+        requested: Command,
+        requested_identity: Option<&str>,
+    ) -> Self {
+        if active == requested && active_identity == requested_identity {
             Self::Toggle
         } else {
             Self::Handoff
@@ -105,12 +181,16 @@ pub(crate) enum Acquire {
 }
 
 /// Acquires the per-session socket or asks its current owner to dismiss or hand off.
-pub(crate) fn acquire(command: Command) -> Result<Acquire, String> {
+///
+/// The identity travels only with a tray menu, naming which item's menu this process is: the
+/// slot is one whichever icon was pressed, and the identity is what lets its holder tell a
+/// second press on the same icon from a press on a different one.
+pub(crate) fn acquire(command: Command, identity: Option<&str>) -> Result<Acquire, String> {
     let socket_path = socket_path(command)?;
-    match request_existing(&socket_path, command) {
+    match request_existing(&socket_path, command, identity) {
         Ok(Response::Toggle) => Ok(Acquire::Existing),
-        Ok(Response::Handoff) => Server::bind_after_handoff(&socket_path, command),
-        Err(error) if is_absent_server(&error) => Server::bind(socket_path, command),
+        Ok(Response::Handoff) => Server::bind_after_handoff(&socket_path, command, identity),
+        Err(error) if is_absent_server(&error) => Server::bind(socket_path, command, identity),
         Err(error) => Err(format!("unable to contact the active overlay: {error}")),
     }
 }
@@ -119,21 +199,31 @@ pub(crate) struct Server {
     listener: UnixListener,
     socket_path: PathBuf,
     current_command: Command,
+    /// Which item's menu this owner is showing, when it is a tray menu.
+    current_identity: Option<String>,
     connection: Option<UnixStream>,
+    /// What the current connection has sent so far, until it parses as a whole request.
+    request: Vec<u8>,
     acknowledgement_queued: Option<Response>,
 }
 
 impl Server {
-    fn bind(socket_path: PathBuf, command: Command) -> Result<Acquire, String> {
-        match Self::try_bind(&socket_path, command) {
+    fn bind(
+        socket_path: PathBuf,
+        command: Command,
+        identity: Option<&str>,
+    ) -> Result<Acquire, String> {
+        match Self::try_bind(&socket_path, command, identity) {
             Ok(server) => Ok(Acquire::Owner(server)),
             Err(error) if error.kind() == ErrorKind::AddrInUse => {
-                match request_existing(&socket_path, command) {
+                match request_existing(&socket_path, command, identity) {
                     Ok(Response::Toggle) => Ok(Acquire::Existing),
-                    Ok(Response::Handoff) => Self::bind_after_handoff(&socket_path, command),
+                    Ok(Response::Handoff) => {
+                        Self::bind_after_handoff(&socket_path, command, identity)
+                    }
                     Err(existing) if is_absent_server(&existing) => {
                         remove_stale_socket(&socket_path)?;
-                        Self::bind(socket_path, command)
+                        Self::bind(socket_path, command, identity)
                     }
                     Err(existing) => {
                         Err(format!("unable to contact the active overlay: {existing}"))
@@ -144,22 +234,32 @@ impl Server {
         }
     }
 
-    fn try_bind(socket_path: &Path, command: Command) -> std::io::Result<Self> {
+    fn try_bind(
+        socket_path: &Path,
+        command: Command,
+        identity: Option<&str>,
+    ) -> std::io::Result<Self> {
         let listener = UnixListener::bind(socket_path)?;
         listener.set_nonblocking(true)?;
         Ok(Self {
             listener,
             socket_path: socket_path.to_path_buf(),
             current_command: command,
+            current_identity: identity.map(str::to_owned),
             connection: None,
+            request: Vec::new(),
             acknowledgement_queued: None,
         })
     }
 
-    fn bind_after_handoff(socket_path: &Path, command: Command) -> Result<Acquire, String> {
+    fn bind_after_handoff(
+        socket_path: &Path,
+        command: Command,
+        identity: Option<&str>,
+    ) -> Result<Acquire, String> {
         let started = Instant::now();
         loop {
-            match Self::try_bind(socket_path, command) {
+            match Self::try_bind(socket_path, command, identity) {
                 Ok(server) => return Ok(Acquire::Owner(server)),
                 Err(error) if error.kind() == ErrorKind::AddrInUse => {
                     let Some(delay) = handoff_retry_delay(started.elapsed()) else {
@@ -213,33 +313,52 @@ impl Server {
                 return None;
             }
             self.connection = Some(connection);
+            self.request.clear();
             return None;
         }
         if revents & crate::platform::timer::POLLIN == 0 {
             return None;
         }
-        let mut request = [0_u8; 1];
-        let result = self.connection.as_mut()?.read(&mut request);
+        let mut chunk = [0_u8; 256];
+        let result = self.connection.as_mut()?.read(&mut chunk);
         match result {
-            Ok(1) => {
-                let response = Command::from_byte(request[0])
-                    .map(|command| Response::for_request(self.current_command, command));
-                if response.is_none() {
-                    self.connection = None;
-                }
-                response
-            }
             Ok(0) => {
                 self.connection = None;
+                self.request.clear();
                 None
             }
-            Ok(_) => {
-                self.connection = None;
-                None
+            Ok(read) => {
+                self.request.extend_from_slice(&chunk[..read]);
+                match parse_request(&self.request) {
+                    ParsedRequest::Incomplete => {
+                        // A stream that never completes a frame is bounded here rather than
+                        // trusted to stop on its own.
+                        if self.request.len() > 3 + IDENTITY_LIMIT {
+                            self.connection = None;
+                            self.request.clear();
+                        }
+                        None
+                    }
+                    ParsedRequest::Invalid => {
+                        self.connection = None;
+                        self.request.clear();
+                        None
+                    }
+                    ParsedRequest::Complete { command, identity } => {
+                        self.request.clear();
+                        Some(Response::for_request(
+                            self.current_command,
+                            self.current_identity.as_deref(),
+                            command,
+                            identity.as_deref(),
+                        ))
+                    }
+                }
             }
             Err(error) if error.kind() == ErrorKind::WouldBlock => None,
             Err(_) => {
                 self.connection = None;
+                self.request.clear();
                 None
             }
         }
@@ -279,11 +398,15 @@ impl Drop for Server {
     }
 }
 
-fn request_existing(socket_path: &Path, command: Command) -> std::io::Result<Response> {
+fn request_existing(
+    socket_path: &Path,
+    command: Command,
+    identity: Option<&str>,
+) -> std::io::Result<Response> {
     let mut connection = UnixStream::connect(socket_path)?;
     connection.set_read_timeout(Some(CLIENT_TIMEOUT))?;
     connection.set_write_timeout(Some(CLIENT_TIMEOUT))?;
-    connection.write_all(&[command.byte()])?;
+    connection.write_all(&encode_request(command, identity))?;
     let mut response = [0_u8; 1];
     connection.read_exact(&mut response)?;
     Response::from_byte(response[0]).ok_or_else(|| {
@@ -410,20 +533,100 @@ mod tests {
     #[test]
     fn response_classifies_matching_commands_as_toggles() {
         for command in [Command::Launcher, Command::Screenshot] {
-            assert_eq!(Response::for_request(command, command), Response::Toggle);
+            assert_eq!(
+                Response::for_request(command, None, command, None),
+                Response::Toggle
+            );
         }
     }
 
     #[test]
     fn response_classifies_different_commands_as_handoffs() {
         assert_eq!(
-            Response::for_request(Command::Launcher, Command::Screenshot),
+            Response::for_request(Command::Launcher, None, Command::Screenshot, None),
             Response::Handoff
         );
         assert_eq!(
-            Response::for_request(Command::Screenshot, Command::Launcher),
+            Response::for_request(Command::Screenshot, None, Command::Launcher, None),
             Response::Handoff
         );
+    }
+
+    #[test]
+    fn the_same_tray_item_toggles_and_a_different_one_replaces() {
+        // Pressing icon B while icon A's menu is open must close A and open B in that one
+        // press; pressing A again still closes it and opens nothing.
+        let steam = Some("org.kde.StatusNotifierItem-10-1\n/StatusNotifierItem");
+        let discord = Some("org.kde.StatusNotifierItem-11-1\n/StatusNotifierItem");
+
+        assert_eq!(
+            Response::for_request(Command::TrayMenu, steam, Command::TrayMenu, steam),
+            Response::Toggle
+        );
+        assert_eq!(
+            Response::for_request(Command::TrayMenu, steam, Command::TrayMenu, discord),
+            Response::Handoff
+        );
+    }
+
+    #[test]
+    fn an_unknown_tray_identity_replaces_rather_than_refuses() {
+        // Replacing is recoverable — the wrong menu closes and the right one opens on the next
+        // press at worst. Refusing to open is a press that did nothing.
+        let steam = Some("steam\n/StatusNotifierItem");
+
+        assert_eq!(
+            Response::for_request(Command::TrayMenu, steam, Command::TrayMenu, None),
+            Response::Handoff
+        );
+        assert_eq!(
+            Response::for_request(Command::TrayMenu, None, Command::TrayMenu, steam),
+            Response::Handoff
+        );
+    }
+
+    #[test]
+    fn a_request_round_trips_through_its_own_framing() {
+        let identity = "org.kde.StatusNotifierItem-10-1\n/StatusNotifierItem";
+
+        let framed = super::encode_request(Command::TrayMenu, Some(identity));
+
+        assert_eq!(
+            super::parse_request(&framed),
+            super::ParsedRequest::Complete {
+                command: Command::TrayMenu,
+                identity: Some(identity.to_owned()),
+            }
+        );
+    }
+
+    #[test]
+    fn a_modal_request_stays_one_byte() {
+        // The modals never carry an identity, and their protocol does not change shape.
+        let framed = super::encode_request(Command::Launcher, None);
+
+        assert_eq!(framed, vec![Command::Launcher.byte()]);
+        assert_eq!(
+            super::parse_request(&framed),
+            super::ParsedRequest::Complete {
+                command: Command::Launcher,
+                identity: None,
+            }
+        );
+    }
+
+    #[test]
+    fn a_partial_frame_waits_and_a_liar_is_dropped() {
+        // A non-blocking socket may deliver a framed request in pieces; a partial read is not
+        // garbage. A length past the bound is: nothing legitimate frames one.
+        let framed = super::encode_request(Command::TrayMenu, Some("steam\n/path"));
+
+        assert_eq!(
+            super::parse_request(&framed[..2]),
+            super::ParsedRequest::Incomplete
+        );
+        let liar = [Command::TrayMenu.byte(), 0xFF, 0xFF];
+        assert_eq!(super::parse_request(&liar), super::ParsedRequest::Invalid);
     }
 
     #[test]

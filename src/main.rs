@@ -77,9 +77,15 @@ fn main() {
                 path,
                 anchor,
             };
-            let started = run_overlay(platform::control::Command::TrayMenu, move |control| {
-                features::traymenu::run(target, control)
-            });
+            // The item's identity rides with the slot request, so the holder can tell "press
+            // me again" from "open the other icon's menu" — the first toggles closed, the
+            // second replaces in the same press.
+            let identity = format!("{}\n{}", target.service, target.path);
+            let started = run_overlay_for(
+                platform::control::Command::TrayMenu,
+                Some(identity),
+                move |control| features::traymenu::run(target, control),
+            );
             if let Err(error) = started {
                 eprintln!("wayface: {error}");
                 std::process::exit(1);
@@ -175,7 +181,15 @@ fn run_overlay(
     command: platform::control::Command,
     start: impl FnOnce(platform::control::Server) -> Result<(), String>,
 ) -> Result<(), String> {
-    match platform::control::acquire(command)? {
+    run_overlay_for(command, None, start)
+}
+
+fn run_overlay_for(
+    command: platform::control::Command,
+    identity: Option<String>,
+    start: impl FnOnce(platform::control::Server) -> Result<(), String>,
+) -> Result<(), String> {
+    match platform::control::acquire(command, identity.as_deref())? {
         platform::control::Acquire::Existing => Ok(()),
         platform::control::Acquire::Owner(control) => start(control),
     }

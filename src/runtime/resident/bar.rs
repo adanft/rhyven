@@ -818,13 +818,22 @@ impl ResidentRuntime {
         else {
             return;
         };
+        // By its own path rather than by name, exactly as the control centre is: a shell started
+        // from a build directory has to open its own menu, not whichever older copy happens to
+        // be installed on `PATH`.
+        let Ok(executable) = std::env::current_exe() else {
+            return;
+        };
+        let Some(executable) = executable.to_str() else {
+            return;
+        };
         // The bus name and the object path are passed as separate arguments to a process, never
         // interpolated into a shell: both are chosen by whichever application published the item.
         // Where the icon sits, so the menu opens under the thing that was pressed rather than in
         // the middle of the screen. The overlay is its own process, so the only way across is its
         // arguments — and it is only a hint: a menu that would fall off an edge moves back on.
         let argv = vec![
-            "wayface".to_owned(),
+            executable.to_owned(),
             "traymenu".to_owned(),
             item.service.clone(),
             item.path.clone(),
