@@ -34,7 +34,7 @@ D-Bus / timerfd / Wayland input / private IPC / persistence completion
 | Module | Contract and ownership | Must not own |
 |---|---|---|
 | `notification/model` | Value types for IDs, request fields, urgency, residency, transience, close reasons, actions, sanitized markup, links, image descriptors, records, and validated limits. `category` and `desktop-entry` join it when storage claims to retain them. | D-Bus variants, Wayland proxies, clocks, storage, or GL textures. |
-| `notification/policy` | Pure DND, timeout normalization, toast eligibility, placement, sound eligibility, and deterministic admission/eviction decisions. | Mutable state, callbacks, I/O, or per-surface behavior. |
+| `notification/policy` | Pure DND, timeout normalization, toast eligibility, placement, and deterministic admission/eviction decisions. | Mutable state, callbacks, I/O, or per-surface behavior. |
 | `notification/state` | State, actions, reducer, invariants, active/history projections, and derived presentation intents. | FFI, threads, filesystem access, timers, and direct rendering. |
 | `platform/notification_dbus` | Same-thread GDBus connection/context, name acquisition, object registration, bounded parsing/serialization, callback-to-owned-action conversion, signal emission, and idempotent teardown. | Policy, persistence decisions, or direct UI mutation. |
 | `runtime/notifications` | Explicit GMainContext prepare/query/check/dispatch integration with the Wayland/timerfd/private-IPC poll cycle; effects, bounded admission, persistence/decode lifecycle, and teardown. | Hidden policy in callbacks, a D-Bus thread, or worker writes to state. |
@@ -42,7 +42,6 @@ D-Bus / timerfd / Wayland input / private IPC / persistence completion
 | `ui/notification_toast` | Pure stack placement of shared cards on the toast surface, and its input region. | Card composition, expiry policy, queues, or authoritative close decisions. |
 | `ui/notification_center` | Pure newest-first placement of shared cards, DND, clear intents, scrolling, accessibility, and empty states. | Card composition, storage, D-Bus signals, or unbounded scrolling data. |
 | `platform/notification_store` | Versioned bounded private-local history and validated icon/image sidecars. | UI state, direct reducer mutation, cloud sync, telemetry, or remote retrieval. |
-| `platform/notification_sound` | Validated bounded local configured-sound playback adapter. | Notification policy, record ownership, or a bundled/theme sound fallback. |
 
 **Where the table and the code disagree.** The contracts hold; the placement has drifted:
 
@@ -69,10 +68,10 @@ The D-Bus adapter implements only capabilities Wayface supports. Any change to i
 | Inline reply | Excluded. Never advertise `inline-reply`, never open a text field in a toast or the center, and never accept typed reply content. A reply hint from a sender is ignored like any other unknown hint. |
 | Markup and links | Sanitize body markup against the specification's own whitelist and nothing wider: `b`, `i`, `u`, and `a`. Pango-only tags such as `s`, `tt`, `small`, `big`, `br`, and `span` are rejected, because they buy no real compatibility and only widen the sanitizer's attack surface. Decode the XML entities `&amp;`, `&lt;`, `&gt;`, `&quot;`, and `&apos;`; a bare or malformed `&` MUST survive as literal text rather than truncating the body. Sanitizing is unconditional: senders routinely emit markup without checking advertised capabilities, so raw markup must never reach the renderer. Support `<a href>` only for literal `http`, `https`, and `mailto` URIs. Wayface parses and hit-tests links, then invokes `xdg-open` with literal arguments only; no shell and no other schemes. |
 | Body images | `<img>` is stripped and replaced by its `alt` text, or by nothing when `alt` is absent. Never render the image, never fetch it, and never display `src`, which is frequently a local path and would leak filesystem structure into a notification. |
-| Capabilities | Return only fully supported end-to-end features, and return every one of them. Under-advertising is its own inaccuracy: a sender may downgrade content Wayface actually renders. `body` is advertised as soon as body text is displayed; `body-markup` and `body-hyperlinks` only once sanitizing and link handling exist. Never advertise inline reply, and never advertise `action-icons`, `body-images`, `icon-multi`, or `sound` without their complete paths. |
-| Hints | Parse only allowlisted hints needed by enabled features. Bound types, nesting, strings, and decoded bytes, and ignore unknown hints safely. The allowlist is `urgency`, `resident`, `transient`, `suppress-sound`, `sound-name`, `desktop-entry`, `image-data` with its older spelling `icon_data`, and Wayface's own `x-wayface-file`. `image-path`, `sound-file`, `x`, `y`, `action-icons`, and unknown hints are ignored by decision, not by omission. |
+| Capabilities | Return only fully supported end-to-end features, and return every one of them. Under-advertising is its own inaccuracy: a sender may downgrade content Wayface actually renders. `body` is advertised as soon as body text is displayed; `body-markup` and `body-hyperlinks` only once sanitizing and link handling exist. Never advertise inline reply or `sound`, and never advertise `action-icons`, `body-images`, or `icon-multi` without their complete paths. |
+| Hints | Parse only allowlisted hints needed by enabled features. Bound types, nesting, strings, and decoded bytes, and ignore unknown hints safely. The allowlist is `urgency`, `resident`, `transient`, `desktop-entry`, `image-data` with its older spelling `icon_data`, and Wayface's own `x-wayface-file`. `image-path`, `sound-name`, `sound-file`, `suppress-sound`, `x`, `y`, `action-icons`, and unknown hints are ignored by decision, not by omission. |
 | `x-wayface-file` | Names a file on this machine the notification is about. Wayface's own hint, because nothing standard means that: reading a value that means something else — an icon path, say — would put an Open button on every notification that happened to carry one. The path must be absolute and carry no scheme, checked when it arrives, again when it is read back off disk, and again when the button is pressed. It is handed to the opener as a literal argument, never a shell line. A path that no longer names a file is dropped from the record, which takes the button with it. |
-| Sound naming | A sender may **name** a sound and never **point at** one. `sound-name` is looked up in the system sound theme; `sound-file` is ignored precisely because it is an arbitrary path supplied by any process in the session, and no sender-supplied path may ever reach a player. |
+| Sound | Notifications are purely visual by decision: an application that wants an arrival sound plays its own. The `sound-name`, `sound-file`, and `suppress-sound` hints are ignored like any other unhandled hint, and no sender-supplied path may ever reach a player. |
 | Resident notifications | A record whose sender set `resident` is not closed by invoking one of its actions: Wayface emits `ActionInvoked` and leaves the record active until it expires or is closed. Media players depend on this, since a transport control that dismissed its own notification would remove the remaining controls. |
 | Transient notifications | A record whose sender set `transient` is presented normally but never retained in center history or durable storage. The sender has explicitly said the record is not worth keeping. |
 | Reentrancy and order | A D-Bus callback only decodes, admits an owned action, reduces, and arranges a reply. Signals are serialized after the committed transition in reducer-defined order; reentrant calls never observe half-applied state. |
@@ -134,22 +133,18 @@ Because both surfaces accept input, the toast surface MUST restrict its input re
 
 ### Sound
 
-- Play a system sound theme entry for every notification, including DND-suppressed records, except when the sender sets `suppress-sound`. Honoring that hint costs nothing and respects an explicit request from the sender.
-- The sound is the theme entry named by the sender's `sound-name`, or a standard default when absent. Wayface bundles no sound of its own and stores no configured path, so there is no sound configuration surface to validate or protect.
-- The resolved file must be a bounded local regular file under a system sound theme directory, resolved by Wayface rather than by the sender.
-- Playback runs through the first available system player, chosen from a fixed candidate list the way terminals already are. Linking a sound library directly is rejected: a missing library would stop Wayface from starting at all, which contradicts sound being feature-local.
-- A missing theme entry, an absent player, or a failed launch is silent feature-local degradation; notification delivery continues and playback never blocks the Wayland event loop.
+- There is none, by decision rather than by omission. Notifications are purely visual: an application that wants an arrival sound plays its own, and already does. Wayface reads no sound hints, resolves no theme entries, and spawns no player.
 
 ## Lifecycle And Performance Requirements
 
 - Startup creates runtime state and its same-thread `GMainContext`, connects the session bus, registers the D-Bus object, attempts name acquisition, restores bounded persisted history and DND, then accepts requests. Name loss or acquisition/connection failure disables only notifications and idempotently tears down its GDBus resources.
 - Private IPC lives under a verified user-owned `$XDG_RUNTIME_DIR` Wayface directory with mode `0700`, never `/tmp`. It accepts only bounded validated center-control commands and reports absent/unavailable service actionably.
 - Shutdown stops admission, unregisters D-Bus/private IPC, cancels timers and persistence/decode work, drains or drops bounded effects by policy, unmaps surfaces, releases renderer resources, and releases state. Cleanup is idempotent.
-- The one event loop integrates D-Bus, private IPC, and `timerfd` with Wayland `prepare_read`/`read_events`/`dispatch_pending`. It never blocks on D-Bus, filesystem I/O, decoding, queue slots, worker joins, sound playback, or child processes.
-- Bounded persistence, decoding, and sound work return owned generation-tagged results. They never mutate Wayland, D-Bus, renderer, or state directly; output removal, replacement, and shutdown make stale results harmless.
+- The one event loop integrates D-Bus, private IPC, and `timerfd` with Wayland `prepare_read`/`read_events`/`dispatch_pending`. It never blocks on D-Bus, filesystem I/O, decoding, queue slots, worker joins, or child processes.
+- Bounded persistence and decoding work return owned generation-tagged results. They never mutate Wayland, D-Bus, renderer, or state directly; output removal, replacement, and shutdown make stale results harmless.
 - Create exactly one toast layer-shell surface for the current focused-monitor target. It must acknowledge initial configure before its first buffer, keep at most one frame callback, and render only when dirty and frame-ready.
 - Target-output change/removal unmaps and destroys the old toast surface, cancels only its output-local work, and creates/configures one surface on the next available target without losing authoritative records. Rebuild logical geometry and physical buffers for scale changes. Fractional scaling remains unavailable until both fractional-scale and viewporter exist.
-- Layer-shell absence/removal hides toasts and the center but does not invalidate protocol state, history, or persistence. Surface, renderer, output, storage, sound, and D-Bus-name failures are feature-local; a fatal Wayland connection loss exits the manually started process cleanly.
+- Layer-shell absence/removal hides toasts and the center but does not invalidate protocol state, history, or persistence. Surface, renderer, output, storage, and D-Bus-name failures are feature-local; a fatal Wayland connection loss exits the manually started process cleanly.
 - Use one next-deadline `timerfd` schedule for authoritative expiry. On wake, reduce all due expiries with explicit current time and rearm once. Coalesce redraw/layout/persistence work and bound noncritical work per loop turn.
 
 ## Noctalia Reference Baseline
@@ -166,7 +161,7 @@ The comparison baseline is the local Noctalia commit `e41c99439605df6d2fa6240913
 | KDE inline reply | none | Intentional difference: Wayface never presents a reply field or accepts typed reply content. |
 | Application icons | 5 | Bounded local decoding off the event loop. |
 | Notification images | 5 | `image-data` only, bounded on arrival and kept at 64 pixels; `image-path` stays ignored because it is a path. |
-| Sounds | 5 | System sound theme only, named by the sender and resolved by Wayface; intentionally no bundled sound and no sender-supplied path. |
+| Sounds | none | Intentional difference: notifications are purely visual, and an application that wants an arrival sound plays its own. |
 | Optional compatibility refinements | 6 | Advertise only evidence-backed, lifecycle-tested extensions; no broad compositor compatibility claim. |
 
 ## Feature-Parity Roadmap
@@ -177,7 +172,7 @@ Each phase is independently useful and cumulative. Later phases complete the sta
 
 **Scope:** resident service ownership, `Notify`, `CloseNotification`, `GetCapabilities`, `GetServerInformation`, typed state/reducer, IDs, replacement, receipt-based expiry, close reasons, bounded admission, signals, and `timerfd`.
 
-**Non-goals:** presentation, center UI, persistence, DND, actions, markup, images, links, and sound capability advertisement.
+**Non-goals:** presentation, center UI, persistence, DND, actions, markup, images, and links.
 
 **Acceptance criteria:** clients can notify, replace, close, and observe exact IDs and one ordered close signal; fake-clock timeout semantics are deterministic; capabilities are truthful; ownership conflict, name loss, and connection failure are feature-local unavailable with idempotent teardown; the same-thread GMainContext poll ordering is verified.
 
@@ -185,7 +180,7 @@ Each phase is independently useful and cumulative. Later phases complete the sta
 
 **Scope:** primary-output top-center stack, safe margin, downward layout, five visible cards, 50-entry FIFO pending queue, critical overflow policy, frame-paced layer-shell lifecycle, scaling, and explicit close.
 
-**Non-goals:** center/history UI, persistence, DND, action controls, markup, links, images, and sound.
+**Non-goals:** center/history UI, persistence, DND, action controls, markup, links, and images.
 
 **Acceptance criteria:** queue admission/expiry semantics and all-critical fallback are deterministic; pending expiry never leads to later toast admission; primary-output churn leaves no stale proxy or buffer and leaves exactly one replacement toast surface when an output is available.
 
@@ -207,13 +202,13 @@ Wayface never performs an action itself. An action key is an opaque string whose
 
 **Acceptance criteria:** only current-record actions invoke; action signals precede exactly one close, except on a `resident` record, which stays active with no close at all; actionless toast clicks are inert; sanitizer and URI policy reject unsupported input; a bare `&` survives sanitizing; a `transient` record never reaches history or storage; markup is sanitized whether or not `body-markup` is advertised. No interaction path opens a text field, and `inline-reply` is never advertised.
 
-### 5. Icons And Sound
+### 5. Icons And Images
 
-**Scope:** bounded application-icon resolution and decoding off the event loop, a sender's own `image-data` bounded and kept small, renderer-local textures, a system-theme sound for every notification, and feature-local silent degradation.
+**Scope:** bounded application-icon resolution and decoding off the event loop, a sender's own `image-data` bounded and kept small, renderer-local textures, and feature-local silent degradation.
 
-**Non-goals:** images named by path rather than sent as data, network retrieval, cloud storage, a bundled sound, a sender-supplied sound path, a sound configuration surface, or decoding and playback on the event loop.
+**Non-goals:** images named by path rather than sent as data, network retrieval, cloud storage, any notification sound, or decoding on the event loop.
 
-**Acceptance criteria:** a malformed icon name, an unresolvable icon, a missing theme entry, and an absent player are all harmless; the advertised icon capability matches rendered support; an oversized or malformed `image-data` is refused without costing the notification, and `image-path` is ignored without diagnostics; sound failure does not affect notification delivery.
+**Acceptance criteria:** a malformed icon name and an unresolvable icon are harmless; the advertised icon capability matches rendered support; an oversized or malformed `image-data` is refused without costing the notification, and `image-path` is ignored without diagnostics.
 
 ### 6. Refinements And Compatibility
 
@@ -233,10 +228,10 @@ Accessibility is excluded from this scope. A screen-reader surface means an AT-S
 
 | Layer | Required coverage |
 |---|---|
-| Model and policy | ID allocation/wrap, replacement promotion before cap admission, explicit/default timeout behavior, oldest-normal and all-critical 100-active admission with exactly one close signal, FIFO queue/critical overflow, receipt-based pending expiry, DND transition/no-backfill rules, 500-or-64-MiB eviction, markup/URI sanitization, and configured-sound validation. |
+| Model and policy | ID allocation/wrap, replacement promotion before cap admission, explicit/default timeout behavior, oldest-normal and all-critical 100-active admission with exactly one close signal, FIFO queue/critical overflow, receipt-based pending expiry, DND transition/no-backfill rules, 500-or-64-MiB eviction, and markup/URI sanitization. |
 | Reducer/effects | Ordered notify/replace/close/action/expiry sequences; signal ordering; must-deliver versus coalescible versus droppable classification; full-queue deterministic errors and resource release; the 64-effect cap that also bounds a loop turn; 5-second keyed diagnostic limit; inert actionless clicks; clear-history isolation; reentrant ingress; stale requests/results; one-next-deadline selection; and hover pause/resume — remaining time preserved rather than reset, no-op on a persistent or already-paused record, and never stranded past a surface, pointer, or list-membership change. |
 | D-Bus and private IPC | Valid/malformed variants, odd action arrays, 8 KiB text-field limits, 8 action-pair limit, 512 x 512 / 1 MiB decoded-image limit, bounded replies, name conflict/loss/connection failure, truthful capabilities, same-thread GMainContext prepare/query/check/dispatch order, actionable absent/unavailable center control, and ordered signals. |
-| Runtime/timers | Deterministic `timerfd` arm/rearm/cancel, merged GMainContext/Wayland/timerfd/private-IPC polling, bounded work per turn, no D-Bus thread or state mutation by workers, persistence/decode/sound generation rejection, and no event-loop blocking. |
+| Runtime/timers | Deterministic `timerfd` arm/rearm/cancel, merged GMainContext/Wayland/timerfd/private-IPC polling, bounded work per turn, no D-Bus thread or state mutation by workers, persistence/decode generation rejection, and no event-loop blocking. |
 | Wayland presentation | Primary-output selection/change/removal, exactly-one-surface replacement, initial/coalesced configure, layer-shell absence/removal, scaling, one-frame-callback rule, link/action input intents when enabled, and teardown. |
 | Persistence | Absolute user-owned XDG root, `0700` subdirectory, descriptor-relative no-symlink containment, bounded regular-file validation, atomic-write and safe-replacement failure, complete sanitized restoration, exact record/byte eviction including sidecars, feature-local degradation, DND restoration, and clear semantics. |
 | Nested-compositor smoke | Repeatable startup and D-Bus smoke with a unique runtime environment, bounded cleanup, mapping, output removal, and scale-change coverage. |
@@ -254,14 +249,14 @@ Property-style action sequences should assert no duplicate active IDs or close s
 - [x] Persistence/privacy policy: private-local `$XDG_STATE_HOME/wayface/notifications` requires an absolute user-owned root, `0700` Wayface directory, descriptor-relative/no-symlink containment, bounded regular-file validation, atomic writes, safe replacement, feature-local unsafe-path degradation, center-only restoration, and exactly 500 notifications OR 64 MiB including sidecars with deterministic oldest eviction.
 - [x] Filtering policy: no configurable per-app, category, or urgency filters/rules.
 - [x] Action and rich-content policy: valid actions invoke then close unless the sender set `resident`; markup is sanitized with the specification's `b`/`i`/`u`/`a` whitelist plus entity decoding, unconditionally; `<img>` degrades to `alt` text; links are restricted to literal `http`, `https`, and `mailto` `xdg-open` arguments. Wayface reports action keys and never interprets them.
-- [x] Hint policy: honor `urgency`, `resident`, `transient`, `suppress-sound`, `sound-name`, `desktop-entry`, `image-data` (and `icon_data`), and `x-wayface-file`; ignore `image-path`, `sound-file`, `x`, `y`, `action-icons`, and every unknown hint by decision.
+- [x] Hint policy: honor `urgency`, `resident`, `transient`, `desktop-entry`, `image-data` (and `icon_data`), and `x-wayface-file`; ignore `image-path`, `sound-name`, `sound-file`, `suppress-sound`, `x`, `y`, `action-icons`, and every unknown hint by decision.
 - [x] Inline reply is permanently excluded: no reply field, no typed reply content, no `inline-reply` capability, and no KDE wire-contract verification.
-- [x] Sound policy: every notification plays a system sound theme entry unless the sender sets `suppress-sound`; the sender may name a sound but never supply a path; playback spawns a system player rather than linking a sound library; every failure is silent feature-local degradation.
+- [x] Sound policy: none. Notifications are purely visual, because an application that wants an arrival sound plays its own; the sound hints are ignored like any other unhandled hint, and no sender-supplied path may ever reach a player. This reverses the original system-sound-theme decision, whose playback shipped with phase 5 and was later removed.
 - [x] Notification images are supported through `image-data` only, bounded at 1024 pixels on arrival and kept at 64, persisted as sidecars beside the history. `image-path` stays excluded because it is a path this process would have to open. Application icons remain a separate feature.
 - [x] Conservative ingress and backpressure limits: each text field is at most 8 KiB; at most 8 action key/label pairs; decoded icons are at most 512 x 512 pixels, which is the 1 MiB of pixel data that bound states; an accepted image is at most 1024 pixels on either edge and is kept at 64; deferred effects cap at 64, which is also what bounds one loop turn; persistence writes at most one snapshot per turn; duplicate diagnostics rate-limit to one per key per 5 seconds over at most 32 keys; must-deliver, coalescible, and droppable work have explicit full-queue handling.
 - [x] Validation approach: require both a repeatable nested-compositor smoke and manual active-Hyprland proof; automated coverage does not replace the manual proof.
 - [x] Pre-implementation review blockers: resolved as documented decisions for same-thread GDBus integration, bounded delivery, all-critical admission, primary-output topology, DND transitions, storage containment, KDE compatibility claims, and the pinned Noctalia baseline.
-- [x] Phase 5 delivered: application icons resolved from `app_icon` and `desktop-entry`, decoded off the event loop, drawn in the shared card with a glyph fallback; system sound-theme playback named by `sound-name` and silenced by `suppress-sound`.
+- [x] Phase 5 delivered: application icons resolved from `app_icon` and `desktop-entry`, decoded off the event loop, drawn in the shared card with a glyph fallback.
 - [x] The exported XML was checked against the upstream Freedesktop specification, member by member, and is pinned by a test. It found `ActionInvoked` emitted but never declared, so anything that introspected this interface was told the actions the cards draw lead nowhere.
 - [x] Every C function this shell declares was checked against the installed headers: all 96 in the GLib/GIO/Pango/Cairo/rsvg family exist, and every arity and variadic form matches its prototype.
 - [ ] Still unverified, and the harder half: parameter *types* rather than counts, struct layouts, ownership conventions, callback signatures, and variant decoding. Arity agreeing does not mean `gint` and `guint32` agree.
@@ -274,4 +269,4 @@ Property-style action sequences should assert no duplicate active IDs or close s
 
 ## Initial Slice Boundary
 
-Implement the truthful bounded protocol core first, then toast presentation. Complete center/history and durable storage before claiming those capabilities; add actions/rich content and then images/icons/sound only when their complete end-to-end paths exist. This sequencing preserves full planned Noctalia-equivalent functionality without prematurely advertising it.
+Implement the truthful bounded protocol core first, then toast presentation. Complete center/history and durable storage before claiming those capabilities; add actions/rich content and then images/icons only when their complete end-to-end paths exist. This sequencing preserves full planned Noctalia-equivalent functionality without prematurely advertising it.

@@ -581,24 +581,12 @@ fn parse_notify(parameters: *mut c_void) -> Result<NotificationRequest, ()> {
     let timeout = valid.then(|| unsafe { g_variant_get_int32(timeout_value) });
     // SAFETY: `hints` is a live a{sv} dictionary for the rest of this scope.
     // SAFETY: `hints` is a live a{sv} dictionary for the rest of this scope.
-    let (
-        urgency,
-        resident,
-        transient,
-        sound_name,
-        suppress_sound,
-        desktop_entry,
-        image,
-        image_path,
-        file,
-    ) = if valid {
+    let (urgency, resident, transient, desktop_entry, image, image_path, file) = if valid {
         unsafe {
             (
                 parse_urgency(hints),
                 parse_flag(hints, c"resident"),
                 parse_flag(hints, c"transient"),
-                parse_sound_name(hints),
-                parse_flag(hints, c"suppress-sound"),
                 parse_text_hint(hints, c"desktop-entry").unwrap_or_default(),
                 parse_image(hints),
                 parse_image_path(hints),
@@ -612,8 +600,6 @@ fn parse_notify(parameters: *mut c_void) -> Result<NotificationRequest, ()> {
         (
             Urgency::Normal,
             false,
-            false,
-            None,
             false,
             String::new(),
             None,
@@ -653,8 +639,6 @@ fn parse_notify(parameters: *mut c_void) -> Result<NotificationRequest, ()> {
         timeout: timeout_from_wire(timeout),
         resident,
         transient,
-        sound_name,
-        suppress_sound,
         image,
         file,
     })
@@ -893,16 +877,6 @@ unsafe fn parse_urgency(hints: *mut c_void) -> Urgency {
         Some(2) => Urgency::Critical,
         _ => Urgency::Normal,
     }
-}
-
-/// Reads the `sound-name` hint. `sound-file` is deliberately not read: it is an arbitrary path
-/// from any process in the session, and no sender-supplied path may reach a player.
-///
-/// # Safety
-/// `hints` must be a live `a{sv}` dictionary.
-unsafe fn parse_sound_name(hints: *mut c_void) -> Option<String> {
-    // SAFETY: the caller guarantees a live dictionary.
-    unsafe { parse_text_hint(hints, c"sound-name") }
 }
 
 /// Reads one bounded string hint, treating an empty value as absent.
@@ -1399,27 +1373,6 @@ mod tests {
 
         assert_eq!(request.desktop_entry, "");
         assert_eq!(request.summary, "summary");
-    }
-
-    #[test]
-    fn the_sound_hints_reach_the_reducer_and_a_path_never_does() {
-        let plain = with_hints("@a{sv} {}");
-        assert_eq!(plain.sound_name, None);
-        assert!(!plain.suppress_sound);
-
-        let named = with_hints("{'sound-name': <'bell'>}");
-        assert_eq!(named.sound_name.as_deref(), Some("bell"));
-
-        assert!(with_hints("{'suppress-sound': <true>}").suppress_sound);
-        assert!(!with_hints("{'suppress-sound': <false>}").suppress_sound);
-
-        // `sound-file` is an arbitrary path from any process in the session, so it is never read.
-        let with_path = with_hints("{'sound-file': <'/home/user/anything.wav'>}");
-        assert_eq!(with_path.sound_name, None);
-
-        // A mistyped or empty name is not a guess worth making.
-        assert_eq!(with_hints("{'sound-name': <uint32 3>}").sound_name, None);
-        assert_eq!(with_hints("{'sound-name': <''>}").sound_name, None);
     }
 
     #[test]

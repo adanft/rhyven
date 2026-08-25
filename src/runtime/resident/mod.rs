@@ -46,7 +46,6 @@ use crate::platform::network::NetworkTraffic;
 use crate::platform::notification_ipc::{
     Action as NotificationIpcAction, Server as NotificationIpc,
 };
-use crate::platform::notification_sound::{self, DEFAULT_SOUND};
 use crate::platform::notification_store::{NotificationStoreWorker, Snapshot, StoreRoot};
 use crate::platform::preferences;
 use crate::platform::process;
@@ -1627,13 +1626,6 @@ impl ResidentRuntime {
                     invocation,
                     request,
                 } => {
-                    // Read before the request is moved into the reducer, which owns it from here.
-                    let sound = (!request.suppress_sound).then(|| {
-                        request
-                            .sound_name
-                            .clone()
-                            .unwrap_or_else(|| DEFAULT_SOUND.to_owned())
-                    });
                     let outcome = self
                         .state
                         .receive(*request, self.now(), wall_clock_seconds());
@@ -1651,11 +1643,6 @@ impl ResidentRuntime {
                     self.toasts.mark_all_dirty();
                     self.center.pacing.mark_dirty();
                     self.history_dirty = true;
-                    // Sound follows admission, not presentation: a record suppressed by
-                    // do-not-disturb is still delivered and still announced.
-                    if let Some(sound) = sound {
-                        notification_sound::play(&sound);
-                    }
                 }
                 DbusRequest::Close { invocation, id } => {
                     let Some(lifecycle) = self.lifecycle_for(id) else {
@@ -5339,8 +5326,6 @@ mod tests {
             body_links: Vec::new(),
             resident: false,
             transient: false,
-            sound_name: None,
-            suppress_sound: false,
             file: None,
         }
     }
@@ -5523,8 +5508,6 @@ mod tests {
                     body_links: Vec::new(),
                     resident: false,
                     transient: false,
-                    sound_name: None,
-                    suppress_sound: false,
                     file: None,
                 },
                 // Distinct and increasing, because the column is ordered by arrival: a fixture
@@ -5561,8 +5544,6 @@ mod tests {
                 body_links: Vec::new(),
                 resident: false,
                 transient: false,
-                sound_name: None,
-                suppress_sound: false,
                 file: None,
             },
             Duration::ZERO,
@@ -5915,8 +5896,6 @@ mod tests {
                     body_links: Vec::new(),
                     resident: false,
                     transient: false,
-                    sound_name: None,
-                    suppress_sound: false,
                     file: None,
                 },
                 Duration::ZERO,
@@ -6670,8 +6649,6 @@ mod tests {
                     body_links: Vec::new(),
                     resident: false,
                     transient: false,
-                    sound_name: None,
-                    suppress_sound: false,
                     file: None,
                 },
                 Duration::ZERO,
