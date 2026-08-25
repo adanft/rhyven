@@ -10,8 +10,8 @@ use crate::platform::xkb::{KeyAction, KeyInput};
 use crate::runtime::overlay::editor;
 use crate::runtime::overlay::{
     FeatureSources, OverlayClipboardCompletion, OverlayClipboardIntent, OverlayEffect,
-    OverlayFeature, OverlayImage, OverlayScene, OverlaySession, OverlayText, PointerCursor,
-    SessionInputEvent, TextCursorMapFeedback, TextLineMetricsFeedback,
+    OverlayFeature, OverlayImage, OverlayScene, OverlaySession, OverlayText, PointerButton,
+    PointerCursor, SessionInputEvent, TextCursorMapFeedback, TextLineMetricsFeedback,
 };
 use crate::shared::ui::input::{InputInsets, InputLayout};
 use crate::shared::ui::{
@@ -712,7 +712,11 @@ impl OverlayFeature for WallpaperFeature {
                 }
             }
             SessionInputEvent::PointerPressed {
-                x, y, time_millis, ..
+                x,
+                y,
+                time_millis,
+                button: PointerButton::Left,
+                ..
             } => {
                 // A press in the field is a text gesture and nothing else. Checked first so one
                 // that started there cannot also be read as picking whatever is behind it.
@@ -751,7 +755,10 @@ impl OverlayFeature for WallpaperFeature {
             // Letting go is what ends a text drag. Without this, one press in the field leaves
             // the gesture live, and every later movement over the text keeps extending the
             // selection with no button held.
-            SessionInputEvent::PointerReleased { .. } => {
+            SessionInputEvent::PointerReleased {
+                button: PointerButton::Left,
+                ..
+            } => {
                 self.pointer_edit.released();
                 OverlayEffect::None
             }
@@ -1727,12 +1734,14 @@ mod tests {
 
         feature.handle_input(SessionInputEvent::PointerPressed {
             serial: 0,
+            button: PointerButton::Left,
             time_millis: 0,
             x: field.x as i32 + 2,
             y,
         });
         feature.handle_input(SessionInputEvent::PointerReleased {
             serial: 0,
+            button: PointerButton::Left,
             time_millis: 0,
             x: field.x as i32 + 2,
             y,

@@ -2,7 +2,7 @@ use super::clipboard_state::{
     CLIPBOARD_LIMIT, ClipboardSerialTransition, ClipboardState, bounded_clipboard_text,
     can_replace_clipboard_source, can_start_clipboard_write,
 };
-use super::input::SessionInput;
+use super::input::{PointerButton, SessionInput};
 use super::pacing::RenderPacing;
 use super::pump::{PumpSource, SessionPump};
 use super::scene::{
@@ -34,6 +34,8 @@ const WL_POINTER_BUTTON_STATE_PRESSED: u32 = 1;
 const WL_POINTER_AXIS_VERTICAL_SCROLL: u32 = 0;
 const WL_KEYBOARD_KEY_STATE_PRESSED: u32 = 1;
 const BTN_LEFT: u32 = 0x110;
+const BTN_RIGHT: u32 = 0x111;
+const BTN_MIDDLE: u32 = 0x112;
 const ICON_THEME_POLL_INTERVAL: Duration = Duration::from_secs(60);
 const MAX_ICON_DIMENSION: u32 = 512;
 /// The only interaction results an overlay feature may request from its session.
@@ -2205,11 +2207,20 @@ unsafe extern "C" fn pointer_button<F: OverlayFeature>(
     button: u32,
     state: u32,
 ) {
-    if button == BTN_LEFT
-        && let Some(app) = unsafe { app_from_data::<F>(data) }
+    // Every button is delivered, named; what a button means is the feature's decision. Most
+    // features act only on the left one, but a menu's outside press closes it whichever button
+    // made it, and filtering here would take that choice away.
+    let button = match button {
+        BTN_LEFT => PointerButton::Left,
+        BTN_RIGHT => PointerButton::Right,
+        BTN_MIDDLE => PointerButton::Middle,
+        _ => PointerButton::Other,
+    };
+    if let Some(app) = unsafe { app_from_data::<F>(data) }
         && let Some(event) = app.input.pointer_button(
             serial,
             time_millis,
+            button,
             state == WL_POINTER_BUTTON_STATE_PRESSED,
         )
     {

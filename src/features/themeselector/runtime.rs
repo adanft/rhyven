@@ -6,8 +6,8 @@ use crate::platform::xkb::{KeyAction, KeyInput};
 use crate::runtime::overlay::editor;
 use crate::runtime::overlay::{
     OverlayClipboardCompletion, OverlayClipboardIntent, OverlayEffect, OverlayFeature,
-    OverlayScene, OverlaySession, PointerCursor, SessionInputEvent, TextCursorMapFeedback,
-    TextLineMetricsFeedback,
+    OverlayScene, OverlaySession, PointerButton, PointerCursor, SessionInputEvent,
+    TextCursorMapFeedback, TextLineMetricsFeedback,
 };
 use crate::shared::ui::{LineMetrics, Rect, TextCursorMap, TextInput};
 use crate::theme::{CatalogueTheme, Theme};
@@ -330,7 +330,11 @@ impl OverlayFeature for ThemeSelectorFeature {
             // is what chooses a theme. Kept apart so a press that started in the field cannot
             // pick whatever card the pointer happened to end up over.
             SessionInputEvent::PointerPressed {
-                x, y, time_millis, ..
+                x,
+                y,
+                time_millis,
+                button: PointerButton::Left,
+                ..
             } => match self.text_boundary(x, y) {
                 Some(at) => {
                     let cursor_map = self.search_cursor_map.take();
@@ -354,7 +358,12 @@ impl OverlayFeature for ThemeSelectorFeature {
                     OverlayEffect::None
                 }
             },
-            SessionInputEvent::PointerReleased { x, y, .. } => {
+            SessionInputEvent::PointerReleased {
+                x,
+                y,
+                button: PointerButton::Left,
+                ..
+            } => {
                 self.pointer_edit.released();
                 let layout = self.layout();
                 // Chips are checked first. They sit in the header, where no card ever does, so
@@ -433,6 +442,7 @@ mod tests {
         let field = feature.layout().search_field();
         let effect = feature.handle_input(SessionInputEvent::PointerPressed {
             serial: 0,
+            button: PointerButton::Left,
             time_millis: 0,
             x: (field.x + field.width * 0.5) as i32,
             y: (field.y + field.height * 0.5) as i32,
@@ -691,6 +701,7 @@ mod tests {
 
         let effect = feature.handle_input(SessionInputEvent::PointerReleased {
             serial: 0,
+            button: PointerButton::Left,
             time_millis: 0,
             x: chip.x as i32 + 1,
             y: chip.y as i32 + 1,

@@ -7,7 +7,7 @@ use crate::platform::screenshot::{self, Completion, Request};
 use crate::platform::xkb::{KeyAction, KeyInput};
 use crate::runtime::overlay::{
     FeatureSources, OverlayBackgroundStart, OverlayEffect, OverlayFeature, OverlayScene,
-    OverlaySession, PointerCursor, SessionInputEvent,
+    OverlaySession, PointerButton, PointerCursor, SessionInputEvent,
 };
 use crate::shared::ui::motion;
 use crate::shared::ui::{Motion, Rect};
@@ -302,7 +302,12 @@ impl ScreenshotFeature {
                 y,
             ),
             SessionInputEvent::PointerLeft => input::pointer_leave(&mut self.model),
-            SessionInputEvent::PointerPressed { x, y, .. } => input::pointer_press(
+            SessionInputEvent::PointerPressed {
+                x,
+                y,
+                button: PointerButton::Left,
+                ..
+            } => input::pointer_press(
                 &mut self.model,
                 Layout::centered(self.width, self.height),
                 x,
@@ -335,6 +340,7 @@ mod tests {
 
         let effect = feature.handle_input(SessionInputEvent::PointerPressed {
             serial: 0,
+            button: PointerButton::Left,
             time_millis: 0,
             x: 0,
             y: 0,

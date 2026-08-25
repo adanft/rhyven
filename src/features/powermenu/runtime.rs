@@ -6,7 +6,8 @@ use crate::platform::preferences;
 use crate::platform::process::{self, DirectCommand};
 use crate::platform::xkb::{KeyAction, KeyInput};
 use crate::runtime::overlay::{
-    OverlayEffect, OverlayFeature, OverlayScene, OverlaySession, PointerCursor, SessionInputEvent,
+    OverlayEffect, OverlayFeature, OverlayScene, OverlaySession, PointerButton, PointerCursor,
+    SessionInputEvent,
 };
 use crate::shared::ui::Rect;
 use crate::theme::Theme;
@@ -161,7 +162,12 @@ impl OverlayFeature for PowerMenuFeature {
         match event {
             SessionInputEvent::Key { input, .. } => self.on_key(input),
             SessionInputEvent::PointerMoved { x, y } => self.on_pointer_moved(x, y),
-            SessionInputEvent::PointerReleased { x, y, .. } => self.on_pointer_released(x, y),
+            SessionInputEvent::PointerReleased {
+                x,
+                y,
+                button: PointerButton::Left,
+                ..
+            } => self.on_pointer_released(x, y),
             SessionInputEvent::PointerLeft => {
                 let had_hover = self.model.hovered.take().is_some()
                     | self.model.hovered_confirm.take().is_some();
@@ -266,6 +272,7 @@ mod tests {
 
         let effect = feature.handle_input(SessionInputEvent::PointerReleased {
             serial: 0,
+            button: PointerButton::Left,
             time_millis: 0,
             x: tile.x as i32 + 1,
             y: tile.y as i32 + 1,
@@ -287,6 +294,7 @@ mod tests {
         // menu: nobody dismisses "are you sure?" meaning "yes, and also go away".
         let effect = feature.handle_input(SessionInputEvent::PointerReleased {
             serial: 0,
+            button: PointerButton::Left,
             time_millis: 0,
             x: 0,
             y: 0,

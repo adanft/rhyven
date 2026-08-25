@@ -21,7 +21,7 @@ use crate::platform::xkb::{KeyAction, KeyInput};
 use crate::runtime::overlay::editor;
 use crate::runtime::overlay::{
     FeatureSources, OverlayClipboardCompletion, OverlayClipboardIntent, OverlayEffect,
-    OverlayFeature, OverlayScene, OverlaySession, PointerCursor, SessionInputEvent,
+    OverlayFeature, OverlayScene, OverlaySession, PointerButton, PointerCursor, SessionInputEvent,
     TextCursorMapFeedback, TextLineMetricsFeedback,
 };
 use crate::shared::ui::Rect;
@@ -1612,7 +1612,11 @@ impl OverlayFeature for ControlCenterFeature {
                 ..
             } => self.nudge(-SLIDER_STEP),
             SessionInputEvent::PointerPressed {
-                x, y, time_millis, ..
+                x,
+                y,
+                time_millis,
+                button: PointerButton::Left,
+                ..
             } => {
                 // A press in an open question's field edits it and does nothing else. Checked
                 // first, so a press there can never also reach a control behind the prompt.
@@ -1653,7 +1657,10 @@ impl OverlayFeature for ControlCenterFeature {
                 }
                 OverlayEffect::Redraw
             }
-            SessionInputEvent::PointerReleased { .. } => {
+            SessionInputEvent::PointerReleased {
+                button: PointerButton::Left,
+                ..
+            } => {
                 if self.dragging.take().is_some() {
                     self.release_draft();
                 }
@@ -2165,6 +2172,7 @@ mod tests {
 
         feature.handle_input(SessionInputEvent::PointerReleased {
             serial: 0,
+            button: PointerButton::Left,
             time_millis: 0,
             x: 0,
             y: 0,
@@ -2248,6 +2256,7 @@ mod tests {
 
         feature.handle_input(SessionInputEvent::PointerReleased {
             serial: 0,
+            button: PointerButton::Left,
             time_millis: 0,
             x: 0,
             y: 0,

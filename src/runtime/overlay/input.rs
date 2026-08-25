@@ -6,6 +6,20 @@ use std::time::{Duration, Instant};
 
 const ESCAPE_KEY: u32 = 1;
 
+/// Which pointer button a press or release names.
+///
+/// Carried on the event rather than filtered at the session, so a feature can decide what a
+/// button means for itself: rows act only on the left button, while a press outside a menu
+/// closes it whichever button made it — exactly the split the reference draws.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum PointerButton {
+    Left,
+    Right,
+    Middle,
+    /// A button this shell assigns no meaning: extra mouse buttons, side keys.
+    Other,
+}
+
 /// Input facts emitted by one live overlay session.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) enum SessionInputEvent {
@@ -19,12 +33,14 @@ pub(crate) enum SessionInputEvent {
         time_millis: u32,
         x: i32,
         y: i32,
+        button: PointerButton,
     },
     PointerReleased {
         serial: u32,
         time_millis: u32,
         x: i32,
         y: i32,
+        button: PointerButton,
     },
     PointerScrolled {
         rows: i32,
@@ -113,6 +129,7 @@ impl SessionInput {
         &self,
         serial: u32,
         time_millis: u32,
+        button: PointerButton,
         pressed: bool,
     ) -> Option<SessionInputEvent> {
         let (x, y) = self.pointer?;
@@ -122,6 +139,7 @@ impl SessionInput {
                 time_millis,
                 x,
                 y,
+                button,
             }
         } else {
             SessionInputEvent::PointerReleased {
@@ -129,6 +147,7 @@ impl SessionInput {
                 time_millis,
                 x,
                 y,
+                button,
             }
         })
     }
@@ -254,7 +273,11 @@ mod tests {
     fn focus_loss_cancels_pointer_and_repeat_authority() {
         let mut input = SessionInput::default();
         input.pointer_enter(10, 20);
-        assert!(input.pointer_button(1, 0, true).is_some());
+        assert!(
+            input
+                .pointer_button(1, 0, PointerButton::Left, true)
+                .is_some()
+        );
         assert!(matches!(
             input.keyboard_enter(true, 2),
             Some(SessionInputEvent::KeyboardFocused { .. })
@@ -264,7 +287,11 @@ mod tests {
             Some(SessionInputEvent::Key { .. })
         ));
         input.cancel();
-        assert!(input.pointer_button(1, 0, true).is_none());
+        assert!(
+            input
+                .pointer_button(1, 0, PointerButton::Left, true)
+                .is_none()
+        );
         assert!(input.keyboard_key(2, ESCAPE_KEY, true).is_none());
     }
 }

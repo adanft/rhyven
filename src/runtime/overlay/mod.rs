@@ -8,7 +8,7 @@ mod pump;
 mod scene;
 mod session;
 
-pub(crate) use input::SessionInputEvent;
+pub(crate) use input::{PointerButton, SessionInputEvent};
 pub(crate) use scene::OverlayImage;
 pub(crate) use scene::{
     BitmapIconRequest, BitmapIconSlot, OverlayIcon, OverlayIconGlyph, OverlayRotatedIconGlyph,

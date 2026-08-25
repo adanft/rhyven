@@ -7,7 +7,8 @@ use crate::platform::xkb::{KeyAction, KeyInput};
 use crate::runtime::overlay::editor;
 use crate::runtime::overlay::{
     OverlayClipboardCompletion, OverlayClipboardIntent, OverlayEffect, OverlayFeature,
-    OverlayScene, PointerCursor, SessionInputEvent, TextCursorMapFeedback, TextLineMetricsFeedback,
+    OverlayScene, PointerButton, PointerCursor, SessionInputEvent, TextCursorMapFeedback,
+    TextLineMetricsFeedback,
 };
 use crate::shared::ui::{EditAction, InputViewport, LineMetrics, Rect, TextCursorMap, TextInput};
 use crate::theme::Theme;
@@ -560,15 +561,19 @@ impl OverlayFeature for LauncherFeature {
                 self.clear_pointer_interaction();
                 LauncherOutput::redraw()
             }
-            SessionInputEvent::PointerPressed { time_millis, x, .. } => {
-                self.handle(LauncherInput::PointerPressed {
-                    time_millis,
-                    text_boundary: self.pointer_text_boundary(x),
-                })
-            }
-            SessionInputEvent::PointerReleased { .. } => {
-                self.handle(LauncherInput::PointerReleased)
-            }
+            SessionInputEvent::PointerPressed {
+                time_millis,
+                x,
+                button: PointerButton::Left,
+                ..
+            } => self.handle(LauncherInput::PointerPressed {
+                time_millis,
+                text_boundary: self.pointer_text_boundary(x),
+            }),
+            SessionInputEvent::PointerReleased {
+                button: PointerButton::Left,
+                ..
+            } => self.handle(LauncherInput::PointerReleased),
             SessionInputEvent::PointerScrolled { rows } => {
                 self.handle(LauncherInput::PointerScroll { rows })
             }
@@ -576,6 +581,9 @@ impl OverlayFeature for LauncherFeature {
             SessionInputEvent::CaretVisibilityChanged
             | SessionInputEvent::KeyboardFocused { .. }
             | SessionInputEvent::KeyboardUnfocused => LauncherOutput::redraw(),
+            // A press with any other button chooses nothing here.
+            SessionInputEvent::PointerPressed { .. }
+            | SessionInputEvent::PointerReleased { .. } => LauncherOutput::none(),
         };
         self.apply_output(output)
     }

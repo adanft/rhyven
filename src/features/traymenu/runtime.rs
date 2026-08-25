@@ -9,8 +9,8 @@ use crate::platform::preferences;
 use crate::platform::system_bus::SystemBus;
 use crate::platform::xkb::{KeyAction, KeyInput};
 use crate::runtime::overlay::{
-    FeatureSources, OverlayEffect, OverlayFeature, OverlayScene, OverlaySession, PointerCursor,
-    SessionInputEvent,
+    FeatureSources, OverlayEffect, OverlayFeature, OverlayScene, OverlaySession, PointerButton,
+    PointerCursor, SessionInputEvent,
 };
 use crate::shared::ui::Rect;
 use crate::theme::Theme;
@@ -551,6 +551,13 @@ impl OverlayFeature for TrayMenuFeature {
         Layout::placed(width, height, &self.entries, self.anchor, self.scroll).panel
     }
 
+    /// A menu, not a modal — the reference's own distinction. It holds no focus grab, so it
+    /// survives another overlay opening, and its outside press arrives on its own surface to
+    /// mean close rather than clearing a grab.
+    fn is_modal(&self) -> bool {
+        false
+    }
+
     fn hovered_cursor(&self) -> Option<PointerCursor> {
         self.hovered.map(|_| PointerCursor::Pointer)
     }
@@ -605,7 +612,22 @@ impl OverlayFeature for TrayMenuFeature {
             // The wheel moves the window, not the highlight: a menu taller than the display
             // scrolls, and one that fits ignores the wheel entirely.
             SessionInputEvent::PointerScrolled { rows } if rows != 0 => self.scroll_rows(rows),
-            SessionInputEvent::PointerReleased { x, y, .. } => self.press(x as f32, y as f32),
+            // The press closes when it lands outside, whichever button made it: with no focus
+            // grab held, the outside press arrives here rather than clearing a grab, and every
+            // button means the same "not this" — the reference's full-screen close area.
+            SessionInputEvent::PointerPressed { x, y, .. }
+                if !self.layout().panel.contains(x as f32, y as f32) =>
+            {
+                OverlayEffect::Dismiss
+            }
+            // Inside the panel only the left button acts, exactly as the reference's rows
+            // accept only it; a right or middle release over a row is not a choice.
+            SessionInputEvent::PointerReleased {
+                x,
+                y,
+                button: PointerButton::Left,
+                ..
+            } => self.press(x as f32, y as f32),
             SessionInputEvent::PointerMoved { x, y } => {
                 let hovered = self.layout().entry_at(&self.entries, x as f32, y as f32);
                 if std::mem::replace(&mut self.hovered, hovered) == hovered {
@@ -1134,6 +1156,102 @@ mod tests {
 
         assert!(feature.panel_bounds(1920, 1080).height > 0.0);
         assert!(matches!(feature.press(960.0, 540.0), OverlayEffect::None));
+    }
+
+    fn press_event(x: i32, y: i32, button: PointerButton) -> SessionInputEvent {
+        SessionInputEvent::PointerPressed {
+            serial: 0,
+            time_millis: 0,
+            x,
+            y,
+            button,
+        }
+    }
+
+    fn release_event(x: i32, y: i32, button: PointerButton) -> SessionInputEvent {
+        SessionInputEvent::PointerReleased {
+            serial: 0,
+            time_millis: 0,
+            x,
+            y,
+            button,
+        }
+    }
+
+    #[test]
+    fn a_press_outside_the_panel_closes_whichever_button_made_it() {
+        // With no focus grab held, the outside press is the menu's own to answer — and every
+        // button means the same "not this".
+        for button in [
+            PointerButton::Left,
+            PointerButton::Right,
+            PointerButton::Middle,
+        ] {
+            let mut feature = detached(walkable_menu());
+            assert!(!feature.layout().panel.contains(0.0, 0.0));
+            assert!(matches!(
+                feature.handle_input(press_event(0, 0, button)),
+                OverlayEffect::Dismiss
+            ));
+        }
+    }
+
+    #[test]
+    fn a_press_inside_the_panel_does_not_close() {
+        let mut feature = detached(walkable_menu());
+        let row = feature.layout().row(&feature.entries, 0);
+        let (x, y) = (row.x as i32 + 4, (row.y + row.height * 0.5) as i32);
+
+        assert!(matches!(
+            feature.handle_input(press_event(x, y, PointerButton::Right)),
+            OverlayEffect::None
+        ));
+    }
+
+    #[test]
+    fn only_the_left_button_chooses_a_row() {
+        let mut feature = detached(vec![entry(1, "Open", EntryKind::Command, true)]);
+        let row = feature.layout().row(&feature.entries, 0);
+        let (x, y) = (row.x as i32 + 4, (row.y + row.height * 0.5) as i32);
+
+        // A right or middle release over a row is not a choice.
+        for button in [PointerButton::Right, PointerButton::Middle] {
+            assert!(matches!(
+                feature.handle_input(release_event(x, y, button)),
+                OverlayEffect::None
+            ));
+            assert!(feature.pending_activation.is_none());
+        }
+        // The left one is: with no worker to carry it the attempt still closes the menu,
+        // which is what proves the release reached the row.
+        assert!(matches!(
+            feature.handle_input(release_event(x, y, PointerButton::Left)),
+            OverlayEffect::Dismiss
+        ));
+    }
+
+    #[test]
+    fn a_disabled_row_never_takes_the_hover() {
+        let mut feature = detached(walkable_menu());
+        let row = feature.layout().row(&feature.entries, 2);
+        let (x, y) = (row.x as i32 + 4, (row.y + row.height * 0.5) as i32);
+
+        assert!(matches!(
+            feature.handle_input(SessionInputEvent::PointerMoved { x, y }),
+            OverlayEffect::None
+        ));
+        assert_eq!(feature.hovered, None);
+    }
+
+    #[test]
+    fn the_highlight_never_lands_on_a_disabled_row() {
+        let mut feature = detached(walkable_menu());
+
+        // Walk the whole menu twice over; the disabled row at index 2 is never highlighted.
+        for _ in 0..(feature.entries.len() * 2) {
+            let _ = press_key(&mut feature, KeyAction::Down);
+            assert_ne!(feature.hovered, Some(2));
+        }
     }
 }
 
