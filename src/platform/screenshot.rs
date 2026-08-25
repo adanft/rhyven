@@ -1,6 +1,5 @@
 //! Narrow, shell-free adapters for screenshot helpers.
 
-use crate::features::screenshot::model::Target;
 use std::env;
 use std::ffi::{CString, OsStr, c_char, c_int, c_long};
 use std::fs::{self, File};
@@ -14,6 +13,34 @@ use std::process::{Child, ChildStdin, Command, Stdio};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::thread;
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
+
+/// What a capture aims at. Lives on the platform side because it is the wire contract between
+/// the overlay and its detached capture process: both ends speak it, so neither owns the other.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum Target {
+    All,
+    Monitor,
+    Window,
+    Area,
+}
+
+impl Target {
+    /// The name a target travels under between the overlay and its detached capture process.
+    pub(crate) const fn key(self) -> &'static str {
+        match self {
+            Self::All => "all",
+            Self::Monitor => "monitor",
+            Self::Window => "window",
+            Self::Area => "area",
+        }
+    }
+
+    pub(crate) fn parse(value: &str) -> Option<Self> {
+        [Self::All, Self::Monitor, Self::Window, Self::Area]
+            .into_iter()
+            .find(|target| target.key() == value)
+    }
+}
 
 const HELPER_TIMEOUT: Duration = Duration::from_secs(30);
 /// How long the reference waits between resolving the active window and capturing it: focus has
@@ -902,6 +929,7 @@ enum HelperError {
 
 #[cfg(test)]
 mod tests {
+    use super::Target;
     use super::{
         CaptureStep, Completion, GrimScope, HelperError, LocalTimestamp, absolute_path_components,
         area_geometry, capture_plan, check_copy_deadline, copy_completion, finish_capture,
@@ -909,7 +937,6 @@ mod tests {
         output_file_name, output_path, poll_timeout_millis, reserve_output_path,
         slurp_error_is_cancellation,
     };
-    use crate::features::screenshot::model::Target;
     use std::fs;
     use std::path::Path;
     use std::sync::atomic::AtomicBool;

@@ -1,28 +1,4 @@
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub(crate) enum Target {
-    All,
-    Monitor,
-    Window,
-    Area,
-}
-
-impl Target {
-    /// The name a target travels under between the overlay and its detached capture process.
-    pub(crate) const fn key(self) -> &'static str {
-        match self {
-            Self::All => "all",
-            Self::Monitor => "monitor",
-            Self::Window => "window",
-            Self::Area => "area",
-        }
-    }
-
-    pub(crate) fn parse(value: &str) -> Option<Self> {
-        [Self::All, Self::Monitor, Self::Window, Self::Area]
-            .into_iter()
-            .find(|target| target.key() == value)
-    }
-}
+pub(crate) use crate::platform::screenshot::Target;
 
 /// The delays the tool offers.
 ///
