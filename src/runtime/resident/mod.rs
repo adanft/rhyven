@@ -506,7 +506,8 @@ struct ResidentRuntime {
     /// centre, which meant BlueZ could only ask a question while that panel happened to be open
     /// — and a pairing somebody started from their phone had nowhere to ask at all.
     bluetooth_agent: Option<BluetoothAgent>,
-    center_scroll: usize,
+    /// Authoritative logical distance from the notification history's leading edge.
+    center_scroll_offset: f32,
     /// The body line count each visible card measured on its last paint. Hover resolution tests
     /// pointer motion against these rather than re-shaping text on every motion event, which
     /// would Pango-shape up to [`crate::notification::state`]'s whole history hundreds of times
@@ -737,7 +738,7 @@ impl ResidentRuntime {
             pending_call: None,
             pairing_typed: TextInput::default(),
             bluetooth_agent: None,
-            center_scroll: 0,
+            center_scroll_offset: 0.0,
             toast_body_lines: Vec::new(),
             center_body_lines: Vec::new(),
             toast_name_widths: Vec::new(),
@@ -1873,7 +1874,7 @@ impl ResidentRuntime {
             self.state.close_center();
         } else {
             // A reopened center always starts at the newest record.
-            self.center_scroll = 0;
+            self.center_scroll_offset = 0.0;
             // Checked as it opens, which is the one moment somebody is about to read the list.
             // Doing it per paint would be a stat per record per frame.
             self.state.prune_missing_files();
@@ -1940,7 +1941,7 @@ impl ResidentRuntime {
             Some(index) => index
                 .saturating_add_signed(delta as isize)
                 .min(ids.len() - 1),
-            None => self.center_scroll.min(ids.len() - 1),
+            None => self.first_visible_center_index().min(ids.len() - 1),
         };
         self.set_center_focus(Some(ids[next]));
     }
@@ -1998,6 +1999,29 @@ impl ResidentRuntime {
         ids.iter().position(|id| *id == focus)
     }
 
+    /// The first card intersecting the current offset, used when keyboard focus starts.
+    fn first_visible_center_index(&mut self) -> usize {
+        let ages = card_ages(&self.state, wall_clock_seconds());
+        let bodies = card_bodies(&self.state);
+        let lines = body_line_counts(self.center.renderer.as_mut(), &bodies);
+        let records = card_records(
+            &self.state,
+            Measured {
+                ages: &ages,
+                lines: &lines,
+                action_widths: &self.center_action_widths,
+                actions: &self.center_actions,
+                ..Measured::default()
+            },
+            &self.expanded,
+            self.center_focus,
+        );
+        CenterLayout::new()
+            .rows(&records, self.center_scroll_offset)
+            .first()
+            .map_or(0, |row| row.index)
+    }
+
     /// Sets the focus and scrolls the list the least it can to show it.
     fn set_center_focus(&mut self, id: Option<NotificationId>) {
         self.center_focus = id;
@@ -2017,8 +2041,12 @@ impl ResidentRuntime {
             self.center_focus,
         );
         let layout = CenterLayout::new();
-        self.center_scroll =
-            center_scroll_for_focus(layout, self.center_scroll, &records, self.center_focus);
+        self.center_scroll_offset = center_offset_for_focus(
+            layout,
+            self.center_scroll_offset,
+            &records,
+            self.center_focus,
+        );
         drop(records);
         self.center.pacing.mark_dirty();
         self.try_render();
@@ -2191,7 +2219,7 @@ impl ResidentRuntime {
             &self.expanded,
             self.center_focus,
         );
-        let hover = CenterLayout::new().hover(x, y, &records, self.center_scroll);
+        let hover = CenterLayout::new().hover(x, y, &records, self.center_scroll_offset);
         drop(records);
         if self.center_hover == hover {
             return;
@@ -2359,7 +2387,7 @@ impl ResidentRuntime {
             &self.expanded,
             self.center_focus,
         );
-        let intent = CenterLayout::new().hit(x, y, &records, self.center_scroll);
+        let intent = CenterLayout::new().hit(x, y, &records, self.center_scroll_offset);
         drop(records);
         if let Some(intent) = intent {
             self.apply_center_intent(intent);
@@ -2377,7 +2405,7 @@ impl ResidentRuntime {
             }
             CenterIntent::ClearHistory => {
                 self.state.clear_history();
-                self.center_scroll = 0;
+                self.center_scroll_offset = 0.0;
                 self.expanded.clear();
                 self.center_focus = None;
             }
@@ -2428,9 +2456,9 @@ impl ResidentRuntime {
                     &self.expanded,
                     self.center_focus,
                 );
-                self.center_scroll = center_scroll_for_focus(
+                self.center_scroll_offset = center_offset_for_focus(
                     layout,
-                    self.center_scroll,
+                    self.center_scroll_offset,
                     &remaining,
                     self.center_focus,
                 );
@@ -2465,9 +2493,9 @@ impl ResidentRuntime {
                     &self.expanded,
                     self.center_focus,
                 );
-                self.center_scroll = center_scroll_for_focus(
+                self.center_scroll_offset = center_offset_for_focus(
                     layout,
-                    self.center_scroll,
+                    self.center_scroll_offset,
                     &records,
                     self.center_focus,
                 );
@@ -2499,6 +2527,10 @@ impl ResidentRuntime {
         // A dismiss or invoked action from the center can remove a record that also happens to
         // be the currently-hovered toast, even though the press itself landed elsewhere.
         self.reconcile_toast_hover();
+        if self.pointer_focus == PointerFocus::Center {
+            let (x, y) = self.pointer_position;
+            self.resolve_center_hover(x, y);
+        }
         self.try_render();
     }
 
@@ -2547,12 +2579,16 @@ impl ResidentRuntime {
             &self.expanded,
             self.center_focus,
         );
-        let next = CenterLayout::new().scroll_by(self.center_scroll, delta_rows, &records);
-        if next == self.center_scroll {
+        let next = CenterLayout::new().scroll_by(self.center_scroll_offset, delta_rows, &records);
+        if next == self.center_scroll_offset {
             return;
         }
-        self.center_scroll = next;
+        self.center_scroll_offset = next;
         self.center.pacing.mark_dirty();
+        if self.pointer_focus == PointerFocus::Center {
+            let (x, y) = self.pointer_position;
+            self.resolve_center_hover(x, y);
+        }
         self.try_render();
     }
 
@@ -2974,12 +3010,16 @@ impl ResidentRuntime {
         self.center_body_lines = lines.clone();
         self.center_action_widths = action_widths.clone();
         self.center_actions = actions.clone();
+        // A resize frame must keep keyboard focus visible. Ordinary frames only clamp so a wheel
+        // step is not silently undone merely because the keyboard focus remains on another card.
+        let reveal_focus = !self.center_openings.is_empty();
         let openings = self.center_openings();
-        if self
+        let focus_replaced = self
             .center_focus
             .is_some_and(|focus| !self.state.history().iter().any(|entry| entry.id == focus))
-        {
-            self.center_focus = self.state.history().last().map(|entry| entry.id);
+            .then(|| self.state.history().last().map(|entry| entry.id));
+        if let Some(replacement) = focus_replaced {
+            self.center_focus = replacement;
         }
         let records = card_records(
             &self.state,
@@ -2997,15 +3037,31 @@ impl ResidentRuntime {
             self.center_focus,
         );
         let layout = CenterLayout::new();
-        self.center_scroll =
-            center_scroll_for_focus(layout, self.center_scroll, &records, self.center_focus);
+        self.center_scroll_offset = if reveal_focus || focus_replaced.is_some() {
+            center_offset_for_focus(
+                layout,
+                self.center_scroll_offset,
+                &records,
+                self.center_focus,
+            )
+        } else {
+            layout.clamp_scroll_offset(self.center_scroll_offset, &records)
+        };
+        let resolved_hover = (self.pointer_focus == PointerFocus::Center)
+            .then(|| {
+                let (x, y) = self.pointer_position;
+                layout.hover(x, y, &records, self.center_scroll_offset)
+            })
+            .flatten();
+        let hover_changed = self.center_hover != resolved_hover;
+        self.center_hover = resolved_hover;
         // Scratch for the counted title; the scene borrows it for this frame, like the bar's
         // pill labels.
         let mut title_scratch = String::new();
         let composed = CenterLayout::new().scene(
             &records,
             self.state.dnd_enabled(),
-            self.center_scroll,
+            self.center_scroll_offset,
             self.center_hover,
             self.center.scale.factor(),
             CenterPalette::resolve(&self.theme.palette),
@@ -3015,7 +3071,7 @@ impl ResidentRuntime {
         // Underlines are the only part of the center that needs measurement, so they are added
         // here rather than in the pure layout.
         let factor = self.center.scale.factor();
-        let rows = layout.rows(&records, self.center_scroll);
+        let rows = layout.rows(&records, self.center_scroll_offset);
         for row in &rows {
             let record = &records[row.index];
             if record.links.is_empty() {
@@ -3083,6 +3139,9 @@ impl ResidentRuntime {
         };
         if result.is_ok() {
             self.center.pacing.mark_render_succeeded();
+            if hover_changed {
+                self.apply_cursor_shape(cursor_shape_for_hover(self.center_hover.is_some()));
+            }
         } else {
             self.log.error(
                 "notifications.center",
@@ -4168,17 +4227,17 @@ fn scaled_rect(rect: Rect, factor: f32) -> Rect {
     )
 }
 
-fn center_scroll_for_focus(
+fn center_offset_for_focus(
     layout: CenterLayout,
-    scroll_rows: usize,
+    scroll_offset: f32,
     records: &[CardRecord<'_>],
     focus: Option<NotificationId>,
-) -> usize {
+) -> f32 {
     focus
         .and_then(|focus| records.iter().position(|record| record.id == focus))
         .map_or_else(
-            || layout.clamp_scroll_rows(scroll_rows, records),
-            |index| layout.reveal(scroll_rows, index, records),
+            || layout.clamp_scroll_offset(scroll_offset, records),
+            |index| layout.reveal(scroll_offset, index, records),
         )
 }
 
@@ -5285,7 +5344,7 @@ mod tests {
             None,
         );
         let row = CenterLayout::new()
-            .rows(&records, 0)
+            .rows(&records, 0.0)
             .into_iter()
             .find(|row| row.id == id)
             .expect("the record has a row");
@@ -5800,13 +5859,18 @@ mod tests {
         let mut runtime = runtime_with_notification();
         receive(&mut runtime, "second");
         let clear = CenterLayout::new().clear_bounds();
-        runtime.center_scroll = 0;
+        runtime.center_scroll_offset = 123.0;
+        let focused = runtime.state.history()[0].id;
+        runtime.center_focus = Some(focused);
+        runtime.expanded.insert(focused);
 
         runtime.press_center(clear.x + 1.0, clear.y + 1.0);
 
         assert!(runtime.state.history().is_empty());
         assert_eq!(runtime.state.records().len(), 2);
-        assert_eq!(runtime.center_scroll, 0);
+        assert_eq!(runtime.center_scroll_offset, 0.0);
+        assert!(runtime.center_focus.is_none());
+        assert!(runtime.expanded.is_empty());
     }
 
     #[test]
@@ -5824,7 +5888,7 @@ mod tests {
             &runtime.expanded,
             runtime.center_focus,
         );
-        let rows = layout.rows(&records, 0);
+        let rows = layout.rows(&records, 0.0);
         let (dismissed, kept) = (rows[0].id, rows[1].id);
         let dismiss = rows[0].card.dismiss;
 
@@ -6026,7 +6090,10 @@ mod tests {
             pointer_frame(data, ptr::null_mut());
         }
 
-        assert_eq!(runtime.center_scroll, 3);
+        assert_eq!(
+            runtime.center_scroll_offset,
+            3.0 * crate::notification::center::SCROLL_STEP
+        );
     }
 
     #[test]
@@ -6051,6 +6118,28 @@ mod tests {
     }
 
     #[test]
+    fn keyboard_focus_starts_on_the_first_visible_card_and_reveals_it_minimally() {
+        let mut runtime = runtime_with_notifications(20);
+        runtime.scroll_center(5);
+        let before = runtime.center_scroll_offset;
+        let records = center_records(&runtime);
+        let layout = CenterLayout::new();
+        let first = layout
+            .rows(&records, before)
+            .first()
+            .expect("scrolled history has a visible card")
+            .index;
+        let expected = layout.reveal(before, first, &records);
+        let id = records[first].id;
+        drop(records);
+
+        press_key(&mut runtime, KeyAction::Down);
+
+        assert_eq!(runtime.center_focus, Some(id));
+        assert_eq!(runtime.center_scroll_offset, expected);
+    }
+
+    #[test]
     fn the_ends_are_reachable_in_one_press() {
         let mut runtime = runtime_with_notifications(3);
         let ids = runtime.center_ids();
@@ -6070,14 +6159,19 @@ mod tests {
 
         press_key(&mut runtime, KeyAction::End { extend: false });
         let records = center_records(&runtime);
-        let rows = layout.rows(&records, runtime.center_scroll);
+        let rows = layout.rows(&records, runtime.center_scroll_offset);
         assert_eq!(rows.last().map(|row| row.id), ids.last().copied());
+        assert_eq!(
+            runtime.center_scroll_offset,
+            layout.max_scroll_offset(&records)
+        );
         drop(records);
 
         press_key(&mut runtime, KeyAction::Home { extend: false });
         let records = center_records(&runtime);
-        let rows = layout.rows(&records, runtime.center_scroll);
+        let rows = layout.rows(&records, runtime.center_scroll_offset);
         assert_eq!(rows.first().map(|row| row.id), ids.first().copied());
+        assert_eq!(runtime.center_scroll_offset, 0.0);
     }
 
     #[test]
@@ -6092,6 +6186,14 @@ mod tests {
 
         assert_eq!(runtime.center_focus, Some(ids[1]));
         assert_eq!(runtime.state.history().len(), 2);
+        let records = center_records(&runtime);
+        assert!(runtime.center_scroll_offset <= CenterLayout::new().max_scroll_offset(&records));
+        assert!(
+            CenterLayout::new()
+                .rows(&records, runtime.center_scroll_offset)
+                .iter()
+                .any(|row| row.id == ids[1])
+        );
     }
 
     #[test]
@@ -6201,14 +6303,14 @@ mod tests {
             .collect();
         let target = records.len() - 1;
         let focus = Some(records[target].id);
-        let mut scroll = layout.reveal(0, target, &records);
+        let mut scroll = layout.reveal(0.0, target, &records);
         let collapsed_scroll = scroll;
         records[target].body_lines = 12;
         records[target].expanded = true;
 
         for opening in [0.0, 0.25, 0.5, 0.75, 1.0] {
             records[target].opening = opening;
-            scroll = center_scroll_for_focus(layout, scroll, &records, focus);
+            scroll = center_offset_for_focus(layout, scroll, &records, focus);
             let row = layout
                 .rows(&records, scroll)
                 .into_iter()
@@ -6220,6 +6322,7 @@ mod tests {
                 row.card.layout.bounds.y + row.card.layout.bounds.height
                     <= viewport.y + viewport.height
             );
+            assert!(scroll <= layout.max_scroll_offset(&records));
         }
 
         assert!(scroll > collapsed_scroll);
@@ -6478,7 +6581,7 @@ mod tests {
             &runtime.expanded,
             runtime.center_focus,
         );
-        let button = layout.rows(&records, 0)[0].card.actions()[0].bounds;
+        let button = layout.rows(&records, 0.0)[0].card.actions()[0].bounds;
 
         runtime.press_center(button.x + 1.0, button.y + 1.0);
 
@@ -6523,49 +6626,61 @@ mod tests {
             &runtime.expanded,
             runtime.center_focus,
         );
-        let card = layout.rows(&records, 0)[0].card.layout.bounds;
+        let card = layout.rows(&records, 0.0)[0].card.layout.bounds;
 
         runtime.press_center(title.x + 1.0, title.y + 1.0);
         runtime.press_center(card.x + 1.0, card.y + 1.0);
 
         assert_eq!(runtime.state.history().len(), 1);
         assert!(!runtime.state.dnd_enabled());
-        assert_eq!(runtime.center_scroll, 0);
+        assert_eq!(runtime.center_scroll_offset, 0.0);
     }
 
     #[test]
-    fn scrolling_the_center_is_bounded_by_its_history() {
+    fn scrolling_the_center_moves_by_fixed_distance_and_is_bounded_by_its_history() {
         let mut runtime = runtime_with_notification();
         for index in 1..12 {
             receive(&mut runtime, &format!("entry {index}"));
         }
-        let maximum = CenterLayout::new().max_scroll_rows(&center_records(&runtime));
+        let maximum = CenterLayout::new().max_scroll_offset(&center_records(&runtime));
 
         runtime.scroll_center(3);
-        assert_eq!(runtime.center_scroll, 3);
+        assert_eq!(
+            runtime.center_scroll_offset,
+            3.0 * crate::notification::center::SCROLL_STEP
+        );
 
         runtime.scroll_center(99);
-        assert_eq!(runtime.center_scroll, maximum);
+        assert_eq!(runtime.center_scroll_offset, maximum);
 
         runtime.scroll_center(-99);
-        assert_eq!(runtime.center_scroll, 0);
+        assert_eq!(runtime.center_scroll_offset, 0.0);
     }
 
     #[test]
-    fn a_dismissal_pulls_the_scroll_back_inside_the_shortened_history() {
+    fn a_history_shrink_preserves_live_focus_and_pulls_the_offset_inside_content() {
         let mut runtime = runtime_with_notification();
         for index in 1..12 {
             receive(&mut runtime, &format!("entry {index}"));
         }
         let layout = CenterLayout::new();
-        runtime.center_scroll = layout.max_scroll_rows(&center_records(&runtime));
+        runtime.center_scroll_offset = layout.max_scroll_offset(&center_records(&runtime));
+        let focused = runtime.state.history()[runtime.state.history().len() - 2].id;
+        runtime.set_center_focus(Some(focused));
         let last = runtime.state.history()[runtime.state.history().len() - 1].id;
 
         runtime.apply_center_intent(CenterIntent::Dismiss(last));
 
+        assert_eq!(runtime.center_focus, Some(focused));
         assert_eq!(
-            runtime.center_scroll,
-            layout.max_scroll_rows(&center_records(&runtime))
+            runtime.center_scroll_offset,
+            layout.max_scroll_offset(&center_records(&runtime))
+        );
+        assert!(
+            layout
+                .rows(&center_records(&runtime), runtime.center_scroll_offset)
+                .iter()
+                .any(|row| row.id == focused)
         );
     }
 
@@ -6786,7 +6901,7 @@ mod tests {
         runtime.press_center_key(1);
 
         assert!(runtime.state.center_open());
-        assert_eq!(runtime.center_scroll, 0);
+        assert_eq!(runtime.center_scroll_offset, 0.0);
         assert_notification_runtime_remains_alive(&mut runtime);
     }
 

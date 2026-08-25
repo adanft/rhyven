@@ -65,18 +65,39 @@ impl<'a> RowGeometry<'a> {
         }
     }
 
-    pub(crate) fn item_offset(self, first: usize, index: usize) -> f32 {
-        self.item_start(index) - self.offset(first)
+    pub(crate) fn window(self, first: usize) -> RowWindow {
+        self.window_at(self.offset(first))
     }
 
-    pub(crate) fn window(self, first: usize) -> RowWindow {
+    /// Bounds a logical scroll offset to the content that can fill the viewport.
+    pub(crate) fn clamp_offset(self, offset: f32) -> f32 {
+        if offset.is_nan() || offset <= 0.0 {
+            0.0
+        } else {
+            offset.min(self.max_offset())
+        }
+    }
+
+    /// Moves by a fixed logical distance per signed row step while preserving its magnitude.
+    pub(crate) fn scroll_offset_by(self, offset: f32, delta: i32, step: f32) -> f32 {
+        let step = if step.is_finite() { step.max(0.0) } else { 0.0 };
+        self.clamp_offset(offset + delta as f32 * step)
+    }
+
+    /// Places one item relative to an offset-owned viewport.
+    pub(crate) fn item_offset_at(self, offset: f32, index: usize) -> f32 {
+        self.item_start(index) - self.clamp_offset(offset)
+    }
+
+    /// Finds only rows intersecting an offset-owned viewport and the fully visible subset.
+    pub(crate) fn window_at(self, offset: f32) -> RowWindow {
         if self.extents.is_empty() {
             return RowWindow {
                 visible: 0..0,
                 fully_visible: 0..0,
             };
         }
-        let top = self.offset(first);
+        let top = self.clamp_offset(offset);
         let bottom = top + self.viewport;
         let visible_start = (0..self.extents.len())
             .find(|index| self.item_end(*index) > top)
@@ -95,6 +116,26 @@ impl<'a> RowGeometry<'a> {
             visible: visible_start..visible_end,
             fully_visible: fully_visible_start..fully_visible_end,
         }
+    }
+
+    /// Minimally reveals a target at a logical offset. Oversized rows are top-aligned.
+    pub(crate) fn reveal_at(self, offset: f32, target: usize) -> f32 {
+        if target >= self.extents.len() {
+            return self.clamp_offset(offset);
+        }
+        let offset = self.clamp_offset(offset);
+        let target_start = self.item_start(target);
+        let target_end = self.item_end(target);
+        if self.extents[target] > self.viewport {
+            return self.clamp_offset(target_start);
+        }
+        if target_start < offset {
+            return self.clamp_offset(target_start);
+        }
+        if target_end > offset + self.viewport {
+            return self.clamp_offset(target_end - self.viewport);
+        }
+        offset
     }
 
     #[cfg(test)]
@@ -150,12 +191,12 @@ impl<'a> RowGeometry<'a> {
         self.item_start(index) + self.extents.get(index).copied().unwrap_or(0.0)
     }
 
-    fn content_extent(self) -> f32 {
+    pub(crate) fn content_extent(self) -> f32 {
         self.extents.iter().copied().sum::<f32>()
             + self.gap * self.extents.len().saturating_sub(1) as f32
     }
 
-    fn max_offset(self) -> f32 {
+    pub(crate) fn max_offset(self) -> f32 {
         (self.content_extent() - self.viewport).max(0.0)
     }
 }
@@ -235,5 +276,69 @@ mod tests {
                 window.len()
             );
         }
+    }
+
+    #[test]
+    fn offset_steps_move_a_fixed_distance_for_mixed_row_heights() {
+        let extents = [138.0, 328.0, 138.0];
+        let rows = RowGeometry::new(&extents, 300.0, 6.0);
+
+        assert_eq!(rows.scroll_offset_by(0.0, 1, 52.0), 52.0);
+        assert_eq!(rows.scroll_offset_by(52.0, 3, 52.0), 208.0);
+        assert_eq!(rows.scroll_offset_by(208.0, -2, 52.0), 104.0);
+    }
+
+    #[test]
+    fn offset_windows_keep_continuous_mixed_height_placement() {
+        let extents = [138.0, 328.0, 138.0];
+        let rows = RowGeometry::new(&extents, 300.0, 6.0);
+        let offset = 104.0;
+
+        assert_eq!(rows.window_at(offset).visible, 0..2);
+        assert_eq!(rows.item_offset_at(offset, 0), -104.0);
+        assert_eq!(rows.item_offset_at(offset, 1), 40.0);
+        assert_eq!(
+            rows.item_offset_at(offset, 2) - rows.item_offset_at(offset, 1),
+            334.0
+        );
+    }
+
+    #[test]
+    fn repeated_offset_steps_reach_the_same_content_without_row_jumps() {
+        let extents = [138.0, 328.0, 138.0];
+        let rows = RowGeometry::new(&extents, 300.0, 6.0);
+        let mut offset = 0.0;
+
+        for _ in 0..3 {
+            offset = rows.scroll_offset_by(offset, 1, 52.0);
+        }
+
+        assert_eq!(offset, 156.0);
+        assert_eq!(rows.window_at(offset).visible, 1..2);
+        assert_eq!(rows.item_offset_at(offset, 1), -12.0);
+    }
+
+    #[test]
+    fn offset_magnitude_clamps_without_a_blank_terminal_tail() {
+        let extents = [138.0, 328.0, 138.0];
+        let rows = RowGeometry::new(&extents, 300.0, 6.0);
+        let terminal = rows.scroll_offset_by(0.0, 50, 52.0);
+
+        assert_eq!(terminal, rows.max_offset());
+        assert_eq!(terminal + 300.0, rows.content_extent());
+        assert_eq!(rows.window_at(terminal).visible, 1..3);
+        assert_eq!(rows.scroll_offset_by(terminal, -50, 52.0), 0.0);
+    }
+
+    #[test]
+    fn offset_reveal_is_minimal_and_top_aligns_oversized_rows() {
+        let extents = [80.0, 140.0, 328.0, 80.0];
+        let rows = RowGeometry::new(&extents, 200.0, 6.0);
+
+        assert_eq!(rows.reveal_at(0.0, 1), 26.0);
+        assert_eq!(rows.reveal_at(26.0, 1), 26.0);
+        assert_eq!(rows.reveal_at(180.0, 0), 0.0);
+        assert_eq!(rows.reveal_at(0.0, 2), 232.0);
+        assert_eq!(rows.item_offset_at(rows.reveal_at(0.0, 2), 2), 0.0);
     }
 }

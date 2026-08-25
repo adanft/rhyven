@@ -71,6 +71,8 @@ const CLEAR_WIDTH: f32 = 72.0;
 /// The two header controls share a height and sit centred in the header row.
 const HEADER_CONTROL: f32 = 26.0;
 const PANEL_BORDER_WIDTH: f32 = 1.0;
+/// One wheel notch or accumulated trackpad row moves like a compact Control Center detail row.
+pub(crate) const SCROLL_STEP: f32 = 52.0;
 
 const TITLE_SIZE: f32 = 16.0;
 const TITLE_BASELINE: f32 = 20.0;
@@ -196,80 +198,55 @@ impl CenterLayout {
         )
     }
 
-    /// How many cards fit starting at `first`. Cards no longer share a height, so this counts
-    /// the ones that actually fit rather than dividing the viewport by a constant.
-    ///
-    /// At least one is always placed. A card taller than the viewport would otherwise report a
-    /// capacity of zero and leave the reader looking at an empty panel with no way to fold it
-    /// back at all. The panel is sized so the tallest a card can be still fits, and this keeps
-    /// that assumption from becoming a blank screen if it ever stops holding.
+    /// The furthest logical offset that still fills the viewport from the content's trailing edge.
     #[cfg(test)]
-    pub(crate) fn capacity_from(self, records: &[CardRecord<'_>], first: usize) -> usize {
+    pub(crate) fn max_scroll_offset(self, records: &[CardRecord<'_>]) -> f32 {
         let extents: Vec<_> = records.iter().map(CardRecord::height).collect();
-        let rows = RowGeometry::new(&extents, self.viewport().height, CARD_GAP);
-        let window = rows.window(first);
-        let fitted = rows
-            .fully_visible_end(first)
-            .saturating_sub(window.fully_visible.start);
-        if fitted == 0 && !window.visible.is_empty() {
-            1
-        } else {
-            fitted
-        }
+        RowGeometry::new(&extents, self.viewport().height, CARD_GAP).max_offset()
     }
 
-    /// The furthest the list can scroll: everything that does not fit once the newest card the
-    /// viewport can end on is in view.
-    pub(crate) fn max_scroll_rows(self, records: &[CardRecord<'_>]) -> usize {
+    pub(crate) fn clamp_scroll_offset(self, scroll_offset: f32, records: &[CardRecord<'_>]) -> f32 {
         let extents: Vec<_> = records.iter().map(CardRecord::height).collect();
-        RowGeometry::new(&extents, self.viewport().height, CARD_GAP).last_page_first()
-    }
-
-    pub(crate) fn clamp_scroll_rows(self, scroll_rows: usize, records: &[CardRecord<'_>]) -> usize {
-        scroll_rows.min(self.max_scroll_rows(records))
+        RowGeometry::new(&extents, self.viewport().height, CARD_GAP).clamp_offset(scroll_offset)
     }
 
     pub(crate) fn scroll_by(
         self,
-        scroll_rows: usize,
+        scroll_offset: f32,
         delta_rows: i32,
         records: &[CardRecord<'_>],
-    ) -> usize {
+    ) -> f32 {
         let extents: Vec<_> = records.iter().map(CardRecord::height).collect();
-        RowGeometry::new(&extents, self.viewport().height, CARD_GAP)
-            .scroll_by(scroll_rows, delta_rows)
+        RowGeometry::new(&extents, self.viewport().height, CARD_GAP).scroll_offset_by(
+            scroll_offset,
+            delta_rows,
+            SCROLL_STEP,
+        )
     }
 
     pub(crate) fn reveal(
         self,
-        scroll_rows: usize,
+        scroll_offset: f32,
         target: usize,
         records: &[CardRecord<'_>],
-    ) -> usize {
+    ) -> f32 {
         let extents: Vec<_> = records.iter().map(CardRecord::height).collect();
-        RowGeometry::new(&extents, self.viewport().height, CARD_GAP).reveal(scroll_rows, target)
+        RowGeometry::new(&extents, self.viewport().height, CARD_GAP)
+            .reveal_at(scroll_offset, target)
     }
 
     /// Places only the visible window, so a full 500-record history stays bounded work.
-    pub(crate) fn rows(self, records: &[CardRecord<'_>], scroll_rows: usize) -> Vec<CenterRow> {
+    pub(crate) fn rows(self, records: &[CardRecord<'_>], scroll_offset: f32) -> Vec<CenterRow> {
         let viewport = self.viewport();
         let extents: Vec<_> = records.iter().map(CardRecord::height).collect();
         let geometry = RowGeometry::new(&extents, viewport.height, CARD_GAP);
-        let first = geometry.clamp(scroll_rows);
-        let window = geometry.window(first);
-        let range = if window.fully_visible.is_empty() {
-            window.visible.start..window.visible.start.saturating_add(1).min(records.len())
-        } else {
-            window.visible.start..window.fully_visible.end
-        };
-        range
+        let offset = geometry.clamp_offset(scroll_offset);
+        geometry
+            .window_at(offset)
+            .visible
             .map(|index| {
                 let record = &records[index];
-                let top = if extents[index] > viewport.height {
-                    viewport.y
-                } else {
-                    viewport.y + geometry.item_offset(first, index)
-                };
+                let top = viewport.y + geometry.item_offset_at(offset, index);
                 let card = Card::new(viewport.x, top, record);
                 let bottom = card.layout.bounds.y + card.layout.bounds.height;
                 CenterRow {
@@ -295,7 +272,7 @@ impl CenterLayout {
         self,
         records: &[CardRecord<'a>],
         dnd_enabled: bool,
-        scroll_rows: usize,
+        scroll_offset: f32,
         hover: Option<CenterZone>,
         factor: f32,
         palette: CenterPalette,
@@ -305,7 +282,7 @@ impl CenterLayout {
             chrome,
             cards: colors,
         } = palette;
-        let rows = self.rows(records, scroll_rows);
+        let rows = self.rows(records, scroll_offset);
         let mut shapes = Vec::with_capacity(5 + rows.len() * 4);
         shapes.push(self.panel(chrome).scaled(factor));
         // The clear pill rests transparent and only takes a fill under the pointer — and it is
@@ -471,7 +448,7 @@ impl CenterLayout {
         x: f32,
         y: f32,
         records: &[CardRecord<'_>],
-        scroll_rows: usize,
+        scroll_offset: f32,
     ) -> Option<CenterIntent> {
         if !records.is_empty() && self.clear_bounds().contains(x, y) {
             return Some(CenterIntent::ClearHistory);
@@ -482,7 +459,7 @@ impl CenterLayout {
         if !self.viewport().contains(x, y) {
             return None;
         }
-        for row in self.rows(records, scroll_rows) {
+        for row in self.rows(records, scroll_offset) {
             let Some(intent) = row.card.hit(x, y, &records[row.index]) else {
                 continue;
             };
@@ -507,7 +484,7 @@ impl CenterLayout {
         x: f32,
         y: f32,
         records: &[CardRecord<'_>],
-        scroll_rows: usize,
+        scroll_offset: f32,
     ) -> Option<CenterZone> {
         if !records.is_empty() && self.clear_bounds().contains(x, y) {
             return Some(CenterZone::ClearButton);
@@ -518,11 +495,13 @@ impl CenterLayout {
         if !self.viewport().contains(x, y) {
             return None;
         }
-        self.rows(records, scroll_rows).into_iter().find_map(|row| {
-            row.card
-                .locate(x, y, &records[row.index])
-                .map(|zone| CenterZone::Card(row.index, zone))
-        })
+        self.rows(records, scroll_offset)
+            .into_iter()
+            .find_map(|row| {
+                row.card
+                    .locate(x, y, &records[row.index])
+                    .map(|zone| CenterZone::Card(row.index, zone))
+            })
     }
 }
 
@@ -627,21 +606,26 @@ mod tests {
     }
 
     #[test]
-    fn every_placed_card_stays_fully_inside_the_viewport() {
+    fn rows_place_only_intersecting_cards_and_clip_partial_edges() {
         let layout = CenterLayout::new();
         let viewport = layout.viewport();
-        let entries = entries(40);
+        let mut entries = entries(40);
+        entries[4].actions.push(NotificationAction {
+            key: "open".into(),
+            label: "Open".into(),
+        });
         let records = records(&entries);
-        let rows = layout.rows(&records, 0);
+        let rows = layout.rows(&records, 20.0);
 
-        // Capacity follows what the cards actually measure rather than a number written here.
-        assert_eq!(rows.len(), layout.capacity_from(&records, 0));
         assert!(rows.len() >= 3, "a usable center shows several cards");
         for row in &rows {
-            assert!(row.card.layout.bounds.y >= viewport.y);
-            assert!(
-                row.card.layout.bounds.y + row.card.layout.bounds.height
-                    <= viewport.y + viewport.height
+            let bounds = row.card.layout.bounds;
+            assert!(bounds.y < viewport.y + viewport.height);
+            assert!(bounds.y + bounds.height > viewport.y);
+            assert_eq!(
+                row.clip,
+                (bounds.y < viewport.y || bounds.y + bounds.height > viewport.y + viewport.height)
+                    .then_some(viewport)
             );
         }
         assert_eq!(
@@ -649,48 +633,89 @@ mod tests {
                 - (rows[0].card.layout.bounds.y + rows[0].card.layout.bounds.height),
             CARD_GAP
         );
-    }
-
-    #[test]
-    fn cards_follow_the_newest_first_order_from_the_scroll_offset() {
-        let layout = CenterLayout::new();
-        let entries = entries(8);
-        let records = records(&entries);
-
-        let rows = layout.rows(&records, 2);
-
-        let window = 2..2 + layout.capacity_from(&records, 0);
+        let leading_dismiss = rows[0].card.dismiss;
+        assert!(leading_dismiss.y < viewport.y);
         assert_eq!(
-            rows.iter().map(|row| row.id).collect::<Vec<_>>(),
-            records[window]
-                .iter()
-                .map(|record| record.id)
-                .collect::<Vec<_>>()
+            layout.hit(
+                leading_dismiss.x + 1.0,
+                leading_dismiss.y + 1.0,
+                &records,
+                20.0,
+            ),
+            None
         );
-        assert_eq!(rows[0].index, 2);
-        assert_eq!(rows[0].card.layout.bounds.y, layout.viewport().y);
+        let trailing_action = rows
+            .last()
+            .expect("a trailing partial card is visible")
+            .card
+            .actions()[0]
+            .bounds;
+        assert!(trailing_action.y >= viewport.y + viewport.height);
+        assert_eq!(
+            layout.hover(
+                trailing_action.x + 1.0,
+                trailing_action.y + 1.0,
+                &records,
+                20.0,
+            ),
+            None
+        );
     }
 
     #[test]
-    fn scrolling_is_bounded_by_the_terminal_page() {
+    fn mixed_height_cards_keep_continuous_placement_at_an_offset() {
+        let layout = CenterLayout::new();
+        let entries = entries(4);
+        let mut records = records(&entries);
+        records[1].body_lines = 12;
+        records[1].expanded = true;
+
+        assert_eq!(records[0].height(), 138.0);
+        assert_eq!(records[1].height(), 328.0);
+        let rows = layout.rows(&records, 104.0);
+
+        assert_eq!(
+            rows.iter().map(|row| row.index).collect::<Vec<_>>(),
+            vec![0, 1, 2, 3]
+        );
+        assert_eq!(rows[0].card.layout.bounds.y, layout.viewport().y - 104.0);
+        assert_eq!(
+            rows[1].card.layout.bounds.y,
+            layout.viewport().y + 138.0 + CARD_GAP - 104.0
+        );
+        assert_eq!(
+            rows[2].card.layout.bounds.y
+                - (rows[1].card.layout.bounds.y + rows[1].card.layout.bounds.height),
+            CARD_GAP
+        );
+    }
+
+    #[test]
+    fn scrolling_uses_a_fixed_distance_and_clamps_at_both_edges() {
         let layout = CenterLayout::new();
         let entries = entries(8);
-        let records = records(&entries);
+        let mut records = records(&entries);
+        records[1].body_lines = 12;
+        records[1].expanded = true;
 
-        let capacity = layout.capacity_from(&records, 0);
-        let last_page = 8 - capacity;
+        let maximum = layout.max_scroll_offset(&records);
+        let collapsed = records
+            .iter()
+            .copied()
+            .map(|mut record| {
+                record.expanded = false;
+                record
+            })
+            .collect::<Vec<_>>();
 
         // A list that fits entirely cannot scroll at all.
-        assert_eq!(layout.max_scroll_rows(&records[..capacity - 1]), 0);
-        assert_eq!(layout.max_scroll_rows(&records), last_page);
-        assert_eq!(layout.scroll_by(0, -4, &records), 0);
-        assert_eq!(layout.scroll_by(1, 99, &records), last_page);
-        assert_eq!(layout.scroll_by(last_page, 1, &records), last_page);
-        let rows = layout.rows(&records, 99);
-        assert_eq!(rows.len(), capacity + 1);
-        assert_eq!(rows[0].index, last_page - 1);
-        assert!(rows[0].clip.is_some());
-        assert_eq!(rows[1].index, last_page);
+        assert_eq!(layout.max_scroll_offset(&records[..1]), 0.0);
+        assert_eq!(layout.scroll_by(0.0, -4, &records), 0.0);
+        assert_eq!(layout.scroll_by(0.0, 1, &collapsed), SCROLL_STEP);
+        assert_eq!(layout.scroll_by(0.0, 1, &records), SCROLL_STEP);
+        assert_eq!(layout.scroll_by(0.0, 5, &records), SCROLL_STEP * 5.0);
+        assert_eq!(layout.scroll_by(0.0, 99, &records), maximum);
+        assert_eq!(layout.scroll_by(maximum, 1, &records), maximum);
     }
 
     #[test]
@@ -702,15 +727,15 @@ mod tests {
         let toggle = layout.dnd_bounds();
 
         assert_eq!(
-            layout.hit(clear.x + 1.0, clear.y + 1.0, &records, 0),
+            layout.hit(clear.x + 1.0, clear.y + 1.0, &records, 0.0),
             Some(CenterIntent::ClearHistory)
         );
         assert_eq!(
-            layout.hit(toggle.x + 1.0, toggle.y + 1.0, &records, 0),
+            layout.hit(toggle.x + 1.0, toggle.y + 1.0, &records, 0.0),
             Some(CenterIntent::ToggleDoNotDisturb)
         );
         assert_eq!(
-            layout.hit(layout.title().x, layout.title().y, &records, 0),
+            layout.hit(layout.title().x, layout.title().y, &records, 0.0),
             None
         );
     }
@@ -728,7 +753,7 @@ mod tests {
             target: "https://example.com".into(),
         }];
         let records = records(&entries);
-        let rows = layout.rows(&records, 0);
+        let rows = layout.rows(&records, 0.0);
         let second = &rows[1];
 
         assert_eq!(
@@ -736,7 +761,7 @@ mod tests {
                 second.card.dismiss.x + 1.0,
                 second.card.dismiss.y + 1.0,
                 &records,
-                0
+                0.0
             ),
             Some(CenterIntent::Dismiss(second.id))
         );
@@ -745,7 +770,7 @@ mod tests {
                 second.card.actions()[0].bounds.x + 1.0,
                 second.card.actions()[0].bounds.y + 1.0,
                 &records,
-                0
+                0.0
             ),
             Some(CenterIntent::InvokeAction {
                 id: second.id,
@@ -757,7 +782,7 @@ mod tests {
                 second.card.layout.body_row.x + 9.0,
                 second.card.layout.body_row.y + 1.0,
                 &records,
-                0
+                0.0
             ),
             Some(CenterIntent::PressBody {
                 index: 1,
@@ -777,15 +802,15 @@ mod tests {
         let records = records(&entries);
         let clear = layout.clear_bounds();
         let toggle = layout.dnd_bounds();
-        let rows = layout.rows(&records, 0);
+        let rows = layout.rows(&records, 0.0);
         let second = &rows[1];
 
         assert_eq!(
-            layout.hover(clear.x + 1.0, clear.y + 1.0, &records, 0),
+            layout.hover(clear.x + 1.0, clear.y + 1.0, &records, 0.0),
             Some(CenterZone::ClearButton)
         );
         assert_eq!(
-            layout.hover(toggle.x + 1.0, toggle.y + 1.0, &records, 0),
+            layout.hover(toggle.x + 1.0, toggle.y + 1.0, &records, 0.0),
             Some(CenterZone::Dnd)
         );
         assert_eq!(
@@ -793,12 +818,12 @@ mod tests {
                 second.card.dismiss.x + 1.0,
                 second.card.dismiss.y + 1.0,
                 &records,
-                0
+                0.0
             ),
             Some(CenterZone::Card(1, CardZone::Dismiss))
         );
         assert_eq!(
-            layout.hover(layout.title().x, layout.title().y, &records, 0),
+            layout.hover(layout.title().x, layout.title().y, &records, 0.0),
             None
         );
     }
@@ -808,8 +833,9 @@ mod tests {
         let layout = CenterLayout::new();
         let mut a = String::new();
         let mut b = String::new();
-        let unhovered = layout.scene(&[], false, 0, None, 1.0, PALETTE, &mut a);
-        let dnd_hovered = layout.scene(&[], false, 0, Some(CenterZone::Dnd), 1.0, PALETTE, &mut b);
+        let unhovered = layout.scene(&[], false, 0.0, None, 1.0, PALETTE, &mut a);
+        let dnd_hovered =
+            layout.scene(&[], false, 0.0, Some(CenterZone::Dnd), 1.0, PALETTE, &mut b);
 
         // Both header controls rest with no fill of their own; hovering one adds exactly its
         // own shape. The clear control is not offered at all over an empty list.
@@ -820,7 +846,7 @@ mod tests {
     #[test]
     fn an_empty_center_draws_its_header_and_an_empty_state_instead_of_cards() {
         let mut scratch = String::new();
-        let scene = CenterLayout::new().scene(&[], false, 0, None, 1.0, PALETTE, &mut scratch);
+        let scene = CenterLayout::new().scene(&[], false, 0.0, None, 1.0, PALETTE, &mut scratch);
 
         // No clear control over an empty list: it could only ever do nothing.
         assert_eq!(contents(&scene), vec![TITLE_LABEL, DND_GLYPH, EMPTY_LABEL]);
@@ -834,7 +860,7 @@ mod tests {
 
         let mut scratch1 = String::new();
         let scene =
-            CenterLayout::new().scene(&records, false, 0, None, 1.0, PALETTE, &mut scratch1);
+            CenterLayout::new().scene(&records, false, 0.0, None, 1.0, PALETTE, &mut scratch1);
 
         // The panel alone, plus three shapes per card: the header controls rest bare.
         assert_eq!(scene.shapes.len(), 1 + 2 * 3);
@@ -850,13 +876,12 @@ mod tests {
         let records = records(&entries);
 
         let mut scratch2 = String::new();
-        let scene = layout.scene(&records, false, 10, None, 1.0, PALETTE, &mut scratch2);
+        let offset = SCROLL_STEP * 10.0;
+        let rows = layout.rows(&records, offset);
+        let scene = layout.scene(&records, false, offset, None, 1.0, PALETTE, &mut scratch2);
 
-        assert_eq!(
-            scene.shapes.len(),
-            1 + layout.capacity_from(&records, 0) * 3
-        );
-        assert!(contents(&scene).contains(&"summary 30"));
+        assert_eq!(scene.shapes.len(), 1 + rows.len() * 3);
+        assert!(rows[0].index > 0);
         assert!(!contents(&scene).contains(&"summary 40"));
     }
 
@@ -865,11 +890,11 @@ mod tests {
         let layout = CenterLayout::new();
 
         let mut scratch3 = String::new();
-        let off = layout.scene(&[], false, 0, None, 1.0, PALETTE, &mut scratch3);
+        let off = layout.scene(&[], false, 0.0, None, 1.0, PALETTE, &mut scratch3);
         let mut scratch4 = String::new();
-        let on = layout.scene(&[], true, 0, None, 1.0, PALETTE, &mut scratch4);
+        let on = layout.scene(&[], true, 0.0, None, 1.0, PALETTE, &mut scratch4);
         let mut scratch5 = String::new();
-        let scaled = layout.scene(&[], false, 0, None, 2.0, PALETTE, &mut scratch5);
+        let scaled = layout.scene(&[], false, 0.0, None, 2.0, PALETTE, &mut scratch5);
 
         // In force, the button is a filled circle; at rest it draws nothing at all.
         assert_eq!(on.shapes.len(), off.shapes.len() + 1);
@@ -892,10 +917,10 @@ mod tests {
         records[5].expanded = true;
         let target = 7;
 
-        let first = layout.reveal(0, target, &records);
+        let first = layout.reveal(0.0, target, &records);
         let rows = layout.rows(&records, first);
 
-        assert!(first < target, "reveal must not jump the target to the top");
+        assert!(first > 0.0, "reveal must move only as far as needed");
         assert_eq!(rows.last().map(|row| row.index), Some(target));
         assert_eq!(layout.reveal(first, target, &records), first);
     }
@@ -913,8 +938,9 @@ mod tests {
         }
         let viewport = layout.viewport();
 
-        for first in 0..=layout.max_scroll_rows(&records) {
-            let rows = layout.rows(&records, first);
+        let maximum = layout.max_scroll_offset(&records);
+        for offset in [0.0, SCROLL_STEP, maximum * 0.5, maximum] {
+            let rows = layout.rows(&records, offset);
             let ids: std::collections::HashSet<_> = rows.iter().map(|row| row.id).collect();
             assert_eq!(ids.len(), rows.len());
             assert!(rows.iter().all(|row| {
@@ -937,8 +963,8 @@ mod tests {
             record.body_lines = 12;
             record.expanded = true;
         }
-        let first = layout.max_scroll_rows(&records);
-        let rows = layout.rows(&records, first);
+        let offset = layout.max_scroll_offset(&records);
+        let rows = layout.rows(&records, offset);
         let viewport = layout.viewport();
 
         assert_eq!(
@@ -950,7 +976,7 @@ mod tests {
         assert!(rows[1..].iter().all(|row| row.clip.is_none()));
 
         let mut scratch = String::new();
-        let scene = layout.scene(&records, false, first, None, 1.0, PALETTE, &mut scratch);
+        let scene = layout.scene(&records, false, offset, None, 1.0, PALETTE, &mut scratch);
         assert!(
             scene
                 .clipped_text
@@ -962,8 +988,16 @@ mod tests {
                 && shape.clip.is_some_and(|clip| clip.bounds == viewport)
         }));
         assert_eq!(
-            layout.hit(viewport.x + 100.0, viewport.y - 1.0, &records, first),
+            layout.hit(viewport.x + 100.0, viewport.y - 1.0, &records, offset),
             None
+        );
+        assert_eq!(
+            layout.hover(viewport.x + 100.0, viewport.y - 1.0, &records, offset),
+            None
+        );
+        assert_eq!(
+            offset + viewport.height,
+            3.0 * 328.0 + 138.0 + 3.0 * CARD_GAP
         );
     }
 
@@ -973,8 +1007,9 @@ mod tests {
         for count in [1, 5, 50] {
             let entries = entries(count);
             let records = records(&entries);
-            for first in 0..=layout.max_scroll_rows(&records) {
-                let rows = layout.rows(&records, first);
+            let maximum = layout.max_scroll_offset(&records);
+            for offset in [0.0, SCROLL_STEP.min(maximum), maximum] {
+                let rows = layout.rows(&records, offset);
                 let ids: std::collections::HashSet<_> = rows.iter().map(|row| row.id).collect();
                 assert!(!rows.is_empty());
                 assert_eq!(ids.len(), rows.len());
