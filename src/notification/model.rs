@@ -129,6 +129,31 @@ pub(crate) struct NotificationRecord {
     pub(crate) file: Option<String>,
 }
 
+impl NotificationRecord {
+    /// How much of this record's countdown is left, from one at arrival to zero at expiry, or
+    /// nothing when there is no countdown to show.
+    ///
+    /// Computed from the deadline at the moment of asking, never accumulated per frame, so
+    /// sparse frames report the same fraction dense ones would. A paused record reads its frozen
+    /// remainder instead, which is what holds a hovered toast's bar still — and what lets a
+    /// resume continue from exactly where the bar stopped, because the deadline it restores is
+    /// built from the same remainder. A persistent record counts nothing, except a critical one:
+    /// the message that never leaves on its own wears a full static bar as an accent.
+    pub(crate) fn expiry_fraction(&self, now: Duration) -> Option<f32> {
+        let Some(total) = self.timeout.filter(|total| !total.is_zero()) else {
+            return (self.urgency == Urgency::Critical).then_some(1.0);
+        };
+        let remaining = match (self.paused_remaining, self.deadline) {
+            (Some(remaining), _) => remaining,
+            (None, Some(deadline)) => deadline.saturating_sub(now),
+            // A timed record with neither is not expiring right now, so there is nothing to
+            // count down — drawing a bar from a clock nobody is running would be a guess.
+            (None, None) => return None,
+        };
+        Some((remaining.as_secs_f32() / total.as_secs_f32()).clamp(0.0, 1.0))
+    }
+}
+
 /// Snapshot retained for the notification center independently of active delivery.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) struct HistoryRecord {

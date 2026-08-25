@@ -32,6 +32,13 @@ const BORDER_WIDTH: f32 = 1.0;
 /// what makes its ends follow the corner curve, so the strip itself needs no rounding and no
 /// arithmetic about where the curve begins.
 const ACCENT_WIDTH: f32 = 3.0;
+/// The countdown bar: a pill flush under the card's top border, as tall as the urgency strip is
+/// wide. Its radius is half its height, so it stays a capsule at any width like every other
+/// pill on the card.
+pub(crate) const TIMEOUT_BAR_HEIGHT: f32 = 3.0;
+/// How far the countdown bar stays in from either side of the card, so its ends clear the
+/// rounded top corners instead of poking out of the curve.
+pub(crate) const TIMEOUT_BAR_INSET: f32 = 12.0;
 /// The right margin. It matches the top one so the close control sits as far from the card's
 /// right edge as it does from its top edge.
 const RIGHT_INSET: f32 = TOP_INSET;
@@ -270,6 +277,14 @@ pub(crate) struct CardRecord<'a> {
     /// Kept separate from [`Self::body_lines`] so hosts preserve measured content geometry while
     /// choosing which presentation capabilities they offer.
     pub allows_expansion: bool,
+    /// How much of this card's countdown is left, from one at arrival to zero at expiry, or
+    /// nothing for a card with no bar to draw.
+    ///
+    /// The host owns it, not the card: only the host has a clock, and only the toast counts —
+    /// the centre always passes nothing, because a record being read in the panel is not on its
+    /// way anywhere. Pure decoration: it moves no layout and answers no press, so a card with a
+    /// bar is pressed exactly like a card without one.
+    pub expiry_fraction: Option<f32>,
     /// Whether this is the card the keyboard is on.
     ///
     /// The host owns it, not the card: the centre remembers which record has the keyboard across
@@ -729,6 +744,22 @@ impl Card {
         accent.fill = accent_color(record.urgency, colors);
         shapes.push(surface.scaled(factor));
         shapes.push(accent.scaled(factor));
+        // The countdown bar joins the drawn scene and nothing else — not the layout, not the
+        // input region, not the hit test. At zero nothing is pushed rather than a zero-width
+        // capsule, which would still put a softness-wide dot where the bar used to be.
+        if let Some(fraction) = record.expiry_fraction {
+            let bar = timeout_bar_bounds(self.layout.bounds, fraction);
+            if bar.width > 0.0 {
+                shapes.push(
+                    RoundedRect::new(
+                        bar,
+                        CornerRadii::all(TIMEOUT_BAR_HEIGHT * 0.5),
+                        colors.card_hover_border,
+                    )
+                    .scaled(factor),
+                );
+            }
+        }
         shapes.push(
             RoundedRect::new(
                 self.dismiss,
@@ -922,6 +953,28 @@ const fn content_width() -> f32 {
     CARD_WIDTH - TEXT_INSET - RIGHT_INSET
 }
 
+/// Where one card's countdown bar draws at `fraction`.
+///
+/// Flush under the top border, inset from either side so it clears the rounded corners, and
+/// centred so it shrinks toward the middle from both ends at once. Linear on purpose: the bar
+/// reports how much time is left, and eased time would misreport it.
+pub(crate) fn timeout_bar_bounds(bounds: Rect, fraction: f32) -> Rect {
+    // Bounded like every motion value: the fraction crosses from runtime state into geometry,
+    // and geometry must stay usable whatever a defensive fixture hands it.
+    let fraction = if fraction.is_nan() {
+        0.0
+    } else {
+        fraction.clamp(0.0, 1.0)
+    };
+    let width = (bounds.width - TIMEOUT_BAR_INSET * 2.0).max(0.0) * fraction;
+    Rect::new(
+        bounds.x + (bounds.width - width) * 0.5,
+        bounds.y + BORDER_WIDTH,
+        width,
+        TIMEOUT_BAR_HEIGHT,
+    )
+}
+
 pub(crate) const fn accent_color(urgency: Urgency, colors: CardColors) -> Color {
     match urgency {
         Urgency::Low => colors.accent_low,
@@ -1057,6 +1110,7 @@ mod tests {
             deletes: false,
             focused: false,
             allows_expansion: true,
+            expiry_fraction: None,
             app_name: "Example App",
             age: "2m",
             app_name_width: 64.0,
@@ -1329,6 +1383,74 @@ mod tests {
         assert_eq!(card.surface.bounds, card.layout.bounds);
         assert_eq!(card.surface.clip, None);
         const { assert!(LEFT_INSET > ACCENT_WIDTH) };
+    }
+
+    /// The one shape composed at the bar's height, or nothing when no bar was drawn.
+    fn countdown_bar(record: &CardRecord<'_>) -> Option<RoundedRect> {
+        let card = Card::new(16.0, 92.0, record);
+        let mut shapes = Vec::new();
+        compose_text_and_shapes(&card, record, None, 1.0, &mut shapes, &mut Vec::new());
+        shapes
+            .into_iter()
+            .find(|shape| shape.bounds.height == TIMEOUT_BAR_HEIGHT)
+    }
+
+    #[test]
+    fn the_countdown_bar_sits_flush_under_the_top_border_and_clear_of_the_corners() {
+        let mut subject = record(&[], &[]);
+        subject.expiry_fraction = Some(1.0);
+        let card = Card::new(16.0, 92.0, &subject);
+        let bounds = card.layout.bounds;
+
+        let bar = countdown_bar(&subject).expect("a full countdown draws a full bar");
+        assert_eq!(bar.bounds.y, bounds.y + BORDER_WIDTH);
+        assert_eq!(bar.bounds.x, bounds.x + TIMEOUT_BAR_INSET);
+        assert_eq!(bar.bounds.width, bounds.width - TIMEOUT_BAR_INSET * 2.0);
+        // A capsule like every other pill, in the accent the hovered border already wears.
+        assert_eq!(bar.radii, CornerRadii::all(TIMEOUT_BAR_HEIGHT * 0.5));
+        assert_eq!(bar.fill, COLORS.card_hover_border);
+        // The inset is what keeps its ends out of the corner curve.
+        const { assert!(TIMEOUT_BAR_INSET < CARD_RADIUS) };
+    }
+
+    #[test]
+    fn the_countdown_bar_shrinks_toward_the_centre_from_both_ends() {
+        let mut subject = record(&[], &[]);
+        subject.expiry_fraction = Some(1.0);
+        let full = countdown_bar(&subject).expect("a full countdown draws a full bar");
+
+        subject.expiry_fraction = Some(0.5);
+        let half = countdown_bar(&subject).expect("half a countdown draws half a bar");
+
+        // Linear width, and both ends give way equally: the gap opening on the left is the gap
+        // opening on the right, so the bar drains toward its own middle.
+        assert_eq!(half.bounds.width, full.bounds.width * 0.5);
+        let left = half.bounds.x - full.bounds.x;
+        let right = (full.bounds.x + full.bounds.width) - (half.bounds.x + half.bounds.width);
+        assert_eq!(left, right);
+        assert_eq!(half.bounds.y, full.bounds.y);
+    }
+
+    #[test]
+    fn a_card_with_no_countdown_draws_no_bar_and_a_spent_one_draws_none_either() {
+        // The centre always passes nothing, so this is also what every history card draws.
+        assert_eq!(countdown_bar(&record(&[], &[])), None);
+
+        let mut subject = record(&[], &[]);
+        subject.expiry_fraction = Some(0.0);
+        assert_eq!(countdown_bar(&subject), None);
+
+        // Out-of-range values cross from runtime state into geometry, so they are bounded here
+        // rather than trusted: past-full reads full, and garbage reads as no bar at all.
+        subject.expiry_fraction = Some(1.5);
+        let clamped = countdown_bar(&subject).expect("past-full clamps to full");
+        subject.expiry_fraction = Some(1.0);
+        let full = countdown_bar(&subject).expect("a full countdown draws a full bar");
+        assert_eq!(clamped, full);
+        subject.expiry_fraction = Some(f32::NAN);
+        assert_eq!(countdown_bar(&subject), None);
+        subject.expiry_fraction = Some(-0.5);
+        assert_eq!(countdown_bar(&subject), None);
     }
 
     #[test]

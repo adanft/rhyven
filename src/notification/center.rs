@@ -568,6 +568,8 @@ mod tests {
                 deletes: true,
                 focused: false,
                 allows_expansion: true,
+                // Never set in the centre: a record being read is not on its way anywhere.
+                expiry_fraction: None,
                 app_name: "Example App",
                 age: "2m",
                 app_name_width: 64.0,

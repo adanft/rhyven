@@ -143,7 +143,12 @@ impl ResidentRuntime {
         if self.bars.motion_remaining(self.now()).is_some() {
             self.bars.mark_all_dirty();
         }
-        if self.toast_arrival_remaining().is_some() || self.toast_departure_remaining().is_some() {
+        if self.toast_arrival_remaining().is_some()
+            || self.toast_departure_remaining().is_some()
+            // A running countdown bar is a movement too: it stops asking for frames the moment
+            // every visible toast is paused or persistent.
+            || self.toast_countdown_remaining().is_some()
+        {
             self.toasts.mark_all_dirty();
         }
         if self.center_opening_remaining().is_some() {

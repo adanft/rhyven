@@ -266,7 +266,7 @@ mod tests {
     /// The default palette, resolved once for every test that asserts against a colour.
     const COLORS: CardColors = CardColors::resolve(&Theme::DEFAULT.palette);
     use super::*;
-    use crate::notification::card::{BODY_LINES, DEFAULT_ACTION};
+    use crate::notification::card::{BODY_LINES, DEFAULT_ACTION, TIMEOUT_BAR_HEIGHT};
     use crate::notification::markup::BodyLink;
     use crate::notification::model::{NotificationAction, NotificationId, Urgency};
 
@@ -339,6 +339,7 @@ mod tests {
                 deletes: false,
                 focused: false,
                 allows_expansion: false,
+                expiry_fraction: None,
                 app_name: "Example App",
                 age: "2m",
                 app_name_width: 64.0,
@@ -805,6 +806,27 @@ mod tests {
         assert_eq!(
             hovered.shapes[card_shape_count..],
             unhovered.shapes[card_shape_count..]
+        );
+    }
+
+    #[test]
+    fn only_the_toast_carrying_a_countdown_adds_its_bar_to_the_scene() {
+        let entries = entries(2);
+        let mut records = records(&entries);
+        records[0].expiry_fraction = Some(0.5);
+
+        let scene = ToastStack::default().scene(&records, None, 1.0, COLORS);
+
+        // Card 0 contributes its bar on top of the ordinary three shapes; card 1, with nothing
+        // to count, keeps exactly the shapes it always had.
+        assert_eq!(scene.shapes.len(), 4 + 3);
+        assert_eq!(
+            scene
+                .shapes
+                .iter()
+                .filter(|shape| shape.bounds.height == TIMEOUT_BAR_HEIGHT)
+                .count(),
+            1
         );
     }
 

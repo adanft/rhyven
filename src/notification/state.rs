@@ -1568,6 +1568,100 @@ mod tests {
         assert_eq!(record.deadline, Some(Duration::from_secs(15)));
     }
 
+    #[test]
+    fn the_countdown_fraction_follows_the_deadline_at_the_moment_of_asking() {
+        let mut state = NotificationState::default();
+        let lifecycle = accepted(state.receive(
+            request(Urgency::Normal, Timeout::Explicit(Duration::from_secs(8))),
+            Duration::from_secs(4),
+            TEST_WALL_CLOCK,
+        ));
+        let subject = record(&state, lifecycle);
+
+        // Absolute time, never per-frame accumulation: a sparse frame asking late reads the
+        // same truth a dense one would, and asking twice at one instant reads it twice.
+        assert_eq!(subject.expiry_fraction(Duration::from_secs(4)), Some(1.0));
+        assert_eq!(subject.expiry_fraction(Duration::from_secs(6)), Some(0.75));
+        assert_eq!(subject.expiry_fraction(Duration::from_secs(10)), Some(0.25));
+        // Clamped at both ends: a clock before the receipt cannot overfill the bar, and one
+        // past the deadline cannot drain it below empty.
+        assert_eq!(subject.expiry_fraction(Duration::ZERO), Some(1.0));
+        assert_eq!(subject.expiry_fraction(Duration::from_secs(30)), Some(0.0));
+    }
+
+    #[test]
+    fn a_paused_countdown_reads_its_frozen_remainder_whatever_the_clock_says() {
+        let mut state = NotificationState::default();
+        let lifecycle = accepted(state.receive(
+            request(Urgency::Normal, Timeout::Explicit(Duration::from_secs(8))),
+            Duration::ZERO,
+            TEST_WALL_CLOCK,
+        ));
+        state.pause_expiry(lifecycle, Duration::from_secs(2));
+
+        // Frozen at the remainder it had, however long the hover lasts.
+        let paused = record(&state, lifecycle);
+        assert_eq!(paused.expiry_fraction(Duration::from_secs(2)), Some(0.75));
+        assert_eq!(paused.expiry_fraction(Duration::from_secs(60)), Some(0.75));
+
+        // Resuming continues from exactly that fraction rather than starting over.
+        state.resume_expiry(lifecycle, Duration::from_secs(60));
+        let resumed = record(&state, lifecycle);
+        assert_eq!(resumed.expiry_fraction(Duration::from_secs(60)), Some(0.75));
+        assert_eq!(resumed.expiry_fraction(Duration::from_secs(62)), Some(0.5));
+    }
+
+    #[test]
+    fn only_a_critical_persistent_record_wears_a_static_full_bar() {
+        let mut state = NotificationState::default();
+        let persistent = accepted(state.receive(
+            request(Urgency::Normal, Timeout::Explicit(Duration::ZERO)),
+            Duration::ZERO,
+            TEST_WALL_CLOCK,
+        ));
+        let critical = accepted(state.receive(
+            request(Urgency::Critical, Timeout::SenderDefault),
+            Duration::ZERO,
+            TEST_WALL_CLOCK,
+        ));
+
+        // A record with nothing to count draws nothing — except the message that never leaves
+        // on its own, which wears a full static bar as an accent.
+        assert_eq!(
+            record(&state, persistent).expiry_fraction(Duration::from_secs(5)),
+            None
+        );
+        assert_eq!(
+            record(&state, critical).expiry_fraction(Duration::from_secs(5)),
+            Some(1.0)
+        );
+    }
+
+    #[test]
+    fn a_replaced_notification_starts_its_countdown_over() {
+        let mut state = NotificationState::default();
+        let first = accepted(state.receive(
+            request(Urgency::Normal, Timeout::Explicit(Duration::from_secs(8))),
+            Duration::ZERO,
+            TEST_WALL_CLOCK,
+        ));
+        assert_eq!(
+            record(&state, first).expiry_fraction(Duration::from_secs(6)),
+            Some(0.25)
+        );
+
+        let mut replacement = request(Urgency::Normal, Timeout::Explicit(Duration::from_secs(8)));
+        replacement.replaces_id = Some(first.id);
+        let second = accepted(state.receive(replacement, Duration::from_secs(6), TEST_WALL_CLOCK));
+
+        // Replacement rebuilds the record, so the bar resets to full on its own — nothing
+        // special-cases it.
+        assert_eq!(
+            record(&state, second).expiry_fraction(Duration::from_secs(6)),
+            Some(1.0)
+        );
+    }
+
     fn deadline_of(state: &NotificationState, lifecycle: LifecycleToken) -> Option<Duration> {
         state
             .records()

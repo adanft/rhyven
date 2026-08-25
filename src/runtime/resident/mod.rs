@@ -1119,6 +1119,9 @@ impl ResidentRuntime {
             .chain(self.bars.frame_recovery_remaining(self.now()))
             .chain(self.toast_arrival_remaining())
             .chain(self.toast_departure_remaining())
+            // A running countdown is a movement too: its bar owes a frame for the same reason
+            // a sliding card does, and stops owing them the moment it pauses or runs out.
+            .chain(self.toast_countdown_remaining())
             .chain(self.center_opening_remaining())
             .min()
             .map_or(timeout, |left| {
@@ -1315,6 +1318,30 @@ impl ResidentRuntime {
             .values()
             .filter_map(|arrived| Motion::starting(*arrived, motion::NORMAL).remaining(self.now()))
             .max()
+    }
+
+    /// How long until the soonest visible toast expires, or nothing when no countdown runs.
+    ///
+    /// This is what keeps the countdown bar moving on a settled column, which otherwise only
+    /// repaints when something changes. Nothing while every visible toast is paused or
+    /// persistent: a frozen bar draws once, so a hovered column owes no idle repaints at all.
+    /// A deadline already reached owes its close to the expiry timer, not to a repaint loop
+    /// spinning until the timer fires.
+    fn toast_countdown_remaining(&self) -> Option<Duration> {
+        let now = self.now();
+        self.state
+            .visible_toasts()
+            .iter()
+            .filter_map(|token| {
+                self.state
+                    .records()
+                    .iter()
+                    .find(|record| record.lifecycle == *token)
+            })
+            .filter_map(|record| record.deadline)
+            .map(|deadline| deadline.saturating_sub(now))
+            .filter(|remaining| !remaining.is_zero())
+            .min()
     }
 
     /// Notes that something under the preference directory moved.
@@ -4066,6 +4093,9 @@ fn toast_records<'a>(
                     action_widths: action_widths_at(action_widths, index),
                     arrival: arrivals.get(index).copied().unwrap_or(1.0),
                     departure: 0.0,
+                    // Read off the record at this frame's clock, so a paused toast holds its
+                    // frozen fraction and a replaced one starts over with its rebuilt record.
+                    expiry_fraction: record.expiry_fraction(now),
                     ..toast_card(record)
                 })
             }
@@ -4080,6 +4110,9 @@ fn toast_records<'a>(
                     action_widths: &[],
                     arrival: 1.0,
                     departure: leaving.motion.at(now),
+                    // The snapshot's own clock state, uninvented: an expired card slides out
+                    // with the empty bar it earned, not with one drawn back from nothing.
+                    expiry_fraction: leaving.record.expiry_fraction(now),
                     ..toast_card(&leaving.record)
                 })
             }
@@ -4110,6 +4143,9 @@ fn toast_card(record: &NotificationRecord) -> CardRecord<'_> {
         arrival: 1.0,
         departure: 0.0,
         opening: 1.0,
+        // The paint fills this in with the frame's clock; measurement and hit paths have no
+        // clock, and the bar they would compute moves no geometry anyway.
+        expiry_fraction: None,
         links: record.body_links.as_slice(),
         urgency: record.urgency,
         // A toast is a live record by definition: always actionable.
@@ -4162,6 +4198,9 @@ fn card_records<'a>(
                 .records()
                 .iter()
                 .any(|record| record.lifecycle.id == entry.id),
+            // Never in the centre: a record being read in the panel is not on its way anywhere,
+            // so no history card ever wears a countdown bar.
+            expiry_fraction: None,
             expanded: expanded.contains(&entry.id),
             // Nothing in the centre arrives: it is a list somebody opened, and every card in it
             // was already there.
@@ -6061,6 +6100,7 @@ mod tests {
             deletes: false,
             focused: false,
             allows_expansion: true,
+            expiry_fraction: None,
             id: NotificationId::new(1).expect("nonzero identifier"),
             app_name: "Example App",
             age: "2m",
@@ -6828,9 +6868,69 @@ mod tests {
         assert!(runtime.bounded_timeout(10_000) <= 500);
         assert_eq!(runtime.bounded_timeout(10), 10);
 
-        // With no compositor configured at all there is nothing to wait for.
+        // With no compositor configured at all there is nothing to wait for — once the visible
+        // toast's countdown is frozen, so it stops bounding the poll as well.
         runtime.hypr_sockets = None;
+        let token = runtime.state.visible_toasts()[0];
+        runtime.state.pause_expiry(token, runtime.now());
         assert_eq!(runtime.bounded_timeout(-1), -1);
+    }
+
+    #[test]
+    fn a_visible_countdown_bounds_the_poll_until_it_is_frozen() {
+        let mut runtime = runtime_with_notification();
+        // Nothing else pending, so the countdown is the only thing bounding the wait.
+        runtime.hypr_sockets = None;
+
+        // A settled column with a ticking toast still owes frames: the bar is a movement, and
+        // it is given frames rather than one wait the length of the timeout.
+        assert!(runtime.toast_countdown_remaining().is_some());
+        let timeout = runtime.bounded_timeout(-1);
+        assert!(timeout > 0);
+        assert!(timeout <= motion::FRAME.as_millis() as i32);
+
+        // Hover freezes the countdown, and a frozen bar draws once: no idle repaints at all.
+        let token = runtime.state.visible_toasts()[0];
+        runtime.state.pause_expiry(token, runtime.now());
+        assert_eq!(runtime.toast_countdown_remaining(), None);
+        assert_eq!(runtime.bounded_timeout(-1), -1);
+
+        // Resuming continues from the frozen remainder, so the frames come back with it.
+        runtime.state.resume_expiry(token, runtime.now());
+        assert!(runtime.toast_countdown_remaining().is_some());
+        assert!(runtime.bounded_timeout(-1) > 0);
+    }
+
+    #[test]
+    fn toast_records_carry_the_countdown_and_center_records_never_do() {
+        let mut runtime = runtime_with_notification();
+        let now = runtime.now();
+        let measured = Measured {
+            now,
+            ..Measured::default()
+        };
+
+        // The visible timed toast wears its remaining fraction, read at this frame's clock.
+        let records = toast_records(&runtime.state, &runtime.departing_toasts, measured);
+        assert_eq!(records.len(), 1);
+        let fraction = records[0]
+            .expiry_fraction
+            .expect("a timed toast counts down");
+        assert!(fraction > 0.0 && fraction <= 1.0);
+
+        // Paused, the card still sees a bar — the frozen remainder rather than a live clock.
+        let token = runtime.state.visible_toasts()[0];
+        runtime.state.pause_expiry(token, now);
+        let paused = toast_records(&runtime.state, &runtime.departing_toasts, measured);
+        assert!(paused[0].expiry_fraction.is_some());
+
+        // The centre reads the very same state and never wears one: a record being read in the
+        // panel is not on its way anywhere.
+        assert!(
+            center_records(&runtime)
+                .iter()
+                .all(|record| record.expiry_fraction.is_none())
+        );
     }
 
     #[test]
