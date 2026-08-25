@@ -119,7 +119,8 @@ impl ToastStack {
     /// the moment it exists, which is what keeps the one behind it from being drawn through.
     ///
     /// The offset lives here rather than in the scene because [`Self::hit`] and [`Self::hover`]
-    /// share this function: a card is pressed exactly where it is drawn, mid-arrival included.
+    /// share this function: a card is pressed or highlighted exactly where it is drawn,
+    /// mid-arrival included.
     pub(crate) fn cards(self, records: &[CardRecord<'_>]) -> Vec<Card> {
         records
             .iter()
@@ -149,7 +150,9 @@ impl ToastStack {
         let mut shapes = Vec::with_capacity(cards.len() * 4);
         let mut text = Vec::with_capacity(cards.len() * 4);
         for (index, card) in cards.iter().enumerate() {
-            let zone = hover.and_then(|(hovered, zone)| (hovered == index).then_some(zone));
+            let zone = hover.and_then(|(hovered, zone)| {
+                (hovered == index && !leaving(&records[index])).then_some(zone)
+            });
             card.compose(
                 &records[index],
                 zone,
@@ -184,9 +187,8 @@ impl ToastStack {
             })
     }
 
-    /// The card and zone under a point, or none between cards. Mirrors [`Self::hit`] exactly,
-    /// using [`Card::locate`] instead of [`Card::hit`] so a non-actionable card cannot show hover
-    /// feedback for a press it would not accept.
+    /// The card and zone under a point, or none between cards. Inert card surface is reported for
+    /// visual feedback, while [`Self::hit`] continues to reject it.
     pub(crate) fn hover(
         self,
         x: f32,
@@ -205,9 +207,8 @@ impl ToastStack {
     }
 
     /// Which card's own bounds contain a point, regardless of whether anything inside it is
-    /// actionable. Pausing a card's countdown on hover is unconditional — plain body text pauses
-    /// exactly as much as a button does — unlike [`Self::hover`], which only names a zone the
-    /// card can actually respond to and exists to drive the cursor and visual highlight instead.
+    /// actionable. Pausing a card's countdown on hover is unconditional and resolved separately
+    /// from the visual zone so cursor policy can never gate expiry.
     pub(crate) fn card_at(self, x: f32, y: f32, records: &[CardRecord<'_>]) -> Option<usize> {
         self.cards(records)
             .into_iter()
@@ -390,6 +391,11 @@ mod tests {
         assert!(stack.hit(dismiss.0, dismiss.1, &records).is_none());
         assert!(stack.hover(dismiss.0, dismiss.1, &records).is_none());
         assert!(stack.card_at(dismiss.0, dismiss.1, &records).is_none());
+        let stale_hover = stack.scene(&records, Some((0, CardZone::Dismiss)), 1.0, COLORS);
+        assert_eq!(
+            stale_hover.shapes[0].border.map(|border| border.color),
+            Some(COLORS.card_border)
+        );
 
         // The one below it is still a control, and still where it is drawn.
         let below = stack.cards(&records)[1];
@@ -581,6 +587,12 @@ mod tests {
             stack.hover(button.x + 1.0, button.y + 1.0, &records),
             Some((1, CardZone::Action(0)))
         );
+        let surface = cards[0].layout.bounds;
+        assert_eq!(
+            stack.hover(surface.x + 4.0, surface.y + 4.0, &records),
+            Some((0, CardZone::Surface))
+        );
+        assert_eq!(stack.hit(surface.x + 4.0, surface.y + 4.0, &records), None);
         // Between two cards there is nothing to hover, same as nothing to press.
         assert_eq!(
             stack.hover(
@@ -593,17 +605,19 @@ mod tests {
     }
 
     #[test]
-    fn card_at_finds_plain_body_text_that_hover_would_ignore() {
+    fn card_at_resolves_pause_independently_from_the_visual_zone() {
         let entries = entries(2);
         let stack = ToastStack::default();
         let records = records(&entries);
         let cards = stack.cards(&records);
         let body = cards[0].layout.bounds;
 
-        // No default action and no links: `hover` reports nothing here, since nothing on the
-        // card would respond to a press. `card_at` still finds it — a countdown pauses on any
-        // part of the card, actionable or not.
-        assert_eq!(stack.hover(body.x + 1.0, body.y + 1.0, &records), None);
+        // The visual path reports an inert surface zone. The independent pause path still names
+        // the card itself, without deriving expiry behavior from cursor or action policy.
+        assert_eq!(
+            stack.hover(body.x + 1.0, body.y + 1.0, &records),
+            Some((0, CardZone::Surface))
+        );
         assert_eq!(stack.card_at(body.x + 1.0, body.y + 1.0, &records), Some(0));
 
         // Between two cards there is nothing to pause either.
@@ -618,18 +632,21 @@ mod tests {
     }
 
     #[test]
-    fn only_the_hovered_card_receives_its_zone() {
+    fn only_the_hovered_card_receives_the_hover_border() {
         let entries = entries(2);
         let records = records(&entries);
 
-        // Hovering card 0's dismiss must not tint card 1's, and vice versa: each scene call only
-        // ever carries one (index, zone) pair, so this is really checking the routing, not the
-        // per-card fill logic already covered in card.rs's own tests.
+        // Each scene call only carries one (index, zone) pair, so card 1 must keep its ordinary
+        // border while card 0 gets the hover role.
         let hovered =
-            ToastStack::default().scene(&records, Some((0, CardZone::Dismiss)), 1.0, COLORS);
+            ToastStack::default().scene(&records, Some((0, CardZone::Surface)), 1.0, COLORS);
         let unhovered = ToastStack::default().scene(&records, None, 1.0, COLORS);
 
         assert_ne!(hovered.shapes, unhovered.shapes);
+        assert_eq!(
+            hovered.shapes[0].border.map(|border| border.color),
+            Some(COLORS.card_hover_border)
+        );
         // Card 1's shapes (surface, accent, dismiss) sit right after card 0's in the flat list.
         let card_shape_count = 3;
         assert_eq!(

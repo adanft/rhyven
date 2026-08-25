@@ -125,6 +125,15 @@ pub(crate) enum CenterZone {
     Card(usize, CardZone),
 }
 
+impl CenterZone {
+    pub(crate) const fn uses_pointer_cursor(self) -> bool {
+        match self {
+            Self::ClearButton | Self::Dnd => true,
+            Self::Card(_, zone) => zone.uses_pointer_cursor(),
+        }
+    }
+}
+
 /// One placed card and the record it came from.
 #[derive(Debug, Clone, PartialEq)]
 pub(crate) struct CenterRow {
@@ -476,9 +485,8 @@ impl CenterLayout {
         None
     }
 
-    /// The control or card zone under a point, mirroring [`Self::hit`] exactly but using
-    /// [`Card::locate`] so a non-actionable card cannot show hover feedback for a press it would
-    /// not accept.
+    /// The control or card zone under a point. Card surface zones are visual-only; [`Self::hit`]
+    /// still rejects inert card content.
     pub(crate) fn hover(
         self,
         x: f32,
@@ -792,7 +800,7 @@ mod tests {
     }
 
     #[test]
-    fn hover_mirrors_hit_for_the_centers_own_controls_and_each_card() {
+    fn hover_reports_header_controls_action_zones_and_inert_card_surface() {
         let layout = CenterLayout::new();
         let mut entries = entries(2);
         entries[1].actions = vec![NotificationAction {
@@ -821,6 +829,24 @@ mod tests {
                 0.0
             ),
             Some(CenterZone::Card(1, CardZone::Dismiss))
+        );
+        let first = &rows[0].card.layout.bounds;
+        assert_eq!(
+            layout.hover(first.x + 4.0, first.y + 4.0, &records, 0.0),
+            Some(CenterZone::Card(0, CardZone::Surface))
+        );
+        assert_eq!(
+            layout.hit(first.x + 4.0, first.y + 4.0, &records, 0.0),
+            None
+        );
+        assert_eq!(
+            layout.hover(
+                first.x + 4.0,
+                first.y + first.height + CARD_GAP * 0.5,
+                &records,
+                0.0,
+            ),
+            None
         );
         assert_eq!(
             layout.hover(layout.title().x, layout.title().y, &records, 0.0),
@@ -867,6 +893,31 @@ mod tests {
         assert!(contents(&scene).contains(&"summary 2"));
         assert!(contents(&scene).contains(&"body 2"));
         assert!(!contents(&scene).contains(&EMPTY_LABEL));
+    }
+
+    #[test]
+    fn exactly_one_center_card_gets_the_hover_border() {
+        let entries = entries(2);
+        let records = records(&entries);
+        let mut scratch = String::new();
+        let scene = CenterLayout::new().scene(
+            &records,
+            false,
+            0.0,
+            Some(CenterZone::Card(0, CardZone::Surface)),
+            1.0,
+            PALETTE,
+            &mut scratch,
+        );
+
+        assert_eq!(
+            scene.shapes[1].border.map(|border| border.color),
+            Some(COLORS.card_hover_border)
+        );
+        assert_eq!(
+            scene.shapes[4].border.map(|border| border.color),
+            Some(COLORS.card_border)
+        );
     }
 
     #[test]
@@ -995,6 +1046,29 @@ mod tests {
             layout.hover(viewport.x + 100.0, viewport.y - 1.0, &records, offset),
             None
         );
+        let visible_hover = layout.hover(viewport.x + 4.0, viewport.y + 1.0, &records, offset);
+        assert_eq!(visible_hover, Some(CenterZone::Card(1, CardZone::Surface)));
+        let mut hovered_scratch = String::new();
+        let hovered = layout.scene(
+            &records,
+            false,
+            offset,
+            visible_hover,
+            1.0,
+            PALETTE,
+            &mut hovered_scratch,
+        );
+        let clipped_surface = hovered
+            .shapes
+            .iter()
+            .find(|shape| {
+                shape.bounds == rows[0].card.layout.bounds
+                    && shape
+                        .border
+                        .is_some_and(|border| border.color == COLORS.card_hover_border)
+            })
+            .expect("the visible card portion keeps its hover outline");
+        assert_eq!(clipped_surface.clip.map(|clip| clip.bounds), Some(viewport));
         assert_eq!(
             offset + viewport.height,
             3.0 * 328.0 + 138.0 + 3.0 * CARD_GAP

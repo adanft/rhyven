@@ -161,6 +161,8 @@ pub(crate) const VISIBLE_ACTIONS: usize =
 pub(crate) struct CardColors {
     pub card_background: Color,
     pub card_border: Color,
+    /// The outline of whichever card the pointer is currently inside.
+    pub card_hover_border: Color,
     pub header_text: Color,
     pub control_background: Color,
     pub action_background: Color,
@@ -197,6 +199,7 @@ impl CardColors {
                 palette.background
             },
             card_border: palette.border,
+            card_hover_border: palette.secondary,
             focus_ring: palette.primary,
             header_text: palette.text_subtle,
             control_background: palette.surface_hover,
@@ -432,6 +435,18 @@ pub(crate) enum CardZone {
     /// The control that opens or closes a long body.
     Expand,
     WholeCard,
+    /// Pointer-only feedback for inert content inside the visible card bounds.
+    Surface,
+}
+
+impl CardZone {
+    /// Whether this zone is an explicit control or a link-capable body region.
+    pub(crate) const fn uses_pointer_cursor(self) -> bool {
+        matches!(
+            self,
+            Self::Dismiss | Self::Action(_) | Self::Body | Self::Expand
+        )
+    }
 }
 
 /// Where everything on a card sits.
@@ -633,10 +648,10 @@ impl Card {
         &self.actions[..self.action_count]
     }
 
-    /// The zone under a point, or none where the card is inert. Shared by [`Self::hit`], which
-    /// maps a zone to what pressing it means, and by hover resolution, which only needs the zone
-    /// itself — so the priority order (dismiss, then actions, then body, then the whole card)
-    /// exists in exactly one place instead of two that could drift apart.
+    /// The zone under a point, including pointer-only card surface feedback.
+    ///
+    /// Shared by [`Self::hit`] and hover resolution so the priority order (dismiss, expand,
+    /// action, link-capable body, default action, then inert surface) exists in exactly one place.
     pub(crate) fn locate(&self, x: f32, y: f32, record: &CardRecord<'_>) -> Option<CardZone> {
         if self.dismiss.contains(x, y) {
             return Some(CardZone::Dismiss);
@@ -652,10 +667,13 @@ impl Card {
         if self.layout.body_row.contains(x, y) && !record.links.is_empty() {
             return Some(CardZone::Body);
         }
-        // Pressing the card itself invokes the default action, which is how the specification
-        // says a notification is activated. Without one, the card stays inert.
-        (self.layout.bounds.contains(x, y) && record.actionable && record.has_default_action())
-            .then_some(CardZone::WholeCard)
+        if self.layout.bounds.contains(x, y) && record.actionable && record.has_default_action() {
+            return Some(CardZone::WholeCard);
+        }
+        self.layout
+            .bounds
+            .contains(x, y)
+            .then_some(CardZone::Surface)
     }
 
     /// Resolves a press inside this card. Anywhere without a control is inert.
@@ -672,17 +690,17 @@ impl Card {
             CardZone::WholeCard => Some(CardIntent::InvokeAction {
                 key: DEFAULT_ACTION.to_owned(),
             }),
+            CardZone::Surface => None,
         }
     }
 
     /// Appends this card's primitives, already scaled to physical pixels.
     ///
     /// `hover` names at most one zone, [`Self::locate`]'s own result at the current pointer
-    /// position — never a separate guess. A button zone's fill swaps to
-    /// [`Palette::surface_hover`]; it is never layered as a second shape on top of the existing
-    /// one, which would double-composite alpha against premultiplied output. The whole-card zone
-    /// is deliberately the exception: matching the reference design, hovering the card's own
-    /// body never recolors it — only its buttons read as interactive.
+    /// position — never a separate guess. Every zone gives the card its hover outline without
+    /// changing the fill. A button zone also swaps its own fill; it is never layered as a second
+    /// shape on top of the existing one, which would double-composite alpha against premultiplied
+    /// output.
     pub(crate) fn compose<'a>(
         &self,
         record: &CardRecord<'a>,
@@ -696,7 +714,9 @@ impl Card {
         let mut surface = self.surface;
         surface.fill = colors.card_background;
         if let Some(border) = surface.border.as_mut() {
-            border.color = if record.focused {
+            border.color = if hover.is_some() {
+                colors.card_hover_border
+            } else if record.focused {
                 colors.focus_ring
             } else {
                 colors.card_border
@@ -1882,7 +1902,7 @@ mod tests {
     }
 
     #[test]
-    fn locate_agrees_with_hit_on_every_zone() {
+    fn locate_prioritizes_actionable_zones_over_the_card_surface() {
         let actions = [action(DEFAULT_ACTION), action("archive")];
         let links = [BodyLink {
             range: 0..4,
@@ -1923,9 +1943,7 @@ mod tests {
     }
 
     #[test]
-    fn a_card_without_a_default_action_has_no_whole_card_zone() {
-        // The same guard hit() already enforces: hovering a card that cannot act must not show a
-        // hand cursor or a tint for nothing to click.
+    fn a_card_without_a_default_action_has_surface_hover_but_no_press() {
         let actions = [action("archive")];
         let subject = record(&actions, &[]);
         let card = Card::new(16.0, 92.0, &subject);
@@ -1936,12 +1954,20 @@ mod tests {
                 card.layout.bounds.y + 4.0,
                 &subject
             ),
+            Some(CardZone::Surface)
+        );
+        assert_eq!(
+            card.hit(
+                card.layout.bounds.x + 4.0,
+                card.layout.bounds.y + 4.0,
+                &subject
+            ),
             None
         );
     }
 
     #[test]
-    fn hovering_a_button_swaps_its_fill_but_the_whole_card_never_recolors() {
+    fn every_hover_zone_outlines_the_card_without_changing_its_fill() {
         let actions = [action("open")];
         let subject = record(&actions, &[]);
         let card = Card::new(16.0, 92.0, &subject);
@@ -1982,20 +2008,64 @@ mod tests {
         assert_eq!(hovered_action.len(), 4);
         assert_eq!(hovered_card.len(), 4);
 
-        // A button's own hover swaps exactly its own fill, nothing else.
+        // A button keeps its stronger local feedback while the card also gains its hover outline.
         assert_eq!(unhovered[2].fill, COLORS.control_background);
         assert_eq!(hovered_dismiss[2].fill, COLORS.control_hover);
         assert_eq!(hovered_dismiss[0].fill, unhovered[0].fill);
+        assert_eq!(
+            hovered_dismiss[0].border.map(|border| border.color),
+            Some(COLORS.card_hover_border)
+        );
 
         assert_eq!(unhovered[3].fill, COLORS.action_background);
         assert_eq!(hovered_action[3].fill, COLORS.control_hover);
         assert_eq!(hovered_action[0].fill, unhovered[0].fill);
+        assert_eq!(
+            hovered_action[0].border.map(|border| border.color),
+            Some(COLORS.card_hover_border)
+        );
 
-        // The whole-card zone is the one exception: the reference design never recolors the
-        // card's own body on hover, only its buttons read as interactive.
+        // Whole-card/default actions and inert surface hover alter only the outline, never fill.
         assert_eq!(unhovered[0].fill, COLORS.card_background);
         assert_eq!(hovered_card[0].fill, COLORS.card_background);
         assert_eq!(hovered_card[2].fill, unhovered[2].fill);
+        assert_eq!(
+            hovered_card[0].border.map(|border| border.color),
+            Some(COLORS.card_hover_border)
+        );
+        let mut hovered_surface = Vec::new();
+        card.compose(
+            &subject,
+            Some(CardZone::Surface),
+            1.0,
+            COLORS,
+            &mut hovered_surface,
+            &mut Vec::new(),
+        );
+        assert_eq!(hovered_surface[0].fill, COLORS.card_background);
+        assert_eq!(
+            hovered_surface[0].border.map(|border| border.color),
+            Some(COLORS.card_hover_border)
+        );
+    }
+
+    #[test]
+    fn focus_ring_returns_after_card_hover_leaves() {
+        let mut subject = record(&[], &[]);
+        subject.focused = true;
+        let card = Card::new(16.0, 92.0, &subject);
+        let compose_border = |hover| {
+            let mut shapes = Vec::new();
+            card.compose(&subject, hover, 1.0, COLORS, &mut shapes, &mut Vec::new());
+            shapes[0].border.map(|border| border.color)
+        };
+
+        assert_eq!(compose_border(None), Some(COLORS.focus_ring));
+        assert_eq!(
+            compose_border(Some(CardZone::Surface)),
+            Some(COLORS.card_hover_border)
+        );
+        assert_eq!(compose_border(None), Some(COLORS.focus_ring));
     }
 
     #[test]

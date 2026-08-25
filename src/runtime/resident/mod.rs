@@ -579,8 +579,7 @@ struct ResidentRuntime {
     center_focus: Option<NotificationId>,
     toast_hover: Option<(usize, CardZone)>,
     /// The toast card currently paused by hover, independent of `toast_hover`'s zone: a
-    /// countdown pauses on any part of the card, actionable or not, while the cursor and visual
-    /// highlight stay gated on whether the card would actually respond to a press.
+    /// countdown pauses on any part of the card without depending on visual or cursor policy.
     toast_hover_pause: Option<usize>,
     center_hover: Option<CenterZone>,
     seat: *mut wl_seat,
@@ -2159,10 +2158,8 @@ impl ResidentRuntime {
         );
         let stack = ToastStack::new(self.state.visible_capacity());
         let hover = stack.hover(x, y, &records);
-        // Pausing is unconditional — any part of the card, actionable or not, same as Noctalia:
-        // the cursor only becomes a pointer over a default action, but hovering plain body text
-        // still pauses the countdown. This is why it is checked against its own index rather
-        // than folded into `hover`, which only ever names a zone the card would respond to.
+        // Pausing is unconditional on every part of the card and deliberately resolved through
+        // its own index rather than inferred from the visual zone or cursor policy.
         let paused = stack.card_at(x, y, &records);
         drop(records);
         if self.toast_hover_pause != paused {
@@ -2182,7 +2179,7 @@ impl ResidentRuntime {
             return;
         }
         self.toast_hover = hover;
-        self.apply_cursor_shape(cursor_shape_for_hover(hover.is_some()));
+        self.apply_cursor_shape(cursor_shape_for_card_hover(hover.map(|(_, zone)| zone)));
         self.toasts.mark_all_dirty();
         self.try_render();
     }
@@ -2225,7 +2222,7 @@ impl ResidentRuntime {
             return;
         }
         self.center_hover = hover;
-        self.apply_cursor_shape(cursor_shape_for_hover(hover.is_some()));
+        self.apply_cursor_shape(cursor_shape_for_center_hover(hover));
         self.center.pacing.mark_dirty();
         self.try_render();
     }
@@ -2808,8 +2805,8 @@ impl ResidentRuntime {
 
     /// The hover a given toast instance should visually show. Only the instance the pointer is
     /// physically over highlights its card; pause/resume of its expiry stays driven by the
-    /// global `toast_hover` regardless — this only scopes the *visual* highlight so it does not
-    /// bleed onto every duplicate column across every monitor.
+    /// global `toast_hover_pause` regardless — this only scopes the *visual* highlight so it does
+    /// not bleed onto every duplicate column across every monitor.
     fn hover_for(&self, index: usize) -> Option<(usize, CardZone)> {
         let PointerFocus::Toast(surface) = self.pointer_focus else {
             return None;
@@ -3140,7 +3137,7 @@ impl ResidentRuntime {
         if result.is_ok() {
             self.center.pacing.mark_render_succeeded();
             if hover_changed {
-                self.apply_cursor_shape(cursor_shape_for_hover(self.center_hover.is_some()));
+                self.apply_cursor_shape(cursor_shape_for_center_hover(self.center_hover));
             }
         } else {
             self.log.error(
@@ -3541,14 +3538,26 @@ impl ResidentRuntime {
     }
 }
 
-/// Every zone a card, center, or bar layout returns is, by construction, one its own `locate`/
-/// `hover` only reports when it is genuinely clickable — so hovering anything at all warrants
-/// the same one cursor shape, and only bare space warrants the arrow.
+/// Boolean cursor policy for the bar, whose hover has already been filtered to real controls.
 fn cursor_shape_for_hover(hovering: bool) -> u32 {
     if hovering {
         WP_CURSOR_SHAPE_DEVICE_V1_SHAPE_POINTER
     } else {
         WP_CURSOR_SHAPE_DEVICE_V1_SHAPE_DEFAULT
+    }
+}
+
+fn cursor_shape_for_card_hover(hover: Option<CardZone>) -> u32 {
+    match hover {
+        Some(zone) if zone.uses_pointer_cursor() => WP_CURSOR_SHAPE_DEVICE_V1_SHAPE_POINTER,
+        _ => WP_CURSOR_SHAPE_DEVICE_V1_SHAPE_DEFAULT,
+    }
+}
+
+fn cursor_shape_for_center_hover(hover: Option<CenterZone>) -> u32 {
+    match hover {
+        Some(zone) if zone.uses_pointer_cursor() => WP_CURSOR_SHAPE_DEVICE_V1_SHAPE_POINTER,
+        _ => WP_CURSOR_SHAPE_DEVICE_V1_SHAPE_DEFAULT,
     }
 }
 
@@ -7086,6 +7095,49 @@ mod tests {
     }
 
     #[test]
+    fn notification_cursor_shape_depends_on_the_typed_hover_zone() {
+        for zone in [CardZone::Surface, CardZone::WholeCard] {
+            assert_eq!(
+                cursor_shape_for_card_hover(Some(zone)),
+                WP_CURSOR_SHAPE_DEVICE_V1_SHAPE_DEFAULT
+            );
+            assert_eq!(
+                cursor_shape_for_center_hover(Some(CenterZone::Card(0, zone))),
+                WP_CURSOR_SHAPE_DEVICE_V1_SHAPE_DEFAULT
+            );
+        }
+        for zone in [
+            CardZone::Dismiss,
+            CardZone::Expand,
+            CardZone::Action(0),
+            CardZone::Body,
+        ] {
+            assert_eq!(
+                cursor_shape_for_card_hover(Some(zone)),
+                WP_CURSOR_SHAPE_DEVICE_V1_SHAPE_POINTER
+            );
+            assert_eq!(
+                cursor_shape_for_center_hover(Some(CenterZone::Card(0, zone))),
+                WP_CURSOR_SHAPE_DEVICE_V1_SHAPE_POINTER
+            );
+        }
+        for zone in [CenterZone::ClearButton, CenterZone::Dnd] {
+            assert_eq!(
+                cursor_shape_for_center_hover(Some(zone)),
+                WP_CURSOR_SHAPE_DEVICE_V1_SHAPE_POINTER
+            );
+        }
+        assert_eq!(
+            cursor_shape_for_card_hover(None),
+            WP_CURSOR_SHAPE_DEVICE_V1_SHAPE_DEFAULT
+        );
+        assert_eq!(
+            cursor_shape_for_center_hover(None),
+            WP_CURSOR_SHAPE_DEVICE_V1_SHAPE_DEFAULT
+        );
+    }
+
+    #[test]
     fn abandon_toast_hover_resumes_the_record_it_was_pausing() {
         let mut runtime = runtime_with_notification();
         let lifecycle = runtime.state.visible_toasts()[0];
@@ -7097,6 +7149,26 @@ mod tests {
 
         assert!(runtime.toast_hover.is_none());
         assert!(runtime.toast_hover_pause.is_none());
+        let record = runtime
+            .state
+            .records()
+            .iter()
+            .find(|record| record.lifecycle == lifecycle)
+            .expect("the record still exists");
+        assert!(record.paused_remaining.is_none());
+        assert!(record.deadline.is_some());
+    }
+
+    #[test]
+    fn toast_pause_is_resumed_even_without_a_visual_hover_zone() {
+        let mut runtime = runtime_with_notification();
+        let lifecycle = runtime.state.visible_toasts()[0];
+        runtime.state.pause_expiry(lifecycle, Duration::ZERO);
+        runtime.toast_hover = None;
+        runtime.toast_hover_pause = Some(0);
+
+        assert!(runtime.abandon_toast_hover());
+
         let record = runtime
             .state
             .records()
