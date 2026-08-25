@@ -1266,7 +1266,8 @@ pub(crate) fn compose(view: View<'_>) -> OverlayScene {
                 // card cut mid-body against the panel's edge reads as a rendering fault, not as
                 // an invitation to scroll. The space it would half-fill stays panel.
                 let row = layout.row_for(controls, index);
-                if row.y > viewport.y
+                if !matches!(controls[index].kind, ControlKind::Devices { .. })
+                    && row.y > viewport.y
                     && row.y + layout.row_height(controls, index)
                         > viewport.y + viewport.height + 0.5
                 {
@@ -2197,7 +2198,7 @@ mod tests {
     }
 
     /// The panel exactly as the report's screenshot had it: quick sliders, the five cards, and
-    /// the Ethernet section open on an info row plus one saved profile.
+    /// the Ethernet section open on an info row plus several saved profiles.
     fn ethernet_open_controls() -> Vec<Control> {
         let card = |id, label: &str, state: &str, healthy| Control {
             id,
@@ -2273,19 +2274,61 @@ mod tests {
                 glyph: "p",
                 label: "Wired profile".into(),
                 kind: ControlKind::Devices {
-                    options: vec![DeviceOption {
-                        name: "/profile/1".into(),
-                        description: "Wired connection 1".into(),
-                        is_default: true,
-                        removable: false,
-                        meta: Some("Active".into()),
-                        action: RowAction::Switch,
-                        glyph: None,
-                        locked: false,
-                    }],
+                    options: (1..=5)
+                        .map(|profile| DeviceOption {
+                            name: format!("/profile/{profile}"),
+                            description: format!("Wired connection {profile}"),
+                            is_default: profile == 1,
+                            removable: false,
+                            meta: Some(if profile == 1 { "Active" } else { "Available" }.into()),
+                            action: RowAction::Switch,
+                            glyph: None,
+                            locked: false,
+                        })
+                        .collect(),
                 },
             },
         ]
+    }
+
+    #[test]
+    fn open_ethernet_draws_profiles_that_intersect_the_viewport() {
+        let controls = ethernet_open_controls();
+        let mut opened = view(&controls);
+        opened.height = 648;
+        opened.open = Some(Section::Ethernet);
+
+        let scene = compose(opened);
+
+        assert!(
+            scene
+                .text
+                .iter()
+                .any(|text| text.content == "Wired connection 1")
+        );
+    }
+
+    #[test]
+    fn scrolling_open_ethernet_reaches_the_last_saved_profile() {
+        let controls = ethernet_open_controls();
+        let open = Some(Section::Ethernet);
+        let layout = Layout::anchored_open(422, 648, 211.0, &controls, 0, open);
+        let max_scroll = layout.max_scroll_for(&controls);
+        assert!(max_scroll > 0);
+        let mut scrolled = view(&controls);
+        scrolled.width = 422;
+        scrolled.height = 648;
+        scrolled.open = open;
+        scrolled.scroll = max_scroll;
+
+        let scene = compose(scrolled);
+
+        assert!(
+            scene
+                .text
+                .iter()
+                .any(|text| text.content == "Wired connection 5")
+        );
     }
 
     #[test]
