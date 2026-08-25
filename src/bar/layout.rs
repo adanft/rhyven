@@ -125,7 +125,11 @@ pub(crate) struct BarColors {
     pill_hover: Color,
     text_primary: Color,
     text_on_focus: Color,
-    text_muted: Color,
+    /// A module that is present but switched off — a muted speaker, a powered-down radio, an
+    /// empty bell. Drawn in the outline tone rather than the secondary text tone: "off" has to
+    /// read at a glance as clearly dimmer than every reading around it, exactly as the
+    /// reference paints its disabled modules.
+    module_muted: Color,
     module_accent: Color,
     /// A connected radio, a charging battery: the strongest hue the shell has.
     module_engaged: Color,
@@ -151,7 +155,7 @@ impl BarColors {
             pill_hover: palette.secondary,
             text_primary: palette.text,
             text_on_focus: palette.on_accent,
-            text_muted: palette.text_muted,
+            module_muted: palette.border,
             module_accent: palette.info,
             module_engaged: palette.primary,
             module_calm: palette.secondary,
@@ -879,7 +883,7 @@ fn module_width(module: &ModuleContent) -> f32 {
 const fn tint_color(tint: ModuleTint, colors: BarColors) -> Color {
     match tint {
         ModuleTint::Normal => colors.text_primary,
-        ModuleTint::Muted => colors.text_muted,
+        ModuleTint::Muted => colors.module_muted,
         ModuleTint::Warning => colors.module_warning,
         ModuleTint::Danger => colors.module_danger,
         ModuleTint::Accent => colors.module_accent,
