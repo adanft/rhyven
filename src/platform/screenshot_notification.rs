@@ -14,15 +14,17 @@ const FILE_HINT: &str = "x-wayface-file";
 
 /// Shows the notification before returning.
 ///
-/// Blocking on purpose: every announcer of a capture is a process about to exit, so work handed
-/// to a background thread — as an earlier revision did through a channel — would die unspoken,
-/// its main returning before the thread ever ran.
+/// The overlay calls this only from its owned failure-reporter worker. The detached capture process
+/// also waits here deliberately so its final notification cannot die with the process.
 pub(super) fn notify_blocking(summary: &str, body: &str, image: Option<&Path>) {
-    show_notification(Notification {
+    let delivered = show_notification(Notification {
         summary: summary.into(),
         body: body.into(),
         image: image.map(Path::to_path_buf),
     });
+    if !delivered {
+        eprintln!("wayface: screenshot notification could not be delivered");
+    }
 }
 
 #[derive(Debug)]
@@ -32,21 +34,24 @@ struct Notification {
     image: Option<PathBuf>,
 }
 
-fn show_notification(notification: Notification) {
+fn show_notification(notification: Notification) -> bool {
     // Nothing waits for an answer any more. What the user presses is answered by the shell that
     // stored the capture's path, so this process has only to announce it and stop.
-    if matches!(run_notification(&notification), NotificationResult::Failed)
-        && notification.image.is_some()
-    {
+    let result = run_notification(&notification);
+    if matches!(result, NotificationResult::Failed) && notification.image.is_some() {
         // Older notify-send implementations and servers can reject hints. A plain notification
         // still reports capture success without retrying a timed-out request; it loses the
         // buttons, because the server was never told which file they would be about.
-        run_notification(&Notification {
-            summary: notification.summary.clone(),
-            body: notification.body.clone(),
-            image: None,
-        });
+        return matches!(
+            run_notification(&Notification {
+                summary: notification.summary,
+                body: notification.body,
+                image: None,
+            }),
+            NotificationResult::Completed
+        );
     }
+    matches!(result, NotificationResult::Completed)
 }
 
 /// Whether the notification was delivered.

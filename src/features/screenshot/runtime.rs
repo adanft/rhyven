@@ -12,7 +12,74 @@ use crate::runtime::overlay::{
 use crate::shared::ui::motion;
 use crate::shared::ui::{Motion, Rect};
 use crate::theme::Theme;
+use std::path::PathBuf;
+use std::sync::mpsc::{self, SyncSender, TrySendError};
+use std::thread::{self, JoinHandle};
 use std::time::{Duration, Instant};
+
+struct FailureReport {
+    summary: String,
+    body: String,
+    image: Option<PathBuf>,
+}
+
+struct FailureReporter {
+    sender: Option<SyncSender<FailureReport>>,
+    worker: Option<JoinHandle<()>>,
+}
+
+impl FailureReporter {
+    fn new() -> Self {
+        let (sender, receiver) = mpsc::sync_channel::<FailureReport>(1);
+        let worker = thread::Builder::new()
+            .name("screenshot-failure-notifier".into())
+            .spawn(move || {
+                while let Ok(report) = receiver.recv() {
+                    screenshot::notify_blocking(
+                        &report.summary,
+                        &report.body,
+                        report.image.as_deref(),
+                    );
+                }
+            });
+        match worker {
+            Ok(worker) => Self {
+                sender: Some(sender),
+                worker: Some(worker),
+            },
+            Err(error) => {
+                eprintln!("wayface: unable to start screenshot failure reporter: {error}");
+                Self {
+                    sender: None,
+                    worker: None,
+                }
+            }
+        }
+    }
+
+    fn submit(&self, summary: &str, body: &str, image: Option<&std::path::Path>) {
+        let Some(sender) = &self.sender else { return };
+        let report = FailureReport {
+            summary: summary.into(),
+            body: body.into(),
+            image: image.map(PathBuf::from),
+        };
+        if let Err(TrySendError::Full(_)) | Err(TrySendError::Disconnected(_)) =
+            sender.try_send(report)
+        {
+            eprintln!("wayface: screenshot failure notification was not admitted");
+        }
+    }
+}
+
+impl Drop for FailureReporter {
+    fn drop(&mut self) {
+        self.sender.take();
+        if let Some(worker) = self.worker.take() {
+            let _ = worker.join();
+        }
+    }
+}
 
 pub(crate) struct ScreenshotFeature {
     model: ScreenshotModel,
@@ -21,6 +88,7 @@ pub(crate) struct ScreenshotFeature {
     width: i32,
     height: i32,
     pending_request: Option<Request>,
+    failure_reporter: FailureReporter,
     /// This overlay's own clock. Started when it opens, which is also the last moment before
     /// anything on it can move.
     opened: Instant,
@@ -40,6 +108,7 @@ impl Default for ScreenshotFeature {
             width: 0,
             height: 0,
             pending_request: None,
+            failure_reporter: FailureReporter::new(),
             opened: Instant::now(),
             cursor_motion: None,
         }
@@ -122,9 +191,10 @@ impl OverlayFeature for ScreenshotFeature {
         // Launched detached and forgotten, then this session leaves. The capture must not be
         // ours to kill: the reference learnt that a capture owned by its panel dies with the
         // panel, and this session's teardown was killing the selection mid-drag the same way.
-        // The failure announcement blocks, because this session exits right after it.
+        // Admission is nonblocking; the reporter outlives dismissal and is joined only when
+        // the completed overlay session is torn down.
         if let Err(error) = screenshot::spawn_detached(&request) {
-            screenshot::notify_blocking("Unavailable", &error, None);
+            self.failure_reporter.submit("Unavailable", &error, None);
         }
         self.model.dismissed = true;
         OverlayEffect::Dismiss
