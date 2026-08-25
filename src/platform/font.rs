@@ -11,7 +11,8 @@ use super::cairo::{
     cairo_surface_destroy, cairo_surface_flush, cairo_surface_status,
 };
 use crate::shared::ui::{
-    CursorStop, FontStack, FontWeight, LineMetrics, TextAlignment, TextCursorMap, TextOverflow,
+    Color, CursorStop, FontStack, FontWeight, LineMetrics, TextAlignment, TextCursorMap,
+    TextOverflow,
 };
 use std::ffi::{c_char, c_double, c_int, c_void};
 use std::ops::Range;
@@ -24,6 +25,7 @@ const PANGO_ELLIPSIZE_NONE: c_int = 0;
 const PANGO_ELLIPSIZE_MIDDLE: c_int = 2;
 const PANGO_ELLIPSIZE_END: c_int = 3;
 const CAIRO_STATUS_SUCCESS: c_int = 0;
+const CAIRO_FORMAT_ARGB32: c_int = 0;
 const CAIRO_FORMAT_A8: c_int = 2;
 const CAIRO_OPERATOR_CLEAR: c_int = 0;
 const CAIRO_OPERATOR_OVER: c_int = 2;
@@ -170,15 +172,64 @@ pub struct TextRunRequest<'a> {
     pub alignment: TextAlignment,
     pub overflow: TextOverflow,
     pub weight: FontWeight,
+    /// The run's text color. Only a color-promoted run reads it: its opaque rgb is baked into
+    /// the bitmap for the glyphs no color font paints itself. Alpha is never baked — the
+    /// renderer applies it at draw time — and shaping never reads any of it, so measurement
+    /// stays color-independent.
+    pub color: Color,
 }
 
-/// A cropped grayscale-alpha text bitmap and its placement relative to its baseline.
+/// How `RasterizedText::pixels` are encoded.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum TextPixelFormat {
+    /// One coverage byte per pixel, tinted with the run color at draw time.
+    Alpha,
+    /// Four premultiplied RGBA bytes per pixel, carrying the glyphs' own colors.
+    Rgba,
+}
+
+impl TextPixelFormat {
+    pub const fn bytes_per_pixel(self) -> usize {
+        match self {
+            Self::Alpha => 1,
+            Self::Rgba => 4,
+        }
+    }
+}
+
+/// A cropped text bitmap and its placement relative to its baseline.
 pub struct RasterizedText {
     pub width: i32,
     pub height: i32,
     pub offset_x: i32,
     pub offset_y: i32,
+    pub format: TextPixelFormat,
     pub pixels: Vec<u8>,
+}
+
+/// Whether Pango plausibly resolves part of this run to a color emoji font.
+///
+/// The ranges are deliberately broad, because a false positive is harmless by construction: a
+/// promoted glyph no color font paints is painted by Cairo with the source color, which the
+/// rasterizer sets to the exact run color, so the drawn pixels match the tinted alpha path —
+/// only the cache keying and texture format differ. A false negative, by contrast, tints an
+/// emoji into a flat silhouette, so uncertainty resolves toward promotion.
+pub fn is_color_promoted(content: &str) -> bool {
+    content.chars().any(|character| {
+        matches!(
+            character,
+            // Mahjong tiles through symbols, pictographs, and Symbols Extended-A.
+            '\u{1F000}'..='\u{1FAFF}'
+            // Miscellaneous symbols and dingbats: hearts, weather, hands, scissors.
+            | '\u{2600}'..='\u{27BF}'
+            // Miscellaneous symbols and arrows: the emoji-presentation stars and circles.
+            | '\u{2B00}'..='\u{2BFF}'
+            // Miscellaneous technical: watch, hourglass, media controls.
+            | '\u{2300}'..='\u{23FF}'
+            // Variation selector-16 requests emoji presentation for its base character.
+            | '\u{FE0F}'
+        )
+    })
 }
 
 /// Renderer-thread Pango text state.
@@ -190,40 +241,64 @@ impl FontRasterizer {
         Ok(Self)
     }
 
-    /// Shapes and rasterizes a complete UTF-8 run into a bounded grayscale-alpha bitmap.
+    /// Shapes and rasterizes a complete UTF-8 run into a bounded bitmap. A run without a
+    /// plausible color glyph keeps the historical grayscale-alpha path byte for byte; a
+    /// color-promoted run is painted in full color so emoji keep their native palette.
     pub fn rasterize(&mut self, request: TextRunRequest<'_>) -> Result<RasterizedText, String> {
         let layout = self.create_layout(request)?;
         let (ink, _) = layout.pixel_extents();
         let baseline = layout.baseline_pixels()?;
+        let format = if is_color_promoted(request.content) {
+            TextPixelFormat::Rgba
+        } else {
+            TextPixelFormat::Alpha
+        };
         if ink.width <= 0 || ink.height <= 0 {
             return Ok(RasterizedText {
                 width: 0,
                 height: 0,
                 offset_x: ink.x,
                 offset_y: ink.y - baseline,
+                format,
                 pixels: Vec::new(),
             });
         }
-        validate_bitmap_bounds(ink.width, ink.height)?;
-        let surface = ImageSurface::new(ink.width, ink.height)?;
+        validate_bitmap_bounds(ink.width, ink.height, format.bytes_per_pixel())?;
+        let surface = ImageSurface::new(cairo_format(format), ink.width, ink.height)?;
         let context = CairoContextOwner::new(&surface)?;
         // SAFETY: The context and layout are live; translating by the ink origin crops the layout exactly.
         unsafe {
             cairo_set_operator(context.raw, CAIRO_OPERATOR_CLEAR);
             cairo_paint(context.raw);
             cairo_set_operator(context.raw, CAIRO_OPERATOR_OVER);
-            cairo_set_source_rgba(context.raw, 1.0, 1.0, 1.0, 1.0);
+            // A promoted run bakes its opaque rgb so the glyphs no color font paints match
+            // the tinted alpha path exactly. The run alpha stays with the renderer, which
+            // applies it at draw time for both formats — baking it too would apply it twice.
+            match format {
+                TextPixelFormat::Alpha => cairo_set_source_rgba(context.raw, 1.0, 1.0, 1.0, 1.0),
+                TextPixelFormat::Rgba => cairo_set_source_rgba(
+                    context.raw,
+                    f64::from(request.color.red),
+                    f64::from(request.color.green),
+                    f64::from(request.color.blue),
+                    1.0,
+                ),
+            }
             cairo_move_to(context.raw, -f64::from(ink.x), -f64::from(ink.y));
             pango_cairo_update_layout(context.raw, layout.raw);
             pango_cairo_show_layout(context.raw, layout.raw);
         }
         context.check_status()?;
-        let pixels = surface.copy_alpha_pixels(ink.width, ink.height)?;
+        let pixels = match format {
+            TextPixelFormat::Alpha => surface.copy_alpha_pixels(ink.width, ink.height)?,
+            TextPixelFormat::Rgba => surface.copy_rgba_pixels(ink.width, ink.height)?,
+        };
         Ok(RasterizedText {
             width: ink.width,
             height: ink.height,
             offset_x: ink.x,
             offset_y: ink.y - baseline,
+            format,
             pixels,
         })
     }
@@ -284,7 +359,7 @@ impl FontRasterizer {
         }
         let text = std::ffi::CString::new(request.content)
             .map_err(|_| "text runs cannot contain NUL bytes")?;
-        let surface = ImageSurface::new(1, 1)?;
+        let surface = ImageSurface::new(CAIRO_FORMAT_A8, 1, 1)?;
         let context = CairoContextOwner::new(&surface)?;
         // SAFETY: The Cairo context is live and Pango returns a GObject owned by the caller.
         let raw = unsafe { pango_cairo_create_layout(context.raw) };
@@ -323,15 +398,15 @@ struct ImageSurface {
 }
 
 impl ImageSurface {
-    fn new(width: i32, height: i32) -> Result<Self, String> {
+    fn new(format: c_int, width: i32, height: i32) -> Result<Self, String> {
         // SAFETY: Cairo creates and returns an owned image surface for positive dimensions.
-        let raw = unsafe { cairo_image_surface_create(CAIRO_FORMAT_A8, width, height) };
+        let raw = unsafe { cairo_image_surface_create(format, width, height) };
         if raw.is_null() || unsafe { cairo_surface_status(raw) } != CAIRO_STATUS_SUCCESS {
             if !raw.is_null() {
                 // SAFETY: `raw` was returned by Cairo and has not been destroyed.
                 unsafe { cairo_surface_destroy(raw) };
             }
-            return Err("Cairo could not create an alpha image surface".into());
+            return Err("Cairo could not create a text image surface".into());
         }
         Ok(Self { raw })
     }
@@ -362,6 +437,60 @@ impl ImageSurface {
         }
         Ok(pixels)
     }
+
+    fn copy_rgba_pixels(&self, width: i32, height: i32) -> Result<Vec<u8>, String> {
+        // SAFETY: Flushing makes Cairo's image memory current before reading it.
+        unsafe { cairo_surface_flush(self.raw) };
+        let stride = unsafe { cairo_image_surface_get_stride(self.raw) };
+        let data = unsafe { cairo_image_surface_get_data(self.raw) };
+        if data.is_null() {
+            return Err("Cairo returned an invalid color image surface".into());
+        }
+        let width = usize::try_from(width).map_err(|_| "text bitmap width is negative")?;
+        let height = usize::try_from(height).map_err(|_| "text bitmap height is negative")?;
+        let stride = usize::try_from(stride).map_err(|_| "text bitmap stride is negative")?;
+        let source_len = stride
+            .checked_mul(height)
+            .ok_or("text bitmap is too large")?;
+        // SAFETY: Cairo owns at least `stride * height` bytes for this flushed ARGB32 image surface.
+        let source = unsafe { std::slice::from_raw_parts(data, source_len) };
+        convert_argb32_rows_to_rgba(source, width, height, stride)
+    }
+}
+
+/// Repacks Cairo's premultiplied ARGB32 rows into tightly packed premultiplied RGBA bytes.
+///
+/// Cairo stores each pixel as one native-endian 32-bit word with alpha in the top byte, so
+/// reading through `u32::from_ne_bytes` extracts the channels correctly on either endianness;
+/// on little-endian machines this is the documented B, G, R, A byte order with R and B swapped.
+fn convert_argb32_rows_to_rgba(
+    source: &[u8],
+    width: usize,
+    height: usize,
+    stride: usize,
+) -> Result<Vec<u8>, String> {
+    let row_bytes = width.checked_mul(4).ok_or("text bitmap is too large")?;
+    let source_len = stride
+        .checked_mul(height)
+        .ok_or("text bitmap is too large")?;
+    if stride < row_bytes || source.len() < source_len {
+        return Err("Cairo returned an invalid color image surface".into());
+    }
+    let mut pixels = Vec::with_capacity(
+        row_bytes
+            .checked_mul(height)
+            .ok_or("text bitmap is too large")?,
+    );
+    for row in source.chunks_exact(stride).take(height) {
+        for pixel in row[..row_bytes].chunks_exact(4) {
+            let word = u32::from_ne_bytes([pixel[0], pixel[1], pixel[2], pixel[3]]);
+            pixels.push((word >> 16) as u8);
+            pixels.push((word >> 8) as u8);
+            pixels.push(word as u8);
+            pixels.push((word >> 24) as u8);
+        }
+    }
+    Ok(pixels)
 }
 
 impl Drop for ImageSurface {
@@ -671,7 +800,7 @@ const fn pango_ellipsize(overflow: TextOverflow) -> c_int {
     }
 }
 
-fn validate_bitmap_bounds(width: i32, height: i32) -> Result<(), String> {
+fn validate_bitmap_bounds(width: i32, height: i32, bytes_per_pixel: usize) -> Result<(), String> {
     if width > MAX_TEXT_TEXTURE_DIMENSION || height > MAX_TEXT_TEXTURE_DIMENSION {
         return Err("shaped text exceeds the texture dimension limit".into());
     }
@@ -682,16 +811,27 @@ fn validate_bitmap_bounds(width: i32, height: i32) -> Result<(), String> {
                 .ok()
                 .and_then(|height| width.checked_mul(height))
         })
+        .and_then(|pixels| pixels.checked_mul(bytes_per_pixel))
         .filter(|&bytes| bytes <= MAX_TEXT_TEXTURE_BYTES)
         .ok_or("shaped text exceeds the texture byte limit")?;
     let _ = bytes;
     Ok(())
 }
 
+const fn cairo_format(format: TextPixelFormat) -> c_int {
+    match format {
+        TextPixelFormat::Alpha => CAIRO_FORMAT_A8,
+        TextPixelFormat::Rgba => CAIRO_FORMAT_ARGB32,
+    }
+}
+
 #[cfg(test)]
 mod tests {
-    use super::{FontRasterizer, TextRunRequest, pango_alignment, pango_lines, pango_width};
-    use crate::shared::ui::{FontStack, FontWeight, TextAlignment, TextOverflow};
+    use super::{
+        FontRasterizer, TextPixelFormat, TextRunRequest, convert_argb32_rows_to_rgba,
+        is_color_promoted, pango_alignment, pango_lines, pango_width,
+    };
+    use crate::shared::ui::{Color, FontStack, FontWeight, TextAlignment, TextOverflow};
 
     #[test]
     fn end_alignment_maps_to_pango_right() {
@@ -719,6 +859,7 @@ mod tests {
             maximum_lines: 1,
             alignment: TextAlignment::Start,
             overflow: TextOverflow::EndEllipsis,
+            color: Color::srgb8(255, 255, 255),
         };
         let raster = fonts
             .rasterize(request)
@@ -740,6 +881,7 @@ mod tests {
             maximum_lines,
             alignment: TextAlignment::Start,
             overflow: TextOverflow::EndEllipsis,
+            color: Color::srgb8(255, 255, 255),
         };
 
         let single = fonts.rasterize(run(1)).expect("one line rasterizes");
@@ -774,6 +916,7 @@ mod tests {
                 maximum_lines: 1,
                 alignment: TextAlignment::Start,
                 overflow: TextOverflow::Clip,
+                color: Color::srgb8(255, 255, 255),
             })
             .expect("UI font metrics should be available");
 
@@ -799,10 +942,88 @@ mod tests {
                 maximum_lines: 12,
                 alignment: TextAlignment::Start,
                 overflow: TextOverflow::EndEllipsis,
+                color: Color::srgb8(255, 255, 255),
             })
             .expect("a wrapped paragraph should measure");
 
         assert!(counted > 3, "measured {counted} lines");
         assert!(counted <= 12, "measured {counted} lines");
+    }
+
+    #[test]
+    fn plain_and_private_use_runs_stay_tintable() {
+        assert!(!is_color_promoted("office 12:45"));
+        // Private-use-area symbol glyphs are exactly the runs that must keep taking the run
+        // color, or every icon glyph would freeze at whatever color it was first drawn in.
+        assert!(!is_color_promoted("\u{f002} \u{e5c8}"));
+        assert!(!is_color_promoted(""));
+    }
+
+    #[test]
+    fn emoji_and_emoji_presentation_runs_promote_to_native_color() {
+        assert!(is_color_promoted("Build passed \u{1f642}"));
+        // A dingbat heart and a keycap both render through the color emoji font, the keycap
+        // only because variation selector-16 asks for emoji presentation.
+        assert!(is_color_promoted("\u{2764}\u{fe0f}"));
+        assert!(is_color_promoted("1\u{fe0f}\u{20e3}"));
+    }
+
+    #[test]
+    fn argb32_conversion_honours_stride_and_swaps_red_and_blue() {
+        // Two rows of two pixels with four padding bytes of stride per row. Each word is a
+        // premultiplied 0xAARRGGBB pixel; conversion only reorders channels, never rescales.
+        let mut source = Vec::new();
+        for word in [0x8040_1020_u32, 0xFF00_FF00] {
+            source.extend_from_slice(&word.to_ne_bytes());
+        }
+        source.extend_from_slice(&[0xAA; 4]);
+        for word in [0x0000_0000_u32, 0x4020_2020] {
+            source.extend_from_slice(&word.to_ne_bytes());
+        }
+        source.extend_from_slice(&[0xBB; 4]);
+
+        let pixels = convert_argb32_rows_to_rgba(&source, 2, 2, 12)
+            .expect("a well-formed ARGB32 image converts");
+        #[rustfmt::skip]
+        let expected = vec![
+            0x40, 0x10, 0x20, 0x80,
+            0x00, 0xFF, 0x00, 0xFF,
+            0x00, 0x00, 0x00, 0x00,
+            0x20, 0x20, 0x20, 0x40,
+        ];
+        assert_eq!(pixels, expected);
+        // A stride too small to hold a row is Cairo misbehaving, not a smaller image.
+        assert!(convert_argb32_rows_to_rgba(&source, 4, 2, 12).is_err());
+    }
+
+    #[test]
+    fn a_promoted_run_rasterizes_four_bytes_per_pixel() {
+        let Ok(mut fonts) = FontRasterizer::new() else {
+            return;
+        };
+        let run = |content| TextRunRequest {
+            weight: FontWeight::default(),
+            content,
+            font_stack: FontStack::UI,
+            pixel_size: 16,
+            maximum_width: None,
+            maximum_lines: 1,
+            alignment: TextAlignment::Start,
+            overflow: TextOverflow::Clip,
+            color: Color::srgb8(255, 255, 255),
+        };
+
+        let promoted = fonts.rasterize(run("\u{1f642}")).expect("emoji rasterizes");
+        let plain = fonts
+            .rasterize(run("office"))
+            .expect("plain text rasterizes");
+
+        assert_eq!(promoted.format, TextPixelFormat::Rgba);
+        assert_eq!(
+            promoted.pixels.len(),
+            (promoted.width * promoted.height * 4) as usize
+        );
+        assert_eq!(plain.format, TextPixelFormat::Alpha);
+        assert_eq!(plain.pixels.len(), (plain.width * plain.height) as usize);
     }
 }

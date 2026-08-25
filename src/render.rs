@@ -4,7 +4,9 @@
 //! `Renderer` owns every EGL and `wl_egl_window` resource it creates, and its
 //! destructor releases them before the associated `wl_surface` is destroyed.
 
-use crate::platform::font::{FontRasterizer, RasterizedText, TextRunRequest};
+use crate::platform::font::{
+    FontRasterizer, RasterizedText, TextPixelFormat, TextRunRequest, is_color_promoted,
+};
 use crate::platform::icon::{IconPixels, decode_local_image};
 use crate::platform::icon_worker::IconBitmapKey;
 use crate::platform::wayland::{wl_display, wl_surface};
@@ -186,6 +188,11 @@ struct TextRunKey {
     /// Part of the key for the same reason line count is: two weights of one string are two
     /// different bitmaps, and sharing an entry would draw whichever was rasterized first.
     weight: FontWeight,
+    /// `None` for tintable runs, which keep sharing one texture across every color exactly as
+    /// before. A color-promoted run bakes its rgb into the texture, so it is keyed per
+    /// quantized rgb. Alpha is excluded because it is never baked: the shader applies it at
+    /// draw time, and keying on it would mint a texture per frame of a fade.
+    color: Option<[u8; 3]>,
 }
 
 impl TextRunKey {
@@ -207,6 +214,7 @@ impl TextRunKey {
             overflow: text
                 .constraint
                 .map_or(TextOverflow::Clip, |constraint| constraint.overflow),
+            color: promoted_key_color(text.content, text.style.color),
         })
     }
 }
@@ -217,6 +225,8 @@ struct TextRunTexture {
     height: i32,
     offset_x: i32,
     offset_y: i32,
+    /// Whether the texture carries premultiplied native colors instead of a coverage mask.
+    native_color: bool,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Hash)]
@@ -526,6 +536,7 @@ impl Renderer {
                 maximum_lines: 1,
                 alignment: TextAlignment::Start,
                 overflow: TextOverflow::Clip,
+                color: text.style.color,
             },
             revision,
             selection,
@@ -558,6 +569,7 @@ impl Renderer {
                 alignment: constraint
                     .map_or(TextAlignment::Start, |constraint| constraint.alignment),
                 overflow: constraint.map_or(TextOverflow::Clip, |constraint| constraint.overflow),
+                color: text.style.color,
             },
             0,
             None,
@@ -601,6 +613,7 @@ impl Renderer {
             maximum_lines: 1,
             alignment: TextAlignment::Start,
             overflow: TextOverflow::Clip,
+            color: style.color,
         })
     }
 
@@ -625,6 +638,7 @@ impl Renderer {
             maximum_lines: 1,
             alignment: TextAlignment::Start,
             overflow: TextOverflow::Clip,
+            color: style.color,
         })
     }
 
@@ -880,8 +894,15 @@ impl Renderer {
         let texcoord = unsafe { glGetAttribLocation(program, c"a_texcoord".as_ptr()) };
         let surface_size = unsafe { glGetUniformLocation(program, c"u_surface_size".as_ptr()) };
         let color = unsafe { glGetUniformLocation(program, c"u_color".as_ptr()) };
+        let native = unsafe { glGetUniformLocation(program, c"u_native".as_ptr()) };
         let text_texture = unsafe { glGetUniformLocation(program, c"u_glyph".as_ptr()) };
-        if position < 0 || texcoord < 0 || surface_size < 0 || color < 0 || text_texture < 0 {
+        if position < 0
+            || texcoord < 0
+            || surface_size < 0
+            || color < 0
+            || native < 0
+            || text_texture < 0
+        {
             return Err("text shader is missing an expected attribute or uniform".into());
         }
         let (x, y) = snapped_text_run_origin(text.baseline, text_run);
@@ -913,6 +934,9 @@ impl Renderer {
                 text.style.color.blue,
                 text.style.color.alpha,
             );
+            // A native-color texture already carries its premultiplied rgb; the shader then
+            // uses u_color only for its alpha, so fades keep working.
+            glUniform1f(native, if text_run.native_color { 1.0 } else { 0.0 });
             glUniform1i(text_texture, 0);
             glActiveTexture(GL_TEXTURE0);
             glBindTexture(GL_TEXTURE_2D, text_run.texture);
@@ -960,8 +984,15 @@ impl Renderer {
         let texcoord = unsafe { glGetAttribLocation(program, c"a_texcoord".as_ptr()) };
         let surface_size = unsafe { glGetUniformLocation(program, c"u_surface_size".as_ptr()) };
         let color = unsafe { glGetUniformLocation(program, c"u_color".as_ptr()) };
+        let native = unsafe { glGetUniformLocation(program, c"u_native".as_ptr()) };
         let text_texture = unsafe { glGetUniformLocation(program, c"u_glyph".as_ptr()) };
-        if position < 0 || texcoord < 0 || surface_size < 0 || color < 0 || text_texture < 0 {
+        if position < 0
+            || texcoord < 0
+            || surface_size < 0
+            || color < 0
+            || native < 0
+            || text_texture < 0
+        {
             return Err("text shader is missing an expected attribute or uniform".into());
         }
         let positions = rotated_quad(
@@ -984,6 +1015,7 @@ impl Renderer {
                 icon_glyph.style.color.blue,
                 icon_glyph.style.color.alpha,
             );
+            glUniform1f(native, if text_run.native_color { 1.0 } else { 0.0 });
             glUniform1i(text_texture, 0);
             glActiveTexture(GL_TEXTURE0);
             glBindTexture(GL_TEXTURE_2D, text_run.texture);
@@ -1450,14 +1482,18 @@ void main() {
 }"#;
     const FRAGMENT: &[u8] = br#"precision mediump float;
 uniform vec4 u_color;
+uniform float u_native;
 uniform sampler2D u_glyph;
 varying vec2 v_texcoord;
 
 void main() {
-    float coverage = texture2D(u_glyph, v_texcoord).r;
-    float alpha = u_color.a * coverage;
-    if (alpha <= 0.0) discard;
-    gl_FragColor = vec4(u_color.rgb * alpha, alpha);
+    vec4 texel = texture2D(u_glyph, v_texcoord);
+    float alpha = u_color.a * texel.r;
+    vec4 tinted = vec4(u_color.rgb * alpha, alpha);
+    vec4 native = texel * u_color.a;
+    vec4 color = mix(tinted, native, u_native);
+    if (color.a <= 0.0) discard;
+    gl_FragColor = color;
 }"#;
 
     let vertex = unsafe { compile_shader(GL_VERTEX_SHADER, VERTEX)? };
@@ -1537,6 +1573,12 @@ void main() {
 }
 
 unsafe fn upload_text_run_texture(text_run: RasterizedText) -> Result<TextRunTexture, String> {
+    // GL_LUMINANCE keeps the one-byte coverage economics for tintable runs; a color-promoted
+    // run uploads its premultiplied native colors as GL_RGBA instead.
+    let (native_color, gl_format) = match text_run.format {
+        TextPixelFormat::Alpha => (false, GL_LUMINANCE),
+        TextPixelFormat::Rgba => (true, GL_RGBA),
+    };
     if text_run.width == 0 || text_run.height == 0 {
         return Ok(TextRunTexture {
             texture: 0,
@@ -1544,6 +1586,7 @@ unsafe fn upload_text_run_texture(text_run: RasterizedText) -> Result<TextRunTex
             height: text_run.height,
             offset_x: text_run.offset_x,
             offset_y: text_run.offset_y,
+            native_color,
         });
     }
     let expected_size = usize::try_from(text_run.width)
@@ -1553,6 +1596,7 @@ unsafe fn upload_text_run_texture(text_run: RasterizedText) -> Result<TextRunTex
                 .ok()
                 .and_then(|height| width.checked_mul(height))
         })
+        .and_then(|pixels| pixels.checked_mul(text_run.format.bytes_per_pixel()))
         .ok_or("glyph texture size overflows")?;
     if text_run.pixels.len() != expected_size {
         return Err("text run raster data has an unexpected size".into());
@@ -1572,11 +1616,11 @@ unsafe fn upload_text_run_texture(text_run: RasterizedText) -> Result<TextRunTex
         glTexImage2D(
             GL_TEXTURE_2D,
             0,
-            GL_LUMINANCE as i32,
+            gl_format as i32,
             text_run.width,
             text_run.height,
             0,
-            GL_LUMINANCE,
+            gl_format,
             GL_UNSIGNED_BYTE,
             text_run.pixels.as_ptr().cast(),
         );
@@ -1598,6 +1642,7 @@ unsafe fn upload_text_run_texture(text_run: RasterizedText) -> Result<TextRunTex
         height: text_run.height,
         offset_x: text_run.offset_x,
         offset_y: text_run.offset_y,
+        native_color,
     })
 }
 
@@ -1868,6 +1913,7 @@ fn text_run_request<'a>(text: Text<'a>, pixel_size: u32) -> Result<TextRunReques
         overflow: text
             .constraint
             .map_or(TextOverflow::Clip, |constraint| constraint.overflow),
+        color: text.style.color,
     })
 }
 
@@ -1934,6 +1980,9 @@ fn icon_glyph_run_key(icon_glyph: IconGlyph<'_>, pixel_size: u32) -> TextRunKey 
         maximum_lines: 1,
         alignment: TextAlignment::Start,
         overflow: TextOverflow::Clip,
+        // Symbol glyphs live in the private use area, which never promotes, so in practice
+        // every icon glyph keeps today's color-shared cache entry.
+        color: promoted_key_color(icon_glyph.content, icon_glyph.style.color),
     }
 }
 
@@ -1947,6 +1996,27 @@ fn icon_glyph_run_request<'a>(icon_glyph: IconGlyph<'a>, pixel_size: u32) -> Tex
         maximum_lines: 1,
         alignment: TextAlignment::Start,
         overflow: TextOverflow::Clip,
+        color: icon_glyph.style.color,
+    }
+}
+
+/// The rgb a color-promoted run bakes into its texture, quantized for cache keying, or `None`
+/// for the tintable runs that share one texture across every color.
+fn promoted_key_color(content: &str, color: Color) -> Option<[u8; 3]> {
+    is_color_promoted(content).then(|| {
+        [
+            quantized_channel(color.red),
+            quantized_channel(color.green),
+            quantized_channel(color.blue),
+        ]
+    })
+}
+
+fn quantized_channel(channel: f32) -> u8 {
+    if channel.is_finite() {
+        (channel.clamp(0.0, 1.0) * 255.0).round() as u8
+    } else {
+        0
     }
 }
 
@@ -2180,6 +2250,60 @@ mod tests {
     }
 
     #[test]
+    fn promoted_runs_key_per_color_while_tintable_runs_share_one_texture() {
+        let styled = |content, color| Text {
+            content,
+            baseline: (0.0, 0.0),
+            style: TextStyle::new(FontStack::UI, 16.0, color),
+            constraint: None,
+        };
+
+        // Tintable runs keep today's color-independent sharing: one alpha texture serves
+        // every color the style ever takes.
+        assert_eq!(
+            TextRunKey::new(styled("Build passed", Color::srgb8(255, 0, 0)), 16),
+            TextRunKey::new(styled("Build passed", Color::srgb8(0, 255, 0)), 16)
+        );
+        // A promoted run bakes its rgb into the texture, so each rgb is its own entry.
+        assert_ne!(
+            TextRunKey::new(
+                styled("Build passed \u{1f389}", Color::srgb8(255, 0, 0)),
+                16
+            ),
+            TextRunKey::new(
+                styled("Build passed \u{1f389}", Color::srgb8(0, 255, 0)),
+                16
+            )
+        );
+        // Alpha is applied by the shader, never baked, so a fade must not mint a texture per
+        // frame: the same rgb at two opacities shares one entry.
+        assert_eq!(
+            TextRunKey::new(
+                styled(
+                    "Build passed \u{1f389}",
+                    Color::srgb8(255, 0, 0).with_alpha(0.25)
+                ),
+                16
+            ),
+            TextRunKey::new(
+                styled("Build passed \u{1f389}", Color::srgb8(255, 0, 0)),
+                16
+            )
+        );
+    }
+
+    #[test]
+    fn private_use_icon_glyphs_never_promote_to_a_per_color_key() {
+        let glyph = IconGlyph::new(
+            "\u{f002}",
+            Rect::new(0.0, 0.0, 12.0, 12.0),
+            TextStyle::new(FontStack::SYMBOLS, 12.0, Color::srgb8(255, 0, 0)),
+        );
+
+        assert_eq!(icon_glyph_run_key(glyph, 12).color, None);
+    }
+
+    #[test]
     fn text_run_constraints_reject_non_positive_and_non_finite_widths() {
         assert_eq!(text_width_constraint(None), Ok(None));
         assert_eq!(text_width_constraint(Some(88.4)), Ok(Some(88)));
@@ -2264,6 +2388,7 @@ mod tests {
             height: 10,
             offset_x: -2,
             offset_y: -7,
+            native_color: false,
         };
 
         for scale in [1.0, 2.0, 3.0] {
@@ -2280,6 +2405,7 @@ mod tests {
             height,
             offset_x,
             offset_y,
+            native_color: false,
         }
     }
 
