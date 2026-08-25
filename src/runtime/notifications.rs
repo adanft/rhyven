@@ -138,9 +138,9 @@ const VALUE_WIDTH_CACHE_LIMIT: usize = 4096;
 const HYPR_RETRY_INTERVAL: Duration = Duration::from_secs(2);
 /// How long to wait before restarting a dropped audio subscription.
 const AUDIO_RETRY_INTERVAL: Duration = Duration::from_secs(5);
-/// How far one notch of the wheel moves a level on the bar. Five, because it is the step every
-/// other volume control on a desktop uses. One percent per notch, matching the reference: fine
-/// enough to land exactly where you meant, and a wheel's own repeat rate supplies the speed.
+/// How far one notch of the wheel moves a level on the bar. One percent per notch, matching the
+/// reference: fine enough to land exactly where you meant, and a wheel's own repeat rate
+/// supplies the speed.
 const VOLUME_STEP: i32 = 1;
 /// And how far one notch moves the screen's brightness. The same one, so one wheel behaves the
 /// same wherever on the bar it is used.
@@ -2829,8 +2829,19 @@ impl NotificationRuntime {
             audio::toggle_mute(direction);
         }
         let target = stepped_volume(endpoint.volume, notches);
-        if target != endpoint.volume {
-            audio::set_volume(endpoint, direction, target);
+        if target != endpoint.volume && audio::set_volume(endpoint, direction, target) {
+            // The cache steps to the level just asked for, so the next notch of the same burst
+            // steps from here rather than from a reading the daemon's change event has not
+            // refreshed yet — without this, every notch before that event lands computes the
+            // same target and a fast scroll moves the level by one. The event remains the
+            // authority: whatever the daemon actually did replaces this the moment it arrives.
+            let cached = match direction {
+                audio::Direction::Output => &mut self.audio.sink,
+                audio::Direction::Input => &mut self.audio.source,
+            };
+            cached.volume = target;
+            self.bars.mark_all_dirty();
+            self.try_render();
         }
         if endpoint.muted {
             self.adopt_audio(audio::query());
@@ -5643,6 +5654,22 @@ fn continuous_scroll_rows(value: i32) -> i32 {
         .unwrap_or_else(|| value.signum())
 }
 
+/// A conventional wheel detent's worth of continuous axis travel: fifteen logical pixels, in
+/// the protocol's 24.8 fixed point.
+const AXIS_UNITS_PER_NOTCH: i32 = 15 * 256;
+
+/// Converts an accumulated continuous axis value into wheel notches for a bar level.
+///
+/// Scaled by a detent's travel rather than per pixel: a level moves one percent per notch, and
+/// counting pixels would turn one detent into fifteen. A flick smaller than a detent still
+/// counts as one, so a cautious touchpad gesture moves the level instead of doing nothing.
+fn continuous_scroll_notches(value: i32) -> i32 {
+    value
+        .checked_div(AXIS_UNITS_PER_NOTCH)
+        .filter(|notches| *notches != 0)
+        .unwrap_or_else(|| value.signum())
+}
+
 fn close_reason_code(reason: CloseReason) -> u32 {
     match reason {
         CloseReason::Expired => 1,
@@ -6058,7 +6085,7 @@ unsafe extern "C" fn pointer_frame(data: *mut c_void, _: *mut wl_pointer) {
                 // Up raises. The wheel reports downward motion as positive, which is the
                 // opposite of what a level does.
                 PointerFocus::Bar(surface) => {
-                    app.scroll_bar_module(surface, -continuous_scroll_rows(value));
+                    app.scroll_bar_module(surface, -continuous_scroll_notches(value));
                 }
                 _ => {}
             }
@@ -6078,11 +6105,22 @@ unsafe extern "C" fn pointer_axis_discrete(
 ) {
     if axis == WL_POINTER_AXIS_VERTICAL_SCROLL
         && let Some(app) = unsafe { app(data) }
-        && app.pointer_focus == PointerFocus::Center
     {
-        // A discrete step supersedes the accumulated continuous value for this frame.
-        app.pending_axis = 0;
-        app.scroll_center(discrete);
+        match app.pointer_focus {
+            // A discrete step supersedes the accumulated continuous value for this frame.
+            PointerFocus::Center => {
+                app.pending_axis = 0;
+                app.scroll_center(discrete);
+            }
+            // The bar too: one detent of a wheel is one notch, and leaving it to the
+            // continuous fallback would count the detent's fifteen pixels of travel as
+            // fifteen notches.
+            PointerFocus::Bar(surface) => {
+                app.pending_axis = 0;
+                app.scroll_bar_module(surface, -discrete);
+            }
+            _ => {}
+        }
     }
 }
 /// The compositor reports that a press landed outside every whitelisted surface. That gesture
