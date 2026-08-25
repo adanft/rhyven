@@ -17,6 +17,26 @@ const ITEM_INTERFACE: &str = "org.kde.StatusNotifierItem";
 /// How deep `GetLayout` is asked to go. One level: the root and its immediate children.
 const DEPTH: i32 = 1;
 
+/// The identifier of a menu's top level, which is also the identifier its lifecycle events use
+/// for the menu as a whole.
+pub(crate) const ROOT: i32 = 0;
+
+/// The properties `GetLayout` is asked for, by name. Naming them is what keeps an application
+/// from serialising an icon per entry to answer a question about labels. `visible` is on the
+/// list because the decoder drops what it says to drop, and `children` because a few
+/// applications publish a submenu's child identifiers there and nowhere else.
+const LAYOUT_PROPERTIES: &[&str] = &[
+    "label",
+    "type",
+    "enabled",
+    "visible",
+    "children-display",
+    "toggle-type",
+    "toggle-state",
+    "icon-name",
+    "children",
+];
+
 /// What an entry is, once its properties have been read.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) enum EntryKind {
@@ -115,10 +135,27 @@ pub(crate) fn menu_path(bus: &SystemBus, service: &str, path: &str) -> Option<St
     .filter(|path| path.starts_with('/') && path != "/")
 }
 
-/// Reads a menu's top level.
+/// Asks the application to build one level before it is read.
 ///
-/// `AboutToShow` first, because a good number of applications build their menu only when asked —
-/// reading without it gets the empty shell they published at startup.
+/// Separated from the read on purpose, because the two are ordered differently at different
+/// levels. A submenu is asked first and read after: an application that builds a level on demand
+/// builds the one it was asked about. The root is read first and asked at most once per menu —
+/// some applications never answer the question there, and some rebuild their whole layout every
+/// time it is asked, so asking on every open would trade one stall for a storm.
+pub(crate) fn about_to_show(bus: &SystemBus, service: &str, menu: &str, parent: i32) -> bool {
+    bus.call(
+        Call {
+            service,
+            path: menu,
+            interface: MENU_INTERFACE,
+            method: "AboutToShow",
+        },
+        SystemBus::int_argument(parent),
+    )
+}
+
+/// Reads one level of a menu. The read alone: whether the application is asked to build the
+/// level first, and when, is [`about_to_show`]'s business and the caller's ordering.
 pub(crate) fn entries(bus: &SystemBus, service: &str, menu: &str, parent: i32) -> Vec<MenuEntry> {
     let target = |method| Call {
         service,
@@ -126,25 +163,9 @@ pub(crate) fn entries(bus: &SystemBus, service: &str, menu: &str, parent: i32) -
         interface: MENU_INTERFACE,
         method,
     };
-    // Asked about the level being opened, not about the root: an application that builds a
-    // submenu on demand builds the one it was asked about.
-    bus.call(target("AboutToShow"), SystemBus::int_argument(parent));
-
     let Some(reply) = bus.call_reply(
         target("GetLayout"),
-        SystemBus::layout_argument(
-            parent,
-            DEPTH,
-            &[
-                "label",
-                "type",
-                "enabled",
-                "children-display",
-                "toggle-type",
-                "toggle-state",
-                "icon-name",
-            ],
-        ),
+        SystemBus::layout_argument(parent, DEPTH, LAYOUT_PROPERTIES),
     ) else {
         return Vec::new();
     };
@@ -153,12 +174,72 @@ pub(crate) fn entries(bus: &SystemBus, service: &str, menu: &str, parent: i32) -
     let Some(root) = reply.child(1) else {
         return Vec::new();
     };
-    let Some(children) = root.child(2) else {
+    let decoded: Vec<MenuEntry> = root
+        .child(2)
+        .map(|children| {
+            (0..children.count())
+                .filter_map(|index| entry(&children.child(index)?.child(0)?))
+                .collect()
+        })
+        .unwrap_or_default();
+    if !decoded.is_empty() {
+        return decoded;
+    }
+    // A few applications answer `GetLayout` with a childless node whose `children` property
+    // still names the level's entries. The identifiers are all it gives, so each one is
+    // hydrated by a second ask — without this the menu reads as empty when it is not.
+    let ids = root
+        .child(1)
+        .map(|properties| child_ids(&properties))
+        .unwrap_or_default();
+    if ids.is_empty() {
+        return Vec::new();
+    }
+    group_entries(bus, target("GetGroupProperties"), &ids)
+}
+
+/// Hydrates entries known only by identifier, keeping the order the identifiers came in — the
+/// application chose that order, and the reply's is unspecified.
+fn group_entries(bus: &SystemBus, target: Call<'_>, ids: &[i32]) -> Vec<MenuEntry> {
+    let Some(reply) = bus.call_reply(target, SystemBus::group_properties_argument(ids, &[])) else {
         return Vec::new();
     };
-    (0..children.count())
-        .filter_map(|index| entry(&children.child(index)?.child(0)?))
-        .collect()
+    let Some(list) = reply.child(0) else {
+        return Vec::new();
+    };
+    // `a(ia{sv})`: the same first two members a layout node carries, so one decoder reads both.
+    let mut by_id: std::collections::HashMap<i32, MenuEntry> = (0..list.count())
+        .filter_map(|index| {
+            let described = entry(&list.child(index)?)?;
+            Some((described.id, described))
+        })
+        .collect();
+    ids.iter().filter_map(|id| by_id.remove(id)).collect()
+}
+
+/// The child identifiers a node's own properties carry, whatever integer shape they arrived in.
+///
+/// Tolerant on purpose: the property is loosely specified, and real applications send it as
+/// signed, unsigned, and variant-boxed arrays. Refusing all but one spelling would make the
+/// fallback fail exactly where it is needed.
+fn child_ids(properties: &super::system_bus::Variant) -> Vec<i32> {
+    properties
+        .lookup("children")
+        .map(|list| {
+            (0..list.count())
+                .filter_map(|index| child_id(&list.child(index)?))
+                .collect()
+        })
+        .unwrap_or_default()
+}
+
+fn child_id(value: &super::system_bus::Variant) -> Option<i32> {
+    if value.is("v") {
+        return child_id(&value.child(0)?);
+    }
+    value
+        .as_i32()
+        .or_else(|| value.as_u32().and_then(|id| i32::try_from(id).ok()))
 }
 
 /// Reads one `(ia{sv}av)`.
@@ -186,6 +267,9 @@ fn entry(item: &super::system_bus::Variant) -> Option<MenuEntry> {
         .and_then(|value| value.as_string())
         .as_deref()
         == Some("submenu")
+        // Some applications omit `children-display` and still publish child identifiers. The
+        // identifiers are the fact; the display hint is only the announcement of it.
+        || !child_ids(&properties).is_empty()
     {
         EntryKind::Submenu
     } else {
@@ -273,6 +357,22 @@ pub(crate) fn strip_mnemonics(label: &str) -> String {
 /// The timestamp is what lets it raise a window: a compositor refuses focus to an application that
 /// cannot show the press it is acting on came from the user.
 pub(crate) fn click(bus: &SystemBus, service: &str, menu: &str, id: i32, timestamp: u32) -> bool {
+    menu_event(bus, service, menu, id, "clicked", timestamp)
+}
+
+/// Sends one lifecycle event — `opened`, `closed`, or a press — for one entry.
+///
+/// The lifecycle words matter to the applications that build and free their menus on demand: one
+/// that never hears `closed` holds a menu open forever, and one that waits for `opened` before
+/// populating a level never shows anything to a shell that stays silent.
+pub(crate) fn menu_event(
+    bus: &SystemBus,
+    service: &str,
+    menu: &str,
+    id: i32,
+    event: &str,
+    timestamp: u32,
+) -> bool {
     bus.call(
         Call {
             service,
@@ -280,8 +380,19 @@ pub(crate) fn click(bus: &SystemBus, service: &str, menu: &str, id: i32, timesta
             interface: MENU_INTERFACE,
             method: "Event",
         },
-        SystemBus::menu_event_argument(id, "clicked", timestamp),
+        SystemBus::menu_event_argument(id, event, timestamp),
     )
+}
+
+/// The wall-clock second an event is stamped with.
+///
+/// Wall-clock rather than zero because the stamp is provenance: a compositor refuses to raise a
+/// window for a press that cannot show when the user made it.
+pub(crate) fn event_timestamp() -> u32 {
+    std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|elapsed| elapsed.as_secs() as u32)
+        .unwrap_or(0)
 }
 
 #[cfg(test)]
@@ -330,6 +441,64 @@ mod tests {
         // A deeper request would return a tree this cannot draw, and asking an application to
         // build one costs it work for nothing.
         assert_eq!(DEPTH, 1);
+    }
+
+    #[test]
+    fn the_layout_request_asks_for_what_the_decoder_reads() {
+        // The decoder drops what `visible` says to drop and falls back to `children` when the
+        // reply's own child array is empty — a filter that never requested either would be
+        // reading properties the application was told not to send.
+        assert!(LAYOUT_PROPERTIES.contains(&"visible"));
+        assert!(LAYOUT_PROPERTIES.contains(&"children"));
+    }
+
+    #[test]
+    fn child_identifiers_survive_every_spelling_an_application_uses() {
+        // The property is loosely specified, and real applications send signed, unsigned, and
+        // variant-boxed arrays. Refusing all but one spelling would make the fallback fail
+        // exactly where it is needed.
+        use crate::platform::system_bus::Variant;
+        let ids = |text: &str| child_ids(&Variant::parsed(text).expect("the literal parses"));
+
+        assert_eq!(ids("@a{sv} {'children': <@ai [1, 2, 3]>}"), vec![1, 2, 3]);
+        assert_eq!(ids("@a{sv} {'children': <@au [4, 5]>}"), vec![4, 5]);
+        assert_eq!(
+            ids("@a{sv} {'children': <[<int32 7>, <int32 9>]>}"),
+            vec![7, 9]
+        );
+        assert!(ids("@a{sv} {}").is_empty());
+    }
+
+    #[test]
+    fn published_child_identifiers_make_an_entry_a_submenu_without_the_hint() {
+        // Some applications omit `children-display` and still publish child identifiers. The
+        // identifiers are the fact; the display hint is only the announcement of it.
+        use crate::platform::system_bus::Variant;
+        let item = Variant::parsed("(int32 5, @a{sv} {'children': <@ai [7]>}, @av [])")
+            .expect("the literal parses");
+
+        let decoded = entry(&item).expect("the entry decodes");
+
+        assert_eq!(decoded.kind, EntryKind::Submenu);
+    }
+
+    #[test]
+    fn an_entry_marked_invisible_is_dropped() {
+        // The application said not to show it, and the property is on the request list exactly
+        // so this answer arrives.
+        use crate::platform::system_bus::Variant;
+        let item =
+            Variant::parsed("(int32 5, @a{sv} {'label': <'Hidden'>, 'visible': <false>}, @av [])")
+                .expect("the literal parses");
+
+        assert!(entry(&item).is_none());
+    }
+
+    #[test]
+    fn an_event_is_stamped_with_a_real_moment() {
+        // The stamp is provenance: a compositor refuses to raise a window for a press that
+        // cannot show when the user made it, which is what a zero claims.
+        assert!(event_timestamp() > 0);
     }
 }
 

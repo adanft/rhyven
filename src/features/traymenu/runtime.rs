@@ -1,7 +1,9 @@
 //! A tray item's menu as an overlay feature: read once, pressed once, gone.
 
 use super::scene::{self, Layout};
-use super::worker::{ActivationRequest, Admission, NavigationRequest, NavigationWorker};
+use super::worker::{
+    ActivationRequest, Admission, MenuEvent, NavigationRequest, NavigationResult, NavigationWorker,
+};
 use crate::platform::dbusmenu::{self, EntryKind, MenuEntry};
 use crate::platform::preferences;
 use crate::platform::system_bus::SystemBus;
@@ -12,10 +14,11 @@ use crate::runtime::overlay::{
 };
 use crate::shared::ui::Rect;
 use crate::theme::Theme;
+use std::collections::VecDeque;
 use std::time::Duration;
 
 /// The level `GetLayout` calls the top of a menu.
-const ROOT: i32 = 0;
+const ROOT: i32 = dbusmenu::ROOT;
 
 /// Which item's menu to show. Passed in rather than discovered: the bar already knows which icon
 /// was pressed, and a second walk of the watcher's list here could resolve a different item if an
@@ -52,6 +55,10 @@ pub(crate) struct TrayMenuFeature {
     pending_parent: Option<i32>,
     pending_navigation: Option<NavigationRequest>,
     pending_activation: Option<ActivationRequest>,
+    /// Lifecycle words the application is still owed, oldest first. Held here rather than
+    /// dropped when the worker's queue is momentarily full, because `opened` and `closed` are
+    /// a protocol the application counts on rather than a courtesy.
+    pending_events: VecDeque<MenuEvent>,
 }
 
 impl TrayMenuFeature {
@@ -61,12 +68,14 @@ impl TrayMenuFeature {
             .as_ref()
             .and_then(|bus| dbusmenu::menu_path(bus, &target.service, &target.path));
 
-        // Explicit first-frame exception: only the startup root is read synchronously.
+        // Explicit first-frame exception: only the startup root is read synchronously — and
+        // without asking the application to build it first, so an application that stalls on
+        // the question cannot stall the first frame. The worker asks right after.
         let entries = match (bus.as_ref(), menu.as_ref()) {
             (Some(bus), Some(menu)) => dbusmenu::entries(bus, &target.service, menu, ROOT),
             _ => Vec::new(),
         };
-        Self {
+        let mut feature = Self {
             // The application's own name is on the item, not on the menu — and read before the
             // menu is, so a title survives an item that publishes no entries.
             title: title(bus.as_ref(), &target),
@@ -85,6 +94,51 @@ impl TrayMenuFeature {
             pending_parent: None,
             pending_navigation: None,
             pending_activation: None,
+            pending_events: VecDeque::new(),
+        };
+        if feature.worker.is_some() {
+            // The menu just opened, and the application is told so before anything else is
+            // asked of it: some populate their entries only after they hear it. The root is
+            // then re-read off the loop — the worker's first pass is also the one that asks
+            // the root to build itself.
+            feature.queue_event(MenuEvent {
+                id: ROOT,
+                name: "opened",
+            });
+            feature.generation = 1;
+            feature.pending_navigation = Some(NavigationRequest {
+                generation: 1,
+                parent: ROOT,
+                trail: Vec::new(),
+            });
+            feature.flush_pending_navigation();
+        }
+        feature
+    }
+
+    /// Queues one lifecycle word and tries to send it at once.
+    fn queue_event(&mut self, event: MenuEvent) {
+        self.pending_events.push_back(event);
+        self.flush_pending_events();
+    }
+
+    fn flush_pending_events(&mut self) {
+        let Some(worker) = self.worker.as_ref() else {
+            // No worker means no menu behind the panel: there is nobody to tell.
+            self.pending_events.clear();
+            return;
+        };
+        while let Some(event) = self.pending_events.front().copied() {
+            match worker.event(event) {
+                Admission::Accepted => {
+                    self.pending_events.pop_front();
+                }
+                Admission::Full => return,
+                Admission::Disconnected => {
+                    self.pending_events.clear();
+                    return;
+                }
+            }
         }
     }
 
@@ -145,9 +199,15 @@ impl TrayMenuFeature {
 
     /// Goes back a level, re-reading it rather than restoring what was drawn before.
     fn ascend(&mut self) -> OverlayEffect {
-        if self.trail.pop().is_none() {
+        let Some(left) = self.trail.pop() else {
             return OverlayEffect::None;
-        }
+        };
+        // Told before the re-read, so an application freeing the level on `closed` has already
+        // done so by the time the level above is read.
+        self.queue_event(MenuEvent {
+            id: left,
+            name: "closed",
+        });
         if self.worker.is_none() {
             return OverlayEffect::None;
         }
@@ -200,7 +260,9 @@ impl TrayMenuFeature {
         }
         self.pending_activation = Some(ActivationRequest {
             id: entry.id,
-            timestamp: 0,
+            // Stamped with the moment of the press: the stamp is provenance, and a compositor
+            // refuses to raise a window for a press that cannot show when the user made it.
+            timestamp: dbusmenu::event_timestamp(),
         });
         match self.flush_pending_activation() {
             Some(Admission::Full) | None => OverlayEffect::None,
@@ -268,6 +330,44 @@ impl TrayMenuFeature {
         OverlayEffect::Redraw
     }
 
+    /// Folds one worker answer in, reporting whether anything on screen changed.
+    fn apply_navigation_result(&mut self, result: NavigationResult) -> bool {
+        if result.generation != self.generation {
+            return false;
+        }
+        let Ok(mut entries) = result.entries else {
+            self.pending_navigation = None;
+            return false;
+        };
+        if entries.is_empty() {
+            self.pending_navigation = None;
+            return false;
+        }
+        if !result.trail.is_empty() {
+            entries.insert(0, dbusmenu::back_entry());
+        }
+        // An identical answer is not a change: replacing the entries anyway would only reset
+        // whatever the user has already highlighted.
+        if entries == self.entries && result.trail == self.trail {
+            self.pending_navigation = None;
+            return false;
+        }
+        let deeper = result.trail.len() > self.trail.len();
+        self.trail = result.trail;
+        self.entries = entries;
+        self.hovered = None;
+        self.pending_navigation = None;
+        if deeper && let Some(&parent) = self.trail.last() {
+            // Entries in hand and about to be shown: the moment the level counts as opened,
+            // and some applications populate a level further only after they hear it.
+            self.queue_event(MenuEvent {
+                id: parent,
+                name: "opened",
+            });
+        }
+        true
+    }
+
     /// Enters the highlighted submenu, and nothing at all on anything else.
     fn enter_submenu(&mut self) -> OverlayEffect {
         let Some(entry) = self.hovered.and_then(|index| self.entries.get(index)) else {
@@ -324,28 +424,13 @@ impl OverlayFeature for TrayMenuFeature {
             .unwrap_or_default();
         let mut redraw = false;
         for result in results {
-            if result.generation != self.generation {
-                continue;
-            }
-            if let Ok(mut entries) = result.entries {
-                if entries.is_empty() {
-                    self.pending_navigation = None;
-                    continue;
-                }
-                self.trail = result.trail;
-                if !self.trail.is_empty() {
-                    entries.insert(0, dbusmenu::back_entry());
-                }
-                self.entries = entries;
-                self.hovered = None;
-                self.pending_navigation = None;
+            if self.apply_navigation_result(result) {
                 redraw = true;
-            } else {
-                self.pending_navigation = None;
             }
         }
         let activation = self.flush_pending_activation();
         self.flush_pending_navigation();
+        self.flush_pending_events();
         if matches!(
             activation,
             Some(Admission::Accepted | Admission::Disconnected)
@@ -482,6 +567,7 @@ mod tests {
             pending_parent: None,
             pending_navigation: None,
             pending_activation: None,
+            pending_events: VecDeque::new(),
         };
         feature.resized(1920, 1080);
         feature

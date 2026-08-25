@@ -89,6 +89,14 @@ unsafe extern "C" {
     fn g_variant_new_variant(value: *mut c_void) -> *mut c_void;
     fn g_variant_new_strv(value: *const *const c_char, length: isize) -> *mut c_void;
     fn g_variant_new_parsed(format: *const c_char, ...) -> *mut c_void;
+    fn g_variant_new_fixed_array(
+        element_type: *const c_void,
+        elements: *const c_void,
+        n_elements: usize,
+        element_size: usize,
+    ) -> *mut c_void;
+    #[cfg(test)]
+    fn g_variant_ref_sink(value: *mut c_void) -> *mut c_void;
     fn g_variant_get_child_value(value: *mut c_void, index: usize) -> *mut c_void;
     fn g_variant_lookup_value(
         dictionary: *mut c_void,
@@ -169,7 +177,7 @@ impl Variant {
             .then(|| unsafe { g_variant_get_boolean(self.0) } != 0)
     }
 
-    fn as_u32(&self) -> Option<u32> {
+    pub(crate) fn as_u32(&self) -> Option<u32> {
         // SAFETY: guarded by the type check, which is what makes the read well-defined.
         self.is("u")
             .then(|| unsafe { g_variant_get_uint32(self.0) })
@@ -210,6 +218,16 @@ impl Variant {
     pub(crate) fn count(&self) -> usize {
         // SAFETY: `n_children` is defined for every container type and returns zero otherwise.
         unsafe { g_variant_n_children(self.0) }
+    }
+
+    /// A variant built from GLib's text notation, so a decoder can be exercised against the
+    /// exact wire shapes an application sends without a bus to send them over.
+    #[cfg(test)]
+    pub(crate) fn parsed(text: &str) -> Option<Self> {
+        let text = CString::new(text).ok()?;
+        // SAFETY: a parsed literal is floating; sinking it is what makes this variant owned, so
+        // the drop below releases exactly the reference taken here.
+        Self::own(unsafe { g_variant_ref_sink(g_variant_new_parsed(text.as_ptr())) })
     }
 
     /// A byte array decoded as text, which is how D-Bus carries a name that is not guaranteed to
@@ -701,6 +719,37 @@ impl SystemBus {
         unsafe {
             let names = g_variant_new_strv(pointers.as_ptr(), pointers.len() as isize);
             g_variant_new(format.as_ptr(), parent, depth, names)
+        }
+    }
+
+    /// Builds `GetGroupProperties`' `(aias)`: which entries to describe, and which properties are
+    /// wanted — every one of them, when the list is empty, which is what a caller hydrating
+    /// entries it knows only by identifier has to ask for.
+    pub(crate) fn group_properties_argument(ids: &[i32], properties: &[&str]) -> *mut c_void {
+        let Ok(format) = CString::new("(@ai@as)") else {
+            return ptr::null_mut();
+        };
+        let owned: Vec<CString> = properties
+            .iter()
+            .filter_map(|name| CString::new(*name).ok())
+            .collect();
+        let pointers: Vec<*const c_char> = owned.iter().map(|name| name.as_ptr()).collect();
+        // SAFETY: the fixed array copies the identifiers before this call returns, the strv
+        // borrows its pointers only for the duration of the call, and the format names exactly
+        // the two arrays that follow it.
+        unsafe {
+            let kind = g_variant_type_checked_(c"i".as_ptr());
+            if kind.is_null() {
+                return ptr::null_mut();
+            }
+            let identifiers = g_variant_new_fixed_array(
+                kind,
+                ids.as_ptr().cast(),
+                ids.len(),
+                std::mem::size_of::<i32>(),
+            );
+            let names = g_variant_new_strv(pointers.as_ptr(), pointers.len() as isize);
+            g_variant_new(format.as_ptr(), identifiers, names)
         }
     }
 

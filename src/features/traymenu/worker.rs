@@ -23,6 +23,13 @@ pub(crate) struct ActivationRequest {
     pub id: i32,
     pub timestamp: u32,
 }
+/// One lifecycle word the application is owed: `opened` when a level is shown, `closed` when it
+/// is left. Applications that build and free their menus on demand act on both.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) struct MenuEvent {
+    pub id: i32,
+    pub name: &'static str,
+}
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) enum Admission {
     Accepted,
@@ -31,9 +38,13 @@ pub(crate) enum Admission {
 }
 
 const ACTIVATION_CAPACITY: usize = 4;
+/// Deep enough for the bursts a user can produce — an escape run down a nested menu — without
+/// letting a stuck bus accumulate an unbounded backlog of words nobody is waiting for.
+const EVENT_CAPACITY: usize = 8;
 struct Queues {
     navigation: Option<NavigationRequest>,
     activations: VecDeque<ActivationRequest>,
+    events: VecDeque<MenuEvent>,
     stopping: bool,
 }
 
@@ -58,6 +69,7 @@ impl NavigationWorker {
             Mutex::new(Queues {
                 navigation: None,
                 activations: VecDeque::with_capacity(ACTIVATION_CAPACITY),
+                events: VecDeque::with_capacity(EVENT_CAPACITY),
                 stopping: false,
             }),
             Condvar::new(),
@@ -116,6 +128,23 @@ impl NavigationWorker {
         notify.notify_one();
         Admission::Accepted
     }
+    pub(crate) fn event(&self, event: MenuEvent) -> Admission {
+        let (lock, notify) = &*self.state;
+        let Ok(mut q) = lock.try_lock() else {
+            // A contended admission is retryable; wake the event source for another flush.
+            signal(self.fd());
+            return Admission::Full;
+        };
+        if q.stopping {
+            return Admission::Disconnected;
+        }
+        if q.events.len() >= EVENT_CAPACITY {
+            return Admission::Full;
+        }
+        q.events.push_back(event);
+        notify.notify_one();
+        Admission::Accepted
+    }
     pub(crate) fn drain(&self) -> Vec<NavigationResult> {
         consume(self.fd());
         self.results
@@ -152,6 +181,18 @@ fn run(
     menu: String,
 ) {
     let bus = SystemBus::connect_session();
+    // Whether the root has been asked to build itself this menu session. At most once: some
+    // applications never answer the question there, and some rebuild their whole layout every
+    // time it is asked — asking per open would trade one stall for a storm.
+    let mut root_primed = false;
+    let publish = |result: NavigationResult| {
+        if !cancelled.load(Ordering::Acquire)
+            && let Ok(mut slot) = results.lock()
+        {
+            *slot = Some(result);
+            signal(wake.as_raw_fd());
+        }
+    };
     loop {
         let work = {
             let (lock, wait) = &*state;
@@ -159,6 +200,9 @@ fn run(
             loop {
                 if let Some(a) = q.activations.pop_front() {
                     break Some(Work::Activation(a));
+                }
+                if let Some(e) = q.events.pop_front() {
+                    break Some(Work::Event(e));
                 }
                 if let Some(n) = q.navigation.take() {
                     break Some(Work::Navigation(n));
@@ -177,28 +221,89 @@ fn run(
                 }
                 signal(wake.as_raw_fd());
             }
+            Work::Event(e) => {
+                if let Some(bus) = bus.as_ref() {
+                    dbusmenu::menu_event(
+                        bus,
+                        &service,
+                        &menu,
+                        e.id,
+                        e.name,
+                        dbusmenu::event_timestamp(),
+                    );
+                }
+            }
             Work::Navigation(r) => {
-                let entries = bus
-                    .as_ref()
-                    .map(|b| dbusmenu::entries(b, &service, &menu, r.parent))
-                    .ok_or_else(|| "session bus unavailable".to_owned());
-                if !cancelled.load(Ordering::Acquire)
-                    && let Ok(mut slot) = results.lock()
-                {
-                    *slot = Some(NavigationResult {
+                let Some(bus) = bus.as_ref() else {
+                    publish(NavigationResult {
                         generation: r.generation,
                         trail: r.trail,
-                        entries,
+                        entries: Err("session bus unavailable".to_owned()),
                     });
-                    signal(wake.as_raw_fd());
+                    continue;
+                };
+                if r.parent == dbusmenu::ROOT {
+                    // The root is read first, unconditionally: an application that stalls on the
+                    // question must not stall the menu. It is asked to build itself once per
+                    // session, and re-read after answering in case the answer changed anything.
+                    let first = dbusmenu::entries(bus, &service, &menu, r.parent);
+                    if root_primed {
+                        publish(NavigationResult {
+                            generation: r.generation,
+                            trail: r.trail,
+                            entries: Ok(first),
+                        });
+                    } else {
+                        root_primed = true;
+                        publish(NavigationResult {
+                            generation: r.generation,
+                            trail: r.trail.clone(),
+                            entries: Ok(first.clone()),
+                        });
+                        dbusmenu::about_to_show(bus, &service, &menu, r.parent);
+                        let second = dbusmenu::entries(bus, &service, &menu, r.parent);
+                        // Published only when it differs: an identical second read would only
+                        // reset whatever the user has already highlighted.
+                        if second != first {
+                            publish(NavigationResult {
+                                generation: r.generation,
+                                trail: r.trail,
+                                entries: Ok(second),
+                            });
+                        }
+                    }
+                } else {
+                    // A submenu is asked first and read after, whatever the ask answered: an
+                    // application that builds a level on demand builds the one asked about,
+                    // and one that refuses the question may still have published the level.
+                    dbusmenu::about_to_show(bus, &service, &menu, r.parent);
+                    publish(NavigationResult {
+                        generation: r.generation,
+                        trail: r.trail,
+                        entries: Ok(dbusmenu::entries(bus, &service, &menu, r.parent)),
+                    });
                 }
             }
         }
+    }
+    // The application is told the menu closed however the overlay went away — dismissed, pressed,
+    // or torn down — because one that waits for this to free an on-demand menu never otherwise
+    // learns the shell stopped looking at it.
+    if let Some(bus) = bus.as_ref() {
+        dbusmenu::menu_event(
+            bus,
+            &service,
+            &menu,
+            dbusmenu::ROOT,
+            "closed",
+            dbusmenu::event_timestamp(),
+        );
     }
 }
 enum Work {
     Navigation(NavigationRequest),
     Activation(ActivationRequest),
+    Event(MenuEvent),
 }
 fn signal(fd: RawFd) {
     let value = 1u64;
