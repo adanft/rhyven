@@ -2108,6 +2108,65 @@ mod tests {
         feature.draft.map(|draft| draft.percent)
     }
 
+    #[test]
+    fn the_open_ethernet_section_stays_inside_the_panel() {
+        let mut feature = fixture();
+        feature.brightness = Some(Brightness { percentage: 20 });
+        feature.audio.source = crate::platform::audio::Endpoint {
+            volume: 90,
+            muted: false,
+            available: true,
+        };
+        feature.services.wireless_enabled = Some(false);
+        feature.services.bluetooth = Some(BluetoothState::Off);
+        feature.adapters = vec![
+            NetworkDevice {
+                adapter: Adapter::Wired,
+                interface: "enp6s0".into(),
+                address: Some("192.168.1.12".into()),
+                state: network_devices::LinkState::Connected,
+                carrier: true,
+            },
+            NetworkDevice {
+                adapter: Adapter::Wireless,
+                interface: "wlan0".into(),
+                address: None,
+                state: network_devices::LinkState::Unavailable,
+                carrier: false,
+            },
+        ];
+        feature.wired_profiles = vec![Profile {
+            name: "Wired connection 1".into(),
+            path: "/profile/1".into(),
+            active: true,
+        }];
+        feature.resized(1920, 1080);
+        feature.open_section = Some(Section::Ethernet);
+        feature.rebuild();
+
+        let layout = feature.layout();
+        let bottom = layout.panel.y + layout.panel.height;
+        let scene = feature.scene(1920, 1080, false);
+        for text in &scene.text {
+            assert!(
+                text.baseline.1 <= bottom + 0.5,
+                "text {:?} has baseline {} past the panel bottom {bottom}",
+                text.content,
+                text.baseline.1,
+            );
+        }
+        for shape in &scene.shapes {
+            let shape_bottom = shape.bounds.y + shape.bounds.height;
+            let clipped = shape
+                .clip
+                .is_some_and(|clip| clip.bounds.y + clip.bounds.height <= bottom + 0.5);
+            assert!(
+                shape_bottom <= bottom + 0.5 || clipped,
+                "a shape reaches {shape_bottom} past the panel bottom {bottom} without a clip",
+            );
+        }
+    }
+
     fn observed_fixture() -> (ControlCenterFeature, std::sync::mpsc::Receiver<String>) {
         let (sender, receiver) = std::sync::mpsc::sync_channel(8);
         let _ = crate::platform::machine_writes::taken();

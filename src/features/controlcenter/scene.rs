@@ -1234,6 +1234,19 @@ pub(crate) fn compose(view: View<'_>) -> OverlayScene {
                 && open.is_some_and(|section| model::is_section_detail(controls[index].id, section))
                 && layout.row_for(controls, index).y >= viewport.y - ROW_HEIGHT
             {
+                // A row that does not fit whole below the viewport top is not drawn at all: a
+                // card cut mid-body against the panel's edge reads as a rendering fault, not as
+                // an invitation to scroll. The space it would half-fill stays panel.
+                let row = layout.row_for(controls, index);
+                if row.y > viewport.y
+                    && row.y + layout.row_height(controls, index)
+                        > viewport.y + viewport.height + 0.5
+                {
+                    scene.shapes.truncate(shapes_before);
+                    scene.text.truncate(text_before);
+                    scene.rotated_icon_glyphs.truncate(rotated_before);
+                    continue;
+                }
                 for shape in &mut scene.shapes[shapes_before..] {
                     shape.clip = Some(Clip {
                         bounds: viewport,
@@ -1406,7 +1419,14 @@ fn draw_row(
     // two at the top. A plate under a track is a surface with no edge of its own to justify it:
     // the track already says where the control is, and the panel is the only thing the eye has
     // to separate the row from.
-    if !is_quick(Some(control)) && !matches!(control.kind, ControlKind::Devices { .. }) {
+    //
+    // An expanded section's info report loses its plate too: it is a fact, not a control, and a
+    // card promises a press a report does not take. The facts read straight off the panel.
+    let plateless_report = !card && matches!(control.kind, ControlKind::Info { .. });
+    if !is_quick(Some(control))
+        && !plateless_report
+        && !matches!(control.kind, ControlKind::Devices { .. })
+    {
         scene.shapes.push(RoundedRect::new(
             bounds,
             CornerRadii::all(ROW_RADIUS),
@@ -2142,6 +2162,130 @@ mod tests {
             action: RowAction::Link { pair: false },
             glyph: None,
             locked: false,
+        }
+    }
+
+    /// The panel exactly as the report's screenshot had it: quick sliders, the five cards, and
+    /// the Ethernet section open on an info row plus one saved profile.
+    fn ethernet_open_controls() -> Vec<Control> {
+        let card = |id, label: &str, state: &str, healthy| Control {
+            id,
+            section: None,
+            glyph: "x",
+            label: label.into(),
+            kind: ControlKind::Info {
+                detail: None,
+                state: state.into(),
+                healthy,
+            },
+        };
+        vec![
+            Control {
+                id: ControlId::OutputVolume,
+                section: None,
+                glyph: "v",
+                label: "Volume".into(),
+                kind: ControlKind::Slider {
+                    value: 40,
+                    muted: false,
+                },
+            },
+            Control {
+                id: ControlId::Brightness,
+                section: None,
+                glyph: "b",
+                label: "Brightness".into(),
+                kind: ControlKind::Slider {
+                    value: 20,
+                    muted: false,
+                },
+            },
+            card(ControlId::Ethernet, "enp6s0", "Connected", true),
+            Control {
+                id: ControlId::Wireless,
+                section: None,
+                glyph: "w",
+                label: "Wi-Fi".into(),
+                kind: ControlKind::Switch {
+                    on: false,
+                    state: "Wi-Fi is off".into(),
+                },
+            },
+            card(ControlId::Output, "Output", "40%", true),
+            card(ControlId::Input, "Input", "90%", true),
+            Control {
+                id: ControlId::Bluetooth,
+                section: None,
+                glyph: "t",
+                label: "Bluetooth".into(),
+                kind: ControlKind::Switch {
+                    on: false,
+                    state: "Off".into(),
+                },
+            },
+            heading_control("Ethernet info"),
+            Control {
+                id: ControlId::Adapter(Adapter::Wired),
+                section: None,
+                glyph: "e",
+                label: "enp6s0".into(),
+                kind: ControlKind::Info {
+                    detail: Some("192.168.1.12".into()),
+                    state: "Connected".into(),
+                    healthy: true,
+                },
+            },
+            heading_control("Connection profiles"),
+            Control {
+                id: ControlId::WiredProfiles,
+                section: None,
+                glyph: "p",
+                label: "Wired profile".into(),
+                kind: ControlKind::Devices {
+                    options: vec![DeviceOption {
+                        name: "/profile/1".into(),
+                        description: "Wired connection 1".into(),
+                        is_default: true,
+                        removable: false,
+                        meta: Some("Active".into()),
+                        action: RowAction::Switch,
+                        glyph: None,
+                        locked: false,
+                    }],
+                },
+            },
+        ]
+    }
+
+    #[test]
+    fn an_open_section_never_draws_past_the_panels_own_bottom() {
+        let controls = ethernet_open_controls();
+        for height in [1080, 800, 600, 535] {
+            let layout =
+                Layout::anchored_open(1920, height, 960.0, &controls, 0, Some(Section::Ethernet));
+            let bottom = layout.panel.y + layout.panel.height;
+            let mut opened = view(&controls);
+            opened.open = Some(Section::Ethernet);
+            opened.height = height;
+            let scene = compose(opened);
+            for text in &scene.text {
+                assert!(
+                    text.baseline.1 <= bottom + 0.5,
+                    "at height {height}: text {:?} has baseline {} past panel bottom {bottom}",
+                    text.content,
+                    text.baseline.1,
+                );
+            }
+            for shape in &scene.shapes {
+                let shape_bottom = shape.bounds.y + shape.bounds.height;
+                let clipped = shape
+                    .clip
+                    .is_some_and(|clip| clip.bounds.y + clip.bounds.height <= bottom + 0.5);
+                assert!(
+                    shape_bottom <= bottom + 0.5 || clipped,
+                    "at height {height}: a shape reaches {shape_bottom} past panel bottom {bottom} without a clip",
+                );
+            }
         }
     }
 
