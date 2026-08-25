@@ -1935,7 +1935,7 @@ fn draw_row(
                     TextAlignment::Center,
                 ));
             }
-            for (option, label) in [*accept, "Reject"].into_iter().enumerate() {
+            for (option, label) in [*accept, "Cancel"].into_iter().enumerate() {
                 let button = layout.action(all, index, option);
                 let accepting = option == 0;
                 let button_hovered = hovered == Some(ControlTarget::Option { row: index, option });

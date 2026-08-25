@@ -840,19 +840,20 @@ impl ControlCenterFeature {
             rows.push(profiles);
         }
         if let Some(adapter) = self.bluetooth_adapter.as_ref() {
-            let connected = self
-                .bluetooth_devices
-                .iter()
-                .filter(|device| device.connected)
-                .count();
             // The adapter's own report opens the section, as the reference's info card does —
             // pushed to the back it could only hang under the lists it explains.
             let at = rows
                 .iter()
-                .position(|row| row.id == ControlId::BluetoothScan)
+                .position(|row| {
+                    row.id == ControlId::BluetoothScan
+                        || matches!(
+                            row.id,
+                            ControlId::Heading("Connected" | "Paired" | "Available")
+                        )
+                })
                 .unwrap_or(rows.len());
             rows.insert(at, heading_control("Bluetooth info"));
-            rows.insert(at + 1, bluetooth_adapter_control(adapter, connected));
+            rows.insert(at + 1, bluetooth_adapter_control(adapter));
         }
         let mut rows = sectioned(rows, self.open_section);
         if let Some((ssid, _, _)) = self.pending_wifi_attempt.as_ref()

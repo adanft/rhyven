@@ -466,7 +466,7 @@ fn is_output_detail(id: ControlId) -> bool {
             | ControlId::OutputDevice
             | ControlId::Stream(_)
             | ControlId::Streams
-            | ControlId::Heading("Output volume" | "Output devices" | "Playback streams")
+            | ControlId::Heading("Output volume" | "Output devices" | "Application Volumes")
     )
 }
 
@@ -510,9 +510,7 @@ fn is_bluetooth_detail(id: ControlId) -> bool {
         ControlId::BluetoothScan
             | ControlId::BluetoothDevices
             | ControlId::BluetoothAdapter
-            | ControlId::Heading(
-                "Bluetooth info" | "Connected devices" | "Known devices" | "Available devices"
-            )
+            | ControlId::Heading("Bluetooth info" | "Connected" | "Paired" | "Available")
     )
 }
 
@@ -596,9 +594,15 @@ pub(crate) fn ethernet_control(device: &NetworkDevice) -> Control {
         id: ControlId::Ethernet,
         section: None,
         glyph: Adapter::Wired.glyph(device.state.is_connected()),
-        label: "Ethernet".to_owned(),
+        // The interface's own name while it carries the connection, as the reference titles
+        // it — connected, the card is about that link; idle, it is about the port.
+        label: if device.state.is_connected() {
+            device.interface.clone()
+        } else {
+            "Wired connection".to_owned()
+        },
         kind: ControlKind::Info {
-            detail: None,
+            detail: device.address.clone(),
             state: wired_card_state(device).to_owned(),
             healthy: device.state.is_connected(),
         },
@@ -614,7 +618,7 @@ fn wired_card_state(device: &NetworkDevice) -> &'static str {
     if device.state.is_connected() {
         "Connected"
     } else if device.carrier {
-        "Disconnected"
+        "Not connected"
     } else {
         "Cable unplugged"
     }
@@ -670,19 +674,17 @@ pub(crate) fn adapter_control(device: &NetworkDevice) -> Control {
 }
 
 /// The Bluetooth adapter, reported.
-pub(crate) fn bluetooth_adapter_control(adapter: &AdapterInfo, connected: usize) -> Control {
-    let detail = match connected {
-        0 => None,
-        1 => Some("1 device connected".to_owned()),
-        many => Some(format!("{many} devices connected")),
-    };
+pub(crate) fn bluetooth_adapter_control(adapter: &AdapterInfo) -> Control {
     Control {
         id: ControlId::BluetoothAdapter,
         section: None,
         glyph: GLYPH_BLUETOOTH_ADAPTER,
         label: adapter.name.clone(),
         kind: ControlKind::Info {
-            detail,
+            // What the glyph's press toggles, in the reference's own words. The connection
+            // count already lives on the Bluetooth card above; repeating it here would spend
+            // the one line this row has on a fact said louder elsewhere.
+            detail: Some("Discoverable by nearby devices".to_owned()),
             // Discoverable is worth saying out loud: it is the state where anything nearby can
             // see this machine, and it is meant to last a minute rather than a session.
             // The reference's words: a powered adapter reports whether anything nearby can
@@ -712,7 +714,7 @@ pub(crate) fn enterprise_control(ssid: &str, identity: &str, password: &str) -> 
         kind: ControlKind::Prompt {
             detail: Some(identity.to_owned()),
             secondary: Some(password.to_owned()),
-            accept: "Join",
+            accept: "Connect",
         },
     }
 }
@@ -727,11 +729,11 @@ pub(crate) fn secret_control(name: &str, typed: &str) -> Control {
         id: ControlId::Secret,
         section: None,
         glyph: GLYPH_WIFI_CONNECTED,
-        label: format!("Password for {name}"),
+        label: format!("Enter password for {name}"),
         kind: ControlKind::Prompt {
             detail: Some(typed.to_owned()),
             secondary: None,
-            accept: "Join",
+            accept: "Connect",
         },
     }
 }
@@ -763,23 +765,32 @@ pub(crate) struct BluetoothInputs {
     pub discovering: bool,
 }
 
-/// What the Wi-Fi card says under its name.
+/// What the Wi-Fi card calls itself: the network it joined, or the radio's own name.
 ///
-/// The network it joined when it joined one, because that is the fact somebody opening this panel
-/// is usually checking. "Enabled" is true of a radio that has associated with nothing at all, and
-/// says the same thing whether the machine is online or not.
+/// The SSID is the title, not the state — the reference's own tile does this, because the name
+/// of the network is the fact somebody opening this panel is usually checking.
+fn wireless_label(enabled: bool, link: Option<&Link>) -> String {
+    if enabled
+        && let Some(Link::Wireless {
+            ssid: Some(ssid), ..
+        }) = link
+    {
+        return ssid.clone();
+    }
+    "Wi-Fi".to_owned()
+}
+
+/// What the Wi-Fi card says under its name, in the reference's own words.
+///
+/// "Connected" also covers a hidden network: associated with something unnamed is still
+/// associated, and the name is the only part that is missing.
 fn wireless_state(enabled: bool, link: Option<&Link>) -> String {
     if !enabled {
-        return "Disabled".to_owned();
+        return "Wi-Fi is off".to_owned();
     }
     match link {
-        Some(Link::Wireless {
-            ssid: Some(ssid), ..
-        }) => ssid.clone(),
-        // Associated with something unnamed, which a hidden network is. Still connected, still
-        // worth saying so — the name is the only part that is missing.
-        Some(Link::Wireless { ssid: None, .. }) => "Connected".to_owned(),
-        _ => "Not connected".to_owned(),
+        Some(Link::Wireless { .. }) => "Connected".to_owned(),
+        _ => "Wi-Fi is on".to_owned(),
     }
 }
 
@@ -835,7 +846,7 @@ pub(crate) fn controls(
             id: ControlId::Wireless,
             section: None,
             glyph: wifi_glyph(enabled, services.link.as_ref()),
-            label: "Wi-Fi".to_owned(),
+            label: wireless_label(enabled, services.link.as_ref()),
             kind: ControlKind::Switch {
                 on: enabled,
                 state: wireless_state(enabled, services.link.as_ref()),
@@ -850,7 +861,9 @@ pub(crate) fn controls(
             id: ControlId::Output,
             section: None,
             glyph: volume_glyph(audio.sink.volume, audio.sink.muted),
-            label: default_device_label(&outputs, "Output"),
+            // The direction, not the device: the reference titles these cards "Output" and
+            // "Input", and the device in use is what the expanded list is for.
+            label: "Output".to_owned(),
             kind: ControlKind::Info {
                 detail: None,
                 state: level_state(audio.sink.volume, audio.sink.muted),
@@ -867,7 +880,7 @@ pub(crate) fn controls(
             } else {
                 GLYPH_INPUT
             },
-            label: default_device_label(&inputs, "Microphone"),
+            label: "Input".to_owned(),
             kind: ControlKind::Info {
                 detail: None,
                 state: level_state(audio.source.volume, audio.source.muted),
@@ -942,26 +955,29 @@ pub(crate) fn controls(
         });
     }
     // The reference splits the devices by what each one can do next — disconnect, connect,
-    // pair — and heads each stretch. Deliberately no empty state: the heading, the scan and the
-    // rows are the whole story, and a box that appears only when the list is empty shows up
-    // exactly when there is least to look at.
+    // pair — and heads each stretch. A radio that is on and knows nothing at all gets the
+    // reference's own sentence for it under the scan, because that state most needs the
+    // difference between "nothing found" and "panel stopped working".
     if services.bluetooth == Some(BluetoothState::Powered) {
         let (connected, rest): (Vec<_>, Vec<_>) = bluetooth_devices
             .into_iter()
             .partition(|device| device.connected);
         let (known, available): (Vec<_>, Vec<_>) =
             rest.into_iter().partition(|device| device.paired);
+        // Whether anything at all is known, before the buckets consume the lists: the words a
+        // person is owed when the radio is on and silent are different from an empty stretch.
+        let nothing_known = connected.is_empty() && known.is_empty() && available.is_empty();
         for (heading, devices) in [
-            ("Connected devices", connected),
-            ("Known devices", known),
-            ("Available devices", available),
+            ("Connected", connected),
+            ("Paired", known),
+            ("Available", available),
         ] {
-            // "Available devices" stays even empty: it heads the scan that fills it.
-            if devices.is_empty() && heading != "Available devices" {
+            // "Available" stays even empty: it heads the scan that fills it.
+            if devices.is_empty() && heading != "Available" {
                 continue;
             }
             controls.push(heading_control(heading));
-            if heading == "Available devices" {
+            if heading == "Available" {
                 // The scan control lives with the list it refreshes, as the reference puts its
                 // rescan beside this same heading.
                 if let Some(at) = controls
@@ -983,6 +999,17 @@ pub(crate) fn controls(
                     },
                 });
             }
+        }
+        if nothing_known {
+            controls.push(Control {
+                id: ControlId::BluetoothDevices,
+                section: None,
+                glyph: GLYPH_BLUETOOTH,
+                label: "No devices found".to_owned(),
+                kind: ControlKind::Empty {
+                    detail: "Start scanning to discover nearby Bluetooth devices.".to_owned(),
+                },
+            });
         }
     }
     // Always, whatever the count, because this is a card's whole contents rather than a row in
@@ -1009,11 +1036,11 @@ pub(crate) fn controls(
             ControlId::OutputDevice,
             GLYPH_OUTPUT_DEVICE,
             "Output devices",
-            "No audio outputs",
+            "No output device selected",
             "Connect an output device to select it here",
             outputs,
         ));
-        controls.push(heading_control("Playback streams"));
+        controls.push(heading_control("Application Volumes"));
     }
     // Per-application levels sit under the output they mix into. Every stream gets a row, even
     // two from one program: they are separate sounds, and moving both because they share a name
@@ -1023,9 +1050,9 @@ pub(crate) fn controls(
             id: ControlId::Streams,
             section: None,
             glyph: GLYPH_STREAM,
-            label: "No active playback streams".to_owned(),
+            label: "No application audio".to_owned(),
             kind: ControlKind::Empty {
-                detail: "Applications playing audio appear here".to_owned(),
+                detail: "No application playback streams are currently available.".to_owned(),
             },
         });
     }
@@ -1064,7 +1091,7 @@ pub(crate) fn controls(
             ControlId::InputDevice,
             GLYPH_INPUT,
             "Input devices",
-            "No additional microphone inputs",
+            "No input device selected",
             "The active microphone is already selected",
             inputs,
         ));
@@ -1126,16 +1153,6 @@ fn audio_device_option(id: ControlId, device: Device) -> DeviceOption {
         .to_owned(),
     );
     option
-}
-
-/// What a card names itself: the device in use, or the direction when nothing says otherwise.
-fn default_device_label(devices: &[Device], fallback: &str) -> String {
-    devices
-        .iter()
-        .find(|device| device.is_default)
-        .map(|device| device.description.clone())
-        .filter(|description| !description.trim().is_empty())
-        .unwrap_or_else(|| fallback.to_owned())
 }
 
 /// What a card says under the device's name.
@@ -1418,14 +1435,16 @@ mod tests {
                 // panel that stopped working.
                 ControlId::WifiNetworks,
                 // A powered radio always heads its available list and offers to scan, whether
-                // or not it has found anything; the found devices ride under their headings.
-                ControlId::Heading("Available devices"),
+                // or not it has found anything; the found devices ride under their headings,
+                // and a radio that knows nothing at all says so in the reference's own words.
+                ControlId::Heading("Available"),
                 ControlId::BluetoothScan,
+                ControlId::BluetoothDevices,
                 ControlId::Heading("Output volume"),
                 ControlId::OutputLevel,
                 ControlId::Heading("Output devices"),
                 ControlId::OutputDevice,
-                ControlId::Heading("Playback streams"),
+                ControlId::Heading("Application Volumes"),
                 ControlId::Streams,
                 ControlId::Heading("Input volume"),
                 ControlId::InputVolume,
@@ -1624,7 +1643,7 @@ mod tests {
                 ControlId::OutputLevel,
                 ControlId::Heading("Output devices"),
                 ControlId::OutputDevice,
-                ControlId::Heading("Playback streams"),
+                ControlId::Heading("Application Volumes"),
                 ControlId::Streams
             ]
         );
@@ -1861,7 +1880,7 @@ mod tests {
                 ControlId::OutputLevel,
                 ControlId::Heading("Output devices"),
                 ControlId::OutputDevice,
-                ControlId::Heading("Playback streams"),
+                ControlId::Heading("Application Volumes"),
                 ControlId::Streams
             ]
         );
@@ -2026,9 +2045,10 @@ mod tests {
         let unplugged = ethernet_control(&wired(false, LinkState::Disconnected, None));
         let up = ethernet_control(&wired(true, LinkState::Connected, Some("192.168.0.10")));
 
-        // Named for what it is rather than for what the kernel calls it: a tile beside "Wi-Fi"
-        // saying `enp6s0` would be answering a different question from the one next to it.
-        assert_eq!(unplugged.label, "Ethernet");
+        // Idle, the card is about the port; connected, it is about the link, and takes the
+        // interface's own name exactly as the reference titles it.
+        assert_eq!(unplugged.label, "Wired connection");
+        assert_eq!(up.label, "enp6s0");
         assert!(unplugged.is_compact());
 
         let ControlKind::Info { state, healthy, .. } = unplugged.kind else {
@@ -2160,12 +2180,12 @@ mod tests {
     fn pressing_the_adapter_card_flips_whether_this_machine_is_visible() {
         // The state doubles as its own switch, as the reference has it: Visible offers Hidden,
         // and anything else offers Visible.
-        let visible = bluetooth_adapter_control(&radio(true, true), 0);
+        let visible = bluetooth_adapter_control(&radio(true, true));
         assert_eq!(
             visible.press_intent(None),
             Some(ControlIntent::SetBluetoothDiscoverable(false))
         );
-        let hidden = bluetooth_adapter_control(&radio(true, false), 0);
+        let hidden = bluetooth_adapter_control(&radio(true, false));
         assert_eq!(
             hidden.press_intent(None),
             Some(ControlIntent::SetBluetoothDiscoverable(true))
@@ -2176,7 +2196,7 @@ mod tests {
     fn a_discoverable_adapter_says_so() {
         // It is the state where anything nearby can see this machine, and it is meant to last a
         // minute rather than a session.
-        let row = bluetooth_adapter_control(&radio(true, true), 0);
+        let row = bluetooth_adapter_control(&radio(true, true));
 
         let ControlKind::Info { state, .. } = row.kind else {
             panic!("the adapter must draw as an info row");
@@ -2189,7 +2209,7 @@ mod tests {
     fn an_adapter_that_is_off_is_not_healthy_however_it_is_configured() {
         // Discoverable is stored on the adapter and survives being powered down, so it must not
         // outrank being off.
-        let row = bluetooth_adapter_control(&radio(false, true), 0);
+        let row = bluetooth_adapter_control(&radio(false, true));
 
         let ControlKind::Info { state, healthy, .. } = row.kind else {
             panic!("the adapter must draw as an info row");
@@ -2199,19 +2219,14 @@ mod tests {
     }
 
     #[test]
-    fn the_connected_count_reads_as_a_sentence_rather_than_a_number() {
-        assert!(matches!(
-            bluetooth_adapter_control(&radio(true, false), 0).kind,
-            ControlKind::Info { detail: None, .. }
-        ));
-        for (connected, expected) in [(1, "1 device connected"), (3, "3 devices connected")] {
-            let ControlKind::Info { detail, .. } =
-                bluetooth_adapter_control(&radio(true, false), connected).kind
-            else {
-                panic!("the adapter must draw as an info row");
-            };
-            assert_eq!(detail.as_deref(), Some(expected));
-        }
+    fn the_adapter_row_explains_what_its_press_toggles() {
+        // The reference's own words: the detail line labels discoverability, which is the one
+        // thing pressing this row changes. The connection count lives on the Bluetooth card.
+        let ControlKind::Info { detail, .. } = bluetooth_adapter_control(&radio(true, false)).kind
+        else {
+            panic!("the adapter must draw as an info row");
+        };
+        assert_eq!(detail.as_deref(), Some("Discoverable by nearby devices"));
     }
 
     #[test]
@@ -2511,10 +2526,10 @@ mod tests {
     fn the_wifi_card_says_which_network_it_joined() {
         use crate::platform::system_services::Link;
 
-        // The network is the fact somebody opening this panel is usually checking. "Enabled" is
-        // true of a radio that has associated with nothing at all.
+        // The network's name is the card's title, exactly as the reference's tile shows it —
+        // the fact somebody opening this panel is usually checking.
         assert_eq!(
-            wireless_state(
+            wireless_label(
                 true,
                 Some(&Link::Wireless {
                     ssid: Some("cocina".to_owned()),
@@ -2523,7 +2538,18 @@ mod tests {
             ),
             "cocina"
         );
-        // A hidden network is still joined; only its name is missing.
+        // A hidden network is still joined; only its name is missing, so the card keeps its
+        // own name and the state says the rest.
+        assert_eq!(
+            wireless_label(
+                true,
+                Some(&Link::Wireless {
+                    ssid: None,
+                    strength: 40,
+                })
+            ),
+            "Wi-Fi"
+        );
         assert_eq!(
             wireless_state(
                 true,
@@ -2534,11 +2560,13 @@ mod tests {
             ),
             "Connected"
         );
-        // On, but associated with nothing — which is not the same as off, and reads differently.
-        assert_eq!(wireless_state(true, None), "Not connected");
+        // On, but associated with nothing — the reference's own sentence for that state.
+        assert_eq!(wireless_state(true, None), "Wi-Fi is on");
         // Carried by the cable: the radio is on and has joined nothing.
-        assert_eq!(wireless_state(true, Some(&Link::Wired)), "Not connected");
-        assert_eq!(wireless_state(false, None), "Disabled");
+        assert_eq!(wireless_state(true, Some(&Link::Wired)), "Wi-Fi is on");
+        // And off is the other sentence, never a bare adjective.
+        assert_eq!(wireless_state(false, None), "Wi-Fi is off");
+        assert_eq!(wireless_label(false, None), "Wi-Fi");
     }
 
     #[test]
