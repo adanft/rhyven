@@ -304,7 +304,7 @@ impl SystemBus {
             // SAFETY: GLib set this error and transferred ownership of it.
             unsafe { g_error_free(error) };
         }
-        (!connection.is_null()).then_some(Self {
+        (!connection.is_null()).then(|| Self {
             connection,
             subscriptions: Vec::new(),
         })
@@ -931,4 +931,43 @@ unsafe extern "C" fn on_properties_changed(
     // SAFETY: the caller registered a pointer to a `bool` it owns and keeps alive for at least as
     // long as the subscription, and this callback only ever runs on that same thread.
     unsafe { *user_data.cast::<bool>() = true };
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    const UNAVAILABLE_BUS_CHILD: &str = "WAYFACE_TEST_UNAVAILABLE_SYSTEM_BUS_CHILD";
+
+    #[test]
+    fn an_unavailable_system_bus_never_drops_a_null_connection() {
+        if std::env::var_os(UNAVAILABLE_BUS_CHILD).is_some() {
+            assert!(SystemBus::connect().is_none());
+            return;
+        }
+
+        let address = format!(
+            "unix:path={}/wayface-missing-system-bus-{}",
+            std::env::temp_dir().display(),
+            std::process::id()
+        );
+        let output = std::process::Command::new(
+            std::env::current_exe().expect("the test executable has a path"),
+        )
+        .arg("--exact")
+        .arg("platform::system_bus::tests::an_unavailable_system_bus_never_drops_a_null_connection")
+        .arg("--nocapture")
+        .env(UNAVAILABLE_BUS_CHILD, "1")
+        .env("DBUS_SYSTEM_BUS_ADDRESS", address)
+        .env("G_DEBUG", "fatal-criticals")
+        .output()
+        .expect("the isolated child test should start");
+
+        assert!(
+            output.status.success(),
+            "isolated child failed\nstdout:\n{}\nstderr:\n{}",
+            String::from_utf8_lossy(&output.stdout),
+            String::from_utf8_lossy(&output.stderr)
+        );
+    }
 }
