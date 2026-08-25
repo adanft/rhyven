@@ -11,8 +11,8 @@ use crate::theme::Palette;
 /// Every color below names a role; the shades themselves live in [`crate::theme`].
 use crate::platform::icon::IconPixels;
 use crate::shared::ui::{
-    Border, Color, CornerRadii, FontStack, FontWeight, Rect, RoundedRect, Text, TextAlignment,
-    TextConstraint, TextOverflow, TextStyle,
+    Border, Color, CornerRadii, FontStack, FontWeight, IconGlyph, Rect, RoundedRect, Text,
+    TextAlignment, TextConstraint, TextOverflow, TextStyle,
 };
 
 pub(crate) const CARD_WIDTH: f32 = 380.0;
@@ -59,7 +59,8 @@ const ROW_GAP: f32 = 12.0;
 const TEXT_INSET: f32 = LEFT_INSET + ICON_SLOT + ROW_GAP;
 
 const DISMISS_SIZE: f32 = 24.0;
-const DISMISS_BASELINE: f32 = 17.0;
+/// Space between the expand and dismiss controls in the shared header row.
+const HEADER_CONTROL_GAP: f32 = 6.0;
 
 /// Sender name and age. Small and quiet: it says who and when, and never competes with the
 /// summary for attention.
@@ -125,12 +126,8 @@ const DELETE_LABEL: &str = "\u{f48e}";
 /// glyph in this shell comes from.
 const EXPAND_LABEL: &str = "\u{f0140}";
 const COLLAPSE_LABEL: &str = "\u{f0143}";
-/// Smaller than the close control beside it: closing a notification is the decision, and showing
-/// more of one is not. It sits in the same column so the two can only ever share an edge.
+/// The expand control shares the close control's size and header row.
 const EXPAND_SIZE: f32 = 24.0;
-const EXPAND_BASELINE: f32 = 14.0;
-/// How far below the close control it sits, so the two do not read as one stacked control.
-const EXPAND_GAP: f32 = 6.0;
 /// The specification's name for the action a click on the notification itself invokes. It is
 /// never drawn as a button: the card *is* its button.
 pub(crate) const DEFAULT_ACTION: &str = "default";
@@ -629,17 +626,13 @@ impl Card {
                 ),
                 DISMISS_SIZE,
             ),
-            // Directly under the close control, in the column both share. Anchored to the top of
-            // the body rather than centred in it, so it does not walk down the card as the body
-            // it opened grows.
+            // The expand control overlays the same header row immediately left of dismiss. It
+            // does not consume text-column width or move as the body it opened grows.
             expand: record.can_expand().then(|| {
-                CardLayout::centred(
-                    Rect::new(
-                        layout.close_column.x,
-                        layout.header_row.y + layout.header_row.height + EXPAND_GAP,
-                        layout.close_column.width,
-                        EXPAND_SIZE,
-                    ),
+                Rect::new(
+                    layout.close_column.x - HEADER_CONTROL_GAP - EXPAND_SIZE,
+                    layout.header_row.y,
+                    EXPAND_SIZE,
                     EXPAND_SIZE,
                 )
             }),
@@ -713,9 +706,13 @@ impl Card {
         hover: Option<CardZone>,
         factor: f32,
         colors: CardColors,
-        shapes: &mut Vec<RoundedRect>,
-        text: &mut Vec<Text<'a>>,
+        output: (
+            &mut Vec<RoundedRect>,
+            &mut Vec<Text<'a>>,
+            &mut Vec<IconGlyph<'a>>,
+        ),
     ) {
+        let (shapes, text, icon_glyphs) = output;
         // The stored shapes carry geometry; the frame's palette supplies the ink.
         let mut surface = self.surface;
         surface.fill = colors.card_background;
@@ -820,21 +817,18 @@ impl Card {
             factor,
             record.visible_body_lines(),
         ));
-        text.push(label(
+        icon_glyphs.push(control_glyph(
             if record.deletes {
                 DELETE_LABEL
             } else {
                 DISMISS_LABEL
             },
-            (self.dismiss.x, self.dismiss.y + DISMISS_BASELINE),
-            LABEL_SIZE,
+            self.dismiss,
             if hover == Some(CardZone::Dismiss) {
                 colors.control_hover_ink
             } else {
                 colors.text_muted
             },
-            self.dismiss.width,
-            TextAlignment::Center,
             factor,
         ));
         if let Some(expand) = self.expand {
@@ -850,21 +844,18 @@ impl Card {
                 )
                 .scaled(factor),
             );
-            text.push(label(
+            icon_glyphs.push(control_glyph(
                 if record.expanded {
                     COLLAPSE_LABEL
                 } else {
                     EXPAND_LABEL
                 },
-                (expand.x, expand.y + EXPAND_BASELINE),
-                LABEL_SIZE,
+                expand,
                 if hover == Some(CardZone::Expand) {
                     colors.control_hover_ink
                 } else {
                     colors.text_muted
                 },
-                expand.width,
-                TextAlignment::Center,
                 factor,
             ));
         }
@@ -898,6 +889,20 @@ impl Card {
             ));
         }
     }
+}
+
+/// One symbol-font control mark visually centred in the exact box that receives its press.
+fn control_glyph(content: &str, visual_bounds: Rect, color: Color, factor: f32) -> IconGlyph<'_> {
+    IconGlyph::new(
+        content,
+        Rect::new(
+            visual_bounds.x * factor,
+            visual_bounds.y * factor,
+            visual_bounds.width * factor,
+            visual_bounds.height * factor,
+        ),
+        TextStyle::new(FontStack::SYMBOLS, LABEL_SIZE * factor, color),
+    )
 }
 
 /// The width the body line is constrained to. Measurement and drawing must agree on it, so the
@@ -1074,6 +1079,40 @@ mod tests {
         }
     }
 
+    fn compose_controls<'a>(
+        card: &Card,
+        record: &CardRecord<'a>,
+        hover: Option<CardZone>,
+    ) -> (Vec<Text<'a>>, Vec<IconGlyph<'a>>) {
+        let mut text = Vec::new();
+        let mut glyphs = Vec::new();
+        card.compose(
+            record,
+            hover,
+            1.0,
+            COLORS,
+            (&mut Vec::new(), &mut text, &mut glyphs),
+        );
+        (text, glyphs)
+    }
+
+    fn compose_text_and_shapes<'a>(
+        card: &Card,
+        record: &CardRecord<'a>,
+        hover: Option<CardZone>,
+        factor: f32,
+        shapes: &mut Vec<RoundedRect>,
+        text: &mut Vec<Text<'a>>,
+    ) {
+        card.compose(
+            record,
+            hover,
+            factor,
+            COLORS,
+            (shapes, text, &mut Vec::new()),
+        );
+    }
+
     #[test]
     fn every_control_stays_inside_the_card() {
         let actions = [action("a"), action("b")];
@@ -1096,6 +1135,39 @@ mod tests {
     }
 
     #[test]
+    fn header_controls_use_the_exact_top_row_geometry_at_any_origin() {
+        let subject = sized(BODY_LINES + 1);
+        let card = Card::new(37.0, 83.0, &subject);
+        let expand = card.expand.expect("a long center card can expand");
+        let bounds = card.layout.bounds;
+
+        assert_eq!(
+            card.dismiss,
+            Rect::new(37.0 + CARD_WIDTH - 12.0 - 24.0, 95.0, 24.0, 24.0)
+        );
+        assert_eq!(
+            expand,
+            Rect::new(card.dismiss.x - 6.0 - 24.0, card.dismiss.y, 24.0, 24.0)
+        );
+        assert_eq!(
+            card.dismiss.x + card.dismiss.width + RIGHT_INSET,
+            bounds.x + bounds.width
+        );
+        assert_eq!(card.dismiss.y - bounds.y, TOP_INSET);
+        assert_eq!(
+            card.dismiss.x - (expand.x + expand.width),
+            HEADER_CONTROL_GAP
+        );
+
+        for control in [expand, card.dismiss] {
+            assert_eq!((control.width, control.height), (24.0, 24.0));
+            assert!(control.x >= bounds.x && control.y >= bounds.y);
+            assert!(control.x + control.width <= bounds.x + bounds.width);
+            assert!(control.y + control.height <= bounds.y + bounds.height);
+        }
+    }
+
+    #[test]
     fn the_body_gets_two_lines_and_everything_else_stays_on_one() {
         let actions = [action("a")];
         let subject = record(&actions, &[]);
@@ -1103,7 +1175,7 @@ mod tests {
         let mut shapes = Vec::new();
         let mut text = Vec::new();
 
-        card.compose(&subject, None, 1.0, COLORS, &mut shapes, &mut text);
+        compose_text_and_shapes(&card, &subject, None, 1.0, &mut shapes, &mut text);
 
         let lines = |content: &str| {
             text.iter()
@@ -1115,7 +1187,7 @@ mod tests {
         assert_eq!(lines("body"), Some(BODY_LINES));
         assert_eq!(lines("summary"), Some(1));
         assert_eq!(lines("Label a"), Some(1));
-        assert_eq!(lines(DISMISS_LABEL), Some(1));
+        assert_eq!(lines(DISMISS_LABEL), None);
     }
 
     #[test]
@@ -1203,7 +1275,7 @@ mod tests {
             subject.app_name_width = width;
             let card = Card::new(16.0, 92.0, &subject);
             let mut text = Vec::new();
-            card.compose(&subject, None, 1.0, COLORS, &mut Vec::new(), &mut text);
+            compose_text_and_shapes(&card, &subject, None, 1.0, &mut Vec::new(), &mut text);
             let at = |content: &str| {
                 text.iter()
                     .find(|item| item.content == content)
@@ -1264,7 +1336,7 @@ mod tests {
         let subject = record(&[], &[]);
         let card = Card::new(16.0, 92.0, &subject);
         let mut text = Vec::new();
-        card.compose(&subject, None, 1.0, COLORS, &mut Vec::new(), &mut text);
+        compose_text_and_shapes(&card, &subject, None, 1.0, &mut Vec::new(), &mut text);
         let row_centre = card.layout.bounds.y + HEADER_TOP + HEADER_HEIGHT * 0.5;
 
         // The close control fills the row, so the row is exactly as tall as it is.
@@ -1316,7 +1388,7 @@ mod tests {
         let subject = record(&actions, &[]);
         let card = Card::new(16.0, 92.0, &subject);
         let mut text = Vec::new();
-        card.compose(&subject, None, 1.0, COLORS, &mut Vec::new(), &mut text);
+        compose_text_and_shapes(&card, &subject, None, 1.0, &mut Vec::new(), &mut text);
         let right = |content: &str| {
             text.iter()
                 .find(|item| item.content == content)
@@ -1346,7 +1418,7 @@ mod tests {
         subject.body_lines = 9;
         let card = Card::new(16.0, 92.0, &subject);
         let mut text = Vec::new();
-        card.compose(&subject, None, 1.0, COLORS, &mut Vec::new(), &mut text);
+        compose_text_and_shapes(&card, &subject, None, 1.0, &mut Vec::new(), &mut text);
 
         for item in &text {
             let constraint = item.constraint.expect("every run is constrained");
@@ -1610,7 +1682,7 @@ mod tests {
         let factor = 2.0;
         let mut shapes = Vec::new();
         let mut text = Vec::new();
-        card.compose(&subject, None, factor, COLORS, &mut shapes, &mut text);
+        compose_text_and_shapes(&card, &subject, None, factor, &mut shapes, &mut text);
 
         // What the user presses and what the user reads are one rectangle. A label laid out to a
         // width the pill does not have is a label that elides where nothing was cut off, or one
@@ -1763,7 +1835,14 @@ mod tests {
         let mut shapes = Vec::new();
         let mut text = Vec::new();
 
-        card.compose(&subject, None, 1.0, COLORS, &mut shapes, &mut text);
+        let mut icon_glyphs = Vec::new();
+        card.compose(
+            &subject,
+            None,
+            1.0,
+            COLORS,
+            (&mut shapes, &mut text, &mut icon_glyphs),
+        );
 
         // Surface, accent and dismiss, plus one button.
         assert_eq!(shapes.len(), 4);
@@ -1776,10 +1855,11 @@ mod tests {
                 "2m",
                 "summary",
                 "body",
-                DISMISS_LABEL,
                 "Label open"
             ]
         );
+        assert_eq!(icon_glyphs.len(), 1);
+        assert_eq!(icon_glyphs[0].content, DISMISS_LABEL);
         // The age carries the urgency, and the summary is the only run drawn heavier.
         let styled = |content: &str| {
             text.iter()
@@ -1794,14 +1874,91 @@ mod tests {
     }
 
     #[test]
+    fn control_marks_are_centered_symbol_glyphs_and_never_baseline_text() {
+        let mut subject = sized(BODY_LINES + 1);
+        subject.deletes = true;
+        let card = Card::new(37.0, 83.0, &subject);
+        let expand = card.expand.expect("a long center card can expand");
+        let (text, resting) = compose_controls(&card, &subject, None);
+        assert!(text.iter().all(|run| {
+            ![DELETE_LABEL, DISMISS_LABEL, EXPAND_LABEL, COLLAPSE_LABEL].contains(&run.content)
+        }));
+        assert_eq!(resting.len(), 2, "one glyph per visible control");
+        assert_eq!(resting[0].content, DELETE_LABEL);
+        assert_eq!(resting[0].visual_bounds, card.dismiss);
+        assert_eq!(resting[1].content, EXPAND_LABEL);
+        assert_eq!(resting[1].visual_bounds, expand);
+        assert!(resting.iter().all(|glyph| {
+            glyph.style.font_stack == FontStack::SYMBOLS && glyph.style.color == COLORS.text_muted
+        }));
+
+        let (_, dismiss_hovered) = compose_controls(&card, &subject, Some(CardZone::Dismiss));
+        assert_eq!(dismiss_hovered[0].style.color, COLORS.control_hover_ink);
+        assert_eq!(dismiss_hovered[1].style.color, COLORS.text_muted);
+        let (_, expand_hovered) = compose_controls(&card, &subject, Some(CardZone::Expand));
+        assert_eq!(expand_hovered[0].style.color, COLORS.text_muted);
+        assert_eq!(expand_hovered[1].style.color, COLORS.control_hover_ink);
+
+        subject.expanded = true;
+        let (_, expanded) = compose_controls(&card, &subject, None);
+        assert_eq!(expanded[1].content, COLLAPSE_LABEL);
+    }
+
+    #[test]
+    fn scaling_preserves_header_control_centres_and_gap() {
+        let subject = sized(BODY_LINES + 1);
+        let card = Card::new(37.0, 83.0, &subject);
+        let expand = card.expand.expect("a long center card can expand");
+
+        for factor in [1.0, 2.0] {
+            let mut glyphs = Vec::new();
+            card.compose(
+                &subject,
+                None,
+                factor,
+                COLORS,
+                (&mut Vec::new(), &mut Vec::new(), &mut glyphs),
+            );
+            let dismiss = glyphs[0].visual_bounds;
+            let expanded = glyphs[1].visual_bounds;
+            assert_eq!(
+                dismiss,
+                Rect::new(
+                    card.dismiss.x * factor,
+                    card.dismiss.y * factor,
+                    24.0 * factor,
+                    24.0 * factor
+                )
+            );
+            assert_eq!(
+                expanded,
+                Rect::new(
+                    expand.x * factor,
+                    expand.y * factor,
+                    24.0 * factor,
+                    24.0 * factor
+                )
+            );
+            assert_eq!(
+                dismiss.y + dismiss.height * 0.5,
+                expanded.y + expanded.height * 0.5
+            );
+            assert_eq!(
+                dismiss.x - (expanded.x + expanded.width),
+                HEADER_CONTROL_GAP * factor
+            );
+        }
+    }
+
+    #[test]
     fn composition_follows_the_scale_factor() {
         let subject = record(&[], &[]);
         let card = Card::new(16.0, 92.0, &subject);
         let mut plain = (Vec::new(), Vec::new());
         let mut scaled = (Vec::new(), Vec::new());
 
-        card.compose(&subject, None, 1.0, COLORS, &mut plain.0, &mut plain.1);
-        card.compose(&subject, None, 2.0, COLORS, &mut scaled.0, &mut scaled.1);
+        compose_text_and_shapes(&card, &subject, None, 1.0, &mut plain.0, &mut plain.1);
+        compose_text_and_shapes(&card, &subject, None, 2.0, &mut scaled.0, &mut scaled.1);
 
         assert_eq!(scaled.0[0].bounds.width, plain.0[0].bounds.width * 2.0);
         assert_eq!(scaled.1[0].baseline.1, plain.1[0].baseline.1 * 2.0);
@@ -1983,28 +2140,28 @@ mod tests {
         let mut hovered_action = Vec::new();
         let mut hovered_card = Vec::new();
 
-        card.compose(&subject, None, 1.0, COLORS, &mut unhovered, &mut Vec::new());
-        card.compose(
+        compose_text_and_shapes(&card, &subject, None, 1.0, &mut unhovered, &mut Vec::new());
+        compose_text_and_shapes(
+            &card,
             &subject,
             Some(CardZone::Dismiss),
             1.0,
-            COLORS,
             &mut hovered_dismiss,
             &mut Vec::new(),
         );
-        card.compose(
+        compose_text_and_shapes(
+            &card,
             &subject,
             Some(CardZone::Action(card.actions()[0].index)),
             1.0,
-            COLORS,
             &mut hovered_action,
             &mut Vec::new(),
         );
-        card.compose(
+        compose_text_and_shapes(
+            &card,
             &subject,
             Some(CardZone::WholeCard),
             1.0,
-            COLORS,
             &mut hovered_card,
             &mut Vec::new(),
         );
@@ -2041,11 +2198,11 @@ mod tests {
             Some(COLORS.card_hover_border)
         );
         let mut hovered_surface = Vec::new();
-        card.compose(
+        compose_text_and_shapes(
+            &card,
             &subject,
             Some(CardZone::Surface),
             1.0,
-            COLORS,
             &mut hovered_surface,
             &mut Vec::new(),
         );
@@ -2063,7 +2220,7 @@ mod tests {
         let card = Card::new(16.0, 92.0, &subject);
         let compose_border = |hover| {
             let mut shapes = Vec::new();
-            card.compose(&subject, hover, 1.0, COLORS, &mut shapes, &mut Vec::new());
+            compose_text_and_shapes(&card, &subject, hover, 1.0, &mut shapes, &mut Vec::new());
             shapes[0].border.map(|border| border.color)
         };
 
@@ -2128,7 +2285,7 @@ mod tests {
 
     #[test]
     fn the_control_never_lands_on_the_one_beside_it() {
-        // Both live in the close column. Overlapping would make dismissing and expanding the same
+        // Both live in the header row. Overlapping would make dismissing and expanding the same
         // press, and one of them deletes the notification.
         let mut record = sized(BODY_LINES + 6);
         for expanded in [false, true] {
@@ -2136,9 +2293,10 @@ mod tests {
             let card = Card::new(0.0, 0.0, &record);
             let expand = card.expand.expect("a long body offers to open");
 
-            assert!(
-                expand.y >= card.dismiss.y + card.dismiss.height,
-                "expanded={expanded}"
+            assert_eq!(expand.y, card.dismiss.y, "expanded={expanded}");
+            assert_eq!(
+                card.dismiss.x - (expand.x + expand.width),
+                HEADER_CONTROL_GAP
             );
             assert!(expand.y + expand.height <= card.layout.bounds.y + card.layout.bounds.height);
         }
@@ -2146,7 +2304,7 @@ mod tests {
 
     #[test]
     fn opening_a_card_does_not_move_the_control_that_opened_it() {
-        // It is anchored under the close control rather than centred in the body, so a second
+        // It is anchored beside the close control rather than centred in the body, so a second
         // press lands on the same place the first one did.
         let mut record = sized(BODY_LINES + 6);
         let collapsed = Card::new(0.0, 0.0, &record).expand;
@@ -2169,19 +2327,28 @@ mod tests {
     }
 
     #[test]
-    fn closing_still_wins_where_the_two_controls_are_closest() {
-        // Dismiss is checked first. Whatever the geometry becomes, deleting a notification must
-        // never be reachable by a press meant for the control below it, or the reverse.
+    fn closing_still_wins_if_control_geometry_ever_approaches() {
+        // Dismiss is checked first. Even a future fixture that accidentally overlaps the controls
+        // must not turn a close/delete press into expansion.
         let record = sized(BODY_LINES + 2);
-        let card = Card::new(0.0, 0.0, &record);
+        let mut card = Card::new(0.0, 0.0, &record);
+        card.expand = Some(card.dismiss);
 
         assert_eq!(
             card.locate(
                 card.dismiss.x + card.dismiss.width * 0.5,
-                card.dismiss.y + card.dismiss.height - 0.5,
+                card.dismiss.y + card.dismiss.height * 0.5,
                 &record
             ),
             Some(CardZone::Dismiss)
+        );
+        assert_eq!(
+            card.hit(
+                card.dismiss.x + card.dismiss.width * 0.5,
+                card.dismiss.y + card.dismiss.height * 0.5,
+                &record
+            ),
+            Some(CardIntent::Dismiss)
         );
     }
 }

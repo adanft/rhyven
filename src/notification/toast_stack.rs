@@ -8,7 +8,7 @@
 use super::card::{
     CARD_GAP, CARD_WIDTH, Card, CardColors, CardIntent, CardRecord, CardZone, MAX_CARD_HEIGHT,
 };
-use crate::shared::ui::{Rect, RoundedRect, Text};
+use crate::shared::ui::{IconGlyph, Rect, RoundedRect, Text};
 
 /// How far in from the right edge of the output the cards sit.
 ///
@@ -106,6 +106,7 @@ fn slide_offset(record: &CardRecord<'_>) -> f32 {
 pub(crate) struct ToastScene<'a> {
     pub shapes: Vec<RoundedRect>,
     pub text: Vec<Text<'a>>,
+    pub icon_glyphs: Vec<IconGlyph<'a>>,
 }
 
 /// Toast-surface geometry in logical surface coordinates, for a surface holding this many cards.
@@ -165,6 +166,7 @@ impl ToastStack {
         let cards = self.cards(records);
         let mut shapes = Vec::with_capacity(cards.len() * 4);
         let mut text = Vec::with_capacity(cards.len() * 4);
+        let mut icon_glyphs = Vec::with_capacity(cards.len());
         for (index, card) in cards.iter().enumerate() {
             let zone = hover.and_then(|(hovered, zone)| {
                 (hovered == index && !leaving(&records[index])).then_some(zone)
@@ -174,11 +176,14 @@ impl ToastStack {
                 zone,
                 factor,
                 colors,
-                &mut shapes,
-                &mut text,
+                (&mut shapes, &mut text, &mut icon_glyphs),
             );
         }
-        ToastScene { shapes, text }
+        ToastScene {
+            shapes,
+            text,
+            icon_glyphs,
+        }
     }
 
     /// Resolves a press to the card that owns it. The surface between cards stays inert.
@@ -602,6 +607,12 @@ mod tests {
         );
 
         let scene = stack.scene(&records, None, 1.0, COLORS);
+        assert_eq!(scene.icon_glyphs.len(), 1, "toast draws only dismiss");
+        assert_eq!(scene.icon_glyphs[0].visual_bounds, card.dismiss);
+        assert_eq!(
+            scene.icon_glyphs[0].style.font_stack,
+            crate::shared::ui::FontStack::SYMBOLS
+        );
         let body = scene
             .text
             .iter()

@@ -2999,7 +2999,7 @@ impl ResidentRuntime {
         let scene = RenderScene {
             shapes: &shapes,
             text: &composed.text,
-            icon_glyphs: &[],
+            icon_glyphs: &composed.icon_glyphs,
             icons: &icons,
             images: &[],
             editor_clip: None,
@@ -3173,10 +3173,22 @@ impl ResidentRuntime {
         for (icon, row) in icons.iter_mut().zip(&rows) {
             icon.clip = row.clip.map(|clip| scaled_rect(clip, factor));
         }
+        icons.extend(
+            composed
+                .clipped_icon_glyphs
+                .iter()
+                .map(|(clip, glyph)| RenderIcon {
+                    bitmap: None,
+                    pixels: None,
+                    bounds: glyph.visual_bounds,
+                    clip: Some(*clip),
+                    fallback: *glyph,
+                }),
+        );
         let scene = RenderScene {
             shapes: &shapes,
             text: &composed.text,
-            icon_glyphs: &[],
+            icon_glyphs: &composed.icon_glyphs,
             icons: &icons,
             images: &[],
             editor_clip: None,

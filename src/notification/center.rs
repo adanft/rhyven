@@ -8,7 +8,8 @@ use super::card::{
 };
 use super::model::NotificationId;
 use crate::shared::ui::{
-    Border, Clip, Color, CornerRadii, Rect, RoundedRect, RowGeometry, Text, TextAlignment,
+    Border, Clip, Color, CornerRadii, IconGlyph, Rect, RoundedRect, RowGeometry, Text,
+    TextAlignment,
 };
 use crate::theme::Palette;
 
@@ -91,6 +92,8 @@ pub(crate) struct CenterScene<'a> {
     pub shapes: Vec<RoundedRect>,
     pub text: Vec<Text<'a>>,
     pub clipped_text: Vec<(Rect, Text<'a>)>,
+    pub icon_glyphs: Vec<IconGlyph<'a>>,
+    pub clipped_icon_glyphs: Vec<(Rect, IconGlyph<'a>)>,
 }
 
 /// What a pointer press on the center means. The reducer decides the effect.
@@ -329,6 +332,8 @@ impl CenterLayout {
         let viewport = self.viewport();
         let mut text = Vec::with_capacity(4 + rows.len() * 4);
         let mut clipped_text = Vec::new();
+        let mut icon_glyphs = Vec::with_capacity(rows.len() * 2);
+        let mut clipped_icon_glyphs = Vec::new();
         // The count rides the title: how much the centre holds, without opening anything.
         // Written into caller-owned scratch, exactly as the bar writes its pill labels.
         *title_scratch = if records.is_empty() {
@@ -408,13 +413,13 @@ impl CenterLayout {
             });
             let first_shape = shapes.len();
             let first_text = text.len();
+            let first_icon_glyph = icon_glyphs.len();
             row.card.compose(
                 &records[row.index],
                 zone,
                 factor,
                 colors,
-                &mut shapes,
-                &mut text,
+                (&mut shapes, &mut text, &mut icon_glyphs),
             );
             if let Some(clip) = row.clip {
                 let physical_clip = Rect::new(
@@ -442,12 +447,19 @@ impl CenterLayout {
                     }
                 }
                 clipped_text.extend(text.drain(first_text..).map(|text| (physical_clip, text)));
+                clipped_icon_glyphs.extend(
+                    icon_glyphs
+                        .drain(first_icon_glyph..)
+                        .map(|glyph| (physical_clip, glyph)),
+                );
             }
         }
         CenterScene {
             shapes,
             text,
             clipped_text,
+            icon_glyphs,
+            clipped_icon_glyphs,
         }
     }
 
@@ -668,6 +680,47 @@ mod tests {
                 20.0,
             ),
             None
+        );
+    }
+
+    #[test]
+    fn a_partial_center_card_clips_both_header_controls_and_their_glyphs() {
+        let layout = CenterLayout::new();
+        let entries = entries(8);
+        let mut records = records(&entries);
+        records[0].body_lines = BODY_LINES + 1;
+        let offset = 20.0;
+        let row = layout.rows(&records, offset).remove(0);
+        let viewport = layout.viewport();
+        let expand = row.card.expand.expect("center card offers expansion");
+        assert!(row.card.dismiss.y < viewport.y);
+        assert!(row.card.dismiss.y + row.card.dismiss.height > viewport.y);
+
+        let mut scratch = String::new();
+        let scene = layout.scene(&records, false, offset, None, 1.0, PALETTE, &mut scratch);
+        for control in [expand, row.card.dismiss] {
+            let shape = scene
+                .shapes
+                .iter()
+                .find(|shape| shape.bounds == control)
+                .expect("the partially visible control keeps its button shape");
+            assert_eq!(shape.clip.map(|clip| clip.bounds), Some(viewport));
+            assert!(scene.clipped_icon_glyphs.iter().any(|(clip, glyph)| {
+                *clip == viewport
+                    && glyph.visual_bounds == control
+                    && glyph.style.font_stack == crate::shared::ui::FontStack::SYMBOLS
+            }));
+        }
+        assert_eq!(
+            scene
+                .clipped_icon_glyphs
+                .iter()
+                .filter(|(clip, glyph)| {
+                    *clip == viewport && [expand, row.card.dismiss].contains(&glyph.visual_bounds)
+                })
+                .count(),
+            2,
+            "one clipped glyph per visible card control"
         );
     }
 
