@@ -106,9 +106,9 @@ const SLIDER_WRITE: Duration = Duration::from_millis(75);
 const SLIDER_SETTLE: Duration = Duration::from_millis(250);
 /// How far one arrow key moves a slider.
 ///
-/// Five, because a hundred steps to cross a track is a key held down rather than pressed, and a
-/// coarser step cannot reach the round numbers people actually aim for.
-const SLIDER_STEP: i16 = 5;
+/// One percent, the same step the bar's wheel uses: fine enough to land exactly where you meant,
+/// and the key's own repeat rate supplies the speed when you hold it.
+const SLIDER_STEP: i16 = 1;
 
 /// A slider value the user is holding that the machine has not confirmed yet.
 ///
