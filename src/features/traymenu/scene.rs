@@ -64,6 +64,10 @@ struct Colors {
     /// accent, and ordinary ink drowns in it.
     text_hover: Color,
     text_muted: Color,
+    /// A row that exists but cannot be pressed. The same outline tone the bar's disabled
+    /// modules wear, so "off" is one color everywhere in the shell — deliberately dimmer than
+    /// the muted ink the chevrons and the empty-menu message use.
+    text_disabled: Color,
     separator: Color,
     toggle_outline: Color,
     /// The mark inside a state box. An accent rather than ink: the mark is the answer the whole
@@ -80,6 +84,7 @@ impl Colors {
             text: palette.text,
             text_hover: palette.on_accent,
             text_muted: palette.text_muted,
+            text_disabled: palette.border,
             separator: palette.border,
             toggle_outline: palette.border,
             toggle_mark: palette.info,
@@ -348,8 +353,12 @@ pub(crate) fn compose(
                     TOGGLE_MARK_SIZE,
                     if is_hovered {
                         colors.text_hover
-                    } else {
+                    } else if entry.enabled {
                         colors.toggle_mark
+                    } else {
+                        // The whole row dims together, the way a disabled bar module dims its
+                        // glyph and value as one thing.
+                        colors.text_disabled
                     },
                     TextAlignment::Center,
                 ));
@@ -370,7 +379,7 @@ pub(crate) fn compose(
             } else if entry.enabled {
                 colors.text
             } else {
-                colors.text_muted
+                colors.text_disabled
             };
             scene.icons.push(OverlayIcon {
                 bitmap: Some(BitmapIconSlot {
@@ -422,7 +431,7 @@ pub(crate) fn compose(
             } else if entry.enabled {
                 colors.text
             } else {
-                colors.text_muted
+                colors.text_disabled
             },
             TextAlignment::Start,
         ));
@@ -831,7 +840,9 @@ mod tests {
             .iter()
             .find(|text| text.content == "Unavailable")
             .expect("a disabled entry is still drawn");
-        assert_eq!(disabled.style.color, colors.text_muted);
+        // The same outline tone the bar's disabled modules wear: "off" is one color shell-wide.
+        assert_eq!(disabled.style.color, colors.text_disabled);
+        assert_eq!(colors.text_disabled, Theme::DEFAULT.palette.border);
     }
 
     #[test]
