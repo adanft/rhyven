@@ -49,6 +49,7 @@ unsafe extern "C" {
         n_fds: c_int,
     ) -> c_int;
     fn g_main_context_dispatch(context: *mut c_void);
+    fn g_main_context_iteration(context: *mut c_void, may_block: c_int) -> c_int;
 }
 
 /// A GLib main context nothing else shares.
@@ -114,6 +115,17 @@ impl GlibContext {
     /// The raw context, for the few FFI calls that still name it directly.
     pub(crate) fn as_raw(&self) -> *mut c_void {
         self.context
+    }
+
+    /// Dispatches whatever the context has queued, without waiting for more.
+    ///
+    /// For a thread that paces itself — a worker sleeping on its own condition variable — this is
+    /// the whole main-loop obligation: everything GLib queued since the last call runs now, on
+    /// this thread, and the call returns at once either way.
+    pub(crate) fn iterate(&self) {
+        // SAFETY: the context is owned by this type; a zero `may_block` makes this a bounded
+        // dispatch rather than a wait.
+        unsafe { g_main_context_iteration(self.context, 0) };
     }
 
     /// Runs `body` with this context pushed as thread-default.

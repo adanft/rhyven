@@ -15,10 +15,38 @@ use crate::runtime::overlay::{
 use crate::shared::ui::Rect;
 use crate::theme::Theme;
 use std::collections::VecDeque;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 /// The level `GetLayout` calls the top of a menu.
 const ROOT: i32 = dbusmenu::ROOT;
+
+/// How long to wait before re-asking for a level that came back empty, per empty answer so far.
+///
+/// Applications that populate on demand fill their menu only after they hear it opened, and a
+/// few take their time about it. The ladder widens on purpose and then gives up: a tighter loop
+/// is exactly what wedges the slowest of those menu servers, and one still empty after three
+/// asks is a menu that genuinely has nothing in it.
+const RETRY_DELAYS: [Duration; 3] = [
+    Duration::from_millis(300),
+    Duration::from_millis(900),
+    Duration::from_millis(2000),
+];
+
+/// The wait before re-ask number `attempt`, or `None` when the asking is over.
+fn retry_delay(attempt: usize) -> Option<Duration> {
+    RETRY_DELAYS.get(attempt).copied()
+}
+
+/// One bounded re-ask of a level that answered empty.
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct Retry {
+    parent: i32,
+    trail: Vec<i32>,
+    /// How many empty answers this level has given.
+    attempt: usize,
+    /// When to re-ask, or `None` while a re-ask is already in flight.
+    due: Option<Instant>,
+}
 
 /// Which item's menu to show. Passed in rather than discovered: the bar already knows which icon
 /// was pressed, and a second walk of the watcher's list here could resolve a different item if an
@@ -59,6 +87,8 @@ pub(crate) struct TrayMenuFeature {
     /// dropped when the worker's queue is momentarily full, because `opened` and `closed` are
     /// a protocol the application counts on rather than a courtesy.
     pending_events: VecDeque<MenuEvent>,
+    /// The one level currently being re-asked about after answering empty, if any.
+    retry: Option<Retry>,
 }
 
 impl TrayMenuFeature {
@@ -95,6 +125,7 @@ impl TrayMenuFeature {
             pending_navigation: None,
             pending_activation: None,
             pending_events: VecDeque::new(),
+            retry: None,
         };
         if feature.worker.is_some() {
             // The menu just opened, and the application is told so before anything else is
@@ -184,6 +215,9 @@ impl TrayMenuFeature {
         if self.worker.is_none() {
             return OverlayEffect::None;
         };
+        // The user moved; whatever level was being re-asked about is no longer the one on
+        // screen, and the new request supersedes it.
+        self.retry = None;
         self.generation = self.generation.wrapping_add(1);
         let mut trail = self.trail.clone();
         trail.push(id);
@@ -211,6 +245,8 @@ impl TrayMenuFeature {
         if self.worker.is_none() {
             return OverlayEffect::None;
         }
+        // As on the way down: leaving a level retires its re-asks.
+        self.retry = None;
         self.generation = self.generation.wrapping_add(1);
         let trail = self.trail.clone();
         self.pending_parent = trail.last().copied();
@@ -336,13 +372,20 @@ impl TrayMenuFeature {
             return false;
         }
         let Ok(mut entries) = result.entries else {
+            // An error is not "not yet": re-asking a bus that is gone would ask forever.
             self.pending_navigation = None;
+            self.retry = None;
             return false;
         };
         if entries.is_empty() {
+            // Empty may genuinely mean "not yet": an application that populates on demand
+            // fills the level only after it hears the menu opened. What is on screen stays,
+            // and the level is re-asked on a bounded, widening ladder.
             self.pending_navigation = None;
+            self.schedule_retry(result.trail);
             return false;
         }
+        self.retry = None;
         if !result.trail.is_empty() {
             entries.insert(0, dbusmenu::back_entry());
         }
@@ -366,6 +409,42 @@ impl TrayMenuFeature {
             });
         }
         true
+    }
+
+    /// Books the next re-ask of a level that answered empty, or gives up on it.
+    fn schedule_retry(&mut self, trail: Vec<i32>) {
+        let attempt = match &self.retry {
+            Some(retry) if retry.trail == trail => retry.attempt + 1,
+            _ => 0,
+        };
+        self.retry = retry_delay(attempt).map(|delay| Retry {
+            parent: trail.last().copied().unwrap_or(ROOT),
+            trail,
+            attempt,
+            due: Some(Instant::now() + delay),
+        });
+    }
+
+    /// Sends the booked re-ask once its moment arrives.
+    ///
+    /// The generation bump is what retires whatever answer the previous ask may still produce;
+    /// `due` goes empty so the wait for this answer cannot itself be re-asked, and the answer —
+    /// empty again or not — is what books the next step or ends the ladder.
+    fn fire_retry_if_due(&mut self, now: Instant) {
+        let Some(retry) = self.retry.as_mut() else {
+            return;
+        };
+        if retry.due.take_if(|due| now >= *due).is_none() {
+            return;
+        }
+        let (parent, trail) = (retry.parent, retry.trail.clone());
+        self.generation = self.generation.wrapping_add(1);
+        self.pending_navigation = Some(NavigationRequest {
+            generation: self.generation,
+            parent,
+            trail,
+        });
+        self.flush_pending_navigation();
     }
 
     /// Enters the highlighted submenu, and nothing at all on anything else.
@@ -428,6 +507,9 @@ impl OverlayFeature for TrayMenuFeature {
                 redraw = true;
             }
         }
+        // Ridden on the source tick this feature already keeps, so a booked re-ask needs no
+        // timer of its own to come due.
+        self.fire_retry_if_due(Instant::now());
         let activation = self.flush_pending_activation();
         self.flush_pending_navigation();
         self.flush_pending_events();
@@ -568,6 +650,7 @@ mod tests {
             pending_navigation: None,
             pending_activation: None,
             pending_events: VecDeque::new(),
+            retry: None,
         };
         feature.resized(1920, 1080);
         feature
@@ -760,6 +843,133 @@ mod tests {
             reset_caret: false,
         });
         assert!(matches!(at_root, OverlayEffect::Dismiss));
+    }
+
+    /// A worker answer, as the drain hands it to the feature.
+    fn answer(
+        generation: u64,
+        trail: Vec<i32>,
+        entries: Result<Vec<MenuEntry>, String>,
+    ) -> super::super::worker::NavigationResult {
+        super::super::worker::NavigationResult {
+            generation,
+            trail,
+            entries,
+        }
+    }
+
+    #[test]
+    fn the_re_ask_ladder_widens_and_then_ends() {
+        // A tighter loop is exactly what wedges the slowest on-demand menu servers, and one
+        // still empty after three asks is a menu that genuinely has nothing in it.
+        assert_eq!(retry_delay(0), Some(Duration::from_millis(300)));
+        assert_eq!(retry_delay(1), Some(Duration::from_millis(900)));
+        assert_eq!(retry_delay(2), Some(Duration::from_millis(2000)));
+        assert_eq!(retry_delay(3), None);
+    }
+
+    #[test]
+    fn an_empty_answer_books_a_re_ask_and_keeps_what_is_on_screen() {
+        let mut feature = detached(walkable_menu());
+        let shown = feature.entries.clone();
+
+        assert!(!feature.apply_navigation_result(answer(0, Vec::new(), Ok(Vec::new()))));
+
+        // What was on screen stays on screen; the level is re-asked rather than replaced by
+        // an empty panel that may only mean "not yet".
+        assert_eq!(feature.entries, shown);
+        let retry = feature.retry.as_ref().expect("a re-ask is booked");
+        assert_eq!(retry.attempt, 0);
+        assert!(retry.due.is_some());
+    }
+
+    #[test]
+    fn empty_answers_climb_the_ladder_until_it_ends() {
+        let mut feature = detached(Vec::new());
+
+        for expected in 0..RETRY_DELAYS.len() {
+            feature.apply_navigation_result(answer(0, vec![9], Ok(Vec::new())));
+            assert_eq!(
+                feature.retry.as_ref().map(|retry| retry.attempt),
+                Some(expected)
+            );
+        }
+        feature.apply_navigation_result(answer(0, vec![9], Ok(Vec::new())));
+
+        // The ladder ended: a level still empty after every ask has nothing in it.
+        assert!(feature.retry.is_none());
+    }
+
+    #[test]
+    fn a_due_re_ask_asks_again_and_retires_the_previous_ask() {
+        let mut feature = detached(Vec::new());
+        feature.apply_navigation_result(answer(0, vec![9], Ok(Vec::new())));
+        let due = feature.retry.as_ref().and_then(|retry| retry.due).unwrap();
+        let generation_before = feature.generation;
+
+        feature.fire_retry_if_due(due + Duration::from_millis(1));
+
+        // A fresh generation retires whatever the previous ask may still answer, and the wait
+        // itself cannot be re-asked while the answer is in flight.
+        assert!(feature.generation != generation_before);
+        assert_eq!(
+            feature.pending_navigation.as_ref().map(|r| r.parent),
+            Some(9)
+        );
+        assert_eq!(feature.retry.as_ref().and_then(|retry| retry.due), None);
+    }
+
+    #[test]
+    fn a_re_ask_that_is_not_due_yet_stays_booked() {
+        let mut feature = detached(Vec::new());
+        feature.apply_navigation_result(answer(0, vec![9], Ok(Vec::new())));
+        let due = feature.retry.as_ref().and_then(|retry| retry.due).unwrap();
+
+        feature.fire_retry_if_due(due - Duration::from_millis(50));
+
+        assert!(feature.pending_navigation.is_none());
+        assert!(feature.retry.as_ref().and_then(|retry| retry.due).is_some());
+    }
+
+    #[test]
+    fn an_answer_with_entries_ends_the_re_asking() {
+        // The whole point of the ladder: an application that populates on demand eventually
+        // answers, and the answer replaces the wait.
+        let mut feature = detached(Vec::new());
+        feature.apply_navigation_result(answer(0, Vec::new(), Ok(Vec::new())));
+        assert!(feature.retry.is_some());
+
+        assert!(feature.apply_navigation_result(answer(
+            0,
+            Vec::new(),
+            Ok(vec![entry(1, "Open", EntryKind::Command, true)])
+        )));
+
+        assert!(feature.retry.is_none());
+        assert_eq!(feature.entries.len(), 1);
+    }
+
+    #[test]
+    fn a_failed_answer_is_not_re_asked() {
+        // An error is not "not yet": re-asking a bus that is gone would ask forever.
+        let mut feature = detached(Vec::new());
+
+        feature.apply_navigation_result(answer(0, Vec::new(), Err("gone".into())));
+
+        assert!(feature.retry.is_none());
+    }
+
+    #[test]
+    fn navigating_retires_the_booked_re_ask() {
+        // The user moved; whatever level was being re-asked about is no longer on screen.
+        let mut feature = detached(walkable_menu());
+        feature.worker = NavigationWorker::new("missing.service".into(), "/missing".into()).ok();
+        feature.apply_navigation_result(answer(0, vec![9], Ok(Vec::new())));
+        assert!(feature.retry.is_some());
+
+        feature.descend(4);
+
+        assert!(feature.retry.is_none());
     }
 
     #[test]

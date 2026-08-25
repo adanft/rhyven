@@ -384,6 +384,28 @@ pub(crate) fn menu_event(
     )
 }
 
+/// Marks `flag` whenever the application announces that its menu changed shape or state.
+///
+/// Both announcements collapse to one flag on purpose: whichever arrived, the answer is the same
+/// re-read of the level on screen, and decoding the payloads would duplicate that read. The flag
+/// is also what absorbs the storms — an application that announces fifty changes in a burst
+/// costs one re-read, not fifty.
+pub(crate) fn watch_updates(
+    bus: &mut SystemBus,
+    service: &str,
+    menu: &str,
+    flag: *mut std::ffi::c_void,
+) -> Option<()> {
+    bus.watch_signal(service, menu, MENU_INTERFACE, "LayoutUpdated", flag)?;
+    bus.watch_signal(
+        service,
+        menu,
+        MENU_INTERFACE,
+        "ItemsPropertiesUpdated",
+        flag,
+    )
+}
+
 /// The wall-clock second an event is stamped with.
 ///
 /// Wall-clock rather than zero because the stamp is provenance: a compositor refuses to raise a

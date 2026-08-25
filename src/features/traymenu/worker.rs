@@ -172,6 +172,14 @@ impl Drop for NavigationWorker {
     }
 }
 
+/// How long the worker sleeps between looks at its own main context.
+///
+/// The context is where the application's change announcements queue up, and nothing wakes this
+/// thread for them — the eventfd belongs to the other direction. A bounded nap keeps a live
+/// menu's updates arriving within a beat while costing ten empty wakes a second at worst, for a
+/// process that exists only while a menu is on screen.
+const CONTEXT_INTERVAL: std::time::Duration = std::time::Duration::from_millis(100);
+
 fn run(
     state: Arc<(Mutex<Queues>, Condvar)>,
     results: Arc<Mutex<Option<NavigationResult>>>,
@@ -180,11 +188,31 @@ fn run(
     service: String,
     menu: String,
 ) {
-    let bus = SystemBus::connect_session();
+    // Declared before the bus on purpose: the bus unsubscribes on drop, and the subscriptions
+    // point at both the context and the flag, so those two have to outlive it.
+    let context = crate::platform::glib_context::GlibContext::new();
+    let mut dirty = Box::new(false);
+    let flag: *mut std::ffi::c_void = std::ptr::from_mut::<bool>(&mut dirty).cast();
+    let mut bus = match context.as_ref() {
+        Some(context) => context.with_thread_default(SystemBus::connect_session),
+        None => SystemBus::connect_session(),
+    };
+    if let (Some(context), Some(bus)) = (context.as_ref(), bus.as_mut()) {
+        // Subscribed under the context this thread iterates: a GDBus subscription delivers to
+        // the thread-default context of the subscribing call, and outside the push that would
+        // be the global default context nothing here ever dispatches.
+        context.with_thread_default(|| dbusmenu::watch_updates(bus, &service, &menu, flag));
+    }
+    let bus = bus;
     // Whether the root has been asked to build itself this menu session. At most once: some
     // applications never answer the question there, and some rebuild their whole layout every
     // time it is asked — asking per open would trade one stall for a storm.
     let mut root_primed = false;
+    // The level most recently served and what was last published for it, so an announcement can
+    // be answered with a re-read of what is actually on screen — and stay silent when the
+    // re-read says nothing changed, which is what tames an application that announces in storms.
+    let mut current: Option<(i32, Vec<i32>, u64)> = None;
+    let mut last_published: Option<Vec<dbusmenu::MenuEntry>> = None;
     let publish = |result: NavigationResult| {
         if !cancelled.load(Ordering::Acquire)
             && let Ok(mut slot) = results.lock()
@@ -194,26 +222,46 @@ fn run(
         }
     };
     loop {
-        let work = {
+        let pulse = {
             let (lock, wait) = &*state;
             let mut q = lock.lock().unwrap();
             loop {
                 if let Some(a) = q.activations.pop_front() {
-                    break Some(Work::Activation(a));
+                    break Pulse::Work(Work::Activation(a));
                 }
                 if let Some(e) = q.events.pop_front() {
-                    break Some(Work::Event(e));
+                    break Pulse::Work(Work::Event(e));
                 }
                 if let Some(n) = q.navigation.take() {
-                    break Some(Work::Navigation(n));
+                    break Pulse::Work(Work::Navigation(n));
                 }
                 if q.stopping {
-                    break None;
+                    break Pulse::Stop;
                 }
-                q = wait.wait(q).unwrap();
+                let (guard, waited) = wait.wait_timeout(q, CONTEXT_INTERVAL).unwrap();
+                q = guard;
+                if waited.timed_out() {
+                    break Pulse::Idle;
+                }
             }
         };
-        let Some(work) = work else { break };
+        let work = match pulse {
+            Pulse::Stop => break,
+            Pulse::Idle => {
+                service_announcements(
+                    context.as_ref(),
+                    bus.as_ref(),
+                    &mut dirty,
+                    &service,
+                    &menu,
+                    &current,
+                    &mut last_published,
+                    &publish,
+                );
+                continue;
+            }
+            Pulse::Work(work) => work,
+        };
         match work {
             Work::Activation(a) => {
                 if let Some(bus) = bus.as_ref() {
@@ -242,24 +290,20 @@ fn run(
                     });
                     continue;
                 };
+                current = Some((r.parent, r.trail.clone(), r.generation));
                 if r.parent == dbusmenu::ROOT {
                     // The root is read first, unconditionally: an application that stalls on the
                     // question must not stall the menu. It is asked to build itself once per
                     // session, and re-read after answering in case the answer changed anything.
                     let first = dbusmenu::entries(bus, &service, &menu, r.parent);
-                    if root_primed {
-                        publish(NavigationResult {
-                            generation: r.generation,
-                            trail: r.trail,
-                            entries: Ok(first),
-                        });
-                    } else {
+                    publish(NavigationResult {
+                        generation: r.generation,
+                        trail: r.trail.clone(),
+                        entries: Ok(first.clone()),
+                    });
+                    last_published = Some(first.clone());
+                    if !root_primed {
                         root_primed = true;
-                        publish(NavigationResult {
-                            generation: r.generation,
-                            trail: r.trail.clone(),
-                            entries: Ok(first.clone()),
-                        });
                         dbusmenu::about_to_show(bus, &service, &menu, r.parent);
                         let second = dbusmenu::entries(bus, &service, &menu, r.parent);
                         // Published only when it differs: an identical second read would only
@@ -268,8 +312,9 @@ fn run(
                             publish(NavigationResult {
                                 generation: r.generation,
                                 trail: r.trail,
-                                entries: Ok(second),
+                                entries: Ok(second.clone()),
                             });
+                            last_published = Some(second);
                         }
                     }
                 } else {
@@ -277,14 +322,28 @@ fn run(
                     // application that builds a level on demand builds the one asked about,
                     // and one that refuses the question may still have published the level.
                     dbusmenu::about_to_show(bus, &service, &menu, r.parent);
+                    let entries = dbusmenu::entries(bus, &service, &menu, r.parent);
                     publish(NavigationResult {
                         generation: r.generation,
                         trail: r.trail,
-                        entries: Ok(dbusmenu::entries(bus, &service, &menu, r.parent)),
+                        entries: Ok(entries.clone()),
                     });
+                    last_published = Some(entries);
                 }
             }
         }
+        // Serviced after every piece of work as well as on the idle beat, so a busy stretch
+        // cannot starve the announcements the application made while it was being served.
+        service_announcements(
+            context.as_ref(),
+            bus.as_ref(),
+            &mut dirty,
+            &service,
+            &menu,
+            &current,
+            &mut last_published,
+            &publish,
+        );
     }
     // The application is told the menu closed however the overlay went away — dismissed, pressed,
     // or torn down — because one that waits for this to free an on-demand menu never otherwise
@@ -304,6 +363,57 @@ enum Work {
     Navigation(NavigationRequest),
     Activation(ActivationRequest),
     Event(MenuEvent),
+}
+/// One turn of the worker's own loop: something to do, a quiet beat, or the end.
+enum Pulse {
+    Work(Work),
+    Idle,
+    Stop,
+}
+
+/// Dispatches the context and answers a change announcement with a re-read of the level on
+/// screen, publishing only when the re-read actually differs from what was last shown.
+///
+/// The generation riding along is the one the level was served under, which is what lets the
+/// runtime drop the update unread if the user has navigated since the announcement.
+#[allow(clippy::too_many_arguments)]
+fn service_announcements(
+    context: Option<&crate::platform::glib_context::GlibContext>,
+    bus: Option<&SystemBus>,
+    dirty: &mut bool,
+    service: &str,
+    menu: &str,
+    current: &Option<(i32, Vec<i32>, u64)>,
+    last_published: &mut Option<Vec<dbusmenu::MenuEntry>>,
+    publish: &impl Fn(NavigationResult),
+) {
+    let Some(context) = context else {
+        return;
+    };
+    context.iterate();
+    if !*dirty {
+        return;
+    }
+    *dirty = false;
+    let (Some(bus), Some((parent, trail, generation))) = (bus, current.as_ref()) else {
+        return;
+    };
+    // The same order a navigation uses: a submenu is asked to rebuild before it is re-read,
+    // the root never is — it announced the change itself, and asking it back is what sets off
+    // the applications that answer every ask with another announcement.
+    if *parent != dbusmenu::ROOT {
+        dbusmenu::about_to_show(bus, service, menu, *parent);
+    }
+    let fresh = dbusmenu::entries(bus, service, menu, *parent);
+    if last_published.as_ref() == Some(&fresh) {
+        return;
+    }
+    publish(NavigationResult {
+        generation: *generation,
+        trail: trail.clone(),
+        entries: Ok(fresh.clone()),
+    });
+    *last_published = Some(fresh);
 }
 fn signal(fd: RawFd) {
     let value = 1u64;

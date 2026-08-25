@@ -857,6 +857,47 @@ impl SystemBus {
         self.subscriptions.push(id);
         Some(())
     }
+
+    /// Marks `flag` whenever one exact signal arrives from one exact object.
+    ///
+    /// The narrow sibling of [`Self::watch_properties`]: same flag-only callback, but scoped to
+    /// a named interface, member and path rather than to every property change a service makes —
+    /// the shape a menu's own change announcements have.
+    pub(crate) fn watch_signal(
+        &mut self,
+        service: &str,
+        path: &str,
+        interface: &str,
+        member: &str,
+        flag: *mut c_void,
+    ) -> Option<()> {
+        let service = CString::new(service).ok()?;
+        let path = CString::new(path).ok()?;
+        let interface = CString::new(interface).ok()?;
+        let member = CString::new(member).ok()?;
+
+        // SAFETY: every pointer is live for the duration of the call; a null arg0 means "any".
+        // `flag` outlives this connection, which the caller guarantees by owning both.
+        let id = unsafe {
+            g_dbus_connection_signal_subscribe(
+                self.connection,
+                service.as_ptr(),
+                interface.as_ptr(),
+                member.as_ptr(),
+                path.as_ptr(),
+                ptr::null(),
+                SIGNAL_FLAGS_NONE,
+                Some(on_properties_changed),
+                flag,
+                None,
+            )
+        };
+        if id == 0 {
+            return None;
+        }
+        self.subscriptions.push(id);
+        Some(())
+    }
 }
 
 impl Drop for SystemBus {
