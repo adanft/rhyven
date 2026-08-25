@@ -127,6 +127,10 @@ pub(crate) struct Colors {
     text_muted: Color,
     accent: Color,
     track: Color,
+    /// The rail a slider or a switch runs on. The reference draws these on its outline tone —
+    /// darker than the wells the prompts and pills sit in — so the fill's travel reads against
+    /// a rail rather than against a panel.
+    slider_track: Color,
     on_accent: Color,
     /// The tone on the one word that turns something off — the reference's error color.
     danger: Color,
@@ -144,9 +148,8 @@ impl Colors {
             // The reference's accent for lit badges, lit subtitles and slider fills is its
             // `primary`, not its tertiary.
             accent: palette.primary,
-            // The reference's slider tracks sit on its `surface_variant`, one rung above a card
-            // — our `surface_raised` — not on the hover tone, which is a rung higher again.
             track: palette.surface_raised,
+            slider_track: palette.border,
             on_accent: palette.on_accent,
             danger: palette.danger,
         }
@@ -1626,7 +1629,7 @@ fn draw_row(
             scene.shapes.push(RoundedRect::new(
                 track,
                 CornerRadii::all(track.height * 0.5),
-                colors.track,
+                colors.slider_track,
             ));
             let quick = is_quick(Some(control));
             // The fill stops under the handle rather than at the pointer, so the two meet at the
@@ -1692,7 +1695,7 @@ fn draw_row(
                     layout.switch(all, index),
                     *on,
                     colors.accent,
-                    colors.track,
+                    colors.slider_track,
                     colors.on_accent,
                     colors.text_muted,
                 );
@@ -1716,13 +1719,20 @@ fn draw_row(
                 }
                 let action_hovered = hovered == Some(ControlTarget::Option { row: index, option })
                     && layout.device_action(all, index, option).is_some();
-                // The entry itself never hovers. Hyprshell leaves the subcard quiet and gives
-                // feedback only to the trailing action pill that will receive the press.
-                scene.shapes.push(RoundedRect::new(
-                    entry,
-                    CornerRadii::all(ROW_RADIUS),
-                    colors.row,
-                ));
+                let remove_hovered = hovered == Some(ControlTarget::Remove { row: index, option });
+                // The entry never fills on hover — feedback belongs to the pill that will
+                // receive the press — but while the pointer is on either of its pills the
+                // whole card wears the reference's hovered-row hairline, so the row being
+                // acted on is unmistakable in a long list.
+                let mut entry_card =
+                    RoundedRect::new(entry, CornerRadii::all(ROW_RADIUS), colors.row);
+                if action_hovered || remove_hovered {
+                    entry_card.border = Some(Border {
+                        width: 1.0,
+                        color: colors.row_hover,
+                    });
+                }
+                scene.shapes.push(entry_card);
                 if action_hovered && let Some(action) = layout.device_action(all, index, option) {
                     scene.shapes.push(RoundedRect::new(
                         action,
@@ -1763,8 +1773,6 @@ fn draw_row(
                     ));
                 }
                 if let Some(remove) = layout.remove(all, index, option) {
-                    let remove_hovered =
-                        hovered == Some(ControlTarget::Remove { row: index, option });
                     // A word, as the reference offers it — "Forget", in the danger tone — on a
                     // pill that only surfaces under the pointer.
                     if remove_hovered {
@@ -2662,6 +2670,31 @@ mod tests {
                 assert!(apart, "{first:?} overlaps {second:?}");
             }
         }
+    }
+
+    #[test]
+    fn slider_rails_run_on_the_outline_tone() {
+        let slider = vec![Control {
+            id: ControlId::OutputLevel,
+            section: None,
+            glyph: "\u{f028}",
+            label: "Output volume".into(),
+            kind: ControlKind::Slider {
+                value: 50,
+                muted: false,
+            },
+        }];
+        let colors = Colors::resolve(&Theme::DEFAULT.palette);
+        let scene = compose(view(&slider));
+
+        // The rail is the reference's outline tone, darker than the wells prompts sit in.
+        assert!(
+            scene
+                .shapes
+                .iter()
+                .any(|shape| shape.fill == colors.slider_track)
+        );
+        assert_eq!(colors.slider_track, Theme::DEFAULT.palette.border);
     }
 
     #[test]
