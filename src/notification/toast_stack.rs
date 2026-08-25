@@ -801,8 +801,8 @@ mod tests {
             hovered.shapes[0].border.map(|border| border.color),
             Some(COLORS.card_hover_border)
         );
-        // Card 1's shapes (surface, accent, dismiss) sit right after card 0's in the flat list.
-        let card_shape_count = 3;
+        // Card 1's shapes (surface, dismiss) sit right after card 0's in the flat list.
+        let card_shape_count = 2;
         assert_eq!(
             hovered.shapes[card_shape_count..],
             unhovered.shapes[card_shape_count..]
@@ -817,9 +817,9 @@ mod tests {
 
         let scene = ToastStack::default().scene(&records, None, 1.0, COLORS);
 
-        // Card 0 contributes its bar on top of the ordinary three shapes; card 1, with nothing
+        // Card 0 contributes its bar on top of the ordinary two shapes; card 1, with nothing
         // to count, keeps exactly the shapes it always had.
-        assert_eq!(scene.shapes.len(), 4 + 3);
+        assert_eq!(scene.shapes.len(), 3 + 2);
         assert_eq!(
             scene
                 .shapes
@@ -837,7 +837,7 @@ mod tests {
 
         let scene = ToastStack::default().scene(&records, None, 1.0, COLORS);
 
-        assert_eq!(scene.shapes.len(), 2 * 3);
+        assert_eq!(scene.shapes.len(), 2 * 2);
         let contents: Vec<_> = scene.text.iter().map(|item| item.content).collect();
         assert!(contents.contains(&"summary 1"));
         // The body reaches the toast, which is the whole point of sharing the card.

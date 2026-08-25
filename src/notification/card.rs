@@ -26,15 +26,8 @@ pub(crate) const CARD_GAP: f32 = 6.0;
 
 const CARD_RADIUS: f32 = 16.0;
 const BORDER_WIDTH: f32 = 1.0;
-/// The urgency strip. It is the one thing Wayface keeps that the reference design does not have.
-///
-/// It is a plain square-edged bar spanning the whole height, clipped to the card. The clip is
-/// what makes its ends follow the corner curve, so the strip itself needs no rounding and no
-/// arithmetic about where the curve begins.
-const ACCENT_WIDTH: f32 = 3.0;
-/// The countdown bar: a pill flush under the card's top border, as tall as the urgency strip is
-/// wide. Its radius is half its height, so it stays a capsule at any width like every other
-/// pill on the card.
+/// The countdown bar: a pill flush under the card's top border. Its radius is half its height,
+/// so it stays a capsule at any width like every other pill on the card.
 pub(crate) const TIMEOUT_BAR_HEIGHT: f32 = 3.0;
 /// How far the countdown bar stays in from either side of the card, so its ends clear the
 /// rounded top corners instead of poking out of the curve.
@@ -45,8 +38,7 @@ const RIGHT_INSET: f32 = TOP_INSET;
 /// The top margin. It matches the bottom one so the block of content sits centred between the
 /// card's two horizontal edges rather than riding high in it.
 const TOP_INSET: f32 = BOTTOM_INSET;
-/// The left margin. The urgency strip lives inside it, so content clears the strip and the
-/// border together rather than each being measured from a different edge.
+/// The left margin, measured from the card's edge so content clears the border with it.
 const LEFT_INSET: f32 = 12.0;
 /// The bottom margin under a row of controls: the same as the top, so an action pill sits as
 /// far from its edge as the close control does from its own.
@@ -178,8 +170,8 @@ pub(crate) struct CardColors {
     pub text_muted: Color,
     /// The age beside the sender: a quiet constant accent.
     pub age_text: Color,
-    /// Urgency accents. Low is deliberately muted rather than coloured: a notification nobody
-    /// needs to act on should not compete with one that matters.
+    /// Urgency accents, worn by the sender's name. Low is deliberately muted rather than
+    /// coloured: a notification nobody needs to act on should not compete with one that matters.
     pub accent_low: Color,
     pub accent_normal: Color,
     pub accent_critical: Color,
@@ -215,7 +207,8 @@ impl CardColors {
             text_primary: palette.text,
             summary_text: palette.primary,
             text_muted: palette.text_muted,
-            // The age is a constant accent, never an alarm — the strip already carries urgency.
+            // The age is a constant accent, never an alarm — the sender's name already carries
+            // urgency.
             age_text: palette.info,
             accent_low: palette.text_muted,
             accent_normal: palette.info,
@@ -558,7 +551,6 @@ pub(crate) struct Card {
     pub layout: CardLayout,
     /// The one box that is filled.
     pub surface: RoundedRect,
-    pub accent: RoundedRect,
     /// The host fills it with a bitmap or a glyph fallback.
     pub icon: Rect,
     pub dismiss: Rect,
@@ -577,7 +569,6 @@ impl Card {
     pub(crate) fn new(x: f32, y: f32, record: &CardRecord<'_>) -> Self {
         let layout = CardLayout::new(x, y, record);
         let colors = CardColors::resolve(&crate::theme::Theme::DEFAULT.palette);
-        let accent = accent_color(record.urgency, colors);
         let mut surface = RoundedRect::new(
             layout.bounds,
             CornerRadii::all(CARD_RADIUS),
@@ -587,21 +578,6 @@ impl Card {
             width: BORDER_WIDTH,
             color: colors.card_border,
         });
-        // Square edges, cut to the card. The strip is a child of the card's content box, so it
-        // starts where the outline ends and spans exactly what that box spans — nothing here
-        // restates the card's radius or the width of its border.
-        let content = surface.content_clip();
-        let edge = RoundedRect::new(
-            Rect::new(
-                content.bounds.x,
-                content.bounds.y,
-                ACCENT_WIDTH,
-                content.bounds.height,
-            ),
-            CornerRadii::all(0.0),
-            accent,
-        )
-        .clipped(content);
 
         let empty = CardAction {
             index: 0,
@@ -628,7 +604,6 @@ impl Card {
 
         Self {
             surface,
-            accent: edge,
             icon: CardLayout::centred(layout.icon_column, ICON_SIZE),
             // The close control is where its column crosses the header row, so it can only ever
             // share that row's centre.
@@ -740,10 +715,7 @@ impl Card {
                 colors.card_border
             };
         }
-        let mut accent = self.accent;
-        accent.fill = accent_color(record.urgency, colors);
         shapes.push(surface.scaled(factor));
-        shapes.push(accent.scaled(factor));
         // The countdown bar joins the drawn scene and nothing else — not the layout, not the
         // input region, not the hit test. At zero nothing is pushed rather than a zero-width
         // capsule, which would still put a softness-wide dot where the bar used to be.
@@ -773,7 +745,8 @@ impl Card {
             .scaled(factor),
         );
         // Header: sender, a separator, then the age — set adjacently, the way the reference
-        // design does it. The sender's drawn width arrives with the record because a card cannot
+        // design does it. The sender's name wears the urgency accent, so who is speaking and how
+        // loudly are the same read. Its drawn width arrives with the record because a card cannot
         // shape text itself, and it is clamped so a long name can never push the age off the
         // card; past the clamp the name ellipsizes instead.
         let header_width = body_width();
@@ -787,7 +760,7 @@ impl Card {
                 self.layout.bounds.y + HEADER_BASELINE,
             ),
             HEADER_SIZE,
-            colors.header_text,
+            accent_color(record.urgency, colors),
             name_slot,
             TextAlignment::Start,
             factor,
@@ -1356,35 +1329,6 @@ mod tests {
         assert_eq!(without_name, with_name - 1);
     }
 
-    #[test]
-    fn the_strip_fills_the_cards_content_box_and_never_covers_its_outline() {
-        let card = Card::new(16.0, 92.0, &record(&[], &[]));
-        let content = card.surface.content_clip();
-        let strip = card.accent;
-
-        // A plain bar with no rounding of its own: the clip is what makes its ends follow the
-        // corner, so nothing here restates the card's radius.
-        assert_eq!(strip.radii, CornerRadii::all(0.0));
-        assert_eq!(strip.clip, Some(content));
-
-        // It is a child of the content box — it starts where the outline ends and spans exactly
-        // what that box spans, so the border stays visible all the way around.
-        assert_eq!(strip.bounds.x, content.bounds.x);
-        assert_eq!(strip.bounds.y, content.bounds.y);
-        assert_eq!(strip.bounds.height, content.bounds.height);
-        assert_eq!(strip.bounds.width, ACCENT_WIDTH);
-        assert!(strip.bounds.x > card.layout.bounds.x);
-        assert!(strip.bounds.y > card.layout.bounds.y);
-        assert!(
-            strip.bounds.y + strip.bounds.height < card.layout.bounds.y + card.layout.bounds.height
-        );
-
-        // The card itself is one plain shape, and the text clears the strip.
-        assert_eq!(card.surface.bounds, card.layout.bounds);
-        assert_eq!(card.surface.clip, None);
-        const { assert!(LEFT_INSET > ACCENT_WIDTH) };
-    }
-
     /// The one shape composed at the bar's height, or nothing when no bar was drawn.
     fn countdown_bar(record: &CardRecord<'_>) -> Option<RoundedRect> {
         let card = Card::new(16.0, 92.0, record);
@@ -1865,8 +1809,7 @@ mod tests {
         assert!(
             card.dismiss.x + card.dismiss.width <= card.layout.bounds.x + CARD_WIDTH - RIGHT_INSET
         );
-        // Text clears the accent strip, and the icon is centred against the whole card.
-        const { assert!(TEXT_INSET > ACCENT_WIDTH) };
+        // The icon is centred against the whole card.
         assert_eq!(
             card.icon.y + card.icon.height * 0.5,
             card.layout.bounds.y + card.layout.bounds.height * 0.5
@@ -1874,27 +1817,48 @@ mod tests {
     }
 
     #[test]
-    fn only_the_strip_and_the_age_carry_the_urgency() {
-        let mut subject = record(&[], &[]);
-        subject.urgency = Urgency::Critical;
-        let critical = Card::new(16.0, 92.0, &subject);
-        subject.urgency = Urgency::Normal;
-        let normal = Card::new(16.0, 92.0, &subject);
+    fn only_the_sender_name_carries_the_urgency() {
+        let compose = |urgency| {
+            let mut subject = record(&[], &[]);
+            subject.urgency = urgency;
+            let card = Card::new(16.0, 92.0, &subject);
+            let mut shapes = Vec::new();
+            let mut text = Vec::new();
+            compose_text_and_shapes(&card, &subject, None, 1.0, &mut shapes, &mut text);
+            let ink = |content: &str| {
+                text.iter()
+                    .find(|item| item.content == content)
+                    .map(|item| item.style.color)
+                    .expect("the run was composed")
+            };
+            (shapes, ink("Example App"), ink("2m"))
+        };
 
-        assert_eq!(critical.accent.fill, COLORS.accent_critical);
-        assert_eq!(normal.accent.fill, COLORS.accent_normal);
+        // The name is the one run wearing the urgency; the age beside it stays constant, so who
+        // is speaking and how loudly read as one thing while when it spoke stays quiet.
+        let (critical_shapes, critical_name, critical_age) = compose(Urgency::Critical);
+        let (normal_shapes, normal_name, normal_age) = compose(Urgency::Normal);
+        assert_eq!(critical_name, COLORS.accent_critical);
+        assert_eq!(normal_name, COLORS.accent_normal);
+        assert_eq!(critical_age, COLORS.age_text);
+        assert_eq!(normal_age, COLORS.age_text);
+
+        // No accent bar joins the scene any more: an actionless card without a countdown is its
+        // surface and its dismiss control, nothing else.
+        assert_eq!(critical_shapes.len(), 2);
+        assert_eq!(normal_shapes.len(), 2);
+
         // The outline says the same thing for every notification. One that also changed would
-        // repeat the urgency a third time while reading like a state of its own.
+        // repeat the urgency a second time while reading like a state of its own.
         let outline = Some(Border {
             width: BORDER_WIDTH,
             color: COLORS.card_border,
         });
-        assert_eq!(critical.surface.border, outline);
-        assert_eq!(normal.surface.border, outline);
+        assert_eq!(critical_shapes[0].border, outline);
+        assert_eq!(normal_shapes[0].border, outline);
         // And the card's own fill never carries it either.
-        assert_eq!(critical.surface.fill, COLORS.card_background);
-        assert_eq!(normal.surface.fill, COLORS.card_background);
-        assert_eq!(critical.accent.border, None);
+        assert_eq!(critical_shapes[0].fill, COLORS.card_background);
+        assert_eq!(normal_shapes[0].fill, COLORS.card_background);
     }
 
     #[test]
@@ -1966,8 +1930,8 @@ mod tests {
             (&mut shapes, &mut text, &mut icon_glyphs),
         );
 
-        // Surface, accent and dismiss, plus one button.
-        assert_eq!(shapes.len(), 4);
+        // Surface and dismiss, plus one button.
+        assert_eq!(shapes.len(), 3);
         let contents: Vec<_> = text.iter().map(|item| item.content).collect();
         assert_eq!(
             contents,
@@ -1982,17 +1946,20 @@ mod tests {
         );
         assert_eq!(icon_glyphs.len(), 1);
         assert_eq!(icon_glyphs[0].content, DISMISS_LABEL);
-        // The age carries the urgency, and the summary is the only run drawn heavier.
+        // The sender's name carries the urgency, and the summary is the only run drawn heavier.
         let styled = |content: &str| {
             text.iter()
                 .find(|item| item.content == content)
                 .map(|item| (item.style.color, item.style.weight))
                 .expect("the run was composed")
         };
-        assert_eq!(styled("2m").0, accent_color(subject.urgency, COLORS));
+        assert_eq!(styled("2m").0, COLORS.age_text);
         assert_eq!(styled("summary").1, FontWeight::Semibold);
         assert_eq!(styled("body").1, FontWeight::Medium);
-        assert_eq!(styled("Example App").0, COLORS.header_text);
+        assert_eq!(
+            styled("Example App").0,
+            accent_color(subject.urgency, COLORS)
+        );
     }
 
     #[test]
@@ -2288,23 +2255,23 @@ mod tests {
             &mut Vec::new(),
         );
 
-        // Surface, accent, dismiss, one action: hovering never adds or removes a shape.
-        assert_eq!(unhovered.len(), 4);
-        assert_eq!(hovered_dismiss.len(), 4);
-        assert_eq!(hovered_action.len(), 4);
-        assert_eq!(hovered_card.len(), 4);
+        // Surface, dismiss, one action: hovering never adds or removes a shape.
+        assert_eq!(unhovered.len(), 3);
+        assert_eq!(hovered_dismiss.len(), 3);
+        assert_eq!(hovered_action.len(), 3);
+        assert_eq!(hovered_card.len(), 3);
 
         // A button keeps its stronger local feedback while the card also gains its hover outline.
-        assert_eq!(unhovered[2].fill, COLORS.control_background);
-        assert_eq!(hovered_dismiss[2].fill, COLORS.control_hover);
+        assert_eq!(unhovered[1].fill, COLORS.control_background);
+        assert_eq!(hovered_dismiss[1].fill, COLORS.control_hover);
         assert_eq!(hovered_dismiss[0].fill, unhovered[0].fill);
         assert_eq!(
             hovered_dismiss[0].border.map(|border| border.color),
             Some(COLORS.card_hover_border)
         );
 
-        assert_eq!(unhovered[3].fill, COLORS.action_background);
-        assert_eq!(hovered_action[3].fill, COLORS.control_hover);
+        assert_eq!(unhovered[2].fill, COLORS.action_background);
+        assert_eq!(hovered_action[2].fill, COLORS.control_hover);
         assert_eq!(hovered_action[0].fill, unhovered[0].fill);
         assert_eq!(
             hovered_action[0].border.map(|border| border.color),
@@ -2314,7 +2281,7 @@ mod tests {
         // Whole-card/default actions and inert surface hover alter only the outline, never fill.
         assert_eq!(unhovered[0].fill, COLORS.card_background);
         assert_eq!(hovered_card[0].fill, COLORS.card_background);
-        assert_eq!(hovered_card[2].fill, unhovered[2].fill);
+        assert_eq!(hovered_card[1].fill, unhovered[1].fill);
         assert_eq!(
             hovered_card[0].border.map(|border| border.color),
             Some(COLORS.card_hover_border)

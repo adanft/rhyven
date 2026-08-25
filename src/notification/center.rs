@@ -967,8 +967,8 @@ mod tests {
         let scene =
             CenterLayout::new().scene(&records, false, 0.0, None, 1.0, PALETTE, &mut scratch1);
 
-        // The panel alone, plus three shapes per card: the header controls rest bare.
-        assert_eq!(scene.shapes.len(), 1 + 2 * 3);
+        // The panel alone, plus two shapes per card: the header controls rest bare.
+        assert_eq!(scene.shapes.len(), 1 + 2 * 2);
         assert!(contents(&scene).contains(&"summary 2"));
         assert!(contents(&scene).contains(&"body 2"));
         assert!(!contents(&scene).contains(&EMPTY_LABEL));
@@ -994,7 +994,7 @@ mod tests {
             Some(COLORS.card_hover_border)
         );
         assert_eq!(
-            scene.shapes[4].border.map(|border| border.color),
+            scene.shapes[3].border.map(|border| border.color),
             Some(COLORS.card_border)
         );
     }
@@ -1010,7 +1010,7 @@ mod tests {
         let rows = layout.rows(&records, offset);
         let scene = layout.scene(&records, false, offset, None, 1.0, PALETTE, &mut scratch2);
 
-        assert_eq!(scene.shapes.len(), 1 + rows.len() * 3);
+        assert_eq!(scene.shapes.len(), 1 + rows.len() * 2);
         assert!(rows[0].index > 0);
         assert!(!contents(&scene).contains(&"summary 40"));
     }
