@@ -1978,11 +1978,10 @@ fn draw_row(
                     TextAlignment::Start,
                 ));
             }
-            // In the column a switch would occupy, so a panel of mixed rows still reads as one
-            // list rather than as two things stacked. Fixed width and centred, the same way the
-            // slider's percentage is placed — there is no end-aligned text in this shell.
+            // The report has no plate of its own, so its outer edges are the panel content edges:
+            // the glyph starts at the left one and the state ends at the right one.
             let state_area = Rect::new(
-                bounds.x + bounds.width - TRACK_INSET - STATE_WIDTH,
+                bounds.x + bounds.width - STATE_WIDTH,
                 bounds.y,
                 STATE_WIDTH,
                 band,
@@ -1997,7 +1996,7 @@ fn draw_row(
                 } else {
                     colors.text_muted
                 },
-                TextAlignment::Center,
+                TextAlignment::End,
             ));
         }
         ControlKind::Prompt {
@@ -2645,17 +2644,7 @@ mod tests {
     fn a_full_width_report_still_says_its_state() {
         // The other half of the same rule: a row too wide to be a card has no subtitle of its
         // own, so the column a switch would occupy is the only place its state is said at all.
-        let controls = vec![Control {
-            id: ControlId::Adapter(Adapter::Wired),
-            section: None,
-            glyph: "\u{f0200}",
-            label: "enp6s0".into(),
-            kind: ControlKind::Info {
-                detail: Some("192.168.1.12".into()),
-                state: "Connected".to_owned(),
-                healthy: true,
-            },
-        }];
+        let controls = vec![info()];
 
         let scene = compose(view(&controls));
 
@@ -2666,6 +2655,18 @@ mod tests {
                 .filter(|text| text.content == "Connected")
                 .count(),
             1
+        );
+        let state = scene
+            .text
+            .iter()
+            .find(|text| text.content == "Connected")
+            .expect("the trailing state is drawn");
+        let constraint = state.constraint.expect("the trailing state is constrained");
+        assert_eq!(constraint.alignment, TextAlignment::End);
+        let row = Layout::anchored(1920, 1080, 960.0, &controls, 0).row_for(&controls, 0);
+        assert_eq!(
+            state.baseline.0 + constraint.maximum_width,
+            row.x + row.width
         );
         let interface = scene
             .text

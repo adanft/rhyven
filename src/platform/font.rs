@@ -19,6 +19,7 @@ use std::ops::Range;
 const PANGO_SCALE: i32 = 1024;
 const PANGO_ALIGN_LEFT: c_int = 0;
 const PANGO_ALIGN_CENTER: c_int = 1;
+const PANGO_ALIGN_RIGHT: c_int = 2;
 const PANGO_ELLIPSIZE_NONE: c_int = 0;
 const PANGO_ELLIPSIZE_MIDDLE: c_int = 2;
 const PANGO_ELLIPSIZE_END: c_int = 3;
@@ -642,6 +643,7 @@ const fn pango_alignment(alignment: TextAlignment) -> c_int {
     match alignment {
         TextAlignment::Start => PANGO_ALIGN_LEFT,
         TextAlignment::Center => PANGO_ALIGN_CENTER,
+        TextAlignment::End => PANGO_ALIGN_RIGHT,
     }
 }
 
@@ -688,8 +690,13 @@ fn validate_bitmap_bounds(width: i32, height: i32) -> Result<(), String> {
 
 #[cfg(test)]
 mod tests {
-    use super::{FontRasterizer, TextRunRequest, pango_lines, pango_width};
+    use super::{FontRasterizer, TextRunRequest, pango_alignment, pango_lines, pango_width};
     use crate::shared::ui::{FontStack, FontWeight, TextAlignment, TextOverflow};
+
+    #[test]
+    fn end_alignment_maps_to_pango_right() {
+        assert_eq!(pango_alignment(TextAlignment::End), 2);
+    }
 
     #[test]
     fn converts_a_pixel_constraint_to_pango_units() {
