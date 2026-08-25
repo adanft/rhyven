@@ -255,9 +255,12 @@ impl Layout {
         };
         let safe_available = (height as f32 - 16.0).clamp(0.0, PANEL_MAX_HEIGHT);
         let natural = HEADER_HEIGHT + ROW_GAP + measured + PANEL_PADDING * 2.0;
-        let active_cap = (height as f32 * 0.7).min(safe_available);
+        // An open section takes all the height the display allows, up to the shared ceiling.
+        // A fraction-of-the-screen cap looked tidy on a tall display and, on a short one,
+        // pushed a section's last rows below the fold with nothing on screen to say so —
+        // now only content taller than the display itself ever needs the scroll.
         let panel_height = if open.is_some() {
-            natural.min(active_cap.max(0.0))
+            natural.min(safe_available)
         } else {
             natural.max(360.0).min(safe_available)
         };
@@ -2299,17 +2302,20 @@ mod tests {
     }
 
     #[test]
-    fn active_control_center_uses_reference_cap() {
+    fn an_open_section_takes_the_height_the_display_allows() {
         let controls = [wifi_control(
             (0..10)
                 .map(|i| wifi_option(&format!("Network {i}")))
                 .collect(),
         )];
         let layout = Layout::anchored_open(1920, 1080, 960.0, &controls, 0, Some(Section::Wifi));
-        assert!(layout.panel.height <= 624.0);
+        assert!(layout.panel.height <= PANEL_MAX_HEIGHT);
 
+        // A short display no longer halves the panel: it grants everything above its own
+        // margins, so a section that fits the screen is never pushed below the fold.
         let short = Layout::anchored_open(1920, 600, 960.0, &controls, 0, Some(Section::Wifi));
-        assert!(short.panel.height <= 420.0);
+        assert!(short.panel.height <= 600.0 - 16.0);
+        assert!(short.panel.height > 420.0);
         assert!(short.panel.y + short.panel.height <= 600.0 - EDGE_MARGIN);
     }
 
