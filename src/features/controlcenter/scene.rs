@@ -1781,11 +1781,15 @@ fn draw_row(
                     });
                 }
                 scene.shapes.push(entry_card);
-                if action_hovered && let Some(action) = layout.device_action(all, index, option) {
+                if let Some(action) = layout.device_action(all, index, option) {
                     scene.shapes.push(RoundedRect::new(
                         action,
                         CornerRadii::all(ACTION_HEIGHT * 0.5),
-                        colors.row_hover,
+                        if action_hovered {
+                            colors.row_hover
+                        } else {
+                            colors.panel
+                        },
                     ));
                 }
                 // The trailing word, spelled and toned as the reference spells it: what turns
@@ -3931,6 +3935,10 @@ mod tests {
         let layout = Layout::anchored(1920, 1080, 960.0, &controls, 0);
         let parent = layout.row_for(&controls, 0);
         let entry = layout.device(&controls, 0, 0);
+        let action = layout
+            .device_action(&controls, 0, 0)
+            .expect("the Disable action has a button");
+        let colors = Colors::resolve(&Theme::DEFAULT.palette);
         let scene = compose(view(&controls));
         let words = scene
             .text
@@ -3945,6 +3953,12 @@ mod tests {
         assert!(words.contains(&"Disable"));
         assert!(!scene.shapes.iter().any(|shape| shape.bounds == parent));
         assert!(scene.shapes.iter().any(|shape| shape.bounds == entry));
+        assert!(
+            scene
+                .shapes
+                .iter()
+                .any(|shape| shape.bounds == action && shape.fill == colors.panel)
+        );
     }
 
     fn remembered() -> Vec<Control> {
@@ -4188,11 +4202,18 @@ mod tests {
             ACTION_HEIGHT,
         );
         let colors = Colors::resolve(&Theme::DEFAULT.palette);
+        let idle_scene = compose(view(&controls));
         let scene = compose(View {
             hovered: Some(ControlTarget::Option { row: 0, option: 1 }),
             ..view(&controls)
         });
 
+        assert!(
+            idle_scene
+                .shapes
+                .iter()
+                .any(|shape| shape.bounds == action && shape.fill == colors.panel)
+        );
         assert!(
             scene
                 .shapes
