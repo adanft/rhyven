@@ -1,7 +1,7 @@
 //! A tray item's menu as an overlay feature: read once, pressed once, gone.
 
 use super::scene::{self, Layout};
-use super::worker::{Admission, NavigationRequest, NavigationWorker};
+use super::worker::{ActivationRequest, Admission, NavigationRequest, NavigationWorker};
 use crate::platform::dbusmenu::{self, EntryKind, MenuEntry};
 use crate::platform::preferences;
 use crate::platform::system_bus::SystemBus;
@@ -30,12 +30,8 @@ pub(crate) struct MenuTarget {
 }
 
 pub(crate) struct TrayMenuFeature {
-    /// The session bus, which is where tray items live. Absent leaves an empty menu, which is
-    /// the same thing an item with no entries shows.
-    bus: Option<SystemBus>,
     /// Where to send a press back. Absent when the item publishes no menu at all.
     menu: Option<String>,
-    service: String,
     title: String,
     anchor: Option<(i32, i32)>,
     entries: Vec<MenuEntry>,
@@ -55,14 +51,16 @@ pub(crate) struct TrayMenuFeature {
     generation: u64,
     pending_parent: Option<i32>,
     pending_navigation: Option<NavigationRequest>,
+    pending_activation: Option<ActivationRequest>,
 }
 
 impl TrayMenuFeature {
     pub(crate) fn new(target: MenuTarget) -> Self {
-        let bus = SystemBus::connect_session();
+        let bus = crate::platform::system_bus::SystemBus::connect_session();
         let menu = bus
             .as_ref()
             .and_then(|bus| dbusmenu::menu_path(bus, &target.service, &target.path));
+
         // Explicit first-frame exception: only the startup root is read synchronously.
         let entries = match (bus.as_ref(), menu.as_ref()) {
             (Some(bus), Some(menu)) => dbusmenu::entries(bus, &target.service, menu, ROOT),
@@ -73,9 +71,7 @@ impl TrayMenuFeature {
             // menu is, so a title survives an item that publishes no entries.
             title: title(bus.as_ref(), &target),
             anchor: target.anchor,
-            service: target.service.clone(),
             theme: preferences::current_theme(),
-            bus,
             menu: menu.clone(),
             entries,
             trail: Vec::new(),
@@ -88,6 +84,7 @@ impl TrayMenuFeature {
             generation: 0,
             pending_parent: None,
             pending_navigation: None,
+            pending_activation: None,
         }
     }
 
@@ -103,6 +100,24 @@ impl TrayMenuFeature {
             Admission::Full => self.pending_navigation = Some(request),
             Admission::Disconnected => self.pending_navigation = None,
         }
+    }
+
+    fn flush_pending_activation(&mut self) -> Option<Admission> {
+        let Some(worker) = self.worker.as_ref() else {
+            return self
+                .pending_activation
+                .take()
+                .map(|_| Admission::Disconnected);
+        };
+        let request = self.pending_activation.take()?;
+        Some(match worker.activate(request) {
+            Admission::Accepted => Admission::Accepted,
+            Admission::Full => {
+                self.pending_activation = Some(request);
+                Admission::Full
+            }
+            Admission::Disconnected => Admission::Disconnected,
+        })
     }
 
     /// Opens one level and shows it, or reports that there was nothing to open.
@@ -180,14 +195,17 @@ impl TrayMenuFeature {
         if !entry.enabled {
             return OverlayEffect::None;
         }
-        let id = entry.id;
-        if let (Some(bus), Some(menu)) = (self.bus.as_ref(), self.menu.as_ref()) {
-            // A zero timestamp is what this shell has: the press arrived on a Wayland surface,
-            // whose serial is not the X11 timestamp the protocol asks for. Applications treat
-            // zero as "now", which is what it is.
-            dbusmenu::click(bus, &self.service, menu, id, 0);
+        if self.pending_activation.is_some() {
+            return OverlayEffect::None;
         }
-        OverlayEffect::Dismiss
+        self.pending_activation = Some(ActivationRequest {
+            id: entry.id,
+            timestamp: 0,
+        });
+        match self.flush_pending_activation() {
+            Some(Admission::Full) | None => OverlayEffect::None,
+            Some(Admission::Accepted | Admission::Disconnected) => OverlayEffect::Dismiss,
+        }
     }
 
     /// Every entry the highlight is allowed to rest on, top to bottom.
@@ -326,8 +344,14 @@ impl OverlayFeature for TrayMenuFeature {
                 self.pending_navigation = None;
             }
         }
+        let activation = self.flush_pending_activation();
         self.flush_pending_navigation();
-        if redraw {
+        if matches!(
+            activation,
+            Some(Admission::Accepted | Admission::Disconnected)
+        ) {
+            OverlayEffect::Dismiss
+        } else if redraw {
             OverlayEffect::Redraw
         } else {
             OverlayEffect::None
@@ -444,9 +468,7 @@ mod tests {
     /// A menu with no bus behind it, which is what a session with no tray produces.
     fn detached(entries: Vec<MenuEntry>) -> TrayMenuFeature {
         let mut feature = TrayMenuFeature {
-            bus: None,
             menu: None,
-            service: ":1.42".into(),
             title: "Steam".into(),
             anchor: None,
             entries,
@@ -459,6 +481,7 @@ mod tests {
             generation: 0,
             pending_parent: None,
             pending_navigation: None,
+            pending_activation: None,
         };
         feature.resized(1920, 1080);
         feature
