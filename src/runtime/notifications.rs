@@ -1804,9 +1804,15 @@ impl NotificationRuntime {
             Some(bus) => bus,
             None => return,
         };
-        for service in system_services::WATCHED_SERVICES {
-            bus.watch_properties(service, flag);
-        }
+        // Subscribed under this loop's own context, exactly as the agent below is: a GDBus
+        // subscription delivers to the thread-default context of the subscribing call, and
+        // outside the push that is the global default context nothing here ever iterates —
+        // the signals would arrive and the flag would never be set.
+        self.dbus.with_thread_default(|| {
+            for service in system_services::WATCHED_SERVICES {
+                bus.watch_properties(service, flag);
+            }
+        });
         self.services = system_services::read(&bus);
         match SystemServicesWorker::new() {
             Ok(worker) => self.services_worker = Some(worker),
