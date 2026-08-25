@@ -143,11 +143,17 @@ pub(crate) struct DeviceOption {
     /// Only a remembered Bluetooth device does. A sound card is not something a shell gets to
     /// delete, and a network in range is not something it can make go away.
     pub removable: bool,
-    /// The line under the name — "Secured · 78%", "Paired · Disconnected", "Active". Absent
-    /// when the name is the whole story, and the row centres it.
+    /// The line under the name — "78%", "Paired · Disconnected", "Active". Absent when the
+    /// name is the whole story, and the row centres it.
     pub meta: Option<String>,
     /// Which trailing word the row offers, spelled as the reference spells it.
     pub action: RowAction,
+    /// The mark drawn ahead of the name: a network's signal arc, a device's own kind, the
+    /// speaker of an audio endpoint. Absent for a row whose name needs no picture.
+    pub glyph: Option<&'static str>,
+    /// Whether the row wears the lock — a secured network. The lock says it so the meta line
+    /// does not have to: its absence is what "open" looks like.
+    pub locked: bool,
 }
 
 /// The pair of words a row's trailing action speaks, one per thing a row can be.
@@ -185,25 +191,28 @@ impl From<BluetoothDevice> for DeviceOption {
             },
             name: device.path,
             is_default: device.connected,
+            glyph: None,
+            locked: false,
         }
     }
 }
 
 impl From<Network> for DeviceOption {
-    /// A network becomes a row whose name is only its name. Security and strength go in the
-    /// line under it as words — "Secured · 78%" — exactly as the reference writes them, because
-    /// a glyph in a list of names is a symbol standing where a reader expects reading.
+    /// A network becomes a row led by its own signal arc, exactly as the reference draws it:
+    /// the arc says how strong, the lock says secured, and the line under the name keeps only
+    /// the number. An open network needs no word — the lock's absence already says it.
     fn from(network: Network) -> Self {
-        let security = if network.secured { "Secured" } else { "Open" };
         Self {
             description: network.ssid.clone(),
-            meta: Some(format!("{security} · {}%", network.strength)),
+            meta: Some(format!("{}%", network.strength)),
             // Exactly the reference's rule: only a saved network that is not in use offers to
             // be forgotten — dropping the one carrying traffic is a different button.
             removable: network.known && !network.active,
             name: network.ssid,
             is_default: network.active,
             action: RowAction::Link { pair: false },
+            glyph: Some(wifi_signal_glyph(network.strength)),
+            locked: network.secured,
         }
     }
 }
@@ -217,6 +226,8 @@ impl From<Device> for DeviceOption {
             is_default: device.is_default,
             removable: false,
             action: RowAction::Pick,
+            glyph: None,
+            locked: false,
         }
     }
 }
@@ -376,7 +387,6 @@ pub(crate) enum ControlIntent {
 /// The speaker at each level, the crossed-out speaker, and the marks for a device and a
 /// per-application stream — the same vocabulary the bar and the reference speak.
 const GLYPH_VOLUME_LOW: &str = "\u{f026}";
-const GLYPH_VOLUME_MEDIUM: &str = "\u{f027}";
 const GLYPH_VOLUME_HIGH: &str = "\u{f028}";
 const GLYPH_VOLUME_MUTED: &str = "\u{eee8}";
 const GLYPH_OUTPUT_DEVICE: &str = "\u{f04c3}";
@@ -384,10 +394,22 @@ const GLYPH_STREAM: &str = "\u{f0386}";
 const GLYPH_INPUT: &str = "\u{ed03}";
 const GLYPH_INPUT_MUTED: &str = "\u{f131}";
 const GLYPH_BRIGHTNESS: &str = "\u{f0335}";
-/// The wireless radio carrying traffic, idle but on, and switched off.
+/// The signal in five steps, plus the radio switched off and the radio on with nothing joined.
+///
+/// Five, because the reference draws a network's strength as a filling arc rather than as a
+/// number alone — the same five bands its bar and its list rows use.
+const GLYPH_WIFI_STRENGTH: [&str; 5] = [
+    "\u{f092f}",
+    "\u{f091f}",
+    "\u{f0922}",
+    "\u{f0925}",
+    "\u{f0928}",
+];
 const GLYPH_WIFI_CONNECTED: &str = "\u{f0928}";
-const GLYPH_WIFI_ENABLED: &str = "\u{f092f}";
 const GLYPH_WIFI_OFF: &str = "\u{f092d}";
+/// On with nothing joined: the alert outline, which is the reference's mark for a radio that
+/// is listening and has associated with nothing.
+const GLYPH_WIFI_ALERT: &str = "\u{f092b}";
 /// Bluetooth on, off, and carrying a connection — plus the adapter's own mark.
 const GLYPH_BLUETOOTH: &str = "\u{f00af}";
 const GLYPH_BLUETOOTH_OFF: &str = "\u{f00b2}";
@@ -397,27 +419,47 @@ const GLYPH_BLUETOOTH_ADAPTER: &str = "\u{f00b3}";
 const GLYPH_SCAN_IDLE: &str = "\u{f0453}";
 const GLYPH_SCAN_BUSY: &str = "\u{f110}";
 
-/// Which speaker mark a level wears, muted collapsing them all.
+/// Which speaker mark a level wears — the reference's two tiers, with muted and silent
+/// collapsing to the crossed-out speaker: a level nothing comes out at is not a level.
 const fn volume_glyph(volume: u8, muted: bool) -> &'static str {
-    if muted {
+    if muted || volume == 0 {
         GLYPH_VOLUME_MUTED
-    } else if volume < 34 {
+    } else if volume < 40 {
         GLYPH_VOLUME_LOW
-    } else if volume < 67 {
-        GLYPH_VOLUME_MEDIUM
     } else {
         GLYPH_VOLUME_HIGH
     }
 }
 
-/// Which wireless mark the radio wears: carrying traffic, merely on, or off.
+/// Which of the five signal bands a strength falls in — the reference's own thresholds.
+const fn wifi_band(strength: u8) -> usize {
+    if strength >= 80 {
+        4
+    } else if strength >= 60 {
+        3
+    } else if strength >= 35 {
+        2
+    } else if strength >= 15 {
+        1
+    } else {
+        0
+    }
+}
+
+/// The arc a signal strength draws, one glyph per band.
+const fn wifi_signal_glyph(strength: u8) -> &'static str {
+    GLYPH_WIFI_STRENGTH[wifi_band(strength)]
+}
+
+/// Which wireless mark the radio wears: the joined network's own signal, the alert of a radio
+/// on with nothing joined, or off.
 fn wifi_glyph(enabled: bool, link: Option<&Link>) -> &'static str {
     if !enabled {
         GLYPH_WIFI_OFF
-    } else if matches!(link, Some(Link::Wireless { .. })) {
-        GLYPH_WIFI_CONNECTED
+    } else if let Some(Link::Wireless { strength, .. }) = link {
+        wifi_signal_glyph(*strength)
     } else {
-        GLYPH_WIFI_ENABLED
+        GLYPH_WIFI_ALERT
     }
 }
 
@@ -574,6 +616,8 @@ pub(crate) fn wired_profiles_control(profiles: &[Profile]) -> Option<Control> {
                     is_default: profile.active,
                     removable: false,
                     action: RowAction::Switch,
+                    glyph: None,
+                    locked: false,
                 })
                 .collect(),
         },
@@ -924,7 +968,7 @@ pub(crate) fn controls(
         controls.push(Control {
             id: ControlId::WifiNetworks,
             section: None,
-            glyph: GLYPH_WIFI_ENABLED,
+            glyph: GLYPH_WIFI_ALERT,
             label: "Networks".to_owned(),
             kind: ControlKind::Devices {
                 options: networks.into_iter().map(DeviceOption::from).collect(),
@@ -1129,7 +1173,13 @@ fn device_list(
             ControlKind::Devices {
                 options: devices
                     .into_iter()
-                    .map(|device| audio_device_option(id, device))
+                    .map(|device| {
+                        let mut option = audio_device_option(id, device);
+                        // Every audio entry wears the list's own mark, so the scene has one
+                        // rule for a row's leading picture instead of a special case per list.
+                        option.glyph = Some(glyph);
+                        option
+                    })
                     .collect(),
             }
         },
@@ -1922,6 +1972,49 @@ mod tests {
     }
 
     #[test]
+    fn a_signal_fills_the_arc_at_the_references_own_thresholds() {
+        // The five bands exactly: >=80, >=60, >=35, >=15, and the empty outline under that.
+        for (strength, band) in [
+            (100, 4),
+            (80, 4),
+            (79, 3),
+            (60, 3),
+            (59, 2),
+            (35, 2),
+            (34, 1),
+            (15, 1),
+            (14, 0),
+            (0, 0),
+        ] {
+            assert_eq!(wifi_band(strength), band, "strength {strength}");
+        }
+        // Off outranks every signal, and a radio on with nothing joined wears the alert.
+        assert_eq!(wifi_glyph(false, None), GLYPH_WIFI_OFF);
+        assert_eq!(wifi_glyph(true, None), GLYPH_WIFI_ALERT);
+        assert_eq!(
+            wifi_glyph(
+                true,
+                Some(&Link::Wireless {
+                    ssid: Some("Home".into()),
+                    strength: 90,
+                })
+            ),
+            GLYPH_WIFI_STRENGTH[4]
+        );
+    }
+
+    #[test]
+    fn the_speaker_keeps_the_references_two_tiers_and_mute_covers_silence() {
+        // Muted or silent collapse to the crossed-out speaker; under forty is the low tier;
+        // everything else is the high one — no middle tier, exactly as the reference draws it.
+        assert_eq!(volume_glyph(80, true), GLYPH_VOLUME_MUTED);
+        assert_eq!(volume_glyph(0, false), GLYPH_VOLUME_MUTED);
+        assert_eq!(volume_glyph(39, false), GLYPH_VOLUME_LOW);
+        assert_eq!(volume_glyph(40, false), GLYPH_VOLUME_HIGH);
+        assert_eq!(volume_glyph(100, false), GLYPH_VOLUME_HIGH);
+    }
+
+    #[test]
     fn a_network_row_carries_its_strength_and_whether_it_needs_a_key() {
         let on = SystemServices {
             wireless_enabled: Some(true),
@@ -1948,12 +2041,17 @@ mod tests {
         let ControlKind::Devices { options } = &row.kind else {
             unreachable!()
         };
-        // The name is only the name; security and strength are words on the line under it,
-        // exactly as the reference writes them — never a glyph in a list of names.
+        // The arc says how strong and the lock says secured, exactly as the reference draws
+        // its rows: the meta line keeps only the number, and an open network's lock is simply
+        // absent.
         assert_eq!(options[0].description, "Home");
-        assert_eq!(options[0].meta.as_deref(), Some("Secured · 80%"));
+        assert_eq!(options[0].meta.as_deref(), Some("80%"));
+        assert_eq!(options[0].glyph, Some(wifi_signal_glyph(80)));
+        assert!(options[0].locked);
         assert!(options[0].is_default);
-        assert_eq!(options[1].meta.as_deref(), Some("Open · 40%"));
+        assert_eq!(options[1].meta.as_deref(), Some("40%"));
+        assert_eq!(options[1].glyph, Some(wifi_signal_glyph(40)));
+        assert!(!options[1].locked);
         assert_eq!(options[1].action, RowAction::Link { pair: false });
     }
 

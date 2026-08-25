@@ -98,6 +98,9 @@ const CHEVRON_GAP: f32 = 8.0;
 const REMOVE_WIDTH: f32 = 52.0;
 const REMOVE_SIZE: f32 = 22.0;
 const REMOVE_LABEL: &str = "Forget";
+/// The lock a secured network wears on its meta line, and the room reserved for it.
+const GLYPH_LOCK: &str = "\u{f033e}";
+const LOCK_SLOT: f32 = 13.0;
 /// One device entry in a list row. Shorter than a control row: it carries a name and nothing to
 /// adjust, so the height a slider needs would only be empty space.
 const DEVICE_HEIGHT: f32 = 48.0;
@@ -1761,14 +1764,15 @@ fn draw_row(
                         TextAlignment::Center,
                     ));
                 }
-                let audio_entry =
-                    matches!(control.id, ControlId::OutputDevice | ControlId::InputDevice);
-                let icon_width = if audio_entry {
+                // One rule for a row's leading picture, whatever the list: a network's signal
+                // arc, a device's own kind, an audio endpoint's speaker. The entry says which
+                // by carrying its own mark.
+                let icon_width = if device.glyph.is_some() {
                     QUICK_ICON_WIDTH + TRACK_INSET
                 } else {
                     0.0
                 };
-                if audio_entry {
+                if let Some(entry_glyph) = device.glyph {
                     let icon_bounds = Rect::new(
                         entry.x + TRACK_INSET,
                         entry.y + (entry.height - QUICK_ICON_WIDTH) * 0.5,
@@ -1776,7 +1780,7 @@ fn draw_row(
                         QUICK_ICON_WIDTH,
                     );
                     scene.text.push(glyph_text(
-                        control.glyph,
+                        entry_glyph,
                         icon_bounds,
                         icon_bounds.glyph_baseline(AUDIO_DEVICE_GLYPH_SIZE),
                         AUDIO_DEVICE_GLYPH_SIZE,
@@ -1824,16 +1828,44 @@ fn draw_row(
                     .with_weight(crate::shared::ui::FontWeight::Semibold);
                 scene.text.push(name);
                 if let Some(meta) = &device.meta {
+                    let meta_baseline = entry.y + DEVICE_HEIGHT * 0.5 + VALUE_SIZE + 2.0;
+                    let meta_color = if device.is_default {
+                        colors.accent
+                    } else {
+                        colors.text_muted
+                    };
+                    // The lock leads the meta line: secured is a fact about the network, and
+                    // the reference says it with this mark rather than with a word — its
+                    // absence is what "open" looks like.
+                    let lock_width = if device.locked {
+                        let lock_bounds = Rect::new(
+                            label_area.x,
+                            entry.y + DEVICE_HEIGHT * 0.5,
+                            LOCK_SLOT,
+                            VALUE_SIZE + 4.0,
+                        );
+                        scene.text.push(glyph_text(
+                            GLYPH_LOCK,
+                            lock_bounds,
+                            meta_baseline,
+                            VALUE_SIZE - 1.0,
+                            meta_color,
+                        ));
+                        LOCK_SLOT
+                    } else {
+                        0.0
+                    };
                     scene.text.push(text(
                         meta,
-                        label_area,
-                        entry.y + DEVICE_HEIGHT * 0.5 + VALUE_SIZE + 2.0,
+                        Rect::new(
+                            label_area.x + lock_width,
+                            label_area.y,
+                            (label_area.width - lock_width).max(0.0),
+                            label_area.height,
+                        ),
+                        meta_baseline,
                         VALUE_SIZE - 1.0,
-                        if device.is_default {
-                            colors.accent
-                        } else {
-                            colors.text_muted
-                        },
+                        meta_color,
                         TextAlignment::Start,
                     ));
                 }
@@ -2077,6 +2109,8 @@ mod tests {
             removable: false,
             meta: Some("Available".into()),
             action: RowAction::Link { pair: false },
+            glyph: None,
+            locked: false,
         }
     }
 
@@ -3502,6 +3536,8 @@ mod tests {
                         is_default: true,
                         removable: false,
                         action: RowAction::Pick,
+                        glyph: Some("\u{f028}"),
+                        locked: false,
                     },
                     DeviceOption {
                         name: "sink-idle".into(),
@@ -3510,6 +3546,8 @@ mod tests {
                         is_default: false,
                         removable: false,
                         action: RowAction::Pick,
+                        glyph: Some("\u{f028}"),
+                        locked: false,
                     },
                 ],
             },
@@ -3596,6 +3634,8 @@ mod tests {
                     is_default: true,
                     removable: false,
                     action: RowAction::Switch,
+                    glyph: None,
+                    locked: false,
                 }],
             },
         }];
@@ -3633,6 +3673,8 @@ mod tests {
                         is_default: false,
                         removable: true,
                         action: RowAction::Link { pair: false },
+                        glyph: None,
+                        locked: false,
                     },
                     DeviceOption {
                         name: "/dev/stranger".into(),
@@ -3641,6 +3683,8 @@ mod tests {
                         is_default: false,
                         removable: false,
                         action: RowAction::Link { pair: true },
+                        glyph: None,
+                        locked: false,
                     },
                 ],
             },
@@ -3718,6 +3762,8 @@ mod tests {
             is_default: false,
             removable: true,
             action: RowAction::Busy,
+            glyph: None,
+            locked: false,
         }])];
         let layout = Layout::anchored(600, 600, 300.0, &controls[..], 0);
         let mut panel = view(&controls[..]);
@@ -3818,6 +3864,8 @@ mod tests {
                     is_default: true,
                     removable: false,
                     action: RowAction::Pick,
+                    glyph: None,
+                    locked: false,
                 }],
             },
         }];
@@ -3901,6 +3949,8 @@ mod tests {
                 is_default: index == 0,
                 removable: false,
                 action: RowAction::Pick,
+                glyph: Some("\u{f04c3}"),
+                locked: false,
             })
             .collect();
         let controls = vec![
