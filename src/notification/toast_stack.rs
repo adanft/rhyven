@@ -71,7 +71,25 @@ pub(crate) const fn surface_height(visible: usize) -> u32 {
 /// The moment it starts leaving, not the moment it finishes: a card sliding away is one the user
 /// has already been answered about, and the whole stack is moving past the pointer while it goes.
 fn leaving(record: &CardRecord<'_>) -> bool {
-    record.departure > 0.0
+    motion_progress(record.departure) > 0.0
+}
+
+/// One bounded motion value. Protocol/runtime state should already be finite, but geometry must
+/// stay usable even when a defensive fixture or future producer hands it an invalid float.
+fn motion_progress(progress: f32) -> f32 {
+    if progress.is_nan() {
+        0.0
+    } else {
+        progress.clamp(0.0, 1.0)
+    }
+}
+
+/// How much vertical room this card currently owns.
+///
+/// Arrival opens the room and departure closes whatever room has opened. Multiplication keeps a
+/// defensive overlap continuous and bounded instead of letting either field create extra space.
+fn occupied_share(record: &CardRecord<'_>) -> f32 {
+    motion_progress(record.arrival) * (1.0 - motion_progress(record.departure))
 }
 
 /// How far right of its resting place a card is, arriving or leaving.
@@ -79,7 +97,7 @@ fn leaving(record: &CardRecord<'_>) -> bool {
 /// One number for both, because they are the same movement in opposite directions: a card
 /// arrives from the edge it leaves by, so nothing has to decide which of the two it is watching.
 fn slide_offset(record: &CardRecord<'_>) -> f32 {
-    let away = (1.0 - record.arrival.clamp(0.0, 1.0)).max(record.departure.clamp(0.0, 1.0));
+    let away = (1.0 - motion_progress(record.arrival)).max(motion_progress(record.departure));
     away * ARRIVAL_SLIDE
 }
 
@@ -113,10 +131,9 @@ impl ToastStack {
     /// Places the visible cards top down. Anything past the visible bound is not drawn, because
     /// the surface is sized for exactly this many.
     ///
-    /// A card that has not finished arriving is offset toward the edge it came in from, and the
-    /// stack below it is not: a toast slides in over the column rather than pushing it, so an
-    /// arrival never moves a card somebody is already reading. Its own height still counts from
-    /// the moment it exists, which is what keeps the one behind it from being drawn through.
+    /// A card that has not finished arriving is offset toward the edge it came in from while its
+    /// occupied room grows by the same progress. Older cards therefore reflow instead of jumping
+    /// to the arriving card's final position before it can be seen.
     ///
     /// The offset lives here rather than in the scene because [`Self::hit`] and [`Self::hover`]
     /// share this function: a card is pressed or highlighted exactly where it is drawn,
@@ -127,11 +144,10 @@ impl ToastStack {
             .take(self.visible)
             .scan(TOP_PADDING, |top, record| {
                 let card = Card::new(OUTER_PADDING + slide_offset(record), *top, record);
-                // The room a card takes closes as it leaves, which is the whole of the reflow:
-                // every card after it is placed against this running total, so they rise into
-                // the gap rather than jumping into it once it is empty.
-                let share = 1.0 - record.departure.clamp(0.0, 1.0);
-                *top += (card.layout.bounds.height + CARD_GAP) * share;
+                // Every later card follows this one resolved share, so arrival and departure
+                // reflow cannot disagree with the geometry scene, hit testing, and input regions
+                // all consume through this function.
+                *top += (card.layout.bounds.height + CARD_GAP) * occupied_share(record);
                 Some(card)
             })
             .collect()
@@ -176,15 +192,20 @@ impl ToastStack {
         y: f32,
         records: &[CardRecord<'_>],
     ) -> Option<(usize, CardIntent)> {
-        self.cards(records)
-            .into_iter()
-            .enumerate()
-            .find_map(|(index, card)| {
-                leaving(&records[index])
-                    .then_some(())
-                    .map_or_else(|| card.hit(x, y, &records[index]), |()| None)
-                    .map(|intent| (index, intent))
-            })
+        for (index, card) in self.cards(records).into_iter().enumerate() {
+            if !card.layout.bounds.contains(x, y) {
+                continue;
+            }
+            if leaving(&records[index]) {
+                return None;
+            }
+            // During arrival two cards can overlap. The first one is visually on top, so inert
+            // space on it must not expose an older card's action through the surface.
+            return card
+                .hit(x, y, &records[index])
+                .map(|intent| (index, intent));
+        }
+        None
     }
 
     /// The card and zone under a point, or none between cards. Inert card surface is reported for
@@ -195,26 +216,29 @@ impl ToastStack {
         y: f32,
         records: &[CardRecord<'_>],
     ) -> Option<(usize, CardZone)> {
-        self.cards(records)
-            .into_iter()
-            .enumerate()
-            .find_map(|(index, card)| {
-                (!leaving(&records[index]))
-                    .then(|| card.locate(x, y, &records[index]))
-                    .flatten()
-                    .map(|zone| (index, zone))
-            })
+        for (index, card) in self.cards(records).into_iter().enumerate() {
+            if !card.layout.bounds.contains(x, y) {
+                continue;
+            }
+            return (!leaving(&records[index]))
+                .then(|| card.locate(x, y, &records[index]))
+                .flatten()
+                .map(|zone| (index, zone));
+        }
+        None
     }
 
     /// Which card's own bounds contain a point, regardless of whether anything inside it is
     /// actionable. Pausing a card's countdown on hover is unconditional and resolved separately
     /// from the visual zone so cursor policy can never gate expiry.
     pub(crate) fn card_at(self, x: f32, y: f32, records: &[CardRecord<'_>]) -> Option<usize> {
-        self.cards(records)
-            .into_iter()
-            .enumerate()
-            .find(|(index, card)| !leaving(&records[*index]) && card.layout.bounds.contains(x, y))
-            .map(|(index, _)| index)
+        for (index, card) in self.cards(records).into_iter().enumerate() {
+            if !card.layout.bounds.contains(x, y) {
+                continue;
+            }
+            return (!leaving(&records[index])).then_some(index);
+        }
+        None
     }
 
     /// The only part of the surface that may accept input.
@@ -237,7 +261,7 @@ mod tests {
     /// The default palette, resolved once for every test that asserts against a colour.
     const COLORS: CardColors = CardColors::resolve(&Theme::DEFAULT.palette);
     use super::*;
-    use crate::notification::card::BODY_LINES;
+    use crate::notification::card::{BODY_LINES, DEFAULT_ACTION};
     use crate::notification::markup::BodyLink;
     use crate::notification::model::{NotificationAction, NotificationId, Urgency};
 
@@ -309,6 +333,7 @@ mod tests {
                 // A toast is put away, not thrown out.
                 deletes: false,
                 focused: false,
+                allows_expansion: false,
                 app_name: "Example App",
                 age: "2m",
                 app_name_width: 64.0,
@@ -407,35 +432,97 @@ mod tests {
     }
 
     #[test]
-    fn a_toast_slides_in_over_the_column_rather_than_pushing_it() {
-        // An arrival that moved the cards below it would shift a card somebody is already
-        // reading, which is the one thing a notification must not do to the one before it.
+    fn an_arriving_toast_grows_its_room_while_sliding_in() {
         let entries = entries(2);
         let mut records = records(&entries);
         let settled = ToastStack::default().cards(&records);
+        let step = settled[1].layout.bounds.y - settled[0].layout.bounds.y;
 
         records[0].arrival = 0.0;
-        let arriving = ToastStack::default().cards(&records);
+        let start = ToastStack::default().cards(&records);
 
         // The new card starts entirely past the edge, never half-clipped by it.
-        assert!(arriving[0].layout.bounds.x >= SURFACE_WIDTH as f32);
-        // Every card keeps its row, the arriving one included: only the horizontal offset moves.
-        for (before, after) in settled.iter().zip(&arriving) {
-            assert_eq!(before.layout.bounds.y, after.layout.bounds.y);
-            assert_eq!(before.layout.bounds.height, after.layout.bounds.height);
-        }
-        assert_eq!(settled[1].layout.bounds.x, arriving[1].layout.bounds.x);
+        assert!(start[0].layout.bounds.x >= SURFACE_WIDTH as f32);
+        // It occupies no vertical room yet, so the older card has not jumped down before the new
+        // one can be seen.
+        assert_eq!(start[1].layout.bounds.y, start[0].layout.bounds.y);
 
-        // And it travels the whole way, arriving exactly where a settled card sits.
+        // Horizontal arrival and vertical reflow are the same resolved progress.
         records[0].arrival = 0.5;
-        let halfway = ToastStack::default().cards(&records)[0].layout.bounds.x;
-        assert!(halfway > settled[0].layout.bounds.x);
-        assert!(halfway < arriving[0].layout.bounds.x);
-        records[0].arrival = 1.0;
+        let halfway = ToastStack::default().cards(&records);
+        assert!(halfway[0].layout.bounds.x > settled[0].layout.bounds.x);
+        assert!(halfway[0].layout.bounds.x < start[0].layout.bounds.x);
+        assert_eq!(halfway[1].layout.bounds.y, TOP_PADDING + step * 0.5);
+        let older = halfway[1].layout.bounds;
+        let point = (older.x + 4.0, older.y + 4.0);
         assert_eq!(
-            ToastStack::default().cards(&records)[0].layout.bounds.x,
-            settled[0].layout.bounds.x
+            ToastStack::default().card_at(point.0, point.1, &records),
+            Some(1)
         );
+        assert_eq!(
+            ToastStack::default().hover(point.0, point.1, &records),
+            Some((1, CardZone::Surface))
+        );
+        assert_eq!(
+            ToastStack::default().input_region(&records),
+            halfway
+                .iter()
+                .map(|card| card.layout.bounds)
+                .collect::<Vec<_>>()
+        );
+
+        records[0].arrival = 1.0;
+        let arrived = ToastStack::default().cards(&records);
+        assert_eq!(arrived, settled);
+    }
+
+    #[test]
+    fn overlapping_motion_stays_bounded_and_never_clicks_through_the_newest_card() {
+        let mut entries = entries(5);
+        entries[1].actions = vec![NotificationAction {
+            key: DEFAULT_ACTION.into(),
+            label: "Open".into(),
+        }];
+        let mut records = records(&entries);
+        records[0].arrival = 0.9;
+        records[2].arrival = 0.6;
+        records[2].departure = 0.2;
+        records[3].arrival = f32::NAN;
+        records[3].departure = f32::NAN;
+        records[4].arrival = f32::INFINITY;
+        records[4].departure = f32::NEG_INFINITY;
+        let stack = ToastStack::new(5);
+        let cards = stack.cards(&records);
+
+        assert!(cards.iter().all(|card| {
+            let bounds = card.layout.bounds;
+            bounds.x.is_finite()
+                && bounds.y.is_finite()
+                && bounds.x >= OUTER_PADDING
+                && bounds.x <= OUTER_PADDING + ARRIVAL_SLIDE
+                && bounds.y >= TOP_PADDING
+                && bounds.y + bounds.height <= surface_height(5) as f32
+        }));
+        assert_eq!(
+            stack.input_region(&records),
+            cards
+                .iter()
+                .map(|card| card.layout.bounds)
+                .collect::<Vec<_>>()
+        );
+
+        let overlap = (
+            cards[0].layout.bounds.x + 10.0,
+            cards[1].layout.bounds.y + 2.0,
+        );
+        assert!(cards[0].layout.bounds.contains(overlap.0, overlap.1));
+        assert!(cards[1].layout.bounds.contains(overlap.0, overlap.1));
+        assert_eq!(
+            stack.hover(overlap.0, overlap.1, &records),
+            Some((0, CardZone::Surface))
+        );
+        // Inert pixels on the newest card occlude the older card's default action.
+        assert_eq!(stack.hit(overlap.0, overlap.1, &records), None);
     }
 
     #[test]
@@ -490,6 +577,42 @@ mod tests {
     }
 
     #[test]
+    fn a_long_toast_stays_collapsed_without_an_expand_zone_or_intent() {
+        let entries = entries(1);
+        let mut records = records(&entries);
+        records[0].body_lines = u16::MAX;
+        let stack = ToastStack::default();
+        let card = stack.cards(&records)[0];
+
+        assert_eq!(records[0].body_lines, u16::MAX);
+        assert_eq!(records[0].visible_body_lines(), BODY_LINES);
+        assert!(card.expand.is_none());
+
+        let former_expand = (
+            card.dismiss.x + card.dismiss.width * 0.5,
+            card.dismiss.y + card.dismiss.height + 7.0,
+        );
+        assert_ne!(
+            stack.hover(former_expand.0, former_expand.1, &records),
+            Some((0, CardZone::Expand))
+        );
+        assert_ne!(
+            stack.hit(former_expand.0, former_expand.1, &records),
+            Some((0, CardIntent::ToggleExpanded))
+        );
+
+        let scene = stack.scene(&records, None, 1.0, COLORS);
+        let body = scene
+            .text
+            .iter()
+            .find(|text| text.content == records[0].body)
+            .and_then(|text| text.constraint)
+            .expect("toast body stays constrained");
+        assert_eq!(body.maximum_lines, BODY_LINES);
+        assert_eq!(body.overflow, crate::shared::ui::TextOverflow::EndEllipsis);
+    }
+
+    #[test]
     fn cards_stack_downward_without_touching() {
         let entries = entries(3);
         let cards = ToastStack::default().cards(&records(&entries));
@@ -503,6 +626,25 @@ mod tests {
             CARD_GAP
         );
         assert_eq!(cards[0].layout.bounds.x, cards[2].layout.bounds.x);
+    }
+
+    #[test]
+    fn settled_cards_keep_the_prior_full_share_placement() {
+        let entries = entries(3);
+        let records = records(&entries);
+        assert!(
+            records
+                .iter()
+                .all(|record| record.arrival == 1.0 && record.departure == 0.0)
+        );
+        let cards = ToastStack::default().cards(&records);
+        let mut expected_top = TOP_PADDING;
+
+        for card in cards {
+            assert_eq!(card.layout.bounds.x, OUTER_PADDING);
+            assert_eq!(card.layout.bounds.y, expected_top);
+            expected_top += card.layout.bounds.height + CARD_GAP;
+        }
     }
 
     #[test]

@@ -522,7 +522,7 @@ mod tests {
     const CHROME: CenterColors = CenterColors::resolve(&Theme::DEFAULT.palette);
     const PALETTE: CenterPalette = CenterPalette::resolve(&Theme::DEFAULT.palette);
     use super::*;
-    use crate::notification::card::BODY_LINES;
+    use crate::notification::card::{BODY_LINES, EXPANDED_BODY_LINES};
     use crate::notification::markup::BodyLink;
     use crate::notification::model::{NotificationAction, Urgency};
 
@@ -555,6 +555,7 @@ mod tests {
                 // A record in the centre is thrown out, not put away.
                 deletes: true,
                 focused: false,
+                allows_expansion: true,
                 app_name: "Example App",
                 age: "2m",
                 app_name_width: 64.0,
@@ -797,6 +798,29 @@ mod tests {
                 offset: 9.0,
             })
         );
+    }
+
+    #[test]
+    fn a_long_center_card_keeps_its_control_and_twelve_line_cap() {
+        let layout = CenterLayout::new();
+        let entries = entries(1);
+        let mut records = records(&entries);
+        records[0].body_lines = u16::MAX;
+        let collapsed = layout.rows(&records, 0.0).remove(0).card;
+        let expand = collapsed.expand.expect("center offers expansion");
+
+        assert_eq!(records[0].body_lines, u16::MAX);
+        assert_eq!(
+            layout.hover(expand.x + 1.0, expand.y + 1.0, &records, 0.0),
+            Some(CenterZone::Card(0, CardZone::Expand))
+        );
+        assert_eq!(
+            layout.hit(expand.x + 1.0, expand.y + 1.0, &records, 0.0),
+            Some(CenterIntent::ToggleExpanded(records[0].id))
+        );
+
+        records[0].expanded = true;
+        assert_eq!(records[0].visible_body_lines(), EXPANDED_BODY_LINES);
     }
 
     #[test]

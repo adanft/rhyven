@@ -267,6 +267,12 @@ pub(crate) struct CardRecord<'a> {
     /// read from one that simply ends is the difference between this and [`BODY_LINES`], and a
     /// count already capped at three cannot express it.
     pub body_lines: u16,
+    /// Whether this host offers expansion for long bodies.
+    ///
+    /// A center card can stay open while it is read; a toast is a glance that leaves on its own.
+    /// Kept separate from [`Self::body_lines`] so hosts preserve measured content geometry while
+    /// choosing which presentation capabilities they offer.
+    pub allows_expansion: bool,
     /// Whether this is the card the keyboard is on.
     ///
     /// The host owns it, not the card: the centre remembers which record has the keyboard across
@@ -367,12 +373,12 @@ impl<'a> CardRecord<'a> {
         self.body_lines.min(fits.min(f32::from(u16::MAX)) as u16)
     }
 
-    /// Whether there is more body than the collapsed card shows.
+    /// Whether this host offers expansion and there is more body than the collapsed card shows.
     ///
     /// What the control's presence answers. A card whose body ends inside three lines gets no
     /// control at all, rather than one that expands nothing.
     pub(crate) fn can_expand(&self) -> bool {
-        self.body_lines > BODY_LINES
+        self.allows_expansion && self.body_lines > BODY_LINES
     }
 
     /// How many action buttons this card draws.
@@ -1045,6 +1051,7 @@ mod tests {
         CardRecord {
             deletes: false,
             focused: false,
+            allows_expansion: true,
             app_name: "Example App",
             age: "2m",
             app_name_width: 64.0,
@@ -2085,6 +2092,16 @@ mod tests {
 
         assert!(record.can_expand());
         assert!(Card::new(0.0, 0.0, &record).expand.is_some());
+    }
+
+    #[test]
+    fn a_host_that_disallows_expansion_keeps_real_overflow_without_a_control() {
+        let mut record = sized(u16::MAX);
+        record.allows_expansion = false;
+
+        assert_eq!(record.body_lines, u16::MAX);
+        assert!(!record.can_expand());
+        assert!(Card::new(0.0, 0.0, &record).expand.is_none());
     }
 
     #[test]
