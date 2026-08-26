@@ -69,7 +69,6 @@ const HEADER_TOP: f32 = TOP_INSET;
 /// and share a centre. Its height is the tallest thing in it, which is the control.
 const HEADER_HEIGHT: f32 = DISMISS_SIZE;
 const HEADER_BASELINE: f32 = HEADER_TOP + 16.0;
-/// The age reads at a glance without being read: its color is the urgency.
 /// The narrowest the age may be squeezed before the sender's name has to give way instead.
 const AGE_WIDTH: f32 = 44.0;
 /// Between the sender and the age, drawn only when there is something on both sides of it.
@@ -168,7 +167,11 @@ pub(crate) struct CardColors {
     pub text_primary: Color,
     pub summary_text: Color,
     pub text_muted: Color,
-    /// The age beside the sender: a quiet constant accent.
+    /// The age beside the sender: the header's own subtle tone.
+    ///
+    /// Quieter than any accent on purpose. An age drawn in the accent a normal notification's
+    /// name already wears makes the two runs one, and the urgency the name carries disappears in
+    /// the case it has to read in most.
     pub age_text: Color,
     /// Urgency accents, worn by the sender's name. Low is deliberately muted rather than
     /// coloured: a notification nobody needs to act on should not compete with one that matters.
@@ -207,9 +210,9 @@ impl CardColors {
             text_primary: palette.text,
             summary_text: palette.primary,
             text_muted: palette.text_muted,
-            // The age is a constant accent, never an alarm — the sender's name already carries
-            // urgency.
-            age_text: palette.info,
+            // The sender's name is the one run in the header that carries urgency, so the age
+            // beside it stays out of the accent range entirely.
+            age_text: palette.text_subtle,
             accent_low: palette.text_muted,
             accent_normal: palette.info,
             accent_critical: palette.danger,
@@ -1842,6 +1845,13 @@ mod tests {
         assert_eq!(normal_name, COLORS.accent_normal);
         assert_eq!(critical_age, COLORS.age_text);
         assert_eq!(normal_age, COLORS.age_text);
+
+        // And the age is quieter than every accent it sits beside, not one of them. Sharing a
+        // colour with the ordinary urgency would hide that urgency in the most common card there
+        // is, and the header would read as one run rather than a name and a time.
+        assert_eq!(COLORS.age_text, COLORS.header_text);
+        assert_ne!(COLORS.age_text, COLORS.accent_normal);
+        assert_ne!(COLORS.age_text, COLORS.accent_critical);
 
         // No accent bar joins the scene any more: an actionless card without a countdown is its
         // surface and its dismiss control, nothing else.
