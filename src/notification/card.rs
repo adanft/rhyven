@@ -92,15 +92,15 @@ const SUMMARY_BASELINE: f32 = SUMMARY_TOP + 17.0;
 /// What a card shows of a body, at most. Past this it is ellipsized and stays that way.
 ///
 /// A notification is a summary of something, not the thing itself: whoever needs the rest opens
-/// the application that sent it. Three lines is enough to recognise a message without letting
-/// one sender take over the screen — and a fixed cap means no card can be taller than the four
-/// above it put together.
+/// the application that sent it. Two lines is enough to recognise a message without letting one
+/// sender take over the screen — and a fixed cap means no card can be taller than the four above
+/// it put together.
 pub(crate) const BODY_LINES: u16 = 2;
 /// How many lines an expanded card shows.
 ///
 /// Bounded rather than unbounded: a body is untrusted text from any application on the machine,
 /// and one that expanded to whatever it wanted could push every other card off a screen the user
-/// opened to read them. Twelve is four times the collapsed budget, which is enough to hold a
+/// opened to read them. Twelve is six times the collapsed budget, which is enough to hold a
 /// message somebody actually wrote and short of a card that fills the panel by itself.
 pub(crate) const EXPANDED_BODY_LINES: u16 = 12;
 pub(crate) const BODY_SIZE: f32 = 14.0;
@@ -283,7 +283,7 @@ pub(crate) struct CardRecord<'a> {
     ///
     /// Measured uncollapsed even when the card is collapsed: what separates a body with more to
     /// read from one that simply ends is the difference between this and [`BODY_LINES`], and a
-    /// count already capped at three cannot express it.
+    /// count already capped at two cannot express it.
     pub body_lines: u16,
     /// Whether this host offers expansion for long bodies.
     ///
@@ -401,7 +401,7 @@ impl<'a> CardRecord<'a> {
 
     /// Whether this host offers expansion and there is more body than the collapsed card shows.
     ///
-    /// What the control's presence answers. A card whose body ends inside three lines gets no
+    /// What the control's presence answers. A card whose body ends inside two lines gets no
     /// control at all, rather than one that expands nothing.
     pub(crate) fn can_expand(&self) -> bool {
         self.allows_expansion && self.body_lines > BODY_LINES
