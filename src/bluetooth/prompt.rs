@@ -457,4 +457,27 @@ mod tests {
         // The question, the code, and both answers.
         assert_eq!(scene.text.len(), 4);
     }
+
+    #[test]
+    fn a_code_stays_centred_and_larger_than_everything_around_it() {
+        // This is the one band in the shell that is read rather than typed into, so it keeps the
+        // size and the centring that a comparison needs. A password field elsewhere takes its own
+        // panel's reading size and lays out from its leading edge; the two are not the same thing.
+        let layout = PromptLayout::new(WIDTH, HEIGHT);
+        let scratch = PromptStrings::new(&request(PairingPrompt::Confirm { passkey: 42 }), "", 0);
+        let scene = compose(layout, None, 1.0, &Theme::DEFAULT.palette, &scratch);
+        let code = scene
+            .text
+            .iter()
+            .find(|text| text.content == "000042")
+            .expect("the code");
+
+        assert_eq!(code.style.size, CODE_SIZE);
+        assert!(CODE_SIZE > QUESTION_SIZE);
+        assert!(CODE_SIZE > BUTTON_SIZE);
+        assert_eq!(
+            code.constraint.expect("the code is constrained").alignment,
+            TextAlignment::Center
+        );
+    }
 }

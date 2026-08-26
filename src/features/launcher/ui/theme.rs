@@ -22,18 +22,6 @@ pub const PANEL_OUTPUT_MARGIN: f32 = 64.0;
 pub const LAUNCHER_OUTER_SPACING: f32 = METRICS.space.lg + METRICS.space.sm;
 pub const LAUNCHER_SECTION_GAP: f32 = LAUNCHER_OUTER_SPACING;
 
-pub const INPUT_HEIGHT: f32 = 42.0;
-pub const INPUT_RADIUS: f32 = METRICS.radius.full;
-/// The magnifier, drawn at the same size as the text beside it — it is a glyph in the field's
-/// own font, not an image, so it should read as the same weight of mark the text does.
-pub const INPUT_ICON_SIZE: f32 = METRICS.typography.title;
-pub const INPUT_ICON_INSET: f32 = METRICS.space.xl;
-/// The slot the magnifier is given, wider than the glyph so the text after it starts at one fixed
-/// place rather than wherever this particular glyph happened to end.
-pub const INPUT_ICON_SLOT_WIDTH: f32 = 24.0;
-pub const INPUT_TEXT_INSET: f32 = INPUT_ICON_INSET + INPUT_ICON_SLOT_WIDTH;
-pub const INPUT_TEXT_SIZE: f32 = METRICS.typography.title;
-
 pub const APP_GRID_COLUMNS: usize = 4;
 pub const APP_GRID_ROWS: usize = 4;
 pub const APP_GRID_CELL_HEIGHT: f32 = 110.0;
@@ -52,7 +40,6 @@ mod tests {
 
     /// The default palette, resolved once for every test that asserts against a colour.
     const COLORS: super::Colors = super::Colors::resolve(&Theme::DEFAULT.palette);
-    use super::*;
 
     #[test]
     fn a_picked_card_and_a_hovered_one_are_told_apart_by_hue() {
@@ -61,17 +48,6 @@ mod tests {
         assert_ne!(COLORS.app_grid_selected_fill, COLORS.app_grid_hover_fill);
         // Both are strong enough that the resting label tone would vanish into them.
         assert_ne!(COLORS.app_grid_label_on_fill, COLORS.input_text);
-    }
-
-    #[test]
-    fn the_search_field_indents_by_a_slot_rather_than_by_a_glyph() {
-        assert_eq!(INPUT_ICON_INSET, 16.0);
-        assert_eq!(INPUT_ICON_SIZE, 16.0);
-        assert_eq!(INPUT_ICON_SLOT_WIDTH, 24.0);
-        // The text clears the slot, not the glyph, so swapping the magnifier for a wider or
-        // narrower one cannot move the placeholder.
-        assert_eq!(INPUT_TEXT_INSET, 40.0);
-        const { assert!(INPUT_ICON_SLOT_WIDTH >= INPUT_ICON_SIZE) };
     }
 }
 
@@ -84,7 +60,6 @@ pub struct Colors {
     /// The deepest surface there is. Nothing outlines it: it sits directly on the wallpaper, and
     /// depth is what tells it apart from what is behind it.
     pub panel_background: Color,
-    pub input_background: Color,
     pub input_placeholder: Color,
     pub input_text: Color,
     pub input_selection: Color,
@@ -107,7 +82,6 @@ impl Colors {
     pub const fn resolve(palette: &Palette) -> Self {
         Self {
             panel_background: palette.background,
-            input_background: palette.surface,
             input_placeholder: palette.text_muted,
             input_text: palette.text,
             input_selection: palette.primary,

@@ -300,8 +300,13 @@ pub struct RenderScene<'a> {
     pub shapes: &'a [RoundedRect],
     pub text: &'a [Text<'a>],
     pub icon_glyphs: &'a [IconGlyph<'a>],
+    /// A list's own words, each paired with the physical rectangle that cuts it. Drawn with the
+    /// surface they belong to, under anything standing over it.
+    pub confined_text: &'a [(Rect, Text<'a>)],
     pub icons: &'a [RenderIcon<'a>],
     pub images: &'a [RenderImage<'a>],
+    /// What a surface draws over its own content: a scrim, and whatever stands on it.
+    pub overlays: &'a [RoundedRect],
     /// Physical buffer bounds for editable text and its affordances.
     pub editor_clip: Option<Rect>,
     pub underlays: &'a [RoundedRect],
@@ -310,7 +315,6 @@ pub struct RenderScene<'a> {
     pub scissored_text: &'a [(Rect, Text<'a>)],
     /// Editor affordances drawn within `editor_clip`.
     pub editor_overlays: &'a [RoundedRect],
-    pub overlays: &'a [RoundedRect],
 }
 
 impl Renderer {
@@ -455,6 +459,13 @@ impl Renderer {
             for text_run in scene.text {
                 self.draw_text(width, height, *text_run)?;
             }
+            for (clip, text_run) in scene.confined_text {
+                set_scissor(*clip, width, height);
+                self.draw_text(width, height, *text_run)?;
+            }
+            if !scene.confined_text.is_empty() {
+                glDisable(GL_SCISSOR_TEST);
+            }
             for icon_glyph in scene.icon_glyphs {
                 self.draw_icon_glyph(width, height, *icon_glyph)?;
             }
@@ -473,6 +484,12 @@ impl Renderer {
             }
             for image in scene.images {
                 let _ = self.draw_image(width, height, image);
+            }
+            // Over everything the surface itself drew, and under the editor's layers: a field
+            // inside a modal still gets its selection, its glyphs and its caret on top of the
+            // dialog they sit in.
+            for overlay in scene.overlays {
+                self.draw_rounded_rect(width, height, *overlay)?;
             }
             if let Some(clip) = scene.editor_clip {
                 set_scissor(clip, width, height);
@@ -498,9 +515,6 @@ impl Renderer {
             }
             if scene.editor_clip.is_some() || !scene.scissored_text.is_empty() {
                 glDisable(GL_SCISSOR_TEST);
-            }
-            for overlay in scene.overlays {
-                self.draw_rounded_rect(width, height, *overlay)?;
             }
             if eglSwapBuffers(self.display, self.surface) == 0 {
                 return Err("eglSwapBuffers failed".into());

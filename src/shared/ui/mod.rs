@@ -1,13 +1,17 @@
+pub(crate) mod field;
 mod image;
 pub(crate) mod input;
+pub(crate) mod modal;
 pub(crate) mod motion;
 mod rounded_rect;
 mod scroll;
 mod text;
 mod toggle;
 
+pub(crate) use field::{Field, FieldGround, FieldLead};
 pub(crate) use image::cover_placement;
-pub(crate) use input::{InputInsets, InputLayout, InputViewport};
+pub(crate) use input::{InputLayout, InputViewport};
+pub(crate) use modal::Modal;
 pub(crate) use motion::Motion;
 pub(crate) use rounded_rect::{Border, Clip, Color, CornerRadii, Rect, RoundedRect};
 pub(crate) use scroll::RowGeometry;

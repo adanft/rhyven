@@ -1,46 +1,8 @@
 use super::theme::Colors;
 use super::{AppGrid, theme};
-use crate::shared::ui::input::{InputInsets, InputLayout};
-use crate::shared::ui::{Color, CornerRadii, InputViewport, LineMetrics, Rect, RoundedRect};
-
-/// Launcher-owned visual composition around the reusable editable text core.
-#[derive(Debug, Clone, Copy, PartialEq)]
-pub(crate) struct LauncherSearchField {
-    pub bounds: Rect,
-    radius: f32,
-}
-
-impl LauncherSearchField {
-    pub const fn new(bounds: Rect) -> Self {
-        Self {
-            bounds,
-            radius: theme::INPUT_RADIUS,
-        }
-    }
-
-    /// A fill and nothing else. The field is a well sunk into the panel, and a well is read from
-    /// the tone inside it; an outline on top would be the same statement made twice, in a colour
-    /// strong enough to make the field compete with the grid it is there to filter.
-    pub fn rounded_rect(self, colors: Colors) -> RoundedRect {
-        RoundedRect::new(
-            self.bounds,
-            CornerRadii::all(self.radius),
-            colors.input_background,
-        )
-    }
-
-    pub const fn input_layout(self) -> InputLayout {
-        InputLayout::new(
-            self.bounds,
-            InputInsets::new(theme::INPUT_TEXT_INSET, 0.0, theme::INPUT_ICON_INSET, 0.0),
-        )
-    }
-
-    /// The single source of editable search geometry for rendering and input mapping.
-    pub(crate) fn viewport(self, metrics: LineMetrics) -> InputViewport {
-        self.input_layout().viewport(metrics)
-    }
-}
+use crate::shared::ui::{
+    Color, CornerRadii, Field, FieldGround, FieldLead, Rect, RoundedRect, field,
+};
 
 /// Launcher-specific layout. It produces a generic UI primitive rather than renderer state.
 #[derive(Debug, Clone, Copy)]
@@ -94,7 +56,7 @@ impl Panel {
         let content_width = (panel.width - theme::LAUNCHER_OUTER_SPACING * 2.0).max(0.0);
         let content_height = (panel.height
             - theme::LAUNCHER_OUTER_SPACING * 2.0
-            - theme::INPUT_HEIGHT
+            - field::HEIGHT
             - theme::LAUNCHER_SECTION_GAP)
             .max(0.0);
         let columns = ((content_width / theme::APP_GRID_CELL_HEIGHT).floor() as usize)
@@ -117,17 +79,25 @@ impl Panel {
         )
     }
 
-    /// Places the launcher-owned search field within this panel.
-    pub(crate) fn search_input(self, output_width: i32, output_height: i32) -> LauncherSearchField {
+    /// Places the shell's field within this panel.
+    ///
+    /// The panel decides how wide it is and where it sits; everything else about it — its height,
+    /// its rounding, the slot for the magnifier — is the shared field's, so the launcher and the
+    /// control centre cannot drift into two different controls again.
+    pub(crate) fn search_input(self, output_width: i32, output_height: i32) -> Field {
         let panel = self.bounds(output_width, output_height);
         let (columns, _) = self.grid_dimensions(output_width, output_height);
         let width = theme::APP_GRID_CELL_HEIGHT * columns as f32;
-        LauncherSearchField::new(Rect::new(
-            panel.x + (panel.width - width) * 0.5,
-            panel.y + theme::LAUNCHER_OUTER_SPACING,
-            width,
-            theme::INPUT_HEIGHT,
-        ))
+        Field::new(
+            Rect::new(
+                panel.x + (panel.width - width) * 0.5,
+                panel.y + theme::LAUNCHER_OUTER_SPACING,
+                width,
+                field::HEIGHT,
+            ),
+            FieldLead::Icon,
+            FieldGround::Panel,
+        )
     }
 
     pub fn app_grid(self, output_width: i32, output_height: i32, scroll_rows: usize) -> AppGrid {
@@ -154,7 +124,8 @@ mod tests {
 
     /// The default palette, resolved once for every test that asserts against a colour.
     const COLORS: super::Colors = super::Colors::resolve(&Theme::DEFAULT.palette);
-    use super::{CornerRadii, LauncherSearchField, Panel, Rect, theme};
+    const PALETTE: crate::theme::Palette = Theme::DEFAULT.palette;
+    use super::{CornerRadii, Field, FieldGround, FieldLead, Panel, Rect, field, theme};
     use crate::shared::ui::LineMetrics;
 
     #[test]
@@ -278,21 +249,24 @@ mod tests {
 
     #[test]
     fn launcher_search_field_keeps_its_existing_visual_design() {
-        let field = LauncherSearchField::new(Rect::new(32.0, 302.0, 424.0, 42.0));
-        let visual = field.rounded_rect(COLORS);
+        let search = Field::new(
+            Rect::new(32.0, 302.0, 424.0, field::HEIGHT),
+            FieldLead::Icon,
+            FieldGround::Panel,
+        );
+        let visual = search.rounded_rect(&PALETTE);
 
-        assert_eq!(visual.fill, COLORS.input_background);
-        assert_eq!(visual.radii, CornerRadii::all(theme::INPUT_RADIUS));
+        assert_eq!(visual.fill, PALETTE.surface);
+        assert_eq!(visual.radii, CornerRadii::all(field::RADIUS));
         // A well says what it is with its fill. An outline on top would repeat that in a tone
         // strong enough to make the field compete with the grid it exists to filter.
         assert_eq!(visual.border, None);
         assert_eq!(
-            field.input_layout().text_bounds(),
+            search.layout().text_bounds(),
             Rect::new(72.0, 302.0, 368.0, 42.0)
         );
         assert_eq!(
-            field
-                .input_layout()
+            search
                 .viewport(LineMetrics {
                     ascender: 11.0,
                     descender: -3.0,
@@ -305,35 +279,32 @@ mod tests {
 
     #[test]
     fn supplied_line_metrics_keep_icon_and_text_centered_with_the_existing_gap() {
-        let field = LauncherSearchField::new(Rect::new(32.0, 302.0, 424.0, 42.0));
-        let viewport = field.viewport(LineMetrics {
+        let search = Panel::launcher().search_input(1920, 1080);
+        let viewport = search.viewport(LineMetrics {
             ascender: 15.0,
             descender: -4.0,
             line_height: 19.0,
         });
-        let icon_bounds = Rect::new(
-            field.bounds.x + theme::INPUT_ICON_INSET,
-            field.bounds.y + (field.bounds.height - theme::INPUT_ICON_SIZE) * 0.5,
-            theme::INPUT_ICON_SIZE,
-            theme::INPUT_ICON_SIZE,
-        );
+        let icon_bounds = search
+            .icon_bounds()
+            .expect("the launcher keeps a magnifier");
 
         assert!(
             (viewport.line_bounds.y + viewport.line_bounds.height * 0.5
-                - (field.bounds.y + field.bounds.height * 0.5))
+                - (search.bounds.y + search.bounds.height * 0.5))
                 .abs()
                 <= 0.5
         );
         assert_eq!(
             icon_bounds.y + icon_bounds.height * 0.5,
-            field.bounds.y + field.bounds.height * 0.5
+            search.bounds.y + search.bounds.height * 0.5
         );
         // The text starts at the end of the icon's slot, not at the end of the glyph. The slot is
         // the wider of the two, so the gap is whatever the glyph left unused inside it — which is
         // the point: a narrower magnifier must not drag the placeholder left with it.
         assert_eq!(
             viewport.clip_bounds.x - (icon_bounds.x + icon_bounds.width),
-            theme::INPUT_ICON_SLOT_WIDTH - theme::INPUT_ICON_SIZE
+            field::ICON_SLOT_WIDTH - field::ICON_SIZE
         );
     }
 }

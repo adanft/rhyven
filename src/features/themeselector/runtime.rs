@@ -454,6 +454,35 @@ mod tests {
     }
 
     #[test]
+    fn the_cursor_states_what_a_press_would_do() {
+        // The beam over the field, the pointer over anything that answers a press, and nothing
+        // beside them — the same rule every surface in this shell that takes typing now keeps.
+        let mut feature = sized();
+        let layout = feature.layout();
+        let field = layout.search_field();
+        let mut at = |x: f32, y: f32| {
+            feature.handle_input(SessionInputEvent::PointerMoved {
+                x: x as i32,
+                y: y as i32,
+            });
+            feature.hovered_cursor()
+        };
+
+        assert_eq!(
+            at(field.x + field.width * 0.5, field.y + field.height * 0.5),
+            Some(PointerCursor::Text)
+        );
+        let chip = layout.filter(0);
+        assert_eq!(
+            at(chip.x + chip.width * 0.5, chip.y + chip.height * 0.5),
+            Some(PointerCursor::Pointer)
+        );
+        // And it reverts once the pointer is off the panel entirely.
+        feature.handle_input(SessionInputEvent::PointerLeft);
+        assert_eq!(feature.hovered_cursor(), None);
+    }
+
+    #[test]
     fn applying_finishes_the_chooser() {
         let mut feature = sized();
         let mut applied = Vec::new();

@@ -8,7 +8,7 @@ use crate::runtime::overlay::{
     BitmapIconRequest, BitmapIconSlot, OverlayIcon, OverlayIconGlyph, OverlayScene, OverlayText,
 };
 use crate::shared::ui::{
-    FontStack, LineMetrics, TextAlignment, TextConstraint, TextOverflow, TextStyle,
+    FontStack, LineMetrics, TextAlignment, TextConstraint, TextOverflow, TextStyle, field,
 };
 use std::collections::HashSet;
 
@@ -29,7 +29,7 @@ pub(super) fn scene(view: LauncherView<'_>, caret_visible: bool) -> OverlayScene
         descender: -theme::APP_CARD_LABEL_SIZE * 0.25,
         line_height: theme::APP_CARD_LABEL_SIZE,
     };
-    let mut shapes = vec![panel_shape, search_input.rounded_rect(colors)];
+    let mut shapes = vec![panel_shape, search_input.rounded_rect(&view.theme.palette)];
     let mut text = Vec::new();
     let mut icons = Vec::new();
     let visible = grid.visible_range(apps.len());
@@ -118,18 +118,15 @@ pub(super) fn scene(view: LauncherView<'_>, caret_visible: bool) -> OverlayScene
         text,
         icon_glyphs: vec![OverlayIconGlyph {
             content: "\u{f002}".into(),
-            visual_bounds: crate::shared::ui::Rect::new(
-                search_input.bounds.x + theme::INPUT_ICON_INSET,
-                search_input.bounds.y + (search_input.bounds.height - theme::INPUT_ICON_SIZE) * 0.5,
-                theme::INPUT_ICON_SIZE,
-                theme::INPUT_ICON_SIZE,
-            ),
+            visual_bounds: search_input
+                .icon_bounds()
+                .expect("the launcher's field keeps a slot for its magnifier"),
             // The same tone the placeholder wears. The magnifier is a label for the field, not a
             // control in it, and an accent would make it the loudest thing on a panel whose
             // subject is the grid below.
             style: TextStyle::new(
                 FontStack::SYMBOLS,
-                theme::INPUT_ICON_SIZE,
+                field::ICON_SIZE,
                 colors.input_placeholder,
             ),
         }],
@@ -149,7 +146,7 @@ pub(super) fn scene(view: LauncherView<'_>, caret_visible: bool) -> OverlayScene
                 cursor_map: view.cursor_map,
                 caret_visible,
                 placeholder: "Search...",
-                size: theme::INPUT_TEXT_SIZE,
+                size: field::TEXT_SIZE,
                 colors: editor::EditorColors {
                     text: colors.input_text,
                     placeholder: colors.input_placeholder,
@@ -169,7 +166,7 @@ mod tests {
     use crate::features::launcher::feature::LauncherFeature;
     use crate::platform::apps::AppEntry;
     use crate::runtime::overlay::{OverlayFeature, TextLineMetricsFeedback};
-    use crate::shared::ui::{CursorStop, FontWeight, TextCursorMap};
+    use crate::shared::ui::{CornerRadii, CursorStop, FieldGround, FontWeight, TextCursorMap};
     use std::path::PathBuf;
 
     fn app() -> AppEntry {
@@ -291,6 +288,33 @@ mod tests {
         assert_eq!(scene.editor_overlays.len(), 1);
         assert!(scene.editor_overlays[0].bounds.x > scene.editor_clip.unwrap().x);
         assert!(scene.clipped_text[0].baseline.0 < scene.editor_clip.unwrap().x);
+    }
+
+    #[test]
+    fn the_launcher_field_is_the_shells_one_field() {
+        // Not a lookalike built from the same numbers: the height, the pill, the size the text is
+        // set in and the tone the well takes all come from `shared::ui::field`, so this panel
+        // cannot drift away from the other three without failing here.
+        let mut feature = LauncherFeature::new(Vec::new());
+        feature.handle(super::super::feature::LauncherInput::Resized {
+            width: 1280,
+            height: 720,
+        });
+        supply_search_line_metrics(&mut feature);
+        let search = super::super::ui::Panel::launcher().search_input(1280, 720);
+        let palette = feature.view().theme.palette;
+        let composed = scene(feature.view(), true);
+        let well = composed
+            .shapes
+            .iter()
+            .find(|shape| shape.bounds == search.bounds)
+            .expect("the field's own well");
+
+        assert_eq!(search.bounds.height, field::HEIGHT);
+        assert_eq!(well.radii, CornerRadii::all(field::RADIUS));
+        assert_eq!(well.border, None);
+        assert_eq!(well.fill, field::fill(FieldGround::Panel, false, &palette));
+        assert_eq!(composed.clipped_text[0].style.size, field::TEXT_SIZE);
     }
 
     #[test]

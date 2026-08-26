@@ -5,6 +5,7 @@ use super::model::{
     Section, adapter_control, bluetooth_adapter_control, controls, enterprise_control,
     ethernet_control, heading_control, secret_control, sectioned, wired_profiles_control,
 };
+use super::prompt::{self, EditingField, PromptLayout, PromptTarget, PromptView};
 use super::scene::{self, ControlTarget, Layout};
 use super::worker::{RefreshAdmission, RefreshWorker, WorkerAction};
 use crate::platform::audio::{self, AudioEvents, AudioState, Device, Stream};
@@ -247,6 +248,12 @@ pub(crate) struct ControlCenterFeature {
     /// dot has got is a fact about this frame.
     rows: Vec<Control>,
     pointer_hover: Option<ControlTarget>,
+    /// Where the pointer is, while it is on this panel at all.
+    ///
+    /// Kept beside `pointer_hover` rather than derived from it: a target says which control
+    /// answers a press, and the beam is owed to a field that answers none — hovering the band a
+    /// question is typed into resolves to no target at all, by design.
+    pointer: Option<(f32, f32)>,
     keyboard_focus: Option<ControlTarget>,
     /// True while a press is held on a slider, so dragging across the track keeps setting it.
     dragging: Option<usize>,
@@ -262,6 +269,12 @@ pub(crate) struct ControlCenterFeature {
     /// forty characters out of a password manager, and typing it by hand because the prompt
     /// cannot paste is the whole reason people write them down instead.
     typed: TextInput,
+    /// Whether the open password question is showing what has been typed into it.
+    ///
+    /// Only the single-field questions carry the control that sets this, and every question puts
+    /// it back down at both ends: one that opened revealed because the last one was would put a
+    /// passphrase on a screen nobody asked to show.
+    revealed: bool,
     /// The secret agent this shell exports, registered for as long as the panel is open.
     secret_agent: Option<SecretAgent>,
     /// The network asking for its password, and the reply NetworkManager is waiting on.
@@ -276,6 +289,23 @@ pub(crate) struct ControlCenterFeature {
     identity: TextInput,
     /// Which of the two fields the keys are going into.
     typing_password: bool,
+    /// The open question, held apart from the rows because it is a modal.
+    ///
+    /// It used to be inserted among them, which put a secret into something shaped exactly like
+    /// the switches around it and scrolled it away with them. A row here would now be a control
+    /// behind its own scrim.
+    prompt: Option<Control>,
+    /// Which part of that question the pointer is on. Its own field rather than `pointer_hover`,
+    /// because the panel behind answers nothing while the question is up and the two must not be
+    /// able to hold a highlight at the same time.
+    prompt_hover: Option<PromptTarget>,
+    /// What the last attempt to join reported, shown between the field and the answers.
+    ///
+    /// Nothing fills this today: `wifi::join` spawns `nmcli` detached with its output discarded
+    /// and never reads the outcome, and the secret agent's only signal is another request for the
+    /// same network — which is a guess, not a report. The slot is here so the modal has somewhere
+    /// honest to put a reason the moment the join path reports one.
+    prompt_error: Option<String>,
     /// Clipboard work the session has not collected yet.
     pending_clipboard: Option<OverlayClipboardIntent>,
     theme: Theme,
@@ -344,6 +374,7 @@ impl Default for ControlCenterFeature {
             pending_refresh: false,
             pending_actions: VecDeque::new(),
             typed: TextInput::default(),
+            revealed: false,
             secret_agent: None,
             pending_secret: None,
             pending_wifi_password: None,
@@ -351,10 +382,14 @@ impl Default for ControlCenterFeature {
             joining: None,
             identity: TextInput::default(),
             typing_password: false,
+            prompt: None,
+            prompt_hover: None,
+            prompt_error: None,
             pending_clipboard: None,
             open_section: None,
             rows: Vec::new(),
             pointer_hover: None,
+            pointer: None,
             keyboard_focus: None,
             dragging: None,
             draft: None,
@@ -420,24 +455,33 @@ impl ControlCenterFeature {
         let secret = self.pending_secret.is_some()
             || self.pending_wifi_password.is_some()
             || self.joining.is_some();
-        self.typed.set_password(secret);
+        // Revealed only where a control exists to reveal it: `revealed` is put back down at both
+        // ends of every question, so it can only be up while one of those is open.
+        self.typed.set_password(secret && !self.revealed);
         self.rows = self.rows_for_state();
-        // An open question goes at the top, above everything the panel is reporting. It is the
-        // only row with a deadline on it — the device is waiting — and it is what the user opened
-        // this panel to answer.
-        if let Some(pending) = self.pending_secret.as_ref() {
-            self.rows.insert(
-                0,
-                secret_control(&pending.request.name, &shown(&self.typed)),
-            );
+        // The question is not one of them. It is asked on its own scrim in front of the whole
+        // panel, so the rows behind it stay exactly the rows the panel had.
+        self.prompt = if let Some(pending) = self.pending_secret.as_ref() {
+            Some(secret_control(
+                &pending.request.name,
+                &shown(&self.typed),
+                self.revealed,
+            ))
         } else if let Some(ssid) = self.pending_wifi_password.as_ref() {
-            self.rows
-                .insert(0, secret_control(ssid, &shown(&self.typed)));
+            Some(secret_control(ssid, &shown(&self.typed), self.revealed))
         } else if let Some(ssid) = self.joining.as_ref() {
-            self.rows.insert(
-                0,
-                enterprise_control(ssid, &shown(&self.identity), &shown(&self.typed)),
-            );
+            Some(enterprise_control(
+                ssid,
+                &shown(&self.identity),
+                &shown(&self.typed),
+            ))
+        } else {
+            None
+        };
+        if self.prompt.is_none() {
+            // Nothing to be over, so nothing may still be lit on it.
+            self.prompt_hover = None;
+            self.prompt_error = None;
         }
         let layout = self.layout();
         self.scroll = layout.clamp_scroll(&self.rows, self.scroll);
@@ -457,9 +501,12 @@ impl ControlCenterFeature {
     /// megabytes — and repainting on those would fight the hover under the pointer and redraw a
     /// still picture every three seconds.
     fn rebuilt_changed(&mut self) -> bool {
-        let before = self.rows.clone();
+        let rows = self.rows.clone();
+        // The question too, now that it is not one of the rows: a change in what it asks is a
+        // change to what the screen shows, and comparing only the rows behind it would miss it.
+        let asked = self.prompt.clone();
         self.rebuild();
-        self.rows != before
+        self.rows != rows || self.prompt != asked
     }
 
     fn settle_wifi_attempt(&mut self, now: Instant) -> bool {
@@ -1033,7 +1080,7 @@ impl ControlCenterFeature {
                 {
                     self.joining = Some(ssid);
                     self.identity.clear();
-                    self.typed.clear();
+                    self.reset_prompt_field();
                     self.typing_password = false;
                     self.rebuild();
                     return OverlayEffect::Redraw;
@@ -1045,7 +1092,7 @@ impl ControlCenterFeature {
                     .is_some_and(|network| network.secured && !network.known)
                 {
                     self.pending_wifi_password = Some(ssid);
-                    self.typed.clear();
+                    self.reset_prompt_field();
                     self.rebuild();
                     return OverlayEffect::Redraw;
                 }
@@ -1060,6 +1107,13 @@ impl ControlCenterFeature {
             }
             ControlIntent::AnswerSecret { accept } => self.answer_secret(accept),
             ControlIntent::AnswerEnterprise { accept } => self.answer_enterprise(accept),
+            // Nothing leaves the panel: the mask is a fact about this field, and `rebuild` reads
+            // it back off this flag on the next pass.
+            ControlIntent::RevealSecret => {
+                self.revealed = !self.revealed;
+                self.rebuild();
+                OverlayEffect::Redraw
+            }
             ControlIntent::RescanWifi => {
                 self.rescan_wifi();
                 let effect = self.submit_external(WorkerAction::Intent(ControlIntent::RescanWifi));
@@ -1259,6 +1313,22 @@ impl ControlCenterFeature {
         self.redraw_if(changed)
     }
 
+    /// Puts the answer field back to how a question has to find it: empty, masked, and holding
+    /// the keyboard.
+    ///
+    /// Called at both ends of every question. Opening, the keyboard goes to the field at once: a
+    /// prompt whose entire purpose is typing that made the user find it first is a prompt that
+    /// loses the first word. Nothing is taken from anything else being typed into — this panel
+    /// has exactly one field, and the highlight dropped here was on a row.
+    ///
+    /// Closing, the text leaves the process the moment it stops being asked for, and the mask
+    /// goes back down so the next question cannot open revealed because this one was.
+    fn reset_prompt_field(&mut self) {
+        self.typed.clear();
+        self.revealed = false;
+        self.keyboard_focus = None;
+    }
+
     /// Asks the session for the clipboard, to be inserted when it arrives.
     fn request_paste(&mut self) -> OverlayEffect {
         self.pending_clipboard = Some(OverlayClipboardIntent::Read);
@@ -1299,7 +1369,7 @@ impl ControlCenterFeature {
                 return OverlayEffect::None;
             };
             if !accept {
-                self.typed.clear();
+                self.reset_prompt_field();
                 self.rebuild();
                 return OverlayEffect::Redraw;
             }
@@ -1308,7 +1378,7 @@ impl ControlCenterFeature {
                 return OverlayEffect::None;
             }
             let password = self.typed.text().to_owned();
-            self.typed.clear();
+            self.reset_prompt_field();
             self.submit_external(WorkerAction::JoinSecret {
                 ssid: ssid.clone(),
                 password,
@@ -1332,7 +1402,7 @@ impl ControlCenterFeature {
         }
         // Cleared the moment it leaves, so a password is not sitting in this process waiting for
         // the panel to be closed.
-        self.typed.clear();
+        self.reset_prompt_field();
         self.refresh()
     }
 
@@ -1359,7 +1429,7 @@ impl ControlCenterFeature {
         // Cleared the moment they leave, so neither sits in this process waiting for the panel
         // to be closed.
         self.identity.clear();
-        self.typed.clear();
+        self.reset_prompt_field();
         self.typing_password = false;
         self.refresh()
     }
@@ -1409,28 +1479,73 @@ impl ControlCenterFeature {
         }
     }
 
-    /// Whichever field the keys are going into.
+    /// The modal the open question is asked in, or nothing when none is.
+    fn prompt_layout(&self) -> Option<PromptLayout> {
+        PromptLayout::new(
+            self.width,
+            self.height,
+            self.prompt.as_ref()?,
+            self.prompt_error.as_deref(),
+        )
+    }
+
+    /// The field the keys are going into, exactly as it was drawn.
     ///
-    /// The account form has two; every other question has one, and there `typing_password` is
-    /// never set — so the same accessor serves all three.
+    /// Whatever the reveal mark took is taken here too: a pointer that measured the band the field
+    /// sits in rather than the field itself would put the caret under the eye.
+    fn typed_band(&self) -> Option<Rect> {
+        let editing = self.editing_field(false)?;
+        Some(self.prompt_layout()?.text_band(editing.band))
+    }
+
     /// Which offset in the typed field a pointer here lands on, or nothing when it is elsewhere.
     fn field_boundary(&self, x: i32, y: i32) -> Option<usize> {
         let editing = self.editing_field(false)?;
         let metrics = editing.metrics?;
-        let index = self
-            .rows
-            .iter()
-            .position(|row| matches!(row.id, ControlId::Secret | ControlId::Enterprise))?;
-        let layout = self.layout();
-        let mut band = layout.detail(&self.rows, index);
-        band.y += editing.band as f32 * scene::band_step();
+        let band = self.typed_band()?;
         editor::text_boundary(
             band,
-            scene::field_layout(band).viewport(metrics),
+            prompt::field_layout(band).viewport(metrics),
             editing.query,
             self.field_cursor_map.as_ref(),
             (x, y),
         )
+    }
+
+    /// Resolves a press inside the open question, so nothing behind the scrim can answer one.
+    ///
+    /// A press that lands on the backdrop abandons the question: the scrim takes every press the
+    /// dialog does not, and letting it fall through to the panel would act on a control the person
+    /// pressing cannot see.
+    fn press_prompt(&mut self, x: f32, y: f32) -> OverlayEffect {
+        let (Some(layout), Some(asked)) = (self.prompt_layout(), self.prompt.as_ref()) else {
+            return OverlayEffect::None;
+        };
+        let intent = match layout.target_at(x, y) {
+            // The eye is the only thing here a press can reach that is not an answer, and the
+            // question still states what it means: one source for the act, whichever surface asks.
+            Some(PromptTarget::Reveal) => asked.press_intent(None),
+            Some(PromptTarget::Answer(option)) => asked.press_intent(Some(option)),
+            Some(PromptTarget::Close) => return self.abandon_prompt(),
+            None if layout.dismisses(x, y) => return self.abandon_prompt(),
+            None => return OverlayEffect::None,
+        };
+        match intent {
+            Some(intent) => self.perform(intent),
+            None => OverlayEffect::None,
+        }
+    }
+
+    /// Puts the open question away without answering it, whichever question it is.
+    ///
+    /// Escape, the close control and a press on the scrim all mean this, and none of them should
+    /// have to know whether a passphrase or an account is being asked for.
+    fn abandon_prompt(&mut self) -> OverlayEffect {
+        if self.joining.is_some() {
+            self.answer_enterprise(false)
+        } else {
+            self.answer_secret(false)
+        }
     }
 
     /// The field a prompt is being typed into right now, and everything needed to draw it.
@@ -1438,8 +1553,12 @@ impl ControlCenterFeature {
     /// Nothing when no question is up. A secret asks for one thing and puts it in the first
     /// band; an account asks for two and the answer moves between them, so which band is being
     /// edited is a fact the panel has to state rather than assume.
-    fn editing_field(&self, caret_visible: bool) -> Option<scene::EditingField<'_>> {
-        let (band, query) = if self.pending_secret.is_some() {
+    fn editing_field(&self, caret_visible: bool) -> Option<EditingField<'_>> {
+        // Both single-field questions, not just the agent's. The one that was missing here drew
+        // no caret, never looked focused, and could not be clicked into — `field_boundary` gives
+        // up on the same answer this returns.
+        let (band, query) = if self.pending_secret.is_some() || self.pending_wifi_password.is_some()
+        {
             (0, &self.typed)
         } else if self.joining.is_some() {
             if self.typing_password {
@@ -1450,7 +1569,7 @@ impl ControlCenterFeature {
         } else {
             return None;
         };
-        Some(scene::EditingField {
+        Some(EditingField {
             band,
             query,
             cursor_map: self.field_cursor_map.as_ref(),
@@ -1483,7 +1602,7 @@ impl ControlCenterFeature {
                     if self.pending_secret.is_some() {
                         pending.abandon();
                     } else {
-                        self.typed.clear();
+                        self.reset_prompt_field();
                         self.pending_secret = Some(pending);
                     }
                 }
@@ -1497,7 +1616,7 @@ impl ControlCenterFeature {
                         if let Some(pending) = self.pending_secret.take() {
                             pending.abandon();
                         }
-                        self.typed.clear();
+                        self.reset_prompt_field();
                     }
                 }
             }
@@ -1657,7 +1776,24 @@ impl OverlayFeature for ControlCenterFeature {
         false
     }
 
+    /// Every pressable thing shows the pointer, and the field a question is typed into shows the
+    /// beam — the same rule the launcher, the chooser and the gallery already keep for theirs.
+    ///
+    /// Only the field actually taking keys, because only that one answers a press by moving the
+    /// caret. A beam over a band that would swallow the click promises an edit that never happens.
     fn hovered_cursor(&self) -> Option<PointerCursor> {
+        // While a question is up the panel behind it is not a thing the pointer can address at
+        // all, so only what the dialog offers may claim a cursor.
+        if self.prompt.is_some() {
+            if self.prompt_hover.is_some() {
+                return Some(PointerCursor::Pointer);
+            }
+            let (x, y) = self.pointer?;
+            return self
+                .typed_band()
+                .is_some_and(|band| band.contains(x, y))
+                .then_some(PointerCursor::Text);
+        }
         match self.pointer_hover {
             Some(
                 ControlTarget::Glyph(_)
@@ -1672,7 +1808,13 @@ impl OverlayFeature for ControlCenterFeature {
 
     fn handle_input(&mut self, event: SessionInputEvent) -> OverlayEffect {
         match event {
-            SessionInputEvent::Key { ref input, .. } if self.pending_secret.is_some() => {
+            // Both single-field questions. The plain-WPA one used to fall past every arm here to
+            // the catch-all at the bottom, so a field whose whole purpose is typing took no
+            // typing at all — and Escape reached the panel-dismiss arm below, closing the whole
+            // control centre instead of the question it was aimed at.
+            SessionInputEvent::Key { ref input, .. }
+                if self.pending_secret.is_some() || self.pending_wifi_password.is_some() =>
+            {
                 self.type_into_secret(input)
             }
             SessionInputEvent::Key { ref input, .. } if self.joining.is_some() => {
@@ -1745,9 +1887,25 @@ impl OverlayFeature for ControlCenterFeature {
                     };
                 }
                 self.pointer_edit.cancel();
+                // An open question owns every press on the surface: its dialog answers what lands
+                // on it, its scrim abandons it, and nothing behind either of them is reachable.
+                if self.prompt.is_some() {
+                    return self.press_prompt(x as f32, y as f32);
+                }
                 self.press(x as f32, y as f32)
             }
             SessionInputEvent::PointerMoved { x, y } => {
+                self.pointer = Some((x as f32, y as f32));
+                // Nothing behind the scrim lights up either: a panel that went on highlighting
+                // under a modal would be promising presses it no longer takes.
+                if let Some(layout) = self.prompt_layout() {
+                    self.pointer_hover = None;
+                    let hovered = layout.target_at(x as f32, y as f32);
+                    if std::mem::replace(&mut self.prompt_hover, hovered) == hovered {
+                        return OverlayEffect::None;
+                    }
+                    return OverlayEffect::Redraw;
+                }
                 // A held press on a track keeps setting it, so a drag behaves like a slider
                 // rather than like a series of separate clicks.
                 if let Some(index) = self.dragging {
@@ -1769,6 +1927,11 @@ impl OverlayFeature for ControlCenterFeature {
                 }
                 OverlayEffect::None
             }
+            // A list that scrolled under an open question would move the rows behind it out from
+            // under a scrim the user cannot press through anyway.
+            SessionInputEvent::PointerScrolled { .. } if self.prompt.is_some() => {
+                OverlayEffect::None
+            }
             SessionInputEvent::PointerScrolled { rows } if rows != 0 => {
                 let next = self.layout().scroll_by(&self.rows, rows);
                 if next == self.scroll {
@@ -1779,6 +1942,9 @@ impl OverlayFeature for ControlCenterFeature {
                 OverlayEffect::Redraw
             }
             SessionInputEvent::PointerLeft => {
+                // Forgotten with the hover, so the beam reverts the moment the pointer is off the
+                // field rather than staying on whatever it was last over.
+                self.pointer = None;
                 // The pointer leaving mid-drag is not a choice, so nothing new is sent. What the
                 // panel goes back to showing is the last value that actually went out, which is
                 // what the machine is doing.
@@ -1787,13 +1953,20 @@ impl OverlayFeature for ControlCenterFeature {
                     self.cancel_draft();
                 }
                 let changed = dragged && self.rebuilt_changed();
-                if self.pointer_hover.take().is_none() && !changed {
+                let lit = self.pointer_hover.take().is_some() | self.prompt_hover.take().is_some();
+                if !lit && !changed {
                     return OverlayEffect::None;
                 }
                 OverlayEffect::Redraw
             }
             _ => OverlayEffect::None,
         }
+    }
+
+    /// The shell's field size, like every other surface that takes typing. This panel used to set
+    /// its bands in its own reading size, which is what made its question a different control.
+    fn field_text_size(&self) -> f32 {
+        prompt::FIELD_TEXT_SIZE
     }
 
     fn text_line_metrics_feedback(&mut self, feedback: TextLineMetricsFeedback) {
@@ -1816,7 +1989,13 @@ impl OverlayFeature for ControlCenterFeature {
             uptime: self.uptime.as_deref(),
             theme: &self.theme,
             scroll: self.scroll,
-            editing: self.editing_field(caret_visible),
+            prompt: self.prompt.as_ref().map(|control| PromptView {
+                control,
+                error: self.prompt_error.as_deref(),
+                hover: self.prompt_hover,
+                editing: self.editing_field(caret_visible),
+                palette: &self.theme.palette,
+            }),
             width,
             height,
             anchor_x: self.anchor_x,
@@ -2029,6 +2208,9 @@ mod tests {
             joining: None,
             identity: TextInput::default(),
             typing_password: false,
+            prompt: None,
+            prompt_hover: None,
+            prompt_error: None,
             pending_clipboard: None,
             bus: None,
             context: None,
@@ -2038,6 +2220,7 @@ mod tests {
             pending_refresh: false,
             pending_actions: VecDeque::new(),
             typed: TextInput::default(),
+            revealed: false,
             secret_agent: None,
             pending_secret: None,
             pending_wifi_password: None,
@@ -2076,6 +2259,7 @@ mod tests {
             open_section: None,
             rows: Vec::new(),
             pointer_hover: None,
+            pointer: None,
             keyboard_focus: None,
             dragging: None,
             theme: Theme::DEFAULT,
@@ -2310,7 +2494,7 @@ mod tests {
         }
         // An open section's words are cut by the rect they carry rather than by where their
         // baseline lands, so the rect is what has to stay inside the panel.
-        for (clip, text) in &scene.scissored_text {
+        for (clip, text) in &scene.confined_text {
             assert!(
                 clip.y + clip.height <= bottom + 0.5,
                 "text {:?} is confined by a rect reaching past the panel bottom {bottom}",
@@ -2331,7 +2515,7 @@ mod tests {
         // section's last row is the profile the whole section exists to reach.
         assert!(
             scene
-                .scissored_text
+                .confined_text
                 .iter()
                 .any(|(_, text)| text.content == "Wired connection 1"),
             "the connection profile row is missing from a panel with room for it",
@@ -3019,7 +3203,10 @@ mod tests {
         });
 
         assert_eq!(feature.pending_wifi_password.as_deref(), Some("Home"));
-        assert!(feature.rows.iter().any(|row| row.id == ControlId::Secret));
+        assert_eq!(
+            feature.prompt.as_ref().map(|asked| asked.id),
+            Some(ControlId::Secret)
+        );
         assert!(crate::platform::machine_writes::taken().is_empty());
         feature.typed = field("secret");
         feature.rebuild();
@@ -3065,6 +3252,549 @@ mod tests {
                 .map(|option| option.action),
             Some(RowAction::Busy)
         );
+    }
+
+    /// A network in range, an adapter to have found it, and the Wi-Fi section open — the panel a
+    /// user is looking at when they press a secured network they have never joined.
+    fn open_on_the_network_list() -> ControlCenterFeature {
+        let mut feature = with_a_network();
+        feature.adapters = vec![NetworkDevice {
+            interface: "wlo1".into(),
+            adapter: Adapter::Wireless,
+            state: network_devices::LinkState::Connected,
+            address: None,
+            carrier: true,
+        }];
+        feature.open_section = Some(Section::Wifi);
+        feature.rebuild();
+        feature
+    }
+
+    fn type_text(feature: &mut ControlCenterFeature, text: &str) -> OverlayEffect {
+        feature.handle_input(SessionInputEvent::Key {
+            serial: 0,
+            input: KeyInput::Text(text.to_owned()),
+            reset_caret: false,
+        })
+    }
+
+    fn asked(feature: &ControlCenterFeature) -> &Control {
+        feature.prompt.as_ref().expect("a question is open")
+    }
+
+    /// The modal the open question is drawn in, at the size the fixture's surface is.
+    fn modal(feature: &ControlCenterFeature) -> PromptLayout {
+        feature.prompt_layout().expect("a question is open")
+    }
+
+    fn press_at(feature: &mut ControlCenterFeature, x: f32, y: f32) -> OverlayEffect {
+        feature.handle_input(SessionInputEvent::PointerPressed {
+            serial: 1,
+            time_millis: 0,
+            x: x as i32,
+            y: y as i32,
+            button: PointerButton::Left,
+        })
+    }
+
+    #[test]
+    fn a_wpa_password_prompt_takes_the_keys_the_user_types() {
+        // Driven through the session's own key events, which is the one thing the two tests
+        // above never did: both assign `typed` and answer directly, so `handle_input` — where
+        // this question had no arm of its own and every keystroke fell to the catch-all — was
+        // never on the path they covered.
+        let mut feature = open_on_the_network_list();
+        feature.perform(ControlIntent::JoinNetwork {
+            ssid: "Home".into(),
+        });
+
+        type_text(&mut feature, "hun");
+        type_text(&mut feature, "ter2");
+
+        assert_eq!(feature.typed.text(), "hunter2");
+        assert_eq!(feature.pending_wifi_password.as_deref(), Some("Home"));
+    }
+
+    #[test]
+    fn a_question_takes_the_keyboard_the_moment_it_opens() {
+        // A prompt whose entire purpose is typing that made the user find it first is a prompt
+        // that loses the first word. Nothing is taken from anything else: this panel has one
+        // field, and the highlight dropped here was on a row.
+        let mut feature = open_on_the_network_list();
+        feature.keyboard_focus = Some(ControlTarget::Glyph(0));
+
+        feature.perform(ControlIntent::JoinNetwork {
+            ssid: "Home".into(),
+        });
+
+        assert!(feature.keyboard_focus.is_none());
+        assert_eq!(feature.editing_field(true).map(|field| field.band), Some(0));
+    }
+
+    #[test]
+    fn escape_cancels_the_question_and_leaves_the_panel_open() {
+        // It used to reach the panel's own dismiss arm and close the whole control centre, which
+        // answers a question nobody asked by throwing away the one they did.
+        let mut feature = open_on_the_network_list();
+        feature.perform(ControlIntent::JoinNetwork {
+            ssid: "Home".into(),
+        });
+        type_text(&mut feature, "hunter2");
+
+        let effect = press_key(&mut feature, KeyAction::Dismiss);
+
+        assert!(matches!(effect, OverlayEffect::Redraw));
+        assert!(feature.pending_wifi_password.is_none());
+        assert!(feature.typed.text().is_empty());
+        assert!(feature.rows.iter().any(|row| row.id == ControlId::Wireless));
+    }
+
+    #[test]
+    fn enter_submits_the_question_rather_than_the_row_behind_it() {
+        // It used to reach `activate_highlight` and act on whatever row the walk had last
+        // touched — a network, a switch, anything but the question in front of it.
+        let (mut feature, writes) = observed_fixture();
+        feature.networks = with_a_network().networks;
+        feature.rebuild();
+        feature.perform(ControlIntent::JoinNetwork {
+            ssid: "Home".into(),
+        });
+        type_text(&mut feature, "hunter2");
+
+        press_key(&mut feature, KeyAction::Activate);
+
+        assert_eq!(
+            [recv_worker_write(&mut feature, &writes)],
+            ["nmcli device wifi connect Home"]
+        );
+        assert!(feature.pending_wifi_password.is_none());
+    }
+
+    #[test]
+    fn enter_sends_only_a_question_that_has_something_to_send() {
+        // The same refusal the recessed Connect draws. An empty key would be taken by
+        // NetworkManager, fail to associate and be asked for again, which reads as the shell
+        // having lost the keystrokes rather than as the network refusing an empty one.
+        let mut feature = open_on_the_network_list();
+        feature.perform(ControlIntent::JoinNetwork {
+            ssid: "Home".into(),
+        });
+
+        assert!(matches!(
+            press_key(&mut feature, KeyAction::Activate),
+            OverlayEffect::None
+        ));
+        assert_eq!(feature.pending_wifi_password.as_deref(), Some("Home"));
+        assert!(crate::platform::machine_writes::taken().is_empty());
+
+        type_text(&mut feature, "h");
+        press_key(&mut feature, KeyAction::Activate);
+
+        assert!(feature.pending_wifi_password.is_none());
+    }
+
+    #[test]
+    fn the_reveal_control_lifts_the_mask_and_puts_it_back() {
+        // A passphrase typed blind and refused is one the user cannot tell from a network that
+        // said no. The mask is theirs to lift for as long as this question is open.
+        let mut feature = open_on_the_network_list();
+        feature.perform(ControlIntent::JoinNetwork {
+            ssid: "Home".into(),
+        });
+        type_text(&mut feature, "hunter2");
+        assert!(!shown(&feature.typed).contains("hunter2"));
+
+        feature.perform(ControlIntent::RevealSecret);
+
+        assert!(shown(&feature.typed).contains("hunter2"));
+
+        feature.perform(ControlIntent::RevealSecret);
+
+        assert!(!shown(&feature.typed).contains("hunter2"));
+    }
+
+    #[test]
+    fn the_next_question_never_opens_showing_what_the_last_one_hid() {
+        let mut feature = open_on_the_network_list();
+        feature.perform(ControlIntent::JoinNetwork {
+            ssid: "Home".into(),
+        });
+        feature.perform(ControlIntent::RevealSecret);
+
+        feature.perform(ControlIntent::AnswerSecret { accept: false });
+        feature.perform(ControlIntent::JoinNetwork {
+            ssid: "Home".into(),
+        });
+        type_text(&mut feature, "hunter2");
+
+        assert!(!feature.revealed);
+        assert!(!shown(&feature.typed).contains("hunter2"));
+    }
+
+    #[test]
+    fn a_reason_the_join_path_reports_reaches_the_question_that_asked() {
+        // Nothing reports one today: `wifi::join` spawns `nmcli` detached with its output
+        // discarded, and the secret agent's only signal is another request for the same network,
+        // which is a guess rather than a report. The slot is wired end to end so a reason has
+        // somewhere to land the moment one exists, and it goes away with the question.
+        let mut feature = open_on_the_network_list();
+        feature.resized(1920, 1080);
+        feature.perform(ControlIntent::JoinNetwork {
+            ssid: "Home".into(),
+        });
+        let quiet = modal(&feature);
+
+        feature.prompt_error = Some("Wrong password".into());
+        let reporting = modal(&feature);
+        let sheet = reporting.modal.dialog;
+        let scene = feature.scene(1920, 1080, true);
+
+        assert_eq!(quiet.error_line(), None);
+        assert!(reporting.error_line().is_some());
+        assert!(sheet.height > quiet.modal.dialog.height);
+        assert!(
+            scene
+                .scissored_text
+                .iter()
+                .any(|(clip, item)| item.content == "Wrong password" && *clip == sheet)
+        );
+
+        feature.perform(ControlIntent::AnswerSecret { accept: false });
+        assert!(feature.prompt_error.is_none());
+    }
+
+    #[test]
+    fn an_empty_question_refuses_its_own_connect() {
+        // Noctalia's is always enabled and silently does nothing. A control that refuses a press
+        // must say so — the rule the busy rescan control already follows — so it answers no
+        // intent, is not offered to the walk, and is not a hover target either.
+        let mut feature = open_on_the_network_list();
+        feature.perform(ControlIntent::JoinNetwork {
+            ssid: "Home".into(),
+        });
+
+        let asked_now = asked(&feature);
+        assert!(matches!(
+            asked_now.kind,
+            ControlKind::Prompt { ready: false, .. }
+        ));
+        assert!(asked_now.press_intent(Some(0)).is_none());
+        // Cancelling is still there: a question that could neither be answered nor abandoned
+        // would be a screen the user cannot get out of.
+        assert!(asked_now.press_intent(Some(1)).is_some());
+        // And the press that would send nothing lands on nothing: the recessed drawing and the
+        // refusal are the same fact, resolved where the press is.
+        let layout = modal(&feature);
+        let accept = layout.answer(0);
+        assert_eq!(
+            layout.target_at(
+                accept.x + accept.width * 0.5,
+                accept.y + accept.height * 0.5
+            ),
+            None
+        );
+
+        type_text(&mut feature, "h");
+
+        let asked_now = asked(&feature);
+        assert!(matches!(
+            asked_now.kind,
+            ControlKind::Prompt { ready: true, .. }
+        ));
+        assert!(asked_now.press_intent(Some(0)).is_some());
+        let layout = modal(&feature);
+        let accept = layout.answer(0);
+        assert_eq!(
+            layout.target_at(
+                accept.x + accept.width * 0.5,
+                accept.y + accept.height * 0.5
+            ),
+            Some(PromptTarget::Answer(0))
+        );
+    }
+
+    #[test]
+    fn a_question_is_a_modal_rather_than_a_row_on_the_panel() {
+        // It used to be inserted among the rows, above the network list it came out of, which put
+        // a secret into something shaped exactly like the switches around it and scrolled it away
+        // with them. The panel behind is now exactly the panel it always was.
+        let mut feature = open_on_the_network_list();
+        let before = feature.rows.clone();
+
+        feature.perform(ControlIntent::JoinNetwork {
+            ssid: "Home".into(),
+        });
+
+        assert!(feature.prompt.is_some());
+        assert_eq!(feature.rows, before);
+        assert!(
+            !feature
+                .rows
+                .iter()
+                .any(|row| matches!(row.kind, ControlKind::Prompt { .. })),
+            "the question is still a row"
+        );
+        // And it is drawn last, over everything the panel put down: the scrim is what makes the
+        // panel unreachable, and one drawn under a row would leave that row lit through it.
+        let scene = feature.scene(1920, 1080, true);
+        let layout = modal(&feature);
+        let scrim = scene
+            .overlays
+            .iter()
+            .position(|shape| shape.bounds == layout.modal.scrim)
+            .expect("the scrim is drawn");
+        let dialog = scene
+            .overlays
+            .iter()
+            .position(|shape| shape.bounds == layout.modal.dialog)
+            .expect("the dialog is drawn");
+        assert_eq!(scrim, 0, "something went on the scrim's own layer first");
+        assert_eq!(dialog, scrim + 1);
+        // The panel drew its own rows in the layers under it, so the scrim really is over them.
+        assert!(!scene.shapes.is_empty());
+        assert!(scene.text.iter().any(|item| item.content == "Wi-Fi"));
+    }
+
+    #[test]
+    fn an_open_list_behind_the_question_is_painted_under_it_rather_than_through_it() {
+        // The panel's cut rows and the editor's own runs used to share one layer, and that layer
+        // is drawn after every shape: an open network list painted its names straight through the
+        // dialog asking for one of those networks' passwords. They are separate layers now, and
+        // the question's is the later one.
+        let mut feature = open_on_the_network_list();
+        feature.resized(1920, 1080);
+        feature.field_metrics = Some(field_metrics());
+        feature.perform(ControlIntent::JoinNetwork {
+            ssid: "Home".into(),
+        });
+        let scene = feature.scene(1920, 1080, true);
+        let viewport = feature
+            .layout()
+            .detail_viewport(&feature.rows)
+            .expect("the open section has a viewport");
+        let sheet = modal(&feature).modal.dialog;
+
+        // The list's own names travel with the rect that cuts them, in the panel's layer.
+        assert!(
+            scene
+                .confined_text
+                .iter()
+                .any(|(clip, item)| item.content == "Home" && *clip == viewport)
+        );
+        // And nothing of the panel's is left in the layer the question draws in.
+        assert!(
+            scene
+                .scissored_text
+                .iter()
+                .all(|(clip, _)| *clip != viewport),
+            "a panel row is still in the layer the question draws in",
+        );
+        assert!(
+            scene
+                .scissored_text
+                .iter()
+                .any(|(clip, item)| item.content == "Connect to Wi-Fi" && *clip == sheet)
+        );
+    }
+
+    #[test]
+    fn nothing_behind_the_scrim_answers_a_press_or_lights_under_the_pointer() {
+        // The panel is still on screen and still says what the machine is doing; it simply stops
+        // being something the pointer can address. A press on the scrim abandons the question, and
+        // one inside the dialog never does.
+        let mut feature = open_on_the_network_list();
+        feature.resized(1920, 1080);
+        feature.perform(ControlIntent::JoinNetwork {
+            ssid: "Home".into(),
+        });
+        type_text(&mut feature, "hunter2");
+        let panel = feature.layout().panel;
+        let dialog = modal(&feature).modal.dialog;
+        let mut at = |x: f32, y: f32| {
+            feature.handle_input(SessionInputEvent::PointerMoved {
+                x: x as i32,
+                y: y as i32,
+            });
+        };
+
+        // A row of the panel, well clear of the dialog in the middle of the screen.
+        at(panel.x + panel.width * 0.5, panel.y + 4.0);
+        assert!(feature.pointer_hover.is_none());
+        assert!(feature.prompt_hover.is_none());
+        assert_eq!(feature.hovered_cursor(), None);
+        // Scrolling it is refused too, so the rows cannot move under a scrim nobody can press
+        // through.
+        let scroll = feature.scroll;
+        assert!(matches!(
+            feature.handle_input(SessionInputEvent::PointerScrolled { rows: 3 }),
+            OverlayEffect::None
+        ));
+        assert_eq!(feature.scroll, scroll);
+
+        // A press there abandons the question rather than reaching the row under it.
+        press_at(&mut feature, panel.x + panel.width * 0.5, panel.y + 4.0);
+        assert!(feature.pending_wifi_password.is_none());
+        assert!(feature.typed.text().is_empty());
+        assert!(feature.prompt.is_none());
+        // The panel is still open: abandoning a question is not abandoning the control centre.
+        assert!(feature.rows.iter().any(|row| row.id == ControlId::Wireless));
+
+        // And a press inside the dialog that is on nothing in particular changes nothing at all.
+        feature.perform(ControlIntent::JoinNetwork {
+            ssid: "Home".into(),
+        });
+        type_text(&mut feature, "hunter2");
+        let heading = modal(&feature).title();
+        press_at(&mut feature, heading.x + 2.0, heading.y + 1.0);
+        assert_eq!(feature.pending_wifi_password.as_deref(), Some("Home"));
+        assert!(dialog.contains(heading.x + 2.0, heading.y + 1.0));
+    }
+
+    #[test]
+    fn the_backdrop_and_the_close_control_both_put_the_question_away() {
+        for press_close in [false, true] {
+            let mut feature = open_on_the_network_list();
+            feature.resized(1920, 1080);
+            feature.perform(ControlIntent::JoinNetwork {
+                ssid: "Home".into(),
+            });
+            type_text(&mut feature, "hunter2");
+            let layout = modal(&feature);
+            let (x, y) = if press_close {
+                let close = layout.close();
+                (close.x + close.width * 0.5, close.y + close.height * 0.5)
+            } else {
+                (2.0, 2.0)
+            };
+            assert_eq!(layout.dismisses(x, y), !press_close);
+
+            press_at(&mut feature, x, y);
+
+            assert!(feature.prompt.is_none(), "close={press_close}");
+            assert!(feature.typed.text().is_empty(), "close={press_close}");
+            assert!(crate::platform::machine_writes::taken().is_empty());
+        }
+    }
+
+    /// What the renderer answers with for the size this panel sets its fields in: the UI face's
+    /// own numbers at `FIELD_TEXT_SIZE`, which is what its baseline is centred from.
+    fn field_metrics() -> LineMetrics {
+        LineMetrics {
+            ascender: 13.0,
+            descender: -4.0,
+            line_height: 17.0,
+        }
+    }
+
+    #[test]
+    fn the_field_is_measured_at_the_size_it_is_drawn_in() {
+        // Line metrics describe exactly one size. Asked for at the shell's 16 while a prompt band
+        // is set at the panel's own reading size, the baseline they centre positions ink nobody
+        // is drawing, and the text sits below the middle of its band by the difference between
+        // the two ascenders.
+        let mut feature = open_on_the_network_list();
+        feature.resized(1920, 1080);
+        feature.field_metrics = Some(field_metrics());
+        feature.perform(ControlIntent::JoinNetwork {
+            ssid: "Home".into(),
+        });
+        type_text(&mut feature, "hunter2");
+
+        let drawn = feature
+            .scene(1920, 1080, true)
+            .clipped_text
+            .into_iter()
+            .next()
+            .expect("the field taking keys");
+
+        assert_eq!(feature.field_text_size(), prompt::FIELD_TEXT_SIZE);
+        assert_eq!(drawn.style.size, feature.field_text_size());
+    }
+
+    #[test]
+    fn the_cursor_states_what_a_press_would_do() {
+        // The beam over the band that takes keys, the pointer over anything that answers a press,
+        // and nothing beside them — the rule the launcher, the chooser and the gallery already
+        // keep for their own fields. Until now this panel was the one that never claimed a beam.
+        let mut feature = open_on_the_network_list();
+        feature.resized(1920, 1080);
+        feature.field_metrics = Some(field_metrics());
+        feature.perform(ControlIntent::JoinNetwork {
+            ssid: "Home".into(),
+        });
+        let layout = modal(&feature);
+        let band = layout.band(0);
+        let text_band = layout.text_band(0);
+        let heading = layout.title();
+        let middle = band.y + band.height * 0.5;
+        let mut at = |x: f32, y: f32| {
+            feature.handle_input(SessionInputEvent::PointerMoved {
+                x: x as i32,
+                y: y as i32,
+            });
+            feature.hovered_cursor()
+        };
+
+        assert_eq!(
+            at(text_band.x + text_band.width * 0.5, middle),
+            Some(PointerCursor::Text)
+        );
+        // The eye is drawn inside the same band and answers a press, so it keeps the pointer.
+        assert_eq!(
+            at(
+                (text_band.x + text_band.width + band.x + band.width) * 0.5,
+                middle
+            ),
+            Some(PointerCursor::Pointer)
+        );
+        // The question's own heading takes no press and edits nothing.
+        assert_eq!(at(heading.x + heading.width * 0.5, heading.y + 1.0), None);
+        // And the beam reverts the moment the pointer is off the panel entirely.
+        feature.handle_input(SessionInputEvent::PointerMoved {
+            x: (text_band.x + text_band.width * 0.5) as i32,
+            y: middle as i32,
+        });
+        assert_eq!(feature.hovered_cursor(), Some(PointerCursor::Text));
+        feature.handle_input(SessionInputEvent::PointerLeft);
+        assert_eq!(feature.hovered_cursor(), None);
+    }
+
+    #[test]
+    fn a_press_on_the_eye_reaches_the_eye_and_not_the_field_around_it() {
+        // A press in the field is checked before every control on the panel, so the one control
+        // drawn inside a band only answers because the band gave up that width first.
+        let mut feature = open_on_the_network_list();
+        feature.resized(1920, 1080);
+        // Measured, or the field answers nothing anywhere and this proves only that.
+        feature.field_metrics = Some(field_metrics());
+        feature.perform(ControlIntent::JoinNetwork {
+            ssid: "Home".into(),
+        });
+        let layout = modal(&feature);
+        let band = layout.band(0);
+        let text_band = layout.text_band(0);
+        let x = ((text_band.x + text_band.width + band.x + band.width) * 0.5) as i32;
+        let y = (band.y + band.height * 0.5) as i32;
+
+        assert!(
+            feature
+                .field_boundary((text_band.x + text_band.width * 0.5) as i32, y)
+                .is_some(),
+            "the field answers where it is drawn"
+        );
+        assert!(feature.field_boundary(x, y).is_none());
+
+        type_text(&mut feature, "hunter2");
+        feature.handle_input(SessionInputEvent::PointerPressed {
+            serial: 1,
+            time_millis: 0,
+            x,
+            y,
+            button: PointerButton::Left,
+        });
+
+        assert!(feature.revealed);
+        assert!(shown(&feature.typed).contains("hunter2"));
     }
 
     #[test]

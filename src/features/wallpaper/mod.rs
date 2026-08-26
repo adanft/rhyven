@@ -13,10 +13,10 @@ use crate::runtime::overlay::{
     OverlayFeature, OverlayImage, OverlayScene, OverlaySession, OverlayText, PointerButton,
     PointerCursor, SessionInputEvent, TextCursorMapFeedback, TextLineMetricsFeedback,
 };
-use crate::shared::ui::input::{InputInsets, InputLayout};
 use crate::shared::ui::{
-    Border, Color, CornerRadii, EditAction, FontStack, LineMetrics, Rect, RoundedRect,
-    TextAlignment, TextConstraint, TextCursorMap, TextInput, TextOverflow, TextStyle,
+    Border, Color, CornerRadii, EditAction, Field, FieldGround, FieldLead, FontStack, LineMetrics,
+    Rect, RoundedRect, TextAlignment, TextConstraint, TextCursorMap, TextInput, TextOverflow,
+    TextStyle, field,
 };
 use std::collections::HashMap;
 use std::os::fd::RawFd;
@@ -48,7 +48,7 @@ const GRID_WIDTH: f32 = COLUMNS as f32 * CELL_WIDTH;
 const GRID_HEIGHT: f32 = ROWS as f32 * CELL_HEIGHT;
 /// The search field, and the height of the chips beside it — a filter is as tall as the thing it
 /// filters, so the row reads as one control rather than as a field with buttons stuck on.
-const FIELD_HEIGHT: f32 = 42.0;
+const FIELD_HEIGHT: f32 = field::HEIGHT;
 /// Between the top row and the grid under it.
 const ROW_GAP: f32 = 12.0;
 const PANEL_WIDTH: f32 = GRID_WIDTH + PANEL_PADDING * 2.0;
@@ -65,14 +65,6 @@ const CHIP_GAP: f32 = 12.0;
 /// a square control rather than a word sharing a line with others.
 const CHIP_GLYPH_SIZE: f32 = Theme::DEFAULT.metrics.typography.glyph.md;
 
-const FIELD_RADIUS: f32 = Theme::DEFAULT.metrics.radius.full;
-const FIELD_TEXT_SIZE: f32 = 16.0;
-const FIELD_ICON_INSET: f32 = 16.0;
-const FIELD_ICON_SIZE: f32 = FIELD_TEXT_SIZE;
-/// The slot the magnifier is given, wider than the glyph so the text after it starts at one fixed
-/// place rather than wherever this particular glyph happened to end.
-const FIELD_ICON_SLOT_WIDTH: f32 = 24.0;
-const FIELD_TEXT_INSET: f32 = FIELD_ICON_INSET + FIELD_ICON_SLOT_WIDTH;
 use crate::platform::preferences;
 use crate::theme::{Palette, Theme};
 
@@ -303,11 +295,13 @@ impl WallpaperFeature {
         self.hovered = None;
     }
 
-    /// The field's own geometry, given how many chips are sharing the row with it.
-    fn search_layout(&self, layout: &GalleryLayout) -> InputLayout {
-        InputLayout::new(
+    /// The shell's field, placed in the row the chips left it: the gallery decides how wide it is
+    /// and the shared definition decides everything else about it.
+    fn search_layout(&self, layout: &GalleryLayout) -> Field {
+        Field::new(
             layout.search_field(self.chips().len()),
-            InputInsets::new(FIELD_TEXT_INSET, 0.0, FIELD_ICON_INSET, 0.0),
+            FieldLead::Icon,
+            FieldGround::Panel,
         )
     }
 
@@ -337,21 +331,13 @@ impl WallpaperFeature {
         colors: Colors,
     ) {
         let input = self.search_layout(layout);
-        scene.shapes.push(RoundedRect {
-            bounds: input.bounds,
-            radii: CornerRadii::all(FIELD_RADIUS),
-            fill: colors.field,
-            border: None,
-            softness: 0.85,
-            clip: None,
-        });
+        scene.shapes.push(input.rounded_rect(&self.theme.palette));
         scene.text.push(OverlayText::new(
             "\u{f002}",
-            (
-                input.bounds.x + FIELD_ICON_INSET,
-                input.bounds.y + input.bounds.height * 0.5 + FIELD_ICON_SIZE * 0.35,
-            ),
-            TextStyle::new(FontStack::SYMBOLS, FIELD_ICON_SIZE, colors.placeholder),
+            input
+                .icon_origin()
+                .expect("the gallery's field keeps a slot for its magnifier"),
+            TextStyle::new(FontStack::SYMBOLS, field::ICON_SIZE, colors.placeholder),
         ));
 
         let Some(metrics) = self.search_line_metrics else {
@@ -365,7 +351,7 @@ impl WallpaperFeature {
                 cursor_map: self.search_cursor_map.as_ref(),
                 caret_visible,
                 placeholder: "Search...",
-                size: FIELD_TEXT_SIZE,
+                size: field::TEXT_SIZE,
                 colors: editor::EditorColors {
                     text: colors.text,
                     placeholder: colors.placeholder,
@@ -1365,6 +1351,36 @@ mod tests {
                 .any(|text| text.content == "No Wallpapers")
         );
         assert!(!scene.text.iter().any(|text| text.content == "forest.png"));
+    }
+
+    #[test]
+    fn the_gallerys_field_is_the_shells_one_field() {
+        // Not a lookalike built from the same numbers: the height, the pill, the size the text is
+        // set in and the tone the well takes all come from `shared::ui::field`, so this panel
+        // cannot drift away from the other three without failing here.
+        let mut feature = feature();
+        feature.resized(1920, 1080);
+        feature.search_line_metrics = Some(LineMetrics {
+            ascender: 16.0,
+            descender: -4.0,
+            line_height: 20.0,
+        });
+        let input = feature.search_layout(&feature.layout());
+        let scene = feature.scene(1920, 1080, false);
+        let well = scene
+            .shapes
+            .iter()
+            .find(|shape| shape.bounds == input.bounds)
+            .expect("the field's own well");
+
+        assert_eq!(input.bounds.height, field::HEIGHT);
+        assert_eq!(well.radii, CornerRadii::all(field::RADIUS));
+        assert_eq!(well.border, None);
+        assert_eq!(
+            well.fill,
+            field::fill(FieldGround::Panel, false, &Theme::DEFAULT.palette)
+        );
+        assert_eq!(scene.clipped_text[0].style.size, field::TEXT_SIZE);
     }
 
     #[test]

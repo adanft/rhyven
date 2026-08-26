@@ -24,6 +24,7 @@ use crate::runtime::surface_scale::{SurfaceScale, select_surface_scale};
 use crate::shared::ui::{
     FontStack, IconGlyph, LineMetrics, Rect, Text, TextConstraint, TextCursorMap, TextStyle,
 };
+use crate::theme::Theme;
 use std::ffi::{CStr, c_char, c_void};
 use std::os::fd::{AsRawFd, FromRawFd, OwnedFd, RawFd};
 use std::ptr;
@@ -133,6 +134,17 @@ pub(crate) trait OverlayFeature: 'static {
     }
 
     fn text_cursor_map_feedback(&mut self, _: TextCursorMapFeedback) {}
+
+    /// The type size this feature sets its editable field in.
+    ///
+    /// Line metrics describe exactly one size, and the baseline derived from them positions the
+    /// ink of that size alone: measured at one size and drawn at another, a field's text sits off
+    /// the middle of its own band by the difference between the two ascenders. Defaulted to the
+    /// shell's field size, which is what every panel that has not said otherwise sets its field
+    /// in.
+    fn field_text_size(&self) -> f32 {
+        Theme::DEFAULT.metrics.typography.title
+    }
 
     fn text_line_metrics_feedback(&mut self, _: TextLineMetricsFeedback) {}
 
@@ -1025,11 +1037,15 @@ impl<F: OverlayFeature> OverlaySession<F> {
 
     fn text_line_metrics(&mut self) -> Option<TextLineMetricsFeedback> {
         let scale = self.surface_scale.factor();
+        // Asked for at the size the feature draws its field in, not at one size for all of them:
+        // the metrics are what its baseline is centred from, and metrics of another size centre
+        // ink nobody is drawing.
+        let size = self.feature.field_text_size();
         let renderer = self.renderer.as_mut()?;
         renderer
             .line_metrics(TextStyle::new(
                 FontStack::UI,
-                16.0 * scale,
+                size * scale,
                 crate::shared::ui::Color::TRANSPARENT,
             ))
             .ok()
@@ -1121,6 +1137,11 @@ impl<F: OverlayFeature> OverlaySession<F> {
             scale,
         ));
         let images = physical_images(&scene.images, scale);
+        let confined_runs = paired_runs(&scene.confined_text);
+        let confined_text: Vec<_> = physical_clips(&scene.confined_text, scale)
+            .into_iter()
+            .zip(physical_text(&confined_runs, scale))
+            .collect();
         let editor_clip = scene.editor_clip.map(|clip| scale_rect(clip, scale));
         let underlays: Vec<_> = scene
             .underlays
@@ -1128,18 +1149,11 @@ impl<F: OverlayFeature> OverlaySession<F> {
             .map(|shape| shape.scaled(scale))
             .collect();
         let clipped_text = physical_text(&scene.clipped_text, scale);
-        let scissored_clips: Vec<_> = scene
-            .scissored_text
-            .iter()
-            .map(|(clip, _)| scale_rect(*clip, scale))
+        let scissored_runs = paired_runs(&scene.scissored_text);
+        let scissored_text: Vec<_> = physical_clips(&scene.scissored_text, scale)
+            .into_iter()
+            .zip(physical_text(&scissored_runs, scale))
             .collect();
-        let scissored_runs: Vec<_> = scene
-            .scissored_text
-            .iter()
-            .map(|(_, text)| text.clone())
-            .collect();
-        let scissored_runs = physical_text(&scissored_runs, scale);
-        let scissored_text: Vec<_> = scissored_clips.into_iter().zip(scissored_runs).collect();
         let editor_overlays: Vec<_> = scene
             .editor_overlays
             .iter()
@@ -1164,14 +1178,15 @@ impl<F: OverlayFeature> OverlaySession<F> {
                     shapes: &shapes,
                     text: &text,
                     icon_glyphs: &icon_glyphs,
+                    confined_text: &confined_text,
                     icons: &icons,
                     images: &images,
+                    overlays: &overlays,
                     editor_clip,
                     underlays: &underlays,
                     clipped_text: &clipped_text,
                     scissored_text: &scissored_text,
                     editor_overlays: &editor_overlays,
-                    overlays: &overlays,
                 },
             )
         }
@@ -1670,6 +1685,19 @@ fn physical_text(entries: &[OverlayText], scale: f32) -> Vec<Text<'_>> {
             }
         })
         .collect()
+}
+
+/// The rectangles that cut a layer of paired runs, in buffer pixels.
+fn physical_clips(entries: &[(Rect, OverlayText)], scale: f32) -> Vec<Rect> {
+    entries
+        .iter()
+        .map(|(clip, _)| scale_rect(*clip, scale))
+        .collect()
+}
+
+/// The runs of such a layer, lifted out so the shaped text has something of its own to borrow.
+fn paired_runs(entries: &[(Rect, OverlayText)]) -> Vec<OverlayText> {
+    entries.iter().map(|(_, text)| text.clone()).collect()
 }
 
 fn physical_icon_glyphs(entries: &[OverlayIconGlyph], scale: f32) -> Vec<IconGlyph<'_>> {

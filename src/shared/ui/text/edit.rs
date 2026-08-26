@@ -5,6 +5,12 @@ use std::ops::Range;
 // that reserves the 4096 px text-texture dimension for the widest glyph slots.
 const MAX_TEXT_INPUT_SCALARS: usize = 128;
 
+/// The mark a masked field draws in place of each character.
+///
+/// Three bytes where most of what it stands in for is one, which is the whole reason an offset
+/// into the text is not an offset into what the field drew.
+const MASK: &str = "\u{2022}";
+
 /// An edit command independent of platform keycodes and rendering.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum EditAction {
@@ -36,7 +42,15 @@ impl TextInput {
     /// last word — because in a masked field there is no visible word boundary to delete back to,
     /// so "delete the last word" would remove an amount the user cannot predict.
     pub fn set_password(&mut self, password: bool) {
+        if self.password == password {
+            return;
+        }
         self.password = password;
+        // The revision says which string every measurement of this field describes, and lifting
+        // the mask changes that string without touching a character of the text. Advanced only
+        // on a real change: a field that bumped it on every redraw would never hold a map long
+        // enough to place its own caret.
+        self.revision = self.revision.wrapping_add(1);
     }
 
     /// What a renderer should draw: the text itself, or one bullet per character.
@@ -47,7 +61,84 @@ impl TextInput {
         if !self.password {
             return self.text.clone();
         }
-        "\u{2022}".repeat(self.text.chars().count())
+        MASK.repeat(self.text.chars().count())
+    }
+
+    /// Where the caret sits within `display_text()`.
+    ///
+    /// Every measurement of a field is taken over what it draws, so every offset handed to one
+    /// has to be in that string's coordinates. Masked, a character becomes a mark of a different
+    /// byte length, and the two only agree while the text is shown as itself.
+    pub fn display_cursor(&self) -> usize {
+        // The caret is always on a character boundary of the text, so this always answers.
+        self.display_offset(self.cursor).unwrap_or(0)
+    }
+
+    /// The selection expressed within `display_text()`, for the same reason.
+    pub fn display_selection(&self) -> Option<Range<usize>> {
+        let range = self.selection()?;
+        Some(self.display_offset(range.start)?..self.display_offset(range.end)?)
+    }
+
+    /// Which offset in the text a `display_text()` offset names.
+    ///
+    /// Nothing when it names no boundary of the drawn string: a position measured in some other
+    /// text cannot be turned into one in this one, and half a mark names no character at all.
+    pub fn plain_offset(&self, display: usize) -> Option<usize> {
+        if !self.password {
+            return (display <= self.text.len() && self.text.is_char_boundary(display))
+                .then_some(display);
+        }
+        if display % MASK.len() != 0 {
+            return None;
+        }
+        self.text
+            .char_indices()
+            .map(|(index, _)| index)
+            .chain(std::iter::once(self.text.len()))
+            .nth(display / MASK.len())
+    }
+
+    /// Whether a measured map still describes what this field draws.
+    ///
+    /// Checked against the drawn string rather than the held one, because that is what was
+    /// measured — a masked field whose text happens to share the marks' length would otherwise
+    /// accept a map of a string nobody is editing.
+    pub fn measures(&self, map: &TextCursorMap) -> bool {
+        map.valid_for_len(self.display_len(), self.revision)
+    }
+
+    /// That same map, kept only while it does.
+    pub fn measured<'a>(&self, map: Option<&'a TextCursorMap>) -> Option<&'a TextCursorMap> {
+        map.filter(|map| self.measures(map))
+    }
+
+    /// How long `display_text()` is, without building it.
+    fn display_len(&self) -> usize {
+        if !self.password {
+            return self.text.len();
+        }
+        MASK.len() * self.text.chars().count()
+    }
+
+    /// A text offset expressed in `display_text()`, or nothing when it names no character.
+    fn display_offset(&self, plain: usize) -> Option<usize> {
+        if plain > self.text.len() || !self.text.is_char_boundary(plain) {
+            return None;
+        }
+        if !self.password {
+            return Some(plain);
+        }
+        Some(MASK.len() * self.text[..plain].chars().count())
+    }
+
+    /// One question put to a map in the coordinates it measures, answered in the text's own.
+    fn mapped(
+        &self,
+        map: Option<&TextCursorMap>,
+        ask: impl FnOnce(&TextCursorMap, usize) -> Option<usize>,
+    ) -> Option<usize> {
+        ask(map?, self.display_cursor()).and_then(|at| self.plain_offset(at))
     }
 
     pub fn insert(&mut self, text: &str) -> bool {
@@ -79,7 +170,7 @@ impl TextInput {
         action: EditAction,
         cursor_map: Option<&TextCursorMap>,
     ) -> bool {
-        let cursor_map = cursor_map.filter(|map| map.valid_for(&self.text, self.revision));
+        let cursor_map = self.measured(cursor_map);
         match action {
             // A word-wise delete in a masked field takes everything: see `set_password`.
             EditAction::Backspace { by_word } => {
@@ -98,8 +189,7 @@ impl TextInput {
                 let destination = if by_word {
                     self.previous_boundary(true)
                 } else {
-                    cursor_map
-                        .and_then(|map| map.visual_move(self.cursor, true))
+                    self.mapped(cursor_map, |map, at| map.visual_move(at, true))
                         .unwrap_or_else(|| self.previous_boundary(false))
                 };
                 self.move_for_keyboard(destination, extend, true)
@@ -108,8 +198,7 @@ impl TextInput {
                 let destination = if by_word {
                     self.next_boundary(true)
                 } else {
-                    cursor_map
-                        .and_then(|map| map.visual_move(self.cursor, false))
+                    self.mapped(cursor_map, |map, at| map.visual_move(at, false))
                         .unwrap_or_else(|| self.next_boundary(false))
                 };
                 self.move_for_keyboard(destination, extend, false)
@@ -184,9 +273,11 @@ impl TextInput {
         position: usize,
         cursor_map: Option<&TextCursorMap>,
     ) -> bool {
-        let range = cursor_map
-            .filter(|map| map.valid_for(&self.text, self.revision))
-            .and_then(|map| map.word_range_at(position))
+        let range = self
+            .measured(cursor_map)
+            .zip(self.display_offset(position))
+            .and_then(|(map, at)| map.word_range_at(at))
+            .and_then(|range| Some(self.plain_offset(range.start)?..self.plain_offset(range.end)?))
             .or_else(|| word_range_at(&self.text, position));
         let Some(range) = range else {
             return false;
@@ -205,10 +296,10 @@ impl TextInput {
             return true;
         }
         let start = if by_word {
-            map.and_then(|map| map.word_before(self.cursor))
+            self.mapped(map, TextCursorMap::word_before)
                 .unwrap_or_else(|| self.previous_boundary(true))
         } else {
-            map.and_then(|map| map.cluster_before(self.cursor))
+            self.mapped(map, TextCursorMap::cluster_before)
                 .unwrap_or_else(|| self.previous_boundary(false))
         };
         if start == self.cursor {
@@ -224,10 +315,10 @@ impl TextInput {
             return true;
         }
         let end = if by_word {
-            map.and_then(|map| map.word_after(self.cursor))
+            self.mapped(map, TextCursorMap::word_after)
                 .unwrap_or_else(|| self.next_boundary(true))
         } else {
-            map.and_then(|map| map.cluster_after(self.cursor))
+            self.mapped(map, TextCursorMap::cluster_after)
                 .unwrap_or_else(|| self.next_boundary(false))
         };
         if end == self.cursor {

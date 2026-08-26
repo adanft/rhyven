@@ -1476,6 +1476,7 @@ impl ResidentRuntime {
             icons: &icons,
             images: &[],
             editor_clip: None,
+            confined_text: &[],
             underlays: &[],
             clipped_text: &[],
             scissored_text: &[],

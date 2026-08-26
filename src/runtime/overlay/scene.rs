@@ -149,23 +149,33 @@ pub(crate) struct OverlayScene {
     /// kept or dropped whole. A scrolling list needs this: its rows are cut by the fold, and a
     /// glyph dropped whole would leave the row it belongs to half drawn.
     pub(crate) clipped_icon_glyphs: Vec<(Rect, OverlayRotatedIconGlyph)>,
+    /// A scrolling list's own words, each paired with the rectangle that cuts it: a row the fold
+    /// crosses shows its words down to that edge, in step with the shapes under them.
+    ///
+    /// Its own layer rather than the editor's [`Self::scissored_text`], and drawn with the surface
+    /// it belongs to rather than with the affordances on top of it. The two were one vector while
+    /// nothing was ever drawn between them; a modal is, and a list sharing the editor's layer
+    /// painted its rows straight through the dialog in front of it.
+    pub(crate) confined_text: Vec<(Rect, OverlayText)>,
     pub(crate) icons: Vec<OverlayIcon>,
     pub(crate) images: Vec<OverlayImage>,
     pub(crate) icon_requests: Vec<BitmapIconRequest>,
+    /// Everything a surface draws over its own content: a scrim, and whatever stands on it.
+    ///
+    /// Drawn after every layer that belongs to the surface behind and before the editor's, so a
+    /// field inside a modal still gets its selection, its glyphs and its caret on top.
+    pub(crate) overlays: Vec<RoundedRect>,
     pub(crate) editor_clip: Option<Rect>,
     pub(crate) underlays: Vec<RoundedRect>,
     pub(crate) clipped_text: Vec<OverlayText>,
-    /// Text runs paired with the rectangle that confines each one, cut per pixel rather than kept
-    /// or dropped whole by where a baseline happens to land.
+    /// A field's selection run: the text drawn once more over the highlight, scissored to it — the
+    /// glyphs inside, in the highlight's own ink. The whole line is repeated rather than the
+    /// selected substring shaped alone, so kerning cannot shift a glyph at the boundary.
     ///
-    /// Two callers want exactly that. A field's selection run is the text drawn once more over
-    /// the highlight, scissored to it: the glyphs inside, in the highlight's own ink — the whole
-    /// line repeated rather than the selected substring shaped alone, so kerning cannot shift a
-    /// glyph at the boundary. A scrolling list's rows are the other: a row the fold cuts shows
-    /// its words down to that edge, in step with the shapes they sit on.
+    /// Also where a modal puts its own words, which have to clear both the surface behind and the
+    /// scrim over it.
     pub(crate) scissored_text: Vec<(Rect, OverlayText)>,
     pub(crate) editor_overlays: Vec<RoundedRect>,
-    pub(crate) overlays: Vec<RoundedRect>,
     pub(crate) text_cursor_map: Option<TextCursorMapRequest>,
 }
 

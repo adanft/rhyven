@@ -5,10 +5,10 @@
 
 use crate::runtime::overlay::editor;
 use crate::runtime::overlay::{OverlayScene, OverlayText};
-use crate::shared::ui::input::{InputInsets, InputLayout};
 use crate::shared::ui::{
-    Border, Color, CornerRadii, FontStack, LineMetrics, Rect, RoundedRect, TextAlignment,
-    TextConstraint, TextCursorMap, TextInput, TextOverflow, TextStyle,
+    Border, Color, CornerRadii, Field, FieldGround, FieldLead, FontStack, LineMetrics, Rect,
+    RoundedRect, TextAlignment, TextConstraint, TextCursorMap, TextInput, TextOverflow, TextStyle,
+    field,
 };
 use crate::theme::{CatalogueTheme, Theme};
 
@@ -37,7 +37,7 @@ const PANEL_PADDING: f32 = 12.0;
 const GRID_WIDTH: f32 = COLUMNS as f32 * CELL_WIDTH;
 const GRID_HEIGHT: f32 = ROWS as f32 * CELL_HEIGHT;
 /// The search field, and the height of the chips beside it.
-const FIELD_HEIGHT: f32 = 42.0;
+const FIELD_HEIGHT: f32 = field::HEIGHT;
 /// Between the header row and the grid under it.
 const ROW_GAP: f32 = 12.0;
 const PANEL_WIDTH: f32 = GRID_WIDTH + PANEL_PADDING * 2.0;
@@ -49,13 +49,6 @@ const CHIP_SIZE: f32 = FIELD_HEIGHT;
 const CHIP_RADIUS: f32 = Theme::DEFAULT.metrics.radius.lg;
 const CHIP_GAP: f32 = 12.0;
 const CHIP_GLYPH_SIZE: f32 = Theme::DEFAULT.metrics.typography.glyph.md;
-
-const FIELD_RADIUS: f32 = Theme::DEFAULT.metrics.radius.full;
-const FIELD_TEXT_SIZE: f32 = 16.0;
-const FIELD_ICON_INSET: f32 = 16.0;
-const FIELD_ICON_SIZE: f32 = FIELD_TEXT_SIZE;
-const FIELD_ICON_SLOT_WIDTH: f32 = 24.0;
-const FIELD_TEXT_INSET: f32 = FIELD_ICON_INSET + FIELD_ICON_SLOT_WIDTH;
 
 /// A filled circle from the icon font.
 const DOT_GLYPH: &str = "\u{F111}";
@@ -211,12 +204,10 @@ impl Layout {
         )
     }
 
-    /// Where the editable text sits inside that field.
-    pub(crate) fn search_input(self) -> InputLayout {
-        InputLayout::new(
-            self.search_field(),
-            InputInsets::new(FIELD_TEXT_INSET, 0.0, FIELD_ICON_INSET, 0.0),
-        )
+    /// The shell's field, placed in that rect: the chooser decides how wide it is and the shared
+    /// definition decides everything else about it.
+    pub(crate) fn search_input(self) -> Field {
+        Field::new(self.search_field(), FieldLead::Icon, FieldGround::Panel)
     }
 }
 
@@ -409,18 +400,13 @@ fn draw_card(
 fn append_search_field(scene: &mut OverlayScene, layout: Layout, view: &View<'_>) {
     let palette = &view.current.palette;
     let input = layout.search_input();
-    scene.shapes.push(RoundedRect::new(
-        input.bounds,
-        CornerRadii::all(FIELD_RADIUS),
-        palette.surface,
-    ));
+    scene.shapes.push(input.rounded_rect(palette));
     scene.text.push(OverlayText::new(
         MAGNIFIER_GLYPH,
-        (
-            input.bounds.x + FIELD_ICON_INSET,
-            input.bounds.y + input.bounds.height * 0.5 + FIELD_ICON_SIZE * 0.35,
-        ),
-        TextStyle::new(FontStack::SYMBOLS, FIELD_ICON_SIZE, palette.text_muted),
+        input
+            .icon_origin()
+            .expect("the chooser's field keeps a slot for its magnifier"),
+        TextStyle::new(FontStack::SYMBOLS, field::ICON_SIZE, palette.text_muted),
     ));
 
     let Some(metrics) = view.line_metrics else {
@@ -434,7 +420,7 @@ fn append_search_field(scene: &mut OverlayScene, layout: Layout, view: &View<'_>
             cursor_map: view.cursor_map,
             caret_visible: view.caret_visible,
             placeholder: "Search...",
-            size: FIELD_TEXT_SIZE,
+            size: field::TEXT_SIZE,
             colors: editor::EditorColors {
                 text: palette.text,
                 placeholder: palette.text_muted,
@@ -566,6 +552,37 @@ mod tests {
         // The field takes what is left and never reaches the first chip.
         let field = layout.search_field();
         assert!(field.x + field.width <= layout.filter(0).x);
+    }
+
+    #[test]
+    fn the_choosers_field_is_the_shells_one_field() {
+        // Not a lookalike built from the same numbers: the height, the pill, the size the text is
+        // set in and the tone the well takes all come from `shared::ui::field`, so this panel
+        // cannot drift away from the other three without failing here.
+        let themes = catalogue();
+        let query = TextInput::default();
+        let mut view = view(&themes, &Theme::DEFAULT, &query);
+        view.line_metrics = Some(LineMetrics {
+            ascender: 16.0,
+            descender: -4.0,
+            line_height: 20.0,
+        });
+        let input = Layout::centered(1920, 1080).search_input();
+        let scene = compose(view);
+        let well = scene
+            .shapes
+            .iter()
+            .find(|shape| shape.bounds == input.bounds)
+            .expect("the field's own well");
+
+        assert_eq!(input.bounds.height, field::HEIGHT);
+        assert_eq!(well.radii, CornerRadii::all(field::RADIUS));
+        assert_eq!(well.border, None);
+        assert_eq!(
+            well.fill,
+            field::fill(FieldGround::Panel, false, &Theme::DEFAULT.palette)
+        );
+        assert_eq!(scene.clipped_text[0].style.size, field::TEXT_SIZE);
     }
 
     #[test]

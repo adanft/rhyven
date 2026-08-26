@@ -1,20 +1,15 @@
 //! Pure geometry and drawing for the control centre.
 
 use super::model::{self, Control, ControlId, ControlKind, RowAction, Section};
-use crate::runtime::overlay::editor;
+use super::prompt::{self, PromptView};
 use crate::runtime::overlay::{
     OverlayIconGlyph, OverlayImage, OverlayRotatedIconGlyph, OverlayScene, OverlayText,
 };
 use crate::shared::ui::{
-    Border, Clip, Color, CornerRadii, FontStack, InputInsets, InputLayout, LineMetrics, Rect,
-    RoundedRect, RowGeometry, TextAlignment, TextConstraint, TextCursorMap, TextInput,
-    TextOverflow, TextStyle, ToggleSwitch,
+    Border, Clip, Color, CornerRadii, FontStack, Rect, RoundedRect, RowGeometry, TextAlignment,
+    TextConstraint, TextOverflow, TextStyle, ToggleSwitch,
 };
 use crate::theme::{Palette, Theme};
-
-/// How far a typed field's text sits inside its band. The same air the reference leaves, and
-/// enough on the right that a caret at the end is not against the edge.
-const FIELD_INSETS: InputInsets = InputInsets::new(12.0, 4.0, 12.0, 4.0);
 
 const PANEL_WIDTH: f32 = 420.0;
 const PANEL_PADDING: f32 = 12.0;
@@ -83,7 +78,6 @@ const QUICK_HANDLE: f32 = 14.0;
 const TRACK_INSET: f32 = 12.0;
 const SWITCH_WIDTH: f32 = 44.0;
 const SWITCH_HEIGHT: f32 = 24.0;
-const OPTION_GAP: f32 = 6.0;
 /// A fixed box at a row's right edge for a slider's percentage. Fixed rather than measured so the
 /// track's length never changes as the number goes from `9%` to `100%` — a track that shortened
 /// while you dragged it would move the value out from under the pointer.
@@ -107,12 +101,7 @@ const DEVICE_HEIGHT: f32 = 48.0;
 const DEVICE_GAP: f32 = 4.0;
 const AUDIO_DEVICE_GAP: f32 = 6.0;
 const AUDIO_DEVICE_GLYPH_SIZE: f32 = 16.0;
-/// The band under a prompt's question, holding the code or the field being typed into.
-const DETAIL_HEIGHT: f32 = 30.0;
-/// A code has to be read off one screen and compared against another, so it is set larger than
-/// anything else in the panel — a six-digit number in label type is a number people get wrong.
-const DETAIL_SIZE: f32 = 20.0;
-/// Answer buttons are wider than a choice chip: they carry words rather than one option each.
+/// A trailing word on a device entry, and the pill it is drawn in.
 const ACTION_HEIGHT: f32 = 28.0;
 /// A glyph control that answers a press, drawn as a circle behind its mark. The measurement a
 /// notification card gives its own controls, so the shell offers one size of this affordance
@@ -332,15 +321,6 @@ impl Layout {
                         + if is_audio { 0.0 } else { DEVICE_GAP * 2.0 }
                 }
             }
-            Some(ControlKind::Prompt {
-                detail, secondary, ..
-            }) => {
-                // One band per field the question actually has, so a yes-or-no is not as tall as
-                // an account.
-                let fields = usize::from(detail.is_some()) + usize::from(secondary.is_some());
-                let bands = fields as f32 * (DETAIL_HEIGHT + DEVICE_GAP);
-                ROW_HEIGHT * 0.7 + bands + ACTION_HEIGHT + DEVICE_GAP * 3.0
-            }
             // A compact report is a card among cards and takes the card height — the reference
             // sizes every card the same 54. The taller info height belongs to the detail
             // reports, which stack a name over an address.
@@ -360,35 +340,9 @@ impl Layout {
     /// it.
     fn band(self, controls: &[Control], index: usize) -> f32 {
         match controls.get(index).map(|control| &control.kind) {
-            Some(ControlKind::Devices { .. } | ControlKind::Prompt { .. }) => ROW_HEIGHT,
+            Some(ControlKind::Devices { .. }) => ROW_HEIGHT,
             _ => self.row_height(controls, index),
         }
-    }
-
-    /// The band holding a prompt's code, or the field it is typed into.
-    pub(crate) fn detail(self, controls: &[Control], index: usize) -> Rect {
-        let row = self.row_for(controls, index);
-        Rect::new(
-            row.x + TRACK_INSET,
-            row.y + ROW_HEIGHT * 0.7,
-            row.width - TRACK_INSET * 2.0,
-            DETAIL_HEIGHT,
-        )
-    }
-
-    /// One of a prompt's two answer buttons, laid out along the bottom of its row.
-    ///
-    /// Accepting sits on the right, where every other confirm in this shell puts it, so a user
-    /// pressing by muscle memory does not reject a pairing they meant to accept.
-    pub(crate) fn action(self, controls: &[Control], index: usize, option: usize) -> Rect {
-        let row = self.row_for(controls, index);
-        let width = (row.width - TRACK_INSET * 2.0 - OPTION_GAP) * 0.5;
-        Rect::new(
-            row.x + TRACK_INSET + (1 - option.min(1)) as f32 * (width + OPTION_GAP),
-            row.y + row.height - ACTION_HEIGHT - DEVICE_GAP * 2.0,
-            width.max(0.0),
-            ACTION_HEIGHT,
-        )
     }
 
     /// The control that removes a device entry, when it offers one.
@@ -963,12 +917,13 @@ impl Layout {
                 ControlKind::Info { .. } if control.id == ControlId::BluetoothAdapter => {
                     targets.push(ControlTarget::Glyph(index));
                 }
-                ControlKind::Info { .. } | ControlKind::Empty { .. } | ControlKind::Heading => {}
-                ControlKind::Prompt { .. } => {
-                    for option in 0..2 {
-                        targets.push(ControlTarget::Option { row: index, option });
-                    }
-                }
+                ControlKind::Info { .. }
+                | ControlKind::Empty { .. }
+                | ControlKind::Heading
+                // A question is a modal now, drawn on its own scrim by `super::prompt`. Nothing
+                // puts one among the rows, and a row that appeared here would be a control behind
+                // its own backdrop.
+                | ControlKind::Prompt { .. } => {}
             }
         }
         // A card's body and its own chevron are the same control reached two ways, and the row
@@ -1136,17 +1091,10 @@ impl Layout {
                 ControlKind::Info { .. }
                 | ControlKind::Empty { .. }
                 | ControlKind::Heading
-                | ControlKind::WifiScan { .. } => {}
-                ControlKind::Prompt { .. } => {
-                    // Only the two buttons answer. The rest of the row — the question, the code —
-                    // is deliberately inert: a stray press anywhere near a pairing dialog must not
-                    // be able to confirm one.
-                    for option in 0..2 {
-                        if self.action(controls, index, option).contains(x, y) {
-                            return Some(ControlTarget::Option { row: index, option });
-                        }
-                    }
-                }
+                | ControlKind::WifiScan { .. }
+                // A question is a modal, and `super::prompt` resolves its own presses against its
+                // own dialog. Nothing puts one among the rows.
+                | ControlKind::Prompt { .. } => {}
             }
         }
         None
@@ -1195,36 +1143,15 @@ pub(crate) struct View<'a> {
     pub uptime: Option<&'a str>,
     pub theme: &'a Theme,
     pub scroll: usize,
-    /// The field a prompt is being typed into, when one is up.
+    /// The question standing in front of the panel, when one is open.
     ///
-    /// Carried rather than derived, because a caret and a selection are drawn from what the
-    /// renderer measured last frame and only the host has that.
-    pub editing: Option<EditingField<'a>>,
+    /// Not a row: a password is asked for on its own scrim, and everything under it stops
+    /// answering. Drawn last, so nothing on the panel can paint over its dialog.
+    pub prompt: Option<PromptView<'a>>,
     pub width: i32,
     pub height: i32,
     /// The screen x the panel centres itself on: the middle of the bar module that opened it.
     pub anchor_x: f32,
-}
-
-/// How far the second band of a prompt sits below the first.
-pub(crate) fn band_step() -> f32 {
-    DETAIL_HEIGHT + DEVICE_GAP
-}
-
-/// The insets a typed band's text sits inside, so a press and the caret agree on where it is.
-pub(crate) fn field_layout(band: Rect) -> InputLayout {
-    InputLayout::new(band, FIELD_INSETS)
-}
-
-/// The one field on this panel that takes typing, and what is needed to draw it.
-#[derive(Debug)]
-pub(crate) struct EditingField<'a> {
-    /// Which of a prompt's two bands it is: the first, or the one under it.
-    pub band: usize,
-    pub query: &'a TextInput,
-    pub cursor_map: Option<&'a TextCursorMap>,
-    pub caret_visible: bool,
-    pub metrics: Option<LineMetrics>,
 }
 
 pub(crate) fn compose(view: View<'_>) -> OverlayScene {
@@ -1238,7 +1165,7 @@ pub(crate) fn compose(view: View<'_>) -> OverlayScene {
         name,
         uptime,
         theme,
-        editing,
+        prompt,
         width,
         height,
         ..
@@ -1341,6 +1268,7 @@ pub(crate) fn compose(view: View<'_>) -> OverlayScene {
             colors.text_muted,
             TextAlignment::Center,
         ));
+        draw_prompt(&mut scene, width, height, prompt);
         return scene;
     }
 
@@ -1362,7 +1290,6 @@ pub(crate) fn compose(view: View<'_>) -> OverlayScene {
                     keyboard_focus,
                     colors,
                     spin,
-                    editing: editing.as_ref(),
                 },
             );
             if let Some(viewport) = layout.detail_viewport(controls)
@@ -1381,7 +1308,7 @@ pub(crate) fn compose(view: View<'_>) -> OverlayScene {
                 }
                 let confined = scene.text.split_off(text_before);
                 scene
-                    .scissored_text
+                    .confined_text
                     .extend(confined.into_iter().map(|item| (viewport, item)));
                 let rotated = scene.rotated_icon_glyphs.split_off(rotated_before);
                 scene
@@ -1390,7 +1317,18 @@ pub(crate) fn compose(view: View<'_>) -> OverlayScene {
             }
         }
     }
+    draw_prompt(&mut scene, width, height, prompt);
     scene
+}
+
+/// Puts the open question in front of everything the panel just drew.
+///
+/// Last, and unconditionally: the scrim is what makes the panel unreachable, and a scrim drawn
+/// under a row would leave that row lit and pressable through it.
+fn draw_prompt(scene: &mut OverlayScene, width: i32, height: i32, prompt: Option<PromptView<'_>>) {
+    if let Some(prompt) = prompt {
+        prompt::compose(scene, width, height, prompt);
+    }
 }
 
 /// Whether a control is a quick level: a mark and a track, with no name and no reading.
@@ -1439,18 +1377,16 @@ fn card_is_lit(control: &Control) -> bool {
 /// What one frame draws a row with, as opposed to what the row is.
 ///
 /// Bundled because the four travel together to every row and none of them is a property of the
-/// row itself: which list is unfolded, where the pointer is, the palette in force, and how far
+/// row itself: which list is unfolded, where the pointer is, the tones in force, and how far
 /// through its turn anything still working is.
 #[derive(Debug, Clone, Copy)]
-struct RowPaint<'a> {
+struct RowPaint {
     open: Option<Section>,
     pointer_hover: Option<ControlTarget>,
     keyboard_focus: Option<ControlTarget>,
     colors: Colors,
     /// How far through one turn a scan indicator is, from zero to one.
     spin: f32,
-    /// The field taking typing, when this row is the prompt that owns it.
-    editing: Option<&'a EditingField<'a>>,
 }
 
 /// The circle that rescans, right-aligned in the heading it shares.
@@ -1473,7 +1409,7 @@ fn draw_row(
     layout: Layout,
     index: usize,
     all: &[Control],
-    paint: RowPaint<'_>,
+    paint: RowPaint,
 ) {
     let RowPaint {
         open,
@@ -1481,7 +1417,6 @@ fn draw_row(
         keyboard_focus,
         colors,
         spin,
-        editing,
     } = paint;
     let highlighted = |target| pointer_hover == Some(target) || keyboard_focus == Some(target);
     let control = &all[index];
@@ -2138,87 +2073,9 @@ fn draw_row(
                 TextAlignment::End,
             ));
         }
-        ControlKind::Prompt {
-            detail,
-            secondary,
-            accept,
-        } => {
-            for (offset, field) in [detail, secondary].into_iter().flatten().enumerate() {
-                let mut band = layout.detail(all, index);
-                band.y += offset as f32 * band_step();
-                scene.shapes.push(RoundedRect::new(
-                    band,
-                    CornerRadii::all(ROW_RADIUS),
-                    colors.track,
-                ));
-                // The band being typed into is a text field like every other one in the shell,
-                // so it is drawn by the same function: a measured caret, and a selection that
-                // shows. Set as a centred line it had neither — a caret was a bar wedged into
-                // the string and a selection was nothing at all.
-                let typed = editing
-                    .and_then(|editing| editing.metrics.map(|metrics| (editing, metrics)))
-                    .filter(|(editing, _)| editing.band == offset);
-                if let Some((editing, metrics)) = typed {
-                    editor::compose(
-                        scene,
-                        editor::Editor {
-                            viewport: field_layout(band).viewport(metrics),
-                            query: editing.query,
-                            cursor_map: editing.cursor_map,
-                            caret_visible: editing.caret_visible,
-                            placeholder: "",
-                            size: DETAIL_SIZE,
-                            colors: editor::EditorColors {
-                                text: colors.text,
-                                placeholder: colors.text_muted,
-                                selection: colors.accent,
-                                selected_text: colors.on_accent,
-                                caret: colors.text,
-                            },
-                        },
-                    );
-                    continue;
-                }
-                scene.text.push(text(
-                    field,
-                    band,
-                    band.text_baseline(DETAIL_SIZE),
-                    DETAIL_SIZE,
-                    colors.text,
-                    TextAlignment::Center,
-                ));
-            }
-            for (option, label) in [*accept, "Cancel"].into_iter().enumerate() {
-                let button = layout.action(all, index, option);
-                let accepting = option == 0;
-                let button_hovered = highlighted(ControlTarget::Option { row: index, option });
-                scene.shapes.push(RoundedRect::new(
-                    button,
-                    CornerRadii::all(ACTION_HEIGHT * 0.5),
-                    // Accepting is the only filled button. A pair of equally weighted buttons on a
-                    // security question invites the press that finishes fastest.
-                    if accepting {
-                        colors.accent
-                    } else if button_hovered {
-                        colors.row_hover
-                    } else {
-                        colors.track
-                    },
-                ));
-                scene.text.push(text(
-                    label,
-                    button,
-                    button.text_baseline(VALUE_SIZE),
-                    VALUE_SIZE,
-                    if accepting {
-                        colors.on_accent
-                    } else {
-                        colors.text
-                    },
-                    TextAlignment::Center,
-                ));
-            }
-        }
+        // A question is a modal now, drawn on its own scrim by `super::prompt`. Nothing puts
+        // one among the rows, and a row here would be a control behind its own backdrop.
+        ControlKind::Prompt { .. } => {}
     }
 }
 
@@ -2269,7 +2126,7 @@ mod tests {
     /// The panel as it opens: nothing hovered, no list unfolded, no picture set.
     fn view<'a>(controls: &'a [Control]) -> View<'a> {
         View {
-            editing: None,
+            prompt: None,
             controls,
             open: None,
             pointer_hover: None,
@@ -2297,7 +2154,7 @@ mod tests {
     /// Detail words never reach the unclipped layer: the whole point of the confinement is that
     /// they travel with the rect that cuts them, exactly as the shapes under them do.
     fn confined(scene: &OverlayScene, viewport: Rect, content: &str, baseline: f32) -> bool {
-        scene.scissored_text.iter().any(|(clip, item)| {
+        scene.confined_text.iter().any(|(clip, item)| {
             *clip == viewport && item.content == content && item.baseline.1 == baseline
         })
     }
@@ -2307,7 +2164,7 @@ mod tests {
     fn drew(scene: &OverlayScene, content: &str) -> bool {
         scene.text.iter().any(|item| item.content == content)
             || scene
-                .scissored_text
+                .confined_text
                 .iter()
                 .any(|(_, item)| item.content == content)
     }
@@ -2335,7 +2192,6 @@ mod tests {
             ControlTarget::Remove { row, option } => layout.remove(controls, row, option)?,
             ControlTarget::Option { row, option } => match &controls[row].kind {
                 ControlKind::Devices { .. } => layout.device_action(controls, row, option)?,
-                ControlKind::Prompt { .. } => layout.action(controls, row, option),
                 _ => return None,
             },
         })
@@ -2549,7 +2405,7 @@ mod tests {
                 );
             }
             // A confined word may sit past the edge; the rect that cuts it may not.
-            for (clip, text) in &scene.scissored_text {
+            for (clip, text) in &scene.confined_text {
                 assert!(
                     clip.y + clip.height <= bottom + 0.5,
                     "at height {height}: text {:?} is confined by a rect past panel bottom {bottom}",
@@ -2639,7 +2495,7 @@ mod tests {
         assert!(drew(&first, "Network 0"));
         assert!(
             first
-                .scissored_text
+                .confined_text
                 .iter()
                 .any(|(_, text)| text.content.starts_with("Network "))
         );
@@ -2686,7 +2542,7 @@ mod tests {
         assert!(first_card.y < viewport.y);
         assert!(
             !last_scene
-                .scissored_text
+                .confined_text
                 .iter()
                 .any(|(clip, text)| text.content == "Network 0" && *clip != viewport)
         );
@@ -2896,7 +2752,7 @@ mod tests {
         assert!(!scene.shapes.iter().any(|shape| shape.bounds == card));
         assert!(
             !scene
-                .scissored_text
+                .confined_text
                 .iter()
                 .any(|(_, item)| item.content == format!("Network {past}"))
         );
@@ -3033,7 +2889,7 @@ mod tests {
         // left in the layer that draws whole.
         assert!(
             scene
-                .scissored_text
+                .confined_text
                 .iter()
                 .filter(|(_, item)| item.content.starts_with("Network "))
                 .all(|(clip, _)| *clip == viewport)
@@ -3900,53 +3756,6 @@ mod tests {
         let image = &scene.images[0];
         assert_eq!(image.bounds.width, image.bounds.height);
         assert_eq!(image.corner_radius, image.bounds.width * 0.5);
-    }
-
-    #[test]
-    fn a_prompts_two_answers_are_the_only_part_of_it_that_answers() {
-        // A press on the question or the code must not confirm a pairing. Everything outside the
-        // two buttons is inert on purpose.
-        let controls = [prompt()];
-        let layout = Layout::anchored(600, 600, 300.0, &controls, 0);
-        let row = layout.row_for(&controls, 0);
-        let accept = layout.action(&controls, 0, 0);
-
-        assert_eq!(
-            layout.target_at(accept.x + 4.0, accept.y + 4.0, &controls),
-            Some(ControlTarget::Option { row: 0, option: 0 })
-        );
-        // The question's own line, above the buttons.
-        assert_eq!(layout.target_at(row.x + 4.0, row.y + 4.0, &controls), None);
-    }
-
-    #[test]
-    fn accepting_sits_where_every_other_confirm_in_this_shell_sits() {
-        // On the right. A user pressing by muscle memory must not reject a pairing they meant to
-        // accept, and the two buttons must not overlap at all.
-        let controls = [prompt()];
-        let layout = Layout::anchored(600, 600, 300.0, &controls, 0);
-
-        let accept = layout.action(&controls, 0, 0);
-        let reject = layout.action(&controls, 0, 1);
-
-        assert!(accept.x > reject.x);
-        assert!(reject.x + reject.width <= accept.x);
-        let row = layout.row_for(&controls, 0);
-        assert!(accept.y + accept.height <= row.y + row.height);
-    }
-
-    fn prompt() -> Control {
-        Control {
-            id: ControlId::Secret,
-            section: None,
-            glyph: "",
-            label: "Does this code match the other device?".into(),
-            kind: ControlKind::Prompt {
-                secondary: None,
-                detail: Some("000042".into()),
-                accept: "Confirm",
-            },
-        }
     }
 
     #[test]

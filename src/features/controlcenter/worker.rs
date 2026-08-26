@@ -428,7 +428,11 @@ fn apply_action(action: &WorkerAction, bus: Option<&SystemBus>, snapshot: &Contr
                     network_devices::set_profile_active(bus, path, !active);
                 }
             }
-            ControlIntent::AnswerSecret { .. } | ControlIntent::AnswerEnterprise { .. } => {}
+            // Answered by the panel itself and never by the machine: two of them decide what a
+            // later `JoinSecret` or `JoinEnterprise` carries, and the third only moves a mask.
+            ControlIntent::AnswerSecret { .. }
+            | ControlIntent::AnswerEnterprise { .. }
+            | ControlIntent::RevealSecret => {}
         },
         WorkerAction::JoinSecret { ssid, password } => {
             wifi::join(ssid, Some(password));

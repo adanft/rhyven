@@ -3126,6 +3126,7 @@ impl ResidentRuntime {
             icons: &[],
             images: &[],
             editor_clip: None,
+            confined_text: &[],
             underlays: &[],
             clipped_text: &[],
             scissored_text: &[],
@@ -3304,6 +3305,7 @@ impl ResidentRuntime {
             icons: &icons,
             images: &[],
             editor_clip: None,
+            confined_text: &[],
             underlays: &[],
             clipped_text: &[],
             // A body opening or closing is shaped taller than the room it has so far, and this is
@@ -3495,6 +3497,7 @@ impl ResidentRuntime {
             icons: &icons,
             images: &[],
             editor_clip: None,
+            confined_text: &[],
             underlays: &[],
             clipped_text: &[],
             scissored_text: &composed.clipped_text,

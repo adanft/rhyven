@@ -129,6 +129,16 @@ pub(crate) enum ControlKind {
         /// What accepting is called here. Confirming a code you can already see and sending a
         /// passkey you just typed are not the same act, and one label for both misnames one.
         accept: &'static str,
+        /// Whether accepting would send anything at all. False while a field the answer needs is
+        /// still empty, which is the same condition the answer itself already refuses on.
+        ///
+        /// Carried on the row rather than left to the caller, for the reason `WifiScan` carries
+        /// `busy`: what refuses a press has to be drawn refusing it, and only the row knows.
+        ready: bool,
+        /// Whether the secret band offers to unmask itself, and whether it is unmasked right now.
+        /// Absent on a question that offers no such control — a code exists to be read, and an
+        /// account's name was never masked.
+        reveal: Option<bool>,
     },
 }
 
@@ -383,6 +393,10 @@ pub(crate) enum ControlIntent {
         accept: bool,
     },
 
+    /// Flips whether the open password question shows what has been typed into it. Nothing
+    /// leaves the process: the mask is a fact about this panel's own field.
+    RevealSecret,
+
     SetBluetoothScanning(bool),
     RescanWifi,
     /// Brings the wired link up or takes it down, through its saved profile.
@@ -562,7 +576,15 @@ fn is_wifi_detail(id: ControlId) -> bool {
     }
     matches!(
         id,
-        ControlId::WifiNetworks | ControlId::WifiScan | ControlId::Adapter(Adapter::Wireless)
+        ControlId::WifiNetworks
+            | ControlId::WifiScan
+            | ControlId::Adapter(Adapter::Wireless)
+            // An open question stands over the network list it was asked from, so it scrolls and
+            // clips with that list. Counted here rather than folded away by `sectioned`, which
+            // never sees these rows: they are inserted after it, and only while the section is
+            // open — a question asked with the list folded goes to the top of the panel instead.
+            | ControlId::Secret
+            | ControlId::Enterprise
     )
 }
 
@@ -789,16 +811,23 @@ pub(crate) fn enterprise_control(ssid: &str, identity: &str, password: &str) -> 
             detail: Some(identity.to_owned()),
             secondary: Some(password.to_owned()),
             accept: "Connect",
+            // Both fields, because both are required: a name with no secret authenticates
+            // nobody, which is what `answer_enterprise` already refuses to send.
+            ready: !identity.is_empty() && !password.is_empty(),
+            // No reveal control here. The band that would carry it is the second of two, and
+            // one eye over a pair of fields cannot say which of them it belongs to.
+            reveal: None,
         },
     }
 }
 
 /// Turns a network's request for its password into the row that asks for it.
 ///
-/// The typed text is shown as bullets rather than as itself. A password read off a screen in a
-/// café is one that was not really typed in private, and there is nothing here worth confirming
-/// by eye — unlike a pairing code, which exists precisely to be compared.
-pub(crate) fn secret_control(name: &str, typed: &str) -> Control {
+/// The typed text is shown as bullets rather than as itself, until the user asks otherwise. A
+/// password read off a screen in a café is one that was not really typed in private — but a
+/// passphrase typed blind and refused is one the user cannot tell from a network that said no,
+/// so the mask is theirs to lift for as long as this question is open.
+pub(crate) fn secret_control(name: &str, typed: &str, revealed: bool) -> Control {
     Control {
         id: ControlId::Secret,
         section: None,
@@ -808,6 +837,10 @@ pub(crate) fn secret_control(name: &str, typed: &str) -> Control {
             detail: Some(typed.to_owned()),
             secondary: None,
             accept: "Connect",
+            // The one field this question has, which is the one `answer_secret` refuses to send
+            // empty.
+            ready: !typed.is_empty(),
+            reveal: Some(revealed),
         },
     }
 }
@@ -1341,14 +1374,26 @@ impl Control {
     /// What pressing this control's glyph or switch means.
     pub(crate) fn press_intent(&self, option: Option<usize>) -> Option<ControlIntent> {
         match (self.id, &self.kind) {
-            (ControlId::Secret, ControlKind::Prompt { .. }) => Some(ControlIntent::AnswerSecret {
-                accept: option? == 0,
-            }),
-            (ControlId::Enterprise, ControlKind::Prompt { .. }) => {
-                Some(ControlIntent::AnswerEnterprise {
-                    accept: option? == 0,
-                })
-            }
+            (ControlId::Secret, ControlKind::Prompt { ready, reveal, .. }) => match option {
+                // No option means the row's own mark rather than one of its buttons: the eye,
+                // which is the only thing here a press can reach that is not an answer.
+                None => reveal.is_some().then_some(ControlIntent::RevealSecret),
+                // An empty field sends nothing, so the button that would send it answers
+                // nothing — the rule the busy rescan control already follows. A control that
+                // refuses a press must refuse it here, where the press is resolved, or the
+                // panel is offering something it will not honour.
+                Some(0) if !ready => None,
+                Some(option) => Some(ControlIntent::AnswerSecret {
+                    accept: option == 0,
+                }),
+            },
+            (ControlId::Enterprise, ControlKind::Prompt { ready, .. }) => match option {
+                None => None,
+                Some(0) if !ready => None,
+                Some(option) => Some(ControlIntent::AnswerEnterprise {
+                    accept: option == 0,
+                }),
+            },
             (ControlId::OutputVolume | ControlId::OutputLevel | ControlId::Output, _) => {
                 Some(ControlIntent::ToggleMute {
                     direction: Direction::Output,
@@ -2321,7 +2366,7 @@ mod tests {
     #[test]
     fn the_network_being_asked_about_is_named() {
         // "Password required" alone would not say which of the networks in range is asking.
-        let row = secret_control("Cafe Wifi", "");
+        let row = secret_control("Cafe Wifi", "", false);
 
         assert!(row.label.contains("Cafe Wifi"));
     }

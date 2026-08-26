@@ -65,10 +65,13 @@ pub(crate) fn compose(scene: &mut OverlayScene, editor: Editor<'_>) {
     // What the field shows, which is not always what it holds: a password shows dots.
     let shown = query.display_text();
     let empty = query.text().is_empty();
-    let cursor_map = cursor_map.filter(|map| map.valid_for(&shown, query.revision()));
+    let cursor_map = query.measured(cursor_map);
+    // Asked for in the coordinates of the string that was measured, which is the one drawn: a
+    // masked field's marks are three bytes where the character behind them may be one.
     let caret_x = cursor_map
-        .and_then(|map| map.caret_x(query.cursor()))
+        .and_then(|map| map.caret_x(query.display_cursor()))
         .unwrap_or(0.0);
+    let selection = query.display_selection();
     // Scrolled just far enough to keep the caret in view, and no further: a field that recentred
     // on every keystroke would move the text the user is reading to keep the caret still.
     let scroll = (caret_x + CARET_WIDTH - viewport.clip_bounds.width).max(0.0);
@@ -105,12 +108,12 @@ pub(crate) fn compose(scene: &mut OverlayScene, editor: Editor<'_>) {
                 ..text.clone()
             },
             revision: query.revision(),
-            selection: query.selection(),
+            selection: selection.clone(),
         });
     }
     scene.editor_clip = Some(viewport.clip_bounds);
 
-    if let Some(selection) = query.selection()
+    if let Some(selection) = selection
         && let Some(intervals) = cursor_map.and_then(|map| map.selection_intervals(selection))
     {
         for interval in intervals
@@ -280,19 +283,22 @@ pub(crate) fn text_boundary(
     if query.text().is_empty() {
         return Some(0);
     }
-    let shown = query.display_text();
-    let map = cursor_map.filter(|map| map.valid_for(&shown, query.revision()))?;
+    let map = query.measured(cursor_map)?;
     // The same scroll the field is drawn at, so a press lands on the glyph under it rather than
     // on the one that would be there if the text had never moved.
-    let scroll = (map.caret_x(query.cursor()).unwrap_or(0.0) + CARET_WIDTH
+    let scroll = (map.caret_x(query.display_cursor()).unwrap_or(0.0) + CARET_WIDTH
         - viewport.clip_bounds.width)
         .max(0.0);
+    // The stop the map answers with is a position in the string it measured, and the caller
+    // places a caret in the text: a masked field's two coordinate spaces are not the same one.
     map.pointer_stop(pointer.0 as f32 - viewport.clip_bounds.x + scroll)
+        .and_then(|at| query.plain_offset(at))
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::shared::ui::CursorStop;
 
     fn typed(text: &str) -> TextInput {
         let mut input = TextInput::default();
@@ -302,6 +308,156 @@ mod tests {
 
     fn key(action: KeyAction) -> KeyInput {
         KeyInput::Action(action)
+    }
+
+    /// How far apart the test measurement puts two neighbouring stops.
+    const STEP: f32 = 10.0;
+
+    /// The measurement a renderer would hand back for `text`: one stop per character, a fixed
+    /// distance apart, so a caret's position reads back as the number of marks in front of it.
+    fn measured(text: &str, revision: u64) -> TextCursorMap {
+        let stops = text
+            .char_indices()
+            .map(|(byte, _)| byte)
+            .chain(std::iter::once(text.len()))
+            .enumerate()
+            .map(|(index, byte)| CursorStop {
+                byte,
+                strong_x: index as f32 * STEP,
+                visual_left: byte,
+                visual_right: byte,
+            })
+            .collect();
+        TextCursorMap::from_shaped(revision, text.len(), stops, Vec::new(), None, Vec::new())
+    }
+
+    fn field_viewport() -> InputViewport {
+        InputViewport {
+            clip_bounds: Rect::new(100.0, 50.0, 400.0, 30.0),
+            line_bounds: Rect::new(100.0, 54.0, 400.0, 18.0),
+            baseline_y: 68.0,
+        }
+    }
+
+    /// Where the field drew its caret, measured from the field's own leading edge.
+    fn caret_offset(query: &TextInput) -> f32 {
+        let shown = query.display_text();
+        let map = measured(&shown, query.revision());
+        let viewport = field_viewport();
+        let mut scene = OverlayScene::default();
+        compose(
+            &mut scene,
+            Editor {
+                viewport,
+                query,
+                cursor_map: Some(&map),
+                caret_visible: true,
+                placeholder: "Password",
+                size: 13.0,
+                colors: EditorColors {
+                    text: Color::TRANSPARENT,
+                    placeholder: Color::TRANSPARENT,
+                    selection: Color::TRANSPARENT,
+                    selected_text: Color::TRANSPARENT,
+                    caret: Color::TRANSPARENT,
+                },
+            },
+        );
+        scene
+            .editor_overlays
+            .last()
+            .expect("a visible field draws its caret")
+            .bounds
+            .x
+            - viewport.clip_bounds.x
+    }
+
+    /// The one line of text a field drew, whichever string it was showing.
+    fn drawn_line(query: &TextInput) -> OverlayText {
+        let map = measured(&query.display_text(), query.revision());
+        let mut scene = OverlayScene::default();
+        compose(
+            &mut scene,
+            Editor {
+                viewport: field_viewport(),
+                query,
+                cursor_map: Some(&map),
+                caret_visible: true,
+                placeholder: "Password",
+                size: 13.0,
+                colors: EditorColors {
+                    text: Color::TRANSPARENT,
+                    placeholder: Color::TRANSPARENT,
+                    selection: Color::TRANSPARENT,
+                    selected_text: Color::TRANSPARENT,
+                    caret: Color::TRANSPARENT,
+                },
+            },
+        );
+        scene
+            .clipped_text
+            .into_iter()
+            .next()
+            .expect("a field draws its line")
+    }
+
+    #[test]
+    fn the_marks_a_masked_field_draws_sit_on_the_field_s_own_baseline() {
+        // A mask is one more string set on the field's line, not a decoration placed against it:
+        // masking is a change of what is shown and of nothing else, so a field cannot drift
+        // vertically the moment the eye is pressed. The mark's own ink is centred on that line by
+        // the face — which is why this field is masked with a bullet and not with an asterisk,
+        // whose ink is a superscript one sitting up at the cap height.
+        let mut query = typed("hunter2");
+        let clear = drawn_line(&query);
+        query.set_password(true);
+        let masked = drawn_line(&query);
+
+        assert_eq!(masked.baseline, clear.baseline);
+        assert_eq!(masked.baseline.1, field_viewport().baseline_y);
+        assert_ne!(masked.content, clear.content);
+    }
+
+    #[test]
+    fn a_masked_field_puts_the_caret_after_the_marks_it_drew() {
+        let mut query = typed("abc");
+        query.set_password(true);
+
+        // Three characters are three marks, and the caret belongs after the third of them. The
+        // field is measured over what it draws, so the text's own byte offset names a position
+        // in a string nobody is looking at — one mark in, for three ASCII characters.
+        assert_eq!(caret_offset(&query), STEP * 3.0);
+    }
+
+    #[test]
+    fn a_masked_field_counts_marks_rather_than_the_bytes_it_hides() {
+        // Two bytes a character, so the text's offsets are neither the marks' nor a fixed
+        // fraction of them: an ASCII secret is the only one where the mismatch stays hidden.
+        let mut query = typed("\u{e1}\u{e9}\u{ed}");
+        query.set_password(true);
+
+        assert_eq!(caret_offset(&query), STEP * 3.0);
+    }
+
+    #[test]
+    fn a_press_on_a_mask_lands_on_the_character_behind_it() {
+        // The other direction of the same fact: the map answers with a position in the marks it
+        // measured, and the caret it places belongs in the text those marks stand in for.
+        let mut query = typed("\u{e1}\u{e9}\u{ed}");
+        query.set_password(true);
+        let map = measured(&query.display_text(), query.revision());
+        let viewport = field_viewport();
+        let bounds = Rect::new(90.0, 45.0, 420.0, 40.0);
+
+        let at = text_boundary(
+            bounds,
+            viewport,
+            &query,
+            Some(&map),
+            ((viewport.clip_bounds.x + STEP * 2.0) as i32, 60),
+        );
+
+        assert_eq!(at, Some("\u{e1}\u{e9}".len()));
     }
 
     #[test]

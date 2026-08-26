@@ -237,10 +237,7 @@ impl LauncherFeature {
             }
             LauncherInput::Key(input) => self.key(input),
             LauncherInput::ShapedQuery(fact) => {
-                if fact
-                    .cursor_map
-                    .valid_for(self.query.text(), self.query.revision())
-                {
+                if self.query.measures(&fact.cursor_map) {
                     self.cursor_map = Some(fact.cursor_map);
                 }
                 LauncherOutput::none()
@@ -517,15 +514,18 @@ impl LauncherFeature {
         if self.query.text().is_empty() {
             return Some(0);
         }
-        self.cursor_map
-            .as_ref()
-            .filter(|map| map.valid_for(self.query.text(), self.query.revision()))
+        // Measured over what the field draws, so both the caret asked for and the stop answered
+        // with are in that string's coordinates. This field is never masked, and the two spaces
+        // coincide while it is not — which is exactly why the mismatch has to be spelled out.
+        self.query
+            .measured(self.cursor_map.as_ref())
             .and_then(|map| {
                 let viewport = self.view().search_viewport()?;
-                let scroll = (map.caret_x(self.query.cursor()).unwrap_or(0.0) + 1.5
+                let scroll = (map.caret_x(self.query.display_cursor()).unwrap_or(0.0) + 1.5
                     - viewport.clip_bounds.width)
                     .max(0.0);
                 map.pointer_stop(pointer_x as f32 - viewport.clip_bounds.x + scroll)
+                    .and_then(|at| self.query.plain_offset(at))
             })
     }
 }

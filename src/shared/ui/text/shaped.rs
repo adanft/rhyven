@@ -38,8 +38,12 @@ impl TextCursorMap {
         }
     }
 
-    pub fn valid_for(&self, text: &str, revision: u64) -> bool {
-        self.revision == revision && self.text_len == text.len()
+    /// Whether this map still describes a string of `len` bytes at `revision`.
+    ///
+    /// By length rather than by the string itself: what was measured is what the field draws,
+    /// and a masked field builds its marks only to draw them.
+    pub fn valid_for_len(&self, len: usize, revision: u64) -> bool {
+        self.revision == revision && self.text_len == len
     }
     /// How wide the run drew, in the units it was shaped at. The last cursor stop sits after the
     /// final glyph, which is exactly where the next run would have to start.
