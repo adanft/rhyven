@@ -104,7 +104,9 @@ pub(crate) const BODY_LINES: u16 = 2;
 /// message somebody actually wrote and short of a card that fills the panel by itself.
 pub(crate) const EXPANDED_BODY_LINES: u16 = 12;
 pub(crate) const BODY_SIZE: f32 = 14.0;
-const BODY_LINE_HEIGHT: f32 = 19.0;
+/// What one more body line costs a card. Shared with the hosts, because a host that has to find
+/// room for an opened card is finding room for exactly this per line it opens.
+pub(crate) const BODY_LINE_HEIGHT: f32 = 19.0;
 const BODY_TOP: f32 = SUMMARY_TOP + SUMMARY_HEIGHT + ROW_GAP;
 /// The first line's baseline, measured from the top of the body band.
 const BODY_FIRST_BASELINE: f32 = 15.0;
@@ -317,9 +319,10 @@ pub(crate) struct CardRecord<'a> {
     pub body_lines: u16,
     /// Whether this host offers expansion for long bodies.
     ///
-    /// A center card can stay open while it is read; a toast is a glance that leaves on its own.
-    /// Kept separate from [`Self::body_lines`] so hosts preserve measured content geometry while
-    /// choosing which presentation capabilities they offer.
+    /// Both hosts do, and each bounds it its own way: the centre scrolls, so an open card only
+    /// has to fit the panel, while the toast column keeps one card open at a time and grows its
+    /// surface by exactly that card. Kept separate from [`Self::body_lines`] so hosts preserve
+    /// measured content geometry while choosing which presentation capabilities they offer.
     pub allows_expansion: bool,
     /// How much of this card's countdown is left, from one at arrival to zero at expiry, or
     /// nothing for a card with no bar to draw.
@@ -362,9 +365,10 @@ pub(crate) struct CardRecord<'a> {
     pub opening: f32,
     /// Whether the user asked to see the whole body.
     ///
-    /// The host owns this, not the card: the centre remembers which notifications are open across
-    /// repaints, and a toast never sets it — a toast is a glance that leaves on its own, and a
-    /// control that grows one on its way out is offering something that will not be there.
+    /// The host owns this, not the card: each remembers which of its own cards are open across
+    /// repaints. The centre may hold any number of them; the toast column holds at most one, and
+    /// a card on its way out holds none — a card the user is watching leave is not one they are
+    /// still reading.
     pub expanded: bool,
 }
 

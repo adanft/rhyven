@@ -28,7 +28,8 @@ use crate::notification::model::{
 };
 use crate::notification::state::{NotificationEffect, NotificationState};
 use crate::notification::toast_stack::{
-    DEFAULT_VISIBLE_CARDS, SURFACE_WIDTH as TOAST_WIDTH, ToastStack, surface_height, visible_cards,
+    DEFAULT_VISIBLE_CARDS, SURFACE_WIDTH as TOAST_WIDTH, ToastStack, expanded_body_budget,
+    expanded_surface_height, surface_height, visible_cards,
 };
 use crate::platform::audio::{self, AudioEvents, AudioState};
 use crate::platform::backlight::{self, Brightness};
@@ -556,6 +557,27 @@ struct ResidentRuntime {
     /// keeping every card anyone ever opened would be a set bounded by a session rather than by
     /// what is on screen.
     center_openings: HashMap<NotificationId, Duration>,
+    /// When the toast that is opening or closing started, while it is still moving.
+    ///
+    /// Kept apart from `center_openings` rather than shared with it: the two hosts name their
+    /// cards by different identities, and a toast replaced by its sender must not inherit the
+    /// movement of the message it replaced. Only the ones in flight, for the same reason the
+    /// centre keeps only those.
+    toast_openings: HashMap<LifecycleToken, Duration>,
+    /// The one toast the user opened to read in full.
+    ///
+    /// At most one at a time, and expanding another closes it: the surface has to find room for
+    /// whatever is open, and one card bounds that room to one card's worth. A column where every
+    /// card could be open at once would have the whole screen for a worst case.
+    ///
+    /// By lifecycle rather than by id, for the same reason the pause below is: a replacement
+    /// reuses the id, and a replaced toast that inherited the expansion would open a message
+    /// nobody asked to see.
+    toast_expanded: Option<LifecycleToken>,
+    /// How tall every toast surface is currently sized. Remembered so a resize is asked for only
+    /// when the number actually changes — a surface re-sized every frame is a repaint every
+    /// frame, on a column that is otherwise standing still.
+    toast_surface: u32,
     /// Watches the preference directory so a theme chosen anywhere else reaches this process.
     ///
     /// A signal, never the value: what arrives says only that something under the directory
@@ -577,10 +599,18 @@ struct ResidentRuntime {
     /// shifts as notifications arrive, and an index would silently move to somebody else's.
     center_focus: Option<NotificationId>,
     toast_hover: Option<(usize, CardZone)>,
-    /// The toast card currently paused by hover, independent of `toast_hover`'s zone: a
-    /// countdown pauses on any part of the card without depending on visual or cursor policy.
-    /// Generation-bearing identity keeps a moving or replaced stack from redirecting ownership.
-    toast_hover_pause: Option<LifecycleToken>,
+    /// The toast card under the pointer, independent of `toast_hover`'s zone: a countdown pauses
+    /// on any part of the card without depending on visual or cursor policy. Generation-bearing
+    /// identity keeps a moving or replaced stack from redirecting ownership.
+    toast_hovered: Option<LifecycleToken>,
+    /// The one toast whose countdown is currently held, and the only record this runtime has
+    /// paused.
+    ///
+    /// One owner for both reasons there are to hold a countdown, never one per reason:
+    /// `pause_expiry` refuses a record that is already paused and `resume_expiry` takes the
+    /// remainder, so two independent pausers would either resume a record the other still holds
+    /// or latch one forever. Whatever this names was paused by this runtime and is resumed by it.
+    toast_expiry_pause: Option<LifecycleToken>,
     center_hover: Option<CenterZone>,
     seat: *mut wl_seat,
     seat_global: Option<u32>,
@@ -749,13 +779,18 @@ impl ResidentRuntime {
             toast_content: HashMap::new(),
             departing_toasts: Vec::new(),
             center_openings: HashMap::new(),
+            toast_openings: HashMap::new(),
+            toast_expanded: None,
+            // What `create_toast` allocates before any output has said how tall it is.
+            toast_surface: surface_height(DEFAULT_VISIBLE_CARDS),
             theme_watch: preferences::directory_path()
                 .and_then(|path| DirectoryWatcher::open(&path).ok()),
             theme_settle: RefreshDebounce::default(),
             expanded: HashSet::new(),
             center_focus: None,
             toast_hover: None,
-            toast_hover_pause: None,
+            toast_hovered: None,
+            toast_expiry_pause: None,
             center_hover: None,
             seat: ptr::null_mut(),
             seat_global: None,
@@ -1122,6 +1157,7 @@ impl ResidentRuntime {
             // A running countdown is a movement too: its bar owes a frame for the same reason
             // a sliding card does, and stops owing them the moment it pauses or runs out.
             .chain(self.toast_countdown_remaining())
+            .chain(self.toast_opening_remaining())
             .chain(self.center_opening_remaining())
             .min()
             .map_or(timeout, |left| {
@@ -1312,6 +1348,51 @@ impl ResidentRuntime {
             .max()
     }
 
+    /// How far each visible toast has opened, index-parallel to the records.
+    ///
+    /// The toast half of what [`Self::center_openings`] does for the panel: a card that has
+    /// finished moving is dropped, and so is one that has left the column, so what is left is
+    /// only what is still moving on screen.
+    fn toast_opening_progress(&mut self) -> Vec<f32> {
+        let now = self.now();
+        let visible = self.state.visible_toasts().to_vec();
+        self.toast_openings.retain(|token, started| {
+            visible.contains(token)
+                && Motion::starting(*started, motion::SHORT)
+                    .remaining(now)
+                    .is_some()
+        });
+        visible
+            .iter()
+            .map(|token| {
+                self.toast_openings.get(token).map_or(1.0, |started| {
+                    Motion::starting(*started, motion::SHORT).at(now)
+                })
+            })
+            .collect()
+    }
+
+    /// Current opening geometry for input resolution, without pruning a movement a paint owns.
+    fn resolved_toast_openings(&self, now: Duration) -> Vec<f32> {
+        self.state
+            .visible_toasts()
+            .iter()
+            .map(|token| {
+                self.toast_openings.get(token).map_or(1.0, |started| {
+                    Motion::starting(*started, motion::SHORT).at(now)
+                })
+            })
+            .collect()
+    }
+
+    /// How long until the opening or closing toast has finished, or nothing when none is moving.
+    fn toast_opening_remaining(&self) -> Option<Duration> {
+        self.toast_openings
+            .values()
+            .filter_map(|started| Motion::starting(*started, motion::SHORT).remaining(self.now()))
+            .max()
+    }
+
     /// How long until every toast has finished arriving, or nothing when they all have.
     fn toast_arrival_remaining(&self) -> Option<Duration> {
         self.toast_arrivals
@@ -1342,6 +1423,26 @@ impl ResidentRuntime {
             .map(|deadline| deadline.saturating_sub(now))
             .filter(|remaining| !remaining.is_zero())
             .min()
+    }
+
+    /// How many lines each visible toast's body wraps onto, capped at what an opened card has
+    /// room to grow into on these screens.
+    ///
+    /// Capped here rather than in the card, because how far a card may open is a property of the
+    /// screen the column is on rather than of the message: a line past the budget is a line the
+    /// surface has no room for, and a control that opened onto it would draw the column past the
+    /// bottom of the output. A body capped back to two lines earns no control at all, which is
+    /// the right answer for a screen with nothing to spare.
+    ///
+    /// Every path that resolves toast geometry measures through this one, so what a press is
+    /// tested against is what the last paint drew.
+    fn measured_toast_lines(&mut self) -> Vec<u16> {
+        let budget = self.toast_expanded_budget();
+        let bodies = toast_bodies(&self.state);
+        body_line_counts(self.toasts.measuring_renderer(), &bodies)
+            .into_iter()
+            .map(|lines| lines.min(budget))
+            .collect()
     }
 
     /// Notes that something under the preference directory moved.
@@ -1748,24 +1849,157 @@ impl ResidentRuntime {
             .unwrap_or(DEFAULT_VISIBLE_CARDS)
     }
 
-    /// Applies that length to the admission policy and to every surface already on screen.
+    /// How many body lines an opened toast may show on the screens the column is drawn on.
     ///
-    /// The surface has to follow the count: it is allocated once for the worst case, so a column
-    /// that grew past what its surface can hold would simply draw its last cards into nothing.
-    fn resolve_toast_capacity(&mut self) {
-        let capacity = self.toast_capacity();
-        if capacity == self.state.visible_capacity() {
+    /// The shortest live output decides, exactly as it does for the count and for the same
+    /// reason: every output draws the same column, so a budget one screen has no room for is a
+    /// card drawn off the bottom of that screen. An output that has not reported a mode yet is
+    /// skipped rather than counted as zero.
+    fn toast_expanded_budget(&self) -> u16 {
+        self.outputs
+            .iter()
+            .filter(|output| output.height > 0)
+            .map(|output| expanded_body_budget(output.height as u32 / output.scale.max(1) as u32))
+            .min()
+            .unwrap_or(EXPANDED_BODY_LINES)
+    }
+
+    /// The body budget the column is currently sized for.
+    ///
+    /// A card that is still closing counts as open: it is as tall this frame as it was the last
+    /// one, and a surface that shrank ahead of it would clip it half way through the movement.
+    fn toast_open_lines(&self) -> u16 {
+        if self.toast_expanded.is_none() && self.toast_openings.is_empty() {
+            return BODY_LINES;
+        }
+        self.toast_expanded_budget()
+    }
+
+    /// How tall every toast surface has to be right now: the column at its worst case, plus the
+    /// room the one card that may be open needs.
+    fn toast_surface_height(&self) -> u32 {
+        expanded_surface_height(self.state.visible_capacity(), self.toast_open_lines())
+    }
+
+    /// Sizes every toast surface to the column it currently has to hold.
+    ///
+    /// The surface is allocated for the worst case rather than measured per message, so it has to
+    /// follow both the card count and the opened card: a column that grew past its surface would
+    /// draw its last cards into nothing. The same call gives the room back, because the height it
+    /// asks for is derived rather than accumulated — a close restores exactly the collapsed
+    /// column's own height.
+    fn resolve_toast_surface(&mut self) {
+        self.prune_toast_expansion();
+        let height = self.toast_surface_height();
+        if height == self.toast_surface {
             return;
         }
-        let now = self.now();
-        self.state.set_visible_capacity(capacity, now);
+        self.toast_surface = height;
+        // A synthetic column has no compositor to tell, exactly as its teardown has none to send
+        // a destroy to. The height it is sized to is still recorded, which is what the geometry
+        // is asserted against.
+        let synthetic = self.uses_synthetic_proxies();
         for index in 0..self.toasts.toasts().len() {
             let toast = &mut self.toasts.toasts_mut()[index];
-            // SAFETY: an already-live toast surface owned by this runtime.
-            unsafe { layer_set_size(toast.surface.layer, TOAST_WIDTH, surface_height(capacity)) };
+            if !synthetic {
+                // SAFETY: an already-live toast surface owned by this runtime.
+                unsafe { layer_set_size(toast.surface.layer, TOAST_WIDTH, height) };
+            }
             toast.surface.pacing.mark_dirty();
         }
-        self.reconcile_toast_hover();
+    }
+
+    /// Drops an expansion whose toast is no longer in the column, and any movement left with it.
+    ///
+    /// Mirrors how the centre prunes its open set against live history. A toast that expired, was
+    /// replaced, dismissed, or pushed out by the capacity is not one anybody is still reading, and
+    /// an expansion that outlived its card would hold that card's countdown for good and keep the
+    /// surface grown for a message nothing draws.
+    fn prune_toast_expansion(&mut self) {
+        let visible = self.state.visible_toasts();
+        let gone = self
+            .toast_expanded
+            .is_some_and(|token| !visible.contains(&token));
+        self.toast_openings
+            .retain(|token, _| visible.contains(token));
+        if !gone {
+            return;
+        }
+        self.toast_expanded = None;
+        let now = self.now();
+        self.apply_toast_expiry_pause(now);
+    }
+
+    /// Closes whatever toast is open and hands its countdown back.
+    ///
+    /// Every place the column stops being presented has to go through this, for the same reason
+    /// [`Self::abandon_toast_hover`] exists: once nothing can resolve a press to that card again,
+    /// an expansion still holding its countdown is a record that never expires.
+    fn abandon_toast_expansion(&mut self) {
+        self.toast_expanded = None;
+        self.toast_openings.clear();
+        let now = self.now();
+        self.apply_toast_expiry_pause(now);
+    }
+
+    /// Opens one toast and closes whichever one was open.
+    ///
+    /// At most one at a time: the surface grows by exactly one opened card, which is what keeps
+    /// the extra height bounded and the same on every screen the column is drawn on.
+    fn toggle_toast_expansion(&mut self, lifecycle: LifecycleToken) {
+        let now = self.now();
+        let previous = self.toast_expanded.take();
+        if previous != Some(lifecycle) {
+            self.toast_expanded = Some(lifecycle);
+        }
+        // Both ends move: the card that was open closes while the pressed one opens.
+        if let Some(previous) = previous {
+            self.toast_openings.insert(previous, now);
+        }
+        // Restarted from now rather than reversed from where it was: pressing the control twice
+        // quickly is two decisions, and the second one is the answer.
+        self.toast_openings.insert(lifecycle, now);
+        self.apply_toast_expiry_pause(now);
+        self.resolve_toast_surface();
+    }
+
+    /// Drives the one pause the column owns to whatever should hold it now.
+    ///
+    /// Both reasons resolve to one owner here rather than each pausing for itself. An opened card
+    /// outranks a hovered one: opening is somebody deciding to read a message, hover is where the
+    /// pointer happens to be resting.
+    ///
+    /// Reports whether the owner moved, which is what tells a caller a record was actually
+    /// resumed rather than left held by the other reason.
+    fn apply_toast_expiry_pause(&mut self, now: Duration) -> bool {
+        let desired = self.toast_expanded.or(self.toast_hovered);
+        if self.toast_expiry_pause == desired {
+            return false;
+        }
+        if let Some(lifecycle) = self.toast_expiry_pause {
+            self.state.resume_expiry(lifecycle, now);
+        }
+        if let Some(lifecycle) = desired {
+            self.state.pause_expiry(lifecycle, now);
+        }
+        self.toast_expiry_pause = desired;
+        true
+    }
+
+    /// Applies that length to the admission policy and to every surface already on screen.
+    fn resolve_toast_capacity(&mut self) {
+        let capacity = self.toast_capacity();
+        let changed = capacity != self.state.visible_capacity();
+        if changed {
+            let now = self.now();
+            self.state.set_visible_capacity(capacity, now);
+        }
+        // Unconditional: the surface follows the opened card as well as the count, and only this
+        // call knows whether either of them has moved since the last one.
+        self.resolve_toast_surface();
+        if changed {
+            self.reconcile_toast_hover();
+        }
     }
 
     /// Gives every live output a toast column and takes it from every output that left. Every
@@ -1821,7 +2055,9 @@ impl ResidentRuntime {
 
     fn create_toast(&mut self, output_global: u32, scale: i32) {
         let output = self.output_proxy(output_global);
-        let visible = self.state.visible_capacity();
+        // The height the columns already on screen are sized to, so a new output joins the same
+        // presentation rather than one card taller or shorter than the rest.
+        let height = self.toast_surface;
         let mut surface = LayerSurface {
             scale: SurfaceScale::Integer(scale),
             ..LayerSurface::default()
@@ -1848,7 +2084,7 @@ impl ResidentRuntime {
                 surface.destroy(synthetic);
                 return;
             }
-            layer_set_size(surface.layer, TOAST_WIDTH, surface_height(visible));
+            layer_set_size(surface.layer, TOAST_WIDTH, height);
             layer_set_anchor(surface.layer, TOAST_ANCHOR);
             // Flush into the corner the compositor offers, which is already below the bar's
             // reserved strip. Every gap the design asks for is padding inside the surface.
@@ -1882,6 +2118,11 @@ impl ResidentRuntime {
         };
         // SAFETY: the toast owns every proxy it destroys here.
         unsafe { surface.destroy(synthetic) };
+        if self.toasts.toasts().is_empty() {
+            // No column is left to press the control on again, so an open card would stay open
+            // and keep holding its countdown.
+            self.abandon_toast_expansion();
+        }
         if was_focused || self.toasts.toasts().is_empty() {
             // Nothing will ever call resolve_toast_hover/clear_hover for any toast again once
             // the last one is gone. Losing the physically focused duplicate also ends hover even
@@ -1891,6 +2132,7 @@ impl ResidentRuntime {
     }
 
     fn destroy_toasts(&mut self) {
+        self.abandon_toast_expansion();
         self.abandon_toast_hover();
         if matches!(self.pointer_focus, PointerFocus::Toast(_)) {
             self.pointer_focus = PointerFocus::None;
@@ -1913,6 +2155,9 @@ impl ResidentRuntime {
             // Doing it per paint would be a stat per record per frame.
             self.state.prune_missing_files();
             self.state.open_center(self.now());
+            // The column the open card belonged to is going away, and the panel behind it shows
+            // the same record in full anyway.
+            self.abandon_toast_expansion();
             if self.abandon_toast_hover() {
                 self.apply_cursor_shape(WP_CURSOR_SHAPE_DEVICE_V1_SHAPE_DEFAULT);
             }
@@ -2175,6 +2420,7 @@ impl ResidentRuntime {
         }
         let now = self.now();
         let arrivals = self.resolved_toast_arrivals(now);
+        let openings = self.resolved_toast_openings(now);
         let ages = toast_ages(&self.state, wall_clock_seconds());
         let measured = Measured {
             ages: &ages,
@@ -2182,17 +2428,19 @@ impl ResidentRuntime {
             action_widths: &self.toast_action_widths,
             actions: &self.toast_actions,
             arrivals: &arrivals,
+            openings: &openings,
+            expanded: self.toast_expanded,
             now,
             ..Measured::default()
         };
         let records = toast_records(&self.state, &self.departing_toasts, measured);
         let stack = ToastStack::new(self.state.visible_capacity());
         let hover = stack.hover(x, y, &records);
-        let paused = stack
+        let hovered = stack
             .card_at(x, y, &records)
             .and_then(|index| self.lifecycle_for_toast(index));
         drop(records);
-        let visual_changed = self.adopt_toast_hover(hover, paused, now);
+        let visual_changed = self.adopt_toast_hover(hover, hovered, now);
         if !visual_changed {
             return;
         }
@@ -2231,29 +2479,26 @@ impl ResidentRuntime {
         let hover = stack.hover(x, y, &records);
         // The index exists only while resolving this exact geometry. What survives the frame is
         // the lifecycle token, so replacement and reflow cannot redirect pause ownership.
-        let paused = stack
+        let hovered = stack
             .card_at(x, y, &records)
             .and_then(|index| self.lifecycle_for_toast(index));
         drop(records);
-        self.adopt_toast_hover(hover, paused, measured.now)
+        self.adopt_toast_hover(hover, hovered, measured.now)
     }
 
     /// Applies one resolved hover transition. Resume and pause use the same monotonic instant.
+    ///
+    /// Hover is one of the two reasons a countdown is held, so it records who is under the
+    /// pointer and lets [`Self::apply_toast_expiry_pause`] decide what that means: hovering away
+    /// from an opened card must not resume a record the expansion still holds.
     fn adopt_toast_hover(
         &mut self,
         hover: Option<(usize, CardZone)>,
-        paused: Option<LifecycleToken>,
+        hovered: Option<LifecycleToken>,
         now: Duration,
     ) -> bool {
-        if self.toast_hover_pause != paused {
-            if let Some(lifecycle) = self.toast_hover_pause {
-                self.state.resume_expiry(lifecycle, now);
-            }
-            if let Some(lifecycle) = paused {
-                self.state.pause_expiry(lifecycle, now);
-            }
-            self.toast_hover_pause = paused;
-        }
+        self.toast_hovered = hovered;
+        self.apply_toast_expiry_pause(now);
         if self.toast_hover == hover {
             return false;
         }
@@ -2341,11 +2586,12 @@ impl ResidentRuntime {
     /// become permanently un-expirable once nothing is left to resolve it back to a lifecycle.
     fn abandon_toast_hover(&mut self) -> bool {
         let had_visual = self.toast_hover.take().is_some();
-        let had_pause = self.toast_hover_pause.take();
-        if let Some(lifecycle) = had_pause {
-            self.state.resume_expiry(lifecycle, self.now());
-        }
-        had_visual || had_pause.is_some()
+        self.toast_hovered = None;
+        let now = self.now();
+        // Only what hover was holding: a card the user opened stays open and keeps its countdown
+        // held, because the pointer leaving is not an answer to the control they pressed.
+        let released = self.apply_toast_expiry_pause(now);
+        had_visual || released
     }
 
     /// Re-resolves toast hover against current records at the same pointer position. Needed
@@ -2369,9 +2615,9 @@ impl ResidentRuntime {
         }
         let now = self.now();
         let arrivals = self.resolved_toast_arrivals(now);
+        let openings = self.resolved_toast_openings(now);
         let ages = toast_ages(&self.state, wall_clock_seconds());
-        let bodies = toast_bodies(&self.state);
-        let lines = body_line_counts(self.toasts.measuring_renderer(), &bodies);
+        let lines = self.measured_toast_lines();
         let records = toast_records(
             &self.state,
             &self.departing_toasts,
@@ -2381,6 +2627,8 @@ impl ResidentRuntime {
                 action_widths: &self.toast_action_widths,
                 actions: &self.toast_actions,
                 arrivals: &arrivals,
+                openings: &openings,
+                expanded: self.toast_expanded,
                 now,
                 ..Measured::default()
             },
@@ -2394,9 +2642,12 @@ impl ResidentRuntime {
             return;
         };
         let effects = match intent {
-            // A toast never offers the control, so there is nothing here to toggle. Handled
-            // rather than ignored so a future toast that did offer one cannot silently do nothing.
-            CardIntent::ToggleExpanded => return,
+            CardIntent::ToggleExpanded => {
+                self.toggle_toast_expansion(lifecycle);
+                // Nothing leaves the shell for an opened card: it changes what this column draws
+                // and how tall its surface is, and no sender is told about either.
+                Vec::new()
+            }
             CardIntent::Dismiss => {
                 self.state
                     .close(lifecycle, CloseReason::Dismissed, self.now())
@@ -2895,7 +3146,7 @@ impl ResidentRuntime {
 
     /// The hover a given toast instance should visually show. Only the instance the pointer is
     /// physically over highlights its card; pause/resume of its expiry stays driven by the
-    /// global `toast_hover_pause` regardless — this only scopes the *visual* highlight so it does
+    /// global `toast_expiry_pause` regardless — this only scopes the *visual* highlight so it does
     /// not bleed onto every duplicate column across every monitor.
     fn hover_for(&self, index: usize) -> Option<(usize, CardZone)> {
         let PointerFocus::Toast(surface) = self.pointer_focus else {
@@ -2911,7 +3162,6 @@ impl ResidentRuntime {
     fn render_toasts(&mut self) {
         let ages = toast_ages(&self.state, wall_clock_seconds());
         let names = toast_names(&self.state);
-        let bodies = toast_bodies(&self.state);
         // A toast is a live record by definition, so its sender's actions stand — and a record
         // that named a file offers to open it beside them.
         let actions: Vec<_> = toast_files(&self.state)
@@ -2920,7 +3170,7 @@ impl ResidentRuntime {
             .collect();
         let labels = action_labels_of(&actions);
         let widths = app_name_widths(self.toasts.measuring_renderer(), &names);
-        let lines = body_line_counts(self.toasts.measuring_renderer(), &bodies);
+        let lines = self.measured_toast_lines();
         let action_widths = action_label_widths(self.toasts.measuring_renderer(), &labels);
         // Hover resolution tests against exactly what this paint measured, so it never needs to
         // re-shape text on a motion event. Measurement is identical across every instance, so it
@@ -2930,6 +3180,13 @@ impl ResidentRuntime {
         self.toast_action_widths = action_widths.clone();
         self.toast_actions = actions.clone();
         let arrivals = self.toast_arrival_progress();
+        // Drops whatever has finished moving, which is what lets the surface below give the room
+        // back the frame after a card finishes closing rather than holding it for the session.
+        let openings = self.toast_opening_progress();
+        // The surface has to be the size the cards are about to be drawn at: it grows before the
+        // card opens into it, and shrinks only once nothing is still closing.
+        self.resolve_toast_surface();
+        let expanded = self.toast_expanded;
         let now = self.now();
         for index in 0..self.toasts.toasts().len() {
             self.render_toast(
@@ -2941,10 +3198,9 @@ impl ResidentRuntime {
                     action_widths: &action_widths,
                     actions: &actions,
                     arrivals: &arrivals,
+                    openings: &openings,
+                    expanded,
                     now,
-                    // Nothing on a toast opens: a toast is a glance that leaves on its own, and
-                    // a control that grew one on its way out would offer what will not be there.
-                    openings: &[],
                 },
             );
         }
@@ -3963,6 +4219,9 @@ struct Measured<'a> {
     arrivals: &'a [f32],
     /// How far each card has opened. Empty where nothing is opening.
     openings: &'a [f32],
+    /// The one toast the user opened, if the column has one. Nothing for the centre, which names
+    /// its open cards by identity instead, and nothing on the paths that only measure.
+    expanded: Option<LifecycleToken>,
     /// When this frame is, for the cards whose position is a function of it rather than of the
     /// state. Zero everywhere nothing is moving, which is every path that only measures.
     now: Duration,
@@ -4090,6 +4349,8 @@ fn toast_records<'a>(
         action_widths,
         actions,
         arrivals,
+        openings,
+        expanded,
         ..
     } = measured;
     let now = measured.now;
@@ -4103,13 +4364,16 @@ fn toast_records<'a>(
                     .iter()
                     .find(|record| record.lifecycle == *token)?;
                 Some(CardRecord {
-                    allows_expansion: false,
                     age: age_at(ages, index),
                     app_name_width: width_at(widths, index),
                     body_lines: lines_at(lines, index),
                     actions: actions_at(actions, index, record.actions.as_slice()),
                     action_widths: action_widths_at(action_widths, index),
                     arrival: arrivals.get(index).copied().unwrap_or(1.0),
+                    // At most one card in the column answers to this, so at most one is ever
+                    // drawn at its opened height.
+                    expanded: expanded == Some(*token),
+                    opening: openings.get(index).copied().unwrap_or(1.0),
                     departure: 0.0,
                     // Read off the record at this frame's clock, so a paused toast holds its
                     // frozen fraction and a replaced one starts over with its rebuilt record.
@@ -4120,7 +4384,9 @@ fn toast_records<'a>(
             ColumnEntry::Departing(index) => {
                 let leaving = departing.get(index)?;
                 Some(CardRecord {
-                    allows_expansion: false,
+                    // A card the user is watching leave is not one they are still reading, so it
+                    // takes the room it was opened into with it.
+                    expanded: false,
                     age: leaving.age.as_str(),
                     app_name_width: leaving.app_name_width,
                     body_lines: leaving.body_lines,
@@ -4141,7 +4407,10 @@ fn toast_records<'a>(
 /// Everything a toast card reads straight off its record.
 fn toast_card(record: &NotificationRecord) -> CardRecord<'_> {
     CardRecord {
-        allows_expansion: false,
+        // A body with more to read than two lines gets the control that opens it. What bounds the
+        // column is the one-at-a-time rule and the budget the screen has room for, not refusing
+        // to offer it at all.
+        allows_expansion: true,
         id: record.lifecycle.id,
         app_name: record.app_name.as_str(),
         age: "",
@@ -4168,8 +4437,8 @@ fn toast_card(record: &NotificationRecord) -> CardRecord<'_> {
         urgency: record.urgency,
         // A toast is a live record by definition: always actionable.
         actionable: true,
-        // Never. A toast leaves on its own, and a control that grew one on its way out would
-        // be offering something that will not be there to read.
+        // Filled in per column entry: the runtime holds the one open card, and a snapshot on its
+        // way out holds none.
         expanded: false,
     }
 }
@@ -6478,9 +6747,9 @@ mod tests {
     }
 
     #[test]
-    fn a_toast_never_offers_to_be_opened() {
-        // A toast leaves on its own. A control that grew one on its way out would be offering
-        // something that will not be there to read.
+    fn a_long_toast_offers_to_be_opened_and_starts_closed() {
+        // The control is offered by overflow alone. Nothing is open until somebody presses it,
+        // and the column names the open card rather than the record doing so for itself.
         let runtime = runtime_with_notification();
         let ages = toast_ages(&runtime.state, 0);
 
@@ -6496,9 +6765,297 @@ mod tests {
 
         assert!(!records.is_empty());
         assert_eq!(records[0].body_lines, u16::MAX);
-        assert!(records.iter().all(|record| !record.allows_expansion));
-        assert!(records.iter().all(|record| !record.can_expand()));
+        assert!(records.iter().all(|record| record.allows_expansion));
+        assert!(records.iter().all(|record| record.can_expand()));
         assert!(records.iter().all(|record| !record.expanded));
+    }
+
+    #[test]
+    fn a_short_toast_offers_no_control_to_open() {
+        // Two lines is the whole message, so there is nothing behind the control to show.
+        let runtime = runtime_with_notification();
+        let ages = toast_ages(&runtime.state, 0);
+
+        let records = toast_records(
+            &runtime.state,
+            &runtime.departing_toasts,
+            Measured {
+                ages: &ages,
+                lines: &[BODY_LINES],
+                ..Measured::default()
+            },
+        );
+
+        assert!(records.iter().all(|record| !record.can_expand()));
+    }
+
+    /// The live record behind a lifecycle, for the tests that assert on its countdown.
+    fn live_record(runtime: &ResidentRuntime, lifecycle: LifecycleToken) -> &NotificationRecord {
+        runtime
+            .state
+            .records()
+            .iter()
+            .find(|record| record.lifecycle == lifecycle)
+            .expect("the record is still live")
+    }
+
+    #[test]
+    fn opening_a_toast_grows_the_surface_and_closing_it_gives_the_room_back() {
+        let mut runtime = runtime_with_notification();
+        let lifecycle = runtime.state.visible_toasts()[0];
+        let collapsed = runtime.toast_surface;
+
+        runtime.toggle_toast_expansion(lifecycle);
+
+        assert_eq!(runtime.toast_expanded, Some(lifecycle));
+        let opened = runtime.toast_surface;
+        assert!(opened > collapsed, "an opened card asks for room");
+
+        runtime.toggle_toast_expansion(lifecycle);
+
+        // Still grown while the card is closing: it is as tall this frame as it was the last one,
+        // and a surface that shrank ahead of it would clip it half way through the movement.
+        assert!(runtime.toast_expanded.is_none());
+        assert_eq!(runtime.toast_surface, opened);
+
+        // And exactly the height it started at once the movement has finished.
+        runtime.toast_openings.clear();
+        runtime.resolve_toast_surface();
+        assert_eq!(runtime.toast_surface, collapsed);
+    }
+
+    #[test]
+    fn opening_a_second_toast_closes_the_first() {
+        let mut runtime = runtime_with_notifications(2);
+        let visible = runtime.state.visible_toasts().to_vec();
+        runtime.toggle_toast_expansion(visible[0]);
+        let opened = runtime.toast_surface;
+
+        runtime.toggle_toast_expansion(visible[1]);
+
+        assert_eq!(runtime.toast_expanded, Some(visible[1]));
+        // One card's worth of room however many are pressed, which is what keeps the height the
+        // surface has to find bounded.
+        assert_eq!(runtime.toast_surface, opened);
+        // Both ends of the swap move, so the first is drawn closing rather than snapping shut.
+        assert!(runtime.toast_openings.contains_key(&visible[0]));
+        assert!(runtime.toast_openings.contains_key(&visible[1]));
+    }
+
+    #[test]
+    fn only_the_opened_toast_is_drawn_open() {
+        let mut runtime = runtime_with_notifications(3);
+        let visible = runtime.state.visible_toasts().to_vec();
+        runtime.toggle_toast_expansion(visible[1]);
+        let ages = toast_ages(&runtime.state, 0);
+
+        let records = toast_records(
+            &runtime.state,
+            &runtime.departing_toasts,
+            Measured {
+                ages: &ages,
+                lines: &[
+                    EXPANDED_BODY_LINES,
+                    EXPANDED_BODY_LINES,
+                    EXPANDED_BODY_LINES,
+                ],
+                openings: &[1.0, 1.0, 1.0],
+                expanded: runtime.toast_expanded,
+                ..Measured::default()
+            },
+        );
+
+        assert_eq!(records.iter().filter(|record| record.expanded).count(), 1);
+        assert!(records[1].expanded);
+        assert!(records[1].height() > records[0].height());
+        assert_eq!(records[0].height(), records[2].height());
+    }
+
+    #[test]
+    fn an_opened_toast_never_pushes_the_column_past_the_shortest_screen() {
+        let mut runtime = runtime_with_notification();
+        runtime.outputs = outputs();
+        runtime.resolve_toast_capacity();
+        let lifecycle = runtime.state.visible_toasts()[0];
+
+        runtime.toggle_toast_expansion(lifecycle);
+
+        // Both outputs report physical pixels: 1080 at scale 1, and 2880 at scale 2, so the
+        // shorter one decides what a card may open into just as it decides the count. The count
+        // kept the room back, so what it decides is the whole budget rather than a remainder.
+        assert_eq!(runtime.toast_expanded_budget(), expanded_body_budget(1080));
+        assert_eq!(runtime.toast_expanded_budget(), EXPANDED_BODY_LINES);
+        assert!(runtime.toast_surface > surface_height(visible_cards(1080)));
+        assert!(
+            runtime.toast_surface <= 1080,
+            "the surface is {} on a screen of 1080",
+            runtime.toast_surface
+        );
+    }
+
+    #[test]
+    fn a_screen_with_nothing_to_spare_offers_no_toast_expansion() {
+        let mut runtime = runtime_with_notification();
+        runtime.outputs = outputs();
+        runtime.outputs.push(NamedOutput {
+            global: 3,
+            proxy: ptr::null_mut(),
+            name: "DP-2".into(),
+            scale: 1,
+            height: surface_height(1) as i32,
+        });
+
+        // A screen that cannot hold one more line clamps the budget back to the collapsed one,
+        // which is a column with no expand control rather than one that draws past the edge.
+        assert_eq!(runtime.toast_expanded_budget(), BODY_LINES);
+    }
+
+    #[test]
+    fn an_opened_toast_holds_its_countdown() {
+        // A countdown that ran out while somebody was reading would delete the message being read.
+        let mut runtime = runtime_with_notification();
+        let lifecycle = runtime.state.visible_toasts()[0];
+        assert!(live_record(&runtime, lifecycle).deadline.is_some());
+
+        runtime.toggle_toast_expansion(lifecycle);
+
+        assert_eq!(runtime.toast_expiry_pause, Some(lifecycle));
+        let record = live_record(&runtime, lifecycle);
+        assert!(record.deadline.is_none());
+        assert!(record.paused_remaining.is_some());
+    }
+
+    #[test]
+    fn the_pointer_leaving_an_opened_toast_leaves_its_countdown_held() {
+        // Two reasons hold one countdown, and the pointer leaving answers only its own.
+        let mut runtime = runtime_with_notification();
+        let surface = runtime.toasts.toasts()[0].surface.surface;
+        let lifecycle = runtime.state.visible_toasts()[0];
+        runtime.toggle_toast_expansion(lifecycle);
+        runtime.update_toast_hover(
+            surface,
+            20.0,
+            20.0,
+            Measured {
+                arrivals: &[1.0],
+                expanded: runtime.toast_expanded,
+                now: Duration::from_millis(100),
+                ..Measured::default()
+            },
+        );
+        assert_eq!(runtime.toast_hovered, Some(lifecycle));
+
+        runtime.abandon_toast_hover();
+
+        assert_eq!(runtime.toast_expiry_pause, Some(lifecycle));
+        let record = live_record(&runtime, lifecycle);
+        assert!(record.deadline.is_none());
+        assert!(record.paused_remaining.is_some());
+    }
+
+    #[test]
+    fn closing_a_toast_the_pointer_is_still_on_leaves_its_countdown_held() {
+        let mut runtime = runtime_with_notification();
+        let surface = runtime.toasts.toasts()[0].surface.surface;
+        let lifecycle = runtime.state.visible_toasts()[0];
+        runtime.toggle_toast_expansion(lifecycle);
+        runtime.update_toast_hover(
+            surface,
+            20.0,
+            20.0,
+            Measured {
+                arrivals: &[1.0],
+                expanded: runtime.toast_expanded,
+                now: Duration::from_millis(100),
+                ..Measured::default()
+            },
+        );
+        let held = live_record(&runtime, lifecycle).paused_remaining;
+
+        runtime.toggle_toast_expansion(lifecycle);
+
+        // Hover still holds it, and the hand-over resumes nothing: the remainder it was paused
+        // with is the remainder it still has.
+        assert!(runtime.toast_expanded.is_none());
+        assert_eq!(runtime.toast_expiry_pause, Some(lifecycle));
+        let record = live_record(&runtime, lifecycle);
+        assert!(record.deadline.is_none());
+        assert_eq!(record.paused_remaining, held);
+    }
+
+    #[test]
+    fn a_closed_and_un_hovered_toast_runs_again_from_what_was_left() {
+        let mut runtime = runtime_with_notification();
+        let surface = runtime.toasts.toasts()[0].surface.surface;
+        let lifecycle = runtime.state.visible_toasts()[0];
+        runtime.toggle_toast_expansion(lifecycle);
+        runtime.update_toast_hover(
+            surface,
+            20.0,
+            20.0,
+            Measured {
+                arrivals: &[1.0],
+                expanded: runtime.toast_expanded,
+                now: Duration::from_millis(100),
+                ..Measured::default()
+            },
+        );
+        runtime.toggle_toast_expansion(lifecycle);
+        let remaining = live_record(&runtime, lifecycle)
+            .paused_remaining
+            .expect("held while it was open");
+
+        let before = runtime.now();
+        runtime.abandon_toast_hover();
+        let after = runtime.now();
+
+        assert!(runtime.toast_expiry_pause.is_none());
+        let record = live_record(&runtime, lifecycle);
+        assert!(record.paused_remaining.is_none());
+        let deadline = record.deadline.expect("its countdown runs again");
+        // Resumed from the remainder rather than restarted from the sender's timeout.
+        assert!(
+            deadline >= before.saturating_add(remaining)
+                && deadline <= after.saturating_add(remaining),
+            "{deadline:?} is not {remaining:?} from now"
+        );
+    }
+
+    #[test]
+    fn a_toast_that_leaves_takes_its_expansion_and_its_room_with_it() {
+        let mut runtime = runtime_with_notification();
+        let lifecycle = runtime.state.visible_toasts()[0];
+        let collapsed = runtime.toast_surface;
+        runtime.toggle_toast_expansion(lifecycle);
+        assert!(runtime.toast_surface > collapsed);
+
+        let now = runtime.now();
+        let _ = runtime.state.close(lifecycle, CloseReason::Dismissed, now);
+        runtime.resolve_toast_surface();
+
+        assert!(runtime.toast_expanded.is_none());
+        // Pruned against the column rather than accumulated: a map that kept one entry per toast
+        // ever opened would grow for as long as the shell runs.
+        assert!(runtime.toast_openings.is_empty());
+        assert!(runtime.toast_expiry_pause.is_none());
+        assert_eq!(runtime.toast_surface, collapsed);
+    }
+
+    #[test]
+    fn tearing_down_the_column_closes_the_card_it_was_holding() {
+        // Once no column presents it, nothing can press the control again — an expansion left
+        // holding a countdown would be a record that never expires.
+        let mut runtime = runtime_with_notification();
+        let lifecycle = runtime.state.visible_toasts()[0];
+        runtime.toggle_toast_expansion(lifecycle);
+
+        runtime.destroy_toasts();
+
+        assert!(runtime.toast_expanded.is_none());
+        assert!(runtime.toast_expiry_pause.is_none());
+        let record = live_record(&runtime, lifecycle);
+        assert!(record.paused_remaining.is_none());
+        assert!(record.deadline.is_some());
     }
 
     #[test]
@@ -7339,12 +7896,12 @@ mod tests {
         let lifecycle = runtime.state.visible_toasts()[0];
         runtime.state.pause_expiry(lifecycle, Duration::ZERO);
         runtime.toast_hover = Some((0, CardZone::WholeCard));
-        runtime.toast_hover_pause = Some(lifecycle);
+        runtime.toast_expiry_pause = Some(lifecycle);
 
         assert!(runtime.abandon_toast_hover());
 
         assert!(runtime.toast_hover.is_none());
-        assert!(runtime.toast_hover_pause.is_none());
+        assert!(runtime.toast_expiry_pause.is_none());
         let record = runtime
             .state
             .records()
@@ -7375,7 +7932,7 @@ mod tests {
             },
         ));
         assert_eq!(runtime.toast_hover, Some((1, CardZone::Surface)));
-        assert_eq!(runtime.toast_hover_pause, Some(older));
+        assert_eq!(runtime.toast_expiry_pause, Some(older));
         let older_remaining = runtime
             .state
             .records()
@@ -7397,7 +7954,7 @@ mod tests {
         ));
 
         assert_eq!(runtime.toast_hover, Some((0, CardZone::Surface)));
-        assert_eq!(runtime.toast_hover_pause, Some(newest));
+        assert_eq!(runtime.toast_expiry_pause, Some(newest));
         let older_record = runtime
             .state
             .records()
@@ -7434,7 +7991,7 @@ mod tests {
                 ..Measured::default()
             },
         );
-        assert_eq!(runtime.toast_hover_pause, Some(replaced));
+        assert_eq!(runtime.toast_expiry_pause, Some(replaced));
 
         let mut request = arriving_request();
         request.replaces_id = Some(replaced.id);
@@ -7460,7 +8017,7 @@ mod tests {
             },
         );
         assert!(runtime.toast_hover.is_none());
-        assert!(runtime.toast_hover_pause.is_none());
+        assert!(runtime.toast_expiry_pause.is_none());
         assert_eq!(runtime.lifecycle_for_toast(0), Some(replacement));
 
         let records = toast_records(
@@ -7495,7 +8052,7 @@ mod tests {
                 ..Measured::default()
             },
         );
-        assert_eq!(runtime.toast_hover_pause, Some(replacement));
+        assert_eq!(runtime.toast_expiry_pause, Some(replacement));
     }
 
     #[test]
@@ -7504,7 +8061,7 @@ mod tests {
         let lifecycle = runtime.state.visible_toasts()[0];
         runtime.state.pause_expiry(lifecycle, Duration::ZERO);
         runtime.toast_hover = None;
-        runtime.toast_hover_pause = Some(lifecycle);
+        runtime.toast_expiry_pause = Some(lifecycle);
 
         assert!(runtime.abandon_toast_hover());
 
@@ -7531,7 +8088,7 @@ mod tests {
         let lifecycle = runtime.state.visible_toasts()[0];
         runtime.state.pause_expiry(lifecycle, Duration::ZERO);
         runtime.toast_hover = Some((0, CardZone::WholeCard));
-        runtime.toast_hover_pause = Some(lifecycle);
+        runtime.toast_expiry_pause = Some(lifecycle);
 
         runtime.clear_hover();
 
@@ -7559,7 +8116,7 @@ mod tests {
         runtime.pointer_focus = PointerFocus::Toast(surface);
         runtime.pointer_position = (20.0, 20.0);
         assert!(runtime.update_toast_hover(surface, 20.0, 20.0, measured()));
-        assert_eq!(runtime.toast_hover_pause, Some(lifecycle));
+        assert_eq!(runtime.toast_expiry_pause, Some(lifecycle));
 
         // Exactly what the compositor's leave runs, in order: `clear_hover` first, which marks
         // the column dirty and renders — and that paint re-resolves hover for whichever column
@@ -7568,7 +8125,7 @@ mod tests {
         runtime.resolve_toast_hover_for_frame(surface, measured());
 
         assert!(runtime.toast_hover.is_none());
-        assert!(runtime.toast_hover_pause.is_none());
+        assert!(runtime.toast_expiry_pause.is_none());
         let record = runtime
             .state
             .records()
@@ -7593,7 +8150,7 @@ mod tests {
             .and_then(|record| record.deadline);
         runtime.state.pause_expiry(lifecycle, Duration::ZERO);
         runtime.toast_hover = Some((1, CardZone::WholeCard));
-        runtime.toast_hover_pause = Some(lifecycle);
+        runtime.toast_expiry_pause = Some(lifecycle);
 
         runtime.release_pointer();
 
@@ -7630,12 +8187,12 @@ mod tests {
             .and_then(|record| record.deadline);
         runtime.state.pause_expiry(paused, Duration::ZERO);
         runtime.toast_hover = Some((1, CardZone::WholeCard));
-        runtime.toast_hover_pause = Some(paused);
+        runtime.toast_expiry_pause = Some(paused);
 
         runtime.destroy_toast(TOAST_OUTPUT_GLOBAL);
 
         assert!(runtime.toast_hover.is_none());
-        assert!(runtime.toast_hover_pause.is_none());
+        assert!(runtime.toast_expiry_pause.is_none());
         let resumed = runtime
             .state
             .records()
@@ -7661,7 +8218,7 @@ mod tests {
         let paused = runtime.state.visible_toasts()[1];
         runtime.state.pause_expiry(paused, Duration::ZERO);
         runtime.toast_hover = Some((1, CardZone::WholeCard));
-        runtime.toast_hover_pause = Some(paused);
+        runtime.toast_expiry_pause = Some(paused);
         let focused = runtime.toasts.toasts()[0].surface.surface;
         runtime.pointer_focus = PointerFocus::Toast(focused);
         let mut duplicate = synthetic_toast_surface();
@@ -7676,7 +8233,7 @@ mod tests {
         assert_eq!(runtime.toasts.toasts().len(), 1);
         assert_eq!(runtime.pointer_focus, PointerFocus::None);
         assert!(runtime.toast_hover.is_none());
-        assert!(runtime.toast_hover_pause.is_none());
+        assert!(runtime.toast_expiry_pause.is_none());
         let record = runtime
             .state
             .records()
@@ -7693,13 +8250,13 @@ mod tests {
         let paused = runtime.state.visible_toasts()[0];
         runtime.state.pause_expiry(paused, Duration::ZERO);
         runtime.toast_hover = Some((0, CardZone::WholeCard));
-        runtime.toast_hover_pause = Some(paused);
+        runtime.toast_expiry_pause = Some(paused);
 
         runtime.toggle_center();
 
         assert!(runtime.state.center_open());
         assert!(runtime.toast_hover.is_none());
-        assert!(runtime.toast_hover_pause.is_none());
+        assert!(runtime.toast_expiry_pause.is_none());
         let record = runtime
             .state
             .records()
@@ -7718,7 +8275,7 @@ mod tests {
         let lifecycle = runtime.state.visible_toasts()[0];
         runtime.state.pause_expiry(lifecycle, Duration::ZERO);
         runtime.toast_hover = Some((0, CardZone::WholeCard));
-        runtime.toast_hover_pause = Some(lifecycle);
+        runtime.toast_expiry_pause = Some(lifecycle);
 
         runtime.destroy_toasts();
 

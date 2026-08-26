@@ -6,7 +6,8 @@
 //! [`super::card`], not here.
 
 use super::card::{
-    CARD_GAP, CARD_WIDTH, Card, CardColors, CardIntent, CardRecord, CardZone, MAX_CARD_HEIGHT,
+    BODY_LINE_HEIGHT, BODY_LINES, CARD_GAP, CARD_WIDTH, Card, CardColors, CardIntent, CardRecord,
+    CardZone, EXPANDED_BODY_LINES, MAX_CARD_HEIGHT,
 };
 use crate::shared::ui::{IconGlyph, Rect, RoundedRect, Text};
 
@@ -42,6 +43,27 @@ pub(crate) const DEFAULT_VISIBLE_CARDS: usize = 4;
 
 pub(crate) const SURFACE_WIDTH: u32 = (CARD_WIDTH + OUTER_PADDING * 2.0) as u32;
 
+/// What opening one card to this many body lines costs the column.
+///
+/// The body band is the only part of a card whose size changes, so the extra room an opened card
+/// needs is exactly the lines it gained. Counted in whole lines, and the budget below is derived
+/// from the same step, so what the surface grows by is what a card can grow into.
+const fn opened_body_extra(lines: u16) -> u32 {
+    lines.saturating_sub(BODY_LINES) as u32 * BODY_LINE_HEIGHT as u32
+}
+
+/// The room the column keeps back so one card can always be opened to its full budget.
+///
+/// Reserved up front rather than taken from what happens to be left. Room found afterward is
+/// whatever the card count rounded away — nine lines on one screen, none on the next — and a
+/// control that opens a two-line message into a three-line one reads as broken rather than as
+/// bounded. Reserving it makes the count and the budget agree by construction.
+///
+/// Paid whether or not anything is open, which is what costs the column a card. That is the
+/// trade: a column one card shorter is worth more than a column that cannot open the message
+/// somebody is trying to read.
+const RESERVED_EXPANSION: u32 = opened_body_extra(EXPANDED_BODY_LINES);
+
 /// How many cards an output this tall has room for, and never fewer than one.
 ///
 /// A column is as long as the screen it is on: a laptop panel should not be asked to draw past
@@ -50,10 +72,16 @@ pub(crate) const SURFACE_WIDTH: u32 = (CARD_WIDTH + OUTER_PADDING * 2.0) as u32;
 /// card is drawn inside the surface this number sizes — counting against an average would clip
 /// exactly the cards that earned their height.
 ///
-/// One card is the floor. A screen too short to fit even that is a screen the column is
-/// unreadable on either way, and showing nothing would lose the notification instead.
+/// [`RESERVED_EXPANSION`] comes off the screen before any card is counted, so the column stops
+/// one card short of what it could physically hold and the room to open one is always there.
+///
+/// One card is the floor, reservation included. A screen too short to fit even that is a screen
+/// the column is unreadable on either way, and showing nothing would lose the notification
+/// instead — a screen that short simply offers no expansion, which [`expanded_body_budget`]
+/// answers on its own.
 pub(crate) const fn visible_cards(output_height: u32) -> usize {
-    let available = output_height.saturating_sub(TOP_PADDING as u32 + BOTTOM_MARGIN as u32);
+    let available = output_height
+        .saturating_sub(TOP_PADDING as u32 + BOTTOM_MARGIN as u32 + RESERVED_EXPANSION);
     // The gap is added back because the last card in a column has no gap under it, so N cards
     // cost `N * CARD_STEP - CARD_GAP` rather than `N * CARD_STEP`.
     let fits = (available + CARD_GAP as u32) / CARD_STEP;
@@ -61,9 +89,47 @@ pub(crate) const fn visible_cards(output_height: u32) -> usize {
 }
 
 /// How tall the surface must be to hold that many cards at their worst.
+///
+/// The collapsed column only. The reserved room is spent by [`expanded_surface_height`] while a
+/// card is open and given back the moment it closes, so this stays the height a close restores —
+/// a surface that carried the reservation at rest would be a screen's worth of transparent
+/// nothing under every column that never opened anything.
 pub(crate) const fn surface_height(visible: usize) -> u32 {
     let visible = if visible < 1 { 1 } else { visible as u32 };
     TOP_PADDING as u32 + visible * CARD_STEP - CARD_GAP as u32 + BOTTOM_MARGIN as u32
+}
+
+/// How tall the surface must be while one card is opened to that many body lines.
+///
+/// One card, never more. The column keeps at most one open at a time, so the worst case this has
+/// to be allocated for is every card at its tallest plus one opened body — a column where each
+/// card could be open at once would have the whole screen for a worst case.
+pub(crate) const fn expanded_surface_height(visible: usize, lines: u16) -> u32 {
+    surface_height(visible) + opened_body_extra(lines)
+}
+
+/// How many body lines an opened card may show on an output this tall.
+///
+/// The full [`EXPANDED_BODY_LINES`] on every screen the reservation fits, which is what reserving
+/// it up front buys: the count already left this room, so the budget is not what rounding
+/// happened to spare.
+///
+/// The clamp below it is the edge case that reservation cannot cover — a screen too short for
+/// even one reserved slot, where the column falls back to its floor of one card. There the budget
+/// is whatever the screen genuinely has left, in whole body lines, because a card opened past it
+/// would be drawn off the bottom of the output and a surface grown past the screen has its last
+/// card clipped rather than shown. With nothing at all to spare it answers the collapsed budget,
+/// which is a column that offers no expand control rather than one whose control opens onto
+/// nothing.
+pub(crate) const fn expanded_body_budget(output_height: u32) -> u16 {
+    let column = surface_height(visible_cards(output_height));
+    let spare = output_height.saturating_sub(column) / BODY_LINE_HEIGHT as u32;
+    let budget = BODY_LINES as u32 + spare;
+    if budget > EXPANDED_BODY_LINES as u32 {
+        EXPANDED_BODY_LINES
+    } else {
+        budget as u16
+    }
 }
 
 /// Whether this card has stopped being a control.
@@ -293,10 +359,11 @@ mod tests {
                 surface <= height || visible == 1,
                 "{visible} cards need {surface} on a screen of {height}"
             );
-            // And it takes every card the screen has room for, rather than stopping short.
+            // And it takes every card the screen has room for once the room to open one has been
+            // kept back — one more would fit only by spending the reservation.
             assert!(
-                surface_height(visible + 1) > height,
-                "{} cards would still have fit in {height}",
+                expanded_surface_height(visible + 1, EXPANDED_BODY_LINES) > height,
+                "{} cards would still have left room to open one in {height}",
                 visible + 1
             );
         }
@@ -309,6 +376,84 @@ mod tests {
         assert_eq!(visible_cards(0), 1);
         assert_eq!(visible_cards(1), 1);
         assert_eq!(visible_cards(MAX_CARD_HEIGHT as u32), 1);
+    }
+
+    #[test]
+    fn the_column_keeps_a_card_back_so_one_can_always_be_opened() {
+        // What the reservation costs, on the screens people actually have. A slot each, and on a
+        // 720 panel two — the room one opened card needs is a little more than one card's step,
+        // so which side of a step it lands on decides whether it takes one slot or two.
+        for (height, cards) in [(768, 3), (1080, 5), (1440, 7), (1600, 8), (2160, 11)] {
+            assert_eq!(visible_cards(height), cards, "on a screen of {height}");
+        }
+
+        // And what it buys: the whole budget, on every one of them, rather than whatever the
+        // count happened to round away.
+        for height in [768, 1080, 1200, 1440, 1600, 2160, 4320] {
+            assert_eq!(
+                expanded_body_budget(height),
+                EXPANDED_BODY_LINES,
+                "on a screen of {height}"
+            );
+        }
+    }
+
+    #[test]
+    fn a_screen_too_short_to_reserve_still_shows_a_column() {
+        // The floor outranks the reservation: a screen that cannot hold a card and the room to
+        // open it still shows the card, and simply offers less to open — down to nothing at all.
+        let floor = surface_height(1);
+        assert_eq!(visible_cards(floor), 1);
+        assert_eq!(visible_cards(floor + RESERVED_EXPANSION - 1), 1);
+        assert!(expanded_body_budget(floor + RESERVED_EXPANSION - 1) < EXPANDED_BODY_LINES);
+        assert_eq!(expanded_body_budget(floor), BODY_LINES);
+
+        // One card and the room to open it fully is exactly where the reservation starts paying.
+        assert_eq!(visible_cards(floor + RESERVED_EXPANSION), 1);
+        assert_eq!(
+            expanded_body_budget(floor + RESERVED_EXPANSION),
+            EXPANDED_BODY_LINES
+        );
+    }
+
+    #[test]
+    fn an_opened_card_never_pushes_the_surface_past_the_screen() {
+        // The budget exists for exactly this: the column is already sized for its worst case, so
+        // whatever a card opens into has to come out of what the screen has left.
+        for height in [240, 600, 720, 768, 800, 1080, 1200, 1440, 1600, 2160, 4320] {
+            let visible = visible_cards(height);
+            let budget = expanded_body_budget(height);
+            let opened = expanded_surface_height(visible, budget);
+            assert!(
+                opened <= height,
+                "an open card needs {opened} on a screen of {height}"
+            );
+            assert!(
+                (BODY_LINES..=EXPANDED_BODY_LINES).contains(&budget),
+                "{budget} lines is not a budget a card can draw"
+            );
+        }
+    }
+
+    #[test]
+    fn a_screen_with_no_room_to_spare_offers_no_expansion() {
+        // Collapsed is the floor. A screen that cannot hold one more line answers the budget a
+        // card already has, which reads as no expand control rather than one that opens nothing.
+        assert_eq!(expanded_body_budget(0), BODY_LINES);
+        assert_eq!(expanded_body_budget(surface_height(1)), BODY_LINES);
+        assert_eq!(expanded_body_budget(surface_height(1) - 1), BODY_LINES);
+    }
+
+    #[test]
+    fn closing_the_open_card_gives_the_surface_back_exactly() {
+        // Not approximately: the collapsed column is the height the surface was allocated at, and
+        // a close that left a few pixels behind would keep them for the rest of the session.
+        for visible in 1..=8 {
+            assert_eq!(
+                expanded_surface_height(visible, BODY_LINES),
+                surface_height(visible)
+            );
+        }
     }
 
     struct Entry {
@@ -338,12 +483,12 @@ mod tests {
                 // A toast is put away, not thrown out.
                 deletes: false,
                 focused: false,
-                allows_expansion: false,
                 expiry_fraction: None,
                 app_name: "Example App",
                 age: "2m",
                 app_name_width: 64.0,
                 body_lines: BODY_LINES,
+                allows_expansion: true,
                 expanded: false,
                 arrival: 1.0,
                 departure: 0.0,
@@ -361,6 +506,35 @@ mod tests {
                 actionable: true,
             })
             .collect()
+    }
+
+    #[test]
+    fn an_opened_card_pushes_the_column_down_instead_of_over_it() {
+        // A card grows into room the column gives it, never over the card under it: every later
+        // top follows this one's real height, and the surface grown for it holds the result.
+        let entries = entries(4);
+        let mut records = records(&entries);
+        records[1].body_lines = EXPANDED_BODY_LINES;
+        records[1].expanded = true;
+
+        let cards = ToastStack::new(4).cards(&records);
+
+        for pair in cards.windows(2) {
+            let above = pair[0].layout.bounds;
+            let below = pair[1].layout.bounds;
+            assert!(
+                above.y + above.height + CARD_GAP <= below.y,
+                "a card ending at {} overlaps the one starting at {}",
+                above.y + above.height,
+                below.y
+            );
+        }
+        let last = cards.last().expect("the column drew every card").layout;
+        assert!(
+            last.bounds.y + last.bounds.height
+                <= expanded_surface_height(4, EXPANDED_BODY_LINES) as f32,
+            "the column runs past the surface grown for it"
+        );
     }
 
     #[test]
@@ -583,7 +757,7 @@ mod tests {
     }
 
     #[test]
-    fn a_long_toast_stays_collapsed_without_an_expand_zone_or_intent() {
+    fn a_long_toast_offers_the_control_that_opens_it() {
         let entries = entries(1);
         let mut records = records(&entries);
         records[0].body_lines = u16::MAX;
@@ -591,28 +765,30 @@ mod tests {
         let card = stack.cards(&records)[0];
 
         assert_eq!(records[0].body_lines, u16::MAX);
+        // Still two lines until it is opened: the control is what the rest is behind.
         assert_eq!(records[0].visible_body_lines(), BODY_LINES);
-        assert!(card.expand.is_none());
+        let expand = card.expand.expect("a long toast offers the control");
 
-        let former_expand = (
-            card.dismiss.x + card.dismiss.width * 0.5,
-            card.dismiss.y + card.dismiss.height + 7.0,
+        let aim = (
+            expand.x + expand.width * 0.5,
+            expand.y + expand.height * 0.5,
         );
-        assert_ne!(
-            stack.hover(former_expand.0, former_expand.1, &records),
+        assert_eq!(
+            stack.hover(aim.0, aim.1, &records),
             Some((0, CardZone::Expand))
         );
-        assert_ne!(
-            stack.hit(former_expand.0, former_expand.1, &records),
+        assert_eq!(
+            stack.hit(aim.0, aim.1, &records),
             Some((0, CardIntent::ToggleExpanded))
         );
 
         let scene = stack.scene(&records, None, 1.0, COLORS);
-        assert_eq!(scene.icon_glyphs.len(), 1, "toast draws only dismiss");
-        assert_eq!(scene.icon_glyphs[0].visual_bounds, card.dismiss);
-        assert_eq!(
-            scene.icon_glyphs[0].style.font_stack,
-            crate::shared::ui::FontStack::SYMBOLS
+        assert_eq!(scene.icon_glyphs.len(), 2, "toast draws expand and dismiss");
+        assert!(
+            scene
+                .icon_glyphs
+                .iter()
+                .all(|glyph| glyph.style.font_stack == crate::shared::ui::FontStack::SYMBOLS)
         );
         let body = scene
             .text
@@ -622,6 +798,23 @@ mod tests {
             .expect("toast body stays constrained");
         assert_eq!(body.maximum_lines, BODY_LINES);
         assert_eq!(body.overflow, crate::shared::ui::TextOverflow::EndEllipsis);
+    }
+
+    #[test]
+    fn a_toast_whose_body_already_fits_offers_no_control() {
+        // The control answers overflow, not length: a card whose body ends inside two lines has
+        // nothing behind it to open.
+        let entries = entries(1);
+        let records = records(&entries);
+        let stack = ToastStack::default();
+
+        assert_eq!(records[0].body_lines, BODY_LINES);
+        assert!(stack.cards(&records)[0].expand.is_none());
+        assert_eq!(
+            stack.scene(&records, None, 1.0, COLORS).icon_glyphs.len(),
+            1,
+            "a short toast draws only dismiss"
+        );
     }
 
     #[test]
