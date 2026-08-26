@@ -417,24 +417,25 @@ impl Bars {
         self.focus_motion.remaining(now)
     }
 
-    /// Marks a workspace urgent from a resolved `urgent>>ADDRESS` event. Refuses one already
-    /// focused, so a resolved event can never fight the invariant that a workspace you're
-    /// looking at is never also urgent. Returns whether anything actually changed, so the caller
-    /// knows whether to redraw.
-    pub(crate) fn replace_urgent(&mut self, urgency: &[(i32, bool)]) -> bool {
-        let before = self.urgent_workspaces.clone();
-        self.urgent_workspaces.clear();
-        for (workspace_id, urgent) in urgency {
-            if *urgent
-                && !self
-                    .workspaces
-                    .iter()
-                    .any(|workspace| workspace.id == *workspace_id && workspace.focused)
+    /// Marks the workspaces resolved from `urgent>>ADDRESS` events. Strictly additive: a
+    /// resolution only ever adds marks, because the snapshot behind it says where the urgent
+    /// clients are, not that everything else stopped being urgent — un-marking belongs solely to
+    /// the focus paths and to `clear_workspaces`. Refuses a workspace already focused, so a
+    /// resolution can never fight the invariant that a workspace you're looking at is never also
+    /// urgent. Returns whether anything actually changed, so the caller knows whether to redraw.
+    pub(crate) fn resolve_urgent(&mut self, workspaces: &[i32]) -> bool {
+        let mut changed = false;
+        for workspace_id in workspaces {
+            if self
+                .workspaces
+                .iter()
+                .any(|workspace| workspace.id == *workspace_id && workspace.focused)
             {
-                self.urgent_workspaces.insert(*workspace_id);
+                continue;
             }
+            changed |= self.urgent_workspaces.insert(*workspace_id);
         }
-        before != self.urgent_workspaces
+        changed
     }
 
     #[cfg(test)]
@@ -889,6 +890,25 @@ mod tests {
         // Workspace 2 is the focused one on DP-1.
         assert!(!bars.mark_urgent(2));
         assert!(!bars.workspaces_for("DP-1", Duration::ZERO)[1].urgent);
+        // The resolution path holds the same invariant.
+        assert!(!bars.resolve_urgent(&[2]));
+        assert!(!bars.workspaces_for("DP-1", Duration::ZERO)[1].urgent);
+    }
+
+    #[test]
+    fn a_resolution_adds_marks_without_dropping_the_ones_already_held() {
+        let mut bars = Bars::default();
+        bars.adopt_workspaces(WORKSPACES, MONITORS, Some("DP-1"), Duration::ZERO);
+
+        // Workspace 1 became urgent earlier; a later event resolves to workspace 99, one the
+        // topology has not caught up with yet. The second resolution says nothing about
+        // workspace 1, so it must keep its mark — only focus and stream loss un-mark.
+        assert!(bars.resolve_urgent(&[1]));
+        assert!(bars.resolve_urgent(&[99]));
+
+        assert!(bars.workspaces_for("DP-1", Duration::ZERO)[0].urgent);
+        // Resolving the same workspaces again changes nothing, so nothing redraws for it.
+        assert!(!bars.resolve_urgent(&[1, 99]));
     }
 
     #[test]

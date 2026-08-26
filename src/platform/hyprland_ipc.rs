@@ -369,44 +369,42 @@ pub(crate) fn parse_active_workspaces(reply: &str) -> Vec<(String, i32)> {
     active
 }
 
-/// Resolves one client's current workspace id from a `j/clients` reply, given the bare-hex
-/// address a raw `urgent>>ADDRESS` event names.
+/// Resolves each pending urgent client address to its current workspace id from a `j/clients`
+/// reply. The addresses come from raw `urgent>>ADDRESS` events; an address the reply does not
+/// name — the client closed between the event and the snapshot — simply resolves to nothing.
 ///
 /// Splitting on the `"address"` key — not on `{` — is deliberate and for the same reason
 /// [`parse_active_workspaces`] splits on `"activeWorkspace"`: each client's `workspace` is a
 /// nested object, so slicing on braces alone would separate a client's own fields from its
 /// workspace id. Splitting on the key keeps them paired: everything between one client's
 /// `"address"` and the next belongs to that one client, `workspace.id` included.
-///
-/// A `j/clients` reply's own `address` field carries a `0x` prefix the event socket's bare-hex
-/// form does not, so both sides are normalized before comparing.
-pub(crate) fn parse_client_urgencies(reply: &str) -> Vec<(i32, bool)> {
+pub(crate) fn resolve_urgent_workspaces(reply: &str, addresses: &[String]) -> Vec<i32> {
     reply
         .split("\"address\":")
         .skip(1)
         .filter_map(|segment| {
-            let urgent = segment
-                .split("\"urgent\":")
-                .nth(1)?
-                .split([',', '}'])
-                .next()?
-                .trim()
-                == "true";
-            let workspace = field(segment, "\"id\":")?.trim().parse().ok()?;
-            Some((workspace, urgent))
+            let candidate = segment.split('"').nth(1)?;
+            addresses
+                .iter()
+                .any(|address| same_client_address(candidate, address))
+                .then(|| field(segment, "\"id\":")?.trim().parse::<i32>().ok())
+                .flatten()
         })
         .collect()
 }
 
-#[cfg(test)]
-pub(crate) fn parse_client_workspace(reply: &str, address: &str) -> Option<i32> {
-    let address = address.trim_start_matches("0x");
-    reply.split("\"address\":").skip(1).find_map(|segment| {
-        let candidate = segment.split('"').nth(1)?;
-        (candidate.trim_start_matches("0x") == address)
-            .then(|| field(segment, "\"id\":")?.trim().parse::<i32>().ok())
-            .flatten()
-    })
+/// Whether two hex client addresses name the same client. A `j/clients` reply's `address` field
+/// carries a `0x` prefix the event socket's bare-hex form does not, and hex admits case and
+/// leading-zero variation, so both sides are normalized before comparing.
+fn same_client_address(reply_form: &str, event_form: &str) -> bool {
+    fn bare(address: &str) -> &str {
+        let stripped = address
+            .strip_prefix("0x")
+            .or_else(|| address.strip_prefix("0X"))
+            .unwrap_or(address);
+        stripped.trim_start_matches('0')
+    }
+    bare(reply_form).eq_ignore_ascii_case(bare(event_form))
 }
 
 fn field<'a>(object: &'a str, key: &str) -> Option<&'a str> {
@@ -638,34 +636,69 @@ mod tests {
 
     #[test]
     fn a_known_addresses_workspace_id_is_resolved_from_clients() {
-        assert_eq!(parse_client_workspace(CLIENTS, "55c55ca53e20"), Some(8));
+        // A raw event line carries the bare form; the reply carries `0x`. Both resolve.
+        assert_eq!(
+            resolve_urgent_workspaces(CLIENTS, &["55c55ca53e20".to_owned()]),
+            vec![8]
+        );
+        assert_eq!(
+            resolve_urgent_workspaces(CLIENTS, &["0x55c55ca53e20".to_owned()]),
+            vec![8]
+        );
         // Proves the split-on-key technique isn't only correct for the first entry.
-        assert_eq!(parse_client_workspace(CLIENTS, "1a2b3c4d5e6f"), Some(3));
+        assert_eq!(
+            resolve_urgent_workspaces(CLIENTS, &["1a2b3c4d5e6f".to_owned()]),
+            vec![3]
+        );
     }
 
     #[test]
-    fn an_address_with_the_0x_prefix_still_resolves() {
-        // A raw event line carries the bare form, but a caller passing the reply's own form
-        // (with `0x`) must resolve identically.
-        assert_eq!(parse_client_workspace(CLIENTS, "0x55c55ca53e20"), Some(8));
+    fn address_comparison_ignores_hex_case() {
+        assert_eq!(
+            resolve_urgent_workspaces(CLIENTS, &["55C55CA53E20".to_owned()]),
+            vec![8]
+        );
+        assert_eq!(
+            resolve_urgent_workspaces(CLIENTS, &["0X1A2B3C4D5E6F".to_owned()]),
+            vec![3]
+        );
+    }
+
+    #[test]
+    fn every_pending_address_resolves_to_its_own_workspace() {
+        // Two urgent events coalesced into one snapshot must both resolve, and an unknown
+        // address alongside them takes nothing away from the ones that are known.
+        assert_eq!(
+            resolve_urgent_workspaces(
+                CLIENTS,
+                &[
+                    "55c55ca53e20".to_owned(),
+                    "deadbeef".to_owned(),
+                    "1a2b3c4d5e6f".to_owned(),
+                ]
+            ),
+            vec![8, 3]
+        );
     }
 
     #[test]
     fn an_unknown_address_resolves_to_nothing() {
-        assert_eq!(parse_client_workspace(CLIENTS, "deadbeef"), None);
-    }
-
-    #[test]
-    fn client_snapshot_preserves_true_and_false_urgency() {
-        let clients = r#"[{"address":"0x1","workspace":{"id":3},"urgent":true},{"address":"0x2","workspace":{"id":4},"urgent":false}]"#;
-        assert_eq!(parse_client_urgencies(clients), vec![(3, true), (4, false)]);
+        // The client closed between the event and the snapshot. Urgency is a hint the bar can
+        // afford to miss, so this is silence rather than an error.
+        assert!(resolve_urgent_workspaces(CLIENTS, &["deadbeef".to_owned()]).is_empty());
     }
 
     #[test]
     fn a_malformed_clients_reply_yields_nothing_rather_than_guesses() {
-        for reply in ["", "[]", "not json", "[{}]"] {
+        for reply in [
+            "",
+            "[]",
+            "not json",
+            "[{}]",
+            r#"[{"address": "0x55c55ca53e20"}]"#,
+        ] {
             assert!(
-                parse_client_workspace(reply, "55c55ca53e20").is_none(),
+                resolve_urgent_workspaces(reply, &["55c55ca53e20".to_owned()]).is_empty(),
                 "{reply}"
             );
         }

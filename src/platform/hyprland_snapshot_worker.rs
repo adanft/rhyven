@@ -36,7 +36,11 @@ pub(crate) struct SnapshotDemand {
     pub(crate) epoch: u64,
     pub(crate) connection_epoch: u64,
     pub(crate) paths: SocketPaths,
-    pub(crate) urgent: bool,
+    /// Client addresses from `urgent>>ADDRESS` events still waiting to be resolved to a
+    /// workspace. Non-empty is what makes a demand fetch `j/clients` at all, and the addresses
+    /// ride the demand — not runtime state — so a snapshot answers only for the events that
+    /// asked for it.
+    pub(crate) urgent_addresses: Vec<String>,
 }
 
 impl SnapshotDemand {
@@ -49,10 +53,10 @@ impl SnapshotDemand {
                 request: "".into(),
                 event: "".into(),
             },
-            urgent: false,
+            urgent_addresses: Vec::new(),
         }
     }
-    pub(crate) fn urgent(epoch: u64) -> Self {
+    pub(crate) fn urgent(epoch: u64, address: String) -> Self {
         Self {
             kind: SnapshotKind::Urgent,
             epoch,
@@ -61,7 +65,7 @@ impl SnapshotDemand {
                 request: "".into(),
                 event: "".into(),
             },
-            urgent: true,
+            urgent_addresses: vec![address],
         }
     }
     pub(crate) fn full(epoch: u64) -> Self {
@@ -73,7 +77,7 @@ impl SnapshotDemand {
                 request: "".into(),
                 event: "".into(),
             },
-            urgent: false,
+            urgent_addresses: Vec::new(),
         }
     }
 
@@ -81,7 +85,13 @@ impl SnapshotDemand {
         if newer.kind == SnapshotKind::Full {
             self.kind = SnapshotKind::Full;
         }
-        self.urgent |= newer.urgent;
+        // A union, not a replacement: every urgent event coalesced into one snapshot must still
+        // resolve, however many landed before the worker got to it.
+        for address in newer.urgent_addresses {
+            if !self.urgent_addresses.contains(&address) {
+                self.urgent_addresses.push(address);
+            }
+        }
         self.epoch = self.epoch.max(newer.epoch);
         self.connection_epoch = self.connection_epoch.max(newer.connection_epoch);
         if newer.epoch >= self.epoch {
@@ -95,6 +105,10 @@ pub(crate) struct HyprlandSnapshot {
     pub(crate) workspaces: Option<String>,
     pub(crate) monitors: Option<String>,
     pub(crate) clients: Option<String>,
+    /// The addresses the demand carried, echoed back so the drain resolves this snapshot's
+    /// `clients` against exactly the events that requested it — never against addresses that
+    /// arrived after, or from a different connection epoch.
+    pub(crate) urgent_addresses: Vec<String>,
     pub(crate) epoch: u64,
     pub(crate) connection_epoch: u64,
     pub(crate) failed: bool,
@@ -272,21 +286,21 @@ fn run(
         } else {
             None
         };
-        let clients = demand
-            .urgent
+        let clients = (!demand.urgent_addresses.is_empty())
             .then(|| request(&demand.paths, "j/clients"))
             .flatten();
         let snapshot = HyprlandSnapshot {
             workspaces,
             monitors,
             clients,
+            urgent_addresses: demand.urgent_addresses,
             epoch: demand.epoch,
             connection_epoch: demand.connection_epoch,
             failed: false,
         };
         let failed = (demand.kind != SnapshotKind::Urgent && snapshot.monitors.is_none())
             || (demand.kind == SnapshotKind::Full && snapshot.workspaces.is_none())
-            || (demand.urgent && snapshot.clients.is_none());
+            || (!snapshot.urgent_addresses.is_empty() && snapshot.clients.is_none());
         publish(&result, HyprlandSnapshot { failed, ..snapshot });
         signal(wake.as_raw_fd());
     }
@@ -342,6 +356,22 @@ mod tests {
         assert_eq!(demand.kind, SnapshotKind::Full);
         assert_eq!(demand.epoch, 3);
     }
+
+    #[test]
+    fn demand_merge_unions_urgent_addresses() {
+        // Two urgent events landing before the worker wakes coalesce into one demand, and both
+        // must still resolve. A repeated address stays a single entry, and a structural merge
+        // in between drops none of them.
+        let mut demand = SnapshotDemand::urgent(1, "aaa".into());
+        demand.merge(SnapshotDemand::full(2));
+        demand.merge(SnapshotDemand::urgent(3, "bbb".into()));
+        demand.merge(SnapshotDemand::urgent(4, "aaa".into()));
+        assert_eq!(demand.kind, SnapshotKind::Full);
+        assert_eq!(
+            demand.urgent_addresses,
+            vec!["aaa".to_owned(), "bbb".to_owned()]
+        );
+    }
     #[test]
     fn submit_wakes_worker_and_shutdown_joins() {
         let (commands, invoked) = mpsc::sync_channel(2);
@@ -391,6 +421,7 @@ mod tests {
                 workspaces: Some("w".into()),
                 monitors: Some("m1".into()),
                 clients: None,
+                urgent_addresses: Vec::new(),
                 epoch: 1,
                 connection_epoch: 1,
                 failed: false,
@@ -402,6 +433,7 @@ mod tests {
                 workspaces: None,
                 monitors: Some("m2".into()),
                 clients: None,
+                urgent_addresses: Vec::new(),
                 epoch: 2,
                 connection_epoch: 1,
                 failed: false,
@@ -425,6 +457,7 @@ mod tests {
             workspaces: workspaces.map(str::to_owned),
             monitors: monitors.map(str::to_owned),
             clients: clients.map(str::to_owned),
+            urgent_addresses: Vec::new(),
             epoch,
             connection_epoch: 2,
             failed: false,
@@ -544,9 +577,9 @@ mod tests {
         }))
         .unwrap();
         let guard = worker.state.lock().unwrap();
-        assert!(!worker.submit(SnapshotDemand::urgent(7)));
+        assert!(!worker.submit(SnapshotDemand::urgent(7, "5c3287b0a690".into())));
         drop(guard);
-        assert!(worker.submit(SnapshotDemand::urgent(7)));
+        assert!(worker.submit(SnapshotDemand::urgent(7, "5c3287b0a690".into())));
         for _ in 0..10_000 {
             if let Some(result) = worker.drain().into_iter().next() {
                 assert_eq!(result.clients.as_deref(), Some("clients"));

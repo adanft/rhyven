@@ -4959,6 +4959,7 @@ mod tests {
             workspaces: Some("old".into()),
             monitors: Some("old".into()),
             clients: Some("old".into()),
+            urgent_addresses: vec!["5c3287b0a690".into()],
             epoch: 1,
             connection_epoch: 3,
             failed: false,

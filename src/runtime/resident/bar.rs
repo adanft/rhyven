@@ -272,14 +272,17 @@ impl ResidentRuntime {
         }
     }
 
-    /// Resolves one urgent client to its workspace via `j/clients`. A missing socket, a failed
-    /// or timed-out request, or an address `j/clients` doesn't report all degrade to doing
-    /// nothing — urgency is a hint the bar can afford to miss, not a fact anything else depends
-    fn handle_urgent(&mut self, _address: &str) {
+    /// Resolves one urgent client to its workspace via `j/clients`. The event's address rides
+    /// the demand — and comes back with the snapshot — so the resolution answers for exactly
+    /// this event, and every urgent event coalesced before the snapshot runs still resolves. A
+    /// missing socket, a failed or timed-out request, or an address `j/clients` doesn't report
+    /// all degrade to doing nothing — urgency is a hint the bar can afford to miss, not a fact
+    /// anything else depends on.
+    fn handle_urgent(&mut self, address: &str) {
         let Some(paths) = self.hypr_sockets.clone() else {
             return;
         };
-        let mut demand = SnapshotDemand::urgent(self.hypr_focus_epoch);
+        let mut demand = SnapshotDemand::urgent(self.hypr_focus_epoch, address.to_owned());
         demand.connection_epoch = self.hypr_connection_epoch;
         demand.paths = paths;
         self.submit_hypr_demand(demand);
@@ -384,10 +387,15 @@ impl ResidentRuntime {
             if snapshot.failed {
                 continue;
             }
+            // Resolved against the addresses that rode this snapshot's own demand, so a stale
+            // snapshot can never answer for events that arrived after it was requested.
             if let Some(clients) = snapshot.clients.as_deref()
                 && self
                     .bars
-                    .replace_urgent(&hyprland_ipc::parse_client_urgencies(clients))
+                    .resolve_urgent(&hyprland_ipc::resolve_urgent_workspaces(
+                        clients,
+                        &snapshot.urgent_addresses,
+                    ))
             {
                 self.bars.mark_all_dirty();
                 self.try_render();
