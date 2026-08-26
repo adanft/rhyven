@@ -173,8 +173,9 @@ pub(crate) struct CardColors {
     /// name already wears makes the two runs one, and the urgency the name carries disappears in
     /// the case it has to read in most.
     pub age_text: Color,
-    /// Urgency accents, worn by the sender's name. Low is deliberately muted rather than
-    /// coloured: a notification nobody needs to act on should not compete with one that matters.
+    /// Urgency accents, worn by the sender's name. A ramp that runs quiet to loud: low is the
+    /// header's own subtle tone, so a notification nobody needs to act on carries no more weight
+    /// than the age beside it, and every step above it is louder than the one below.
     pub accent_low: Color,
     pub accent_normal: Color,
     pub accent_critical: Color,
@@ -213,7 +214,10 @@ impl CardColors {
             // The sender's name is the one run in the header that carries urgency, so the age
             // beside it stays out of the accent range entirely.
             age_text: palette.text_subtle,
-            accent_low: palette.text_muted,
+            // Muted text is brighter than the header's own tone, so a low card drawn in it shouted
+            // louder than the quiet things around it. The bottom of the ramp has to be the
+            // quietest thing on the card, not merely a step down from normal.
+            accent_low: palette.text_subtle,
             accent_normal: palette.info,
             accent_critical: palette.danger,
         }
@@ -1869,6 +1873,30 @@ mod tests {
         // And the card's own fill never carries it either.
         assert_eq!(critical_shapes[0].fill, COLORS.card_background);
         assert_eq!(normal_shapes[0].fill, COLORS.card_background);
+    }
+
+    #[test]
+    fn a_low_notification_is_the_quietest_thing_in_its_own_header() {
+        let mut subject = record(&[], &[]);
+        subject.urgency = Urgency::Low;
+        let card = Card::new(16.0, 92.0, &subject);
+        let mut text = Vec::new();
+        compose_text_and_shapes(&card, &subject, None, 1.0, &mut Vec::new(), &mut text);
+
+        // The bottom of the ramp is the header's own tone, so nothing in a low card's header
+        // stands out from anything else in it — which is the whole claim a low urgency makes.
+        for content in ["Example App", HEADER_SEPARATOR, "2m"] {
+            let ink = text
+                .iter()
+                .find(|item| item.content == content)
+                .map(|item| item.style.color)
+                .expect("the run was composed");
+            assert_eq!(ink, COLORS.header_text, "{content}");
+        }
+        // And the three steps still say three different things.
+        assert_ne!(COLORS.accent_low, COLORS.accent_normal);
+        assert_ne!(COLORS.accent_normal, COLORS.accent_critical);
+        assert_ne!(COLORS.accent_low, COLORS.accent_critical);
     }
 
     #[test]
