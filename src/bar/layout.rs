@@ -76,9 +76,6 @@ const MODULE_VALUE_CHAR_WIDTH: f32 = 7.5;
 /// A small badge dot, not sized to match anything else — it only ever needs to read as "there is
 /// something," never to be legible on its own.
 const MODULE_BADGE_SIZE: f32 = 6.0;
-/// How far below its module's top edge the badge sits. Inside the plate, not overhanging it:
-/// the dot annotates the bell, and a mark floating on bare wallpaper annotates nothing.
-const MODULE_BADGE_INSET: f32 = 6.0;
 /// Every module reading and glyph, at the reference bar's own text size.
 const LABEL_SIZE: f32 = 16.0;
 /// The number inside a workspace pill, which is smaller than every other label on the bar.
@@ -810,15 +807,16 @@ fn draw_module<'a>(
     }
 
     // A badge is for something genuinely unread. Every other state a module can be in is already
-    // carried by its glyph and tint, which is why nothing else sets one. Inside the plate, at
-    // the module's own top-right corner: the dot annotates the bell, and a mark floating past
-    // the plate onto bare wallpaper annotates nothing.
+    // carried by its glyph and tint, which is why nothing else sets one. Anchored to the glyph's
+    // own top-right corner rather than to the plate's: the dot annotates the bell, and one placed
+    // against the plate edge floats above the mark it is annotating with the plate's own padding
+    // between them.
     if placed.module.badge {
         shapes.push(
             RoundedRect::new(
                 Rect::new(
-                    bounds.x + bounds.width - MODULE_BADGE_SIZE,
-                    bounds.y + MODULE_BADGE_INSET - MODULE_BADGE_SIZE * 0.5,
+                    glyph_slot.x + glyph_slot.width - MODULE_BADGE_SIZE,
+                    glyph_slot.y,
                     MODULE_BADGE_SIZE,
                     MODULE_BADGE_SIZE,
                 ),
@@ -1775,17 +1773,16 @@ mod tests {
         );
         let badge = scene.shapes.last().unwrap();
         assert_eq!(badge.fill, COLORS.module_badge);
-        // Inside the module's own top-right corner, on the plate — a dot floating past the
-        // plate onto bare wallpaper would annotate nothing.
+        // Anchored to the glyph's own top-right corner, wholly inside it. A dot that sat against
+        // the plate's top edge instead would float clear of the bell it annotates.
         let indicator_bounds = nth_module(layout, &unread_row, 0);
+        let glyph_top = indicator_bounds.y + (MODULE_HEIGHT - MODULE_GLYPH_WIDTH) * 0.5;
         assert_eq!(
             badge.bounds.x + badge.bounds.width,
             indicator_bounds.x + indicator_bounds.width
         );
-        assert_eq!(
-            badge.bounds.y + badge.bounds.height * 0.5,
-            indicator_bounds.y + MODULE_BADGE_INSET
-        );
+        assert_eq!(badge.bounds.y, glyph_top);
+        assert!(badge.bounds.y + badge.bounds.height <= glyph_top + MODULE_GLYPH_WIDTH);
     }
 
     #[test]
