@@ -685,12 +685,12 @@ mod tests {
 
     /// The password question exactly as `secret_control` builds it.
     fn secret(typed: &str, revealed: bool) -> Control {
-        secret_control("Cafe", typed, revealed)
+        secret_control("Cafe", typed, revealed, false)
     }
 
     /// The account question, which is the one that has two bands to tell apart.
     fn account() -> Control {
-        enterprise_control("Campus", "student", "secret")
+        enterprise_control("Campus", "student", "secret", false)
     }
 
     fn layout_of(control: &Control) -> PromptLayout {
@@ -1056,6 +1056,40 @@ mod tests {
         assert!(
             !layout.dismisses(x, y),
             "a refused button is still the dialog"
+        );
+    }
+
+    #[test]
+    fn a_question_waiting_on_an_attempt_draws_the_same_refusal_an_empty_one_does() {
+        // One treatment, not a third: a Connect that will not answer is recessed and unlit
+        // whether the field is empty or an `nmcli` is still out. Abandoning stays reachable
+        // throughout, because a question in flight the user cannot leave is a trap.
+        let waiting = secret_control("Cafe", "hunter2", false, true);
+        let layout = layout_of(&waiting);
+        let accept = layout.answer(0);
+        let hover = Some(PromptTarget::Answer(0));
+        let mut view = view(&waiting);
+        view.hover = hover;
+
+        let pill = shape_at(&drawn(view), accept).expect("the accept button");
+        assert_eq!(pill.fill, recessed(&PALETTE));
+        assert_ne!(pill.fill, CONTROL.fill(true));
+        assert_eq!(
+            layout.target_at(
+                accept.x + accept.width * 0.5,
+                accept.y + accept.height * 0.5
+            ),
+            None
+        );
+        assert_eq!(waiting.press_intent(Some(0)), None);
+
+        let cancel = layout.answer(1);
+        assert_eq!(
+            layout.target_at(
+                cancel.x + cancel.width * 0.5,
+                cancel.y + cancel.height * 0.5
+            ),
+            Some(PromptTarget::Answer(1))
         );
     }
 

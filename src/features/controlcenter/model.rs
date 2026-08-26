@@ -801,7 +801,12 @@ pub(crate) fn bluetooth_adapter_control(adapter: &AdapterInfo) -> Control {
 ///
 /// Both fields arrive already rendered — masked or not, caret included. Which of them is a secret
 /// and where the caret sits are facts about the field being edited, and this only places them.
-pub(crate) fn enterprise_control(ssid: &str, identity: &str, password: &str) -> Control {
+pub(crate) fn enterprise_control(
+    ssid: &str,
+    identity: &str,
+    password: &str,
+    busy: bool,
+) -> Control {
     Control {
         id: ControlId::Enterprise,
         section: None,
@@ -812,8 +817,9 @@ pub(crate) fn enterprise_control(ssid: &str, identity: &str, password: &str) -> 
             secondary: Some(password.to_owned()),
             accept: "Connect",
             // Both fields, because both are required: a name with no secret authenticates
-            // nobody, which is what `answer_enterprise` already refuses to send.
-            ready: !identity.is_empty() && !password.is_empty(),
+            // nobody, which is what `answer_enterprise` already refuses to send. And not while an
+            // attempt is still out: a second profile activation would race the first.
+            ready: !identity.is_empty() && !password.is_empty() && !busy,
             // No reveal control here. The band that would carry it is the second of two, and
             // one eye over a pair of fields cannot say which of them it belongs to.
             reveal: None,
@@ -827,7 +833,11 @@ pub(crate) fn enterprise_control(ssid: &str, identity: &str, password: &str) -> 
 /// password read off a screen in a café is one that was not really typed in private — but a
 /// passphrase typed blind and refused is one the user cannot tell from a network that said no,
 /// so the mask is theirs to lift for as long as this question is open.
-pub(crate) fn secret_control(name: &str, typed: &str, revealed: bool) -> Control {
+///
+/// `busy` is an attempt already in flight. Accepting is refused while one is, and drawn refusing
+/// it — the same rule an empty field follows — because a second `nmcli` for the same network would
+/// race the first and neither answer would mean anything.
+pub(crate) fn secret_control(name: &str, typed: &str, revealed: bool, busy: bool) -> Control {
     Control {
         id: ControlId::Secret,
         section: None,
@@ -838,8 +848,8 @@ pub(crate) fn secret_control(name: &str, typed: &str, revealed: bool) -> Control
             secondary: None,
             accept: "Connect",
             // The one field this question has, which is the one `answer_secret` refuses to send
-            // empty.
-            ready: !typed.is_empty(),
+            // empty — and never while the answer to the last press is still out.
+            ready: !typed.is_empty() && !busy,
             reveal: Some(revealed),
         },
     }
@@ -2366,7 +2376,7 @@ mod tests {
     #[test]
     fn the_network_being_asked_about_is_named() {
         // "Password required" alone would not say which of the networks in range is asking.
-        let row = secret_control("Cafe Wifi", "", false);
+        let row = secret_control("Cafe Wifi", "", false, false);
 
         assert!(row.label.contains("Cafe Wifi"));
     }
@@ -3046,7 +3056,7 @@ mod tests {
     fn an_account_asks_for_two_things() {
         // A name authenticates nobody without a secret, and a secret has nothing to
         // authenticate without a name.
-        let row = enterprise_control("Campus", "student", "\u{2022}\u{2022}\u{2022}");
+        let row = enterprise_control("Campus", "student", "\u{2022}\u{2022}\u{2022}", false);
 
         let ControlKind::Prompt {
             detail, secondary, ..
@@ -3062,7 +3072,7 @@ mod tests {
     fn an_account_row_places_its_fields_and_does_not_rewrite_them() {
         // Whether a field is masked and where its caret sits are facts about the field being
         // edited. Deciding either here would decide it for a field this cannot see.
-        let row = enterprise_control("Campus", "typed\u{2502}", "secret");
+        let row = enterprise_control("Campus", "typed\u{2502}", "secret", false);
 
         let ControlKind::Prompt { detail, .. } = &row.kind else {
             panic!("an account request must draw as a prompt");
@@ -3073,7 +3083,7 @@ mod tests {
 
     #[test]
     fn pressing_an_account_prompt_answers_only_it() {
-        let row = enterprise_control("Campus", "student", "hunter2");
+        let row = enterprise_control("Campus", "student", "hunter2", false);
 
         assert_eq!(
             row.press_intent(Some(0)),

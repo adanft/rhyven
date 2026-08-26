@@ -9,6 +9,7 @@
 
 use super::system_bus::{Call, Property, SystemBus};
 use std::process::{Command, Stdio};
+use std::time::Duration;
 
 const NM: &str = "org.freedesktop.NetworkManager";
 const NM_ROOT: &str = "/org/freedesktop/NetworkManager";
@@ -191,15 +192,6 @@ fn active_access_point(bus: &SystemBus, device: &str) -> Option<String> {
     .filter(|path| path != "/")
 }
 
-/// Asks NetworkManager to join a network, with a password when one is supplied.
-///
-/// Reports only whether the request was accepted, not whether the network came up: association
-/// takes seconds and can fail on a wrong key, so the answer the user actually cares about arrives
-/// through the same property changes that already redraw the panel.
-///
-/// The SSID and password are passed as separate arguments to a process, never interpolated into a
-/// shell — a network name is chosen by whoever runs the access point, and treating one as text to
-/// be parsed would put that choice inside this machine's command line.
 /// The names of the wireless profiles NetworkManager has saved.
 ///
 /// What "known" means for a network in range: joining it again needs no password, and there is
@@ -276,34 +268,115 @@ fn spawn_disconnect(ssid: &str) -> bool {
     true
 }
 
-pub(crate) fn join(ssid: &str, password: Option<&str>) -> bool {
+/// How long `nmcli` is given to finish a join before it stops waiting and says it could not.
+///
+/// Its own default is ninety seconds. Nobody stands at a modal that long, and the question waiting
+/// on the answer gives up well before — so the wait is set here: short enough that the reason
+/// arrives while the question is still on screen, long enough for a slow network to associate and
+/// hand out a lease.
+pub(crate) const JOIN_WAIT: Duration = Duration::from_secs(15);
+
+/// What an attempt to join actually did.
+///
+/// Typed rather than a message, and that is what makes this path safe to report from: no variant
+/// carries a line a process printed, so nothing downstream can be holding a value the passphrase
+/// travelled into. What the user is told is chosen from this set, never quoted from `nmcli`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum JoinOutcome {
+    Joined,
+    /// The key was refused: NetworkManager wanted a secret, and this one did not satisfy it.
+    Refused,
+    /// Nothing of that name answered — out of range, or switched off.
+    Unreachable,
+    /// It failed, and said nothing this shell knows how to read.
+    ///
+    /// Its own case rather than folded into [`Self::Refused`]: a network out of range and a wrong
+    /// password are different facts, and naming the wrong one is worse than admitting the reason
+    /// is not known.
+    Unknown,
+}
+
+/// Joins a network, and waits to find out whether it worked.
+///
+/// Waited on rather than spawned and forgotten: a join that started is not a join that happened,
+/// and the difference is exactly what somebody who has just typed a passphrase needs told. The
+/// wait costs the event loop nothing — every caller is on the control centre's worker thread.
+///
+/// The SSID and password are passed as separate arguments to a process, never interpolated into a
+/// shell — a network name is chosen by whoever runs the access point, and treating one as text to
+/// be parsed would put that choice inside this machine's command line.
+pub(crate) fn join(ssid: &str, password: Option<&str>) -> JoinOutcome {
     if ssid.is_empty() {
-        return false;
+        return JoinOutcome::Unknown;
     }
-    spawn_join(ssid, password)
+    run_join(ssid, password)
 }
 
 #[cfg(not(test))]
-fn spawn_join(ssid: &str, password: Option<&str>) -> bool {
+fn run_join(ssid: &str, password: Option<&str>) -> JoinOutcome {
+    let wait = JOIN_WAIT.as_secs().to_string();
     let mut command = Command::new("nmcli");
-    command.args(["device", "wifi", "connect", ssid]);
+    command.args(["--wait", &wait, "device", "wifi", "connect", ssid]);
     if let Some(password) = password.filter(|password| !password.is_empty()) {
         command.args(["password", password]);
     }
-    command
-        .stdin(Stdio::null())
-        .stdout(Stdio::null())
-        .stderr(Stdio::null())
-        .spawn()
-        .is_ok()
+    outcome(command)
 }
 
 /// What the test build runs instead: the command is recorded, and no network is joined. The
 /// password is dropped, not recorded — a secret must not travel into a value a test can hold.
 #[cfg(test)]
-fn spawn_join(ssid: &str, _password: Option<&str>) -> bool {
+fn run_join(ssid: &str, _password: Option<&str>) -> JoinOutcome {
     crate::platform::machine_writes::record(format!("nmcli device wifi connect {ssid}"));
-    true
+    JoinOutcome::Joined
+}
+
+/// Runs one `nmcli` to the end and reads what it said.
+///
+/// Only stderr is kept, and only inside this function: the borrowed line is classified and dropped
+/// here, so no value that leaves holds text a process printed — and therefore none can hold an
+/// argument that process was given.
+#[cfg(not(test))]
+fn outcome(mut command: Command) -> JoinOutcome {
+    let Ok(output) = command
+        .stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(Stdio::piped())
+        .output()
+    else {
+        return JoinOutcome::Unknown;
+    };
+    if output.status.success() {
+        return JoinOutcome::Joined;
+    }
+    classify(&String::from_utf8_lossy(&output.stderr))
+}
+
+/// What one failed `nmcli` said, reduced to the one fact this shell can act on.
+///
+/// Read from the message rather than from the exit status, which is the same code for every
+/// activation failure and so cannot separate a refused key from a network that was not there.
+/// Anything unrecognised stays [`JoinOutcome::Unknown`] rather than being guessed at.
+///
+/// The out-of-range wording is tested first because it is the only message that quotes the
+/// network's own name: a name whoever runs the access point chose must not be able to decide what
+/// the user is told by happening to read like one of the other markers.
+fn classify(reported: &str) -> JoinOutcome {
+    let said = reported.to_ascii_lowercase();
+    let says = |markers: &[&str]| markers.iter().any(|marker| said.contains(marker));
+    if says(&["no network with ssid", "network could not be found"]) {
+        return JoinOutcome::Unreachable;
+    }
+    if says(&[
+        "secrets were required",
+        "no valid secrets",
+        "passwords or encryption keys are required",
+        "802-11-wireless-security",
+        "802-1x.password",
+    ]) {
+        return JoinOutcome::Refused;
+    }
+    JoinOutcome::Unknown
 }
 
 /// Creates a profile for a network that authenticates against an account, and brings it up.
@@ -315,15 +388,15 @@ fn spawn_join(ssid: &str, _password: Option<&str>) -> bool {
 /// something else needs a profile built by hand, and this refuses rather than guessing twice.
 ///
 /// Every value is passed as its own argument to a process, never interpolated into a shell.
-pub(crate) fn join_enterprise(ssid: &str, identity: &str, password: &str) -> bool {
+pub(crate) fn join_enterprise(ssid: &str, identity: &str, password: &str) -> JoinOutcome {
     if ssid.is_empty() || identity.is_empty() || password.is_empty() {
-        return false;
+        return JoinOutcome::Unknown;
     }
-    spawn_join_enterprise(ssid, identity, password)
+    run_join_enterprise(ssid, identity, password)
 }
 
 #[cfg(not(test))]
-fn spawn_join_enterprise(ssid: &str, identity: &str, password: &str) -> bool {
+fn run_join_enterprise(ssid: &str, identity: &str, password: &str) -> JoinOutcome {
     let added = Command::new("nmcli")
         .args([
             "connection",
@@ -346,29 +419,31 @@ fn spawn_join_enterprise(ssid: &str, identity: &str, password: &str) -> bool {
             password,
         ])
         .stdin(Stdio::null())
+        // The one command in this file whose arguments carry the secret, so its output is thrown
+        // away unread: a refused property is reported by quoting the value, and a reason is not
+        // worth a passphrase passing through a string this shell holds.
         .stdout(Stdio::null())
         .stderr(Stdio::null())
         .status()
         .is_ok_and(|status| status.success());
     if !added {
-        return false;
+        // The profile is what carries the account, so nothing was activated and there is no
+        // activation message to read.
+        return JoinOutcome::Unknown;
     }
-    Command::new("nmcli")
-        .args(["connection", "up", ssid])
-        .stdin(Stdio::null())
-        .stdout(Stdio::null())
-        .stderr(Stdio::null())
-        .spawn()
-        .is_ok()
+    let wait = JOIN_WAIT.as_secs().to_string();
+    let mut command = Command::new("nmcli");
+    command.args(["--wait", &wait, "connection", "up", ssid]);
+    outcome(command)
 }
 
 /// What the test build runs instead: the command is recorded, and no profile is created. The
 /// identity and password are dropped, not recorded — a secret must not travel into a value a
 /// test can hold.
 #[cfg(test)]
-fn spawn_join_enterprise(ssid: &str, _identity: &str, _password: &str) -> bool {
+fn run_join_enterprise(ssid: &str, _identity: &str, _password: &str) -> JoinOutcome {
     crate::platform::machine_writes::record(format!("nmcli connection add+up {ssid}"));
-    true
+    JoinOutcome::Joined
 }
 
 #[cfg(test)]
@@ -437,9 +512,18 @@ mod tests {
     fn joining_an_account_needs_all_three_parts() {
         // A profile created with any of them missing is one that cannot authenticate, and it
         // outlives the moment it was made.
-        assert!(!join_enterprise("", "student", "secret"));
-        assert!(!join_enterprise("Campus", "", "secret"));
-        assert!(!join_enterprise("Campus", "student", ""));
+        assert_eq!(
+            join_enterprise("", "student", "secret"),
+            JoinOutcome::Unknown
+        );
+        assert_eq!(
+            join_enterprise("Campus", "", "secret"),
+            JoinOutcome::Unknown
+        );
+        assert_eq!(
+            join_enterprise("Campus", "student", ""),
+            JoinOutcome::Unknown
+        );
     }
 
     #[test]
@@ -457,7 +541,86 @@ mod tests {
     #[test]
     fn joining_needs_a_name_to_join() {
         // An empty SSID is what a hidden network reports, and there is nothing to ask for.
-        assert!(!join("", None));
+        assert_eq!(join("", None), JoinOutcome::Unknown);
+    }
+
+    #[test]
+    fn a_refused_key_and_a_network_out_of_range_are_told_apart() {
+        // The whole point of reading the message: nmcli exits with the same code for both, and
+        // telling somebody their password is wrong when the network is simply not there sends
+        // them to retype a passphrase that was right all along.
+        assert_eq!(
+            classify(
+                "Error: Connection activation failed: (7) Secrets were required, but not provided."
+            ),
+            JoinOutcome::Refused
+        );
+        assert_eq!(
+            classify("Error: 802-11-wireless-security.psk: property is invalid."),
+            JoinOutcome::Refused
+        );
+        assert_eq!(
+            classify("Error: No network with SSID 'Home' found."),
+            JoinOutcome::Unreachable
+        );
+        assert_eq!(
+            classify(
+                "Error: Connection activation failed: (53) The Wi-Fi network could not be found."
+            ),
+            JoinOutcome::Unreachable
+        );
+    }
+
+    #[test]
+    fn a_failure_nmcli_does_not_explain_stays_unknown() {
+        // Vague beats wrong. A timeout is neither a refused key nor an absent network, and
+        // dressing it as either would be this shell inventing a fact about the user's machine.
+        assert_eq!(
+            classify("Error: Timeout expired (15 seconds)"),
+            JoinOutcome::Unknown
+        );
+        assert_eq!(classify(""), JoinOutcome::Unknown);
+    }
+
+    #[test]
+    fn a_network_named_like_a_refusal_is_still_reported_out_of_range() {
+        // The out-of-range message is the only one that quotes the network's own name, and that
+        // name is chosen by whoever runs the access point. It must not be able to decide what the
+        // user is told.
+        assert_eq!(
+            classify("Error: No network with SSID 'secrets were required' found."),
+            JoinOutcome::Unreachable
+        );
+    }
+
+    #[test]
+    fn nothing_a_join_reports_can_carry_the_key_it_was_given() {
+        // Two halves of one rule. What goes out is recorded without the secret, and what comes
+        // back is a variant rather than a line — so even a daemon that echoed the passphrase into
+        // its own error has nowhere to put it.
+        crate::platform::machine_writes::taken();
+
+        assert_eq!(join("Home", Some("hunter2")), JoinOutcome::Joined);
+        let written = crate::platform::machine_writes::taken();
+        assert_eq!(written, vec!["nmcli device wifi connect Home"]);
+        assert!(!written.iter().any(|line| line.contains("hunter2")));
+
+        assert_eq!(
+            join_enterprise("Campus", "student", "hunter2"),
+            JoinOutcome::Joined
+        );
+        let written = crate::platform::machine_writes::taken();
+        assert_eq!(written, vec!["nmcli connection add+up Campus"]);
+        assert!(
+            !written
+                .iter()
+                .any(|line| line.contains("hunter2") || line.contains("student"))
+        );
+
+        // Classifying is the only thing done with what nmcli says, and it answers with a variant.
+        let echoed = "Error: Secrets were required, but not provided: hunter2";
+        assert_eq!(classify(echoed), JoinOutcome::Refused);
+        assert_eq!(format!("{:?}", classify(echoed)), "Refused");
     }
 
     #[test]

@@ -7,7 +7,7 @@ use super::model::{
 };
 use super::prompt::{self, EditingField, PromptLayout, PromptTarget, PromptView};
 use super::scene::{self, ControlTarget, Layout};
-use super::worker::{RefreshAdmission, RefreshWorker, WorkerAction};
+use super::worker::{JoinReport, RefreshAdmission, RefreshWorker, WorkerAction};
 use crate::platform::audio::{self, AudioEvents, AudioState, Device, Stream};
 use crate::platform::backlight::{self, Brightness};
 use crate::platform::bluetooth::{self, AdapterInfo, Device as BluetoothDevice};
@@ -17,7 +17,7 @@ use crate::platform::preferences;
 use crate::platform::secret_agent::{PendingSecret, SecretAgent, SecretEvent};
 use crate::platform::system_bus::SystemBus;
 use crate::platform::system_services::{self, SystemServices};
-use crate::platform::wifi::{self, Network};
+use crate::platform::wifi::{self, JoinOutcome, Network};
 use crate::platform::xkb::{KeyAction, KeyInput};
 use crate::runtime::overlay::editor;
 use crate::runtime::overlay::{
@@ -27,7 +27,7 @@ use crate::runtime::overlay::{
 };
 use crate::shared::ui::Rect;
 use crate::shared::ui::motion;
-use crate::shared::ui::{LineMetrics, TextCursorMap, TextInput};
+use crate::shared::ui::{EditAction, LineMetrics, TextCursorMap, TextInput};
 use crate::theme::Theme;
 use std::collections::VecDeque;
 use std::time::{Duration, Instant};
@@ -48,6 +48,37 @@ const UPTIME_POLL: Duration = Duration::from_secs(60);
 /// away — a scan whose results show up later than if none had been asked for.
 const SCAN_SETTLE: Duration = Duration::from_millis(1_500);
 const SCAN_BURST: Duration = Duration::from_secs(25);
+
+/// How long the panel waits for a join to report before it says nothing did.
+///
+/// It has to outlast the wait `nmcli` is given, or the question would give up on an answer that
+/// was still on its way and tell the user silence when a reason was seconds out.
+const JOIN_DEADLINE: Duration = Duration::from_secs(20);
+const _: () = assert!(JOIN_DEADLINE.as_secs() > wifi::JOIN_WAIT.as_secs());
+
+/// What the modal says about a join that came back refused, unreachable, or unexplained.
+///
+/// Fixed words, one per outcome, and never a line `nmcli` printed: a reason quoted from a process
+/// this shell handed a passphrase to is a reason that could be carrying it.
+const REASON_REFUSED: &str = "Wrong password. Check it and try again.";
+const REASON_UNREACHABLE: &str = "That network did not answer. It may be out of range.";
+const REASON_UNKNOWN: &str = "Could not connect. The network did not say why.";
+/// And what it says when nothing came back at all, which is a different fact from a failure: the
+/// join may still be running, and claiming it failed would be inventing an answer.
+const REASON_SILENT: &str = "No answer yet. Try again, or close this.";
+
+/// The words for one outcome that failed.
+///
+/// Unreachable and refused are kept apart, and anything else stays vague on purpose: sending
+/// somebody to retype a passphrase that was right, because the network was simply not there, is
+/// worse than admitting the reason is not known.
+const fn join_reason(outcome: JoinOutcome) -> &'static str {
+    match outcome {
+        JoinOutcome::Refused => REASON_REFUSED,
+        JoinOutcome::Unreachable => REASON_UNREACHABLE,
+        JoinOutcome::Joined | JoinOutcome::Unknown => REASON_UNKNOWN,
+    }
+}
 
 fn wifi_scan_available(
     wireless_enabled: Option<bool>,
@@ -301,11 +332,22 @@ pub(crate) struct ControlCenterFeature {
     prompt_hover: Option<PromptTarget>,
     /// What the last attempt to join reported, shown between the field and the answers.
     ///
-    /// Nothing fills this today: `wifi::join` spawns `nmcli` detached with its output discarded
-    /// and never reads the outcome, and the secret agent's only signal is another request for the
-    /// same network — which is a guess, not a report. The slot is here so the modal has somewhere
-    /// honest to put a reason the moment the join path reports one.
+    /// Always one of the fixed reasons above, never text a process printed: the modal is the one
+    /// place a passphrase has just been, and a message quoted from `nmcli` is a message that could
+    /// be quoting the argument it was handed.
     prompt_error: Option<String>,
+    /// The join the open question is waiting on, and when waiting stops meaning anything.
+    ///
+    /// This is what keeps the modal up. Pressing Connect used to close it, which made a refused
+    /// passphrase indistinguishable from a joined network — the question simply vanished either
+    /// way. While this is set the question stays open in its busy state, Connect refuses a second
+    /// press and is drawn refusing it, and only a report closes the question or fills the line
+    /// above. The deadline is the answer that never came, not the only signal there is.
+    ///
+    /// Distinct from `pending_wifi_attempt`, which marks the row behind busy and settles on the
+    /// network list showing the network active. That is the panel catching up; this is a person
+    /// standing at a dialog waiting to be told.
+    prompt_attempt: Option<Instant>,
     /// Clipboard work the session has not collected yet.
     pending_clipboard: Option<OverlayClipboardIntent>,
     theme: Theme,
@@ -385,6 +427,7 @@ impl Default for ControlCenterFeature {
             prompt: None,
             prompt_hover: None,
             prompt_error: None,
+            prompt_attempt: None,
             pending_clipboard: None,
             open_section: None,
             rows: Vec::new(),
@@ -461,27 +504,40 @@ impl ControlCenterFeature {
         self.rows = self.rows_for_state();
         // The question is not one of them. It is asked on its own scrim in front of the whole
         // panel, so the rows behind it stay exactly the rows the panel had.
+        // An attempt already out. Only the two questions that start one can be busy — the agent's
+        // is answered over D-Bus and reports through its own request.
+        let busy = self.prompt_attempt.is_some();
         self.prompt = if let Some(pending) = self.pending_secret.as_ref() {
             Some(secret_control(
                 &pending.request.name,
                 &shown(&self.typed),
                 self.revealed,
+                false,
             ))
         } else if let Some(ssid) = self.pending_wifi_password.as_ref() {
-            Some(secret_control(ssid, &shown(&self.typed), self.revealed))
+            Some(secret_control(
+                ssid,
+                &shown(&self.typed),
+                self.revealed,
+                busy,
+            ))
         } else if let Some(ssid) = self.joining.as_ref() {
             Some(enterprise_control(
                 ssid,
                 &shown(&self.identity),
                 &shown(&self.typed),
+                busy,
             ))
         } else {
             None
         };
         if self.prompt.is_none() {
-            // Nothing to be over, so nothing may still be lit on it.
+            // Nothing to be over, so nothing may still be lit on it. The attempt goes with it:
+            // every way out of the question passes through here, and a deadline still armed for a
+            // dialog nobody can see would report a reason to nowhere.
             self.prompt_hover = None;
             self.prompt_error = None;
+            self.prompt_attempt = None;
         }
         let layout = self.layout();
         self.scroll = layout.clamp_scroll(&self.rows, self.scroll);
@@ -565,6 +621,20 @@ impl ControlCenterFeature {
             self.uptime = snapshot.uptime;
             self.pending_refresh = false;
             self.settle_wifi_attempt(now);
+            due = true;
+        }
+        // Taken on its own rather than with the reading above, because it has to survive a stale
+        // generation: the batch that carried a join is often the one a later refresh supersedes,
+        // and this is the answer somebody is holding a modal open for.
+        if let Some(reported) = self.worker.as_ref().and_then(RefreshWorker::take_join) {
+            due |= self.apply_join_report(&reported);
+        }
+        // Nothing answered in time. Said as silence rather than as failure: the join may well
+        // still be running, and calling it failed would be inventing a fact about the machine.
+        if self.prompt_attempt.is_some_and(|deadline| now >= deadline) {
+            self.prompt_attempt = None;
+            self.pending_wifi_attempt = None;
+            self.prompt_error = Some(REASON_SILENT.to_owned());
             due = true;
         }
         if self.wifi_scanning && self.scan_deadline.is_some_and(|deadline| now >= deadline) {
@@ -869,6 +939,11 @@ impl ControlCenterFeature {
     fn until_due(&self, now: Instant) -> Duration {
         let mut due = self.next_network.min(self.next_uptime);
         if let Some((_, _, deadline)) = self.pending_wifi_attempt {
+            due = due.min(deadline);
+        }
+        // The open question's own deadline. A cycle that slept past it would leave somebody
+        // watching a busy Connect with nothing on its way to end the wait.
+        if let Some(deadline) = self.prompt_attempt {
             due = due.min(deadline);
         }
         // A held slider has deadlines of its own: the write it owes and, once released, the
@@ -1365,26 +1440,31 @@ impl ControlCenterFeature {
     /// an empty key.
     fn answer_secret(&mut self, accept: bool) -> OverlayEffect {
         if self.pending_secret.is_none() {
-            let Some(ssid) = self.pending_wifi_password.take() else {
+            let Some(ssid) = self.pending_wifi_password.clone() else {
                 return OverlayEffect::None;
             };
             if !accept {
-                self.reset_prompt_field();
+                self.close_question();
                 self.rebuild();
                 return OverlayEffect::Redraw;
             }
-            if self.typed.text().is_empty() {
-                self.pending_wifi_password = Some(ssid);
+            // One attempt at a time. The answer to the last press has not come back, and a second
+            // `nmcli` for the same network would race the first — the same refusal the recessed
+            // Connect is already drawing.
+            if self.prompt_attempt.is_some() || self.typed.text().is_empty() {
                 return OverlayEffect::None;
             }
             let password = self.typed.text().to_owned();
-            self.reset_prompt_field();
+            // The question stays open and the key stays in its field: a refusal has to land
+            // somewhere, and the field it lands in is the one the user retypes into. Both ways out
+            // of the question clear it, so nothing outlives the dialog.
+            self.prompt_error = None;
+            self.prompt_attempt = Some(Instant::now() + JOIN_DEADLINE);
             self.submit_external(WorkerAction::JoinSecret {
                 ssid: ssid.clone(),
                 password,
             });
-            self.pending_wifi_attempt =
-                Some((ssid, true, Instant::now() + Duration::from_secs(20)));
+            self.pending_wifi_attempt = Some((ssid, true, Instant::now() + JOIN_DEADLINE));
             self.rebuild();
             return OverlayEffect::Redraw;
         }
@@ -1412,26 +1492,79 @@ impl ControlCenterFeature {
     /// name has nothing to authenticate — NetworkManager would take either, fail, and leave the
     /// user with a profile that does not work and no reason on screen.
     fn answer_enterprise(&mut self, accept: bool) -> OverlayEffect {
-        let Some(ssid) = self.joining.take() else {
+        let Some(ssid) = self.joining.clone() else {
             return OverlayEffect::None;
         };
-        if accept {
-            if self.identity.text().is_empty() || self.typed.text().is_empty() {
-                self.joining = Some(ssid);
-                return OverlayEffect::None;
-            }
-            self.submit_external(WorkerAction::JoinEnterprise {
-                ssid: ssid.clone(),
-                identity: self.identity.text().to_owned(),
-                password: self.typed.text().to_owned(),
-            });
+        if !accept {
+            // Cleared the moment they leave, so neither sits in this process waiting for the
+            // panel to be closed.
+            self.close_question();
+            return self.refresh();
         }
-        // Cleared the moment they leave, so neither sits in this process waiting for the panel
-        // to be closed.
+        if self.prompt_attempt.is_some()
+            || self.identity.text().is_empty()
+            || self.typed.text().is_empty()
+        {
+            return OverlayEffect::None;
+        }
+        // Both fields stay put until the profile reports: a refused account is retyped into the
+        // same two bands, and the question is the only thing that clears them.
+        self.prompt_error = None;
+        self.prompt_attempt = Some(Instant::now() + JOIN_DEADLINE);
+        self.submit_external(WorkerAction::JoinEnterprise {
+            ssid: ssid.clone(),
+            identity: self.identity.text().to_owned(),
+            password: self.typed.text().to_owned(),
+        });
+        self.pending_wifi_attempt = Some((ssid, true, Instant::now() + JOIN_DEADLINE));
+        self.rebuild();
+        OverlayEffect::Redraw
+    }
+
+    /// The network the open question is about, whichever question it is.
+    fn asked_network(&self) -> Option<&str> {
+        self.pending_wifi_password
+            .as_deref()
+            .or(self.joining.as_deref())
+    }
+
+    /// Puts the open question away and leaves nothing of it behind.
+    ///
+    /// The one exit, taken by every way out: joined, cancelled, escaped, or pressed off through
+    /// the scrim. An attempt already sent is left to finish — killing `nmcli` part-way through an
+    /// association would leave NetworkManager half-configured, and somebody closing the dialog is
+    /// saying they no longer want to be told, not that the machine must undo it.
+    fn close_question(&mut self) {
+        self.pending_wifi_password = None;
+        self.joining = None;
+        self.prompt_attempt = None;
+        self.prompt_error = None;
         self.identity.clear();
-        self.reset_prompt_field();
         self.typing_password = false;
-        self.refresh()
+        self.reset_prompt_field();
+    }
+
+    /// Lands what a join reported on the question that is waiting for it.
+    ///
+    /// A report about anything else is dropped: a question abandoned and reopened for another
+    /// network must not be closed by the answer to the first one.
+    fn apply_join_report(&mut self, reported: &JoinReport) -> bool {
+        if self.prompt_attempt.is_none() || self.asked_network() != Some(reported.ssid.as_str()) {
+            return false;
+        }
+        self.prompt_attempt = None;
+        if reported.outcome == JoinOutcome::Joined {
+            self.close_question();
+            return true;
+        }
+        // The row behind stops looking busy too: nothing is in flight for that network now.
+        self.pending_wifi_attempt = None;
+        self.prompt_error = Some(join_reason(reported.outcome).to_owned());
+        // And the caret goes back into the secret with what is there selected, so the retry
+        // replaces the key the network refused instead of appending to it.
+        self.typing_password = true;
+        self.typed.apply(EditAction::SelectAll);
+        true
     }
 
     /// Routes a key to the account being typed.
@@ -2211,6 +2344,7 @@ mod tests {
             prompt: None,
             prompt_hover: None,
             prompt_error: None,
+            prompt_attempt: None,
             pending_clipboard: None,
             bus: None,
             context: None,
@@ -3214,7 +3348,9 @@ mod tests {
     }
 
     #[test]
-    fn wifi_password_submission_starts_one_busy_attempt_and_clears_secret() {
+    fn wifi_password_submission_starts_one_busy_attempt_and_holds_the_question_open() {
+        // The question used to close on the press, which made a refused passphrase look exactly
+        // like a joined network. It stays up now, holding what was typed, until something reports.
         let (mut feature, writes) = observed_fixture();
         feature.networks = with_a_network().networks;
         feature.rebuild();
@@ -3230,8 +3366,9 @@ mod tests {
             [recv_worker_write(&mut feature, &writes)],
             ["nmcli device wifi connect Home"]
         );
-        assert!(feature.typed.text().is_empty());
-        assert!(feature.pending_wifi_password.is_none());
+        assert_eq!(feature.typed.text(), "hunter2");
+        assert_eq!(feature.pending_wifi_password.as_deref(), Some("Home"));
+        assert!(feature.prompt_attempt.is_some());
         assert_eq!(
             feature.pending_wifi_attempt.map(|(_, desired, _)| desired),
             Some(true)
@@ -3367,7 +3504,8 @@ mod tests {
             [recv_worker_write(&mut feature, &writes)],
             ["nmcli device wifi connect Home"]
         );
-        assert!(feature.pending_wifi_password.is_none());
+        // And the question it submitted is still the one on screen, waiting to be told.
+        assert!(feature.prompt_attempt.is_some());
     }
 
     #[test]
@@ -3390,7 +3528,7 @@ mod tests {
         type_text(&mut feature, "h");
         press_key(&mut feature, KeyAction::Activate);
 
-        assert!(feature.pending_wifi_password.is_none());
+        assert!(feature.prompt_attempt.is_some());
     }
 
     #[test]
@@ -3433,10 +3571,8 @@ mod tests {
 
     #[test]
     fn a_reason_the_join_path_reports_reaches_the_question_that_asked() {
-        // Nothing reports one today: `wifi::join` spawns `nmcli` detached with its output
-        // discarded, and the secret agent's only signal is another request for the same network,
-        // which is a guess rather than a report. The slot is wired end to end so a reason has
-        // somewhere to land the moment one exists, and it goes away with the question.
+        // The line itself: absent rather than empty when there is nothing to report, so the
+        // answers move up instead of leaving a hole, and gone with the question that carried it.
         let mut feature = open_on_the_network_list();
         feature.resized(1920, 1080);
         feature.perform(ControlIntent::JoinNetwork {
@@ -3461,6 +3597,273 @@ mod tests {
 
         feature.perform(ControlIntent::AnswerSecret { accept: false });
         assert!(feature.prompt_error.is_none());
+    }
+
+    /// The password question with an attempt already out: what the panel is between the press on
+    /// Connect and being told anything at all.
+    fn waiting_on_a_join() -> ControlCenterFeature {
+        let mut feature = open_on_the_network_list();
+        feature.resized(1920, 1080);
+        feature.perform(ControlIntent::JoinNetwork {
+            ssid: "Home".into(),
+        });
+        type_text(&mut feature, "hunter2");
+        feature.perform(ControlIntent::AnswerSecret { accept: true });
+        assert!(feature.prompt_attempt.is_some());
+        feature
+    }
+
+    /// One join reported back the way `reconcile` lands one: applied, then the panel rebuilt from
+    /// what it said.
+    fn reported(feature: &mut ControlCenterFeature, ssid: &str, outcome: JoinOutcome) -> bool {
+        let landed = feature.apply_join_report(&JoinReport {
+            ssid: ssid.to_owned(),
+            outcome,
+        });
+        feature.rebuild();
+        landed
+    }
+
+    #[test]
+    fn an_account_question_waits_on_its_profile_the_same_way() {
+        // The other question that starts a join, and the same rules: it stays up while the
+        // profile is being brought up, refuses a second Connect, and closes only on success.
+        let mut feature = fixture();
+        feature.joining = Some("Campus".into());
+        feature.identity = field("student");
+        feature.typed = field("hunter2");
+        feature.rebuild();
+
+        feature.answer_enterprise(true);
+
+        assert_eq!(feature.joining.as_deref(), Some("Campus"));
+        assert!(feature.prompt_attempt.is_some());
+        assert!(matches!(
+            asked(&feature).kind,
+            ControlKind::Prompt { ready: false, .. }
+        ));
+        assert!(matches!(
+            feature.answer_enterprise(true),
+            OverlayEffect::None
+        ));
+
+        reported(&mut feature, "Campus", JoinOutcome::Refused);
+        assert_eq!(feature.prompt_error.as_deref(), Some(REASON_REFUSED));
+        assert_eq!(feature.joining.as_deref(), Some("Campus"));
+        // The caret lands in the secret rather than the account: one of the two was rejected, and
+        // it is not the name.
+        assert!(feature.typing_password);
+        assert_eq!(feature.typed.selected_text(), Some("hunter2"));
+
+        // Connect is offered again, and the attempt that works is what puts the question away.
+        feature.answer_enterprise(true);
+        assert!(reported(&mut feature, "Campus", JoinOutcome::Joined));
+        assert!(feature.joining.is_none());
+        assert!(feature.identity.text().is_empty());
+        assert!(feature.typed.text().is_empty());
+    }
+
+    #[test]
+    fn a_refused_passphrase_keeps_the_question_up_and_says_so() {
+        // The whole point. A wrong key used to close the dialog exactly as a right one did, which
+        // left the user with no way to tell a failed join from a successful one.
+        let mut feature = waiting_on_a_join();
+
+        assert!(reported(&mut feature, "Home", JoinOutcome::Refused));
+
+        assert_eq!(feature.pending_wifi_password.as_deref(), Some("Home"));
+        assert!(feature.prompt.is_some());
+        assert_eq!(feature.prompt_error.as_deref(), Some(REASON_REFUSED));
+        assert!(modal(&feature).error_line().is_some());
+        // Nothing is in flight any more, so Connect is offered again — with the refused key
+        // selected, so retyping replaces it instead of appending to it.
+        assert!(feature.prompt_attempt.is_none());
+        assert!(feature.pending_wifi_attempt.is_none());
+        assert_eq!(feature.typed.selected_text(), Some("hunter2"));
+        assert!(matches!(
+            asked(&feature).kind,
+            ControlKind::Prompt { ready: true, .. }
+        ));
+
+        // And the retry really does replace it rather than lengthen it.
+        type_text(&mut feature, "correct horse");
+        assert_eq!(feature.typed.text(), "correct horse");
+    }
+
+    #[test]
+    fn only_a_join_that_worked_closes_the_question() {
+        let mut feature = waiting_on_a_join();
+
+        assert!(reported(&mut feature, "Home", JoinOutcome::Joined));
+
+        assert!(feature.prompt.is_none());
+        assert!(feature.pending_wifi_password.is_none());
+        assert!(feature.prompt_attempt.is_none());
+        assert!(feature.prompt_error.is_none());
+        // The key goes with the question, as it does at every other exit.
+        assert!(feature.typed.text().is_empty());
+        // The panel behind is still open: closing a question is not closing the control centre.
+        assert!(feature.rows.iter().any(|row| row.id == ControlId::Wireless));
+    }
+
+    #[test]
+    fn a_refused_key_and_a_network_out_of_range_are_not_told_as_the_same_thing() {
+        // Sending somebody to retype a passphrase that was right, because the network was simply
+        // not there, is worse than admitting the reason is not known — so the vague case stays
+        // vague rather than borrowing the wording of either.
+        let reasons = [
+            JoinOutcome::Refused,
+            JoinOutcome::Unreachable,
+            JoinOutcome::Unknown,
+        ]
+        .map(|outcome| {
+            let mut feature = waiting_on_a_join();
+            reported(&mut feature, "Home", outcome);
+            feature.prompt_error.clone().expect("a reason is shown")
+        });
+
+        assert_eq!(reasons[0], REASON_REFUSED);
+        assert_eq!(reasons[1], REASON_UNREACHABLE);
+        assert_eq!(reasons[2], REASON_UNKNOWN);
+        assert_ne!(reasons[0], reasons[1]);
+        assert_ne!(reasons[1], reasons[2]);
+        assert_ne!(reasons[0], reasons[2]);
+    }
+
+    #[test]
+    fn a_join_that_never_reports_says_silence_rather_than_failure() {
+        // The deadline is the answer that never came, not proof that anything went wrong: the
+        // join may still be running, and calling it failed would be inventing a fact.
+        let mut feature = waiting_on_a_join();
+        feature.prompt_attempt = Some(Instant::now() - Duration::from_secs(1));
+
+        feature.reconcile();
+
+        assert_eq!(feature.prompt_error.as_deref(), Some(REASON_SILENT));
+        assert_ne!(feature.prompt_error.as_deref(), Some(REASON_REFUSED));
+        assert!(feature.prompt.is_some());
+        assert!(feature.prompt_attempt.is_none());
+    }
+
+    #[test]
+    fn connect_refuses_a_second_press_while_an_attempt_is_out_and_draws_it_recessed() {
+        // The rule the busy rescan control set and the empty Connect already follows: what
+        // refuses a press is drawn refusing it, answers no intent, and is not a hover target.
+        let mut feature = waiting_on_a_join();
+        let layout = modal(&feature);
+        let accept = layout.answer(0);
+        let (x, y) = (
+            accept.x + accept.width * 0.5,
+            accept.y + accept.height * 0.5,
+        );
+
+        assert!(matches!(
+            asked(&feature).kind,
+            ControlKind::Prompt { ready: false, .. }
+        ));
+        assert_eq!(asked(&feature).press_intent(Some(0)), None);
+        assert_eq!(layout.target_at(x, y), None);
+
+        // Neither a press nor Enter starts a second `nmcli` for the same network.
+        let deadline = feature.prompt_attempt;
+        press_at(&mut feature, x, y);
+        press_key(&mut feature, KeyAction::Activate);
+
+        assert_eq!(feature.prompt_attempt, deadline);
+        assert_eq!(feature.pending_wifi_password.as_deref(), Some("Home"));
+    }
+
+    #[test]
+    fn every_way_out_still_closes_a_question_with_an_attempt_in_flight() {
+        // Escape, Cancel and a press on the scrim, all mid-attempt. A dialog that has to wait for
+        // a network before it will let go is a dialog the user is stuck in. The `nmcli` already
+        // sent is left to finish: killing it part-way through an association would leave
+        // NetworkManager half-configured, and closing the question only says "stop telling me".
+        for exit in 0..3 {
+            let mut feature = waiting_on_a_join();
+            match exit {
+                0 => {
+                    press_key(&mut feature, KeyAction::Dismiss);
+                }
+                1 => {
+                    let cancel = modal(&feature).answer(1);
+                    press_at(
+                        &mut feature,
+                        cancel.x + cancel.width * 0.5,
+                        cancel.y + cancel.height * 0.5,
+                    );
+                }
+                _ => {
+                    press_at(&mut feature, 2.0, 2.0);
+                }
+            }
+
+            assert!(feature.prompt.is_none(), "exit={exit}");
+            assert!(feature.prompt_attempt.is_none(), "exit={exit}");
+            assert!(feature.typed.text().is_empty(), "exit={exit}");
+            assert!(
+                feature.rows.iter().any(|row| row.id == ControlId::Wireless),
+                "exit={exit}"
+            );
+        }
+    }
+
+    #[test]
+    fn the_answer_to_one_network_never_closes_a_question_about_another() {
+        // The user gave up on one network and asked for the next. The first attempt is still out
+        // there and will report; it must not answer a question it was never asked.
+        let mut feature = waiting_on_a_join();
+        press_key(&mut feature, KeyAction::Dismiss);
+        feature.perform(ControlIntent::JoinNetwork {
+            ssid: "Home".into(),
+        });
+        type_text(&mut feature, "second try");
+
+        assert!(!reported(&mut feature, "Cafe", JoinOutcome::Joined));
+
+        assert!(feature.prompt.is_some());
+        assert_eq!(feature.typed.text(), "second try");
+        assert!(feature.prompt_error.is_none());
+    }
+
+    #[test]
+    fn nothing_the_question_reports_can_carry_the_passphrase() {
+        // The modal is the one place a secret has just been, so what it says has to come from a
+        // fixed set of words rather than from anything `nmcli` printed. Checked across everything
+        // the outside can see: the reason, every run of text drawn, and what went to the machine.
+        let mut feature = waiting_on_a_join();
+        let _ = crate::platform::machine_writes::taken();
+
+        for outcome in [
+            JoinOutcome::Refused,
+            JoinOutcome::Unreachable,
+            JoinOutcome::Unknown,
+        ] {
+            feature.prompt_attempt = Some(Instant::now() + JOIN_DEADLINE);
+            reported(&mut feature, "Home", outcome);
+
+            let reason = feature.prompt_error.clone().expect("a reason is shown");
+            assert!(!reason.contains("hunter2"), "{reason}");
+            assert!(
+                [REASON_REFUSED, REASON_UNREACHABLE, REASON_UNKNOWN].contains(&reason.as_str())
+            );
+            assert!(
+                !feature
+                    .scene(1920, 1080, true)
+                    .scissored_text
+                    .iter()
+                    .any(|(_, run)| run.content.contains("hunter2"))
+            );
+        }
+        assert!(
+            !crate::platform::machine_writes::taken()
+                .iter()
+                .any(|line| line.contains("hunter2"))
+        );
+        // The key is still in the field, which is the only place it belongs while the question is
+        // open — and it is drawn masked there, not as itself.
+        assert_eq!(feature.typed.text(), "hunter2");
+        assert!(!shown(&feature.typed).contains("hunter2"));
     }
 
     #[test]
