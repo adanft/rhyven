@@ -6,7 +6,7 @@
 use crate::runtime::overlay::editor;
 use crate::runtime::overlay::{OverlayScene, OverlayText};
 use crate::shared::ui::{
-    Border, Color, CornerRadii, Field, FieldGround, FieldLead, FontStack, LineMetrics, Rect,
+    Border, Color, CornerRadii, Field, FieldGround, FieldLead, FontStack, LineMetrics, Modal, Rect,
     RoundedRect, TextAlignment, TextConstraint, TextCursorMap, TextInput, TextOverflow, TextStyle,
     field,
 };
@@ -243,6 +243,12 @@ pub(crate) fn compose(view: View<'_>) -> OverlayScene {
     let layout = Layout::centered(view.width, view.height);
     let mut scene = OverlayScene::default();
 
+    // Under the panel and before anything else: the wash is what parts a floating panel from the
+    // desktop behind it, and it dims in the shell's one scrim role rather than in one of its own.
+    scene.shapes.push(Modal::backdrop(
+        Rect::new(0.0, 0.0, view.width as f32, view.height as f32),
+        &current.palette,
+    ));
     // The panel itself uses the theme in force, so the chooser sits in the shell it belongs to.
     // Its floor, not its cards' rung: this is the deepest surface on the screen.
     scene.shapes.push(RoundedRect::new(
@@ -583,6 +589,33 @@ mod tests {
             field::fill(FieldGround::Panel, false, &Theme::DEFAULT.palette)
         );
         assert_eq!(scene.clipped_text[0].style.size, field::TEXT_SIZE);
+    }
+
+    #[test]
+    fn the_chooser_dims_the_screen_in_the_shells_one_scrim_role() {
+        // The chooser drew straight onto the desktop before this, so its panel had nothing behind
+        // it to stand against. The wash it stands on now is the shell's, not one of its own.
+        const SURFACE: Rect = Rect::new(0.0, 0.0, 1920.0, 1080.0);
+        let query = TextInput::default();
+        let themes = catalogue();
+
+        for entry in &themes {
+            let current = entry.theme();
+            let scene = compose(view(&themes, &current, &query));
+
+            assert_eq!(
+                scene.shapes[0],
+                Modal::backdrop(SURFACE, &current.palette),
+                "{}",
+                entry.key()
+            );
+            assert_eq!(
+                scene.shapes[0].fill,
+                current.palette.scrim,
+                "{}",
+                entry.key()
+            );
+        }
     }
 
     #[test]

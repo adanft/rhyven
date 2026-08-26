@@ -108,14 +108,18 @@ impl Modal {
     }
 
     /// The wash over everything behind the dialog, in the role the palette names for exactly this.
-    ///
-    /// Square-cornered and undimmed: it is the screen, not a shape on it.
     pub(crate) fn scrim_shape(self, palette: &Palette) -> RoundedRect {
-        RoundedRect::new(
-            self.scrim,
-            CornerRadii::all(0.0),
-            Self::scrim_color(palette),
-        )
+        Self::backdrop(self.scrim, palette)
+    }
+
+    /// The same wash for a surface whose panel this type did not lay out.
+    ///
+    /// Square-cornered and undimmed: it is the screen, not a shape on it. Taken as a rect rather
+    /// than read off a [`Modal`], because the shell's other full-screen surfaces place their own
+    /// panels and borrow only what dims behind them — and a second wash written beside one of them
+    /// would be a second depth for the same job.
+    pub(crate) fn backdrop(bounds: Rect, palette: &Palette) -> RoundedRect {
+        RoundedRect::new(bounds, CornerRadii::all(0.0), Self::scrim_color(palette))
     }
 
     pub(crate) const fn scrim_color(palette: &Palette) -> Color {

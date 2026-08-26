@@ -812,6 +812,8 @@ mod tests {
         assert_eq!(layout.modal.scrim, Rect::new(0.0, 0.0, 800.0, 600.0));
         assert_eq!(scrim.bounds, layout.modal.scrim);
         assert_eq!(scrim.fill, PALETTE.scrim);
+        // The same wash the five surfaces that are not questions draw, from the same place.
+        assert_eq!(*scrim, Modal::backdrop(layout.modal.scrim, &PALETTE));
         assert!(scrim.fill.alpha < 1.0, "the scrim hides the screen");
 
         let dialog = layout.modal.dialog;

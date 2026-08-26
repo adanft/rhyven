@@ -359,6 +359,28 @@ mod tests {
     }
 
     #[test]
+    fn the_scrim_did_not_change_what_a_press_outside_the_panel_means() {
+        // The tool gained a backdrop. A press outside the panel still closes it, exactly as it did
+        // when there was nothing drawn there, and the surface still offers the pointer nothing but
+        // its own panel.
+        let mut feature = ScreenshotFeature::default();
+        feature.resized(1920, 1080);
+        let modal = Layout::centered(1920, 1080).modal;
+        assert_eq!(feature.panel_bounds(1920, 1080), modal);
+
+        let effect = feature.handle_input(SessionInputEvent::PointerPressed {
+            serial: 0,
+            button: PointerButton::Left,
+            time_millis: 0,
+            x: modal.x as i32 - 1,
+            y: modal.y as i32 + 1,
+        });
+
+        assert_eq!(effect, OverlayEffect::Dismiss);
+        assert!(feature.model.dismissed);
+    }
+
+    #[test]
     fn panel_bounds_matches_the_rect_hit_testing_already_uses() {
         let feature = ScreenshotFeature::default();
 

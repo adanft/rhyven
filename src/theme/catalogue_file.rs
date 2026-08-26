@@ -12,11 +12,6 @@ use super::catalogue::CatalogueTheme;
 use super::palette::Palette;
 use crate::shared::ui::Color;
 
-/// The alpha a scrim draws at. The reference vocabulary names no scrim, and a panel's backdrop
-/// has to dim what is behind it by more on a dark theme than on a light one — dimming a pale
-/// desktop as hard as a dark one turns it grey rather than recessed.
-const DARK_SCRIM: f32 = 0.45;
-const LIGHT_SCRIM: f32 = 0.35;
 /// Far past any catalogue anyone writes. The file is read into memory before it is parsed, so
 /// the bound is what stops a replaced file from being read at all rather than being rejected.
 pub(crate) const MAX_BYTES: usize = 256 * 1024;
@@ -119,7 +114,10 @@ fn theme_from(key: &str, fields: &Fields) -> Result<CatalogueTheme, String> {
         surface: rgb(colour("surface")?),
         surface_raised: rgb(colour("surface_variant")?),
         surface_hover: rgb(outline),
-        scrim: scrim(background),
+        // The reference vocabulary names no scrim, so a file theme dims the screen by the shell's
+        // one rule rather than by a value of its own: its own floor on a dark theme, a dark wash
+        // on a light one.
+        scrim: Palette::scrim_over(rgb(background)),
         border: rgb(outline),
         border_strong: rgb(edge),
         text: rgb(colour("on_surface")?),
@@ -146,11 +144,6 @@ fn midpoint(a: (u8, u8, u8), b: (u8, u8, u8)) -> (u8, u8, u8) {
         ((u16::from(a.1) + u16::from(b.1)) / 2) as u8,
         ((u16::from(a.2) + u16::from(b.2)) / 2) as u8,
     )
-}
-
-fn scrim(background: (u8, u8, u8)) -> Color {
-    let dark = super::relative_luminance(rgb(background)) < 0.5;
-    Color::rgba(0.0, 0.0, 0.0, if dark { DARK_SCRIM } else { LIGHT_SCRIM })
 }
 
 fn hex(value: &str) -> Option<(u8, u8, u8)> {

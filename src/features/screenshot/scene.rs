@@ -9,8 +9,8 @@ use super::ui::layout::{self, Layout};
 use super::ui::theme::Colors;
 use crate::runtime::overlay::{OverlayScene, OverlayText};
 use crate::shared::ui::{
-    Color, CornerRadii, FontStack, Rect, RoundedRect, TextAlignment, TextConstraint, TextOverflow,
-    TextStyle,
+    Color, CornerRadii, FontStack, Modal, Rect, RoundedRect, TextAlignment, TextConstraint,
+    TextOverflow, TextStyle,
 };
 use crate::theme::Theme;
 
@@ -42,11 +42,19 @@ pub(crate) fn scene(
 ) -> OverlayScene {
     let layout = Layout::centered(width, height);
     let colors = Colors::resolve(&current.palette);
-    let mut shapes = vec![RoundedRect::new(
-        layout.modal,
-        CornerRadii::all(layout::PANEL_RADIUS),
-        colors.panel,
-    )];
+    // Under the panel and before anything else: the wash is what parts a floating panel from the
+    // desktop behind it, and it dims in the shell's one scrim role rather than in one of its own.
+    let mut shapes = vec![
+        Modal::backdrop(
+            Rect::new(0.0, 0.0, width as f32, height as f32),
+            &current.palette,
+        ),
+        RoundedRect::new(
+            layout.modal,
+            CornerRadii::all(layout::PANEL_RADIUS),
+            colors.panel,
+        ),
+    ];
     let mut text = Vec::new();
 
     for card in layout.targets {
@@ -211,6 +219,8 @@ mod tests {
     use super::*;
 
     const COLORS: Colors = Colors::resolve(&Theme::DEFAULT.palette);
+    /// The whole surface every test here draws on, which is also what the backdrop covers.
+    const SURFACE: Rect = Rect::new(0.0, 0.0, 1920.0, 1080.0);
 
     /// The panel with its switch at rest, which is where every frame but the hundred and twenty
     /// milliseconds after a press finds it.
@@ -223,15 +233,35 @@ mod tests {
     }
 
     #[test]
-    fn the_panel_is_the_first_shape_and_carries_no_outline() {
+    fn the_panel_stands_on_the_backdrop_and_carries_no_outline() {
         let scene = drawn(&ScreenshotModel::default());
-        let panel = scene.shapes[0];
+        let panel = scene.shapes[1];
 
         assert_eq!(panel.bounds, Layout::centered(1920, 1080).modal);
         assert_eq!(panel.fill, COLORS.panel);
         // It is the deepest surface on the screen and sits on the wallpaper; depth is what tells
         // it from what is behind it.
         assert_eq!(panel.border, None);
+    }
+
+    #[test]
+    fn the_tool_dims_the_screen_in_the_shells_one_scrim_role() {
+        for theme in crate::theme::Catalogue::built_in().themes() {
+            let palette = theme.palette();
+            let scene = scene(
+                &ScreenshotModel::default(),
+                0.0,
+                &Theme {
+                    palette,
+                    ..Theme::DEFAULT
+                },
+                1920,
+                1080,
+            );
+
+            assert_eq!(scene.shapes[0], Modal::backdrop(SURFACE, &palette));
+            assert_eq!(scene.shapes[0].fill, palette.scrim, "{}", theme.key());
+        }
     }
 
     #[test]
@@ -361,11 +391,13 @@ mod tests {
         let layout = Layout::centered(1920, 1080);
 
         // A row captions the controls beside it. Every shape in the panel belongs to something
-        // pressable — the panel, a target, a delay, the switch — and none to a caption.
+        // pressable — a target, a delay, the switch — and none to a caption. The backdrop and the
+        // panel are neither: they are what everything else is drawn on.
         for row in [layout.delay_row, layout.cursor_row] {
             assert!(!scene.shapes.iter().any(|shape| {
                 shape.bounds.contains(row.icon.x + 1.0, row.icon.y + 1.0)
                     && shape.bounds != layout.modal
+                    && shape.bounds != SURFACE
             }));
         }
         // And nothing anywhere is outlined: the panel says its states with fills alone.

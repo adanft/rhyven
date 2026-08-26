@@ -6,8 +6,8 @@
 use super::model::{ConfirmChoice, PowerMenuModel, SessionAction, Step};
 use crate::runtime::overlay::{OverlayScene, OverlayText};
 use crate::shared::ui::{
-    Color, CornerRadii, FontStack, Rect, RoundedRect, TextAlignment, TextConstraint, TextOverflow,
-    TextStyle,
+    Color, CornerRadii, FontStack, Modal, Rect, RoundedRect, TextAlignment, TextConstraint,
+    TextOverflow, TextStyle,
 };
 #[cfg(test)]
 use crate::theme::ThemeId;
@@ -31,10 +31,6 @@ const TILE_BORDER: f32 = 6.0;
 /// middle reads as an empty box somebody forgot to fill.
 const GLYPH_SIZE: f32 = TILE_SIZE * 0.5;
 
-/// How much of the screen the scrim keeps: enough to hush everything behind the tiles without
-/// hiding where you are.
-const SCRIM_ALPHA: f32 = 0.5;
-
 /// Every colour this menu draws, resolved from one palette.
 ///
 /// A struct rather than module constants because the palette is now chosen at run time. Resolving
@@ -42,8 +38,6 @@ const SCRIM_ALPHA: f32 = 0.5;
 /// read a named constant before — the indirection moved, the vocabulary did not.
 #[derive(Debug, Clone, Copy)]
 struct Colors {
-    /// The wash over everything behind the tiles.
-    scrim: Color,
     /// A tile's body — the deepest tone, so the border and glyph carry all the color.
     tile: Color,
     /// The border and glyph at rest, before any tile is the chosen one.
@@ -53,7 +47,6 @@ struct Colors {
 impl Colors {
     const fn resolve(palette: &Palette) -> Self {
         Self {
-            scrim: palette.background.multiplied_alpha(SCRIM_ALPHA),
             tile: palette.background,
             quiet: palette.surface,
         }
@@ -159,11 +152,12 @@ pub(crate) fn compose(
     let layout = Layout::centered(width, height);
     let colors = Colors::resolve(&theme.palette);
     let mut scene = OverlayScene::default();
-    // The scrim IS the backdrop: it hushes the whole screen and takes the click that closes.
-    scene.shapes.push(RoundedRect::new(
+    // The scrim IS the backdrop: it hushes the whole screen and takes the click that closes. Drawn
+    // in the shell's one scrim role, so this menu dims to the same depth as every other surface
+    // that covers the screen.
+    scene.shapes.push(Modal::backdrop(
         Rect::new(0.0, 0.0, width as f32, height as f32),
-        CornerRadii::all(0.0),
-        colors.scrim,
+        &theme.palette,
     ));
 
     match model.step {
@@ -402,6 +396,29 @@ mod tests {
         assert_eq!(dark.shapes[0].bounds, light.shapes[0].bounds);
         assert_eq!(dark.shapes.len(), light.shapes.len());
         assert_eq!(dark.text.len(), light.text.len());
+    }
+
+    #[test]
+    fn the_menu_dims_the_screen_in_the_shells_one_scrim_role() {
+        // The menu had a wash of its own — the floor at an alpha only it knew — which made the
+        // shell dim to two different depths for the same job depending on which surface was up.
+        const SURFACE: Rect = Rect::new(0.0, 0.0, 1920.0, 1080.0);
+
+        for theme in crate::theme::Catalogue::built_in().themes() {
+            let palette = theme.palette();
+            let scene = compose(
+                &PowerMenuModel::default(),
+                &Theme {
+                    palette,
+                    ..Theme::DEFAULT
+                },
+                1920,
+                1080,
+            );
+
+            assert_eq!(scene.shapes[0], Modal::backdrop(SURFACE, &palette));
+            assert_eq!(scene.shapes[0].fill, palette.scrim, "{}", theme.key());
+        }
     }
 
     #[test]

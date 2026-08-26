@@ -15,8 +15,8 @@ use crate::runtime::overlay::{
 };
 use crate::shared::ui::{
     Border, Color, CornerRadii, EditAction, Field, FieldGround, FieldLead, FontStack, LineMetrics,
-    Rect, RoundedRect, TextAlignment, TextConstraint, TextCursorMap, TextInput, TextOverflow,
-    TextStyle, field,
+    Modal, Rect, RoundedRect, TextAlignment, TextConstraint, TextCursorMap, TextInput,
+    TextOverflow, TextStyle, field,
 };
 use std::collections::HashMap;
 use std::os::fd::RawFd;
@@ -776,16 +776,26 @@ impl OverlayFeature for WallpaperFeature {
         let layout = GalleryLayout::centered(width, height);
         let colors = Colors::resolve(&self.theme.palette);
         let mut scene = OverlayScene {
-            shapes: vec![RoundedRect {
-                bounds: layout.panel,
-                radii: CornerRadii::all(PANEL_RADIUS),
-                fill: colors.panel,
-                // No outline. The panel is the deepest surface in the shell and sits on the
-                // wallpaper it is there to change; depth is what tells it from what is behind it.
-                border: None,
-                softness: 0.85,
-                clip: None,
-            }],
+            shapes: vec![
+                // Under the panel and before anything else: the wash is what parts a floating
+                // panel from the desktop behind it, and it dims in the shell's one scrim role
+                // rather than in one of its own.
+                Modal::backdrop(
+                    Rect::new(0.0, 0.0, width as f32, height as f32),
+                    &self.theme.palette,
+                ),
+                RoundedRect {
+                    bounds: layout.panel,
+                    radii: CornerRadii::all(PANEL_RADIUS),
+                    fill: colors.panel,
+                    // No outline. The panel is the deepest surface in the shell and sits on the
+                    // wallpaper it is there to change; depth is what tells it from what is behind
+                    // it.
+                    border: None,
+                    softness: 0.85,
+                    clip: None,
+                },
+            ],
             ..OverlayScene::default()
         };
         match &self.entries {
@@ -1354,6 +1364,41 @@ mod tests {
     }
 
     #[test]
+    fn the_gallery_dims_the_screen_in_the_shells_one_scrim_role() {
+        // The panel drew straight onto the wallpaper before this, so it had nothing behind it to
+        // stand against. The wash it stands on now is the shell's, not one of its own — and it is
+        // the theme's own tone, so every palette dims the desktop in its own colour.
+        const SURFACE: Rect = Rect::new(0.0, 0.0, 1920.0, 1080.0);
+        let mut feature = feature();
+        feature.resized(1920, 1080);
+
+        for entry in crate::theme::Catalogue::built_in().themes() {
+            feature.theme = entry.theme();
+            let scene = feature.scene(1920, 1080, false);
+
+            assert_eq!(
+                scene.shapes[0],
+                Modal::backdrop(SURFACE, &feature.theme.palette),
+                "{}",
+                entry.key()
+            );
+            assert_eq!(
+                scene.shapes[0].fill,
+                feature.theme.palette.scrim,
+                "{}",
+                entry.key()
+            );
+            // And the panel still stands on it rather than being covered by it.
+            assert_eq!(
+                scene.shapes[1].bounds,
+                feature.layout().panel,
+                "{}",
+                entry.key()
+            );
+        }
+    }
+
+    #[test]
     fn the_gallerys_field_is_the_shells_one_field() {
         // Not a lookalike built from the same numbers: the height, the pill, the size the text is
         // set in and the tone the well takes all come from `shared::ui::field`, so this panel
@@ -1419,6 +1464,35 @@ mod tests {
             feature.panel_bounds(1920, 1080),
             GalleryLayout::centered(1920, 1080).panel
         );
+    }
+
+    #[test]
+    fn the_scrim_did_not_change_what_a_press_outside_the_panel_means() {
+        // The gallery gained a backdrop. A press outside the panel still closes it, exactly as it
+        // did when there was nothing drawn there, and the surface still offers the pointer nothing
+        // but its own panel.
+        let mut feature = feature();
+        feature.resized(1920, 1080);
+        let panel = feature.layout().panel;
+        assert_eq!(feature.panel_bounds(1920, 1080), panel);
+
+        for (x, y) in [
+            (0, 0),
+            (panel.x as i32 - 1, panel.y as i32 + 1),
+            (1919, 1079),
+        ] {
+            assert_eq!(
+                feature.handle_input(SessionInputEvent::PointerPressed {
+                    serial: 0,
+                    button: PointerButton::Left,
+                    time_millis: 0,
+                    x,
+                    y,
+                }),
+                OverlayEffect::Dismiss,
+                "({x}, {y}) left the gallery open"
+            );
+        }
     }
 
     #[test]

@@ -8,7 +8,8 @@ use crate::runtime::overlay::{
     BitmapIconRequest, BitmapIconSlot, OverlayIcon, OverlayIconGlyph, OverlayScene, OverlayText,
 };
 use crate::shared::ui::{
-    FontStack, LineMetrics, TextAlignment, TextConstraint, TextOverflow, TextStyle, field,
+    FontStack, LineMetrics, Modal, Rect, TextAlignment, TextConstraint, TextOverflow, TextStyle,
+    field,
 };
 use std::collections::HashSet;
 
@@ -29,7 +30,16 @@ pub(super) fn scene(view: LauncherView<'_>, caret_visible: bool) -> OverlayScene
         descender: -theme::APP_CARD_LABEL_SIZE * 0.25,
         line_height: theme::APP_CARD_LABEL_SIZE,
     };
-    let mut shapes = vec![panel_shape, search_input.rounded_rect(&view.theme.palette)];
+    // Under the panel and before anything else: the wash is what parts a floating panel from the
+    // desktop behind it, and it dims in the shell's one scrim role rather than in one of its own.
+    let mut shapes = vec![
+        Modal::backdrop(
+            Rect::new(0.0, 0.0, view.width as f32, view.height as f32),
+            &view.theme.palette,
+        ),
+        panel_shape,
+        search_input.rounded_rect(&view.theme.palette),
+    ];
     let mut text = Vec::new();
     let mut icons = Vec::new();
     let visible = grid.visible_range(apps.len());
@@ -216,6 +226,31 @@ mod tests {
         assert_eq!(empty.baseline.0, grid.bounds.x);
         assert!(empty.baseline.1 > grid.bounds.y + grid.bounds.height * 0.4);
         assert!(empty.baseline.1 < grid.bounds.y + grid.bounds.height * 0.6);
+    }
+
+    #[test]
+    fn the_launcher_dims_the_screen_in_the_shells_one_scrim_role() {
+        // The panel drew straight onto the desktop before this, so it had nothing behind it to
+        // stand against. The wash it stands on now is the shell's, not one of its own.
+        let mut feature = LauncherFeature::new(Vec::new());
+        feature.handle(super::super::feature::LauncherInput::Resized {
+            width: 1280,
+            height: 720,
+        });
+        supply_search_line_metrics(&mut feature);
+        let palette = feature.view().theme.palette;
+        let composed = scene(feature.view(), false);
+
+        assert_eq!(
+            composed.shapes[0],
+            Modal::backdrop(Rect::new(0.0, 0.0, 1280.0, 720.0), &palette)
+        );
+        assert_eq!(composed.shapes[0].fill, palette.scrim);
+        // And the panel still stands on it rather than being covered by it.
+        assert_eq!(
+            composed.shapes[1].bounds,
+            super::super::ui::Panel::launcher().bounds(1280, 720)
+        );
     }
 
     #[test]

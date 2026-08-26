@@ -7,6 +7,21 @@
 
 use crate::shared::ui::Color;
 
+/// How much of a dark theme's own floor its scrim keeps: enough to hush everything behind a
+/// full-screen panel without hiding where you are.
+///
+/// One depth for the whole shell. Six surfaces dim the screen, and six alphas would be six
+/// different dims for the same job.
+const SCRIM_ALPHA: f32 = 0.5;
+
+/// What a light theme dims with instead of its own floor.
+///
+/// A light palette's floor is near-white, and half of that laid over the screen would lighten what
+/// the scrim exists to push back — leaving a light dialog with nothing behind it to stand against.
+/// Shallower than a dark theme's on purpose: dimming a pale desktop as hard as a dark one turns it
+/// grey rather than recessed.
+const LIGHT_SCRIM: Color = Color::rgba(0.0, 0.0, 0.0, 0.35);
+
 /// One resolved color per role.
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub(crate) struct Palette {
@@ -30,6 +45,26 @@ pub(crate) struct Palette {
 }
 
 impl Palette {
+    /// The wash a theme whose floor is `background` dims the screen behind a full-screen panel
+    /// with.
+    ///
+    /// The shell's one derivation of that role, and the only place either alpha is spent. A dark
+    /// theme dims with its own floor, so the wash over the screen is made of the same tone as the
+    /// panel standing on it; a light theme keeps a dark wash for the reason [`LIGHT_SCRIM`] gives.
+    ///
+    /// Not `const`, because darkness is measured rather than declared. The palettes below name
+    /// their floor once and derive their scrim from that name instead of from a second copy of the
+    /// hex, and a test holds every one of them to this function.
+    pub(crate) fn scrim_over(background: Color) -> Color {
+        if super::relative_luminance(background) < 0.5 {
+            background.multiplied_alpha(SCRIM_ALPHA)
+        } else {
+            LIGHT_SCRIM
+        }
+    }
+
+    const CATPPUCCIN_MOCHA_FLOOR: Color = Color::srgb8(0x11, 0x11, 0x1b);
+
     /// The dark default, and the palette every existing Wayface surface was drawn against.
     ///
     /// Matches qsrice's own `catppuccin` theme role-for-role rather than only sharing its hues.
@@ -45,11 +80,11 @@ impl Palette {
     /// invisible in isolation — both are dark — and obvious the moment a panel is put on a
     /// wallpaper next to one that has them right.
     pub(crate) const CATPPUCCIN_MOCHA: Self = Self {
-        background: Color::srgb8(0x11, 0x11, 0x1b),
+        background: Self::CATPPUCCIN_MOCHA_FLOOR,
         surface: Color::srgb8(0x1e, 0x1e, 0x2e),
         surface_raised: Color::srgb8(0x31, 0x32, 0x44),
         surface_hover: Color::srgb8(0x45, 0x47, 0x5a),
-        scrim: Color::rgba(0.0, 0.0, 0.0, 0.45),
+        scrim: Self::CATPPUCCIN_MOCHA_FLOOR.multiplied_alpha(SCRIM_ALPHA),
         border: Color::srgb8(0x45, 0x47, 0x5a),
         border_strong: Color::srgb8(0x7f, 0x84, 0x9c),
         text: Color::srgb8(0xcd, 0xd6, 0xf4),
@@ -76,7 +111,7 @@ impl Palette {
         surface: Color::srgb8(0xe6, 0xe9, 0xef),
         surface_raised: Color::srgb8(0xef, 0xf1, 0xf5),
         surface_hover: Color::srgb8(0xbc, 0xc0, 0xcc),
-        scrim: Color::rgba(0.0, 0.0, 0.0, 0.35),
+        scrim: LIGHT_SCRIM,
         border: Color::srgb8(0xbc, 0xc0, 0xcc),
         border_strong: Color::srgb8(0x8c, 0x8f, 0xa1),
         text: Color::srgb8(0x4c, 0x4f, 0x69),
@@ -98,13 +133,15 @@ impl Palette {
     // `warning` takes the secondary accent, and `success` takes the hover accent, because that
     // vocabulary names neither a caution nor a success colour.
 
+    const ROSE_PINE_FLOOR: Color = Color::srgb8(0x19, 0x17, 0x24);
+
     /// Rose Pine, imported from the reference rice's own role table.
     pub(crate) const ROSE_PINE: Self = Self {
-        background: Color::srgb8(0x19, 0x17, 0x24),
+        background: Self::ROSE_PINE_FLOOR,
         surface: Color::srgb8(0x1f, 0x1d, 0x2e),
         surface_raised: Color::srgb8(0x26, 0x23, 0x3a),
         surface_hover: Color::srgb8(0x40, 0x3d, 0x52),
-        scrim: Color::rgba(0.0, 0.0, 0.0, 0.45),
+        scrim: Self::ROSE_PINE_FLOOR.multiplied_alpha(SCRIM_ALPHA),
         border: Color::srgb8(0x40, 0x3d, 0x52),
         border_strong: Color::srgb8(0x68, 0x64, 0x7e),
         text: Color::srgb8(0xe0, 0xde, 0xf4),
@@ -119,13 +156,15 @@ impl Palette {
         danger: Color::srgb8(0xeb, 0x6f, 0x92),
     };
 
+    const AYU_DARK_FLOOR: Color = Color::srgb8(0x00, 0x00, 0x00);
+
     /// Ayu Dark, imported from the reference rice's own role table.
     pub(crate) const AYU_DARK: Self = Self {
-        background: Color::srgb8(0x00, 0x00, 0x00),
+        background: Self::AYU_DARK_FLOOR,
         surface: Color::srgb8(0x0d, 0x10, 0x17),
         surface_raised: Color::srgb8(0x16, 0x1a, 0x24),
         surface_hover: Color::srgb8(0x1b, 0x1f, 0x29),
-        scrim: Color::rgba(0.0, 0.0, 0.0, 0.45),
+        scrim: Self::AYU_DARK_FLOOR.multiplied_alpha(SCRIM_ALPHA),
         border: Color::srgb8(0x1b, 0x1f, 0x29),
         border_strong: Color::srgb8(0x5a, 0x66, 0x74),
         text: Color::srgb8(0xbf, 0xbd, 0xb6),
@@ -140,13 +179,15 @@ impl Palette {
         danger: Color::srgb8(0xd9, 0x57, 0x57),
     };
 
+    const AURA_FLOOR: Color = Color::srgb8(0x0f, 0x0f, 0x0f);
+
     /// Aura, imported from the reference rice's own role table.
     pub(crate) const AURA: Self = Self {
-        background: Color::srgb8(0x0f, 0x0f, 0x0f),
+        background: Self::AURA_FLOOR,
         surface: Color::srgb8(0x15, 0x14, 0x1b),
         surface_raised: Color::srgb8(0x2e, 0x2b, 0x38),
         surface_hover: Color::srgb8(0x3d, 0x37, 0x5e),
-        scrim: Color::rgba(0.0, 0.0, 0.0, 0.45),
+        scrim: Self::AURA_FLOOR.multiplied_alpha(SCRIM_ALPHA),
         border: Color::srgb8(0x3d, 0x37, 0x5e),
         border_strong: Color::srgb8(0x7d, 0x7a, 0x8d),
         text: Color::srgb8(0xed, 0xec, 0xee),
@@ -161,13 +202,15 @@ impl Palette {
         danger: Color::srgb8(0xff, 0x67, 0x67),
     };
 
+    const HACK_THE_BOX_FLOOR: Color = Color::srgb8(0x0b, 0x16, 0x23);
+
     /// Hack The Box, imported from the reference rice's own role table.
     pub(crate) const HACK_THE_BOX: Self = Self {
-        background: Color::srgb8(0x0b, 0x16, 0x23),
+        background: Self::HACK_THE_BOX_FLOOR,
         surface: Color::srgb8(0x14, 0x1d, 0x2b),
         surface_raised: Color::srgb8(0x1a, 0x23, 0x32),
         surface_hover: Color::srgb8(0x26, 0x31, 0x43),
-        scrim: Color::rgba(0.0, 0.0, 0.0, 0.45),
+        scrim: Self::HACK_THE_BOX_FLOOR.multiplied_alpha(SCRIM_ALPHA),
         border: Color::srgb8(0x26, 0x31, 0x43),
         border_strong: Color::srgb8(0x56, 0x65, 0x7c),
         text: Color::srgb8(0xa4, 0xb1, 0xcd),
@@ -182,13 +225,15 @@ impl Palette {
         danger: Color::srgb8(0xff, 0x3e, 0x3e),
     };
 
+    const AURORA_X_FLOOR: Color = Color::srgb8(0x01, 0x03, 0x0b);
+
     /// Aurora X, imported from the reference rice's own role table.
     pub(crate) const AURORA_X: Self = Self {
-        background: Color::srgb8(0x01, 0x03, 0x0b),
+        background: Self::AURORA_X_FLOOR,
         surface: Color::srgb8(0x07, 0x09, 0x0f),
         surface_raised: Color::srgb8(0x15, 0x18, 0x2b),
         surface_hover: Color::srgb8(0x26, 0x2e, 0x47),
-        scrim: Color::rgba(0.0, 0.0, 0.0, 0.45),
+        scrim: Self::AURORA_X_FLOOR.multiplied_alpha(SCRIM_ALPHA),
         border: Color::srgb8(0x26, 0x2e, 0x47),
         border_strong: Color::srgb8(0x67, 0x76, 0xa3),
         text: Color::srgb8(0xc7, 0xd5, 0xff),
@@ -203,13 +248,15 @@ impl Palette {
         danger: Color::srgb8(0xff, 0x53, 0x70),
     };
 
+    const PALENIGHT_FLOOR: Color = Color::srgb8(0x23, 0x26, 0x35);
+
     /// Palenight, imported from the reference rice's own role table.
     pub(crate) const PALENIGHT: Self = Self {
-        background: Color::srgb8(0x23, 0x26, 0x35),
+        background: Self::PALENIGHT_FLOOR,
         surface: Color::srgb8(0x29, 0x2d, 0x3e),
         surface_raised: Color::srgb8(0x31, 0x36, 0x4a),
         surface_hover: Color::srgb8(0x4c, 0x53, 0x74),
-        scrim: Color::rgba(0.0, 0.0, 0.0, 0.45),
+        scrim: Self::PALENIGHT_FLOOR.multiplied_alpha(SCRIM_ALPHA),
         border: Color::srgb8(0x4c, 0x53, 0x74),
         border_strong: Color::srgb8(0x7b, 0x7e, 0x97),
         text: Color::srgb8(0xbf, 0xc7, 0xd5),
@@ -224,13 +271,15 @@ impl Palette {
         danger: Color::srgb8(0xff, 0x55, 0x72),
     };
 
+    const ONE_DARK_FLOOR: Color = Color::srgb8(0x21, 0x25, 0x2b);
+
     /// One Dark, imported from the reference rice's own role table.
     pub(crate) const ONE_DARK: Self = Self {
-        background: Color::srgb8(0x21, 0x25, 0x2b),
+        background: Self::ONE_DARK_FLOOR,
         surface: Color::srgb8(0x28, 0x2c, 0x34),
         surface_raised: Color::srgb8(0x2c, 0x31, 0x3a),
         surface_hover: Color::srgb8(0x3a, 0x3f, 0x4b),
-        scrim: Color::rgba(0.0, 0.0, 0.0, 0.45),
+        scrim: Self::ONE_DARK_FLOOR.multiplied_alpha(SCRIM_ALPHA),
         border: Color::srgb8(0x3a, 0x3f, 0x4b),
         border_strong: Color::srgb8(0x6b, 0x72, 0x7f),
         text: Color::srgb8(0xab, 0xb2, 0xbf),
@@ -245,13 +294,15 @@ impl Palette {
         danger: Color::srgb8(0xe0, 0x6c, 0x75),
     };
 
+    const KANAGAWA_WAVE_FLOOR: Color = Color::srgb8(0x16, 0x16, 0x1d);
+
     /// Kanagawa Wave, imported from the reference rice's own role table.
     pub(crate) const KANAGAWA_WAVE: Self = Self {
-        background: Color::srgb8(0x16, 0x16, 0x1d),
+        background: Self::KANAGAWA_WAVE_FLOOR,
         surface: Color::srgb8(0x1f, 0x1f, 0x28),
         surface_raised: Color::srgb8(0x2a, 0x2a, 0x37),
         surface_hover: Color::srgb8(0x54, 0x54, 0x6d),
-        scrim: Color::rgba(0.0, 0.0, 0.0, 0.45),
+        scrim: Self::KANAGAWA_WAVE_FLOOR.multiplied_alpha(SCRIM_ALPHA),
         border: Color::srgb8(0x54, 0x54, 0x6d),
         border_strong: Color::srgb8(0x8e, 0x8a, 0x80),
         text: Color::srgb8(0xdc, 0xd7, 0xba),
@@ -266,13 +317,15 @@ impl Palette {
         danger: Color::srgb8(0xff, 0x5d, 0x62),
     };
 
+    const KANAGAWA_DRAGON_FLOOR: Color = Color::srgb8(0x0d, 0x0c, 0x0c);
+
     /// Kanagawa Dragon, imported from the reference rice's own role table.
     pub(crate) const KANAGAWA_DRAGON: Self = Self {
-        background: Color::srgb8(0x0d, 0x0c, 0x0c),
+        background: Self::KANAGAWA_DRAGON_FLOOR,
         surface: Color::srgb8(0x18, 0x16, 0x16),
         surface_raised: Color::srgb8(0x28, 0x27, 0x27),
         surface_hover: Color::srgb8(0x62, 0x5e, 0x5a),
-        scrim: Color::rgba(0.0, 0.0, 0.0, 0.45),
+        scrim: Self::KANAGAWA_DRAGON_FLOOR.multiplied_alpha(SCRIM_ALPHA),
         border: Color::srgb8(0x62, 0x5e, 0x5a),
         border_strong: Color::srgb8(0x84, 0x82, 0x7b),
         text: Color::srgb8(0xc5, 0xc9, 0xc5),
@@ -293,7 +346,7 @@ impl Palette {
         surface: Color::srgb8(0xea, 0xea, 0xeb),
         surface_raised: Color::srgb8(0xfa, 0xfa, 0xfa),
         surface_hover: Color::srgb8(0x9d, 0x9d, 0x9f),
-        scrim: Color::rgba(0.0, 0.0, 0.0, 0.35),
+        scrim: LIGHT_SCRIM,
         border: Color::srgb8(0x9d, 0x9d, 0x9f),
         border_strong: Color::srgb8(0x83, 0x84, 0x8b),
         text: Color::srgb8(0x38, 0x3a, 0x42),
@@ -320,7 +373,7 @@ impl Palette {
         surface: Color::srgb8(0xe5, 0xdd, 0xb0),
         surface_raised: Color::srgb8(0xf2, 0xec, 0xbc),
         surface_hover: Color::srgb8(0xa0, 0x9c, 0xac),
-        scrim: Color::rgba(0.0, 0.0, 0.0, 0.35),
+        scrim: LIGHT_SCRIM,
         border: Color::srgb8(0xa0, 0x9c, 0xac),
         border_strong: Color::srgb8(0x88, 0x85, 0x86),
         text: Color::srgb8(0x54, 0x54, 0x64),
@@ -358,5 +411,42 @@ mod tests {
         assert!((luminance(light.text) - luminance(light.background)).abs() > 0.4);
         assert!((luminance(dark.text) - luminance(dark.background)).abs() > 0.4);
         assert!((luminance(dark.on_accent) - luminance(dark.primary)).abs() > 0.2);
+    }
+
+    #[test]
+    fn every_dark_palette_dims_with_its_own_floor_and_every_light_one_with_a_dark_wash() {
+        for theme in crate::theme::Catalogue::built_in().themes() {
+            let palette = theme.palette();
+            let key = theme.key();
+
+            // The relationship, never the hex. A palette added later is held to the same rule
+            // without anyone having to remember to write its scrim down a second time.
+            assert_eq!(
+                palette.scrim,
+                Palette::scrim_over(palette.background),
+                "{key}"
+            );
+            // A scrim hushes the screen. Opaque it would be a curtain, and transparent it would
+            // not be there at all.
+            assert!(
+                palette.scrim.alpha > 0.0 && palette.scrim.alpha < 1.0,
+                "{key}"
+            );
+
+            if theme.is_dark() {
+                // The same tone the panel in front of it is made of, at half strength.
+                assert_eq!(palette.scrim.with_alpha(1.0), palette.background, "{key}");
+                assert_eq!(palette.scrim.alpha, SCRIM_ALPHA, "{key}");
+            } else {
+                // Its own floor is near-white, and half of that laid over the screen would
+                // lighten what the scrim is there to push back.
+                assert_eq!(palette.scrim, LIGHT_SCRIM, "{key}");
+                assert!(
+                    crate::theme::relative_luminance(palette.scrim.with_alpha(1.0))
+                        < crate::theme::relative_luminance(palette.background),
+                    "{key}"
+                );
+            }
+        }
     }
 }

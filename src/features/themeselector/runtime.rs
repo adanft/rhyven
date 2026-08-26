@@ -848,6 +848,49 @@ mod tests {
     }
 
     #[test]
+    fn the_scrim_did_not_make_a_press_outside_the_panel_close_the_chooser() {
+        // The chooser gained a backdrop, and a backdrop looks like something to press. It is not
+        // this panel's: Escape and picking a theme are what close it, and the surface still offers
+        // the pointer nothing but its own panel.
+        let mut feature = sized();
+        let panel = feature.layout().panel;
+        assert_eq!(feature.panel_bounds(1920, 1080), panel);
+
+        for (x, y) in [
+            (0, 0),
+            (panel.x as i32 - 1, panel.y as i32 + 1),
+            (1919, 1079),
+        ] {
+            assert_eq!(
+                feature.handle_input(SessionInputEvent::PointerPressed {
+                    serial: 0,
+                    button: PointerButton::Left,
+                    time_millis: 0,
+                    x,
+                    y,
+                }),
+                OverlayEffect::None,
+                "({x}, {y}) closed the chooser"
+            );
+            assert_eq!(
+                feature.handle_input(SessionInputEvent::PointerReleased {
+                    serial: 0,
+                    button: PointerButton::Left,
+                    time_millis: 0,
+                    x,
+                    y,
+                }),
+                OverlayEffect::None,
+                "({x}, {y}) closed the chooser"
+            );
+        }
+        assert_eq!(
+            feature.handle_input(key(KeyAction::Dismiss)),
+            OverlayEffect::Dismiss
+        );
+    }
+
+    #[test]
     fn the_panel_the_session_clips_to_is_the_one_hit_testing_uses() {
         let feature = sized();
 
