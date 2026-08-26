@@ -163,7 +163,17 @@ pub(crate) struct CardColors {
     /// The outline of whichever card the pointer is currently inside.
     pub card_hover_border: Color,
     pub header_text: Color,
+    /// Behind the dismiss and expand circles: the lighter of the two control fills.
+    ///
+    /// A glyph in a circle is a way out of the card, not something the card is asking for. It
+    /// takes the raised tone so it reads as a surface the mark sits on rather than as a command
+    /// competing with the one the sender actually attached.
     pub control_background: Color,
+    /// Behind an action button, and the heavier of the two on purpose.
+    ///
+    /// A labelled button is a command somebody wrote a word for, so it carries more weight than
+    /// the glyph that closes the card. Drawn in the same tone the two read as one kind of thing,
+    /// and the row of commands stops standing out from the furniture around it.
     pub action_background: Color,
     pub control_hover: Color,
     /// What a control's mark reads in while hovered — the hover accent's own foreground.
@@ -206,7 +216,7 @@ impl CardColors {
             card_hover_border: palette.secondary,
             focus_ring: palette.primary,
             header_text: palette.text_subtle,
-            control_background: palette.surface_hover,
+            control_background: palette.surface_raised,
             action_background: palette.surface_hover,
             // Hover wears the accent the reference's `hover` role carries, which lands in this
             // theme's secondary slot.
@@ -2463,6 +2473,10 @@ mod tests {
         assert_eq!(hovered_dismiss.len(), 3);
         assert_eq!(hovered_action.len(), 3);
         assert_eq!(hovered_card.len(), 3);
+
+        // A labelled command outweighs a glyph that closes the card, so the two never resolve to
+        // one fill: read the same, the row of commands is furniture.
+        assert_ne!(COLORS.control_background, COLORS.action_background);
 
         // A button keeps its stronger local feedback while the card also gains its hover outline.
         assert_eq!(unhovered[1].fill, COLORS.control_background);
