@@ -765,7 +765,7 @@ impl Card {
         // loudly are the same read. Its drawn width arrives with the record because a card cannot
         // shape text itself, and it is clamped so a long name can never push the age off the
         // card; past the clamp the name ellipsizes instead.
-        let header_width = body_width();
+        let header_width = header_width(record.can_expand());
         let name_slot = record
             .app_name_width
             .clamp(0.0, (header_width - SEPARATOR_SPAN - AGE_WIDTH).max(0.0));
@@ -936,8 +936,23 @@ pub(crate) const fn body_width() -> f32 {
     content_width() - DISMISS_SIZE - ROW_GAP
 }
 
-/// The card's full inner width, before the close control takes its share. Nothing is laid out
-/// to it directly; it exists so [`body_width`] is a subtraction from one place.
+/// The width the header row's runs are laid out to.
+///
+/// Its own subtraction rather than [`body_width`]'s, because the header is the one row the
+/// controls sit in and an expandable card puts two of them there. A header sized for the close
+/// control alone leaves the sender and the age running under the chevron beside it — latent
+/// overlap that only a long name and a long age together would ever expose.
+const fn header_width(can_expand: bool) -> f32 {
+    let controls = if can_expand {
+        EXPAND_SIZE + HEADER_CONTROL_GAP + DISMISS_SIZE
+    } else {
+        DISMISS_SIZE
+    };
+    content_width() - controls - ROW_GAP
+}
+
+/// The card's full inner width, before a row takes out whatever controls share it. Nothing is
+/// laid out to it directly; it exists so every such subtraction starts from one place.
 const fn content_width() -> f32 {
     CARD_WIDTH - TEXT_INSET - RIGHT_INSET
 }
@@ -1467,6 +1482,45 @@ mod tests {
         assert_eq!(countdown_bar(&subject), None);
         subject.expiry_fraction = Some(-0.5);
         assert_eq!(countdown_bar(&subject), None);
+    }
+
+    #[test]
+    fn the_header_gives_way_to_the_control_that_opens_the_card() {
+        let right_edge = |subject: &CardRecord<'_>| {
+            let card = Card::new(16.0, 92.0, subject);
+            let mut text = Vec::new();
+            compose_text_and_shapes(&card, subject, None, 1.0, &mut Vec::new(), &mut text);
+            let age = text
+                .iter()
+                .find(|item| item.content == "2m")
+                .expect("an age");
+            (
+                card,
+                age.baseline.0 + age.constraint.expect("constrained").maximum_width,
+            )
+        };
+
+        // A header sized for the close control alone runs under the chevron beside it, which only
+        // a long name and a long age together would ever make visible.
+        let expandable = sized(BODY_LINES + 1);
+        let (card, edge) = right_edge(&expandable);
+        let expand = card.expand.expect("a long center card can expand");
+        assert!(
+            edge <= expand.x,
+            "header ran to {edge}, chevron at {}",
+            expand.x
+        );
+        assert_eq!(expand.x - edge, ROW_GAP);
+        assert_eq!(edge, card.layout.bounds.x + TEXT_INSET + header_width(true));
+
+        // Without a control to clear, the header keeps the whole column the close control leaves.
+        let (plain, plain_edge) = right_edge(&record(&[], &[]));
+        assert!(plain.expand.is_none());
+        assert_eq!(plain_edge + ROW_GAP, plain.dismiss.x);
+        assert_eq!(
+            header_width(false) - header_width(true),
+            HEADER_CONTROL_GAP + EXPAND_SIZE
+        );
     }
 
     #[test]
