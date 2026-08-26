@@ -6,7 +6,7 @@
 
 use super::markup::BodyLink;
 use super::model::{NotificationAction, NotificationId, Urgency};
-use crate::theme::Palette;
+use crate::theme::{Metrics, Palette};
 
 /// Every color below names a role; the shades themselves live in [`crate::theme`].
 use crate::platform::icon::IconPixels;
@@ -138,6 +138,36 @@ pub(crate) const DEFAULT_ACTION: &str = "default";
 pub(crate) const LABEL_SIZE: f32 = 12.0;
 pub(crate) const UNDERLINE_OFFSET: f32 = 18.0;
 pub(crate) const UNDERLINE_HEIGHT: f32 = 1.0;
+
+/// Holds every number above that is a step on one of the theme's ladders to that step.
+///
+/// Checked at compile time rather than read out of [`Metrics`] at run time. The card's layout is
+/// `const` — [`VISIBLE_ACTIONS`] is an array size — so it cannot follow a themeable struct, and
+/// binding it to one would promise a responsiveness it has no way to honour. Asserting instead
+/// keeps the card on the scale and records which step each number is, without offering anything
+/// it cannot deliver: change a step in the theme and this stops compiling rather than letting the
+/// card walk quietly off the system.
+///
+/// Only spacing, rounding and text sizes are here, because only those are steps. A control's
+/// size, the icon slot, a line height, a baseline and the card's own width are component
+/// dimensions; putting them on a spacing ladder would invent a relationship rather than record
+/// one, and the next person to move a step would break geometry that never depended on it.
+const _: () = {
+    let metrics = Metrics::DEFAULT;
+    assert!(CARD_GAP == metrics.space.sm);
+    assert!(HEADER_CONTROL_GAP == metrics.space.sm);
+    assert!(ACTION_GAP == metrics.space.sm);
+    assert!(LEFT_INSET == metrics.space.lg);
+    assert!(BOTTOM_INSET == metrics.space.lg);
+    assert!(ROW_GAP == metrics.space.lg);
+    assert!(TIMEOUT_BAR_INSET == metrics.space.lg);
+    assert!(ACTION_PADDING == metrics.space.xl);
+    assert!(CARD_RADIUS == metrics.radius.xl);
+    assert!(HEADER_SIZE == metrics.typography.caption);
+    assert!(LABEL_SIZE == metrics.typography.caption);
+    assert!(BODY_SIZE == metrics.typography.body);
+    assert!(SUMMARY_SIZE == metrics.typography.title);
+};
 
 /// How many action buttons fit in the action row.
 ///
