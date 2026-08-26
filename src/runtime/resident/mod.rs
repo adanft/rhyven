@@ -2200,6 +2200,21 @@ impl ResidentRuntime {
         self.try_render();
     }
 
+    /// Re-resolves hover for the column about to be painted, from the last pointer position the
+    /// seat delivered. Only the column that actually holds pointer focus: the pointer is over one
+    /// surface at a time, and a repaint of any other instance must never move hover or the pause
+    /// it owns. The stored position is only current while that focus stands, so this must stay
+    /// the single place a paint is allowed to resolve hover.
+    fn resolve_toast_hover_for_frame(&mut self, target: *mut wl_surface, measured: Measured<'_>) {
+        if self.pointer_focus != PointerFocus::Toast(target) {
+            return;
+        }
+        let (x, y) = self.pointer_position;
+        // This frame already owes a render. Updating hover here changes the scene below and
+        // deliberately does not request another frame or recurse through `try_render`.
+        self.update_toast_hover(target, x, y, measured);
+    }
+
     /// Resolves one frame's geometry to visual hover and a generation-bearing pause owner.
     fn update_toast_hover(
         &mut self,
@@ -2292,7 +2307,15 @@ impl ResidentRuntime {
 
     /// Clears every surface's hover state and resets the cursor. Nothing is under the pointer
     /// anywhere once it has left every surface this runtime owns.
+    ///
+    /// Focus goes first, before anything below can repaint. The stored pointer position is only
+    /// current while focus stands, and this call repaints the toast column — a paint that still
+    /// saw toast focus would re-resolve hover from the position the pointer has just left and
+    /// re-arm both the highlight and the expiry pause this is ending. Nothing would then undo it:
+    /// a paused record owes no frames, so the column would keep the last hovered paint on screen
+    /// and never expire. [`Self::release_pointer`] orders the same two steps the same way.
     fn clear_hover(&mut self) {
+        self.pointer_focus = PointerFocus::None;
         let toast_changed = self.abandon_toast_hover();
         let center_changed = self.center_hover.take().is_some();
         let bar_changed = self.bars.set_hover(None);
@@ -2957,12 +2980,7 @@ impl ResidentRuntime {
         // the region afterward would leave it pending forever — every real region one commit
         // late, permanently masked by whatever was pending before. Inherently per-surface: a
         // region set on one instance's surface has zero effect on another's.
-        if self.pointer_focus == PointerFocus::Toast(target) {
-            let (x, y) = self.pointer_position;
-            // This frame already owes a render. Updating hover here changes the scene below and
-            // deliberately does not request another frame or recurse through `try_render`.
-            self.update_toast_hover(target, x, y, measured);
-        }
+        self.resolve_toast_hover_for_frame(target, measured);
         self.apply_toast_input_region_for(index, measured);
         let hover = self.hover_for(index);
         let records = toast_records(&self.state, &self.departing_toasts, measured);
@@ -4756,8 +4774,8 @@ unsafe extern "C" fn pointer_leave(
     _: *mut wl_surface,
 ) {
     if let Some(app) = unsafe { app(data) } {
+        // `clear_hover` drops the pointer focus itself, before it repaints anything.
         app.clear_hover();
-        app.pointer_focus = PointerFocus::None;
         app.pointer_axis.reset();
     }
 }
@@ -7517,6 +7535,40 @@ mod tests {
 
         runtime.clear_hover();
 
+        let record = runtime
+            .state
+            .records()
+            .iter()
+            .find(|record| record.lifecycle == lifecycle)
+            .expect("the record still exists");
+        assert!(record.paused_remaining.is_none());
+        assert!(record.deadline.is_some());
+    }
+
+    #[test]
+    fn the_repaint_a_leave_asks_for_cannot_re_arm_the_hover_it_just_dropped() {
+        let mut runtime = runtime_with_notification();
+        let surface = runtime.toasts.toasts()[0].surface.surface;
+        let lifecycle = runtime.state.visible_toasts()[0];
+        let now = Duration::from_millis(100);
+        let measured = || Measured {
+            arrivals: &[1.0],
+            now,
+            ..Measured::default()
+        };
+        runtime.pointer_focus = PointerFocus::Toast(surface);
+        runtime.pointer_position = (20.0, 20.0);
+        assert!(runtime.update_toast_hover(surface, 20.0, 20.0, measured()));
+        assert_eq!(runtime.toast_hover_pause, Some(lifecycle));
+
+        // Exactly what the compositor's leave runs, in order: `clear_hover` first, which marks
+        // the column dirty and renders — and that paint re-resolves hover for whichever column
+        // still holds pointer focus, from a pointer position the pointer has already left.
+        runtime.clear_hover();
+        runtime.resolve_toast_hover_for_frame(surface, measured());
+
+        assert!(runtime.toast_hover.is_none());
+        assert!(runtime.toast_hover_pause.is_none());
         let record = runtime
             .state
             .records()
