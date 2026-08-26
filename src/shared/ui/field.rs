@@ -45,32 +45,22 @@ pub(crate) enum FieldLead {
     Plain,
 }
 
-/// What a field is cut into, and therefore which rung of the surface ladder it is filled with.
+/// The tone a field is filled with in one state — and, now that a field is a fill and nothing
+/// else, the only thing that can say which of several fields is listening.
 ///
 /// The palette paints its surfaces deepest first, and a well reads as a well by being one rung
-/// above whatever holds it. On a panel that rung is `surface`, which is the role the palette names
-/// a search field with. The same field sunk into a card that is itself `surface` has to stand one
-/// higher or it would be flush with the card and stop reading as a field at all — one control at
-/// two depths, not two controls.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub(crate) enum FieldGround {
-    Panel,
-    Card,
-}
-
-/// The tone a field is filled with at one depth, in one state — and, now that a field is a fill
-/// and nothing else, the only thing that can say which of several fields is listening.
-///
-/// A field taking keys stands one rung further up its ladder. A surface that never asks draws at
-/// its ground's own rung, so a panel with a single field looks exactly as it always has.
+/// above whatever holds it. Every surface that takes typing in this shell is a panel — the modal's
+/// sheet is a centred one — so that rung is `surface`, which is the role the palette names a search
+/// field with. A field taking keys stands one rung further up, and a surface that never asks draws
+/// at the panel's own rung, so a panel with a single field looks exactly as it always has.
 ///
 /// Free of any particular field, because a surface resolving its whole palette up front has no
 /// field in hand yet — and nothing about a field's bounds could change the answer.
-pub(crate) const fn fill(ground: FieldGround, focused: bool, palette: &Palette) -> Color {
-    match (ground, focused) {
-        (FieldGround::Panel, false) => palette.surface,
-        (FieldGround::Panel, true) | (FieldGround::Card, false) => palette.surface_raised,
-        (FieldGround::Card, true) => palette.surface_hover,
+pub(crate) const fn fill(focused: bool, palette: &Palette) -> Color {
+    if focused {
+        palette.surface_raised
+    } else {
+        palette.surface
     }
 }
 
@@ -79,17 +69,15 @@ pub(crate) const fn fill(ground: FieldGround, focused: bool, palette: &Palette) 
 pub(crate) struct Field {
     pub bounds: Rect,
     lead: FieldLead,
-    ground: FieldGround,
     focused: bool,
 }
 
 impl Field {
     /// A field at rest. Callers place it; everything about how it looks is decided here.
-    pub(crate) const fn new(bounds: Rect, lead: FieldLead, ground: FieldGround) -> Self {
+    pub(crate) const fn new(bounds: Rect, lead: FieldLead) -> Self {
         Self {
             bounds,
             lead,
-            ground,
             focused: false,
         }
     }
@@ -127,7 +115,7 @@ impl Field {
 
     /// The tone this field is filled with.
     pub(crate) const fn fill(self, palette: &Palette) -> Color {
-        fill(self.ground, self.focused, palette)
+        fill(self.focused, palette)
     }
 
     /// A fill and nothing else. The field is a well sunk into what holds it, and a well is read
@@ -169,8 +157,8 @@ mod tests {
 
     #[test]
     fn a_leading_slot_indents_by_the_slot_rather_than_by_the_glyph() {
-        let searchable = Field::new(BOUNDS, FieldLead::Icon, FieldGround::Panel);
-        let plain = Field::new(BOUNDS, FieldLead::Plain, FieldGround::Panel);
+        let searchable = Field::new(BOUNDS, FieldLead::Icon);
+        let plain = Field::new(BOUNDS, FieldLead::Plain);
         let icon = searchable.icon_bounds().expect("a slot for the magnifier");
 
         assert_eq!(searchable.insets(), InputInsets::new(40.0, 0.0, 16.0, 0.0));
@@ -192,25 +180,20 @@ mod tests {
     }
 
     #[test]
-    fn a_field_is_a_fill_and_nothing_else_at_every_depth() {
-        let panel = Field::new(BOUNDS, FieldLead::Icon, FieldGround::Panel);
-        let card = Field::new(BOUNDS, FieldLead::Plain, FieldGround::Card);
+    fn a_field_is_a_fill_and_nothing_else() {
+        let field = Field::new(BOUNDS, FieldLead::Icon);
+        let shape = field.rounded_rect(&PALETTE);
 
-        for field in [panel, card] {
-            let shape = field.rounded_rect(&PALETTE);
-            assert_eq!(shape.bounds, BOUNDS);
-            assert_eq!(shape.radii, CornerRadii::all(RADIUS));
-            // No outline in either state. Dropping it is what lets the focus mark be the fill.
-            assert_eq!(shape.border, None);
-            assert_eq!(field.focused(true).rounded_rect(&PALETTE).border, None);
-        }
+        assert_eq!(shape.bounds, BOUNDS);
+        assert_eq!(shape.radii, CornerRadii::all(RADIUS));
+        // No outline in either state. Dropping it is what lets the focus mark be the fill.
+        assert_eq!(shape.border, None);
+        assert_eq!(field.focused(true).rounded_rect(&PALETTE).border, None);
 
-        // A well is one rung above what holds it, and the field taking keys is one rung above that.
-        assert_eq!(panel.fill(&PALETTE), PALETTE.surface);
-        assert_eq!(panel.focused(true).fill(&PALETTE), PALETTE.surface_raised);
-        assert_eq!(card.fill(&PALETTE), PALETTE.surface_raised);
-        assert_eq!(card.focused(true).fill(&PALETTE), PALETTE.surface_hover);
-        assert_ne!(card.fill(&PALETTE), card.focused(true).fill(&PALETTE));
+        // A well is one rung above the panel that holds it, and the field taking keys is one rung
+        // above that.
+        assert_eq!(field.fill(&PALETTE), PALETTE.surface);
+        assert_eq!(field.focused(true).fill(&PALETTE), PALETTE.surface_raised);
     }
 
     #[test]
@@ -219,14 +202,12 @@ mod tests {
         // would leave a form with two bands unable to say which of them takes the keys.
         for theme in crate::theme::Catalogue::built_in().themes() {
             let palette = theme.palette();
-            for ground in [FieldGround::Panel, FieldGround::Card] {
-                assert_ne!(
-                    fill(ground, false, &palette),
-                    fill(ground, true, &palette),
-                    "{} cannot mark a focused field",
-                    theme.key()
-                );
-            }
+            assert_ne!(
+                fill(false, &palette),
+                fill(true, &palette),
+                "{} cannot mark a focused field",
+                theme.key()
+            );
         }
     }
 
@@ -239,7 +220,7 @@ mod tests {
         };
 
         for lead in [FieldLead::Icon, FieldLead::Plain] {
-            let field = Field::new(BOUNDS, lead, FieldGround::Panel);
+            let field = Field::new(BOUNDS, lead);
             let viewport = field.viewport(metrics);
             let line = viewport.line_bounds;
             let off_centre = (line.y + line.height * 0.5) - (BOUNDS.y + BOUNDS.height * 0.5);

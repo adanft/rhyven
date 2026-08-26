@@ -11,21 +11,22 @@
 //! lives here is only what this particular question is made of.
 
 use super::model::{Control, ControlKind};
+use super::scene;
 use crate::runtime::overlay::editor;
 use crate::runtime::overlay::{OverlayScene, OverlayText};
 use crate::shared::ui::{
-    Color, CornerRadii, Field, FieldGround, FieldLead, FontStack, FontWeight, InputLayout,
+    Color, ControlColors, CornerRadii, Field, FieldLead, FontStack, FontWeight, InputLayout,
     LineMetrics, Modal, Rect, RoundedRect, TextAlignment, TextConstraint, TextCursorMap, TextInput,
-    TextOverflow, TextStyle, field, modal,
+    TextOverflow, TextStyle, control, field, modal,
 };
 use crate::theme::{Metrics, Palette, Theme};
 
 const METRICS: Metrics = Theme::DEFAULT.metrics;
 
-/// The widest the dialog is drawn. The reference's own 420, which is also the control centre's
-/// panel width: the question is the same measure as the panel it came out of, so it does not read
-/// as a second program's window opening over the first.
-const MAX_WIDTH: f32 = 420.0;
+/// The widest the dialog is drawn: the control centre's own panel width, taken from it rather than
+/// restated. The question is the same measure as the panel it came out of, so it does not read as a
+/// second program's window opening over the first.
+const MAX_WIDTH: f32 = scene::PANEL_WIDTH;
 
 /// What the question is called. Fixed rather than taken from the row, because the row's label is
 /// the line under this one — "Connect to Wi-Fi" names the act, and the subtitle names the network.
@@ -47,16 +48,17 @@ const _: () = assert!(HEADER_HEIGHT >= CONTROL_SIZE);
 /// the palette's error tone.
 const ERROR_SIZE: f32 = METRICS.typography.caption;
 
-/// A glyph control that answers a press. The measurement a notification card and this panel's own
-/// rescan control already share, rather than the reference's 30: a shell with two nearly-matching
-/// control shapes reads as two accidents, and the whole point of one shape is being learned once.
-const CONTROL_SIZE: f32 = 24.0;
+/// A glyph control that answers a press. The shell's one measurement for that affordance, taken
+/// from where it is defined rather than restated: a shell with two nearly-matching control shapes
+/// reads as two accidents, and the whole point of one shape is being learned once.
+const CONTROL_SIZE: f32 = control::SIZE;
 /// How much air the reveal mark keeps at the field's trailing end: whatever centring it vertically
 /// already costs, so it sits the same distance from the end as from the top and bottom.
 const REVEAL_INSET: f32 = (field::HEIGHT - CONTROL_SIZE) * 0.5;
 
-/// An answer pill: the height this shell's action words already wear.
-const BUTTON_HEIGHT: f32 = 28.0;
+/// An answer pill: the height this panel's own action words already wear, taken from the row that
+/// wears them rather than restated here.
+const BUTTON_HEIGHT: f32 = scene::ACTION_HEIGHT;
 /// The air an answer keeps on each side of its word.
 const BUTTON_PADDING: f32 = METRICS.space.lg;
 /// The per-character budget an answer's width is measured with.
@@ -79,44 +81,14 @@ pub(crate) const FIELD_TEXT_SIZE: f32 = field::TEXT_SIZE;
 /// what is hidden.
 const GLYPH_EYE: &str = "\u{f0208}";
 const GLYPH_EYE_OFF: &str = "\u{f0209}";
-/// The mark that abandons the question, the same one a notification card closes with.
-const GLYPH_CLOSE: &str = "\u{f0156}";
+/// The mark that abandons the question: the shell's own dismiss mark, which is what a notification
+/// toast closes with. Taken from where it is defined, so the two cannot drift into two crosses.
+const GLYPH_CLOSE: &str = control::DISMISS_GLYPH;
 
-/// Every colour the modal draws.
-///
-/// Its own set rather than the panel's, because it is its own surface: the panel is a floor with
-/// cards on it, and this is one sheet lifted off a scrim. Resolved from the same palette, so the
-/// two still belong to one shell.
-#[derive(Debug, Clone, Copy)]
-struct Colors {
-    text: Color,
-    text_muted: Color,
-    accent: Color,
-    on_accent: Color,
-    /// Behind a glyph control that answers a press, and under the pointer.
-    control: Color,
-    control_hover: Color,
-    control_hover_ink: Color,
-    /// Flush with the sheet: what a control refusing a press is drawn in, so nothing is raised that
-    /// will not answer.
-    recessed: Color,
-    danger: Color,
-}
-
-impl Colors {
-    const fn resolve(palette: &Palette) -> Self {
-        Self {
-            text: palette.text,
-            text_muted: palette.text_muted,
-            accent: palette.primary,
-            on_accent: palette.on_accent,
-            control: palette.surface_raised,
-            control_hover: palette.secondary,
-            control_hover_ink: palette.on_accent,
-            recessed: Modal::dialog_color(palette),
-            danger: palette.danger,
-        }
-    }
+/// What a control refusing a press is drawn in: flush with the sheet, so nothing is raised that will
+/// not answer.
+const fn recessed(palette: &Palette) -> Color {
+    Modal::dialog_color(palette)
 }
 
 /// Which part of the question the pointer is addressing.
@@ -357,10 +329,11 @@ impl PromptLayout {
 /// A prompt's band as the shell's field: the same control the launcher's search is, keeping no
 /// leading slot because a question already asks itself in the heading above the band.
 ///
-/// Sunk into a card, which is what the dialog is: the sheet stands one rung off the floor, so a well
-/// cut into it has to stand one higher again or it would be flush with the sheet.
+/// Sunk into a panel, which is what the sheet is filled as: it takes the role every panel in this
+/// shell takes, so a well cut into it stands exactly where the launcher's own well stands. The tone
+/// itself is [`field::fill`]'s to decide — asking the shared field is the whole point of having one.
 pub(crate) fn prompt_field(band: Rect) -> Field {
-    Field::new(band, FieldLead::Plain, FieldGround::Card)
+    Field::new(band, FieldLead::Plain)
 }
 
 /// The insets a typed band's text sits inside, so a press and the caret agree on where it is.
@@ -390,7 +363,9 @@ pub(crate) fn compose(scene: &mut OverlayScene, width: i32, height: i32, view: P
     let Some(layout) = PromptLayout::new(width, height, control, error) else {
         return;
     };
-    let colors = Colors::resolve(palette);
+    // The shell's control tones, resolved once. Everything else this sheet draws is a palette role
+    // read straight off the palette: a question is not a surface with a colour scheme of its own.
+    let controls = ControlColors::resolve(palette);
     let hovered = |target| hover == Some(target);
     // Everything the sheet says is cut by the sheet, and drawn in the layer that clears both the
     // surface behind and the scrim over it.
@@ -410,7 +385,7 @@ pub(crate) fn compose(scene: &mut OverlayScene, width: i32, height: i32, view: P
             title,
             title.text_baseline(TITLE_SIZE),
             TITLE_SIZE,
-            colors.text,
+            palette.text,
             TextAlignment::Start,
         ),
     );
@@ -421,7 +396,7 @@ pub(crate) fn compose(scene: &mut OverlayScene, width: i32, height: i32, view: P
         subtitle,
         subtitle.text_baseline(SUBTITLE_SIZE),
         SUBTITLE_SIZE,
-        colors.text_muted,
+        palette.text_muted,
         TextAlignment::Start,
     );
     note.style = note.style.with_weight(FontWeight::Regular);
@@ -433,7 +408,7 @@ pub(crate) fn compose(scene: &mut OverlayScene, width: i32, height: i32, view: P
         layout.close(),
         GLYPH_CLOSE,
         hovered(PromptTarget::Close),
-        colors,
+        controls,
     );
 
     let ControlKind::Prompt {
@@ -483,11 +458,11 @@ pub(crate) fn compose(scene: &mut OverlayScene, width: i32, height: i32, view: P
                     placeholder: if secret { "Password" } else { "Username" },
                     size: FIELD_TEXT_SIZE,
                     colors: editor::EditorColors {
-                        text: colors.text,
-                        placeholder: colors.text_muted,
-                        selection: colors.accent,
-                        selected_text: colors.on_accent,
-                        caret: colors.text,
+                        text: palette.text,
+                        placeholder: palette.text_muted,
+                        selection: palette.primary,
+                        selected_text: palette.on_accent,
+                        caret: palette.text,
                     },
                 },
             );
@@ -500,7 +475,7 @@ pub(crate) fn compose(scene: &mut OverlayScene, width: i32, height: i32, view: P
                     text_bounds,
                     text_bounds.text_baseline(FIELD_TEXT_SIZE),
                     FIELD_TEXT_SIZE,
-                    colors.text,
+                    palette.text,
                     TextAlignment::Start,
                 ),
             );
@@ -516,18 +491,22 @@ pub(crate) fn compose(scene: &mut OverlayScene, width: i32, height: i32, view: P
             // The mark says what pressing it would do, not what the field is doing: an open eye
             // over marks offers to show them, and a struck-through one over a passphrase in clear
             // text offers to put it away.
+            //
+            // Set at the size a field gives its own marks rather than at the size a control circle
+            // gives its mark: this one is inside a field, and a mark in a field is measured against
+            // the line beside it. Its box stays a control's, because the box is what takes the press.
             confine(
                 scene,
                 sheet,
                 glyph_text(
                     if shown { GLYPH_EYE_OFF } else { GLYPH_EYE },
                     eye,
-                    eye.glyph_baseline(CONTROL_SIZE),
-                    CONTROL_SIZE,
+                    eye.glyph_baseline(field::ICON_SIZE),
+                    field::ICON_SIZE,
                     if hovered(PromptTarget::Reveal) {
-                        colors.accent
+                        palette.primary
                     } else {
-                        colors.text_muted
+                        palette.text_muted
                     },
                 ),
             );
@@ -545,7 +524,7 @@ pub(crate) fn compose(scene: &mut OverlayScene, width: i32, height: i32, view: P
                 band,
                 band.text_baseline(ERROR_SIZE),
                 ERROR_SIZE,
-                colors.danger,
+                palette.danger,
                 TextAlignment::Start,
             ),
         );
@@ -564,16 +543,15 @@ pub(crate) fn compose(scene: &mut OverlayScene, width: i32, height: i32, view: P
         scene.overlays.push(RoundedRect::new(
             button,
             CornerRadii::all(BUTTON_HEIGHT * 0.5),
-            // Accepting is the only filled answer. A pair of equally weighted buttons on a security
-            // question invites the press that finishes fastest.
+            // Accepting is the only filled answer, and it wears the accent this shell gives a
+            // primary action. A pair of equally weighted buttons on a security question invites the
+            // press that finishes fastest.
             if refuses {
-                colors.recessed
+                recessed(palette)
             } else if accepting {
-                colors.accent
-            } else if lit {
-                colors.control_hover
+                palette.primary
             } else {
-                colors.control
+                controls.fill(lit)
             },
         ));
         confine(
@@ -584,12 +562,19 @@ pub(crate) fn compose(scene: &mut OverlayScene, width: i32, height: i32, view: P
                 button,
                 button.text_baseline(BUTTON_TEXT_SIZE),
                 BUTTON_TEXT_SIZE,
+                // Abandoning takes the hover fill and the hover ink together, which is the rule
+                // every other hovered control in this shell obeys: a label left in the resting tone
+                // over the hover accent is a word that was never measured against what is now
+                // behind it. At rest it stays the sheet's own text — a second accent beside the
+                // accepted answer would make the two answers weigh the same.
                 if refuses {
-                    colors.text_muted
+                    palette.text_muted
                 } else if accepting {
-                    colors.on_accent
+                    palette.on_accent
+                } else if lit {
+                    controls.hover_ink
                 } else {
-                    colors.text
+                    palette.text
                 },
                 TextAlignment::Center,
             ),
@@ -597,41 +582,33 @@ pub(crate) fn compose(scene: &mut OverlayScene, width: i32, height: i32, view: P
     }
 }
 
-/// A glyph on a circle that answers a press.
+/// A glyph on a circle that answers a press: the shell's own control, drawn exactly as a
+/// notification toast draws the one that puts it away.
 ///
-/// Drawn at rest as well as hovered: a mark with no surface under it does not say it can be pressed
-/// until the pointer is already on it, and a surface that only appears on hover changes shape as it
-/// arrives. The sheet is one rung below the circle, so unlike inside a field the shape is visible.
+/// The circle, the mark's size and both pairs of tones come from [`control`], so the two cannot
+/// drift apart. The mark is set well inside the circle rather than at the circle's own size: a mark
+/// that fills its surface edge to edge reads as a glyph somebody drew a ring around, which is what
+/// this control used to look like beside a card's.
 fn draw_control(
     scene: &mut OverlayScene,
     sheet: Rect,
     bounds: Rect,
     glyph: &str,
     hovered: bool,
-    colors: Colors,
+    colors: ControlColors,
 ) {
-    scene.overlays.push(RoundedRect::new(
-        bounds,
-        CornerRadii::all(bounds.width * 0.5),
-        if hovered {
-            colors.control_hover
-        } else {
-            colors.control
-        },
-    ));
+    scene
+        .overlays
+        .push(control::circle(bounds, colors.fill(hovered)));
     confine(
         scene,
         sheet,
         glyph_text(
             glyph,
             bounds,
-            bounds.glyph_baseline(CONTROL_SIZE),
-            CONTROL_SIZE,
-            if hovered {
-                colors.control_hover_ink
-            } else {
-                colors.text_muted
-            },
+            bounds.glyph_baseline(control::GLYPH_SIZE),
+            control::GLYPH_SIZE,
+            colors.mark(hovered),
         ),
     );
 }
@@ -687,9 +664,10 @@ fn text(
 mod tests {
     use super::*;
     use crate::features::controlcenter::model::{enterprise_control, secret_control};
+    use crate::notification::card::CardColors;
 
     const PALETTE: Palette = Theme::DEFAULT.palette;
-    const COLORS: Colors = Colors::resolve(&PALETTE);
+    const CONTROL: ControlColors = ControlColors::resolve(&PALETTE);
 
     /// What the renderer measured last frame, which is what a drawn field lays itself out from.
     ///
@@ -748,11 +726,17 @@ mod tests {
     }
 
     fn ink(scene: &OverlayScene, content: &str) -> Option<Color> {
+        run(scene, content).map(|item| item.style.color)
+    }
+
+    /// One drawn run of the sheet's own words, for the assertions that need more of it than its
+    /// colour — the size a mark is set at, which is half of whether two surfaces match.
+    fn run<'a>(scene: &'a OverlayScene, content: &str) -> Option<&'a OverlayText> {
         scene
             .scissored_text
             .iter()
             .find(|(_, item)| item.content == content)
-            .map(|(_, item)| item.style.color)
+            .map(|(_, item)| item)
     }
 
     #[test]
@@ -864,7 +848,7 @@ mod tests {
         assert!(ink(&scene, TITLE).is_some());
         assert_eq!(
             ink(&scene, "Enter password for Cafe"),
-            Some(COLORS.text_muted)
+            Some(PALETTE.text_muted)
         );
         // Two lines, close enough to read as one block and far enough apart to read as two.
         assert_eq!(
@@ -910,7 +894,11 @@ mod tests {
         assert_eq!(band.height, field::HEIGHT);
         assert_eq!(well.radii, CornerRadii::all(field::RADIUS));
         assert_eq!(well.border, None);
-        assert_eq!(well.fill, field::fill(FieldGround::Card, true, &PALETTE));
+        // The shared field's own rule at the ground the sheet gives it, and not a tone restated
+        // here: the sheet is filled as a panel, so a well cut into it is a panel's well — the exact
+        // tone the launcher's search field takes when it is the one holding the keyboard.
+        assert_eq!(well.fill, field::fill(true, &PALETTE));
+        assert_ne!(well.fill, Modal::dialog_color(&PALETTE));
         assert_eq!(placeholder.style.size, field::TEXT_SIZE);
         assert_eq!(FIELD_TEXT_SIZE, field::TEXT_SIZE);
     }
@@ -955,9 +943,9 @@ mod tests {
         hovering.hover = Some(PromptTarget::Reveal);
         assert_eq!(
             ink(&drawn(view(&control)), GLYPH_EYE),
-            Some(COLORS.text_muted)
+            Some(PALETTE.text_muted)
         );
-        assert_eq!(ink(&drawn(hovering), GLYPH_EYE), Some(COLORS.accent));
+        assert_eq!(ink(&drawn(hovering), GLYPH_EYE), Some(PALETTE.primary));
         // No circle under it in either state.
         assert_eq!(shape_at(&drawn(view(&control)), eye), None);
 
@@ -1031,13 +1019,25 @@ mod tests {
             shape_at(&drawn(view), accept).expect("the accept button")
         };
 
-        assert_eq!(pill(&filled, None).fill, COLORS.accent);
-        assert_eq!(pill(&empty, None).fill, COLORS.recessed);
-        // Flush with the sheet it sits on, which is what "recessed" means here.
-        assert_eq!(pill(&empty, None).fill, Modal::dialog_color(&PALETTE));
+        assert_eq!(pill(&filled, None).fill, PALETTE.primary);
+        // Flush with the sheet it sits on, which is what "recessed" means here — and the sheet's
+        // own fill, so the two cannot come apart when a theme moves.
+        assert_eq!(pill(&empty, None).fill, recessed(&PALETTE));
+        assert_eq!(recessed(&PALETTE), Modal::dialog_color(&PALETTE));
 
         let hover = Some(PromptTarget::Answer(0));
-        assert_eq!(pill(&empty, hover).fill, COLORS.recessed);
+        assert_eq!(pill(&empty, hover).fill, recessed(&PALETTE));
+        // Unlit in both senses: the surface stays flush and the word stays quiet, so nothing about
+        // a refused answer says it would answer.
+        assert_ne!(pill(&empty, hover).fill, CONTROL.fill(true));
+        let word = |control: &Control, hover| {
+            let mut view = view(control);
+            view.hover = hover;
+            ink(&drawn(view), "Connect")
+        };
+        assert_eq!(word(&empty, None), Some(PALETTE.text_muted));
+        assert_eq!(word(&empty, hover), Some(PALETTE.text_muted));
+        assert_eq!(word(&filled, None), Some(PALETTE.on_accent));
         let (x, y) = (
             accept.x + accept.width * 0.5,
             accept.y + accept.height * 0.5,
@@ -1085,7 +1085,7 @@ mod tests {
         reporting.error = Some("Wrong password");
         assert_eq!(
             ink(&drawn(reporting), "Wrong password"),
-            Some(COLORS.danger)
+            Some(PALETTE.danger)
         );
         assert!(ink(&drawn(view(&control)), "Wrong password").is_none());
     }
@@ -1108,8 +1108,8 @@ mod tests {
             });
             shape_at(&drawn(view), layout.band(offset)).expect("the band's own well")
         };
-        let listening = field::fill(FieldGround::Card, true, &PALETTE);
-        let waiting = field::fill(FieldGround::Card, false, &PALETTE);
+        let listening = field::fill(true, &PALETTE);
+        let waiting = field::fill(false, &PALETTE);
 
         assert_eq!(layout.secret_band(), 1);
         // Stacked, never overlapping, one gap apart like every other pair of blocks.
@@ -1129,32 +1129,151 @@ mod tests {
     }
 
     #[test]
-    fn the_close_control_wears_the_shells_one_circle() {
+    fn the_close_control_is_the_notification_toasts_dismiss_control() {
+        // The same control, not a near miss of it: the same box, the same circle, the same mark set
+        // at the same size, and both pairs of tones. The tones are read off the card's own colours
+        // rather than restated, so a card that went back to naming its own control roles would stop
+        // compiling here rather than quietly drifting.
+        let toast = CardColors::resolve(&PALETTE).control;
         let control = secret("hunter2", false);
         let layout = layout_of(&control);
         let close = layout.close();
-        let pill = |hover| {
+        let drawn_with = |hover| {
             let mut view = view(&control);
             view.hover = hover;
-            shape_at(&drawn(view), close).expect("a circle under the close mark")
+            drawn(view)
+        };
+        let pill =
+            |hover| shape_at(&drawn_with(hover), close).expect("a circle under the close mark");
+        let mark = |hover| {
+            run(&drawn_with(hover), GLYPH_CLOSE)
+                .expect("the mark that abandons the question")
+                .style
         };
 
-        assert_eq!(close.width, CONTROL_SIZE);
-        assert_eq!(close.height, CONTROL_SIZE);
-        assert_eq!(pill(None).radii, CornerRadii::all(CONTROL_SIZE * 0.5));
-        assert_eq!(pill(None).fill, COLORS.control);
-        assert_eq!(
-            ink(&drawn(view(&control)), GLYPH_CLOSE),
-            Some(COLORS.text_muted)
-        );
+        assert_eq!(CONTROL, toast);
+        assert_eq!(close.width, control::SIZE);
+        assert_eq!(close.height, control::SIZE);
+        assert_eq!(pill(None), control::circle(close, toast.background));
+        assert_eq!(pill(None).radii, CornerRadii::all(control::SIZE * 0.5));
+        // The mark, which is the half that had drifted: it used to be set at the size of the whole
+        // circle, so a cross twice the toast's filled the surface it was supposed to sit on.
+        assert_eq!(GLYPH_CLOSE, control::DISMISS_GLYPH);
+        assert_eq!(mark(None).size, control::GLYPH_SIZE);
+        assert!(control::GLYPH_SIZE < control::SIZE);
 
         let hover = Some(PromptTarget::Close);
-        assert_eq!(pill(hover).fill, COLORS.control_hover);
-        let mut hovering = view(&control);
-        hovering.hover = hover;
+        assert_eq!(pill(None).fill, toast.fill(false));
+        assert_eq!(mark(None).color, toast.mark(false));
+        assert_eq!(pill(hover).fill, toast.fill(true));
+        assert_eq!(mark(hover).color, toast.mark(true));
+        assert_eq!(mark(hover).size, control::GLYPH_SIZE);
+    }
+
+    #[test]
+    fn the_sheet_is_filled_as_the_panel_it_is() {
+        // Not a tone picked to look right over the scrim: the role the launcher's panel, this
+        // panel and the notification centre are all filled with. A question that invented its own
+        // ground is a question that stops matching the shell the moment a theme moves.
+        let control = secret("hunter2", false);
+        let layout = layout_of(&control);
+        let sheet = shape_at(&drawn(view(&control)), layout.modal.dialog).expect("the sheet");
+
+        assert_eq!(sheet.fill, Modal::dialog_color(&PALETTE));
+        assert_eq!(Modal::dialog_color(&PALETTE), PALETTE.background);
+        // And every surface on it still reads against it: a well, a control circle and a refused
+        // answer that coincided with the sheet would be shapes nobody can see.
+        assert_ne!(sheet.fill, field::fill(true, &PALETTE));
+        assert_ne!(sheet.fill, CONTROL.background);
+        assert_ne!(sheet.fill, CONTROL.hover);
+    }
+
+    #[test]
+    fn abandoning_takes_the_hover_fill_and_the_hover_ink_together() {
+        // The rule every hovered control in this shell obeys. Cancel used to take the hover fill
+        // and keep its resting ink, which leaves the word measured against the sheet it is no
+        // longer on.
+        let control = secret("hunter2", false);
+        let layout = layout_of(&control);
+        let cancel = layout.answer(1);
+        let hover = Some(PromptTarget::Answer(1));
+        let drawn_with = |hover| {
+            let mut view = view(&control);
+            view.hover = hover;
+            drawn(view)
+        };
+
         assert_eq!(
-            ink(&drawn(hovering), GLYPH_CLOSE),
-            Some(COLORS.control_hover_ink)
+            shape_at(&drawn_with(None), cancel)
+                .expect("the cancel pill")
+                .fill,
+            CONTROL.fill(false)
+        );
+        assert_eq!(ink(&drawn_with(None), CANCEL), Some(PALETTE.text));
+
+        let lit = drawn_with(hover);
+        assert_eq!(
+            shape_at(&lit, cancel).expect("the cancel pill").fill,
+            CONTROL.fill(true)
+        );
+        assert_eq!(ink(&lit, CANCEL), Some(CONTROL.mark(true)));
+        assert_eq!(ink(&lit, CANCEL), Some(CONTROL.hover_ink));
+    }
+
+    #[test]
+    fn accepting_wears_the_accent_this_shell_gives_a_primary_action() {
+        // The mauve every other primary action in this shell takes, with the foreground the palette
+        // names for it — never a tone this question chose for itself.
+        let control = secret("hunter2", false);
+        let layout = layout_of(&control);
+        let accept = layout.answer(0);
+        let scene = drawn(view(&control));
+
+        assert_eq!(
+            shape_at(&scene, accept).expect("the accept pill").fill,
+            PALETTE.primary
+        );
+        assert_eq!(ink(&scene, "Connect"), Some(PALETTE.on_accent));
+        // Weighted against the answer beside it, which is what makes it the one being offered.
+        assert_ne!(PALETTE.primary, CONTROL.fill(false));
+    }
+
+    #[test]
+    fn every_size_the_question_draws_comes_from_somewhere_else() {
+        // A surface cannot fork silently: each of these is the shell's own measurement, held here
+        // so re-literalising one is a failing test rather than a drift nobody sees for a release.
+        const {
+            assert!(MAX_WIDTH == scene::PANEL_WIDTH);
+            assert!(BUTTON_HEIGHT == scene::ACTION_HEIGHT);
+            assert!(CONTROL_SIZE == control::SIZE);
+            assert!(TITLE_SIZE == METRICS.typography.title);
+            assert!(SUBTITLE_SIZE == METRICS.typography.caption);
+            assert!(ERROR_SIZE == METRICS.typography.caption);
+            assert!(BUTTON_TEXT_SIZE == METRICS.typography.caption);
+            assert!(BUTTON_PADDING == METRICS.space.lg);
+            assert!(TITLE_GAP == METRICS.space.xxs);
+            assert!(FIELD_TEXT_SIZE == field::TEXT_SIZE);
+            assert!(REVEAL_INSET == (field::HEIGHT - control::SIZE) * 0.5);
+        }
+
+        let control = secret("hunter2", false);
+        let layout = layout_of(&control);
+        let scene = drawn(view(&control));
+        let eye = layout.reveal().expect("the secret band carries the eye");
+
+        // And what is drawn agrees with what was declared, at the two sizes a mark is set in: a
+        // control's mark on the circle that closes, and a field's mark inside the field.
+        assert_eq!(layout.band(0).height, field::HEIGHT);
+        assert_eq!(layout.answers().height, BUTTON_HEIGHT);
+        assert_eq!(layout.modal.dialog.width, MAX_WIDTH);
+        assert_eq!(eye.width, control::SIZE);
+        assert_eq!(
+            run(&scene, GLYPH_CLOSE).expect("the close mark").style.size,
+            control::GLYPH_SIZE
+        );
+        assert_eq!(
+            run(&scene, GLYPH_EYE).expect("the reveal mark").style.size,
+            field::ICON_SIZE
         );
     }
 }

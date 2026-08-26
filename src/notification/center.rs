@@ -304,7 +304,7 @@ impl CenterLayout {
                 RoundedRect::new(
                     self.clear_bounds(),
                     CornerRadii::all(HEADER_CONTROL * 0.5),
-                    colors.control_hover,
+                    colors.control.hover,
                 )
                 .scaled(factor),
             );
@@ -319,7 +319,7 @@ impl CenterLayout {
                     if dnd_enabled {
                         chrome.dnd_active
                     } else {
-                        colors.control_hover
+                        colors.control.hover
                     },
                 )
                 .scaled(factor),
@@ -362,11 +362,7 @@ impl CenterLayout {
                     clear.y + HEADER_CONTROL * 0.5 + CLEAR_GLYPH_SIZE * 0.35,
                 ),
                 CLEAR_GLYPH_SIZE,
-                if hover == Some(CenterZone::ClearButton) {
-                    colors.control_hover_ink
-                } else {
-                    colors.text_muted
-                },
+                colors.control.mark(hover == Some(CenterZone::ClearButton)),
                 clear.width,
                 TextAlignment::Center,
                 factor,
@@ -381,10 +377,8 @@ impl CenterLayout {
             CLEAR_GLYPH_SIZE,
             if dnd_enabled {
                 chrome.dnd_active_ink
-            } else if hover == Some(CenterZone::Dnd) {
-                colors.control_hover_ink
             } else {
-                colors.text_muted
+                colors.control.mark(hover == Some(CenterZone::Dnd))
             },
             dnd.width,
             TextAlignment::Center,
@@ -957,7 +951,7 @@ mod tests {
         // Both header controls rest with no fill of their own; hovering one adds exactly its
         // own shape. The clear control is not offered at all over an empty list.
         assert_eq!(dnd_hovered.shapes.len(), unhovered.shapes.len() + 1);
-        assert_eq!(dnd_hovered.shapes[1].fill, COLORS.control_hover);
+        assert_eq!(dnd_hovered.shapes[1].fill, COLORS.control.hover);
     }
 
     #[test]

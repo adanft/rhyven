@@ -6,9 +6,8 @@
 use crate::runtime::overlay::editor;
 use crate::runtime::overlay::{OverlayScene, OverlayText};
 use crate::shared::ui::{
-    Border, Color, CornerRadii, Field, FieldGround, FieldLead, FontStack, LineMetrics, Modal, Rect,
-    RoundedRect, TextAlignment, TextConstraint, TextCursorMap, TextInput, TextOverflow, TextStyle,
-    field,
+    Border, Color, CornerRadii, Field, FieldLead, FontStack, LineMetrics, Modal, Rect, RoundedRect,
+    TextAlignment, TextConstraint, TextCursorMap, TextInput, TextOverflow, TextStyle, field,
 };
 use crate::theme::{CatalogueTheme, Theme};
 
@@ -207,7 +206,7 @@ impl Layout {
     /// The shell's field, placed in that rect: the chooser decides how wide it is and the shared
     /// definition decides everything else about it.
     pub(crate) fn search_input(self) -> Field {
-        Field::new(self.search_field(), FieldLead::Icon, FieldGround::Panel)
+        Field::new(self.search_field(), FieldLead::Icon)
     }
 }
 
@@ -584,10 +583,7 @@ mod tests {
         assert_eq!(input.bounds.height, field::HEIGHT);
         assert_eq!(well.radii, CornerRadii::all(field::RADIUS));
         assert_eq!(well.border, None);
-        assert_eq!(
-            well.fill,
-            field::fill(FieldGround::Panel, false, &Theme::DEFAULT.palette)
-        );
+        assert_eq!(well.fill, field::fill(false, &Theme::DEFAULT.palette));
         assert_eq!(scene.clipped_text[0].style.size, field::TEXT_SIZE);
     }
 

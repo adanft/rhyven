@@ -6,12 +6,14 @@ use crate::runtime::overlay::{
     OverlayIconGlyph, OverlayImage, OverlayRotatedIconGlyph, OverlayScene, OverlayText,
 };
 use crate::shared::ui::{
-    Border, Clip, Color, CornerRadii, FontStack, Rect, RoundedRect, RowGeometry, TextAlignment,
-    TextConstraint, TextOverflow, TextStyle, ToggleSwitch,
+    Border, Clip, Color, ControlColors, CornerRadii, FontStack, Rect, RoundedRect, RowGeometry,
+    TextAlignment, TextConstraint, TextOverflow, TextStyle, ToggleSwitch, control,
 };
 use crate::theme::{Palette, Theme};
 
-const PANEL_WIDTH: f32 = 420.0;
+/// How wide the panel is drawn. Shared with the question this panel opens, which is asked at the
+/// same measure so it does not read as a second program's window opening over the first.
+pub(super) const PANEL_WIDTH: f32 = 420.0;
 const PANEL_PADDING: f32 = 12.0;
 const PANEL_RADIUS: f32 = 16.0;
 /// Where the panel's top edge sits: just under the bar, exactly the reference's own offset —
@@ -101,12 +103,12 @@ const DEVICE_HEIGHT: f32 = 48.0;
 const DEVICE_GAP: f32 = 4.0;
 const AUDIO_DEVICE_GAP: f32 = 6.0;
 const AUDIO_DEVICE_GLYPH_SIZE: f32 = 16.0;
-/// A trailing word on a device entry, and the pill it is drawn in.
-const ACTION_HEIGHT: f32 = 28.0;
-/// A glyph control that answers a press, drawn as a circle behind its mark. The measurement a
-/// notification card gives its own controls, so the shell offers one size of this affordance
-/// rather than one per surface.
-const CONTROL_SIZE: f32 = 24.0;
+/// A trailing word on a device entry, and the pill it is drawn in. Shared with the question this
+/// panel opens, whose answers are the same kind of thing: a word on a pill that answers a press.
+pub(super) const ACTION_HEIGHT: f32 = 28.0;
+/// A glyph control that answers a press, drawn as a circle behind its mark. The shell's one
+/// measurement for that affordance, so the panel offers the same target a toast and a modal do.
+const CONTROL_SIZE: f32 = control::SIZE;
 
 /// Every colour the panel draws.
 #[derive(Debug, Clone, Copy)]
@@ -119,15 +121,11 @@ pub(crate) struct Colors {
     text: Color,
     text_muted: Color,
     accent: Color,
-    /// Behind a glyph control that answers a press: the same fill a notification card puts
-    /// behind its own circles. Resolved from the slot `CardColors::resolve_for` resolves it from
-    /// rather than from `track`, which happens to hold the same shade today — a role borrowed
-    /// for its shade is a role that drifts the moment either surface is retuned.
-    control_background: Color,
-    control_hover: Color,
-    /// What such a control's mark reads in while hovered: the hover accent's own foreground, so
-    /// the mark stays legible on the accent.
-    control_hover_ink: Color,
+    /// Every tone a glyph control that answers a press is drawn in. The shell's own definition,
+    /// which a notification card and the wireless question resolve from too: a role borrowed for
+    /// its shade — `track` happens to hold the same one today — is a role that drifts the moment
+    /// either surface is retuned.
+    control: ControlColors,
     track: Color,
     /// The rail a slider or a switch runs on. The reference draws these on its outline tone —
     /// darker than the wells the prompts and pills sit in — so the fill's travel reads against
@@ -150,12 +148,9 @@ impl Colors {
             // The reference's accent for lit badges, lit subtitles and slider fills is its
             // `primary`, not its tertiary.
             accent: palette.primary,
-            // The card's three control roles, read off the same palette slots
-            // `CardColors::resolve_for` reads them off. Both surfaces have to answer a press the
-            // same way, and they can only do that if one palette decides it for both.
-            control_background: palette.surface_raised,
-            control_hover: palette.secondary,
-            control_hover_ink: palette.on_accent,
+            // Every surface that answers a press has to answer it the same way, and they can only
+            // do that if one definition decides it for all of them.
+            control: ControlColors::resolve(palette),
             track: palette.surface_raised,
             slider_track: palette.border,
             on_accent: palette.on_accent,
@@ -1448,26 +1443,19 @@ fn draw_row(
             // and the pointer cannot correct the impression: a busy scan is not a hover target,
             // so nothing lights up to say otherwise. The shape is held either way, because the
             // control has not gone anywhere — only its turn has.
-            scene.shapes.push(RoundedRect::new(
+            scene.shapes.push(control::circle(
                 action,
-                CornerRadii::all(action.width * 0.5),
                 if busy {
                     colors.row
-                } else if hovered {
-                    colors.control_hover
                 } else {
-                    colors.control_background
+                    colors.control.fill(hovered)
                 },
             ));
             // Hover is ignored outright while a scan runs rather than merely never arriving.
             // `targets` does not offer a busy scan, so today nothing can highlight one — but a
             // control whose look depends on that staying true is one hover feedback returns to
             // the moment the target list grows a case, promising a press that is still refused.
-            let ink = if hovered && !busy {
-                colors.control_hover_ink
-            } else {
-                colors.text_muted
-            };
+            let ink = colors.control.mark(hovered && !busy);
             if busy {
                 // The scanning mark is a ring of discrete spokes, and the phase it is given is
                 // stepped by that same count — see `motion::SPIN_SPOKES`. Turned by anything
@@ -4780,14 +4768,14 @@ mod tests {
         // card's controls and this one are the same kind of thing and have to read as one.
         let rest = pill(None);
         assert_eq!(rest.radii, CornerRadii::all(action.width * 0.5));
-        assert_eq!(rest.fill, COLORS.control_background);
+        assert_eq!(rest.fill, COLORS.control.background);
         assert_eq!(ink(None), COLORS.text_muted);
 
         let hovered = pill(Some(ControlTarget::Glyph(0)));
         assert_eq!(hovered.radii, CornerRadii::all(action.width * 0.5));
-        assert_eq!(hovered.fill, COLORS.control_hover);
+        assert_eq!(hovered.fill, COLORS.control.hover);
         // The hover accent's own foreground, so the mark stays legible on the accent.
-        assert_eq!(ink(Some(ControlTarget::Glyph(0))), COLORS.control_hover_ink);
+        assert_eq!(ink(Some(ControlTarget::Glyph(0))), COLORS.control.hover_ink);
     }
 
     #[test]
@@ -4835,7 +4823,7 @@ mod tests {
         // rather than in the tone a control wears when it can be pressed. The pointer cannot
         // correct a wrong impression here — a busy scan is not a hover target, so a raised pill
         // would go on claiming a press nothing will honour for as long as the scan runs.
-        assert_eq!(pill(&idle, None).fill, COLORS.control_background);
+        assert_eq!(pill(&idle, None).fill, COLORS.control.background);
         assert_eq!(pill(&busy, None).fill, COLORS.row);
         assert_ne!(pill(&busy, None).fill, pill(&idle, None).fill);
         assert_eq!(spinning_ink(None), COLORS.text_muted);

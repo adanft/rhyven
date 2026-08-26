@@ -11,8 +11,8 @@ use crate::theme::{Metrics, Palette};
 /// Every color below names a role; the shades themselves live in [`crate::theme`].
 use crate::platform::icon::IconPixels;
 use crate::shared::ui::{
-    Border, Color, CornerRadii, FontStack, FontWeight, IconGlyph, Rect, RoundedRect, Text,
-    TextAlignment, TextConstraint, TextOverflow, TextStyle,
+    Border, Color, ControlColors, CornerRadii, FontStack, FontWeight, IconGlyph, Rect, RoundedRect,
+    Text, TextAlignment, TextConstraint, TextOverflow, TextStyle, control,
 };
 
 pub(crate) const CARD_WIDTH: f32 = 380.0;
@@ -64,7 +64,8 @@ const ICON_SIZE: f32 = 36.0;
 const ROW_GAP: f32 = 12.0;
 const TEXT_INSET: f32 = LEFT_INSET + ICON_SLOT + ROW_GAP;
 
-const DISMISS_SIZE: f32 = 24.0;
+/// The close control, at the one measurement this shell gives a glyph control.
+const DISMISS_SIZE: f32 = control::SIZE;
 /// Space between the expand and dismiss controls in the shared header row.
 const HEADER_CONTROL_GAP: f32 = 6.0;
 
@@ -136,15 +137,16 @@ const ACTION_ROWS: usize = 2;
 const ACTION_PADDING: f32 = 16.0;
 const ACTION_GAP: f32 = 6.0;
 const ACTION_LABEL_BASELINE: f32 = 16.0;
-/// The cross that puts a toast away, and the bin that throws a record out.
-const DISMISS_LABEL: &str = "\u{f0156}";
+/// The cross that puts a toast away, and the bin that throws a record out. The cross is the shell's
+/// own, shared with every other surface that closes with one.
+const DISMISS_LABEL: &str = control::DISMISS_GLYPH;
 const DELETE_LABEL: &str = "\u{f48e}";
 /// The control that opens and closes a long body. Chevrons, from the same icon font every other
 /// glyph in this shell comes from.
 const EXPAND_LABEL: &str = "\u{f0140}";
 const COLLAPSE_LABEL: &str = "\u{f0143}";
 /// The expand control shares the close control's size and header row.
-const EXPAND_SIZE: f32 = 24.0;
+const EXPAND_SIZE: f32 = control::SIZE;
 /// The specification's name for the action a click on the notification itself invokes. It is
 /// never drawn as a button: the card *is* its button.
 pub(crate) const DEFAULT_ACTION: &str = "default";
@@ -215,18 +217,17 @@ pub(crate) struct CardColors {
     /// The outline of whichever card the pointer is currently inside.
     pub card_hover_border: Color,
     pub header_text: Color,
-    /// Behind the dismiss and expand circles: the lighter of the two control fills.
-    ///
-    /// Behind every pressable thing on a card: the glyph circles that close and open it, and the
-    /// buttons the sender attached.
+    /// Behind every pressable thing on a card, and what its mark reads in: the glyph circles that
+    /// close and open it, and the buttons the sender attached.
     ///
     /// One role rather than two. A card offers exactly one kind of affordance — a shape that
     /// answers a press — and giving the labelled ones their own tone made the row of commands read
     /// as a different material from the controls above it.
-    pub control_background: Color,
-    pub control_hover: Color,
-    /// What a control's mark reads in while hovered — the hover accent's own foreground.
-    pub control_hover_ink: Color,
+    ///
+    /// The shell's, not the card's: the control centre's own circles and the modal's close resolve
+    /// from this same definition, so a control cannot look like a near miss of itself depending on
+    /// which surface drew it.
+    pub control: ControlColors,
     pub text_primary: Color,
     pub summary_text: Color,
     pub text_muted: Color,
@@ -265,11 +266,7 @@ impl CardColors {
             card_hover_border: palette.secondary,
             focus_ring: palette.primary,
             header_text: palette.text_subtle,
-            control_background: palette.surface_raised,
-            // Hover wears the accent the reference's `hover` role carries, which lands in this
-            // theme's secondary slot.
-            control_hover: palette.secondary,
-            control_hover_ink: palette.on_accent,
+            control: ControlColors::resolve(palette),
             text_primary: palette.text,
             summary_text: palette.primary,
             text_muted: palette.text_muted,
@@ -923,14 +920,9 @@ impl Card {
             }
         }
         shapes.push(
-            RoundedRect::new(
+            control::circle(
                 self.dismiss,
-                CornerRadii::all(self.dismiss.width * 0.5),
-                if hover == Some(CardZone::Dismiss) {
-                    colors.control_hover
-                } else {
-                    colors.control_background
-                },
+                colors.control.fill(hover == Some(CardZone::Dismiss)),
             )
             .scaled(factor),
         );
@@ -1027,25 +1019,13 @@ impl Card {
                 DISMISS_LABEL
             },
             self.dismiss,
-            if hover == Some(CardZone::Dismiss) {
-                colors.control_hover_ink
-            } else {
-                colors.text_muted
-            },
+            colors.control.mark(hover == Some(CardZone::Dismiss)),
             factor,
         ));
         if let Some(expand) = self.expand {
             shapes.push(
-                RoundedRect::new(
-                    expand,
-                    CornerRadii::all(expand.width * 0.5),
-                    if hover == Some(CardZone::Expand) {
-                        colors.control_hover
-                    } else {
-                        colors.control_background
-                    },
-                )
-                .scaled(factor),
+                control::circle(expand, colors.control.fill(hover == Some(CardZone::Expand)))
+                    .scaled(factor),
             );
             icon_glyphs.push(control_glyph(
                 if record.expanded {
@@ -1054,11 +1034,7 @@ impl Card {
                     EXPAND_LABEL
                 },
                 expand,
-                if hover == Some(CardZone::Expand) {
-                    colors.control_hover_ink
-                } else {
-                    colors.text_muted
-                },
+                colors.control.mark(hover == Some(CardZone::Expand)),
                 factor,
             ));
         }
@@ -1069,11 +1045,9 @@ impl Card {
                 RoundedRect::new(
                     action.bounds,
                     CornerRadii::all(action.bounds.height * 0.5),
-                    if hover == Some(CardZone::Action(action.index)) {
-                        colors.control_hover
-                    } else {
-                        colors.control_background
-                    },
+                    colors
+                        .control
+                        .fill(hover == Some(CardZone::Action(action.index))),
                 )
                 .scaled(factor),
             );
@@ -1085,11 +1059,9 @@ impl Card {
                 record.actions[action.index].label.as_str(),
                 (label_box.x, action.bounds.y + ACTION_LABEL_BASELINE),
                 HEADER_SIZE,
-                if hover == Some(CardZone::Action(action.index)) {
-                    colors.control_hover_ink
-                } else {
-                    colors.text_muted
-                },
+                colors
+                    .control
+                    .mark(hover == Some(CardZone::Action(action.index))),
                 label_box.width,
                 TextAlignment::Center,
                 factor,
@@ -1125,6 +1097,9 @@ fn action_label_box(bounds: Rect) -> Rect {
 }
 
 /// One symbol-font control mark visually centred in the exact box that receives its press.
+///
+/// Set at the shell's own control mark size rather than at the box it is centred in, so the circle
+/// under it stays visible as the surface that answers the press.
 fn control_glyph(content: &str, visual_bounds: Rect, color: Color, factor: f32) -> IconGlyph<'_> {
     IconGlyph::new(
         content,
@@ -1134,7 +1109,7 @@ fn control_glyph(content: &str, visual_bounds: Rect, color: Color, factor: f32) 
             visual_bounds.width * factor,
             visual_bounds.height * factor,
         ),
-        TextStyle::new(FontStack::SYMBOLS, LABEL_SIZE * factor, color),
+        TextStyle::new(FontStack::SYMBOLS, control::GLYPH_SIZE * factor, color),
     )
 }
 
@@ -2693,11 +2668,11 @@ mod tests {
         }));
 
         let (_, dismiss_hovered) = compose_controls(&card, &subject, Some(CardZone::Dismiss));
-        assert_eq!(dismiss_hovered[0].style.color, COLORS.control_hover_ink);
+        assert_eq!(dismiss_hovered[0].style.color, COLORS.control.hover_ink);
         assert_eq!(dismiss_hovered[1].style.color, COLORS.text_muted);
         let (_, expand_hovered) = compose_controls(&card, &subject, Some(CardZone::Expand));
         assert_eq!(expand_hovered[0].style.color, COLORS.text_muted);
-        assert_eq!(expand_hovered[1].style.color, COLORS.control_hover_ink);
+        assert_eq!(expand_hovered[1].style.color, COLORS.control.hover_ink);
 
         subject.expanded = true;
         let (_, expanded) = compose_controls(&card, &subject, None);
@@ -2982,16 +2957,16 @@ mod tests {
         assert_eq!(unhovered[1].fill, unhovered[2].fill);
 
         // A button keeps its stronger local feedback while the card also gains its hover outline.
-        assert_eq!(unhovered[1].fill, COLORS.control_background);
-        assert_eq!(hovered_dismiss[1].fill, COLORS.control_hover);
+        assert_eq!(unhovered[1].fill, COLORS.control.background);
+        assert_eq!(hovered_dismiss[1].fill, COLORS.control.hover);
         assert_eq!(hovered_dismiss[0].fill, unhovered[0].fill);
         assert_eq!(
             hovered_dismiss[0].border.map(|border| border.color),
             Some(COLORS.card_hover_border)
         );
 
-        assert_eq!(unhovered[2].fill, COLORS.control_background);
-        assert_eq!(hovered_action[2].fill, COLORS.control_hover);
+        assert_eq!(unhovered[2].fill, COLORS.control.background);
+        assert_eq!(hovered_action[2].fill, COLORS.control.hover);
         assert_eq!(hovered_action[0].fill, unhovered[0].fill);
         assert_eq!(
             hovered_action[0].border.map(|border| border.color),

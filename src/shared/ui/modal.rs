@@ -132,8 +132,10 @@ impl Modal {
     /// hairline exists on the anchored panels to part them from arbitrary wallpaper, and there is
     /// no wallpaper here. No shadow, because this shell draws none anywhere.
     ///
-    /// One rung above the floor, so a field sunk into it is a [`super::FieldGround::Card`] well by
-    /// the shared field's own rule rather than by a tone chosen to look right.
+    /// A sheet is a panel that happens to be centred, so it is filled with the role every panel in
+    /// this shell is filled with — the launcher's, the control centre's, the notification centre's.
+    /// A field sunk into it is therefore filled by [`super::field::fill`]'s own rule — the panel
+    /// well every other surface in this shell draws — rather than by a tone chosen to look right.
     pub(crate) fn dialog_shape(self, palette: &Palette) -> RoundedRect {
         RoundedRect::new(
             self.dialog,
@@ -143,7 +145,7 @@ impl Modal {
     }
 
     pub(crate) const fn dialog_color(palette: &Palette) -> Color {
-        palette.surface
+        palette.background
     }
 }
 
@@ -238,7 +240,9 @@ mod tests {
 
             assert_eq!(sheet.radii, CornerRadii::all(RADIUS));
             assert_eq!(sheet.border, None, "{}", theme.key());
-            assert_eq!(sheet.fill, palette.surface, "{}", theme.key());
+            // The role every panel in this shell is filled with, so a question does not read as a
+            // second program's window opening over the first.
+            assert_eq!(sheet.fill, palette.background, "{}", theme.key());
             // The sheet is opaque, or the panel behind it would read straight through the question.
             assert_eq!(sheet.fill.alpha, 1.0, "{}", theme.key());
             // And the scrim is not, or it would hide the screen instead of hushing it.

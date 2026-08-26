@@ -14,9 +14,9 @@ use crate::runtime::overlay::{
     PointerCursor, SessionInputEvent, TextCursorMapFeedback, TextLineMetricsFeedback,
 };
 use crate::shared::ui::{
-    Border, Color, CornerRadii, EditAction, Field, FieldGround, FieldLead, FontStack, LineMetrics,
-    Modal, Rect, RoundedRect, TextAlignment, TextConstraint, TextCursorMap, TextInput,
-    TextOverflow, TextStyle, field,
+    Border, Color, CornerRadii, EditAction, Field, FieldLead, FontStack, LineMetrics, Modal, Rect,
+    RoundedRect, TextAlignment, TextConstraint, TextCursorMap, TextInput, TextOverflow, TextStyle,
+    field,
 };
 use std::collections::HashMap;
 use std::os::fd::RawFd;
@@ -298,11 +298,7 @@ impl WallpaperFeature {
     /// The shell's field, placed in the row the chips left it: the gallery decides how wide it is
     /// and the shared definition decides everything else about it.
     fn search_layout(&self, layout: &GalleryLayout) -> Field {
-        Field::new(
-            layout.search_field(self.chips().len()),
-            FieldLead::Icon,
-            FieldGround::Panel,
-        )
+        Field::new(layout.search_field(self.chips().len()), FieldLead::Icon)
     }
 
     /// Which offset in the query a pointer here lands on, or nothing when it is not in the field.
@@ -1421,10 +1417,7 @@ mod tests {
         assert_eq!(input.bounds.height, field::HEIGHT);
         assert_eq!(well.radii, CornerRadii::all(field::RADIUS));
         assert_eq!(well.border, None);
-        assert_eq!(
-            well.fill,
-            field::fill(FieldGround::Panel, false, &Theme::DEFAULT.palette)
-        );
+        assert_eq!(well.fill, field::fill(false, &Theme::DEFAULT.palette));
         assert_eq!(scene.clipped_text[0].style.size, field::TEXT_SIZE);
     }
 

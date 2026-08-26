@@ -176,7 +176,7 @@ mod tests {
     use crate::features::launcher::feature::LauncherFeature;
     use crate::platform::apps::AppEntry;
     use crate::runtime::overlay::{OverlayFeature, TextLineMetricsFeedback};
-    use crate::shared::ui::{CornerRadii, CursorStop, FieldGround, FontWeight, TextCursorMap};
+    use crate::shared::ui::{CornerRadii, CursorStop, FontWeight, TextCursorMap};
     use std::path::PathBuf;
 
     fn app() -> AppEntry {
@@ -348,7 +348,7 @@ mod tests {
         assert_eq!(search.bounds.height, field::HEIGHT);
         assert_eq!(well.radii, CornerRadii::all(field::RADIUS));
         assert_eq!(well.border, None);
-        assert_eq!(well.fill, field::fill(FieldGround::Panel, false, &palette));
+        assert_eq!(well.fill, field::fill(false, &palette));
         assert_eq!(composed.clipped_text[0].style.size, field::TEXT_SIZE);
     }
 

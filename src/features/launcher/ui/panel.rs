@@ -1,8 +1,6 @@
 use super::theme::Colors;
 use super::{AppGrid, theme};
-use crate::shared::ui::{
-    Color, CornerRadii, Field, FieldGround, FieldLead, Rect, RoundedRect, field,
-};
+use crate::shared::ui::{Color, CornerRadii, Field, FieldLead, Rect, RoundedRect, field};
 
 /// Launcher-specific layout. It produces a generic UI primitive rather than renderer state.
 #[derive(Debug, Clone, Copy)]
@@ -96,7 +94,6 @@ impl Panel {
                 field::HEIGHT,
             ),
             FieldLead::Icon,
-            FieldGround::Panel,
         )
     }
 
@@ -125,7 +122,7 @@ mod tests {
     /// The default palette, resolved once for every test that asserts against a colour.
     const COLORS: super::Colors = super::Colors::resolve(&Theme::DEFAULT.palette);
     const PALETTE: crate::theme::Palette = Theme::DEFAULT.palette;
-    use super::{CornerRadii, Field, FieldGround, FieldLead, Panel, Rect, field, theme};
+    use super::{CornerRadii, Field, FieldLead, Panel, Rect, field, theme};
     use crate::shared::ui::LineMetrics;
 
     #[test]
@@ -252,7 +249,6 @@ mod tests {
         let search = Field::new(
             Rect::new(32.0, 302.0, 424.0, field::HEIGHT),
             FieldLead::Icon,
-            FieldGround::Panel,
         );
         let visual = search.rounded_rect(&PALETTE);
 
