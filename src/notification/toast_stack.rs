@@ -380,10 +380,10 @@ mod tests {
 
     #[test]
     fn the_column_keeps_a_card_back_so_one_can_always_be_opened() {
-        // What the reservation costs, on the screens people actually have. A slot each, and on a
-        // 720 panel two — the room one opened card needs is a little more than one card's step,
-        // so which side of a step it lands on decides whether it takes one slot or two.
-        for (height, cards) in [(768, 3), (1080, 5), (1440, 7), (1600, 8), (2160, 11)] {
+        // What the reservation costs, on the screens people actually have. Roughly a slot each —
+        // the room one opened card needs is a little under one card's step, so which side of a
+        // step it lands on decides whether it takes one slot or two.
+        for (height, cards) in [(768, 2), (1080, 4), (1440, 6), (1600, 6), (2160, 9)] {
             assert_eq!(visible_cards(height), cards, "on a screen of {height}");
         }
 

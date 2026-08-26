@@ -16,12 +16,19 @@ use crate::shared::ui::{
 };
 
 pub(crate) const CARD_WIDTH: f32 = 380.0;
-/// The tallest a card can be: a body at its line cap with a row of buttons under it.
+/// The tallest a card can be: a body at its line cap with a full block of buttons under it.
 ///
 /// No card is drawn at this height unless its message earns it. It exists so a surface can be
 /// allocated once, up front, for the worst case it may have to show.
-pub(crate) const MAX_CARD_HEIGHT: f32 =
-    BODY_TOP + BODY_LINE_HEIGHT * BODY_LINES as f32 + ROW_GAP + ACTION_HEIGHT + BOTTOM_INSET;
+///
+/// The block is [`ACTION_ROWS`] deep because that is the most a card ever wraps its commands
+/// onto. A card whose buttons all fit on one row is exactly one row shorter, and a card with no
+/// buttons pays nothing for the cap at all.
+pub(crate) const MAX_CARD_HEIGHT: f32 = BODY_TOP
+    + BODY_LINE_HEIGHT * BODY_LINES as f32
+    + ROW_GAP
+    + action_block_height(ACTION_ROWS)
+    + BOTTOM_INSET;
 pub(crate) const CARD_GAP: f32 = 6.0;
 
 const CARD_RADIUS: f32 = 16.0;
@@ -112,10 +119,20 @@ const BODY_TOP: f32 = SUMMARY_TOP + SUMMARY_HEIGHT + ROW_GAP;
 const BODY_FIRST_BASELINE: f32 = 15.0;
 
 const ACTION_HEIGHT: f32 = 24.0;
-/// The narrowest an action button is drawn, whatever its label measures. Below this a pill stops
-/// reading as a control, and two short labels beside each other stop reading as one row.
-const ACTION_MIN_WIDTH: f32 = 68.0;
+/// How many rows of buttons a card ever lays out.
+///
+/// Two. A row is bounded by the column it sits in, so a card with more commands than fit across
+/// it has to either wrap or drop them; wrapping once keeps the second and third command visible
+/// for the price of one row, which [`MAX_CARD_HEIGHT`] reserves for every card. Past these rows a
+/// button is not drawn at all — the same answer a button that overflowed a single row has always
+/// received — because an unbounded stack of rows is a card whose height the sender chooses.
+const ACTION_ROWS: usize = 2;
 /// The padding a button adds around its measured label: half of it on either side of the text.
+///
+/// Also the narrowest a button is ever drawn, because nothing else is added: a button is its
+/// measured label plus this. A short label therefore yields a short pill, and a label that
+/// measured nothing yields the padding alone — still a pill that answers a press, never a
+/// zero-width nothing.
 const ACTION_PADDING: f32 = 16.0;
 const ACTION_GAP: f32 = 6.0;
 const ACTION_LABEL_BASELINE: f32 = 16.0;
@@ -171,17 +188,20 @@ const _: () = {
     assert!(SUMMARY_SIZE == metrics.typography.title);
 };
 
-/// How many action buttons fit in the action row.
+/// How many action buttons a card can place.
 ///
-/// Derived rather than chosen: a button that does not fit is not drawn at all. The alternative
-/// is a row that reaches past the column it sits in, and a card whose right edge depends on
-/// whether the sender happened to attach a third action.
+/// Derived rather than chosen: this is an array size, so it has to hold every button the packer
+/// can place and not one more. The narrowest a button gets is [`ACTION_PADDING`], since an empty
+/// label still costs the padding drawn around it, so one row holds
+/// `(row + gap) / (narrowest + gap)` of them and a card draws at most [`ACTION_ROWS`] rows. A
+/// button that does not fit in those rows is not drawn at all; the alternative is a card whose
+/// height the sender chooses by how many commands it attached.
 ///
 /// Derived from the row's own width and not from the body's. The body is wider — nothing shares
-/// its band — and counting buttons at that width would squeeze a fourth pill into a row that
-/// only ever draws to the narrower one.
+/// its band — and counting buttons at that width would size the array for a row that only ever
+/// draws to the narrower one.
 pub(crate) const VISIBLE_ACTIONS: usize =
-    ((action_row_width() + ACTION_GAP) / (ACTION_MIN_WIDTH + ACTION_GAP)) as usize;
+    ((action_row_width() + ACTION_GAP) / (ACTION_PADDING + ACTION_GAP)) as usize * ACTION_ROWS;
 
 /// Every colour a notification card draws, resolved from one palette.
 ///
@@ -296,9 +316,11 @@ pub(crate) struct CardRecord<'a> {
     /// at the size the buttons draw their labels.
     ///
     /// Measured by the host for the same reason [`Self::app_name_width`] is: shaping needs a
-    /// renderer, and a card is geometry. A short or absent slice is not a failure — a button
-    /// that was not measured falls back to [`ACTION_MIN_WIDTH`], which is a narrow button
-    /// rather than a missing one.
+    /// renderer, and a card is geometry. A short or absent slice is not a failure — a button that
+    /// was not measured contributes no width of its own and is drawn as its padding alone, which
+    /// is a small pill that still answers a press rather than a missing one. Inventing a width
+    /// for text nobody has measured is the one thing the card must not do: the button would be
+    /// sized for a label it never saw.
     pub action_widths: &'a [f32],
     pub links: &'a [BodyLink],
     pub urgency: Urgency,
@@ -382,18 +404,59 @@ impl<'a> CardRecord<'a> {
 
     /// The width one action button draws at.
     ///
-    /// Its own label plus padding, never under the minimum and never over an equal share of the
-    /// row. The share is what bounds it: a label is text the sender chose, of a length nobody
-    /// promised, and one long enough would otherwise push the buttons beside it past the column
-    /// every other band respects.
-    fn action_button_width(&self, index: usize, row_width: f32, count: usize) -> f32 {
-        if count == 0 {
-            return 0.0;
-        }
-        let share =
-            ((row_width - ACTION_GAP * (count.saturating_sub(1)) as f32) / count as f32).max(0.0);
+    /// Its own label plus the padding, capped at the row. Nothing raises it: a button is sized by
+    /// what is written on it, so a one-word command is a small pill rather than a wide one with
+    /// a word floating in the middle.
+    ///
+    /// The row is what bounds it, and only the row: a label is text the sender chose, of a length
+    /// nobody promised, and one long enough would otherwise reach past the column every other
+    /// band respects. Past the cap it ellipsizes inside its own padding instead.
+    fn action_button_width(&self, index: usize, row_width: f32) -> f32 {
         let measured = self.action_widths.get(index).copied().unwrap_or(0.0);
-        (measured + ACTION_PADDING).max(ACTION_MIN_WIDTH).min(share)
+        (measured + ACTION_PADDING).min(row_width.max(0.0))
+    }
+
+    /// Packs this record's buttons and reports how many rows they took, from none to
+    /// [`ACTION_ROWS`].
+    ///
+    /// Left to right at each button's own width, starting a new row whenever the next one does
+    /// not fit in the room left on the current one. `place` receives every button that is drawn:
+    /// its index into the record's own action list, its row, its offset from the row's left edge
+    /// and its width. Buttons past the last row are never handed over.
+    ///
+    /// The one place the wrap lives. The height a record reports and the geometry a card lays out
+    /// both come from here, so they cannot disagree about how many rows there are.
+    fn pack_actions(&self, row_width: f32, mut place: impl FnMut(usize, usize, f32, f32)) -> usize {
+        if !self.actionable {
+            return 0;
+        }
+        let mut rows = 0;
+        let mut left = 0.0;
+        // Capped at the slot count as well as at the rows, because [`Card`] places these into a
+        // fixed array. Two rows of the narrowest button is exactly that count, so the cap keeps
+        // the packer and the array agreeing however the arithmetic behind either one moves.
+        for index in self.button_actions().into_iter().take(VISIBLE_ACTIONS) {
+            let width = self.action_button_width(index, row_width);
+            if rows == 0 {
+                // The first button opens the first row whatever it measures: a row too narrow to
+                // hold even one is a row nothing could ever be drawn on.
+                rows = 1;
+            } else if left + width > row_width {
+                if rows == ACTION_ROWS {
+                    break;
+                }
+                rows += 1;
+                left = 0.0;
+            }
+            place(index, rows - 1, left, width);
+            left += width + ACTION_GAP;
+        }
+        rows
+    }
+
+    /// How many rows of buttons this card draws, from none to [`ACTION_ROWS`].
+    fn action_rows(&self) -> usize {
+        self.pack_actions(action_row_width(), |_, _, _, _| {})
     }
 
     fn has_default_action(&self) -> bool {
@@ -437,23 +500,16 @@ impl<'a> CardRecord<'a> {
         self.allows_expansion && self.body_lines > BODY_LINES
     }
 
-    /// How many action buttons this card draws.
-    pub(crate) fn visible_action_count(&self) -> usize {
-        if self.actionable {
-            self.button_actions().len().min(VISIBLE_ACTIONS)
-        } else {
-            0
-        }
-    }
-
     /// The height this card needs. Every host asks before placing it, which is what lets a card
     /// grow with its message instead of reserving room for the longest one it might hold.
     pub(crate) fn height(&self) -> f32 {
         let body = self.body_band_lines() * BODY_LINE_HEIGHT;
         // The bottom margin answers to whatever the last band is: a control matches the control
-        // at the top, text matches the text at the top.
-        let (actions, bottom) = if self.visible_action_count() > 0 {
-            (ROW_GAP + ACTION_HEIGHT, BOTTOM_INSET)
+        // at the top, text matches the text at the top. The block is as deep as the buttons
+        // actually wrapped onto, so only a card that genuinely wraps pays for a second row.
+        let rows = self.action_rows();
+        let (actions, bottom) = if rows > 0 {
+            (ROW_GAP + action_block_height(rows), BOTTOM_INSET)
         } else {
             (0.0, TEXT_BOTTOM_INSET)
         };
@@ -544,8 +600,11 @@ pub(crate) struct CardLayout {
     pub summary_row: Rect,
     /// As tall as the lines currently shown, which is what makes the card grow with its message.
     pub body_row: Rect,
-    /// Absent when the record offers no actions. The one row that reaches past the close
+    /// Absent when the record offers no actions. The one band that reaches past the close
     /// column, because it is the only one with nothing above it to clear.
+    ///
+    /// As tall as the rows the buttons actually wrapped onto, gaps between them included, so the
+    /// band is the room the buttons occupy rather than the room the cap allows for.
     pub action_row: Option<Rect>,
 }
 
@@ -583,14 +642,17 @@ impl CardLayout {
             header_row: row(HEADER_TOP, text_column.width, HEADER_HEIGHT),
             summary_row: row(SUMMARY_TOP, body_width(), SUMMARY_HEIGHT),
             body_row,
-            action_row: (record.visible_action_count() > 0).then(|| {
-                Rect::new(
-                    text_left,
-                    body_row.y + body_row.height + ROW_GAP,
-                    text_column.width,
-                    ACTION_HEIGHT,
-                )
-            }),
+            action_row: {
+                let rows = record.action_rows();
+                (rows > 0).then(|| {
+                    Rect::new(
+                        text_left,
+                        body_row.y + body_row.height + ROW_GAP,
+                        text_column.width,
+                        action_block_height(rows),
+                    )
+                })
+            },
         }
     }
 
@@ -649,20 +711,23 @@ impl Card {
         let mut actions = [empty; VISIBLE_ACTIONS];
         let mut action_count = 0;
         if let Some(action_row) = layout.action_row {
-            let count = record.visible_action_count();
             // Packed left to right at each button's own width rather than placed on a fixed
             // grid: a row of short labels that ends early reads as a row, and one wide enough
-            // to hold the longest label would leave every other button mostly empty.
-            let mut left = action_row.x;
-            for (slot, index) in record.button_actions().into_iter().take(count).enumerate() {
-                let width = record.action_button_width(index, action_row.width, count);
-                actions[slot] = CardAction {
+            // to hold the longest label would leave every other button mostly empty. What no
+            // longer fits starts the next row, and what does not fit in the rows the card
+            // reserved is not placed at all.
+            record.pack_actions(action_row.width, |index, row, left, width| {
+                actions[action_count] = CardAction {
                     index,
-                    bounds: Rect::new(left, action_row.y, width, action_row.height),
+                    bounds: Rect::new(
+                        action_row.x + left,
+                        action_row.y + row as f32 * (ACTION_HEIGHT + ACTION_GAP),
+                        width,
+                        ACTION_HEIGHT,
+                    ),
                 };
-                left += width + ACTION_GAP;
                 action_count += 1;
-            }
+            });
         }
 
         Self {
@@ -966,12 +1031,23 @@ impl Card {
     }
 }
 
+/// How tall a block of `rows` button rows is, the gaps between them included.
+///
+/// Zero for no rows, because a card with no commands to draw pays nothing for the rows it could
+/// have had.
+const fn action_block_height(rows: usize) -> f32 {
+    if rows == 0 {
+        return 0.0;
+    }
+    ACTION_HEIGHT * rows as f32 + ACTION_GAP * (rows - 1) as f32
+}
+
 /// The box a button's label is laid out in: its pill inset by half the padding on either side.
 ///
 /// The one place the padding is spent, so measurement and drawing cannot disagree about how much
 /// room a label actually has. [`CardRecord::action_button_width`] adds exactly this much to what
 /// it measured, which is what makes a label that fits sit centred with its padding intact and one
-/// that does not ellipsize inside the padding rather than against the pill's edge.
+/// capped at the row ellipsize inside the padding rather than against the pill's edge.
 fn action_label_box(bounds: Rect) -> Rect {
     Rect::new(
         bounds.x + ACTION_PADDING * 0.5,
@@ -1409,19 +1485,25 @@ mod tests {
             .iter()
             .map(|k| action(k))
             .collect();
+        let widths = [90.0; 5];
 
-        let card = Card::new(16.0, 92.0, &record(&actions, &[]));
+        let card = Card::new(16.0, 92.0, &measured(&actions, &widths));
 
-        assert_eq!(card.actions().len(), VISIBLE_ACTIONS);
-        // Buttons align with the text, past the icon slot, and still clear the card's edge.
-        let last = card.actions()[VISIBLE_ACTIONS - 1].bounds;
+        // Two of these labels fill the column between them, so the third starts the second row
+        // and the fifth has no row left to start.
+        assert_eq!(card.actions().len(), 4);
+        // Buttons align with the text, past the icon slot, and still clear the card's edge — on
+        // whichever row they landed on.
         assert_eq!(
             card.actions()[0].bounds.x,
             card.layout.bounds.x + TEXT_INSET
         );
-        assert!(
-            last.x + last.width <= card.layout.bounds.x + card.layout.bounds.width - RIGHT_INSET
-        );
+        for button in card.actions() {
+            assert!(
+                button.bounds.x + button.bounds.width
+                    <= card.layout.bounds.x + card.layout.bounds.width - RIGHT_INSET
+            );
+        }
     }
 
     #[test]
@@ -1646,10 +1728,19 @@ mod tests {
         let flood = sized(u16::MAX);
         assert_eq!(flood.visible_body_lines(), BODY_LINES);
         assert_eq!(flood.height(), capped.height());
-        assert_eq!(flood.height(), MAX_CARD_HEIGHT);
+
+        // The ceiling is that body under the deepest block of commands a card ever draws, which
+        // one row of buttons does not reach: a card only pays for the row it wrapped onto.
+        assert!(flood.height() < MAX_CARD_HEIGHT);
+        let pair = [action("a"), action("b")];
+        let widths = [200.0, 200.0];
+        let mut wrapped = measured(&pair, &widths);
+        wrapped.body_lines = u16::MAX;
+        assert_eq!(wrapped.action_rows(), ACTION_ROWS);
+        assert_eq!(wrapped.height(), MAX_CARD_HEIGHT);
 
         // And no record can name a height above the ceiling the surfaces are sized for.
-        assert!(flood.height() <= MAX_CARD_HEIGHT);
+        assert!(wrapped.height() <= MAX_CARD_HEIGHT);
     }
 
     #[test]
@@ -1688,9 +1779,10 @@ mod tests {
         let row = card.layout.action_row.expect("the record offers actions");
         assert_eq!(row.width, action_row_width());
 
-        // Widening the body must not widen the row under it: four pills at the minimum would fit
-        // in 308 and read as a cramped row rather than as three commands.
-        assert_eq!(VISIBLE_ACTIONS, 3);
+        // Widening the body must not widen the row under it: the slot count is derived from this
+        // row's width — twelve of the narrowest button across it, on each of two rows — and
+        // counting at the body's 308 would size the array for a row that is never drawn.
+        assert_eq!(VISIBLE_ACTIONS, 24);
         let last = card.actions()[card.actions().len() - 1].bounds;
         assert!(last.x + last.width <= row.x + action_row_width());
         assert_eq!(row.x + action_row_width() + ROW_GAP, card.dismiss.x);
@@ -1809,14 +1901,21 @@ mod tests {
 
         // A record offering more buttons than fit shows the ones that fit and drops the rest,
         // rather than widening the row or letting one hang over the edge.
-        assert_eq!(card.actions().len(), VISIBLE_ACTIONS);
-        assert!(subject.actions.len() > VISIBLE_ACTIONS);
-        let last = card_last_action(&subject);
-        assert!(last.x + last.width <= action_row.x + action_row.width);
-        // And one more would not have fitted, which is what makes the count a fit and not a
-        // number somebody picked.
+        let widths = [200.0; 4];
+        let crowded = measured(&actions, &widths);
+        let filled = Card::new(16.0, 92.0, &crowded);
+        let filled_row = filled.layout.action_row.expect("the record offers actions");
+        assert!(crowded.actions.len() > filled.actions().len());
+        for button in filled.actions() {
+            assert!(button.bounds.x + button.bounds.width <= filled_row.x + filled_row.width);
+        }
+        // And the one that was dropped had no room left on the last row, which is what makes the
+        // count a fit and not a number somebody picked.
+        let last = card_last_action(&crowded);
+        let dropped = crowded.action_button_width(filled.actions().len(), filled_row.width);
         assert!(
-            last.x + last.width + ACTION_GAP + ACTION_MIN_WIDTH > action_row.x + action_row.width
+            last.x + last.width + ACTION_GAP + dropped > filled_row.x + filled_row.width,
+            "the button after the last one would still have fitted"
         );
 
         // A record with no actions has no row at all rather than an empty one.
@@ -1893,17 +1992,17 @@ mod tests {
     fn an_action_button_is_as_wide_as_the_label_inside_it() {
         let actions = [action("a"), action("b")];
 
-        // A short label still gets the minimum. Below it a pill stops reading as a control, and
-        // two of them beside each other stop reading as one row.
-        let narrow = Card::new(16.0, 92.0, &measured(&actions, &[10.0, 10.0]));
-        for button in narrow.actions() {
-            assert_eq!(button.bounds.width, ACTION_MIN_WIDTH);
-        }
+        // Its own measured label plus the padding, and nothing else. A short label is a short
+        // pill: there is no floor to raise it to, so a one-word command does not draw as a wide
+        // button with a word floating in the middle of it.
+        let narrow = Card::new(16.0, 92.0, &measured(&actions, &[10.0, 40.0]));
+        assert_eq!(narrow.actions()[0].bounds.width, 10.0 + ACTION_PADDING);
+        assert_eq!(narrow.actions()[1].bounds.width, 40.0 + ACTION_PADDING);
 
-        // A longer one grows with its own text, the padding it draws inside included.
+        // A longer one grows with its own text and takes nothing from the button beside it.
         let grown = Card::new(16.0, 92.0, &measured(&actions, &[100.0, 10.0]));
         assert_eq!(grown.actions()[0].bounds.width, 100.0 + ACTION_PADDING);
-        assert_eq!(grown.actions()[1].bounds.width, ACTION_MIN_WIDTH);
+        assert_eq!(grown.actions()[1].bounds.width, 10.0 + ACTION_PADDING);
 
         // And the second starts where the first ended: a row of short labels ends early rather
         // than leaving every button spaced for the longest label anyone might send.
@@ -1913,24 +2012,177 @@ mod tests {
             first.x + first.width + ACTION_GAP
         );
 
-        // Nothing measured it — no renderer yet, or a shaping failure — is a narrow button
-        // rather than a missing one.
+        // Nothing measured it — no renderer yet, or a shaping failure — is the padding on its
+        // own: small enough to say it holds no text, and still a pill that answers a press.
         let unmeasured = Card::new(16.0, 92.0, &measured(&actions, &[]));
         for button in unmeasured.actions() {
-            assert_eq!(button.bounds.width, ACTION_MIN_WIDTH);
+            assert_eq!(button.bounds.width, ACTION_PADDING);
+            assert!(button.bounds.width > 0.0);
         }
+    }
+
+    #[test]
+    fn a_button_that_does_not_fit_starts_the_next_row() {
+        let actions = [action("a"), action("b"), action("c")];
+        // Two labels that fill the column between them, and a third that cannot follow either.
+        let subject = measured(&actions, &[120.0, 110.0, 60.0]);
+        let card = Card::new(16.0, 92.0, &subject);
+        let row = card.layout.action_row.expect("the record offers actions");
+        let [first, second, third] = [0, 1, 2].map(|slot| card.actions()[slot].bounds);
+
+        assert_eq!(card.actions().len(), 3);
+        assert_eq!(second.y, first.y);
+        assert_eq!(second.x, first.x + first.width + ACTION_GAP);
+        // The third has nowhere left beside them, so it starts the next row at the column's own
+        // left edge rather than being dropped or squeezed in.
+        assert!(second.x + second.width + ACTION_GAP + third.width > row.x + row.width);
+        assert_eq!(third.x, row.x);
+        assert_eq!(third.y, first.y + ACTION_HEIGHT + ACTION_GAP);
+        // Rows are the same height as each other and separated by the same gap the buttons use
+        // beside each other, and the band is exactly as deep as the two of them.
+        assert_eq!(third.height, first.height);
+        assert_eq!(subject.action_rows(), 2);
+        assert_eq!(row.height, ACTION_HEIGHT * 2.0 + ACTION_GAP);
+        assert_eq!(row.y + row.height + BOTTOM_INSET, subject.height() + 92.0);
+    }
+
+    #[test]
+    fn only_a_card_that_wraps_pays_for_the_second_row() {
+        let actions = [action("a"), action("b"), action("c")];
+        let none = record(&[], &[]);
+        let one_row = measured(&actions, &[40.0, 40.0, 40.0]);
+        let two_rows = measured(&actions, &[120.0, 110.0, 60.0]);
+
+        // A card with no commands pays nothing for a row cap it never reaches, and still ends on
+        // the deeper margin text gets rather than the one a control gets.
+        assert_eq!(none.action_rows(), 0);
+        assert_eq!(
+            none.height(),
+            BODY_TOP + BODY_LINE_HEIGHT * BODY_LINES as f32 + TEXT_BOTTOM_INSET
+        );
+
+        // A card whose commands fit across the column is exactly the card it always was.
+        assert_eq!(one_row.action_rows(), 1);
+        assert_eq!(
+            one_row.height(),
+            BODY_TOP
+                + BODY_LINE_HEIGHT * BODY_LINES as f32
+                + ROW_GAP
+                + ACTION_HEIGHT
+                + BOTTOM_INSET
+        );
+
+        // Only a card that genuinely wraps pays, and it pays exactly one row.
+        assert_eq!(two_rows.action_rows(), 2);
+        assert_eq!(
+            two_rows.height() - one_row.height(),
+            ACTION_HEIGHT + ACTION_GAP
+        );
+        assert_eq!(two_rows.height(), MAX_CARD_HEIGHT);
+    }
+
+    #[test]
+    fn nothing_is_drawn_past_the_last_row_the_card_reserved() {
+        let all: Vec<_> = ["a", "b", "c", "d", "e"]
+            .iter()
+            .map(|k| action(k))
+            .collect();
+        // Each of these fills most of a row, so one row each is all there is room for.
+        let wide = [200.0; 5];
+        let subject = measured(&all, &wide);
+        let card = Card::new(16.0, 92.0, &subject);
+        let bounds = card.layout.bounds;
+
+        // Dropped rather than stacked onto a third row: a card whose height the sender chooses by
+        // how many commands it attached is a card no host can size a surface for.
+        assert_eq!(subject.action_rows(), ACTION_ROWS);
+        assert_eq!(card.actions().len(), ACTION_ROWS);
+        assert_eq!(subject.height(), MAX_CARD_HEIGHT);
+        for button in card.actions() {
+            assert!(
+                button.bounds.y + button.bounds.height + BOTTOM_INSET <= bounds.y + bounds.height
+            );
+        }
+
+        // Everything that does fit is still drawn, however many the sender attached.
+        let narrow = [30.0; 5];
+        for count in 0..=all.len() {
+            let fitting = measured(&all[..count], &narrow);
+            assert_eq!(Card::new(16.0, 92.0, &fitting).actions().len(), count);
+        }
+    }
+
+    #[test]
+    fn a_press_on_the_second_row_finds_the_button_under_it() {
+        let actions = [action("open"), action("snooze"), action("archive")];
+        let subject = measured(&actions, &[120.0, 110.0, 60.0]);
+        let card = Card::new(16.0, 92.0, &subject);
+        let wrapped = card.actions()[2].bounds;
+
+        // The wrap moves a button; it does not stop it being a control.
+        assert!(wrapped.y > card.actions()[0].bounds.y);
+        assert_eq!(
+            card.locate(wrapped.x + 1.0, wrapped.y + 1.0, &subject),
+            Some(CardZone::Action(2))
+        );
+        assert_eq!(
+            card.hit(wrapped.x + 1.0, wrapped.y + 1.0, &subject),
+            Some(CardIntent::InvokeAction {
+                key: "archive".into()
+            })
+        );
+        // And the room beside it on that row belongs to no button, so the zone order answers
+        // there exactly as it does anywhere else the card has no control.
+        assert_eq!(
+            card.locate(
+                wrapped.x + wrapped.width + ACTION_GAP + 1.0,
+                wrapped.y + 1.0,
+                &subject
+            ),
+            Some(CardZone::Surface)
+        );
+    }
+
+    #[test]
+    fn the_slot_count_holds_every_button_the_packer_can_place() {
+        // The array is a fixed size, so it has to hold the worst case the wrap can produce: the
+        // narrowest button there is, repeated until both rows are full.
+        let all: Vec<_> = (0..VISIBLE_ACTIONS + 8)
+            .map(|slot| action(&slot.to_string()))
+            .collect();
+        let subject = record(&all, &[]);
+        let card = Card::new(16.0, 92.0, &subject);
+
+        // Nothing was measured, so every pill is its padding alone — the smallest a button gets,
+        // and the width the slot count is derived from.
+        for button in card.actions() {
+            assert_eq!(button.bounds.width, ACTION_PADDING);
+        }
+        assert_eq!(card.actions().len(), VISIBLE_ACTIONS);
+        assert_eq!(subject.action_rows(), ACTION_ROWS);
+        assert!(subject.actions.len() > VISIBLE_ACTIONS);
     }
 
     #[test]
     fn a_label_keeps_its_padding_whether_it_fits_or_is_cut_short() {
         let actions = [action("a"), action("b"), action("c")];
 
-        // A label longer than any share it could be given is the case that used to lose the
-        // padding: laid out to the whole pill, its ellipsis lands on the button's own edge.
+        // A label longer than the row it sits in is the case that used to lose the padding: laid
+        // out to the whole pill, its ellipsis lands on the button's own edge.
         let crowded = Card::new(16.0, 92.0, &measured(&actions, &[400.0, 400.0, 400.0]));
         // One that fits comfortably must land in the same box, so the padding is a property of
         // the button rather than something short labels get for free by being centred.
         let roomy = Card::new(16.0, 92.0, &measured(&actions, &[20.0, 20.0, 20.0]));
+
+        // The row is the only thing that caps a button, so an over-long label stops there rather
+        // than at a share of it — and it still keeps the padding box below.
+        let row = crowded
+            .layout
+            .action_row
+            .expect("the record offers actions");
+        for button in crowded.actions() {
+            assert_eq!(button.bounds.width, row.width);
+        }
 
         for card in [&crowded, &roomy] {
             for button in card.actions() {
@@ -1953,36 +2205,22 @@ mod tests {
             .action_row
             .expect("the record offers actions");
 
-        // A label is text the sender chose. Every one of these still ends inside the column, and
-        // every button is still wide enough to read.
+        // A label is text the sender chose. Every one of these still ends inside the column, on
+        // whichever row it wrapped onto, and every button still draws the padding it reserved.
         for widths in [
             [4_000.0, 4_000.0, 4_000.0],
             [4_000.0, 12.0, 12.0],
             [12.0, 4_000.0, 12.0],
             [0.0, 0.0, 0.0],
         ] {
-            let card = Card::new(16.0, 92.0, &measured(&actions, &widths));
-            let last = card.actions()[card.actions().len() - 1].bounds;
-            assert!(last.x + last.width <= row.x + row.width + 0.001);
-            for button in card.actions() {
-                assert!(button.bounds.width >= ACTION_MIN_WIDTH);
-            }
-        }
-    }
-
-    #[test]
-    fn the_row_holds_every_button_that_fits_at_its_minimum_and_drops_the_rest() {
-        let all = [
-            action("a"),
-            action("b"),
-            action("c"),
-            action("d"),
-            action("e"),
-        ];
-        for count in 0..=all.len() {
-            let subject = record(&all[..count], &[]);
+            let subject = measured(&actions, &widths);
             let card = Card::new(16.0, 92.0, &subject);
-            assert_eq!(card.actions().len(), count.min(VISIBLE_ACTIONS));
+            assert!(subject.action_rows() <= ACTION_ROWS);
+            for button in card.actions() {
+                assert!(button.bounds.x >= row.x);
+                assert!(button.bounds.x + button.bounds.width <= row.x + row.width + 0.001);
+                assert!(button.bounds.width >= ACTION_PADDING);
+            }
         }
     }
 
