@@ -726,6 +726,10 @@ impl Card {
         // The countdown bar joins the drawn scene and nothing else — not the layout, not the
         // input region, not the hit test. At zero nothing is pushed rather than a zero-width
         // capsule, which would still put a softness-wide dot where the bar used to be.
+        //
+        // It wears the urgency the sender's name wears, not the hover accent: a resting card
+        // drawn in the hover role already looks pointed at, and hovering it then adds more of a
+        // colour it was already showing. The accent leaves the hover role meaning one thing.
         if let Some(fraction) = record.expiry_fraction {
             let bar = timeout_bar_bounds(self.layout.bounds, fraction);
             if bar.width > 0.0 {
@@ -733,7 +737,7 @@ impl Card {
                     RoundedRect::new(
                         bar,
                         CornerRadii::all(TIMEOUT_BAR_HEIGHT * 0.5),
-                        colors.card_hover_border,
+                        accent_color(record.urgency, colors),
                     )
                     .scaled(factor),
                 );
@@ -1357,11 +1361,46 @@ mod tests {
         assert_eq!(bar.bounds.y, bounds.y + BORDER_WIDTH);
         assert_eq!(bar.bounds.x, bounds.x + TIMEOUT_BAR_INSET);
         assert_eq!(bar.bounds.width, bounds.width - TIMEOUT_BAR_INSET * 2.0);
-        // A capsule like every other pill, in the accent the hovered border already wears.
+        // A capsule like every other pill, in the accent the sender's name already wears.
         assert_eq!(bar.radii, CornerRadii::all(TIMEOUT_BAR_HEIGHT * 0.5));
-        assert_eq!(bar.fill, COLORS.card_hover_border);
+        assert_eq!(bar.fill, accent_color(subject.urgency, COLORS));
         // The inset is what keeps its ends out of the corner curve.
         const { assert!(TIMEOUT_BAR_INSET < CARD_RADIUS) };
+    }
+
+    #[test]
+    fn the_countdown_bar_says_urgency_and_the_border_says_hover() {
+        let filled = |urgency| {
+            let mut subject = record(&[], &[]);
+            subject.urgency = urgency;
+            subject.expiry_fraction = Some(1.0);
+            countdown_bar(&subject)
+                .expect("a full countdown draws a full bar")
+                .fill
+        };
+
+        // The bar reinforces the one thing the sender's name already says, rather than borrowing
+        // a role that means something else.
+        assert_eq!(filled(Urgency::Low), COLORS.accent_low);
+        assert_eq!(filled(Urgency::Normal), COLORS.accent_normal);
+        assert_eq!(filled(Urgency::Critical), COLORS.accent_critical);
+
+        // And the hover accent stays the pointer's alone: a resting card wearing it would leave
+        // hovering with nothing left to add.
+        let mut subject = record(&[], &[]);
+        subject.expiry_fraction = Some(1.0);
+        let card = Card::new(16.0, 92.0, &subject);
+        let border = |hover| {
+            let mut shapes = Vec::new();
+            compose_text_and_shapes(&card, &subject, hover, 1.0, &mut shapes, &mut Vec::new());
+            shapes[0].border.map(|border| border.color)
+        };
+        assert_eq!(border(None), Some(COLORS.card_border));
+        assert_eq!(
+            border(Some(CardZone::Surface)),
+            Some(COLORS.card_hover_border)
+        );
+        assert_ne!(filled(Urgency::Normal), COLORS.card_hover_border);
     }
 
     #[test]
