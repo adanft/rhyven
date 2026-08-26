@@ -145,16 +145,25 @@ pub(crate) struct OverlayScene {
     pub(crate) text: Vec<OverlayText>,
     pub(crate) icon_glyphs: Vec<OverlayIconGlyph>,
     pub(crate) rotated_icon_glyphs: Vec<OverlayRotatedIconGlyph>,
+    /// Icon glyphs paired with the rectangle that confines each one, cut per pixel rather than
+    /// kept or dropped whole. A scrolling list needs this: its rows are cut by the fold, and a
+    /// glyph dropped whole would leave the row it belongs to half drawn.
+    pub(crate) clipped_icon_glyphs: Vec<(Rect, OverlayRotatedIconGlyph)>,
     pub(crate) icons: Vec<OverlayIcon>,
     pub(crate) images: Vec<OverlayImage>,
     pub(crate) icon_requests: Vec<BitmapIconRequest>,
     pub(crate) editor_clip: Option<Rect>,
     pub(crate) underlays: Vec<RoundedRect>,
     pub(crate) clipped_text: Vec<OverlayText>,
-    /// The field's text drawn once more over a selection run, scissored to that run: the glyphs
-    /// inside the highlight, in the highlight's own ink. The whole line is repeated rather than
-    /// the selected substring shaped alone, so kerning cannot shift a glyph at the boundary.
-    pub(crate) selection_text: Vec<(Rect, OverlayText)>,
+    /// Text runs paired with the rectangle that confines each one, cut per pixel rather than kept
+    /// or dropped whole by where a baseline happens to land.
+    ///
+    /// Two callers want exactly that. A field's selection run is the text drawn once more over
+    /// the highlight, scissored to it: the glyphs inside, in the highlight's own ink — the whole
+    /// line repeated rather than the selected substring shaped alone, so kerning cannot shift a
+    /// glyph at the boundary. A scrolling list's rows are the other: a row the fold cuts shows
+    /// its words down to that edge, in step with the shapes they sit on.
+    pub(crate) scissored_text: Vec<(Rect, OverlayText)>,
     pub(crate) editor_overlays: Vec<RoundedRect>,
     pub(crate) overlays: Vec<RoundedRect>,
     pub(crate) text_cursor_map: Option<TextCursorMapRequest>,

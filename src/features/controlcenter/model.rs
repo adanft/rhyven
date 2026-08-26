@@ -554,7 +554,9 @@ fn is_input_detail(id: ControlId) -> bool {
 fn is_wifi_detail(id: ControlId) -> bool {
     if matches!(
         id,
-        ControlId::Heading("Wi-Fi info" | "Available networks" | "Saved")
+        // "Connected network" and not "Connected": the Bluetooth arm below already owns that
+        // bare string, and both arms match on the literal label.
+        ControlId::Heading("Wi-Fi info" | "Connected network" | "Available networks" | "Saved")
     ) {
         return true;
     }
@@ -1016,7 +1018,17 @@ pub(crate) fn controls(
                 options: networks.into_iter().map(DeviceOption::from).collect(),
             },
         };
+        // Headed like every other bucket. Pushed bare it sat straight under the adapter's report
+        // and read as one more line of "Wi-Fi info"; its own heading makes it a group of its own,
+        // between what the radio reports and what it can still reach. The heading appears only
+        // with a network under it — a heading over nothing says a group is missing rather than
+        // that there is none.
+        //
+        // "Connected network" rather than the reference's bare "Connected": that string is the
+        // Bluetooth section's own heading, and `is_section_detail` tells the two sections apart
+        // by the literal label. Sharing it would have each section claiming the other's rows.
         if !active.is_empty() {
+            controls.push(heading_control("Connected network"));
             controls.push(network_list(active, "Networks"));
         }
         if !saved.is_empty() {
@@ -2163,6 +2175,107 @@ mod tests {
             .map(|option| option.description.as_str())
             .collect();
         assert_eq!(names, vec!["Alpha", "Bravo", "Weak"]);
+    }
+
+    #[test]
+    fn the_joined_network_stands_under_a_heading_of_its_own() {
+        let on = SystemServices {
+            wireless_enabled: Some(true),
+            ..SystemServices::default()
+        };
+        let mut saved = wifi("Depot", 20, true, false);
+        saved.known = true;
+        let rows = controls(
+            AudioInputs::default(),
+            None,
+            &on,
+            vec![
+                wifi("Home", 80, true, true),
+                saved,
+                wifi("Cafe", 40, false, false),
+            ],
+            BluetoothInputs::default(),
+        );
+
+        // Its own group, and above the buckets it is not part of.
+        let stretch: Vec<_> = rows
+            .iter()
+            .filter(|row| matches!(row.id, ControlId::WifiNetworks | ControlId::Heading(_)))
+            .map(|row| row.id)
+            .collect();
+        assert_eq!(
+            stretch,
+            vec![
+                ControlId::Heading("Connected network"),
+                ControlId::WifiNetworks,
+                ControlId::Heading("Saved"),
+                ControlId::WifiNetworks,
+                ControlId::WifiNetworks,
+            ]
+        );
+        let joined = rows
+            .iter()
+            .position(|row| row.id == ControlId::Heading("Connected network"))
+            .expect("the joined network's heading");
+        let ControlKind::Devices { options } = &rows[joined + 1].kind else {
+            unreachable!()
+        };
+        assert_eq!(options[0].description, "Home");
+    }
+
+    #[test]
+    fn nothing_joined_draws_no_heading_over_it() {
+        let on = SystemServices {
+            wireless_enabled: Some(true),
+            ..SystemServices::default()
+        };
+        let rows = controls(
+            AudioInputs::default(),
+            None,
+            &on,
+            vec![wifi("Cafe", 40, false, false)],
+            BluetoothInputs::default(),
+        );
+
+        // A heading over nothing says a group is missing rather than that there is none.
+        assert!(
+            !rows
+                .iter()
+                .any(|row| row.id == ControlId::Heading("Connected network"))
+        );
+        assert!(rows.iter().any(|row| row.id == ControlId::WifiNetworks));
+    }
+
+    #[test]
+    fn the_wifi_and_bluetooth_sections_claim_only_their_own_headings() {
+        // Both sections head a bucket of what is already joined, and `is_section_detail` tells
+        // them apart by the literal label alone. A string either owns would have each section
+        // folding the other's rows, and the open-section filter, the scroll extents and the hit
+        // test all key off exactly this answer.
+        for label in [
+            "Wi-Fi info",
+            "Connected network",
+            "Saved",
+            "Available networks",
+        ] {
+            let id = ControlId::Heading(label);
+            assert!(is_section_detail(id, Section::Wifi), "{label} left Wi-Fi");
+            assert!(
+                !is_section_detail(id, Section::Bluetooth),
+                "{label} is claimed by Bluetooth too"
+            );
+        }
+        for label in ["Bluetooth info", "Connected", "Paired", "Available"] {
+            let id = ControlId::Heading(label);
+            assert!(
+                is_section_detail(id, Section::Bluetooth),
+                "{label} left Bluetooth"
+            );
+            assert!(
+                !is_section_detail(id, Section::Wifi),
+                "{label} is claimed by Wi-Fi too"
+            );
+        }
     }
 
     #[test]

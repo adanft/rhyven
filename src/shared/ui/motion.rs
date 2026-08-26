@@ -17,17 +17,27 @@ pub(crate) const SHORT: Duration = Duration::from_millis(120);
 /// Something arriving under its own steam, where the length is what makes it read as having
 /// come from somewhere rather than as having always been there.
 pub(crate) const NORMAL: Duration = Duration::from_millis(220);
-/// One turn of something that is still working.
+/// How many spokes the mark that turns is drawn from.
 ///
-/// Slow enough to read as deliberate work rather than a stutter, quick enough that it is plainly
-/// moving. The reference uses the same number.
-pub(crate) const SPIN: Duration = Duration::from_millis(1_100);
-/// How often a repeating indicator is redrawn.
+/// The indicator is a ring of that many discrete spokes, so one turn has exactly that many
+/// positions in which the mark stands as it was drawn. Turning it by any smaller angle leaves
+/// every spoke caught between two of its own places, which the eye reads as the ring vibrating
+/// rather than as anything travelling — so a turn is taken in this many steps, each one landing
+/// a spoke where its neighbour was.
+pub(crate) const SPIN_SPOKES: u32 = 8;
+
+/// One step of a turn by something that is still working, and how often it is redrawn.
 ///
-/// Every frame of it is a whole surface repainted, so this is the rate at which a dot still reads
-/// as travelling rather than as stepping — not the rate the display can manage. Something that
-/// only says "working" does not earn sixty of those a second.
-pub(crate) const SPIN_FRAME: Duration = Duration::from_millis(33);
+/// The two are the same number because between two steps the mark stands exactly where it
+/// already stood, and every frame of it is a whole surface repainted: a repaint that lands the
+/// ring back where it was is a frame spent on nothing. Something that only says "working" does
+/// not earn sixty of those a second, and at eight spokes it does not earn thirty either.
+///
+/// Two hundred milliseconds is slow enough that a step reads as one deliberate move and quick
+/// enough that the next is already on its way — about the pace of a movement settling
+/// (`NORMAL`), which is the slowest a run of positions still reads as one thing travelling
+/// rather than as a stall. Eight of them make the whole turn one and six tenths of a second.
+pub(crate) const SPIN_STEP: Duration = Duration::from_millis(200);
 
 /// The longest a loop may sleep while something is actually moving.
 ///

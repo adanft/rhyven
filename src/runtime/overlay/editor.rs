@@ -128,7 +128,7 @@ pub(crate) fn compose(scene: &mut OverlayScene, editor: Editor<'_>) {
             // selected glyphs outside it.
             let clip = clamped(highlight.bounds, viewport.clip_bounds);
             scene.underlays.push(highlight);
-            scene.selection_text.push((
+            scene.scissored_text.push((
                 clip,
                 OverlayText {
                     style: TextStyle::new(FontStack::UI, size, colors.selected_text),

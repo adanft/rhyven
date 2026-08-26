@@ -114,6 +114,10 @@ const DETAIL_HEIGHT: f32 = 30.0;
 const DETAIL_SIZE: f32 = 20.0;
 /// Answer buttons are wider than a choice chip: they carry words rather than one option each.
 const ACTION_HEIGHT: f32 = 28.0;
+/// A glyph control that answers a press, drawn as a circle behind its mark. The measurement a
+/// notification card gives its own controls, so the shell offers one size of this affordance
+/// rather than one per surface.
+const CONTROL_SIZE: f32 = 24.0;
 
 /// Every colour the panel draws.
 #[derive(Debug, Clone, Copy)]
@@ -126,6 +130,15 @@ pub(crate) struct Colors {
     text: Color,
     text_muted: Color,
     accent: Color,
+    /// Behind a glyph control that answers a press: the same fill a notification card puts
+    /// behind its own circles. Resolved from the slot `CardColors::resolve_for` resolves it from
+    /// rather than from `track`, which happens to hold the same shade today — a role borrowed
+    /// for its shade is a role that drifts the moment either surface is retuned.
+    control_background: Color,
+    control_hover: Color,
+    /// What such a control's mark reads in while hovered: the hover accent's own foreground, so
+    /// the mark stays legible on the accent.
+    control_hover_ink: Color,
     track: Color,
     /// The rail a slider or a switch runs on. The reference draws these on its outline tone —
     /// darker than the wells the prompts and pills sit in — so the fill's travel reads against
@@ -148,6 +161,12 @@ impl Colors {
             // The reference's accent for lit badges, lit subtitles and slider fills is its
             // `primary`, not its tertiary.
             accent: palette.primary,
+            // The card's three control roles, read off the same palette slots
+            // `CardColors::resolve_for` reads them off. Both surfaces have to answer a press the
+            // same way, and they can only do that if one palette decides it for both.
+            control_background: palette.surface_raised,
+            control_hover: palette.secondary,
+            control_hover_ink: palette.on_accent,
             track: palette.surface_raised,
             slider_track: palette.border,
             on_accent: palette.on_accent,
@@ -582,6 +601,24 @@ impl Layout {
             self.panel.width - PANEL_PADDING * 2.0,
             (self.panel.y + self.panel.height - PANEL_PADDING - top).max(0.0),
         ))
+    }
+
+    /// The bounds a device list is confined to, whether or not its section is the open one.
+    ///
+    /// A list whose section is folded away has no detail viewport of its own, so it takes the
+    /// panel's own body instead: either way there is one edge past which a card is not there at
+    /// all, as opposed to being there and cut.
+    fn list_viewport(self, controls: &[Control]) -> Rect {
+        self.detail_viewport(controls).unwrap_or_else(|| {
+            let top = self.panel.y + PANEL_PADDING + HEADER_HEIGHT + ROW_GAP;
+            let bottom = self.panel.y + self.panel.height - PANEL_PADDING;
+            Rect::new(
+                self.panel.x + PANEL_PADDING,
+                top,
+                self.panel.width - PANEL_PADDING * 2.0,
+                (bottom - top).max(0.0),
+            )
+        })
     }
 
     /// How many lines fit under the card, given the panel's own ceiling.
@@ -1051,6 +1088,11 @@ impl Layout {
                 ControlKind::Devices { options } => {
                     let viewport = self.detail_viewport(controls);
                     for option in 0..options.len() {
+                        let entry = self.device(controls, index, option);
+                        // The press itself is what the viewport bounds, not the card: the sliver
+                        // of a cut card that is still on screen answers, and the half past the
+                        // fold — which is drawn nowhere — does not.
+                        //
                         // Forget and the primary action are separate pills. The name and state
                         // stay inert; the entry fallback exists only to paint pointer hover.
                         if !viewport.is_none_or(|viewport| viewport.contains(x, y)) {
@@ -1068,7 +1110,7 @@ impl Layout {
                         {
                             return Some(ControlTarget::Option { row: index, option });
                         }
-                        if self.device(controls, index, option).contains(x, y) {
+                        if entry.contains(x, y) {
                             return Some(ControlTarget::Entry { row: index, option });
                         }
                     }
@@ -1325,46 +1367,26 @@ pub(crate) fn compose(view: View<'_>) -> OverlayScene {
             );
             if let Some(viewport) = layout.detail_viewport(controls)
                 && open.is_some_and(|section| model::is_section_detail(controls[index].id, section))
-                && layout.row_for(controls, index).y >= viewport.y - ROW_HEIGHT
             {
-                // A row that does not fit whole below the viewport top is not drawn at all: a
-                // card cut mid-body against the panel's edge reads as a rendering fault, not as
-                // an invitation to scroll. The space it would half-fill stays panel.
-                let row = layout.row_for(controls, index);
-                if !matches!(controls[index].kind, ControlKind::Devices { .. })
-                    && row.y > viewport.y
-                    && row.y + layout.row_height(controls, index)
-                        > viewport.y + viewport.height + 0.5
-                {
-                    scene.shapes.truncate(shapes_before);
-                    scene.text.truncate(text_before);
-                    scene.rotated_icon_glyphs.truncate(rotated_before);
-                    continue;
-                }
+                // Everything a row draws is confined by one rect, so a card is never partly
+                // present and partly missing. Surfaces, words and glyphs alike are cut per pixel
+                // at the same edge: a card the fold crosses shows its top strip — part of its
+                // plate, part of its mark, part of its name, part of its action pill and part of
+                // the word inside it — which is what says there is more below.
                 for shape in &mut scene.shapes[shapes_before..] {
                     shape.clip = Some(Clip {
                         bounds: viewport,
                         radii: CornerRadii::all(0.0),
                     });
                 }
-                let kept: Vec<_> = scene.text[text_before..]
-                    .iter()
-                    .filter(|item| {
-                        item.baseline.1 >= viewport.y
-                            && item.baseline.1 <= viewport.y + viewport.height
-                    })
-                    .cloned()
-                    .collect();
-                scene.text.truncate(text_before);
-                scene.text.extend(kept);
+                let confined = scene.text.split_off(text_before);
+                scene
+                    .scissored_text
+                    .extend(confined.into_iter().map(|item| (viewport, item)));
                 let rotated = scene.rotated_icon_glyphs.split_off(rotated_before);
                 scene
-                    .rotated_icon_glyphs
-                    .extend(rotated.into_iter().filter(|item| {
-                        let bounds = item.glyph.visual_bounds;
-                        bounds.y >= viewport.y
-                            && bounds.y + bounds.height <= viewport.y + viewport.height
-                    }));
+                    .clipped_icon_glyphs
+                    .extend(rotated.into_iter().map(|glyph| (viewport, glyph)));
             }
         }
     }
@@ -1431,8 +1453,13 @@ struct RowPaint<'a> {
     editing: Option<&'a EditingField<'a>>,
 }
 
+/// The circle that rescans, right-aligned in the heading it shares.
+///
+/// Sized to exactly what a notification card's own controls measure. The two are the same kind of
+/// thing — a mark on a circle that answers a press — and a control two pixels off another one
+/// reads as a near miss rather than as a match.
 fn wifi_scan_action(row: Rect) -> Rect {
-    let size = 22.0;
+    let size = CONTROL_SIZE;
     Rect::new(
         row.x + row.width - size,
         row.y + (row.height - size) * 0.5,
@@ -1475,19 +1502,47 @@ fn draw_row(
         if let ControlKind::WifiScan { busy } = control.kind {
             let action = wifi_scan_action(bounds);
             let hovered = highlighted(ControlTarget::Glyph(index));
-            if hovered {
-                scene.shapes.push(RoundedRect::new(
-                    action,
-                    CornerRadii::all(action.width * 0.5),
-                    colors.row_hover,
-                ));
-            }
+            // A circle whatever it measures, because the radius is half its width — the shape a
+            // notification card's controls take. Drawn at rest as well as hovered: a mark with
+            // no surface under it does not say it can be pressed until the pointer is already
+            // on it, and a surface that only appears on hover changes shape as it arrives.
+            //
+            // A scan already running refuses a press — `target_at` and `press_intent` both do —
+            // so it is drawn recessed rather than raised. Keeping the pressable tone under a
+            // mark that answers nothing is the panel advertising a control it will not honour,
+            // and the pointer cannot correct the impression: a busy scan is not a hover target,
+            // so nothing lights up to say otherwise. The shape is held either way, because the
+            // control has not gone anywhere — only its turn has.
+            scene.shapes.push(RoundedRect::new(
+                action,
+                CornerRadii::all(action.width * 0.5),
+                if busy {
+                    colors.row
+                } else if hovered {
+                    colors.control_hover
+                } else {
+                    colors.control_background
+                },
+            ));
+            // Hover is ignored outright while a scan runs rather than merely never arriving.
+            // `targets` does not offer a busy scan, so today nothing can highlight one — but a
+            // control whose look depends on that staying true is one hover feedback returns to
+            // the moment the target list grows a case, promising a press that is still refused.
+            let ink = if hovered && !busy {
+                colors.control_hover_ink
+            } else {
+                colors.text_muted
+            };
             if busy {
+                // The scanning mark is a ring of discrete spokes, and the phase it is given is
+                // stepped by that same count — see `motion::SPIN_SPOKES`. Turned by anything
+                // finer, identical spokes caught between their own places read as the ring
+                // vibrating rather than as anything going round.
                 scene.rotated_icon_glyphs.push(OverlayRotatedIconGlyph::new(
                     OverlayIconGlyph {
                         content: "\u{f110}".to_owned(),
                         visual_bounds: action,
-                        style: TextStyle::new(FontStack::SYMBOLS, BADGE_GLYPH_SIZE, colors.text),
+                        style: TextStyle::new(FontStack::SYMBOLS, BADGE_GLYPH_SIZE, ink),
                     },
                     spin,
                 ));
@@ -1497,7 +1552,7 @@ fn draw_row(
                     action,
                     action.glyph_baseline(BADGE_GLYPH_SIZE),
                     BADGE_GLYPH_SIZE,
-                    colors.text,
+                    ink,
                 ));
             }
         }
@@ -1637,6 +1692,9 @@ fn draw_row(
         let bluetooth_scanning = control.id == ControlId::BluetoothScan
             && matches!(control.kind, ControlKind::Switch { on: true, .. });
         if bluetooth_scanning {
+            // The same spoked mark the Wi-Fi scan turns: a discovering adapter's badge is the
+            // busy scan glyph, so it takes the same stepped phase for the same reason. This is
+            // the one other glyph in the panel that turns, and it turns the same way on purpose.
             scene.rotated_icon_glyphs.push(OverlayRotatedIconGlyph::new(
                 OverlayIconGlyph {
                     content: control.glyph.to_owned(),
@@ -1821,21 +1879,19 @@ fn draw_row(
             }
         }
         ControlKind::Devices { options } => {
+            let viewport = layout.list_viewport(all);
             for (option, device) in options.iter().enumerate() {
                 let entry = layout.device(all, index, option);
-                let viewport_top = layout.panel.y + PANEL_PADDING + HEADER_HEIGHT + ROW_GAP;
-                let viewport_bottom = layout.panel.y + layout.panel.height - PANEL_PADDING;
-                let viewport = layout.detail_viewport(all).unwrap_or(Rect::new(
-                    entry.x,
-                    viewport_top,
-                    entry.width,
-                    (viewport_bottom - viewport_top).max(0.0),
-                ));
+                // Only a card wholly past an edge is skipped. One the edge crosses is drawn
+                // entire and cut per pixel by the caller's clip, the way a scroll view shows
+                // that its list continues below.
                 if entry.y >= viewport.y + viewport.height || entry.y + entry.height <= viewport.y {
                     continue;
                 }
-                let action_hovered = highlighted(ControlTarget::Option { row: index, option })
-                    && layout.device_action(all, index, option).is_some();
+                let action = layout.device_action(all, index, option);
+                let remove_action = layout.remove(all, index, option);
+                let action_hovered =
+                    highlighted(ControlTarget::Option { row: index, option }) && action.is_some();
                 let remove_hovered = highlighted(ControlTarget::Remove { row: index, option });
                 let entry_hovered = matches!(
                     pointer_hover,
@@ -1864,7 +1920,7 @@ fn draw_row(
                     });
                 }
                 scene.shapes.push(entry_card);
-                if let Some(action) = layout.device_action(all, index, option) {
+                if let Some(action) = action {
                     scene.shapes.push(RoundedRect::new(
                         action,
                         CornerRadii::all(ACTION_HEIGHT * 0.5),
@@ -1907,7 +1963,7 @@ fn draw_row(
                         TextAlignment::Center,
                     ));
                 }
-                if let Some(remove) = layout.remove(all, index, option) {
+                if let Some(remove) = remove_action {
                     // A word, as the reference offers it — "Forget", in the danger tone — on a
                     // pill that only surfaces under the pointer.
                     if remove_hovered {
@@ -2236,6 +2292,33 @@ mod tests {
     use crate::platform::network_devices::Adapter;
     use crate::platform::system_services::{BluetoothState, PowerProfile, SystemServices};
 
+    /// Whether an open section drew this word, confined by its viewport.
+    ///
+    /// Detail words never reach the unclipped layer: the whole point of the confinement is that
+    /// they travel with the rect that cuts them, exactly as the shapes under them do.
+    fn confined(scene: &OverlayScene, viewport: Rect, content: &str, baseline: f32) -> bool {
+        scene.scissored_text.iter().any(|(clip, item)| {
+            *clip == viewport && item.content == content && item.baseline.1 == baseline
+        })
+    }
+
+    /// Whether the panel drew this word at all, in either layer: an open section's words travel
+    /// confined by its viewport, everything else travels whole.
+    fn drew(scene: &OverlayScene, content: &str) -> bool {
+        scene.text.iter().any(|item| item.content == content)
+            || scene
+                .scissored_text
+                .iter()
+                .any(|(_, item)| item.content == content)
+    }
+
+    /// Whether a shape of these bounds was drawn, confined by the viewport.
+    fn confined_shape(scene: &OverlayScene, viewport: Rect, bounds: Rect) -> bool {
+        scene.shapes.iter().any(|shape| {
+            shape.bounds == bounds && shape.clip.is_some_and(|clip| clip.bounds == viewport)
+        })
+    }
+
     /// The centre of one target's own rectangle, which is where a press aimed at it would land.
     fn centre_of(layout: Layout, controls: &[Control], target: ControlTarget) -> Option<Rect> {
         Some(match target {
@@ -2384,12 +2467,7 @@ mod tests {
 
         let scene = compose(opened);
 
-        assert!(
-            scene
-                .text
-                .iter()
-                .any(|text| text.content == "Wired connection 1")
-        );
+        assert!(drew(&scene, "Wired connection 1"));
     }
 
     #[test]
@@ -2407,12 +2485,7 @@ mod tests {
 
         let scene = compose(scrolled);
 
-        assert!(
-            scene
-                .text
-                .iter()
-                .any(|text| text.content == "Wired connection 5")
-        );
+        assert!(drew(&scene, "Wired connection 5"));
     }
 
     #[test]
@@ -2473,6 +2546,21 @@ mod tests {
                     "at height {height}: text {:?} has baseline {} past panel bottom {bottom}",
                     text.content,
                     text.baseline.1,
+                );
+            }
+            // A confined word may sit past the edge; the rect that cuts it may not.
+            for (clip, text) in &scene.scissored_text {
+                assert!(
+                    clip.y + clip.height <= bottom + 0.5,
+                    "at height {height}: text {:?} is confined by a rect past panel bottom {bottom}",
+                    text.content,
+                );
+            }
+            for glyph in &scene.clipped_icon_glyphs {
+                let (clip, _) = glyph;
+                assert!(
+                    clip.y + clip.height <= bottom + 0.5,
+                    "at height {height}: a glyph is confined by a rect past panel bottom {bottom}",
                 );
             }
             for shape in &scene.shapes {
@@ -2548,12 +2636,12 @@ mod tests {
         let mut initial = view(&controls);
         initial.open = Some(Section::Wifi);
         let first = compose(initial);
-        assert!(first.text.iter().any(|text| text.content == "Network 0"));
+        assert!(drew(&first, "Network 0"));
         assert!(
             first
-                .text
+                .scissored_text
                 .iter()
-                .any(|text| text.content.starts_with("Network "))
+                .any(|(_, text)| text.content.starts_with("Network "))
         );
         let first_layout =
             Layout::anchored_open(1920, 1080, 960.0, &controls, 0, Some(Section::Wifi));
@@ -2577,12 +2665,7 @@ mod tests {
         last.open = Some(Section::Wifi);
         last.scroll = max_scroll;
         let last_scene = compose(last);
-        assert!(
-            last_scene
-                .text
-                .iter()
-                .any(|text| text.content == "Network 9")
-        );
+        assert!(drew(&last_scene, "Network 9"));
         let action = last_layout
             .device_action(&controls, 0, 9)
             .expect("last action is targetable");
@@ -2594,11 +2677,18 @@ mod tests {
             ),
             Some(ControlTarget::Option { row: 0, option: 9 })
         );
+        // The page really moved: the first card no longer stands whole in the viewport. It may
+        // still show as a sliver the fold cuts, which is what says the list continues above.
+        let viewport = last_layout
+            .detail_viewport(&controls)
+            .expect("wifi detail viewport");
+        let first_card = last_layout.device(&controls, 0, 0);
+        assert!(first_card.y < viewport.y);
         assert!(
             !last_scene
-                .text
+                .scissored_text
                 .iter()
-                .any(|text| text.content == "Network 0")
+                .any(|(clip, text)| text.content == "Network 0" && *clip != viewport)
         );
         assert!(last_layout.is_visible(&controls, 0));
     }
@@ -2677,8 +2767,191 @@ mod tests {
         );
     }
 
+    /// A list long enough to be cut, on a panel short enough to cut one entry through its own
+    /// body rather than between two entries.
+    fn cut_wifi_list() -> Vec<Control> {
+        vec![
+            heading(ControlKind::Switch {
+                on: true,
+                state: "Enabled".into(),
+            }),
+            wifi_control(
+                (0..10)
+                    .map(|index| wifi_option(&format!("Network {index}")))
+                    .collect(),
+            ),
+        ]
+    }
+
+    /// The first card the viewport's lower edge cuts, and the whole card above it.
+    fn cut_and_whole_cards(controls: &[Control], layout: Layout, viewport: Rect) -> (usize, usize) {
+        let cut = (0..10)
+            .find(|&option| {
+                let entry = layout.device(controls, 1, option);
+                entry.y < viewport.y + viewport.height
+                    && entry.y + entry.height > viewport.y + viewport.height
+            })
+            .expect("a cut card");
+        (cut, cut.checked_sub(1).expect("a whole card above it"))
+    }
+
+    /// The regression this whole arrangement exists for. A card the fold cuts paints every part it
+    /// has — surface, name, meta line, action pill and the word inside that pill — each carrying
+    /// the same viewport rect, so all of them stop at the same y. The word is the one that used to
+    /// vanish: its baseline sits below the fold while the pill under it starts above, so filtering
+    /// text by baseline left a painted capsule with nothing written in it.
     #[test]
-    fn partial_wifi_card_fills_the_detail_viewport_bottom() {
+    fn a_card_the_viewport_cuts_paints_every_one_of_its_parts() {
+        let controls = cut_wifi_list();
+        let layout = Layout::anchored_open(648, 439, 324.0, &controls, 0, Some(Section::Wifi));
+        let viewport = layout
+            .detail_viewport(&controls)
+            .expect("wifi detail viewport");
+        let (cut, whole) = cut_and_whole_cards(&controls, layout, viewport);
+        let cut_card = layout.device(&controls, 1, cut);
+        let whole_card = layout.device(&controls, 1, whole);
+        let cut_action = layout.device_action(&controls, 1, cut).expect("an action");
+        let whole_action = layout
+            .device_action(&controls, 1, whole)
+            .expect("an action");
+        // The shape of the case: the card's top is inside the fold and its lower half — the meta
+        // line and the word in the pill alike — is not.
+        assert!(cut_card.y < viewport.y + viewport.height);
+        assert!(cut_card.y + cut_card.height > viewport.y + viewport.height);
+        let word_baseline = cut_action.text_baseline(VALUE_SIZE);
+        assert!(
+            word_baseline > viewport.y + viewport.height,
+            "the word's baseline must fall past the fold, or the case is not the one that failed"
+        );
+
+        let mut open = view(&controls);
+        open.open = Some(Section::Wifi);
+        open.width = 648;
+        open.height = 439;
+        open.anchor_x = 324.0;
+        let scene = compose(open);
+
+        // Every part of the cut card, each confined by the one rect.
+        let cut_meta = cut_card.y + DEVICE_HEIGHT * 0.5 + VALUE_SIZE + 2.0;
+        assert!(confined_shape(&scene, viewport, cut_card));
+        assert!(confined_shape(&scene, viewport, cut_action));
+        assert!(confined(
+            &scene,
+            viewport,
+            &format!("Network {cut}"),
+            cut_card.y + DEVICE_HEIGHT * 0.5 - 2.0
+        ));
+        assert!(confined(&scene, viewport, "Available", cut_meta));
+        assert!(confined(&scene, viewport, "Connect", word_baseline));
+
+        // And every part of the whole card above it, on the same terms.
+        let whole_meta = whole_card.y + DEVICE_HEIGHT * 0.5 + VALUE_SIZE + 2.0;
+        assert!(confined_shape(&scene, viewport, whole_card));
+        assert!(confined_shape(&scene, viewport, whole_action));
+        assert!(confined(
+            &scene,
+            viewport,
+            &format!("Network {whole}"),
+            whole_card.y + DEVICE_HEIGHT * 0.5 - 2.0
+        ));
+        assert!(confined(&scene, viewport, "Available", whole_meta));
+        assert!(confined(
+            &scene,
+            viewport,
+            "Connect",
+            whole_action.text_baseline(VALUE_SIZE)
+        ));
+
+        // Nothing of a detail row reaches the unclipped layer, which is what would paint past the
+        // panel's own edge.
+        assert!(
+            !scene
+                .text
+                .iter()
+                .any(|item| item.content.starts_with("Network "))
+        );
+    }
+
+    /// A card wholly below the fold is a different case from one the fold cuts: it draws nothing,
+    /// because there is no pixel of it inside the viewport to draw.
+    #[test]
+    fn a_card_entirely_past_the_fold_paints_nothing() {
+        let controls = cut_wifi_list();
+        let layout = Layout::anchored_open(648, 439, 324.0, &controls, 0, Some(Section::Wifi));
+        let viewport = layout
+            .detail_viewport(&controls)
+            .expect("wifi detail viewport");
+        let (cut, _) = cut_and_whole_cards(&controls, layout, viewport);
+        let past = cut + 1;
+        let card = layout.device(&controls, 1, past);
+        assert!(card.y >= viewport.y + viewport.height);
+
+        let mut open = view(&controls);
+        open.open = Some(Section::Wifi);
+        open.width = 648;
+        open.height = 439;
+        open.anchor_x = 324.0;
+        let scene = compose(open);
+
+        assert!(!scene.shapes.iter().any(|shape| shape.bounds == card));
+        assert!(
+            !scene
+                .scissored_text
+                .iter()
+                .any(|(_, item)| item.content == format!("Network {past}"))
+        );
+    }
+
+    #[test]
+    fn the_visible_sliver_of_a_cut_card_answers_a_press() {
+        let controls = cut_wifi_list();
+        let layout = Layout::anchored_open(648, 439, 324.0, &controls, 0, Some(Section::Wifi));
+        let viewport = layout
+            .detail_viewport(&controls)
+            .expect("wifi detail viewport");
+        let (cut, whole) = cut_and_whole_cards(&controls, layout, viewport);
+        let cut_card = layout.device(&controls, 1, cut);
+        let whole_action = layout
+            .device_action(&controls, 1, whole)
+            .expect("an action");
+        // Aimed at the sliver of the cut card that is still inside the viewport — exactly where a
+        // user who saw the fragment would press.
+        let sliver = (cut_card.y + viewport.y + viewport.height) * 0.5;
+        assert!(cut_card.contains(cut_card.x + 1.0, sliver));
+
+        assert_eq!(
+            layout.target_at(cut_card.x + 1.0, sliver, &controls),
+            Some(ControlTarget::Entry {
+                row: 1,
+                option: cut
+            })
+        );
+        // The half past the fold is drawn nowhere, so it answers nothing.
+        assert_eq!(
+            layout.target_at(
+                cut_card.x + 1.0,
+                viewport.y + viewport.height + 1.0,
+                &controls
+            ),
+            None
+        );
+        assert_eq!(
+            layout.target_at(
+                whole_action.x + 1.0,
+                whole_action.y + whole_action.height * 0.5,
+                &controls
+            ),
+            Some(ControlTarget::Option {
+                row: 1,
+                option: whole
+            })
+        );
+    }
+
+    /// A scrolling list fills its viewport to the edge: the card the bottom cuts is shown cut,
+    /// rather than withheld to keep the list on whole-card boundaries.
+    #[test]
+    fn the_wifi_list_paints_up_to_the_detail_viewport_bottom() {
         let controls = [
             heading(ControlKind::Switch {
                 on: true,
@@ -2699,29 +2972,30 @@ mod tests {
         let viewport = layout
             .detail_viewport(&controls)
             .expect("wifi detail viewport");
-        let last = (0..10)
-            .find(|&i| {
-                let card = layout.device(&controls, 1, i);
-                card.y < viewport.y + viewport.height
-                    && card.y + card.height > viewport.y + viewport.height
-            })
-            .expect("partial card");
+        let bottom = viewport.y + viewport.height;
+        assert!(
+            (0..10).any(|option| {
+                let card = layout.device(&controls, 1, option);
+                card.y < bottom && card.y + card.height > bottom
+            }),
+            "this panel cuts a card, which is what the rule has to answer for"
+        );
         let scene = compose(view);
-        let card = layout.device(&controls, 1, last);
-        assert!(
-            card.x < viewport.x + viewport.width
-                && card.x + card.width > viewport.x
-                && card.y < viewport.y + viewport.height
-                && card.y + card.height > viewport.y
-        );
-        assert!(
-            scene.shapes.iter().any(|shape| shape.bounds == card
-                && shape.clip.is_some_and(|clip| clip.bounds == viewport))
-        );
-        assert!(
-            (viewport.y + viewport.height)
-                - (card.y + card.height).min(viewport.y + viewport.height)
-                < ROW_GAP + 1.0
+        let mut lowest = viewport.y;
+        for option in 0..10 {
+            let card = layout.device(&controls, 1, option);
+            let painted = scene.shapes.iter().any(|shape| shape.bounds == card);
+            assert_eq!(
+                painted,
+                card.y < bottom && card.y + card.height > viewport.y
+            );
+            if painted {
+                lowest = lowest.max((card.y + card.height).min(bottom));
+            }
+        }
+        assert_eq!(
+            lowest, bottom,
+            "the list leaves no unused strip of viewport"
         );
     }
 
@@ -2752,20 +3026,24 @@ mod tests {
         });
         for option in 0..10 {
             let card = layout.device(&controls, 1, option);
-            if card.y < viewport.y + viewport.height && card.y + card.height > viewport.y {
-                assert!(scene.shapes.iter().any(|shape| shape.bounds == card
-                    && shape.clip.is_some_and(|clip| clip.bounds == viewport)));
-            }
+            let shows = card.y < viewport.y + viewport.height && card.y + card.height > viewport.y;
+            assert_eq!(confined_shape(&scene, viewport, card), shows);
         }
-        for text in scene
-            .text
-            .iter()
-            .filter(|text| text.content.starts_with("Network "))
-        {
-            assert!(
-                text.baseline.1 >= viewport.y && text.baseline.1 <= viewport.y + viewport.height
-            );
-        }
+        // Every word an open section drew carries the rect that cuts it, and none of them was
+        // left in the layer that draws whole.
+        assert!(
+            scene
+                .scissored_text
+                .iter()
+                .filter(|(_, item)| item.content.starts_with("Network "))
+                .all(|(clip, _)| *clip == viewport)
+        );
+        assert!(
+            !scene
+                .text
+                .iter()
+                .any(|item| item.content.starts_with("Network "))
+        );
         assert!(
             layout
                 .target_at(viewport.x + 2.0, viewport.y - 1.0, &controls)
@@ -4615,7 +4893,10 @@ mod tests {
         }];
         let layout = Layout::anchored(1920, 1080, 960.0, &controls, 0);
         assert_eq!(layout.row_for(&controls, 0).height, HEADING_HEIGHT);
-        assert_eq!(wifi_scan_action(layout.row_for(&controls, 0)).width, 22.0);
+        assert_eq!(
+            wifi_scan_action(layout.row_for(&controls, 0)).width,
+            CONTROL_SIZE
+        );
         let scene = compose(view(&controls));
         assert!(
             scene
@@ -4649,6 +4930,112 @@ mod tests {
         let glyphs = compose(view(&controls)).rotated_icon_glyphs;
         assert_eq!(glyphs.len(), 1);
         assert_eq!(glyphs[0].glyph.content, "\u{f110}");
+    }
+
+    /// The scan control as one row, hovered or not.
+    fn scan_control(controls: &[Control], hover: Option<ControlTarget>) -> OverlayScene {
+        let mut view = view(controls);
+        view.pointer_hover = hover;
+        compose(view)
+    }
+
+    #[test]
+    fn the_scan_control_wears_the_card_control_pill() {
+        let controls = vec![Control {
+            id: ControlId::WifiScan,
+            section: None,
+            glyph: "\u{f0453}",
+            label: "Available networks".into(),
+            kind: ControlKind::WifiScan { busy: false },
+        }];
+        let layout = Layout::anchored(1920, 1080, 960.0, &controls, 0);
+        let action = wifi_scan_action(layout.row_for(&controls, 0));
+        let pill = |hover| {
+            scan_control(&controls, hover)
+                .shapes
+                .into_iter()
+                .find(|shape| shape.bounds == action)
+                .expect("a pill under the scan mark")
+        };
+        let ink = |hover| {
+            scan_control(&controls, hover)
+                .text
+                .into_iter()
+                .find(|text| text.content == "\u{f0453}")
+                .expect("the scan mark")
+                .style
+                .color
+        };
+
+        // A circle whatever it measures, because the radius is half its width — a notification
+        // card's controls and this one are the same kind of thing and have to read as one.
+        let rest = pill(None);
+        assert_eq!(rest.radii, CornerRadii::all(action.width * 0.5));
+        assert_eq!(rest.fill, COLORS.control_background);
+        assert_eq!(ink(None), COLORS.text_muted);
+
+        let hovered = pill(Some(ControlTarget::Glyph(0)));
+        assert_eq!(hovered.radii, CornerRadii::all(action.width * 0.5));
+        assert_eq!(hovered.fill, COLORS.control_hover);
+        // The hover accent's own foreground, so the mark stays legible on the accent.
+        assert_eq!(ink(Some(ControlTarget::Glyph(0))), COLORS.control_hover_ink);
+    }
+
+    #[test]
+    fn a_busy_scan_control_keeps_the_pill_it_had() {
+        let scanning = |busy| {
+            vec![Control {
+                id: ControlId::WifiScan,
+                section: None,
+                glyph: if busy { "\u{f110}" } else { "\u{f0453}" },
+                label: "Available networks".into(),
+                kind: ControlKind::WifiScan { busy },
+            }]
+        };
+        let idle = scanning(false);
+        let busy = scanning(true);
+        let layout = Layout::anchored(1920, 1080, 960.0, &busy, 0);
+        let action = wifi_scan_action(layout.row_for(&busy, 0));
+        let pill = |controls: &[Control], hover| {
+            scan_control(controls, hover)
+                .shapes
+                .into_iter()
+                .find(|shape| shape.bounds == action)
+                .expect("a pill under the scan mark")
+        };
+        let spinning_ink = |hover| {
+            scan_control(&busy, hover)
+                .rotated_icon_glyphs
+                .into_iter()
+                .next()
+                .expect("the spinning mark")
+                .glyph
+                .style
+                .color
+        };
+
+        // The same surface whether or not a scan is running. A control that grew a pill as it
+        // started would change shape under the pointer that started it.
+        assert_eq!(pill(&busy, None).bounds, pill(&idle, None).bounds);
+        assert_eq!(
+            pill(&busy, None).radii,
+            CornerRadii::all(action.width * 0.5)
+        );
+
+        // But not the same tone: a running scan answers no press, so it is drawn recessed
+        // rather than in the tone a control wears when it can be pressed. The pointer cannot
+        // correct a wrong impression here — a busy scan is not a hover target, so a raised pill
+        // would go on claiming a press nothing will honour for as long as the scan runs.
+        assert_eq!(pill(&idle, None).fill, COLORS.control_background);
+        assert_eq!(pill(&busy, None).fill, COLORS.row);
+        assert_ne!(pill(&busy, None).fill, pill(&idle, None).fill);
+        assert_eq!(spinning_ink(None), COLORS.text_muted);
+
+        // And hover changes nothing while it runs, because the press it would promise is
+        // refused: `target_at` and `press_intent` both turn a busy scan away.
+        let hover = Some(ControlTarget::Glyph(0));
+        assert_eq!(pill(&busy, hover).fill, COLORS.row);
+        assert_eq!(spinning_ink(hover), COLORS.text_muted);
     }
 
     #[test]
@@ -4696,8 +5083,10 @@ mod tests {
         assert!(entry.y + entry.height <= viewport.y + viewport.height);
     }
 
+    /// The fold cuts at the top of the viewport exactly as it does at the bottom: the sliver of a
+    /// leading entry that still shows answers a press, and the part above the edge does not.
     #[test]
-    fn partial_entry_hover_is_limited_to_the_detail_clip() {
+    fn a_leading_entry_the_fold_cuts_answers_only_where_it_shows() {
         let controls = [wifi_control(
             (0..12)
                 .map(|index| wifi_option(&format!("Network {index}")))
@@ -4725,6 +5114,107 @@ mod tests {
             layout.target_at(x, viewport.y + 1.0, &controls),
             Some(ControlTarget::Entry { row: 0, option })
         );
+
+        // The first card the fold spares answers too, so the page is not made inert.
+        let (option, whole) = (0..12)
+            .map(|option| (option, layout.device(&controls, 0, option)))
+            .find(|(_, card)| {
+                card.y >= viewport.y && card.y + card.height <= viewport.y + viewport.height
+            })
+            .expect("a whole card below it");
+        assert_eq!(
+            layout.target_at(x, whole.y + whole.height * 0.5, &controls),
+            Some(ControlTarget::Entry { row: 0, option })
+        );
+    }
+
+    /// The heights that once blanked the list. A viewport shorter than a card plus the frame above
+    /// it holds no card whole, and the rule that drew only whole cards answered that by drawing
+    /// nothing — a section reporting no networks when it had six. Cut cards remove the condition
+    /// along with the rule: the list draws and answers a press at every one of them.
+    #[test]
+    fn a_viewport_too_short_for_a_whole_card_still_draws_the_list() {
+        for height in [182, 183, 184, 185] {
+            let controls = [wifi_control(
+                (0..6)
+                    .map(|index| wifi_option(&format!("Network {index}")))
+                    .collect(),
+            )];
+            let open = Some(Section::Wifi);
+            let layout = Layout::anchored_open(640, height, 320.0, &controls, 0, open);
+            let viewport = layout.detail_viewport(&controls).expect("detail viewport");
+            let first = layout.device(&controls, 0, 0);
+            assert!(
+                first.y < viewport.y || first.y + first.height > viewport.y + viewport.height,
+                "at height {height} the first card is expected not to fit whole"
+            );
+
+            let mut view = view(&controls);
+            view.open = open;
+            view.width = 640;
+            view.height = height;
+            view.anchor_x = 320.0;
+            let scene = compose(view);
+            assert!(
+                confined_shape(&scene, viewport, first),
+                "the list is blank at height {height}"
+            );
+            assert!(
+                confined(
+                    &scene,
+                    viewport,
+                    "Network 0",
+                    first.y + DEVICE_HEIGHT * 0.5 - 2.0
+                ),
+                "the first card's name is missing at height {height}"
+            );
+            assert_eq!(
+                layout.target_at(first.x + 2.0, first.y + 2.0, &controls),
+                Some(ControlTarget::Entry { row: 0, option: 0 }),
+                "the list answers no press at height {height}"
+            );
+        }
+    }
+
+    /// Nothing may be left permanently out of reach. Scrolling is row-based and the final page is
+    /// aligned on a card boundary, so at maximum scroll the last card of a list is drawn and
+    /// pressable — including at 182, where the viewport measures barely one card.
+    #[test]
+    fn the_last_card_of_a_long_list_is_painted_at_maximum_scroll() {
+        for height in [182, 200, 240, 360, 439, 520, 648, 720, 900, 1080] {
+            for count in [1usize, 3, 7, 10, 12, 25] {
+                let controls = [wifi_control(
+                    (0..count)
+                        .map(|index| wifi_option(&format!("Network {index}")))
+                        .collect(),
+                )];
+                let open = Some(Section::Wifi);
+                let initial = Layout::anchored_open(640, height, 320.0, &controls, 0, open);
+                let scroll = initial.max_scroll_for(&controls);
+                let layout = Layout::anchored_open(640, height, 320.0, &controls, scroll, open);
+                let last = layout.device(&controls, 0, count - 1);
+
+                let mut view = view(&controls);
+                view.open = open;
+                view.width = 640;
+                view.height = height;
+                view.anchor_x = 320.0;
+                view.scroll = scroll;
+                let scene = compose(view);
+                assert!(
+                    scene.shapes.iter().any(|shape| shape.bounds == last),
+                    "the last of {count} cards is unreachable on a {height}px screen"
+                );
+                assert_eq!(
+                    layout.target_at(last.x + 2.0, last.y + last.height * 0.5, &controls),
+                    Some(ControlTarget::Entry {
+                        row: 0,
+                        option: count - 1
+                    }),
+                    "the last of {count} cards answers no press on a {height}px screen"
+                );
+            }
+        }
     }
 
     #[test]

@@ -186,8 +186,14 @@ pub(crate) struct ControlCenterFeature {
     /// What is in range. Empty when the radio is off, which is also when the list is not offered.
     networks: Vec<Network>,
     wifi_scanning: bool,
-    /// Bounded frame phase owned by the feature; the scene never derives animation from wall time.
-    spin_phase: f32,
+    /// Bounded turn phase owned by the feature; the scene is handed a number, never a clock.
+    ///
+    /// Counted in whole spokes rather than kept as a fraction: the mark it turns is a ring of
+    /// discrete ones, so a count that can only be a whole number of them is a count that cannot
+    /// land the ring at an angle it was never drawn at.
+    spin_step: u32,
+    /// When that mark last moved, so a busy cycle cannot turn it faster than its own step.
+    spin_stepped: Option<Instant>,
     scan_deadline: Option<Instant>,
     last_nonempty_networks: Vec<Network>,
     /// What the adapter knows about. Empty when the radio is off, which is also when it is not
@@ -304,7 +310,8 @@ impl Default for ControlCenterFeature {
             streams: audio::streams(),
             networks: networks.clone(),
             wifi_scanning: false,
-            spin_phase: 0.0,
+            spin_step: 0,
+            spin_stepped: None,
             scan_deadline: None,
             last_nonempty_networks: networks,
             bluetooth_devices: bluetooth::devices(bus.as_ref()),
@@ -742,7 +749,7 @@ impl ControlCenterFeature {
         }
         let now = Instant::now();
         self.wifi_scanning = true;
-        self.spin_phase = 0.0;
+        self.restart_spin(now);
         self.scan_deadline = Some(now + SCAN_BURST);
         self.next_network = now + SCAN_SETTLE;
     }
@@ -754,6 +761,61 @@ impl ControlCenterFeature {
                 .bluetooth_adapter
                 .as_ref()
                 .is_some_and(|adapter| adapter.discovering)
+    }
+
+    /// Puts the scan indicator back on its first spoke, with its step still to come.
+    ///
+    /// The step clock starts here rather than on the first cycle that finds it running. Started
+    /// there, the mark stood on its first spoke for two whole steps at the beginning of every
+    /// scan — one to start the clock and one to come due — and the cycle in between had nothing
+    /// to wait for, so the panel asked the session for a wait of no length at all.
+    fn restart_spin(&mut self, now: Instant) {
+        self.spin_step = 0;
+        self.spin_stepped = Some(now);
+    }
+
+    /// How far round the scan indicator stands, as a fraction of one turn.
+    ///
+    /// Only ever a whole number of spokes out of the ring's own count, which is the whole reason
+    /// it is counted rather than accumulated: the mark is drawn as designed at those angles and
+    /// smeared between two of them at every other.
+    fn spin_turns(&self) -> f32 {
+        self.spin_step as f32 / motion::SPIN_SPOKES as f32
+    }
+
+    /// Moves the scan indicator on when its step falls due, and says whether it moved.
+    ///
+    /// Measured against the clock rather than counted per cycle: the panel wakes for the bus and
+    /// the audio subscription too, and an indicator that took a step on each of those would turn
+    /// at the speed of whatever else the machine happened to be saying.
+    fn step_spin(&mut self, now: Instant) -> bool {
+        let Some(stepped) = self.spin_stepped else {
+            // Only an adapter that was already looking when the panel opened arrives here: a scan
+            // this panel starts has its clock started with it. The mark is already drawn on the
+            // spoke it stands on, so this cycle only starts the clock the next step is measured
+            // from.
+            self.spin_stepped = Some(now);
+            return false;
+        };
+        if now.saturating_duration_since(stepped) < motion::SPIN_STEP {
+            return false;
+        }
+        self.spin_stepped = Some(now);
+        self.spin_step = (self.spin_step + 1) % motion::SPIN_SPOKES;
+        true
+    }
+
+    /// How long this cycle may wait before the scan indicator owes a step.
+    ///
+    /// Never nothing. A wait of zero does not mean "wake immediately" to the timer this becomes:
+    /// an `it_value` of zero is the exact value that disarms a timerfd, and the session survives
+    /// one only because it clamps the ask back up to a nanosecond. An adapter already looking
+    /// when the panel opened has no step clock of its own yet, and a whole step is the longest it
+    /// can owe.
+    fn until_spin_step(&self, now: Instant) -> Duration {
+        self.spin_stepped.map_or(motion::SPIN_STEP, |stepped| {
+            motion::SPIN_STEP.saturating_sub(now.saturating_duration_since(stepped))
+        })
     }
 
     /// How long this cycle may wait before something the panel polls falls due.
@@ -823,10 +885,15 @@ impl ControlCenterFeature {
                     rows.push(adapter_control(device));
                 }
                 Adapter::Wireless => {
+                    // The first row of the wireless stretch, whichever bucket opens it. Every
+                    // heading a bucket may carry has to be named here, not just its list: the
+                    // report goes above the whole stretch, and matching only the lists would
+                    // slide it in under a heading and leave that heading over the report.
                     let at = rows
                         .iter()
                         .position(|row| {
                             row.id == ControlId::WifiNetworks
+                                || row.id == ControlId::Heading("Connected network")
                                 || row.id == ControlId::Heading("Saved")
                         })
                         .unwrap_or(rows.len());
@@ -1001,7 +1068,7 @@ impl ControlCenterFeature {
             }
             ControlIntent::SetBluetoothScanning(scanning) => {
                 if scanning {
-                    self.spin_phase = 0.0;
+                    self.restart_spin(Instant::now());
                 }
                 self.submit_external(WorkerAction::Intent(ControlIntent::SetBluetoothScanning(
                     scanning,
@@ -1522,12 +1589,14 @@ impl OverlayFeature for ControlCenterFeature {
         });
         // Whichever comes first: the bus has its own deadlines, and so does this panel. Taking
         // the later of the two would let one of them run late for the length of the other.
-        let mut due = self.until_due(Instant::now());
-        // A scan indicator has to keep moving while the adapter is looking. Bounded to the rate a
-        // travelling dot still reads as travelling: every frame is a whole panel repainted, and
-        // something that only says "working" does not earn sixty of those a second.
+        let now = Instant::now();
+        let mut due = self.until_due(now);
+        // A scan indicator has to keep moving while the adapter is looking. Woken for its next
+        // step and nothing finer: between two steps the mark is drawn exactly as it already
+        // stands, and every frame is a whole panel repainted, so something that only says
+        // "working" does not earn sixty — or thirty — of those a second.
         if self.scanning() {
-            due = due.min(motion::SPIN_FRAME);
+            due = due.min(self.until_spin_step(now));
         }
         sources.timeout = Some(sources.timeout.map_or(due, |bus| bus.min(due)));
         sources
@@ -1548,13 +1617,10 @@ impl OverlayFeature for ControlCenterFeature {
         };
         let polled = self.reconcile();
         // Redrawn on its own clock rather than waiting for a reading to change: the whole point
-        // of the indicator is that it moves while nothing else does.
-        let spinning = self.scanning();
-        if spinning {
-            self.spin_phase = (self.spin_phase
-                + motion::SPIN_FRAME.as_secs_f32() / motion::SPIN.as_secs_f32())
-            .fract();
-        }
+        // of the indicator is that it moves while nothing else does. Only when it actually
+        // moves, though — a cycle that leaves the mark on the spoke it was already on has
+        // nothing new to show and asking for a frame there repaints the panel for nothing.
+        let stepped = self.scanning() && self.step_spin(Instant::now());
         // The strongest answer wins: three sources looked at, and any one of them having moved
         // the panel is a reason to draw it.
         for effect in [bus, audio, polled] {
@@ -1562,7 +1628,7 @@ impl OverlayFeature for ControlCenterFeature {
                 return effect;
             }
         }
-        if spinning {
+        if stepped {
             return OverlayEffect::Redraw;
         }
         OverlayEffect::None
@@ -1744,7 +1810,7 @@ impl OverlayFeature for ControlCenterFeature {
             open: self.open_section,
             pointer_hover: self.pointer_hover,
             keyboard_focus: self.keyboard_focus,
-            spin: self.spin_phase,
+            spin: self.spin_turns(),
             avatar: self.services.avatar.as_deref(),
             name: self.services.name.as_deref(),
             uptime: self.uptime.as_deref(),
@@ -1999,7 +2065,8 @@ mod tests {
             streams: Vec::new(),
             networks: Vec::new(),
             wifi_scanning: false,
-            spin_phase: 0.0,
+            spin_step: 0,
+            spin_stepped: None,
             scan_deadline: None,
             last_nonempty_networks: Vec::new(),
             bluetooth_devices: Vec::new(),
@@ -2241,6 +2308,15 @@ mod tests {
                 text.baseline.1,
             );
         }
+        // An open section's words are cut by the rect they carry rather than by where their
+        // baseline lands, so the rect is what has to stay inside the panel.
+        for (clip, text) in &scene.scissored_text {
+            assert!(
+                clip.y + clip.height <= bottom + 0.5,
+                "text {:?} is confined by a rect reaching past the panel bottom {bottom}",
+                text.content,
+            );
+        }
         for shape in &scene.shapes {
             let shape_bottom = shape.bounds.y + shape.bounds.height;
             let clipped = shape
@@ -2255,9 +2331,9 @@ mod tests {
         // section's last row is the profile the whole section exists to reach.
         assert!(
             scene
-                .text
+                .scissored_text
                 .iter()
-                .any(|text| text.content == "Wired connection 1"),
+                .any(|(_, text)| text.content == "Wired connection 1"),
             "the connection profile row is missing from a panel with room for it",
         );
     }
@@ -2878,7 +2954,60 @@ mod tests {
             feature
                 .prepare_sources()
                 .timeout
-                .is_some_and(|timeout| timeout <= motion::SPIN_FRAME)
+                .is_some_and(|timeout| timeout <= motion::SPIN_STEP)
+        );
+    }
+
+    #[test]
+    fn the_joined_network_sits_between_the_info_block_and_the_available_list() {
+        let mut feature = fixture();
+        feature.adapters = vec![NetworkDevice {
+            interface: "wlo1".into(),
+            adapter: Adapter::Wireless,
+            state: network_devices::LinkState::Connected,
+            address: None,
+            carrier: true,
+        }];
+        feature.networks = vec![
+            Network {
+                enterprise: false,
+                ssid: "Home".into(),
+                known: true,
+                strength: 70,
+                secured: true,
+                active: true,
+            },
+            Network {
+                enterprise: false,
+                ssid: "Cafe".into(),
+                known: false,
+                strength: 40,
+                secured: false,
+                active: false,
+            },
+        ];
+        // Folded, the whole stretch is absent and there is no order to check.
+        feature.open_section = Some(Section::Wifi);
+        feature.rebuild();
+
+        // The report the radio makes still opens the stretch, and the joined network is a group
+        // between it and what the scan can still reach — not a last line of "Wi-Fi info".
+        let stretch: Vec<_> = feature
+            .rows
+            .iter()
+            .map(|row| row.id)
+            .skip_while(|id| *id != ControlId::Heading("Wi-Fi info"))
+            .collect();
+        assert_eq!(
+            stretch,
+            vec![
+                ControlId::Heading("Wi-Fi info"),
+                ControlId::Adapter(Adapter::Wireless),
+                ControlId::Heading("Connected network"),
+                ControlId::WifiNetworks,
+                ControlId::WifiScan,
+                ControlId::WifiNetworks,
+            ]
         );
     }
 
@@ -2983,16 +3112,117 @@ mod tests {
         feature.scan_deadline = Some(Instant::now() + Duration::from_secs(1));
         feature.rebuild();
 
-        let before = feature.spin_phase;
+        let before = feature.spin_turns();
         let before_scene = feature.scene(1920, 1080, false);
+        // A step is due, so this cycle both moves the mark and asks for the frame that shows it.
+        feature.spin_stepped = Some(Instant::now() - motion::SPIN_STEP);
         assert!(matches!(feature.sources_ready(&[]), OverlayEffect::Redraw));
-        assert_ne!(feature.spin_phase, before);
-        assert!(feature.spin_phase.is_finite() && (0.0..1.0).contains(&feature.spin_phase));
+        assert_ne!(feature.spin_turns(), before);
+        assert!(feature.spin_turns().is_finite() && (0.0..1.0).contains(&feature.spin_turns()));
         let after_scene = feature.scene(1920, 1080, false);
+        // The scan sits inside the open section, so its mark travels confined by that viewport
+        // like every other thing the section draws.
         assert_ne!(
-            before_scene.rotated_icon_glyphs[0].turns,
-            after_scene.rotated_icon_glyphs[0].turns
+            before_scene.clipped_icon_glyphs[0].1.turns,
+            after_scene.clipped_icon_glyphs[0].1.turns
         );
+    }
+
+    #[test]
+    fn the_scan_indicator_only_ever_stands_on_one_of_its_own_spokes() {
+        // The mark is a ring of discrete spokes. A phase between two of them draws every spoke
+        // off its own place, which reads as the ring vibrating rather than as anything turning.
+        let mut feature = fixture();
+        feature.wifi_scanning = true;
+        let step = 1.0 / motion::SPIN_SPOKES as f32;
+
+        let mut seen = Vec::new();
+        for turn in 0..motion::SPIN_SPOKES * 2 {
+            seen.push(feature.spin_turns());
+            feature.spin_stepped = Some(Instant::now() - motion::SPIN_STEP);
+            assert!(
+                feature.step_spin(Instant::now()),
+                "step {turn} did not move"
+            );
+        }
+
+        for turns in &seen {
+            assert!(
+                (turns / step - (turns / step).round()).abs() < f32::EPSILON,
+                "{turns} is not a whole number of spokes"
+            );
+            assert!((0.0..1.0).contains(turns), "{turns} left one turn");
+        }
+        // And it comes back round rather than climbing: two rings of steps, one ring of values.
+        assert_eq!(
+            seen[..motion::SPIN_SPOKES as usize],
+            seen[motion::SPIN_SPOKES as usize..]
+        );
+    }
+
+    #[test]
+    fn a_scan_that_has_just_begun_asks_for_its_step_rather_than_no_wait_at_all() {
+        // A wait of zero is not "wake immediately" to a timerfd — `it_value` of zero is the exact
+        // value `Timer::disarm` writes, and the session survives one only because it clamps the
+        // ask back up to a nanosecond. What the ask actually buys is a wake that lands before the
+        // mark is due to move, which is the one cost a stepped indicator exists to remove.
+        let mut feature = fixture();
+        feature.adapters = vec![NetworkDevice {
+            interface: "wlo1".into(),
+            adapter: Adapter::Wireless,
+            state: network_devices::LinkState::Connected,
+            address: None,
+            carrier: true,
+        }];
+        feature.rescan_wifi();
+        assert!(feature.scanning());
+
+        let timeout = feature
+            .prepare_sources()
+            .timeout
+            .expect("the panel keeps its own clock");
+        assert!(
+            timeout > Duration::ZERO,
+            "a scan that just began asked for no wait at all"
+        );
+        assert!(timeout <= motion::SPIN_STEP);
+    }
+
+    #[test]
+    fn the_first_step_of_a_scan_falls_one_step_after_it_started() {
+        // The clock is started where the mark is put back on its first spoke, so the first step
+        // is one step away and not two. Started on the first cycle instead, the mark stood still
+        // for two steps at the beginning of every scan — the stutter a step is sized to avoid.
+        let mut feature = fixture();
+        feature.wifi_scanning = true;
+        feature.restart_spin(Instant::now() - motion::SPIN_STEP);
+
+        assert!(feature.step_spin(Instant::now()), "the first step was owed");
+        assert_eq!(feature.spin_step, 1);
+    }
+
+    #[test]
+    fn a_scanning_panel_asks_for_one_frame_a_step_rather_than_one_a_cycle() {
+        // Every frame is a whole surface repainted, and between two steps the mark stands exactly
+        // where it already stood: a cycle that woke for something else owes no frame at all.
+        let mut feature = fixture();
+        feature.wifi_scanning = true;
+        assert!(feature.scanning());
+
+        // The first cycle of a scan starts the step clock without moving anything.
+        assert!(matches!(feature.sources_ready(&[]), OverlayEffect::None));
+        let started = feature.spin_stepped.expect("the step clock is running");
+        // Cycles inside one step ask for nothing, however many of them the bus provokes.
+        for _ in 0..8 {
+            assert!(matches!(feature.sources_ready(&[]), OverlayEffect::None));
+        }
+        assert_eq!(feature.spin_stepped, Some(started));
+        assert_eq!(feature.spin_step, 0);
+        // And the cycle the step falls due in asks for exactly one.
+        feature.spin_stepped = Some(Instant::now() - motion::SPIN_STEP);
+        assert!(matches!(feature.sources_ready(&[]), OverlayEffect::Redraw));
+        assert_eq!(feature.spin_step, 1);
+        assert!(matches!(feature.sources_ready(&[]), OverlayEffect::None));
     }
 
     #[test]

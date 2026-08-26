@@ -1100,7 +1100,7 @@ impl<F: OverlayFeature> OverlaySession<F> {
             .map(|icon| icon.fallback.clone())
             .collect();
         let icon_fallbacks = physical_icon_glyphs(&icon_fallbacks, scale);
-        let icons: Vec<_> = icon_keys
+        let mut icons: Vec<_> = icon_keys
             .iter()
             .zip(icon_bounds.iter())
             .zip(icon_fallbacks.iter())
@@ -1114,6 +1114,12 @@ impl<F: OverlayFeature> OverlaySession<F> {
                 fallback: *fallback,
             })
             .collect();
+        // A confined glyph travels as an icon that owns no bitmap: the renderer scissors an icon
+        // to its clip and draws the fallback when there are no pixels, which is a scissored glyph.
+        icons.extend(physical_clipped_icon_glyphs(
+            &scene.clipped_icon_glyphs,
+            scale,
+        ));
         let images = physical_images(&scene.images, scale);
         let editor_clip = scene.editor_clip.map(|clip| scale_rect(clip, scale));
         let underlays: Vec<_> = scene
@@ -1122,18 +1128,18 @@ impl<F: OverlayFeature> OverlaySession<F> {
             .map(|shape| shape.scaled(scale))
             .collect();
         let clipped_text = physical_text(&scene.clipped_text, scale);
-        let selection_clips: Vec<_> = scene
-            .selection_text
+        let scissored_clips: Vec<_> = scene
+            .scissored_text
             .iter()
             .map(|(clip, _)| scale_rect(*clip, scale))
             .collect();
-        let selection_runs: Vec<_> = scene
-            .selection_text
+        let scissored_runs: Vec<_> = scene
+            .scissored_text
             .iter()
             .map(|(_, text)| text.clone())
             .collect();
-        let selection_runs = physical_text(&selection_runs, scale);
-        let selection_text: Vec<_> = selection_clips.into_iter().zip(selection_runs).collect();
+        let scissored_runs = physical_text(&scissored_runs, scale);
+        let scissored_text: Vec<_> = scissored_clips.into_iter().zip(scissored_runs).collect();
         let editor_overlays: Vec<_> = scene
             .editor_overlays
             .iter()
@@ -1163,7 +1169,7 @@ impl<F: OverlayFeature> OverlaySession<F> {
                     editor_clip,
                     underlays: &underlays,
                     clipped_text: &clipped_text,
-                    scissored_text: &selection_text,
+                    scissored_text: &scissored_text,
                     editor_overlays: &editor_overlays,
                     overlays: &overlays,
                 },
@@ -1696,6 +1702,28 @@ fn physical_rotated_icon_glyphs(
                 style,
             )
             .rotated(entry.turns)
+        })
+        .collect()
+}
+
+/// Confined glyphs as bitmapless icons, which is the one layer the renderer scissors per entry.
+fn physical_clipped_icon_glyphs(
+    entries: &[(Rect, OverlayRotatedIconGlyph)],
+    scale: f32,
+) -> Vec<RenderIcon<'_>> {
+    entries
+        .iter()
+        .map(|(clip, entry)| {
+            let mut style = entry.glyph.style;
+            style.size *= scale;
+            let bounds = scale_rect(entry.glyph.visual_bounds, scale);
+            RenderIcon {
+                bitmap: None,
+                pixels: None,
+                bounds,
+                clip: Some(scale_rect(*clip, scale)),
+                fallback: IconGlyph::new(&entry.glyph.content, bounds, style).rotated(entry.turns),
+            }
         })
         .collect()
 }
