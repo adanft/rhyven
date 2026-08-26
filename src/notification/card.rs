@@ -139,13 +139,17 @@ pub(crate) const LABEL_SIZE: f32 = 12.0;
 pub(crate) const UNDERLINE_OFFSET: f32 = 18.0;
 pub(crate) const UNDERLINE_HEIGHT: f32 = 1.0;
 
-/// How many action buttons fit in the text column.
+/// How many action buttons fit in the action row.
 ///
 /// Derived rather than chosen: a button that does not fit is not drawn at all. The alternative
-/// is a row that reaches past the column every other band respects, and a card whose right edge
-/// depends on whether the sender happened to attach a third action.
+/// is a row that reaches past the column it sits in, and a card whose right edge depends on
+/// whether the sender happened to attach a third action.
+///
+/// Derived from the row's own width and not from the body's. The body is wider — nothing shares
+/// its band — and counting buttons at that width would squeeze a fourth pill into a row that
+/// only ever draws to the narrower one.
 pub(crate) const VISIBLE_ACTIONS: usize =
-    ((body_width() + ACTION_GAP) / (ACTION_MIN_WIDTH + ACTION_GAP)) as usize;
+    ((action_row_width() + ACTION_GAP) / (ACTION_MIN_WIDTH + ACTION_GAP)) as usize;
 
 /// Every colour a notification card draws, resolved from one palette.
 ///
@@ -489,8 +493,9 @@ pub(crate) struct CardLayout {
     /// collapsed card and halfway down the paragraph on an open one. The icon centres inside it
     /// and is therefore body-length independent.
     pub icon_column: Rect,
-    /// Every run of text is laid out to this column and to no other width. Its right edge is
-    /// what keeps the header, the summary and the body from ending in three different places.
+    /// What is left of the card's inner width once the close control takes its share. The rows
+    /// that share their band with a control are laid out to it; the summary and the body are not,
+    /// because nothing sits beside them.
     pub text_column: Rect,
     /// What the close control takes out of the text column, separated from it by one gap.
     pub close_column: Rect,
@@ -522,15 +527,21 @@ impl CardLayout {
             (close_column.x - ROW_GAP - text_left).max(0.0),
             height,
         );
-        let row = |top: f32, height: f32| Rect::new(text_left, y + top, text_column.width, height);
-        let body_row = row(BODY_TOP, record.body_band_lines() * BODY_LINE_HEIGHT);
+        let row = |top: f32, width: f32, height: f32| Rect::new(text_left, y + top, width, height);
+        // The body band is as wide as the body draws, so the region that answers a press on a
+        // hyperlink is the region the link was shaped into.
+        let body_row = row(
+            BODY_TOP,
+            body_width(),
+            record.body_band_lines() * BODY_LINE_HEIGHT,
+        );
         Self {
             bounds,
             icon_column,
             text_column,
             close_column,
-            header_row: row(HEADER_TOP, HEADER_HEIGHT),
-            summary_row: row(SUMMARY_TOP, SUMMARY_HEIGHT),
+            header_row: row(HEADER_TOP, text_column.width, HEADER_HEIGHT),
+            summary_row: row(SUMMARY_TOP, body_width(), SUMMARY_HEIGHT),
             body_row,
             action_row: (record.visible_action_count() > 0).then(|| {
                 Rect::new(
@@ -927,12 +938,20 @@ fn control_glyph(content: &str, visual_bounds: Rect, color: Color, factor: f32) 
 
 /// The width the body line is constrained to. Measurement and drawing must agree on it, so the
 /// runtime reuses this exact value when it shapes the same line to hit-test a hyperlink.
-/// The width every run in the text column is laid out to.
 ///
-/// The close control sets it, even for the lines that sit well below the control itself: a
-/// summary allowed to run the full width while the header stops short of it leaves the column
-/// with a ragged right edge, and the eye reads that as a mistake rather than as more room.
+/// The card's whole inner width, because nothing shares the summary's band or the body's. Giving
+/// those lines up a control column that exists only in the header row costs every line of every
+/// message a word it did not have to lose.
 pub(crate) const fn body_width() -> f32 {
+    content_width()
+}
+
+/// The width the row of action buttons is laid out to.
+///
+/// Narrower than the body it sits under: the row ends where the close control above it ends, so
+/// the buttons stop at the same edge as the card's one persistent control rather than reaching
+/// past it into the margin beside it.
+const fn action_row_width() -> f32 {
     content_width() - DISMISS_SIZE - ROW_GAP
 }
 
@@ -1575,32 +1594,53 @@ mod tests {
     }
 
     #[test]
-    fn every_run_in_the_text_column_ends_at_the_same_edge() {
+    fn each_band_is_laid_out_to_whatever_shares_its_own_row() {
         let actions = [action("a"), action("b"), action("c")];
         let subject = record(&actions, &[]);
         let card = Card::new(16.0, 92.0, &subject);
         let mut text = Vec::new();
         compose_text_and_shapes(&card, &subject, None, 1.0, &mut Vec::new(), &mut text);
-        let right = |content: &str| {
+        let width = |content: &str| {
             text.iter()
                 .find(|item| item.content == content)
-                .map(|item| item.baseline.0 + item.constraint.expect("constrained").maximum_width)
+                .map(|item| item.constraint.expect("constrained").maximum_width)
                 .expect("the run was composed")
         };
 
-        // Sender, summary and body share one right edge. A summary running the full width while
-        // the header stops short of the close control leaves the column visibly ragged.
-        let edge = card.layout.bounds.x + TEXT_INSET + body_width();
-        assert_eq!(right("summary"), edge);
-        assert_eq!(right(subject.body), edge);
-        // And that edge is the one the close control dictates, clear of it by a full gap.
-        assert_eq!(edge + ROW_GAP, card.dismiss.x);
-        assert!(edge < card.layout.bounds.x + CARD_WIDTH - RIGHT_INSET);
+        // Three widths, one per band, each answering to what actually sits beside it. The header
+        // gives way to the close control, and to the chevron as well once a record offers one;
+        // the buttons stop where the close control stops; and the summary and the body keep the
+        // whole inner width, because nothing shares their rows at all.
+        assert_eq!(header_width(false), 272.0);
+        assert_eq!(header_width(true), 242.0);
+        assert_eq!(body_width(), 308.0);
+        assert_eq!(action_row_width(), 272.0);
 
-        // The buttons answer to the same edge as everything else: a row that reached past it
-        // would be the only band on the card that did.
+        let age = text
+            .iter()
+            .find(|item| item.content == "2m")
+            .expect("an age");
+        assert_eq!(
+            age.baseline.0 + width("2m"),
+            card.layout.bounds.x + TEXT_INSET + header_width(false)
+        );
+        assert_eq!(width("summary"), body_width());
+        assert_eq!(width(subject.body), body_width());
+        let row = card.layout.action_row.expect("the record offers actions");
+        assert_eq!(row.width, action_row_width());
+
+        // Widening the body must not widen the row under it: four pills at the minimum would fit
+        // in 308 and read as a cramped row rather than as three commands.
+        assert_eq!(VISIBLE_ACTIONS, 3);
         let last = card.actions()[card.actions().len() - 1].bounds;
-        assert!(last.x + last.width <= edge);
+        assert!(last.x + last.width <= row.x + action_row_width());
+        assert_eq!(row.x + action_row_width() + ROW_GAP, card.dismiss.x);
+        // And the body reaches past that edge to the card's own inset, which is the room it
+        // gained.
+        assert_eq!(
+            card.layout.body_row.x + body_width(),
+            card.layout.bounds.x + CARD_WIDTH - RIGHT_INSET
+        );
     }
 
     #[test]
@@ -1647,8 +1687,9 @@ mod tests {
             layout.close_column.x + layout.close_column.width + RIGHT_INSET,
             layout.bounds.x + layout.bounds.width
         );
-        // The text column is the one every run is laid out to.
-        assert_eq!(layout.text_column.width, body_width());
+        // The text column is what the close control leaves, which is what the rows sharing a band
+        // with a control are laid out to.
+        assert_eq!(layout.text_column.width, action_row_width());
 
         // Controls sit centred in the box that owns them, so neither can drift on its own.
         assert_eq!(
@@ -1678,8 +1719,8 @@ mod tests {
         let layout = card.layout;
         let action_row = layout.action_row.expect("the record offers actions");
 
-        // Header, summary, body and buttons are the text column, sliced. None of them can end
-        // anywhere else, which is what the ragged right edge used to be.
+        // Every band starts at the same left edge, whatever it ends at: a column that began in
+        // four places would be four columns.
         for row in [
             layout.header_row,
             layout.summary_row,
@@ -1687,8 +1728,13 @@ mod tests {
             action_row,
         ] {
             assert_eq!(row.x, layout.text_column.x);
-            assert_eq!(row.width, layout.text_column.width);
         }
+        // The rows that share their band with a control stop where it does; the summary and the
+        // body have nothing beside them and keep the whole inner width.
+        assert_eq!(layout.header_row.width, layout.text_column.width);
+        assert_eq!(action_row.width, layout.text_column.width);
+        assert_eq!(layout.summary_row.width, body_width());
+        assert_eq!(layout.body_row.width, body_width());
         assert_eq!(
             layout.header_row.y + layout.header_row.height + ROW_GAP,
             layout.summary_row.y
