@@ -29,7 +29,7 @@ use crate::notification::model::{
 use crate::notification::state::{NotificationEffect, NotificationState};
 use crate::notification::toast_stack::{
     DEFAULT_VISIBLE_CARDS, SURFACE_WIDTH as TOAST_WIDTH, ToastStack, expanded_body_budget,
-    expanded_surface_height, surface_height, visible_cards,
+    expanded_surface_height, visible_cards,
 };
 use crate::platform::audio::{self, AudioEvents, AudioState};
 use crate::platform::backlight::{self, Brightness};
@@ -782,7 +782,7 @@ impl ResidentRuntime {
             toast_openings: HashMap::new(),
             toast_expanded: None,
             // What `create_toast` allocates before any output has said how tall it is.
-            toast_surface: surface_height(DEFAULT_VISIBLE_CARDS),
+            toast_surface: expanded_surface_height(DEFAULT_VISIBLE_CARDS, EXPANDED_BODY_LINES),
             theme_watch: preferences::directory_path()
                 .and_then(|path| DirectoryWatcher::open(&path).ok()),
             theme_settle: RefreshDebounce::default(),
@@ -1401,6 +1401,21 @@ impl ResidentRuntime {
             .max()
     }
 
+    /// Whether the toast column still owes frames.
+    ///
+    /// Every movement a toast can be part-way through, listed once. A movement takes both halves
+    /// or neither: [`Self::bounded_timeout`] wakes the loop on time, and this is what marks the
+    /// column so the wake draws something. Chaining one into the timeout without listing it here
+    /// leaves it advancing only when unrelated traffic happens to mark the column instead.
+    fn toast_column_owes_a_frame(&self) -> bool {
+        self.toast_arrival_remaining().is_some()
+            || self.toast_departure_remaining().is_some()
+            // A running countdown bar is a movement too: it stops asking for frames the moment
+            // every visible toast is paused or persistent.
+            || self.toast_countdown_remaining().is_some()
+            || self.toast_opening_remaining().is_some()
+    }
+
     /// How long until the soonest visible toast expires, or nothing when no countdown runs.
     ///
     /// This is what keeps the countdown bar moving on a settled column, which otherwise only
@@ -1864,32 +1879,26 @@ impl ResidentRuntime {
             .unwrap_or(EXPANDED_BODY_LINES)
     }
 
-    /// The body budget the column is currently sized for.
+    /// How tall every toast surface is: the whole column at its worst case, with the room for one
+    /// opened card always included.
     ///
-    /// A card that is still closing counts as open: it is as tall this frame as it was the last
-    /// one, and a surface that shrank ahead of it would clip it half way through the movement.
-    fn toast_open_lines(&self) -> u16 {
-        if self.toast_expanded.is_none() && self.toast_openings.is_empty() {
-            return BODY_LINES;
-        }
-        self.toast_expanded_budget()
-    }
-
-    /// How tall every toast surface has to be right now: the column at its worst case, plus the
-    /// room the one card that may be open needs.
+    /// Independent of what is open. Only the capacity moves this number, and the capacity only
+    /// moves when an output arrives, leaves, or changes mode.
     fn toast_surface_height(&self) -> u32 {
-        expanded_surface_height(self.state.visible_capacity(), self.toast_open_lines())
+        expanded_surface_height(self.state.visible_capacity(), self.toast_expanded_budget())
     }
 
-    /// Sizes every toast surface to the column it currently has to hold.
+    /// Sizes every toast surface to the column its screens can hold.
     ///
-    /// The surface is allocated for the worst case rather than measured per message, so it has to
-    /// follow both the card count and the opened card: a column that grew past its surface would
-    /// draw its last cards into nothing. The same call gives the room back, because the height it
-    /// asks for is derived rather than accumulated — a close restores exactly the collapsed
-    /// column's own height.
+    /// Sized for the worst case once rather than grown when a card opens and shrunk when it
+    /// closes. A layer surface resize is a movement the compositor animates on its own, so a
+    /// shrink landing after the card had already finished closing was drawn as a second
+    /// contraction on top of ours — the bounce. The room to open one card is reserved inside the
+    /// card count itself, so a surface allocated for it always fits the output.
+    ///
+    /// The only thing left that genuinely changes this height is the capacity, which is why this
+    /// still exists and why it is only called from the output paths.
     fn resolve_toast_surface(&mut self) {
-        self.prune_toast_expansion();
         let height = self.toast_surface_height();
         if height == self.toast_surface {
             return;
@@ -1913,8 +1922,7 @@ impl ResidentRuntime {
     ///
     /// Mirrors how the centre prunes its open set against live history. A toast that expired, was
     /// replaced, dismissed, or pushed out by the capacity is not one anybody is still reading, and
-    /// an expansion that outlived its card would hold that card's countdown for good and keep the
-    /// surface grown for a message nothing draws.
+    /// an expansion that outlived its card would hold that card's countdown for good.
     fn prune_toast_expansion(&mut self) {
         let visible = self.state.visible_toasts();
         let gone = self
@@ -1944,8 +1952,9 @@ impl ResidentRuntime {
 
     /// Opens one toast and closes whichever one was open.
     ///
-    /// At most one at a time: the surface grows by exactly one opened card, which is what keeps
-    /// the extra height bounded and the same on every screen the column is drawn on.
+    /// At most one at a time: the surface is allocated for exactly one opened card, which is what
+    /// keeps that permanent height bounded and the same on every screen the column is drawn on.
+    /// Nothing here touches the surface — it is already as tall as this can make the column.
     fn toggle_toast_expansion(&mut self, lifecycle: LifecycleToken) {
         let now = self.now();
         let previous = self.toast_expanded.take();
@@ -1960,7 +1969,6 @@ impl ResidentRuntime {
         // quickly is two decisions, and the second one is the answer.
         self.toast_openings.insert(lifecycle, now);
         self.apply_toast_expiry_pause(now);
-        self.resolve_toast_surface();
     }
 
     /// Drives the one pause the column owns to whatever should hold it now.
@@ -1994,8 +2002,10 @@ impl ResidentRuntime {
             let now = self.now();
             self.state.set_visible_capacity(capacity, now);
         }
-        // Unconditional: the surface follows the opened card as well as the count, and only this
-        // call knows whether either of them has moved since the last one.
+        // Unconditional: the budget an output reports moves the height on its own, and only this
+        // call knows whether the screens have changed under it since the last one. A shorter
+        // capacity can also push the opened card out of the column, so the prune runs first.
+        self.prune_toast_expansion();
         self.resolve_toast_surface();
         if changed {
             self.reconcile_toast_hover();
@@ -2056,7 +2066,8 @@ impl ResidentRuntime {
     fn create_toast(&mut self, output_global: u32, scale: i32) {
         let output = self.output_proxy(output_global);
         // The height the columns already on screen are sized to, so a new output joins the same
-        // presentation rather than one card taller or shorter than the rest.
+        // presentation rather than one card taller or shorter than the rest. It is the only size
+        // this surface will ever be asked for until the capacity itself moves.
         let height = self.toast_surface;
         let mut surface = LayerSurface {
             scale: SurfaceScale::Integer(scale),
@@ -2645,7 +2656,8 @@ impl ResidentRuntime {
             CardIntent::ToggleExpanded => {
                 self.toggle_toast_expansion(lifecycle);
                 // Nothing leaves the shell for an opened card: it changes what this column draws
-                // and how tall its surface is, and no sender is told about either.
+                // and which record holds the countdown, and no sender is told about either. The
+                // surface is untouched — it is already allocated for one opened card.
                 Vec::new()
             }
             CardIntent::Dismiss => {
@@ -3180,12 +3192,13 @@ impl ResidentRuntime {
         self.toast_action_widths = action_widths.clone();
         self.toast_actions = actions.clone();
         let arrivals = self.toast_arrival_progress();
-        // Drops whatever has finished moving, which is what lets the surface below give the room
-        // back the frame after a card finishes closing rather than holding it for the session.
+        // Drops every movement that has already finished as it measures, so a card that has
+        // settled stops asking for a frame of its own instead of being repainted at rest for good.
         let openings = self.toast_opening_progress();
-        // The surface has to be the size the cards are about to be drawn at: it grows before the
-        // card opens into it, and shrinks only once nothing is still closing.
-        self.resolve_toast_surface();
+        // The surface is already tall enough for whatever this frame draws, so nothing is resized
+        // here. What still has to happen every frame is the prune: a card that left the column
+        // takes its expansion, and its held countdown, with it.
+        self.prune_toast_expansion();
         let expanded = self.toast_expanded;
         let now = self.now();
         for index in 0..self.toasts.toasts().len() {
@@ -3293,7 +3306,9 @@ impl ResidentRuntime {
             editor_clip: None,
             underlays: &[],
             clipped_text: &[],
-            scissored_text: &[],
+            // A body opening or closing is shaped taller than the room it has so far, and this is
+            // the only thing keeping the rest of it off the card below.
+            scissored_text: &composed.scissored_text,
             editor_overlays: &[],
             overlays: &[],
         };
@@ -5238,6 +5253,7 @@ unsafe extern "C" fn frame_done(data: *mut c_void, callback: *mut wl_callback, _
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::notification::toast_stack::surface_height;
     use crate::platform::icon::IconPixels;
 
     #[test]
@@ -6800,28 +6816,68 @@ mod tests {
     }
 
     #[test]
-    fn opening_a_toast_grows_the_surface_and_closing_it_gives_the_room_back() {
+    fn an_open_and_close_cycle_never_moves_the_toast_surface() {
+        // The regression this guards: a resize is a movement the compositor animates itself, and
+        // a shrink landing after the card had already finished closing was drawn on top of the
+        // card's own contraction as a second one — the bounce the column showed on collapse. The
+        // surface carries the opened card's room from the start, so opening and closing move only
+        // the card.
         let mut runtime = runtime_with_notification();
         let lifecycle = runtime.state.visible_toasts()[0];
-        let collapsed = runtime.toast_surface;
+        let allocated = runtime.toast_surface;
+        assert_eq!(
+            allocated,
+            expanded_surface_height(runtime.state.visible_capacity(), EXPANDED_BODY_LINES),
+            "the column is allocated for the one card it may open"
+        );
 
         runtime.toggle_toast_expansion(lifecycle);
 
         assert_eq!(runtime.toast_expanded, Some(lifecycle));
-        let opened = runtime.toast_surface;
-        assert!(opened > collapsed, "an opened card asks for room");
+        assert_eq!(runtime.toast_surface, allocated, "opening asks for no room");
 
         runtime.toggle_toast_expansion(lifecycle);
 
-        // Still grown while the card is closing: it is as tall this frame as it was the last one,
-        // and a surface that shrank ahead of it would clip it half way through the movement.
         assert!(runtime.toast_expanded.is_none());
-        assert_eq!(runtime.toast_surface, opened);
+        assert_eq!(runtime.toast_surface, allocated);
 
-        // And exactly the height it started at once the movement has finished.
+        // And nothing gives room back once the movement is over, because none was ever taken.
         runtime.toast_openings.clear();
         runtime.resolve_toast_surface();
-        assert_eq!(runtime.toast_surface, collapsed);
+        assert_eq!(runtime.toast_surface, allocated);
+    }
+
+    #[test]
+    fn the_toast_surface_still_follows_a_capacity_change() {
+        // The one thing that genuinely resizes the column: the screens it is drawn on. A taller
+        // output holds more cards, and the surface has to be able to draw the last of them.
+        let mut runtime = runtime_with_notification();
+        runtime.outputs = outputs();
+        runtime.resolve_toast_capacity();
+
+        let shorter = runtime.toast_surface;
+        assert_eq!(
+            shorter,
+            expanded_surface_height(visible_cards(1080), expanded_body_budget(1080))
+        );
+
+        runtime.outputs.retain(|output| output.height > 1080);
+        runtime.resolve_toast_capacity();
+
+        assert!(runtime.state.visible_capacity() > visible_cards(1080));
+        assert!(
+            runtime.toast_surface > shorter,
+            "a column of {} cards is {} tall",
+            runtime.state.visible_capacity(),
+            runtime.toast_surface
+        );
+        assert_eq!(
+            runtime.toast_surface,
+            expanded_surface_height(
+                runtime.state.visible_capacity(),
+                runtime.toast_expanded_budget()
+            )
+        );
     }
 
     #[test]
@@ -6829,17 +6885,35 @@ mod tests {
         let mut runtime = runtime_with_notifications(2);
         let visible = runtime.state.visible_toasts().to_vec();
         runtime.toggle_toast_expansion(visible[0]);
-        let opened = runtime.toast_surface;
 
         runtime.toggle_toast_expansion(visible[1]);
 
+        // At most one open at a time, which is the whole reason one card's worth of room is
+        // enough for the column to reserve.
         assert_eq!(runtime.toast_expanded, Some(visible[1]));
-        // One card's worth of room however many are pressed, which is what keeps the height the
-        // surface has to find bounded.
-        assert_eq!(runtime.toast_surface, opened);
         // Both ends of the swap move, so the first is drawn closing rather than snapping shut.
         assert!(runtime.toast_openings.contains_key(&visible[0]));
         assert!(runtime.toast_openings.contains_key(&visible[1]));
+    }
+
+    #[test]
+    fn pressing_a_toast_open_leaves_its_surface_the_size_it_was() {
+        // The movement the permanent allocation exists to avoid: a surface resized on the press is
+        // a compositor-driven animation of its own, drawn over the card's, and one landing a frame
+        // after a close reads as a bounce. Every press below has to leave the height alone.
+        let mut runtime = runtime_with_notifications(2);
+        let visible = runtime.state.visible_toasts().to_vec();
+        let allocated = runtime.toast_surface;
+
+        runtime.toggle_toast_expansion(visible[0]);
+        assert_eq!(runtime.toast_surface, allocated);
+
+        runtime.toggle_toast_expansion(visible[1]);
+        assert_eq!(runtime.toast_surface, allocated);
+
+        runtime.toggle_toast_expansion(visible[1]);
+        assert_eq!(runtime.toast_expanded, None);
+        assert_eq!(runtime.toast_surface, allocated);
     }
 
     #[test]
@@ -6880,12 +6954,13 @@ mod tests {
 
         runtime.toggle_toast_expansion(lifecycle);
 
+        assert_eq!(runtime.toast_expanded, Some(lifecycle));
         // Both outputs report physical pixels: 1080 at scale 1, and 2880 at scale 2, so the
         // shorter one decides what a card may open into just as it decides the count. The count
         // kept the room back, so what it decides is the whole budget rather than a remainder.
         assert_eq!(runtime.toast_expanded_budget(), expanded_body_budget(1080));
         assert_eq!(runtime.toast_expanded_budget(), EXPANDED_BODY_LINES);
-        assert!(runtime.toast_surface > surface_height(visible_cards(1080)));
+        // The column that card opened inside still fits the screen that decided the budget.
         assert!(
             runtime.toast_surface <= 1080,
             "the surface is {} on a screen of 1080",
@@ -7022,23 +7097,26 @@ mod tests {
     }
 
     #[test]
-    fn a_toast_that_leaves_takes_its_expansion_and_its_room_with_it() {
+    fn a_toast_that_leaves_takes_its_expansion_with_it() {
         let mut runtime = runtime_with_notification();
         let lifecycle = runtime.state.visible_toasts()[0];
-        let collapsed = runtime.toast_surface;
+        let allocated = runtime.toast_surface;
         runtime.toggle_toast_expansion(lifecycle);
-        assert!(runtime.toast_surface > collapsed);
+        assert_eq!(runtime.toast_expanded, Some(lifecycle));
 
         let now = runtime.now();
         let _ = runtime.state.close(lifecycle, CloseReason::Dismissed, now);
-        runtime.resolve_toast_surface();
+        // Entered through a caller rather than the helper: a prune nothing in production reaches
+        // would leave both maps growing while every assertion below still passed.
+        runtime.resolve_toast_capacity();
 
         assert!(runtime.toast_expanded.is_none());
         // Pruned against the column rather than accumulated: a map that kept one entry per toast
         // ever opened would grow for as long as the shell runs.
         assert!(runtime.toast_openings.is_empty());
         assert!(runtime.toast_expiry_pause.is_none());
-        assert_eq!(runtime.toast_surface, collapsed);
+        // The room it was holding was never the surface's to give back — it is reserved for good.
+        assert_eq!(runtime.toast_surface, allocated);
     }
 
     #[test]
@@ -7475,6 +7553,34 @@ mod tests {
         runtime.state.resume_expiry(token, runtime.now());
         assert!(runtime.toast_countdown_remaining().is_some());
         assert!(runtime.bounded_timeout(-1) > 0);
+    }
+
+    #[test]
+    fn an_opening_toast_owes_the_column_a_frame_as_well_as_a_wait() {
+        let mut runtime = runtime_with_notification();
+        // Nothing else moving, so the opening is the only thing either half can be answering.
+        runtime.hypr_sockets = None;
+        runtime.toast_arrivals.clear();
+        runtime.departing_toasts.clear();
+        let token = runtime.state.visible_toasts()[0];
+        runtime.state.pause_expiry(token, runtime.now());
+        assert!(!runtime.toast_column_owes_a_frame());
+        assert_eq!(runtime.bounded_timeout(-1), -1);
+
+        runtime.toast_openings.insert(token, runtime.now());
+
+        // Both halves or neither. The wait alone brings the loop round on time to draw nothing,
+        // and the movement then advances only when unrelated traffic — a pointer crossing the
+        // card — happens to mark the column instead.
+        assert!(runtime.toast_opening_remaining().is_some());
+        assert!(runtime.toast_column_owes_a_frame());
+        assert!(runtime.bounded_timeout(-1) > 0);
+
+        // And once it has finished it stops asking, so an opened card owes no idle repaints.
+        runtime.started = std::time::Instant::now() - motion::SHORT * 4;
+        assert_eq!(runtime.toast_opening_remaining(), None);
+        assert!(!runtime.toast_column_owes_a_frame());
+        assert_eq!(runtime.bounded_timeout(-1), -1);
     }
 
     #[test]

@@ -480,16 +480,54 @@ impl<'a> CardRecord<'a> {
         collapsed + (expanded - collapsed) * opening.clamp(0.0, 1.0)
     }
 
-    /// How many body lines this card draws.
+    /// How many body lines fit in the band as it stands.
     ///
-    /// What fits in the band rather than what the card is entitled to. A notification card
-    /// carries no clip of its own, so a line drawn into room that has not arrived yet would be
-    /// painted straight across the card below it.
+    /// What fits rather than what the card is entitled to. Nothing may be painted past the band,
+    /// because a line drawn into room that has not arrived yet would land on the card below it.
     pub(crate) fn visible_body_lines(&self) -> u16 {
         let fits = self.body_band_lines().floor().max(0.0);
         // Saturating rather than casting: the count is bounded by `body_lines` above, and a cast
         // is the wrong tool for a bound this already has.
         self.body_lines.min(fits.min(f32::from(u16::MAX)) as u16)
+    }
+
+    /// The line count the band is moving toward, which is the same one in both directions: a card
+    /// closing is a card whose expanded body is being taken away, not a shorter body being drawn.
+    fn target_body_lines(&self) -> u16 {
+        self.body_lines.min(EXPANDED_BODY_LINES)
+    }
+
+    /// Whether the band is between its collapsed and expanded heights.
+    ///
+    /// Either end is a card at rest, and a body short enough that both heights agree has nothing
+    /// to move: the fold it would open onto is empty.
+    pub(crate) fn body_band_moving(&self) -> bool {
+        let collapsed = f32::from(self.body_lines.min(BODY_LINES));
+        let expanded = f32::from(self.target_body_lines());
+        let band = self.body_band_lines();
+        band > collapsed && band < expanded
+    }
+
+    /// How many lines the body is shaped at.
+    ///
+    /// The line count is what an ellipsizing run wraps and truncates against, so changing it
+    /// re-shapes the text: the last visible line loses its ellipsis and gains its real tail the
+    /// moment one more line is allowed. A body re-shaped per frame therefore rewrites itself as
+    /// the card opens, which is why a moving band shapes once at the height it is moving toward
+    /// and is revealed through [`Card::body_band`] instead. At rest the visible count stands, so
+    /// a collapsed card keeps the ellipsis that says there is more to read.
+    ///
+    /// That ellipsis is what keeps this from being free: the count still swaps at each endpoint —
+    /// to the target on the first frame of a movement, back to the visible count on the last — so
+    /// an open costs one rewrite and a close one more. Two per movement is the trade for a card
+    /// that ellipsizes honestly while it sits still, against one per frame if the count simply
+    /// followed the band.
+    pub(crate) fn shaped_body_lines(&self) -> u16 {
+        if self.body_band_moving() {
+            self.target_body_lines()
+        } else {
+            self.visible_body_lines()
+        }
     }
 
     /// Whether this host offers expansion and there is more body than the collapsed card shows.
@@ -811,6 +849,20 @@ impl Card {
         }
     }
 
+    /// The band the body is revealed through, in physical pixels.
+    ///
+    /// A card carries no clip of its own, so this is the one the host must apply: everything the
+    /// body shaped past the room that has arrived belongs outside it.
+    pub(crate) fn body_band(&self, factor: f32) -> Rect {
+        let band = self.layout.body_row;
+        Rect::new(
+            band.x * factor,
+            band.y * factor,
+            band.width * factor,
+            band.height * factor,
+        )
+    }
+
     /// Appends this card's primitives, already scaled to physical pixels.
     ///
     /// `hover` names at most one zone, [`Self::locate`]'s own result at the current pointer
@@ -818,6 +870,11 @@ impl Card {
     /// changing the fill. A button zone also swaps its own fill; it is never layered as a second
     /// shape on top of the existing one, which would double-composite alpha against premultiplied
     /// output.
+    ///
+    /// The fourth output holds runs that may not paint outside a rectangle, and only a moving body
+    /// band ever writes one: the band is what reveals a body shaped taller than the room it has so
+    /// far. A host that drops those runs draws a card with no body while it opens, and one that
+    /// draws them unclipped paints the unopened lines across the card below.
     pub(crate) fn compose<'a>(
         &self,
         record: &CardRecord<'a>,
@@ -828,9 +885,10 @@ impl Card {
             &mut Vec<RoundedRect>,
             &mut Vec<Text<'a>>,
             &mut Vec<IconGlyph<'a>>,
+            &mut Vec<(Rect, Text<'a>)>,
         ),
     ) {
-        let (shapes, text, icon_glyphs) = output;
+        let (shapes, text, icon_glyphs, scissored_text) = output;
         // The stored shapes carry geometry; the frame's palette supplies the ink.
         let mut surface = self.surface;
         surface.fill = colors.card_background;
@@ -940,7 +998,11 @@ impl Card {
             factor,
             FontWeight::Semibold,
         ));
-        text.push(lines_label(
+        // The body is the one run whose room changes while the card is on screen. A moving band
+        // shapes it once at the height it is moving toward and hands it to the host clipped, so
+        // the extra lines are revealed rather than re-shaped into existence line by line; a
+        // resting one is already exactly as tall as it shaped, and needs no clip to stay inside.
+        let body = lines_label(
             record.body,
             (
                 self.layout.bounds.x + TEXT_INSET,
@@ -951,8 +1013,13 @@ impl Card {
             body_width(),
             TextAlignment::Start,
             factor,
-            record.visible_body_lines(),
-        ));
+            record.shaped_body_lines(),
+        );
+        if record.body_band_moving() {
+            scissored_text.push((self.body_band(factor), body));
+        } else {
+            text.push(body);
+        }
         icon_glyphs.push(control_glyph(
             if record.deletes {
                 DELETE_LABEL
@@ -1303,7 +1370,7 @@ mod tests {
             hover,
             1.0,
             COLORS,
-            (&mut Vec::new(), &mut text, &mut glyphs),
+            (&mut Vec::new(), &mut text, &mut glyphs, &mut Vec::new()),
         );
         (text, glyphs)
     }
@@ -1321,7 +1388,7 @@ mod tests {
             hover,
             factor,
             COLORS,
-            (shapes, text, &mut Vec::new()),
+            (shapes, text, &mut Vec::new(), &mut Vec::new()),
         );
     }
 
@@ -1967,8 +2034,8 @@ mod tests {
 
     #[test]
     fn a_line_is_only_drawn_once_there_is_room_for_it() {
-        // A notification card carries no clip of its own, so a line drawn into room that has not
-        // arrived yet would be painted straight across the card below it.
+        // The count a resting card shapes at is what it has room for: a line drawn into room that
+        // has not arrived yet would be painted straight across the card below it.
         let mut subject = sized(EXPANDED_BODY_LINES);
         subject.expanded = true;
 
@@ -1986,6 +2053,122 @@ mod tests {
         short.opening = 0.5;
         assert_eq!(short.body_band_lines(), 1.0);
         assert_eq!(short.visible_body_lines(), 1);
+    }
+
+    /// The plain and the confined body runs this card composes, in that order.
+    fn compose_body<'a>(
+        card: &Card,
+        record: &CardRecord<'a>,
+        factor: f32,
+    ) -> (Vec<Text<'a>>, Vec<(Rect, Text<'a>)>) {
+        let mut text = Vec::new();
+        let mut scissored = Vec::new();
+        card.compose(
+            record,
+            None,
+            factor,
+            COLORS,
+            (&mut Vec::new(), &mut text, &mut Vec::new(), &mut scissored),
+        );
+        (text, scissored)
+    }
+
+    fn shaped_lines(run: &Text<'_>) -> u16 {
+        run.constraint
+            .expect("the body is constrained")
+            .maximum_lines
+    }
+
+    #[test]
+    fn an_opening_body_is_revealed_rather_than_re_shaped() {
+        // The line count is what an ellipsizing run truncates against, so stepping it per frame
+        // rewrites the run's last line: at two lines it ends in an ellipsis, at three that same
+        // line loses the ellipsis and gains its real tail. Shaped once at the height the band is
+        // moving toward, the extra lines are uncovered instead — which is what opening means.
+        let mut subject = sized(EXPANDED_BODY_LINES);
+        subject.expanded = true;
+
+        for step in 1..10 {
+            subject.opening = step as f32 / 10.0;
+            assert!(subject.body_band_moving());
+            let card = Card::new(16.0, 92.0, &subject);
+            let (text, scissored) = compose_body(&card, &subject, 1.0);
+
+            // Confined rather than plain: an unclipped run this tall would paint the lines the
+            // band has not reached yet across the card below.
+            assert!(!text.iter().any(|run| run.content == subject.body));
+            assert_eq!(scissored.len(), 1);
+            let (band, body) = scissored[0];
+            assert_eq!(body.content, subject.body);
+            assert_eq!(shaped_lines(&body), EXPANDED_BODY_LINES);
+            assert!(shaped_lines(&body) > subject.visible_body_lines());
+            assert_eq!(band, card.body_band(1.0));
+        }
+
+        // Closing runs the same movement the other way, and re-shaping it would rewrite the text
+        // on the way out just as visibly.
+        subject.expanded = false;
+        subject.opening = 0.5;
+        let card = Card::new(16.0, 92.0, &subject);
+        let (_, scissored) = compose_body(&card, &subject, 1.0);
+        assert_eq!(shaped_lines(&scissored[0].1), EXPANDED_BODY_LINES);
+    }
+
+    #[test]
+    fn a_resting_body_keeps_the_ellipsis_that_says_there_is_more() {
+        // The ellipsis on a collapsed card is the signal that there is more to read, so a card at
+        // rest shapes at what it shows rather than at what it could open onto.
+        let mut subject = sized(EXPANDED_BODY_LINES);
+        let card = Card::new(16.0, 92.0, &subject);
+        let (text, scissored) = compose_body(&card, &subject, 1.0);
+
+        assert!(!subject.body_band_moving());
+        assert!(scissored.is_empty());
+        let body = text
+            .iter()
+            .find(|run| run.content == subject.body)
+            .expect("a resting body is drawn plainly");
+        assert_eq!(shaped_lines(body), BODY_LINES);
+        assert_eq!(
+            body.constraint.expect("the body is constrained").overflow,
+            TextOverflow::EndEllipsis
+        );
+
+        // And an open card at rest shapes at everything it has room for, ellipsis or not.
+        subject.expanded = true;
+        let card = Card::new(16.0, 92.0, &subject);
+        let (text, scissored) = compose_body(&card, &subject, 1.0);
+        assert!(scissored.is_empty());
+        let body = text
+            .iter()
+            .find(|run| run.content == subject.body)
+            .expect("a resting body is drawn plainly");
+        assert_eq!(shaped_lines(body), EXPANDED_BODY_LINES);
+    }
+
+    #[test]
+    fn an_opening_body_never_paints_outside_its_band() {
+        let mut subject = sized(EXPANDED_BODY_LINES);
+        subject.expanded = true;
+        subject.opening = 0.5;
+        let card = Card::new(16.0, 92.0, &subject);
+        let band = card.body_band(1.0);
+
+        // The band is exactly the room that has opened, and the run inside it is taller than that
+        // room — which is the whole reason the clip has to be applied.
+        assert_eq!(band, card.layout.body_row);
+        assert_eq!(band.height, subject.body_band_lines() * BODY_LINE_HEIGHT);
+        assert!(band.height < f32::from(EXPANDED_BODY_LINES) * BODY_LINE_HEIGHT);
+
+        // And the band itself stays within the card, so nothing it lets through can land on the
+        // card below.
+        assert!(band.y >= card.layout.bounds.y);
+        assert!(band.y + band.height <= card.layout.bounds.y + card.layout.bounds.height);
+
+        // Physical pixels, like every other primitive a card composes.
+        let scaled = card.body_band(2.0);
+        assert_eq!(scaled.y, band.y * 2.0);
+        assert_eq!(scaled.height, band.height * 2.0);
     }
 
     #[test]
@@ -2455,7 +2638,7 @@ mod tests {
             None,
             1.0,
             COLORS,
-            (&mut shapes, &mut text, &mut icon_glyphs),
+            (&mut shapes, &mut text, &mut icon_glyphs, &mut Vec::new()),
         );
 
         // Surface and dismiss, plus one button.
@@ -2534,7 +2717,12 @@ mod tests {
                 None,
                 factor,
                 COLORS,
-                (&mut Vec::new(), &mut Vec::new(), &mut glyphs),
+                (
+                    &mut Vec::new(),
+                    &mut Vec::new(),
+                    &mut glyphs,
+                    &mut Vec::new(),
+                ),
             );
             let dismiss = glyphs[0].visual_bounds;
             let expanded = glyphs[1].visual_bounds;

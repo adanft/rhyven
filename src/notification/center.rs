@@ -414,12 +414,15 @@ impl CenterLayout {
             let first_shape = shapes.len();
             let first_text = text.len();
             let first_icon_glyph = icon_glyphs.len();
+            // A card opening or closing composes its body already clipped to its own band, so the
+            // rows written here are the ones the viewport has still to narrow.
+            let first_band = clipped_text.len();
             row.card.compose(
                 &records[row.index],
                 zone,
                 factor,
                 colors,
-                (&mut shapes, &mut text, &mut icon_glyphs),
+                (&mut shapes, &mut text, &mut icon_glyphs, &mut clipped_text),
             );
             if let Some(clip) = row.clip {
                 let physical_clip = Rect::new(
@@ -434,17 +437,17 @@ impl CenterLayout {
                 };
                 for shape in &mut shapes[first_shape..] {
                     if shape.clip.is_some() {
-                        let left = shape.bounds.x.max(physical_clip.x);
-                        let top = shape.bounds.y.max(physical_clip.y);
-                        let right = (shape.bounds.x + shape.bounds.width)
-                            .min(physical_clip.x + physical_clip.width);
-                        let bottom = (shape.bounds.y + shape.bounds.height)
-                            .min(physical_clip.y + physical_clip.height);
-                        shape.bounds =
-                            Rect::new(left, top, (right - left).max(0.0), (bottom - top).max(0.0));
+                        shape.bounds = intersection(shape.bounds, physical_clip);
                     } else {
                         shape.clip = Some(shape_clip);
                     }
+                }
+                // Both bounds hold: the band says how much of the body has opened, the viewport
+                // how much of the row the panel shows. Replacing either with the other would draw
+                // a half-open body whole, or a scrolled row past the panel's edge. Narrowed
+                // before the drain below, whose own rows carry the viewport bound already.
+                for (band, _) in &mut clipped_text[first_band..] {
+                    *band = intersection(*band, physical_clip);
                 }
                 clipped_text.extend(text.drain(first_text..).map(|text| (physical_clip, text)));
                 clipped_icon_glyphs.extend(
@@ -523,6 +526,15 @@ impl CenterLayout {
                     .map(|zone| CenterZone::Card(row.index, zone))
             })
     }
+}
+
+/// What two bounds both allow, empty rather than negative where they miss each other entirely.
+fn intersection(one: Rect, other: Rect) -> Rect {
+    let left = one.x.max(other.x);
+    let top = one.y.max(other.y);
+    let right = (one.x + one.width).min(other.x + other.width);
+    let bottom = (one.y + one.height).min(other.y + other.height);
+    Rect::new(left, top, (right - left).max(0.0), (bottom - top).max(0.0))
 }
 
 #[cfg(test)]
@@ -1152,6 +1164,56 @@ mod tests {
             offset + viewport.height,
             3.0 * 328.0 + 138.0 + 3.0 * CARD_GAP
         );
+    }
+
+    #[test]
+    fn an_opening_card_in_the_centre_is_revealed_through_its_band() {
+        // The card is shared, so it must animate the same way whoever draws it: the body is
+        // shaped once at the height it is opening toward and uncovered through the band. Where
+        // the viewport also cuts the row, both bounds hold — the band says how much of the body
+        // has opened, the viewport how much of the row the panel shows.
+        let layout = CenterLayout::new();
+        let entries = entries(6);
+        let mut records = records(&entries);
+        for record in &mut records {
+            record.body_lines = EXPANDED_BODY_LINES;
+            record.expanded = true;
+            record.opening = 0.5;
+        }
+        let viewport = layout.viewport();
+        let mut narrowed = false;
+
+        for offset in [0.0, 150.0, layout.max_scroll_offset(&records)] {
+            let mut scratch = String::new();
+            let scene = layout.scene(&records, false, offset, None, 1.0, PALETTE, &mut scratch);
+            for row in layout.rows(&records, offset) {
+                let band = row.card.body_band(1.0);
+                let (clip, body) = scene
+                    .clipped_text
+                    .iter()
+                    .find(|(_, text)| text.content == records[row.index].body)
+                    .expect("an opening body is confined to its band");
+                assert_eq!(
+                    body.constraint
+                        .expect("the body stays constrained")
+                        .maximum_lines,
+                    EXPANDED_BODY_LINES
+                );
+                assert_eq!(
+                    *clip,
+                    row.clip.map_or(band, |_| intersection(band, viewport))
+                );
+                narrowed |= *clip != band;
+            }
+            assert!(
+                !scene
+                    .text
+                    .iter()
+                    .any(|text| records.iter().any(|record| record.body == text.content))
+            );
+        }
+
+        assert!(narrowed, "no scrolled row ever had its band cut");
     }
 
     #[test]

@@ -90,20 +90,29 @@ pub(crate) const fn visible_cards(output_height: u32) -> usize {
 
 /// How tall the surface must be to hold that many cards at their worst.
 ///
-/// The collapsed column only. The reserved room is spent by [`expanded_surface_height`] while a
-/// card is open and given back the moment it closes, so this stays the height a close restores —
-/// a surface that carried the reservation at rest would be a screen's worth of transparent
-/// nothing under every column that never opened anything.
+/// The collapsed column only: the cards themselves, with no room for an opened one. The surface a
+/// column is actually allocated is [`expanded_surface_height`], which adds that room permanently;
+/// this is the geometry the cards are laid out against inside it.
 pub(crate) const fn surface_height(visible: usize) -> u32 {
     let visible = if visible < 1 { 1 } else { visible as u32 };
     TOP_PADDING as u32 + visible * CARD_STEP - CARD_GAP as u32 + BOTTOM_MARGIN as u32
 }
 
-/// How tall the surface must be while one card is opened to that many body lines.
+/// How tall a toast surface is: every card at its tallest, plus the one opened body.
 ///
 /// One card, never more. The column keeps at most one open at a time, so the worst case this has
 /// to be allocated for is every card at its tallest plus one opened body — a column where each
 /// card could be open at once would have the whole screen for a worst case.
+///
+/// The column is allocated this height for good rather than grown when a card opens. A layer
+/// surface resize is a movement the compositor animates in its own right, drawn on top of the
+/// card's own opening, and a resize that lands a frame after the card has finished closing reads
+/// as a second contraction — a bounce. [`RESERVED_EXPANSION`] is what makes the permanent
+/// allocation safe: [`visible_cards`] already kept this room off the screen, so a surface this
+/// tall always fits the output it was counted against.
+///
+/// The spare band costs nothing while nothing is open. [`ToastStack::input_region`] is restricted
+/// to the cards actually drawn, so the height above them is transparent and clicks through.
 pub(crate) const fn expanded_surface_height(visible: usize, lines: u16) -> u32 {
     surface_height(visible) + opened_body_extra(lines)
 }
@@ -172,6 +181,10 @@ fn slide_offset(record: &CardRecord<'_>) -> f32 {
 pub(crate) struct ToastScene<'a> {
     pub shapes: Vec<RoundedRect>,
     pub text: Vec<Text<'a>>,
+    /// Runs paired with the rectangle each one may not paint outside. A card opening or closing
+    /// puts its body here: the column has no clip of its own, so this is what keeps the lines the
+    /// band has not reached yet off the card below.
+    pub scissored_text: Vec<(Rect, Text<'a>)>,
     pub icon_glyphs: Vec<IconGlyph<'a>>,
 }
 
@@ -233,6 +246,7 @@ impl ToastStack {
         let mut shapes = Vec::with_capacity(cards.len() * 4);
         let mut text = Vec::with_capacity(cards.len() * 4);
         let mut icon_glyphs = Vec::with_capacity(cards.len());
+        let mut scissored_text = Vec::new();
         for (index, card) in cards.iter().enumerate() {
             let zone = hover.and_then(|(hovered, zone)| {
                 (hovered == index && !leaving(&records[index])).then_some(zone)
@@ -242,12 +256,18 @@ impl ToastStack {
                 zone,
                 factor,
                 colors,
-                (&mut shapes, &mut text, &mut icon_glyphs),
+                (
+                    &mut shapes,
+                    &mut text,
+                    &mut icon_glyphs,
+                    &mut scissored_text,
+                ),
             );
         }
         ToastScene {
             shapes,
             text,
+            scissored_text,
             icon_glyphs,
         }
     }
@@ -445,13 +465,19 @@ mod tests {
     }
 
     #[test]
-    fn closing_the_open_card_gives_the_surface_back_exactly() {
-        // Not approximately: the collapsed column is the height the surface was allocated at, and
-        // a close that left a few pixels behind would keep them for the rest of the session.
+    fn a_column_with_nothing_open_costs_exactly_the_reservation() {
+        // What makes allocating for the worst case affordable: a column with nothing open is the
+        // collapsed height and not a pixel more, and the band above it is exactly the room
+        // `visible_cards` already kept back. Any other overhead would be a column that gave up a
+        // card and then failed to fit anyway.
         for visible in 1..=8 {
             assert_eq!(
                 expanded_surface_height(visible, BODY_LINES),
                 surface_height(visible)
+            );
+            assert_eq!(
+                expanded_surface_height(visible, EXPANDED_BODY_LINES),
+                surface_height(visible) + RESERVED_EXPANSION
             );
         }
     }
@@ -798,6 +824,49 @@ mod tests {
             .expect("toast body stays constrained");
         assert_eq!(body.maximum_lines, BODY_LINES);
         assert_eq!(body.overflow, crate::shared::ui::TextOverflow::EndEllipsis);
+    }
+
+    #[test]
+    fn an_opening_toast_hands_its_body_over_confined_to_the_band() {
+        // The column carries no clip of its own, so the band is the only thing keeping a body
+        // shaped taller than the room it has so far off the card below it — and shaping it at
+        // the height it is opening toward is what stops the text rewriting itself on the way.
+        let entries = entries(2);
+        let mut records = records(&entries);
+        records[0].body_lines = EXPANDED_BODY_LINES;
+        records[0].expanded = true;
+        records[0].opening = 0.5;
+        let stack = ToastStack::default();
+        let cards = stack.cards(&records);
+
+        let scene = stack.scene(&records, None, 1.0, COLORS);
+
+        assert!(
+            !scene
+                .text
+                .iter()
+                .any(|text| text.content == records[0].body)
+        );
+        assert_eq!(scene.scissored_text.len(), 1);
+        let (band, body) = scene.scissored_text[0];
+        assert_eq!(body.content, records[0].body);
+        assert_eq!(band, cards[0].body_band(1.0));
+        assert_eq!(
+            body.constraint
+                .expect("toast body stays constrained")
+                .maximum_lines,
+            EXPANDED_BODY_LINES
+        );
+        // The next card starts below the band, so nothing the clip refuses can land on it.
+        assert!(band.y + band.height <= cards[1].layout.bounds.y);
+
+        // The settled card beside it is untouched: only a moving band needs a clip at all.
+        assert!(
+            scene
+                .text
+                .iter()
+                .any(|text| text.content == records[1].body)
+        );
     }
 
     #[test]
