@@ -197,16 +197,13 @@ pub(crate) struct CardColors {
     pub header_text: Color,
     /// Behind the dismiss and expand circles: the lighter of the two control fills.
     ///
-    /// A glyph in a circle is a way out of the card, not something the card is asking for. It
-    /// takes the raised tone so it reads as a surface the mark sits on rather than as a command
-    /// competing with the one the sender actually attached.
-    pub control_background: Color,
-    /// Behind an action button, and the heavier of the two on purpose.
+    /// Behind every pressable thing on a card: the glyph circles that close and open it, and the
+    /// buttons the sender attached.
     ///
-    /// A labelled button is a command somebody wrote a word for, so it carries more weight than
-    /// the glyph that closes the card. Drawn in the same tone the two read as one kind of thing,
-    /// and the row of commands stops standing out from the furniture around it.
-    pub action_background: Color,
+    /// One role rather than two. A card offers exactly one kind of affordance — a shape that
+    /// answers a press — and giving the labelled ones their own tone made the row of commands read
+    /// as a different material from the controls above it.
+    pub control_background: Color,
     pub control_hover: Color,
     /// What a control's mark reads in while hovered — the hover accent's own foreground.
     pub control_hover_ink: Color,
@@ -249,7 +246,6 @@ impl CardColors {
             focus_ring: palette.primary,
             header_text: palette.text_subtle,
             control_background: palette.surface_raised,
-            action_background: palette.surface_hover,
             // Hover wears the accent the reference's `hover` role carries, which lands in this
             // theme's secondary slot.
             control_hover: palette.secondary,
@@ -944,26 +940,45 @@ impl Card {
                     if hover == Some(CardZone::Action(action.index)) {
                         colors.control_hover
                     } else {
-                        colors.action_background
+                        colors.control_background
                     },
                 )
                 .scaled(factor),
             );
+            // Laid out to the padded box rather than to the button, so the padding survives a
+            // label too long to fit. Constrained to the whole button, an ellipsized label runs
+            // edge to edge and the pill reads as text with a border drawn around it.
+            let label_box = action_label_box(action.bounds);
             text.push(label(
                 record.actions[action.index].label.as_str(),
-                (action.bounds.x, action.bounds.y + ACTION_LABEL_BASELINE),
+                (label_box.x, action.bounds.y + ACTION_LABEL_BASELINE),
                 HEADER_SIZE,
                 if hover == Some(CardZone::Action(action.index)) {
                     colors.control_hover_ink
                 } else {
                     colors.text_muted
                 },
-                action.bounds.width,
+                label_box.width,
                 TextAlignment::Center,
                 factor,
             ));
         }
     }
+}
+
+/// The box a button's label is laid out in: its pill inset by half the padding on either side.
+///
+/// The one place the padding is spent, so measurement and drawing cannot disagree about how much
+/// room a label actually has. [`CardRecord::action_button_width`] adds exactly this much to what
+/// it measured, which is what makes a label that fits sit centred with its padding intact and one
+/// that does not ellipsize inside the padding rather than against the pill's edge.
+fn action_label_box(bounds: Rect) -> Rect {
+    Rect::new(
+        bounds.x + ACTION_PADDING * 0.5,
+        bounds.y,
+        (bounds.width - ACTION_PADDING).max(0.0),
+        bounds.height,
+    )
 }
 
 /// One symbol-font control mark visually centred in the exact box that receives its press.
@@ -1907,6 +1922,30 @@ mod tests {
     }
 
     #[test]
+    fn a_label_keeps_its_padding_whether_it_fits_or_is_cut_short() {
+        let actions = [action("a"), action("b"), action("c")];
+
+        // A label longer than any share it could be given is the case that used to lose the
+        // padding: laid out to the whole pill, its ellipsis lands on the button's own edge.
+        let crowded = Card::new(16.0, 92.0, &measured(&actions, &[400.0, 400.0, 400.0]));
+        // One that fits comfortably must land in the same box, so the padding is a property of
+        // the button rather than something short labels get for free by being centred.
+        let roomy = Card::new(16.0, 92.0, &measured(&actions, &[20.0, 20.0, 20.0]));
+
+        for card in [&crowded, &roomy] {
+            for button in card.actions() {
+                let text = action_label_box(button.bounds);
+                assert_eq!(text.x - button.bounds.x, ACTION_PADDING * 0.5);
+                assert_eq!(
+                    (button.bounds.x + button.bounds.width) - (text.x + text.width),
+                    ACTION_PADDING * 0.5
+                );
+                assert!(text.width < button.bounds.width);
+            }
+        }
+    }
+
+    #[test]
     fn a_label_of_a_length_nobody_promised_cannot_push_the_row_past_the_column() {
         let actions = [action("a"), action("b"), action("c")];
         let row = Card::new(16.0, 92.0, &record(&actions, &[]))
@@ -1966,16 +2005,20 @@ mod tests {
         let mut text = Vec::new();
         compose_text_and_shapes(&card, &subject, None, factor, &mut shapes, &mut text);
 
-        // What the user presses and what the user reads are one rectangle. A label laid out to a
-        // width the pill does not have is a label that elides where nothing was cut off, or one
-        // that runs past the fill it is supposed to sit inside.
+        // What the user presses and what the user reads are one rectangle, inset by the padding
+        // the button reserved for it. A label laid out to a width its box does not have is one
+        // that elides where nothing was cut off, or one that runs past the fill it sits inside —
+        // and laid out to the whole pill, an elided label ends on the button's own edge.
         for button in card.actions() {
             let label = text
                 .iter()
                 .find(|run| run.content == actions[button.index].label)
                 .expect("every button draws its label");
             let constraint = label.constraint.expect("a button label is constrained");
-            assert_eq!(constraint.maximum_width, button.bounds.width * factor);
+            assert_eq!(
+                constraint.maximum_width,
+                action_label_box(button.bounds).width * factor
+            );
             assert!(shapes.iter().any(|shape| {
                 shape.bounds.x == button.bounds.x * factor
                     && shape.bounds.width == button.bounds.width * factor
@@ -2508,9 +2551,9 @@ mod tests {
         assert_eq!(hovered_action.len(), 3);
         assert_eq!(hovered_card.len(), 3);
 
-        // A labelled command outweighs a glyph that closes the card, so the two never resolve to
-        // one fill: read the same, the row of commands is furniture.
-        assert_ne!(COLORS.control_background, COLORS.action_background);
+        // Everything a card can be pressed on rests on one tone, so a row of commands cannot read
+        // as a different material from the controls above it.
+        assert_eq!(unhovered[1].fill, unhovered[2].fill);
 
         // A button keeps its stronger local feedback while the card also gains its hover outline.
         assert_eq!(unhovered[1].fill, COLORS.control_background);
@@ -2521,7 +2564,7 @@ mod tests {
             Some(COLORS.card_hover_border)
         );
 
-        assert_eq!(unhovered[2].fill, COLORS.action_background);
+        assert_eq!(unhovered[2].fill, COLORS.control_background);
         assert_eq!(hovered_action[2].fill, COLORS.control_hover);
         assert_eq!(hovered_action[0].fill, unhovered[0].fill);
         assert_eq!(
