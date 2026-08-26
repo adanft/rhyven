@@ -482,7 +482,12 @@ pub(crate) struct CardLayout {
     /// The card itself, and the only box with a fill.
     pub bounds: Rect,
     /// Reserved for the sender's icon whether one resolves or not, so text never shifts as
-    /// bitmaps arrive or fail. Spans the card's height; the icon centres inside it.
+    /// bitmaps arrive or fail.
+    ///
+    /// The summary row's own band, not the card's height: a slot measured against the whole card
+    /// moves every time the body under it grows, so the icon would sit beside the summary on a
+    /// collapsed card and halfway down the paragraph on an open one. The icon centres inside it
+    /// and is therefore body-length independent.
     pub icon_column: Rect,
     /// Every run of text is laid out to this column and to no other width. Its right edge is
     /// what keeps the header, the summary and the body from ending in three different places.
@@ -503,7 +508,7 @@ impl CardLayout {
     pub(crate) fn new(x: f32, y: f32, record: &CardRecord<'_>) -> Self {
         let height = record.height();
         let bounds = Rect::new(x, y, CARD_WIDTH, height);
-        let icon_column = Rect::new(x + LEFT_INSET, y, ICON_SLOT, height);
+        let icon_column = Rect::new(x + LEFT_INSET, y + SUMMARY_TOP, ICON_SLOT, SUMMARY_HEIGHT);
         let close_column = Rect::new(
             x + CARD_WIDTH - RIGHT_INSET - DISMISS_SIZE,
             y,
@@ -1245,6 +1250,27 @@ mod tests {
     }
 
     #[test]
+    fn the_icon_sits_beside_the_summary_whatever_the_body_does() {
+        let actions = [action("a")];
+        let collapsed = Card::new(16.0, 92.0, &record(&[], &[]));
+        let with_actions = Card::new(16.0, 92.0, &record(&actions, &[]));
+        let mut long = sized(EXPANDED_BODY_LINES);
+        long.expanded = true;
+        let opened = Card::new(16.0, 92.0, &long);
+
+        // A slot measured against the card's height drifts with the body under it, which puts the
+        // icon halfway down the paragraph of an open card. Centred on the summary row it answers
+        // to the one band whose position and size never change.
+        assert_eq!(
+            collapsed.icon,
+            Rect::new(16.0 + LEFT_INSET, 92.0 + 41.0, ICON_SIZE, ICON_SIZE)
+        );
+        assert_eq!(with_actions.icon, collapsed.icon);
+        assert_eq!(opened.icon, collapsed.icon);
+        assert!(opened.layout.bounds.height > collapsed.layout.bounds.height);
+    }
+
+    #[test]
     fn a_card_is_placed_entirely_by_its_origin() {
         let here = Card::new(16.0, 92.0, &record(&[], &[]));
         let there = Card::new(
@@ -1577,7 +1603,7 @@ mod tests {
         );
         assert_eq!(
             card.icon.y + card.icon.height * 0.5,
-            layout.bounds.y + layout.bounds.height * 0.5
+            layout.summary_row.y + layout.summary_row.height * 0.5
         );
         assert_eq!(
             card.dismiss.x + card.dismiss.width * 0.5,
@@ -1855,10 +1881,10 @@ mod tests {
         assert!(
             card.dismiss.x + card.dismiss.width <= card.layout.bounds.x + CARD_WIDTH - RIGHT_INSET
         );
-        // The icon is centred against the whole card.
+        // The icon is centred against the summary row, which is the one band that never moves.
         assert_eq!(
             card.icon.y + card.icon.height * 0.5,
-            card.layout.bounds.y + card.layout.bounds.height * 0.5
+            card.layout.summary_row.y + card.layout.summary_row.height * 0.5
         );
     }
 
