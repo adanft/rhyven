@@ -8,8 +8,8 @@ use crate::theme::{Palette, Theme};
 
 /// Every color below names a role; the shades themselves live in [`crate::theme`].
 use crate::shared::ui::{
-    Color, CornerRadii, FontStack, Rect, RoundedRect, Text, TextAlignment, TextConstraint,
-    TextOverflow, TextStyle,
+    Color, CornerRadii, FontStack, IconGlyph, Rect, RoundedRect, Text, TextAlignment,
+    TextConstraint, TextOverflow, TextStyle,
 };
 
 /// The bar claims this much of the screen edge. The islands are shorter than it: the difference
@@ -56,9 +56,10 @@ const CLUSTER_GAP: f32 = ISLAND_GAP;
 /// Breathing room inside a module, on each side of its contents. Zero: a module no longer draws
 /// a plate of its own, so its bounds are exactly its contents and the island supplies the room.
 const MODULE_PADDING_X: f32 = 0.0;
-/// The space a glyph is given. Fixed rather than measured: the bar's icon font draws every glyph
-/// in one advance width, so measuring would return this number back.
-const MODULE_GLYPH_WIDTH: f32 = 18.0;
+/// The space a mark is given. Wide enough for the widest ink the icon font paints at the row's
+/// size — a mark is composed into this box, and a box narrower than the shape would shrink that
+/// one mark to fit while its neighbours stayed whole. A test holds it to that.
+const MODULE_GLYPH_WIDTH: f32 = 20.0;
 /// The two marks flanking the clock are drawn a size up, exactly as the reference sizes them:
 /// they are the bar's only controls-without-readings, and the larger mark is what says so.
 const FLANK_SLOT_WIDTH: f32 = 24.0;
@@ -87,14 +88,31 @@ const WORKSPACE_LABEL_SIZE: f32 = 12.0;
 const CLOCK_SIZE: f32 = 16.0;
 /// A clock face, drawn beside the time inside its plate.
 const GLYPH_CLOCK: &str = "\u{f1442}";
-/// Wide enough for `HH:MM` at the clock size with room to spare, so the centered module never
-/// resizes as the digits change.
-const CLOCK_TEXT_WIDTH: f32 = 70.0;
-/// The plate's whole content: the clock glyph, the gap every module keeps, then the time.
-const CLOCK_WIDTH: f32 = CLOCK_TEXT_WIDTH + MODULE_GLYPH_WIDTH + MODULE_VALUE_GAP;
+/// What the time is given until a paint has shaped it, generous enough that no clock is ever
+/// ellipsized on a first frame.
+///
+/// A bootstrap and nothing more. Held as the drawn width it once was, the box was half again as
+/// wide as the digits inside it, and a centred line splits that excess in two: the face sat a
+/// gap and a half from its own numerals, further from them than two separate modules sit from
+/// each other. A mark and its reading are one thing and are spaced as one — the clock is not
+/// exempt, so it is measured like every other reading on the row.
+const CLOCK_TEXT_BUDGET: f32 = 70.0;
+/// Half a cap height as a share of the pixel size: what separates a line's centre from the
+/// baseline it is drawn from, for the faces this bar sets text in.
+const CAP_CENTRE: f32 = 0.35;
+
+/// The baseline that centres text of one size in a box of one height.
+///
+/// The offset is a share of the text's OWN size, not of the box's, so a mark drawn a size up
+/// needs a lower baseline to sit on the same centre line as its neighbours. Every caller passes
+/// the size it actually draws at — which is the entire reason this takes one.
+const fn centred_baseline(top: f32, height: f32, size: f32) -> f32 {
+    top + height * 0.5 + size * CAP_CENTRE
+}
+
 /// Derived from the island rather than stated, so text stays centred in the plate it sits on
 /// however tall that plate becomes.
-const BASELINE: f32 = ISLAND_TOP + ISLAND_HEIGHT * 0.5 + CLOCK_SIZE * 0.35;
+const BASELINE: f32 = centred_baseline(ISLAND_TOP, ISLAND_HEIGHT, CLOCK_SIZE);
 
 /// How much an empty workspace's fill dims relative to an occupied one — the two share a hue and
 /// are told apart only by this.
@@ -168,6 +186,10 @@ impl BarColors {
 pub(crate) struct BarScene<'a> {
     pub shapes: Vec<RoundedRect>,
     pub text: Vec<Text<'a>>,
+    /// Every mark on the row. Composed into a box rather than set from a baseline like the
+    /// readings beside them: a mark is a shape, not a letter — it has no cap height to be lined
+    /// up on, and the renderer is the only thing that knows what its ink actually fills.
+    pub icon_glyphs: Vec<IconGlyph<'a>>,
     /// Glyph slots a module asked to have filled with a bitmap, named by the module that owns
     /// each one. The host matches them back to the pixels it already holds.
     pub bitmap_slots: Vec<(ModuleId, Rect)>,
@@ -226,20 +248,43 @@ pub(crate) struct BarModules<'a> {
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub(crate) struct BarLayout {
     width: f32,
+    /// What the time measures, once something has shaped it. Carried on the layout rather than
+    /// passed to the one method that draws it, because the clock's plate is what both clusters
+    /// stop against: the scene, the hit test and the hover path all have to agree about where
+    /// its edges are, and they can only do that from one number.
+    clock_text: f32,
 }
 
 impl BarLayout {
     pub(crate) const fn new(width: f32) -> Self {
-        Self { width }
+        Self {
+            width,
+            clock_text: CLOCK_TEXT_BUDGET,
+        }
+    }
+
+    /// The same layout with the time's real width, as the renderer shaped it.
+    ///
+    /// `None` while nothing has measured it yet, which leaves the budget in place.
+    pub(crate) fn with_clock_text(self, measured: Option<f32>) -> Self {
+        Self {
+            clock_text: measured.unwrap_or(CLOCK_TEXT_BUDGET),
+            ..self
+        }
+    }
+
+    /// The plate's whole content: the clock glyph, the gap every module keeps, then the time.
+    fn clock_width(self) -> f32 {
+        self.clock_text + MODULE_GLYPH_WIDTH + MODULE_VALUE_GAP
     }
 
     /// The clock is centered on the bar itself, not on the space left over by its neighbours, so
     /// it stays put as workspaces appear and disappear.
     pub(crate) fn clock(self) -> Rect {
         Rect::new(
-            (self.width - CLOCK_WIDTH) * 0.5,
+            (self.width - self.clock_width()) * 0.5,
             ISLAND_TOP,
-            CLOCK_WIDTH,
+            self.clock_width(),
             ISLAND_HEIGHT,
         )
     }
@@ -473,6 +518,7 @@ impl BarLayout {
         let right_row = self.right_row(modules);
 
         let mut shapes = Vec::with_capacity(4 + pills.len());
+        let mut icon_glyphs: Vec<IconGlyph<'_>> = Vec::new();
         let mut text = Vec::with_capacity(1 + pills.len());
         let mut bitmap_slots = Vec::new();
 
@@ -520,7 +566,7 @@ impl BarLayout {
                 &labels[index],
                 (
                     pill.bounds.x,
-                    pill.bounds.y + PILL_HEIGHT * 0.5 + WORKSPACE_LABEL_SIZE * 0.35,
+                    centred_baseline(pill.bounds.y, PILL_HEIGHT, WORKSPACE_LABEL_SIZE),
                 ),
                 WORKSPACE_LABEL_SIZE,
                 colors.text_on_focus,
@@ -531,13 +577,11 @@ impl BarLayout {
         }
 
         let clock_bounds = self.clock();
-        text.push(label(
+        icon_glyphs.push(mark(
             GLYPH_CLOCK,
-            (clock_bounds.x, BASELINE),
+            mark_box(clock_bounds.x, clock_bounds.y, MODULE_GLYPH_WIDTH),
             CLOCK_SIZE,
             colors.text_primary,
-            MODULE_GLYPH_WIDTH,
-            TextAlignment::Center,
             factor,
         ));
         text.push(label(
@@ -548,8 +592,11 @@ impl BarLayout {
             ),
             CLOCK_SIZE,
             colors.text_primary,
-            CLOCK_TEXT_WIDTH,
-            TextAlignment::Center,
+            self.clock_text,
+            // From the gap, exactly as every module reading is drawn. Centred, the box's own
+            // slack would be split and pushed between the face and its numerals — which is the
+            // whole reason the two used to read as separate things.
+            TextAlignment::Start,
             factor,
         ));
 
@@ -567,6 +614,7 @@ impl BarLayout {
                 colors,
                 &mut shapes,
                 &mut text,
+                &mut icon_glyphs,
                 &mut bitmap_slots,
             );
         }
@@ -574,6 +622,7 @@ impl BarLayout {
         BarScene {
             shapes,
             text,
+            icon_glyphs,
             bitmap_slots,
         }
     }
@@ -762,13 +811,14 @@ fn draw_module<'a>(
     colors: BarColors,
     shapes: &mut Vec<RoundedRect>,
     text: &mut Vec<Text<'a>>,
+    icon_glyphs: &mut Vec<IconGlyph<'a>>,
     bitmap_slots: &mut Vec<(ModuleId, Rect)>,
 ) {
     let bounds = placed.bounds;
     let slot = glyph_slot_width(placed.module);
     let advance = glyph_advance(placed.module);
     let ink = tint_color(placed.module.tint, colors);
-    let baseline_y = bounds.y + MODULE_HEIGHT * 0.5 + LABEL_SIZE * 0.35;
+    let baseline_y = centred_baseline(bounds.y, MODULE_HEIGHT, LABEL_SIZE);
     let glyph_slot = Rect::new(
         bounds.x + MODULE_PADDING_X,
         bounds.y + (MODULE_HEIGHT - advance) * 0.5,
@@ -780,20 +830,24 @@ fn draw_module<'a>(
         // same factor, so a tray icon cannot end up sized differently from the rest.
         bitmap_slots.push((placed.module.id, glyph_slot));
     } else {
-        text.push(label(
+        icon_glyphs.push(mark(
             placed.module.glyph,
-            (glyph_slot.x, baseline_y),
+            glyph_slot,
             glyph_size(placed.module),
             ink,
-            slot,
-            TextAlignment::Center,
             factor,
         ));
     }
 
     let mut x = bounds.x + MODULE_PADDING_X + slot;
-    for reading in &placed.module.readings {
-        x += MODULE_VALUE_GAP;
+    for (index, reading) in placed.module.readings.iter().enumerate() {
+        // The gap belongs to the mark, not to the run of readings: it is what holds a mark and
+        // the reading it belongs to apart. Two readings running on are two words, and what goes
+        // between two words is a space — which the reading carries in its own text, where the
+        // font measures it along with everything else.
+        if index == 0 {
+            x += MODULE_VALUE_GAP;
+        }
         let width = reading_width(reading);
         text.push(label(
             &reading.text,
@@ -880,12 +934,15 @@ fn gap_between(left: &ModuleContent, right: &ModuleContent) -> f32 {
 }
 
 fn module_width(module: &ModuleContent) -> f32 {
-    let readings: f32 = module
-        .readings
-        .iter()
-        .map(|reading| MODULE_VALUE_GAP + reading_width(reading))
-        .sum();
-    MODULE_PADDING_X * 2.0 + glyph_slot_width(module) + readings
+    // One gap, for the one place a gap goes: between the mark and the run of readings after it.
+    // Whatever separates two of those readings rides in their own text, so it is already counted.
+    let gap = if module.readings.is_empty() {
+        0.0
+    } else {
+        MODULE_VALUE_GAP
+    };
+    let readings: f32 = module.readings.iter().map(reading_width).sum();
+    MODULE_PADDING_X * 2.0 + glyph_slot_width(module) + gap + readings
 }
 
 const fn tint_color(tint: ModuleTint, colors: BarColors) -> Color {
@@ -920,6 +977,38 @@ fn pill_width(workspace: &Workspace) -> f32 {
 /// Color plays no part in shaping, so any serves; the measured width is what matters.
 pub(crate) fn value_measure_style() -> TextStyle {
     TextStyle::new(FontStack::UI, LABEL_SIZE, Color::TRANSPARENT)
+}
+
+/// One mark, composed into the box it is given rather than set from a baseline.
+///
+/// Which is the whole difference between a mark and a reading. A letter is placed by its
+/// baseline, so a descender never shifts the line it sits on; a mark has no baseline that means
+/// anything and no cap height to be centred on — only the shape it paints. The renderer crops it
+/// to that shape and centres what is left in this box, so the bar states where a mark belongs
+/// and never how far down to nudge it.
+fn mark(content: &str, box_: Rect, size: f32, color: Color, factor: f32) -> IconGlyph<'_> {
+    IconGlyph::new(
+        content,
+        Rect::new(
+            box_.x * factor,
+            box_.y * factor,
+            box_.width * factor,
+            box_.height * factor,
+        ),
+        TextStyle::new(FontStack::UI, size * factor, color)
+            .with_weight(crate::shared::ui::FontWeight::Semibold),
+    )
+}
+
+/// A mark's box on the row: as wide as it is given, one advance tall, and centred on the same
+/// line every other mark and reading shares.
+fn mark_box(x: f32, top: f32, width: f32) -> Rect {
+    Rect::new(
+        x,
+        top + (ISLAND_HEIGHT - MODULE_GLYPH_WIDTH) * 0.5,
+        width,
+        MODULE_GLYPH_WIDTH,
+    )
 }
 
 fn label(
@@ -1038,6 +1127,342 @@ mod tests {
             right: modules,
             ..Default::default()
         }
+    }
+
+    /// Every mark the bar draws — both clusters, the pills, the clock, and the two flanks that
+    /// are the only things on the row drawn a size up.
+    #[test]
+    fn every_mark_on_the_row_paints_its_ink_on_one_centre_line() {
+        let workspaces = workspaces(3, 0);
+        let left = vec![
+            crate::bar::modules::processor(37),
+            crate::bar::modules::ram(61),
+        ];
+        let right_modules = vec![
+            crate::bar::modules::network_throughput(crate::platform::network::Throughput {
+                transmitted: 152,
+                received: 208,
+            }),
+            crate::bar::modules::notifications(IndicatorState::Empty),
+            crate::bar::modules::date("08-12"),
+        ];
+        let control_centre = crate::bar::modules::control_center();
+        let profile = crate::bar::modules::power_profile(
+            crate::platform::system_services::PowerProfile::Balanced,
+        );
+        let mut labels = Vec::new();
+        let scene = BarLayout::new(1920.0).scene(
+            BarContent {
+                workspaces: &workspaces,
+                clock: "14:32",
+                modules: BarModules {
+                    left: &left,
+                    right: &right_modules,
+                    before_clock: Some(&control_centre),
+                    after_clock: Some(&profile),
+                },
+            },
+            None,
+            1.0,
+            &mut labels,
+            COLORS,
+        );
+
+        // Every size the bar draws is present, which is the whole point: the flanks are marks a
+        // size up, and anything that centred by one figure would put the others off the line.
+        let mark_sizes: Vec<f32> = scene
+            .icon_glyphs
+            .iter()
+            .map(|glyph| glyph.style.size)
+            .collect();
+        assert!(mark_sizes.contains(&FLANK_GLYPH_SIZE));
+        assert!(mark_sizes.contains(&LABEL_SIZE));
+        let text_sizes: Vec<f32> = scene.text.iter().map(|text| text.style.size).collect();
+        assert!(text_sizes.contains(&LABEL_SIZE));
+        assert!(text_sizes.contains(&WORKSPACE_LABEL_SIZE));
+
+        let centre = ISLAND_TOP + ISLAND_HEIGHT * 0.5;
+        // A reading is placed by its baseline and centred on its cap height, deliberately, and
+        // never on the box its ink happens to fill: it is not allowed to jump up the row because
+        // the string it is showing this second has no descender in it.
+        for text in &scene.text {
+            assert_eq!(text.baseline.1 - text.style.size * CAP_CENTRE, centre);
+        }
+        // A mark carries no baseline at all. It states the box it belongs in, and the renderer
+        // crops it to its own ink and centres that — so there is no figure here to get wrong,
+        // and the box's centre is the whole of what this has to check.
+        for glyph in &scene.icon_glyphs {
+            assert_eq!(
+                glyph.visual_bounds.y + glyph.visual_bounds.height * 0.5,
+                centre,
+                "{:?} is composed into a box that is not on the row's centre line",
+                glyph.content
+            );
+        }
+    }
+
+    /// No mark is ever shrunk to fit the box the row gives it.
+    ///
+    /// Composing into a box means a box too small for the ink scales that mark down — one icon
+    /// drawn smaller than its neighbours, for no reason a person could name. The row's slot has
+    /// to be at least as wide as the widest thing the icon font paints into it, and the only way
+    /// to know that is to ask the font.
+    #[test]
+    fn no_mark_on_the_row_is_scaled_down_to_fit_its_slot() {
+        let mut fonts = crate::platform::font::FontRasterizer::new()
+            .expect("font rasterizer should initialize");
+        for (label, glyph, size, slot) in every_mark_the_bar_draws() {
+            let ink = fonts
+                .ink_extents(crate::platform::font::TextRunRequest {
+                    weight: crate::shared::ui::FontWeight::Semibold,
+                    content: glyph,
+                    font_stack: FontStack::UI,
+                    pixel_size: size as u32,
+                    maximum_width: None,
+                    maximum_lines: 1,
+                    alignment: TextAlignment::Start,
+                    overflow: TextOverflow::EndEllipsis,
+                    color: Color::srgb8(255, 255, 255),
+                })
+                .expect("every mark the bar draws should measure");
+            assert!(
+                ink.width as f32 <= slot && ink.height as f32 <= slot,
+                "{label} paints {}x{} ink into a {slot} slot and would be scaled to fit",
+                ink.width,
+                ink.height
+            );
+        }
+    }
+
+    /// Every mark the bar can put on the row, with the size and the slot it gets.
+    fn every_mark_the_bar_draws() -> Vec<(&'static str, &'static str, f32, f32)> {
+        let mut marks = vec![
+            (
+                "the clock's face",
+                GLYPH_CLOCK,
+                CLOCK_SIZE,
+                MODULE_GLYPH_WIDTH,
+            ),
+            (
+                "the control-centre button",
+                "\u{e712}",
+                FLANK_GLYPH_SIZE,
+                FLANK_SLOT_WIDTH,
+            ),
+        ];
+        // Straight out of the modules themselves, so a mark added there cannot escape this.
+        let profiles = [
+            crate::platform::system_services::PowerProfile::PowerSaver,
+            crate::platform::system_services::PowerProfile::Balanced,
+            crate::platform::system_services::PowerProfile::Performance,
+        ];
+        for profile in profiles {
+            marks.push((
+                "a power profile",
+                crate::bar::modules::power_profile(profile).glyph,
+                FLANK_GLYPH_SIZE,
+                FLANK_SLOT_WIDTH,
+            ));
+        }
+        for glyph in every_module_mark() {
+            marks.push(("a module's mark", glyph, LABEL_SIZE, MODULE_GLYPH_WIDTH));
+        }
+        marks
+    }
+
+    /// Every mark a reading module can show, taken from the modules themselves across the whole
+    /// state each of them ramps through — so a level added to a ramp cannot slip past this.
+    fn every_module_mark() -> Vec<&'static str> {
+        use crate::bar::modules;
+        use crate::platform::audio::Endpoint;
+        use crate::platform::backlight::Brightness;
+        use crate::platform::battery::{Battery, ChargeState};
+        use crate::platform::system_services::{BluetoothState, WirelessConnection};
+
+        let mut marks = vec![
+            modules::processor(37).glyph,
+            modules::ram(61).glyph,
+            modules::network_throughput(crate::platform::network::Throughput::default()).glyph,
+            modules::date("08-12").glyph,
+            modules::bluetooth(BluetoothState::Powered, 0).glyph,
+            modules::bluetooth(BluetoothState::Powered, 2).glyph,
+            modules::bluetooth(BluetoothState::Off, 0).glyph,
+        ];
+        for state in [
+            IndicatorState::Empty,
+            IndicatorState::Holding,
+            IndicatorState::Silenced { holding: false },
+            IndicatorState::Silenced { holding: true },
+        ] {
+            marks.push(modules::notifications(state).glyph);
+        }
+        let connection = WirelessConnection {
+            ssid: Some("net".into()),
+            strength: 70,
+        };
+        marks.extend(modules::wifi(Some(&connection), Some(true)).map(|module| module.glyph));
+        marks.extend(modules::wifi(None, Some(true)).map(|module| module.glyph));
+        marks.extend(modules::wifi(None, Some(false)).map(|module| module.glyph));
+        for muted in [false, true] {
+            for volume in [0, 1, 33, 66, 100] {
+                let endpoint = Endpoint {
+                    volume,
+                    muted,
+                    available: true,
+                };
+                marks.push(modules::sound(endpoint).glyph);
+                marks.push(modules::microphone(endpoint).glyph);
+            }
+        }
+        // Every step of both ramps, and every charge state the battery can report.
+        for percentage in 0..=100 {
+            marks.push(modules::backlight(Brightness { percentage }).glyph);
+            for state in [
+                ChargeState::Charging,
+                ChargeState::Discharging,
+                ChargeState::Full,
+                ChargeState::NotCharging,
+                ChargeState::Unknown,
+            ] {
+                marks.push(modules::battery(Battery { percentage, state }).glyph);
+            }
+        }
+        marks.sort_unstable();
+        marks.dedup();
+        marks
+    }
+
+    /// The row keeps three distances, and only three: one between plates, one between the
+    /// modules sharing a plate, and one between a mark and the reading it belongs to. Two
+    /// readings running on keep none of them — they are two words, and a space separates words.
+    #[test]
+    fn the_row_keeps_one_gap_for_a_mark_and_none_between_two_readings() {
+        let throughput =
+            crate::bar::modules::network_throughput(crate::platform::network::Throughput {
+                transmitted: 152,
+                received: 208,
+            });
+        assert_eq!(throughput.readings.len(), 2);
+        // The second reading carries its own separator, so it is measured and drawn with it.
+        assert!(throughput.readings[1].text.starts_with(' '));
+        assert!(!throughput.readings[0].text.starts_with(' '));
+        // And the module is exactly its mark, one gap, and the readings — no second gap hiding
+        // in the width that the drawing would then have to agree about.
+        assert_eq!(
+            module_width(&throughput),
+            MODULE_PADDING_X * 2.0
+                + glyph_slot_width(&throughput)
+                + MODULE_VALUE_GAP
+                + reading_width(&throughput.readings[0])
+                + reading_width(&throughput.readings[1])
+        );
+
+        // What is drawn agrees with what was measured: the first reading one gap past the mark,
+        // the second hard against the first.
+        let row = vec![throughput];
+        let placed = BarLayout::new(1920.0).right_row(right(&row));
+        let module = &placed[0];
+        let mut labels = Vec::new();
+        let scene = BarLayout::new(1920.0).scene(
+            BarContent {
+                workspaces: &[],
+                clock: "14:32",
+                modules: right(&row),
+            },
+            None,
+            1.0,
+            &mut labels,
+            COLORS,
+        );
+        let readings: Vec<&Text<'_>> = scene
+            .text
+            .iter()
+            .filter(|text| text.content.contains("B/s"))
+            .collect();
+        assert_eq!(readings.len(), 2);
+        assert_eq!(
+            readings[0].baseline.0 - module.bounds.x,
+            glyph_slot_width(module.module) + MODULE_VALUE_GAP
+        );
+        assert_eq!(
+            readings[1].baseline.0 - readings[0].baseline.0,
+            reading_width(&module.module.readings[0])
+        );
+    }
+
+    /// A mark and its reading are one thing, and the clock is not the exception it used to be.
+    #[test]
+    fn the_clock_is_spaced_exactly_as_a_module_and_its_reading() {
+        let measured = 42.0;
+        let layout = BarLayout::new(1920.0).with_clock_text(Some(measured));
+        let island = layout.clock_island();
+        let clock = layout.clock();
+
+        // The plate is derived from what sits on it, so it cannot end up deeper on one side.
+        assert_eq!(
+            clock.x - island.x,
+            (island.x + island.width) - (clock.x + clock.width)
+        );
+
+        let mut labels = Vec::new();
+        let scene = layout.scene(
+            BarContent {
+                workspaces: &[],
+                clock: "14:32",
+                modules: BarModules::default(),
+            },
+            None,
+            1.0,
+            &mut labels,
+            COLORS,
+        );
+        let face = scene
+            .icon_glyphs
+            .iter()
+            .find(|glyph| glyph.content == GLYPH_CLOCK)
+            .expect("the clock draws its face");
+        let digits = scene
+            .text
+            .iter()
+            .find(|text| text.content == "14:32")
+            .expect("the clock draws its time");
+
+        // One gap after the face's own slot, and drawn from that edge — the same two facts that
+        // hold for every module's reading. Centred instead, the box's slack would be split and
+        // pushed in between, which is what had the face sitting a gap and a half from its time.
+        assert_eq!(
+            digits.baseline.0 - face.visual_bounds.x,
+            MODULE_GLYPH_WIDTH + MODULE_VALUE_GAP
+        );
+        let constraint = digits.constraint.expect("the time is given a box");
+        assert_eq!(constraint.alignment, TextAlignment::Start);
+        assert_eq!(constraint.maximum_width, measured);
+    }
+
+    #[test]
+    fn the_clock_plate_follows_the_digits_without_leaving_the_centre() {
+        // A measured plate is a plate that changes width. It must still be the same plate in the
+        // same place, or the one thing on the bar that is centred would walk with the minutes.
+        for measured in [37.0, 42.0, 46.0] {
+            let island = BarLayout::new(1920.0)
+                .with_clock_text(Some(measured))
+                .clock_island();
+            assert_eq!(island.x + island.width * 0.5, 960.0);
+        }
+    }
+
+    #[test]
+    fn the_unmeasured_clock_keeps_the_budget_that_cannot_truncate_it() {
+        // Nothing has shaped the time on a first frame, and a box cut to an estimate would
+        // ellipsize it. The budget stands exactly until a measurement replaces it.
+        assert_eq!(
+            BarLayout::new(1920.0).clock().width,
+            CLOCK_TEXT_BUDGET + MODULE_GLYPH_WIDTH + MODULE_VALUE_GAP
+        );
+        assert_eq!(
+            BarLayout::new(1920.0).with_clock_text(None).clock().width,
+            BarLayout::new(1920.0).clock().width
+        );
     }
 
     /// The mirror of [`right`], for the tests that are about the left cluster.
@@ -1324,7 +1749,9 @@ mod tests {
 
         assert_eq!(module.readings.len(), 2);
         assert_eq!(module.readings[0].text, "152 B/s");
-        assert_eq!(module.readings[1].text, "208 B/s");
+        // The received rate runs on from the transmitted one, so it carries the space between
+        // them: two readings side by side are two words, not a mark and its reading.
+        assert_eq!(module.readings[1].text, " 208 B/s");
         assert_eq!(module.tint, ModuleTint::Normal);
         assert_eq!(module.readings[0].tint, ModuleTint::Danger);
         assert_eq!(module.readings[1].tint, ModuleTint::Accent);
@@ -1457,24 +1884,21 @@ mod tests {
         let few = workspaces(4, 0);
         assert_eq!(sliver.visible_pills(&few).len(), 0);
         let mut labels = Vec::new();
-        assert_eq!(
-            sliver
-                .scene(
-                    BarContent {
-                        workspaces: &few,
-                        clock: "14:32",
-                        modules: right(&row)
-                    },
-                    None,
-                    1.0,
-                    &mut labels,
-                    COLORS
-                )
-                .text
-                .len(),
-            // The clock's glyph, the time itself, and the indicator's glyph.
-            3
+        let drawn = sliver.scene(
+            BarContent {
+                workspaces: &few,
+                clock: "14:32",
+                modules: right(&row),
+            },
+            None,
+            1.0,
+            &mut labels,
+            COLORS,
         );
+        // The time itself…
+        assert_eq!(drawn.text.len(), 1);
+        // …and the two marks: the clock's own face and the indicator.
+        assert_eq!(drawn.icon_glyphs.len(), 2);
     }
 
     #[test]
@@ -1751,7 +2175,7 @@ mod tests {
                 &mut labels,
                 COLORS,
             );
-            scene.text[scene.text.len() - 1].style.color
+            scene.icon_glyphs[scene.icon_glyphs.len() - 1].style.color
         };
 
         assert_ne!(

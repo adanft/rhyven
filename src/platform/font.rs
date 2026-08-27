@@ -197,6 +197,19 @@ impl TextPixelFormat {
     }
 }
 
+/// How much a shaped run paints, and where it paints it relative to its own baseline.
+///
+/// Only the tests that hold the shell's marks to their boxes ask for this — the renderer gets
+/// the same numbers back from the bitmap it was going to draw anyway.
+#[cfg(test)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct InkExtents {
+    pub width: i32,
+    pub height: i32,
+    /// The ink's top, measured from the baseline — negative for everything that sits above it.
+    pub offset_y: i32,
+}
+
 /// A cropped text bitmap and its placement relative to its baseline.
 pub struct RasterizedText {
     pub width: i32,
@@ -351,6 +364,23 @@ impl FontRasterizer {
         let layout = self.create_layout(request)?;
         let (_, logical) = layout.pixel_extents();
         Ok(logical.width as f32)
+    }
+
+    /// The ink one shaped run actually paints, without painting it.
+    ///
+    /// The same numbers [`rasterize`](Self::rasterize) reports alongside its bitmap, for a caller
+    /// that only needs to know how large a mark is and where it sits: a surface, a paint and a
+    /// pixel copy are most of that call's cost and none of this answer.
+    #[cfg(test)]
+    pub fn ink_extents(&mut self, request: TextRunRequest<'_>) -> Result<InkExtents, String> {
+        let layout = self.create_layout(request)?;
+        let (ink, _) = layout.pixel_extents();
+        let baseline = layout.baseline_pixels()?;
+        Ok(InkExtents {
+            width: ink.width,
+            height: ink.height,
+            offset_y: ink.y - baseline,
+        })
     }
 
     fn create_layout(&self, request: TextRunRequest<'_>) -> Result<LayoutOwner, String> {

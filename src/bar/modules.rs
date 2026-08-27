@@ -142,7 +142,14 @@ pub(crate) fn network_throughput(throughput: Throughput) -> ModuleContent {
     );
     content.readings = vec![
         ModuleReading::new(format_rate(throughput.transmitted), ModuleTint::Danger),
-        ModuleReading::new(format_rate(throughput.received), ModuleTint::Accent),
+        // Two readings running on, so what separates them is a space — the thing that separates
+        // any two words. Written as one rather than measured as a number, because the font
+        // already knows how wide its own space is, and the gap the mark keeps from the first
+        // reading is a different distance for a different reason.
+        ModuleReading::new(
+            format!(" {}", format_rate(throughput.received)),
+            ModuleTint::Accent,
+        ),
     ];
     content
 }

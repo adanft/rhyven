@@ -856,7 +856,7 @@ impl ResidentRuntime {
             .bars
             .find_surface(surface)
             .and_then(|index| self.bars.bars().get(index))?;
-        let layout = BarLayout::new(bar.surface.width as f32);
+        let layout = self.bar_layout(bar.surface.width as f32);
         let workspaces = self
             .bars
             .workspaces_for(&self.output_name(bar.output_global), self.now());
@@ -881,7 +881,7 @@ impl ResidentRuntime {
         else {
             return;
         };
-        let layout = BarLayout::new(bar.surface.width as f32);
+        let layout = self.bar_layout(bar.surface.width as f32);
         let workspaces = self
             .bars
             .workspaces_for(&self.output_name(bar.output_global), self.now());
@@ -1095,7 +1095,7 @@ impl ResidentRuntime {
             return;
         };
         let output_global = bar.output_global;
-        let layout = BarLayout::new(bar.surface.width as f32);
+        let layout = self.bar_layout(bar.surface.width as f32);
         let workspaces = self
             .bars
             .workspaces_for(&self.output_name(output_global), self.now());
@@ -1287,6 +1287,7 @@ impl ResidentRuntime {
         let (mut left, mut right) = self.bar_modules();
         self.measure_bar_values(&mut left);
         self.measure_bar_values(&mut right);
+        self.measure_bar_clock();
         let (before_clock, after_clock) = self.bar_flanks();
         let modules = BarModules {
             left: &left,
@@ -1340,11 +1341,54 @@ impl ResidentRuntime {
         }
     }
 
+    /// Measures the time into the same cache every module reading uses.
+    ///
+    /// It is a mark and a reading like any other module, and it is spaced like one — which it can
+    /// only be once something knows how wide the digits actually are. Measured separately only
+    /// because the clock is not carried as a `ModuleContent`.
+    fn measure_bar_clock(&mut self) {
+        let clock = self.bars.clock().to_owned();
+        if self.bar_value_widths.contains_key(&clock) {
+            return;
+        }
+        let style = value_measure_style();
+        let Some(renderer) = self
+            .bars
+            .bars_mut()
+            .iter_mut()
+            .find_map(|bar| bar.surface.renderer.as_mut())
+        else {
+            return;
+        };
+        let Ok(width) = renderer.text_width(&clock, style) else {
+            return;
+        };
+        let width = width.ceil() + VALUE_MEASURE_SLACK;
+        self.bar_value_widths.insert(clock, width);
+    }
+
+    /// One bar's geometry, carrying whatever the time has been measured at.
+    ///
+    /// Every path that asks where the bar's parts are goes through here, because the clock's
+    /// plate is what both clusters stop against: a caller that built a layout without the
+    /// measurement would place its row against an edge the scene does not draw.
+    fn bar_layout(&self, width: f32) -> BarLayout {
+        BarLayout::new(width).with_clock_text(self.measured_clock_text())
+    }
+
+    /// What the time currently on the bar measures, if anything has shaped it yet.
+    fn measured_clock_text(&self) -> Option<f32> {
+        self.bar_value_widths.get(self.bars.clock()).copied()
+    }
+
     fn render_bar(&mut self, index: usize, modules: BarModules<'_>) {
         let now = self.now();
         let data = (self as *mut Self).cast();
         let listener = &self.frame_listener;
         let display = self.display;
+        // Read before the surface is borrowed mutably, exactly as the display and the listener
+        // above are, and from the one accessor every other path reads it through.
+        let clock_text = self.measured_clock_text();
         let Some(bar) = self.bars.bars_mut().get_mut(index) else {
             return;
         };
@@ -1366,7 +1410,7 @@ impl ResidentRuntime {
                 FramePrep::Ready { width, height } => (width, height),
             };
         let factor = bar.surface.scale.factor();
-        let layout = BarLayout::new(bar.surface.width as f32);
+        let layout = BarLayout::new(bar.surface.width as f32).with_clock_text(clock_text);
         let output_global = self.bars.bars()[index].output_global;
         let output_name = self.output_name(output_global);
         // The clock is cloned for this frame so the scene's borrow does not outlive the
@@ -1472,7 +1516,7 @@ impl ResidentRuntime {
         let scene = RenderScene {
             shapes: &composed.shapes,
             text: &composed.text,
-            icon_glyphs: &[],
+            icon_glyphs: &composed.icon_glyphs,
             icons: &icons,
             images: &[],
             editor_clip: None,
