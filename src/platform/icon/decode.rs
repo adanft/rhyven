@@ -248,7 +248,7 @@ struct WebPDecoderConfig {
 const WEBP_DECODER_ABI_VERSION: c_int = 0x0210;
 const WEBP_MODE_RGBA: c_int = 1;
 const WEBP_STATUS_OK: c_int = 0;
-/// Decodes an already-resolved regular PNG or SVG to the requested physical size.
+/// Decodes an already-resolved regular application icon to the requested physical size.
 pub fn decode(
     path: &Path,
     requested_width: u32,
@@ -266,7 +266,12 @@ pub fn decode(
         Some(extension) if extension.eq_ignore_ascii_case("svg") => {
             decode_svg(&bytes, requested_width, requested_height)
         }
-        _ => Err("icon format is not PNG or SVG".into()),
+        Some(extension) if extension.eq_ignore_ascii_case("bmp") => decode_raster_preview(
+            super::bmp::decode_bmp_source(&bytes)?,
+            requested_width,
+            requested_height,
+        ),
+        _ => Err("icon format is not PNG, SVG, or BMP".into()),
     }
 }
 
@@ -1934,6 +1939,30 @@ mod tests {
         .unwrap();
 
         assert!(read_bounded(&file).is_err());
+        fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn application_icon_decoder_accepts_a_bmp_path() {
+        let root = temporary_directory("bmp-application-icon");
+        let file = root.join("game-icon.bmp");
+        let mut bmp = vec![0_u8; 54];
+        bmp[..2].copy_from_slice(b"BM");
+        bmp[2..6].copy_from_slice(&58_u32.to_le_bytes());
+        bmp[10..14].copy_from_slice(&54_u32.to_le_bytes());
+        bmp[14..18].copy_from_slice(&40_u32.to_le_bytes());
+        bmp[18..22].copy_from_slice(&1_i32.to_le_bytes());
+        bmp[22..26].copy_from_slice(&1_i32.to_le_bytes());
+        bmp[26..28].copy_from_slice(&1_u16.to_le_bytes());
+        bmp[28..30].copy_from_slice(&32_u16.to_le_bytes());
+        bmp[34..38].copy_from_slice(&4_u32.to_le_bytes());
+        bmp.extend_from_slice(&[0x30, 0x20, 0x10, 0xff]);
+        fs::write(&file, bmp).unwrap();
+
+        let icon = decode(&file, 48, 48).expect("a BMP application icon should decode");
+
+        assert_eq!((icon.width, icon.height), (1, 1));
+        assert_eq!(icon.pixels, [0x10, 0x20, 0x30, 0xff]);
         fs::remove_dir_all(root).unwrap();
     }
 
