@@ -613,6 +613,7 @@ impl NotificationState {
 mod tests {
     use super::*;
     use crate::notification::toast::PENDING_CAPACITY;
+    use crate::notification::toast_stack::DEFAULT_VISIBLE_CARDS;
 
     /// Fixtures pin the wall clock so an assertion never depends on when the suite ran.
     const TEST_WALL_CLOCK: u64 = 1_700_000_000;
@@ -1736,7 +1737,9 @@ mod tests {
     fn admitting_past_the_visible_cap_pauses_the_queued_records_expiry() {
         let mut state = NotificationState::default();
         let mut lifecycles = Vec::new();
-        for _ in 0..6 {
+        // One past a full column, whatever the column currently holds. Pinning the literal would
+        // make this assert nothing the day the default capacity moves.
+        for _ in 0..=DEFAULT_VISIBLE_CARDS {
             lifecycles.push(accepted(state.receive(
                 request(Urgency::Normal, Timeout::Explicit(Duration::from_secs(10))),
                 Duration::ZERO,
@@ -1744,10 +1747,10 @@ mod tests {
             )));
         }
 
-        // The sixth notification could not fit in the five visible slots — ported from
-        // Noctalia, which freezes exactly this so a queued notification cannot silently expire
-        // before it is ever actually shown.
-        let queued = lifecycles[5];
+        // The last notification could not fit in the visible slots — ported from Noctalia, which
+        // freezes exactly this so a queued notification cannot silently expire before it is ever
+        // actually shown.
+        let queued = lifecycles[DEFAULT_VISIBLE_CARDS];
         assert_eq!(deadline_of(&state, queued), None);
         assert_eq!(
             paused_remaining_of(&state, queued),
@@ -1762,16 +1765,16 @@ mod tests {
     fn promoting_a_queued_toast_resumes_its_expiry() {
         let mut state = NotificationState::default();
         let mut lifecycles = Vec::new();
-        for _ in 0..6 {
+        for _ in 0..=DEFAULT_VISIBLE_CARDS {
             lifecycles.push(accepted(state.receive(
                 request(Urgency::Normal, Timeout::Explicit(Duration::from_secs(10))),
                 Duration::ZERO,
                 TEST_WALL_CLOCK,
             )));
         }
-        let queued = lifecycles[5];
+        let queued = lifecycles[DEFAULT_VISIBLE_CARDS];
 
-        // Closing one of the five visible records frees a slot the queued one is promoted into.
+        // Closing one of the visible records frees a slot the queued one is promoted into.
         state.close(
             lifecycles[0],
             CloseReason::Dismissed,
@@ -1930,7 +1933,7 @@ mod tests {
             members.iter().filter(|token| ***token == incoming).count(),
             1
         );
-        assert!(state.toasts.visible().len() <= 5);
+        assert!(state.toasts.visible().len() <= DEFAULT_VISIBLE_CARDS);
         assert!(state.toasts.pending().len() <= 50);
     }
 
@@ -2045,7 +2048,7 @@ mod tests {
     #[test]
     fn a_toast_dnd_drops_from_the_queue_gets_its_clock_back() {
         let mut state = NotificationState::default();
-        for _ in 0..5 {
+        for _ in 0..DEFAULT_VISIBLE_CARDS {
             accepted(state.receive(
                 request(Urgency::Normal, Timeout::SenderDefault),
                 Duration::ZERO,

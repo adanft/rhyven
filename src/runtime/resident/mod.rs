@@ -1099,8 +1099,12 @@ impl ResidentRuntime {
         }
     }
 
-    /// Writes at most one snapshot per loop turn, and disables persistence on the first
-    /// failure so a broken store cannot retry on every turn.
+    /// Takes what a finished save has to say.
+    ///
+    /// A save that worked needs nothing done: the history stopped being owed when the worker
+    /// accepted it, not when it finished. Only a failure is news — it marks the history again so
+    /// the next turn offers it once more, and the store has already refused to take anything
+    /// further, so that one offer is the last.
     fn apply_save_result(&mut self, result: crate::platform::notification_store::SaveResult) {
         if let Some(error) = result.error.as_ref() {
             self.log.error(
@@ -1108,40 +1112,53 @@ impl ResidentRuntime {
                 &format!("history is no longer persisted: {error}"),
             );
             self.history_dirty = true;
-        } else {
-            if result.retained < result.requested {
-                self.log.state(
-                    "notifications.retention",
-                    &format!(
-                        "notification history kept {} of {} records within its retention budget",
-                        result.retained, result.requested
-                    ),
-                );
-            }
-            // A completion only acknowledges the generation it saved.
-            if result.generation == self.history_generation {
-                self.history_dirty = false;
-            }
+        } else if result.retained < result.requested {
+            self.log.state(
+                "notifications.retention",
+                &format!(
+                    "notification history kept {} of {} records within its retention budget",
+                    result.retained, result.requested
+                ),
+            );
         }
     }
 
+    /// Hands the current history to the store, at most once per change.
+    ///
+    /// What is submitted is a copy of the state as it stands right now, so the moment the worker
+    /// accepts it there is nothing left owing: anything that happens afterwards marks the history
+    /// again. Waiting for the completion to say so instead is what made this loop feed itself —
+    /// that completion is a wakeup of this very loop, and it arrives after a turn that has already
+    /// submitted again, so the acknowledgement never matched and the flag never cleared. The store
+    /// then ran flat out on a history nobody had changed.
     fn persist_history(&mut self) {
         if !self.history_dirty {
             return;
         }
+        // Before the copy, which carries every retained record's pixels. A history with nowhere to
+        // go must not be cloned once a turn for the rest of the session.
+        let Some(worker) = self.store_worker.as_mut() else {
+            self.history_dirty = false;
+            return;
+        };
         let snapshot = Snapshot {
             dnd_enabled: self.state.dnd_enabled(),
             records: self.state.history().to_vec(),
         };
         let generation = self.history_generation.wrapping_add(1);
-        let Some(worker) = self.store_worker.as_mut() else {
-            return;
-        };
-        if matches!(
-            worker.submit(generation, snapshot),
-            crate::platform::notification_store::SaveAdmission::Accepted
-        ) {
-            self.history_generation = generation;
+        match worker.submit(generation, snapshot) {
+            crate::platform::notification_store::SaveAdmission::Accepted => {
+                self.history_generation = generation;
+                self.history_dirty = false;
+            }
+            // The slot was held for the instant it took to swap a request in. Nothing was handed
+            // over, so the history is still owed and the next turn offers it again.
+            crate::platform::notification_store::SaveAdmission::Busy => {}
+            // A store that has given up takes nothing further. Staying marked would rebuild the
+            // snapshot on every turn to be refused every time.
+            crate::platform::notification_store::SaveAdmission::Disabled => {
+                self.history_dirty = false;
+            }
         }
     }
 
@@ -5724,12 +5741,68 @@ mod tests {
 
         runtime.persist_history();
         assert!(
-            runtime.history_dirty,
-            "dirty remains set until the matching asynchronous completion"
+            !runtime.history_dirty,
+            "what was handed over is no longer owed"
         );
 
+        // And the turns after it have nothing to hand over, however many of them there are.
+        let handed = runtime.history_generation;
         runtime.persist_history();
-        assert!(runtime.history_dirty);
+        runtime.persist_history();
+        assert_eq!(runtime.history_generation, handed);
+    }
+
+    #[test]
+    fn a_finished_save_does_not_ask_for_another_one() {
+        // The defect this guards. A completion is delivered on an eventfd that wakes this very
+        // loop, so it is read on a turn that has already submitted a newer generation. While the
+        // flag was cleared by matching the acknowledgement against the latest generation, that
+        // comparison could not hold, the history stayed owed, and the finish of one save became
+        // the reason for the next — six a second against one notification a second, every one of
+        // them rewriting every stored image.
+        let mut runtime = runtime_with_notification();
+        runtime.history_dirty = true;
+        runtime.persist_history();
+        let handed = runtime.history_generation;
+
+        // An older generation reporting success, which is the ordinary case and not an error.
+        runtime.apply_save_result(crate::platform::notification_store::SaveResult {
+            generation: handed.wrapping_sub(1),
+            requested: 1,
+            retained: 1,
+            error: None,
+        });
+
+        assert!(
+            !runtime.history_dirty,
+            "a save that finished is not a reason to save again"
+        );
+        runtime.persist_history();
+        assert_eq!(runtime.history_generation, handed);
+    }
+
+    #[test]
+    fn a_save_that_failed_is_offered_once_more_and_then_let_go() {
+        // A store that broke says so, and the history is worth one more attempt. But the worker
+        // refuses everything after a failure, so that attempt must also be the last: a history
+        // left marked would be copied -- every retained record's pixels with it -- on every turn
+        // for the rest of the session, to be refused every time.
+        let mut runtime = runtime_with_notification();
+        runtime.history_dirty = true;
+        runtime.persist_history();
+
+        runtime.apply_save_result(crate::platform::notification_store::SaveResult {
+            generation: runtime.history_generation,
+            requested: 1,
+            retained: 1,
+            error: Some("no room on the device".into()),
+        });
+        assert!(runtime.history_dirty, "a failure is worth one more offer");
+
+        // Whatever that offer meets -- a store that has given up, or none at all -- the history
+        // stops being owed rather than being rebuilt for nobody.
+        runtime.persist_history();
+        assert!(!runtime.history_dirty);
     }
 
     #[test]

@@ -7,7 +7,7 @@
 
 use super::card::{
     BODY_LINE_HEIGHT, BODY_LINES, CARD_GAP, CARD_WIDTH, Card, CardColors, CardIntent, CardRecord,
-    CardZone, EXPANDED_BODY_LINES, MAX_CARD_HEIGHT,
+    CardZone, EXPANDED_BODY_LINES, TYPICAL_CARD_HEIGHT,
 };
 use crate::shared::ui::{IconGlyph, Rect, RoundedRect, Text};
 
@@ -32,14 +32,21 @@ const ARRIVAL_SLIDE: f32 = CARD_WIDTH + OUTER_PADDING;
 const TOP_PADDING: f32 = 10.0;
 /// How much room the column leaves above the bottom of the output.
 const BOTTOM_MARGIN: f32 = 12.0;
-/// What one more card costs: its own worst-case height and the gap above it.
-const CARD_STEP: u32 = MAX_CARD_HEIGHT as u32 + CARD_GAP as u32;
+/// What one more card costs: an ordinary card's height and the gap above it.
+///
+/// [`TYPICAL_CARD_HEIGHT`] rather than the worst case, because this number decides how long the
+/// column is and how tall the surface holding it is at once. Counting a block of buttons into
+/// every slot spends the screen on room that most notifications never ask for; counting the
+/// ordinary card spends it on cards. What that costs is stated on [`ToastStack::cards`], which is
+/// where the column runs out.
+const CARD_STEP: u32 = TYPICAL_CARD_HEIGHT as u32 + CARD_GAP as u32;
 /// How many cards to keep before any output has said how tall it is.
 ///
 /// Only ever used for the moment between the shell starting and the compositor answering, and
-/// for the pure tests that have no compositor to ask. The reference stands on the same number
-/// for the same reason.
-pub(crate) const DEFAULT_VISIBLE_CARDS: usize = 4;
+/// for the pure tests that have no compositor to ask. Held at what [`visible_cards`] answers for
+/// an ordinary 1080p panel, so the first surface a common setup allocates is already the right
+/// one and the count never has to move once the output reports its mode.
+pub(crate) const DEFAULT_VISIBLE_CARDS: usize = 6;
 
 pub(crate) const SURFACE_WIDTH: u32 = (CARD_WIDTH + OUTER_PADDING * 2.0) as u32;
 
@@ -67,10 +74,15 @@ const RESERVED_EXPANSION: u32 = opened_body_extra(EXPANDED_BODY_LINES);
 /// How many cards an output this tall has room for, and never fewer than one.
 ///
 /// A column is as long as the screen it is on: a laptop panel should not be asked to draw past
-/// its own edge, and a tall monitor has no reason to stop at four when it could show ten. The
-/// count is measured against the tallest a card can be rather than a typical one, because every
-/// card is drawn inside the surface this number sizes — counting against an average would clip
-/// exactly the cards that earned their height.
+/// its own edge, and a tall monitor has no reason to stop at six when it could show fourteen. The
+/// count is measured against [`TYPICAL_CARD_HEIGHT`] — the card an application that sends no
+/// buttons gets, which is nearly all of them — rather than against a card carrying a full block
+/// of them. Counting the worst case gives every slot room for two rows of buttons that most
+/// columns never draw, and on a 1080p panel that is two whole cards spent on nothing.
+///
+/// The cost is that a column whose cards *do* carry buttons is longer than the surface counted
+/// for it. [`ToastStack::cards`] is where that is answered, and it answers by dropping the cards
+/// that no longer fit rather than drawing them past the surface's edge.
 ///
 /// [`RESERVED_EXPANSION`] comes off the screen before any card is counted, so the column stops
 /// one card short of what it could physically hold and the room to open one is always there.
@@ -88,11 +100,14 @@ pub(crate) const fn visible_cards(output_height: u32) -> usize {
     if fits < 1 { 1 } else { fits as usize }
 }
 
-/// How tall the surface must be to hold that many cards at their worst.
+/// How tall the surface must be to hold that many ordinary cards.
 ///
 /// The collapsed column only: the cards themselves, with no room for an opened one. The surface a
 /// column is actually allocated is [`expanded_surface_height`], which adds that room permanently;
 /// this is the geometry the cards are laid out against inside it.
+///
+/// Sized from the same [`CARD_STEP`] the count is measured against, which is what keeps the two
+/// from disagreeing: a screen that reports six has a surface six ordinary cards fit exactly.
 pub(crate) const fn surface_height(visible: usize) -> u32 {
     let visible = if visible < 1 { 1 } else { visible as u32 };
     TOP_PADDING as u32 + visible * CARD_STEP - CARD_GAP as u32 + BOTTOM_MARGIN as u32
@@ -115,6 +130,23 @@ pub(crate) const fn surface_height(visible: usize) -> u32 {
 /// to the cards actually drawn, so the height above them is transparent and clicks through.
 pub(crate) const fn expanded_surface_height(visible: usize, lines: u16) -> u32 {
     surface_height(visible) + opened_body_extra(lines)
+}
+
+/// The lowest a card may be drawn to: the allocated surface, less the margin it keeps off its own
+/// bottom edge.
+///
+/// Measured against the full [`EXPANDED_BODY_LINES`] surface rather than the collapsed one, and
+/// that is not a shortcut. A column of two or more is only ever reported for a screen that had
+/// room for the whole reservation — [`visible_cards`] subtracts it before counting a single card —
+/// so a surface that tall is exactly what those columns are allocated. Below that the count falls
+/// to its floor of one, and the floor outranks this bound: the one card is drawn whatever it
+/// measures, because a screen too short for it is one the column was never readable on.
+///
+/// The band the reservation holds is fair game for cards to grow into. It is room the screen
+/// already gave up, and whether it is spent on one card opening or on the last card of a column
+/// that ran long, it is spent on a notification either way.
+const fn column_bottom(visible: usize) -> f32 {
+    expanded_surface_height(visible, EXPANDED_BODY_LINES) as f32 - BOTTOM_MARGIN
 }
 
 /// How many body lines an opened card may show on an output this tall.
@@ -218,7 +250,22 @@ impl ToastStack {
     /// The offset lives here rather than in the scene because [`Self::hit`] and [`Self::hover`]
     /// share this function: a card is pressed or highlighted exactly where it is drawn,
     /// mid-arrival included.
+    ///
+    /// # Where the column runs out
+    ///
+    /// The count is measured against an ordinary card, so a column can be handed cards that add
+    /// up to more than the surface counted for them: every card carrying a full block of buttons,
+    /// or an opened card underneath several of them. The rule is that a card is placed only if it
+    /// ends inside [`column_bottom`], and the first card is placed regardless.
+    ///
+    /// Dropped, not truncated. A card half outside the surface would keep its dismiss control
+    /// somewhere the pointer cannot reach and read as a rendering fault rather than as a full
+    /// column, and everything downstream of this function — the scene, the hit test, the input
+    /// region — takes its cards from here, so a card that is not placed is not drawn, not pressed
+    /// and not hovered either. What the user loses is the oldest toast in a column that was
+    /// already overfull; it is still in the centre, and the ones above it are whole.
     pub(crate) fn cards(self, records: &[CardRecord<'_>]) -> Vec<Card> {
+        let bottom = column_bottom(self.visible);
         records
             .iter()
             .take(self.visible)
@@ -230,6 +277,11 @@ impl ToastStack {
                 *top += (card.layout.bounds.height + CARD_GAP) * occupied_share(record);
                 Some(card)
             })
+            .enumerate()
+            .take_while(|(index, card)| {
+                *index == 0 || card.layout.bounds.y + card.layout.bounds.height <= bottom
+            })
+            .map(|(_, card)| card)
             .collect()
     }
 
@@ -352,7 +404,9 @@ mod tests {
     /// The default palette, resolved once for every test that asserts against a colour.
     const COLORS: CardColors = CardColors::resolve(&Theme::DEFAULT.palette);
     use super::*;
-    use crate::notification::card::{BODY_LINES, DEFAULT_ACTION, TIMEOUT_BAR_HEIGHT};
+    use crate::notification::card::{
+        BODY_LINES, DEFAULT_ACTION, MAX_CARD_HEIGHT, TIMEOUT_BAR_HEIGHT,
+    };
     use crate::notification::markup::BodyLink;
     use crate::notification::model::{NotificationAction, NotificationId, Urgency};
 
@@ -401,9 +455,12 @@ mod tests {
     #[test]
     fn the_column_keeps_a_card_back_so_one_can_always_be_opened() {
         // What the reservation costs, on the screens people actually have. Roughly a slot each —
-        // the room one opened card needs is a little under one card's step, so which side of a
+        // the room one opened card needs is a little over one card's step, so which side of a
         // step it lands on decides whether it takes one slot or two.
-        for (height, cards) in [(768, 2), (1080, 4), (1440, 6), (1600, 6), (2160, 9)] {
+        //
+        // These counts rose when the step stopped reserving a block of buttons in every slot:
+        // 1080p went from four to the six it has room for, and every other screen gained with it.
+        for (height, cards) in [(768, 3), (1080, 6), (1440, 8), (1600, 9), (2160, 13)] {
             assert_eq!(visible_cards(height), cards, "on a screen of {height}");
         }
 
@@ -756,7 +813,7 @@ mod tests {
     }
 
     #[test]
-    fn the_surface_holds_a_full_stack_of_the_tallest_cards() {
+    fn the_surface_holds_a_full_stack_of_ordinary_cards() {
         let entries = entries(DEFAULT_VISIBLE_CARDS);
         let mut records = records(&entries);
         let cards = ToastStack::default().cards(&records);
@@ -767,19 +824,161 @@ mod tests {
         assert_eq!(cards[0].layout.bounds.y, TOP_PADDING);
         assert_eq!(cards[0].layout.bounds.x, OUTER_PADDING);
         assert_eq!(SURFACE_WIDTH as f32 - (last.x + last.width), OUTER_PADDING);
-        // Ordinary cards leave the surface with room to spare — it is allocated once for the
-        // worst case rather than resized every time a body grows.
-        assert!(last.y + last.height < surface_height(DEFAULT_VISIBLE_CARDS) as f32 - TOP_PADDING);
+        // The count and the surface come off one step, so a full column of ordinary cards lands
+        // exactly one bottom margin above the collapsed surface. Not slack that happened to be
+        // left over — the same arithmetic on both sides, which is what stops the two disagreeing.
+        assert_eq!(
+            last.y + last.height + BOTTOM_MARGIN,
+            surface_height(DEFAULT_VISIBLE_CARDS) as f32
+        );
 
-        // And the worst case is a full stack of cards at the body cap, which still fits.
+        // A body longer than the cap changes none of it: a collapsed card draws two lines
+        // whatever the sender wrote, so the column ends exactly where it did before.
         for record in &mut records {
             record.body_lines = u16::MAX;
         }
-        let tallest = ToastStack::default().cards(&records);
-        let bottom = tallest[DEFAULT_VISIBLE_CARDS - 1].layout.bounds;
+        let flooded = ToastStack::default().cards(&records);
+        assert_eq!(flooded.len(), DEFAULT_VISIBLE_CARDS);
+        let bottom = flooded[DEFAULT_VISIBLE_CARDS - 1].layout.bounds;
+        assert_eq!(bottom.y + bottom.height, last.y + last.height);
+    }
+
+    /// Three commands too wide to share a row, which is what makes a card wrap onto the second
+    /// row [`MAX_CARD_HEIGHT`] reserves and pay for the tallest block a card ever draws.
+    const WIDE_ACTION_WIDTHS: &[f32] = &[200.0, 200.0, 200.0];
+
+    fn wide_actions() -> Vec<NotificationAction> {
+        ["one", "two", "three"]
+            .into_iter()
+            .map(|key| NotificationAction {
+                key: key.into(),
+                label: "A command with a long label".into(),
+            })
+            .collect()
+    }
+
+    #[test]
+    fn a_common_panel_shows_six_cards() {
+        // The number this whole measurement exists to produce. Counting a block of buttons into
+        // every slot only ever answered four on the panel most people are looking at.
+        assert_eq!(visible_cards(1080), 6);
+        // And the pre-compositor default stands on it, so the first surface an ordinary setup
+        // allocates is already the right one.
+        assert_eq!(DEFAULT_VISIBLE_CARDS, visible_cards(1080));
+
+        // Six that genuinely fit, reservation intact — not six that overflow the screen.
+        assert!(expanded_surface_height(6, EXPANDED_BODY_LINES) <= 1080);
+        assert_eq!(expanded_body_budget(1080), EXPANDED_BODY_LINES);
+
+        let entries = entries(6);
+        let records = records(&entries);
+        let cards = ToastStack::new(6).cards(&records);
+        assert_eq!(cards.len(), 6);
+        let last = cards[5].layout.bounds;
+        assert!(last.y + last.height <= column_bottom(6));
+
+        // Six is the floor the screen earns, not a cap. A bigger panel still gets more.
+        assert!(visible_cards(1440) > 6);
+        assert!(visible_cards(2160) > visible_cards(1440));
+    }
+
+    #[test]
+    fn a_column_that_runs_long_drops_its_last_card_instead_of_drawing_it_outside() {
+        // The stated trade. Slots are counted against an ordinary card, so six cards that each
+        // carry a full block of buttons add up to more than the surface allocated for them.
+        let mut entries = entries(6);
+        let actions = wide_actions();
+        for entry in &mut entries {
+            entry.actions = actions.clone();
+        }
+        let mut records = records(&entries);
+        for record in &mut records {
+            record.action_widths = WIDE_ACTION_WIDTHS;
+        }
+        assert_eq!(records[0].height(), MAX_CARD_HEIGHT);
+
+        let stack = ToastStack::new(6);
+        let cards = stack.cards(&records);
+
+        // Exactly one card short, and the one that went is gone whole rather than hanging off
+        // the bottom edge of the surface.
+        assert_eq!(cards.len(), 5);
+        let last = cards[4].layout.bounds;
         assert!(
-            bottom.y + bottom.height <= surface_height(DEFAULT_VISIBLE_CARDS) as f32 - TOP_PADDING
+            last.y + last.height <= column_bottom(6),
+            "a drawn card ends at {} past a surface that stops at {}",
+            last.y + last.height,
+            column_bottom(6)
         );
+
+        // Everything downstream takes its cards from one place, so the dropped card is not in
+        // the input region and answers neither a press nor a hover.
+        assert_eq!(stack.input_region(&records).len(), 5);
+        let past = last.y + last.height + CARD_GAP + 1.0;
+        assert_eq!(stack.card_at(last.x + 4.0, past, &records), None);
+        assert_eq!(stack.hover(last.x + 4.0, past, &records), None);
+        assert_eq!(stack.hit(last.x + 4.0, past, &records), None);
+        // And the scene draws the five it kept, never the six it was handed.
+        assert_eq!(
+            stack.scene(&records, None, 1.0, COLORS).icon_glyphs.len(),
+            5
+        );
+    }
+
+    #[test]
+    fn the_first_card_is_drawn_however_tall_it_is() {
+        // The floor outranks the bound. A card opened to the full budget and carrying a wrapped
+        // block of commands is taller than the column a one-card screen was allocated, and it is
+        // still the notification the user was sent — dropping it would lose it outright.
+        let mut entries = entries(1);
+        entries[0].actions = wide_actions();
+        let mut records = records(&entries);
+        records[0].action_widths = WIDE_ACTION_WIDTHS;
+        records[0].body_lines = EXPANDED_BODY_LINES;
+        records[0].expanded = true;
+
+        let stack = ToastStack::new(1);
+        let cards = stack.cards(&records);
+
+        assert_eq!(cards.len(), 1);
+        assert!(
+            cards[0].layout.bounds.y + cards[0].layout.bounds.height > column_bottom(1),
+            "the card no longer overruns, so this no longer tests the floor"
+        );
+    }
+
+    #[test]
+    fn no_card_is_ever_drawn_past_the_surface_it_was_counted_for() {
+        // The whole safety property of counting against an ordinary card: whatever a column is
+        // handed, only the first card may exceed the room the screen gave it.
+        let actions = wide_actions();
+        for height in [240, 600, 720, 768, 800, 1080, 1200, 1440, 1600, 2160, 4320] {
+            let visible = visible_cards(height);
+            let mut entries = entries(visible);
+            for entry in &mut entries {
+                entry.actions = actions.clone();
+            }
+            let mut records = records(&entries);
+            for record in &mut records {
+                record.action_widths = WIDE_ACTION_WIDTHS;
+                record.body_lines = u16::MAX;
+            }
+            // The worst a column can be asked to hold: every card at its cap, and one of them
+            // opened into the band the reservation kept back.
+            records[0].body_lines = EXPANDED_BODY_LINES;
+            records[0].expanded = true;
+
+            let cards = ToastStack::new(visible).cards(&records);
+            assert!(!cards.is_empty(), "the floor held nothing on {height}");
+            for card in cards.iter().skip(1) {
+                let bottom = card.layout.bounds.y + card.layout.bounds.height;
+                assert!(
+                    bottom <= column_bottom(visible),
+                    "a card ends at {bottom} past the {} a screen of {height} allows",
+                    column_bottom(visible)
+                );
+            }
+        }
     }
 
     #[test]

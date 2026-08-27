@@ -18,17 +18,41 @@ use crate::shared::ui::{
 pub(crate) const CARD_WIDTH: f32 = 380.0;
 /// The tallest a card can be: a body at its line cap with a full block of buttons under it.
 ///
-/// No card is drawn at this height unless its message earns it. It exists so a surface can be
-/// allocated once, up front, for the worst case it may have to show.
+/// No card is drawn at this height unless its message earns it. The block is [`ACTION_ROWS`] deep
+/// because that is the most a card ever wraps its commands onto. A card whose buttons all fit on
+/// one row is exactly one row shorter, and a card with no buttons pays nothing for the cap at all.
 ///
-/// The block is [`ACTION_ROWS`] deep because that is the most a card ever wraps its commands
-/// onto. A card whose buttons all fit on one row is exactly one row shorter, and a card with no
-/// buttons pays nothing for the cap at all.
+/// Test-only, and that is the point of it. It is the bound [`CardRecord::height`] must never
+/// exceed — the proof that [`ACTION_ROWS`] really does cap what a sender can make a card cost —
+/// and nothing in the shell counts room against it any more. The columns count against
+/// [`TYPICAL_CARD_HEIGHT`] instead, because reserving two rows of buttons in every slot spends a
+/// screen on room almost no notification asks for. Left here as an assertion rather than deleted:
+/// a cap nothing checks is a cap that stops holding.
+#[cfg(test)]
 pub(crate) const MAX_CARD_HEIGHT: f32 = BODY_TOP
     + BODY_LINE_HEIGHT * BODY_LINES as f32
     + ROW_GAP
     + action_block_height(ACTION_ROWS)
     + BOTTOM_INSET;
+/// The height a card is drawn at when it carries no buttons: header, summary, a full collapsed
+/// body, and the deeper margin text ends on.
+///
+/// The ordinary card, not the smallest one. A card whose body is a single line is shorter still,
+/// but nothing may be counted on to be: a body is whatever the sender wrote, and the cap is the
+/// one part of it the card controls. So this is the tallest a card gets without buttons — the
+/// height every notification that sends none is drawn at, which is most of them.
+///
+/// It exists because a column counted against [`MAX_CARD_HEIGHT`] reserves two rows of buttons for
+/// every card whether or not any card has one. That is the right measure for a single card's own
+/// worst case and the wrong one for how many fit on a screen: the difference is
+/// [`action_block_height`] plus a row gap per card, which costs a 1080p column two of its slots to
+/// hold room no ordinary notification asks for.
+///
+/// The trade this buys is real and is named where it bites, in [`super::toast_stack::ToastStack`]:
+/// a column of cards that do carry buttons runs longer than the surface counted for it, and the
+/// cards past the end are dropped rather than drawn outside it.
+pub(crate) const TYPICAL_CARD_HEIGHT: f32 =
+    BODY_TOP + BODY_LINE_HEIGHT * BODY_LINES as f32 + TEXT_BOTTOM_INSET;
 pub(crate) const CARD_GAP: f32 = 6.0;
 
 const CARD_RADIUS: f32 = 16.0;
