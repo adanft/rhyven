@@ -2233,12 +2233,23 @@ render_check() {
     sleep 3.5
     shot render-3-wifi-section-expanded
 
+    # The rescan control at rest, which no other frame catches: opening the
+    # section starts a scan, and a running scan is the one state this control
+    # fills in. Taken here rather than after the modal steps, because those
+    # leave the adapter off and a control centre with Wi-Fi off draws no
+    # "Available networks" heading to photograph. Waiting the burst out
+    # (SCAN_BURST, 25s in runtime.rs) also settles the list the modal step
+    # below then aims into.
+    inject "move $PARK_X $PARK_Y"
+    sleep 28
+    shot render-4-wifi-rescan-at-rest
+
     # The password modal, which is also where the keyboard questions live.
     inject "move $PILL_X $(list_entry_y "$HEADING_AFTER_INFO" 0)"
     sleep 0.3
     inject "click left"
     sleep 5
-    shot render-4-password-modal
+    shot render-5-password-modal
 
     # --- the three steps that reported NO CHANGE in the last sweep ----------
     #
@@ -2249,33 +2260,33 @@ render_check() {
     sleep 0.3
     inject "click left"
     sleep 0.6
-    shot render-5-modal-field-focused
+    shot render-6-modal-field-focused
 
     inject "type Sweep-Test_2026"
     sleep 1.0
-    shot render-6-modal-typed
+    shot render-7-modal-typed
 
     inject "move $MODAL_REVEAL_X $MODAL_FIELD_MID"
     sleep 0.5
-    shot render-7-modal-reveal-hover
+    shot render-8-modal-reveal-hover
 
     inject "click left"
     sleep 1.0
-    shot render-8-modal-revealed
+    shot render-9-modal-revealed
 
     inject "click left"
     sleep 1.0
-    shot render-9-modal-hidden-again
+    shot render-10-modal-hidden-again
 
     # Leave the machine as it was found: abandon the question, close the panel.
     inject "move $MODAL_CANCEL_X $MODAL_ANSWERS_Y"
     sleep 0.3
     inject "click left"
     sleep 1.5
-    shot render-10-modal-cancelled
+    shot render-11-modal-cancelled
     inject "key escape"
     sleep 1.0
-    shot render-11-panel-closed
+    shot render-12-panel-closed
 
     # --- the application mixer ---------------------------------------------
     #
@@ -2292,7 +2303,7 @@ render_check() {
         sleep 0.3
         inject "click left"
         sleep 2.5
-        shot render-12-output-section-expanded
+        shot render-13-output-section-expanded
         # A notch at a time with the section's own settle between them. One
         # twelve-notch burst is coalesced into far less than twelve lines, and
         # the mixer is the last thing in the tallest section this panel has.
@@ -2303,11 +2314,11 @@ render_check() {
             notch=$((notch + 1))
         done
         sleep 1.0
-        shot render-13-application-volumes
+        shot render-14-application-volumes
         inject "key escape"
         sleep 1.0
     else
-        printf '  %-28s %s\n' render-13-application-volumes \
+        printf '  %-28s %s\n' render-14-application-volumes \
             'skipped: no sound server, so the panel draws no audio section at all'
     fi
 
@@ -3162,10 +3173,11 @@ wifi_layout() {
 }
 wifi_layout
 
-# B6: the rescan control's three looks. At rest it is the raised control tone,
-# under the pointer the hover tone, and while a scan runs it is recessed into
-# the row — drawn deliberately unpressable, because a running scan refuses a
-# press (scene.rs:1470-1518).
+# B6: the rescan control's three looks. At rest it carries no disc at all — the
+# mark stands on the panel, the way the heading beside it does — under the
+# pointer it takes the hover tone, and while a scan runs it fills with the row's
+# own tone, the one state that gives it a surface, because a running scan
+# refuses a press (scene.rs, the `WifiScan` branch of `draw_row`).
 RESCAN_BOX="$((CONTENT_X + CONTENT_W - CONTROL_SIZE)) $((WIFI_SCAN_ROW - 3)) $CONTROL_SIZE $CONTROL_SIZE"
 
 expect_colour 'opening Wi-Fi puts the rescan mark to work' row $RESCAN_BOX
@@ -3183,8 +3195,8 @@ fi
 
 # The scan runs itself out after SCAN_BURST (25s, runtime.rs:49-50); waiting is
 # how the resting look gets checked at all.
-RESCAN_SETTLED=$(wait_for_role track $RESCAN_BOX 32)
-expect_value 'the rescan control returns to its resting look' track "$RESCAN_SETTLED"
+RESCAN_SETTLED=$(wait_for_role panel $RESCAN_BOX 32)
+expect_value 'the rescan control returns to its resting look' panel "$RESCAN_SETTLED"
 
 # Only now is the network list settled, so only now is it worth measuring.
 discover_content
@@ -3255,8 +3267,8 @@ else
         "$SPIN_ONE then $SPIN_TWO"
 fi
 step wifi-after-rescan any plain 2.0 -- "move $PARK_X $PARK_Y"
-RESCAN_SETTLED=$(wait_for_role track $RESCAN_BOX 32)
-expect_value 'the pressed rescan returns to its resting look' track "$RESCAN_SETTLED"
+RESCAN_SETTLED=$(wait_for_role panel $RESCAN_BOX 32)
+expect_value 'the pressed rescan returns to its resting look' panel "$RESCAN_SETTLED"
 
 # --- the password modal ------------------------------------------------------
 #

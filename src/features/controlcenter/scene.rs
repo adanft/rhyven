@@ -180,28 +180,14 @@ pub(crate) struct Colors {
     /// The hairline around the panel itself.
     panel_border: Color,
     row: Color,
-    /// The step a surface takes under the pointer.
+    /// What anything under the pointer is drawn in — one tone, and the shell's own.
     ///
-    /// A surface role rather than an accent one. The reference layers its window bodies on the
-    /// floor, its cards and rows on `surface`, and its hovered chrome one step above that, so a
-    /// hover is spoken in the same language the panel is built from. Drawn in the accent's
-    /// neighbour instead, a hovered card filled with a tone louder than the badge it surrounds,
-    /// which reads as a state the row is in rather than as the pointer passing over it.
+    /// The same slot the tray menu, the launcher's grid, a notification card's hovered outline
+    /// and the bar's pills all take, and the one [`ControlColors::resolve`] draws its own hover
+    /// from. A panel that answered the pointer in a tone of its own would be the single surface
+    /// where a hover means something different, which is what the pointer crossing between them
+    /// would say.
     row_hover: Color,
-    /// What is written on [`Self::row_hover`].
-    ///
-    /// Named rather than borrowed from `text`, for the reason [`Self::control`] gives: ink over a
-    /// fill has to move when the fill does. The accent's own foreground cannot serve here — it is
-    /// near-black, which is legible on the accent and invisible on a surface step.
-    on_row_hover: Color,
-    /// The hairline an entry grows while the pointer is anywhere on it.
-    ///
-    /// Not [`Self::row_hover`], because a hover tone is a step *between surfaces* and this line
-    /// has no surface to step from: the entry carries no border until the pointer arrives. One
-    /// pixel of a surface tone is what this shell draws every ordinary hairline in, so the entry
-    /// would read as having merely grown a border rather than as being pointed at. A notification
-    /// card names its own hover outline separately for the same reason.
-    row_hover_border: Color,
     text: Color,
     text_muted: Color,
     accent: Color,
@@ -224,9 +210,7 @@ impl Colors {
             panel: palette.background,
             panel_border: palette.border,
             row: palette.surface,
-            row_hover: palette.surface_hover,
-            on_row_hover: palette.text,
-            row_hover_border: palette.secondary,
+            row_hover: palette.secondary,
             text: palette.text,
             text_muted: palette.text_muted,
             // The reference's accent for lit badges, lit subtitles and slider fills is its
@@ -1912,24 +1896,26 @@ fn draw_row(
             let action = wifi_scan_action(bounds);
             let hovered = highlighted(ControlTarget::Glyph(index));
             // A circle whatever it measures, because the radius is half its width — the shape a
-            // notification card's controls take. Drawn at rest as well as hovered: a mark with
-            // no surface under it does not say it can be pressed until the pointer is already
-            // on it, and a surface that only appears on hover changes shape as it arrives.
+            // notification card's controls take.
+            //
+            // Nothing is drawn behind the mark at rest: the heading it sits in is words on the
+            // panel, and the panel is already the surface this mark reads against. A disc there
+            // would be a plate under one glyph on a row that has none.
             //
             // A scan already running refuses a press — `target_at` and `press_intent` both do —
-            // so it is drawn recessed rather than raised. Keeping the pressable tone under a
-            // mark that answers nothing is the panel advertising a control it will not honour,
-            // and the pointer cannot correct the impression: a busy scan is not a hover target,
-            // so nothing lights up to say otherwise. The shape is held either way, because the
-            // control has not gone anywhere — only its turn has.
-            scene.shapes.push(control::circle(
-                action,
-                if busy {
-                    colors.row
-                } else {
-                    colors.control.fill(hovered)
-                },
-            ));
+            // so it takes the row's own tone, which is the one state where this control carries
+            // a surface at all: a mark turning on a disc that appeared when the scan started
+            // says the control is busy rather than merely pointed at.
+            if busy || hovered {
+                scene.shapes.push(control::circle(
+                    action,
+                    if busy {
+                        colors.row
+                    } else {
+                        colors.control.fill(hovered)
+                    },
+                ));
+            }
             // Hover is ignored outright while a scan runs rather than merely never arriving.
             // `targets` does not offer a busy scan, so today nothing can highlight one — but a
             // control whose look depends on that staying true is one hover feedback returns to
@@ -1944,7 +1930,7 @@ fn draw_row(
                     OverlayIconGlyph {
                         content: "\u{f110}".to_owned(),
                         visual_bounds: action,
-                        style: TextStyle::new(FontStack::SYMBOLS, BADGE_GLYPH_SIZE, ink),
+                        style: TextStyle::new(FontStack::SYMBOLS, control::GLYPH_SIZE, ink),
                     },
                     spin,
                 ));
@@ -1952,8 +1938,8 @@ fn draw_row(
                 scene.text.push(glyph_text(
                     "\u{f0453}",
                     action,
-                    action.glyph_baseline(BADGE_GLYPH_SIZE),
-                    BADGE_GLYPH_SIZE,
+                    action.glyph_baseline(control::GLYPH_SIZE),
+                    control::GLYPH_SIZE,
                     ink,
                 ));
             }
@@ -2073,12 +2059,9 @@ fn draw_row(
                 colors.text_muted
             }
         });
-        let glyph_color = if glyph_hovered {
-            // Every filled badge writes in its own fill's foreground, and the two fills no longer
-            // share one: a hover is a surface step, so the mark on it is ordinary ink, while the
-            // accent's near-black foreground would sink into it.
-            colors.on_row_hover
-        } else if card && lit {
+        let glyph_color = if glyph_hovered || (card && lit) {
+            // Every filled badge writes in the fill's own foreground — accent and hover fills
+            // alike drown ordinary ink.
             colors.on_accent
         } else if muted && !is_quick(Some(control)) {
             // A mute the user pressed is a toggle that is on, which is how the reference draws
@@ -2166,7 +2149,7 @@ fn draw_row(
             title_baseline,
             CARD_TITLE_SIZE,
             if body_hovered {
-                colors.on_row_hover
+                colors.on_accent
             } else {
                 colors.text
             },
@@ -2187,7 +2170,7 @@ fn draw_row(
             // give way to the hover ink: on that fill, an accent subtitle is the one line that
             // would stop being legible.
             if body_hovered {
-                colors.on_row_hover
+                colors.on_accent
             } else if lit {
                 colors.accent
             } else {
@@ -2361,7 +2344,7 @@ fn draw_row(
                 if entry_hovered {
                     entry_card.border = Some(Border {
                         width: 1.0,
-                        color: colors.row_hover_border,
+                        color: colors.row_hover,
                     });
                 }
                 scene.shapes.push(entry_card);
@@ -2381,7 +2364,7 @@ fn draw_row(
                 // press goes, so "Disconnect" needs no second tone to say it again.
                 let word = action_word(device);
                 let word_color = if action_hovered {
-                    colors.on_row_hover
+                    colors.on_accent
                 } else {
                     match (device.action, device.is_default) {
                         (RowAction::Pick, true) | (RowAction::Busy, _) => colors.text_muted,
@@ -2415,7 +2398,7 @@ fn draw_row(
                         remove.text_baseline(VALUE_SIZE),
                         VALUE_SIZE,
                         if remove_hovered {
-                            colors.on_row_hover
+                            colors.on_accent
                         } else {
                             colors.accent
                         },
@@ -2916,7 +2899,7 @@ mod tests {
             border.border,
             Some(Border {
                 width: 1.0,
-                color: COLORS.row_hover_border,
+                color: COLORS.row_hover,
             })
         );
     }
@@ -4068,8 +4051,8 @@ mod tests {
         };
         assert_eq!(ink(&resting, "Wireless"), colors.text);
         assert_eq!(ink(&resting, "Enabled"), colors.accent);
-        assert_eq!(ink(&hovered, "Wireless"), colors.on_row_hover);
-        assert_eq!(ink(&hovered, "Enabled"), colors.on_row_hover);
+        assert_eq!(ink(&hovered, "Wireless"), colors.on_accent);
+        assert_eq!(ink(&hovered, "Enabled"), colors.on_accent);
 
         // The badge keeps its own hover: it turns the thing on, and the body opens its details.
         // A badge that lit with the body would promise the press it does not take.
@@ -4082,59 +4065,6 @@ mod tests {
                     .any(|shape| shape.bounds == badge && shape.fill == colors.accent)
             );
         }
-    }
-
-    #[test]
-    fn a_hovered_card_takes_a_surface_step_and_never_the_accent() {
-        let card = [Control {
-            section: Some(Section::Bluetooth),
-            ..heading(ControlKind::Switch {
-                on: true,
-                state: "Enabled".into(),
-            })
-        }];
-        let palette = &Theme::DEFAULT.palette;
-        let colors = Colors::resolve(palette);
-        let layout = Layout::anchored(1920, 1080, 960.0, &card, 0);
-        let bounds = layout.row_for(&card, 0);
-        let hovered = compose(View {
-            pointer_hover: Some(ControlTarget::Chevron(0)),
-            ..view(&card)
-        });
-        let fill = hovered
-            .shapes
-            .iter()
-            .find(|shape| shape.bounds == bounds)
-            .expect("a hovered card is filled")
-            .fill;
-
-        // A hover is a step between surfaces, which is how the reference layers this panel:
-        // bodies on the floor, rows on `surface`, anything under the pointer one above that.
-        assert_eq!(fill, palette.surface_hover);
-        // And emphatically not an accent role. A whole card filled with one says the thing is
-        // switched on — which is the badge's sentence, and the badge says it alone.
-        assert_ne!(fill, colors.accent);
-        assert_ne!(fill, palette.secondary);
-        // Which the badge goes on doing while the body is merely pointed at.
-        assert!(
-            hovered
-                .shapes
-                .iter()
-                .any(|shape| shape.bounds == layout.glyph_for(&card, 0)
-                    && shape.fill == colors.accent)
-        );
-        // The ink follows the fill it sits on. The accent's own foreground is near-black, which
-        // is what makes it legible on the accent and invisible on a surface step.
-        assert_eq!(
-            hovered
-                .text
-                .iter()
-                .find(|run| run.content == "Wireless")
-                .expect("a hovered card still writes its name")
-                .style
-                .color,
-            colors.on_row_hover
-        );
     }
 
     #[test]
@@ -5740,7 +5670,7 @@ mod tests {
             shape.bounds == entry
                 && shape
                     .border
-                    .is_some_and(|border| border.color == colors.row_hover_border)
+                    .is_some_and(|border| border.color == colors.row_hover)
         }));
         assert!(
             scene
@@ -5776,7 +5706,7 @@ mod tests {
                 shape.bounds == entry
                     && shape
                         .border
-                        .is_some_and(|border| border.color == colors.row_hover_border)
+                        .is_some_and(|border| border.color == colors.row_hover)
             }));
             assert!(
                 scene
@@ -6001,7 +5931,7 @@ mod tests {
     }
 
     #[test]
-    fn the_scan_control_wears_the_card_control_pill() {
+    fn the_scan_control_stands_on_the_panel_until_it_is_pointed_at() {
         let controls = vec![Control {
             id: ControlId::WifiScan,
             section: None,
@@ -6016,34 +5946,47 @@ mod tests {
                 .shapes
                 .into_iter()
                 .find(|shape| shape.bounds == action)
-                .expect("a pill under the scan mark")
         };
-        let ink = |hover| {
+        let mark = |hover| {
             scan_control(&controls, hover)
                 .text
                 .into_iter()
                 .find(|text| text.content == "\u{f0453}")
                 .expect("the scan mark")
                 .style
-                .color
         };
 
-        // A circle whatever it measures, because the radius is half its width — a notification
-        // card's controls and this one are the same kind of thing and have to read as one.
-        let rest = pill(None);
-        assert_eq!(rest.radii, CornerRadii::all(action.width * 0.5));
-        assert_eq!(rest.fill, COLORS.control.background);
-        assert_eq!(ink(None), COLORS.text_muted);
+        // Nothing behind the mark at rest. The heading it sits in is words on the panel, so the
+        // panel is already the surface this mark reads against, and a disc there would be a
+        // plate under one glyph on a row that has none.
+        assert!(pill(None).is_none());
+        assert_eq!(mark(None).color, COLORS.text_muted);
 
-        let hovered = pill(Some(ControlTarget::Glyph(0)));
+        // Under the pointer it takes the shell's one control pair — a circle whatever it
+        // measures, because the radius is half its width.
+        let hovered = pill(Some(ControlTarget::Glyph(0))).expect("a pointed-at control fills");
         assert_eq!(hovered.radii, CornerRadii::all(action.width * 0.5));
         assert_eq!(hovered.fill, COLORS.control.hover);
         // The hover accent's own foreground, so the mark stays legible on the accent.
-        assert_eq!(ink(Some(ControlTarget::Glyph(0))), COLORS.control.hover_ink);
+        assert_eq!(
+            mark(Some(ControlTarget::Glyph(0))).color,
+            COLORS.control.hover_ink
+        );
+
+        // The mark is the shared component's own and never the 38px badge's: one set at the
+        // circle's own size fills it edge to edge and reads as a glyph somebody drew a ring
+        // around, which is the drift `control::GLYPH_SIZE` exists to stop.
+        assert_eq!(mark(None).size, control::GLYPH_SIZE);
+        assert_eq!(
+            mark(Some(ControlTarget::Glyph(0))).size,
+            control::GLYPH_SIZE
+        );
+        assert!(control::GLYPH_SIZE < action.width);
+        assert_ne!(control::GLYPH_SIZE, BADGE_GLYPH_SIZE);
     }
 
     #[test]
-    fn a_busy_scan_control_keeps_the_pill_it_had() {
+    fn a_busy_scan_control_is_the_one_state_that_carries_a_surface() {
         let scanning = |busy| {
             vec![Control {
                 id: ControlId::WifiScan,
@@ -6062,9 +6005,8 @@ mod tests {
                 .shapes
                 .into_iter()
                 .find(|shape| shape.bounds == action)
-                .expect("a pill under the scan mark")
         };
-        let spinning_ink = |hover| {
+        let spinning = |hover| {
             scan_control(&busy, hover)
                 .rotated_icon_glyphs
                 .into_iter()
@@ -6072,31 +6014,31 @@ mod tests {
                 .expect("the spinning mark")
                 .glyph
                 .style
-                .color
         };
 
-        // The same surface whether or not a scan is running. A control that grew a pill as it
-        // started would change shape under the pointer that started it.
-        assert_eq!(pill(&busy, None).bounds, pill(&idle, None).bounds);
-        assert_eq!(
-            pill(&busy, None).radii,
-            CornerRadii::all(action.width * 0.5)
-        );
-
-        // But not the same tone: a running scan answers no press, so it is drawn recessed
-        // rather than in the tone a control wears when it can be pressed. The pointer cannot
-        // correct a wrong impression here — a busy scan is not a hover target, so a raised pill
-        // would go on claiming a press nothing will honour for as long as the scan runs.
-        assert_eq!(pill(&idle, None).fill, COLORS.control.background);
-        assert_eq!(pill(&busy, None).fill, COLORS.row);
-        assert_ne!(pill(&busy, None).fill, pill(&idle, None).fill);
-        assert_eq!(spinning_ink(None), COLORS.text_muted);
+        // A running scan answers no press — `target_at` and `press_intent` both turn one away —
+        // and it is the only state this control fills in. The resting mark stands on the panel,
+        // so a disc arriving with the scan is what says "running" rather than a change of tone
+        // between two surfaces the eye has to compare.
+        assert!(pill(&idle, None).is_none());
+        let running = pill(&busy, None).expect("a running scan fills");
+        assert_eq!(running.radii, CornerRadii::all(action.width * 0.5));
+        assert_eq!(running.fill, COLORS.row);
+        assert_ne!(running.fill, COLORS.panel);
+        assert_eq!(spinning(None).color, COLORS.text_muted);
+        // At the same size as the resting mark, so the control does not resize as a scan starts.
+        assert_eq!(spinning(None).size, control::GLYPH_SIZE);
 
         // And hover changes nothing while it runs, because the press it would promise is
-        // refused: `target_at` and `press_intent` both turn a busy scan away.
+        // refused.
         let hover = Some(ControlTarget::Glyph(0));
-        assert_eq!(pill(&busy, hover).fill, COLORS.row);
-        assert_eq!(spinning_ink(hover), COLORS.text_muted);
+        assert_eq!(
+            pill(&busy, hover)
+                .expect("a running scan stays filled")
+                .fill,
+            COLORS.row
+        );
+        assert_eq!(spinning(hover).color, COLORS.text_muted);
     }
 
     #[test]
