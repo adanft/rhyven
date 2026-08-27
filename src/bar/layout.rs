@@ -816,14 +816,13 @@ fn draw_module<'a>(
 ) {
     let bounds = placed.bounds;
     let slot = glyph_slot_width(placed.module);
-    let advance = glyph_advance(placed.module);
     let ink = tint_color(placed.module.tint, colors);
     let baseline_y = centred_baseline(bounds.y, MODULE_HEIGHT, LABEL_SIZE);
     let glyph_slot = Rect::new(
         bounds.x + MODULE_PADDING_X,
-        bounds.y + (MODULE_HEIGHT - advance) * 0.5,
+        bounds.y + (MODULE_HEIGHT - slot) * 0.5,
         slot,
-        advance,
+        slot,
     );
     if placed.module.bitmap_slot {
         // Reported unscaled: the host scales it alongside every other icon it draws, using the
@@ -883,18 +882,14 @@ fn draw_module<'a>(
     }
 }
 
-/// The width a module's mark occupies. The icon font draws every glyph in one advance, so a mark
-/// spelled with two of them — throughput's pair of arrows, one per direction — occupies two.
-fn glyph_slot_width(module: &ModuleContent) -> f32 {
-    glyph_advance(module) * module.glyph.chars().count().max(1) as f32
-}
-
-/// One advance of a module's mark: tray icons and the clock's flanking controls are drawn a size
-/// up, exactly as the reference sizes them; every reading's glyph shares one advance.
+/// The box a module's mark is composed into: tray icons and the clock's flanking controls are
+/// drawn a size up, exactly as the reference sizes them, and every reading's mark shares one box.
 ///
-/// This is also the mark's height, whatever its width: a slot two glyphs wide is still one glyph
-/// tall, and squaring it would push the row's icons off their shared centre line.
-fn glyph_advance(module: &ModuleContent) -> f32 {
+/// One box whatever the mark is spelled with. A mark drawn from two glyphs is still one mark and
+/// still paints one shape — throughput's pair of arrows measures no wider than the widest single
+/// mark on the row — and giving it a box per glyph only centred that shape in twice the room it
+/// needed, holding it half a slot away from the reading it belongs to.
+fn glyph_slot_width(module: &ModuleContent) -> f32 {
     if module.bitmap_slot {
         TRAY_ICON_SIZE
     } else if matches!(module.id, ModuleId::ControlCenter | ModuleId::PowerProfile) {
@@ -1758,31 +1753,19 @@ mod tests {
     }
 
     #[test]
-    fn a_mark_spelled_with_two_glyphs_is_given_two_advances() {
+    fn a_mark_spelled_with_two_glyphs_still_gets_one_box() {
         let pair = crate::bar::modules::network_throughput(crate::platform::network::Throughput {
             transmitted: 152,
             received: 208,
         });
         let single = crate::bar::modules::date("08-12");
 
-        // Throughput is the one mark drawn with two glyphs, so it is the one that must not be
-        // measured at a single advance — the second arrow would otherwise land on the reading.
+        // One box per mark, however many glyphs spell it. The pair paints no wider than the
+        // widest single mark on the row, so a box per glyph left it centred in twice the room it
+        // needed — half a slot of nothing between the arrows and the rate they belong to.
         assert_eq!(pair.glyph.chars().count(), 2);
-        assert_eq!(glyph_slot_width(&pair), MODULE_GLYPH_WIDTH * 2.0);
-        assert_eq!(glyph_slot_width(&single), MODULE_GLYPH_WIDTH);
-    }
-
-    #[test]
-    fn a_wider_mark_is_no_taller_than_a_narrow_one() {
-        let pair = crate::bar::modules::network_throughput(crate::platform::network::Throughput {
-            transmitted: 152,
-            received: 208,
-        });
-
-        // Two advances of width, one of height: the row's marks share a centre line, and a slot
-        // squared off at its own width would lift this one above it.
-        assert_eq!(glyph_advance(&pair), MODULE_GLYPH_WIDTH);
-        assert!(glyph_slot_width(&pair) > glyph_advance(&pair));
+        assert_eq!(glyph_slot_width(&pair), MODULE_GLYPH_WIDTH);
+        assert_eq!(glyph_slot_width(&single), glyph_slot_width(&pair));
     }
 
     #[test]
