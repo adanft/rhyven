@@ -531,6 +531,11 @@ pub(crate) fn compose(scene: &mut OverlayScene, width: i32, height: i32, view: P
 
     // Only when there is something to report. A wrong password used to say nothing at all — the
     // question simply reappeared, which reads as the shell losing the keystrokes.
+    //
+    // The alarm tone rather than the error one: this panel spends no red, and `warning` is the
+    // palette's other role that means something went wrong. It is the warmest tone in every
+    // theme and the only one on this sheet that is neither the accent the answer button wears
+    // nor the ink the question is set in, so a line in it cannot be read as either.
     if let (Some(band), Some(reported)) = (layout.error_line(), error) {
         confine(
             scene,
@@ -540,7 +545,7 @@ pub(crate) fn compose(scene: &mut OverlayScene, width: i32, height: i32, view: P
                 band,
                 band.text_baseline(ERROR_SIZE),
                 ERROR_SIZE,
-                palette.danger,
+                palette.warning,
                 TextAlignment::Start,
             ),
         );
@@ -1205,8 +1210,9 @@ mod tests {
         reporting.error = Some("Wrong password");
         assert_eq!(
             ink(&drawn(reporting), "Wrong password"),
-            Some(PALETTE.danger)
+            Some(PALETTE.warning)
         );
+        assert_ne!(PALETTE.warning, PALETTE.danger);
         assert!(ink(&drawn(view(&control)), "Wrong password").is_none());
     }
 

@@ -546,8 +546,25 @@ impl ControlCenterFeature {
             .and_then(|position| targets.get(position.min(targets.len().saturating_sub(1))))
             .copied();
         if self.rows != previous_rows {
-            self.pointer_hover = None;
+            self.reconcile_pointer_hover();
         }
+    }
+
+    /// Puts the hover back on whatever now sits under a pointer that never moved.
+    ///
+    /// Rows changing is not the pointer leaving. Pressing a card opens its section and rewrites
+    /// the list under a stationary pointer, and a hover dropped there stays dropped until the
+    /// user jiggles the mouse — the panel goes dark under the very control that was just
+    /// pressed. Re-resolved against the rows that exist now, exactly as `reconcile_toast_hover`
+    /// does for a column a new arrival reshuffled.
+    ///
+    /// Cleared only where there is genuinely nothing to light: no pointer on the surface, or a
+    /// question owning it, since nothing behind that scrim answers a press.
+    fn reconcile_pointer_hover(&mut self) {
+        self.pointer_hover = match self.pointer {
+            Some((x, y)) if self.prompt.is_none() => self.layout().target_at(x, y, &self.rows),
+            _ => None,
+        };
     }
 
     /// Rebuilds, and reports whether what the panel actually draws moved.
@@ -2069,7 +2086,9 @@ impl OverlayFeature for ControlCenterFeature {
                     return OverlayEffect::None;
                 }
                 self.scroll = next;
-                self.pointer_hover = None;
+                // The list moved, not the pointer: the same reason a rebuild re-resolves rather
+                // than clears, and the row that slid under the pointer is the one now lit.
+                self.reconcile_pointer_hover();
                 OverlayEffect::Redraw
             }
             SessionInputEvent::PointerLeft => {
@@ -3016,23 +3035,72 @@ mod tests {
         feature
     }
 
-    /// Presses the control that opens whichever row heads `section`.
-    fn press_section(feature: &mut ControlCenterFeature, section: Section) {
+    /// Where the control that opens whichever row heads `section` sits.
+    ///
+    /// A card opens from its body; every other heading has an arrow. Whichever this row is, this
+    /// is the thing a person would aim at.
+    fn section_opener(feature: &ControlCenterFeature, section: Section) -> Rect {
         let index = feature
             .rows
             .iter()
             .position(|row| row.section == Some(section))
             .expect("the row heading this section is showing");
-        // A card opens from its body; every other heading has an arrow. Whichever this row is,
-        // the test presses the thing a person would.
-        let opener = feature
+        feature
             .layout()
             .chevron(&feature.rows, index)
-            .unwrap_or_else(|| feature.layout().card_body(&feature.rows, index));
+            .unwrap_or_else(|| feature.layout().card_body(&feature.rows, index))
+    }
+
+    /// Presses the control that opens whichever row heads `section`.
+    fn press_section(feature: &mut ControlCenterFeature, section: Section) {
+        let opener = section_opener(feature, section);
         feature.press(
             opener.x + opener.width * 0.5,
             opener.y + opener.height * 0.5,
         );
+    }
+
+    #[test]
+    fn pressing_a_card_keeps_the_hover_the_pointer_never_left() {
+        let mut feature = with_a_network();
+        let opener = section_opener(&feature, Section::Wifi);
+        let x = (opener.x + opener.width * 0.5) as i32;
+        let y = (opener.y + opener.height * 0.5) as i32;
+
+        feature.handle_input(SessionInputEvent::PointerMoved { x, y });
+        let lit = feature.pointer_hover.expect("the pointer is on the opener");
+
+        // Opening rewrites the list under a pointer that has not moved, so the thing just
+        // pressed is still the thing under it.
+        feature.press(x as f32, y as f32);
+        assert_eq!(feature.open_section, Some(Section::Wifi));
+        assert_eq!(feature.pointer_hover, Some(lit));
+
+        // And it is still pressable: a second press closes the section it opened.
+        feature.press(x as f32, y as f32);
+        assert!(feature.open_section.is_none());
+        assert_eq!(feature.pointer_hover, Some(lit));
+    }
+
+    #[test]
+    fn a_rebuild_that_moves_the_rows_forgets_a_pointer_that_has_gone() {
+        let mut feature = with_a_network();
+        let closed = feature.rows.len();
+        let opener = section_opener(&feature, Section::Wifi);
+        let x = (opener.x + opener.width * 0.5) as i32;
+        let y = (opener.y + opener.height * 0.5) as i32;
+
+        feature.handle_input(SessionInputEvent::PointerMoved { x, y });
+        assert!(feature.pointer_hover.is_some());
+        feature.handle_input(SessionInputEvent::PointerLeft);
+        assert!(feature.pointer.is_none());
+
+        feature.open_section = Some(Section::Wifi);
+        feature.rebuild();
+
+        // The rows really did change; there is simply no pointer left to resolve against.
+        assert_ne!(feature.rows.len(), closed);
+        assert!(feature.pointer_hover.is_none());
     }
 
     #[test]

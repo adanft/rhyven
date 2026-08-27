@@ -483,8 +483,8 @@ def command_contains(args: argparse.Namespace) -> int:
 
     `classify` answers what a box is FILLED with, which is the wrong question
     for ink: a mark is drawn over a surface far larger than itself, so the
-    surface always wins the count. A muted stream's glyph turns `danger` on a
-    row that stays `row`, and the only way to see it is to ask how much danger
+    surface always wins the count. A muted stream's glyph turns `accent` on a
+    row that stays `row`, and the only way to see it is to ask how much accent
     is in there at all.
     """
     frame = Frame.read(args.ppm)

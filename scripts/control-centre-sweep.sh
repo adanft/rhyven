@@ -2564,12 +2564,10 @@ expect_colour 'the header card is drawn' row \
 
 if [ "$WIRED_PRESENT" -eq 1 ]; then
     if [ "$WIRED_UP" -eq 1 ]; then
-        expect_badge 'ethernet badge with the link up' danger "$COL0_X" "$LINE_NETWORK"
+        expect_badge 'ethernet badge with the link up' accent "$COL0_X" "$LINE_NETWORK"
     else
-        expect_badge 'ethernet badge with the link down' accent "$COL0_X" "$LINE_NETWORK"
+        expect_badge 'ethernet badge with the link down' panel "$COL0_X" "$LINE_NETWORK"
     fi
-    finding 'Ethernet badge is action-coloured while every other card is state-coloured' \
-        'Connected paints it danger and disconnected paints it accent, because it wears the tone of what a press would DO rather than of what the thing IS (scene.rs:1596-1617). Every other card is the other way round: lit is accent, unlit is the panel floor. Deliberate, and reported rather than judged.'
 fi
 
 if [ "$WIRELESS_PRESENT" -eq 1 ]; then
@@ -2622,7 +2620,7 @@ hover_pair() { # name row_x line resting-badge-role
 
 if [ "$WIRED_PRESENT" -eq 1 ]; then
     hover_pair ethernet "$COL0_X" "$LINE_NETWORK" \
-        "$([ "$WIRED_UP" -eq 1 ] && echo danger || echo accent)"
+        "$([ "$WIRED_UP" -eq 1 ] && echo accent || echo panel)"
 fi
 if [ "$WIRELESS_PRESENT" -eq 1 ]; then
     hover_pair wifi "$COL1_X" "$LINE_NETWORK" \
@@ -2922,22 +2920,23 @@ for name, state in now.items():
                     "one stream changes its mute state" \
                     "stream $MUTED_ID went muted=$MUTED_WAS to muted=$MUTED_NOW"
             fi
-            # A muted stream's mark is drawn in `danger` over a row that stays
-            # `row`, so what proves it is how much danger is in the badge box.
+            # A muted stream's mark is drawn in `accent` over a row that stays
+            # `row`, so what proves it is how much accent is in the badge box.
             step park-off-mixer-again any plain 0.4 -- "move $PARK_X $PARK_Y"
-            # A muted stream's mark is the destructive act the badge offers, so
-            # it is drawn in `danger` (scene.rs:1641-1645). Which way the press
-            # went depends on what the application was already doing, so the
-            # mark is checked against the state the stream is actually in.
+            # Muting is a toggle the user switched on, so its mark lights with
+            # the accent every other engaged control wears (scene.rs:1630-1637).
+            # Which way the press went depends on what the application was
+            # already doing, so the mark is checked against the state the
+            # stream is actually in.
             if [ "$MUTED_NOW" = yes ]; then
-                expect_ink 'a muted stream wears the danger tone on its mark' danger \
+                expect_ink 'a muted stream wears the accent on its mark' accent \
                     $((CONTENT_X + 6)) $((MIXER_TOP + 8)) "$GLYPH_BOX" "$GLYPH_BOX" 20
             elif [ -n "$MUTED_ID" ]; then
-                DANGER_INK=$(probe contains "$CURRENT_FRAME" $((CONTENT_X + 6)) \
+                ACCENT_INK=$(probe contains "$CURRENT_FRAME" $((CONTENT_X + 6)) \
                     $((MIXER_TOP + 8)) "$GLYPH_BOX" "$GLYPH_BOX" \
-                    --colour "$COLOR_danger" --tolerance 24 2>/dev/null)
-                expect_value 'an unmuted stream carries no danger on its mark' \
-                    '0 pixels of danger' "${DANGER_INK%% *} pixels of danger"
+                    --colour "$COLOR_accent" --tolerance 24 2>/dev/null)
+                expect_value 'an unmuted stream carries no accent on its mark' \
+                    '0 pixels of accent' "${ACCENT_INK%% *} pixels of accent"
             else
                 undecided 'the mark follows the stream'"'"'s mute state' 'a mark to read' \
                     'no stream changed, so there is no state for the mark to follow'

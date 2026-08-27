@@ -137,8 +137,6 @@ pub(crate) struct Colors {
     /// a rail rather than against a panel.
     slider_track: Color,
     on_accent: Color,
-    /// The tone on the one word that turns something off — the reference's error color.
-    danger: Color,
 }
 
 impl Colors {
@@ -159,7 +157,6 @@ impl Colors {
             track: palette.surface_raised,
             slider_track: palette.border,
             on_accent: palette.on_accent,
-            danger: palette.danger,
         }
     }
 }
@@ -1584,29 +1581,17 @@ fn draw_row(
     //
     // Its hover is its own: the badge turns the thing on and the body opens its details, and a
     // badge that lit with the body would be promising the press it does not take.
+    // Every badge answers the same question, and the wired card is no exception: the reference
+    // paints a card's badge from its state alone — its accent while the thing is on, the floor
+    // while it is off — and never from what pressing it would do. A muted endpoint is off, and a
+    // live link is on.
     let lit = card_is_lit(control);
-    // A muted endpoint's badge is the reference's destructive button, not merely an unlit one:
-    // red is what "this is deliberately silent" looks like, and pressing it is what ends it.
-    let card_muted = card
-        && matches!(
-            (&control.id, &control.kind),
-            (ControlId::Output | ControlId::Input, ControlKind::Info { state, .. })
-                if state == "Muted"
-        );
-    // The wired card's press means disconnect while the link is up and connect while it is
-    // down, and the badge wears the tone of what the press would do — the reference's own
-    // plug-off-in-red, plug-in-neutral pair, translated to this panel's badge.
-    let wired_card = card && control.id == ControlId::Ethernet;
     if glyph_hovered || card {
         scene.shapes.push(RoundedRect::new(
             glyph_bounds,
             CornerRadii::all(ROW_RADIUS),
             if glyph_hovered {
                 colors.row_hover
-            } else if card_muted || (wired_card && lit) {
-                colors.danger
-            } else if wired_card {
-                colors.accent
             } else if lit {
                 colors.accent
             } else {
@@ -1634,15 +1619,16 @@ fn draw_row(
                 colors.text_muted
             }
         });
-        let glyph_color = if glyph_hovered || (card && lit) || card_muted || wired_card {
-            // Every filled badge writes in the fill's own foreground — accent, danger and
-            // hover fills alike drown ordinary ink.
+        let glyph_color = if glyph_hovered || (card && lit) {
+            // Every filled badge writes in the fill's own foreground — accent and hover fills
+            // alike drown ordinary ink.
             colors.on_accent
         } else if muted && !is_quick(Some(control)) {
-            // A pressable muted glyph is the destructive act it offers, as the reference's
-            // mute buttons are; the quick sliders' marks are decoration and merely dim —
-            // brightness borrows `muted` for "no backlight", which is no one's emergency.
-            colors.danger
+            // A mute the user pressed is a toggle that is on, which is how the reference draws
+            // it — its mute buttons light with the accent while the stream is silenced. The
+            // quick sliders' marks are decoration and merely dim: brightness borrows `muted`
+            // for "no backlight", which is nothing anyone switched on.
+            colors.accent
         } else if muted {
             colors.text_muted
         } else if let Some(tone) = info_tone.filter(|_| !card) {
@@ -1891,17 +1877,17 @@ fn draw_row(
                         },
                     ));
                 }
-                // The trailing word, toned as the reference tones it: what turns something off or
-                // drops a link is red, what pressing anything else would do is accent, and the
-                // state that is merely already true is quiet.
+                // The trailing word, toned by whether it is an offer at all: anything the row
+                // will act on wears the accent, and what is merely already true — the endpoint
+                // in use, an attempt still out — stays quiet. The word itself says which way the
+                // press goes, so "Disconnect" needs no second tone to say it again.
                 let word = action_word(device);
                 let word_color = if action_hovered {
                     colors.on_accent
                 } else {
                     match (device.action, device.is_default) {
-                        (RowAction::Switch | RowAction::Link { .. }, true) => colors.danger,
                         (RowAction::Pick, true) | (RowAction::Busy, _) => colors.text_muted,
-                        (_, false) => colors.accent,
+                        _ => colors.accent,
                     }
                 };
                 if let Some(word_area) = layout.device_word(all, index, option) {
@@ -1919,8 +1905,9 @@ fn draw_row(
                     ));
                 }
                 if let Some(remove) = remove_action {
-                    // A word, as the reference offers it — "Forget", in the danger tone — on a
-                    // pill that only surfaces under the pointer.
+                    // A word, as the reference offers it — "Forget" — on a pill that only
+                    // surfaces under the pointer. Accent because it is an offer the row takes,
+                    // which is the one thing its tone has to say.
                     if remove_hovered {
                         scene.shapes.push(pill::capsule(remove, colors.row_hover));
                     }
@@ -1932,7 +1919,7 @@ fn draw_row(
                         if remove_hovered {
                             colors.on_accent
                         } else {
-                            colors.danger
+                            colors.accent
                         },
                         TextAlignment::Center,
                     ));
@@ -3268,7 +3255,7 @@ mod tests {
     }
 
     #[test]
-    fn a_muted_card_and_a_connected_wire_wear_the_danger_tone() {
+    fn every_card_badge_including_the_wire_is_lit_by_state_alone() {
         let card = |id: ControlId, state: &str, healthy: bool| Control {
             id,
             section: None,
@@ -3280,31 +3267,39 @@ mod tests {
                 healthy,
             },
         };
-        let colors = Colors::resolve(&Theme::DEFAULT.palette);
+        let badge = |set: &[Control]| {
+            let bounds = Layout::anchored(1920, 1080, 960.0, set, 0).glyph_for(set, 0);
+            compose(view(set))
+                .shapes
+                .into_iter()
+                .find(|shape| shape.bounds == bounds)
+                .expect("a card fills its badge")
+                .fill
+        };
 
-        // A muted endpoint's badge is the reference's destructive button, not an unlit hole.
-        let muted = vec![card(ControlId::Output, "Muted", false)];
-        let scene = compose(view(&muted));
-        assert!(scene.shapes.iter().any(|shape| shape.fill == colors.danger));
+        // A muted endpoint is a card that is off, so its badge is the hole every off card has.
+        assert_eq!(
+            badge(&[card(ControlId::Output, "Muted", false)]),
+            COLORS.panel
+        );
+        assert_eq!(
+            badge(&[card(ControlId::Output, "50%", true)]),
+            COLORS.accent
+        );
 
-        // The wired badge wears what its press would do: red to take the link down, accent to
-        // bring it up.
-        let up = vec![card(ControlId::Ethernet, "Connected", true)];
-        let scene = compose(view(&up));
-        assert!(scene.shapes.iter().any(|shape| shape.fill == colors.danger));
-        let down = vec![card(ControlId::Ethernet, "Not connected", false)];
-        let scene = compose(view(&down));
-        assert!(!scene.shapes.iter().any(|shape| shape.fill == colors.danger));
-        assert!(scene.shapes.iter().any(|shape| shape.fill == colors.accent));
-
-        // An ordinary quiet card keeps the hole; nothing red about a working speaker.
-        let healthy = vec![card(ControlId::Output, "50%", true)];
-        let scene = compose(view(&healthy));
-        assert!(!scene.shapes.iter().any(|shape| shape.fill == colors.danger));
+        // The wire keeps the same rule instead of colouring what a press would do to it.
+        assert_eq!(
+            badge(&[card(ControlId::Ethernet, "Connected", true)]),
+            COLORS.accent
+        );
+        assert_eq!(
+            badge(&[card(ControlId::Ethernet, "Not connected", false)]),
+            COLORS.panel
+        );
     }
 
     #[test]
-    fn a_muted_stream_glyph_is_the_destructive_act_it_offers() {
+    fn a_muted_stream_glyph_wears_the_accent_of_the_toggle_holding_it() {
         let stream = vec![Control {
             id: ControlId::Stream(7),
             section: None,
@@ -3315,14 +3310,107 @@ mod tests {
                 muted: true,
             },
         }];
-        let colors = Colors::resolve(&Theme::DEFAULT.palette);
         let scene = compose(view(&stream));
         let glyph = scene
             .text
             .iter()
             .find(|run| run.content == "\u{f0386}")
             .expect("the stream draws its mark");
-        assert_eq!(glyph.style.color, colors.danger);
+        assert_eq!(glyph.style.color, COLORS.accent);
+    }
+
+    #[test]
+    fn nothing_the_panel_draws_is_painted_in_the_error_role() {
+        // The panel spends no red. Swept over the states that used to claim it — a silenced
+        // endpoint, a live wire, a connected removable device, a muted stream — because those
+        // are the ones a future edit would reach for it from again.
+        let red = Theme::DEFAULT.palette.danger;
+        let sets: Vec<Vec<Control>> = vec![
+            every_control(),
+            ethernet_open_controls(),
+            vec![
+                Control {
+                    id: ControlId::Output,
+                    section: None,
+                    glyph: "\u{eee8}",
+                    label: "Output".into(),
+                    kind: ControlKind::Info {
+                        detail: None,
+                        state: "Muted".into(),
+                        healthy: false,
+                    },
+                },
+                Control {
+                    id: ControlId::Ethernet,
+                    section: None,
+                    glyph: "\u{eee8}",
+                    label: "Wired".into(),
+                    kind: ControlKind::Info {
+                        detail: None,
+                        state: "Connected".into(),
+                        healthy: true,
+                    },
+                },
+                Control {
+                    id: ControlId::Stream(7),
+                    section: None,
+                    glyph: "\u{f0386}",
+                    label: "Music".into(),
+                    kind: ControlKind::Slider {
+                        value: 40,
+                        muted: true,
+                    },
+                },
+                wifi_control(vec![
+                    DeviceOption {
+                        is_default: true,
+                        removable: true,
+                        meta: Some("Connected".into()),
+                        ..wifi_option("Home")
+                    },
+                    DeviceOption {
+                        action: RowAction::Switch,
+                        is_default: true,
+                        ..wifi_option("Profile")
+                    },
+                ]),
+            ],
+        ];
+
+        for set in &sets {
+            let scene = compose(view(set));
+            let fills = scene
+                .shapes
+                .iter()
+                .chain(&scene.overlays)
+                .chain(&scene.underlays)
+                .map(|shape| shape.fill);
+            for fill in fills {
+                assert_ne!(fill, red, "a shape kept the error role");
+            }
+            let inks = scene
+                .text
+                .iter()
+                .chain(&scene.clipped_text)
+                .chain(scene.confined_text.iter().map(|(_, run)| run))
+                .map(|run| run.style.color)
+                .chain(scene.icon_glyphs.iter().map(|glyph| glyph.style.color))
+                .chain(
+                    scene
+                        .rotated_icon_glyphs
+                        .iter()
+                        .map(|glyph| glyph.glyph.style.color),
+                )
+                .chain(
+                    scene
+                        .clipped_icon_glyphs
+                        .iter()
+                        .map(|(_, glyph)| glyph.glyph.style.color),
+                );
+            for ink in inks {
+                assert_ne!(ink, red, "a glyph kept the error role");
+            }
+        }
     }
 
     #[test]
