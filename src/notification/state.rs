@@ -417,6 +417,18 @@ impl NotificationState {
     /// and they emit no retroactive signal, so a restart cannot replay past notifications.
     pub(crate) fn restore(&mut self, records: Vec<HistoryRecord>, dnd_enabled: bool) {
         self.history.replace(records);
+        if let Some(highest) = self
+            .history
+            .records()
+            .iter()
+            .map(|record| record.id.get())
+            .max()
+        {
+            self.next_id = highest.wrapping_add(1);
+            if self.next_id == 0 {
+                self.next_id = 1;
+            }
+        }
         self.dnd_enabled = dnd_enabled;
     }
 
@@ -556,6 +568,11 @@ impl NotificationState {
                 .records
                 .iter()
                 .all(|record| record.lifecycle.id != candidate)
+                && self
+                    .history
+                    .records()
+                    .iter()
+                    .all(|record| record.id != candidate)
             {
                 return candidate;
             }
@@ -1109,6 +1126,38 @@ mod tests {
         assert_eq!(state.records()[0].lifecycle, live);
         assert_eq!(state.visible_toasts(), &[live]);
         assert_eq!(state.next_deadline(), None);
+    }
+
+    #[test]
+    fn restored_ids_are_not_reused_by_the_next_notification() {
+        let mut state = NotificationState::default();
+        let restored: Vec<_> = [1, 2]
+            .into_iter()
+            .map(|id| HistoryRecord {
+                image: None,
+                id: NotificationId::new(id).expect("nonzero identifier"),
+                app_name: "previous".into(),
+                app_icon: String::new(),
+                desktop_entry: String::new(),
+                summary: "from a previous session".into(),
+                body: "body".into(),
+                actions: Vec::new(),
+                body_links: Vec::new(),
+                urgency: Urgency::Normal,
+                unread: false,
+                received_unix: 0,
+                file: None,
+            })
+            .collect();
+        state.restore(restored, false);
+
+        let next = accepted(state.receive(
+            request(Urgency::Normal, Timeout::SenderDefault),
+            Duration::ZERO,
+            TEST_WALL_CLOCK,
+        ));
+
+        assert_eq!(next.id.get(), 3);
     }
 
     #[test]

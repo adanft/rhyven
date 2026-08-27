@@ -35,13 +35,13 @@ const IMAGE_HEADER_BYTES: usize = 8;
 /// What a sidecar may hold. Four channels at the edge the adapter already caps an image to, plus
 /// its header — a file larger than this was not written by this shell.
 const MAXIMUM_IMAGE_BYTES: usize = 64 * 64 * 4 + IMAGE_HEADER_BYTES;
-/// v3 added the icon identity, v2 the application name and wall-clock receipt time. A v1 file is refused whole
-/// rather than half-restored: the store predates any release, so there is no history worth a
-/// compatibility path that would then be carried forever.
+/// v5 makes sidecar replacement crash-safe. V4 records can be restored because their text columns
+/// are identical, but their unproven sidecars are invalidated during a bounded one-time migration.
+const LEGACY_FORMAT_HEADER: &str = "wayface-notifications v4";
 /// Bumped whenever a field is added, which is what makes an older store fail its header check
 /// and be discarded whole rather than parsed with its columns one position out. History is the
 /// one thing here that is cheap to lose and expensive to misread.
-const FORMAT_HEADER: &str = "wayface-notifications v4";
+const FORMAT_HEADER: &str = "wayface-notifications v5";
 /// The plan's retention budget: at most 500 records OR 64 MiB of stored bytes, whichever binds
 /// first. Image sidecars will draw from this same budget when they land. It doubles as the read
 /// bound, because a file larger than anything we would ever write is corrupt by definition.
@@ -133,7 +133,14 @@ impl StoreRoot {
             return Err("stored history exceeds its size bound".into());
         }
         let text = String::from_utf8(bytes).map_err(|_| "stored history is not UTF-8")?;
-        let mut snapshot = decode(&text)?;
+        let (mut snapshot, migrated) = decode_for_load(&text)?;
+        if migrated {
+            // V4 sidecars carry no provenance. Saving the text-only snapshot first invalidates at
+            // most the retained record IDs, then publishes v5, so none can be attached here even
+            // when the best-effort rewrite is interrupted or fails.
+            let _ = self.save(&snapshot);
+            return Ok(snapshot);
+        }
         for record in &mut snapshot.records {
             record.image = self.read_image(record.id);
         }
@@ -196,19 +203,48 @@ impl StoreRoot {
         let _ = sync_directory(images);
     }
 
+    /// Removes any sidecar that could belong to an older incarnation of a retained ID.
+    ///
+    /// This is deliberately bounded by the retained record limit rather than by directory size.
+    /// Unretained files cannot load, and a later reuse invalidates that ID before publishing it.
+    fn invalidate_retained_images(&self, retained: &[HistoryRecord]) -> Result<(), String> {
+        let images = self.images.as_raw_fd();
+        for record in retained {
+            let name = record.id.get().to_string();
+            let temporary = format!("{name}.new");
+            for stale in [&name, &temporary] {
+                match unlink_child(images, stale) {
+                    Ok(()) => {}
+                    Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
+                    Err(error) => {
+                        return Err(format!(
+                            "unable to invalidate notification image {stale}: {error}"
+                        ));
+                    }
+                }
+            }
+        }
+        sync_directory(images)
+            .map_err(|error| format!("unable to sync notification image invalidation: {error}"))
+    }
+
     /// Replaces the stored snapshot atomically: a crash leaves either the old file or the new
     /// one, never a partial write.
     /// Returns how many records were persisted, which is fewer than the snapshot holds when
     /// the retention budget binds first.
     pub(crate) fn save(&self, snapshot: &Snapshot) -> Result<usize, String> {
         let directory = self.directory_fd();
+        let retained = retained(&snapshot.records);
+        // Invalidate before publishing history. A crash may lose a decorative image, but can never
+        // leave old pixels associated with a newly published record that reused the same ID.
+        self.invalidate_retained_images(retained)?;
         // A leftover temporary from an interrupted save would make O_EXCL fail, so clear it
         // first. Its content is worthless by definition.
         let _ = unlink_child(directory, HISTORY_TEMPORARY);
         let fd = create_private_file(directory, HISTORY_TEMPORARY)
             .map_err(|error| format!("unable to create the history temporary: {error}"))?;
         let text = encode(snapshot);
-        let persisted = retained(&snapshot.records).len();
+        let persisted = retained.len();
         if let Err(error) = write_all_and_sync(File::from(fd), text.as_bytes()) {
             let _ = unlink_child(directory, HISTORY_TEMPORARY);
             return Err(error);
@@ -222,7 +258,7 @@ impl StoreRoot {
             .map_err(|error| format!("unable to sync the history directory: {error}"))?;
         // After the history, and never allowed to fail the save: a picture is a decoration and
         // the records are the thing worth keeping.
-        self.save_images(retained(&snapshot.records));
+        self.save_images(retained);
         Ok(persisted)
     }
 }
@@ -619,6 +655,21 @@ fn decode(text: &str) -> Result<Snapshot, String> {
     })
 }
 
+/// Accepts the one legacy format whose record columns are identical to the current format.
+/// The boolean tells `load` that its sidecars have no provenance and must not be read.
+fn decode_for_load(text: &str) -> Result<(Snapshot, bool), String> {
+    if text.lines().next() != Some(LEGACY_FORMAT_HEADER) {
+        return decode(text).map(|snapshot| (snapshot, false));
+    }
+    let body = text
+        .strip_prefix(LEGACY_FORMAT_HEADER)
+        .ok_or("stored history has an unsupported format")?;
+    let mut migrated = String::with_capacity(FORMAT_HEADER.len().saturating_add(body.len()));
+    migrated.push_str(FORMAT_HEADER);
+    migrated.push_str(body);
+    decode(&migrated).map(|snapshot| (snapshot, true))
+}
+
 fn decode_record(line: &str) -> Result<HistoryRecord, String> {
     let mut fields = line.split(' ');
     if fields.next() != Some("record") {
@@ -987,9 +1038,9 @@ mod tests {
         assert!(decode("").is_err());
         // Neither an older nor a newer format is half-trusted: only this exact one is read.
         assert!(decode("wayface-notifications v3\ndnd 0\n").is_err());
-        assert!(decode("wayface-notifications v5\ndnd 0\n").is_err());
-        assert!(decode("wayface-notifications v4\n").is_err());
-        assert!(decode("wayface-notifications v4\ndnd maybe\n").is_err());
+        assert!(decode("wayface-notifications v6\ndnd 0\n").is_err());
+        assert!(decode("wayface-notifications v5\n").is_err());
+        assert!(decode("wayface-notifications v5\ndnd maybe\n").is_err());
         // One bad entry invalidates the file: a partial restore would silently lose records
         // with no way to tell which ones.
         assert!(
@@ -1366,6 +1417,138 @@ mod tests {
                 .image
                 .is_none()
         );
+    }
+
+    #[test]
+    fn replacing_an_image_with_the_same_id_without_one_cannot_restore_old_pixels() {
+        let root = temporary_root("image-id-reuse");
+        let store = StoreRoot::open_at(explicit(&root)).expect("the store opens");
+        store
+            .save(&Snapshot {
+                dnd_enabled: false,
+                records: vec![with_image(record(1, "first", "body"), 2)],
+            })
+            .expect("the image snapshot saves");
+
+        store
+            .save(&Snapshot {
+                dnd_enabled: false,
+                records: vec![record(1, "unrelated", "body")],
+            })
+            .expect("the replacement snapshot saves");
+
+        let restored = store.load().expect("the replacement snapshot loads");
+        assert_eq!(restored.records[0].summary, "unrelated");
+        assert!(restored.records[0].image.is_none());
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn sidecar_removal_failure_keeps_the_previous_history_authoritative() {
+        let root = temporary_root("image-invalidation-removal-failure");
+        let mut store = StoreRoot::open_at(explicit(&root)).expect("the store opens");
+        store
+            .save(&Snapshot {
+                dnd_enabled: false,
+                records: vec![with_image(record(1, "previous", "body"), 2)],
+            })
+            .expect("the previous snapshot saves");
+        let history = root.join("wayface/notifications/history");
+        let previous = fs::read_to_string(&history)
+            .expect("the previous history is readable")
+            .replacen(FORMAT_HEADER, LEGACY_FORMAT_HEADER, 1);
+        fs::write(&history, &previous).expect("the legacy history is installed");
+        store.images = File::open(&history)
+            .expect("the history descriptor opens")
+            .into();
+
+        let error = store
+            .save(&Snapshot {
+                dnd_enabled: false,
+                records: vec![record(1, "replacement", "body")],
+            })
+            .expect_err("an invalidation failure rejects the replacement");
+
+        assert!(error.contains("unable to invalidate notification image"));
+        assert_eq!(
+            fs::read_to_string(&history).expect("the previous history remains readable"),
+            previous
+        );
+        drop(store);
+
+        let retry = StoreRoot::open_at(explicit(&root)).expect("the store reopens");
+        let restored = retry.load().expect("the legacy migration retries");
+        assert_eq!(restored.records[0].summary, "previous");
+        assert!(restored.records[0].image.is_none());
+        assert_eq!(
+            fs::read_to_string(&history)
+                .expect("the migrated history is readable")
+                .lines()
+                .next(),
+            Some(FORMAT_HEADER)
+        );
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn sidecar_directory_sync_failure_keeps_the_previous_history_authoritative() {
+        let root = temporary_root("image-invalidation-sync-failure");
+        let mut store = StoreRoot::open_at(explicit(&root)).expect("the store opens");
+        store
+            .save(&Snapshot {
+                dnd_enabled: false,
+                records: vec![record(1, "previous", "body")],
+            })
+            .expect("the previous snapshot saves");
+        let history = root.join("wayface/notifications/history");
+        let previous = fs::read_to_string(&history).expect("the previous history is readable");
+        store.images = File::open("/dev/null")
+            .expect("the test failure descriptor opens")
+            .into();
+
+        let error = store
+            .save(&Snapshot {
+                dnd_enabled: true,
+                records: Vec::new(),
+            })
+            .expect_err("an invalidation sync failure rejects the replacement");
+
+        assert!(error.contains("unable to sync notification image invalidation"));
+        assert_eq!(
+            fs::read_to_string(&history).expect("the previous history remains readable"),
+            previous
+        );
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn v4_migration_discards_unproven_sidecars_and_rewrites_the_store_once() {
+        let root = temporary_root("image-v4-migration");
+        let store = StoreRoot::open_at(explicit(&root)).expect("the store opens");
+        let snapshot = Snapshot {
+            dnd_enabled: false,
+            records: vec![with_image(record(7, "legacy", "body"), 2)],
+        };
+        store.save(&snapshot).expect("the current snapshot saves");
+        let history = root.join("wayface/notifications/history");
+        let legacy = fs::read_to_string(&history)
+            .expect("the current history is readable")
+            .replacen(FORMAT_HEADER, LEGACY_FORMAT_HEADER, 1);
+        fs::write(&history, legacy).expect("the legacy header is installed");
+
+        let restored = store.load().expect("the legacy snapshot migrates");
+
+        assert_eq!(restored.records[0].summary, "legacy");
+        assert!(restored.records[0].image.is_none());
+        assert!(!root.join("wayface/notifications/images/7").exists());
+        assert_eq!(
+            fs::read_to_string(&history)
+                .expect("the migrated history is readable")
+                .lines()
+                .next(),
+            Some(FORMAT_HEADER)
+        );
+        let _ = fs::remove_dir_all(&root);
     }
 
     #[test]
