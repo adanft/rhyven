@@ -6,11 +6,14 @@ use crate::platform::preferences;
 use crate::platform::process::{self, DirectCommand};
 use crate::platform::xkb::{KeyAction, KeyInput};
 use crate::runtime::overlay::{
-    OverlayEffect, OverlayFeature, OverlayScene, OverlaySession, PointerButton, PointerCursor,
-    SessionInputEvent,
+    OverlayBackgroundStart, OverlayEffect, OverlayFeature, OverlayScene, OverlaySession,
+    PointerButton, PointerCursor, SessionInputEvent,
 };
 use crate::shared::ui::Rect;
 use crate::theme::Theme;
+use std::ffi::OsStr;
+use std::io;
+use std::process::ExitStatus;
 
 pub(crate) struct PowerMenuFeature {
     model: PowerMenuModel,
@@ -22,6 +25,9 @@ pub(crate) struct PowerMenuFeature {
     theme: Theme,
     width: i32,
     height: i32,
+    pending_command: Option<DirectCommand>,
+    unmap_requested: bool,
+    running_command: Option<process::RunningProcess>,
 }
 
 impl Default for PowerMenuFeature {
@@ -31,6 +37,9 @@ impl Default for PowerMenuFeature {
             theme: preferences::current_theme(),
             width: 0,
             height: 0,
+            pending_command: None,
+            unmap_requested: false,
+            running_command: None,
         }
     }
 }
@@ -40,23 +49,65 @@ impl PowerMenuFeature {
         Layout::centered(self.width, self.height)
     }
 
-    /// Runs an action and dismisses.
-    ///
-    /// The spawn is deliberately fire-and-forget. Several of these commands end this very
-    /// process, so there is nothing meaningful to wait for and nobody left to report a failure
-    /// to — and a menu that lingered to collect an exit status from `poweroff` would just be
-    /// holding a surface open while the machine goes down.
+    /// Stages one action so the session can unmap before starting it.
     fn perform(&mut self, action: SessionAction) -> OverlayEffect {
-        if let Some(command) = build(action) {
-            let _ = process::spawn(command);
+        let Some(command) = build(action) else {
+            crate::platform::error_notification::notify(
+                "Power menu",
+                "unable to build the requested session action",
+            );
+            return OverlayEffect::Dismiss;
+        };
+        self.pending_command = Some(command);
+        OverlayEffect::None
+    }
+
+    fn launch_pending_with(
+        &mut self,
+        launch: impl FnOnce(DirectCommand) -> Result<process::RunningProcess, process::ProcessError>,
+        report: impl FnOnce(&str),
+    ) -> OverlayEffect {
+        let Some(command) = self.pending_command.take() else {
+            return OverlayEffect::None;
+        };
+        self.unmap_requested = false;
+        match launch(command) {
+            Ok(process) => {
+                self.running_command = Some(process);
+                OverlayEffect::None
+            }
+            Err(error) => {
+                report(&error.to_string());
+                OverlayEffect::Dismiss
+            }
         }
-        OverlayEffect::Dismiss
+    }
+
+    fn poll_command_with(&mut self, report: impl FnOnce(&str)) -> OverlayEffect {
+        let Some(process) = self.running_command.as_mut() else {
+            return OverlayEffect::None;
+        };
+        let program = process.program().to_owned();
+        let completion = match process.try_wait() {
+            Ok(None) => return OverlayEffect::None,
+            Ok(Some(status)) => Ok(status),
+            Err(error) => {
+                process.terminate_and_wait();
+                Err(error)
+            }
+        };
+        self.running_command = None;
+        finish_command(&program, completion, report)
     }
 
     fn on_key(&mut self, input: KeyInput) -> OverlayEffect {
-        let KeyInput::Action(action) = input else {
-            // The menu has no text entry, so typed characters are simply not for it.
-            return OverlayEffect::None;
+        let action = match input {
+            KeyInput::Action(action) => action,
+            KeyInput::Text(text) | KeyInput::ComposedText(text) if text == " " => {
+                KeyAction::Activate
+            }
+            // The menu has no text entry, so other typed characters are not for it.
+            KeyInput::Text(_) | KeyInput::ComposedText(_) => return OverlayEffect::None,
         };
         match (self.model.step, action) {
             // Escape backs out one step at a time: out of a confirmation first, and only then out
@@ -68,19 +119,36 @@ impl PowerMenuFeature {
             }
             (Step::Choosing, KeyAction::Dismiss) => OverlayEffect::Dismiss,
 
-            (Step::Choosing, KeyAction::Left { .. }) => redraw_if(self.model.move_selection(-1)),
+            (Step::Choosing, KeyAction::Left { .. } | KeyAction::Backtab) => {
+                redraw_if(self.model.move_selection(-1))
+            }
             (Step::Choosing, KeyAction::Right { .. } | KeyAction::Tab) => {
                 redraw_if(self.model.move_selection(1))
+            }
+            (Step::Choosing, KeyAction::Up) => {
+                let step = self.layout().vertical_step();
+                redraw_if(self.model.selected >= step && self.model.move_selection(-(step as i32)))
+            }
+            (Step::Choosing, KeyAction::Down) => {
+                let step = self.layout().vertical_step();
+                redraw_if(
+                    self.model.selected + step < SessionAction::ALL.len()
+                        && self.model.move_selection(step as i32),
+                )
             }
             (Step::Choosing, KeyAction::Activate) => {
                 self.model.ask(self.model.selected_action());
                 OverlayEffect::Redraw
             }
 
-            (Step::Confirming(_), KeyAction::Left { .. }) => redraw_if(self.model.move_confirm(-1)),
+            (Step::Confirming(_), KeyAction::Left { .. } | KeyAction::Backtab) => {
+                redraw_if(self.model.move_confirm(-1))
+            }
             (Step::Confirming(_), KeyAction::Right { .. } | KeyAction::Tab) => {
                 redraw_if(self.model.move_confirm(1))
             }
+            (Step::Confirming(_), KeyAction::Up) => redraw_if(self.model.move_confirm(-1)),
+            (Step::Confirming(_), KeyAction::Down) => redraw_if(self.model.move_confirm(1)),
             (Step::Confirming(pending), KeyAction::Activate) => match self.model.confirm_choice {
                 ConfirmChoice::Proceed => self.perform(pending),
                 ConfirmChoice::Cancel => {
@@ -177,6 +245,30 @@ impl OverlayFeature for PowerMenuFeature {
         }
     }
 
+    fn start_background(&mut self, _: Option<&str>) -> OverlayBackgroundStart {
+        if self.pending_command.is_none() || self.unmap_requested {
+            return OverlayBackgroundStart::None;
+        }
+        self.unmap_requested = true;
+        OverlayBackgroundStart::Hide
+    }
+
+    fn overlay_unmapped(&mut self) -> OverlayEffect {
+        self.launch_pending_with(process::spawn_tracked, |error| {
+            crate::platform::error_notification::notify("Power menu", error);
+        })
+    }
+
+    fn background_active(&self) -> bool {
+        self.pending_command.is_some() || self.running_command.is_some() || self.unmap_requested
+    }
+
+    fn poll_background(&mut self) -> OverlayEffect {
+        self.poll_command_with(|error| {
+            crate::platform::error_notification::notify("Power menu", error);
+        })
+    }
+
     fn scene(&self, width: i32, height: i32, _caret_visible: bool) -> OverlayScene {
         scene::compose(&self.model, &self.theme, width, height)
     }
@@ -190,6 +282,28 @@ fn build(action: SessionAction) -> Option<DirectCommand> {
         .map(|part| (*part).to_owned())
         .collect();
     process::command_for(&argv, false, None).ok()
+}
+
+fn finish_command(
+    program: &OsStr,
+    completion: io::Result<ExitStatus>,
+    report: impl FnOnce(&str),
+) -> OverlayEffect {
+    let error = match completion {
+        Ok(status) if status.success() => None,
+        Ok(status) => Some(format!(
+            "{} exited with {status}",
+            program.to_string_lossy()
+        )),
+        Err(error) => Some(format!(
+            "unable to wait for {}: {error}",
+            program.to_string_lossy()
+        )),
+    };
+    if let Some(error) = error {
+        report(&error);
+    }
+    OverlayEffect::Dismiss
 }
 
 pub(crate) fn run(control: crate::platform::control::Server) -> Result<(), String> {
@@ -208,10 +322,14 @@ const fn redraw_if(changed: bool) -> OverlayEffect {
 mod tests {
     use super::*;
 
-    fn sized() -> PowerMenuFeature {
+    fn sized_to(width: i32, height: i32) -> PowerMenuFeature {
         let mut feature = PowerMenuFeature::default();
-        feature.resized(1920, 1080);
+        feature.resized(width, height);
         feature
+    }
+
+    fn sized() -> PowerMenuFeature {
+        sized_to(1920, 1080)
     }
 
     fn key(action: KeyAction) -> SessionInputEvent {
@@ -311,6 +429,136 @@ mod tests {
         for action in SessionAction::ALL {
             assert!(build(action).is_some(), "{action:?} builds");
         }
+    }
+
+    #[test]
+    fn tab_and_backtab_walk_both_steps_symmetrically() {
+        let mut feature = sized();
+        feature.handle_input(key(KeyAction::Tab));
+        assert_eq!(feature.model.selected, 1);
+        feature.handle_input(key(KeyAction::Backtab));
+        assert_eq!(feature.model.selected, 0);
+
+        feature.handle_input(key(KeyAction::Activate));
+        feature.handle_input(key(KeyAction::Tab));
+        assert_eq!(feature.model.confirm_choice, ConfirmChoice::Proceed);
+        feature.handle_input(key(KeyAction::Backtab));
+        assert_eq!(feature.model.confirm_choice, ConfirmChoice::Cancel);
+    }
+
+    #[test]
+    fn up_and_down_walk_a_single_row_like_left_and_right() {
+        let mut feature = sized();
+        feature.model.selected = 2;
+
+        feature.handle_input(key(KeyAction::Up));
+        assert_eq!(feature.model.selected, 1);
+        feature.handle_input(key(KeyAction::Down));
+        assert_eq!(feature.model.selected, 2);
+    }
+
+    #[test]
+    fn up_and_down_follow_columns_in_a_responsive_layout() {
+        let mut feature = sized_to(320, 200);
+        assert_eq!(feature.layout().vertical_step(), 3);
+
+        feature.handle_input(key(KeyAction::Down));
+        assert_eq!(feature.model.selected, 3);
+        feature.handle_input(key(KeyAction::Up));
+        assert_eq!(feature.model.selected, 0);
+
+        feature.model.selected = 1;
+        feature.handle_input(key(KeyAction::Down));
+        assert_eq!(feature.model.selected, 4);
+        feature.handle_input(key(KeyAction::Up));
+        assert_eq!(feature.model.selected, 1);
+    }
+
+    #[test]
+    fn vertical_navigation_stops_at_grid_edges_and_partial_rows() {
+        let mut feature = sized_to(320, 200);
+
+        assert_eq!(
+            feature.handle_input(key(KeyAction::Up)),
+            OverlayEffect::None
+        );
+        feature.model.selected = 2;
+        assert_eq!(
+            feature.handle_input(key(KeyAction::Down)),
+            OverlayEffect::None
+        );
+        assert_eq!(feature.model.selected, 2);
+    }
+
+    #[test]
+    fn up_and_down_choose_the_safe_confirmation_sides() {
+        let mut feature = sized();
+        feature.handle_input(key(KeyAction::Activate));
+
+        feature.handle_input(key(KeyAction::Down));
+        assert_eq!(feature.model.confirm_choice, ConfirmChoice::Proceed);
+        feature.handle_input(key(KeyAction::Up));
+        assert_eq!(feature.model.confirm_choice, ConfirmChoice::Cancel);
+    }
+
+    #[test]
+    fn space_activates_the_focused_glyph() {
+        let mut feature = sized();
+        let effect = feature.handle_input(SessionInputEvent::Key {
+            serial: 0,
+            input: KeyInput::Text(" ".into()),
+            reset_caret: false,
+        });
+
+        assert_eq!(effect, OverlayEffect::Redraw);
+        assert_eq!(feature.model.step, Step::Confirming(SessionAction::Lock));
+    }
+
+    #[test]
+    fn a_spawn_failure_after_unmap_is_reported_once_and_still_dismisses() {
+        let mut feature = sized();
+        let mut reports = Vec::new();
+        assert_eq!(feature.perform(SessionAction::Lock), OverlayEffect::None);
+        assert_eq!(feature.start_background(None), OverlayBackgroundStart::Hide);
+
+        let effect = feature.launch_pending_with(
+            |_| Err(process::ProcessError::Command("blocked".into())),
+            |error| reports.push(error.to_owned()),
+        );
+
+        assert_eq!(effect, OverlayEffect::Dismiss);
+        assert_eq!(reports, ["blocked"]);
+    }
+
+    #[test]
+    fn a_nonzero_action_completion_is_reported_once_after_the_overlay_is_hidden() {
+        use std::os::unix::process::ExitStatusExt;
+
+        let mut reports = Vec::new();
+        let effect = finish_command(
+            OsStr::new("loginctl"),
+            Ok(ExitStatus::from_raw(1 << 8)),
+            |error| reports.push(error.to_owned()),
+        );
+
+        assert_eq!(effect, OverlayEffect::Dismiss);
+        assert_eq!(reports.len(), 1);
+        assert!(reports[0].starts_with("loginctl exited with "));
+    }
+
+    #[test]
+    fn a_successful_action_completion_dismisses_without_reporting() {
+        use std::os::unix::process::ExitStatusExt;
+
+        let mut reports = Vec::new();
+        let effect = finish_command(
+            OsStr::new("systemctl"),
+            Ok(ExitStatus::from_raw(0)),
+            |error| reports.push(error.to_owned()),
+        );
+
+        assert_eq!(effect, OverlayEffect::Dismiss);
+        assert!(reports.is_empty());
     }
 
     #[test]

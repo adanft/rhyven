@@ -9,6 +9,7 @@ pub mod clipboard;
 pub mod control;
 pub mod dbusmenu;
 pub mod directory_watch;
+pub mod error_notification;
 pub mod font;
 pub mod gio;
 pub mod glib_context;

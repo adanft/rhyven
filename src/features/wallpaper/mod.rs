@@ -3,8 +3,8 @@
 use crate::platform::directory_watch::{DirectoryWatcher, RefreshDebounce};
 use crate::platform::icon::IconPixels;
 use crate::platform::wallpaper::{
-    Entry, GalleryUpdate, GalleryWorker, ImageFormat, PAGE_SIZE, WallpaperDirectory, apply_async,
-    wallpaper_directory,
+    Entry, GalleryUpdate, GalleryWorker, ImageFormat, PAGE_SIZE, WallpaperDirectory,
+    spawn_detached, wallpaper_directory,
 };
 use crate::platform::xkb::{KeyAction, KeyInput};
 use crate::runtime::overlay::editor;
@@ -14,9 +14,9 @@ use crate::runtime::overlay::{
     PointerCursor, SessionInputEvent, TextCursorMapFeedback, TextLineMetricsFeedback,
 };
 use crate::shared::ui::{
-    Border, Color, CornerRadii, EditAction, Field, FieldLead, FontStack, LineMetrics, Modal, Rect,
-    RoundedRect, TextAlignment, TextConstraint, TextCursorMap, TextInput, TextOverflow, TextStyle,
-    field,
+    Border, Color, CornerRadii, EditAction, Field, FieldLead, FontStack, GridWindow, LineMetrics,
+    Modal, Rect, RoundedRect, TextAlignment, TextConstraint, TextCursorMap, TextInput,
+    TextOverflow, TextStyle, field,
 };
 use std::collections::HashMap;
 use std::os::fd::RawFd;
@@ -25,6 +25,8 @@ use std::time::{Duration, Instant};
 
 const COLUMNS: usize = 4;
 const ROWS: usize = 3;
+const MIN_CARD_WIDTH: f32 = 120.0;
+const OUTPUT_MARGIN: f32 = 8.0;
 const DIRECTORY_REFRESH_DELAY: Duration = Duration::from_millis(100);
 
 /// One thumbnail, at the aspect ratio a monitor has. The label sits under it rather than over it:
@@ -172,6 +174,13 @@ struct WallpaperFeature {
     /// state anything else tracks, and the beam has to know whether the pointer sits in it.
     pointer: (f32, f32),
     pending_clipboard: Option<OverlayClipboardIntent>,
+    focus: FocusArea,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum FocusArea {
+    Field,
+    Grid,
 }
 
 impl WallpaperFeature {
@@ -208,6 +217,7 @@ impl WallpaperFeature {
             selection_started: false,
             pointer: (-1.0, -1.0),
             pending_clipboard: None,
+            focus: FocusArea::Field,
         })
     }
 
@@ -291,7 +301,7 @@ impl WallpaperFeature {
         self.selected = previous
             .and_then(|path| self.visible.iter().position(|entry| entry.path == path))
             .unwrap_or_else(|| previous_index.min(self.visible.len().saturating_sub(1)));
-        self.scroll = scroll_to_reveal(0, self.selected);
+        self.scroll = self.layout().window.reveal(0, self.selected);
         self.hovered = None;
     }
 
@@ -299,6 +309,7 @@ impl WallpaperFeature {
     /// and the shared definition decides everything else about it.
     fn search_layout(&self, layout: &GalleryLayout) -> Field {
         Field::new(layout.search_field(self.chips().len()), FieldLead::Icon)
+            .focused(self.focus == FocusArea::Field)
     }
 
     /// Which offset in the query a pointer here lands on, or nothing when it is not in the field.
@@ -451,17 +462,30 @@ impl WallpaperFeature {
     }
 
     fn layout(&self) -> GalleryLayout {
-        GalleryLayout::centered(self.width, self.height)
+        let width = if self.width > 0 {
+            self.width
+        } else {
+            PANEL_WIDTH.ceil() as i32 + (OUTPUT_MARGIN * 2.0) as i32
+        };
+        let height = if self.height > 0 {
+            self.height
+        } else {
+            PANEL_HEIGHT.ceil() as i32 + (OUTPUT_MARGIN * 2.0) as i32
+        };
+        GalleryLayout::centered(width, height)
     }
 
     fn select(&mut self, index: usize) -> OverlayEffect {
-        self.select_with(index, apply_async)
+        self.select_with(index, spawn_detached, |error| {
+            crate::platform::error_notification::notify("Wallpaper", error);
+        })
     }
 
     fn select_with(
         &mut self,
         index: usize,
-        launch: impl FnOnce(std::path::PathBuf),
+        launch: impl FnOnce(std::path::PathBuf) -> Result<(), String>,
+        report: impl FnOnce(&str),
     ) -> OverlayEffect {
         if self.selection_started {
             return OverlayEffect::None;
@@ -470,26 +494,42 @@ impl WallpaperFeature {
             return OverlayEffect::None;
         };
         self.selected = index;
-        self.scroll = scroll_to_reveal(self.scroll, index);
+        self.scroll = self.layout().window.reveal(self.scroll, index);
         self.selection_started = true;
-        launch(path);
+        if let Err(error) = launch(path) {
+            report(&error);
+        }
         self.query.clear();
         self.pending_clipboard = None;
         OverlayEffect::Dismiss
     }
 
     fn move_selection(&mut self, direction: Direction) -> OverlayEffect {
-        let Some(selected) = move_grid_selection(self.selected, self.entries().len(), direction)
-        else {
+        let layout = self.layout();
+        let Some(selected) = move_grid_selection(
+            self.selected,
+            self.entries().len(),
+            layout.window.columns,
+            direction,
+        ) else {
             return OverlayEffect::None;
         };
         self.selected = selected;
-        let scroll = scroll_to_reveal(self.scroll, selected);
+        let scroll = layout.window.reveal(self.scroll, selected);
         if self.scroll != scroll {
             self.scroll = scroll;
             self.request_visible_thumbnails();
         }
         OverlayEffect::Redraw
+    }
+
+    fn move_vertical_selection(&mut self, direction: Direction) -> OverlayEffect {
+        let focus_changed = self.focus != FocusArea::Grid;
+        self.focus = FocusArea::Grid;
+        match self.move_selection(direction) {
+            OverlayEffect::None if focus_changed => OverlayEffect::Redraw,
+            effect => effect,
+        }
     }
 
     /// Scrolls the grid to a given row, clamped to what there is to show.
@@ -498,7 +538,10 @@ impl WallpaperFeature {
     /// and a wheel nudge that silently re-aimed Enter would apply a wallpaper nobody picked.
     /// The theme chooser already behaves this way; now the two agree.
     fn set_scroll(&mut self, scroll: usize) -> OverlayEffect {
-        let scroll = clamp_scroll(scroll, self.entries().len());
+        let scroll = self
+            .layout()
+            .window
+            .clamp_scroll(scroll, self.entries().len());
         if self.scroll == scroll {
             return OverlayEffect::None;
         }
@@ -652,6 +695,13 @@ impl OverlayFeature for WallpaperFeature {
         }
         self.width = width;
         self.height = height;
+        let window = self.layout().window;
+        self.scroll = window
+            .reveal(
+                window.clamp_scroll(self.scroll, self.entries().len()),
+                self.selected,
+            )
+            .min(window.max_scroll(self.entries().len()));
         if self.entries.is_some() {
             self.request_visible_thumbnails();
         }
@@ -703,6 +753,8 @@ impl OverlayFeature for WallpaperFeature {
                 // A press in the field is a text gesture and nothing else. Checked first so one
                 // that started there cannot also be read as picking whatever is behind it.
                 if let Some(at) = self.text_boundary(x, y) {
+                    let focus_changed = self.focus != FocusArea::Field;
+                    self.focus = FocusArea::Field;
                     let cursor_map = self.search_cursor_map.take();
                     let changed = self.pointer_edit.pressed(
                         &mut self.query,
@@ -713,7 +765,7 @@ impl OverlayFeature for WallpaperFeature {
                         y,
                     );
                     self.search_cursor_map = cursor_map;
-                    return if changed {
+                    return if changed || focus_changed {
                         OverlayEffect::Redraw
                     } else {
                         OverlayEffect::None
@@ -732,7 +784,10 @@ impl OverlayFeature for WallpaperFeature {
                 }
                 layout
                     .card_hit(x as f32, y as f32, self.entries().len(), self.scroll)
-                    .map_or(OverlayEffect::None, |index| self.select(index))
+                    .map_or(OverlayEffect::None, |index| {
+                        self.focus = FocusArea::Grid;
+                        self.select(index)
+                    })
             }
             // Letting go is what ends a text drag. Without this, one press in the field leaves
             // the gesture live, and every later movement over the text keeps extending the
@@ -749,12 +804,32 @@ impl OverlayFeature for WallpaperFeature {
             }
             SessionInputEvent::Key { input, .. } => match input {
                 KeyInput::Action(KeyAction::Dismiss) => self.close(),
+                KeyInput::Action(KeyAction::Tab | KeyAction::Backtab) => {
+                    self.focus = match self.focus {
+                        FocusArea::Field => FocusArea::Grid,
+                        FocusArea::Grid => FocusArea::Field,
+                    };
+                    OverlayEffect::Redraw
+                }
+                KeyInput::Text(text) | KeyInput::ComposedText(text)
+                    if self.focus == FocusArea::Grid && text == " " =>
+                {
+                    self.select(self.selected)
+                }
+                KeyInput::Text(_) | KeyInput::ComposedText(_) if self.focus == FocusArea::Grid => {
+                    OverlayEffect::None
+                }
                 KeyInput::Action(KeyAction::Activate) => self.select(self.selected),
-                KeyInput::Action(KeyAction::Tab) => self.move_selection(Direction::Right),
-                KeyInput::Action(KeyAction::Up) => self.move_selection(Direction::Up),
-                KeyInput::Action(KeyAction::Down) => self.move_selection(Direction::Down),
-                // Everything else is the field's, answered the same way in every panel with one.
-                input => self.edit_with_key(&input),
+                KeyInput::Action(KeyAction::Left { .. }) if self.focus == FocusArea::Grid => {
+                    self.move_selection(Direction::Left)
+                }
+                KeyInput::Action(KeyAction::Right { .. }) if self.focus == FocusArea::Grid => {
+                    self.move_selection(Direction::Right)
+                }
+                KeyInput::Action(KeyAction::Up) => self.move_vertical_selection(Direction::Up),
+                KeyInput::Action(KeyAction::Down) => self.move_vertical_selection(Direction::Down),
+                input if self.focus == FocusArea::Field => self.edit_with_key(&input),
+                _ => OverlayEffect::None,
             },
             _ => OverlayEffect::None,
         }
@@ -796,7 +871,7 @@ impl OverlayFeature for WallpaperFeature {
         };
         match &self.entries {
             None => {
-                for slot in 0..PAGE_SIZE {
+                for slot in 0..layout.window.capacity() {
                     append_card(
                         &mut scene,
                         layout.thumbnail(slot),
@@ -874,6 +949,7 @@ impl OverlayFeature for WallpaperFeature {
         let chips = self.chips();
         for (index, format) in chips.iter().copied().enumerate() {
             let bounds = layout.chip(index, chips.len());
+            let glyph_size = CHIP_GLYPH_SIZE.min(bounds.width * 0.65);
             let active = self.formats.contains(&format);
             // Hover outranks the pressed state here for the same reason it does on a card: the
             // pointer is the more recent statement, and a chip that ignored it would read as
@@ -895,13 +971,10 @@ impl OverlayFeature for WallpaperFeature {
             });
             scene.text.push(OverlayText {
                 content: format.glyph().to_owned(),
-                baseline: (
-                    bounds.x,
-                    bounds.y + CHIP_SIZE * 0.5 + CHIP_GLYPH_SIZE * 0.35,
-                ),
+                baseline: (bounds.x, bounds.y + bounds.height * 0.5 + glyph_size * 0.35),
                 style: TextStyle::new(
                     FontStack::SYMBOLS,
-                    CHIP_GLYPH_SIZE,
+                    glyph_size,
                     if hovered || active {
                         colors.on_accent
                     } else {
@@ -1099,7 +1172,12 @@ enum Direction {
     Down,
 }
 
-fn move_grid_selection(selected: usize, count: usize, direction: Direction) -> Option<usize> {
+fn move_grid_selection(
+    selected: usize,
+    count: usize,
+    columns: usize,
+    direction: Direction,
+) -> Option<usize> {
     if count == 0 {
         return None;
     }
@@ -1109,27 +1187,31 @@ fn move_grid_selection(selected: usize, count: usize, direction: Direction) -> O
         // A row, so up and down land under the finger rather than a column adrift. Stated as the
         // grid's own width rather than as a literal, which is what let this drift when the grid
         // went from three columns to four.
-        Direction::Up => selected.saturating_sub(COLUMNS),
-        Direction::Down => selected.saturating_add(COLUMNS).min(count - 1),
+        Direction::Up => selected.saturating_sub(columns),
+        Direction::Down => selected.saturating_add(columns).min(count - 1),
     };
     (target != selected).then_some(target)
 }
 
 /// Which row of the grid one entry falls on.
+#[cfg(test)]
 fn row_for_index(index: usize) -> usize {
     index / COLUMNS
 }
 
 /// How many rows the gallery has in total.
+#[cfg(test)]
 fn row_count(count: usize) -> usize {
     count.div_ceil(COLUMNS)
 }
 
 /// The furthest the grid can be scrolled before it would show empty rows past the last entry.
+#[cfg(test)]
 fn max_scroll(count: usize) -> usize {
     row_count(count).saturating_sub(ROWS)
 }
 
+#[cfg(test)]
 fn clamp_scroll(scroll: usize, count: usize) -> usize {
     scroll.min(max_scroll(count))
 }
@@ -1139,6 +1221,7 @@ fn clamp_scroll(scroll: usize, count: usize) -> usize {
 /// It moves only as far as it must, and only in the direction it must: an entry already on screen
 /// leaves the grid alone. Scrolling to put every newly-selected entry on the top row would make
 /// arrowing along a row jump the whole grid under the pointer.
+#[cfg(test)]
 fn scroll_to_reveal(scroll: usize, index: usize) -> usize {
     let row = row_for_index(index);
     if row < scroll {
@@ -1154,7 +1237,9 @@ struct GalleryLayout {
     panel: Rect,
     /// One entry per visible slot, holding the whole card — thumbnail and label together. A press
     /// on the name picks the wallpaper it names, so the hit target is the card, not the picture.
-    cards: [Rect; PAGE_SIZE],
+    cards: Vec<Rect>,
+    window: GridWindow,
+    thumbnail_height: f32,
 }
 
 impl GalleryLayout {
@@ -1174,24 +1259,26 @@ impl GalleryLayout {
     /// changes: a format appearing must not shove the ones already there.
     fn chip(&self, index: usize, count: usize) -> Rect {
         let header = self.header();
+        let (size, gap) = self.chip_metrics(count);
         let from_right = count.saturating_sub(index + 1) as f32;
         Rect::new(
-            header.x + header.width - CHIP_SIZE - from_right * (CHIP_SIZE + CHIP_GAP),
+            header.x + header.width - size - from_right * (size + gap),
             header.y,
-            CHIP_SIZE,
-            CHIP_SIZE,
+            size,
+            size.min(FIELD_HEIGHT),
         )
     }
 
     /// What is left of the header once the chips have taken their side.
     fn search_field(&self, chip_count: usize) -> Rect {
         let header = self.header();
+        let (chip_size, chip_gap) = self.chip_metrics(chip_count);
         let chips = if chip_count == 0 {
             0.0
         } else {
-            chip_count as f32 * CHIP_SIZE
-                + chip_count.saturating_sub(1) as f32 * CHIP_GAP
-                + CHIP_GAP
+            chip_count as f32 * chip_size
+                + chip_count.saturating_sub(1) as f32 * chip_gap
+                + chip_gap
         };
         Rect::new(
             header.x,
@@ -1201,6 +1288,18 @@ impl GalleryLayout {
         )
     }
 
+    fn chip_metrics(&self, count: usize) -> (f32, f32) {
+        if count == 0 {
+            return (0.0, 0.0);
+        }
+        let header = self.header();
+        let count = count as f32;
+        let gap = CHIP_GAP.min((header.width / (count * 8.0)).max(2.0));
+        let field_width = (FIELD_HEIGHT * 2.0).min(header.width * 0.4);
+        let size = ((header.width - field_width - gap * count) / count).clamp(0.0, CHIP_SIZE);
+        (size, gap)
+    }
+
     fn chip_hit(&self, x: f32, y: f32, count: usize) -> Option<usize> {
         (0..count).find(|index| self.chip(*index, count).contains(x, y))
     }
@@ -1208,7 +1307,7 @@ impl GalleryLayout {
     /// The picture inside one card. The card also holds the label under it.
     fn thumbnail(&self, slot: usize) -> Rect {
         let card = self.cards[slot];
-        Rect::new(card.x, card.y, card.width, THUMBNAIL_HEIGHT)
+        Rect::new(card.x, card.y, card.width, self.thumbnail_height)
     }
 
     /// Where one card's filename is drawn, under its picture.
@@ -1216,34 +1315,53 @@ impl GalleryLayout {
         let card = self.cards[slot];
         Rect::new(
             card.x,
-            card.y + THUMBNAIL_HEIGHT + CARD_GAP,
+            card.y + self.thumbnail_height + CARD_GAP,
             card.width,
             CARD_LABEL_HEIGHT,
         )
     }
 
     fn centered(width: i32, height: i32) -> Self {
-        // Fixed rather than fitted to the output. Four columns of a known card is what the panel
-        // is for, and a gallery that reflowed to the screen would change how many wallpapers a
-        // page holds — which is the one thing a person navigating it has to be able to predict.
-        let panel = Rect::centered(
-            width.max(0) as f32,
-            height.max(0) as f32,
-            PANEL_WIDTH,
-            PANEL_HEIGHT,
-        );
+        let output_width = width.max(0) as f32;
+        let output_height = height.max(0) as f32;
+        let panel_width = PANEL_WIDTH.min((output_width - OUTPUT_MARGIN * 2.0).max(0.0));
+        let panel_height = PANEL_HEIGHT.min((output_height - OUTPUT_MARGIN * 2.0).max(0.0));
+        let panel = Rect::centered(output_width, output_height, panel_width, panel_height);
+        let content_width = (panel.width - PANEL_PADDING * 2.0).max(0.0);
+        let columns = (((content_width + CARD_GAP) / (MIN_CARD_WIDTH + CARD_GAP)).floor() as usize)
+            .clamp(1, COLUMNS);
+        let card_width = (content_width / columns as f32 - CARD_GAP).clamp(0.0, CARD_WIDTH);
+        let desired_thumbnail_height = THUMBNAIL_HEIGHT.min(card_width * 9.0 / 16.0);
+        let desired_card_height = desired_thumbnail_height + CARD_GAP + CARD_LABEL_HEIGHT;
+        let grid_height = (panel.height - PANEL_PADDING * 2.0 - FIELD_HEIGHT - ROW_GAP).max(0.0);
+        let rows = (((grid_height + CARD_GAP) / (desired_card_height + CARD_GAP)).floor() as usize)
+            .clamp(1, ROWS);
+        let card_height = ((grid_height / rows as f32) - CARD_GAP)
+            .max(0.0)
+            .min(desired_card_height);
+        let thumbnail_height = (card_height - CARD_GAP - CARD_LABEL_HEIGHT)
+            .max(0.0)
+            .min(desired_thumbnail_height);
+        let window = GridWindow::new(columns, rows);
         let grid_top = panel.y + PANEL_PADDING + FIELD_HEIGHT + ROW_GAP;
-        let cards = std::array::from_fn(|slot| {
-            let column = slot % COLUMNS;
-            let row = slot / COLUMNS;
-            Rect::new(
-                panel.x + PANEL_PADDING + column as f32 * CELL_WIDTH,
-                grid_top + row as f32 * CELL_HEIGHT,
-                CARD_WIDTH,
-                CARD_HEIGHT,
-            )
-        });
-        Self { panel, cards }
+        let cards = (0..window.capacity())
+            .map(|slot| {
+                let column = slot % window.columns;
+                let row = slot / window.columns;
+                Rect::new(
+                    panel.x + PANEL_PADDING + column as f32 * (card_width + CARD_GAP),
+                    grid_top + row as f32 * (card_height + CARD_GAP),
+                    card_width,
+                    card_height,
+                )
+            })
+            .collect();
+        Self {
+            panel,
+            cards,
+            window,
+            thumbnail_height,
+        }
     }
 
     fn card(&self, slot: usize) -> Rect {
@@ -1251,8 +1369,7 @@ impl GalleryLayout {
     }
 
     fn visible_indices(&self, count: usize, scroll: usize) -> impl Iterator<Item = usize> {
-        let start = scroll.saturating_mul(COLUMNS);
-        start..start.saturating_add(PAGE_SIZE).min(count)
+        self.window.visible(count, scroll)
     }
 
     fn card_hit(&self, x: f32, y: f32, count: usize, scroll: usize) -> Option<usize> {
@@ -1308,20 +1425,57 @@ mod tests {
         let mut launched = Vec::new();
 
         assert_eq!(
-            feature.select_with(1, |path| launched.push(path)),
+            feature.select_with(
+                1,
+                |path| {
+                    launched.push(path);
+                    Ok(())
+                },
+                |_| {}
+            ),
             OverlayEffect::None
         );
         assert!(launched.is_empty());
         assert_eq!(
-            feature.select_with(0, |path| launched.push(path)),
+            feature.select_with(
+                0,
+                |path| {
+                    launched.push(path);
+                    Ok(())
+                },
+                |_| {}
+            ),
             OverlayEffect::Dismiss
         );
         assert_eq!(launched, vec![path]);
         assert_eq!(
-            feature.select_with(0, |path| launched.push(path)),
+            feature.select_with(
+                0,
+                |path| {
+                    launched.push(path);
+                    Ok(())
+                },
+                |_| {}
+            ),
             OverlayEffect::None
         );
         assert_eq!(launched.len(), 1);
+    }
+
+    #[test]
+    fn a_detached_apply_start_failure_reports_once_and_still_dismisses() {
+        let mut feature = gallery_of(&["wall.png"]);
+        let mut reports = Vec::new();
+
+        let effect = feature.select_with(
+            0,
+            |_| Err("cannot start worker".into()),
+            |error| reports.push(error.to_owned()),
+        );
+
+        assert_eq!(effect, OverlayEffect::Dismiss);
+        assert_eq!(reports, ["cannot start worker"]);
+        assert!(feature.selection_started);
     }
 
     #[test]
@@ -1417,7 +1571,7 @@ mod tests {
         assert_eq!(input.bounds.height, field::HEIGHT);
         assert_eq!(well.radii, CornerRadii::all(field::RADIUS));
         assert_eq!(well.border, None);
-        assert_eq!(well.fill, field::fill(false, &Theme::DEFAULT.palette));
+        assert_eq!(well.fill, field::fill(true, &Theme::DEFAULT.palette));
         assert_eq!(scene.clipped_text[0].style.size, field::TEXT_SIZE);
     }
 
@@ -1557,12 +1711,21 @@ mod tests {
     #[test]
     fn navigation_is_grid_shaped_and_stays_within_available_entries() {
         // Up and down move by a whole row, so the selection lands in the same column it left.
-        assert_eq!(move_grid_selection(4, 10, Direction::Left), Some(3));
-        assert_eq!(move_grid_selection(5, 10, Direction::Up), Some(1));
-        assert_eq!(move_grid_selection(1, 10, Direction::Down), Some(5));
+        assert_eq!(
+            move_grid_selection(4, 10, COLUMNS, Direction::Left),
+            Some(3)
+        );
+        assert_eq!(move_grid_selection(5, 10, COLUMNS, Direction::Up), Some(1));
+        assert_eq!(
+            move_grid_selection(1, 10, COLUMNS, Direction::Down),
+            Some(5)
+        );
         // A row that would land past the last entry stops on it rather than on nothing.
-        assert_eq!(move_grid_selection(7, 10, Direction::Down), Some(9));
-        assert_eq!(move_grid_selection(0, 10, Direction::Left), None);
+        assert_eq!(
+            move_grid_selection(7, 10, COLUMNS, Direction::Down),
+            Some(9)
+        );
+        assert_eq!(move_grid_selection(0, 10, COLUMNS, Direction::Left), None);
     }
 
     #[test]
@@ -1589,6 +1752,89 @@ mod tests {
                 .text()
                 .is_char_boundary(feature.query.cursor())
         );
+    }
+
+    #[test]
+    fn tab_and_backtab_toggle_field_and_grid_focus() {
+        let mut feature = gallery_of(&["wall.png"]);
+        assert_eq!(feature.focus, FocusArea::Field);
+
+        feature.handle_input(key(KeyAction::Tab));
+        assert_eq!(feature.focus, FocusArea::Grid);
+        feature.handle_input(key(KeyAction::Backtab));
+        assert_eq!(feature.focus, FocusArea::Field);
+    }
+
+    #[test]
+    fn pointer_focus_change_redraws_when_the_caret_does_not_move() {
+        let mut feature = gallery_of(&["wall.png"]);
+        feature.resized(1920, 1080);
+        feature.focus = FocusArea::Grid;
+        let metrics = LineMetrics {
+            ascender: 15.0,
+            descender: -4.0,
+            line_height: 19.0,
+        };
+        feature.search_line_metrics = Some(metrics);
+        let layout = feature.layout();
+        let viewport = feature.search_layout(&layout).viewport(metrics);
+
+        let effect = feature.handle_input(SessionInputEvent::PointerPressed {
+            serial: 0,
+            button: PointerButton::Left,
+            time_millis: 1,
+            x: (viewport.clip_bounds.x + 1.0) as i32,
+            y: (viewport.clip_bounds.y + 1.0) as i32,
+        });
+
+        assert_eq!(effect, OverlayEffect::Redraw);
+        assert_eq!(feature.focus, FocusArea::Field);
+        assert_eq!(feature.query.cursor(), 0);
+    }
+
+    #[test]
+    fn vertical_arrow_from_the_field_uses_responsive_columns_and_requests_revealed_thumbnails() {
+        let mut feature = gallery_of(&[
+            "0.png", "1.png", "2.png", "3.png", "4.png", "5.png", "6.png", "7.png", "8.png",
+            "9.png", "10.png", "11.png", "12.png", "13.png", "14.png", "15.png",
+        ]);
+        feature.discovery_pending = false;
+        feature.resized(320, 240);
+        let window = feature.layout().window;
+        feature.selected = window.capacity() - window.columns;
+        let generation = feature.thumbnail_generation;
+        assert_eq!(feature.focus, FocusArea::Field);
+
+        let effect = feature.handle_input(key(KeyAction::Down));
+
+        assert_eq!(effect, OverlayEffect::Redraw);
+        assert_eq!(feature.focus, FocusArea::Grid);
+        assert_eq!(feature.selected, window.capacity());
+        assert_eq!(feature.scroll, 1);
+        assert!(feature.thumbnail_generation > generation);
+    }
+
+    #[test]
+    fn vertical_arrow_redraws_when_only_focus_changes_at_the_grid_edge() {
+        let mut feature = gallery_of(&["wall.png"]);
+        assert_eq!(feature.focus, FocusArea::Field);
+
+        let effect = feature.handle_input(key(KeyAction::Up));
+
+        assert_eq!(effect, OverlayEffect::Redraw);
+        assert_eq!(feature.focus, FocusArea::Grid);
+        assert_eq!(feature.selected, 0);
+    }
+
+    #[test]
+    fn space_is_text_only_while_the_search_field_has_focus() {
+        let mut feature = gallery_of(&[]);
+        feature.handle_input(text(" "));
+        assert_eq!(feature.query.text(), " ");
+
+        feature.focus = FocusArea::Grid;
+        assert_eq!(feature.handle_input(text(" ")), OverlayEffect::None);
+        assert_eq!(feature.query.text(), " ");
     }
 
     #[test]
@@ -1683,7 +1929,14 @@ mod tests {
         reopened.handle_input(text("wall"));
         let mut launched = Vec::new();
         assert_eq!(
-            reopened.select_with(0, |path| launched.push(path)),
+            reopened.select_with(
+                0,
+                |path| {
+                    launched.push(path);
+                    Ok(())
+                },
+                |_| {}
+            ),
             OverlayEffect::Dismiss
         );
         assert_eq!(launched.len(), 1);
@@ -1874,6 +2127,27 @@ mod tests {
     }
 
     #[test]
+    fn a_small_output_reflows_the_gallery_and_keeps_hit_targets_in_bounds() {
+        let layout = GalleryLayout::centered(320, 240);
+
+        assert!(layout.window.columns < COLUMNS);
+        assert!(layout.window.rows <= ROWS);
+        assert!(layout.panel.x >= 0.0 && layout.panel.y >= 0.0);
+        assert!(layout.panel.x + layout.panel.width <= 320.0);
+        assert!(layout.panel.y + layout.panel.height <= 240.0);
+        for slot in 0..layout.window.capacity() {
+            let card = layout.card(slot);
+            assert!(card.x >= layout.panel.x && card.y >= layout.panel.y);
+            assert!(card.x + card.width <= layout.panel.x + layout.panel.width);
+            assert!(card.y + card.height <= layout.panel.y + layout.panel.height);
+            assert_eq!(
+                layout.card_hit(card.x + 1.0, card.y + 1.0, 100, 0),
+                Some(slot)
+            );
+        }
+    }
+
+    #[test]
     fn a_card_is_a_picture_with_its_name_under_it() {
         let layout = GalleryLayout::centered(1920, 1080);
         let card = layout.card(0);
@@ -1901,12 +2175,26 @@ mod tests {
             // Whatever the count, the final chip ends on the header's own right edge, so a format
             // appearing pushes the row leftward instead of shoving its neighbours along.
             assert_eq!(last.x + last.width, header.x + header.width);
-            assert_eq!(last.height, CHIP_SIZE);
+            assert!(last.height <= CHIP_SIZE);
             // And the field takes what is left, never overlapping the first chip.
             let field = layout.search_field(count);
             let first = layout.chip(0, count);
             assert!(field.x + field.width <= first.x);
         }
+    }
+
+    #[test]
+    fn every_format_chip_stays_inside_a_small_header() {
+        let layout = GalleryLayout::centered(320, 240);
+        let count = 6;
+        let header = layout.header();
+
+        for index in 0..count {
+            let chip = layout.chip(index, count);
+            assert!(chip.x >= header.x);
+            assert!(chip.x + chip.width <= header.x + header.width);
+        }
+        assert!(layout.search_field(count).width > 0.0);
     }
 
     #[test]
@@ -1934,8 +2222,14 @@ mod tests {
 
     #[test]
     fn high_index_navigation_and_page_requests_clamp_to_discovered_entries() {
-        assert_eq!(move_grid_selection(104, 109, Direction::Right), Some(105));
-        assert_eq!(move_grid_selection(106, 109, Direction::Down), Some(108));
+        assert_eq!(
+            move_grid_selection(104, 109, COLUMNS, Direction::Right),
+            Some(105)
+        );
+        assert_eq!(
+            move_grid_selection(106, 109, COLUMNS, Direction::Down),
+            Some(108)
+        );
         assert_eq!(row_for_index(108), 27);
         assert_eq!(clamp_scroll(99, 109), max_scroll(109));
         assert_eq!(clamp_scroll(0, 0), 0);

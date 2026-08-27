@@ -58,6 +58,12 @@ fn main() {
                 std::process::exit(1);
             }
         }
+        cli::Command::WallpaperApply(path) => {
+            if let Err(error) = platform::wallpaper::apply_blocking(path) {
+                eprintln!("wayface: {error}");
+                std::process::exit(1);
+            }
+        }
         cli::Command::PowerMenu => {
             if let Err(error) = run_overlay(
                 platform::control::Command::PowerMenu,
@@ -134,13 +140,14 @@ fn main() {
         cli::Command::ThemeSet(name) => {
             let catalogue = platform::preferences::catalogue();
             match catalogue.find(&name) {
-                Some(theme) if platform::preferences::apply_theme(theme).is_some() => {
-                    println!("{}", theme.key());
-                }
-                Some(_) => {
-                    eprintln!("wayface: unable to write the theme preference");
-                    std::process::exit(1);
-                }
+                Some(theme) => match platform::preferences::apply_theme(theme) {
+                    Ok(()) => println!("{}", theme.key()),
+                    Err(error) => {
+                        platform::error_notification::notify("Theme selector", &error);
+                        eprintln!("wayface: {error}");
+                        std::process::exit(1);
+                    }
+                },
                 None => {
                     eprintln!(
                         "wayface: unknown theme `{name}`; run `wayface theme list` to list them"

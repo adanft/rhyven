@@ -9,9 +9,10 @@
 use std::env;
 use std::ffi::{CString, c_char, c_int, c_long, c_uint};
 use std::fs::{File, Metadata};
-use std::io;
+use std::io::{self, Write};
 use std::os::fd::{AsRawFd, FromRawFd, OwnedFd, RawFd};
 use std::os::unix::fs::MetadataExt;
+use std::sync::atomic::{AtomicU64, Ordering};
 
 pub(crate) const AT_FDCWD: c_int = -100;
 pub(crate) const O_RDONLY: u64 = 0;
@@ -168,6 +169,52 @@ pub(crate) fn create_directory(dirfd: RawFd, name: &str) -> Result<(), String> {
 /// planted temporary file from being written through.
 pub(crate) fn create_private_file(dirfd: RawFd, name: &str) -> Result<OwnedFd, io::Error> {
     open_child(dirfd, name, O_WRONLY | O_CREAT | O_EXCL, 0o600)
+}
+
+/// Replaces one private file atomically without leaving a reusable fixed temporary behind.
+pub(crate) fn atomic_replace_private(
+    dirfd: RawFd,
+    name: &str,
+    contents: &[u8],
+) -> Result<(), io::Error> {
+    literal_name(name)?;
+    static ATTEMPT: AtomicU64 = AtomicU64::new(0);
+
+    for _ in 0..32 {
+        let attempt = ATTEMPT.fetch_add(1, Ordering::Relaxed);
+        let temporary = format!(".{name}.tmp-{}-{attempt}", std::process::id());
+        let file = match create_private_file(dirfd, &temporary) {
+            Ok(file) => file,
+            Err(error) if error.kind() == io::ErrorKind::AlreadyExists => continue,
+            Err(error) => return Err(error),
+        };
+        let cleanup = TemporaryFile {
+            dirfd,
+            name: &temporary,
+        };
+        let mut writer = File::from(file);
+        writer.write_all(contents)?;
+        writer.sync_all()?;
+        rename_child(dirfd, &temporary, name)?;
+        sync_directory(dirfd)?;
+        drop(cleanup);
+        return Ok(());
+    }
+    Err(io::Error::new(
+        io::ErrorKind::AlreadyExists,
+        "unable to reserve a unique atomic-write temporary",
+    ))
+}
+
+struct TemporaryFile<'a> {
+    dirfd: RawFd,
+    name: &'a str,
+}
+
+impl Drop for TemporaryFile<'_> {
+    fn drop(&mut self) {
+        let _ = unlink_child(self.dirfd, self.name);
+    }
 }
 
 /// Opens an existing file for reading and refuses anything that is not a private regular file.
@@ -370,6 +417,34 @@ mod tests {
         assert!(!path_is_absolute("relative/state"));
         assert!(!path_is_absolute(""));
         assert!(path_is_absolute("/run/user/1000"));
+    }
+
+    #[test]
+    fn atomic_replacement_uses_unique_temporaries_and_cleans_them() {
+        let root = std::env::temp_dir().join(format!(
+            "wayface-atomic-write-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap_or_default()
+                .as_nanos()
+        ));
+        fs::create_dir(&root).expect("test directory should be created");
+        let directory = File::open(&root).expect("test directory should open");
+
+        atomic_replace_private(directory.as_raw_fd(), "choice", b"first").expect("first write");
+        atomic_replace_private(directory.as_raw_fd(), "choice", b"second").expect("replacement");
+
+        assert_eq!(
+            fs::read(root.join("choice")).expect("stored value"),
+            b"second"
+        );
+        let names: Vec<_> = fs::read_dir(&root)
+            .expect("directory entries")
+            .map(|entry| entry.expect("entry").file_name())
+            .collect();
+        assert_eq!(names, [std::ffi::OsString::from("choice")]);
+        fs::remove_dir_all(root).expect("test cleanup");
     }
 
     #[test]

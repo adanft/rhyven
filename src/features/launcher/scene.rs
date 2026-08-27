@@ -22,7 +22,9 @@ pub(super) fn scene(view: LauncherView<'_>, caret_visible: bool) -> OverlayScene
     let colors = Colors::resolve(&view.theme.palette);
     let panel = super::ui::Panel::launcher();
     let panel_shape = panel.rounded_rect(view.width, view.height, colors);
-    let search_input = panel.search_input(view.width, view.height);
+    let search_input = panel
+        .search_input(view.width, view.height)
+        .focused(view.field_focused);
     let grid = view.app_grid();
     let apps = view.visible_apps();
     let metrics = LineMetrics {
@@ -336,7 +338,9 @@ mod tests {
             height: 720,
         });
         supply_search_line_metrics(&mut feature);
-        let search = super::super::ui::Panel::launcher().search_input(1280, 720);
+        let search = super::super::ui::Panel::launcher()
+            .search_input(1280, 720)
+            .focused(true);
         let palette = feature.view().theme.palette;
         let composed = scene(feature.view(), true);
         let well = composed
@@ -348,7 +352,7 @@ mod tests {
         assert_eq!(search.bounds.height, field::HEIGHT);
         assert_eq!(well.radii, CornerRadii::all(field::RADIUS));
         assert_eq!(well.border, None);
-        assert_eq!(well.fill, field::fill(false, &palette));
+        assert_eq!(well.fill, field::fill(true, &palette));
         assert_eq!(composed.clipped_text[0].style.size, field::TEXT_SIZE);
     }
 

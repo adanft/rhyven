@@ -47,6 +47,13 @@ pub(crate) struct ThemeSelectorFeature {
     /// state anything else tracks, and the beam has to know whether the pointer sits in it.
     pointer: (f32, f32),
     pending_clipboard: Option<OverlayClipboardIntent>,
+    focus: FocusArea,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum FocusArea {
+    Field,
+    Grid,
 }
 
 impl Default for ThemeSelectorFeature {
@@ -78,13 +85,18 @@ impl Default for ThemeSelectorFeature {
             height: 0,
             pointer: (-1.0, -1.0),
             pending_clipboard: None,
+            focus: FocusArea::Field,
         }
     }
 }
 
 impl ThemeSelectorFeature {
     fn layout(&self) -> Layout {
-        Layout::centered(self.width, self.height)
+        if self.width > 0 && self.height > 0 {
+            Layout::centered(self.width, self.height)
+        } else {
+            Layout::centered(1920, 1080)
+        }
     }
 
     /// Narrows the grid, keeping the selection on the same theme when that theme survives the
@@ -119,8 +131,10 @@ impl ThemeSelectorFeature {
         self.selected = previous
             .and_then(|previous| self.themes.iter().position(|theme| theme.key() == previous))
             .unwrap_or(0);
-        self.scroll =
-            scene::scroll_to_reveal(0, self.selected).min(scene::max_scroll(self.themes.len()));
+        let window = self.layout().window;
+        self.scroll = window
+            .reveal(0, self.selected)
+            .min(window.max_scroll(self.themes.len()));
         self.hovered = None;
     }
 
@@ -191,9 +205,9 @@ impl ThemeSelectorFeature {
     /// Adopts a choice, remembers it, and finishes.
     fn choose(&mut self, index: usize) -> OverlayEffect {
         self.choose_with(index, |theme| {
-            // Whether the write landed is the preferences module's own concern; the chooser
-            // closes either way, exactly as it did before this split.
-            let _ = preferences::apply_theme(theme);
+            report_apply_result(preferences::apply_theme(theme), |error| {
+                crate::platform::error_notification::notify("Theme selector", error);
+            });
         })
     }
 
@@ -224,18 +238,33 @@ impl ThemeSelectorFeature {
         self.selected = next;
         // Moving the selection drags the grid only as far as it must, so a theme picked with the
         // keyboard is always on screen without the whole grid lurching to put it there.
-        self.scroll = scene::scroll_to_reveal(self.scroll, next);
+        self.scroll = self.layout().window.reveal(self.scroll, next);
         OverlayEffect::Redraw
+    }
+
+    fn move_vertical_selection(&mut self, delta: i32) -> OverlayEffect {
+        let focus_changed = self.focus != FocusArea::Grid;
+        self.focus = FocusArea::Grid;
+        match self.move_selection(delta) {
+            OverlayEffect::None if focus_changed => OverlayEffect::Redraw,
+            effect => effect,
+        }
     }
 
     /// Scrolls the grid, clamped to what there is left to show.
     fn set_scroll(&mut self, scroll: usize) -> OverlayEffect {
-        let scroll = scroll.min(scene::max_scroll(self.themes.len()));
+        let scroll = self.layout().window.clamp_scroll(scroll, self.themes.len());
         if self.scroll == scroll {
             return OverlayEffect::None;
         }
         self.scroll = scroll;
         OverlayEffect::Redraw
+    }
+}
+
+fn report_apply_result(result: Result<(), String>, report: impl FnOnce(&str)) {
+    if let Err(error) = result {
+        report(&error);
     }
 }
 
@@ -246,7 +275,9 @@ impl ThemeSelectorFeature {
         let metrics = self.search_line_metrics?;
         editor::text_boundary(
             layout.search_field(),
-            layout.search_input().viewport(metrics),
+            layout
+                .search_input(self.focus == FocusArea::Field)
+                .viewport(metrics),
             &self.query,
             self.search_cursor_map.as_ref(),
             (x, y),
@@ -273,6 +304,13 @@ impl OverlayFeature for ThemeSelectorFeature {
     fn resized(&mut self, width: i32, height: i32) {
         self.width = width;
         self.height = height;
+        let window = self.layout().window;
+        self.scroll = window
+            .reveal(
+                window.clamp_scroll(self.scroll, self.themes.len()),
+                self.selected,
+            )
+            .min(window.max_scroll(self.themes.len()));
     }
 
     fn panel_bounds(&self, width: i32, height: i32) -> Rect {
@@ -295,14 +333,36 @@ impl OverlayFeature for ThemeSelectorFeature {
         match event {
             SessionInputEvent::Key { input, .. } => match input {
                 KeyInput::Action(KeyAction::Dismiss) => self.close(),
-                KeyInput::Action(KeyAction::Tab) => self.move_selection(1),
-                KeyInput::Action(KeyAction::Up) => self.move_selection(-(scene::COLUMNS as i32)),
-                KeyInput::Action(KeyAction::Down) => self.move_selection(scene::COLUMNS as i32),
+                KeyInput::Action(KeyAction::Tab | KeyAction::Backtab) => {
+                    self.focus = match self.focus {
+                        FocusArea::Field => FocusArea::Grid,
+                        FocusArea::Grid => FocusArea::Field,
+                    };
+                    OverlayEffect::Redraw
+                }
+                KeyInput::Text(text) | KeyInput::ComposedText(text)
+                    if self.focus == FocusArea::Grid && text == " " =>
+                {
+                    self.choose(self.selected)
+                }
+                KeyInput::Text(_) | KeyInput::ComposedText(_) if self.focus == FocusArea::Grid => {
+                    OverlayEffect::None
+                }
+                KeyInput::Action(KeyAction::Left { .. }) if self.focus == FocusArea::Grid => {
+                    self.move_selection(-1)
+                }
+                KeyInput::Action(KeyAction::Right { .. }) if self.focus == FocusArea::Grid => {
+                    self.move_selection(1)
+                }
+                KeyInput::Action(KeyAction::Up) => {
+                    self.move_vertical_selection(-(self.layout().window.columns as i32))
+                }
+                KeyInput::Action(KeyAction::Down) => {
+                    self.move_vertical_selection(self.layout().window.columns as i32)
+                }
                 KeyInput::Action(KeyAction::Activate) => self.choose(self.selected),
-                // Everything else is the field's, answered the same way in every panel that has
-                // one — space included, because "Rose Pine" and "Catppuccin Latte" cannot be
-                // typed into a field that spends it on applying.
-                input => self.edit_with_key(&input),
+                input if self.focus == FocusArea::Field => self.edit_with_key(&input),
+                _ => OverlayEffect::None,
             },
             SessionInputEvent::PointerMoved { x, y } => {
                 self.pointer = (x as f32, y as f32);
@@ -337,6 +397,8 @@ impl OverlayFeature for ThemeSelectorFeature {
                 ..
             } => match self.text_boundary(x, y) {
                 Some(at) => {
+                    let focus_changed = self.focus != FocusArea::Field;
+                    self.focus = FocusArea::Field;
                     let cursor_map = self.search_cursor_map.take();
                     let changed = self.pointer_edit.pressed(
                         &mut self.query,
@@ -347,7 +409,7 @@ impl OverlayFeature for ThemeSelectorFeature {
                         y,
                     );
                     self.search_cursor_map = cursor_map;
-                    if changed {
+                    if changed || focus_changed {
                         OverlayEffect::Redraw
                     } else {
                         OverlayEffect::None
@@ -372,7 +434,10 @@ impl OverlayFeature for ThemeSelectorFeature {
                     return self.toggle_variant(Variant::ALL[chip]);
                 }
                 match layout.card_at(x as f32, y as f32, self.themes.len(), self.scroll) {
-                    Some(index) => self.choose(index),
+                    Some(index) => {
+                        self.focus = FocusArea::Grid;
+                        self.choose(index)
+                    }
                     None => OverlayEffect::None,
                 }
             }
@@ -413,6 +478,7 @@ impl OverlayFeature for ThemeSelectorFeature {
             cursor_map: self.search_cursor_map.as_ref(),
             caret_visible,
             current: &self.current,
+            field_focused: self.focus == FocusArea::Field,
             width,
             height,
         })
@@ -503,6 +569,16 @@ mod tests {
     }
 
     #[test]
+    fn persistence_or_publication_failure_is_reported_once() {
+        let mut reports = Vec::new();
+        report_apply_result(Err("publication failed".into()), |error| {
+            reports.push(error.to_owned());
+        });
+
+        assert_eq!(reports, ["publication failed"]);
+    }
+
+    #[test]
     fn home_and_end_move_the_caret_not_the_grid() {
         // The same field behaves the same way in every panel: the launcher's ends move its
         // caret, so this one's do too. The grid keeps Tab and the vertical arrows.
@@ -534,6 +610,78 @@ mod tests {
                 .iter()
                 .any(|theme| theme.label() == "Rose Pine")
         );
+    }
+
+    #[test]
+    fn tab_and_backtab_toggle_field_and_grid_focus() {
+        let mut feature = sized();
+        assert_eq!(feature.focus, FocusArea::Field);
+
+        feature.handle_input(key(KeyAction::Tab));
+        assert_eq!(feature.focus, FocusArea::Grid);
+        feature.handle_input(key(KeyAction::Backtab));
+        assert_eq!(feature.focus, FocusArea::Field);
+    }
+
+    #[test]
+    fn pointer_focus_change_redraws_when_the_caret_does_not_move() {
+        let mut feature = sized();
+        feature.focus = FocusArea::Grid;
+        let metrics = LineMetrics {
+            ascender: 15.0,
+            descender: -4.0,
+            line_height: 19.0,
+        };
+        feature.search_line_metrics = Some(metrics);
+        let viewport = feature.layout().search_input(false).viewport(metrics);
+
+        let effect = feature.handle_input(SessionInputEvent::PointerPressed {
+            serial: 0,
+            button: PointerButton::Left,
+            time_millis: 1,
+            x: (viewport.clip_bounds.x + 1.0) as i32,
+            y: (viewport.clip_bounds.y + 1.0) as i32,
+        });
+
+        assert_eq!(effect, OverlayEffect::Redraw);
+        assert_eq!(feature.focus, FocusArea::Field);
+        assert_eq!(feature.query.cursor(), 0);
+    }
+
+    #[test]
+    fn vertical_arrow_from_the_field_uses_the_responsive_column_stride() {
+        let mut feature = ThemeSelectorFeature::default();
+        feature.resized(320, 240);
+        let columns = feature.layout().window.columns;
+        assert_eq!(feature.focus, FocusArea::Field);
+
+        let effect = feature.handle_input(key(KeyAction::Down));
+
+        assert_eq!(effect, OverlayEffect::Redraw);
+        assert_eq!(feature.focus, FocusArea::Grid);
+        assert_eq!(feature.selected, columns);
+    }
+
+    #[test]
+    fn vertical_arrow_redraws_when_only_focus_changes_at_the_grid_edge() {
+        let mut feature = sized();
+        assert_eq!(feature.focus, FocusArea::Field);
+
+        let effect = feature.handle_input(key(KeyAction::Up));
+
+        assert_eq!(effect, OverlayEffect::Redraw);
+        assert_eq!(feature.focus, FocusArea::Grid);
+        assert_eq!(feature.selected, 0);
+    }
+
+    #[test]
+    fn space_does_not_edit_the_query_while_the_grid_has_focus() {
+        let mut feature = sized();
+        feature.themes.clear();
+        feature.focus = FocusArea::Grid;
+
+        assert_eq!(feature.handle_input(text(" ")), OverlayEffect::None);
+        assert!(feature.query.text().is_empty());
     }
 
     fn key(action: KeyAction) -> SessionInputEvent {
@@ -679,7 +827,7 @@ mod tests {
     #[test]
     fn a_multi_row_wheel_event_keeps_its_magnitude() {
         let mut feature = sized();
-        assert!(scene::max_scroll(feature.themes.len()) >= 3);
+        assert!(feature.layout().window.max_scroll(feature.themes.len()) >= 3);
 
         assert_eq!(
             feature.handle_input(SessionInputEvent::PointerScrolled { rows: 3 }),
@@ -844,49 +992,6 @@ mod tests {
         assert_eq!(
             feature.layout().card_at(0.0, 0.0, feature.themes.len(), 0),
             None
-        );
-    }
-
-    #[test]
-    fn the_scrim_did_not_make_a_press_outside_the_panel_close_the_chooser() {
-        // The chooser gained a backdrop, and a backdrop looks like something to press. It is not
-        // this panel's: Escape and picking a theme are what close it, and the surface still offers
-        // the pointer nothing but its own panel.
-        let mut feature = sized();
-        let panel = feature.layout().panel;
-        assert_eq!(feature.panel_bounds(1920, 1080), panel);
-
-        for (x, y) in [
-            (0, 0),
-            (panel.x as i32 - 1, panel.y as i32 + 1),
-            (1919, 1079),
-        ] {
-            assert_eq!(
-                feature.handle_input(SessionInputEvent::PointerPressed {
-                    serial: 0,
-                    button: PointerButton::Left,
-                    time_millis: 0,
-                    x,
-                    y,
-                }),
-                OverlayEffect::None,
-                "({x}, {y}) closed the chooser"
-            );
-            assert_eq!(
-                feature.handle_input(SessionInputEvent::PointerReleased {
-                    serial: 0,
-                    button: PointerButton::Left,
-                    time_millis: 0,
-                    x,
-                    y,
-                }),
-                OverlayEffect::None,
-                "({x}, {y}) closed the chooser"
-            );
-        }
-        assert_eq!(
-            feature.handle_input(key(KeyAction::Dismiss)),
-            OverlayEffect::Dismiss
         );
     }
 

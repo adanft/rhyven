@@ -88,10 +88,25 @@ pub(crate) fn command_for(
     command_from_argv(argv, terminal.as_deref(), working_dir)
 }
 
-/// One child this process launched and does not wait on.
-struct Launched {
+/// One child this process launched and has not waited on yet.
+pub(crate) struct RunningProcess {
     program: OsString,
     child: Child,
+}
+
+impl RunningProcess {
+    pub(crate) fn program(&self) -> &OsStr {
+        &self.program
+    }
+
+    pub(crate) fn try_wait(&mut self) -> io::Result<Option<std::process::ExitStatus>> {
+        self.child.try_wait()
+    }
+
+    pub(crate) fn terminate_and_wait(&mut self) {
+        let _ = self.child.kill();
+        let _ = self.child.wait();
+    }
 }
 
 /// The children launched and not waited for.
@@ -101,12 +116,20 @@ struct Launched {
 /// table as a zombie for as long as its parent lives, and the shell launches one per press — a
 /// session's worth of pressing left a row of them behind. They are collected here instead, and
 /// [`reap`] clears out whichever have since exited.
-fn launched() -> &'static Mutex<Vec<Launched>> {
-    static LAUNCHED: OnceLock<Mutex<Vec<Launched>>> = OnceLock::new();
+fn launched() -> &'static Mutex<Vec<RunningProcess>> {
+    static LAUNCHED: OnceLock<Mutex<Vec<RunningProcess>>> = OnceLock::new();
     LAUNCHED.get_or_init(|| Mutex::new(Vec::new()))
 }
 
 pub(crate) fn spawn(command: DirectCommand) -> Result<(), ProcessError> {
+    let process = spawn_tracked(command)?;
+    if let Ok(mut launched) = launched().lock() {
+        launched.push(process);
+    }
+    Ok(())
+}
+
+pub(crate) fn spawn_tracked(command: DirectCommand) -> Result<RunningProcess, ProcessError> {
     let mut child = Command::new(&command.program);
     child
         .args(&command.arguments)
@@ -122,15 +145,10 @@ pub(crate) fn spawn(command: DirectCommand) -> Result<(), ProcessError> {
         child.current_dir(working_dir);
     }
     match child.spawn() {
-        Ok(child) => {
-            if let Ok(mut launched) = launched().lock() {
-                launched.push(Launched {
-                    program: command.program,
-                    child,
-                });
-            }
-            Ok(())
-        }
+        Ok(child) => Ok(RunningProcess {
+            program: command.program,
+            child,
+        }),
         Err(source) => Err(ProcessError::Spawn(SpawnError {
             program: command.program,
             source,

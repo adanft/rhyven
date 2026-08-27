@@ -8,6 +8,23 @@ pub(crate) use crate::platform::screenshot::Target;
 pub(crate) const DELAY_OPTIONS: [u8; 5] = [0, 3, 5, 10, 15];
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum Focus {
+    Targets,
+    Delay,
+    Cursor,
+}
+
+impl Focus {
+    pub(crate) const fn step(self, backwards: bool) -> Self {
+        match (self, backwards) {
+            (Self::Targets, false) | (Self::Cursor, true) => Self::Delay,
+            (Self::Delay, false) | (Self::Targets, true) => Self::Cursor,
+            (Self::Cursor, false) | (Self::Delay, true) => Self::Targets,
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) struct ScreenshotModel {
     pub(crate) target: Target,
     pub(crate) include_cursor: bool,
@@ -20,6 +37,7 @@ pub(crate) struct ScreenshotModel {
     pub(crate) hovered_switch: bool,
     pub(crate) dismissed: bool,
     pub(crate) capture_requested: bool,
+    pub(crate) focus: Focus,
 }
 
 impl Default for ScreenshotModel {
@@ -35,6 +53,7 @@ impl Default for ScreenshotModel {
             hovered_switch: false,
             dismissed: false,
             capture_requested: false,
+            focus: Focus::Targets,
         }
     }
 }
@@ -98,7 +117,7 @@ impl ScreenshotModel {
 
 #[cfg(test)]
 mod tests {
-    use super::{DELAY_OPTIONS, ScreenshotModel, Target};
+    use super::{DELAY_OPTIONS, Focus, ScreenshotModel, Target};
 
     #[test]
     fn the_tool_opens_on_the_whole_screen_with_no_cursor_and_no_wait() {
@@ -113,6 +132,7 @@ mod tests {
                 hovered_switch: false,
                 dismissed: false,
                 capture_requested: false,
+                focus: Focus::Targets,
             }
         );
         // The first option is the one that does not wait, so opening the tool and pressing at

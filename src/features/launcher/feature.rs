@@ -103,7 +103,14 @@ pub(super) struct LauncherView<'a> {
     pub(super) app_scroll_rows: usize,
     pub(super) width: i32,
     pub(super) height: i32,
+    pub(super) field_focused: bool,
     search_line_metrics: Option<LineMetrics>,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum FocusArea {
+    Field,
+    Grid,
 }
 
 impl LauncherView<'_> {
@@ -144,6 +151,7 @@ pub(super) struct LauncherFeature {
     pointer_y: i32,
     pointer: editor::EditorPointer,
     pending_clipboard: Option<OverlayClipboardIntent>,
+    focus: FocusArea,
 }
 
 impl LauncherFeature {
@@ -163,6 +171,7 @@ impl LauncherFeature {
             pointer_y: -1,
             pointer: editor::EditorPointer::default(),
             pending_clipboard: None,
+            focus: FocusArea::Field,
         }
     }
 
@@ -177,6 +186,7 @@ impl LauncherFeature {
             app_scroll_rows: self.app_scroll_rows,
             width: self.width,
             height: self.height,
+            field_focused: self.focus == FocusArea::Field,
             search_line_metrics: self.search_line_metrics,
         }
     }
@@ -291,20 +301,37 @@ impl LauncherFeature {
             .bounds
             .contains(self.pointer_x as f32, self.pointer_y as f32)
         {
+            let focus_changed = self.focus != FocusArea::Grid;
+            self.focus = FocusArea::Grid;
             let selected = self.app_grid().hit(
                 self.pointer_x as f32,
                 self.pointer_y as f32,
                 self.visible_apps().len(),
             );
             self.pointer.cancel();
-            return selected.map_or_else(LauncherOutput::none, |index| {
-                self.selected_app = index;
-                self.launch_selected()
-            });
+            return selected.map_or_else(
+                || {
+                    if focus_changed {
+                        LauncherOutput::redraw()
+                    } else {
+                        LauncherOutput::none()
+                    }
+                },
+                |index| {
+                    self.selected_app = index;
+                    let mut output = self.launch_selected();
+                    if focus_changed {
+                        output.effect = OverlayEffect::Redraw;
+                    }
+                    output
+                },
+            );
         }
         let Some(boundary) = text_boundary else {
             return LauncherOutput::none();
         };
+        let focus_changed = self.focus != FocusArea::Field;
+        self.focus = FocusArea::Field;
         let changed = self.pointer.pressed(
             &mut self.query,
             self.cursor_map.as_ref(),
@@ -313,13 +340,21 @@ impl LauncherFeature {
             self.pointer_x,
             self.pointer_y,
         );
-        changed
+        (changed || focus_changed)
             .then(LauncherOutput::redraw)
             .unwrap_or_else(LauncherOutput::none)
     }
 
     fn key(&mut self, input: KeyInput) -> LauncherOutput {
         match input {
+            KeyInput::Text(text) | KeyInput::ComposedText(text)
+                if self.focus == FocusArea::Grid && text == " " =>
+            {
+                self.launch_selected()
+            }
+            KeyInput::Text(_) | KeyInput::ComposedText(_) if self.focus == FocusArea::Grid => {
+                LauncherOutput::none()
+            }
             KeyInput::Text(text) | KeyInput::ComposedText(text) => {
                 if self.query.insert(&text) {
                     self.reset_app_selection();
@@ -393,12 +428,35 @@ impl LauncherFeature {
                     intent: None,
                 };
             }
-            KeyAction::Tab | KeyAction::Backtab => false,
-            KeyAction::Up => self.move_selected(GridDirection::Up),
-            KeyAction::Down => self.move_selected(GridDirection::Down),
+            KeyAction::Tab | KeyAction::Backtab => {
+                self.focus = match self.focus {
+                    FocusArea::Field => FocusArea::Grid,
+                    FocusArea::Grid => FocusArea::Field,
+                };
+                return LauncherOutput::redraw();
+            }
+            KeyAction::Up => {
+                let focus_changed = self.focus != FocusArea::Grid;
+                self.focus = FocusArea::Grid;
+                self.move_selected(GridDirection::Up) | focus_changed
+            }
+            KeyAction::Down => {
+                let focus_changed = self.focus != FocusArea::Grid;
+                self.focus = FocusArea::Grid;
+                self.move_selected(GridDirection::Down) | focus_changed
+            }
             KeyAction::Activate => return self.launch_selected(),
-            // Everything else is the field's, answered the same way in every panel with one.
-            other => return self.edit_with_key(&KeyInput::Action(other)),
+            KeyAction::Left { .. } if self.focus == FocusArea::Grid => {
+                self.move_selected(GridDirection::Left)
+            }
+            KeyAction::Right { .. } if self.focus == FocusArea::Grid => {
+                self.move_selected(GridDirection::Right)
+            }
+            // Everything else belongs to the field only while it owns focus.
+            other if self.focus == FocusArea::Field => {
+                return self.edit_with_key(&KeyInput::Action(other));
+            }
+            _ => false,
         };
         if changed {
             if matches!(
@@ -493,14 +551,37 @@ impl LauncherFeature {
                     self.pending_clipboard = Some(OverlayClipboardIntent::Read)
                 }
                 LauncherIntent::LaunchDesktopEntry(entry) => {
-                    let succeeded =
-                        crate::features::launcher::desktop_activation::launch(&entry).is_ok();
-                    let output = self.handle(LauncherInput::LaunchCompleted { succeeded });
-                    return self.apply_output(output);
+                    let launch_effect = self.launch_with(
+                        entry,
+                        crate::features::launcher::desktop_activation::launch,
+                        |error| crate::platform::error_notification::notify("Launcher", error),
+                    );
+                    return if launch_effect == OverlayEffect::None {
+                        effect
+                    } else {
+                        launch_effect
+                    };
                 }
             }
         }
         effect
+    }
+
+    fn launch_with(
+        &mut self,
+        entry: AppEntry,
+        launch: impl FnOnce(&AppEntry) -> Result<(), super::desktop_activation::LaunchError>,
+        report: impl FnOnce(&str),
+    ) -> OverlayEffect {
+        let succeeded = match launch(&entry) {
+            Ok(()) => true,
+            Err(error) => {
+                report(&error.to_string());
+                false
+            }
+        };
+        let output = self.handle(LauncherInput::LaunchCompleted { succeeded });
+        self.apply_output(output)
     }
 
     fn pointer_text_boundary(&self, pointer_x: i32) -> Option<usize> {
@@ -760,6 +841,103 @@ mod tests {
     }
 
     #[test]
+    fn a_launch_failure_is_reported_once_and_keeps_the_launcher_open() {
+        let mut feature = LauncherFeature::new(vec![app()]);
+        let mut reports = Vec::new();
+
+        let effect = feature.launch_with(
+            app(),
+            |_| {
+                Err(
+                    crate::features::launcher::desktop_activation::LaunchError::Activation(
+                        "gio failed".into(),
+                    ),
+                )
+            },
+            |error| reports.push(error.to_owned()),
+        );
+
+        assert_eq!(effect, OverlayEffect::None);
+        assert_eq!(reports, ["gio failed"]);
+    }
+
+    #[test]
+    fn tab_and_backtab_toggle_field_and_grid_focus() {
+        let mut feature = LauncherFeature::new(vec![app()]);
+        assert_eq!(feature.focus, FocusArea::Field);
+
+        feature.handle(LauncherInput::Key(KeyInput::Action(KeyAction::Tab)));
+        assert_eq!(feature.focus, FocusArea::Grid);
+        feature.handle(LauncherInput::Key(KeyInput::Action(KeyAction::Backtab)));
+        assert_eq!(feature.focus, FocusArea::Field);
+    }
+
+    #[test]
+    fn pointer_focus_change_redraws_when_the_caret_does_not_move() {
+        let mut feature = LauncherFeature::new(vec![app()]);
+        feature.handle(LauncherInput::Resized {
+            width: 1280,
+            height: 720,
+        });
+        feature.focus = FocusArea::Grid;
+        let field = Panel::launcher().search_input(1280, 720).bounds;
+        feature.handle(LauncherInput::PointerMoved {
+            x: field.x as i32 + 1,
+            y: field.y as i32 + 1,
+            text_boundary: Some(0),
+        });
+
+        let output = feature.handle(LauncherInput::PointerPressed {
+            time_millis: 1,
+            text_boundary: Some(0),
+        });
+
+        assert_eq!(output.effect, OverlayEffect::Redraw);
+        assert_eq!(feature.focus, FocusArea::Field);
+        assert_eq!(feature.query.cursor(), 0);
+    }
+
+    #[test]
+    fn pointer_focus_change_redraws_when_the_grid_selection_does_not_move() {
+        let mut feature = LauncherFeature::new(Vec::new());
+        feature.handle(LauncherInput::Resized {
+            width: 1280,
+            height: 720,
+        });
+        let panel = Panel::launcher().bounds(1280, 720);
+        feature.handle(LauncherInput::PointerMoved {
+            x: (panel.x + panel.width * 0.5) as i32,
+            y: (panel.y + panel.height * 0.5) as i32,
+            text_boundary: None,
+        });
+
+        let output = feature.handle(LauncherInput::PointerPressed {
+            time_millis: 1,
+            text_boundary: None,
+        });
+
+        assert_eq!(output.effect, OverlayEffect::Redraw);
+        assert_eq!(feature.focus, FocusArea::Grid);
+        assert_eq!(feature.selected_app, 0);
+    }
+
+    #[test]
+    fn space_is_inserted_in_the_field_and_activates_the_grid() {
+        let mut feature = LauncherFeature::new(vec![app()]);
+        feature.handle(LauncherInput::Key(KeyInput::Text(" ".into())));
+        assert_eq!(feature.query.text(), " ");
+
+        feature.query.clear();
+        feature.handle(LauncherInput::Key(KeyInput::Action(KeyAction::Tab)));
+        let output = feature.handle(LauncherInput::Key(KeyInput::Text(" ".into())));
+        assert!(matches!(
+            output.intent,
+            Some(LauncherIntent::LaunchDesktopEntry(_))
+        ));
+        assert!(feature.query.text().is_empty());
+    }
+
+    #[test]
     fn outside_pointer_press_dismisses_the_defensive_guard() {
         // In production a press out here never reaches this function at all: the session
         // restricts the surface's input region to `panel_bounds`, so the compositor delivers
@@ -803,11 +981,49 @@ mod tests {
             width: 384,
             height: 720,
         });
+        assert_eq!(feature.focus, FocusArea::Field);
 
-        feature.handle(LauncherInput::Key(KeyInput::Action(KeyAction::Down)));
+        let output = feature.handle(LauncherInput::Key(KeyInput::Action(KeyAction::Down)));
 
+        assert_eq!(output.effect, OverlayEffect::Redraw);
+        assert_eq!(feature.focus, FocusArea::Grid);
         assert_eq!(feature.selected_app, 2);
         assert_eq!(feature.app_grid().columns, 2);
+    }
+
+    #[test]
+    fn vertical_arrow_redraws_when_only_focus_changes_at_the_grid_edge() {
+        let mut feature = LauncherFeature::new(vec![app()]);
+        assert_eq!(feature.focus, FocusArea::Field);
+
+        let output = feature.handle(LauncherInput::Key(KeyInput::Action(KeyAction::Up)));
+
+        assert_eq!(output.effect, OverlayEffect::Redraw);
+        assert_eq!(feature.focus, FocusArea::Grid);
+        assert_eq!(feature.selected_app, 0);
+    }
+
+    #[test]
+    fn horizontal_arrows_edit_the_field_before_the_grid() {
+        let mut feature = LauncherFeature::new(vec![app(); 3]);
+        feature.handle(LauncherInput::Key(KeyInput::Text("te".into())));
+        feature.selected_app = 1;
+
+        feature.handle(LauncherInput::Key(KeyInput::Action(KeyAction::Left {
+            extend: false,
+            by_word: false,
+        })));
+        assert_eq!(feature.query.cursor(), 1);
+        assert_eq!(feature.selected_app, 1);
+
+        feature.handle(LauncherInput::Key(KeyInput::Action(KeyAction::Home {
+            extend: false,
+        })));
+        feature.handle(LauncherInput::Key(KeyInput::Action(KeyAction::Left {
+            extend: false,
+            by_word: false,
+        })));
+        assert_eq!(feature.selected_app, 0);
     }
 
     #[test]
@@ -817,6 +1033,7 @@ mod tests {
             width: 1280,
             height: 720,
         });
+        feature.handle(LauncherInput::Key(KeyInput::Action(KeyAction::Tab)));
         for _ in 0..3 {
             feature.handle(LauncherInput::Key(KeyInput::Action(KeyAction::Down)));
         }

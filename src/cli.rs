@@ -36,6 +36,8 @@ pub(crate) enum Command {
         delay_seconds: u8,
         output_name: Option<String>,
     },
+    /// The detached half of wallpaper application, spawned by the overlay for itself.
+    WallpaperApply(PathBuf),
     ResolveIcon(String),
     DecodeIcon(PathBuf),
     ListApps,
@@ -123,6 +125,9 @@ pub(crate) fn parse(arguments: impl IntoIterator<Item = String>) -> Result<Comma
             }
             _ => Err(ParseError::UnknownCommand(command.clone())),
         },
+        [command, path] if command == "wallpaper-apply" => {
+            Ok(Command::WallpaperApply(PathBuf::from(path)))
+        }
         [command] if command == "theme" => Ok(Command::ThemeSelector),
         // `list` before the name arm, so it can never be read as a theme called "list" — no
         // theme is keyed that, and the listing is what scripts were reading from bare `theme`
@@ -169,6 +174,16 @@ mod tests {
     #[test]
     fn wallpaper_command_is_recognized() {
         assert_eq!(parse(["wallpaper".into()]), Ok(Command::Wallpaper));
+    }
+
+    #[test]
+    fn internal_wallpaper_apply_keeps_the_path_literal() {
+        assert_eq!(
+            parse(["wallpaper-apply".into(), "/wall papers/a; b.png".into()]),
+            Ok(Command::WallpaperApply(PathBuf::from(
+                "/wall papers/a; b.png"
+            )))
+        );
     }
 
     #[test]

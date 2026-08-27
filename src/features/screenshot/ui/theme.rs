@@ -20,6 +20,8 @@ pub(crate) struct Colors {
     /// The track of the cursor switch while it is off — a groove, not a control.
     pub track_off: Color,
     pub text: Color,
+    /// The keyboard-focus ring around the control selected by Tab.
+    pub focus: Color,
     /// The glyph on a capture-target card at rest, and the mark heading a settings row. Quieter
     /// than the words beside them: a mark is a label for a control, not the control.
     pub icon: Color,
@@ -34,6 +36,7 @@ impl Colors {
             on_accent: palette.on_accent,
             track_off: palette.surface_hover,
             text: palette.text,
+            focus: palette.info,
             icon: palette.info,
         }
     }
@@ -57,7 +60,15 @@ mod tests {
         assert_eq!(colors.on_accent, palette.on_accent);
         assert_eq!(colors.track_off, palette.surface_hover);
         assert_eq!(colors.text, palette.text);
+        assert_eq!(colors.focus, palette.info);
         assert_eq!(colors.icon, palette.info);
+    }
+
+    #[test]
+    fn default_keyboard_focus_is_catppuccin_blue() {
+        let colors = Colors::resolve(&Theme::DEFAULT.palette);
+
+        assert_eq!(colors.focus, Color::srgb8(0x89, 0xb4, 0xfa));
     }
 
     #[test]

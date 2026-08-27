@@ -13,13 +13,13 @@
 
 use super::log::{self, Level};
 use super::secure_dir::{
-    DirectoryAccess, create_private_file, open_or_create_directory, open_owned_file,
-    open_private_file, open_root_path, rename_child,
+    DirectoryAccess, atomic_replace_private, open_or_create_directory, open_owned_file,
+    open_private_file, open_root_path,
 };
 use crate::theme::catalogue_file;
 use crate::theme::{Catalogue, CatalogueTheme, Theme};
 use std::env;
-use std::io::{Read, Write};
+use std::io::Read;
 use std::os::fd::{AsRawFd, FromRawFd, IntoRawFd, OwnedFd};
 use std::path::{Path, PathBuf};
 
@@ -108,10 +108,15 @@ pub(crate) fn set_theme(theme: &CatalogueTheme) -> Option<()> {
 /// look like a bug rather than a choice. Publishing is best-effort and does not decide the
 /// answer: the preference is what persists, and a machine without Hyprland still gets its shell
 /// recoloured.
-pub(crate) fn apply_theme(theme: &CatalogueTheme) -> Option<()> {
-    let stored = set_theme(theme);
-    super::theme_sync::publish(theme);
-    stored
+pub(crate) fn apply_theme(theme: &CatalogueTheme) -> Result<(), String> {
+    let stored = set_theme(theme).is_some();
+    let published = super::theme_sync::publish(theme);
+    match (stored, published) {
+        (true, true) => Ok(()),
+        (false, true) => Err("unable to write the theme preference".into()),
+        (true, false) => Err("unable to publish the theme to Hyprland".into()),
+        (false, false) => Err("unable to write or publish the theme".into()),
+    }
 }
 
 /// The wallpaper last applied, if it is still a file that exists.
@@ -190,19 +195,10 @@ fn read(directory: &Directory, name: &str) -> Option<String> {
 /// Failure is silent and feature-local: a choice that cannot be written is still one the user
 /// gets to see until they restart, and a dialog about a config directory would be a worse answer.
 fn write(directory: &Directory, name: &str, value: &str) -> Option<()> {
-    // Written under a sibling name and renamed over the real one, so a crash mid-write cannot
-    // leave a truncated file that reads as some other value.
-    let temporary = format!("{name}.new");
-    let file = create_private_file(directory.as_raw(), &temporary).ok()?;
-    // SAFETY: as above — the descriptor is given up exactly once.
-    let mut writer = unsafe { std::fs::File::from_raw_fd(file.into_raw_fd()) };
-    writer.write_all(value.as_bytes()).ok()?;
-    writer.write_all(b"\n").ok()?;
-    writer.flush().ok()?;
-    // The rename is what makes the write atomic: a reader sees either the old value or the new
-    // one, never a half-written name.
-    rename_child(directory.as_raw(), &temporary, name).ok()?;
-    Some(())
+    let mut contents = Vec::with_capacity(value.len().saturating_add(1));
+    contents.extend_from_slice(value.as_bytes());
+    contents.push(b'\n');
+    atomic_replace_private(directory.as_raw(), name, &contents).ok()
 }
 
 /// A handle to `$XDG_CONFIG_HOME/wayface`, created if absent.
@@ -308,14 +304,6 @@ mod tests {
         for theme in catalogue.themes() {
             assert_eq!(catalogue.find(theme.key()), Some(theme));
             assert_eq!(catalogue.find(&format!("{}\n", theme.key())), Some(theme));
-        }
-    }
-
-    #[test]
-    fn a_temporary_name_is_never_the_real_one() {
-        // Renaming the temporary over itself would make an interrupted write permanent.
-        for name in [THEME_FILE, WALLPAPER_FILE] {
-            assert_ne!(name, format!("{name}.new"));
         }
     }
 

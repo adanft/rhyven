@@ -109,11 +109,12 @@ pub(crate) trait OverlayFeature: 'static {
     fn handle_input(&mut self, event: SessionInputEvent) -> OverlayEffect;
     fn scene(&self, width: i32, height: i32, caret_visible: bool) -> OverlayScene;
 
-    /// The feature's own panel, in logical surface coordinates. The session restricts pointer
-    /// input to exactly this rect — the surface itself stays output-sized so a compositor with
-    /// no better way to catch an outside click can still see one, but everything outside the
-    /// panel becomes click-through, so a toast or the bar underneath stays reachable. No default:
-    /// every implementor has a real panel, and there is no safe rect to fall back to.
+    /// The feature's own panel, in logical surface coordinates. The session restricts normal
+    /// pointer hit testing to exactly this rect while the surface itself stays output-sized.
+    /// Hyprland's focus grab keeps pointer focus on a modal long enough to deliver an outside
+    /// press with surface-local coordinates before clearing the grab; the session uses this same
+    /// rect to classify that press. No default: every implementor has a real panel, and there is
+    /// no safe rect to fall back to.
     fn panel_bounds(&self, width: i32, height: i32) -> Rect;
 
     /// Whether this overlay is a modal, holding the compositor's focus grab — or a menu.
@@ -314,10 +315,10 @@ pub(crate) struct OverlaySession<F> {
     cursor_shape_manager: *mut wp_cursor_shape_manager_v1,
     cursor_shape_manager_name: Option<u32>,
     cursor_shape_device: *mut wp_cursor_shape_device_v1,
-    /// Present only on compositors that implement it. Without it a press outside the panel is
-    /// no longer delivered here at all (the input region excludes it) and simply passes through
-    /// to whatever is underneath, so the session loses outside-click-dismiss and keeps only
-    /// Escape — the same degradation the notification center already accepts.
+    /// Present only on compositors that implement it. Hyprland keeps pointer focus on this
+    /// surface while the pointer is outside its input region, delivers the closing press here,
+    /// then clears the grab. Without it the press simply passes through to whatever is underneath,
+    /// so the session loses outside-click-dismiss and keeps only Escape.
     focus_grab_manager: *mut hyprland_focus_grab_manager_v1,
     focus_grab_manager_name: Option<u32>,
     focus_grab: *mut hyprland_focus_grab_v1,
@@ -631,7 +632,25 @@ impl<F: OverlayFeature> OverlaySession<F> {
             }
             _ => {}
         }
-        let effect = self.feature.handle_input(event);
+        // Hyprland's focus grab keeps pointer focus on this output-sized surface while normal hit
+        // testing sees the application beneath the panel. Its button event therefore arrives here
+        // first with the last surface-local motion coordinates; clearing the grab follows. Keep
+        // that compositor-specific ordering at the session boundary instead of making every modal
+        // duplicate the same outside-panel policy.
+        let outside_panel_press = matches!(
+            &event,
+            SessionInputEvent::PointerPressed { x, y, .. }
+                if self.feature.is_modal()
+                    && !self
+                        .feature
+                        .panel_bounds(self.width, self.height)
+                        .contains(*x as f32, *y as f32)
+        );
+        let effect = if outside_panel_press {
+            OverlayEffect::Dismiss
+        } else {
+            self.feature.handle_input(event)
+        };
         self.apply_effect(effect);
         self.service_clipboard_intents();
         let output_name = self.active_output_name().map(str::to_owned);
@@ -2220,8 +2239,8 @@ unsafe extern "C" fn pointer_enter<F: OverlayFeature>(
         unsafe { app.announce_cursor_shape() };
     }
 }
-/// The compositor reports that a press landed outside the whitelisted panel surface. That
-/// gesture means dismiss, the same way it does for the notification center.
+/// The compositor reports that the active modal grab was cleared. An outside press is the usual
+/// cause, but the protocol also permits another compositor action to replace the grab.
 unsafe extern "C" fn focus_grab_cleared<F: OverlayFeature>(
     data: *mut c_void,
     _: *mut hyprland_focus_grab_v1,
@@ -2654,7 +2673,7 @@ mod tests {
         registry_remove, wl_callback,
     };
     use crate::{
-        runtime::overlay::{OverlayImage, SessionInputEvent},
+        runtime::overlay::{OverlayImage, PointerButton, SessionInputEvent},
         shared::ui::{Color, FontStack, Rect, TextStyle},
     };
     use std::ptr;
@@ -2710,6 +2729,9 @@ mod tests {
         size: (i32, i32),
         unmap_completions: usize,
         scrolls: Vec<i32>,
+        inputs: Vec<SessionInputEvent>,
+        panel: Option<Rect>,
+        non_modal: bool,
     }
 
     impl OverlayFeature for Feature {
@@ -2718,6 +2740,7 @@ mod tests {
         }
 
         fn handle_input(&mut self, event: SessionInputEvent) -> OverlayEffect {
+            self.inputs.push(event.clone());
             match event {
                 SessionInputEvent::PointerPressed { .. } => OverlayEffect::Redraw,
                 SessionInputEvent::Key { .. } => OverlayEffect::Dismiss,
@@ -2734,7 +2757,12 @@ mod tests {
         }
 
         fn panel_bounds(&self, width: i32, height: i32) -> Rect {
-            Rect::new(0.0, 0.0, width as f32, height as f32)
+            self.panel
+                .unwrap_or_else(|| Rect::new(0.0, 0.0, width as f32, height as f32))
+        }
+
+        fn is_modal(&self) -> bool {
+            !self.non_modal
         }
 
         fn overlay_unmapped(&mut self) -> OverlayEffect {
@@ -2776,6 +2804,110 @@ mod tests {
         assert!(session.pacing.can_render(1, 1));
         assert!(session.running);
         session.apply_effect(OverlayEffect::Dismiss);
+        assert!(!session.running);
+    }
+
+    #[test]
+    fn a_grabbed_press_outside_the_panel_dismisses_at_the_session_boundary() {
+        let panel = Rect::new(100.0, 100.0, 200.0, 200.0);
+        let mut session = OverlaySession::with_optional_control(
+            Feature {
+                panel: Some(panel),
+                ..Feature::default()
+            },
+            None,
+        );
+        session.width = 800;
+        session.height = 600;
+
+        // Hyprland keeps the grabbed surface focused while the pointer crosses its input-region
+        // boundary, so Wayface receives this motion and then the button with the same coordinates.
+        let motion = session.input.pointer_motion(10, 10);
+        session.handle_input(motion);
+        let press = session
+            .input
+            .pointer_button(7, 11, PointerButton::Left, true)
+            .expect("the grabbed pointer remains focused");
+        session.handle_input(press);
+
+        assert!(!session.running);
+        assert!(
+            !session
+                .feature
+                .inputs
+                .iter()
+                .any(|event| matches!(event, SessionInputEvent::PointerPressed { .. })),
+            "outside-modal policy belongs to the session, not the feature"
+        );
+    }
+
+    #[test]
+    fn the_panel_input_rect_corner_is_not_an_outside_press() {
+        let panel = Rect::new(100.0, 100.0, 200.0, 200.0);
+        let mut session = OverlaySession::with_optional_control(
+            Feature {
+                panel: Some(panel),
+                ..Feature::default()
+            },
+            None,
+        );
+        session.width = 800;
+        session.height = 600;
+
+        let motion = session.input.pointer_motion(100, 100);
+        session.handle_input(motion);
+        let press = session
+            .input
+            .pointer_button(7, 11, PointerButton::Left, true)
+            .expect("the pointer is focused");
+        session.handle_input(press);
+
+        assert!(session.running);
+        assert!(session.feature.inputs.iter().any(|event| matches!(
+            event,
+            SessionInputEvent::PointerPressed { x: 100, y: 100, .. }
+        )));
+    }
+
+    #[test]
+    fn a_non_modal_keeps_its_full_surface_outside_press() {
+        let mut session = OverlaySession::with_optional_control(
+            Feature {
+                panel: Some(Rect::new(100.0, 100.0, 200.0, 200.0)),
+                non_modal: true,
+                ..Feature::default()
+            },
+            None,
+        );
+        session.width = 800;
+        session.height = 600;
+
+        session.handle_input(SessionInputEvent::PointerPressed {
+            serial: 7,
+            time_millis: 11,
+            x: 10,
+            y: 10,
+            button: PointerButton::Left,
+        });
+
+        assert!(session.running);
+        assert!(
+            session
+                .feature
+                .inputs
+                .iter()
+                .any(|event| matches!(event, SessionInputEvent::PointerPressed { .. }))
+        );
+    }
+
+    #[test]
+    fn focus_grab_clear_dismisses_the_session() {
+        let mut session = OverlaySession::with_optional_control(Feature::default(), None);
+        let data = (&mut session as *mut OverlaySession<Feature>).cast();
+
+        // SAFETY: the callback receives the live test session and does not use the null proxy.
+        unsafe { super::focus_grab_cleared::<Feature>(data, ptr::null_mut()) };
+
         assert!(!session.running);
     }
 

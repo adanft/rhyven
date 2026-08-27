@@ -15,19 +15,17 @@
 //! Wayface itself draws with.
 
 use super::secure_dir::{
-    DirectoryAccess, create_private_file, open_or_create_directory, open_root_path, rename_child,
+    DirectoryAccess, atomic_replace_private, open_or_create_directory, open_root_path,
 };
 use crate::shared::ui::Color;
 use crate::theme::CatalogueTheme;
 use std::env;
-use std::io::Write;
-use std::os::fd::{AsRawFd, FromRawFd, IntoRawFd, OwnedFd};
+use std::os::fd::{AsRawFd, OwnedFd};
 use std::process::{Command, Stdio};
 
 const CONFIG_HOME_FALLBACK: &str = ".config";
 const HYPR_DIRECTORY: &str = "hypr";
 const THEME_FILE: &str = "wayface-theme.conf";
-const THEME_TEMPORARY: &str = "wayface-theme.conf.new";
 
 /// Renders the compositor's variable file for one palette.
 ///
@@ -102,15 +100,7 @@ pub(crate) fn publish(theme: &CatalogueTheme) -> bool {
 }
 
 fn write_file(directory: &OwnedFd, contents: &str) -> Option<()> {
-    let file = create_private_file(directory.as_raw_fd(), THEME_TEMPORARY).ok()?;
-    // SAFETY: the descriptor is owned here and given up exactly once to the writer.
-    let mut writer = unsafe { std::fs::File::from_raw_fd(file.into_raw_fd()) };
-    writer.write_all(contents.as_bytes()).ok()?;
-    writer.flush().ok()?;
-    // Renamed over the real name, so a compositor reading mid-write sees the old file whole
-    // rather than a truncated one — which in Hyprland's syntax would be a parse error on screen.
-    rename_child(directory.as_raw_fd(), THEME_TEMPORARY, THEME_FILE).ok()?;
-    Some(())
+    atomic_replace_private(directory.as_raw_fd(), THEME_FILE, contents.as_bytes()).ok()
 }
 
 /// Asks Hyprland to re-read its configuration.
@@ -222,10 +212,5 @@ mod tests {
         let latte = hyprland_variables(&entry(ThemeId::CatppuccinLatte));
 
         assert_ne!(mocha, latte);
-    }
-
-    #[test]
-    fn the_temporary_name_is_never_the_real_one() {
-        assert_ne!(THEME_FILE, THEME_TEMPORARY);
     }
 }

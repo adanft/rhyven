@@ -1,6 +1,6 @@
 //! Bounded local wallpaper discovery and `awww` application.
 
-use super::preferences;
+use super::{error_notification, preferences};
 use crate::platform::icon::{IconPixels, decode_wallpaper_thumbnail};
 use std::ffi::{OsStr, OsString};
 use std::fs::{self, File, OpenOptions};
@@ -8,6 +8,7 @@ use std::io::{Read, Write};
 use std::os::fd::{AsRawFd, FromRawFd, OwnedFd, RawFd};
 use std::os::unix::ffi::OsStrExt;
 use std::os::unix::fs::{OpenOptionsExt, PermissionsExt};
+use std::os::unix::process::CommandExt;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
 use std::sync::{Arc, Condvar, Mutex};
@@ -18,7 +19,6 @@ use std::time::{Duration, Instant};
 /// How many thumbnails one view of the gallery holds: four columns by three rows.
 pub(crate) const PAGE_SIZE: usize = 12;
 const APPLY_TIMEOUT: Duration = Duration::from_secs(15);
-const NOTIFICATION_TIMEOUT: Duration = Duration::from_secs(15);
 const THUMBNAIL_QUEUE_CAPACITY: usize = PAGE_SIZE;
 const THUMBNAIL_CACHE_DIRECTORY: &str = "wayface/wallpaper-thumbnails";
 const THUMBNAIL_CACHE_BUDGET: u64 = 16 * 1024 * 1024;
@@ -1271,26 +1271,42 @@ fn is_regular_file(path: &Path) -> bool {
 /// takes time and what can fail; the user has already made the decision, and losing it because
 /// the compositor's wallpaper daemon was slow to answer would be the wrong outcome. A stored
 /// path that turns out to be unusable is refused on the way back out.
-pub(crate) fn apply_async(path: PathBuf) {
+pub(crate) fn spawn_detached(path: PathBuf) -> Result<(), String> {
     preferences::set_wallpaper(&path);
-    let task = thread::Builder::new()
-        .name("wayface-wallpaper-apply".into())
-        .spawn(move || {
-            if let Err(error) = apply(path) {
-                notify_failure(&error);
-            }
-        });
-    if let Err(error) = task {
-        notify_failure(&format!(
-            "unable to start wallpaper application worker: {error}"
-        ));
+    let executable = std::env::current_exe()
+        .map_err(|error| format!("unable to locate the wayface binary: {error}"))?;
+    apply_process_command(&executable, &path)
+        .spawn()
+        .map_err(|error| format!("unable to start wallpaper application: {error}"))?;
+    Ok(())
+}
+
+fn apply_process_command(executable: &Path, path: &Path) -> Command {
+    let mut command = Command::new(executable);
+    command
+        .arg("wallpaper-apply")
+        .arg(path)
+        .process_group(0)
+        .stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(Stdio::null());
+    command
+}
+
+/// Runs the detached half to completion and reports its failure before this process exits.
+pub(crate) fn apply_blocking(path: PathBuf) -> Result<(), String> {
+    let result = apply(path);
+    if let Err(error) = &result {
+        error_notification::notify_blocking("Wallpaper", error);
     }
+    result
 }
 
 fn apply(path: PathBuf) -> Result<(), String> {
     let arguments = command_arguments(&path)?;
     let mut child = Command::new("awww")
         .args(arguments)
+        .process_group(0)
         .stdin(Stdio::null())
         .stdout(Stdio::null())
         .stderr(Stdio::null())
@@ -1322,54 +1338,6 @@ fn awww_wait_error(detail: &impl std::fmt::Display) -> String {
     format!("cannot wait for awww: {detail}")
 }
 
-fn notification_arguments(detail: &str) -> [OsString; 9] {
-    [
-        OsString::from("--app-name"),
-        OsString::from("Wayface"),
-        OsString::from("--icon"),
-        OsString::from("dialog-error"),
-        OsString::from("--urgency"),
-        OsString::from("critical"),
-        OsString::from("--transient"),
-        OsString::from("Image selector"),
-        OsString::from(detail),
-    ]
-}
-
-fn notify_failure(detail: &str) {
-    let detail = detail.to_owned();
-    let _ = thread::Builder::new()
-        .name("wayface-wallpaper-notify".into())
-        .spawn(move || run_notification(&detail));
-}
-
-fn run_notification(detail: &str) {
-    let Ok(mut child) = Command::new("notify-send")
-        .args(notification_arguments(detail))
-        .stdin(Stdio::null())
-        .stdout(Stdio::null())
-        .stderr(Stdio::null())
-        .spawn()
-    else {
-        return;
-    };
-    let started = Instant::now();
-    loop {
-        match child.try_wait() {
-            Ok(Some(_)) => return,
-            Ok(None) if started.elapsed() >= NOTIFICATION_TIMEOUT => {
-                terminate_and_wait(&mut child);
-                return;
-            }
-            Ok(None) => thread::sleep(Duration::from_millis(10)),
-            Err(_) => {
-                terminate_and_wait(&mut child);
-                return;
-            }
-        }
-    }
-}
-
 fn terminate_and_wait(child: &mut std::process::Child) {
     let _ = child.kill();
     let _ = child.wait();
@@ -1391,6 +1359,18 @@ mod tests {
         ));
         fs::create_dir_all(&path).unwrap();
         path
+    }
+
+    #[test]
+    fn detached_apply_dispatches_the_internal_subcommand_with_a_literal_path() {
+        let command = apply_process_command(
+            Path::new("/opt/wayface/bin/wayface"),
+            Path::new("/wall papers/a; b.png"),
+        );
+        let arguments: Vec<_> = command.get_args().collect();
+
+        assert_eq!(command.get_program(), "/opt/wayface/bin/wayface");
+        assert_eq!(arguments, ["wallpaper-apply", "/wall papers/a; b.png"]);
     }
 
     #[test]
@@ -1503,25 +1483,6 @@ mod tests {
             .map(OsString::from)
         );
         fs::remove_dir_all(root).unwrap();
-    }
-
-    #[test]
-    fn failure_notification_uses_literal_notify_send_arguments() {
-        assert_eq!(
-            notification_arguments("cannot start awww: missing executable"),
-            [
-                "--app-name",
-                "Wayface",
-                "--icon",
-                "dialog-error",
-                "--urgency",
-                "critical",
-                "--transient",
-                "Image selector",
-                "cannot start awww: missing executable",
-            ]
-            .map(OsString::from)
-        );
     }
 
     #[test]

@@ -29,7 +29,8 @@ const TILE_BORDER: f32 = 6.0;
 /// Half the tile. Stated against the tile rather than as a size of its own, because that ratio is
 /// the whole look: the glyph is the button, and a tile this large with a text-sized glyph in the
 /// middle reads as an empty box somebody forgot to fill.
-const GLYPH_SIZE: f32 = TILE_SIZE * 0.5;
+const GLYPH_RATIO: f32 = 0.5;
+const OUTPUT_MARGIN: f32 = 8.0;
 
 /// Every colour this menu draws, resolved from one palette.
 ///
@@ -90,32 +91,67 @@ const fn glyph(action: SessionAction) -> &'static str {
 #[derive(Debug, Clone, Copy)]
 pub(crate) struct Layout {
     pub panel: Rect,
+    columns: usize,
+    tile_size: f32,
+    gap: f32,
 }
 
 impl Layout {
     /// Centres the bare tile row on the screen. There is no panel: the tiles sit directly on
     /// the scrim, and both steps keep the same centre so nothing jumps under the pointer.
     pub(crate) fn centered(width: i32, height: i32) -> Self {
-        let tiles = SessionAction::ALL.len() as f32;
-        let row_width = TILE_SIZE * tiles + TILE_GAP * (tiles - 1.0);
+        let output_width = width.max(0) as f32;
+        let output_height = height.max(0) as f32;
+        let available_width = (output_width - OUTPUT_MARGIN * 2.0).max(0.0);
+        let available_height = (output_height - OUTPUT_MARGIN * 2.0).max(0.0);
+        let gap = TILE_GAP.min((available_width.min(available_height) * 0.05).max(2.0));
+        let mut columns = 1;
+        let mut tile_size = 0.0_f32;
+        for candidate in (1..=SessionAction::ALL.len()).rev() {
+            let rows = SessionAction::ALL.len().div_ceil(candidate);
+            let horizontal =
+                (available_width - gap * candidate.saturating_sub(1) as f32) / candidate as f32;
+            let vertical = (available_height - gap * rows.saturating_sub(1) as f32) / rows as f32;
+            let confirmation = (available_width - gap) * 0.5;
+            let size = TILE_SIZE
+                .min(horizontal.max(0.0))
+                .min(vertical.max(0.0))
+                .min(confirmation.max(0.0));
+            if size > tile_size {
+                columns = candidate;
+                tile_size = size;
+            }
+        }
+        let rows = SessionAction::ALL.len().div_ceil(columns);
+        let panel_width = tile_size * columns as f32 + gap * columns.saturating_sub(1) as f32;
+        let panel_height = tile_size * rows as f32 + gap * rows.saturating_sub(1) as f32;
         Self {
-            panel: Rect::new(
-                ((width as f32 - row_width) * 0.5).max(0.0),
-                ((height as f32 - TILE_SIZE) * 0.5).max(0.0),
-                row_width,
-                TILE_SIZE,
-            ),
+            panel: Rect::centered(output_width, output_height, panel_width, panel_height),
+            columns,
+            tile_size,
+            gap,
         }
     }
 
     /// One action tile's bounds.
     pub(crate) fn tile(self, index: usize) -> Rect {
+        let column = index % self.columns;
+        let row = index / self.columns;
         Rect::new(
-            self.panel.x + index as f32 * (TILE_SIZE + TILE_GAP),
-            self.panel.y,
-            TILE_SIZE,
-            TILE_SIZE,
+            self.panel.x + column as f32 * (self.tile_size + self.gap),
+            self.panel.y + row as f32 * (self.tile_size + self.gap),
+            self.tile_size,
+            self.tile_size,
         )
+    }
+
+    /// The distance between vertically adjacent actions, or one when all actions share a row.
+    pub(crate) fn vertical_step(self) -> usize {
+        if self.columns == SessionAction::ALL.len() {
+            1
+        } else {
+            self.columns
+        }
     }
 
     /// The tile the pointer sits over, if any.
@@ -126,13 +162,18 @@ impl Layout {
     /// A confirmation tile's bounds: the same full tiles, just two of them, centred where the
     /// row was.
     pub(crate) fn confirm_button(self, choice: ConfirmChoice) -> Rect {
-        let pair_width = TILE_SIZE * 2.0 + TILE_GAP;
+        let pair_width = self.tile_size * 2.0 + self.gap;
         let left = self.panel.x + (self.panel.width - pair_width) * 0.5;
         let x = match choice {
             ConfirmChoice::Cancel => left,
-            ConfirmChoice::Proceed => left + TILE_SIZE + TILE_GAP,
+            ConfirmChoice::Proceed => left + self.tile_size + self.gap,
         };
-        Rect::new(x, self.panel.y, TILE_SIZE, TILE_SIZE)
+        Rect::new(
+            x,
+            self.panel.y + (self.panel.height - self.tile_size) * 0.5,
+            self.tile_size,
+            self.tile_size,
+        )
     }
 
     pub(crate) fn confirm_button_at(self, x: f32, y: f32) -> Option<ConfirmChoice> {
@@ -171,9 +212,10 @@ pub(crate) fn compose(
 
 /// One bare tile: the deep body, the border that carries the state, the glyph in the same hue.
 fn tile_shape(bounds: Rect, accent: Color, active: bool, colors: Colors) -> RoundedRect {
-    let mut tile = RoundedRect::new(bounds, CornerRadii::all(TILE_RADIUS), colors.tile);
+    let scale = (bounds.width / TILE_SIZE).clamp(0.0, 1.0);
+    let mut tile = RoundedRect::new(bounds, CornerRadii::all(TILE_RADIUS * scale), colors.tile);
     tile.border = Some(crate::shared::ui::Border {
-        width: TILE_BORDER,
+        width: TILE_BORDER * scale,
         color: if active { accent } else { colors.quiet },
     });
     tile
@@ -193,14 +235,15 @@ fn draw_choices(
         let focused =
             model.hovered == Some(index) || (model.hovered.is_none() && model.selected == index);
         let accent = action_accent(*action, palette);
+        let glyph_size = bounds.width * GLYPH_RATIO;
         scene
             .shapes
             .push(tile_shape(bounds, accent, focused, colors));
         scene.text.push(centered(
             glyph(*action),
             bounds,
-            bounds.y + TILE_SIZE * 0.5 + GLYPH_SIZE * 0.35,
-            GLYPH_SIZE,
+            bounds.y + bounds.height * 0.5 + glyph_size * 0.35,
+            glyph_size,
             if focused { accent } else { colors.quiet },
         ));
     }
@@ -225,6 +268,7 @@ fn draw_confirmation(
             ConfirmChoice::Cancel => palette.secondary,
             ConfirmChoice::Proceed => palette.danger,
         };
+        let glyph_size = bounds.width * GLYPH_RATIO;
         scene
             .shapes
             .push(tile_shape(bounds, accent, focused, colors));
@@ -234,8 +278,8 @@ fn draw_confirmation(
                 ConfirmChoice::Proceed => GLYPH_CONFIRM,
             },
             bounds,
-            bounds.y + TILE_SIZE * 0.5 + GLYPH_SIZE * 0.35,
-            GLYPH_SIZE,
+            bounds.y + bounds.height * 0.5 + glyph_size * 0.35,
+            glyph_size,
             if focused { accent } else { colors.quiet },
         ));
     }
@@ -427,5 +471,42 @@ mod tests {
 
         assert!(layout.panel.x >= 0.0);
         assert!(layout.panel.y >= 0.0);
+        for index in 0..SessionAction::ALL.len() {
+            let tile = layout.tile(index);
+            assert!(tile.x + tile.width <= 320.0);
+            assert!(tile.y + tile.height <= 200.0);
+        }
+        for choice in [ConfirmChoice::Cancel, ConfirmChoice::Proceed] {
+            let button = layout.confirm_button(choice);
+            assert!(button.x >= 0.0 && button.x + button.width <= 320.0);
+            assert!(button.y >= 0.0 && button.y + button.height <= 200.0);
+        }
+    }
+
+    #[test]
+    fn powermenu_glyphs_require_nerd_font_private_use_area() {
+        let glyphs = [
+            GLYPH_LOCK,
+            GLYPH_SUSPEND,
+            GLYPH_LOGOUT,
+            GLYPH_REBOOT,
+            GLYPH_POWER_OFF,
+            GLYPH_CONFIRM,
+            GLYPH_CANCEL,
+        ];
+        assert_eq!(
+            glyphs,
+            [
+                "\u{f456}", "\u{f4ee}", "\u{f426}", "\u{ead2}", "\u{f011}", "\u{f05d}", "\u{f52f}",
+            ]
+        );
+        for glyph in glyphs {
+            let value = glyph.chars().next().expect("one glyph") as u32;
+            assert!((0xe000..=0xf8ff).contains(&value));
+        }
+        assert_eq!(
+            FontStack::SYMBOLS.families().first(),
+            Some(&"Symbols Nerd Font")
+        );
     }
 }

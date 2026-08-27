@@ -4,12 +4,12 @@
 //! chosen delay and a thrown switch are all "this one, not the others", and saying that three
 //! different ways would make the panel harder to read than the thing it is about.
 
-use super::model::{DELAY_OPTIONS, ScreenshotModel, Target};
+use super::model::{DELAY_OPTIONS, Focus, ScreenshotModel, Target};
 use super::ui::layout::{self, Layout};
 use super::ui::theme::Colors;
 use crate::runtime::overlay::{OverlayScene, OverlayText};
 use crate::shared::ui::{
-    Color, CornerRadii, FontStack, Modal, Rect, RoundedRect, TextAlignment, TextConstraint,
+    Border, Color, CornerRadii, FontStack, Modal, Rect, RoundedRect, TextAlignment, TextConstraint,
     TextOverflow, TextStyle,
 };
 use crate::theme::Theme;
@@ -60,19 +60,24 @@ pub(crate) fn scene(
     for card in layout.targets {
         let chosen = model.target == card.target;
         let hovered = model.hovered_target == Some(card.target);
-        shapes.push(RoundedRect::new(
+        let mut shape = RoundedRect::new(
             card.bounds,
             CornerRadii::all(layout::CARD_RADIUS),
             fill(chosen, hovered, colors),
-        ));
+        );
+        if model.focus == Focus::Targets && chosen {
+            shape.border = Some(Border {
+                width: 2.0,
+                color: colors.focus,
+            });
+        }
+        shapes.push(shape);
         let (glyph, name) = target_content(card.target);
         text.push(centered(
             glyph,
             card.icon_bounds,
-            card.icon_bounds.y
-                + card.icon_bounds.height * 0.5
-                + layout::TARGET_ICON_GLYPH_SIZE * 0.35,
-            layout::TARGET_ICON_GLYPH_SIZE,
+            card.icon_bounds.y + card.icon_bounds.height * 0.5 + layout.target_icon_size * 0.35,
+            layout.target_icon_size,
             FontStack::SYMBOLS,
             // At rest the mark is quieter than its word: a row of four full-strength glyphs
             // reads as four things lit up rather than four things to choose between.
@@ -85,8 +90,8 @@ pub(crate) fn scene(
         text.push(centered(
             name,
             card.label_bounds,
-            card.label_bounds.y + layout::TARGET_LABEL_TEXT_SIZE,
-            layout::TARGET_LABEL_TEXT_SIZE,
+            card.label_bounds.y + layout.target_label_size,
+            layout.target_label_size,
             FontStack::UI,
             ink(chosen, hovered, colors),
         ));
@@ -96,23 +101,30 @@ pub(crate) fn scene(
     for (index, option) in layout.delays.iter().copied().enumerate() {
         let chosen = model.delay == index;
         let hovered = model.hovered_delay == Some(index);
-        shapes.push(RoundedRect::new(
+        let mut shape = RoundedRect::new(
             option,
-            CornerRadii::all(layout::DELAY_OPTION_RADIUS),
+            CornerRadii::all(option.height * 0.5),
             fill(chosen, hovered, colors),
-        ));
+        );
+        if model.focus == Focus::Delay && chosen {
+            shape.border = Some(Border {
+                width: 2.0,
+                color: colors.focus,
+            });
+        }
+        shapes.push(shape);
         text.push(centered(
             &DELAY_OPTIONS[index].to_string(),
             option,
-            option.y + option.height * 0.5 + layout::DELAY_LABEL_TEXT_SIZE * 0.35,
-            layout::DELAY_LABEL_TEXT_SIZE,
+            option.y + option.height * 0.5 + layout.delay_label_size * 0.35,
+            layout.delay_label_size,
             FontStack::UI,
             ink(chosen, hovered, colors),
         ));
     }
 
     append_row(&mut text, layout.cursor_row, CURSOR_GLYPH, "Cursor", colors);
-    shapes.push(RoundedRect::new(
+    let mut cursor_track = RoundedRect::new(
         layout.cursor_switch,
         CornerRadii::all(layout::SWITCH_RADIUS),
         if model.include_cursor {
@@ -120,7 +132,14 @@ pub(crate) fn scene(
         } else {
             colors.track_off
         },
-    ));
+    );
+    if model.focus == Focus::Cursor {
+        cursor_track.border = Some(Border {
+            width: 2.0,
+            color: colors.focus,
+        });
+    }
+    shapes.push(cursor_track);
     let knob = layout.cursor_knob(cursor_thrown);
     shapes.push(RoundedRect::new(
         knob,
@@ -400,8 +419,46 @@ mod tests {
                     && shape.bounds != SURFACE
             }));
         }
-        // And nothing anywhere is outlined: the panel says its states with fills alone.
-        assert!(scene.shapes.iter().all(|shape| shape.border.is_none()));
+        // Only the focused control is outlined; captions still draw no shape of their own.
+        assert_eq!(
+            scene
+                .shapes
+                .iter()
+                .filter(|shape| shape.border.is_some())
+                .count(),
+            1
+        );
+    }
+
+    #[test]
+    fn exactly_the_keyboard_focused_control_has_the_blue_focus_border() {
+        let layout = Layout::centered(1920, 1080);
+        for (focus, expected_bounds) in [
+            (Focus::Targets, layout.targets[0].bounds),
+            (Focus::Delay, layout.delays[0]),
+            (Focus::Cursor, layout.cursor_switch),
+        ] {
+            let model = ScreenshotModel {
+                focus,
+                ..ScreenshotModel::default()
+            };
+            let scene = drawn(&model);
+            let bordered: Vec<_> = scene
+                .shapes
+                .iter()
+                .filter(|shape| shape.border.is_some())
+                .collect();
+
+            assert_eq!(bordered.len(), 1);
+            assert_eq!(bordered[0].bounds, expected_bounds);
+            assert_eq!(
+                bordered[0].border,
+                Some(Border {
+                    width: 2.0,
+                    color: COLORS.focus,
+                })
+            );
+        }
     }
 
     #[test]

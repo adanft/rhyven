@@ -6,13 +6,16 @@
 use crate::runtime::overlay::editor;
 use crate::runtime::overlay::{OverlayScene, OverlayText};
 use crate::shared::ui::{
-    Border, Color, CornerRadii, Field, FieldLead, FontStack, LineMetrics, Modal, Rect, RoundedRect,
-    TextAlignment, TextConstraint, TextCursorMap, TextInput, TextOverflow, TextStyle, field,
+    Border, Color, CornerRadii, Field, FieldLead, FontStack, GridWindow, LineMetrics, Modal, Rect,
+    RoundedRect, TextAlignment, TextConstraint, TextCursorMap, TextInput, TextOverflow, TextStyle,
+    field,
 };
 use crate::theme::{CatalogueTheme, Theme};
 
-pub(super) const COLUMNS: usize = 3;
-const ROWS: usize = 2;
+const MAX_COLUMNS: usize = 3;
+const MAX_ROWS: usize = 2;
+const MIN_CARD_WIDTH: f32 = 120.0;
+const OUTPUT_MARGIN: f32 = 8.0;
 
 /// The gap between two cards, and between a card's dots and its name. One distance, so a theme's
 /// name is no further from its own swatches than from the card beside it.
@@ -33,8 +36,8 @@ const CARD_RADIUS: f32 = Theme::DEFAULT.metrics.radius.lg;
 const CARD_BORDER: f32 = Theme::DEFAULT.metrics.border.medium;
 
 const PANEL_PADDING: f32 = 12.0;
-const GRID_WIDTH: f32 = COLUMNS as f32 * CELL_WIDTH;
-const GRID_HEIGHT: f32 = ROWS as f32 * CELL_HEIGHT;
+const GRID_WIDTH: f32 = MAX_COLUMNS as f32 * CELL_WIDTH;
+const GRID_HEIGHT: f32 = MAX_ROWS as f32 * CELL_HEIGHT;
 /// The search field, and the height of the chips beside it.
 const FIELD_HEIGHT: f32 = field::HEIGHT;
 /// Between the header row and the grid under it.
@@ -88,24 +91,6 @@ impl Variant {
     }
 }
 
-/// How far the grid can be scrolled before it would show empty rows past the last theme.
-pub(crate) fn max_scroll(count: usize) -> usize {
-    count.div_ceil(COLUMNS).saturating_sub(ROWS)
-}
-
-/// The smallest scroll that brings `index` into view, moving only as far and only in the
-/// direction it must — arrowing along a row must not jump the grid under the pointer.
-pub(crate) fn scroll_to_reveal(scroll: usize, index: usize) -> usize {
-    let row = index / COLUMNS;
-    if row < scroll {
-        row
-    } else if row >= scroll + ROWS {
-        row + 1 - ROWS
-    } else {
-        scroll
-    }
-}
-
 /// Whether a theme belongs in a view narrowed to `variants`.
 ///
 /// An empty set admits everything. Pressing every chip and pressing none therefore show the same
@@ -118,6 +103,9 @@ pub(crate) fn admits(variants: &[Variant], theme: &CatalogueTheme) -> bool {
 #[derive(Debug, Clone, Copy)]
 pub(crate) struct Layout {
     pub panel: Rect,
+    pub(crate) window: GridWindow,
+    card_width: f32,
+    card_height: f32,
 }
 
 impl Layout {
@@ -126,13 +114,24 @@ impl Layout {
     /// The chooser holds a known set, and a panel that shrank when a variant filter narrowed it
     /// would resize under the pointer at the exact moment someone is comparing two of them.
     pub(crate) fn centered(width: i32, height: i32) -> Self {
+        let output_width = width.max(0) as f32;
+        let output_height = height.max(0) as f32;
+        let panel_width = PANEL_WIDTH.min((output_width - OUTPUT_MARGIN * 2.0).max(0.0));
+        let panel_height = PANEL_HEIGHT.min((output_height - OUTPUT_MARGIN * 2.0).max(0.0));
+        let panel = Rect::centered(output_width, output_height, panel_width, panel_height);
+        let content_width = (panel.width - PANEL_PADDING * 2.0).max(0.0);
+        let columns = (((content_width + CARD_GAP) / (MIN_CARD_WIDTH + CARD_GAP)).floor() as usize)
+            .clamp(1, MAX_COLUMNS);
+        let grid_height = (panel.height - PANEL_PADDING * 2.0 - FIELD_HEIGHT - ROW_GAP).max(0.0);
+        let rows = (((grid_height + CARD_GAP) / CELL_HEIGHT).floor() as usize).clamp(1, MAX_ROWS);
+        let card_width = (content_width / columns as f32 - CARD_GAP).clamp(0.0, CARD_WIDTH);
+        let card_height = ((grid_height - CARD_GAP * rows.saturating_sub(1) as f32) / rows as f32)
+            .clamp(0.0, CARD_HEIGHT);
         Self {
-            panel: Rect::new(
-                ((width as f32 - PANEL_WIDTH) * 0.5).max(0.0),
-                ((height as f32 - PANEL_HEIGHT) * 0.5).max(0.0),
-                PANEL_WIDTH,
-                PANEL_HEIGHT,
-            ),
+            panel,
+            window: GridWindow::new(columns, rows),
+            card_width,
+            card_height,
         }
     }
 
@@ -148,14 +147,14 @@ impl Layout {
 
     /// One card by its slot on screen — never by its place in the whole list.
     pub(crate) fn card(self, slot: usize) -> Rect {
-        let column = (slot % COLUMNS) as f32;
-        let row = (slot / COLUMNS) as f32;
+        let column = (slot % self.window.columns) as f32;
+        let row = (slot / self.window.columns) as f32;
         let grid_top = self.panel.y + PANEL_PADDING + FIELD_HEIGHT + ROW_GAP;
         Rect::new(
-            self.panel.x + PANEL_PADDING + column * CELL_WIDTH,
-            grid_top + row * CELL_HEIGHT,
-            CARD_WIDTH,
-            CARD_HEIGHT,
+            self.panel.x + PANEL_PADDING + column * (self.card_width + CARD_GAP),
+            grid_top + row * (self.card_height + CARD_GAP),
+            self.card_width,
+            self.card_height,
         )
     }
 
@@ -164,8 +163,7 @@ impl Layout {
         // Clamped rather than trusted. A scroll past the end would otherwise produce a range that
         // starts after it finishes, which yields nothing when iterated but reports a start nobody
         // can use — and callers that read `.start` to label a slot would read a lie.
-        let start = scroll.saturating_mul(COLUMNS).min(count);
-        start..start.saturating_add(COLUMNS * ROWS).min(count)
+        self.window.visible(count, scroll)
     }
 
     pub(crate) fn card_at(self, x: f32, y: f32, count: usize, scroll: usize) -> Option<usize> {
@@ -205,8 +203,8 @@ impl Layout {
 
     /// The shell's field, placed in that rect: the chooser decides how wide it is and the shared
     /// definition decides everything else about it.
-    pub(crate) fn search_input(self) -> Field {
-        Field::new(self.search_field(), FieldLead::Icon)
+    pub(crate) fn search_input(self, focused: bool) -> Field {
+        Field::new(self.search_field(), FieldLead::Icon).focused(focused)
     }
 }
 
@@ -227,6 +225,7 @@ pub(crate) struct View<'a> {
     pub cursor_map: Option<&'a TextCursorMap>,
     pub caret_visible: bool,
     pub current: &'a Theme,
+    pub field_focused: bool,
     pub width: i32,
     pub height: i32,
 }
@@ -404,7 +403,7 @@ fn draw_card(
 /// rather than leaving a hole where the control should be.
 fn append_search_field(scene: &mut OverlayScene, layout: Layout, view: &View<'_>) {
     let palette = &view.current.palette;
-    let input = layout.search_input();
+    let input = layout.search_input(view.field_focused);
     scene.shapes.push(input.rounded_rect(palette));
     scene.text.push(OverlayText::new(
         MAGNIFIER_GLYPH,
@@ -495,6 +494,7 @@ mod tests {
             cursor_map: None,
             caret_visible: false,
             current,
+            field_focused: true,
             width: 1920,
             height: 1080,
         }
@@ -519,7 +519,7 @@ mod tests {
     fn the_grid_wraps_at_three_columns_without_overlapping() {
         let layout = Layout::centered(1920, 1080);
 
-        for index in 0..COLUMNS * ROWS {
+        for index in 0..layout.window.capacity() {
             let card = layout.card(index);
             assert!(card.x >= layout.panel.x);
             assert!(card.x + card.width <= layout.panel.x + layout.panel.width);
@@ -533,7 +533,7 @@ mod tests {
     #[test]
     fn hit_testing_matches_the_drawn_cards() {
         let layout = Layout::centered(1920, 1080);
-        let count = COLUMNS * ROWS;
+        let count = layout.window.capacity();
 
         for index in 0..count {
             let card = layout.card(index);
@@ -572,7 +572,7 @@ mod tests {
             descender: -4.0,
             line_height: 20.0,
         });
-        let input = Layout::centered(1920, 1080).search_input();
+        let input = Layout::centered(1920, 1080).search_input(true);
         let scene = compose(view);
         let well = scene
             .shapes
@@ -583,7 +583,7 @@ mod tests {
         assert_eq!(input.bounds.height, field::HEIGHT);
         assert_eq!(well.radii, CornerRadii::all(field::RADIUS));
         assert_eq!(well.border, None);
-        assert_eq!(well.fill, field::fill(false, &Theme::DEFAULT.palette));
+        assert_eq!(well.fill, field::fill(true, &Theme::DEFAULT.palette));
         assert_eq!(scene.clipped_text[0].style.size, field::TEXT_SIZE);
     }
 
@@ -622,7 +622,8 @@ mod tests {
         // A chooser that drew every option in today's colours would be asking the user to pick a
         // name rather than a look. Only the first page is drawn, so only those are asserted.
         let fills: Vec<_> = scene.shapes.iter().map(|shape| shape.fill).collect();
-        for theme in catalogue().iter().take(COLUMNS * ROWS) {
+        let capacity = Layout::centered(1920, 1080).window.capacity();
+        for theme in catalogue().iter().take(capacity) {
             assert!(
                 fills.contains(&theme.palette().surface),
                 "{} is drawn in its own surface",
@@ -637,7 +638,8 @@ mod tests {
         let scene = compose(view(&catalogue(), &Theme::DEFAULT, &query));
 
         let inks: Vec<_> = scene.text.iter().map(|text| text.style.color).collect();
-        for theme in catalogue().iter().take(COLUMNS * ROWS) {
+        let capacity = Layout::centered(1920, 1080).window.capacity();
+        for theme in catalogue().iter().take(capacity) {
             assert!(
                 inks.contains(&theme.palette().text),
                 "{} names itself in its own text colour",
@@ -675,26 +677,45 @@ mod tests {
 
         // Thirteen themes into six slots: without a scroll the last seven could be selected but
         // never seen. The furthest scroll must reach the final one.
-        assert!(count > COLUMNS * ROWS);
-        let last = layout.visible_indices(count, max_scroll(count));
+        assert!(count > layout.window.capacity());
+        let max_scroll = layout.window.max_scroll(count);
+        let last = layout.visible_indices(count, max_scroll);
         assert!(last.contains(&(count - 1)));
         // And it stops there rather than scrolling into blank rows beneath.
         assert_eq!(
-            layout.visible_indices(count, max_scroll(count) + 5).start,
-            layout.visible_indices(count, max_scroll(count) + 5).end
+            layout.visible_indices(count, max_scroll + 5).start,
+            layout.visible_indices(count, max_scroll + 5).end
         );
     }
 
     #[test]
     fn revealing_a_theme_moves_the_grid_as_little_as_it_can() {
-        let page = COLUMNS * ROWS;
+        let window = Layout::centered(1920, 1080).window;
+        let page = window.capacity();
         // Already on screen: nothing moves.
-        assert_eq!(scroll_to_reveal(0, 0), 0);
-        assert_eq!(scroll_to_reveal(0, page - 1), 0);
+        assert_eq!(window.reveal(0, 0), 0);
+        assert_eq!(window.reveal(0, page - 1), 0);
         // One row past the bottom scrolls by exactly one row.
-        assert_eq!(scroll_to_reveal(0, page), 1);
+        assert_eq!(window.reveal(0, page), 1);
         // Above the view, the theme's own row becomes the first.
-        assert_eq!(scroll_to_reveal(3, 0), 0);
+        assert_eq!(window.reveal(3, 0), 0);
+    }
+
+    #[test]
+    fn a_small_output_reflows_cards_and_keeps_them_inside_the_panel() {
+        let layout = Layout::centered(320, 240);
+
+        assert!(layout.window.columns < MAX_COLUMNS);
+        assert!(layout.panel.x >= 0.0 && layout.panel.y >= 0.0);
+        assert!(layout.panel.x + layout.panel.width <= 320.0);
+        assert!(layout.panel.y + layout.panel.height <= 240.0);
+        for slot in 0..layout.window.capacity() {
+            let card = layout.card(slot);
+            assert!(card.x >= layout.panel.x);
+            assert!(card.y >= layout.panel.y);
+            assert!(card.x + card.width <= layout.panel.x + layout.panel.width);
+            assert!(card.y + card.height <= layout.panel.y + layout.panel.height);
+        }
     }
 
     #[test]

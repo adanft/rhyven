@@ -1,5 +1,6 @@
 pub(crate) mod control;
 pub(crate) mod field;
+mod grid;
 mod image;
 pub(crate) mod input;
 pub(crate) mod modal;
@@ -12,6 +13,7 @@ mod toggle;
 
 pub(crate) use control::ControlColors;
 pub(crate) use field::{Field, FieldLead};
+pub(crate) use grid::GridWindow;
 pub(crate) use image::cover_placement;
 pub(crate) use input::{InputLayout, InputViewport};
 pub(crate) use modal::Modal;
