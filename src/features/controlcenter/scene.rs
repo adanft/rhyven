@@ -899,7 +899,12 @@ impl Layout {
                 targets.push(ControlTarget::Glyph(index));
             }
             match &control.kind {
-                ControlKind::Slider { .. } => targets.push(ControlTarget::Track(index)),
+                // A level with no hardware behind it offers no track: a walk that landed on it
+                // would put the keyboard on a control that answers nothing.
+                ControlKind::Slider { .. } if control.can_act() => {
+                    targets.push(ControlTarget::Track(index));
+                }
+                ControlKind::Slider { .. } => {}
                 // A card's body opens what it heads whether the card switches or reports:
                 // the reference's Ethernet, output and microphone cards all expand on a press.
                 ControlKind::Switch { .. } | ControlKind::Info { .. }
@@ -1023,6 +1028,9 @@ impl Layout {
                 return Some(ControlTarget::Glyph(index));
             }
             match &control.kind {
+                // A level with no hardware behind it answers neither a press nor a drag, and
+                // resolving to nothing is also what keeps the pointer from lighting on it.
+                ControlKind::Slider { .. } if !control.can_act() => {}
                 ControlKind::Slider { .. } => {
                     // A hair-thin track is hard to hit, so the whole row's right half accepts a
                     // press. The glyph is checked first, so muting still wins where they meet.
@@ -3112,6 +3120,9 @@ mod tests {
                 ControlKind::Empty { .. } | ControlKind::Heading => false,
                 ControlKind::Devices { options } => !options.is_empty(),
                 ControlKind::WifiScan { busy } => !busy,
+                // A level drawn over hardware the machine does not have is inert, exactly as a
+                // busy rescan is: the walk must not stop on either.
+                ControlKind::Slider { .. } => control.can_act(),
                 _ => true,
             };
             assert_eq!(
@@ -3121,6 +3132,49 @@ mod tests {
                 control.id
             );
         }
+    }
+
+    #[test]
+    fn a_level_with_no_backlight_answers_neither_a_press_nor_a_drag() {
+        // The slider stays drawn, dimmed, so the level line keeps its two-to-a-row shape on a
+        // machine with no backlight — and `muted` is what dims it, exactly as the builder spells
+        // it. Drawn is all it is: a drag it accepted would ask for a level the screen never took.
+        let level = |muted| Control {
+            id: ControlId::Brightness,
+            section: None,
+            glyph: "",
+            label: "Brightness".into(),
+            kind: ControlKind::Slider { value: 0, muted },
+        };
+        let absent = vec![level(true)];
+        let present = vec![level(false)];
+        let layout = |controls: &[Control]| Layout::anchored(1920, 1080, 960.0, controls, 0);
+
+        // Nothing the keyboard can walk onto, and nothing the pointer resolves anywhere along the
+        // row — which is also what keeps it from lighting, since the highlight is the target.
+        assert!(layout(&absent).targets(&absent).is_empty());
+        let row = layout(&absent).row_for(&absent, 0);
+        for across in [0.1_f32, 0.5, 0.9] {
+            assert_eq!(
+                layout(&absent).target_at(
+                    row.x + row.width * across,
+                    row.y + row.height * 0.5,
+                    &absent
+                ),
+                None,
+                "the row answered at {across} of its width"
+            );
+        }
+        assert!(absent[0].slide_intent(70).is_none());
+
+        // The same row with a backlight behind it still answers, so what is refused is the
+        // absent hardware rather than this control.
+        assert!(
+            layout(&present)
+                .targets(&present)
+                .contains(&ControlTarget::Track(0))
+        );
+        assert!(present[0].slide_intent(70).is_some());
     }
 
     fn every_control() -> Vec<Control> {

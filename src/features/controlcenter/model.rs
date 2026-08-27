@@ -309,6 +309,23 @@ impl Control {
         )
     }
 
+    /// Whether this control can reach the machine at all.
+    ///
+    /// Drawn is not the same as answerable. The brightness slider is drawn on every machine, dimmed
+    /// where there is no backlight, so the level line keeps its two-to-a-row shape — and `muted` is
+    /// what dims it, since a backlight has no mute of its own. A control that cannot act must not
+    /// answer a press or a drag and must not take the pointer, the rule the busy rescan control and
+    /// the empty answer button already follow.
+    pub(crate) fn can_act(&self) -> bool {
+        !matches!(
+            (self.id, &self.kind),
+            (
+                ControlId::Brightness,
+                ControlKind::Slider { muted: true, .. }
+            )
+        )
+    }
+
     /// Whether this is one of the bare levels rather than a card.
     ///
     /// The two never share a line. A track beside a card is two different things pretending to
@@ -575,9 +592,10 @@ fn is_input_detail(id: ControlId) -> bool {
 fn is_wifi_detail(id: ControlId) -> bool {
     if matches!(
         id,
-        // "Connected network" and not "Connected": the Bluetooth arm below already owns that
-        // bare string, and both arms match on the literal label.
-        ControlId::Heading("Wi-Fi info" | "Connected network" | "Available networks" | "Saved")
+        // Two network groups and the adapter's own report. None of these strings is one the
+        // Bluetooth arm below claims — that one owns the bare "Connected" and "Available" — and
+        // both arms match on the literal label.
+        ControlId::Heading("Wi-Fi info" | "Known networks" | "Available networks")
     ) {
         return true;
     }
@@ -1047,10 +1065,10 @@ pub(crate) fn controls(
     // the radio on it is always there, even empty — a user who just turned it on is owed the
     // difference between nothing in range and a panel that stopped working.
     if services.wireless_enabled == Some(true) {
-        // The reference's buckets: the joined network first and bare, then what this machine
-        // has saved, then everything else under the scan that finds it. Sorted by signal band
-        // rather than raw percent, then by name — a row that reshuffled every time a reading
-        // moved one point would slide out from under the pointer.
+        // Two groups, and the line between them is what this machine already knows against what
+        // is merely in range. Sorted by signal band rather than raw percent, then by name — a row
+        // that reshuffled every time a reading moved one point would slide out from under the
+        // pointer.
         let mut networks = networks;
         networks.sort_by(|left, right| {
             wifi_band(right.strength)
@@ -1070,22 +1088,21 @@ pub(crate) fn controls(
                 options: networks.into_iter().map(DeviceOption::from).collect(),
             },
         };
-        // Headed like every other bucket. Pushed bare it sat straight under the adapter's report
-        // and read as one more line of "Wi-Fi info"; its own heading makes it a group of its own,
-        // between what the radio reports and what it can still reach. The heading appears only
-        // with a network under it — a heading over nothing says a group is missing rather than
-        // that there is none.
+        // The joined network is a known one, so it sits at the top of the known group rather than
+        // under a heading of its own — it is the same list, and it keeps the one action it owns.
+        // A third heading only asked the reader to hold one more distinction than the panel makes
+        // anything of.
         //
-        // "Connected network" rather than the reference's bare "Connected": that string is the
-        // Bluetooth section's own heading, and `is_section_detail` tells the two sections apart
-        // by the literal label. Sharing it would have each section claiming the other's rows.
-        if !active.is_empty() {
-            controls.push(heading_control("Connected network"));
-            controls.push(network_list(active, "Networks"));
-        }
-        if !saved.is_empty() {
-            controls.push(heading_control("Saved"));
-            controls.push(network_list(saved, "Saved"));
+        // Named for what each group holds, and neither name is a string the Bluetooth section
+        // uses: that section owns the bare "Connected" and "Available", and `is_section_detail`
+        // tells the two apart by the literal label alone.
+        let mut known = active;
+        known.extend(saved);
+        // The heading appears only with a network under it — one over nothing says a group is
+        // missing rather than that there is none.
+        if !known.is_empty() {
+            controls.push(heading_control("Known networks"));
+            controls.push(network_list(known, "Known networks"));
         }
         // The available list stands even empty — it is what the scan the runtime heads it
         // with fills, and an empty list of options takes no height at all.
@@ -1335,6 +1352,11 @@ fn level_state(percent: u8, muted: bool) -> String {
 impl Control {
     /// What dragging or clicking this control's track to `percent` means.
     pub(crate) fn slide_intent(&self, percent: u8) -> Option<ControlIntent> {
+        // Refused here as well as in the hit test, where the drag is resolved: a slider with no
+        // hardware behind it would otherwise answer with a write that cannot land.
+        if !self.can_act() {
+            return None;
+        }
         match (self.id, &self.kind) {
             (ControlId::OutputVolume, ControlKind::Slider { .. }) => {
                 Some(ControlIntent::SetVolume {
@@ -2212,17 +2234,17 @@ mod tests {
             BluetoothInputs::default(),
         );
 
-        // Joined first and bare, then the saved stretch under its own heading, then the rest.
+        // The ones this machine knows under their one heading, then the ones merely in range.
         let ids: Vec<_> = rows
             .iter()
             .filter(|row| {
-                row.id == ControlId::WifiNetworks || row.id == ControlId::Heading("Saved")
+                row.id == ControlId::WifiNetworks || row.id == ControlId::Heading("Known networks")
             })
             .map(|row| row.label.clone())
             .collect();
         assert_eq!(
             ids,
-            vec!["Networks", "Saved", "Saved", "Available networks"]
+            vec!["Known networks", "Known networks", "Available networks"]
         );
         let available = rows
             .iter()
@@ -2242,7 +2264,7 @@ mod tests {
     }
 
     #[test]
-    fn the_joined_network_stands_under_a_heading_of_its_own() {
+    fn the_joined_network_heads_the_ones_this_machine_knows() {
         let on = SystemServices {
             wireless_enabled: Some(true),
             ..SystemServices::default()
@@ -2261,7 +2283,8 @@ mod tests {
             BluetoothInputs::default(),
         );
 
-        // Its own group, and above the buckets it is not part of.
+        // One heading over the known group, and the in-range list after it. The joined network is
+        // a known one, so it is inside that group rather than standing over it.
         let stretch: Vec<_> = rows
             .iter()
             .filter(|row| matches!(row.id, ControlId::WifiNetworks | ControlId::Heading(_)))
@@ -2270,25 +2293,34 @@ mod tests {
         assert_eq!(
             stretch,
             vec![
-                ControlId::Heading("Connected network"),
-                ControlId::WifiNetworks,
-                ControlId::Heading("Saved"),
+                ControlId::Heading("Known networks"),
                 ControlId::WifiNetworks,
                 ControlId::WifiNetworks,
             ]
         );
-        let joined = rows
+        let known = rows
             .iter()
-            .position(|row| row.id == ControlId::Heading("Connected network"))
-            .expect("the joined network's heading");
-        let ControlKind::Devices { options } = &rows[joined + 1].kind else {
+            .position(|row| row.id == ControlId::Heading("Known networks"))
+            .expect("the known group's heading");
+        let ControlKind::Devices { options } = &rows[known + 1].kind else {
             unreachable!()
         };
+        // At the top of the group, and still the only row offering to leave: the word and the
+        // press both come from `is_default`, which merging the buckets does not touch.
         assert_eq!(options[0].description, "Home");
+        assert!(options[0].is_default);
+        assert_eq!(options[1].description, "Depot");
+        assert!(!options[1].is_default);
+        assert_eq!(
+            rows[known + 1].press_intent(Some(0)),
+            Some(ControlIntent::DisconnectNetwork {
+                ssid: "Home".to_owned()
+            })
+        );
     }
 
     #[test]
-    fn nothing_joined_draws_no_heading_over_it() {
+    fn nothing_known_draws_no_heading_over_it() {
         let on = SystemServices {
             wireless_enabled: Some(true),
             ..SystemServices::default()
@@ -2305,23 +2337,18 @@ mod tests {
         assert!(
             !rows
                 .iter()
-                .any(|row| row.id == ControlId::Heading("Connected network"))
+                .any(|row| row.id == ControlId::Heading("Known networks"))
         );
         assert!(rows.iter().any(|row| row.id == ControlId::WifiNetworks));
     }
 
     #[test]
     fn the_wifi_and_bluetooth_sections_claim_only_their_own_headings() {
-        // Both sections head a bucket of what is already joined, and `is_section_detail` tells
-        // them apart by the literal label alone. A string either owns would have each section
-        // folding the other's rows, and the open-section filter, the scroll extents and the hit
-        // test all key off exactly this answer.
-        for label in [
-            "Wi-Fi info",
-            "Connected network",
-            "Saved",
-            "Available networks",
-        ] {
+        // Both sections group what the machine already knows against what it merely found, and
+        // `is_section_detail` tells them apart by the literal label alone. A string either owns
+        // would have each section folding the other's rows, and the open-section filter, the
+        // scroll extents and the hit test all key off exactly this answer.
+        for label in ["Wi-Fi info", "Known networks", "Available networks"] {
             let id = ControlId::Heading(label);
             assert!(is_section_detail(id, Section::Wifi), "{label} left Wi-Fi");
             assert!(

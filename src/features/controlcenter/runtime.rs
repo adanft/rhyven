@@ -1007,16 +1007,15 @@ impl ControlCenterFeature {
                     rows.push(adapter_control(device));
                 }
                 Adapter::Wireless => {
-                    // The first row of the wireless stretch, whichever bucket opens it. Every
-                    // heading a bucket may carry has to be named here, not just its list: the
-                    // report goes above the whole stretch, and matching only the lists would
-                    // slide it in under a heading and leave that heading over the report.
+                    // The first row of the wireless stretch, whichever group opens it. The heading
+                    // a group may carry has to be named here, not just its list: the report goes
+                    // above the whole stretch, and matching only the lists would slide it in under
+                    // a heading and leave that heading over the report.
                     let at = rows
                         .iter()
                         .position(|row| {
                             row.id == ControlId::WifiNetworks
-                                || row.id == ControlId::Heading("Connected network")
-                                || row.id == ControlId::Heading("Saved")
+                                || row.id == ControlId::Heading("Known networks")
                         })
                         .unwrap_or(rows.len());
                     let radio_on = at < rows.len();
@@ -1024,9 +1023,8 @@ impl ControlCenterFeature {
                     rows.insert(at + 1, adapter_control(device));
                     // Headed only while the radio is on: "Available networks" over a section
                     // that already says the radio is off would argue with it. The scan heads
-                    // the LAST network list — the available bucket it fills — with the joined
-                    // network and the saved stretch standing above it, as the reference orders
-                    // them.
+                    // the LAST network list — the in-range group it fills — with the known
+                    // group standing above it.
                     if radio_on {
                         let available = rows
                             .iter()
@@ -3277,7 +3275,7 @@ mod tests {
     }
 
     #[test]
-    fn the_joined_network_sits_between_the_info_block_and_the_available_list() {
+    fn the_open_wifi_section_heads_two_groups_of_networks() {
         let mut feature = fixture();
         feature.adapters = vec![NetworkDevice {
             interface: "wlo1".into(),
@@ -3297,6 +3295,14 @@ mod tests {
             },
             Network {
                 enterprise: false,
+                ssid: "Depot".into(),
+                known: true,
+                strength: 30,
+                secured: true,
+                active: false,
+            },
+            Network {
+                enterprise: false,
                 ssid: "Cafe".into(),
                 known: false,
                 strength: 40,
@@ -3308,8 +3314,8 @@ mod tests {
         feature.open_section = Some(Section::Wifi);
         feature.rebuild();
 
-        // The report the radio makes still opens the stretch, and the joined network is a group
-        // between it and what the scan can still reach — not a last line of "Wi-Fi info".
+        // The report the radio makes still opens the stretch — it heads the adapter, not a list —
+        // and the two groups after it are the only headings the networks get.
         let stretch: Vec<_> = feature
             .rows
             .iter()
@@ -3321,11 +3327,44 @@ mod tests {
             vec![
                 ControlId::Heading("Wi-Fi info"),
                 ControlId::Adapter(Adapter::Wireless),
-                ControlId::Heading("Connected network"),
+                ControlId::Heading("Known networks"),
                 ControlId::WifiNetworks,
                 ControlId::WifiScan,
                 ControlId::WifiNetworks,
             ]
+        );
+        // What each list is headed by, in order: the scan row is the in-range group's heading, as
+        // it is the control that fills it.
+        let headings: Vec<_> = feature
+            .rows
+            .iter()
+            .filter(|row| {
+                matches!(row.id, ControlId::WifiScan)
+                    || matches!(row.id, ControlId::Heading(label) if label != "Wi-Fi info")
+            })
+            .map(|row| row.label.as_str())
+            .collect();
+        assert_eq!(headings, vec!["Known networks", "Available networks"]);
+
+        // Joined and merely saved are one group, joined first, and it still offers to leave.
+        let known = feature
+            .rows
+            .iter()
+            .position(|row| row.id == ControlId::Heading("Known networks"))
+            .expect("the known group's heading");
+        let ControlKind::Devices { options } = &feature.rows[known + 1].kind else {
+            unreachable!()
+        };
+        let names: Vec<_> = options
+            .iter()
+            .map(|option| option.description.as_str())
+            .collect();
+        assert_eq!(names, vec!["Home", "Depot"]);
+        assert_eq!(
+            feature.rows[known + 1].press_intent(Some(0)),
+            Some(ControlIntent::DisconnectNetwork {
+                ssid: "Home".to_owned()
+            })
         );
     }
 
