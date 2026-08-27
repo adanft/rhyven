@@ -69,6 +69,9 @@ const BADGE_GLYPH_SIZE: f32 = 20.0;
 /// A card's own name, a step above the rows' text and weighted to carry it.
 const CARD_TITLE_SIZE: f32 = 14.0;
 const VALUE_SIZE: f32 = 12.0;
+/// The line under a device entry's name: what it is, how strong it is, whether it is secured. A
+/// step under the name it sits beneath, so the two read as a fact and its footnote.
+const META_SIZE: f32 = VALUE_SIZE - 1.0;
 
 const TRACK_HEIGHT: f32 = 5.0;
 /// A quick control is a mark and a level and nothing else — no name, because the mark is the
@@ -76,7 +79,19 @@ const TRACK_HEIGHT: f32 = 5.0;
 const QUICK_ICON_WIDTH: f32 = 22.0;
 const QUICK_TRACK_HEIGHT: f32 = 8.0;
 const QUICK_HANDLE: f32 = 14.0;
-const TRACK_INSET: f32 = 12.0;
+/// The air between a card's own edge and anything drawn inside it — its leading mark, its words,
+/// the control at its far end. One inset for every card, and a step on the shared scale rather
+/// than a number chosen here.
+const TRACK_INSET: f32 = Theme::DEFAULT.metrics.space.lg;
+/// The air an adapter report keeps at both of its own ends — the mark at the leading edge, the
+/// state word at the trailing one.
+///
+/// Its neighbours need no such thing: a card draws its contents inside a plate, and the plate's
+/// edge is what holds them off the panel. A report has no plate, so its own inset is the only
+/// thing between its mark and the panel's edge, and a wider step than [`TRACK_INSET`] is what it
+/// takes for a plateless row to read as deliberately placed rather than as a card missing its
+/// background.
+const REPORT_INSET: f32 = Theme::DEFAULT.metrics.space.xxl;
 const SWITCH_WIDTH: f32 = 44.0;
 const SWITCH_HEIGHT: f32 = 24.0;
 /// A fixed box at a row's right edge for a slider's percentage. Fixed rather than measured so the
@@ -746,15 +761,17 @@ impl Layout {
                 QUICK_ICON_WIDTH,
             );
         }
-        // A plateless report's mark starts where its heading's words do, so the section reads
-        // as one aligned column: heading, then facts. The badge box's own inset belongs to the
-        // cards, whose plate it sits on.
+        // A plateless report's mark is held off the row's own edge by [`REPORT_INSET`], the one
+        // inset this row keeps at both ends. It sits further in than the heading above it: the
+        // heading is a label on the section, while the report is its content, and content that
+        // began at the same column as its own heading would read as a second heading. The badge
+        // box's own inset belongs to the cards, whose plate it sits on.
         let plateless_report = controls.get(index).is_some_and(|control| {
             matches!(control.kind, ControlKind::Info { .. }) && !control.is_compact()
         });
         if plateless_report {
             return Rect::new(
-                row.x,
+                row.x + REPORT_INSET,
                 row.y + (self.band(controls, index) - GLYPH_BOX) * 0.5,
                 QUICK_ICON_WIDTH,
                 GLYPH_BOX,
@@ -1248,22 +1265,24 @@ pub(crate) fn compose(view: View<'_>) -> OverlayScene {
 
     let text_x = avatar_bounds.x + AVATAR_SIZE + PANEL_PADDING;
     let text_width = (card.x + card.width - PANEL_PADDING - text_x).max(0.0);
-    let block_height = USER_NAME_SIZE + TITLE_GAP + USER_UPTIME_SIZE;
-    let text_top = card.y + (card.height - block_height) * 0.5;
+    // A machine that cannot say how long it has been up leaves this card with one line, and that
+    // line centres beside the picture rather than staying where the first of two sat.
+    let (name_baseline, uptime_baseline) =
+        stacked_baselines(card, USER_NAME_SIZE, uptime.map(|_| USER_UPTIME_SIZE));
+    let text_column = Rect::new(text_x, card.y, text_width, card.height);
     scene.text.push(text(
         name.unwrap_or("Logged in"),
-        Rect::new(text_x, text_top, text_width, USER_NAME_SIZE),
-        text_top + USER_NAME_SIZE,
+        text_column,
+        name_baseline,
         USER_NAME_SIZE,
         colors.text,
         TextAlignment::Start,
     ));
-    if let Some(uptime) = uptime {
-        let uptime_top = text_top + USER_NAME_SIZE + TITLE_GAP;
+    if let Some((uptime, baseline)) = uptime.zip(uptime_baseline) {
         scene.text.push(text(
             uptime,
-            Rect::new(text_x, uptime_top, text_width, USER_UPTIME_SIZE),
-            uptime_top + USER_UPTIME_SIZE,
+            text_column,
+            baseline,
             USER_UPTIME_SIZE,
             colors.text_muted,
             TextAlignment::Start,
@@ -1402,6 +1421,27 @@ fn card_is_lit(control: &Control) -> bool {
         ControlKind::Info { healthy, .. } => healthy,
         _ => false,
     }
+}
+
+/// Where a name and the reading under it go so that the block they make centres in `within`.
+///
+/// One rule for every row that stacks the two, and for every one of them that has only the name
+/// to draw: alone the name lands exactly where [`Rect::text_baseline`] puts one line, and with a
+/// reading the pair straddles the same middle without the distance between them changing. A
+/// disconnected adapter has no address to show, and its lone interface name must not stay where
+/// the first of two lines was — that leaves it sitting in the row's top half.
+///
+/// The row's height is the caller's and is never touched here. Every row height in this panel is
+/// a fixed constant, so a block that grew its own row would move everything below it.
+fn stacked_baselines(within: Rect, title: f32, detail: Option<f32>) -> (f32, Option<f32>) {
+    let centred = within.text_baseline(title);
+    let Some(detail) = detail else {
+        return (centred, None);
+    };
+    // Half the reading's own advance either side of the single-line centre, which is what puts
+    // the pair's ink where one line's ink would have been.
+    let advance = TITLE_GAP + detail;
+    (centred - advance * 0.5, Some(centred + advance * 0.5))
 }
 
 /// What one frame draws a row with, as opposed to what the row is.
@@ -1666,6 +1706,8 @@ fn draw_row(
     // as a labelled row rather than as a hole.
     let text_x = glyph_bounds.x + glyph_bounds.width + TRACK_INSET * 0.5;
     let text_width = (bounds.x + bounds.width - TRACK_INSET - text_x).max(0.0);
+    // What every stack in this row centres in, and what one lone line centres in too.
+    let band_bounds = Rect::new(text_x, bounds.y, text_width, band);
     if is_quick(Some(control)) || matches!(control.kind, ControlKind::Devices { .. }) {
         // Quick controls carry their meaning in the mark and track. Device lists are only their
         // entry cards: the section heading already names the list, and the reference adds no
@@ -1674,34 +1716,37 @@ fn draw_row(
         // Its own stack, across the whole row: with no mark and no control there is nothing for
         // it to line up beside, and a sentence indented to a badge that is not there reads as a
         // row missing its icon.
-        let block = LABEL_SIZE + TITLE_GAP + VALUE_SIZE;
-        let left = bounds.x + TRACK_INSET;
-        let width = (bounds.width - TRACK_INSET * 2.0).max(0.0);
-        let top = bounds.y + (band - block) * 0.5;
+        let column = Rect::new(
+            bounds.x + TRACK_INSET,
+            bounds.y,
+            (bounds.width - TRACK_INSET * 2.0).max(0.0),
+            band,
+        );
+        let (label_baseline, detail_baseline) =
+            stacked_baselines(column, LABEL_SIZE, Some(VALUE_SIZE));
         scene.text.push(text(
             &control.label,
-            Rect::new(left, top, width, LABEL_SIZE),
-            top + LABEL_SIZE,
+            column,
+            label_baseline,
             LABEL_SIZE,
             colors.text,
             TextAlignment::Start,
         ));
-        let detail_top = top + LABEL_SIZE + TITLE_GAP;
         scene.text.push(text(
             detail,
-            Rect::new(left, detail_top, width, VALUE_SIZE),
-            detail_top + VALUE_SIZE,
+            column,
+            detail_baseline.unwrap_or(label_baseline),
             VALUE_SIZE,
             colors.text_muted,
             TextAlignment::Start,
         ));
     } else if let Some(state) = card_state(control) {
-        let block = CARD_TITLE_SIZE + TITLE_GAP + SUBTITLE_SIZE;
-        let top = bounds.y + (band - block) * 0.5;
+        let (title_baseline, state_baseline) =
+            stacked_baselines(band_bounds, CARD_TITLE_SIZE, Some(SUBTITLE_SIZE));
         let mut title = text(
             &control.label,
-            Rect::new(text_x, top, text_width, CARD_TITLE_SIZE),
-            top + CARD_TITLE_SIZE,
+            band_bounds,
+            title_baseline,
             CARD_TITLE_SIZE,
             if body_hovered {
                 colors.on_accent
@@ -1715,11 +1760,10 @@ fn draw_row(
             .style
             .with_weight(crate::shared::ui::FontWeight::Semibold);
         scene.text.push(title);
-        let state_top = top + CARD_TITLE_SIZE + TITLE_GAP;
         scene.text.push(text(
             state,
-            Rect::new(text_x, state_top, text_width, SUBTITLE_SIZE),
-            state_top + SUBTITLE_SIZE,
+            band_bounds,
+            state_baseline.unwrap_or(title_baseline),
             SUBTITLE_SIZE,
             // The state reads in the accent when the thing is on, which is the same colour the
             // badge beside it is wearing — two marks, one fact. Under the pointer both of them
@@ -1734,11 +1778,48 @@ fn draw_row(
             },
             TextAlignment::Start,
         ));
-    } else {
+    } else if let ControlKind::Info { detail, .. } = &control.kind {
+        // A report's name and the reading under it are one block. Disconnected there is no
+        // address to read, and the interface name is then the whole block: it centres alone
+        // rather than holding the place the first of two lines had.
+        let (name_baseline, detail_baseline) =
+            stacked_baselines(band_bounds, LABEL_SIZE, detail.as_ref().map(|_| VALUE_SIZE));
         scene.text.push(text(
             &control.label,
-            Rect::new(text_x, bounds.y, text_width, band),
+            band_bounds,
+            name_baseline,
+            LABEL_SIZE,
+            colors.text,
+            TextAlignment::Start,
+        ));
+        if let Some((detail, baseline)) = detail.as_ref().zip(detail_baseline) {
+            scene.text.push(text(
+                detail,
+                band_bounds,
+                baseline,
+                VALUE_SIZE,
+                colors.text_muted,
+                TextAlignment::Start,
+            ));
+        }
+    } else if matches!(control.kind, ControlKind::Slider { .. }) {
+        // A level's name sits above its own track rather than in the middle of the row: the
+        // track already occupies the lower band, and a centred name would be drawn across it.
+        scene.text.push(text(
+            &control.label,
+            band_bounds,
             bounds.y + band * 0.4,
+            LABEL_SIZE,
+            colors.text,
+            TextAlignment::Start,
+        ));
+    } else {
+        // One line and nothing under it, so it centres alone — level with the control the row
+        // carries at its far end, which centres in the same band.
+        scene.text.push(text(
+            &control.label,
+            band_bounds,
+            band_bounds.text_baseline(LABEL_SIZE),
             LABEL_SIZE,
             colors.text,
             TextAlignment::Start,
@@ -1969,11 +2050,13 @@ fn draw_row(
                 );
                 // Two lines when the row has a state to report, one centred line when the name
                 // is the whole story — the same 48px card either way, as the reference sizes it.
-                let name_baseline = if device.meta.is_some() {
-                    entry.y + DEVICE_HEIGHT * 0.5 - 2.0
-                } else {
-                    label_area.text_baseline(VALUE_SIZE)
-                };
+                // Either way the block centres: an entry that only knows its own name must not
+                // leave that name where the first of two lines was.
+                let (name_baseline, meta_baseline) = stacked_baselines(
+                    label_area,
+                    VALUE_SIZE,
+                    device.meta.as_ref().map(|_| META_SIZE),
+                );
                 let mut name = text(
                     &device.description,
                     label_area,
@@ -1990,8 +2073,7 @@ fn draw_row(
                     .style
                     .with_weight(crate::shared::ui::FontWeight::Semibold);
                 scene.text.push(name);
-                if let Some(meta) = &device.meta {
-                    let meta_baseline = entry.y + DEVICE_HEIGHT * 0.5 + VALUE_SIZE + 2.0;
+                if let Some((meta, meta_baseline)) = device.meta.as_ref().zip(meta_baseline) {
                     let meta_color = if device.is_default {
                         colors.accent
                     } else {
@@ -2001,17 +2083,13 @@ fn draw_row(
                     // the reference says it with this mark rather than with a word — its
                     // absence is what "open" looks like.
                     let lock_width = if device.locked {
-                        let lock_bounds = Rect::new(
-                            label_area.x,
-                            entry.y + DEVICE_HEIGHT * 0.5,
-                            LOCK_SLOT,
-                            VALUE_SIZE + 4.0,
-                        );
+                        let lock_bounds =
+                            Rect::new(label_area.x, label_area.y, LOCK_SLOT, label_area.height);
                         scene.text.push(glyph_text(
                             GLYPH_LOCK,
                             lock_bounds,
                             meta_baseline,
-                            VALUE_SIZE - 1.0,
+                            META_SIZE,
                             meta_color,
                         ));
                         LOCK_SLOT
@@ -2027,7 +2105,7 @@ fn draw_row(
                             label_area.height,
                         ),
                         meta_baseline,
-                        VALUE_SIZE - 1.0,
+                        META_SIZE,
                         meta_color,
                         TextAlignment::Start,
                     ));
@@ -2043,25 +2121,14 @@ fn draw_row(
         // title and once under it, overlapping — which is what an Ethernet card reading
         // "Ethernet Connected / Connected" was.
         ControlKind::Info { .. } if card_state(control).is_some() => {}
-        ControlKind::Info {
-            detail,
-            state,
-            healthy,
-        } => {
-            if let Some(detail) = detail {
-                scene.text.push(text(
-                    detail,
-                    Rect::new(text_x, bounds.y, bounds.width, band),
-                    bounds.y + band * 0.68,
-                    VALUE_SIZE,
-                    colors.text_muted,
-                    TextAlignment::Start,
-                ));
-            }
-            // The report has no plate of its own, so its outer edges are the panel content edges:
-            // the glyph starts at the left one and the state ends at the right one.
+        // The name and the address under it are drawn with the rest of the row's words, so the
+        // two centre as one block; only the trailing state is left to this arm.
+        ControlKind::Info { state, healthy, .. } => {
+            // The report has no plate of its own, so [`REPORT_INSET`] is what holds its contents
+            // off the row's edges — the same distance at both ends, so the mark and the state
+            // word sit symmetrically rather than one hugging the panel while the other does not.
             let state_area = Rect::new(
-                bounds.x + bounds.width - STATE_WIDTH,
+                bounds.x + bounds.width - REPORT_INSET - STATE_WIDTH,
                 bounds.y,
                 STATE_WIDTH,
                 band,
@@ -2173,6 +2240,19 @@ mod tests {
                 .confined_text
                 .iter()
                 .any(|(_, item)| item.content == content)
+    }
+
+    /// The two baselines a device entry's name and meta line take.
+    ///
+    /// Asked of the one rule that places them rather than spelled out here: a literal in a test
+    /// is a second copy of the arithmetic, and it agrees with the drawing only until either moves.
+    fn entry_baselines(entry: Rect) -> (f32, f32) {
+        let (name, meta) = stacked_baselines(
+            Rect::new(entry.x, entry.y, entry.width, DEVICE_HEIGHT),
+            VALUE_SIZE,
+            Some(META_SIZE),
+        );
+        (name, meta.expect("an entry with a meta line has two"))
     }
 
     /// Whether a shape of these bounds was drawn, confined by the viewport.
@@ -2694,27 +2774,27 @@ mod tests {
         let scene = compose(open);
 
         // Every part of the cut card, each confined by the one rect.
-        let cut_meta = cut_card.y + DEVICE_HEIGHT * 0.5 + VALUE_SIZE + 2.0;
+        let (cut_name, cut_meta) = entry_baselines(cut_card);
         assert!(confined_shape(&scene, viewport, cut_card));
         assert!(confined_shape(&scene, viewport, cut_action));
         assert!(confined(
             &scene,
             viewport,
             &format!("Network {cut}"),
-            cut_card.y + DEVICE_HEIGHT * 0.5 - 2.0
+            cut_name
         ));
         assert!(confined(&scene, viewport, "Available", cut_meta));
         assert!(confined(&scene, viewport, "Connect", word_baseline));
 
         // And every part of the whole card above it, on the same terms.
-        let whole_meta = whole_card.y + DEVICE_HEIGHT * 0.5 + VALUE_SIZE + 2.0;
+        let (whole_name, whole_meta) = entry_baselines(whole_card);
         assert!(confined_shape(&scene, viewport, whole_card));
         assert!(confined_shape(&scene, viewport, whole_action));
         assert!(confined(
             &scene,
             viewport,
             &format!("Network {whole}"),
-            whole_card.y + DEVICE_HEIGHT * 0.5 - 2.0
+            whole_name
         ));
         assert!(confined(&scene, viewport, "Available", whole_meta));
         assert!(confined(
@@ -2996,7 +3076,7 @@ mod tests {
         let row = Layout::anchored(1920, 1080, 960.0, &controls, 0).row_for(&controls, 0);
         assert_eq!(
             state.baseline.0 + constraint.maximum_width,
-            row.x + row.width
+            row.x + row.width - REPORT_INSET
         );
         let interface = scene
             .text
@@ -3921,9 +4001,49 @@ mod tests {
         let row = layout.row_for(&controls, 0);
         let glyph = layout.glyph_for(&controls, 0);
 
-        let state_left = row.x + row.width - TRACK_INSET - STATE_WIDTH;
+        let state_left = row.x + row.width - REPORT_INSET - STATE_WIDTH;
         assert!(state_left > glyph.x + glyph.width);
         assert!(state_left + STATE_WIDTH <= row.x + row.width);
+    }
+
+    #[test]
+    fn an_adapter_report_keeps_the_same_air_at_both_of_its_ends() {
+        // It has no plate to hold its contents off the panel, so this inset is the only thing
+        // doing it — and the same step at both ends, because a mark tucked in while the state
+        // word hugged the edge would read as a row that had slipped sideways. Its neighbours
+        // draw inside a plate and keep their own, narrower inset; this row must not have moved
+        // them.
+        let controls = [info()];
+        let layout = Layout::anchored(600, 600, 300.0, &controls, 0);
+        let row = layout.row_for(&controls, 0);
+        let glyph = layout.glyph_for(&controls, 0);
+
+        assert_eq!(REPORT_INSET, Theme::DEFAULT.metrics.space.xxl);
+        assert_eq!(glyph.x, row.x + Theme::DEFAULT.metrics.space.xxl);
+
+        let scene = compose(view(&controls));
+        let state = scene
+            .text
+            .iter()
+            .find(|text| text.content == "Connected")
+            .expect("the trailing state is drawn");
+        let constraint = state.constraint.expect("the trailing state is constrained");
+        let panel_row = Layout::anchored(1920, 1080, 960.0, &controls, 0).row_for(&controls, 0);
+        assert_eq!(
+            state.baseline.0 + constraint.maximum_width,
+            panel_row.x + panel_row.width - Theme::DEFAULT.metrics.space.xxl
+        );
+
+        // The card beside it is untouched: its badge still sits at the plate's own 6px inset,
+        // and every plated row still measures from `TRACK_INSET`.
+        let card = [heading(ControlKind::Switch {
+            on: true,
+            state: "Enabled".into(),
+        })];
+        let card_layout = Layout::anchored(600, 600, 300.0, &card, 0);
+        let badge = card_layout.glyph_for(&card, 0);
+        assert_eq!(badge.x, card_layout.row_for(&card, 0).x + 6.0);
+        assert_eq!(TRACK_INSET, Theme::DEFAULT.metrics.space.lg);
     }
 
     #[test]
@@ -3970,6 +4090,256 @@ mod tests {
         let row = list_layout.row_for(&listed, 0);
         let glyph = list_layout.glyph_for(&listed, 0);
         assert!(glyph.y + glyph.height < row.y + row.height * 0.5);
+    }
+
+    /// The ink one line of UI text of `size` covers.
+    ///
+    /// Asked of the shell's own centring rule rather than restated: centred in a rect of no
+    /// height, a line's baseline sits exactly half its ink below the middle.
+    fn ink(size: f32) -> f32 {
+        Rect::new(0.0, 0.0, 0.0, 0.0).text_baseline(size) * 2.0
+    }
+
+    /// How far a block's ink sits from the middle of the band it was drawn in — zero is centred,
+    /// and the sign says which way it is out.
+    fn block_offset(band: Rect, title: f32, baselines: (f32, Option<f32>)) -> f32 {
+        let (first, last) = baselines;
+        (first - ink(title) + last.unwrap_or(first)) * 0.5 - (band.y + band.height * 0.5)
+    }
+
+    /// Where one drawn word's baseline sits, in whichever layer the panel put it.
+    fn baseline_of(scene: &OverlayScene, content: &str) -> f32 {
+        scene
+            .text
+            .iter()
+            .chain(scene.confined_text.iter().map(|(_, item)| item))
+            .find(|item| item.content == content)
+            .unwrap_or_else(|| panic!("{content} is drawn"))
+            .baseline
+            .1
+    }
+
+    /// Half a pixel of slack, which is finer than anything the panel can draw a difference in.
+    const CENTRED: f32 = 0.5;
+
+    /// The wired adapter with its cable out: it knows its own name and has no address to put
+    /// under it.
+    fn info_without_detail() -> Control {
+        Control {
+            kind: ControlKind::Info {
+                detail: None,
+                state: "No cable".to_owned(),
+                healthy: false,
+            },
+            ..info()
+        }
+    }
+
+    #[test]
+    fn a_report_centres_its_block_with_one_line_and_with_two() {
+        // The case the panel got wrong: connected, the Ethernet report stacks an interface name
+        // over an address; unplugged there is no address at all, and the lone name used to keep
+        // the place the upper of two lines had — sitting in the row's top half.
+        let paired = [info()];
+        let lone = [info_without_detail()];
+        let paired_row = Layout::anchored(1920, 1080, 960.0, &paired, 0).row_for(&paired, 0);
+        let lone_row = Layout::anchored(1920, 1080, 960.0, &lone, 0).row_for(&lone, 0);
+
+        // The row's own height is untouched, so nothing above or below it moves.
+        assert_eq!(paired_row.height, INFO_HEIGHT);
+        assert_eq!(lone_row.height, INFO_HEIGHT);
+
+        let with_address = compose(view(&paired));
+        let name = baseline_of(&with_address, "enp6s0");
+        let address = baseline_of(&with_address, "192.168.1.12");
+        assert!(
+            block_offset(paired_row, LABEL_SIZE, (name, Some(address))).abs() < CENTRED,
+            "the pair is off centre by {}",
+            block_offset(paired_row, LABEL_SIZE, (name, Some(address)))
+        );
+
+        let without_address = compose(view(&lone));
+        assert!(!drew(&without_address, "192.168.1.12"));
+        let alone = baseline_of(&without_address, "enp6s0");
+        assert!(
+            block_offset(lone_row, LABEL_SIZE, (alone, None)).abs() < CENTRED,
+            "the lone name is off centre by {}",
+            block_offset(lone_row, LABEL_SIZE, (alone, None))
+        );
+        // And it is not merely where the first of two lines was, which is what looked wrong.
+        assert!(alone > name);
+    }
+
+    #[test]
+    fn a_card_centres_its_name_over_its_state() {
+        // Every compact card is this shape: a title with one line under it saying what state the
+        // thing is in. The pair centres in the card's own height.
+        let controls = [heading(ControlKind::Switch {
+            on: true,
+            state: "Enabled".into(),
+        })];
+        let row = Layout::anchored(1920, 1080, 960.0, &controls, 0).row_for(&controls, 0);
+        let scene = compose(view(&controls));
+
+        assert_eq!(row.height, ROW_HEIGHT);
+        let title = baseline_of(&scene, "Wireless");
+        let state = baseline_of(&scene, "Enabled");
+        assert!(block_offset(row, CARD_TITLE_SIZE, (title, Some(state))).abs() < CENTRED);
+    }
+
+    #[test]
+    fn the_user_card_centres_its_name_whether_or_not_it_knows_the_uptime() {
+        // The same rule at the top of the panel: a machine that cannot say how long it has been
+        // up leaves this card one line, and that line centres beside the picture.
+        let controls = [info()];
+        let panel = Layout::anchored(1920, 1080, 960.0, &controls, 0).panel;
+        let card = Rect::new(
+            panel.x + PANEL_PADDING,
+            panel.y + PANEL_PADDING,
+            panel.width - PANEL_PADDING * 2.0,
+            HEADER_HEIGHT,
+        );
+
+        let told = compose(View {
+            name: Some("dioby"),
+            uptime: Some("up 3 hours"),
+            ..view(&controls)
+        });
+        let name = baseline_of(&told, "dioby");
+        let uptime = baseline_of(&told, "up 3 hours");
+        assert!(block_offset(card, USER_NAME_SIZE, (name, Some(uptime))).abs() < CENTRED);
+
+        let untold = compose(View {
+            name: Some("dioby"),
+            ..view(&controls)
+        });
+        let alone = baseline_of(&untold, "dioby");
+        assert!(block_offset(card, USER_NAME_SIZE, (alone, None)).abs() < CENTRED);
+        assert!(alone > name);
+    }
+
+    #[test]
+    fn a_device_entry_centres_its_block_with_and_without_a_meta_line() {
+        // An entry's meta line is optional, so the same two shapes appear here: a name over what
+        // the device is doing, and a name that is the whole story.
+        let listed = remembered();
+        let layout = Layout::anchored(1920, 1080, 960.0, &listed, 0);
+        let entry = layout.device(&listed, 0, 0);
+        let scene = compose(view(&listed));
+        let name = baseline_of(&scene, "Headphones");
+        let meta = baseline_of(&scene, "Paired · Disconnected");
+        assert_eq!(entry.height, DEVICE_HEIGHT);
+        assert!(block_offset(entry, VALUE_SIZE, (name, Some(meta))).abs() < CENTRED);
+
+        let mut bare = remembered();
+        let ControlKind::Devices { options } = &mut bare[0].kind else {
+            panic!("the fixture is a device list");
+        };
+        options[0].meta = None;
+        let bare_layout = Layout::anchored(1920, 1080, 960.0, &bare, 0);
+        let bare_entry = bare_layout.device(&bare, 0, 0);
+        let bare_scene = compose(view(&bare));
+        let alone = baseline_of(&bare_scene, "Headphones");
+        assert_eq!(bare_entry.height, DEVICE_HEIGHT);
+        assert!(block_offset(bare_entry, VALUE_SIZE, (alone, None)).abs() < CENTRED);
+    }
+
+    #[test]
+    fn an_empty_card_centres_the_pair_it_draws() {
+        let controls = [empty()];
+        let row = Layout::anchored(1920, 1080, 960.0, &controls, 0).row_for(&controls, 0);
+        let scene = compose(view(&controls));
+
+        assert_eq!(row.height, EMPTY_HEIGHT);
+        let title = baseline_of(&scene, "No devices found");
+        let detail = baseline_of(&scene, "Turn on scanning to find devices nearby");
+        assert!(block_offset(row, LABEL_SIZE, (title, Some(detail))).abs() < CENTRED);
+    }
+
+    #[test]
+    fn a_row_with_one_line_and_a_control_centres_that_line() {
+        // A switch that is not a card says nothing under its name, so the name is the whole
+        // block — level with the toggle at the far end, which centres in the same band.
+        let controls = [scan_switch(false)];
+        let layout = Layout::anchored(1920, 1080, 960.0, &controls, 0);
+        let row = layout.row_for(&controls, 0);
+        let switch = layout.switch(&controls, 0);
+        let scene = compose(view(&controls));
+
+        assert_eq!(row.height, ROW_HEIGHT);
+        let label = baseline_of(&scene, "Scan for devices");
+        assert!(block_offset(row, LABEL_SIZE, (label, None)).abs() < CENTRED);
+        assert!(
+            ((switch.y + switch.height * 0.5) - (row.y + row.height * 0.5)).abs() < CENTRED,
+            "the control it stands beside centres in the same band"
+        );
+    }
+
+    /// A level is the one row that does not centre its name, and it must stay that way.
+    #[test]
+    fn a_levels_name_stays_above_its_own_track() {
+        // A stream's level, which is named because it is one of several — the two quick levels
+        // at the top of the panel draw no name at all.
+        let controls = [Control {
+            id: ControlId::Stream(1),
+            ..slider()
+        }];
+        let layout = Layout::anchored(1920, 1080, 960.0, &controls, 0);
+        let row = layout.row_for(&controls, 0);
+        let track = layout.track(&controls, 0);
+        let scene = compose(view(&controls));
+
+        let label = baseline_of(&scene, "Volume");
+        assert!(
+            label < track.y,
+            "a centred name would be drawn across the track"
+        );
+        assert!(block_offset(row, LABEL_SIZE, (label, None)) < -CENTRED);
+    }
+
+    #[test]
+    fn a_cards_inset_is_a_step_on_the_shared_scale() {
+        // The air between a card's edge and its content is a step on the theme's scale rather
+        // than a number chosen here, so retuning the scale retunes the panel.
+        assert_eq!(TRACK_INSET, Theme::DEFAULT.metrics.space.lg);
+    }
+
+    #[test]
+    fn a_cards_inset_keeps_every_word_and_control_inside_its_row() {
+        // A wider inset eats the room the text has, and the row heights are fixed: nothing may
+        // end up measured past the edge it was inset from.
+        let controls = vec![
+            info(),
+            info_without_detail(),
+            empty(),
+            scan_switch(false),
+            slider(),
+            heading(ControlKind::Switch {
+                on: true,
+                state: "Enabled".into(),
+            }),
+        ];
+        let layout = Layout::anchored(1920, 1080, 960.0, &controls, 0);
+        let scene = compose(view(&controls));
+
+        for index in 0..controls.len() {
+            let row = layout.row_for(&controls, index);
+            assert!(row.width > 0.0, "row {index} has no room left for anything");
+        }
+        for item in &scene.text {
+            let constraint = item.constraint.expect("panel text is constrained");
+            assert!(
+                constraint.maximum_width >= 0.0,
+                "{:?} was measured to a negative width",
+                item.content
+            );
+            assert!(
+                item.baseline.0 + constraint.maximum_width
+                    <= layout.panel.x + layout.panel.width - PANEL_PADDING + 0.5,
+                "{:?} is measured past the panel's own inset",
+                item.content
+            );
+        }
     }
 
     #[test]
@@ -5248,12 +5618,7 @@ mod tests {
                 "the list is blank at height {height}"
             );
             assert!(
-                confined(
-                    &scene,
-                    viewport,
-                    "Network 0",
-                    first.y + DEVICE_HEIGHT * 0.5 - 2.0
-                ),
+                confined(&scene, viewport, "Network 0", entry_baselines(first).0),
                 "the first card's name is missing at height {height}"
             );
             assert_eq!(

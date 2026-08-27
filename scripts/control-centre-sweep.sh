@@ -965,8 +965,10 @@ DEVICE_HEIGHT=48  # DEVICE_HEIGHT, one list entry
 DEVICE_GAP=4      # DEVICE_GAP, the frame inset around a non-audio list
 GLYPH_BOX=38       # GLYPH_BOX, the badge behind a card's mark
 QUICK_ICON_WIDTH=22 # QUICK_ICON_WIDTH, the mark slot on a quick slider and on
-# a plateless adapter report — the latter starts at the row's own left edge
-# rather than inset by 6, which is where its toggle is pressed
+# a plateless adapter report — the latter starts REPORT_INSET in from the row's
+# own left edge rather than at the plate inset of 6, and that mark is where its
+# toggle is pressed
+REPORT_INSET=24 # REPORT_INSET, the air an adapter report keeps at both its ends
 CONTROL_SIZE=24   # control::SIZE, the circular glyph controls
 SWITCH_WIDTH=44   # SWITCH_WIDTH
 EMPTY_HEIGHT=58   # EMPTY_HEIGHT, the "nothing was found" row
@@ -3364,7 +3366,7 @@ else
     step hover-bluetooth-adapter any plain 0.4 -- \
         "move $ENTRY_BODY_X $((BT_ADAPTER + INFO_HEIGHT / 2))"
     press_guarded bluetooth-discoverable STATE 1.5 \
-        "$((CONTENT_X + QUICK_ICON_WIDTH / 2))" "$((BT_ADAPTER + INFO_HEIGHT / 2))"
+        "$((CONTENT_X + REPORT_INSET + QUICK_ICON_WIDTH / 2))" "$((BT_ADAPTER + INFO_HEIGHT / 2))"
 
     BT_SCAN_SWITCH_Y=$((BT_SCAN_ROW + ROW_HEIGHT / 2))
     # The toggle itself has no hovered look (scene.rs:1825-1841) — what lights
