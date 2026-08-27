@@ -13,7 +13,7 @@ use crate::platform::bluetooth::{AdapterInfo, Device as BluetoothDevice};
 #[cfg(test)]
 use crate::platform::network_devices::LinkState;
 use crate::platform::network_devices::{Adapter, NetworkDevice, Profile};
-use crate::platform::system_services::{BluetoothState, Link, SystemServices};
+use crate::platform::system_services::{BluetoothState, SystemServices, WirelessConnection};
 use crate::platform::wifi::Network;
 
 /// A control the panel can offer, in the order they are laid out.
@@ -585,8 +585,10 @@ const GLYPH_WIFI_STRENGTH: [&str; 5] = [
 ];
 const GLYPH_WIFI_CONNECTED: &str = "\u{f0928}";
 const GLYPH_WIFI_OFF: &str = "\u{f092d}";
-/// On with nothing joined: the alert outline, which is the reference's mark for a radio that
-/// is listening and has associated with nothing.
+/// On with nothing joined: the empty arc. Not the alert outline — a radio that is on and has
+/// joined nothing is doing exactly what a radio does, and nothing is wrong for a mark to warn of.
+const GLYPH_WIFI_IDLE: &str = "\u{f092f}";
+/// The mark the lists of networks wear, which is about the networks rather than about the radio.
 const GLYPH_WIFI_ALERT: &str = "\u{f092b}";
 /// Bluetooth on, off, and carrying a connection — plus the adapter's own mark.
 const GLYPH_BLUETOOTH: &str = "\u{f00af}";
@@ -629,15 +631,17 @@ const fn wifi_signal_glyph(strength: u8) -> &'static str {
     GLYPH_WIFI_STRENGTH[wifi_band(strength)]
 }
 
-/// Which wireless mark the radio wears: the joined network's own signal, the alert of a radio
-/// on with nothing joined, or off.
-fn wifi_glyph(enabled: bool, link: Option<&Link>) -> &'static str {
-    if !enabled {
-        GLYPH_WIFI_OFF
-    } else if let Some(Link::Wireless { strength, .. }) = link {
-        wifi_signal_glyph(*strength)
-    } else {
-        GLYPH_WIFI_ALERT
+/// Which wireless mark the radio wears: the joined network's own signal, the empty arc of a
+/// radio on with nothing joined, or off.
+///
+/// Read from the radio's own connection rather than from the primary one. A machine with a cable
+/// in routes through the cable however good its wireless is, so a card built from the default
+/// route reads a perfectly connected radio as idle for as long as the cable stays plugged in.
+fn wifi_glyph(enabled: bool, wireless: Option<&WirelessConnection>) -> &'static str {
+    match (enabled, wireless) {
+        (false, _) => GLYPH_WIFI_OFF,
+        (true, Some(connection)) => wifi_signal_glyph(connection.strength),
+        (true, None) => GLYPH_WIFI_IDLE,
     }
 }
 
@@ -1024,32 +1028,25 @@ pub(crate) struct BluetoothInputs {
     pub discovering: bool,
 }
 
-/// What the Wi-Fi card calls itself: the network it joined, or the radio's own name.
+/// What the Wi-Fi card calls itself, which is always the same thing.
 ///
-/// The SSID is the title, not the state — the reference's own tile does this, because the name
-/// of the network is the fact somebody opening this panel is usually checking.
-fn wireless_label(enabled: bool, link: Option<&Link>) -> String {
-    if enabled
-        && let Some(Link::Wireless {
-            ssid: Some(ssid), ..
-        }) = link
-    {
-        return ssid.clone();
-    }
-    "Wi-Fi".to_owned()
-}
+/// The card names the radio, not what it happens to be joined to. A title that became the SSID
+/// left the card renaming itself every time the network changed, so the one row a person looks
+/// for was never in the same place twice — and the network's name is already the line below.
+const WIRELESS_LABEL: &str = "Wi-Fi";
 
 /// What the Wi-Fi card says under its name, in the reference's own words.
 ///
-/// "Connected" also covers a hidden network: associated with something unnamed is still
-/// associated, and the name is the only part that is missing.
-fn wireless_state(enabled: bool, link: Option<&Link>) -> String {
-    if !enabled {
-        return "Wi-Fi is off".to_owned();
-    }
-    match link {
-        Some(Link::Wireless { .. }) => "Connected".to_owned(),
-        _ => "Wi-Fi is on".to_owned(),
+/// The network and how well it is heard, because both are what somebody opening this panel came
+/// to check. A joined network whose name could not be resolved is still joined — only the name is
+/// missing — so it says so and keeps the signal.
+fn wireless_state(enabled: bool, wireless: Option<&WirelessConnection>) -> String {
+    let Some(connection) = wireless.filter(|_| enabled) else {
+        return if enabled { "Not connected" } else { "Disabled" }.to_owned();
+    };
+    match &connection.ssid {
+        Some(ssid) => format!("{ssid} · {}%", connection.strength),
+        None => format!("Connected · {}%", connection.strength),
     }
 }
 
@@ -1106,11 +1103,11 @@ pub(crate) fn controls(
         controls.push(Control {
             id: ControlId::Wireless,
             section: None,
-            glyph: wifi_glyph(enabled, services.link.as_ref()),
-            label: wireless_label(enabled, services.link.as_ref()),
+            glyph: wifi_glyph(enabled, services.wireless.as_ref()),
+            label: WIRELESS_LABEL.to_owned(),
             kind: ControlKind::Switch {
                 on: enabled,
-                state: wireless_state(enabled, services.link.as_ref()),
+                state: wireless_state(enabled, services.wireless.as_ref()),
             },
         });
     }
@@ -2405,16 +2402,28 @@ mod tests {
         }
         // Off outranks every signal, and a radio on with nothing joined wears the alert.
         assert_eq!(wifi_glyph(false, None), GLYPH_WIFI_OFF);
-        assert_eq!(wifi_glyph(true, None), GLYPH_WIFI_ALERT);
+        // On and joined to nothing is the ordinary state of a radio, not a fault to warn about.
+        assert_eq!(wifi_glyph(true, None), GLYPH_WIFI_IDLE);
         assert_eq!(
             wifi_glyph(
                 true,
-                Some(&Link::Wireless {
+                Some(&WirelessConnection {
                     ssid: Some("Home".into()),
                     strength: 90,
                 })
             ),
             GLYPH_WIFI_STRENGTH[4]
+        );
+        // Off outranks a live connection: a radio reported off cannot be carrying one.
+        assert_eq!(
+            wifi_glyph(
+                false,
+                Some(&WirelessConnection {
+                    ssid: Some("Home".into()),
+                    strength: 90,
+                })
+            ),
+            GLYPH_WIFI_OFF
         );
     }
 
@@ -3236,50 +3245,90 @@ mod tests {
     }
 
     #[test]
-    fn the_wifi_card_says_which_network_it_joined() {
-        use crate::platform::system_services::Link;
+    fn the_wifi_card_names_the_radio_and_says_what_it_joined() {
+        // The card is always called Wi-Fi. A title that became the network's name moved the one
+        // row a person looks for every time the network changed.
+        assert_eq!(WIRELESS_LABEL, "Wi-Fi");
 
-        // The network's name is the card's title, exactly as the reference's tile shows it —
-        // the fact somebody opening this panel is usually checking.
+        // The network and how well it is heard, which is what somebody opens this panel for.
         assert_eq!(
-            wireless_label(
+            wireless_state(
                 true,
-                Some(&Link::Wireless {
+                Some(&WirelessConnection {
                     ssid: Some("cocina".to_owned()),
                     strength: 72,
                 })
             ),
-            "cocina"
+            "cocina · 72%"
         );
-        // A hidden network is still joined; only its name is missing, so the card keeps its
-        // own name and the state says the rest.
-        assert_eq!(
-            wireless_label(
-                true,
-                Some(&Link::Wireless {
-                    ssid: None,
-                    strength: 40,
-                })
-            ),
-            "Wi-Fi"
-        );
+        // A network whose name could not be resolved is still joined. Only the name is missing,
+        // so the signal stays.
         assert_eq!(
             wireless_state(
                 true,
-                Some(&Link::Wireless {
+                Some(&WirelessConnection {
                     ssid: None,
                     strength: 40,
                 })
             ),
-            "Connected"
+            "Connected · 40%"
         );
-        // On, but associated with nothing — the reference's own sentence for that state.
-        assert_eq!(wireless_state(true, None), "Wi-Fi is on");
-        // Carried by the cable: the radio is on and has joined nothing.
-        assert_eq!(wireless_state(true, Some(&Link::Wired)), "Wi-Fi is on");
-        // And off is the other sentence, never a bare adjective.
-        assert_eq!(wireless_state(false, None), "Wi-Fi is off");
-        assert_eq!(wireless_label(false, None), "Wi-Fi");
+        // On, and joined to nothing.
+        assert_eq!(wireless_state(true, None), "Not connected");
+        // Off is about the radio, so a connection reported alongside it cannot outrank it.
+        assert_eq!(wireless_state(false, None), "Disabled");
+        assert_eq!(
+            wireless_state(
+                false,
+                Some(&WirelessConnection {
+                    ssid: Some("cocina".to_owned()),
+                    strength: 72,
+                })
+            ),
+            "Disabled"
+        );
+    }
+
+    /// The card reads the radio, never the route the machine happens to be using.
+    #[test]
+    fn a_cable_carrying_the_traffic_does_not_make_the_radio_look_idle() {
+        use crate::platform::system_services::Link;
+
+        let services = SystemServices {
+            // Everything leaves by the cable…
+            link: Some(Link::Wired),
+            wireless_enabled: Some(true),
+            // …while the radio is joined to a network all the same.
+            wireless: Some(WirelessConnection {
+                ssid: Some("cocina".to_owned()),
+                strength: 72,
+            }),
+            ..SystemServices::default()
+        };
+        let controls = controls(
+            AudioInputs {
+                state: audio(Endpoint::default(), Endpoint::default()),
+                outputs: Vec::new(),
+                inputs: Vec::new(),
+                streams: Vec::new(),
+            },
+            None,
+            &services,
+            Vec::new(),
+            BluetoothInputs::default(),
+        );
+        let card = controls
+            .iter()
+            .find(|control| control.id == ControlId::Wireless)
+            .expect("a radio that reports its state has a card");
+
+        assert_eq!(card.label, "Wi-Fi");
+        assert_eq!(card.glyph, GLYPH_WIFI_STRENGTH[3]);
+        let ControlKind::Switch { on, state } = &card.kind else {
+            panic!("the Wi-Fi card is a switch");
+        };
+        assert!(on);
+        assert_eq!(state, "cocina · 72%");
     }
 
     #[test]
