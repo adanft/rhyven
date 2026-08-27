@@ -6,7 +6,10 @@ use std::fmt;
 use std::io;
 use std::os::unix::fs::PermissionsExt;
 use std::path::{Path, PathBuf};
-use std::process::{Command, Stdio};
+use std::process::{Child, Command, Stdio};
+use std::sync::{Mutex, OnceLock};
+
+use super::log::{self, Level};
 
 const TERMINAL_CANDIDATES: [&str; 11] = [
     "x-terminal-emulator",
@@ -85,22 +88,80 @@ pub(crate) fn command_for(
     command_from_argv(argv, terminal.as_deref(), working_dir)
 }
 
+/// One child this process launched and does not wait on.
+struct Launched {
+    program: OsString,
+    child: Child,
+}
+
+/// The children launched and not waited for.
+///
+/// Launching is deliberately not waiting: an overlay outlives the press that opened it, and the
+/// shell has other things to do meanwhile. But a child nobody ever reaps stays in the process
+/// table as a zombie for as long as its parent lives, and the shell launches one per press — a
+/// session's worth of pressing left a row of them behind. They are collected here instead, and
+/// [`reap`] clears out whichever have since exited.
+fn launched() -> &'static Mutex<Vec<Launched>> {
+    static LAUNCHED: OnceLock<Mutex<Vec<Launched>>> = OnceLock::new();
+    LAUNCHED.get_or_init(|| Mutex::new(Vec::new()))
+}
+
 pub(crate) fn spawn(command: DirectCommand) -> Result<(), ProcessError> {
     let mut child = Command::new(&command.program);
     child
         .args(&command.arguments)
         .stdin(Stdio::null())
         .stdout(Stdio::null())
-        .stderr(Stdio::null());
+        // Inherited rather than discarded. A launched overlay that fails has exactly one way to
+        // say so, and sending it to the null device meant a window that never appeared left no
+        // trace anywhere — which is a bug that cannot be found rather than one that does not
+        // happen. Inherited rather than piped, so nothing here has to drain it and a talkative
+        // child can never fill a buffer and block on it.
+        .stderr(Stdio::inherit());
     if let Some(working_dir) = command.working_dir {
         child.current_dir(working_dir);
     }
-    child.spawn().map(|_| ()).map_err(|source| {
-        ProcessError::Spawn(SpawnError {
+    match child.spawn() {
+        Ok(child) => {
+            if let Ok(mut launched) = launched().lock() {
+                launched.push(Launched {
+                    program: command.program,
+                    child,
+                });
+            }
+            Ok(())
+        }
+        Err(source) => Err(ProcessError::Spawn(SpawnError {
             program: command.program,
             source,
-        })
-    })
+        })),
+    }
+}
+
+/// Clears out the launched children that have since exited, reporting any that failed.
+///
+/// Called from the runtime's own loop rather than on a thread or a signal: reaping is bookkeeping
+/// and can wait for the next turn, and a handler for it would race every other place in this
+/// shell that waits on a child of its own.
+pub(crate) fn reap() {
+    let Ok(mut launched) = launched().lock() else {
+        return;
+    };
+    launched.retain_mut(|entry| match entry.child.try_wait() {
+        Ok(None) => true,
+        Ok(Some(status)) => {
+            if !status.success() {
+                log::line(
+                    Level::Error,
+                    "process.launch",
+                    &format!("{} exited with {status}", entry.program.to_string_lossy()),
+                );
+            }
+            false
+        }
+        // Nothing left to wait for, whatever the reason. Holding it would leak the entry.
+        Err(_) => false,
+    });
 }
 
 fn command_from_argv(
@@ -190,9 +251,40 @@ fn terminal_arguments(terminal: &OsStr, app_argv: &[String]) -> Vec<OsString> {
 
 #[cfg(test)]
 mod tests {
-    use super::{command_from_argv, resolve_terminal_with, terminal_arguments};
+    use super::{
+        command_from_argv, launched, reap, resolve_terminal_with, spawn, terminal_arguments,
+    };
     use std::ffi::{OsStr, OsString};
     use std::path::PathBuf;
+
+    /// A launched child is waited for eventually, even though nobody waits for it at the time.
+    ///
+    /// The shell launches one process per press and returns to its loop immediately. Dropping the
+    /// handle there is what left a zombie behind for every overlay ever opened, so what this
+    /// holds is that the handle outlives the launch and the loop clears it.
+    #[test]
+    fn a_launched_child_is_held_until_it_has_been_reaped() {
+        let before = launched().lock().expect("the launch list").len();
+        let command = command_from_argv(&[String::from("true")], None, None).expect("true exists");
+        spawn(command).expect("true should launch");
+
+        assert_eq!(
+            launched().lock().expect("the launch list").len(),
+            before + 1,
+            "the child is held, not dropped on the floor"
+        );
+
+        // `true` exits at once, but "at once" is still the scheduler's business: reaping is
+        // retried rather than assumed to succeed on the first turn, exactly as the loop would.
+        for _ in 0..10_000 {
+            reap();
+            if launched().lock().expect("the launch list").len() == before {
+                return;
+            }
+            std::thread::yield_now();
+        }
+        panic!("a child that has exited was never reaped");
+    }
 
     #[test]
     fn direct_command_preserves_literal_argv_and_working_directory() {

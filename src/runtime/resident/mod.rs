@@ -871,6 +871,10 @@ impl ResidentRuntime {
         self.connect_compositor();
         self.connect_wayland();
         loop {
+            // Whatever the last turn's overlays left behind. Here rather than where they are
+            // launched: a press is not when the thing it opened has finished, and the loop is the
+            // one place that comes back around after it has.
+            crate::platform::process::reap();
             self.rearm_expiry()?;
             let plan = self.dbus.prepare_poll()?;
             let mut fds = Vec::with_capacity(28);

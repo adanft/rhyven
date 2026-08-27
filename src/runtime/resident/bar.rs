@@ -832,9 +832,7 @@ impl ResidentRuntime {
             format!("{}", (icon.x + icon.width * 0.5).round() as i32),
             format!("{}", (icon.y + icon.height).round() as i32),
         ];
-        if let Ok(command) = process::command_for(&argv, false, None) {
-            let _ = process::spawn(command);
-        }
+        self.launch(&argv, "bar.traymenu");
     }
 
     /// Which module sits under a point on one bar, if any.
@@ -986,8 +984,21 @@ impl ResidentRuntime {
         if let Some(anchor_x) = anchor_x {
             argv.push(anchor_x.to_string());
         }
-        if let Ok(command) = process::command_for(&argv, false, None) {
-            let _ = process::spawn(command);
+        self.launch(&argv, "bar.controlcentre");
+    }
+
+    /// Launches one of the overlays a press opens, and says so when it cannot.
+    ///
+    /// A press that opens nothing is the whole failure a person sees. Swallowed, it left them
+    /// with a button that did nothing and nothing anywhere to say why.
+    fn launch(&mut self, argv: &[String], key: &'static str) {
+        match process::command_for(argv, false, None) {
+            Ok(command) => {
+                if let Err(error) = process::spawn(command) {
+                    self.log.error(key, &format!("nothing opened: {error}"));
+                }
+            }
+            Err(error) => self.log.error(key, &format!("nothing opened: {error}")),
         }
     }
 
