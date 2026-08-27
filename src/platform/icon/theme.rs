@@ -176,17 +176,18 @@ fn xdg_data_dirs(
     } else if let Some(home) = home {
         push_unique(&mut dirs, home.join(".local/share"));
     }
-    match data_dirs.filter(|value| !value.is_empty()) {
-        Some(data_dirs) => {
-            for dir in split_list(data_dirs, ':') {
-                push_unique(&mut dirs, PathBuf::from(dir));
-            }
-        }
-        None => {
-            push_unique(&mut dirs, PathBuf::from("/usr/local/share"));
-            push_unique(&mut dirs, PathBuf::from("/usr/share"));
+    if let Some(data_dirs) = data_dirs.filter(|value| !value.is_empty()) {
+        for dir in split_list(data_dirs, ':') {
+            push_unique(&mut dirs, PathBuf::from(dir));
         }
     }
+    // The system roots last and always, exactly as the application scan appends them — a session
+    // that replaces XDG_DATA_DIRS rather than extending it is otherwise left listing applications
+    // it cannot draw: the scan force-adds these and finds every desktop entry, while the icon
+    // lookup honoured the variable and lost /usr/share/icons with it. Appended rather than
+    // prepended, so a session that does name its own roots still gets them searched first.
+    push_unique(&mut dirs, PathBuf::from("/usr/local/share"));
+    push_unique(&mut dirs, PathBuf::from("/usr/share"));
     dirs
 }
 
@@ -573,7 +574,9 @@ mod tests {
             vec![
                 PathBuf::from("/data/home"),
                 PathBuf::from("/data/one"),
-                PathBuf::from("/data/two")
+                PathBuf::from("/data/two"),
+                PathBuf::from("/usr/local/share"),
+                PathBuf::from("/usr/share"),
             ]
         );
         assert_eq!(
@@ -583,8 +586,47 @@ mod tests {
                 PathBuf::from("/home/tester/.icons"),
                 PathBuf::from("/data/one/icons"),
                 PathBuf::from("/data/two/icons"),
+                PathBuf::from("/usr/local/share/icons"),
+                PathBuf::from("/usr/share/icons"),
             ]
         );
+    }
+
+    #[test]
+    fn a_session_that_replaces_the_data_dirs_still_searches_the_system_icons() {
+        let home = Path::new("/home/tester");
+        // A session naming its own roots and not /usr/share among them. The application scan
+        // finds every system desktop entry regardless, so an icon lookup that honoured the
+        // variable listed those applications with nothing to draw beside them.
+        let data = xdg_data_dirs(Some(home), None, Some("/run/current-system/sw/share"));
+        let bases = icon_base_dirs(&data, Some(home));
+
+        assert!(bases.contains(&PathBuf::from("/usr/share/icons")));
+        assert!(pixmap_dirs(&data).contains(&PathBuf::from("/usr/share/pixmaps")));
+        // The session's own root still comes first: these are a floor, not an override.
+        assert!(
+            bases
+                .iter()
+                .position(|dir| dir == Path::new("/run/current-system/sw/share/icons"))
+                < bases
+                    .iter()
+                    .position(|dir| dir == Path::new("/usr/share/icons"))
+        );
+    }
+
+    #[test]
+    fn naming_the_system_roots_does_not_search_them_twice() {
+        let home = Path::new("/home/tester");
+        let data = xdg_data_dirs(Some(home), None, Some("/usr/share:/opt/share"));
+
+        assert_eq!(
+            data.iter()
+                .filter(|dir| *dir == Path::new("/usr/share"))
+                .count(),
+            1
+        );
+        // And the one occurrence keeps the place the session gave it.
+        assert_eq!(data[1], PathBuf::from("/usr/share"));
     }
 
     #[test]
