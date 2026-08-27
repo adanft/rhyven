@@ -135,6 +135,13 @@ pub(crate) enum ControlKind {
         /// Carried on the row rather than left to the caller, for the reason `WifiScan` carries
         /// `busy`: what refuses a press has to be drawn refusing it, and only the row knows.
         ready: bool,
+        /// Whether an answer to the last press is still out.
+        ///
+        /// Kept beside `ready` rather than folded into it, though it is one of the things that
+        /// clears it: an empty field and an attempt in flight both refuse the press, and only the
+        /// second of them is working. A surface that could only ask whether the press is refused
+        /// would have to say the same thing about both.
+        busy: bool,
         /// Whether the secret band offers to unmask itself, and whether it is unmasked right now.
         /// Absent on a question that offers no such control — a code exists to be read, and an
         /// account's name was never masked.
@@ -820,6 +827,7 @@ pub(crate) fn enterprise_control(
             // nobody, which is what `answer_enterprise` already refuses to send. And not while an
             // attempt is still out: a second profile activation would race the first.
             ready: !identity.is_empty() && !password.is_empty() && !busy,
+            busy,
             // No reveal control here. The band that would carry it is the second of two, and
             // one eye over a pair of fields cannot say which of them it belongs to.
             reveal: None,
@@ -850,6 +858,7 @@ pub(crate) fn secret_control(name: &str, typed: &str, revealed: bool, busy: bool
             // The one field this question has, which is the one `answer_secret` refuses to send
             // empty — and never while the answer to the last press is still out.
             ready: !typed.is_empty() && !busy,
+            busy,
             reveal: Some(revealed),
         },
     }

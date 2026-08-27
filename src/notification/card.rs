@@ -11,8 +11,8 @@ use crate::theme::{Metrics, Palette};
 /// Every color below names a role; the shades themselves live in [`crate::theme`].
 use crate::platform::icon::IconPixels;
 use crate::shared::ui::{
-    Border, Color, ControlColors, CornerRadii, FontStack, FontWeight, IconGlyph, Rect, RoundedRect,
-    Text, TextAlignment, TextConstraint, TextOverflow, TextStyle, control,
+    Border, Color, ControlColors, CornerRadii, FontStack, FontWeight, IconGlyph, Pill, Rect,
+    RoundedRect, Text, TextAlignment, TextConstraint, TextOverflow, TextStyle, control, pill,
 };
 
 pub(crate) const CARD_WIDTH: f32 = 380.0;
@@ -119,7 +119,11 @@ const BODY_TOP: f32 = SUMMARY_TOP + SUMMARY_HEIGHT + ROW_GAP;
 /// The first line's baseline, measured from the top of the body band.
 const BODY_FIRST_BASELINE: f32 = 15.0;
 
-const ACTION_HEIGHT: f32 = 24.0;
+/// What a card's commands measure: the shell's labelled pill at the height a card's two-row block
+/// reserves. Taken from [`pill`] rather than restated, so this surface and the two others that draw
+/// one cannot fork the rule that a button is its label plus its padding.
+const ACTION_PILL: Pill = Pill::new(pill::DENSE_HEIGHT, pill::PADDING);
+const ACTION_HEIGHT: f32 = ACTION_PILL.height;
 /// How many rows of buttons a card ever lays out.
 ///
 /// Two. A row is bounded by the column it sits in, so a card with more commands than fit across
@@ -134,8 +138,9 @@ const ACTION_ROWS: usize = 2;
 /// measured label plus this. A short label therefore yields a short pill, and a label that
 /// measured nothing yields the padding alone — still a pill that answers a press, never a
 /// zero-width nothing.
-const ACTION_PADDING: f32 = 16.0;
-const ACTION_GAP: f32 = 6.0;
+const ACTION_PADDING: f32 = ACTION_PILL.padding;
+/// Between two buttons, which is what the shell keeps between any two pills side by side.
+const ACTION_GAP: f32 = pill::GAP;
 const ACTION_LABEL_BASELINE: f32 = 16.0;
 /// The cross that puts a toast away, and the bin that throws a record out. The cross is the shell's
 /// own, shared with every other surface that closes with one.
@@ -410,7 +415,7 @@ impl<'a> CardRecord<'a> {
     /// band respects. Past the cap it ellipsizes inside its own padding instead.
     fn action_button_width(&self, index: usize, row_width: f32) -> f32 {
         let measured = self.action_widths.get(index).copied().unwrap_or(0.0);
-        (measured + ACTION_PADDING).min(row_width.max(0.0))
+        ACTION_PILL.around(measured).min(row_width.max(0.0))
     }
 
     /// Packs this record's buttons and reports how many rows they took, from none to
@@ -1040,11 +1045,10 @@ impl Card {
         }
         for action in self.actions() {
             shapes.push(
-                // A pill, like every other control on the card: the radius is half the height,
-                // so it stays a capsule whatever the button measures.
-                RoundedRect::new(
+                // The shell's labelled pill: the radius is half the height, so it stays a capsule
+                // whatever the button measures.
+                pill::capsule(
                     action.bounds,
-                    CornerRadii::all(action.bounds.height * 0.5),
                     colors
                         .control
                         .fill(hover == Some(CardZone::Action(action.index))),
@@ -1054,7 +1058,7 @@ impl Card {
             // Laid out to the padded box rather than to the button, so the padding survives a
             // label too long to fit. Constrained to the whole button, an ellipsized label runs
             // edge to edge and the pill reads as text with a border drawn around it.
-            let label_box = action_label_box(action.bounds);
+            let label_box = ACTION_PILL.label_box(action.bounds);
             text.push(label(
                 record.actions[action.index].label.as_str(),
                 (label_box.x, action.bounds.y + ACTION_LABEL_BASELINE),
@@ -1079,21 +1083,6 @@ const fn action_block_height(rows: usize) -> f32 {
         return 0.0;
     }
     ACTION_HEIGHT * rows as f32 + ACTION_GAP * (rows - 1) as f32
-}
-
-/// The box a button's label is laid out in: its pill inset by half the padding on either side.
-///
-/// The one place the padding is spent, so measurement and drawing cannot disagree about how much
-/// room a label actually has. [`CardRecord::action_button_width`] adds exactly this much to what
-/// it measured, which is what makes a label that fits sit centred with its padding intact and one
-/// capped at the row ellipsize inside the padding rather than against the pill's edge.
-fn action_label_box(bounds: Rect) -> Rect {
-    Rect::new(
-        bounds.x + ACTION_PADDING * 0.5,
-        bounds.y,
-        (bounds.width - ACTION_PADDING).max(0.0),
-        bounds.height,
-    )
 }
 
 /// One symbol-font control mark visually centred in the exact box that receives its press.
@@ -2344,7 +2333,7 @@ mod tests {
 
         for card in [&crowded, &roomy] {
             for button in card.actions() {
-                let text = action_label_box(button.bounds);
+                let text = ACTION_PILL.label_box(button.bounds);
                 assert_eq!(text.x - button.bounds.x, ACTION_PADDING * 0.5);
                 assert_eq!(
                     (button.bounds.x + button.bounds.width) - (text.x + text.width),
@@ -2413,13 +2402,63 @@ mod tests {
             let constraint = label.constraint.expect("a button label is constrained");
             assert_eq!(
                 constraint.maximum_width,
-                action_label_box(button.bounds).width * factor
+                ACTION_PILL.label_box(button.bounds).width * factor
             );
             assert!(shapes.iter().any(|shape| {
                 shape.bounds.x == button.bounds.x * factor
                     && shape.bounds.width == button.bounds.width * factor
             }));
         }
+    }
+
+    #[test]
+    fn a_buttons_press_rect_is_the_pill_that_was_painted() {
+        // A target that is not the shape under it is a control that answers presses beside itself
+        // and refuses ones on its own edge, and neither is visible until somebody misses.
+        let actions = [action("Connect"), action("Disconnect")];
+        let subject = measured(&actions, &[48.0, 72.0]);
+        let card = Card::new(16.0, 92.0, &subject);
+        let mut shapes = Vec::new();
+        let mut text = Vec::new();
+        compose_text_and_shapes(&card, &subject, None, 1.0, &mut shapes, &mut text);
+
+        for button in card.actions() {
+            let painted = shapes
+                .iter()
+                .find(|shape| shape.bounds == button.bounds)
+                .expect("every button paints its own pill");
+            assert_eq!(painted.radii, CornerRadii::all(ACTION_PILL.height * 0.5));
+            assert_eq!(
+                card.locate(
+                    button.bounds.x + button.bounds.width * 0.5,
+                    button.bounds.y + button.bounds.height * 0.5,
+                    &subject,
+                ),
+                Some(CardZone::Action(button.index))
+            );
+            // And nothing a hair outside it: the pill is the whole target and no more.
+            assert_ne!(
+                card.locate(button.bounds.x - 1.0, button.bounds.y - 1.0, &subject),
+                Some(CardZone::Action(button.index))
+            );
+        }
+    }
+
+    #[test]
+    fn the_cards_buttons_are_the_shells_pill_and_not_a_copy_of_it() {
+        // Height, radius and padding all come from the shared definition, so this surface cannot
+        // drift away from the device row and the modal answers that draw the same thing.
+        const {
+            assert!(ACTION_PILL.height == pill::DENSE_HEIGHT);
+            assert!(ACTION_PILL.padding == pill::PADDING);
+            assert!(ACTION_GAP == pill::GAP);
+        }
+        let bounds = Rect::new(0.0, 0.0, ACTION_PILL.around(40.0), ACTION_HEIGHT);
+        assert_eq!(
+            pill::capsule(bounds, Color::TRANSPARENT).radii,
+            CornerRadii::all(ACTION_HEIGHT * 0.5)
+        );
+        assert_eq!(ACTION_PILL.label_box(bounds).width, 40.0);
     }
 
     #[test]

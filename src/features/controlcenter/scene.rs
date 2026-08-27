@@ -1,13 +1,14 @@
 //! Pure geometry and drawing for the control centre.
 
-use super::model::{self, Control, ControlId, ControlKind, RowAction, Section};
+use super::model::{self, Control, ControlId, ControlKind, DeviceOption, RowAction, Section};
 use super::prompt::{self, PromptView};
 use crate::runtime::overlay::{
     OverlayIconGlyph, OverlayImage, OverlayRotatedIconGlyph, OverlayScene, OverlayText,
 };
 use crate::shared::ui::{
-    Border, Clip, Color, ControlColors, CornerRadii, FontStack, Rect, RoundedRect, RowGeometry,
-    TextAlignment, TextConstraint, TextOverflow, TextStyle, ToggleSwitch, control,
+    Border, Clip, Color, ControlColors, CornerRadii, FontStack, Pill, Rect, RoundedRect,
+    RowGeometry, TextAlignment, TextConstraint, TextOverflow, TextStyle, ToggleSwitch, control,
+    pill,
 };
 use crate::theme::{Palette, Theme};
 
@@ -29,8 +30,6 @@ const PANEL_MAX_HEIGHT: f32 = 624.0;
 const ROW_HEIGHT: f32 = 54.0;
 /// A heading is one muted line: barely taller than its own text.
 const HEADING_HEIGHT: f32 = 18.0;
-/// Room reserved at a device row's right edge for its trailing word.
-const ACTION_WORD_WIDTH: f32 = 64.0;
 /// An info row is taller than a control row. It stacks a name over a reading where a control
 /// keeps one line, and the reference gives it its own height rather than squeezing two lines
 /// into the space made for one.
@@ -89,10 +88,11 @@ const STATE_WIDTH: f32 = 92.0;
 /// The control that opens a row's list, and the room it takes from that row's own control.
 const CHEVRON_SIZE: f32 = 20.0;
 const CHEVRON_GAP: f32 = 8.0;
-/// The control that removes a device entry, and the room it takes from that entry's label.
-/// The forget pill: the reference's word, never a bare ×.
-const REMOVE_WIDTH: f32 = 52.0;
-const REMOVE_SIZE: f32 = 22.0;
+/// The control that removes a device entry: the reference's word, never a bare ×.
+///
+/// The same pill its neighbour is, so the two stand at one height and each is as wide as its own
+/// word. It used to be a 52px box 22 tall — shorter than the word beside it, and narrow enough that
+/// "Forget" was drawn nearly edge to edge inside it.
 const REMOVE_LABEL: &str = "Forget";
 /// The lock a secured network wears on its meta line, and the room reserved for it.
 const GLYPH_LOCK: &str = "\u{f033e}";
@@ -103,9 +103,14 @@ const DEVICE_HEIGHT: f32 = 48.0;
 const DEVICE_GAP: f32 = 4.0;
 const AUDIO_DEVICE_GAP: f32 = 6.0;
 const AUDIO_DEVICE_GLYPH_SIZE: f32 = 16.0;
-/// A trailing word on a device entry, and the pill it is drawn in. Shared with the question this
-/// panel opens, whose answers are the same kind of thing: a word on a pill that answers a press.
-pub(super) const ACTION_HEIGHT: f32 = 28.0;
+/// A trailing word on a device entry, and the pill it is drawn in.
+///
+/// The shell's own labelled pill, taken from [`pill`] rather than measured here: the question this
+/// panel opens and a notification card's commands are the same kind of thing — a word on a capsule
+/// that answers a press — and each is as wide as the word written on it. This row used to reserve
+/// one 64px box for every word instead, which fits "Connect" and cuts "Disconnect" short.
+const ACTION_PILL: Pill = Pill::new(pill::HEIGHT, pill::PADDING);
+const ACTION_HEIGHT: f32 = ACTION_PILL.height;
 /// A glyph control that answers a press, drawn as a circle behind its mark. The shell's one
 /// measurement for that affordance, so the panel offers the same target a toast and a modal do.
 const CONTROL_SIZE: f32 = control::SIZE;
@@ -349,11 +354,12 @@ impl Layout {
             return None;
         }
         let entry = self.device(controls, index, option);
+        let width = ACTION_PILL.budgeted(REMOVE_LABEL);
         Some(Rect::new(
-            entry.x + entry.width - TRACK_INSET - REMOVE_WIDTH,
-            entry.y + (entry.height - REMOVE_SIZE) * 0.5,
-            REMOVE_WIDTH,
-            REMOVE_SIZE,
+            entry.x + entry.width - TRACK_INSET - width,
+            entry.y + (entry.height - ACTION_HEIGHT) * 0.5,
+            width,
+            ACTION_HEIGHT,
         ))
     }
 
@@ -382,21 +388,26 @@ impl Layout {
     }
 
     /// The trailing word's bounds, shifted left when a separate Forget button follows it.
+    ///
+    /// As wide as the word it holds and no wider. One box for every word fits the shortest of them
+    /// and cuts the rest short: "Disconnect" is half again as long as "Connect", and there is no
+    /// width that suits both.
     fn device_word(self, controls: &[Control], index: usize, option: usize) -> Option<Rect> {
         let ControlKind::Devices { options } = &controls.get(index)?.kind else {
             return None;
         };
-        options.get(option)?;
+        let device = options.get(option)?;
         let entry = self.device(controls, index, option);
         let right = self
             .remove(controls, index, option)
             .map_or(entry.x + entry.width - TRACK_INSET, |remove| {
-                remove.x - DEVICE_GAP
+                remove.x - pill::GAP
             });
+        let width = ACTION_PILL.budgeted(action_word(device));
         Some(Rect::new(
-            right - ACTION_WORD_WIDTH,
+            right - width,
             entry.y + (entry.height - ACTION_HEIGHT) * 0.5,
-            ACTION_WORD_WIDTH,
+            width,
             ACTION_HEIGHT,
         ))
     }
@@ -1360,6 +1371,25 @@ fn card_state(control: &Control) -> Option<&str> {
     }
 }
 
+/// The trailing word a device entry offers, spelled as the reference spells it.
+///
+/// One place rather than one match in the layout and another in the drawing: the pill is sized by
+/// this word, so a second spelling of it would be a pill measured for a word nobody draws.
+fn action_word(device: &DeviceOption) -> &'static str {
+    match (device.action, device.is_default) {
+        (RowAction::Pick, true) => "Active",
+        (RowAction::Pick, false) => "Use",
+        (RowAction::Switch, true) => "Disable",
+        (RowAction::Switch, false) => "Enable",
+        (RowAction::Link { .. }, true) => "Disconnect",
+        (RowAction::Link { pair: true }, false) => "Pair",
+        (RowAction::Link { pair: false }, false) => "Connect",
+        // Taken from the shared pill rather than spelled here: the question this panel opens says
+        // the same thing on its accepting answer while its own attempt is out.
+        (RowAction::Busy, _) => pill::WAITING,
+    }
+}
+
 /// Whether a card's badge is lit: the thing it stands for is on, or up, or in use.
 fn card_is_lit(control: &Control) -> bool {
     match control.kind {
@@ -1844,9 +1874,8 @@ fn draw_row(
                 }
                 scene.shapes.push(entry_card);
                 if let Some(action) = action {
-                    scene.shapes.push(RoundedRect::new(
+                    scene.shapes.push(pill::capsule(
                         action,
-                        CornerRadii::all(ACTION_HEIGHT * 0.5),
                         if action_hovered {
                             colors.row_hover
                         } else {
@@ -1854,19 +1883,10 @@ fn draw_row(
                         },
                     ));
                 }
-                // The trailing word, spelled and toned as the reference spells it: what turns
-                // something off or drops a link is red, what pressing anything else would do is
-                // accent, and the state that is merely already true is quiet.
-                let word = match (device.action, device.is_default) {
-                    (RowAction::Pick, true) => "Active",
-                    (RowAction::Pick, false) => "Use",
-                    (RowAction::Switch, true) => "Disable",
-                    (RowAction::Switch, false) => "Enable",
-                    (RowAction::Link { .. }, true) => "Disconnect",
-                    (RowAction::Link { pair: true }, false) => "Pair",
-                    (RowAction::Link { pair: false }, false) => "Connect",
-                    (RowAction::Busy, _) => "Please wait…",
-                };
+                // The trailing word, toned as the reference tones it: what turns something off or
+                // drops a link is red, what pressing anything else would do is accent, and the
+                // state that is merely already true is quiet.
+                let word = action_word(device);
                 let word_color = if action_hovered {
                     colors.on_accent
                 } else {
@@ -1877,9 +1897,13 @@ fn draw_row(
                     }
                 };
                 if let Some(word_area) = layout.device_word(all, index, option) {
+                    // Laid out to the padded box rather than to the pill, so the padding survives a
+                    // word wider than the room left for it: constrained to the whole pill, a word
+                    // cut short ends on the pill's own edge.
+                    let label_box = ACTION_PILL.label_box(word_area);
                     scene.text.push(text(
                         word,
-                        word_area,
+                        label_box,
                         word_area.text_baseline(VALUE_SIZE),
                         VALUE_SIZE,
                         word_color,
@@ -1890,15 +1914,11 @@ fn draw_row(
                     // A word, as the reference offers it — "Forget", in the danger tone — on a
                     // pill that only surfaces under the pointer.
                     if remove_hovered {
-                        scene.shapes.push(RoundedRect::new(
-                            remove,
-                            CornerRadii::all(REMOVE_SIZE * 0.5),
-                            colors.row_hover,
-                        ));
+                        scene.shapes.push(pill::capsule(remove, colors.row_hover));
                     }
                     scene.text.push(text(
                         REMOVE_LABEL,
-                        remove,
+                        ACTION_PILL.label_box(remove),
                         remove.text_baseline(VALUE_SIZE),
                         VALUE_SIZE,
                         if remove_hovered {
@@ -1937,16 +1957,19 @@ fn draw_row(
                     ));
                 }
                 // The label gives up its own room to the control rather than running under
-                // it, so a long device name is cut short instead of drawn over.
+                // it, so a long device name is cut short instead of drawn over. Measured to
+                // where the trailing pill actually starts rather than to a width assumed for
+                // it: the pills are as wide as their own words now, so a fixed reservation
+                // would either overlap the name or leave a gap beside it.
+                let label_x = entry.x + TRACK_INSET + icon_width;
+                let label_right = layout
+                    .device_word(all, index, option)
+                    .map_or(entry.x + entry.width, |word| word.x)
+                    - TRACK_INSET;
                 let label_area = Rect::new(
-                    entry.x + TRACK_INSET + icon_width,
+                    label_x,
                     entry.y,
-                    entry.width
-                        - TRACK_INSET * 2.0
-                        - ACTION_WORD_WIDTH
-                        - layout
-                            .remove(all, index, option)
-                            .map_or(0.0, |remove| remove.width + TRACK_INSET),
+                    (label_right - label_x).max(0.0),
                     DEVICE_HEIGHT,
                 );
                 // Two lines when the row has a state to report, one centred line when the name
@@ -4149,7 +4172,10 @@ mod tests {
             assert_eq!(identity.baseline.0, identity_x);
             assert!(identity.baseline.1 < metadata.baseline.1);
             assert!(action.baseline.0 > identity.baseline.0);
-            assert!(action.baseline.0 >= entry.x + entry.width - TRACK_INSET - ACTION_WORD_WIDTH);
+            let word = layout
+                .device_word(&controls, 0, option)
+                .expect("a device entry offers a trailing word");
+            assert!(action.baseline.0 >= ACTION_PILL.label_box(word).x);
             assert!(icon.baseline.0 >= entry.x + TRACK_INSET);
             assert_eq!(
                 icon.style.color,
@@ -4300,13 +4326,11 @@ mod tests {
         let controls = remembered();
         let layout = Layout::anchored(600, 600, 300.0, &controls, 0);
         let entry = layout.device(&controls, 0, 1);
-        let action = Rect::new(
-            entry.x + entry.width - TRACK_INSET - ACTION_WORD_WIDTH,
-            entry.y + (entry.height - ACTION_HEIGHT) * 0.5,
-            ACTION_WORD_WIDTH,
-            ACTION_HEIGHT,
-        );
+        let action = layout
+            .device_action(&controls, 0, 1)
+            .expect("the entry has a primary action");
 
+        assert_eq!(action.x + action.width, entry.x + entry.width - TRACK_INSET);
         assert!(layout.remove(&controls, 0, 1).is_none());
         assert_eq!(
             layout.target_at(
@@ -4357,13 +4381,9 @@ mod tests {
 
         let primary = layout.device_action(&controls[..], 0, 0);
         assert!(primary.is_none());
-        let entry = layout.device(&controls[..], 0, 0);
-        let would_be_primary = Rect::new(
-            entry.x + entry.width - TRACK_INSET - ACTION_WORD_WIDTH,
-            entry.y + (entry.height - ACTION_HEIGHT) * 0.5,
-            ACTION_WORD_WIDTH,
-            ACTION_HEIGHT,
-        );
+        let would_be_primary = layout
+            .device_word(&controls[..], 0, 0)
+            .expect("the word is still drawn, it just refuses the press");
         assert_ne!(
             layout.target_at(
                 would_be_primary.x + would_be_primary.width * 0.5,
@@ -4394,13 +4414,15 @@ mod tests {
         let remove = layout
             .remove(&controls, 0, 0)
             .expect("a remembered device offers Forget");
-        let primary = Rect::new(
-            remove.x - DEVICE_GAP - ACTION_WORD_WIDTH,
-            entry.y + (entry.height - ACTION_HEIGHT) * 0.5,
-            ACTION_WORD_WIDTH,
-            ACTION_HEIGHT,
-        );
+        let primary = layout
+            .device_action(&controls, 0, 0)
+            .expect("a remembered device offers a primary action");
 
+        // Two pills side by side, parted by the one gap the shell keeps between any two of them,
+        // and never overlapping: a press has to reach exactly one of them.
+        assert_eq!(primary.x + primary.width + pill::GAP, remove.x);
+        assert_eq!(primary.height, remove.height);
+        assert_eq!(primary.y, remove.y);
         assert_eq!(
             layout.target_at(
                 primary.x + primary.width * 0.5,
@@ -4424,6 +4446,130 @@ mod tests {
     }
 
     #[test]
+    fn a_long_trailing_word_is_drawn_at_its_own_width_and_not_clipped_to_a_fixed_one() {
+        // The fault the user saw. Every word used to be given one 64px box: "Connect" fitted and
+        // "Disconnect" — half again as long at the same size — was ellipsized inside it, against the
+        // pill's own edge, with no padding left anywhere.
+        let mut connected = wifi_option("Home Network");
+        connected.is_default = true;
+        let controls = [wifi_control(vec![connected, wifi_option("Café")])];
+        let layout = Layout::anchored(600, 600, 300.0, &controls[..], 0);
+        let scene = compose(view(&controls[..]));
+
+        let long = layout
+            .device_word(&controls[..], 0, 0)
+            .expect("the connected network offers a word");
+        let short = layout
+            .device_word(&controls[..], 0, 1)
+            .expect("the other offers one too");
+
+        assert!(long.width > short.width, "one width for every word again");
+        assert_eq!(long.width, ACTION_PILL.budgeted("Disconnect"));
+        assert_eq!(short.width, ACTION_PILL.budgeted("Connect"));
+        for (word, bounds) in [("Disconnect", long), ("Connect", short)] {
+            let run = scene
+                .text
+                .iter()
+                .find(|run| run.content == word)
+                .unwrap_or_else(|| panic!("{word} is drawn"));
+            let room = run
+                .constraint
+                .expect("a trailing word is constrained")
+                .maximum_width;
+            // Wide enough for the whole word at the budget it was measured with, so nothing is cut.
+            assert!(room >= word.chars().count() as f32 * pill::CHAR_BUDGET);
+            assert_eq!(bounds.width, ACTION_PILL.around(room));
+        }
+    }
+
+    #[test]
+    fn a_device_pill_keeps_its_padding_whether_its_word_fits_or_is_cut_short() {
+        // The padding is a property of the pill, not something a short word gets for free by being
+        // centred: laid out to the whole pill, a word that has to be cut ends on the pill's edge.
+        let controls = remembered();
+        let layout = Layout::anchored(600, 600, 300.0, &controls, 0);
+        let entry = layout.device(&controls, 0, 0);
+        let word = layout
+            .device_word(&controls, 0, 0)
+            .expect("a remembered device offers a word");
+        let remove = layout
+            .remove(&controls, 0, 0)
+            .expect("and offers to be forgotten");
+
+        for pill_bounds in [word, remove] {
+            let label = ACTION_PILL.label_box(pill_bounds);
+            assert_eq!(label.x - pill_bounds.x, pill::PADDING * 0.5);
+            assert_eq!(
+                (pill_bounds.x + pill_bounds.width) - (label.x + label.width),
+                pill::PADDING * 0.5
+            );
+            assert!(label.width < pill_bounds.width);
+            // Both pills stand at one height, centred in the entry rather than each on its own
+            // measure: two neighbouring targets at different heights read as two accidents.
+            assert_eq!(pill_bounds.height, ACTION_HEIGHT);
+            assert_eq!(
+                pill_bounds.y,
+                entry.y + (entry.height - ACTION_HEIGHT) * 0.5
+            );
+        }
+        // Squeezed past its own padding, the box reports no room rather than a negative width — the
+        // rule is the shared one, so this holds wherever a pill is narrower than what it holds.
+        assert_eq!(
+            ACTION_PILL
+                .label_box(Rect::new(word.x, word.y, 4.0, ACTION_HEIGHT))
+                .width,
+            0.0
+        );
+    }
+
+    #[test]
+    fn a_device_pill_is_pressed_exactly_where_it_is_painted() {
+        // A target that is not the shape under it answers presses beside itself and refuses ones on
+        // its own edge, and neither is visible until somebody misses.
+        let controls = remembered();
+        let layout = Layout::anchored(1920, 1080, 960.0, &controls, 0);
+        let scene = compose(View {
+            pointer_hover: Some(ControlTarget::Option { row: 0, option: 0 }),
+            ..view(&controls)
+        });
+        let action = layout
+            .device_action(&controls, 0, 0)
+            .expect("a remembered device offers a primary action");
+
+        let painted = scene
+            .shapes
+            .iter()
+            .find(|shape| shape.bounds == action)
+            .expect("the pill under the pointer is painted at its own bounds");
+        assert_eq!(painted.radii, CornerRadii::all(ACTION_HEIGHT * 0.5));
+        assert_eq!(
+            layout.target_at(action.x + 0.5, action.y + 0.5, &controls),
+            Some(ControlTarget::Option { row: 0, option: 0 })
+        );
+        assert_ne!(
+            layout.target_at(action.x - 1.0, action.y + action.height * 0.5, &controls),
+            Some(ControlTarget::Option { row: 0, option: 0 })
+        );
+    }
+
+    #[test]
+    fn the_panels_pills_are_the_shells_pill_and_not_a_copy_of_it() {
+        // Height, radius and padding all come from the shared definition, so a device row cannot
+        // drift away from the question it opens or from a notification card's commands.
+        const {
+            assert!(ACTION_PILL.height == pill::HEIGHT);
+            assert!(ACTION_PILL.padding == pill::PADDING);
+            assert!(ACTION_HEIGHT == ACTION_PILL.height);
+        }
+        let bounds = Rect::new(0.0, 0.0, ACTION_PILL.around(40.0), ACTION_HEIGHT);
+        assert_eq!(
+            pill::capsule(bounds, COLORS.panel).radii,
+            CornerRadii::all(ACTION_HEIGHT * 0.5)
+        );
+        assert_eq!(ACTION_PILL.label_box(bounds).width, 40.0);
+    }
+
+    #[test]
     fn active_is_a_quiet_state_and_not_an_action() {
         let controls = [Control {
             id: ControlId::OutputDevice,
@@ -4444,7 +4590,9 @@ mod tests {
             },
         }];
         let layout = Layout::anchored(600, 600, 300.0, &controls, 0);
-        let entry = layout.device(&controls, 0, 0);
+        let word = layout
+            .device_word(&controls, 0, 0)
+            .expect("the state word is still laid out");
 
         assert!(
             !layout
@@ -4453,8 +4601,8 @@ mod tests {
         );
         assert_eq!(
             layout.target_at(
-                entry.x + entry.width - TRACK_INSET - ACTION_WORD_WIDTH * 0.5,
-                entry.y + entry.height * 0.5,
+                word.x + word.width * 0.5,
+                word.y + word.height * 0.5,
                 &controls
             ),
             Some(ControlTarget::Entry { row: 0, option: 0 })

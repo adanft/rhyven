@@ -15,9 +15,9 @@ use super::scene;
 use crate::runtime::overlay::editor;
 use crate::runtime::overlay::{OverlayScene, OverlayText};
 use crate::shared::ui::{
-    Color, ControlColors, CornerRadii, Field, FieldLead, FontStack, FontWeight, InputLayout,
-    LineMetrics, Modal, Rect, RoundedRect, TextAlignment, TextConstraint, TextCursorMap, TextInput,
-    TextOverflow, TextStyle, control, field, modal,
+    Color, ControlColors, Field, FieldLead, FontStack, FontWeight, InputLayout, LineMetrics, Modal,
+    Pill, Rect, TextAlignment, TextConstraint, TextCursorMap, TextInput, TextOverflow, TextStyle,
+    control, field, modal, pill,
 };
 use crate::theme::{Metrics, Palette, Theme};
 
@@ -56,18 +56,15 @@ const CONTROL_SIZE: f32 = control::SIZE;
 /// already costs, so it sits the same distance from the end as from the top and bottom.
 const REVEAL_INSET: f32 = (field::HEIGHT - CONTROL_SIZE) * 0.5;
 
-/// An answer pill: the height this panel's own action words already wear, taken from the row that
-/// wears them rather than restated here.
-const BUTTON_HEIGHT: f32 = scene::ACTION_HEIGHT;
-/// The air an answer keeps on each side of its word.
-const BUTTON_PADDING: f32 = METRICS.space.lg;
-/// The per-character budget an answer's width is measured with.
+/// What an answer measures: the shell's labelled pill, at this surface's own padding.
 ///
-/// A budget rather than a measurement, because the scene has no font: the renderer measures text a
-/// frame later, and a pill cannot wait a frame to know how wide it is. The bar's own module
-/// readings are sized this way for the same reason. Both words here are fixed and short — "Cancel"
-/// and "Connect" — so the estimate is only ever spending a pixel or two of extra pill.
-const BUTTON_CHAR: f32 = 7.5;
+/// Height and the rule — an answer is its word plus its padding, rounded to a capsule, with the word
+/// laid out inside that padding — are [`pill`]'s, shared with the device rows this question opens
+/// over and with a notification card's commands. Only the padding is this surface's own: a dialog's
+/// pair of answers is the one thing on screen being asked for, and it carries more air around its
+/// words than a row of commands packed across a card does.
+const ANSWER_PILL: Pill = Pill::new(pill::HEIGHT, METRICS.space.lg * 2.0);
+const BUTTON_HEIGHT: f32 = ANSWER_PILL.height;
 /// A word on an answer, at the size this panel already sets its action words in.
 const BUTTON_TEXT_SIZE: f32 = METRICS.typography.caption;
 /// What the question abandons on: the reference's word for the second answer, in every dialog.
@@ -129,6 +126,9 @@ pub(crate) struct PromptLayout {
     reveal: bool,
     /// Whether accepting would send anything at all.
     ready: bool,
+    /// Whether an answer to the last press is still out, which is what accepting says while it is.
+    /// Not the same question as `ready`: an empty field refuses the press too and is not working.
+    busy: bool,
     /// What accepting is called here.
     accept: &'static str,
 }
@@ -146,6 +146,7 @@ impl PromptLayout {
             secondary,
             accept,
             ready,
+            busy,
             reveal,
         } = &control.kind
         else {
@@ -158,6 +159,7 @@ impl PromptLayout {
             failed: error.is_some(),
             reveal: reveal.is_some(),
             ready: *ready,
+            busy: *busy,
             accept,
         };
         // Measured once the blocks are known, because the dialog's height is the sum of them.
@@ -279,13 +281,27 @@ impl PromptLayout {
     }
 
     /// The two words, in the order they are read: abandoning first, then accepting.
+    ///
+    /// Accepting speaks the shell's waiting word while an attempt is out, which is the same word a
+    /// device row's trailing pill takes for the same reason. The attempt picks it and not `ready`:
+    /// an empty field refuses the press as well, and a question nobody has answered yet must not
+    /// claim to be answering it.
     fn labels(self) -> [&'static str; 2] {
-        [CANCEL, self.accept]
+        [
+            CANCEL,
+            if self.busy {
+                pill::WAITING
+            } else {
+                self.accept
+            },
+        ]
     }
 
+    /// What each answer measures, which is what it says: the waiting word is longer than every word
+    /// it stands in for, so accepting widens while an attempt is out and [`Self::answer`] carries
+    /// the row along with it.
     fn widths(self) -> [f32; 2] {
-        self.labels()
-            .map(|label| label.chars().count() as f32 * BUTTON_CHAR + BUTTON_PADDING * 2.0)
+        self.labels().map(|label| ANSWER_PILL.budgeted(label))
     }
 
     /// One answer's pill. Accepting sits on the right, where every other confirm in this shell puts
@@ -540,9 +556,8 @@ pub(crate) fn compose(scene: &mut OverlayScene, width: i32, height: i32, view: P
         // refused button is not a hover target and nothing lights up to say otherwise.
         let refuses = accepting && !ready;
         let lit = hovered(PromptTarget::Answer(option));
-        scene.overlays.push(RoundedRect::new(
+        scene.overlays.push(pill::capsule(
             button,
-            CornerRadii::all(BUTTON_HEIGHT * 0.5),
             // Accepting is the only filled answer, and it wears the accent this shell gives a
             // primary action. A pair of equally weighted buttons on a security question invites the
             // press that finishes fastest.
@@ -559,7 +574,9 @@ pub(crate) fn compose(scene: &mut OverlayScene, width: i32, height: i32, view: P
             sheet,
             text(
                 layout.answer_label(option),
-                button,
+                // The padded box, not the whole pill: a word laid out to the pill's own edge loses
+                // the air the pill was measured to keep around it the moment it has to be cut.
+                ANSWER_PILL.label_box(button),
                 button.text_baseline(BUTTON_TEXT_SIZE),
                 BUTTON_TEXT_SIZE,
                 // Abandoning takes the hover fill and the hover ink together, which is the rule
@@ -665,6 +682,7 @@ mod tests {
     use super::*;
     use crate::features::controlcenter::model::{enterprise_control, secret_control};
     use crate::notification::card::CardColors;
+    use crate::shared::ui::{CornerRadii, RoundedRect};
 
     const PALETTE: Palette = Theme::DEFAULT.palette;
     const CONTROL: ControlColors = ControlColors::resolve(&PALETTE);
@@ -1094,6 +1112,74 @@ mod tests {
     }
 
     #[test]
+    fn a_question_waiting_on_an_attempt_says_so_on_the_answer_that_sent_it() {
+        // The recess is one treatment for two facts: an empty field has nothing to send, an attempt
+        // in flight is sending it. Only the word tells them apart, and without it a question that
+        // is working cannot be told from one that ignored the press.
+        for sending in [
+            secret_control("Cafe", "hunter2", false, true),
+            enterprise_control("Campus", "student", "secret", true),
+        ] {
+            // The shell's own waiting word, taken from where it is defined rather than spelled a
+            // second time: the device rows this question opens over say it from the same constant,
+            // and a pill measured for one spelling and drawn with another fits neither.
+            assert_eq!(layout_of(&sending).answer_label(0), pill::WAITING);
+            assert!(run(&drawn(view(&sending)), pill::WAITING).is_some());
+            assert!(run(&drawn(view(&sending)), "Connect").is_none());
+            // Abandoning is the same word throughout: only the answer that sent the attempt is
+            // waiting on one.
+            assert_eq!(layout_of(&sending).answer_label(1), CANCEL);
+        }
+
+        // Refused for want of anything to send, which is not the same as working: the empty
+        // question keeps its own word, so the two refusals stay distinguishable.
+        let empty = secret("", false);
+        assert_eq!(layout_of(&empty).answer_label(0), "Connect");
+        assert!(run(&drawn(view(&empty)), "Connect").is_some());
+        assert!(run(&drawn(view(&empty)), pill::WAITING).is_none());
+    }
+
+    #[test]
+    fn the_waiting_answer_widens_its_pill_and_the_row_still_ends_where_it_did() {
+        // The answers are sized by what they say and packed against the band's trailing edge, so a
+        // longer word grows leftwards: the pill widens, abandoning gives up the room, and the edge
+        // a user presses by muscle memory does not move under them mid-attempt.
+        let sending = secret_control("Cafe", "hunter2", false, true);
+        let resting = layout_of(&secret("hunter2", false));
+        let waiting = layout_of(&sending);
+        let (resting_accept, waiting_accept) = (resting.answer(0), waiting.answer(0));
+        let band = waiting.answers();
+
+        assert_eq!(resting.answers(), band);
+        assert!(waiting_accept.width > resting_accept.width);
+        assert_eq!(waiting_accept.width, ANSWER_PILL.budgeted(pill::WAITING));
+        assert_eq!(resting_accept.x + resting_accept.width, band.x + band.width);
+        assert_eq!(waiting_accept.x + waiting_accept.width, band.x + band.width);
+
+        let (resting_cancel, waiting_cancel) = (resting.answer(1), waiting.answer(1));
+        assert_eq!(waiting_cancel.width, resting_cancel.width);
+        assert!(waiting_cancel.x < resting_cancel.x);
+        assert!(waiting_cancel.x + waiting_cancel.width + modal::GAP <= waiting_accept.x + 0.01);
+        assert!(
+            waiting_cancel.x >= band.x,
+            "the answers overflow their own band"
+        );
+
+        // The pill drawn is the one that was measured, so the longer word sits on a capsule sized
+        // for it rather than being cut against the edge of the shorter one's.
+        assert!(shape_at(&drawn(view(&sending)), waiting_accept).is_some());
+
+        // And it still fits the sheet on the smallest surface this shell draws on, with the error
+        // line up as well: an answer that ran off the dialog is one nobody can reach.
+        let narrow =
+            PromptLayout::new(320, 240, &sending, Some("Wrong password")).expect("a question");
+        let dialog = narrow.modal.dialog;
+        let (accept, cancel) = (narrow.answer(0), narrow.answer(1));
+        assert!(cancel.x >= dialog.x);
+        assert!(accept.x + accept.width <= dialog.x + dialog.width + 0.01);
+    }
+
+    #[test]
     fn the_error_line_shows_only_when_there_is_one_and_pushes_the_answers_down() {
         // A wrong password used to say nothing at all: the question simply reappeared, which reads
         // as the shell having lost the keystrokes rather than as the network refusing them. The
@@ -1273,18 +1359,82 @@ mod tests {
     }
 
     #[test]
+    fn an_answers_press_rect_is_the_pill_that_was_painted() {
+        // A target that is not the shape under it is a control that answers presses beside itself
+        // and refuses ones on its own edge — on the one surface nothing can be reached around.
+        let control = secret("hunter2", false);
+        let layout = layout_of(&control);
+        let scene = drawn(view(&control));
+
+        for option in 0..2 {
+            let button = layout.answer(option);
+            let painted = shape_at(&scene, button).expect("every answer paints its own pill");
+
+            assert_eq!(painted.radii, CornerRadii::all(ANSWER_PILL.height * 0.5));
+            assert_eq!(button.height, pill::HEIGHT);
+            assert_eq!(
+                layout.target_at(button.x + 0.5, button.y + 0.5),
+                Some(PromptTarget::Answer(option))
+            );
+            assert_ne!(
+                layout.target_at(button.x - 1.0, button.y + button.height * 0.5),
+                Some(PromptTarget::Answer(option))
+            );
+        }
+    }
+
+    #[test]
+    fn an_answer_keeps_its_padding_whether_its_word_fits_or_is_cut_short() {
+        // The padding is a property of the pill, not something a short word gets for free by being
+        // centred: laid out to the whole pill, a word that has to be cut ends on the pill's edge.
+        let control = secret("hunter2", false);
+        let layout = layout_of(&control);
+        let scene = drawn(view(&control));
+
+        for (option, word) in [(0, "Connect"), (1, CANCEL)] {
+            let button = layout.answer(option);
+            let label = ANSWER_PILL.label_box(button);
+
+            assert_eq!(label.x - button.x, ANSWER_PILL.padding * 0.5);
+            assert_eq!(
+                (button.x + button.width) - (label.x + label.width),
+                ANSWER_PILL.padding * 0.5
+            );
+            // Wide enough for the whole word at the budget the pill was measured with, and that is
+            // the width the word is actually laid out to.
+            assert_eq!(label.width, word.chars().count() as f32 * pill::CHAR_BUDGET);
+            assert_eq!(
+                run(&scene, word)
+                    .expect("every answer draws its word")
+                    .constraint
+                    .expect("an answer's word is constrained")
+                    .maximum_width,
+                label.width
+            );
+        }
+        // Squeezed past its own padding, the box reports no room rather than a negative width.
+        assert_eq!(
+            ANSWER_PILL
+                .label_box(Rect::new(0.0, 0.0, 4.0, pill::HEIGHT))
+                .width,
+            0.0
+        );
+    }
+
+    #[test]
     fn every_size_the_question_draws_comes_from_somewhere_else() {
         // A surface cannot fork silently: each of these is the shell's own measurement, held here
         // so re-literalising one is a failing test rather than a drift nobody sees for a release.
         const {
             assert!(MAX_WIDTH == scene::PANEL_WIDTH);
-            assert!(BUTTON_HEIGHT == scene::ACTION_HEIGHT);
+            assert!(BUTTON_HEIGHT == pill::HEIGHT);
+            assert!(ANSWER_PILL.height == pill::HEIGHT);
             assert!(CONTROL_SIZE == control::SIZE);
             assert!(TITLE_SIZE == METRICS.typography.title);
             assert!(SUBTITLE_SIZE == METRICS.typography.caption);
             assert!(ERROR_SIZE == METRICS.typography.caption);
             assert!(BUTTON_TEXT_SIZE == METRICS.typography.caption);
-            assert!(BUTTON_PADDING == METRICS.space.lg);
+            assert!(ANSWER_PILL.padding == METRICS.space.lg * 2.0);
             assert!(TITLE_GAP == METRICS.space.xxs);
             assert!(FIELD_TEXT_SIZE == field::TEXT_SIZE);
             assert!(REVEAL_INSET == (field::HEIGHT - control::SIZE) * 0.5);

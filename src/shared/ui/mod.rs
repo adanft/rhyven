@@ -4,6 +4,7 @@ mod image;
 pub(crate) mod input;
 pub(crate) mod modal;
 pub(crate) mod motion;
+pub(crate) mod pill;
 mod rounded_rect;
 mod scroll;
 mod text;
@@ -15,6 +16,7 @@ pub(crate) use image::cover_placement;
 pub(crate) use input::{InputLayout, InputViewport};
 pub(crate) use modal::Modal;
 pub(crate) use motion::Motion;
+pub(crate) use pill::Pill;
 pub(crate) use rounded_rect::{Border, Clip, Color, CornerRadii, Rect, RoundedRect};
 pub(crate) use scroll::RowGeometry;
 pub(crate) use text::{
