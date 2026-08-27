@@ -1240,7 +1240,7 @@ mod tests {
             ),
             (
                 "the control-centre button",
-                "\u{e712}",
+                crate::bar::modules::control_center().glyph,
                 FLANK_GLYPH_SIZE,
                 FLANK_SLOT_WIDTH,
             ),

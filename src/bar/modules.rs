@@ -169,8 +169,10 @@ const GLYPH_BLUETOOTH: &str = "\u{f00af}";
 const GLYPH_BLUETOOTH_OFF: &str = "\u{f00b2}";
 const GLYPH_BLUETOOTH_CONNECTED: &str = "\u{f00b1}";
 
-/// A row of sliders.
-const GLYPH_CONTROL_CENTER: &str = "\u{e712}";
+/// The mark the shell is known by, which is what a button that opens the shell's own panel
+/// should carry — every other mark on the row names the reading beside it, and this one names
+/// where it goes.
+const GLYPH_CONTROL_CENTER: &str = "\u{ebef}";
 
 /// The button that opens the control centre, floating beside the clock.
 ///
