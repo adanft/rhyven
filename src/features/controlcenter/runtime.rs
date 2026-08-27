@@ -2,12 +2,14 @@
 
 use super::model::{
     AudioInputs, BluetoothInputs, Control, ControlId, ControlIntent, ControlKind, RowAction,
-    Section, adapter_control, bluetooth_adapter_control, controls, enterprise_control,
-    ethernet_control, heading_control, secret_control, sectioned, wired_profiles_control,
+    Section, adapter_control, attach_stream_icons, bluetooth_adapter_control, controls,
+    enterprise_control, ethernet_control, heading_control, secret_control, sectioned,
+    wired_profiles_control,
 };
 use super::prompt::{self, EditingField, PromptLayout, PromptTarget, PromptView};
 use super::scene::{self, ControlTarget, Layout};
 use super::worker::{JoinReport, RefreshAdmission, RefreshWorker, WorkerAction};
+use crate::platform::apps::{self, AppEntry};
 use crate::platform::audio::{self, AudioEvents, AudioState, Device, Stream};
 use crate::platform::backlight::{self, Brightness};
 use crate::platform::bluetooth::{self, AdapterInfo, Device as BluetoothDevice};
@@ -215,6 +217,14 @@ pub(crate) struct ControlCenterFeature {
     /// What each application is playing at. Re-read with the rest, since a program that starts
     /// or stops playing changes the panel's contents rather than one of its values.
     streams: Vec<Stream>,
+    /// The installed programs, so a playback stream can be matched to the desktop entry that
+    /// knows what its icon is called.
+    ///
+    /// Read at most once per panel, and only when something is playing: scanning the desktop
+    /// files is the most expensive read here, and unlike a level it does not change while a
+    /// panel is open. `None` is "not asked yet" and is what makes the read lazy — an empty
+    /// answer is a machine with no desktop files, which must not be asked again every rebuild.
+    apps: Option<Vec<AppEntry>>,
     /// What is in range. Empty when the radio is off, which is also when the list is not offered.
     networks: Vec<Network>,
     wifi_scanning: bool,
@@ -380,6 +390,7 @@ impl Default for ControlCenterFeature {
             outputs: audio::devices(audio::Direction::Output),
             inputs: audio::devices(audio::Direction::Input),
             streams: audio::streams(),
+            apps: None,
             networks: networks.clone(),
             wifi_scanning: false,
             spin_step: 0,
@@ -501,6 +512,12 @@ impl ControlCenterFeature {
         // Revealed only where a control exists to reveal it: `revealed` is put back down at both
         // ends of every question, so it can only be up while one of those is open.
         self.typed.set_password(secret && !self.revealed);
+        // Read once, and only once something is actually playing. Scanning every installed
+        // desktop file is the most expensive thing this panel does, and a machine with nothing
+        // playing has no row that would use the answer.
+        if self.apps.is_none() && !self.streams.is_empty() {
+            self.apps = Some(apps::discover());
+        }
         self.rows = self.rows_for_state();
         // The question is not one of them. It is asked on its own scrim in front of the whole
         // panel, so the rows behind it stay exactly the rows the panel had.
@@ -996,10 +1013,17 @@ impl ControlCenterFeature {
                     .is_some_and(|adapter| adapter.discovering),
             },
         );
+        let mut rows = rows;
+        // The rows are what the sound server said; what a program's icon is called is what the
+        // desktop database says, and only this side has read that.
+        attach_stream_icons(
+            &mut rows,
+            &self.streams,
+            self.apps.as_deref().unwrap_or_default(),
+        );
         // The wired card sits with the radios rather than under the diagnostics: it answers the
         // same question they do — is this way of reaching the network doing anything — and
         // reading it means looking in one place instead of two.
-        let mut rows = rows;
         if let Some(wired) = self
             .adapters
             .iter()
@@ -1244,10 +1268,15 @@ impl ControlCenterFeature {
             }
             // Pressing the open one closes it, and opening another closes the first.
             Some(ControlTarget::Chevron(index)) => self.fold(index),
-            Some(ControlTarget::Glyph(index)) => match self.rows[index].press_intent(None) {
-                Some(intent) => self.perform(intent),
-                None => OverlayEffect::None,
-            },
+            // A row's badge and the control at its trailing edge both mean "act on this row" —
+            // the mute a per-application level carries is the same intent the badge used to
+            // carry, reached at the other end of the row.
+            Some(ControlTarget::Glyph(index) | ControlTarget::Mute(index)) => {
+                match self.rows[index].press_intent(None) {
+                    Some(intent) => self.perform(intent),
+                    None => OverlayEffect::None,
+                }
+            }
             Some(ControlTarget::Option { row, option }) => {
                 match self.rows[row].press_intent(Some(option)) {
                     Some(intent) => self.perform(intent),
@@ -1268,10 +1297,12 @@ impl ControlCenterFeature {
                 OverlayEffect::None
             }
             Some(ControlTarget::Chevron(index)) => self.fold(index),
-            Some(ControlTarget::Glyph(index)) => match self.rows[index].press_intent(None) {
-                Some(intent) => self.perform(intent),
-                None => OverlayEffect::None,
-            },
+            Some(ControlTarget::Glyph(index) | ControlTarget::Mute(index)) => {
+                match self.rows[index].press_intent(None) {
+                    Some(intent) => self.perform(intent),
+                    None => OverlayEffect::None,
+                }
+            }
             Some(ControlTarget::Remove { row, option }) => {
                 match self.rows[row].remove_intent(option) {
                     Some(intent) => self.perform(intent),
@@ -1946,6 +1977,7 @@ impl OverlayFeature for ControlCenterFeature {
             Some(
                 ControlTarget::Glyph(_)
                 | ControlTarget::Chevron(_)
+                | ControlTarget::Mute(_)
                 | ControlTarget::Remove { .. }
                 | ControlTarget::Track(_)
                 | ControlTarget::Option { .. },
@@ -2345,6 +2377,9 @@ mod tests {
             field_cursor_map: None,
             field_metrics: None,
             pointer_edit: editor::EditorPointer::default(),
+            // Never the machine's own: a unit test must not read the desktop database, and every
+            // test that wants an icon hands its own entries to `attach_stream_icons`.
+            apps: Some(Vec::new()),
             scroll: 0,
             uptime: None,
             draft: None,
@@ -2501,6 +2536,47 @@ mod tests {
 
         assert_eq!(effect, OverlayEffect::None);
         assert_eq!(feature.services, before);
+    }
+
+    #[test]
+    fn the_trailing_control_on_an_application_level_silences_that_application() {
+        // The whole point of moving it: the badge slot is the program's picture now, so the
+        // press that used to land on the leading edge has to land at the trailing one and mean
+        // exactly the same thing.
+        let mut feature = fixture();
+        feature.rows = vec![Control {
+            id: ControlId::Stream(7),
+            section: None,
+            glyph: "",
+            label: "mpv".into(),
+            kind: ControlKind::Slider {
+                value: 60,
+                muted: false,
+                app: Some(crate::features::controlcenter::model::AppStream::default()),
+            },
+        }];
+        let layout = feature.layout();
+        let mute = layout.mute(&feature.rows, 0).expect("an application mutes");
+
+        assert_eq!(
+            layout.target_at(
+                mute.x + mute.width * 0.5,
+                mute.y + mute.height * 0.5,
+                &feature.rows
+            ),
+            Some(ControlTarget::Mute(0))
+        );
+        feature.press(mute.x + mute.width * 0.5, mute.y + mute.height * 0.5);
+        assert!(
+            feature.pending_actions.iter().any(|action| matches!(
+                action,
+                WorkerAction::Intent(ControlIntent::ToggleStreamMute { id: 7 })
+            )),
+            "the press did not reach the mute intent"
+        );
+        // And it did not start a drag: the control stands inside the track's press band, and a
+        // press that both muted and set a level would be two acts from one click.
+        assert!(feature.dragging.is_none());
     }
 
     #[test]

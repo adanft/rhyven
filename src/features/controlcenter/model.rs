@@ -6,6 +6,7 @@
 //! flows with their own failure modes, and a quick control that could half-fail would be worse
 //! than not offering it.
 
+use crate::platform::apps::AppEntry;
 use crate::platform::audio::{AudioState, Device, Direction, Stream};
 use crate::platform::backlight::Brightness;
 use crate::platform::bluetooth::{AdapterInfo, Device as BluetoothDevice};
@@ -76,7 +77,17 @@ pub(crate) enum ControlKind {
     /// A muted line of text and nothing else: no card, no control, no press.
     Heading,
     /// A level from 0 to 100, with a mute state that is not the same as zero.
-    Slider { value: u8, muted: bool },
+    Slider {
+        value: u8,
+        muted: bool,
+        /// The program this level belongs to, when it belongs to a program rather than to a
+        /// device.
+        ///
+        /// Present only on the per-application rows. A device level is a mark and a track — the
+        /// name of the thing is the section it sits in — where an application's level has to say
+        /// which application, because there may be five of them and two may be the same browser.
+        app: Option<AppStream>,
+    },
     Switch {
         on: bool,
         /// What the card says under its name. Supplied rather than derived from `on`, because
@@ -147,6 +158,110 @@ pub(crate) enum ControlKind {
         /// account's name was never masked.
         reveal: Option<bool>,
     },
+}
+
+/// What a per-application level knows about the program it belongs to.
+///
+/// Both parts are optional and neither changes the row's shape: the icon slot and the name line
+/// are reserved whether or not either is filled. A row that shrank when a program named nothing
+/// would leave the mixer's rows at two different heights for a reason nobody can see.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub(crate) struct AppStream {
+    /// What the program is playing, written beside its name — a track, a tab, a call.
+    ///
+    /// Dropped when it only repeats the program's own name: "mpv · mpv" is a line spent saying
+    /// nothing, and the name then takes the whole width instead.
+    pub subtitle: Option<String>,
+    /// The picture at the row's leading edge, when the desktop database could name one.
+    pub icon: Option<AppIcon>,
+}
+
+/// The picture a per-application level draws, named the way the icon cache asks for one.
+///
+/// Two names rather than one because that is what a bitmap slot is keyed by: the entry it came
+/// from, and the icon that entry nominates. The entry is empty when the icon was taken from the
+/// sound server's own property instead of from a desktop file.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct AppIcon {
+    pub desktop_entry: String,
+    pub icon_name: String,
+}
+
+/// Names the icon each per-application level draws, from the installed desktop entries.
+///
+/// A second pass over rows that [`controls`] has already built, rather than an argument to it.
+/// The rows are what the sound server said; the icon is what the desktop database says, and only
+/// the runtime has read that — `controls` is pure and every one of its tests would otherwise have
+/// to scan the filesystem to build a slider.
+pub(crate) fn attach_stream_icons(controls: &mut [Control], streams: &[Stream], apps: &[AppEntry]) {
+    for control in controls {
+        let ControlId::Stream(id) = control.id else {
+            continue;
+        };
+        let ControlKind::Slider { app: Some(app), .. } = &mut control.kind else {
+            continue;
+        };
+        let Some(stream) = streams.iter().find(|stream| stream.id == id) else {
+            continue;
+        };
+        app.icon = stream_icon(stream, apps);
+    }
+}
+
+/// The picture one stream should wear, best guess first.
+///
+/// A stream names itself up to four ways and not one of them is dependable alone: `application.id`
+/// is absent more often than not, `application.process.binary` is `electron` for half a desktop,
+/// and `application.icon_name` is Chromium's for the other half. So the desktop database is asked
+/// first — an entry that matches is the one thing here that knows what the program's icon is
+/// actually called — and the stream's own nomination is kept only as the last answer.
+fn stream_icon(stream: &Stream, apps: &[AppEntry]) -> Option<AppIcon> {
+    let matched = apps
+        .iter()
+        .find(|app| {
+            stream
+                .app_id
+                .as_deref()
+                .is_some_and(|id| entry_key(&app.id) == key(id))
+        })
+        .or_else(|| {
+            apps.iter().find(|app| {
+                stream
+                    .binary
+                    .as_deref()
+                    .is_some_and(|binary| entry_key(&app.id) == key(binary))
+            })
+        })
+        .or_else(|| {
+            apps.iter()
+                .find(|app| key(&app.name) == key(&stream.name) && !stream.name.is_empty())
+        });
+    if let Some(icon) = matched.and_then(|app| app.icon.as_ref()) {
+        return Some(AppIcon {
+            desktop_entry: matched.map_or_else(String::new, |app| app.id.clone()),
+            icon_name: icon.clone(),
+        });
+    }
+    // Nothing in the database answered. The stream's own nomination is a themed icon name like
+    // any other, and an approximate picture beats an empty slot.
+    stream
+        .icon_name
+        .clone()
+        .or_else(|| stream.binary.clone())
+        .map(|icon_name| AppIcon {
+            desktop_entry: String::new(),
+            icon_name,
+        })
+}
+
+/// One name reduced to what two spellings of the same program have in common.
+fn key(name: &str) -> String {
+    name.rsplit('/').next().unwrap_or(name).to_lowercase()
+}
+
+/// A desktop entry's id without the suffix every one of them carries.
+fn entry_key(id: &str) -> String {
+    key(id.strip_suffix(".desktop").unwrap_or(id))
 }
 
 /// One selectable device, flattened to what the panel draws and sends back.
@@ -484,7 +599,7 @@ const GLYPH_SCAN_BUSY: &str = "\u{f110}";
 
 /// Which speaker mark a level wears — the reference's two tiers, with muted and silent
 /// collapsing to the crossed-out speaker: a level nothing comes out at is not a level.
-const fn volume_glyph(volume: u8, muted: bool) -> &'static str {
+pub(crate) const fn volume_glyph(volume: u8, muted: bool) -> &'static str {
     if muted || volume == 0 {
         GLYPH_VOLUME_MUTED
     } else if volume < 40 {
@@ -966,6 +1081,7 @@ pub(crate) fn controls(
             kind: ControlKind::Slider {
                 value: audio.sink.volume,
                 muted: audio.sink.muted,
+                app: None,
             },
         });
     }
@@ -983,6 +1099,7 @@ pub(crate) fn controls(
                 .as_ref()
                 .map_or(0, |brightness| brightness.percentage),
             muted: brightness.is_none(),
+            app: None,
         },
     });
     if let Some(enabled) = services.wireless_enabled {
@@ -1206,6 +1323,7 @@ pub(crate) fn controls(
             kind: ControlKind::Slider {
                 value: audio.sink.volume,
                 muted: audio.sink.muted,
+                app: None,
             },
         });
         controls.push(heading_control("Output devices"));
@@ -1234,6 +1352,15 @@ pub(crate) fn controls(
         });
     }
     for stream in streams {
+        // What the program is playing, unless that is only its own name again. The icon is
+        // filled in later by [`attach_stream_icons`], which is the one part of this row that
+        // needs something outside the sound server to answer.
+        let subtitle = stream
+            .media
+            .as_deref()
+            .map(str::trim)
+            .filter(|media| !media.is_empty() && !media.eq_ignore_ascii_case(&stream.name))
+            .map(str::to_owned);
         controls.push(Control {
             id: ControlId::Stream(stream.id),
             section: None,
@@ -1242,6 +1369,10 @@ pub(crate) fn controls(
             kind: ControlKind::Slider {
                 value: stream.volume,
                 muted: stream.muted,
+                app: Some(AppStream {
+                    subtitle,
+                    icon: None,
+                }),
             },
         });
     }
@@ -1259,6 +1390,7 @@ pub(crate) fn controls(
             kind: ControlKind::Slider {
                 value: audio.source.volume,
                 muted: audio.source.muted,
+                app: None,
             },
         });
     }
@@ -1546,6 +1678,7 @@ mod tests {
             name: name.into(),
             volume,
             muted,
+            ..Stream::default()
         }
     }
 
@@ -1587,7 +1720,8 @@ mod tests {
             empty[0].kind,
             ControlKind::Slider {
                 value: 0,
-                muted: true
+                muted: true,
+                ..
             }
         ));
     }
@@ -1676,7 +1810,8 @@ mod tests {
             rows[0].kind,
             ControlKind::Slider {
                 value: 60,
-                muted: true
+                muted: true,
+                app: None,
             }
         );
     }
@@ -1990,7 +2125,8 @@ mod tests {
             row_with(&rows, ControlId::Stream(2)).kind,
             ControlKind::Slider {
                 value: 100,
-                muted: true
+                muted: true,
+                app: Some(AppStream::default()),
             }
         );
     }
@@ -2031,6 +2167,134 @@ mod tests {
             })
         );
         assert_ne!(rows[1].id, rows[2].id);
+    }
+
+    fn entry(id: &str, name: &str, icon: Option<&str>) -> AppEntry {
+        AppEntry {
+            id: id.into(),
+            name: name.into(),
+            generic_name: String::new(),
+            exec: None,
+            terminal: false,
+            dbus_activatable: false,
+            icon: icon.map(str::to_owned),
+            working_dir: None,
+            desktop_path: std::path::PathBuf::new(),
+            keywords: String::new(),
+            comment: String::new(),
+        }
+    }
+
+    fn app_of(rows: &[Control], id: ControlId) -> &AppStream {
+        match &row_with(rows, id).kind {
+            ControlKind::Slider { app: Some(app), .. } => app,
+            _ => panic!("{id:?} is not an application level"),
+        }
+    }
+
+    fn mixer(streams: Vec<Stream>) -> Vec<Control> {
+        controls(
+            AudioInputs {
+                state: audio(live(40, false), Endpoint::default()),
+                outputs: Vec::new(),
+                inputs: Vec::new(),
+                streams,
+            },
+            None,
+            &SystemServices::default(),
+            Vec::new(),
+            BluetoothInputs::default(),
+        )
+    }
+
+    #[test]
+    fn an_application_level_says_what_it_is_playing_under_its_own_name() {
+        let rows = mixer(vec![Stream {
+            media: Some("Big Buck Bunny".into()),
+            ..stream(7, "mpv", 80, false)
+        }]);
+
+        assert_eq!(row_with(&rows, ControlId::Stream(7)).label, "mpv");
+        assert_eq!(
+            app_of(&rows, ControlId::Stream(7)).subtitle.as_deref(),
+            Some("Big Buck Bunny")
+        );
+    }
+
+    #[test]
+    fn an_application_that_names_nothing_new_gets_no_second_label() {
+        // Two ways of saying nothing: the property is missing, or it only repeats the program's
+        // own name. "mpv · mpv" is a line spent saying nothing, so the name takes the width.
+        let silent = mixer(vec![stream(7, "mpv", 80, false)]);
+        let repeated = mixer(vec![Stream {
+            media: Some("mpv".into()),
+            ..stream(8, "mpv", 80, false)
+        }]);
+
+        assert_eq!(app_of(&silent, ControlId::Stream(7)).subtitle, None);
+        assert_eq!(app_of(&repeated, ControlId::Stream(8)).subtitle, None);
+    }
+
+    #[test]
+    fn an_application_takes_its_picture_from_the_entry_that_owns_it() {
+        // The desktop database is asked first, by the reverse-DNS id and then by the binary,
+        // because those are the names that identify a program rather than describe it.
+        let apps = [
+            entry(
+                "org.mpv.Media-Player.desktop",
+                "mpv Media Player",
+                Some("mpv"),
+            ),
+            entry("firefox.desktop", "Firefox", Some("firefox-nightly")),
+        ];
+        let streams = vec![
+            Stream {
+                app_id: Some("org.mpv.Media-Player".into()),
+                ..stream(7, "mpv", 80, false)
+            },
+            Stream {
+                binary: Some("/usr/lib/firefox/firefox".into()),
+                icon_name: Some("chromium".into()),
+                ..stream(8, "Firefox", 40, false)
+            },
+        ];
+        let mut rows = mixer(streams.clone());
+
+        attach_stream_icons(&mut rows, &streams, &apps);
+
+        let mpv = app_of(&rows, ControlId::Stream(7)).icon.as_ref();
+        assert_eq!(mpv.map(|icon| icon.icon_name.as_str()), Some("mpv"));
+        assert_eq!(
+            mpv.map(|icon| icon.desktop_entry.as_str()),
+            Some("org.mpv.Media-Player.desktop")
+        );
+        // The entry wins over the stream's own nomination, which is the browser's embedded
+        // Chromium rather than the browser.
+        let firefox = app_of(&rows, ControlId::Stream(8)).icon.as_ref();
+        assert_eq!(
+            firefox.map(|icon| icon.icon_name.as_str()),
+            Some("firefox-nightly")
+        );
+    }
+
+    #[test]
+    fn an_application_the_database_does_not_know_still_gets_a_name_to_try() {
+        // Nothing matched, so the stream's own nomination is used — a themed icon name like any
+        // other. An approximate picture beats an empty slot, and the slot is there either way.
+        let streams = vec![Stream {
+            icon_name: Some("audacious".into()),
+            ..stream(7, "Audacious", 80, false)
+        }];
+        let mut rows = mixer(streams.clone());
+
+        attach_stream_icons(&mut rows, &streams, &[]);
+
+        let icon = app_of(&rows, ControlId::Stream(7))
+            .icon
+            .as_ref()
+            .expect("a nominated name is still a name");
+        assert_eq!(icon.icon_name, "audacious");
+        assert_eq!(icon.desktop_entry, "");
     }
 
     #[test]

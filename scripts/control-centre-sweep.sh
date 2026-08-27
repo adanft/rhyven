@@ -1009,13 +1009,27 @@ body_x() { echo $(($1 + GLYPH_BOX + 6 + (HALF_W - GLYPH_BOX - 6) / 2)); }
 # REPORT_INSET. That is row.x + 52 to row.x + row.width - 24 (scene.rs, glyph_for
 # and track, the `is_quick` branches).
 #
-# The application-mixer rows borrow this too. Those are plated sliders with their
-# own geometry, but every mixer step only needs a point somewhere on the track
-# rather than a known fraction of it, and this lands well inside theirs.
+# The application-mixer rows borrow this too. Those are plated two-line sliders
+# with their own geometry — their track runs row.x + 48 to row.x + row.width - 44,
+# under the words rather than beside them — but every mixer step only needs a
+# point somewhere on the track rather than a known fraction of it, and everything
+# this yields between 0% and 100% lands inside theirs.
 track_x() { # row_x row_width percent
     local start=$(($1 + REPORT_INSET + QUICK_ICON_WIDTH + TRACK_INSET / 2))
     local end=$(($1 + $2 - REPORT_INSET))
     echo $((start + (end - start) * $3 / 100))
+}
+
+# An application-mixer row's mute: the shell's circular glyph control, at the
+# row's trailing edge and centred against the whole two-line block (scene.rs,
+# `Layout::mute`). It used to be the leading badge, which is now the program's
+# own picture and answers nothing at all.
+mute_x() { # row_x row_width
+    echo $(($1 + $2 - TRACK_INSET - CONTROL_SIZE / 2))
+}
+mute_box() { # row_x row_width row_top
+    echo "$(($1 + $2 - TRACK_INSET - CONTROL_SIZE)) \
+$(($3 + (ROW_HEIGHT - CONTROL_SIZE) / 2)) $CONTROL_SIZE $CONTROL_SIZE"
 }
 
 # --- the top block, in the order src/features/controlcenter/model.rs builds it
@@ -1823,22 +1837,37 @@ press_guarded() { # step-name marks settle x y [expect]
     step "$1" "${6:-change}" "$2" "$3" -- "move $4 $5" "click left"
 }
 
-# The bottom-most SLIDER row an open section is drawing, found by the shape a
-# slider makes rather than by arithmetic. A slider draws its rail straight
-# across its own row, so the row is not one unbroken band: it is a 33-pixel
-# band, a six-pixel rail, and a 15-pixel band, 39 apart. Nothing else in the
-# panel looks like that — a device entry is one unbroken 48 — so this picks a
-# stream out of a scrolled mixer without knowing how far it scrolled.
-SLIDER_RAIL_OFFSET=39
-SLIDER_HEAD=33
+# The bottom-most APPLICATION LEVEL an open section is drawing, found by the
+# shape one makes rather than by arithmetic. Those rows are the only plated
+# sliders in the panel: a plate, then an 8px rail drawn straight across it 33
+# pixels down, which is where `Layout::app_lines` puts the lower of its two
+# lines. Nothing else looks like that — a device entry is one unbroken 48, and
+# the quick levels above are plateless, so the band over THEIR rail is the
+# panel's own floor rather than a row's plate. That is what picks a stream out
+# of a scrolled mixer without knowing how far it scrolled.
+#
+# It reads the column 120 in from the row's left edge, which is inside the
+# track and inside the words above it. The rail is matched by its height and by
+# what is over it rather than by its colour: a level whose fill has already
+# reached this column paints its rail in the accent and one that has not paints
+# it in the outline tone, and both are the same rail. A knob parked across this
+# exact column would still break the run — it does that for about five percent
+# of the possible levels — and when it does the mixer steps skip rather than
+# aim at a row that was never found.
+SLIDER_RAIL_DROP=33   # scene.rs: APP_NAME_LINE + APP_LINE_GAP + (APP_TRACK_LINE - TRACK_HEIGHT)/2, off the row's top
+SLIDER_RAIL_HEIGHT=8  # scene.rs: TRACK_HEIGHT
 lowest_slider_row() { # viewport_bottom
-    drawn_bands $((CONTENT_X + 120)) "$DETAIL_TOP" "$1" 40 |
-        awk -v step="$SLIDER_RAIL_OFFSET" -v head="$SLIDER_HEAD" '
-            { top[NR] = $1; height[NR] = $3 }
+    row_bands $((CONTENT_X + 120)) "$DETAIL_TOP" "$1" 40 |
+        awk -v drop="$SLIDER_RAIL_DROP" -v rail="$SLIDER_RAIL_HEIGHT" '
+            { top[NR] = $1; height[NR] = $3; role[NR] = $4 }
             END {
                 for (row = 2; row <= NR; row++)
-                    if (height[row - 1] == head && top[row] - top[row - 1] == step)
-                        found = top[row - 1]
+                    # One pixel either way: the seam between a plate and the
+                    # rail on it is antialiased, and which side of it the scan
+                    # lands on is not a fact about the layout.
+                    if (height[row] >= rail - 1 && height[row] <= rail + 1 &&
+                        (role[row - 1] == "row" || role[row - 1] == "row_hover"))
+                        found = top[row] - drop
                 if (found != "") print found
             }'
 }
@@ -2247,6 +2276,40 @@ render_check() {
     inject "key escape"
     sleep 1.0
     shot render-11-panel-closed
+
+    # --- the application mixer ---------------------------------------------
+    #
+    # The per-application levels are the panel's only two-line control — a
+    # program's picture, its name over its own track, and the mute at the
+    # trailing edge — and they live at the bottom of the Output section, which
+    # is taller than the panel. So this opens that section and scrolls it to its
+    # end, which is where the streams are. With nothing playing the shell draws
+    # its "no application audio" card there instead, and that is worth a look
+    # too.
+    if [ "$AUDIO_PRESENT" -eq 1 ]; then
+        open_panel
+        inject "move $(body_x "$COL0_X") $(line_mid $LINE_AUDIO)"
+        sleep 0.3
+        inject "click left"
+        sleep 2.5
+        shot render-12-output-section-expanded
+        # A notch at a time with the section's own settle between them. One
+        # twelve-notch burst is coalesced into far less than twelve lines, and
+        # the mixer is the last thing in the tallest section this panel has.
+        local notch=0
+        while [ "$notch" -lt 16 ]; do
+            inject "scroll 2"
+            sleep 0.25
+            notch=$((notch + 1))
+        done
+        sleep 1.0
+        shot render-13-application-volumes
+        inject "key escape"
+        sleep 1.0
+    else
+        printf '  %-28s %s\n' render-13-application-volumes \
+            'skipped: no sound server, so the panel draws no audio section at all'
+    fi
 
     inject "quit"
     sleep 0.3
@@ -2898,7 +2961,8 @@ if [ "$AUDIO_PRESENT" -eq 1 ]; then
             MIXER_AFTER=$(signature_of "$CONTENT_X" "$MIXER_TOP" "$CONTENT_W" "$ROW_HEIGHT")
 
             MUTES_BEFORE=$(stream_mutes)
-            press_guarded press-app-mixer-mute STATE 1.2 "$(badge_x "$CONTENT_X")" "$MIXER_MID"
+            press_guarded press-app-mixer-mute STATE 1.2 \
+                "$(mute_x "$CONTENT_X" "$CONTENT_W")" "$MIXER_MID"
             MUTES_AFTER=$(stream_mutes)
             # Which stream changed, by id. Applications start and stop playing
             # while a sweep runs, so a new stream appearing between two
@@ -2925,38 +2989,45 @@ for name, state in now.items():
 ' "$MUTES_BEFORE" "$MUTES_AFTER")
             MUTED_ID=""
             if [ -z "$MUTED_STREAM" ]; then
-                flunk "pressing a stream's mute badge flips that stream" \
+                flunk "pressing a stream's mute control flips that stream" \
                     'one stream changes its mute state' \
                     "none did: the sound server reports $(printf '%s' "$MUTES_AFTER" | tr '\n' ' ')"
             else
                 read -r MUTED_ID MUTED_WAS MUTED_NOW <<<"$MUTED_STREAM"
-                pass "pressing a stream's mute badge flips that stream" \
+                pass "pressing a stream's mute control flips that stream" \
                     "one stream changes its mute state" \
                     "stream $MUTED_ID went muted=$MUTED_WAS to muted=$MUTED_NOW"
             fi
-            # A muted stream's mark is drawn in `accent` over a row that stays
-            # `row`, so what proves it is how much accent is in the badge box.
+            # A muted stream says so at the control that silenced it, which now
+            # sits at the row's trailing edge rather than at its leading one:
+            # the leading slot is the program's own picture. What proves it is
+            # how much accent is inside that control's box.
             step park-off-mixer-again any plain 0.4 -- "move $PARK_X $PARK_Y"
-            # Muting is a toggle the user switched on, so its mark lights with
-            # the accent every other engaged control wears (scene.rs:1630-1637).
-            # Which way the press went depends on what the application was
-            # already doing, so the mark is checked against the state the
-            # stream is actually in.
+            # Muting is a toggle the user switched on, so the control fills with
+            # the accent every other engaged control in this panel wears
+            # (scene.rs, `draw_app_level`). Which way the press went depends on
+            # what the application was already doing, so it is checked against
+            # the state the stream is actually in.
+            MUTE_BOX=$(mute_box "$CONTENT_X" "$CONTENT_W" "$MIXER_TOP")
             if [ "$MUTED_NOW" = yes ]; then
-                expect_ink 'a muted stream wears the accent on its mark' accent \
-                    $((CONTENT_X + 6)) $((MIXER_TOP + 8)) "$GLYPH_BOX" "$GLYPH_BOX" 20
+                # A filled 24px circle, less its mark: well over a hundred
+                # pixels of accent even before the tolerance.
+                # shellcheck disable=SC2086
+                expect_ink 'a muted stream wears the accent on its mute control' \
+                    accent $MUTE_BOX 100
             elif [ -n "$MUTED_ID" ]; then
-                ACCENT_INK=$(probe contains "$CURRENT_FRAME" $((CONTENT_X + 6)) \
-                    $((MIXER_TOP + 8)) "$GLYPH_BOX" "$GLYPH_BOX" \
+                # shellcheck disable=SC2086
+                ACCENT_INK=$(probe contains "$CURRENT_FRAME" $MUTE_BOX \
                     --colour "$COLOR_accent" --tolerance 24 2>/dev/null)
-                expect_value 'an unmuted stream carries no accent on its mark' \
+                expect_value 'an unmuted stream carries no accent on its mute control' \
                     '0 pixels of accent' "${ACCENT_INK%% *} pixels of accent"
             else
-                undecided 'the mark follows the stream'"'"'s mute state' 'a mark to read' \
-                    'no stream changed, so there is no state for the mark to follow'
+                undecided 'the control follows the stream'"'"'s mute state' 'a control to read' \
+                    'no stream changed, so there is no state for it to follow'
             fi
 
-            press_guarded press-app-mixer-unmute STATE 1.2 "$(badge_x "$CONTENT_X")" "$MIXER_MID"
+            press_guarded press-app-mixer-unmute STATE 1.2 \
+                "$(mute_x "$CONTENT_X" "$CONTENT_W")" "$MIXER_MID"
             if [ -z "${MUTED_ID:-}" ]; then
                 undecided 'pressing it again gives the stream back' 'the stream unmutes' \
                     'no stream was muted in the first place, so there is nothing to give back'

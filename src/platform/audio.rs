@@ -398,7 +398,12 @@ pub(crate) fn is_capture_source(name: &str) -> bool {
 }
 
 /// One application's own playback stream.
-#[derive(Debug, Clone, PartialEq, Eq)]
+///
+/// Everything past the level is what the stream says about itself rather than about its volume:
+/// a mixer that shows one row per program has to say which program, and the sound server is the
+/// only thing that knows. Each is optional because each is optional in the listing — a stream
+/// that names nothing but itself is still a stream somebody is playing.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub(crate) struct Stream {
     /// The sink-input id, which is how the server addresses this stream.
     pub id: u32,
@@ -407,6 +412,35 @@ pub(crate) struct Stream {
     pub name: String,
     pub volume: u8,
     pub muted: bool,
+    /// `media.name`: what the program is playing right now — a track, a tab's title, a call.
+    /// The one fact that tells two rows of one browser apart.
+    pub media: Option<String>,
+    /// `application.process.binary`: the executable behind the stream. The most reliable of the
+    /// three names an icon can be looked up by, because it is the one the kernel supplies rather
+    /// than one the program chose for itself.
+    pub binary: Option<String>,
+    /// `application.id`: the reverse-DNS name a program gives itself, which is usually also its
+    /// desktop entry's — `org.mpv.Media-Player`, `org.mozilla.firefox`.
+    pub app_id: Option<String>,
+    /// `application.icon_name`: the icon the program nominates. Taken last, because Electron
+    /// programs nominate Chromium's.
+    pub icon_name: Option<String>,
+}
+
+/// One `Sink Input` section as it is being read, before it is known to be whole.
+///
+/// Its own type rather than a tuple: eight fields of which four are `Option<String>` is exactly
+/// the shape where a positional write lands in the wrong slot and still compiles.
+#[derive(Default)]
+struct PartialStream {
+    id: u32,
+    name: Option<String>,
+    volume: Option<u8>,
+    muted: bool,
+    media: Option<String>,
+    binary: Option<String>,
+    app_id: Option<String>,
+    icon_name: Option<String>,
 }
 
 /// Parses `pactl list sink-inputs` into the streams a mixer can show.
@@ -417,16 +451,31 @@ pub(crate) struct Stream {
 /// than half-built.
 pub(crate) fn parse_streams(listing: &str) -> Vec<Stream> {
     let mut streams = Vec::new();
-    let mut current: Option<(u32, Option<u8>, bool, Option<String>)> = None;
+    let mut current: Option<PartialStream> = None;
 
-    let flush = |streams: &mut Vec<Stream>,
-                 current: Option<(u32, Option<u8>, bool, Option<String>)>| {
-        if let Some((id, Some(volume), muted, Some(name))) = current {
+    let flush = |streams: &mut Vec<Stream>, current: Option<PartialStream>| {
+        // A level and a name are what a row cannot be drawn without. Everything else only makes
+        // the row better, so its absence must never drop the stream.
+        if let Some(PartialStream {
+            id,
+            name: Some(name),
+            volume: Some(volume),
+            muted,
+            media,
+            binary,
+            app_id,
+            icon_name,
+        }) = current
+        {
             streams.push(Stream {
                 id,
                 name,
                 volume,
                 muted,
+                media,
+                binary,
+                app_id,
+                icon_name,
             });
         }
     };
@@ -435,22 +484,49 @@ pub(crate) fn parse_streams(listing: &str) -> Vec<Stream> {
         let trimmed = line.trim();
         if let Some(id) = trimmed.strip_prefix("Sink Input #") {
             flush(&mut streams, current.take());
-            current = id.trim().parse().ok().map(|id| (id, None, false, None));
+            current = id.trim().parse().ok().map(|id| PartialStream {
+                id,
+                ..PartialStream::default()
+            });
         } else if let Some(entry) = current.as_mut() {
             if trimmed.starts_with("Volume:") {
-                entry.1 = parse_volume(trimmed);
+                entry.volume = parse_volume(trimmed);
             } else if let Some(muted) = trimmed
                 .strip_prefix("Mute:")
                 .and_then(|_| parse_mute(trimmed))
             {
-                entry.2 = muted;
-            } else if let Some(name) = trimmed.strip_prefix("application.name = ") {
-                entry.3 = Some(name.trim().trim_matches('"').to_owned());
+                entry.muted = muted;
+            } else if let Some(name) = property(trimmed, "application.name") {
+                entry.name = Some(name);
+            } else if let Some(media) = property(trimmed, "media.name") {
+                entry.media = Some(media);
+            } else if let Some(binary) = property(trimmed, "application.process.binary") {
+                entry.binary = Some(binary);
+            } else if let Some(app_id) = property(trimmed, "application.id") {
+                entry.app_id = Some(app_id);
+            } else if let Some(icon) = property(trimmed, "application.icon_name") {
+                entry.icon_name = Some(icon);
             }
         }
     }
     flush(&mut streams, current);
     streams
+}
+
+/// One `key = "value"` line of a properties block, unquoted, or nothing when the line is about
+/// something else.
+///
+/// Empty values are dropped rather than kept: a property set to nothing says no more than an
+/// absent one, and letting `""` through would make every caller check for it again.
+fn property(line: &str, key: &str) -> Option<String> {
+    let value = line
+        .strip_prefix(key)?
+        .trim_start()
+        .strip_prefix('=')?
+        .trim()
+        .trim_matches('"')
+        .trim();
+    (!value.is_empty()).then(|| value.to_owned())
 }
 
 /// Every application currently playing something.
@@ -774,12 +850,16 @@ Sink Input #33722
 \tVolume: front-left: 36862 /  56% / -14.99 dB,   front-right: 36862 /  56% / -14.99 dB
 \tProperties:
 \t\tapplication.name = \"Firefox\"
+\t\tapplication.process.binary = \"firefox\"
+\t\tapplication.icon_name = \"firefox\"
 \t\tmedia.name = \"a very long track title nobody needs in a mixer\"
 Sink Input #35200
 \tMute: yes
 \tVolume: front-left: 65536 / 100% / 0.00 dB
 \tProperties:
 \t\tapplication.name = \"mpv\"
+\t\tapplication.id = \"org.mpv.Media-Player\"
+\t\tmedia.name = \"\"
 ";
 
     #[test]
@@ -795,6 +875,27 @@ Sink Input #35200
         assert_eq!(streams[1].name, "mpv");
         assert_eq!(streams[1].volume, 100);
         assert!(streams[1].muted);
+    }
+
+    #[test]
+    fn a_stream_carries_what_it_is_playing_and_what_it_is_called_by() {
+        // The same listing the level is read from already names the program's binary, its
+        // reverse-DNS id and what it is playing. A mixer row wants all three, and reading them
+        // here is what keeps it from spawning a second `pactl` to ask again.
+        let streams = parse_streams(STREAMS);
+
+        assert_eq!(
+            streams[0].media.as_deref(),
+            Some("a very long track title nobody needs in a mixer")
+        );
+        assert_eq!(streams[0].binary.as_deref(), Some("firefox"));
+        assert_eq!(streams[0].icon_name.as_deref(), Some("firefox"));
+        assert_eq!(streams[0].app_id, None);
+        assert_eq!(streams[1].app_id.as_deref(), Some("org.mpv.Media-Player"));
+        // An empty property says no more than a missing one, and a subtitle drawn from `""`
+        // would reserve a line to write nothing on.
+        assert_eq!(streams[1].media, None);
+        assert_eq!(streams[1].binary, None);
     }
 
     #[test]

@@ -3,7 +3,8 @@
 use super::model::{self, Control, ControlId, ControlKind, DeviceOption, RowAction, Section};
 use super::prompt::{self, PromptView};
 use crate::runtime::overlay::{
-    OverlayIconGlyph, OverlayImage, OverlayRotatedIconGlyph, OverlayScene, OverlayText,
+    BitmapIconRequest, BitmapIconSlot, OverlayIcon, OverlayIconGlyph, OverlayImage,
+    OverlayRotatedIconGlyph, OverlayScene, OverlayText,
 };
 use crate::shared::ui::{
     Border, Clip, Color, ControlColors, CornerRadii, FontStack, Pill, Rect, RoundedRect,
@@ -73,12 +74,18 @@ const VALUE_SIZE: f32 = 12.0;
 /// step under the name it sits beneath, so the two read as a fact and its footnote.
 const META_SIZE: f32 = VALUE_SIZE - 1.0;
 
-const TRACK_HEIGHT: f32 = 5.0;
+/// The rail every level in this panel runs on, and the knob that rides it.
+///
+/// One pair, read by the quick controls at the top and by the per-application levels below them.
+/// They used to be two: a quick track stood 8 tall with a 14px knob and every other track was a
+/// 5px hairline with no knob at all, which made the same control read as two different kinds of
+/// thing depending on where in the panel it appeared. The quick controls' own numbers are the
+/// ones that survived, so their geometry is exactly what it was.
+const TRACK_HEIGHT: f32 = 8.0;
+const HANDLE_SIZE: f32 = 14.0;
 /// A quick control is a mark and a level and nothing else — no name, because the mark is the
 /// name, and no reading, because the fill is the reading.
 const QUICK_ICON_WIDTH: f32 = 22.0;
-const QUICK_TRACK_HEIGHT: f32 = 8.0;
-const QUICK_HANDLE: f32 = 14.0;
 /// The air between a card's own edge and anything drawn inside it — its leading mark, its words,
 /// the control at its far end. One inset for every card, and a step on the shared scale rather
 /// than a number chosen here.
@@ -129,6 +136,42 @@ const ACTION_HEIGHT: f32 = ACTION_PILL.height;
 /// A glyph control that answers a press, drawn as a circle behind its mark. The shell's one
 /// measurement for that affordance, so the panel offers the same target a toast and a modal do.
 const CONTROL_SIZE: f32 = control::SIZE;
+
+/// The program's picture at a per-application level's leading edge.
+///
+/// The glyph ladder's largest step rather than a number of its own: this is a mark that is the
+/// main thing in its cell rather than a label on something else, which is exactly what that rung
+/// is for. Narrower than a card's [`GLYPH_BOX`] because it carries no badge behind it — the
+/// picture is the picture, and a plate around it would make every application look switched on.
+const APP_ICON: f32 = Theme::DEFAULT.metrics.typography.glyph.lg;
+/// Between the two lines a per-application level stacks: the name and what it is playing on the
+/// first, the track on the second.
+const APP_LINE_GAP: f32 = Theme::DEFAULT.metrics.space.sm;
+/// How tall the name line is: as tall as the text on it, which is the name's own size.
+const APP_NAME_LINE: f32 = CARD_TITLE_SIZE;
+/// How tall the track's line is: as tall as the knob, which is the tallest thing on it. A shorter
+/// line would let the knob out of its own row and into the name above.
+const APP_TRACK_LINE: f32 = HANDLE_SIZE;
+/// Between the two-line block and the mute control at the row's trailing edge, and between the
+/// picture and the block. The reference spends its own `spaceMd` in both places for the same
+/// reason: these are the seams of one row, not the air inside a card.
+const APP_CONTROL_GAP: f32 = Theme::DEFAULT.metrics.space.md;
+/// Between the program's name and what it is playing, which read as one line with a step in it.
+const APP_LABEL_GAP: f32 = Theme::DEFAULT.metrics.space.xs;
+/// Between those two and the reading at the far end of their line.
+const APP_VALUE_GAP: f32 = Theme::DEFAULT.metrics.space.sm;
+/// How much of the label line the program's name gets when something is playing under it.
+///
+/// The reference's own split, kept as a proportion rather than as its pixels: the name is the
+/// fact and the track title is its footnote, so the name takes about two thirds and the footnote
+/// what is left. An even split reads as two equally important things, which they are not.
+const APP_NAME_SHARE: f32 = 0.68;
+/// The narrowest either label may be squeezed to before the other has to give way.
+///
+/// Three ems of the name's own size: about four characters and the ellipsis that replaces the
+/// rest, which is the point below which a label has stopped being a label. Nothing on the shared
+/// ladder measures a run of text, so this is stated in terms of the text it has to hold.
+const APP_LABEL_FLOOR: f32 = CARD_TITLE_SIZE * 3.0;
 
 /// Every colour the panel draws.
 #[derive(Debug, Clone, Copy)]
@@ -220,6 +263,14 @@ pub(crate) enum ControlTarget {
         option: usize,
     },
     Track(usize),
+    /// The control that silences one application, at the trailing edge of its own row.
+    ///
+    /// Its own variant rather than [`Self::Glyph`], which used to carry it: on a per-application
+    /// level the leading slot is now the program's picture and answers nothing, and the mute has
+    /// moved across the row. [`Self::Chevron`] is already taken by the control that folds a
+    /// section, so a trailing control needed a name of its own rather than a second meaning for
+    /// one of those two.
+    Mute(usize),
     Option {
         row: usize,
         option: usize,
@@ -788,6 +839,19 @@ impl Layout {
                 QUICK_ICON_WIDTH,
             );
         }
+        if app_stream(controls.get(index)).is_some() {
+            // The program's own picture, and the row's whole leading slot. Reserved whether or
+            // not a picture resolves — a card that shifted its text depending on whether an icon
+            // was found would jitter as bitmaps arrive, which is the rule a notification card
+            // already keeps. It centres against the two-line block rather than against either
+            // line, because it stands for the row and not for the name.
+            return Rect::new(
+                row.x + TRACK_INSET,
+                row.y + (row.height - APP_ICON) * 0.5,
+                APP_ICON,
+                APP_ICON,
+            );
+        }
         // A plateless report's mark is held off the row's own edge by [`REPORT_INSET`], the one
         // inset this row keeps at both ends. It sits further in than the heading above it: the
         // heading is a label on the section, while the report is its content, and content that
@@ -867,23 +931,139 @@ impl Layout {
                     .max(0.0);
             return Rect::new(
                 start,
-                row.y + (row.height - QUICK_TRACK_HEIGHT) * 0.5,
+                row.y + (row.height - TRACK_HEIGHT) * 0.5,
                 width,
-                QUICK_TRACK_HEIGHT,
+                TRACK_HEIGHT,
             );
         }
-        let start = left.x + left.width + TRACK_INSET;
+        // A per-application level's track is the lower of its two lines and spans the whole text
+        // column: the name is written above it and the track under it, so the two share one left
+        // edge and one width. Nothing is subtracted for the reading, because the reading is on
+        // the line above rather than beside the track.
+        let column = self.app_column(controls, index);
+        let (_, rail) = Self::app_lines(self.row_for(controls, index));
         Rect::new(
-            start,
-            row.y + ROW_HEIGHT * 0.62,
-            (row.x + row.width
-                - TRACK_INSET
-                - VALUE_WIDTH
-                - Self::section_inset(controls, index)
-                - start)
-                .max(0.0),
+            column.x,
+            rail.y + (rail.height - TRACK_HEIGHT) * 0.5,
+            column.width,
             TRACK_HEIGHT,
         )
+    }
+
+    /// The column a per-application level writes and draws its track in: everything between the
+    /// program's picture and the control that silences it.
+    pub(crate) fn app_column(self, controls: &[Control], index: usize) -> Rect {
+        let row = self.row_for(controls, index);
+        let icon = self.glyph_for(controls, index);
+        let start = icon.x + icon.width + APP_CONTROL_GAP;
+        // What the row's trailing edge is already spending: the mute control and the air before
+        // it, and whatever an arrow that opens a list takes. Subtracted rather than overlaid, so
+        // the track cannot run under a control standing on top of it.
+        let trailing = self
+            .mute(controls, index)
+            .map_or(0.0, |mute| mute.width + APP_CONTROL_GAP);
+        let end = row.x + row.width - TRACK_INSET - trailing - Self::section_inset(controls, index);
+        Rect::new(start, row.y, (end - start).max(0.0), row.height)
+    }
+
+    /// The two lines a per-application level stacks, centred in its row as one block.
+    ///
+    /// Returned together because they are one arrangement: the name line's height and the gap
+    /// under it are what put the track where it is, and a caller that computed either alone would
+    /// be free to disagree with the other about where the middle of the row is.
+    fn app_lines(row: Rect) -> (Rect, Rect) {
+        let block = APP_NAME_LINE + APP_LINE_GAP + APP_TRACK_LINE;
+        let top = row.y + (row.height - block) * 0.5;
+        (
+            Rect::new(row.x, top, row.width, APP_NAME_LINE),
+            Rect::new(
+                row.x,
+                top + APP_NAME_LINE + APP_LINE_GAP,
+                row.width,
+                APP_TRACK_LINE,
+            ),
+        )
+    }
+
+    /// The fixed box the percentage is written in, at the trailing end of the name's own line.
+    ///
+    /// Fixed for the reason [`VALUE_WIDTH`] gives: a reading that measured itself would move the
+    /// name beside it every time the number gained a digit.
+    pub(crate) fn app_value(self, controls: &[Control], index: usize) -> Rect {
+        let column = self.app_column(controls, index);
+        let (name_line, _) = Self::app_lines(self.row_for(controls, index));
+        Rect::new(
+            column.x + column.width - VALUE_WIDTH,
+            name_line.y,
+            VALUE_WIDTH.min(column.width),
+            name_line.height,
+        )
+    }
+
+    /// Where the program's name goes, and where what it is playing goes beside it.
+    ///
+    /// The two share one line and one budget. The name takes [`APP_NAME_SHARE`] of it and the
+    /// subtitle what is left, each floored at [`APP_LABEL_FLOOR`] so a long name cannot squeeze
+    /// its neighbour down to an ellipsis and nothing else. With nothing playing the name takes
+    /// the whole budget rather than two thirds of it: there is no second label to leave room for,
+    /// and a name cut short beside empty space reads as a bug.
+    ///
+    /// The name's box is its own estimated run rather than its whole share, so the subtitle
+    /// follows the name instead of starting at a fixed column with a gap in front of it. Estimated
+    /// because a scene is composed before the renderer has shaped anything — [`pill::CHAR_BUDGET`]
+    /// is the shell's own answer to that, and the box is capped at the share either way, so an
+    /// over-generous estimate costs a few pixels of gap and never an overlap.
+    pub(crate) fn app_labels(
+        self,
+        controls: &[Control],
+        index: usize,
+        subtitle: bool,
+    ) -> (Rect, Option<Rect>) {
+        let column = self.app_column(controls, index);
+        let (line, _) = Self::app_lines(self.row_for(controls, index));
+        let value = self.app_value(controls, index);
+        let budget = (value.x - APP_VALUE_GAP - column.x).max(0.0);
+        if !subtitle {
+            return (Rect::new(column.x, line.y, budget, line.height), None);
+        }
+        let shared = (budget - APP_LABEL_GAP).max(0.0);
+        let mut name = (shared * APP_NAME_SHARE).max(APP_LABEL_FLOOR.min(shared));
+        let mut trailing = (shared - name).max(0.0);
+        if trailing < APP_LABEL_FLOOR {
+            trailing = APP_LABEL_FLOOR.min(shared);
+            name = (shared - trailing).max(0.0);
+        }
+        let run = controls
+            .get(index)
+            .map_or(0.0, |control| {
+                control.label.chars().count() as f32 * pill::CHAR_BUDGET
+            })
+            .min(name);
+        (
+            Rect::new(column.x, line.y, run, line.height),
+            Some(Rect::new(
+                column.x + run + APP_LABEL_GAP,
+                line.y,
+                (shared - run).max(0.0),
+                line.height,
+            )),
+        )
+    }
+
+    /// The control that silences one application, at its row's trailing edge.
+    ///
+    /// The shell's one glyph control, at the one measurement it is given everywhere else, and
+    /// centred against the whole two-line block rather than against either line — it belongs to
+    /// the row, not to the name or to the track.
+    pub(crate) fn mute(self, controls: &[Control], index: usize) -> Option<Rect> {
+        app_stream(controls.get(index))?;
+        let row = self.row_for(controls, index);
+        Some(Rect::new(
+            row.x + row.width - TRACK_INSET - CONTROL_SIZE,
+            row.y + (row.height - CONTROL_SIZE) * 0.5,
+            CONTROL_SIZE,
+            CONTROL_SIZE,
+        ))
     }
 
     /// Where the handle sits for a level, so a press and the thing it drags agree on one place.
@@ -891,12 +1071,12 @@ impl Layout {
         let track = self.track(controls, index);
         // The handle travels between the track's ends rather than over them: at nothing and at
         // full it is still wholly on the track, which is what makes both ends look reachable.
-        let travel = (track.width - QUICK_HANDLE).max(0.0);
+        let travel = (track.width - HANDLE_SIZE).max(0.0);
         Rect::new(
             track.x + travel * f32::from(value) / 100.0,
-            track.y + (track.height - QUICK_HANDLE) * 0.5,
-            QUICK_HANDLE,
-            QUICK_HANDLE,
+            track.y + (track.height - HANDLE_SIZE) * 0.5,
+            HANDLE_SIZE,
+            HANDLE_SIZE,
         )
     }
 
@@ -930,12 +1110,11 @@ impl Layout {
             if self.chevron(controls, index).is_some() {
                 targets.push(ControlTarget::Chevron(index));
             }
-            // A bare slider's mark is decoration, exactly as the reference draws it: no hover,
-            // no press, nothing but the level beside it. A stream's mark still mutes that
-            // stream, and a switch's glyph is the switch.
-            if matches!(control.kind, ControlKind::Switch { .. })
-                || (matches!(control.kind, ControlKind::Slider { .. }) && !is_quick(Some(control)))
-            {
+            // A slider's mark is decoration, exactly as the reference draws it: no hover, no
+            // press, nothing but the level beside it. That now goes for a per-application level
+            // too — its leading slot is the program's picture, and what silences it is the
+            // control at the row's other end. A switch's glyph is the switch.
+            if matches!(control.kind, ControlKind::Switch { .. }) {
                 targets.push(ControlTarget::Glyph(index));
             }
             // The audio cards' badges are the mute switches the reference wires them as, and
@@ -952,6 +1131,11 @@ impl Layout {
                 // would put the keyboard on a control that answers nothing.
                 ControlKind::Slider { .. } if control.can_act() => {
                     targets.push(ControlTarget::Track(index));
+                    // After the track, because that is the order the eye reads them in: the
+                    // level runs across the row and the control that silences it sits at the end.
+                    if self.mute(controls, index).is_some() {
+                        targets.push(ControlTarget::Mute(index));
+                    }
                 }
                 ControlKind::Slider { .. } => {}
                 // A card's body opens what it heads whether the card switches or reports:
@@ -997,6 +1181,7 @@ impl Layout {
         match target {
             ControlTarget::Glyph(index)
             | ControlTarget::Chevron(index)
+            | ControlTarget::Mute(index)
             | ControlTarget::Track(index) => index,
             ControlTarget::Entry { row, .. }
             | ControlTarget::Remove { row, .. }
@@ -1064,11 +1249,11 @@ impl Layout {
             {
                 return Some(ControlTarget::Chevron(index));
             }
-            // Only a slider's and a switch's glyph mean anything — muting, and toggling. On a
-            // list or a set of chips it is decoration, and it sits over the left edge of the
-            // first entry: letting it win there made that entry's leading inches inert.
-            let pressable = matches!(control.kind, ControlKind::Switch { .. })
-                || (matches!(control.kind, ControlKind::Slider { .. }) && !is_quick(Some(control)));
+            // Only a switch's glyph means anything now — toggling. On a list or a set of chips it
+            // is decoration, and it sits over the left edge of the first entry: letting it win
+            // there made that entry's leading inches inert. On a per-application level it is the
+            // program's picture, and what silences that program is checked below.
+            let pressable = matches!(control.kind, ControlKind::Switch { .. });
             let mutes = matches!(
                 control.id,
                 ControlId::Output | ControlId::Input | ControlId::Ethernet
@@ -1081,8 +1266,16 @@ impl Layout {
                 // resolving to nothing is also what keeps the pointer from lighting on it.
                 ControlKind::Slider { .. } if !control.can_act() => {}
                 ControlKind::Slider { .. } => {
-                    // A hair-thin track is hard to hit, so the whole row's right half accepts a
-                    // press. The glyph is checked first, so muting still wins where they meet.
+                    // Before the track, because the track's press band is the whole row's height
+                    // and would otherwise swallow a control standing inside it.
+                    if self
+                        .mute(controls, index)
+                        .is_some_and(|mute| mute.contains(x, y))
+                    {
+                        return Some(ControlTarget::Mute(index));
+                    }
+                    // A track is a thin band and hard to hit, so the whole row's height accepts a
+                    // press anywhere along its length.
                     let track = self.track(controls, index);
                     let row = self.row_for(controls, index);
                     if x >= track.x && x <= track.x + track.width && row.contains(x, y) {
@@ -1412,6 +1605,17 @@ fn is_quick(control: Option<&Control>) -> bool {
     })
 }
 
+/// The program behind a level, when the level belongs to one.
+///
+/// The one question that tells a per-application row from every other slider, asked in one place
+/// so the geometry, the hit test and the drawing cannot answer it three ways.
+fn app_stream(control: Option<&Control>) -> Option<&model::AppStream> {
+    match control?.kind {
+        ControlKind::Slider { ref app, .. } => app.as_ref(),
+        _ => None,
+    }
+}
+
 /// The line a card draws under its name, or nothing when the control is not drawn as a card.
 ///
 /// Only a compact switch is: it is one fact with two states, which is exactly what a name over a
@@ -1507,6 +1711,171 @@ fn wifi_scan_action(row: Rect) -> Rect {
         size,
         size,
     )
+}
+
+/// One application's own level, which is the panel's only two-line control.
+///
+/// Its shape is the reference's: the program's picture at the leading edge, its name and what it
+/// is playing sharing a line with the reading, its track directly under those words, and the
+/// control that silences it standing at the trailing edge against the whole block. Every measure
+/// comes from [`Layout`], so what answers a press is what was drawn.
+fn draw_app_level(
+    scene: &mut OverlayScene,
+    layout: Layout,
+    index: usize,
+    all: &[Control],
+    app: &model::AppStream,
+    paint: RowPaint,
+) {
+    let RowPaint {
+        pointer_hover,
+        keyboard_focus,
+        colors,
+        ..
+    } = paint;
+    let highlighted = |target| pointer_hover == Some(target) || keyboard_focus == Some(target);
+    let control = &all[index];
+    let ControlKind::Slider { value, muted, .. } = control.kind else {
+        return;
+    };
+
+    // The picture, in a slot that is there whether or not one resolves. A row that reserved its
+    // leading space only when a bitmap arrived would move its own words as the icons load, which
+    // is the rule a notification card already keeps for the same reason.
+    let slot = layout.glyph_for(all, index);
+    let bitmap = app.icon.as_ref().map(|icon| BitmapIconSlot {
+        desktop_entry: icon.desktop_entry.clone(),
+        icon_name: icon.icon_name.clone(),
+    });
+    if let Some(bitmap) = bitmap.clone() {
+        scene.icon_requests.push(BitmapIconRequest {
+            bitmap,
+            width: slot.width,
+            height: slot.height,
+        });
+    }
+    scene.icons.push(OverlayIcon {
+        bitmap,
+        bounds: slot,
+        // Nothing resolved is still a row about an application. The generic mark reads in the
+        // muted ink rather than in the row's own: it is standing in for a picture, not saying
+        // anything the picture would not have said.
+        fallback: OverlayIconGlyph {
+            content: control.glyph.to_owned(),
+            visual_bounds: slot,
+            style: TextStyle::new(FontStack::SYMBOLS, BADGE_GLYPH_SIZE, colors.text_muted),
+        },
+    });
+
+    let (name_bounds, subtitle_bounds) = layout.app_labels(all, index, app.subtitle.is_some());
+    let mut name = text(
+        &control.label,
+        name_bounds,
+        name_bounds.text_baseline(CARD_TITLE_SIZE),
+        CARD_TITLE_SIZE,
+        colors.text,
+        TextAlignment::Start,
+    );
+    // The program is the subject of its own row, exactly as a card's name is of its card.
+    name.style = name
+        .style
+        .with_weight(crate::shared::ui::FontWeight::Semibold);
+    scene.text.push(name);
+    if let Some((subtitle, bounds)) = app.subtitle.as_deref().zip(subtitle_bounds) {
+        scene.text.push(text(
+            subtitle,
+            bounds,
+            // Centred in the same line the name is, so the two sit on one optical middle rather
+            // than on one baseline — a 12px run sharing a 14px run's baseline reads as having
+            // slipped.
+            bounds.text_baseline(VALUE_SIZE),
+            VALUE_SIZE,
+            colors.text_muted,
+            TextAlignment::Start,
+        ));
+    }
+    let reading = layout.app_value(all, index);
+    scene.text.push(text(
+        &format!("{value}%"),
+        reading,
+        reading.text_baseline(VALUE_SIZE),
+        VALUE_SIZE,
+        colors.text_muted,
+        TextAlignment::End,
+    ));
+
+    // The same track and the same knob the quick levels at the top of the panel are drawn with,
+    // from the same constants: this is one control, and a mixer whose sliders looked unlike the
+    // volume slider two sections up would be saying they do different kinds of thing.
+    let track = layout.track(all, index);
+    scene.shapes.push(RoundedRect::new(
+        track,
+        CornerRadii::all(track.height * 0.5),
+        colors.slider_track,
+    ));
+    let handle = layout.handle(all, index, value);
+    // The fill stops under the handle rather than at the value, so the two meet instead of the
+    // fill running out from beneath a knob that is still moving.
+    let filled = handle.x + handle.width * 0.5 - track.x;
+    if filled > 0.0 {
+        scene.shapes.push(RoundedRect::new(
+            Rect::new(track.x, track.y, filled, track.height),
+            CornerRadii::all(track.height * 0.5),
+            // Silenced, the level is still set — it is just not coming out. The fill goes quiet
+            // rather than away, which is what the quick levels already do and what keeps the
+            // value the user gets back on unmute visible while it is off.
+            if muted {
+                colors.text_muted
+            } else {
+                colors.accent
+            },
+        ));
+    }
+    let mut knob = RoundedRect::new(
+        handle,
+        CornerRadii::all(HANDLE_SIZE * 0.5),
+        if muted {
+            colors.text_muted
+        } else {
+            colors.text
+        },
+    );
+    // The accent ring is what ties the knob to the fill it rides on.
+    if !muted {
+        knob.border = Some(Border {
+            width: 1.0,
+            color: colors.accent,
+        });
+    }
+    scene.shapes.push(knob);
+
+    if let Some(mute) = layout.mute(all, index) {
+        let hovered = highlighted(ControlTarget::Mute(index));
+        // A mute somebody pressed is a toggle that is on, and this panel draws an engaged toggle
+        // in the accent everywhere else — a lit card badge, a filled switch. So the control wears
+        // the accent and its mark the accent's own foreground. Under the pointer it gives way to
+        // the shared hover pair, because a control being pointed at has to answer the pointer
+        // before it answers its own state.
+        scene.shapes.push(control::circle(
+            mute,
+            if muted && !hovered {
+                colors.accent
+            } else {
+                colors.control.fill(hovered)
+            },
+        ));
+        scene.text.push(glyph_text(
+            model::volume_glyph(value, muted),
+            mute,
+            mute.glyph_baseline(control::GLYPH_SIZE),
+            control::GLYPH_SIZE,
+            if muted && !hovered {
+                colors.on_accent
+            } else {
+                colors.control.mark(hovered)
+            },
+        ));
+    }
 }
 
 fn draw_row(
@@ -1621,6 +1990,16 @@ fn draw_row(
                 colors.row
             },
         ));
+    }
+
+    // A per-application level is a card of its own shape — a picture, two lines of words over a
+    // track, and one control at the far end — and it is drawn whole here rather than threaded
+    // through the badge-and-one-line path every other row shares. Nothing below this applies to
+    // it: it heads no section, its leading slot is a picture rather than a badge, and its name
+    // sits beside a subtitle instead of above a state.
+    if let Some(app) = app_stream(Some(control)) {
+        draw_app_level(scene, layout, index, all, app, paint);
+        return;
     }
 
     if let Some(chevron) = layout.chevron(all, index) {
@@ -1896,7 +2275,7 @@ fn draw_row(
                 let handle = layout.handle(all, index, *value);
                 let mut knob = RoundedRect::new(
                     handle,
-                    CornerRadii::all(QUICK_HANDLE * 0.5),
+                    CornerRadii::all(HANDLE_SIZE * 0.5),
                     if muted {
                         colors.text_muted
                     } else {
@@ -2312,6 +2691,7 @@ mod tests {
                 ControlKind::WifiScan { .. } => wifi_scan_action(layout.row_for(controls, index)),
                 _ => layout.glyph_for(controls, index),
             },
+            ControlTarget::Mute(index) => layout.mute(controls, index)?,
             ControlTarget::Entry { row, option } => layout.device(controls, row, option),
             ControlTarget::Remove { row, option } => layout.remove(controls, row, option)?,
             ControlTarget::Option { row, option } => match &controls[row].kind {
@@ -2319,6 +2699,36 @@ mod tests {
                 _ => return None,
             },
         })
+    }
+
+    /// One application's own level, the panel's only two-line control.
+    fn app_row(name: &str, value: u8, muted: bool, app: model::AppStream) -> Control {
+        Control {
+            id: ControlId::Stream(7),
+            section: None,
+            glyph: "\u{f0386}",
+            label: name.into(),
+            kind: ControlKind::Slider {
+                value,
+                muted,
+                app: Some(app),
+            },
+        }
+    }
+
+    /// The quick level the mixer's sliders have to look like.
+    fn quick_row(value: u8) -> Control {
+        Control {
+            id: ControlId::OutputLevel,
+            section: None,
+            glyph: "\u{f028}",
+            label: "Output volume".into(),
+            kind: ControlKind::Slider {
+                value,
+                muted: false,
+                app: None,
+            },
+        }
     }
 
     fn wifi_control(options: Vec<DeviceOption>) -> Control {
@@ -2367,6 +2777,7 @@ mod tests {
                 kind: ControlKind::Slider {
                     value: 40,
                     muted: false,
+                    app: None,
                 },
             },
             Control {
@@ -2377,6 +2788,7 @@ mod tests {
                 kind: ControlKind::Slider {
                     value: 20,
                     muted: false,
+                    app: None,
                 },
             },
             card(ControlId::Ethernet, "enp6s0", "Connected", true),
@@ -2693,6 +3105,7 @@ mod tests {
                 kind: ControlKind::Slider {
                     value: 50,
                     muted: false,
+                    app: None,
                 },
             },
         ];
@@ -3249,7 +3662,11 @@ mod tests {
             section: None,
             glyph: "",
             label: "Brightness".into(),
-            kind: ControlKind::Slider { value: 0, muted },
+            kind: ControlKind::Slider {
+                value: 0,
+                muted,
+                app: None,
+            },
         };
         let absent = vec![level(true)];
         let present = vec![level(false)];
@@ -3357,6 +3774,7 @@ mod tests {
             kind: ControlKind::Slider {
                 value: 50,
                 muted: false,
+                app: None,
             },
         }];
         let colors = Colors::resolve(&Theme::DEFAULT.palette);
@@ -3426,6 +3844,7 @@ mod tests {
             kind: ControlKind::Slider {
                 value: 40,
                 muted: true,
+                app: None,
             },
         }];
         let scene = compose(view(&stream));
@@ -3477,6 +3896,7 @@ mod tests {
                     kind: ControlKind::Slider {
                         value: 40,
                         muted: true,
+                        app: None,
                     },
                 },
                 wifi_control(vec![
@@ -3767,6 +4187,7 @@ mod tests {
             ..heading(ControlKind::Slider {
                 value: 50,
                 muted: false,
+                app: None,
             })
         }];
         let scene = compose(View {
@@ -3788,6 +4209,7 @@ mod tests {
             ..heading(ControlKind::Slider {
                 value: 0,
                 muted: false,
+                app: None,
             })
         }];
         let layout = Layout::anchored(1920, 1080, 960.0, &quick, 0);
@@ -3805,7 +4227,7 @@ mod tests {
         }
         assert_eq!(layout.handle(&quick, 0, 0).x, track.x);
         assert_eq!(
-            layout.handle(&quick, 0, 100).x + QUICK_HANDLE,
+            layout.handle(&quick, 0, 100).x + HANDLE_SIZE,
             track.x + track.width
         );
     }
@@ -3815,6 +4237,7 @@ mod tests {
         let heads = [heading(ControlKind::Slider {
             value: 50,
             muted: false,
+            app: None,
         })];
         let layout = Layout::anchored(600, 600, 300.0, &heads, 0);
         let track = layout.track(&heads, 0);
@@ -4562,6 +4985,7 @@ mod tests {
             kind: ControlKind::Slider {
                 value: 50,
                 muted: false,
+                app: None,
             },
         }
     }
@@ -4621,11 +5045,13 @@ mod tests {
             ..heading(ControlKind::Slider {
                 value: 50,
                 muted: false,
+                app: None,
             })
         }];
         let heads = [heading(ControlKind::Slider {
             value: 50,
             muted: false,
+            app: None,
         })];
         let layout = Layout::anchored(600, 600, 300.0, &plain, 0);
 
@@ -4676,6 +5102,7 @@ mod tests {
             kind: ControlKind::Slider {
                 value,
                 muted: false,
+                app: None,
             },
         }]
     }
@@ -4766,6 +5193,7 @@ mod tests {
             kind: ControlKind::Slider {
                 value: 50,
                 muted: false,
+                app: None,
             },
         }];
         let layout = Layout::anchored(1920, 1080, 960.0, &controls, 0);
@@ -5396,6 +5824,7 @@ mod tests {
                 ControlKind::Slider {
                     value: 50,
                     muted: false,
+                    app: None,
                 },
             ),
             compact(
@@ -5405,6 +5834,7 @@ mod tests {
                 ControlKind::Slider {
                     value: 50,
                     muted: false,
+                    app: None,
                 },
             ),
             compact(
@@ -5463,6 +5893,7 @@ mod tests {
                 ControlKind::Slider {
                     value: 50,
                     muted: false,
+                    app: None,
                 },
             ),
             heading_control("Output devices"),
@@ -5869,5 +6300,313 @@ mod tests {
                 assert!(visible.iter().all(|option| *option < count));
             }
         }
+    }
+
+    // --- the per-application level -------------------------------------------------------
+
+    #[test]
+    fn an_application_level_stacks_a_name_line_over_a_track_line() {
+        // The shape the whole row is built on: two lines centred as one block, with the picture
+        // and the mute standing against the pair rather than against either half.
+        let rows = [app_row(
+            "mpv",
+            60,
+            false,
+            model::AppStream {
+                subtitle: Some("Big Buck Bunny".into()),
+                icon: None,
+            },
+        )];
+        let layout = Layout::anchored(1920, 1080, 960.0, &rows, 0);
+        let row = layout.row_for(&rows, 0);
+        let (name, _) = layout.app_labels(&rows, 0, true);
+        let track = layout.track(&rows, 0);
+        let icon = layout.glyph_for(&rows, 0);
+        let mute = layout.mute(&rows, 0).expect("an application level mutes");
+
+        // The name is on the upper line and the track on the lower, in that order and clear of
+        // each other.
+        assert!(name.y + name.height <= track.y, "{name:?} {track:?}");
+        // The block is centred: the air above the name and under the knob are the same.
+        let knob = layout.handle(&rows, 0, 60);
+        let above = name.y - row.y;
+        let below = row.y + row.height - (knob.y + knob.height);
+        assert!((above - below).abs() < 1.0, "{above} vs {below}");
+        // Both outer columns centre against the whole row, which is the whole block.
+        for column in [icon, mute] {
+            let centre = column.y + column.height * 0.5;
+            assert!(
+                (centre - (row.y + row.height * 0.5)).abs() < 0.01,
+                "{column:?} is not centred against the row"
+            );
+        }
+        // The words and the track share one leading edge: the track is the sibling below them.
+        assert_eq!(name.x, track.x);
+        // And the reading is the trailing end of the name's own line, not a column beside the
+        // track.
+        let reading = layout.app_value(&rows, 0);
+        assert_eq!(reading.y, name.y);
+        assert_eq!(reading.width, VALUE_WIDTH);
+        assert_eq!(reading.x + reading.width, track.x + track.width);
+    }
+
+    #[test]
+    fn the_icon_slot_is_reserved_whether_or_not_a_picture_resolves() {
+        // A row that reserved its leading space only when a bitmap arrived would move its own
+        // words as the icons load.
+        let named = [app_row(
+            "mpv",
+            60,
+            false,
+            model::AppStream {
+                subtitle: None,
+                icon: Some(model::AppIcon {
+                    desktop_entry: "mpv.desktop".into(),
+                    icon_name: "mpv".into(),
+                }),
+            },
+        )];
+        let bare = [app_row("mpv", 60, false, model::AppStream::default())];
+        let with = Layout::anchored(1920, 1080, 960.0, &named, 0);
+        let without = Layout::anchored(1920, 1080, 960.0, &bare, 0);
+
+        assert_eq!(with.glyph_for(&named, 0), without.glyph_for(&bare, 0));
+        assert_eq!(with.track(&named, 0), without.track(&bare, 0));
+        assert_eq!(
+            with.app_labels(&named, 0, false).0,
+            without.app_labels(&bare, 0, false).0
+        );
+
+        // Drawn, the slot is one icon either way: with a bitmap to fetch, or with the fallback
+        // mark alone and no request behind it.
+        let drawn = compose(view(&named));
+        assert_eq!(drawn.icons.len(), 1);
+        assert_eq!(drawn.icons[0].bounds, with.glyph_for(&named, 0));
+        assert!(drawn.icons[0].bitmap.is_some());
+        assert_eq!(drawn.icon_requests.len(), 1);
+        assert_eq!(drawn.icon_requests[0].width, APP_ICON);
+
+        let plain = compose(view(&bare));
+        assert_eq!(plain.icons.len(), 1);
+        assert_eq!(plain.icons[0].bounds, without.glyph_for(&bare, 0));
+        assert!(plain.icons[0].bitmap.is_none());
+        assert!(plain.icon_requests.is_empty());
+        // Nothing resolved is still a slot with something in it, in the ink a stand-in wears.
+        assert_eq!(
+            plain.icons[0].fallback.style.color,
+            Colors::resolve(&Theme::DEFAULT.palette).text_muted
+        );
+    }
+
+    #[test]
+    fn a_long_application_name_is_cut_rather_than_allowed_to_push_its_neighbours() {
+        let long = "A Program With A Preposterously Long Name That Nobody Would Ever Ship";
+        let rows = [app_row(
+            long,
+            60,
+            false,
+            model::AppStream {
+                subtitle: Some("and a track title just as long as the name above it".into()),
+                icon: None,
+            },
+        )];
+        let layout = Layout::anchored(1920, 1080, 960.0, &rows, 0);
+        let (name, subtitle) = layout.app_labels(&rows, 0, true);
+        let subtitle = subtitle.expect("something is playing");
+        let reading = layout.app_value(&rows, 0);
+
+        // Neither label reaches the reading, and neither is squeezed out of existence.
+        assert!(subtitle.x + subtitle.width <= reading.x - APP_VALUE_GAP + 0.01);
+        assert!(name.width >= APP_LABEL_FLOOR);
+        assert!(subtitle.width >= APP_LABEL_FLOOR);
+        // They do not overlap: the subtitle begins after the name's own box.
+        assert!(name.x + name.width <= subtitle.x);
+
+        // Both are drawn on one line with the ellipsis policy, so the cut is a cut and not a wrap.
+        let scene = compose(view(&rows));
+        let name_run = scene
+            .text
+            .iter()
+            .find(|item| item.content == long)
+            .expect("the name is drawn");
+        let constraint = name_run.constraint.expect("a bounded run");
+        assert_eq!(constraint.maximum_lines, 1);
+        assert_eq!(constraint.overflow, TextOverflow::EndEllipsis);
+        assert_eq!(constraint.maximum_width, name.width);
+    }
+
+    #[test]
+    fn an_application_playing_nothing_it_can_name_gives_its_whole_line_to_the_name() {
+        let with = [app_row(
+            "mpv",
+            60,
+            false,
+            model::AppStream {
+                subtitle: Some("Big Buck Bunny".into()),
+                icon: None,
+            },
+        )];
+        let without = [app_row("mpv", 60, false, model::AppStream::default())];
+        let layout = Layout::anchored(1920, 1080, 960.0, &with, 0);
+
+        let (shared, second) = layout.app_labels(&with, 0, true);
+        let (whole, none) = layout.app_labels(&without, 0, false);
+        assert!(second.is_some());
+        assert!(none.is_none());
+        assert!(whole.width > shared.width);
+        // The line the name had to itself runs the full budget: everything from the picture to
+        // the air before the reading.
+        let reading = layout.app_value(&without, 0);
+        assert_eq!(whole.x + whole.width, reading.x - APP_VALUE_GAP);
+
+        // And nothing is drawn where the second label would have been.
+        let scene = compose(view(&without));
+        assert_eq!(
+            scene
+                .text
+                .iter()
+                .filter(|item| item.content == "mpv")
+                .count(),
+            1
+        );
+        assert!(
+            scene
+                .text
+                .iter()
+                .all(|item| item.content != "Big Buck Bunny")
+        );
+    }
+
+    #[test]
+    fn the_trailing_control_is_what_a_press_on_it_resolves_to() {
+        let rows = [app_row("mpv", 60, false, model::AppStream::default())];
+        let layout = Layout::anchored(1920, 1080, 960.0, &rows, 0);
+        let mute = layout.mute(&rows, 0).expect("an application level mutes");
+
+        assert_eq!(
+            layout.target_at(mute.x + mute.width * 0.5, mute.y + mute.height * 0.5, &rows),
+            Some(ControlTarget::Mute(0))
+        );
+        // And it is what the walk offers, after the track it stands at the end of.
+        assert_eq!(
+            layout.targets(&rows),
+            vec![ControlTarget::Track(0), ControlTarget::Mute(0)]
+        );
+        // The leading slot is the program's picture now and answers nothing at all.
+        let icon = layout.glyph_for(&rows, 0);
+        assert_ne!(
+            layout.target_at(icon.x + icon.width * 0.5, icon.y + icon.height * 0.5, &rows),
+            Some(ControlTarget::Glyph(0))
+        );
+    }
+
+    #[test]
+    fn an_application_level_reads_as_the_same_slider_the_quick_levels_are() {
+        // The user's own requirement: one slider style in the panel. Same rail, same knob, same
+        // fill — only the length differs, because one of them shares its row with words.
+        let app = [app_row("mpv", 60, false, model::AppStream::default())];
+        let quick = [quick_row(60)];
+        let app_layout = Layout::anchored(1920, 1080, 960.0, &app, 0);
+        let quick_layout = Layout::anchored(1920, 1080, 960.0, &quick, 0);
+
+        let app_track = app_layout.track(&app, 0);
+        let quick_track = quick_layout.track(&quick, 0);
+        assert_eq!(app_track.height, quick_track.height);
+        assert_eq!(app_track.height, TRACK_HEIGHT);
+        let app_knob = app_layout.handle(&app, 0, 60);
+        let quick_knob = quick_layout.handle(&quick, 0, 60);
+        assert_eq!(app_knob.width, quick_knob.width);
+        assert_eq!(app_knob.height, HANDLE_SIZE);
+
+        // The quick row's own geometry is exactly what it was before the two were unified.
+        assert_eq!(quick_track.height, 8.0);
+        assert_eq!(quick_knob.width, 14.0);
+        assert_eq!(
+            quick_track.y,
+            quick_layout.row_for(&quick, 0).y + (ROW_HEIGHT - 8.0) * 0.5
+        );
+        assert_eq!(
+            quick_track.x,
+            quick_layout.row_for(&quick, 0).x + REPORT_INSET + QUICK_ICON_WIDTH + TRACK_INSET * 0.5
+        );
+
+        // Both are drawn the same way: a rail, an accent fill stopping under the knob, and a
+        // knob with the accent's ring on it.
+        let colors = Colors::resolve(&Theme::DEFAULT.palette);
+        for (rows, layout) in [(&app[..], app_layout), (&quick[..], quick_layout)] {
+            let scene = compose(view(rows));
+            let track = layout.track(rows, 0);
+            let knob = layout.handle(rows, 0, 60);
+            assert!(
+                scene
+                    .shapes
+                    .iter()
+                    .any(|shape| shape.bounds == track && shape.fill == colors.slider_track)
+            );
+            let fill = Rect::new(
+                track.x,
+                track.y,
+                knob.x + knob.width * 0.5 - track.x,
+                track.height,
+            );
+            assert!(
+                scene
+                    .shapes
+                    .iter()
+                    .any(|shape| shape.bounds == fill && shape.fill == colors.accent),
+                "no accent fill stopping under the knob"
+            );
+            assert!(
+                scene.shapes.iter().any(|shape| shape.bounds == knob
+                    && shape.fill == colors.text
+                    && shape
+                        .border
+                        .is_some_and(|border| border.color == colors.accent)),
+                "no knob with the accent's ring"
+            );
+        }
+    }
+
+    #[test]
+    fn a_silenced_application_says_so_at_the_control_that_silenced_it() {
+        // Never in red, which this shell does not use, and never by dimming the whole row: a row
+        // that went grey would be saying the control cannot be reached, which is what an
+        // unavailable level looks like. The mute is a toggle that is on, so it wears the accent
+        // every other engaged control in this panel wears — and the fill goes quiet, because the
+        // level is still set and the user gets it back on unmute.
+        let colors = Colors::resolve(&Theme::DEFAULT.palette);
+        let rows = [app_row("mpv", 60, true, model::AppStream::default())];
+        let layout = Layout::anchored(1920, 1080, 960.0, &rows, 0);
+        let scene = compose(view(&rows));
+        let mute = layout.mute(&rows, 0).expect("an application level mutes");
+        let track = layout.track(&rows, 0);
+        let knob = layout.handle(&rows, 0, 60);
+
+        assert!(
+            scene
+                .shapes
+                .iter()
+                .any(|shape| shape.bounds == mute && shape.fill == colors.accent),
+            "the control that silenced it does not read as switched on"
+        );
+        let fill = Rect::new(
+            track.x,
+            track.y,
+            knob.x + knob.width * 0.5 - track.x,
+            track.height,
+        );
+        assert!(
+            scene
+                .shapes
+                .iter()
+                .any(|shape| shape.bounds == fill && shape.fill == colors.text_muted)
+        );
+        // The row's own plate is untouched: silenced is not unavailable.
+        assert!(
+            scene
+                .shapes
+                .iter()
+                .any(|shape| shape.bounds == layout.row_for(&rows, 0) && shape.fill == colors.row)
+        );
     }
 }
