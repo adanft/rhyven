@@ -137,7 +137,28 @@ pub(crate) struct Colors {
     /// The hairline around the panel itself.
     panel_border: Color,
     row: Color,
+    /// The step a surface takes under the pointer.
+    ///
+    /// A surface role rather than an accent one. The reference layers its window bodies on the
+    /// floor, its cards and rows on `surface`, and its hovered chrome one step above that, so a
+    /// hover is spoken in the same language the panel is built from. Drawn in the accent's
+    /// neighbour instead, a hovered card filled with a tone louder than the badge it surrounds,
+    /// which reads as a state the row is in rather than as the pointer passing over it.
     row_hover: Color,
+    /// What is written on [`Self::row_hover`].
+    ///
+    /// Named rather than borrowed from `text`, for the reason [`Self::control`] gives: ink over a
+    /// fill has to move when the fill does. The accent's own foreground cannot serve here — it is
+    /// near-black, which is legible on the accent and invisible on a surface step.
+    on_row_hover: Color,
+    /// The hairline an entry grows while the pointer is anywhere on it.
+    ///
+    /// Not [`Self::row_hover`], because a hover tone is a step *between surfaces* and this line
+    /// has no surface to step from: the entry carries no border until the pointer arrives. One
+    /// pixel of a surface tone is what this shell draws every ordinary hairline in, so the entry
+    /// would read as having merely grown a border rather than as being pointed at. A notification
+    /// card names its own hover outline separately for the same reason.
+    row_hover_border: Color,
     text: Color,
     text_muted: Color,
     accent: Color,
@@ -160,7 +181,9 @@ impl Colors {
             panel: palette.background,
             panel_border: palette.border,
             row: palette.surface,
-            row_hover: palette.secondary,
+            row_hover: palette.surface_hover,
+            on_row_hover: palette.text,
+            row_hover_border: palette.secondary,
             text: palette.text,
             text_muted: palette.text_muted,
             // The reference's accent for lit badges, lit subtitles and slider fills is its
@@ -753,9 +776,13 @@ impl Layout {
     pub(crate) fn glyph_for(self, controls: &[Control], index: usize) -> Rect {
         let row = self.row_for(controls, index);
         if is_quick(controls.get(index)) {
-            // No badge behind it, so the mark is only as wide as the mark.
+            // No badge behind it, so the mark is only as wide as the mark — and with no plate
+            // under the row either, [`REPORT_INSET`] is the only thing holding the mark off the
+            // panel, exactly as it is for the plateless report below. A plated row can afford the
+            // narrower [`TRACK_INSET`] because its own plate already stands the contents off the
+            // panel's edge; these two have no plate to do it for them.
             return Rect::new(
-                row.x + TRACK_INSET,
+                row.x + REPORT_INSET,
                 row.y + (row.height - QUICK_ICON_WIDTH) * 0.5,
                 QUICK_ICON_WIDTH,
                 QUICK_ICON_WIDTH,
@@ -821,14 +848,22 @@ impl Layout {
     pub(crate) fn track(self, controls: &[Control], index: usize) -> Rect {
         let row = self.row_for(controls, index);
         let left = self.glyph_for(controls, index);
+        // Measured from the mark rather than from the row, so whatever inset put the mark where
+        // it is carries the track's start with it and the two can never overlap.
         let start = left.x + left.width + TRACK_INSET * 0.5;
         if is_quick(controls.get(index)) {
             // Centred in the row, and running to its far edge — except where an arrow is
             // already sitting there. With no name and no reading to make room for, everything
             // after the mark is the level, but a track under a chevron would still be a track
             // that cannot be dragged along its last twenty pixels.
+            //
+            // That far edge is [`REPORT_INSET`], the same air the mark is held off by: the row is
+            // plateless at both ends, so the inset it keeps is the whole of what separates the
+            // level from the panel. Everything a press means — the handle, the fill and
+            // [`Self::percent_at`] — is measured off this rectangle, so the shorter track is
+            // read the same way it is drawn.
             let width =
-                (row.x + row.width - TRACK_INSET - Self::section_inset(controls, index) - start)
+                (row.x + row.width - REPORT_INSET - Self::section_inset(controls, index) - start)
                     .max(0.0);
             return Rect::new(
                 start,
@@ -1659,9 +1694,12 @@ fn draw_row(
                 colors.text_muted
             }
         });
-        let glyph_color = if glyph_hovered || (card && lit) {
-            // Every filled badge writes in the fill's own foreground — accent and hover fills
-            // alike drown ordinary ink.
+        let glyph_color = if glyph_hovered {
+            // Every filled badge writes in its own fill's foreground, and the two fills no longer
+            // share one: a hover is a surface step, so the mark on it is ordinary ink, while the
+            // accent's near-black foreground would sink into it.
+            colors.on_row_hover
+        } else if card && lit {
             colors.on_accent
         } else if muted && !is_quick(Some(control)) {
             // A mute the user pressed is a toggle that is on, which is how the reference draws
@@ -1749,7 +1787,7 @@ fn draw_row(
             title_baseline,
             CARD_TITLE_SIZE,
             if body_hovered {
-                colors.on_accent
+                colors.on_row_hover
             } else {
                 colors.text
             },
@@ -1770,7 +1808,7 @@ fn draw_row(
             // give way to the hover ink: on that fill, an accent subtitle is the one line that
             // would stop being legible.
             if body_hovered {
-                colors.on_accent
+                colors.on_row_hover
             } else if lit {
                 colors.accent
             } else {
@@ -1944,7 +1982,7 @@ fn draw_row(
                 if entry_hovered {
                     entry_card.border = Some(Border {
                         width: 1.0,
-                        color: colors.row_hover,
+                        color: colors.row_hover_border,
                     });
                 }
                 scene.shapes.push(entry_card);
@@ -1964,7 +2002,7 @@ fn draw_row(
                 // press goes, so "Disconnect" needs no second tone to say it again.
                 let word = action_word(device);
                 let word_color = if action_hovered {
-                    colors.on_accent
+                    colors.on_row_hover
                 } else {
                     match (device.action, device.is_default) {
                         (RowAction::Pick, true) | (RowAction::Busy, _) => colors.text_muted,
@@ -1998,7 +2036,7 @@ fn draw_row(
                         remove.text_baseline(VALUE_SIZE),
                         VALUE_SIZE,
                         if remove_hovered {
-                            colors.on_accent
+                            colors.on_row_hover
                         } else {
                             colors.accent
                         },
@@ -2466,7 +2504,7 @@ mod tests {
             border.border,
             Some(Border {
                 width: 1.0,
-                color: COLORS.row_hover,
+                color: COLORS.row_hover_border,
             })
         );
     }
@@ -3610,8 +3648,8 @@ mod tests {
         };
         assert_eq!(ink(&resting, "Wireless"), colors.text);
         assert_eq!(ink(&resting, "Enabled"), colors.accent);
-        assert_eq!(ink(&hovered, "Wireless"), colors.on_accent);
-        assert_eq!(ink(&hovered, "Enabled"), colors.on_accent);
+        assert_eq!(ink(&hovered, "Wireless"), colors.on_row_hover);
+        assert_eq!(ink(&hovered, "Enabled"), colors.on_row_hover);
 
         // The badge keeps its own hover: it turns the thing on, and the body opens its details.
         // A badge that lit with the body would promise the press it does not take.
@@ -3624,6 +3662,59 @@ mod tests {
                     .any(|shape| shape.bounds == badge && shape.fill == colors.accent)
             );
         }
+    }
+
+    #[test]
+    fn a_hovered_card_takes_a_surface_step_and_never_the_accent() {
+        let card = [Control {
+            section: Some(Section::Bluetooth),
+            ..heading(ControlKind::Switch {
+                on: true,
+                state: "Enabled".into(),
+            })
+        }];
+        let palette = &Theme::DEFAULT.palette;
+        let colors = Colors::resolve(palette);
+        let layout = Layout::anchored(1920, 1080, 960.0, &card, 0);
+        let bounds = layout.row_for(&card, 0);
+        let hovered = compose(View {
+            pointer_hover: Some(ControlTarget::Chevron(0)),
+            ..view(&card)
+        });
+        let fill = hovered
+            .shapes
+            .iter()
+            .find(|shape| shape.bounds == bounds)
+            .expect("a hovered card is filled")
+            .fill;
+
+        // A hover is a step between surfaces, which is how the reference layers this panel:
+        // bodies on the floor, rows on `surface`, anything under the pointer one above that.
+        assert_eq!(fill, palette.surface_hover);
+        // And emphatically not an accent role. A whole card filled with one says the thing is
+        // switched on — which is the badge's sentence, and the badge says it alone.
+        assert_ne!(fill, colors.accent);
+        assert_ne!(fill, palette.secondary);
+        // Which the badge goes on doing while the body is merely pointed at.
+        assert!(
+            hovered
+                .shapes
+                .iter()
+                .any(|shape| shape.bounds == layout.glyph_for(&card, 0)
+                    && shape.fill == colors.accent)
+        );
+        // The ink follows the fill it sits on. The accent's own foreground is near-black, which
+        // is what makes it legible on the accent and invisible on a surface step.
+        assert_eq!(
+            hovered
+                .text
+                .iter()
+                .find(|run| run.content == "Wireless")
+                .expect("a hovered card still writes its name")
+                .style
+                .color,
+            colors.on_row_hover
+        );
     }
 
     #[test]
@@ -4574,6 +4665,87 @@ mod tests {
         assert!(layout.chevron(&controls, 0).is_none());
     }
 
+    /// A quick level, built by id rather than by kind: [`is_quick`] is a fact about which control
+    /// this is, and a slider on any other row is a plated one.
+    fn quick_level(value: u8) -> [Control; 1] {
+        [Control {
+            id: ControlId::OutputVolume,
+            section: None,
+            glyph: "\u{f028}",
+            label: "Output volume".into(),
+            kind: ControlKind::Slider {
+                value,
+                muted: false,
+            },
+        }]
+    }
+
+    #[test]
+    fn a_quick_level_keeps_the_reports_air_at_both_of_its_ends() {
+        let quick = quick_level(50);
+        let layout = Layout::anchored(1920, 1080, 960.0, &quick, 0);
+        let row = layout.row_for(&quick, 0);
+        let mark = layout.glyph_for(&quick, 0);
+        let track = layout.track(&quick, 0);
+
+        // Plateless at both ends, exactly as an adapter report is: with no plate to stand its
+        // contents off the panel, the row's own inset is the whole of what does it.
+        assert_eq!(mark.x, row.x + REPORT_INSET);
+        assert_eq!(track.x + track.width, row.x + row.width - REPORT_INSET);
+        // Wider air did not put the track under the mark: the track is measured from the mark,
+        // so it clears it by the same gap whatever inset the row keeps.
+        assert!(track.x >= mark.x + mark.width);
+        assert!(track.width > 0.0);
+
+        // One row family widened, not the shared inset. The plated rows keep what they had.
+        assert_eq!(TRACK_INSET, Theme::DEFAULT.metrics.space.lg);
+        assert_eq!(REPORT_INSET, Theme::DEFAULT.metrics.space.xxl);
+        assert!(REPORT_INSET > TRACK_INSET);
+        let plated = [Control {
+            id: ControlId::Stream(7),
+            ..quick_level(50)[0].clone()
+        }];
+        let plated_layout = Layout::anchored(1920, 1080, 960.0, &plated, 0);
+        let plated_row = plated_layout.row_for(&plated, 0);
+        assert_eq!(plated_layout.glyph_for(&plated, 0).x, plated_row.x + 6.0);
+    }
+
+    #[test]
+    fn a_quick_drag_reads_the_track_it_was_drawn_on() {
+        let quick = quick_level(50);
+        let layout = Layout::anchored(1920, 1080, 960.0, &quick, 0);
+        let row = layout.row_for(&quick, 0);
+        let mark = layout.glyph_for(&quick, 0);
+        let track = layout.track(&quick, 0);
+
+        // The press map spans exactly the rectangle the track is drawn as. Written against the
+        // row's own inset rather than against `track()`, so a track that moved without its hit
+        // map — or a hit map that moved without the track — cannot satisfy both halves.
+        assert_eq!(
+            layout.percent_at(&quick, 0, mark.x + mark.width + TRACK_INSET * 0.5),
+            0
+        );
+        assert_eq!(
+            layout.percent_at(&quick, 0, row.x + row.width - REPORT_INSET),
+            100
+        );
+        // The old, narrower end is now short of the track, where a press reads as nothing rather
+        // than as some level the pointer is not actually over.
+        assert!(layout.percent_at(&quick, 0, row.x + row.width - TRACK_INSET) == 100);
+        assert!(track.x > row.x + TRACK_INSET);
+
+        // And every position between the ends resolves to the fraction it stands at, so a drag
+        // sets the value its own handle is being dragged to.
+        for percent in [0_u8, 25, 50, 75, 100] {
+            let x = track.x + track.width * f32::from(percent) / 100.0;
+            assert_eq!(layout.percent_at(&quick, 0, x), percent);
+            // What that value then draws stays on the track it was read from.
+            let handle = layout.handle(&quick, 0, percent);
+            assert!(handle.x >= track.x);
+            assert!(handle.x + handle.width <= track.x + track.width);
+        }
+    }
+
     fn heading(kind: ControlKind) -> Control {
         Control {
             id: ControlId::Wireless,
@@ -4604,7 +4776,7 @@ mod tests {
         let colors = Colors::resolve(&Theme::DEFAULT.palette);
 
         assert_eq!(row.width, layout.panel.width - PANEL_PADDING * 2.0);
-        assert_eq!(track.x + track.width, row.x + row.width - TRACK_INSET);
+        assert_eq!(track.x + track.width, row.x + row.width - REPORT_INSET);
         assert!(scene.shapes.iter().any(|shape| shape.bounds == handle));
         assert!(!scene.text.iter().any(|run| run.content == "50%"));
         assert!(
@@ -5140,7 +5312,7 @@ mod tests {
             shape.bounds == entry
                 && shape
                     .border
-                    .is_some_and(|border| border.color == colors.row_hover)
+                    .is_some_and(|border| border.color == colors.row_hover_border)
         }));
         assert!(
             scene
@@ -5176,7 +5348,7 @@ mod tests {
                 shape.bounds == entry
                     && shape
                         .border
-                        .is_some_and(|border| border.color == colors.row_hover)
+                        .is_some_and(|border| border.color == colors.row_hover_border)
             }));
             assert!(
                 scene

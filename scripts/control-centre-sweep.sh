@@ -965,10 +965,13 @@ DEVICE_HEIGHT=48  # DEVICE_HEIGHT, one list entry
 DEVICE_GAP=4      # DEVICE_GAP, the frame inset around a non-audio list
 GLYPH_BOX=38       # GLYPH_BOX, the badge behind a card's mark
 QUICK_ICON_WIDTH=22 # QUICK_ICON_WIDTH, the mark slot on a quick slider and on
-# a plateless adapter report — the latter starts REPORT_INSET in from the row's
-# own left edge rather than at the plate inset of 6, and that mark is where its
-# toggle is pressed
-REPORT_INSET=24 # REPORT_INSET, the air an adapter report keeps at both its ends
+# a plateless adapter report — both start REPORT_INSET in from the row's own left
+# edge rather than at the plate inset of 6, and on the report that mark is where
+# its toggle is pressed
+TRACK_INSET=12 # TRACK_INSET, the inset every plated row keeps
+REPORT_INSET=24 # REPORT_INSET, the air the plateless rows — the adapter reports
+# and the quick sliders — keep at both of their ends, having no plate of their own
+# to stand their contents off the panel
 CONTROL_SIZE=24   # control::SIZE, the circular glyph controls
 SWITCH_WIDTH=44   # SWITCH_WIDTH
 EMPTY_HEIGHT=58   # EMPTY_HEIGHT, the "nothing was found" row
@@ -1000,9 +1003,18 @@ badge_x() { echo $(($1 + 6 + GLYPH_BOX / 2)); }
 # A card's body is everything right of the badge; pressing it opens the section.
 body_x() { echo $(($1 + GLYPH_BOX + 6 + (HALF_W - GLYPH_BOX - 6) / 2)); }
 
-# A quick slider's track runs from row.x + 40 to row.x + row.width - 12.
+# A quick slider is plateless at both ends, so it keeps REPORT_INSET there rather
+# than the plated rows' 12: its mark starts at row.x + REPORT_INSET, and the track
+# starts half a TRACK_INSET past the mark and runs to row.x + row.width -
+# REPORT_INSET. That is row.x + 52 to row.x + row.width - 24 (scene.rs, glyph_for
+# and track, the `is_quick` branches).
+#
+# The application-mixer rows borrow this too. Those are plated sliders with their
+# own geometry, but every mixer step only needs a point somewhere on the track
+# rather than a known fraction of it, and this lands well inside theirs.
 track_x() { # row_x row_width percent
-    local start=$(($1 + 40)) end=$(($1 + $2 - PANEL_PADDING))
+    local start=$(($1 + REPORT_INSET + QUICK_ICON_WIDTH + TRACK_INSET / 2))
+    local end=$(($1 + $2 - REPORT_INSET))
     echo $((start + (end - start) * $3 / 100))
 }
 

@@ -2778,6 +2778,51 @@ mod tests {
     }
 
     #[test]
+    fn a_drag_along_a_quick_track_sets_the_level_it_is_drawn_at() {
+        let mut feature = fixture();
+        let row = slider_row(&feature);
+        let layout = feature.layout();
+        let track = layout.track(&feature.rows, row);
+        let y = (track.y + track.height * 0.5) as i32;
+        // A pointer arrives as whole pixels, so each fraction is taken at the pixel a drag could
+        // really be delivered at rather than at an exact quarter of the track.
+        let sample =
+            |percent: u8| (track.x + track.width * f32::from(percent) / 100.0).round() as i32;
+
+        // The press and every motion after it read the pointer in the same coordinates the track
+        // is drawn in, so widening the row's inset moved the drawing and the drag together. A map
+        // left behind on the old, longer track would answer every one of these too high.
+        let start = sample(25);
+        press_at(&mut feature, start as f32, y as f32);
+        assert_eq!(feature.dragging, Some(row));
+        assert_eq!(
+            drafted(&feature),
+            Some(layout.percent_at(&feature.rows, row, start as f32))
+        );
+
+        for percent in [50_u8, 75, 100, 0] {
+            let x = sample(percent);
+            feature.handle_input(SessionInputEvent::PointerMoved { x, y });
+            let drawn = layout.percent_at(&feature.rows, row, x as f32);
+            assert_eq!(drafted(&feature), Some(drawn));
+            // And that map is the fraction of the track it was sampled at, to the nearest pixel
+            // the pointer could land on.
+            assert!(
+                drawn.abs_diff(percent) <= 1,
+                "{percent}% of the track read back as {drawn}%"
+            );
+        }
+
+        // Both ends stay reachable: the wider inset shortened the track without putting either
+        // end beyond where a drag can go.
+        assert_eq!(layout.percent_at(&feature.rows, row, track.x), 0);
+        assert_eq!(
+            layout.percent_at(&feature.rows, row, track.x + track.width),
+            100
+        );
+    }
+
+    #[test]
     fn a_pointer_that_leaves_mid_drag_goes_back_to_what_actually_went_out() {
         let mut feature = fixture();
         let row = slider_row(&feature);
