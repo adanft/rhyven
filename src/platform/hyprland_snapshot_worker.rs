@@ -539,8 +539,19 @@ mod tests {
 
     #[test]
     fn dispatch_is_coalesced_and_does_not_publish_snapshot_results() {
-        let (commands, invoked) = mpsc::sync_channel(2);
+        let (commands, invoked) = mpsc::sync_channel(3);
+        // The worker is held inside a request while the two demands that must coalesce are
+        // submitted, so the collapse is what the slot does rather than what the scheduler
+        // happened to allow. Left to a race, a worker that woke between the two submits would
+        // dispatch both — correctly, since the slot only ever holds the latest — and the test
+        // would fail on machines that are simply quick enough, which is what it used to do.
+        let (release, held) = mpsc::channel::<()>();
+        let (entered, waiting) = mpsc::sync_channel::<()>(1);
         let worker = HyprlandSnapshotWorker::with_requester(Box::new(move |_, command| {
+            // Only the first request waits: once the sender is dropped every later `recv` fails
+            // straight away, so the worker is never held up again.
+            let _ = entered.try_send(());
+            held.recv().ok();
             commands.send(command.to_owned()).unwrap();
             Some("ok".into())
         }))
@@ -549,23 +560,51 @@ mod tests {
             request: "request".into(),
             event: "event".into(),
         };
-        assert!(worker.submit_dispatch(DispatchDemand {
-            id: 1,
-            connection_epoch: 4,
-            paths: paths.clone()
-        }));
-        assert!(worker.submit_dispatch(DispatchDemand {
-            id: 2,
-            connection_epoch: 4,
-            paths
-        }));
+        // Admission is nonblocking and answers `false` on contention, which is a "try again",
+        // not a failure — and the worker holds the state briefly each time round its loop.
+        let submit = |id: i32| {
+            for _ in 0..10_000 {
+                if worker.submit_dispatch(DispatchDemand {
+                    id,
+                    connection_epoch: 4,
+                    paths: paths.clone(),
+                }) {
+                    return;
+                }
+                std::thread::yield_now();
+            }
+            panic!("the worker never admitted dispatch {id}");
+        };
+        // One dispatch to occupy the worker…
+        submit(9);
+        waiting
+            .recv_timeout(std::time::Duration::from_secs(2))
+            .expect("the worker should reach the request it is held at");
+        // …and the pair that has nowhere to go but the one slot while it is held there.
+        submit(1);
+        submit(2);
+        release.send(()).unwrap();
+        drop(release);
+
+        assert_eq!(
+            invoked
+                .recv_timeout(std::time::Duration::from_secs(2))
+                .unwrap(),
+            "dispatch hl.dsp.focus({ workspace = 9 })"
+        );
+        // The second demand overwrote the first in the slot, so only it is ever asked for.
         assert_eq!(
             invoked
                 .recv_timeout(std::time::Duration::from_secs(2))
                 .unwrap(),
             "dispatch hl.dsp.focus({ workspace = 2 })"
         );
-        std::thread::sleep(std::time::Duration::from_millis(1));
+        assert!(
+            invoked
+                .recv_timeout(std::time::Duration::from_millis(50))
+                .is_err(),
+            "the coalesced demand should be the last thing dispatched"
+        );
         assert!(worker.drain().is_empty());
     }
 
