@@ -6,8 +6,10 @@
 //! for a later nonblocking retry, while the worker waits to deliver accepted
 //! decoded results.
 
+use crate::platform::apps;
 use crate::platform::icon::{IconPixels, decode, resolve, resolve_in_dir};
 use std::os::fd::{AsRawFd, FromRawFd, OwnedFd, RawFd};
+use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc::{self, Receiver, SyncSender, TryRecvError, TrySendError};
@@ -192,12 +194,7 @@ fn run_worker(
         if cancelled.load(Ordering::Acquire) {
             break;
         }
-        let resolved = resolve_key(&request.key);
-        let pixels = match &resolved {
-            Ok(Some(path)) => decode(path, request.key.width, request.key.height),
-            Ok(None) => Err("icon lookup returned no local file".into()),
-            Err(error) => Err(format!("icon lookup failed: {error}")),
-        };
+        let (resolved, pixels) = resolve_key(&request.key);
         if let Some(diagnostics) = &diagnostics
             && diagnostics.matches(&request.key.icon_name)
         {
@@ -212,26 +209,75 @@ fn run_worker(
     }
 }
 
-/// Resolves a key's name to a file, honouring its own directory before any installed theme.
+/// Resolves and decodes a key, honouring the sender before the application desktop entry.
 ///
 /// The directory wins when it has the file: an application that says where its icon lives is
-/// more specific than a theme that happens to define the same name.
-fn resolve_key(key: &IconBitmapKey) -> Result<Option<std::path::PathBuf>, String> {
-    if !key.theme_dir.is_empty()
-        && let Some(path) = resolve_in_dir(std::path::Path::new(&key.theme_dir), &key.icon_name)
-    {
-        return Ok(Some(path));
+/// more specific than a theme that happens to define the same name. An absent, unresolved, or
+/// undecodable sender icon then falls back to the exact desktop file's own `Icon` value.
+fn resolve_key(key: &IconBitmapKey) -> (Option<PathBuf>, Result<IconPixels, String>) {
+    let desktop_icon = apps::icon_for_desktop_entry(&key.desktop_entry);
+    resolve_key_with(
+        key,
+        desktop_icon.as_deref(),
+        |name, sender_owned| {
+            if sender_owned
+                && !key.theme_dir.is_empty()
+                && let Some(path) = resolve_in_dir(Path::new(&key.theme_dir), name)
+            {
+                return Ok(Some(path));
+            }
+            resolve(name, i32::try_from(key.width).unwrap_or(i32::MAX))
+        },
+        decode,
+    )
+}
+
+fn resolve_key_with(
+    key: &IconBitmapKey,
+    desktop_icon: Option<&str>,
+    mut resolve_icon: impl FnMut(&str, bool) -> Result<Option<PathBuf>, String>,
+    mut decode_icon: impl FnMut(&Path, u32, u32) -> Result<IconPixels, String>,
+) -> (Option<PathBuf>, Result<IconPixels, String>) {
+    let candidates = [
+        (!key.icon_name.is_empty()).then_some((key.icon_name.as_str(), true)),
+        desktop_icon
+            .filter(|name| !name.is_empty() && *name != key.icon_name.as_str())
+            .map(|name| (name, false)),
+    ];
+    let mut last_path = None;
+    let mut last_error = None;
+    for (name, sender_owned) in candidates.into_iter().flatten() {
+        match resolve_icon(name, sender_owned) {
+            Ok(Some(path)) => match decode_icon(&path, key.width, key.height) {
+                Ok(pixels) => return (Some(path), Ok(pixels)),
+                Err(error) => {
+                    last_path = Some(path);
+                    last_error = Some(error);
+                }
+            },
+            Ok(None) => {
+                last_path = None;
+                last_error = Some(format!("icon lookup returned no local file for {name}"));
+            }
+            Err(error) => {
+                last_path = None;
+                last_error = Some(format!("icon lookup failed for {name}: {error}"));
+            }
+        }
     }
-    resolve(&key.icon_name, i32::try_from(key.width).unwrap_or(i32::MAX))
+    (
+        last_path,
+        Err(last_error.unwrap_or_else(|| "icon lookup returned no local file".into())),
+    )
 }
 
 fn report_icon_diagnostic(
     key: &IconBitmapKey,
-    resolved: &Result<Option<std::path::PathBuf>, String>,
+    resolved: &Option<PathBuf>,
     pixels: &Result<IconPixels, String>,
 ) {
     let (path, extension) = match resolved {
-        Ok(Some(path)) => (
+        Some(path) => (
             path.canonicalize()
                 .map(|path| format!("{path:?}"))
                 .unwrap_or_else(|error| format!("error:{error}")),
@@ -239,8 +285,7 @@ fn report_icon_diagnostic(
                 .and_then(|extension| extension.to_str())
                 .unwrap_or("none"),
         ),
-        Ok(None) => ("no-result".into(), "none"),
-        Err(_) => ("error".into(), "none"),
+        None => ("no-result".into(), "none"),
     };
     let decoded = match pixels {
         Ok(pixels) => format!("{}x{}", pixels.width, pixels.height),
@@ -311,12 +356,113 @@ mod tests {
         }
     }
 
+    fn pixels() -> IconPixels {
+        IconPixels {
+            width: 1,
+            height: 1,
+            pixels: vec![255; 4],
+        }
+    }
+
     #[test]
     fn bitmap_key_is_stable_across_request_generations() {
         assert_eq!(request(1).key, request(2).key);
         let mut resized = request(1).key;
         resized.width = 96;
         assert_ne!(request(1).key, resized);
+
+        let mut another_application = request(1).key;
+        another_application.desktop_entry = "org.example.Other.desktop".into();
+        assert_ne!(request(1).key, another_application);
+    }
+
+    #[test]
+    fn empty_sender_icon_uses_the_desktop_entry_icon() {
+        let mut key = request(1).key;
+        key.icon_name.clear();
+        let mut resolved = Vec::new();
+
+        let (path, result) = resolve_key_with(
+            &key,
+            Some("desktop-icon"),
+            |name, sender_owned| {
+                resolved.push((name.to_owned(), sender_owned));
+                Ok(Some(PathBuf::from(name)))
+            },
+            |_, _, _| Ok(pixels()),
+        );
+
+        assert_eq!(path, Some(PathBuf::from("desktop-icon")));
+        assert!(result.is_ok());
+        assert_eq!(resolved, [("desktop-icon".into(), false)]);
+    }
+
+    #[test]
+    fn failed_sender_icon_uses_the_desktop_entry_icon() {
+        let key = request(1).key;
+        let mut decoded = Vec::new();
+
+        let (path, result) = resolve_key_with(
+            &key,
+            Some("desktop-icon"),
+            |name, _| Ok(Some(PathBuf::from(name))),
+            |path, _, _| {
+                decoded.push(path.to_path_buf());
+                if path == Path::new("example") {
+                    Err("sender icon is undecodable".into())
+                } else {
+                    Ok(pixels())
+                }
+            },
+        );
+
+        assert_eq!(path, Some(PathBuf::from("desktop-icon")));
+        assert!(result.is_ok());
+        assert_eq!(
+            decoded,
+            [PathBuf::from("example"), PathBuf::from("desktop-icon")]
+        );
+    }
+
+    #[test]
+    fn valid_sender_icon_wins_over_the_desktop_entry_icon() {
+        let key = request(1).key;
+        let mut resolved = Vec::new();
+
+        let (path, result) = resolve_key_with(
+            &key,
+            Some("desktop-icon"),
+            |name, sender_owned| {
+                resolved.push((name.to_owned(), sender_owned));
+                Ok(Some(PathBuf::from(name)))
+            },
+            |_, _, _| Ok(pixels()),
+        );
+
+        assert_eq!(path, Some(PathBuf::from("example")));
+        assert!(result.is_ok());
+        assert_eq!(resolved, [("example".into(), true)]);
+    }
+
+    #[test]
+    fn missing_sender_and_failed_desktop_icons_return_no_pixels() {
+        let key = request(1).key;
+
+        let (path, result) = resolve_key_with(
+            &key,
+            Some("desktop-icon"),
+            |name, _| {
+                if name == "example" {
+                    Ok(None)
+                } else {
+                    Ok(Some(PathBuf::from(name)))
+                }
+            },
+            |_, _, _| Err("desktop icon is undecodable".into()),
+        );
+
+        assert_eq!(path, Some(PathBuf::from("desktop-icon")));
+        assert!(result.is_err());
     }
 
     #[test]

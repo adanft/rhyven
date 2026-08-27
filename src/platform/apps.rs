@@ -49,6 +49,66 @@ pub fn discover() -> Vec<AppEntry> {
     apps
 }
 
+/// Returns the icon owned by one exact desktop-file ID.
+///
+/// Notification hints conventionally omit the `.desktop` suffix, while discovered IDs include
+/// it. No application name or fuzzy matching participates in this lookup.
+pub(crate) fn icon_for_desktop_entry(desktop_entry: &str) -> Option<String> {
+    icon_for_desktop_entry_in_roots(desktop_entry, &application_roots())
+}
+
+fn icon_for_desktop_entry_in_roots(desktop_entry: &str, roots: &[PathBuf]) -> Option<String> {
+    let desktop_entry = normalized_desktop_entry(desktop_entry)?;
+    let file_name = format!("{desktop_entry}.desktop");
+    for root in roots {
+        let path = root.join(&file_name);
+        let Ok(metadata) = fs::metadata(&path) else {
+            continue;
+        };
+        if !metadata.is_file() || metadata.len() > MAX_DESKTOP_FILE_BYTES {
+            continue;
+        }
+        let Ok(contents) = fs::read_to_string(path) else {
+            continue;
+        };
+        if let Some(icon) = desktop_entry_icon(&contents) {
+            return Some(icon);
+        }
+    }
+    None
+}
+
+fn normalized_desktop_entry(desktop_entry: &str) -> Option<&str> {
+    let desktop_entry = desktop_entry
+        .strip_suffix(".desktop")
+        .unwrap_or(desktop_entry);
+    (!desktop_entry.is_empty()
+        && !desktop_entry.contains(['/', '\0'])
+        && !matches!(desktop_entry, "." | ".."))
+    .then_some(desktop_entry)
+}
+
+fn desktop_entry_icon(contents: &str) -> Option<String> {
+    let mut in_entry = false;
+    for line in contents.lines() {
+        let line = line.trim();
+        if line.starts_with('[') && line.ends_with(']') {
+            in_entry = line == "[Desktop Entry]";
+            continue;
+        }
+        if !in_entry || line.is_empty() || line.starts_with('#') {
+            continue;
+        }
+        let Some((key, value)) = line.split_once('=') else {
+            continue;
+        };
+        if key.trim() == "Icon" {
+            return Some(unescape(value.trim()));
+        }
+    }
+    None
+}
+
 fn application_roots() -> Vec<PathBuf> {
     let data_home = env::var_os("XDG_DATA_HOME")
         .filter(|value| Path::new(value).is_absolute())
@@ -298,7 +358,10 @@ fn parse_exec(
 
 #[cfg(test)]
 mod tests {
-    use super::{application_roots_from, parse_desktop_entry, parse_exec, scan_root};
+    use super::{
+        application_roots_from, icon_for_desktop_entry_in_roots, normalized_desktop_entry,
+        parse_desktop_entry, parse_exec, scan_root,
+    };
     use std::path::{Path, PathBuf};
     #[test]
     fn parser_rejects_hidden_entries_and_keeps_terminal_entries() {
@@ -378,6 +441,61 @@ mod tests {
         let app = parse_desktop_entry("org.test.App.desktop", Path::new("a"), "[Desktop Entry]\nType=Application\nName=App\nGenericName=Test\nExec=app --flag\nKeywords=test;demo;\nIcon=app-icon\n").unwrap();
         assert!(app.matches("demo"));
         assert_eq!(app.icon.as_deref(), Some("app-icon"));
+    }
+
+    #[test]
+    fn desktop_entry_hint_normalization_only_removes_the_optional_suffix() {
+        assert_eq!(
+            normalized_desktop_entry("org.example.App.desktop"),
+            Some("org.example.App")
+        );
+        assert_eq!(
+            normalized_desktop_entry("org.example.App"),
+            Some("org.example.App")
+        );
+        assert_eq!(normalized_desktop_entry(""), None);
+        assert_eq!(normalized_desktop_entry("../org.example.App"), None);
+        assert_ne!(
+            normalized_desktop_entry("org.example.App"),
+            normalized_desktop_entry("example-app")
+        );
+    }
+
+    #[test]
+    fn exact_hidden_and_no_display_entries_still_supply_notification_icons() {
+        let root = std::env::temp_dir().join(format!(
+            "wayface-app-icons-{}-{:?}",
+            std::process::id(),
+            std::thread::current().id()
+        ));
+        let _ = std::fs::remove_dir_all(&root);
+        std::fs::create_dir(&root).expect("the application root is created");
+        std::fs::write(
+            root.join("org.example.Hidden.desktop"),
+            "[Desktop Entry]\nHidden=true\nIcon=hidden-icon\n",
+        )
+        .expect("the hidden entry is written");
+        std::fs::write(
+            root.join("org.example.NoDisplay.desktop"),
+            "[Desktop Entry]\nNoDisplay=true\nIcon=no-display-icon\n",
+        )
+        .expect("the no-display entry is written");
+        let roots = [root.clone()];
+
+        assert_eq!(
+            icon_for_desktop_entry_in_roots("org.example.Hidden", &roots).as_deref(),
+            Some("hidden-icon")
+        );
+        assert_eq!(
+            icon_for_desktop_entry_in_roots("org.example.NoDisplay.desktop", &roots).as_deref(),
+            Some("no-display-icon")
+        );
+        assert_eq!(
+            icon_for_desktop_entry_in_roots("org.example.Other", &roots),
+            None
+        );
+
+        std::fs::remove_dir_all(root).expect("the application root is removed");
     }
 
     #[test]
