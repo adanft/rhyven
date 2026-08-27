@@ -69,6 +69,19 @@ pub(crate) enum Link {
     Other,
 }
 
+/// The wireless radio's own connection, whether or not it carries the default route.
+///
+/// Separate from [`Link`]: a machine with a cable in routes through it even while its wifi is
+/// connected, and a module built from the primary connection would read such a radio as idle
+/// forever. Present exactly when a wireless device is activated.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct WirelessConnection {
+    /// The network's name, when the access point could be resolved.
+    pub ssid: Option<String>,
+    /// Signal strength as a percentage, which is how NetworkManager already reports it.
+    pub strength: u8,
+}
+
 /// Whether the Bluetooth adapter exists and is switched on.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) enum BluetoothState {
@@ -87,6 +100,9 @@ pub(crate) struct SystemServices {
     pub bluetooth_connected: u32,
     /// Whether the wireless radio is on, which is not the same as being connected by it.
     pub wireless_enabled: Option<bool>,
+    /// The wireless radio's own connection, when it has one. Independent of `link`: the default
+    /// route going over a cable says nothing about whether the radio is carrying a network.
+    pub wireless: Option<WirelessConnection>,
     /// The picture this user set for themselves, when they set one.
     pub avatar: Option<PathBuf>,
     /// What to call them. Their chosen name if they set one, their login name otherwise.
@@ -102,6 +118,7 @@ pub(crate) fn read(bus: &SystemBus) -> SystemServices {
         bluetooth: read_bluetooth(bus),
         bluetooth_connected: read_bluetooth_connected(bus),
         wireless_enabled: read_wireless_enabled(bus),
+        wireless: read_wireless_connection(bus),
         avatar: read_user_avatar(bus),
         name: read_user_name(bus),
     }
@@ -207,6 +224,78 @@ fn read_wireless(bus: &SystemBus, active: &str) -> Link {
 /// control that conflated the two would appear to turn the radio off by unplugging ethernet.
 pub(crate) fn read_wireless_enabled(bus: &SystemBus) -> Option<bool> {
     bus.bool(WIRELESS_ENABLED)
+}
+
+/// The wireless radio's own connection, resolved from the device rather than from the route.
+///
+/// Walks the device list for a wireless adapter NetworkManager reports as activated, then reads
+/// the access point it is associated to. Each hop may fail on its own — a device that vanished, a
+/// scan still in flight — and an activated adapter with an unresolved access point is still a
+/// connected radio, so it is reported with whatever detail could be resolved.
+fn read_wireless_connection(bus: &SystemBus) -> Option<WirelessConnection> {
+    const NM: &str = "org.freedesktop.NetworkManager";
+    const DEVICE: &str = "org.freedesktop.NetworkManager.Device";
+    const WIRELESS: &str = "org.freedesktop.NetworkManager.Device.Wireless";
+    const ACCESS_POINT: &str = "org.freedesktop.NetworkManager.AccessPoint";
+    /// The `NM_DEVICE_TYPE_WIFI` and `NM_DEVICE_STATE_ACTIVATED` values.
+    const DEVICE_TYPE_WIFI: u32 = 2;
+    const STATE_ACTIVATED: u32 = 100;
+
+    let device = bus
+        .path_array(Property {
+            service: NM,
+            path: "/org/freedesktop/NetworkManager",
+            interface: NM,
+            name: "Devices",
+        })
+        .into_iter()
+        .find(|path| {
+            bus.u32(Property {
+                service: NM,
+                path,
+                interface: DEVICE,
+                name: "DeviceType",
+            }) == Some(DEVICE_TYPE_WIFI)
+                && bus.u32(Property {
+                    service: NM,
+                    path,
+                    interface: DEVICE,
+                    name: "State",
+                }) == Some(STATE_ACTIVATED)
+        })?;
+
+    let access_point = bus
+        .string(Property {
+            service: NM,
+            path: &device,
+            interface: WIRELESS,
+            name: "ActiveAccessPoint",
+        })
+        .filter(|path| path != "/");
+
+    let Some(access_point) = access_point else {
+        return Some(WirelessConnection {
+            ssid: None,
+            strength: 0,
+        });
+    };
+    Some(WirelessConnection {
+        ssid: bus.byte_string(Property {
+            service: NM,
+            path: &access_point,
+            interface: ACCESS_POINT,
+            name: "Ssid",
+        }),
+        strength: bus
+            .u8(Property {
+                service: NM,
+                path: &access_point,
+                interface: ACCESS_POINT,
+                name: "Strength",
+            })
+            .unwrap_or(0)
+            .min(100),
+    })
 }
 
 /// The property that switches the wireless radio.

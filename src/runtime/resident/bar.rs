@@ -1243,7 +1243,7 @@ impl ResidentRuntime {
             right.push(bar_modules::network_throughput(self.traffic.throughput()));
         }
         right.extend(bar_modules::wifi(
-            self.services.link.as_ref(),
+            self.services.wireless.as_ref(),
             self.services.wireless_enabled,
         ));
         right.extend(

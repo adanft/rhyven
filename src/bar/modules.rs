@@ -13,7 +13,7 @@ use crate::platform::audio::Endpoint;
 use crate::platform::backlight::Brightness;
 use crate::platform::battery::{Battery, ChargeState};
 use crate::platform::network::{Throughput, format_rate};
-use crate::platform::system_services::{BluetoothState, Link, PowerProfile};
+use crate::platform::system_services::{BluetoothState, PowerProfile, WirelessConnection};
 use crate::platform::tray::{ItemStatus, TrayItem};
 
 /// A bell.
@@ -192,14 +192,18 @@ pub(crate) fn power_profile(profile: PowerProfile) -> ModuleContent {
 ///
 /// A wired link gets no module at all: a cable is not a stance anyone reads or toggles from a
 /// bar. The radio is — so the module exists exactly when the machine has one, shows the signal
-/// it is carrying when it is the link, and stays visible dimmed when someone switched it off.
-pub(crate) fn wifi(link: Option<&Link>, wireless_enabled: Option<bool>) -> Option<ModuleContent> {
+/// the radio is carrying while it is connected, and stays visible dimmed when someone switched
+/// it off.
+pub(crate) fn wifi(
+    wireless: Option<&WirelessConnection>,
+    wireless_enabled: Option<bool>,
+) -> Option<ModuleContent> {
     let enabled = wireless_enabled?;
-    if let Some(Link::Wireless { strength, .. }) = link {
+    if let Some(connection) = wireless {
         return Some(ModuleContent::valued(
             ModuleId::Wifi,
             GLYPH_WIFI_CONNECTED,
-            format!("{strength}%"),
+            format!("{}%", connection.strength),
             ModuleTint::Engaged,
         ));
     }
@@ -631,23 +635,24 @@ mod tests {
     fn the_wifi_module_reports_the_radio_not_the_route() {
         // No wireless hardware, no module — not even a dimmed one.
         assert!(wifi(None, None).is_none());
-        // A cable never earns a module; the radio's own state is what shows.
-        let idle = wifi(Some(&Link::Wired), Some(true)).expect("an idle radio still shows");
+        // A radio that is on but carrying nothing still shows; one switched off shows dimmed.
+        let idle = wifi(None, Some(true)).expect("an idle radio still shows");
         assert_eq!(idle.tint, ModuleTint::Normal);
         assert!(idle.value().is_none());
-        let off = wifi(Some(&Link::Wired), Some(false)).expect("a radio switched off still shows");
+        let off = wifi(None, Some(false)).expect("a radio switched off still shows");
         assert_eq!(off.tint, ModuleTint::Muted);
-        // Carrying the route states the signal and wears the accent.
-        let carrying = wifi(
-            Some(&Link::Wireless {
+        // A connected radio states the signal and wears the accent — even beside a cable, whose
+        // default route says nothing about whether the radio is carrying a network.
+        let connected = wifi(
+            Some(&WirelessConnection {
                 ssid: None,
                 strength: 76,
             }),
             Some(true),
         )
-        .expect("a carrying radio shows");
-        assert_eq!(carrying.value(), Some("76%"));
-        assert_eq!(carrying.tint, ModuleTint::Engaged);
+        .expect("a connected radio shows");
+        assert_eq!(connected.value(), Some("76%"));
+        assert_eq!(connected.tint, ModuleTint::Engaged);
     }
 
     #[test]

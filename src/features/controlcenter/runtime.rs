@@ -2372,6 +2372,7 @@ mod tests {
                 bluetooth: Some(BluetoothState::Powered),
                 bluetooth_connected: 0,
                 wireless_enabled: Some(true),
+                wireless: None,
                 avatar: None,
                 name: None,
             },
