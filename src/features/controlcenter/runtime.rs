@@ -2703,6 +2703,7 @@ mod tests {
         feature.wired_profiles = vec![Profile {
             name: "Wired connection 1".into(),
             path: "/profile/1".into(),
+            interface: Some("enp6s0".into()),
             active: true,
         }];
         feature.resized(1920, 1080);

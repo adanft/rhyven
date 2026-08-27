@@ -2,7 +2,7 @@ use super::model::ControlIntent;
 use super::runtime::ControlCenterSnapshot;
 use crate::platform::system_bus::SystemBus;
 use crate::platform::wifi::JoinOutcome;
-use crate::platform::{audio, backlight, bluetooth, network_devices, system_services, wifi};
+use crate::platform::{audio, backlight, bluetooth, log, network_devices, system_services, wifi};
 use std::collections::VecDeque;
 use std::os::fd::RawFd;
 #[cfg(test)]
@@ -54,6 +54,22 @@ pub(crate) enum WorkerAction {
 pub(crate) struct JoinReport {
     pub ssid: String,
     pub outcome: JoinOutcome,
+}
+
+/// The wired profile this panel last took down, kept so the next "on" can put that one back.
+///
+/// It lives in the worker thread's own loop state: created with the thread, lent to each batch,
+/// dropped when the panel closes. Not in the snapshot, because a snapshot is a reading of the
+/// machine and this is a memory of what this panel did to it — publishing it would let a stale
+/// generation resurrect it. Not in the feature either, because both the intent that writes it and
+/// the intent that reads it run over here, and a memory that has to cross the mailbox to reach
+/// its own reader is a memory with two chances to be wrong.
+#[derive(Default)]
+struct WiredMemory {
+    /// The settings object of the last profile this panel successfully deactivated. Cleared the
+    /// moment one comes back up: it has served its purpose, and holding it would let a profile
+    /// switched off minutes ago outrank one the user has since chosen by hand.
+    taken_down: Option<String>,
 }
 
 #[derive(Default)]
@@ -178,6 +194,9 @@ impl RefreshWorker {
             .spawn(move || {
                 let (lock, signal) = &*worker_state;
                 let mut generation: u64 = 0;
+                // Outlives every batch and nothing else: what the toggle turned off has to still
+                // be known when it is turned back on, and must not survive the panel.
+                let mut wired = WiredMemory::default();
                 loop {
                     let mut mailbox = lock.lock().expect("control center worker mailbox");
                     while mailbox.actions.is_empty() && !mailbox.demand && !mailbox.stopping {
@@ -192,6 +211,7 @@ impl RefreshWorker {
                     drop(mailbox);
                     let (snapshot, reported) = apply_actions(
                         actions,
+                        &mut wired,
                         #[cfg(test)]
                         worker_observer.as_deref(),
                         #[cfg(test)]
@@ -328,6 +348,10 @@ fn same_resource(left: &WorkerAction, right: &WorkerAction) -> bool {
         (ControlIntent::SetVolume { .. }, ControlIntent::SetVolume { .. })
         | (ControlIntent::SetBrightness { .. }, ControlIntent::SetBrightness { .. })
         | (ControlIntent::SetWireless(_), ControlIntent::SetWireless(_))
+        // One cable, one toggle. Mashing the badge queued an activation per press, and each one
+        // asks the daemon to bring a link up — a queue of them is several seconds of the panel
+        // fighting itself over a resource with exactly one state.
+        | (ControlIntent::SetEthernet(_), ControlIntent::SetEthernet(_))
         | (ControlIntent::SetBluetooth(_), ControlIntent::SetBluetooth(_))
         | (ControlIntent::SetBluetoothScanning(_), ControlIntent::SetBluetoothScanning(_))
         | (
@@ -344,6 +368,7 @@ fn same_resource(left: &WorkerAction, right: &WorkerAction) -> bool {
 
 fn apply_actions(
     actions: Vec<WorkerAction>,
+    wired: &mut WiredMemory,
     #[cfg(test)] observer: Option<&(dyn Fn() + Send + Sync)>,
     #[cfg(test)] reader: &(dyn Fn() -> ControlCenterSnapshot + Send + Sync),
     #[cfg(not(test))] _observer: Option<&()>,
@@ -358,7 +383,7 @@ fn apply_actions(
     for intent in actions {
         // The last join in a batch wins: two of them is somebody who answered twice, and the
         // second is the one they are waiting on.
-        if let Some(report) = apply_action(&intent, bus.as_ref(), &before) {
+        if let Some(report) = apply_action(&intent, bus.as_ref(), &before, wired) {
             reported = Some(report);
         }
         #[cfg(test)]
@@ -377,6 +402,7 @@ fn apply_action(
     action: &WorkerAction,
     bus: Option<&SystemBus>,
     snapshot: &ControlCenterSnapshot,
+    wired: &mut WiredMemory,
 ) -> Option<JoinReport> {
     match action {
         WorkerAction::Intent(intent)
@@ -388,7 +414,7 @@ fn apply_action(
                     outcome: wifi::join(ssid, None),
                 });
             }
-            apply_intent(intent, bus, snapshot);
+            apply_intent(intent, bus, snapshot, wired);
             None
         }
         WorkerAction::JoinSecret { ssid, password } => Some(JoinReport {
@@ -406,7 +432,12 @@ fn apply_action(
     }
 }
 
-fn apply_intent(intent: &ControlIntent, bus: Option<&SystemBus>, snapshot: &ControlCenterSnapshot) {
+fn apply_intent(
+    intent: &ControlIntent,
+    bus: Option<&SystemBus>,
+    snapshot: &ControlCenterSnapshot,
+    wired: &mut WiredMemory,
+) {
     match intent {
         ControlIntent::SetVolume { direction, percent } => {
             audio::set_volume(snapshot.audio.sink, *direction, *percent);
@@ -483,22 +514,35 @@ fn apply_intent(intent: &ControlIntent, bus: Option<&SystemBus>, snapshot: &Cont
         }
         ControlIntent::SetEthernet(up) => {
             if let Some(bus) = bus {
-                let profile = if *up {
-                    snapshot.wired_profiles.first()
-                } else {
-                    snapshot
-                        .wired_profiles
-                        .iter()
-                        .find(|profile| profile.active)
+                let Some(profile) = network_devices::wired_toggle_target(
+                    &snapshot.wired_profiles,
+                    &snapshot.adapters,
+                    wired.taken_down.as_deref(),
+                    *up,
+                ) else {
+                    // Nothing was even attempted, so the toggle will spring back on the next
+                    // reading with no trace of why. Said out loud, because a press that quietly
+                    // does nothing is the exact failure this arm used to produce.
+                    log::line(
+                        log::Level::Error,
+                        ETHERNET,
+                        if *up {
+                            "no saved wired profile matches a port this machine has"
+                        } else {
+                            "no saved wired profile is applied"
+                        },
+                    );
+                    return;
                 };
-                if let Some(profile) = profile {
-                    network_devices::set_profile_active(bus, &profile.path, *up);
-                }
+                let path = profile.path.clone();
+                set_wired(bus, wired, path, *up);
             }
         }
         ControlIntent::UseWiredProfile { path, active } => {
             if let Some(bus) = bus {
-                network_devices::set_profile_active(bus, path, !active);
+                // Pressing a listed profile applies it, or takes it down when it is the applied
+                // one — the same two acts the toggle makes, so it remembers the same way.
+                set_wired(bus, wired, path.clone(), !active);
             }
         }
         // Answered by the panel itself and never by the machine: two of them decide what a
@@ -507,6 +551,35 @@ fn apply_intent(intent: &ControlIntent, bus: Option<&SystemBus>, snapshot: &Cont
         | ControlIntent::AnswerEnterprise { .. }
         | ControlIntent::RevealSecret => {}
     }
+}
+
+/// The one key every wired failure speaks under, so a log is grepped by the thing that broke.
+const ETHERNET: &str = "controlcenter.ethernet";
+
+/// Applies or takes down one wired profile, keeps the memory of it, and says so when refused.
+///
+/// The returned answer used to be dropped on the floor, which made a request NetworkManager
+/// refused — no compatible device, no permission, no cable — indistinguishable from one it
+/// accepted. There is no modal open behind an Ethernet press to put a reason in, the way there is
+/// behind a Wi-Fi passphrase, so the reason goes to the log rather than into a surface invented
+/// for it.
+fn set_wired(bus: &SystemBus, wired: &mut WiredMemory, path: String, up: bool) {
+    if !network_devices::set_profile_active(bus, &path, up) {
+        log::line(
+            log::Level::Error,
+            ETHERNET,
+            if up {
+                "NetworkManager refused to bring the wired link up"
+            } else {
+                "NetworkManager refused to take the wired link down"
+            },
+        );
+        return;
+    }
+    // Only a request the daemon accepted is worth remembering, and only taking one down leaves
+    // anything to remember: on the way back up the memory is spent, and keeping it would let it
+    // outrank a profile chosen since.
+    wired.taken_down = (!up).then_some(path);
 }
 
 fn read_snapshot() -> ControlCenterSnapshot {
@@ -561,6 +634,47 @@ mod tests {
             })
             .collect::<Vec<_>>();
         assert_eq!(values.into_iter().copied().collect::<Vec<_>>(), [10, 90]);
+    }
+
+    #[test]
+    fn mashing_the_ethernet_badge_coalesces_into_one_request() {
+        // One cable has one state, and each queued press asks the daemon to change it. Left to
+        // queue, five presses are five activations racing each other over seconds.
+        let mut mailbox = Mailbox::default();
+        for up in [true, false, true, false, true] {
+            queue_action(
+                &mut mailbox,
+                WorkerAction::Intent(ControlIntent::SetEthernet(up)),
+            );
+        }
+
+        assert_eq!(mailbox.actions.len(), 1);
+        // And the one left is the last press, which is the state the user is actually asking for.
+        assert!(matches!(
+            mailbox.actions.front(),
+            Some(WorkerAction::Intent(ControlIntent::SetEthernet(true)))
+        ));
+    }
+
+    #[test]
+    fn the_ethernet_toggle_does_not_swallow_an_unrelated_request() {
+        // Coalescing is per resource. A wireless press queued between two wired ones has to
+        // survive them, or one badge would eat another's press.
+        let mut mailbox = Mailbox::default();
+        queue_action(
+            &mut mailbox,
+            WorkerAction::Intent(ControlIntent::SetEthernet(false)),
+        );
+        queue_action(
+            &mut mailbox,
+            WorkerAction::Intent(ControlIntent::SetWireless(false)),
+        );
+        queue_action(
+            &mut mailbox,
+            WorkerAction::Intent(ControlIntent::SetEthernet(true)),
+        );
+
+        assert_eq!(mailbox.actions.len(), 2);
     }
 
     #[test]

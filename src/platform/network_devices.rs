@@ -245,6 +245,14 @@ pub(crate) struct Profile {
     pub name: String,
     /// The settings object, which is what activating one is addressed to.
     pub path: String,
+    /// The port this profile is pinned to, when it is pinned to one at all.
+    ///
+    /// NetworkManager stores it as `connection.interface-name`, and a profile carrying one can
+    /// only ever be applied to a device by that exact name — asked to apply it on a machine with
+    /// no such device, the daemon finds nothing compatible and refuses. An absent key and the
+    /// empty string it also spells absence as both arrive here as `None`, which means the
+    /// opposite: bound to no particular port, so any compatible one will carry it.
+    pub interface: Option<String>,
     /// Whether this is the profile currently applied.
     pub active: bool,
 }
@@ -294,6 +302,12 @@ pub(crate) fn profiles(bus: &SystemBus) -> Vec<Profile> {
             }
             Some(Profile {
                 name: settings(&["connection", "id"])?,
+                // Absent for a profile bound to no particular port, and NetworkManager writes
+                // that absence two ways — no key at all, or the key set to nothing. Both are the
+                // same fact and both have to read as `None`, or an empty name would be matched
+                // against every device and answer for none of them.
+                interface: settings(&["connection", "interface-name"])
+                    .filter(|interface| !interface.is_empty()),
                 active: active.contains(&path),
                 path,
             })
@@ -308,6 +322,54 @@ pub(crate) fn profiles(bus: &SystemBus) -> Vec<Profile> {
             .then(left.name.cmp(&right.name))
     });
     profiles
+}
+
+/// Which saved profile the wired toggle is addressed to, or nothing when none can carry it.
+///
+/// Pure on purpose. This is the whole of the decision that toggle makes, and it used to live
+/// behind a bus the test build replaces with `None` — so the entire choice was dead code under
+/// `cargo test`, and the enable side drifted into picking a profile no device on this machine
+/// could accept without anything noticing.
+///
+/// Off is identification: the profile that is applied is the one there is to take down. On is
+/// meant to be the inverse of that, and is resolved in this order:
+///
+/// 1. the exact profile the last "off" took down, so a link switched off and on again comes back
+///    as itself rather than as whatever happens to sort first;
+/// 2. failing that — a panel just opened, or a profile since deleted — the first profile some
+///    wired device this machine actually has could carry.
+///
+/// Nothing is chosen when nothing qualifies, and that is deliberate. A profile pinned to a port
+/// that is not here is refused by the daemon, which from the panel looks exactly like a press
+/// that did nothing: the toggle springs back and every retry picks the same dead profile again.
+/// Choosing none at least fails once and says why.
+pub(crate) fn wired_toggle_target<'a>(
+    profiles: &'a [Profile],
+    devices: &[NetworkDevice],
+    remembered: Option<&str>,
+    up: bool,
+) -> Option<&'a Profile> {
+    if !up {
+        return profiles.iter().find(|profile| profile.active);
+    }
+    remembered
+        .and_then(|path| profiles.iter().find(|profile| profile.path == path))
+        .filter(|profile| carriable(profile, devices))
+        .or_else(|| profiles.iter().find(|profile| carriable(profile, devices)))
+}
+
+/// Whether some wired device this machine actually has could accept this profile.
+///
+/// A profile pinned to a name no present device answers to has no compatible device to be applied
+/// to, so activating it fails before anything happens. A profile pinned to nothing is bound to no
+/// particular port and stays a candidate — being unpinned is not being broken.
+fn carriable(profile: &Profile, devices: &[NetworkDevice]) -> bool {
+    let Some(interface) = profile.interface.as_deref() else {
+        return true;
+    };
+    devices
+        .iter()
+        .any(|device| device.adapter == Adapter::Wired && device.interface == interface)
 }
 
 /// Applies a saved profile, or takes down whichever is applied.
@@ -411,6 +473,149 @@ mod tests {
         assert_eq!(LinkState::from_wire(u32::MAX), LinkState::Connecting);
     }
 
+    fn saved(name: &str, interface: Option<&str>, active: bool) -> Profile {
+        Profile {
+            name: name.to_owned(),
+            path: format!("/org/freedesktop/NetworkManager/Settings/{name}"),
+            interface: interface.map(str::to_owned),
+            active,
+        }
+    }
+
+    fn present(interface: &str) -> NetworkDevice {
+        NetworkDevice {
+            adapter: Adapter::Wired,
+            interface: interface.to_owned(),
+            address: None,
+            state: LinkState::Disconnected,
+            carrier: true,
+        }
+    }
+
+    #[test]
+    fn turning_ethernet_back_on_skips_a_profile_pinned_to_a_port_this_machine_does_not_have() {
+        // The bug, exactly as it was found. Two saved profiles, neither applied because the link
+        // is down, and the list arrives alphabetically: "Ethernet manual" sorts above "Wired
+        // connection 1" and is pinned to `enp5s0`, a port that does not exist here. Taking the
+        // first was silently correct only while the link was up and the applied one sorted first;
+        // with nothing applied it picked a profile NetworkManager has no device for, refused the
+        // activation, and left the toggle to spring back forever.
+        let profiles = [
+            saved("Ethernet manual", Some("enp5s0"), false),
+            saved("Wired connection 1", Some("enp6s0"), false),
+        ];
+        let devices = [present("enp6s0")];
+
+        let chosen = wired_toggle_target(&profiles, &devices, None, true).expect("a profile");
+
+        assert_eq!(chosen.name, "Wired connection 1");
+    }
+
+    #[test]
+    fn turning_ethernet_off_targets_the_profile_that_is_applied() {
+        // Off has never had to guess: exactly one profile is up, and it is the one to take down.
+        let profiles = [
+            saved("Ethernet manual", Some("enp5s0"), false),
+            saved("Wired connection 1", Some("enp6s0"), true),
+        ];
+        let devices = [present("enp6s0")];
+
+        let chosen = wired_toggle_target(&profiles, &devices, None, false).expect("a profile");
+
+        assert_eq!(chosen.name, "Wired connection 1");
+        // And with nothing applied there is nothing to take down, rather than something to guess.
+        let idle = [saved("Wired connection 1", Some("enp6s0"), false)];
+        assert!(wired_toggle_target(&idle, &devices, None, false).is_none());
+    }
+
+    #[test]
+    fn a_link_switched_off_and_on_again_comes_back_as_the_same_profile() {
+        // The property the toggle is supposed to have: on is the inverse of off. Two profiles the
+        // same port can carry, so the interface filter cannot be what decides it — only the
+        // memory of what was taken down can.
+        let devices = [present("enp6s0")];
+        let up = [
+            saved("Home", Some("enp6s0"), false),
+            saved("Office", Some("enp6s0"), true),
+        ];
+
+        let taken_down = wired_toggle_target(&up, &devices, None, false).expect("a profile");
+        let remembered = taken_down.path.clone();
+
+        let down = [
+            saved("Home", Some("enp6s0"), false),
+            saved("Office", Some("enp6s0"), false),
+        ];
+        let back =
+            wired_toggle_target(&down, &devices, Some(&remembered), true).expect("a profile");
+
+        assert_eq!(back.path, remembered);
+        assert_eq!(back.name, "Office");
+        // Without the memory the alphabet decides instead, which is a different profile — so the
+        // assertion above is about the memory and not about the ordering.
+        let guessed = wired_toggle_target(&down, &devices, None, true).expect("a profile");
+        assert_eq!(guessed.name, "Home");
+    }
+
+    #[test]
+    fn a_remembered_profile_that_is_gone_falls_back_to_the_list() {
+        // A profile deleted while the link was down. The memory names nothing that still exists,
+        // so the choice is made again from what does rather than refused.
+        let devices = [present("enp6s0")];
+        let profiles = [saved("Wired connection 1", Some("enp6s0"), false)];
+
+        let chosen = wired_toggle_target(&profiles, &devices, Some("/gone"), true).expect("one");
+
+        assert_eq!(chosen.name, "Wired connection 1");
+    }
+
+    #[test]
+    fn a_profile_pinned_to_nothing_stays_a_candidate() {
+        // No `connection.interface-name` means bound to no particular port, not broken. Filtering
+        // it out would leave a machine whose only saved profile is unpinned unable to come back
+        // up at all.
+        let profiles = [saved("Wired connection 1", None, false)];
+        let devices = [present("enp6s0")];
+
+        assert!(wired_toggle_target(&profiles, &devices, None, true).is_some());
+        // The same for a machine reporting no wired device at the moment: nothing is being
+        // claimed about a profile that names no port.
+        assert!(wired_toggle_target(&profiles, &[], None, true).is_some());
+    }
+
+    #[test]
+    fn a_profile_pinned_to_a_port_that_is_not_here_is_never_chosen_even_alone() {
+        // Better to choose nothing than to choose a profile the daemon will refuse. Nothing is a
+        // failure the panel can report once; the refusal is a press that looks like it worked.
+        let orphans = [
+            saved("Ethernet manual", Some("enp5s0"), false),
+            saved("Ethernet manual 2", Some("enp5s0"), false),
+        ];
+
+        assert!(wired_toggle_target(&orphans, &[present("enp6s0")], None, true).is_none());
+        // Including when the memory names it: a port can be unplugged between off and on.
+        let remembered = orphans[0].path.clone();
+        assert!(
+            wired_toggle_target(&orphans, &[present("enp6s0")], Some(&remembered), true).is_none()
+        );
+    }
+
+    #[test]
+    fn a_wired_profile_is_not_carried_by_a_wireless_device_of_the_same_name() {
+        // Matching on the name alone would let a wired profile pinned to a radio's interface look
+        // carriable. Nothing here can carry it, and saying so is the point of the check.
+        let profiles = [saved("Wired connection 1", Some("wlo1"), false)];
+        let radio = [NetworkDevice {
+            adapter: Adapter::Wireless,
+            interface: "wlo1".to_owned(),
+            address: None,
+            state: LinkState::Disconnected,
+            carrier: true,
+        }];
+
+        assert!(wired_toggle_target(&profiles, &radio, None, true).is_none());
+    }
+
     #[test]
     fn wired_sorts_before_wireless() {
         // A machine with a cable in is usually on it.
@@ -470,8 +675,11 @@ mod live_probe {
         };
         for profile in profiles(&bus) {
             println!(
-                "{} active={} {}",
-                profile.name, profile.active, profile.path
+                "{} active={} interface={} {}",
+                profile.name,
+                profile.active,
+                profile.interface.as_deref().unwrap_or("-"),
+                profile.path
             );
         }
     }

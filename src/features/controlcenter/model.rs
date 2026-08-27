@@ -2930,6 +2930,7 @@ mod tests {
         Profile {
             name: name.into(),
             path: format!("/settings/{name}"),
+            interface: Some("enp6s0".into()),
             active,
         }
     }
