@@ -122,8 +122,11 @@ pub(crate) fn microphone(endpoint: Endpoint) -> ModuleContent {
     )
 }
 
-/// Two arrows, up and down: bytes moving in both directions at once.
-const GLYPH_THROUGHPUT: &str = "\u{f07d}";
+/// Two arrows side by side, up then down: one mark per direction, in the order the readings that
+/// follow are stated. A single two-headed arrow says the same thing in half the width, but it is
+/// not the mark the rest of the desktop spells throughput with, and an icon that means the same
+/// thing has to look the same everywhere or it stops being recognised.
+const GLYPH_THROUGHPUT: &str = "\u{f176}\u{f175}";
 
 /// Network throughput, transmitted then received.
 ///
