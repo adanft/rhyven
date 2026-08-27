@@ -12,8 +12,11 @@ use crate::platform::secure_dir::{
     DirectoryAccess, create_private_file, open_or_create_directory, open_private_file,
     open_root_path, rename_child, sync_directory, unlink_child,
 };
+use std::collections::hash_map::DefaultHasher;
+use std::collections::{HashMap, HashSet};
 use std::env;
 use std::fs::File;
+use std::hash::Hasher;
 use std::io::{Read, Write};
 use std::os::fd::{AsRawFd, FromRawFd, OwnedFd, RawFd};
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -68,6 +71,69 @@ pub(crate) struct StoreRoot {
     _application: OwnedFd,
     _directory: OwnedFd,
     images: OwnedFd,
+    /// What the sidecar named by each record ID was last seen — or last written — to hold.
+    ///
+    /// This exists so a save can tell which pictures actually changed. Without it every save has
+    /// to assume every stored picture might be an older record's, which means unlinking and
+    /// rewriting all of them: work proportional to the whole history rather than to the change,
+    /// on a file that almost never differs from what is already there.
+    ///
+    /// An ID with no entry is unknown, and unknown is never treated as a match.
+    sidecars: Mutex<HashMap<u32, StoredSidecar>>,
+}
+
+/// What the store believes the images directory currently holds under one record's name.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum StoredSidecar {
+    /// The name is not there.
+    Absent,
+    /// A file is there and held exactly these bytes when it was last read or written.
+    Present(SidecarFingerprint),
+}
+
+/// A sidecar's exact bytes, reduced to something small enough to keep for every retained record.
+///
+/// Never written to disk and never compared across processes: every fingerprint is produced and
+/// consumed by the same run of the same binary, so the standard hasher's documented instability
+/// between Rust releases costs nothing here. Two independently seeded hashes are carried beside
+/// the byte length because the one failure that matters is a wrong "these are the same", which
+/// would leave a previous record's picture attached to a new record that reused its ID.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct SidecarFingerprint {
+    length: usize,
+    low: u64,
+    high: u64,
+}
+
+impl SidecarFingerprint {
+    fn of(bytes: &[u8]) -> Self {
+        Self {
+            length: bytes.len(),
+            low: seeded_hash(0, bytes),
+            high: seeded_hash(0x9E37_79B9_7F4A_7C15, bytes),
+        }
+    }
+}
+
+fn seeded_hash(seed: u64, bytes: &[u8]) -> u64 {
+    let mut hasher = DefaultHasher::new();
+    hasher.write_u64(seed);
+    hasher.write(bytes);
+    hasher.finish()
+}
+
+/// What one retained record's sidecar needs, decided before anything on disk is touched.
+#[derive(Debug)]
+struct SidecarPlan {
+    id: u32,
+    name: String,
+    /// Whether the stored file must be gone before the history that names this record is
+    /// published. False only when the file is known to hold exactly what this record wants, or
+    /// is known not to exist at all.
+    invalidate: bool,
+    /// The bytes to write after the history is published, or `None` when the record has no
+    /// storable picture or the file already holds the right ones.
+    write: Option<Vec<u8>>,
 }
 
 /// The persisted notification-center state.
@@ -106,6 +172,7 @@ impl StoreRoot {
             _application: application,
             _directory: directory,
             images,
+            sidecars: Mutex::new(HashMap::new()),
         })
     }
 
@@ -153,66 +220,186 @@ impl StoreRoot {
     /// a notification that lost its avatar shows its application's icon exactly as it did before
     /// pictures were kept at all.
     fn read_image(&self, id: NotificationId) -> Option<IconPixels> {
-        let fd = open_private_file(self.images.as_raw_fd(), &id.get().to_string()).ok()?;
-        let mut bytes = Vec::new();
-        Read::by_ref(&mut File::from(fd))
-            .take(MAXIMUM_IMAGE_BYTES as u64 + 1)
-            .read_to_end(&mut bytes)
-            .ok()?;
-        decode_image(&bytes)
+        decode_image(&self.observe_sidecar(id.get())?)
     }
 
-    /// Writes the pictures of the records that were kept, and deletes every other sidecar.
+    /// Looks at one sidecar, records what the file holds, and hands back its bytes.
+    ///
+    /// Every outcome is recorded so a later save can skip a file that already holds the right
+    /// bytes. A name that is not there is remembered as absent; a file that cannot be opened or
+    /// read leaves the ID unrecorded, because "I could not look" is not "it matches".
+    fn observe_sidecar(&self, id: u32) -> Option<Vec<u8>> {
+        let name = id.to_string();
+        let opened = match open_private_file(self.images.as_raw_fd(), &name) {
+            Ok(fd) => fd,
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
+                self.remember(id, Some(StoredSidecar::Absent));
+                return None;
+            }
+            Err(_) => {
+                self.remember(id, None);
+                return None;
+            }
+        };
+        let mut bytes = Vec::new();
+        if Read::by_ref(&mut File::from(opened))
+            .take(MAXIMUM_IMAGE_BYTES as u64 + 1)
+            .read_to_end(&mut bytes)
+            .is_err()
+        {
+            self.remember(id, None);
+            return None;
+        }
+        self.remember(
+            id,
+            Some(StoredSidecar::Present(SidecarFingerprint::of(&bytes))),
+        );
+        Some(bytes)
+    }
+
+    /// Records what one ID's sidecar holds, or forgets it when `state` is `None`.
+    ///
+    /// A poisoned map is left alone: an entry that cannot be written is an ID that stays unknown,
+    /// and unknown is invalidated rather than trusted.
+    fn remember(&self, id: u32, state: Option<StoredSidecar>) {
+        if let Ok(mut sidecars) = self.sidecars.lock() {
+            match state {
+                Some(state) => {
+                    sidecars.insert(id, state);
+                }
+                None => {
+                    sidecars.remove(&id);
+                }
+            }
+        }
+    }
+
+    /// What one ID's sidecar holds, reading the file when this process has not looked yet.
+    ///
+    /// `load` fills this in for every restored record out of the read it already performs, so the
+    /// first save after a restart finds every ID known and rewrites none of them. The read here
+    /// only covers an ID that reached a save without ever passing through a load.
+    fn stored_sidecar(&self, id: u32) -> Option<StoredSidecar> {
+        if let Ok(sidecars) = self.sidecars.lock()
+            && let Some(known) = sidecars.get(&id)
+        {
+            return Some(*known);
+        }
+        self.observe_sidecar(id);
+        self.sidecars.lock().ok()?.get(&id).copied()
+    }
+
+    /// Decides what each retained record's sidecar needs before anything is unlinked or written.
+    ///
+    /// This is the whole point of the bookkeeping: a record whose stored picture already is its
+    /// picture needs no unlink and no write, which is nearly every record on nearly every save.
+    /// Everything else — a different picture, a picture that is now gone, a file that could not
+    /// be read, an ID never looked at — is invalidated, exactly as an unconditional rewrite did.
+    fn plan_images(&self, retained: &[HistoryRecord]) -> Vec<SidecarPlan> {
+        retained
+            .iter()
+            .map(|record| {
+                let id = record.id.get();
+                // A picture that cannot be encoded is no picture at all: the stored file must go
+                // rather than stay behind as the only thing under this record's name.
+                let wanted = record.image.as_ref().and_then(encode_image);
+                let stored = self.stored_sidecar(id);
+                let settled = match (stored, &wanted) {
+                    (Some(StoredSidecar::Absent), None) => true,
+                    (Some(StoredSidecar::Present(held)), Some(bytes)) => {
+                        held == SidecarFingerprint::of(bytes)
+                    }
+                    _ => false,
+                };
+                SidecarPlan {
+                    id,
+                    name: id.to_string(),
+                    invalidate: !settled && stored != Some(StoredSidecar::Absent),
+                    write: if settled { None } else { wanted },
+                }
+            })
+            .collect()
+    }
+
+    /// Writes the pictures the plan calls for, and deletes every sidecar no record kept.
     ///
     /// Deleting by walking the directory rather than by remembering what was written last time:
     /// a shell that crashed between two saves would otherwise leak a file per notification it
     /// never got to clean up.
-    fn save_images(&self, retained: &[HistoryRecord]) {
+    fn save_images(&self, plans: &[SidecarPlan]) {
         let images = self.images.as_raw_fd();
-        for record in retained {
-            let name = record.id.get().to_string();
-            let Some(image) = record.image.as_ref() else {
+        let mut touched = false;
+        for plan in plans {
+            let Some(bytes) = plan.write.as_ref() else {
                 continue;
             };
-            let Some(bytes) = encode_image(image) else {
-                continue;
-            };
+            touched = true;
             // Written under a sibling name and renamed over the real one, for the same reason the
             // history is: a crash mid-write must not leave a file that decodes as some other
             // picture.
-            let temporary = format!("{name}.new");
+            let temporary = format!("{}.new", plan.name);
             let _ = unlink_child(images, &temporary);
+            // Nothing is under this record's name until the rename lands, and a write that fails
+            // partway must not leave the store believing otherwise. The ID is forgotten first so
+            // an unexpected exit from this loop leaves it unknown, then set to what is true.
+            self.remember(plan.id, None);
             let Ok(fd) = create_private_file(images, &temporary) else {
+                self.remember(plan.id, Some(StoredSidecar::Absent));
                 continue;
             };
-            if write_all_and_sync(File::from(fd), &bytes).is_err()
-                || rename_child(images, &temporary, &name).is_err()
+            if write_all_and_sync(File::from(fd), bytes).is_err()
+                || rename_child(images, &temporary, &plan.name).is_err()
             {
                 let _ = unlink_child(images, &temporary);
+                // The invalidation already removed the old file and the rename never happened, so
+                // this ID now genuinely has no picture. The next save encodes and writes it again
+                // rather than skipping it as unchanged.
+                self.remember(plan.id, Some(StoredSidecar::Absent));
+                continue;
             }
+            self.remember(
+                plan.id,
+                Some(StoredSidecar::Present(SidecarFingerprint::of(bytes))),
+            );
         }
-        let kept: Vec<String> = retained
-            .iter()
-            .map(|record| record.id.get().to_string())
-            .collect();
+        // Borrowed and hashed rather than copied and scanned: this is asked once per file in the
+        // directory, against every record the history kept, so a linear walk of owned names costs
+        // a quarter of a million string comparisons and five hundred allocations at capacity to
+        // answer a question that is the same shape as a lookup.
+        let kept: HashSet<&str> = plans.iter().map(|plan| plan.name.as_str()).collect();
         for name in stored_image_names(&self.images) {
-            if !kept.contains(&name) {
+            if !kept.contains(name.as_str()) {
                 let _ = unlink_child(images, &name);
+                touched = true;
             }
         }
-        let _ = sync_directory(images);
+        // A record that fell out of the history took its sidecar with it, and the delete above is
+        // best-effort, so what was believed about those IDs is dropped rather than carried. That
+        // also bounds the map to the retained records instead of to every ID the session issued.
+        let retained_ids: HashSet<u32> = plans.iter().map(|plan| plan.id).collect();
+        if let Ok(mut sidecars) = self.sidecars.lock() {
+            sidecars.retain(|id, _| retained_ids.contains(id));
+        }
+        // Nothing was created or removed when no plan asked for it, and there is no directory
+        // entry to make durable.
+        if touched {
+            let _ = sync_directory(images);
+        }
     }
 
     /// Removes any sidecar that could belong to an older incarnation of a retained ID.
     ///
     /// This is deliberately bounded by the retained record limit rather than by directory size.
     /// Unretained files cannot load, and a later reuse invalidates that ID before publishing it.
-    fn invalidate_retained_images(&self, retained: &[HistoryRecord]) -> Result<(), String> {
+    fn invalidate_retained_images(&self, plans: &[SidecarPlan]) -> Result<(), String> {
         let images = self.images.as_raw_fd();
-        for record in retained {
-            let name = record.id.get().to_string();
-            let temporary = format!("{name}.new");
-            for stale in [&name, &temporary] {
+        for plan in plans.iter().filter(|plan| plan.invalidate) {
+            let temporary = format!("{}.new", plan.name);
+            // Forgotten before the first unlink and only re-recorded once both succeeded: a
+            // failure partway through must leave the ID unknown rather than claiming a file that
+            // was already removed is still the one it used to be.
+            self.remember(plan.id, None);
+            for stale in [&plan.name, &temporary] {
                 match unlink_child(images, stale) {
                     Ok(()) => {}
                     Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
@@ -223,6 +410,7 @@ impl StoreRoot {
                     }
                 }
             }
+            self.remember(plan.id, Some(StoredSidecar::Absent));
         }
         sync_directory(images)
             .map_err(|error| format!("unable to sync notification image invalidation: {error}"))
@@ -235,9 +423,15 @@ impl StoreRoot {
     pub(crate) fn save(&self, snapshot: &Snapshot) -> Result<usize, String> {
         let directory = self.directory_fd();
         let retained = retained(&snapshot.records);
+        // Decided before anything is touched, so an unchanged picture can be left exactly where
+        // it is instead of being unlinked and written back byte for byte on every save.
+        let plans = self.plan_images(retained);
         // Invalidate before publishing history. A crash may lose a decorative image, but can never
         // leave old pixels associated with a newly published record that reused the same ID.
-        self.invalidate_retained_images(retained)?;
+        // Only the records whose stored file is wrong, unreadable, or unknown are invalidated: one
+        // whose sidecar already holds precisely the bytes this save would write has no older
+        // record's pixels in it to lose.
+        self.invalidate_retained_images(&plans)?;
         // A leftover temporary from an interrupted save would make O_EXCL fail, so clear it
         // first. Its content is worthless by definition.
         let _ = unlink_child(directory, HISTORY_TEMPORARY);
@@ -258,7 +452,7 @@ impl StoreRoot {
             .map_err(|error| format!("unable to sync the history directory: {error}"))?;
         // After the history, and never allowed to fail the save: a picture is a decoration and
         // the records are the thing worth keeping.
-        self.save_images(retained);
+        self.save_images(&plans);
         Ok(persisted)
     }
 }
@@ -832,6 +1026,7 @@ fn open_state_home(root: StateRoot) -> Result<OwnedFd, String> {
 mod tests {
     use super::*;
     use std::fs;
+    use std::os::unix::fs::MetadataExt;
     use std::os::unix::fs::PermissionsExt;
 
     #[test]
@@ -1547,6 +1742,269 @@ mod tests {
                 .lines()
                 .next(),
             Some(FORMAT_HEADER)
+        );
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    /// A file's exact identity on disk. A sidecar that was unlinked and written back comes back
+    /// under a new inode with a new change time, so an unchanged pair proves nothing touched it.
+    fn identity(path: &std::path::Path) -> (u64, i64, i64) {
+        let metadata = fs::metadata(path).expect("the sidecar exists");
+        (metadata.ino(), metadata.ctime(), metadata.ctime_nsec())
+    }
+
+    fn set_mode(path: &std::path::Path, mode: u32) {
+        fs::set_permissions(path, fs::Permissions::from_mode(mode))
+            .expect("the test mode should be set");
+    }
+
+    fn three_pictures() -> Snapshot {
+        Snapshot {
+            dnd_enabled: false,
+            records: vec![
+                with_image(record(1, "one", "body"), 2),
+                with_image(record(2, "two", "body"), 2),
+                with_image(record(3, "three", "body"), 2),
+            ],
+        }
+    }
+
+    #[test]
+    fn an_unchanged_record_keeps_the_sidecar_file_it_already_had() {
+        // The defect this closes: every save unlinked and rewrote every retained picture, which
+        // measured 160 MiB/s of writes for a set of files that had not changed in hours.
+        let root = temporary_root("image-unchanged-identity");
+        let store = StoreRoot::open_at(explicit(&root)).expect("the store opens");
+        let snapshot = three_pictures();
+        store.save(&snapshot).expect("the first snapshot saves");
+        let images = root.join("wayface/notifications/images");
+        let before: Vec<_> = ["1", "2", "3"]
+            .into_iter()
+            .map(|name| identity(&images.join(name)))
+            .collect();
+
+        store.save(&snapshot).expect("the identical snapshot saves");
+
+        let after: Vec<_> = ["1", "2", "3"]
+            .into_iter()
+            .map(|name| identity(&images.join(name)))
+            .collect();
+        assert_eq!(before, after);
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn a_sidecar_no_record_claims_is_swept_up_while_the_retained_ones_are_left_alone() {
+        // The walk exists because a shell that died between two saves leaks a file per picture it
+        // never got to clean up, and nothing in the history points at those any more. It answers
+        // by name against the records kept, so it is worth proving it still sweeps the ones nobody
+        // claims and still spares the ones somebody does -- the two halves are one comparison, and
+        // a lookup that answered wrongly in either direction would either hoard every dead file
+        // forever or delete the pictures of live records.
+        let root = temporary_root("image-sweeps-the-unclaimed");
+        let store = StoreRoot::open_at(explicit(&root)).expect("the store opens");
+        let snapshot = three_pictures();
+        store.save(&snapshot).expect("the first snapshot saves");
+        let images = root.join("wayface/notifications/images");
+        // What a crash leaves behind: a picture under an ID the history no longer names, and a
+        // temporary from a write that never reached its rename.
+        fs::write(images.join("9001"), b"orphaned").expect("the leaked sidecar is written");
+        fs::write(images.join("2.new"), b"interrupted").expect("the temporary is written");
+        let before: Vec<_> = ["1", "2", "3"]
+            .into_iter()
+            .map(|name| identity(&images.join(name)))
+            .collect();
+
+        store.save(&snapshot).expect("the identical snapshot saves");
+
+        assert!(!images.join("9001").exists(), "the unclaimed file is gone");
+        assert!(!images.join("2.new").exists(), "so is the temporary");
+        // And sweeping them cost the claimed ones nothing: an unchanged record is still neither
+        // unlinked nor rewritten, which is the whole point of that save being cheap.
+        let after: Vec<_> = ["1", "2", "3"]
+            .into_iter()
+            .map(|name| identity(&images.join(name)))
+            .collect();
+        assert_eq!(before, after);
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn an_unchanged_save_issues_no_write_and_no_unlink_at_all() {
+        // Pins the volume rather than the behaviour: a directory the kernel will not let anything
+        // be created in, removed from, or renamed inside. A save that succeeds through that
+        // performed exactly zero of those operations.
+        let root = temporary_root("image-unchanged-readonly");
+        let store = StoreRoot::open_at(explicit(&root)).expect("the store opens");
+        let snapshot = three_pictures();
+        store.save(&snapshot).expect("the first snapshot saves");
+        let images = root.join("wayface/notifications/images");
+        let before: Vec<_> = ["1", "2", "3"]
+            .into_iter()
+            .map(|name| identity(&images.join(name)))
+            .collect();
+        set_mode(&images, 0o500);
+
+        let persisted = store
+            .save(&snapshot)
+            .expect("an unchanged save needs nothing the directory forbids");
+
+        assert_eq!(persisted, 3);
+        set_mode(&images, 0o700);
+        let after: Vec<_> = ["1", "2", "3"]
+            .into_iter()
+            .map(|name| identity(&images.join(name)))
+            .collect();
+        assert_eq!(before, after);
+        assert_eq!(
+            store.load().expect("the snapshot loads").records,
+            snapshot.records
+        );
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn an_unchanged_save_plans_no_invalidation_so_the_directory_is_never_emptied() {
+        // The window this closes: invalidating every retained ID before publishing the history
+        // left the images directory holding nothing at all part-way through every save, and a
+        // restart in there came back with a notification centre full of missing pictures.
+        let root = temporary_root("image-no-empty-window");
+        let store = StoreRoot::open_at(explicit(&root)).expect("the store opens");
+        let snapshot = three_pictures();
+        store.save(&snapshot).expect("the first snapshot saves");
+
+        let plans = store.plan_images(retained(&snapshot.records));
+
+        // No plan asks for an unlink, so the save issues none, so there is no moment during it
+        // at which the directory is any emptier than it was before.
+        assert_eq!(plans.len(), 3);
+        assert!(plans.iter().all(|plan| !plan.invalidate));
+        assert!(plans.iter().all(|plan| plan.write.is_none()));
+        store.save(&snapshot).expect("the identical snapshot saves");
+        assert_eq!(
+            fs::read_dir(root.join("wayface/notifications/images"))
+                .expect("the directory exists")
+                .count(),
+            3
+        );
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn a_changed_picture_is_gone_before_the_history_that_names_it_is_published() {
+        // Sealing the store directory makes the history temporary impossible to create, which
+        // stops the save at exactly the point the guarantee is about: whatever the sidecar holds
+        // here is what a crash between invalidation and publication would leave behind.
+        let root = temporary_root("image-changed-ordering");
+        let store = StoreRoot::open_at(explicit(&root)).expect("the store opens");
+        store
+            .save(&Snapshot {
+                dnd_enabled: false,
+                records: vec![with_image(record(1, "first", "body"), 2)],
+            })
+            .expect("the first snapshot saves");
+        let directory = root.join("wayface/notifications");
+        let sidecar = directory.join("images/1");
+        let replacement = Snapshot {
+            dnd_enabled: false,
+            records: vec![with_image(record(1, "second", "body"), 4)],
+        };
+        set_mode(&directory, 0o500);
+
+        let error = store
+            .save(&replacement)
+            .expect_err("the history temporary cannot be created");
+
+        assert!(error.contains("unable to create the history temporary"));
+        assert!(!sidecar.exists(), "the old pixels are already gone");
+        set_mode(&directory, 0o700);
+        store.save(&replacement).expect("the retry saves");
+        let restored = store.load().expect("the replacement loads");
+        assert_eq!(restored.records[0].summary, "second");
+        assert_eq!(restored.records[0].image, replacement.records[0].image);
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn a_record_that_loses_its_picture_loses_the_sidecar_before_publication() {
+        let root = temporary_root("image-lost-ordering");
+        let store = StoreRoot::open_at(explicit(&root)).expect("the store opens");
+        store
+            .save(&Snapshot {
+                dnd_enabled: false,
+                records: vec![with_image(record(1, "first", "body"), 2)],
+            })
+            .expect("the first snapshot saves");
+        let directory = root.join("wayface/notifications");
+        let sidecar = directory.join("images/1");
+        set_mode(&directory, 0o500);
+
+        let error = store
+            .save(&Snapshot {
+                dnd_enabled: false,
+                records: vec![record(1, "unrelated", "body")],
+            })
+            .expect_err("the history temporary cannot be created");
+
+        assert!(error.contains("unable to create the history temporary"));
+        assert!(!sidecar.exists(), "the old pixels are already gone");
+        set_mode(&directory, 0o700);
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn a_restarted_store_rewrites_nothing_on_its_first_save() {
+        // A fresh StoreRoot knows nothing about the directory it just opened. What keeps its
+        // first save from invalidating everything is that `load` already read every sidecar to
+        // attach the pictures, and recorded what it saw on the way past.
+        let root = temporary_root("image-restart");
+        let first = StoreRoot::open_at(explicit(&root)).expect("the store opens");
+        first.save(&three_pictures()).expect("the snapshot saves");
+        drop(first);
+        let images = root.join("wayface/notifications/images");
+        let before: Vec<_> = ["1", "2", "3"]
+            .into_iter()
+            .map(|name| identity(&images.join(name)))
+            .collect();
+
+        let restarted = StoreRoot::open_at(explicit(&root)).expect("the store reopens");
+        let restored = restarted.load().expect("the snapshot loads");
+        let plans = restarted.plan_images(retained(&restored.records));
+        restarted.save(&restored).expect("the first save succeeds");
+
+        assert!(plans.iter().all(|plan| !plan.invalidate));
+        assert!(plans.iter().all(|plan| plan.write.is_none()));
+        let after: Vec<_> = ["1", "2", "3"]
+            .into_iter()
+            .map(|name| identity(&images.join(name)))
+            .collect();
+        assert_eq!(before, after);
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn a_sidecar_write_that_failed_is_written_again_rather_than_believed() {
+        // A picture is a decoration and never fails a save, so the only thing that keeps a failed
+        // write from becoming permanent is refusing to record it as done.
+        let root = temporary_root("image-write-failure");
+        let store = StoreRoot::open_at(explicit(&root)).expect("the store opens");
+        let snapshot = Snapshot {
+            dnd_enabled: false,
+            records: vec![with_image(record(1, "one", "body"), 2)],
+        };
+        let images = root.join("wayface/notifications/images");
+        set_mode(&images, 0o500);
+
+        store
+            .save(&snapshot)
+            .expect("a picture that cannot be written never fails the save");
+
+        assert!(!images.join("1").exists());
+        set_mode(&images, 0o700);
+        store.save(&snapshot).expect("the retry saves");
+        assert_eq!(
+            store.load().expect("the snapshot loads").records[0].image,
+            snapshot.records[0].image
         );
         let _ = fs::remove_dir_all(&root);
     }
