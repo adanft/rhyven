@@ -29,6 +29,9 @@ pub(crate) struct GPollFd {
 
 unsafe extern "C" {
     fn g_main_context_new_with_flags(flags: c_uint) -> *mut c_void;
+    /// A `GMainContext` is refcounted but is not a `GObject`, so this pair is its own — handing
+    /// one to `g_object_ref` would read a plain struct as an object.
+    fn g_main_context_ref(context: *mut c_void) -> *mut c_void;
     fn g_main_context_unref(context: *mut c_void);
     fn g_main_context_push_thread_default(context: *mut c_void);
     fn g_main_context_pop_thread_default(context: *mut c_void);
@@ -66,6 +69,11 @@ pub(crate) struct GlibContext {
 /// return added later cannot reintroduce it.
 pub(crate) struct GlibPoll {
     /// The context this transaction holds, released on drop unless completed.
+    ///
+    /// Its own reference, not a pointer borrowed from the [`GlibContext`] it came from. A caller
+    /// may keep a transaction in a field beside the context — the control centre does, so a cycle
+    /// that breaks out of its loop between preparing and completing takes both down together —
+    /// and fields drop in declaration order, which would otherwise release a freed context.
     context: *mut c_void,
     /// Set once `complete` has released it, so drop does not release twice.
     completed: bool,
@@ -78,11 +86,15 @@ pub(crate) struct GlibPoll {
 
 impl Drop for GlibPoll {
     fn drop(&mut self) {
-        if self.completed {
-            return;
+        // SAFETY: this transaction acquired the context and is the only thing releasing it, and
+        // the reference taken in `prepare_poll` goes last so that release still has a live
+        // context to name.
+        unsafe {
+            if !self.completed {
+                g_main_context_release(self.context);
+            }
+            g_main_context_unref(self.context);
         }
-        // SAFETY: this transaction acquired the context and is the only thing releasing it.
-        unsafe { g_main_context_release(self.context) };
     }
 }
 
@@ -148,9 +160,11 @@ impl GlibContext {
         if unsafe { g_main_context_acquire(self.context) } == 0 {
             return Err("GLib context is owned unexpectedly".into());
         }
-        // From here on the plan owns the acquisition, so every exit releases it by dropping.
+        // From here on the plan owns both the acquisition and a reference, so every exit gives
+        // them back by dropping.
         let mut plan = GlibPoll {
-            context: self.context,
+            // SAFETY: this type owns the context for the duration of the call.
+            context: unsafe { g_main_context_ref(self.context) },
             completed: false,
             priority: 0,
             ready: false,
@@ -228,6 +242,13 @@ mod tests {
     unsafe extern "C" {
         /// Only the release-balance tests need this; nothing in the product asks.
         fn g_main_context_is_owner(context: *mut c_void) -> c_int;
+        /// A source is the one thing that can report a context's death without reading the
+        /// context: finalizing a context destroys every source attached to it, and a source this
+        /// test holds its own reference on stays readable either way.
+        fn g_idle_source_new() -> *mut c_void;
+        fn g_source_attach(source: *mut c_void, context: *mut c_void) -> c_uint;
+        fn g_source_is_destroyed(source: *mut c_void) -> c_int;
+        fn g_source_unref(source: *mut c_void);
     }
 
     fn owns(context: &GlibContext) -> bool {
@@ -270,6 +291,48 @@ mod tests {
                 .prepare_poll()
                 .expect("the context must still be acquirable afterwards"),
         );
+    }
+
+    #[test]
+    fn a_poll_plan_outlives_the_context_it_was_prepared_from() {
+        // A caller may hold a plan in a field beside the context — the control centre does, and a
+        // cycle that breaks out of its loop between preparing and completing takes both down
+        // together. Fields drop in declaration order, so the context goes first and the release
+        // in the plan's own drop would name freed memory.
+        //
+        // Asked of a source rather than of the context: finalizing a context destroys every source
+        // attached to it, and this test holds its own reference on the source, so the answer is
+        // read from memory that is valid either way.
+        let context = GlibContext::new().expect("GLib always allocates a context");
+        let raw = context.as_raw();
+        // SAFETY: a fresh idle source is owned here, attached to a context this scope owns, and
+        // released exactly once below.
+        let source = unsafe {
+            let source = g_idle_source_new();
+            g_source_attach(source, raw);
+            source
+        };
+        let plan = context.prepare_poll().expect("it should be free");
+
+        // The order is the point, written out rather than left to a field list.
+        drop(context);
+        // SAFETY: this scope still holds a reference on the source.
+        let alive = unsafe { g_source_is_destroyed(source) == 0 };
+        assert!(alive, "the context was freed while a plan still held it");
+        assert!(
+            // SAFETY: the plan's reference keeps the context alive, as just asserted.
+            unsafe { g_main_context_is_owner(raw) != 0 },
+            "the plan must still hold the acquisition it took"
+        );
+
+        drop(plan);
+        // SAFETY: as above.
+        assert!(
+            unsafe { g_source_is_destroyed(source) != 0 },
+            "the last reference went with the plan, so the context must be gone"
+        );
+        // SAFETY: the reference taken by `g_idle_source_new`, released exactly once.
+        unsafe { g_source_unref(source) };
     }
 
     #[test]

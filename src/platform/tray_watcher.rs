@@ -134,6 +134,8 @@ unsafe extern "C" {
     fn g_variant_get_child_value(value: *mut c_void, index: usize) -> *mut c_void;
     fn g_variant_get_string(value: *mut c_void, length: *mut usize) -> *const c_char;
     fn g_variant_unref(value: *mut c_void);
+    fn g_object_ref(object: *mut c_void) -> *mut c_void;
+    fn g_object_unref(object: *mut c_void);
 }
 
 /// What the exported object and every callback share.
@@ -150,9 +152,14 @@ type Shared = Rc<RefCell<WatcherState>>;
 
 /// This shell's claim on the watcher name, and the object answering for it.
 pub(crate) struct TrayWatcher {
+    /// This claim's own reference to the connection, not a pointer borrowed from the bus it was
+    /// exported on. Every teardown call below names the connection, and nothing orders this
+    /// object's release before the bus's: an owner holding both drops its fields in declaration
+    /// order, and a borrowed pointer would be torn down against a freed connection.
     connection: *mut c_void,
     node: *mut c_void,
     registration: c_uint,
+    /// Zero until the name is queued for, which is a step [`TrayWatcher::export`] leaves out.
     owner_id: c_uint,
     subscription: c_uint,
     state: Shared,
@@ -164,6 +171,29 @@ impl TrayWatcher {
     /// Never forceful: with another watcher alive, the claim waits in the daemon's queue and
     /// this shell keeps reading that watcher like any other host until it exits.
     pub(crate) fn claim(bus: &SystemBus) -> Option<Self> {
+        let mut watcher = Self::export(bus)?;
+        // SAFETY: the connection is held by the watcher's own reference, released after the name
+        // is given back in `Drop`; the leaked clone is reclaimed by the claim's own free func.
+        watcher.owner_id = unsafe {
+            g_bus_own_name_on_connection(
+                watcher.connection,
+                WATCHER_NAME.as_ptr(),
+                OWNER_FLAGS_NONE,
+                Some(on_name_acquired),
+                Some(on_name_lost),
+                leak(&watcher.state),
+                Some(drop_state),
+            )
+        };
+        Some(watcher)
+    }
+
+    /// Exports the object and its signal subscription, without queueing for the name.
+    ///
+    /// Split from [`Self::claim`] so the connection's ownership can be exercised on its own:
+    /// exporting is what takes the reference, and queueing for the name puts this process in line
+    /// for something another shell may be holding.
+    fn export(bus: &SystemBus) -> Option<Self> {
         let connection = bus.connection();
         let mut error: *mut c_void = ptr::null_mut();
         // SAFETY: the XML is static and NUL-terminated; GLib returns an owned node on success.
@@ -229,25 +259,14 @@ impl TrayWatcher {
             )
         };
 
-        // SAFETY: the connection outlives the claim — `Drop` releases the claim first — and the
-        // leaked clone is reclaimed by the claim's own free func.
-        let owner_id = unsafe {
-            g_bus_own_name_on_connection(
-                connection,
-                WATCHER_NAME.as_ptr(),
-                OWNER_FLAGS_NONE,
-                Some(on_name_acquired),
-                Some(on_name_lost),
-                leak(&state),
-                Some(drop_state),
-            )
-        };
-
         Some(Self {
-            connection,
+            // Taken here rather than borrowed from the bus, and released by `Drop` after every
+            // call that still needs a connection to name.
+            // SAFETY: the bus is alive for this call, so its connection is a live GObject.
+            connection: unsafe { g_object_ref(connection) },
             node,
             registration,
-            owner_id,
+            owner_id: 0,
             subscription,
             state,
         })
@@ -269,14 +288,21 @@ impl TrayWatcher {
 
 impl Drop for TrayWatcher {
     fn drop(&mut self) {
-        // SAFETY: each id was produced by this type on this connection and is released once.
+        // Giving the name back, unsubscribing and unregistering all name the connection, and it is
+        // held open here by this claim's own reference — the bus it was exported on may already be
+        // gone.
+        // SAFETY: each id was produced by this type on this connection and is released once, and
+        // the reference goes last so every call above still has a live connection.
         unsafe {
-            g_bus_unown_name(self.owner_id);
+            if self.owner_id != 0 {
+                g_bus_unown_name(self.owner_id);
+            }
             if self.subscription != 0 {
                 g_dbus_connection_signal_unsubscribe(self.connection, self.subscription);
             }
             g_dbus_connection_unregister_object(self.connection, self.registration);
             g_dbus_node_info_unref(self.node);
+            g_object_unref(self.connection);
         }
     }
 }
@@ -515,5 +541,72 @@ unsafe extern "C" fn on_name_owner_changed(
                 emit(connection, c"StatusNotifierItemUnregistered", parameters);
             }
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    unsafe extern "C" {
+        fn g_object_add_weak_pointer(object: *mut c_void, location: *mut *mut c_void);
+        fn g_object_remove_weak_pointer(object: *mut c_void, location: *mut *mut c_void);
+    }
+
+    const ORDERING_CHILD: &str = "WAYFACE_TEST_TRAY_WATCHER_ORDERING_CHILD";
+
+    #[test]
+    fn the_watcher_outlives_the_bus_it_was_exported_on() {
+        // Struct fields drop in declaration order, and the resident runtime declares its session
+        // bus above this watcher — so the bus goes first and every teardown call below would run
+        // against a freed connection. The order is written out rather than left to a field list,
+        // which a later reorder would silently change.
+        if std::env::var_os(ORDERING_CHILD).is_some() {
+            let Some(bus) = SystemBus::connect_session() else {
+                return;
+            };
+            let connection = bus.connection();
+            let Some(watcher) = TrayWatcher::export(&bus) else {
+                return;
+            };
+
+            let mut alive: *mut c_void = connection;
+            // SAFETY: the connection is live, and the location is a local this scope outlives —
+            // the weak pointer is removed below before the frame goes away.
+            unsafe { g_object_add_weak_pointer(connection, &raw mut alive) };
+            drop(bus);
+            let survived = !alive.is_null();
+            if survived {
+                // SAFETY: paired with the add above, on an object still holding a reference.
+                unsafe { g_object_remove_weak_pointer(connection, &raw mut alive) };
+            }
+
+            assert!(survived, "the bus took the connection away with it");
+            // And the unsubscribe and the unregister both still have a connection to name. A freed
+            // one is a crash on teardown, which the child's fatal criticals turn into a failure
+            // here.
+            drop(watcher);
+            return;
+        }
+
+        // In its own process: the session bus is a shared singleton, so a test running beside this
+        // one would hold the connection open whatever this watcher does.
+        let output = std::process::Command::new(
+            std::env::current_exe().expect("the test binary's path"),
+        )
+        .arg("--exact")
+        .arg("platform::tray_watcher::tests::the_watcher_outlives_the_bus_it_was_exported_on")
+        .arg("--nocapture")
+        .env(ORDERING_CHILD, "1")
+        .env("G_DEBUG", "fatal-criticals")
+        .output()
+        .expect("the isolated child test should start");
+
+        assert!(
+            output.status.success(),
+            "isolated child failed\nstdout:\n{}\nstderr:\n{}",
+            String::from_utf8_lossy(&output.stdout),
+            String::from_utf8_lossy(&output.stderr)
+        );
     }
 }

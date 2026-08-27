@@ -129,6 +129,8 @@ unsafe extern "C" {
     // describe the same C function the same way.
     fn g_variant_new_tuple(children: *mut *mut c_void, n_children: usize) -> *mut c_void;
     fn g_variant_unref(value: *mut c_void);
+    fn g_object_ref(object: *mut c_void) -> *mut c_void;
+    fn g_object_unref(object: *mut c_void);
 }
 
 static VTABLE: GDbusInterfaceVTable = GDbusInterfaceVTable {
@@ -244,6 +246,10 @@ type Mailbox = Rc<RefCell<VecDeque<SecretEvent>>>;
 
 /// The exported agent object.
 pub(crate) struct SecretAgent {
+    /// This agent's own reference to the connection, not a pointer borrowed from the bus it was
+    /// exported on. Unregistering needs the connection, and nothing orders this object's release
+    /// before the bus's: an owner holding both drops its fields in declaration order, and a
+    /// borrowed pointer would be unregistered against a freed connection.
     connection: *mut c_void,
     node: *mut c_void,
     registration: c_uint,
@@ -253,6 +259,16 @@ pub(crate) struct SecretAgent {
 impl SecretAgent {
     /// Exports the agent and registers it with NetworkManager.
     pub(crate) fn register(bus: &super::system_bus::SystemBus) -> Option<Self> {
+        let agent = Self::export(bus)?;
+        agent.tell_network_manager("Register", bus).then_some(agent)
+    }
+
+    /// Exports the object, without telling NetworkManager it is there.
+    ///
+    /// Split from [`Self::register`] so the connection's ownership can be exercised on its own:
+    /// exporting is what takes the reference, and registering is a call to a daemon a machine may
+    /// not be running.
+    fn export(bus: &super::system_bus::SystemBus) -> Option<Self> {
         let connection = bus.connection();
         let mut error: *mut c_void = ptr::null_mut();
         // SAFETY: the XML is static and NUL-terminated; GLib returns an owned node on success.
@@ -291,16 +307,15 @@ impl SecretAgent {
             }
             return None;
         }
-        let agent = Self {
-            connection,
+        Some(Self {
+            // Taken here rather than borrowed from the bus, and released by `Drop` after the
+            // object is unregistered.
+            // SAFETY: the bus is alive for this call, so its connection is a live GObject.
+            connection: unsafe { g_object_ref(connection) },
             node,
             registration,
             mailbox,
-        };
-        if !agent.tell_network_manager("Register", bus) {
-            return None;
-        }
-        Some(agent)
+        })
     }
 
     /// Calls one `AgentManager` method.
@@ -330,11 +345,14 @@ impl SecretAgent {
 impl Drop for SecretAgent {
     fn drop(&mut self) {
         // Unregistering the object is what matters. NetworkManager drops an agent whose connection
-        // goes away on its own, and this process keeps the connection open past this point.
-        // SAFETY: both handles were produced by the calls in `register`.
+        // goes away on its own, and the connection is held open here by this agent's own
+        // reference — the bus it was exported on may already be gone.
+        // SAFETY: all three handles were produced by the calls in `export`, and the reference is
+        // released last so the unregister still has a live connection.
         unsafe {
             g_dbus_connection_unregister_object(self.connection, self.registration);
             g_dbus_node_info_unref(self.node);
+            g_object_unref(self.connection);
         }
     }
 }
@@ -555,6 +573,63 @@ mod tests {
     unsafe extern "C" {
         fn g_variant_get_type_string(value: *mut c_void) -> *const c_char;
         fn g_variant_ref_sink(value: *mut c_void) -> *mut c_void;
+        fn g_object_add_weak_pointer(object: *mut c_void, location: *mut *mut c_void);
+        fn g_object_remove_weak_pointer(object: *mut c_void, location: *mut *mut c_void);
+    }
+
+    const ORDERING_CHILD: &str = "WAYFACE_TEST_SECRET_AGENT_ORDERING_CHILD";
+
+    #[test]
+    fn the_agent_outlives_the_bus_it_was_exported_on() {
+        // Struct fields drop in declaration order, and the panel declares its bus above this
+        // agent — so the bus goes first and the unregister below used to run against a freed
+        // connection. The order is written out rather than left to a field list, which a later
+        // reorder would silently change.
+        if std::env::var_os(ORDERING_CHILD).is_some() {
+            let Some(bus) = super::super::system_bus::SystemBus::connect() else {
+                return;
+            };
+            let connection = bus.connection();
+            let Some(agent) = SecretAgent::export(&bus) else {
+                return;
+            };
+
+            let mut alive: *mut c_void = connection;
+            // SAFETY: the connection is live, and the location is a local this scope outlives —
+            // the weak pointer is removed below before the frame goes away.
+            unsafe { g_object_add_weak_pointer(connection, &raw mut alive) };
+            drop(bus);
+            let survived = !alive.is_null();
+            if survived {
+                // SAFETY: paired with the add above, on an object still holding a reference.
+                unsafe { g_object_remove_weak_pointer(connection, &raw mut alive) };
+            }
+
+            assert!(survived, "the bus took the connection away with it");
+            // And the unregister still has a connection to name. A freed one is what crashed the
+            // shell on teardown, which the child's fatal criticals turn into a failure here.
+            drop(agent);
+            return;
+        }
+
+        // In its own process: the system bus is a shared singleton, so a test running beside this
+        // one would hold the connection open whatever this agent does.
+        let output =
+            std::process::Command::new(std::env::current_exe().expect("the test binary's path"))
+                .arg("--exact")
+                .arg("platform::secret_agent::tests::the_agent_outlives_the_bus_it_was_exported_on")
+                .arg("--nocapture")
+                .env(ORDERING_CHILD, "1")
+                .env("G_DEBUG", "fatal-criticals")
+                .output()
+                .expect("the isolated child test should start");
+
+        assert!(
+            output.status.success(),
+            "isolated child failed\nstdout:\n{}\nstderr:\n{}",
+            String::from_utf8_lossy(&output.stdout),
+            String::from_utf8_lossy(&output.stderr)
+        );
     }
 
     #[test]
