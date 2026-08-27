@@ -396,7 +396,7 @@ impl Layout {
             // reports, which stack a name over an address.
             Some(ControlKind::Info { .. }) if controls[index].is_compact() => ROW_HEIGHT,
             Some(ControlKind::Info { .. }) => INFO_HEIGHT,
-            Some(ControlKind::Heading | ControlKind::WifiScan { .. }) => HEADING_HEIGHT,
+            Some(ControlKind::Heading | ControlKind::Scan { .. }) => HEADING_HEIGHT,
             Some(ControlKind::Empty { .. }) => EMPTY_HEIGHT,
             _ => ROW_HEIGHT,
         }
@@ -1088,7 +1088,7 @@ impl Layout {
     pub(crate) fn targets(self, controls: &[Control]) -> Vec<ControlTarget> {
         let mut targets = Vec::new();
         for (index, control) in controls.iter().enumerate().take(self.rows) {
-            if matches!(control.kind, ControlKind::WifiScan { busy: false }) {
+            if pressable_scan(control) {
                 targets.push(ControlTarget::Glyph(index));
             }
             if self.chevron(controls, index).is_some() {
@@ -1129,7 +1129,7 @@ impl Layout {
                 {
                     targets.push(ControlTarget::Chevron(index));
                 }
-                ControlKind::Switch { .. } | ControlKind::WifiScan { .. } => {}
+                ControlKind::Switch { .. } | ControlKind::Scan { .. } => {}
                 ControlKind::Devices { options } => {
                     for option in 0..options.len() {
                         if self.remove(controls, index, option).is_some() {
@@ -1222,7 +1222,7 @@ impl Layout {
             // for a press that goes on to do nothing.
             // Checked before the row's own control: the two never overlap, but a chevron that
             // lost a tie would be unreachable on exactly the rows that hide the most.
-            if matches!(control.kind, ControlKind::WifiScan { busy: false })
+            if pressable_scan(control)
                 && wifi_scan_action(self.row_for(controls, index)).contains(x, y)
             {
                 return Some(ControlTarget::Glyph(index));
@@ -1331,7 +1331,7 @@ impl Layout {
                 ControlKind::Info { .. }
                 | ControlKind::Empty { .. }
                 | ControlKind::Heading
-                | ControlKind::WifiScan { .. }
+                | ControlKind::Scan { .. }
                 // A question is a modal, and `super::prompt` resolves its own presses against its
                 // own dialog. Nothing puts one among the rows.
                 | ControlKind::Prompt { .. } => {}
@@ -1684,6 +1684,18 @@ struct RowPaint {
 
 /// The circle that rescans, right-aligned in the heading it shares.
 ///
+/// Whether a scan row answers a press right now.
+///
+/// A bounded burst does not while it runs: pressing it again asks for what is already happening.
+/// A scan that runs until it is turned off does, because pressing it again is how it is turned
+/// off — the same mark, in the same place, for the two ways a radio can be asked to look around.
+fn pressable_scan(control: &Control) -> bool {
+    match control.kind {
+        ControlKind::Scan { busy, stoppable } => !busy || stoppable,
+        _ => false,
+    }
+}
+
 /// Sized to exactly what a notification card's own controls measure. The two are the same kind of
 /// thing — a mark on a circle that answers a press — and a control two pixels off another one
 /// reads as a near miss rather than as a match.
@@ -1882,7 +1894,7 @@ fn draw_row(
     // A heading is words on the panel and nothing else: no card, no badge, nothing to press.
     if matches!(
         control.kind,
-        ControlKind::Heading | ControlKind::WifiScan { .. }
+        ControlKind::Heading | ControlKind::Scan { .. }
     ) {
         scene.text.push(text(
             &control.label,
@@ -1892,7 +1904,7 @@ fn draw_row(
             colors.text_muted,
             TextAlignment::Start,
         ));
-        if let ControlKind::WifiScan { busy } = control.kind {
+        if let ControlKind::Scan { busy, .. } = control.kind {
             let action = wifi_scan_action(bounds);
             let hovered = highlighted(ControlTarget::Glyph(index));
             // A circle whatever it measures, because the radius is half its width — the shape a
@@ -2515,7 +2527,7 @@ fn draw_row(
         // Everything an empty card draws is its own stack above; there is no control beside it.
         ControlKind::Empty { .. } => {}
         // A heading already returned before any of this: it draws its words and nothing else.
-        ControlKind::Heading | ControlKind::WifiScan { .. } => {}
+        ControlKind::Heading | ControlKind::Scan { .. } => {}
         // A compact report is drawn as a card, and a card already says its one fact under its
         // own name. Drawing it again here put the state twice on the same row — once beside the
         // title and once under it, overlapping — which is what an Ethernet card reading
@@ -2671,7 +2683,7 @@ mod tests {
                 ControlKind::Switch { .. } if card_state(&controls[index]).is_none() => {
                     layout.switch(controls, index)
                 }
-                ControlKind::WifiScan { .. } => wifi_scan_action(layout.row_for(controls, index)),
+                ControlKind::Scan { .. } => wifi_scan_action(layout.row_for(controls, index)),
                 _ => layout.glyph_for(controls, index),
             },
             ControlTarget::Mute(index) => layout.mute(controls, index)?,
@@ -3620,7 +3632,7 @@ mod tests {
                 }
                 ControlKind::Empty { .. } | ControlKind::Heading => false,
                 ControlKind::Devices { options } => !options.is_empty(),
-                ControlKind::WifiScan { busy } => !busy,
+                ControlKind::Scan { .. } => pressable_scan(control),
                 // A level drawn over hardware the machine does not have is inert, exactly as a
                 // busy rescan is: the walk must not stop on either.
                 ControlKind::Slider { .. } => control.can_act(),
@@ -3949,6 +3961,25 @@ mod tests {
             } else {
                 assert_eq!(row.width, full);
             }
+        }
+
+        // And an odd run really is odd, or the case above never happens and this test agrees
+        // with itself about a rule it never reached. A cable appearing adds a card and flips
+        // that parity, which is how the last card on the panel used to change shape.
+        let odd: Vec<Control> = controls
+            .iter()
+            .filter(|control| control.is_compact())
+            .take(3)
+            .cloned()
+            .collect();
+        assert_eq!(odd.len(), 3);
+        let layout = Layout::anchored(1920, 1080, 960.0, &odd, 0);
+        for index in 0..odd.len() {
+            assert_eq!(
+                layout.row_for(&odd, index).width,
+                (full - ROW_GAP) * 0.5,
+                "the odd card keeps its half"
+            );
         }
     }
 
@@ -5880,7 +5911,10 @@ mod tests {
             section: None,
             glyph: "\u{f0453}",
             label: "Available networks".into(),
-            kind: ControlKind::WifiScan { busy: false },
+            kind: ControlKind::Scan {
+                busy: false,
+                stoppable: false,
+            },
         }];
         let layout = Layout::anchored(1920, 1080, 960.0, &controls, 0);
         assert_eq!(layout.row_for(&controls, 0).height, HEADING_HEIGHT);
@@ -5905,7 +5939,10 @@ mod tests {
             section: None,
             glyph: "\u{f110}",
             label: "Available networks".into(),
-            kind: ControlKind::WifiScan { busy: true },
+            kind: ControlKind::Scan {
+                busy: true,
+                stoppable: false,
+            },
         }];
         let layout = Layout::anchored(1920, 1080, 960.0, &controls, 0);
         let action = wifi_scan_action(layout.row_for(&controls, 0));
@@ -5937,7 +5974,10 @@ mod tests {
             section: None,
             glyph: "\u{f0453}",
             label: "Available networks".into(),
-            kind: ControlKind::WifiScan { busy: false },
+            kind: ControlKind::Scan {
+                busy: false,
+                stoppable: false,
+            },
         }];
         let layout = Layout::anchored(1920, 1080, 960.0, &controls, 0);
         let action = wifi_scan_action(layout.row_for(&controls, 0));
@@ -5993,7 +6033,10 @@ mod tests {
                 section: None,
                 glyph: if busy { "\u{f110}" } else { "\u{f0453}" },
                 label: "Available networks".into(),
-                kind: ControlKind::WifiScan { busy },
+                kind: ControlKind::Scan {
+                    busy,
+                    stoppable: false,
+                },
             }]
         };
         let idle = scanning(false);

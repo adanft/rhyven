@@ -95,8 +95,13 @@ pub(crate) enum ControlKind {
         /// joined and the reason it cannot join one are both more use than the word "Enabled".
         state: String,
     },
-    /// The Wi-Fi scan action, which is unavailable while its bounded burst is active.
-    WifiScan { busy: bool },
+    /// Looking for what is out there, drawn on the heading of the list it fills rather than as a
+    /// card of its own — the same shape for either radio, because it is the same errand.
+    ///
+    /// `stoppable` is what separates the two: a Wi-Fi scan is a bounded burst that ends on its
+    /// own, so pressing it again while it runs would ask for something already happening; a
+    /// Bluetooth scan runs until it is turned off, so pressing it again is how it stops.
+    Scan { busy: bool, stoppable: bool },
     /// A list of devices, one of them the current default.
     ///
     /// The labels are long — a device is called "AD107 High Definition Audio Controller Digital
@@ -474,14 +479,16 @@ pub(crate) fn lines(controls: &[Control]) -> Vec<(usize, usize, usize)> {
         if paired {
             placed.push((index, 0, 2));
             placed.push((index + 1, 1, 2));
-            index += 2;
         } else {
-            // The odd one out stretches across the whole line, exactly as the reference spans
-            // its last tile: a half-width card beside an empty half reads as a hole in the
-            // grid, not as a column kept tidy.
-            placed.push((index, 0, 1));
-            index += 1;
+            // The odd one out keeps its half and leaves the other empty. It used to stretch, on
+            // the belief that the reference spans its last tile — it does not: every card there
+            // is half the panel wide whether or not anything sits beside it. And a card that
+            // widens for want of a neighbour is a card that changes size for a reason that has
+            // nothing to do with it: plug in a cable, a wired card appears, and the last card on
+            // the panel silently becomes a different shape.
+            placed.push((index, 0, 2));
         }
+        index += if paired { 2 } else { 1 };
     }
     placed
 }
@@ -595,9 +602,10 @@ const GLYPH_BLUETOOTH: &str = "\u{f00af}";
 const GLYPH_BLUETOOTH_OFF: &str = "\u{f00b2}";
 const GLYPH_BLUETOOTH_CONNECTED: &str = "\u{f00b1}";
 const GLYPH_BLUETOOTH_ADAPTER: &str = "\u{f00b3}";
-/// The rescan arrow, and the spinner it becomes while a scan runs.
-const GLYPH_SCAN_IDLE: &str = "\u{f0453}";
-const GLYPH_SCAN_BUSY: &str = "\u{f110}";
+/// The rescan arrow, and the spinner it becomes while a scan runs. Either radio's, because
+/// looking around is the same errand whichever one is asked to do it.
+pub(crate) const GLYPH_SCAN_IDLE: &str = "\u{f0453}";
+pub(crate) const GLYPH_SCAN_BUSY: &str = "\u{f110}";
 
 /// Which speaker mark a level wears — the reference's two tiers, with muted and silent
 /// collapsing to the crossed-out speaker: a level nothing comes out at is not a level.
@@ -748,7 +756,7 @@ fn is_bluetooth_detail(id: ControlId) -> bool {
         ControlId::BluetoothScan
             | ControlId::BluetoothDevices
             | ControlId::BluetoothAdapter
-            | ControlId::Heading("Bluetooth info" | "Connected" | "Paired" | "Available")
+            | ControlId::Heading("Bluetooth info" | "Known devices" | "Available devices")
     )
 }
 
@@ -1025,7 +1033,6 @@ pub(crate) struct AudioInputs {
 #[derive(Debug, Clone, Default)]
 pub(crate) struct BluetoothInputs {
     pub devices: Vec<BluetoothDevice>,
-    pub discovering: bool,
 }
 
 /// What the Wi-Fi card calls itself, which is always the same thing.
@@ -1059,7 +1066,6 @@ pub(crate) fn controls(
 ) -> Vec<Control> {
     let BluetoothInputs {
         devices: bluetooth_devices,
-        discovering,
     } = bluetooth;
     let AudioInputs {
         state: audio,
@@ -1222,75 +1228,41 @@ pub(crate) fn controls(
         // with fills, and an empty list of options takes no height at all.
         controls.push(network_list(available, "Available networks"));
     }
-    // Under the switch that powers the radio, and only while it is on. Scanning is what makes a
-    // device that has never been paired appear at all, and it is off by default because it keeps
-    // the radio busy — so it is a control rather than something this shell decides on its own.
+    // Grouped the way the network list beside it is grouped: what this machine already knows,
+    // and what is merely in range. A device already connected is one it knows, so it sits at the
+    // top of that group rather than under a heading of its own — splitting it out asked the
+    // reader to hold one more distinction than the panel makes anything of, which is the same
+    // reason the joined network is not split out either.
     if services.bluetooth == Some(BluetoothState::Powered) {
-        controls.push(Control {
-            id: ControlId::BluetoothScan,
+        let device_list = |devices: Vec<BluetoothDevice>, label: &str| Control {
+            id: ControlId::BluetoothDevices,
             section: None,
-            glyph: if discovering {
-                GLYPH_SCAN_BUSY
-            } else {
-                GLYPH_SCAN_IDLE
+            glyph: GLYPH_BLUETOOTH_CONNECTED,
+            label: label.to_owned(),
+            kind: ControlKind::Devices {
+                options: devices.into_iter().map(DeviceOption::from).collect(),
             },
-            label: "Scan for devices".to_owned(),
-            kind: ControlKind::Switch {
-                on: discovering,
-                state: if discovering {
-                    "Scanning".to_owned()
-                } else {
-                    "Idle".to_owned()
-                },
-            },
-        });
-    }
-    // The reference splits the devices by what each one can do next — disconnect, connect,
-    // pair — and heads each stretch. A radio that is on and knows nothing at all gets the
-    // reference's own sentence for it under the scan, because that state most needs the
-    // difference between "nothing found" and "panel stopped working".
-    if services.bluetooth == Some(BluetoothState::Powered) {
+        };
         let (connected, rest): (Vec<_>, Vec<_>) = bluetooth_devices
             .into_iter()
             .partition(|device| device.connected);
-        let (known, available): (Vec<_>, Vec<_>) =
+        let (paired, available): (Vec<_>, Vec<_>) =
             rest.into_iter().partition(|device| device.paired);
         // Whether anything at all is known, before the buckets consume the lists: the words a
         // person is owed when the radio is on and silent are different from an empty stretch.
-        let nothing_known = connected.is_empty() && known.is_empty() && available.is_empty();
-        for (heading, devices) in [
-            ("Connected", connected),
-            ("Paired", known),
-            ("Available", available),
-        ] {
-            // "Available" stays even empty: it heads the scan that fills it.
-            if devices.is_empty() && heading != "Available" {
-                continue;
-            }
-            controls.push(heading_control(heading));
-            if heading == "Available" {
-                // The scan control lives with the list it refreshes, as the reference puts its
-                // rescan beside this same heading.
-                if let Some(at) = controls
-                    .iter()
-                    .position(|row| row.id == ControlId::BluetoothScan)
-                {
-                    let scan = controls.remove(at);
-                    controls.push(scan);
-                }
-            }
-            if !devices.is_empty() {
-                controls.push(Control {
-                    id: ControlId::BluetoothDevices,
-                    section: None,
-                    glyph: GLYPH_BLUETOOTH_CONNECTED,
-                    label: heading.to_owned(),
-                    kind: ControlKind::Devices {
-                        options: devices.into_iter().map(DeviceOption::from).collect(),
-                    },
-                });
-            }
+        let nothing_known = connected.is_empty() && paired.is_empty() && available.is_empty();
+        // Connected first inside the group it belongs to, so the one being used is the one read.
+        let mut known = connected;
+        known.extend(paired);
+        // The heading appears only with a device under it — one over nothing says a group is
+        // missing rather than that there is none.
+        if !known.is_empty() {
+            controls.push(heading_control("Known devices"));
+            controls.push(device_list(known, "Known devices"));
         }
+        // The available list stands even empty: it is what the scan the runtime heads it with
+        // fills, and an empty list of options takes no height at all.
+        controls.push(device_list(available, "Available devices"));
         if nothing_known {
             controls.push(Control {
                 id: ControlId::BluetoothDevices,
@@ -1582,10 +1554,13 @@ impl Control {
             (ControlId::BluetoothScan, ControlKind::Switch { on, .. }) => {
                 Some(ControlIntent::SetBluetoothScanning(!on))
             }
-            (ControlId::WifiScan, ControlKind::WifiScan { busy: false }) => {
+            (ControlId::WifiScan, ControlKind::Scan { busy: false, .. }) => {
                 Some(ControlIntent::RescanWifi)
             }
-            (ControlId::WifiScan, ControlKind::WifiScan { busy: true }) => None,
+            (ControlId::WifiScan, ControlKind::Scan { busy: true, .. }) => None,
+            (ControlId::BluetoothScan, ControlKind::Scan { busy, .. }) => {
+                Some(ControlIntent::SetBluetoothScanning(!busy))
+            }
             // The Ethernet badge is the link's own toggle, exactly the reference's onToggled:
             // connected offers to take it down, disconnected to bring it up.
             (ControlId::Ethernet, ControlKind::Info { healthy, .. }) => {
@@ -1769,8 +1744,7 @@ mod tests {
                 // A powered radio always heads its available list and offers to scan, whether
                 // or not it has found anything; the found devices ride under their headings,
                 // and a radio that knows nothing at all says so in the reference's own words.
-                ControlId::Heading("Available"),
-                ControlId::BluetoothScan,
+                ControlId::BluetoothDevices,
                 ControlId::BluetoothDevices,
                 ControlId::Heading("Output volume"),
                 ControlId::OutputLevel,
@@ -2630,7 +2604,7 @@ mod tests {
                 "{label} is claimed by Bluetooth too"
             );
         }
-        for label in ["Bluetooth info", "Connected", "Paired", "Available"] {
+        for label in ["Bluetooth info", "Known devices", "Available devices"] {
             let id = ControlId::Heading(label);
             assert!(
                 is_section_detail(id, Section::Bluetooth),
@@ -3334,10 +3308,8 @@ mod tests {
 
     #[test]
     fn scanning_is_a_control_rather_than_something_the_shell_decides() {
-        // It keeps the radio busy and costs power, so it is off until asked.
         let services = SystemServices {
             bluetooth: Some(BluetoothState::Powered),
-            bluetooth_connected: 0,
             ..SystemServices::default()
         };
         let rows = controls(
@@ -3348,22 +3320,39 @@ mod tests {
             BluetoothInputs::default(),
         );
 
-        let scan = rows
-            .iter()
-            .find(|row| row.id == ControlId::BluetoothScan)
-            .expect("a powered radio offers to scan");
-        // Scanning says what it is doing, not whether it is permitted: "Idle" and "Scanning"
-        // are the two things a radio search can be, and neither of them is "Disabled".
-        assert_eq!(
-            scan.kind,
-            ControlKind::Switch {
-                on: false,
-                state: "Idle".into()
-            }
+        // The list of what is in range stands even with nothing in it, because it is what the
+        // scan fills — and the scan itself heads that list, drawn by the runtime on the heading
+        // exactly as the Wi-Fi one is. The model's part is offering the list to head.
+        assert!(
+            rows.iter().any(|row| row.id == ControlId::BluetoothDevices),
+            "a powered radio offers the list a scan fills"
         );
+        // A press on that scan asks to start looking, and a press while it looks asks to stop:
+        // this one runs until it is turned off, unlike Wi-Fi's bounded burst.
+        let scan = Control {
+            id: ControlId::BluetoothScan,
+            section: None,
+            glyph: GLYPH_SCAN_IDLE,
+            label: "Available devices".to_owned(),
+            kind: ControlKind::Scan {
+                busy: false,
+                stoppable: true,
+            },
+        };
         assert_eq!(
             scan.press_intent(None),
             Some(ControlIntent::SetBluetoothScanning(true))
+        );
+        let busy = Control {
+            kind: ControlKind::Scan {
+                busy: true,
+                stoppable: true,
+            },
+            ..scan
+        };
+        assert_eq!(
+            busy.press_intent(None),
+            Some(ControlIntent::SetBluetoothScanning(false))
         );
     }
 
@@ -3453,12 +3442,18 @@ mod tests {
             section: None,
             glyph: "\u{f0453}",
             label: "Available networks".into(),
-            kind: ControlKind::WifiScan { busy: false },
+            kind: ControlKind::Scan {
+                busy: false,
+                stoppable: false,
+            },
         };
         assert_eq!(idle.press_intent(None), Some(ControlIntent::RescanWifi));
         let busy = Control {
             glyph: "\u{f110}",
-            kind: ControlKind::WifiScan { busy: true },
+            kind: ControlKind::Scan {
+                busy: true,
+                stoppable: false,
+            },
             ..idle
         };
         assert_eq!(busy.press_intent(None), None);

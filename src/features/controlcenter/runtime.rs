@@ -1,10 +1,10 @@
 //! The control centre as an overlay feature: reads on open, writes on press.
 
 use super::model::{
-    AudioInputs, BluetoothInputs, Control, ControlId, ControlIntent, ControlKind, RowAction,
-    Section, adapter_control, attach_stream_icons, bluetooth_adapter_control, controls,
-    enterprise_control, ethernet_control, heading_control, secret_control, sectioned,
-    wired_profiles_control,
+    AudioInputs, BluetoothInputs, Control, ControlId, ControlIntent, ControlKind, GLYPH_SCAN_BUSY,
+    GLYPH_SCAN_IDLE, RowAction, Section, adapter_control, attach_stream_icons,
+    bluetooth_adapter_control, controls, enterprise_control, ethernet_control, heading_control,
+    secret_control, sectioned, wired_profiles_control,
 };
 use super::prompt::{self, EditingField, PromptLayout, PromptTarget, PromptView};
 use super::scene::{self, ControlTarget, Layout};
@@ -1007,10 +1007,6 @@ impl ControlCenterFeature {
             self.networks.clone(),
             BluetoothInputs {
                 devices: self.bluetooth_devices.clone(),
-                discovering: self
-                    .bluetooth_adapter
-                    .as_ref()
-                    .is_some_and(|adapter| adapter.discovering),
             },
         );
         let mut rows = rows;
@@ -1077,13 +1073,16 @@ impl ControlCenterFeature {
                                 id: ControlId::WifiScan,
                                 section: None,
                                 glyph: if self.wifi_scanning {
-                                    "\u{f110}"
+                                    GLYPH_SCAN_BUSY
                                 } else {
-                                    "\u{f0453}"
+                                    GLYPH_SCAN_IDLE
                                 },
                                 label: "Available networks".to_owned(),
-                                kind: ControlKind::WifiScan {
+                                kind: ControlKind::Scan {
                                     busy: self.wifi_scanning,
+                                    // A burst that ends on its own: asking again while it runs
+                                    // would ask for what is already happening.
+                                    stoppable: false,
                                 },
                             },
                         );
@@ -1101,15 +1100,40 @@ impl ControlCenterFeature {
             let at = rows
                 .iter()
                 .position(|row| {
-                    row.id == ControlId::BluetoothScan
-                        || matches!(
-                            row.id,
-                            ControlId::Heading("Connected" | "Paired" | "Available")
-                        )
+                    matches!(
+                        row.id,
+                        ControlId::Heading("Known devices" | "Available devices")
+                    ) || row.id == ControlId::BluetoothDevices
                 })
                 .unwrap_or(rows.len());
             rows.insert(at, heading_control("Bluetooth info"));
             rows.insert(at + 1, bluetooth_adapter_control(adapter));
+            // And the scan heads the LAST device list — the in-range group it fills — exactly
+            // as the Wi-Fi scan heads the networks in range, with the known group above it.
+            let discovering = adapter.discovering;
+            if let Some(available) = rows
+                .iter()
+                .rposition(|row| row.id == ControlId::BluetoothDevices)
+            {
+                rows.insert(
+                    available,
+                    Control {
+                        id: ControlId::BluetoothScan,
+                        section: None,
+                        glyph: if discovering {
+                            GLYPH_SCAN_BUSY
+                        } else {
+                            GLYPH_SCAN_IDLE
+                        },
+                        label: "Available devices".to_owned(),
+                        kind: ControlKind::Scan {
+                            busy: discovering,
+                            // This one runs until it is turned off, so pressing it again stops it.
+                            stoppable: true,
+                        },
+                    },
+                );
+            }
         }
         let mut rows = sectioned(rows, self.open_section);
         // Every network list, not the first: the joined, saved and available buckets are each
