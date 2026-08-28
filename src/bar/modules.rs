@@ -172,7 +172,7 @@ const GLYPH_BLUETOOTH_CONNECTED: &str = "\u{f00b1}";
 /// The mark the shell is known by, which is what a button that opens the shell's own panel
 /// should carry — every other mark on the row names the reading beside it, and this one names
 /// where it goes.
-const GLYPH_CONTROL_CENTER: &str = "\u{ebef}";
+const GLYPH_CONTROL_CENTER: &str = "󰜬";
 
 /// The button that opens the control centre, floating beside the clock.
 ///
