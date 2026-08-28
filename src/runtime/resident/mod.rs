@@ -2469,11 +2469,42 @@ impl ResidentRuntime {
     /// Gives every live output a toast column and takes it from every output that left. Every
     /// instance draws the same content — `NotificationState` is the only source of truth — so
     /// this only ever differs by which outputs currently exist, exactly like `resolve_bars`.
+    /// Whether the column has anything to present, now or on its way out.
+    ///
+    /// Three questions rather than one, because a card takes three steps to leave and tearing the
+    /// column down between any two of them would make it vanish instead. It is visible; then it
+    /// stops being visible but is still held as content, which is what
+    /// [`Self::settle_toast_departures`] reads to notice it left; then it is a departing card
+    /// with a movement still to finish.
+    ///
+    /// The middle one is not hypothetical. A close arriving over D-Bus is reduced after the
+    /// departures are settled and before the presentation is resolved, so on that turn the card
+    /// is in exactly that state — gone from the state, not yet leaving — and asking only the
+    /// other two would take its column away underneath it.
+    fn toast_column_has_content(&self) -> bool {
+        !self.state.visible_toasts().is_empty()
+            || !self.departing_toasts.is_empty()
+            || !self.toast_content.is_empty()
+    }
+
     fn resolve_toasts(&mut self) {
         if self.presentation_disabled || self.display.is_null() || self.layer_shell.is_null() {
             return;
         }
+        // Capacity is a property of the screens, not of the columns, so it is settled before any
+        // of them exist or stop existing: it decides what the state admits, and the state has to
+        // keep admitting whether or not anything is on screen to show it.
         self.resolve_toast_capacity();
+        // A column is allocated for every card its screen could hold with one of them opened —
+        // between six and thirteen, which is a buffer of megabytes per output. Holding that for a
+        // column with nothing in it is holding a screen-sized transparent rectangle: the surface
+        // stays mapped, the compositor keeps its buffer, and the renderer keeps its EGL surface
+        // and glyph atlas, for as long as the session runs.
+        //
+        // So the column exists exactly while it has something to present. Coming back is the same
+        // path an output being plugged in already takes, which is why this is a condition here
+        // rather than a second lifecycle of its own.
+        let wanted = self.toast_column_has_content();
         let live: Vec<_> = self
             .outputs
             .iter()
@@ -2491,6 +2522,10 @@ impl ResidentRuntime {
             self.destroy_toast(global);
         }
         for (global, scale) in live {
+            if !wanted {
+                self.destroy_toast(global);
+                continue;
+            }
             if !self.toasts.has_output(global) {
                 self.create_toast(global, scale);
                 continue;
@@ -3817,8 +3852,19 @@ impl ResidentRuntime {
         let records = toast_records(&self.state, &self.departing_toasts, measured);
         self.toast_body_geometry = body_geometries(self.toasts.measuring_renderer(), &records);
         drop(records);
+        // Measuring above needed a renderer, and the render below is what creates one. On the
+        // first frame after a column comes back there is none yet, so that frame draws its
+        // fallbacks — a body at the collapsed cap and a sender name with no measured width.
+        let unmeasured = self.toasts.measuring_renderer().is_none();
         for index in 0..self.toasts.toasts().len() {
             self.render_toast(index, measured);
+        }
+        // One more frame corrects it, rather than leaving that to the arrival movement to happen
+        // to provide — it only does so while one is running. Conditioned on a renderer now
+        // existing, not on having been without one: a column whose renderer cannot be created at
+        // all would otherwise ask for a frame it can never satisfy, every turn, forever.
+        if unmeasured && self.toasts.measuring_renderer().is_some() {
+            self.toasts.mark_all_dirty();
         }
     }
 
@@ -7405,6 +7451,74 @@ mod tests {
                 "a card offers its buttons only while there is something to invoke them on"
             );
         }
+    }
+
+    /// A column allocates a screen-sized buffer for every card its output could hold, so one
+    /// with nothing in it is a transparent rectangle costing megabytes per monitor.
+    #[test]
+    fn a_column_exists_only_while_it_has_something_to_present() {
+        let mut runtime = ResidentRuntime::new().expect("test runtime should initialize");
+        runtime.synthetic_proxies = true;
+        let output = std::ptr::NonNull::<wl_output>::dangling().as_ptr();
+        runtime.display = std::ptr::NonNull::<wl_display>::dangling().as_ptr();
+        runtime.compositor = std::ptr::NonNull::<wl_compositor>::dangling().as_ptr();
+        runtime.compositor_version = 3;
+        runtime.layer_shell = std::ptr::NonNull::<zwlr_layer_shell_v1>::dangling().as_ptr();
+        runtime.register_output(TOAST_OUTPUT_GLOBAL, output);
+
+        // Nothing has arrived, so nothing is allocated for it.
+        runtime.resolve_toasts();
+        assert!(
+            runtime.toasts.toasts().is_empty(),
+            "an idle column holds a screen-sized buffer for nothing"
+        );
+
+        let lifecycle = runtime
+            .state
+            .receive(arriving_request(), runtime.now(), TEST_WALL_CLOCK)
+            .accepted
+            .expect("the notification is admitted");
+        runtime.resolve_toasts();
+        assert!(
+            runtime.toasts.has_output(TOAST_OUTPUT_GLOBAL),
+            "a column comes back the same way a plugged-in output gets one"
+        );
+
+        // One turn of the loop with the card up, which is what puts it in the held content the
+        // departure is later noticed against.
+        runtime.settle_toast_departures();
+        assert!(!runtime.toast_content.is_empty());
+
+        // A close reduced from the mailbox lands after departures are settled and before the
+        // presentation is resolved: gone from the state, not yet leaving. The column has to
+        // survive that gap or the card vanishes instead of leaving.
+        runtime
+            .state
+            .close(lifecycle, CloseReason::Dismissed, runtime.now());
+        assert!(runtime.state.visible_toasts().is_empty());
+        assert!(runtime.departing_toasts.is_empty());
+        runtime.resolve_toasts();
+        assert!(
+            runtime.toasts.has_output(TOAST_OUTPUT_GLOBAL),
+            "the column survives the turn between gone and leaving"
+        );
+
+        runtime.settle_toast_departures();
+        assert!(runtime.state.visible_toasts().is_empty());
+        assert!(!runtime.departing_toasts.is_empty(), "the card is leaving");
+        runtime.resolve_toasts();
+        assert!(
+            runtime.toasts.has_output(TOAST_OUTPUT_GLOBAL),
+            "the column outlives the card that is still leaving it"
+        );
+
+        // Once the movement is over there is nothing left to present.
+        runtime.departing_toasts.clear();
+        runtime.resolve_toasts();
+        assert!(runtime.toasts.toasts().is_empty());
+        // And the capacity the state admits by is untouched by any of it: it is a property of
+        // the screen, not of whether anything is currently on it.
+        assert_eq!(runtime.state.visible_capacity(), runtime.toast_capacity());
     }
 
     /// Shaping five hundred bodies costs about seventeen milliseconds and a frame has under
