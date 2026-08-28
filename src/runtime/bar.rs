@@ -9,6 +9,7 @@ use crate::platform::hyprland_ipc::{parse_active_workspaces, parse_workspaces};
 use crate::platform::local_time::{local_time, seconds_to_next_minute};
 use crate::platform::wayland::*;
 use crate::runtime::layer_surface::LayerSurface;
+use crate::runtime::surface_scale::SurfaceScale;
 use crate::shared::ui::Motion;
 use crate::shared::ui::motion;
 use std::collections::HashMap;
@@ -188,6 +189,26 @@ impl Bars {
         self.bars
             .iter()
             .any(|bar| bar.output_global == output_global)
+    }
+
+    /// Applies one output's integer scale to its existing bar and describes the Wayland request
+    /// needed to commit the change. An unchanged scale produces no request and no redraw.
+    pub(crate) fn update_output_scale(
+        &mut self,
+        output_global: u32,
+        scale: i32,
+    ) -> Option<(*mut wl_surface, i32)> {
+        let bar = self
+            .bars
+            .iter_mut()
+            .find(|bar| bar.output_global == output_global)?;
+        let scale = SurfaceScale::Integer(scale.max(1));
+        if bar.surface.scale == scale {
+            return None;
+        }
+        bar.surface.scale = scale;
+        bar.surface.pacing.mark_dirty();
+        Some((bar.surface.surface, scale.buffer_scale()))
     }
 
     /// Returns the bar owning a layer proxy, so one listener can serve every surface.
@@ -556,6 +577,68 @@ mod tests {
         assert!(bars.has_output(9));
         assert_eq!(bars.take_all().len(), 1);
         assert!(bars.bars().is_empty());
+    }
+
+    #[test]
+    fn existing_bar_adopts_a_changed_output_scale() {
+        let mut bars = Bars::default();
+        let surface = std::ptr::NonNull::<wl_surface>::dangling().as_ptr();
+        bars.push(Bar {
+            output_global: 7,
+            surface: LayerSurface {
+                surface,
+                width: 640,
+                height: BAR_HEIGHT as i32,
+                ..LayerSurface::default()
+            },
+        });
+
+        assert_eq!(bars.update_output_scale(7, 2), Some((surface, 2)));
+
+        let bar = &bars.bars()[0].surface;
+        assert_eq!(bar.scale, SurfaceScale::Integer(2));
+        assert_eq!(bar.physical_size(), Some((1280, BAR_HEIGHT as i32 * 2)));
+        assert!(bar.pacing.is_dirty());
+    }
+
+    #[test]
+    fn unchanged_bar_scale_emits_no_update() {
+        let mut bars = Bars::default();
+        bars.push(Bar {
+            output_global: 7,
+            surface: LayerSurface {
+                scale: SurfaceScale::Integer(2),
+                ..LayerSurface::default()
+            },
+        });
+
+        assert_eq!(bars.update_output_scale(7, 2), None);
+        assert!(!bars.bars()[0].surface.pacing.is_dirty());
+    }
+
+    #[test]
+    fn replacement_bar_does_not_inherit_removed_outputs_scale() {
+        let mut bars = Bars::default();
+        bars.push(Bar {
+            output_global: 7,
+            surface: LayerSurface {
+                scale: SurfaceScale::Integer(2),
+                ..LayerSurface::default()
+            },
+        });
+        let removed = bars.take_output(7).expect("old output has a bar");
+        bars.push(Bar {
+            output_global: 7,
+            surface: LayerSurface {
+                scale: SurfaceScale::Integer(1),
+                ..LayerSurface::default()
+            },
+        });
+
+        assert_eq!(removed.scale, SurfaceScale::Integer(2));
+        assert!(bars.update_output_scale(7, 2).is_some());
+        assert_eq!(bars.bars()[0].surface.scale, SurfaceScale::Integer(2));
+        assert_eq!(bars.bars().len(), 1);
     }
 
     const WORKSPACES: &str = r#"[{"id": 1, "name": "1", "monitor": "DP-1"},

@@ -653,6 +653,8 @@ struct ResidentRuntime {
     keyboard_listener: KeyboardListener,
     #[cfg(test)]
     synthetic_proxies: bool,
+    #[cfg(test)]
+    bar_buffer_scale_requests: Vec<(*mut wl_surface, i32)>,
 }
 
 pub(crate) fn run() -> Result<(), String> {
@@ -881,6 +883,8 @@ impl ResidentRuntime {
             },
             #[cfg(test)]
             synthetic_proxies: false,
+            #[cfg(test)]
+            bar_buffer_scale_requests: Vec::new(),
         })
     }
 
@@ -2164,6 +2168,7 @@ impl ResidentRuntime {
             .iter()
             .map(|output| (output.global, output.scale.max(1)))
             .collect();
+        let synthetic = self.uses_synthetic_proxies();
         for global in self
             .toasts
             .toasts()
@@ -2190,13 +2195,15 @@ impl ResidentRuntime {
             let scale = SurfaceScale::Integer(scale);
             if scale != toast.surface.scale {
                 toast.surface.scale = scale;
-                // SAFETY: an already-live toast surface uses compositor v3.
-                unsafe {
-                    surface_set_buffer_scale(
-                        toast.surface.surface,
-                        toast.surface.scale.buffer_scale(),
-                    )
-                };
+                if !synthetic {
+                    // SAFETY: an already-live toast surface uses compositor v3.
+                    unsafe {
+                        surface_set_buffer_scale(
+                            toast.surface.surface,
+                            toast.surface.scale.buffer_scale(),
+                        )
+                    };
+                }
                 toast.surface.pacing.mark_dirty();
             }
         }
@@ -2212,6 +2219,16 @@ impl ResidentRuntime {
             scale: SurfaceScale::Integer(scale),
             ..LayerSurface::default()
         };
+        #[cfg(test)]
+        if self.uses_synthetic_proxies() {
+            surface.surface = output.cast();
+            surface.layer = output.cast();
+            self.toasts.push(Toast {
+                output_global,
+                surface,
+            });
+            return;
+        }
         // SAFETY: compositor, layer shell and output are live proxies owned by this runtime.
         unsafe {
             surface.surface = compositor_create_surface(self.compositor);
@@ -3287,6 +3304,43 @@ impl ResidentRuntime {
             .find(|output| output.global == global)
             .map(|output| output.proxy)
             .unwrap_or(ptr::null_mut())
+    }
+
+    /// Adopts a bound output before its listener begins filling in coherent metadata.
+    fn register_output(&mut self, global: u32, proxy: *mut wl_output) {
+        self.outputs.push(NamedOutput {
+            global,
+            proxy,
+            name: String::new(),
+            scale: 1,
+            height: 0,
+        });
+    }
+
+    /// Removes one registry output and every presentation object tied to its global.
+    fn remove_output(&mut self, global: u32) {
+        if let Some(index) = self
+            .outputs
+            .iter()
+            .position(|output| output.global == global)
+        {
+            let output = self.outputs.remove(index);
+            if !self.uses_synthetic_proxies() {
+                // SAFETY: this output proxy was removed from the registry and is locally owned.
+                unsafe { proxy_destroy(output.proxy.cast()) };
+            }
+        }
+        if self
+            .target
+            .as_ref()
+            .is_some_and(|target| !self.outputs.iter().any(|output| &output.name == target))
+        {
+            self.destroy_center();
+            self.target = None;
+        }
+        self.destroy_toast(global);
+        self.destroy_bar(global);
+        self.resolve_presentation();
     }
 
     fn try_render(&mut self) {
@@ -5186,13 +5240,7 @@ unsafe extern "C" fn registry_global(
                 .cast();
                 let listener = &app.output_listener;
                 if !proxy.is_null() && add_listener(proxy.cast(), listener, data).is_ok() {
-                    app.outputs.push(NamedOutput {
-                        global,
-                        proxy,
-                        name: String::new(),
-                        scale: 1,
-                        height: 0,
-                    });
+                    app.register_output(global, proxy);
                 }
             }
             _ => {}
@@ -5228,26 +5276,7 @@ unsafe extern "C" fn registry_remove(data: *mut c_void, _: *mut wl_registry, glo
             app.disable_presentation();
             return;
         }
-        if let Some(index) = app
-            .outputs
-            .iter()
-            .position(|output| output.global == global)
-        {
-            let output = app.outputs.remove(index);
-            unsafe { proxy_destroy(output.proxy.cast()) };
-        }
-        // The center's own target output vanished; the toast has no single target left to lose.
-        if app
-            .target
-            .as_ref()
-            .is_some_and(|target| !app.outputs.iter().any(|output| &output.name == target))
-        {
-            app.destroy_center();
-            app.target = None;
-        }
-        app.destroy_toast(global);
-        app.destroy_bar(global);
-        app.resolve_presentation();
+        app.remove_output(global);
     }
 }
 unsafe extern "C" fn output_geometry(
@@ -6695,6 +6724,66 @@ mod tests {
         pacing.mark_dirty();
         assert!(!pacing.can_render(0, 0));
         assert_eq!(SurfaceScale::Integer(2).buffer_scale(), 2);
+    }
+
+    #[test]
+    fn output_scale_callback_updates_existing_bar_once_across_output_churn() {
+        let mut runtime = runtime_with_notification();
+        let output = std::ptr::NonNull::<wl_output>::dangling().as_ptr();
+        runtime.display = std::ptr::NonNull::<wl_display>::dangling().as_ptr();
+        runtime.compositor = std::ptr::NonNull::<wl_compositor>::dangling().as_ptr();
+        runtime.compositor_version = 3;
+        runtime.layer_shell = std::ptr::NonNull::<zwlr_layer_shell_v1>::dangling().as_ptr();
+        runtime.register_output(TOAST_OUTPUT_GLOBAL, output);
+        let data = (&raw mut runtime).cast();
+        // SAFETY: each listener receives this live runtime and its registered synthetic output.
+        unsafe {
+            output_name(data, output, c"DP-1".as_ptr());
+            output_mode(data, output, WL_OUTPUT_MODE_CURRENT, 0, 1080, 0);
+            output_done(data, output);
+        }
+        let old_surface = runtime.bars.bars()[0].surface.surface;
+
+        // SAFETY: the callback receives this live test runtime and its matching synthetic output.
+        unsafe { output_scale(data, output, 2) };
+        assert_eq!(runtime.outputs[0].scale, 2);
+        assert_eq!(
+            runtime.bars.bars()[0].surface.scale,
+            SurfaceScale::Integer(2)
+        );
+        assert_eq!(runtime.bar_buffer_scale_requests, vec![(old_surface, 2)]);
+
+        // SAFETY: same callback data and output; this repeats an already-adopted state.
+        unsafe { output_scale(data, output, 2) };
+        assert_eq!(runtime.bar_buffer_scale_requests, vec![(old_surface, 2)]);
+
+        // SAFETY: synthetic mode suppresses proxy FFI while preserving registry removal routing.
+        unsafe { registry_remove(data, ptr::null_mut(), TOAST_OUTPUT_GLOBAL) };
+        assert!(runtime.outputs.is_empty());
+        assert!(runtime.bars.bars().is_empty());
+        runtime.register_output(TOAST_OUTPUT_GLOBAL, output);
+        // SAFETY: the re-added output follows the same listener sequence as its first admission.
+        unsafe {
+            output_name(data, output, c"DP-1".as_ptr());
+            output_mode(data, output, WL_OUTPUT_MODE_CURRENT, 0, 1080, 0);
+            output_done(data, output);
+        }
+        assert_eq!(
+            runtime.bars.bars()[0].surface.scale,
+            SurfaceScale::Integer(1)
+        );
+        let replacement_surface = runtime.bars.bars()[0].surface.surface;
+
+        // SAFETY: the re-added output is again owned by this live test runtime.
+        unsafe { output_scale(data, output, 2) };
+        assert_eq!(
+            runtime.bars.bars()[0].surface.scale,
+            SurfaceScale::Integer(2)
+        );
+        assert_eq!(
+            runtime.bar_buffer_scale_requests,
+            vec![(old_surface, 2), (replacement_surface, 2)]
+        );
     }
 
     #[test]

@@ -1162,6 +1162,19 @@ impl ResidentRuntime {
         for (global, scale) in live {
             if !self.bars.has_output(global) {
                 self.create_bar(global, scale);
+                continue;
+            }
+            let Some((surface, buffer_scale)) = self.bars.update_output_scale(global, scale) else {
+                continue;
+            };
+            #[cfg(test)]
+            if self.uses_synthetic_proxies() {
+                self.bar_buffer_scale_requests.push((surface, buffer_scale));
+                continue;
+            }
+            // SAFETY: an already-live bar surface uses compositor v3.
+            unsafe {
+                surface_set_buffer_scale(surface, buffer_scale);
             }
         }
     }
@@ -1172,6 +1185,16 @@ impl ResidentRuntime {
             scale: SurfaceScale::Integer(scale),
             ..LayerSurface::default()
         };
+        #[cfg(test)]
+        if self.uses_synthetic_proxies() {
+            surface.surface = output.cast();
+            surface.layer = output.cast();
+            self.bars.push(Bar {
+                output_global,
+                surface,
+            });
+            return;
+        }
         // SAFETY: compositor, layer shell and output are live proxies owned by this runtime.
         unsafe {
             surface.surface = compositor_create_surface(self.compositor);
