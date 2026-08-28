@@ -141,6 +141,21 @@ const THEME_SETTLE: Duration = Duration::from_millis(60);
 
 /// Logical pixels added over a measured reading, absorbing per-output scale rounding.
 const VALUE_MEASURE_SLACK: f32 = 2.0;
+
+fn watch_then_read<W, T>(
+    open_watch: impl FnOnce() -> Option<W>,
+    read: impl FnOnce() -> T,
+) -> (Option<W>, T) {
+    let watch = open_watch();
+    let snapshot = read();
+    (watch, snapshot)
+}
+
+type ThemeReload = (preferences::CatalogueRead, Option<String>);
+
+#[cfg(test)]
+type ThemeLoader = Box<dyn FnMut() -> ThemeReload>;
+
 /// Drawn while a bitmap is decoding and kept when none resolves, so the slot is never blank.
 const ICON_FALLBACK: &str = "\u{f009c}";
 const WL_SEAT_CAPABILITY_POINTER: u32 = 1;
@@ -400,10 +415,14 @@ struct ResidentRuntime {
     battery: Option<Battery>,
     /// The palette every bar draws with.
     ///
-    /// Unlike an overlay, this process does not exit — so it re-reads the stored choice on the
-    /// tick it already wakes for, and a theme chosen from the command line appears within a
-    /// second rather than after a restart.
+    /// Unlike an overlay, this process does not exit, so watcher invalidations update this cached
+    /// value and bar ticks consume it without touching the filesystem.
     theme: Theme,
+    /// A previously valid custom catalogue remains authoritative if its replacement is missing or
+    /// malformed. A process that started on built-ins can still follow ordinary theme-key writes.
+    theme_from_catalogue_file: bool,
+    #[cfg(test)]
+    theme_loader: Option<ThemeLoader>,
     /// The default route's interface and how much it is moving. Sampled on the same tick, since
     /// byte counters are cumulative and only their movement is a rate.
     traffic: NetworkTraffic,
@@ -723,6 +742,26 @@ impl ResidentRuntime {
         };
         let store = dbus.as_ref().and_then(|_| open_store());
         let timer = dbus.as_ref().map(|_| TimerFd::new()).transpose()?;
+        let (mut theme_watch, (theme_catalogue, theme_key)) = watch_then_read(
+            || preferences::directory_path().and_then(|path| DirectoryWatcher::open(&path).ok()),
+            || (preferences::read_catalogue(), preferences::theme_key()),
+        );
+        let (theme_catalogue, theme_from_catalogue_file) = match theme_catalogue {
+            preferences::CatalogueRead::Loaded(catalogue) => (catalogue, true),
+            preferences::CatalogueRead::Missing | preferences::CatalogueRead::Invalid => {
+                (crate::theme::Catalogue::built_in(), false)
+            }
+        };
+        let theme = theme_catalogue.resolve(theme_key.as_deref()).theme();
+        let mut theme_settle = RefreshDebounce::default();
+        if let Some(watch) = theme_watch.as_mut()
+            && watch.drain().rescan
+        {
+            // A replacement during the snapshot read is already queued on the watch installed
+            // above. Recover now and make the first loop turn reopen it through the same boundary.
+            watch.recover();
+            theme_settle.hint(Duration::ZERO, Duration::ZERO);
+        }
         Ok(Self {
             state: NotificationState::default(),
             dbus,
@@ -748,7 +787,10 @@ impl ResidentRuntime {
             stats: SystemStats::default(),
             backlight: None,
             battery: None,
-            theme: preferences::current_theme(),
+            theme,
+            theme_from_catalogue_file,
+            #[cfg(test)]
+            theme_loader: None,
             traffic: NetworkTraffic::default(),
             system_bus: None,
             session_bus: None,
@@ -818,9 +860,8 @@ impl ResidentRuntime {
             toast_expanded: None,
             // What `create_toast` allocates before any output has said how tall it is.
             toast_surface: expanded_surface_height(DEFAULT_VISIBLE_CARDS, EXPANDED_BODY_LINES),
-            theme_watch: preferences::directory_path()
-                .and_then(|path| DirectoryWatcher::open(&path).ok()),
-            theme_settle: RefreshDebounce::default(),
+            theme_watch,
+            theme_settle,
             expanded: HashSet::new(),
             center_focus: None,
             toast_hover: None,
@@ -1542,19 +1583,45 @@ impl ResidentRuntime {
 
     /// Re-reads the stored theme once the hints have stopped.
     fn settle_theme(&mut self) {
-        if !self.theme_settle.take_due(self.now()) {
+        let now = self.now();
+        #[cfg(test)]
+        if let Some(mut loader) = self.theme_loader.take() {
+            self.settle_theme_with(now, loader.as_mut());
+            self.theme_loader = Some(loader);
             return;
+        }
+        self.settle_theme_with(now, || {
+            (preferences::read_catalogue(), preferences::theme_key())
+        });
+    }
+
+    fn settle_theme_with(&mut self, now: Duration, reload: impl FnOnce() -> ThemeReload) -> bool {
+        if !self.theme_settle.take_due(now) {
+            return false;
         }
         // The directory may have been replaced rather than written into, in which case the
         // watch is on an inode nothing will ever touch again.
         if let Some(watch) = self.theme_watch.as_mut() {
             watch.recover();
         }
-        let catalogue = preferences::catalogue();
+        let (catalogue, key) = reload();
+        let catalogue = match catalogue {
+            preferences::CatalogueRead::Loaded(catalogue) => {
+                self.theme_from_catalogue_file = true;
+                catalogue
+            }
+            preferences::CatalogueRead::Missing if !self.theme_from_catalogue_file => {
+                crate::theme::Catalogue::built_in()
+            }
+            preferences::CatalogueRead::Missing | preferences::CatalogueRead::Invalid => {
+                return false;
+            }
+        };
         // Looked up rather than resolved: a name that is no longer in the catalogue is not a
         // change to make. Falling back here would recolour a running shell because someone
         // edited a file that never mentioned the theme it is wearing.
-        self.adopt_theme(catalogue.find(preferences::theme_key().unwrap_or_default().as_str()));
+        let candidate = key.and_then(|key| catalogue.find(&key).cloned());
+        self.adopt_theme(candidate.as_ref())
     }
 
     /// Adopts what a re-read produced, and reports whether anything had to be redrawn.
@@ -5826,6 +5893,140 @@ mod tests {
 
         assert_eq!(runtime.theme, chosen.theme());
         assert!(!runtime.center.pacing.can_render(400, 400));
+    }
+
+    #[test]
+    fn repeated_status_ticks_do_not_request_theme_io() {
+        let mut runtime = runtime_with_notification();
+        runtime.tray_worker = None;
+        let reloads = std::rc::Rc::new(std::cell::Cell::new(0));
+        let counted = std::rc::Rc::clone(&reloads);
+        runtime.theme_loader = Some(Box::new(move || {
+            counted.set(counted.get() + 1);
+            (preferences::CatalogueRead::Invalid, None)
+        }));
+
+        for _ in 0..4 {
+            runtime.advance_stats().expect("the status timer rearms");
+        }
+        assert_eq!(reloads.get(), 0);
+
+        // Prove the counter is attached to the resident's real reload boundary, not a dead fake.
+        let now = runtime.now();
+        runtime.theme_settle.hint(now, Duration::ZERO);
+        runtime.settle_theme();
+        assert_eq!(reloads.get(), 1);
+    }
+
+    #[test]
+    fn startup_installs_the_theme_watch_before_reading_preferences() {
+        let step = std::cell::Cell::new(0);
+
+        let (watch, snapshot) = watch_then_read(
+            || {
+                assert_eq!(step.get(), 0);
+                step.set(1);
+                Some(())
+            },
+            || {
+                assert_eq!(step.get(), 1);
+                step.set(2);
+                "snapshot"
+            },
+        );
+
+        assert_eq!(watch, Some(()));
+        assert_eq!(snapshot, "snapshot");
+        assert_eq!(step.get(), 2);
+    }
+
+    #[test]
+    fn one_theme_invalidation_reloads_and_adopts_once() {
+        let mut runtime = runtime_with_notification();
+        let catalogue = crate::theme::Catalogue::built_in();
+        let chosen = catalogue
+            .themes()
+            .iter()
+            .find(|entry| entry.theme() != runtime.theme)
+            .expect("the built-in catalogue holds another theme");
+        let key = chosen.key().to_owned();
+        let expected = chosen.theme();
+        let now = Duration::from_secs(10);
+        let mut reloads = 0;
+        runtime.theme_settle.hint(now, Duration::ZERO);
+
+        assert!(runtime.settle_theme_with(now, || {
+            reloads += 1;
+            (preferences::CatalogueRead::Loaded(catalogue), Some(key))
+        }));
+        assert!(!runtime.settle_theme_with(now, || {
+            reloads += 1;
+            (preferences::CatalogueRead::Invalid, None)
+        }));
+
+        assert_eq!(runtime.theme, expected);
+        assert_eq!(reloads, 1);
+    }
+
+    #[test]
+    fn malformed_or_missing_reload_preserves_a_file_backed_theme() {
+        let mut runtime = runtime_with_notification();
+        let catalogue = crate::theme::Catalogue::built_in();
+        let chosen = catalogue
+            .themes()
+            .iter()
+            .find(|entry| entry.theme() != runtime.theme)
+            .expect("the built-in catalogue holds another theme");
+        runtime.adopt_theme(Some(chosen));
+        runtime.theme_from_catalogue_file = true;
+        let retained = runtime.theme;
+        let now = Duration::from_secs(20);
+
+        runtime.theme_settle.hint(now, Duration::ZERO);
+        assert!(!runtime.settle_theme_with(now, || {
+            (
+                preferences::CatalogueRead::Invalid,
+                Some("catppuccin".into()),
+            )
+        }));
+        runtime.theme_settle.hint(now, Duration::ZERO);
+        assert!(!runtime.settle_theme_with(now, || {
+            (
+                preferences::CatalogueRead::Missing,
+                Some("catppuccin".into()),
+            )
+        }));
+
+        assert_eq!(runtime.theme, retained);
+    }
+
+    #[test]
+    fn coalesced_theme_events_perform_one_reload() {
+        let mut runtime = runtime_with_notification();
+        let first = Duration::from_secs(30);
+        let due = first + THEME_SETTLE;
+        let mut reloads = 0;
+        runtime.theme_settle.hint(first, THEME_SETTLE);
+        runtime
+            .theme_settle
+            .hint(first + Duration::from_millis(40), THEME_SETTLE);
+
+        assert!(
+            !runtime.settle_theme_with(due - Duration::from_millis(1), || {
+                reloads += 1;
+                (preferences::CatalogueRead::Invalid, None)
+            })
+        );
+        assert!(!runtime.settle_theme_with(due, || {
+            reloads += 1;
+            (preferences::CatalogueRead::Invalid, None)
+        }));
+        assert!(!runtime.settle_theme_with(due + THEME_SETTLE, || {
+            reloads += 1;
+            (preferences::CatalogueRead::Invalid, None)
+        }));
+
+        assert_eq!(reloads, 1);
     }
 
     use crate::bluetooth::pairing::PairingRequest;

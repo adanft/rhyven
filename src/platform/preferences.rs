@@ -35,6 +35,14 @@ const WALLPAPER_FILE: &str = "wallpaper";
 /// enormous cannot be read into memory before being rejected.
 const MAX_BYTES: usize = 4096;
 
+/// What a bounded catalogue read found.
+pub(crate) enum CatalogueRead {
+    Missing,
+    Loaded(Catalogue),
+    /// A file exists but cannot safely become authoritative.
+    Invalid,
+}
+
 /// The themes this shell can be set to.
 ///
 /// Read here rather than in the theme module because a catalogue is something the machine has,
@@ -45,12 +53,45 @@ const MAX_BYTES: usize = 4096;
 /// failure state worth interrupting anyone over: a shell with the themes it shipped with is a
 /// working shell, and the diagnostic says which file to look at.
 pub(crate) fn catalogue() -> Catalogue {
+    match read_catalogue() {
+        CatalogueRead::Loaded(catalogue) => catalogue,
+        CatalogueRead::Missing | CatalogueRead::Invalid => Catalogue::built_in(),
+    }
+}
+
+/// Reopens and validates the custom catalogue without hiding failure behind the built-ins.
+/// Resident callers use that distinction to retain their last known-good palette.
+pub(crate) fn read_catalogue() -> CatalogueRead {
     let Some(directory) = open_directory() else {
-        return Catalogue::built_in();
+        return CatalogueRead::Invalid;
     };
-    let Some(text) = read_bounded(&directory, THEMES_FILE, catalogue_file::MAX_BYTES) else {
-        return Catalogue::built_in();
+    read_catalogue_in(&directory)
+}
+
+fn read_catalogue_in(directory: &Directory) -> CatalogueRead {
+    let file = match open_owned_file(directory.as_raw(), THEMES_FILE) {
+        Ok(file) => file,
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
+            return CatalogueRead::Missing;
+        }
+        Err(error) => {
+            reject_catalogue(&format!("it could not be opened: {error}"));
+            return CatalogueRead::Invalid;
+        }
     };
+    let mut text = String::new();
+    let mut reader = std::fs::File::from(file);
+    if let Err(error) = Read::by_ref(&mut reader)
+        .take(catalogue_file::MAX_BYTES as u64 + 1)
+        .read_to_string(&mut text)
+    {
+        reject_catalogue(&format!("it could not be read: {error}"));
+        return CatalogueRead::Invalid;
+    }
+    if text.len() > catalogue_file::MAX_BYTES || text.trim().is_empty() {
+        reject_catalogue("it is empty or exceeds the size bound");
+        return CatalogueRead::Invalid;
+    }
     match Catalogue::parse(&text) {
         Ok((catalogue, dropped)) => {
             // Named one by one rather than counted. A user who wrote a theme and cannot find it
@@ -62,17 +103,21 @@ pub(crate) fn catalogue() -> Catalogue {
                     &format!("{THEMES_FILE} left out a theme: {defect}"),
                 );
             }
-            catalogue
+            CatalogueRead::Loaded(catalogue)
         }
         Err(error) => {
-            log::line(
-                Level::State,
-                "theme.catalogue",
-                &format!("{THEMES_FILE} was not used: {error}"),
-            );
-            Catalogue::built_in()
+            reject_catalogue(&error);
+            CatalogueRead::Invalid
         }
     }
+}
+
+fn reject_catalogue(error: &str) {
+    log::line(
+        Level::State,
+        "theme.catalogue",
+        &format!("{THEMES_FILE} was not used: {error}"),
+    );
 }
 
 /// The name a theme is stored under, exactly as it was written.
@@ -158,22 +203,6 @@ fn wallpaper_in(directory: &Directory) -> Option<PathBuf> {
 fn set_wallpaper_in(directory: &Directory, path: &Path) -> Option<()> {
     let path = path.to_str().filter(|path| path.starts_with('/'))?;
     write(directory, WALLPAPER_FILE, path)
-}
-
-/// Reads one file under the preference directory, up to `limit` bytes, untrimmed.
-///
-/// Separate from [`read`] because a catalogue is not a preference: it is far larger than one, and
-/// its own whitespace is the parser's business rather than this module's.
-fn read_bounded(directory: &Directory, name: &str, limit: usize) -> Option<String> {
-    let file = open_owned_file(directory.as_raw(), name).ok()?;
-    let mut contents = String::new();
-    // SAFETY: the descriptor is owned here and given up exactly once to the reader.
-    let mut reader = unsafe { std::fs::File::from_raw_fd(file.into_raw_fd()) };
-    Read::by_ref(&mut reader)
-        .take(limit as u64)
-        .read_to_string(&mut contents)
-        .ok()?;
-    (!contents.trim().is_empty()).then_some(contents)
 }
 
 /// Reads one preference file's contents, trimmed.
@@ -305,6 +334,23 @@ mod tests {
             assert_eq!(catalogue.find(theme.key()), Some(theme));
             assert_eq!(catalogue.find(&format!("{}\n", theme.key())), Some(theme));
         }
+    }
+
+    #[test]
+    fn catalogue_reload_distinguishes_missing_from_malformed() {
+        let Some(directory) = scratch_directory("catalogue-state") else {
+            return;
+        };
+
+        assert!(matches!(
+            read_catalogue_in(&directory),
+            CatalogueRead::Missing
+        ));
+        assert!(write(&directory, THEMES_FILE, "{").is_some());
+        assert!(matches!(
+            read_catalogue_in(&directory),
+            CatalogueRead::Invalid
+        ));
     }
 
     #[test]

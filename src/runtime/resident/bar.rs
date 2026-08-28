@@ -454,12 +454,9 @@ impl ResidentRuntime {
         // Both samplers run unconditionally: each must fold in every interval to keep its delta
         // meaningful, whether or not anything else moved.
         let traffic_changed = self.traffic.sample(STATS_INTERVAL);
-        let theme = preferences::current_theme();
-        let theme_changed = theme != self.theme;
-        self.theme = theme;
         self.submit_tray_snapshot();
 
-        if self.stats.sample() || hardware_changed || traffic_changed || theme_changed {
+        if self.stats.sample() || hardware_changed || traffic_changed {
             self.bars.mark_all_dirty();
             self.try_render();
         }

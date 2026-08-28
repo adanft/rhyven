@@ -311,6 +311,17 @@ mod tests {
     }
 
     #[test]
+    fn a_change_after_watch_installation_remains_queued_for_the_snapshot_reader() {
+        let root = temporary_directory("watch-then-read");
+        let mut watcher = DirectoryWatcher::open(&root).unwrap();
+
+        fs::write(root.join("themes.json"), b"replacement").unwrap();
+
+        assert!(watcher.drain().rescan);
+        fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
     fn parent_rename_overflow_and_invalidation_rescan_and_rearm() {
         let parent = temporary_directory("invalidation-policy");
         let root = parent.join("Wallpapers");
