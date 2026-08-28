@@ -1096,6 +1096,11 @@ mod tests {
         vec![crate::bar::modules::notifications(state)]
     }
 
+    /// The product's fixed right edge, including its order and optional-indicator semantics.
+    fn product_right_edge() -> Vec<ModuleContent> {
+        crate::bar::modules::right_edge("08-12", Some(IndicatorState::Empty))
+    }
+
     fn nth_module(layout: BarLayout, modules: &[ModuleContent], index: usize) -> Rect {
         layout.right_row(right(modules))[index].bounds
     }
@@ -1561,12 +1566,9 @@ mod tests {
     }
 
     #[test]
-    fn the_row_grows_leftward_and_keeps_the_slices_reading_order() {
+    fn the_product_right_edge_keeps_its_order_at_ordinary_width() {
         let layout = BarLayout::new(1920.0);
-        let row = vec![
-            crate::bar::modules::date("08-12"),
-            crate::bar::modules::notifications(IndicatorState::Empty),
-        ];
+        let row = product_right_edge();
 
         let placed = layout.right_row(right(&row));
 
@@ -1769,11 +1771,8 @@ mod tests {
     }
 
     #[test]
-    fn a_narrow_bar_drops_modules_leftward_but_never_the_indicator() {
-        let row = vec![
-            crate::bar::modules::date("08-12"),
-            crate::bar::modules::notifications(IndicatorState::Empty),
-        ];
+    fn a_narrow_bar_drops_the_product_date_but_never_the_indicator() {
+        let row = product_right_edge();
 
         // Wide enough for both.
         assert_eq!(BarLayout::new(1920.0).right_row(right(&row)).len(), 2);
@@ -2258,10 +2257,7 @@ mod tests {
     #[test]
     fn a_press_names_the_module_it_landed_on_not_its_position() {
         let layout = BarLayout::new(1920.0);
-        let row = vec![
-            crate::bar::modules::date("08-12"),
-            crate::bar::modules::notifications(IndicatorState::Empty),
-        ];
+        let row = product_right_edge();
         let date = nth_module(layout, &row, 0);
 
         // The layout reports identity, so the runtime's behavior table never depends on where a

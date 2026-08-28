@@ -8,7 +8,7 @@ The bar exists first to make the notification center reachable. Everything else 
 
 **The module row.** The right side began as a single hard-coded notification indicator. It is now a row of `ModuleContent` values — a glyph, an optional reading, a tint, and an identity — placed by `bar/layout` without that file knowing what any of them mean. Per-module presentation (glyph, formatting, thresholds) lives in `bar/modules`; what a press does lives in the runtime. Adding a module touches neither geometry nor input routing.
 
-Modules are split by what they are, not by where they fit. The **left cluster**, after the workspace pills, reports on this machine's own load: processor, memory, power profile. The **right cluster**, anchored to the edge, reports on everything the machine talks to: network throughput, network link, Bluetooth, sound, backlight, battery, microphone, notifications, date.
+Modules are split by what they are, not by where they fit. The **left cluster**, after the workspace pills, reports on this machine's own load: processor, memory, power profile. The **right cluster**, anchored to the edge, reports on everything the machine talks to: network throughput, network link, Bluetooth, sound, backlight, battery, microphone, date, notifications.
 
 Hover names a module by identity rather than row position, so it survives a neighbour disappearing. The rightmost module is always drawn however narrow the bar gets — it is the notification indicator, and an unreachable one is a worse failure than one drawn tight against the clock.
 

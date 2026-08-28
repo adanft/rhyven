@@ -1267,13 +1267,10 @@ impl ResidentRuntime {
         right.extend(self.backlight.map(bar_modules::backlight));
         right.extend(self.battery.map(bar_modules::battery));
         right.push(bar_modules::microphone(self.audio.source));
-        if self.dbus.is_some() {
-            right.push(bar_modules::notifications(IndicatorState::resolve(
-                self.state.dnd_enabled(),
-                !self.state.history().is_empty(),
-            )));
-        }
-        right.push(bar_modules::date(self.bars.date()));
+        let indicator = self.dbus.is_some().then(|| {
+            IndicatorState::resolve(self.state.dnd_enabled(), !self.state.history().is_empty())
+        });
+        right.extend(bar_modules::right_edge(self.bars.date(), indicator));
         // Stamped as the lists leave, so the render, press, and hover paths all budget the same
         // widths for the same strings. A string the cache has not met yet keeps `None` and the
         // layout's own budget until a paint measures it.

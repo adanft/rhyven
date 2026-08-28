@@ -417,6 +417,19 @@ pub(crate) fn notifications(state: IndicatorState) -> ModuleContent {
     ModuleContent::glyph(ModuleId::Notifications, glyph, tint).with_badge(badge)
 }
 
+/// The fixed right edge of the status row, in physical reading order.
+///
+/// The notification indicator stays last so the layout's rightmost-module retention guarantee
+/// protects it rather than the date when the output is narrow.
+pub(crate) fn right_edge(
+    formatted_date: &str,
+    indicator: Option<IndicatorState>,
+) -> Vec<ModuleContent> {
+    let mut modules = vec![date(formatted_date)];
+    modules.extend(indicator.map(notifications));
+    modules
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
