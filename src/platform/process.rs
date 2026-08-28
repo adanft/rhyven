@@ -181,9 +181,24 @@ pub(crate) fn spawn_tracked(command: DirectCommand) -> Result<RunningProcess, Pr
 
 /// Captures bounded stdout until the child exits or its absolute deadline passes.
 pub(crate) fn output_until(
+    command: Command,
+    deadline: Instant,
+    max_stdout: usize,
+) -> io::Result<Option<Output>> {
+    output_until_with_reader(command, deadline, max_stdout, move |stdout| {
+        let mut bytes = Vec::new();
+        stdout
+            .take(max_stdout.saturating_add(1) as u64)
+            .read_to_end(&mut bytes)
+            .map(|_| bytes)
+    })
+}
+
+fn output_until_with_reader(
     mut command: Command,
     deadline: Instant,
     max_stdout: usize,
+    read_stdout: impl FnOnce(std::process::ChildStdout) -> io::Result<Vec<u8>> + Send + 'static,
 ) -> io::Result<Option<Output>> {
     if Instant::now() >= deadline {
         return Ok(None);
@@ -200,13 +215,8 @@ pub(crate) fn output_until(
     };
     let reader = match thread::Builder::new()
         .name("wayface-process-output".into())
-        .spawn(move || {
-            let mut bytes = Vec::new();
-            stdout
-                .take(max_stdout.saturating_add(1) as u64)
-                .read_to_end(&mut bytes)
-                .map(|_| bytes)
-        }) {
+        .spawn(move || read_stdout(stdout))
+    {
         Ok(reader) => reader,
         Err(error) => {
             terminate_group_and_wait(&mut child);
@@ -231,10 +241,14 @@ pub(crate) fn output_until(
         }
         thread::sleep(deadline.saturating_duration_since(now).min(CHILD_WAIT_STEP));
     };
-    if stdout
-        .as_ref()
-        .is_ok_and(|stdout| stdout.len() > max_stdout)
-    {
+    let stdout = match stdout {
+        Ok(stdout) => stdout,
+        Err(error) => {
+            terminate_group_and_wait(&mut child);
+            return Err(error);
+        }
+    };
+    if stdout.len() > max_stdout {
         terminate_group_and_wait(&mut child);
         return Err(io::Error::other("child stdout exceeded its limit"));
     }
@@ -254,7 +268,6 @@ pub(crate) fn output_until(
         }
         thread::sleep(deadline.saturating_duration_since(now).min(CHILD_WAIT_STEP));
     };
-    let stdout = stdout?;
     Ok(Some(Output {
         status,
         stdout,
@@ -387,13 +400,14 @@ fn terminal_arguments(terminal: &OsStr, app_argv: &[String]) -> Vec<OsString> {
 #[cfg(test)]
 mod tests {
     use super::{
-        SIGKILL, command_from_argv, handoff_to_reaper, kill, launched, output_until, reap,
-        resolve_terminal_with, spawn, terminal_arguments,
+        SIGKILL, command_from_argv, handoff_to_reaper, kill, launched, output_until,
+        output_until_with_reader, reap, resolve_terminal_with, spawn, terminal_arguments,
     };
     use std::ffi::{OsStr, OsString};
+    use std::io::BufRead;
     use std::path::PathBuf;
-    use std::sync::Arc;
     use std::sync::atomic::{AtomicBool, Ordering};
+    use std::sync::{Arc, Mutex};
     use std::time::{Duration, Instant};
 
     struct DropProbe(Arc<AtomicBool>);
@@ -512,6 +526,58 @@ mod tests {
             descendant_stopped,
             "the overflow descendant survived in the dedicated process group"
         );
+    }
+
+    #[test]
+    fn reader_failure_terminates_and_reaps_the_running_process_group() {
+        let identifiers = Arc::new(Mutex::new(None));
+        let captured_identifiers = Arc::clone(&identifiers);
+        let mut command = std::process::Command::new("sh");
+        command.args(["-c", "sleep 60 & printf '%s %s\n' \"$$\" \"$!\"; sleep 60"]);
+        let started = Instant::now();
+
+        let result = output_until_with_reader(
+            command,
+            started + Duration::from_secs(2),
+            64,
+            move |stdout| {
+                let mut line = String::new();
+                std::io::BufReader::new(stdout).read_line(&mut line)?;
+                let mut fields = line.split_whitespace();
+                let group_id = fields
+                    .next()
+                    .expect("group id")
+                    .parse::<i32>()
+                    .expect("numeric group id");
+                let descendant_id = fields
+                    .next()
+                    .expect("descendant id")
+                    .parse::<i32>()
+                    .expect("numeric descendant id");
+                *captured_identifiers.lock().expect("identifier lock") =
+                    Some((group_id, descendant_id));
+                Err(std::io::Error::other("injected reader failure"))
+            },
+        );
+        let (group_id, descendant_id) = identifiers
+            .lock()
+            .expect("identifier lock")
+            .expect("process identifiers");
+        let direct_child_reaped = !std::path::Path::new(&format!("/proc/{group_id}")).exists();
+        let descendant_stopped = wait_for_process_group_member_to_stop(descendant_id, group_id);
+        if !descendant_stopped {
+            // SAFETY: the /proc check immediately above confirmed this recorded child is still
+            // running in the expected group, and the positive id targets only that process.
+            let _ = unsafe { kill(descendant_id, SIGKILL) };
+        }
+
+        assert_eq!(
+            result.expect_err("reader failure must win").to_string(),
+            "injected reader failure"
+        );
+        assert!(started.elapsed() < Duration::from_secs(1));
+        assert!(direct_child_reaped, "the direct child was not reaped");
+        assert!(descendant_stopped, "the process-group descendant survived");
     }
 
     fn wait_for_process_group_member_to_stop(process_id: i32, group_id: i32) -> bool {
