@@ -112,6 +112,9 @@ pub(crate) struct HyprlandSnapshot {
     pub(crate) urgent_addresses: Vec<String>,
     pub(crate) epoch: u64,
     pub(crate) connection_epoch: u64,
+    /// What this snapshot was asked for, echoed back so a failed one can be re-asked as exactly
+    /// itself rather than as a guess that reads more than it needs to.
+    pub(crate) kind: SnapshotKind,
     pub(crate) failed: bool,
 }
 
@@ -122,18 +125,19 @@ const RETRY_INITIAL: Duration = Duration::from_secs(1);
 /// costs one attempt every half minute rather than a steady stream of failing ones.
 const RETRY_MAX: Duration = Duration::from_secs(30);
 
-/// Bounded backoff for restarting a snapshot worker that failed to start.
+/// Bounded backoff for the two ways this worker stops producing readings: a start that failed,
+/// and a reading the compositor did not answer.
 ///
 /// Creating the worker needs an eventfd and a thread, and both can fail for reasons that pass:
 /// a descriptor ceiling reached while something else was opening files, a spawn refused under
-/// memory pressure. Without this, one such moment ends workspace updates for the life of the
-/// process, because the event stream stays connected and the compositor retry never re-enters.
-pub(crate) struct HyprlandWorkerRetry {
+/// memory pressure. A request can fail the same way, transiently. Either one, left alone,
+/// strands the workspaces: the event stream stays connected, so nothing else re-asks.
+pub(crate) struct HyprlandRetry {
     deadline: Option<Duration>,
     delay: Duration,
 }
 
-impl Default for HyprlandWorkerRetry {
+impl Default for HyprlandRetry {
     fn default() -> Self {
         Self {
             deadline: None,
@@ -142,7 +146,7 @@ impl Default for HyprlandWorkerRetry {
     }
 }
 
-impl HyprlandWorkerRetry {
+impl HyprlandRetry {
     /// Arms the next attempt. The first failure after a healthy period sets the deadline; further
     /// failures while one is already armed leave it alone, so the wait cannot be reset to zero by
     /// a burst of attempts.
@@ -360,6 +364,7 @@ fn run(
             urgent_addresses: demand.urgent_addresses,
             epoch: demand.epoch,
             connection_epoch: demand.connection_epoch,
+            kind: demand.kind,
             failed: false,
         };
         let failed = (demand.kind != SnapshotKind::Urgent && snapshot.monitors.is_none())
@@ -415,7 +420,7 @@ mod tests {
 
     #[test]
     fn worker_retry_backs_off_to_a_ceiling_and_starts_over_once_healthy() {
-        let mut retry = HyprlandWorkerRetry::default();
+        let mut retry = HyprlandRetry::default();
         assert!(!retry.is_due(Duration::ZERO));
         assert_eq!(retry.remaining(Duration::ZERO), None);
 
@@ -520,6 +525,7 @@ mod tests {
                 clients: None,
                 urgent_addresses: Vec::new(),
                 epoch: 1,
+                kind: SnapshotKind::Full,
                 connection_epoch: 1,
                 failed: false,
             },
@@ -532,6 +538,7 @@ mod tests {
                 clients: None,
                 urgent_addresses: Vec::new(),
                 epoch: 2,
+                kind: SnapshotKind::Monitors,
                 connection_epoch: 1,
                 failed: false,
             },
@@ -556,6 +563,7 @@ mod tests {
             clients: clients.map(str::to_owned),
             urgent_addresses: Vec::new(),
             epoch,
+            kind: SnapshotKind::Full,
             connection_epoch: 2,
             failed: false,
         };

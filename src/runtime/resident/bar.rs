@@ -184,6 +184,60 @@ impl ResidentRuntime {
         }
     }
 
+    /// Records that a reading came back unanswered, so it is asked for again.
+    ///
+    /// Without this a transient request failure leaves the bar showing the workspaces it had
+    /// before, with nothing scheduled to correct them: the event stream stays connected, so no
+    /// further event need ever arrive to trigger another read.
+    ///
+    /// Urgency is deliberately not recovered. It is a hint the bar can afford to miss, and the
+    /// address it would re-ask about belongs to an event already gone.
+    fn owe_snapshot_recovery(&mut self, kind: SnapshotKind, now: Duration) {
+        if kind == SnapshotKind::Urgent {
+            return;
+        }
+        // Two failures owe the wider of the two readings, never the narrower.
+        let owed = if kind == SnapshotKind::Full
+            || self.pending_hypr_recovery == Some(SnapshotKind::Full)
+        {
+            SnapshotKind::Full
+        } else {
+            SnapshotKind::Monitors
+        };
+        self.pending_hypr_recovery = Some(owed);
+        self.hypr_snapshot_retry.failed(now);
+    }
+
+    /// Clears the debt a reading that arrived actually settles.
+    ///
+    /// A monitors reading does not settle a full one: it never asked for the workspaces the full
+    /// reading owes, so treating it as an answer would strand them.
+    fn settle_snapshot_recovery(&mut self, kind: SnapshotKind) {
+        let settled = matches!(
+            (kind, self.pending_hypr_recovery),
+            (_, None)
+                | (SnapshotKind::Full, _)
+                | (SnapshotKind::Monitors, Some(SnapshotKind::Monitors))
+        );
+        if settled {
+            self.pending_hypr_recovery = None;
+            self.hypr_snapshot_retry.healthy();
+        }
+    }
+
+    /// Re-asks for an unanswered reading, no more often than the backoff allows.
+    pub(super) fn retry_hypr_snapshot(&mut self, now: Duration) {
+        if !self.hypr_snapshot_retry.is_due(now) {
+            return;
+        }
+        self.hypr_snapshot_retry.cancel();
+        match self.pending_hypr_recovery {
+            Some(SnapshotKind::Full) => self.refresh_workspaces(),
+            Some(SnapshotKind::Monitors) => self.refresh_monitor_focus(),
+            _ => {}
+        }
+    }
+
     fn create_hypr_worker(&mut self) -> Result<HyprlandSnapshotWorker, String> {
         #[cfg(test)]
         if let Some(start) = self.hypr_worker_start.as_mut() {
@@ -264,6 +318,10 @@ impl ResidentRuntime {
                 self.hypr_connection_epoch = self.hypr_connection_epoch.wrapping_add(1);
                 self.hypr_events = None;
                 self.hypr_retry_at = Instant::now() + HYPR_RETRY_INTERVAL;
+                // Reconnecting asks for everything again, so a debt owed by the connection that
+                // just ended would only duplicate that.
+                self.pending_hypr_recovery = None;
+                self.hypr_snapshot_retry.healthy();
                 self.log.state(
                     "bar.compositor",
                     "lost the compositor event stream; workspaces are empty until it returns",
@@ -421,8 +479,10 @@ impl ResidentRuntime {
                 continue;
             }
             if snapshot.failed {
+                self.owe_snapshot_recovery(snapshot.kind, self.now());
                 continue;
             }
+            self.settle_snapshot_recovery(snapshot.kind);
             // Resolved against the addresses that rode this snapshot's own demand, so a stale
             // snapshot can never answer for events that arrived after it was requested.
             if let Some(clients) = snapshot.clients.as_deref()
@@ -1806,6 +1866,67 @@ mod tests {
     use super::*;
     use std::sync::atomic::{AtomicUsize, Ordering};
     use std::sync::{Arc, mpsc};
+
+    /// A reading the compositor never answered must be asked for again. Nothing else will:
+    /// the event stream stays connected after a failed request, so no further event need arrive.
+    ///
+    /// The settlement rule is the sharp edge. A monitors reading never asked for the workspaces
+    /// a full reading owes, so letting it clear that debt would strand them for good.
+    #[test]
+    fn an_unanswered_reading_is_owed_until_a_reading_that_covers_it_arrives() {
+        let mut runtime = ResidentRuntime::new().expect("test runtime");
+        runtime.hypr_sockets = Some(SocketPaths {
+            request: "/nonexistent/.socket.sock".into(),
+            event: "/nonexistent/.socket2.sock".into(),
+        });
+        runtime.hypr_retry_at = Instant::now() + Duration::from_secs(60);
+        let (seen_tx, seen_rx) = mpsc::channel();
+        runtime.hypr_worker_start = Some(Box::new(move || {
+            let seen_tx = seen_tx.clone();
+            HyprlandSnapshotWorker::with_test_requester(Box::new(move |_, command| {
+                seen_tx.send(command.to_owned()).expect("test receiver");
+                None
+            }))
+        }));
+        runtime.ensure_hypr_worker(Duration::ZERO);
+        assert!(runtime.hypr_worker.is_some());
+
+        // Urgency is a hint the bar can afford to miss, so it owes nothing.
+        runtime.owe_snapshot_recovery(SnapshotKind::Urgent, Duration::ZERO);
+        assert_eq!(runtime.pending_hypr_recovery, None);
+        assert_eq!(runtime.hypr_snapshot_retry.remaining(Duration::ZERO), None);
+
+        runtime.owe_snapshot_recovery(SnapshotKind::Monitors, Duration::ZERO);
+        assert_eq!(runtime.pending_hypr_recovery, Some(SnapshotKind::Monitors));
+        assert_eq!(
+            runtime.hypr_snapshot_retry.remaining(Duration::ZERO),
+            Some(Duration::from_secs(1))
+        );
+        // The loop cannot sleep past the reading it still owes.
+        assert!((0..=1_000).contains(&runtime.bounded_timeout(-1)));
+
+        // Two failures owe the wider reading, and the narrower answer does not settle it.
+        runtime.owe_snapshot_recovery(SnapshotKind::Full, Duration::ZERO);
+        assert_eq!(runtime.pending_hypr_recovery, Some(SnapshotKind::Full));
+        runtime.settle_snapshot_recovery(SnapshotKind::Monitors);
+        assert_eq!(runtime.pending_hypr_recovery, Some(SnapshotKind::Full));
+
+        runtime.retry_hypr_snapshot(Duration::from_millis(999));
+        assert!(runtime.hypr_snapshot_retry.is_due(Duration::from_secs(1)));
+
+        runtime.retry_hypr_snapshot(Duration::from_secs(1));
+        assert_eq!(seen_rx.recv().expect("re-asked monitors"), "j/monitors");
+        assert_eq!(seen_rx.recv().expect("re-asked workspaces"), "j/workspaces");
+
+        // The reading that covers it settles the debt and forgets the accumulated delay.
+        runtime.settle_snapshot_recovery(SnapshotKind::Full);
+        assert_eq!(runtime.pending_hypr_recovery, None);
+        runtime.owe_snapshot_recovery(SnapshotKind::Full, Duration::ZERO);
+        assert_eq!(
+            runtime.hypr_snapshot_retry.remaining(Duration::ZERO),
+            Some(Duration::from_secs(1))
+        );
+    }
 
     /// A snapshot worker that fails to start must not end workspace updates for the life of the
     /// process. The compositor retry cannot recover it — that returns early while the event

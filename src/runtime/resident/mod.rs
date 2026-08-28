@@ -46,7 +46,8 @@ use crate::platform::directory_watch::{DirectoryWatcher, RefreshDebounce};
 use crate::platform::glib_context::GlibContext;
 use crate::platform::hyprland_ipc::{self, EventStream, HyprEvent, SocketPaths};
 use crate::platform::hyprland_snapshot_worker::{
-    DispatchDemand, HyprlandSnapshot, HyprlandSnapshotWorker, HyprlandWorkerRetry, SnapshotDemand,
+    DispatchDemand, HyprlandRetry, HyprlandSnapshot, HyprlandSnapshotWorker, SnapshotDemand,
+    SnapshotKind,
 };
 use crate::platform::icon_worker::{Admission, IconBitmapKey, IconRequest, IconWorker};
 use crate::platform::local_time::relative_age;
@@ -398,7 +399,12 @@ struct ResidentRuntime {
     hypr_events: Option<EventStream>,
     hypr_worker: Option<HyprlandSnapshotWorker>,
     /// Bounded recovery for a snapshot worker that failed to start.
-    hypr_worker_retry: HyprlandWorkerRetry,
+    hypr_worker_retry: HyprlandRetry,
+    /// Bounded recovery for a reading the compositor did not answer.
+    hypr_snapshot_retry: HyprlandRetry,
+    /// The reading a failed snapshot still owes, kept so recovery re-asks for exactly what
+    /// went missing rather than for everything.
+    pending_hypr_recovery: Option<SnapshotKind>,
     #[cfg(test)]
     hypr_worker_start: Option<Box<dyn FnMut() -> Result<HyprlandSnapshotWorker, String>>>,
     hypr_connection_epoch: u64,
@@ -804,7 +810,9 @@ impl ResidentRuntime {
             hypr_resolve: hyprland_ipc::socket_paths,
             hypr_events: None,
             hypr_worker: None,
-            hypr_worker_retry: HyprlandWorkerRetry::default(),
+            hypr_worker_retry: HyprlandRetry::default(),
+            hypr_snapshot_retry: HyprlandRetry::default(),
+            pending_hypr_recovery: None,
             #[cfg(test)]
             hypr_worker_start: None,
             hypr_connection_epoch: 0,
@@ -1232,6 +1240,7 @@ impl ResidentRuntime {
             self.retry_audio();
             self.retry_backlight_worker(self.now());
             self.retry_hypr_worker(self.now());
+            self.retry_hypr_snapshot(self.now());
             self.refresh_system_services();
             self.reduce_mailbox()?;
             self.resolve_presentation();
@@ -1375,6 +1384,7 @@ impl ResidentRuntime {
             .chain(self.audio_worker_retry.remaining(self.now()))
             .chain(self.backlight_worker_retry.remaining(self.now()))
             .chain(self.hypr_worker_retry.remaining(self.now()))
+            .chain(self.hypr_snapshot_retry.remaining(self.now()))
             .min()
             .map_or(timeout, |left| {
                 let deadline = i32::try_from(left.as_millis()).unwrap_or(i32::MAX);
@@ -5814,6 +5824,7 @@ mod tests {
             clients: Some("old".into()),
             urgent_addresses: vec!["5c3287b0a690".into()],
             epoch: 1,
+            kind: SnapshotKind::Full,
             connection_epoch: 3,
             failed: false,
         };

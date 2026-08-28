@@ -14,6 +14,7 @@ use std::io::{self, Read, Write};
 use std::os::fd::{AsRawFd, FromRawFd, OwnedFd, RawFd};
 use std::os::unix::net::UnixStream;
 use std::path::PathBuf;
+use std::time::Duration;
 
 const AF_UNIX: c_int = 1;
 const SOCK_STREAM: c_int = 1;
@@ -25,6 +26,14 @@ const MAX_LINE_BYTES: usize = 4 * 1024;
 const MAX_BUFFER_BYTES: usize = 64 * 1024;
 /// A request reply lists every workspace and monitor. Bounded for the same reason.
 const MAX_REPLY_BYTES: usize = 1024 * 1024;
+
+/// How long one request may take before it is abandoned.
+///
+/// The compositor answers these in well under a millisecond. A socket that accepts the
+/// connection and then never replies is the case this exists for: without a deadline the read
+/// blocks forever, and the worker thread behind it stops taking any further demand, so the
+/// workspaces freeze permanently rather than going briefly stale.
+const REQUEST_TIMEOUT: Duration = Duration::from_secs(2);
 
 #[repr(C)]
 struct SockAddrUn {
@@ -309,7 +318,16 @@ impl EventStream {
 /// Sends one request and returns its reply. Requests are short and infrequent — one per change,
 /// never on a timer — so a blocking round trip is acceptable where a poll loop stall would not be.
 pub(crate) fn request(paths: &SocketPaths, command: &str) -> Option<String> {
+    request_within(paths, command, REQUEST_TIMEOUT)
+}
+
+/// The request itself, with its deadline supplied so a test need not wait the real one out.
+fn request_within(paths: &SocketPaths, command: &str, timeout: Duration) -> Option<String> {
     let mut stream = UnixStream::connect(&paths.request).ok()?;
+    // Both directions, because a compositor that stops draining its side stalls the write just
+    // as completely as one that never answers stalls the read.
+    stream.set_write_timeout(Some(timeout)).ok()?;
+    stream.set_read_timeout(Some(timeout)).ok()?;
     stream.write_all(command.as_bytes()).ok()?;
     stream.flush().ok()?;
     let mut reply = Vec::new();
@@ -470,6 +488,44 @@ fn connect_nonblocking(path: &std::path::Path) -> Option<UnixStream> {
 
 #[cfg(test)]
 mod tests {
+
+    /// A compositor that accepts the connection and never answers must not hold the caller.
+    ///
+    /// This is the failure the snapshot worker cannot survive on its own: its thread is the one
+    /// blocked, so every later reading queues behind a request that will never return, and the
+    /// workspaces freeze rather than going briefly stale.
+    #[test]
+    fn a_request_that_is_never_answered_gives_up_instead_of_blocking() {
+        let path = std::env::temp_dir().join(format!(
+            "wayface-hypr-silent-{}-{:?}.sock",
+            std::process::id(),
+            std::thread::current().id()
+        ));
+        let _ = std::fs::remove_file(&path);
+        let listener = std::os::unix::net::UnixListener::bind(&path).expect("test socket");
+        let accepted = std::thread::spawn(move || {
+            // Held open and deliberately silent for longer than the deadline under test.
+            let peer = listener.accept().map(|(stream, _)| stream);
+            std::thread::sleep(Duration::from_millis(150));
+            drop(peer);
+        });
+
+        let paths = SocketPaths {
+            request: path.clone(),
+            event: path.clone(),
+        };
+        let started = std::time::Instant::now();
+        let reply = request_within(&paths, "j/monitors", Duration::from_millis(50));
+        let waited = started.elapsed();
+
+        assert!(reply.is_none());
+        assert!(
+            waited < Duration::from_millis(120),
+            "gave up after {waited:?}, so the deadline did not apply"
+        );
+        accepted.join().expect("test listener");
+        let _ = std::fs::remove_file(&path);
+    }
     use super::*;
 
     #[test]
