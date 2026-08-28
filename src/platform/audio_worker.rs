@@ -4,7 +4,10 @@ use std::os::fd::{AsRawFd, FromRawFd, OwnedFd, RawFd};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex, TryLockError};
 use std::thread::{self, JoinHandle, Thread};
+use std::time::Duration;
 
+const RETRY_INITIAL: Duration = Duration::from_secs(1);
+const RETRY_MAX: Duration = Duration::from_secs(30);
 const EFD_CLOEXEC: i32 = 0o2000000;
 const EFD_NONBLOCK: i32 = 0o4000;
 unsafe extern "C" {
@@ -23,6 +26,46 @@ pub(crate) struct AudioSnapshotResult {
     pub(crate) state: AudioState,
 }
 type Reader = Box<dyn Fn(AudioSnapshotDemand) -> AudioState + Send>;
+
+pub(crate) struct AudioWorkerRetry {
+    deadline: Option<Duration>,
+    delay: Duration,
+}
+
+impl Default for AudioWorkerRetry {
+    fn default() -> Self {
+        Self {
+            deadline: None,
+            delay: RETRY_INITIAL,
+        }
+    }
+}
+
+impl AudioWorkerRetry {
+    pub(crate) fn failed(&mut self, now: Duration) {
+        if self.deadline.is_none() {
+            self.deadline = Some(now.saturating_add(self.delay));
+            self.delay = self.delay.saturating_mul(2).min(RETRY_MAX);
+        }
+    }
+
+    pub(crate) fn is_due(&self, now: Duration) -> bool {
+        self.deadline.is_some_and(|deadline| now >= deadline)
+    }
+
+    pub(crate) fn remaining(&self, now: Duration) -> Option<Duration> {
+        self.deadline.map(|deadline| deadline.saturating_sub(now))
+    }
+
+    pub(crate) fn healthy(&mut self) {
+        *self = Self::default();
+    }
+
+    pub(crate) fn cancel(&mut self) {
+        self.deadline = None;
+    }
+}
+
 pub(crate) struct AudioSnapshotWorker {
     demand: Arc<Mutex<Option<AudioSnapshotDemand>>>,
     result: Arc<Mutex<Option<AudioSnapshotResult>>>,
@@ -35,7 +78,7 @@ impl AudioSnapshotWorker {
     pub(crate) fn new() -> Result<Self, String> {
         Self::with_reader(Box::new(|_| audio::query()))
     }
-    fn with_reader(reader: Reader) -> Result<Self, String> {
+    pub(crate) fn with_reader(reader: Reader) -> Result<Self, String> {
         // SAFETY: eventfd has no pointer arguments and returns a newly owned descriptor.
         let fd = unsafe { eventfd(0, EFD_CLOEXEC | EFD_NONBLOCK) };
         if fd < 0 {
@@ -208,5 +251,46 @@ mod tests {
         worker.shutdown();
         worker.shutdown();
         assert!(!worker.submit(demand(4)));
+    }
+
+    #[test]
+    fn retry_has_one_deadline_caps_and_resets_only_when_healthy() {
+        let mut retry = AudioWorkerRetry::default();
+        let mut now = Duration::ZERO;
+        for seconds in [1, 2, 4, 8, 16, 30, 30, 30] {
+            retry.failed(now);
+            let delay = Duration::from_secs(seconds);
+            assert_eq!(retry.remaining(now), Some(delay));
+            now += delay;
+            retry.cancel();
+        }
+        retry.healthy();
+        retry.failed(now);
+        assert_eq!(retry.remaining(now), Some(RETRY_INITIAL));
+    }
+
+    #[test]
+    fn timed_process_query_bounds_worker_shutdown() {
+        let (entered_tx, entered_rx) = std::sync::mpsc::sync_channel(0);
+        let mut worker = AudioSnapshotWorker::with_reader(Box::new(move |_| {
+            entered_tx.send(()).expect("test receiver");
+            let mut command = std::process::Command::new("sleep");
+            command.arg("60");
+            let _ = crate::platform::process::output_until(
+                command,
+                std::time::Instant::now() + Duration::from_millis(20),
+                16,
+            );
+            AudioState::default()
+        }))
+        .expect("worker");
+        assert!(worker.submit(AudioSnapshotDemand {
+            generation: 1,
+            connection_epoch: 1,
+        }));
+        entered_rx.recv().expect("query started");
+        let started = std::time::Instant::now();
+        worker.shutdown();
+        assert!(started.elapsed() < Duration::from_secs(1));
     }
 }

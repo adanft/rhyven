@@ -33,7 +33,7 @@ use crate::notification::toast_stack::{
 };
 use crate::platform::audio::{self, AudioEvents, AudioState};
 use crate::platform::audio_worker::{
-    AudioSnapshotDemand, AudioSnapshotResult, AudioSnapshotWorker,
+    AudioSnapshotDemand, AudioSnapshotResult, AudioSnapshotWorker, AudioWorkerRetry,
 };
 use crate::platform::backlight::{self, Brightness};
 use crate::platform::battery::{self, Battery};
@@ -477,6 +477,9 @@ struct ResidentRuntime {
     audio_generation: u64,
     audio_connection_epoch: u64,
     pending_audio_refresh: Option<AudioSnapshotDemand>,
+    audio_worker_retry: AudioWorkerRetry,
+    #[cfg(test)]
+    audio_worker_start: Option<Box<dyn FnMut() -> Result<AudioSnapshotWorker, String>>>,
     audio: AudioState,
     /// Earliest moment a dropped audio subscription may be restarted.
     audio_retry_at: Instant,
@@ -820,6 +823,9 @@ impl ResidentRuntime {
             audio_generation: 0,
             audio_connection_epoch: 0,
             pending_audio_refresh: None,
+            audio_worker_retry: AudioWorkerRetry::default(),
+            #[cfg(test)]
+            audio_worker_start: None,
             audio: AudioState::default(),
             audio_retry_at: Instant::now(),
             log: Log::default(),
@@ -1321,6 +1327,9 @@ impl ResidentRuntime {
         let timeout = self
             .theme_settle
             .timeout(self.now())
+            .into_iter()
+            .chain(self.audio_worker_retry.remaining(self.now()))
+            .min()
             .map_or(timeout, |left| {
                 let deadline = i32::try_from(left.as_millis()).unwrap_or(i32::MAX);
                 if timeout < 0 {

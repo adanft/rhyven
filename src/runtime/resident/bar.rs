@@ -193,14 +193,11 @@ impl ResidentRuntime {
     /// The bound matters more here than for the compositor socket: a missing `pactl` fails by
     /// failing to spawn, and retrying that every loop turn would fork a process per Wayland event.
     pub(super) fn retry_audio(&mut self) {
-        if self.audio_events.is_some() {
-            return;
+        if self.audio_events.is_none() && Instant::now() >= self.audio_retry_at {
+            self.audio_retry_at = Instant::now() + AUDIO_RETRY_INTERVAL;
+            self.connect_audio();
         }
-        if Instant::now() < self.audio_retry_at {
-            return;
-        }
-        self.audio_retry_at = Instant::now() + AUDIO_RETRY_INTERVAL;
-        self.connect_audio();
+        self.retry_audio_worker(self.now());
     }
 
     /// Most events are only a trigger — the state itself always comes from a request, because
@@ -493,10 +490,8 @@ impl ResidentRuntime {
         self.audio_events = AudioEvents::start();
         if self.audio_events.is_some() {
             self.audio_connection_epoch = self.audio_connection_epoch.wrapping_add(1);
-            if self.audio_worker.is_none() {
-                self.audio_worker = AudioSnapshotWorker::new().ok();
-            }
             self.request_audio_refresh();
+            self.ensure_audio_worker(self.now());
         }
     }
 
@@ -632,13 +627,18 @@ impl ResidentRuntime {
             Some(true) => self.request_audio_refresh(),
             Some(false) => {}
             None => {
-                self.audio_events = None;
-                self.audio_connection_epoch = self.audio_connection_epoch.wrapping_add(1);
-                self.audio_generation = self.audio_generation.wrapping_add(1);
-                self.pending_audio_refresh = None;
-                self.adopt_audio(AudioState::default());
+                self.lose_audio_connection();
             }
         }
+    }
+
+    fn lose_audio_connection(&mut self) {
+        self.audio_events = None;
+        self.audio_connection_epoch = self.audio_connection_epoch.wrapping_add(1);
+        self.audio_generation = self.audio_generation.wrapping_add(1);
+        self.pending_audio_refresh = None;
+        self.audio_worker_retry.cancel();
+        self.adopt_audio(AudioState::default());
     }
 
     fn request_audio_refresh(&mut self) {
@@ -663,6 +663,42 @@ impl ResidentRuntime {
         }
     }
 
+    fn retry_audio_worker(&mut self, now: Duration) {
+        if self.audio_worker_retry.is_due(now) {
+            self.audio_worker_retry.cancel();
+            self.ensure_audio_worker(now);
+        }
+    }
+
+    fn ensure_audio_worker(&mut self, now: Duration) {
+        if self.audio_worker.is_some() || self.pending_audio_refresh.is_none() {
+            return;
+        }
+        let worker = self.create_audio_worker();
+        match worker {
+            Ok(worker) => {
+                self.audio_worker = Some(worker);
+                self.audio_worker_retry.cancel();
+                self.submit_audio_refresh();
+            }
+            Err(error) => {
+                self.audio_worker_retry.failed(now);
+                self.log.error(
+                    "bar.audio",
+                    &format!("snapshot worker unavailable; retrying: {error}"),
+                );
+            }
+        }
+    }
+
+    fn create_audio_worker(&mut self) -> Result<AudioSnapshotWorker, String> {
+        #[cfg(test)]
+        if let Some(start) = self.audio_worker_start.as_mut() {
+            return start();
+        }
+        AudioSnapshotWorker::new()
+    }
+
     pub(super) fn drain_audio_snapshots(&mut self) {
         let result = self
             .audio_worker
@@ -678,6 +714,7 @@ impl ResidentRuntime {
         if result.demand.generation == self.audio_generation
             && result.demand.connection_epoch == self.audio_connection_epoch
         {
+            self.audio_worker_retry.healthy();
             self.adopt_audio(result.state);
         }
     }
@@ -1632,5 +1669,89 @@ impl ResidentRuntime {
             );
             self.destroy_bar(global);
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    use std::sync::{Arc, mpsc};
+
+    #[test]
+    fn worker_creation_retries_once_per_deadline_and_submits_latest_demand() {
+        let mut runtime = ResidentRuntime::new().expect("test runtime");
+        let attempts = Arc::new(AtomicUsize::new(0));
+        let (seen_tx, seen_rx) = mpsc::channel();
+        runtime.audio_worker_start = Some(Box::new({
+            let attempts = Arc::clone(&attempts);
+            move || {
+                if attempts.fetch_add(1, Ordering::Relaxed) < 2 {
+                    return Err("injected start failure".into());
+                }
+                let seen_tx = seen_tx.clone();
+                AudioSnapshotWorker::with_reader(Box::new(move |demand| {
+                    seen_tx.send(demand).expect("test receiver");
+                    AudioState::default()
+                }))
+            }
+        }));
+
+        runtime.request_audio_refresh();
+        runtime.ensure_audio_worker(Duration::ZERO);
+        assert!((0..=1_000).contains(&runtime.bounded_timeout(-1)));
+        runtime.request_audio_refresh();
+        runtime.retry_audio_worker(Duration::from_millis(999));
+        assert_eq!(attempts.load(Ordering::Relaxed), 1);
+        runtime.retry_audio_worker(Duration::from_secs(1));
+        runtime.request_audio_refresh();
+        runtime.retry_audio_worker(Duration::from_secs(2));
+        assert_eq!(attempts.load(Ordering::Relaxed), 2);
+        runtime.retry_audio_worker(Duration::from_secs(3));
+        let latest = seen_rx.recv().expect("latest demand submitted");
+        assert_eq!(latest.generation, runtime.audio_generation);
+        assert_eq!(latest.connection_epoch, runtime.audio_connection_epoch);
+        assert_eq!(attempts.load(Ordering::Relaxed), 3);
+        assert!(runtime.pending_audio_refresh.is_none());
+
+        runtime.apply_audio_snapshot(AudioSnapshotResult {
+            demand: latest,
+            state: AudioState::default(),
+        });
+        runtime.audio_worker.take();
+        runtime.audio_worker_start = Some(Box::new(|| Err("again".into())));
+        runtime.request_audio_refresh();
+        runtime.ensure_audio_worker(Duration::from_secs(3));
+        assert_eq!(
+            runtime.audio_worker_retry.remaining(Duration::from_secs(3)),
+            Some(Duration::from_secs(1))
+        );
+    }
+
+    #[test]
+    fn service_loss_cancels_retry_and_rejects_stale_result() {
+        let mut runtime = ResidentRuntime::new().expect("test runtime");
+        runtime.audio_worker_start = Some(Box::new(|| Err("injected".into())));
+        runtime.request_audio_refresh();
+        runtime.ensure_audio_worker(Duration::ZERO);
+        let stale = runtime.pending_audio_refresh.expect("pending demand");
+        runtime.lose_audio_connection();
+        assert!(runtime.pending_audio_refresh.is_none());
+        runtime.apply_audio_snapshot(AudioSnapshotResult {
+            demand: stale,
+            state: AudioState {
+                sink: audio::Endpoint {
+                    volume: 50,
+                    available: true,
+                    ..audio::Endpoint::default()
+                },
+                source: audio::Endpoint::default(),
+            },
+        });
+        assert_eq!(runtime.audio_worker_retry.remaining(Duration::ZERO), None);
+        assert_eq!(runtime.audio, AudioState::default());
+        runtime.request_audio_refresh();
+        let fresh = runtime.pending_audio_refresh.expect("fresh demand");
+        assert_ne!(fresh.connection_epoch, stale.connection_epoch);
     }
 }

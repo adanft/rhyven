@@ -14,11 +14,14 @@ use std::io::{self, Read};
 use std::os::fd::{AsRawFd, RawFd};
 use std::os::unix::process::CommandExt;
 use std::process::{Child, ChildStdout, Command, Stdio};
+use std::time::{Duration, Instant};
 
 /// The longest event line worth keeping. Real lines are far shorter; the cap only exists so a
 /// misbehaving producer cannot grow the buffer without bound.
 const MAX_LINE_BYTES: usize = 512;
 const MAX_BUFFER_BYTES: usize = 8 * 1024;
+const MAX_QUERY_OUTPUT: usize = 16 * 1024;
+const QUERY_TIMEOUT: Duration = Duration::from_millis(750);
 
 /// The default sink and source, named the way PulseAudio's own client resolves them.
 const DEFAULT_SINK: &str = "@DEFAULT_SINK@";
@@ -600,9 +603,13 @@ fn run_list(command: &str) -> Option<String> {
 
 /// Reads both endpoints. Runs only in response to an event, never on a timer.
 pub(crate) fn query() -> AudioState {
+    let deadline = Instant::now() + QUERY_TIMEOUT;
     AudioState {
-        sink: query_endpoint("get-sink-volume", "get-sink-mute", DEFAULT_SINK),
-        source: query_endpoint("get-source-volume", "get-source-mute", DEFAULT_SOURCE),
+        sink: query_endpoint(("get-sink-volume", "get-sink-mute", DEFAULT_SINK), deadline),
+        source: query_endpoint(
+            ("get-source-volume", "get-source-mute", DEFAULT_SOURCE),
+            deadline,
+        ),
     }
 }
 
@@ -610,8 +617,9 @@ pub(crate) fn query() -> AudioState {
 ///
 /// A query that fails leaves the endpoint unavailable rather than reporting a plausible zero: no
 /// answer and "silent" are different facts, and only one of them is worth showing as a reading.
-fn query_endpoint(volume_command: &str, mute_command: &str, target: &str) -> Endpoint {
-    let Some(volume) = run(volume_command, target)
+fn query_endpoint(commands: (&str, &str, &str), deadline: Instant) -> Endpoint {
+    let (volume_command, mute_command, target) = commands;
+    let Some(volume) = run_until(volume_command, target, deadline)
         .as_deref()
         .and_then(parse_volume)
     else {
@@ -619,12 +627,23 @@ fn query_endpoint(volume_command: &str, mute_command: &str, target: &str) -> End
     };
     Endpoint {
         volume,
-        muted: run(mute_command, target)
+        muted: run_until(mute_command, target, deadline)
             .as_deref()
             .and_then(parse_mute)
             .unwrap_or(false),
         available: true,
     }
+}
+
+fn run_until(subcommand: &str, target: &str, deadline: Instant) -> Option<String> {
+    let mut command = Command::new("pactl");
+    command.args([subcommand, target]);
+    let output = super::process::output_until(command, deadline, MAX_QUERY_OUTPUT).ok()??;
+    output
+        .status
+        .success()
+        .then(|| String::from_utf8(output.stdout).ok())
+        .flatten()
 }
 
 /// Runs one `pactl` query with literal arguments. No shell, and nothing here is caller-supplied.

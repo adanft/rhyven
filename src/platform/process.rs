@@ -3,12 +3,14 @@
 use std::env;
 use std::ffi::{OsStr, OsString};
 use std::fmt;
-use std::io;
+use std::io::{self, Read};
 use std::os::unix::fs::PermissionsExt;
+use std::os::unix::process::CommandExt;
 use std::path::{Path, PathBuf};
-use std::process::{Child, Command, Stdio};
+use std::process::{Child, Command, Output, Stdio};
 use std::sync::{Mutex, OnceLock};
 use std::thread;
+use std::time::{Duration, Instant};
 
 use super::log::{self, Level};
 
@@ -25,6 +27,12 @@ const TERMINAL_CANDIDATES: [&str; 11] = [
     "kgx",
     "xterm",
 ];
+const CHILD_WAIT_STEP: Duration = Duration::from_millis(5);
+const SIGKILL: i32 = 9;
+
+unsafe extern "C" {
+    fn kill(process_id: i32, signal: i32) -> i32;
+}
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) struct DirectCommand {
@@ -171,6 +179,85 @@ pub(crate) fn spawn_tracked(command: DirectCommand) -> Result<RunningProcess, Pr
     }
 }
 
+/// Captures bounded stdout until the child exits or its absolute deadline passes.
+pub(crate) fn output_until(
+    mut command: Command,
+    deadline: Instant,
+    max_stdout: usize,
+) -> io::Result<Option<Output>> {
+    if Instant::now() >= deadline {
+        return Ok(None);
+    }
+    command
+        .process_group(0)
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::null());
+    let mut child = command.spawn()?;
+    let Some(stdout) = child.stdout.take() else {
+        terminate_group_and_wait(&mut child);
+        return Err(io::Error::other("child stdout was not captured"));
+    };
+    let reader = match thread::Builder::new()
+        .name("wayface-process-output".into())
+        .spawn(move || {
+            let mut bytes = Vec::new();
+            stdout
+                .take(max_stdout.saturating_add(1) as u64)
+                .read_to_end(&mut bytes)
+                .map(|_| bytes)
+        }) {
+        Ok(reader) => reader,
+        Err(error) => {
+            terminate_group_and_wait(&mut child);
+            return Err(error);
+        }
+    };
+    let status = loop {
+        if reader.is_finished() {
+            match child.try_wait() {
+                Ok(Some(status)) => break Ok(Some(status)),
+                Ok(None) => {}
+                Err(error) => {
+                    terminate_group_and_wait(&mut child);
+                    break Err(error);
+                }
+            }
+        }
+        let now = Instant::now();
+        if now >= deadline {
+            terminate_group_and_wait(&mut child);
+            break Ok(None);
+        }
+        thread::sleep(deadline.saturating_duration_since(now).min(CHILD_WAIT_STEP));
+    };
+    let stdout = reader
+        .join()
+        .map_err(|_| io::Error::other("child output reader panicked"))??;
+    let Some(status) = status? else {
+        return Ok(None);
+    };
+    if stdout.len() > max_stdout {
+        return Err(io::Error::other("child stdout exceeded its limit"));
+    }
+    Ok(Some(Output {
+        status,
+        stdout,
+        stderr: Vec::new(),
+    }))
+}
+
+fn terminate_group_and_wait(child: &mut Child) {
+    if let Ok(process_id) = i32::try_from(child.id())
+        && process_id > 0
+    {
+        // SAFETY: the child was placed in a process group whose id is its pid. A negative id
+        // targets exactly that group; the child is still owned and unreaped here, preventing reuse.
+        let _ = unsafe { kill(-process_id, SIGKILL) };
+    }
+    let _ = child.wait();
+}
+
 /// Clears out the launched children that have since exited, reporting any that failed.
 ///
 /// Called from the runtime's own loop rather than on a thread or a signal: reaping is bookkeeping
@@ -285,13 +372,14 @@ fn terminal_arguments(terminal: &OsStr, app_argv: &[String]) -> Vec<OsString> {
 #[cfg(test)]
 mod tests {
     use super::{
-        command_from_argv, handoff_to_reaper, launched, reap, resolve_terminal_with, spawn,
-        terminal_arguments,
+        command_from_argv, handoff_to_reaper, launched, output_until, reap, resolve_terminal_with,
+        spawn, terminal_arguments,
     };
     use std::ffi::{OsStr, OsString};
     use std::path::PathBuf;
     use std::sync::Arc;
     use std::sync::atomic::{AtomicBool, Ordering};
+    use std::time::{Duration, Instant};
 
     struct DropProbe(Arc<AtomicBool>);
 
@@ -339,6 +427,33 @@ mod tests {
             std::thread::yield_now();
         }
         panic!("a child that has exited was never reaped");
+    }
+
+    #[test]
+    fn bounded_output_kills_and_reaps_a_stuck_child() {
+        let started = Instant::now();
+        let mut command = std::process::Command::new("sleep");
+        command.arg("60");
+        let result = output_until(command, started + Duration::from_millis(20), 16);
+        assert!(matches!(result, Ok(None)));
+        assert!(started.elapsed() < Duration::from_secs(1));
+    }
+
+    #[test]
+    fn inherited_stdout_cannot_outlive_the_deadline() {
+        let path = std::env::temp_dir().join(format!("wf-out-{}", std::process::id()));
+        let mut command = std::process::Command::new("sh");
+        command
+            .args(["-c", "sleep 60 & printf ready > \"$1\"", "sh"])
+            .arg(&path);
+        let started = Instant::now();
+        assert!(matches!(
+            output_until(command, started + Duration::from_millis(20), 16),
+            Ok(None)
+        ));
+        assert_eq!(std::fs::read_to_string(&path).expect("marker"), "ready");
+        let _ = std::fs::remove_file(path);
+        assert!(started.elapsed() < Duration::from_secs(1));
     }
 
     #[test]
