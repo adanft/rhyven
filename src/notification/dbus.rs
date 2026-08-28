@@ -184,22 +184,54 @@ struct CallbackState {
     /// Set whenever the session-bus name is unavailable or has been taken over. The request
     /// remains queued, so this reports a degraded feature rather than a lost one.
     name_released: Cell<bool>,
-    /// When a refusal was last reported. A client that retries a malformed call in a loop must
-    /// not be able to turn the diagnostic into the flood it is describing.
-    refused_at: Cell<Option<std::time::Instant>>,
+    /// When each kind of refusal was last reported. A client that retries in a loop must not be
+    /// able to turn the diagnostic into the flood it is describing.
+    ///
+    /// One clock per kind rather than one shared: a sender flooding the mailbox would otherwise
+    /// hold the only slot and silence the report about a different sender's malformed call —
+    /// which is the report worth having, because that one names a bug rather than a burst.
+    refused_at: [Cell<Option<std::time::Instant>>; 2],
+}
+
+/// Why a call was turned away, which decides what the log is allowed to claim.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Refusal {
+    /// The arguments did not match the specification.
+    Malformed,
+    /// They did, and there was nowhere to put the call.
+    Flooded,
+}
+
+impl Refusal {
+    const fn slot(self) -> usize {
+        match self {
+            Self::Malformed => 0,
+            Self::Flooded => 1,
+        }
+    }
+
+    /// Said in the terms the reader has to act in: one of these is a client to fix, and the other
+    /// is this server declining work it has no room for.
+    const fn describe(self) -> &'static str {
+        match self {
+            Self::Malformed => "its arguments did not match the specification",
+            Self::Flooded => "more calls are queued than one loop turn can take",
+        }
+    }
 }
 
 impl CallbackState {
-    /// Whether a refusal may be reported now, at the same one-per-interval rate every other
-    /// recurring diagnostic uses.
-    fn admit_refusal(&self, now: std::time::Instant) -> bool {
-        let quiet = self.refused_at.get().is_some_and(|last| {
+    /// Whether a refusal of this kind may be reported now, at the same one-per-interval rate
+    /// every other recurring diagnostic uses.
+    fn admit_refusal(&self, kind: Refusal, now: std::time::Instant) -> bool {
+        let clock = &self.refused_at[kind.slot()];
+        let quiet = clock.get().is_some_and(|last| {
             now.saturating_duration_since(last) < crate::platform::log::Log::INTERVAL
         });
         if quiet {
             return false;
         }
-        self.refused_at.set(Some(now));
+        clock.set(Some(now));
         true
     }
 }
@@ -236,7 +268,7 @@ impl NotificationDbus {
             return Err("unable to initialize the notification D-Bus interface".into());
         }
         let state = Rc::new(CallbackState {
-            refused_at: Cell::new(None),
+            refused_at: [Cell::new(None), Cell::new(None)],
             mailbox,
             node,
             connection: Cell::new(ptr::null_mut()),
@@ -492,25 +524,32 @@ unsafe extern "C" fn method_call(
         Some("GetServerInformation") => Ok(DbusRequest::ServerInformation { invocation }),
         _ => Err(()),
     };
-    match request {
-        Ok(request) if admits(state.mailbox.borrow().len()) => push(state, request),
-        _ => unsafe {
-            if state.admit_refusal(std::time::Instant::now()) {
-                crate::platform::log::line(
-                    crate::platform::log::Level::Error,
-                    "notifications.ingress",
-                    &format!(
-                        "refused a {} call: its arguments did not match the specification",
-                        method.unwrap_or("unnamed")
-                    ),
-                );
-            }
-            g_dbus_method_invocation_return_dbus_error(
-                invocation,
-                c"org.freedesktop.DBus.Error.Failed".as_ptr(),
-                c"".as_ptr(),
-            )
-        },
+    let refusal = match request {
+        Ok(request) if admits(state.mailbox.borrow().len()) => return push(state, request),
+        // Well-formed, and there is nowhere to put it. Reported as what it is: this server
+        // declining work it has no room for, not a client that got the call wrong. Saying the
+        // second under a flood sends whoever reads it looking for a bug in the sender.
+        Ok(_) => Refusal::Flooded,
+        Err(()) => Refusal::Malformed,
+    };
+    if state.admit_refusal(refusal, std::time::Instant::now()) {
+        crate::platform::log::line(
+            crate::platform::log::Level::Error,
+            "notifications.ingress",
+            &format!(
+                "refused a {} call: {}",
+                method.unwrap_or("unnamed"),
+                refusal.describe()
+            ),
+        );
+    }
+    // SAFETY: the invocation is live and is answered exactly once, here.
+    unsafe {
+        g_dbus_method_invocation_return_dbus_error(
+            invocation,
+            c"org.freedesktop.DBus.Error.Failed".as_ptr(),
+            c"".as_ptr(),
+        );
     }
 }
 
@@ -1031,7 +1070,7 @@ mod tests {
     }
     use super::{
         CallbackState, Cell, IMAGE_EDGE, ImageShape, MAX_ACTION_PAIRS, MAX_IMAGE_EDGE, MAX_MAILBOX,
-        MAX_NOTIFY_STRING_BYTES, parse_notify, timeout_from_wire, to_rgba,
+        MAX_NOTIFY_STRING_BYTES, Refusal, parse_notify, timeout_from_wire, to_rgba,
     };
     use crate::notification::model::{NotificationAction, NotificationRequest, Timeout, Urgency};
     use std::ffi::{CStr, CString, c_char, c_void};
@@ -1331,15 +1370,48 @@ mod tests {
             feature_lost: Cell::new(false),
             owned: Cell::new(false),
             name_released: Cell::new(false),
-            refused_at: Cell::new(None),
+            refused_at: [Cell::new(None), Cell::new(None)],
         };
         let start = std::time::Instant::now();
 
-        assert!(state.admit_refusal(start));
+        assert!(state.admit_refusal(Refusal::Malformed, start));
         // A client in a retry loop would otherwise turn the diagnostic into its own flood.
-        assert!(!state.admit_refusal(start));
-        assert!(!state.admit_refusal(start + crate::platform::log::Log::INTERVAL / 2));
-        assert!(state.admit_refusal(start + crate::platform::log::Log::INTERVAL));
+        assert!(!state.admit_refusal(Refusal::Malformed, start));
+        assert!(!state.admit_refusal(
+            Refusal::Malformed,
+            start + crate::platform::log::Log::INTERVAL / 2
+        ));
+        assert!(state.admit_refusal(
+            Refusal::Malformed,
+            start + crate::platform::log::Log::INTERVAL
+        ));
+
+        // A flood holds its own clock. Sharing one would let a sender filling the mailbox
+        // silence the report about another sender's malformed call — and that is the report
+        // worth having, because it names a bug rather than a burst.
+        assert!(state.admit_refusal(Refusal::Flooded, start));
+        assert!(!state.admit_refusal(Refusal::Flooded, start));
+        assert!(state.admit_refusal(
+            Refusal::Flooded,
+            start + crate::platform::log::Log::INTERVAL
+        ));
+    }
+
+    /// The two refusals must not describe each other: one names a client to fix, the other names
+    /// this server declining work it has no room for.
+    #[test]
+    fn a_full_mailbox_is_not_reported_as_a_malformed_call() {
+        assert_ne!(Refusal::Flooded.describe(), Refusal::Malformed.describe());
+        assert_ne!(Refusal::Flooded.slot(), Refusal::Malformed.slot());
+        assert!(
+            !Refusal::Flooded.describe().contains("specification"),
+            "backpressure is not a specification failure: {}",
+            Refusal::Flooded.describe()
+        );
+        // And the gate that separates them is the mailbox being full rather than the call
+        // being wrong, which is what `admits` alone decides.
+        assert!(admits(MAX_MAILBOX - 1));
+        assert!(!admits(MAX_MAILBOX));
     }
 
     #[test]
