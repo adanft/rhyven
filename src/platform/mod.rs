@@ -29,6 +29,7 @@ pub mod notification_ipc;
 pub mod notification_store;
 pub mod preferences;
 pub mod process;
+pub mod retry;
 pub mod screenshot;
 mod screenshot_notification;
 pub mod secret_agent;

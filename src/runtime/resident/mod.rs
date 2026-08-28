@@ -46,8 +46,7 @@ use crate::platform::directory_watch::{DirectoryWatcher, RefreshDebounce};
 use crate::platform::glib_context::GlibContext;
 use crate::platform::hyprland_ipc::{self, EventStream, HyprEvent, SocketPaths};
 use crate::platform::hyprland_snapshot_worker::{
-    DispatchDemand, HyprlandRetry, HyprlandSnapshot, HyprlandSnapshotWorker, SnapshotDemand,
-    SnapshotKind,
+    DispatchDemand, HyprlandSnapshot, HyprlandSnapshotWorker, SnapshotDemand, SnapshotKind,
 };
 use crate::platform::icon_worker::{Admission, IconBitmapKey, IconRequest, IconWorker};
 use crate::platform::local_time::relative_age;
@@ -59,6 +58,7 @@ use crate::platform::notification_ipc::{
 use crate::platform::notification_store::{NotificationStoreWorker, Snapshot, StoreRoot};
 use crate::platform::preferences;
 use crate::platform::process;
+use crate::platform::retry::ServiceRetry;
 use crate::platform::system_bus::SystemBus;
 use crate::platform::system_services::{self, SystemServices};
 use crate::platform::system_services_worker::{Demand as ServicesDemand, SystemServicesWorker};
@@ -387,6 +387,9 @@ struct ResidentRuntime {
     /// other session integrations keep receiving events after notification admission is disabled.
     glib: GlibContext,
     notification_ipc: Option<NotificationIpc>,
+    /// Bounded recovery for the open-center socket. It carries one command and nothing else, so
+    /// a socket that cannot be bound costs `wayface notifications` and leaves the rest running.
+    notification_ipc_retry: ServiceRetry,
     /// Absent when the state path is unusable, in which case history lives only in memory.
     store: Option<StoreRoot>,
     store_worker: Option<NotificationStoreWorker>,
@@ -399,9 +402,9 @@ struct ResidentRuntime {
     hypr_events: Option<EventStream>,
     hypr_worker: Option<HyprlandSnapshotWorker>,
     /// Bounded recovery for a snapshot worker that failed to start.
-    hypr_worker_retry: HyprlandRetry,
+    hypr_worker_retry: ServiceRetry,
     /// Bounded recovery for a reading the compositor did not answer.
-    hypr_snapshot_retry: HyprlandRetry,
+    hypr_snapshot_retry: ServiceRetry,
     /// The reading a failed snapshot still owes, kept so recovery re-asks for exactly what
     /// went missing rather than for everything.
     pending_hypr_recovery: Option<SnapshotKind>,
@@ -512,7 +515,12 @@ struct ResidentRuntime {
     icon_cache: IconCache,
     /// Persistence is coalescible: many changes in one loop turn produce one write.
     history_dirty: bool,
+    /// What wakes the loop when a record is due. Absent while the descriptor is being recovered,
+    /// which costs precision rather than expiry: [`Self::bounded_timeout`] falls back to the
+    /// earliest deadline, so the loop still comes back and [`Self::expire_due`] still runs.
     timer: Option<TimerFd>,
+    /// Bounded recovery for that descriptor.
+    expiry_timer_retry: ServiceRetry,
     started: Instant,
     display: *mut wl_display,
     registry: *mut wl_registry,
@@ -776,7 +784,6 @@ impl ResidentRuntime {
             }
         };
         let store = dbus.as_ref().and_then(|_| open_store());
-        let timer = dbus.as_ref().map(|_| TimerFd::new()).transpose()?;
         let (mut theme_watch, (theme_catalogue, theme_key)) = watch_then_read(
             || preferences::directory_path().and_then(|path| DirectoryWatcher::open(&path).ok()),
             preferences::read_theme,
@@ -802,6 +809,7 @@ impl ResidentRuntime {
             dbus,
             glib,
             notification_ipc: None,
+            notification_ipc_retry: ServiceRetry::default(),
             store,
             store_worker: None,
             history_generation: 0,
@@ -810,8 +818,8 @@ impl ResidentRuntime {
             hypr_resolve: hyprland_ipc::socket_paths,
             hypr_events: None,
             hypr_worker: None,
-            hypr_worker_retry: HyprlandRetry::default(),
-            hypr_snapshot_retry: HyprlandRetry::default(),
+            hypr_worker_retry: ServiceRetry::default(),
+            hypr_snapshot_retry: ServiceRetry::default(),
             pending_hypr_recovery: None,
             #[cfg(test)]
             hypr_worker_start: None,
@@ -870,7 +878,10 @@ impl ResidentRuntime {
             icons: IconWorker::new().ok(),
             icon_cache: IconCache::new(),
             history_dirty: false,
-            timer,
+            // Created by the first loop turn through the same recovery that replaces it later. A
+            // descriptor this service cannot open yet is not a reason to refuse to start.
+            timer: None,
+            expiry_timer_retry: ServiceRetry::default(),
             started: Instant::now(),
             display: ptr::null_mut(),
             registry: ptr::null_mut(),
@@ -1009,7 +1020,8 @@ impl ResidentRuntime {
             // launched: a press is not when the thing it opened has finished, and the loop is the
             // one place that comes back around after it has.
             crate::platform::process::reap();
-            self.rearm_expiry()?;
+            self.ensure_expiry_timer(self.now());
+            self.rearm_expiry();
             let plan = self.glib.prepare_poll()?;
             let mut fds = Vec::with_capacity(28);
             let wayland_index = if self.display.is_null() {
@@ -1163,7 +1175,7 @@ impl ResidentRuntime {
                 .map(|fd| fd.revents)
                 .collect();
             self.glib.complete_poll(plan, &glib_revents)?;
-            self.ensure_notification_ipc()?;
+            self.ensure_notification_ipc(self.now());
             let ipc_revents: Option<Vec<_>> = ipc_start.map(|(start, count)| {
                 fds[start..start + count]
                     .iter()
@@ -1177,16 +1189,24 @@ impl ResidentRuntime {
                 self.toggle_center();
             }
             if let Some(timer_index) = timer_index {
-                if fds[timer_index].revents & (POLLERR | POLLHUP | POLLNVAL) != 0 {
-                    return Err("notification expiry timer became unavailable".into());
-                }
-                if fds[timer_index].revents & POLLIN != 0 {
-                    if let Some(timer) = self.timer.as_ref() {
-                        timer.consume()?;
+                let revents = fds[timer_index].revents;
+                if revents & (POLLERR | POLLHUP | POLLNVAL) != 0 {
+                    self.lose_expiry_timer("the descriptor stopped being pollable");
+                } else if revents & POLLIN != 0 {
+                    // The read is what clears a level-triggered descriptor. One that cannot be
+                    // cleared stays readable and would spin this loop, so it is given up here
+                    // rather than polled again next turn.
+                    let consumed = self.timer.as_ref().map(TimerFd::consume);
+                    if let Some(Err(error)) = consumed {
+                        self.lose_expiry_timer(&error);
                     }
-                    self.expire_due()?;
                 }
             }
+            // Driven by whichever brought the loop back: the timer above, or the poll deadline
+            // standing in for it while it is being recovered. Unconditional because it costs a
+            // comparison per record on the turns nothing is due, and because a deadline that
+            // passed while this turn was busy elsewhere should not wait for the next tick.
+            self.expire_due();
             if fds[clock_index].revents & POLLIN != 0 {
                 self.clock.consume()?;
                 self.advance_clock()?;
@@ -1242,7 +1262,7 @@ impl ResidentRuntime {
             self.retry_hypr_worker(self.now());
             self.retry_hypr_snapshot(self.now());
             self.refresh_system_services();
-            self.reduce_mailbox()?;
+            self.reduce_mailbox();
             self.resolve_presentation();
             self.persist_history();
         }
@@ -1385,6 +1405,9 @@ impl ResidentRuntime {
             .chain(self.backlight_worker_retry.remaining(self.now()))
             .chain(self.hypr_worker_retry.remaining(self.now()))
             .chain(self.hypr_snapshot_retry.remaining(self.now()))
+            .chain(self.notification_ipc_retry.remaining(self.now()))
+            .chain(self.expiry_timer_retry.remaining(self.now()))
+            .chain(self.timerless_expiry_remaining())
             .min()
             .map_or(timeout, |left| {
                 let deadline = i32::try_from(left.as_millis()).unwrap_or(i32::MAX);
@@ -1904,13 +1927,35 @@ impl ResidentRuntime {
         }
     }
 
-    fn ensure_notification_ipc(&mut self) -> Result<(), String> {
-        if self.notification_ipc.is_none()
-            && self.dbus.as_ref().is_some_and(NotificationDbus::owns_name)
+    /// Binds the open-center socket once the bus name is held, no more often than backoff allows.
+    ///
+    /// Never fatal. This socket carries one command — the `wayface notifications` toggle — and
+    /// the reasons binding fails are a runtime directory that is not there yet, a stale object
+    /// under the name, a descriptor ceiling. Ending the session over any of them would trade
+    /// every feature this process runs for the one it could not export.
+    fn ensure_notification_ipc(&mut self, now: Duration) {
+        if self.notification_ipc.is_some()
+            || !self.dbus.as_ref().is_some_and(NotificationDbus::owns_name)
+            || !self.notification_ipc_retry.ready(now)
         {
-            self.notification_ipc = Some(NotificationIpc::start()?);
+            return;
         }
-        Ok(())
+        // Before the attempt, so a failure arms a fresh deadline rather than finding the expired
+        // one already set and leaving this to be retried every turn.
+        self.notification_ipc_retry.cancel();
+        match NotificationIpc::start() {
+            Ok(server) => {
+                self.notification_ipc_retry.healthy();
+                self.notification_ipc = Some(server);
+            }
+            Err(error) => {
+                self.notification_ipc_retry.failed(now);
+                self.log.error(
+                    "notifications.ipc",
+                    &format!("the open-center socket is unavailable; retrying: {error}"),
+                );
+            }
+        }
     }
 
     fn connect_wayland(&mut self) {
@@ -1983,7 +2028,7 @@ impl ResidentRuntime {
         Ok(())
     }
 
-    fn reduce_mailbox(&mut self) -> Result<(), String> {
+    fn reduce_mailbox(&mut self) {
         let requests = self
             .dbus
             .as_ref()
@@ -1992,7 +2037,7 @@ impl ResidentRuntime {
         self.reduce_dbus_requests(requests)
     }
 
-    fn reduce_dbus_requests(&mut self, requests: Vec<DbusRequest>) -> Result<(), String> {
+    fn reduce_dbus_requests(&mut self, requests: Vec<DbusRequest>) {
         self.reduce_dbus_requests_with(requests, |invocation| {
             NotificationDbus::return_error(invocation, c"org.freedesktop.DBus.Error.Failed", c"");
         })
@@ -2002,7 +2047,7 @@ impl ResidentRuntime {
         &mut self,
         requests: Vec<DbusRequest>,
         mut reject: impl FnMut(*mut c_void),
-    ) -> Result<(), String> {
+    ) {
         if requests
             .iter()
             .any(|request| matches!(request, DbusRequest::FeatureLost))
@@ -2014,7 +2059,7 @@ impl ResidentRuntime {
                 "notification D-Bus object registration was lost; notifications are disabled",
             );
             self.reconcile_toast_hover();
-            return Ok(());
+            return;
         }
 
         for request in requests {
@@ -2039,7 +2084,7 @@ impl ResidentRuntime {
                     if let Some(dbus) = self.dbus.as_ref() {
                         dbus.return_notification_id(invocation, lifecycle.id.get());
                     }
-                    self.emit_effects(outcome.effects)?;
+                    self.deliver_effects(outcome.effects);
                     self.toasts.mark_all_dirty();
                     self.center.pacing.mark_dirty();
                     self.history_dirty = true;
@@ -2061,7 +2106,7 @@ impl ResidentRuntime {
                     if let Some(dbus) = self.dbus.as_ref() {
                         dbus.return_empty(invocation);
                     }
-                    self.emit_effects(outcome.effects)?;
+                    self.deliver_effects(outcome.effects);
                     self.toasts.mark_all_dirty();
                 }
                 DbusRequest::Capabilities { invocation } => {
@@ -2092,7 +2137,6 @@ impl ResidentRuntime {
         // A new arrival can evict an active record at the cap, and a D-Bus close can remove one
         // directly — either can shift the toast the pointer is still sitting on.
         self.reconcile_toast_hover();
-        Ok(())
     }
 
     fn disable_notifications(&mut self, message: &str) {
@@ -2101,6 +2145,11 @@ impl ResidentRuntime {
         self.destroy_toasts();
         self.destroy_center();
         self.timer = None;
+        // Both recoveries are for a service that is still meant to be running. With it gone they
+        // own nothing, and a deadline left armed would keep shortening the poll to wake this loop
+        // for an attempt whose own precondition now refuses it.
+        self.notification_ipc_retry.healthy();
+        self.expiry_timer_retry.healthy();
         self.store = None;
         if let Some(mut worker) = self.store_worker.take() {
             worker.cancel_and_detach();
@@ -3027,12 +3076,7 @@ impl ResidentRuntime {
                 ResolvedBodyActivation::Inert => return,
             },
         };
-        if let Err(error) = self.emit_effects(effects) {
-            self.log.error(
-                "notifications.toast-effect",
-                &format!("unable to deliver a notification effect: {error}"),
-            );
-        }
+        self.deliver_effects(effects);
         self.toasts.mark_all_dirty();
         self.center.pacing.mark_dirty();
         self.reconcile_toast_hover();
@@ -3138,12 +3182,7 @@ impl ResidentRuntime {
                     let outcome = self
                         .state
                         .close(lifecycle, CloseReason::Dismissed, self.now());
-                    if let Err(error) = self.emit_effects(outcome.effects) {
-                        self.log.error(
-                            "notifications.close-signal",
-                            &format!("unable to deliver a notification close: {error}"),
-                        );
-                    }
+                    self.deliver_effects(outcome.effects);
                     self.toasts.mark_all_dirty();
                 }
                 // Clearing shortens the list, so a scroll offset that pointed past its new end
@@ -3243,12 +3282,7 @@ impl ResidentRuntime {
                     return;
                 };
                 let outcome = self.state.invoke_action(lifecycle, &key, self.now());
-                if let Err(error) = self.emit_effects(outcome.effects) {
-                    self.log.error(
-                        "notifications.action-signal",
-                        &format!("unable to deliver a notification action: {error}"),
-                    );
-                }
+                self.deliver_effects(outcome.effects);
                 self.toasts.mark_all_dirty();
             }
         }
@@ -3963,7 +3997,12 @@ impl ResidentRuntime {
         self.state.close_center();
     }
 
-    fn expire_due(&mut self) -> Result<(), String> {
+    /// Closes every record whose deadline has passed.
+    ///
+    /// Safe to call on a turn where nothing is due, which is what lets the loop drive it from the
+    /// poll deadline while the timer is being recovered: with nothing to expire it returns having
+    /// touched nothing, rather than marking every surface dirty and repainting the column.
+    fn expire_due(&mut self) {
         let now = self.now();
         let due: Vec<_> = self
             .state
@@ -3972,15 +4011,17 @@ impl ResidentRuntime {
             .filter(|record| record.deadline.is_some_and(|deadline| deadline <= now))
             .map(|record| record.lifecycle)
             .collect();
+        if due.is_empty() {
+            return;
+        }
         for lifecycle in due {
             let effects = self.state.expire(lifecycle, now).effects;
-            self.emit_effects(effects)?;
+            self.deliver_effects(effects);
         }
         self.toasts.mark_all_dirty();
         // An unrelated toast timing out shifts every later index; the one the pointer is still
         // sitting on may no longer be the one this runtime thinks it paused.
         self.reconcile_toast_hover();
-        Ok(())
     }
     /// Opens the file one record named, or says why it could not.
     ///
@@ -4026,6 +4067,22 @@ impl ResidentRuntime {
         open_target(&target);
     }
 
+    /// Delivers what a reduction produced, and reports rather than propagates a failure.
+    ///
+    /// The one way effects leave this runtime, because the alternative is what this replaced: a
+    /// signal that could not be delivered used to end the session on some paths and be logged on
+    /// others, so whether a notification outlived its bus depended on which button caused it.
+    /// A sender that cannot be told its notification closed has lost a notice; the shell it is
+    /// running in — bar, tray, clock, every other feature — has to outlive that.
+    fn deliver_effects(&mut self, effects: Vec<NotificationEffect>) {
+        if let Err(error) = self.emit_effects(effects) {
+            self.log.error(
+                "notifications.signal",
+                &format!("unable to deliver a notification signal: {error}"),
+            );
+        }
+    }
+
     fn emit_effects(&self, effects: Vec<NotificationEffect>) -> Result<(), String> {
         let Some(dbus) = self.dbus.as_ref() else {
             return Ok(());
@@ -4042,11 +4099,15 @@ impl ResidentRuntime {
         }
         Ok(())
     }
-    fn rearm_expiry(&self) -> Result<(), String> {
+    /// Points the expiry timer at the earliest deadline there is, or gives it up trying.
+    ///
+    /// Never fatal. Arming is a write to a descriptor this process owns, and the ways it fails
+    /// are the ways a descriptor goes bad — which costs this service its precision, not its life.
+    fn rearm_expiry(&mut self) {
         let Some(timer) = self.timer.as_ref() else {
-            return Ok(());
+            return;
         };
-        self.state.next_deadline().map_or_else(
+        let armed = self.state.next_deadline().map_or_else(
             || timer.disarm(),
             |deadline| {
                 timer.arm_after(
@@ -4055,7 +4116,68 @@ impl ResidentRuntime {
                         .max(Duration::from_nanos(1)),
                 )
             },
-        )
+        );
+        match armed {
+            // Arming is the proof the descriptor works, and the only one there is. Opening it
+            // says the kernel handed one out; a timer that opens and will not arm would otherwise
+            // clear its own backoff on every attempt and retry at a flat second forever.
+            Ok(()) => self.expiry_timer_retry.healthy(),
+            Err(error) => self.lose_expiry_timer(&error),
+        }
+    }
+
+    /// How long the poll may sleep while the expiry timer is being recovered.
+    ///
+    /// Nothing while the timer is there, because it sits in the poll set and wakes the loop
+    /// itself. Without it this is the only thing that brings the loop back when a record comes
+    /// due, so it is what turns a lost descriptor into lost precision instead of lost expiry.
+    fn timerless_expiry_remaining(&self) -> Option<Duration> {
+        if self.timer.is_some() {
+            return None;
+        }
+        self.state
+            .next_deadline()
+            .map(|deadline| deadline.saturating_sub(self.now()))
+    }
+
+    /// Gives up a descriptor that stopped working and schedules another attempt at one.
+    ///
+    /// Expiry itself does not stop while it is gone: the poll deadline falls back to the earliest
+    /// record's, so the loop still wakes when one is due. What is lost is the descriptor, not the
+    /// policy — and holding on to a broken one would be worse than losing it, because a timer
+    /// that reports readable and cannot be read spins this loop.
+    fn lose_expiry_timer(&mut self, error: &str) {
+        self.timer = None;
+        self.expiry_timer_retry.failed(self.now());
+        self.log.error(
+            "notifications.expiry",
+            &format!("the expiry timer is unavailable; retrying: {error}"),
+        );
+    }
+
+    /// Opens the expiry timer when notifications are running and the backoff allows another try.
+    ///
+    /// Also how the first one is opened. Startup and recovery are the same act here, so there is
+    /// no second path that could disagree with this one about when a timer may exist.
+    fn ensure_expiry_timer(&mut self, now: Duration) {
+        if self.timer.is_some() || self.dbus.is_none() || !self.expiry_timer_retry.ready(now) {
+            return;
+        }
+        // Before the attempt, so a failure arms a fresh deadline rather than finding the expired
+        // one already set and leaving this to be retried every turn.
+        self.expiry_timer_retry.cancel();
+        match TimerFd::new() {
+            // The accumulated delay is deliberately kept: what clears it is a descriptor that
+            // arms, which is [`Self::rearm_expiry`]'s to say and not this one's.
+            Ok(timer) => self.timer = Some(timer),
+            Err(error) => {
+                self.expiry_timer_retry.failed(now);
+                self.log.error(
+                    "notifications.expiry",
+                    &format!("the expiry timer could not be opened; retrying: {error}"),
+                );
+            }
+        }
     }
     fn lifecycle_for(&self, id: u32) -> Option<LifecycleToken> {
         self.state
@@ -6952,9 +7074,7 @@ mod tests {
         runtime.tray_generation = 17;
         runtime.hypr_connection_epoch = 23;
 
-        runtime
-            .reduce_dbus_requests(vec![DbusRequest::FeatureLost])
-            .expect("feature loss is notification-local");
+        runtime.reduce_dbus_requests(vec![DbusRequest::FeatureLost]);
 
         assert!(runtime.dbus.is_none());
         assert!(runtime.notification_ipc.is_none());
@@ -6977,11 +7097,130 @@ mod tests {
                 .is_ok()
         );
 
-        runtime
-            .reduce_dbus_requests(vec![DbusRequest::FeatureLost])
-            .expect("repeated feature loss is harmless");
+        runtime.reduce_dbus_requests(vec![DbusRequest::FeatureLost]);
         assert!(runtime.bars.has_output(91));
         assert_eq!(runtime.tray_generation, 17);
+    }
+
+    /// A descriptor going bad used to end the session, taking the bar and the tray with it.
+    #[test]
+    fn a_failed_expiry_timer_is_given_up_and_scheduled_rather_than_ending_the_session() {
+        let mut runtime = runtime_with_notification();
+        runtime.timer = Some(TimerFd::new().expect("a timer descriptor"));
+
+        runtime.lose_expiry_timer("synthetic descriptor failure");
+
+        assert!(runtime.timer.is_none(), "a broken descriptor is let go");
+        // Held rather than retried on the next turn: a descriptor that just failed is not one to
+        // ask for again immediately, and a hot retry loop is its own outage.
+        // Bounded against the live clock rather than pinned to it: what matters is that an
+        // attempt is owed and is not yet allowed, not the microseconds this test took to ask.
+        let remaining = runtime
+            .expiry_timer_retry
+            .remaining(runtime.now())
+            .expect("a lost timer owes another attempt");
+        assert!(remaining > Duration::ZERO && remaining <= Duration::from_secs(1));
+        let now = runtime.now();
+        assert!(!runtime.expiry_timer_retry.ready(now));
+
+        // And nothing reopens it while the backoff stands, so the wait is real.
+        runtime.ensure_expiry_timer(now);
+        assert!(runtime.timer.is_none());
+    }
+
+    /// Which half of the recovery is allowed to call the descriptor healthy.
+    ///
+    /// Opening one says the kernel handed it out. Arming it is the only proof it works, and a
+    /// timer that opens and will not arm would otherwise clear its own backoff on every attempt
+    /// and retry at a flat second for as long as the session ran.
+    #[test]
+    fn only_an_armed_expiry_timer_clears_the_backoff_its_failures_accumulated() {
+        let mut runtime = runtime_with_notification();
+        runtime.timer = Some(TimerFd::new().expect("a timer descriptor"));
+        runtime.expiry_timer_retry.failed(runtime.now());
+        assert!(
+            runtime
+                .expiry_timer_retry
+                .remaining(runtime.now())
+                .is_some()
+        );
+
+        runtime.rearm_expiry();
+
+        assert!(runtime.timer.is_some());
+        assert_eq!(runtime.expiry_timer_retry.remaining(runtime.now()), None);
+    }
+
+    /// The reason losing the timer is survivable: the poll itself becomes the deadline.
+    #[test]
+    fn expiry_still_wakes_the_loop_while_the_timer_is_missing() {
+        let mut runtime = runtime_with_notification();
+        // Neither of these is what this test is about, and both would bound the poll on their
+        // own: a reconnection that is owed, and the countdown bar under a visible toast.
+        runtime.hypr_sockets = None;
+        runtime.state.open_center(runtime.now());
+        assert!(runtime.state.visible_toasts().is_empty());
+        assert!(runtime.state.next_deadline().is_some());
+
+        // With the descriptor holding the deadline the loop has no reason of its own to return.
+        runtime.timer = Some(TimerFd::new().expect("a timer descriptor"));
+        assert_eq!(runtime.bounded_timeout(-1), -1);
+
+        // Without it, the poll has to be what brings the loop back when the record comes due.
+        runtime.timer = None;
+        let timeout = runtime.bounded_timeout(-1);
+        assert!(
+            timeout >= 0,
+            "a record with a deadline must not be left to an unrelated wakeup: got {timeout}"
+        );
+    }
+
+    /// What makes it safe to run expiry on every turn of a timerless loop.
+    #[test]
+    fn expiring_nothing_repaints_nothing() {
+        let mut runtime = runtime_with_notification();
+        runtime.toasts.toasts_mut()[0].surface.pacing.reset();
+        let records = runtime.state.records().len();
+        assert!(records > 0);
+
+        // Nothing is due yet: this is the turn a timerless loop takes over and over.
+        runtime.expire_due();
+
+        assert_eq!(runtime.state.records().len(), records);
+        assert!(
+            !runtime.toasts.toasts()[0].surface.pacing.is_dirty(),
+            "a turn that expired nothing must not cost the column a frame"
+        );
+    }
+
+    /// Recovery belongs to a service that is still meant to be running.
+    #[test]
+    fn expiry_timer_recovery_stops_when_notifications_do() {
+        let mut runtime = runtime_with_notification();
+        runtime.timer = Some(TimerFd::new().expect("a timer descriptor"));
+        runtime.lose_expiry_timer("synthetic descriptor failure");
+        assert!(
+            runtime
+                .expiry_timer_retry
+                .remaining(runtime.now())
+                .is_some()
+        );
+
+        runtime.reduce_dbus_requests(vec![DbusRequest::FeatureLost]);
+
+        assert!(runtime.dbus.is_none());
+        assert!(runtime.timer.is_none());
+        // Cleared with the feature it belonged to. Left armed it would keep shortening the poll
+        // to wake this loop for an attempt whose own precondition now refuses it.
+        assert_eq!(runtime.expiry_timer_retry.remaining(runtime.now()), None);
+        assert_eq!(
+            runtime.notification_ipc_retry.remaining(runtime.now()),
+            None
+        );
+
+        // And the attempt itself refuses, however long the loop runs.
+        runtime.ensure_expiry_timer(runtime.now() + Duration::from_secs(120));
+        assert!(runtime.timer.is_none());
     }
 
     #[test]
@@ -6991,18 +7230,16 @@ mod tests {
         let invocation = std::ptr::NonNull::<c_void>::dangling().as_ptr();
         let mut completed = Vec::new();
 
-        runtime
-            .reduce_dbus_requests_with(
-                vec![
-                    DbusRequest::Notify {
-                        invocation,
-                        request: Box::new(arriving_request()),
-                    },
-                    DbusRequest::FeatureLost,
-                ],
-                |invocation| completed.push(invocation),
-            )
-            .expect("feature loss rejects the queued request locally");
+        runtime.reduce_dbus_requests_with(
+            vec![
+                DbusRequest::Notify {
+                    invocation,
+                    request: Box::new(arriving_request()),
+                },
+                DbusRequest::FeatureLost,
+            ],
+            |invocation| completed.push(invocation),
+        );
 
         assert_eq!(completed, [invocation]);
         assert!(runtime.state.records().is_empty());
