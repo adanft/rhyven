@@ -390,6 +390,8 @@ struct ResidentRuntime {
     /// Bounded recovery for the open-center socket. It carries one command and nothing else, so
     /// a socket that cannot be bound costs `wayface notifications` and leaves the rest running.
     notification_ipc_retry: ServiceRetry,
+    /// Bounded recovery for the exported D-Bus service itself, which is the whole feature.
+    notification_service_retry: ServiceRetry,
     /// Absent when the state path is unusable, in which case history lives only in memory.
     store: Option<StoreRoot>,
     store_worker: Option<NotificationStoreWorker>,
@@ -810,6 +812,7 @@ impl ResidentRuntime {
             glib,
             notification_ipc: None,
             notification_ipc_retry: ServiceRetry::default(),
+            notification_service_retry: ServiceRetry::default(),
             store,
             store_worker: None,
             history_generation: 0,
@@ -998,15 +1001,7 @@ impl ResidentRuntime {
 
     fn run(&mut self) -> Result<(), String> {
         self.restore_history();
-        if let Some(store) = self.store.take() {
-            match NotificationStoreWorker::new(store) {
-                Ok(worker) => self.store_worker = Some(worker),
-                Err(error) => self.log.error(
-                    "notifications.storage",
-                    &format!("history persistence is unavailable and disabled: {error}"),
-                ),
-            }
-        }
+        self.start_store_worker();
         crate::platform::wallpaper::restore();
         self.advance_clock()?;
         self.advance_stats()?;
@@ -1020,6 +1015,7 @@ impl ResidentRuntime {
             // launched: a press is not when the thing it opened has finished, and the loop is the
             // one place that comes back around after it has.
             crate::platform::process::reap();
+            self.ensure_notification_service(self.now());
             self.ensure_expiry_timer(self.now());
             self.rearm_expiry();
             let plan = self.glib.prepare_poll()?;
@@ -1268,8 +1264,25 @@ impl ResidentRuntime {
         }
     }
 
-    /// Loads stored history once at startup. A corrupt or unreadable store degrades to an
-    /// empty center rather than stopping the service.
+    /// Hands the opened store to the thread that writes it.
+    ///
+    /// Shared by startup and recovery so the two cannot disagree about what a running service
+    /// owns. A worker that will not start leaves history in memory only, which is a smaller loss
+    /// than refusing to deliver notifications at all.
+    fn start_store_worker(&mut self) {
+        if let Some(store) = self.store.take() {
+            match NotificationStoreWorker::new(store) {
+                Ok(worker) => self.store_worker = Some(worker),
+                Err(error) => self.log.error(
+                    "notifications.storage",
+                    &format!("history persistence is unavailable and disabled: {error}"),
+                ),
+            }
+        }
+    }
+
+    /// Loads stored history at startup and again after the service is rebuilt. A corrupt or
+    /// unreadable store degrades to an empty center rather than stopping the service.
     fn restore_history(&mut self) {
         let Some(store) = self.store.as_ref() else {
             return;
@@ -1406,6 +1419,7 @@ impl ResidentRuntime {
             .chain(self.hypr_worker_retry.remaining(self.now()))
             .chain(self.hypr_snapshot_retry.remaining(self.now()))
             .chain(self.notification_ipc_retry.remaining(self.now()))
+            .chain(self.notification_service_retry.remaining(self.now()))
             .chain(self.expiry_timer_retry.remaining(self.now()))
             .chain(self.timerless_expiry_remaining())
             .min()
@@ -2056,7 +2070,7 @@ impl ResidentRuntime {
                 reject(invocation);
             }
             self.disable_notifications(
-                "notification D-Bus object registration was lost; notifications are disabled",
+                "notification D-Bus object registration was lost; rebuilding the service",
             );
             self.reconcile_toast_hover();
             return;
@@ -2145,11 +2159,19 @@ impl ResidentRuntime {
         self.destroy_toasts();
         self.destroy_center();
         self.timer = None;
-        // Both recoveries are for a service that is still meant to be running. With it gone they
-        // own nothing, and a deadline left armed would keep shortening the poll to wake this loop
-        // for an attempt whose own precondition now refuses it.
+        // Both of these recover things the service owns. With it gone they own nothing, and a
+        // deadline left armed would keep shortening the poll to wake this loop for an attempt
+        // whose own precondition now refuses it. They arm again behind the service itself.
         self.notification_ipc_retry.healthy();
         self.expiry_timer_retry.healthy();
+        // The service's own recovery, armed rather than cleared. Not only because an export that
+        // just failed is a poor thing to ask for again immediately: dropping the service above
+        // releases the bus name and unregisters the object on the GLib context, which this loop
+        // iterates once per turn. Rebuilding before that has run would try to export an object
+        // path the old instance still holds, and fail for a reason that has nothing to do with
+        // why the first one did. The wait is what makes the release finished rather than
+        // pending — do not shorten it to zero.
+        self.notification_service_retry.failed(self.now());
         self.store = None;
         if let Some(mut worker) = self.store_worker.take() {
             worker.cancel_and_detach();
@@ -4153,6 +4175,53 @@ impl ResidentRuntime {
             "notifications.expiry",
             &format!("the expiry timer is unavailable; retrying: {error}"),
         );
+    }
+
+    /// Rebuilds the notification service after it was lost, no more often than backoff allows.
+    ///
+    /// This is the only path back. Losing the exported object used to be permanent: every other
+    /// subsystem in this loop — compositor, audio, backlight, the snapshot worker — recovers, and
+    /// the one carrying the feature this process is named for did not, so a session bus that
+    /// restarted cost the user their notifications until they restarted the shell.
+    ///
+    /// History survives the round trip because it was never deleted, only dropped from memory:
+    /// the rebuilt service reloads it from the store. What is lost is anything a save still owed
+    /// when the service went down.
+    fn ensure_notification_service(&mut self, now: Duration) {
+        // Holding the name with the object exported is the proof this service works. Creating it
+        // proves only that GLib took the request, and name acquisition happens later and
+        // asynchronously — so this, and not a successful constructor, is what clears the backoff.
+        if self.dbus.as_ref().is_some_and(NotificationDbus::owns_name) {
+            self.notification_service_retry.healthy();
+            return;
+        }
+        // A service that exists but does not hold the name is queued behind another notification
+        // daemon. That is someone else's name to give up, not a failure to recover from.
+        if self.dbus.is_some() || !self.notification_service_retry.ready(now) {
+            return;
+        }
+        // Before the attempt, so a failure arms a fresh deadline rather than finding the expired
+        // one already set and leaving this to be retried every turn.
+        self.notification_service_retry.cancel();
+        match NotificationDbus::new(&self.glib) {
+            Ok(dbus) => {
+                self.dbus = Some(dbus);
+                self.store = open_store();
+                self.restore_history();
+                self.start_store_worker();
+                self.log.state(
+                    "notifications.dbus",
+                    "notifications are being exported again",
+                );
+            }
+            Err(error) => {
+                self.notification_service_retry.failed(now);
+                self.log.error(
+                    "notifications.dbus",
+                    &format!("notifications could not be exported; retrying: {error}"),
+                );
+            }
+        }
     }
 
     /// Opens the expiry timer when notifications are running and the backoff allows another try.
@@ -7126,6 +7195,70 @@ mod tests {
         // And nothing reopens it while the backoff stands, so the wait is real.
         runtime.ensure_expiry_timer(now);
         assert!(runtime.timer.is_none());
+    }
+
+    /// Losing the exported object used to be permanent, alone among this loop's subsystems.
+    #[test]
+    fn a_lost_notification_service_is_rebuilt_rather_than_gone_for_the_session() {
+        let mut runtime = runtime_with_notification();
+        assert!(runtime.dbus.is_some(), "the fixture exports a service");
+
+        runtime.reduce_dbus_requests(vec![DbusRequest::FeatureLost]);
+        assert!(runtime.dbus.is_none());
+
+        // Held first: an export that just failed is not one to ask for again on the next turn.
+        let armed = runtime
+            .notification_service_retry
+            .remaining(runtime.now())
+            .expect("a lost service owes another attempt");
+        assert!(armed > Duration::ZERO && armed <= Duration::from_secs(1));
+        runtime.ensure_notification_service(runtime.now());
+        assert!(runtime.dbus.is_none(), "the wait is real");
+
+        runtime.ensure_notification_service(runtime.now() + Duration::from_secs(1));
+
+        assert!(runtime.dbus.is_some(), "the service comes back on its own");
+        // And with it everything it owns, through the same path startup uses.
+        assert!(runtime.store_worker.is_some());
+
+        // Repeating the attempt on a service that already exists must not build a second one.
+        runtime.ensure_notification_service(runtime.now() + Duration::from_secs(600));
+        assert!(runtime.dbus.is_some());
+        assert_eq!(
+            runtime.notification_service_retry.remaining(runtime.now()),
+            None,
+            "an existing service owes no attempt"
+        );
+
+        // The cycle repeats rather than being a single second chance, and this also hands the
+        // store worker back before the fixture drops.
+        runtime.reduce_dbus_requests(vec![DbusRequest::FeatureLost]);
+        assert!(runtime.dbus.is_none());
+        assert!(runtime.store_worker.is_none());
+    }
+
+    /// The same lesson the expiry timer taught, on the subsystem where it costs the most.
+    #[test]
+    fn rebuilding_the_service_does_not_by_itself_clear_the_accumulated_backoff() {
+        let mut runtime = runtime_with_notification();
+
+        runtime.reduce_dbus_requests(vec![DbusRequest::FeatureLost]);
+        runtime.ensure_notification_service(runtime.now() + Duration::from_secs(1));
+        assert!(runtime.dbus.is_some());
+
+        // Constructing one says GLib took the request; the name is acquired later and
+        // asynchronously, so nothing yet proves this export works. A second loss must therefore
+        // wait longer than the first, not start over at one second.
+        runtime.reduce_dbus_requests(vec![DbusRequest::FeatureLost]);
+
+        let armed = runtime
+            .notification_service_retry
+            .remaining(runtime.now())
+            .expect("a second loss owes another attempt");
+        assert!(
+            armed > Duration::from_secs(1) && armed <= Duration::from_secs(2),
+            "a bus that keeps refusing must back off, not retry at a flat second: got {armed:?}"
+        );
     }
 
     /// Which half of the recovery is allowed to call the descriptor healthy.
