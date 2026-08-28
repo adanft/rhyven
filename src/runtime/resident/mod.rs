@@ -36,6 +36,9 @@ use crate::platform::audio_worker::{
     AudioSnapshotDemand, AudioSnapshotResult, AudioSnapshotWorker, AudioWorkerRetry,
 };
 use crate::platform::backlight::{self, Brightness};
+use crate::platform::backlight_worker::{
+    BacklightSnapshotDemand, BacklightSnapshotResult, BacklightSnapshotWorker, BacklightWorkerRetry,
+};
 use crate::platform::battery::{self, Battery};
 use crate::platform::bluetooth_agent::{AgentEvent, BluetoothAgent, PendingCall};
 use crate::platform::directory_watch::{DirectoryWatcher, RefreshDebounce};
@@ -412,6 +415,13 @@ struct ResidentRuntime {
     /// more often to answer the same kind of question.
     stats_timer: TimerFd,
     stats: SystemStats,
+    backlight_worker: Option<BacklightSnapshotWorker>,
+    backlight_generation: u64,
+    backlight_worker_epoch: u64,
+    pending_backlight_refresh: Option<BacklightSnapshotDemand>,
+    backlight_worker_retry: BacklightWorkerRetry,
+    #[cfg(test)]
+    backlight_worker_start: Box<dyn FnMut() -> Result<BacklightSnapshotWorker, String>>,
     /// Absent on a machine with no backlight, which is an ordinary desktop rather than a fault.
     backlight: Option<Brightness>,
     /// Absent on a machine with no battery, for the same reason.
@@ -709,6 +719,7 @@ fn open_store() -> Option<StoreRoot> {
 
 impl Drop for ResidentRuntime {
     fn drop(&mut self) {
+        self.shutdown_backlight_worker();
         let latest = self.history_dirty.then(|| {
             (
                 self.history_generation.wrapping_add(1),
@@ -796,6 +807,13 @@ impl ResidentRuntime {
             clock: TimerFd::new()?,
             stats_timer: TimerFd::new()?,
             stats: SystemStats::default(),
+            backlight_worker: None,
+            backlight_generation: 0,
+            backlight_worker_epoch: 0,
+            pending_backlight_refresh: None,
+            backlight_worker_retry: BacklightWorkerRetry::default(),
+            #[cfg(test)]
+            backlight_worker_start: Box::new(BacklightSnapshotWorker::new),
             backlight: None,
             battery: None,
             theme,
@@ -1008,6 +1026,15 @@ impl ResidentRuntime {
                 events: POLLIN,
                 revents: 0,
             });
+            let backlight_worker_index = self.backlight_worker.as_ref().map(|worker| {
+                let index = fds.len();
+                fds.push(PollFd {
+                    fd: worker.fd(),
+                    events: POLLIN,
+                    revents: 0,
+                });
+                index
+            });
             let audio_index = self.audio_events.as_ref().map(|events| {
                 let index = fds.len();
                 fds.push(PollFd {
@@ -1148,6 +1175,9 @@ impl ResidentRuntime {
                 self.stats_timer.consume()?;
                 self.advance_stats()?;
             }
+            if backlight_worker_index.is_some_and(|index| fds[index].revents & POLLIN != 0) {
+                self.drain_backlight_snapshots();
+            }
             if audio_index.is_some_and(|index| fds[index].revents != 0) {
                 self.drain_audio_events();
             }
@@ -1188,6 +1218,7 @@ impl ResidentRuntime {
             self.advance_bar_motion();
             self.retry_compositor();
             self.retry_audio();
+            self.retry_backlight_worker(self.now());
             self.refresh_system_services();
             self.reduce_mailbox()?;
             self.resolve_presentation();
@@ -1329,6 +1360,7 @@ impl ResidentRuntime {
             .timeout(self.now())
             .into_iter()
             .chain(self.audio_worker_retry.remaining(self.now()))
+            .chain(self.backlight_worker_retry.remaining(self.now()))
             .min()
             .map_or(timeout, |left| {
                 let deadline = i32::try_from(left.as_millis()).unwrap_or(i32::MAX);
@@ -5773,6 +5805,48 @@ mod tests {
         };
         assert!(!bar::snapshot_matches_connection(&snapshot, 4));
         assert!(bar::snapshot_matches_connection(&snapshot, 3));
+    }
+
+    #[test]
+    fn backlight_worker_recovers_latest_demand_and_teardown_cancels() {
+        let mut runtime = runtime_with_notification();
+        runtime.hypr_sockets = None;
+        let mut fail = true;
+        let (seen_tx, seen_rx) = std::sync::mpsc::channel();
+        runtime.backlight_worker_start = Box::new(move || {
+            if std::mem::take(&mut fail) {
+                return Err("worker unavailable".into());
+            }
+            let seen_tx = seen_tx.clone();
+            BacklightSnapshotWorker::with_test_reader(Box::new(move |demand| {
+                seen_tx.send(demand).ok().and(None)
+            }))
+        });
+        runtime.request_backlight_snapshot();
+        assert!((0..=1_000).contains(&runtime.bounded_timeout(-1)));
+        runtime.request_backlight_snapshot();
+        assert!(runtime.backlight_worker.is_none());
+        runtime.retry_backlight_worker(Duration::MAX);
+        let demand = seen_rx.recv().expect("recovery demand");
+        assert_eq!((demand.generation, demand.worker_epoch), (2, 1));
+        let remaining = |r: &ResidentRuntime| r.backlight_worker_retry.remaining(Duration::ZERO);
+        runtime.backlight_worker_retry.failed(Duration::ZERO);
+        assert_eq!(remaining(&runtime), Some(Duration::from_secs(2)));
+        let brightness = Some(Brightness { percentage: 42 });
+        let mut result = BacklightSnapshotResult { demand, brightness };
+        result.demand.generation = 1;
+        runtime.apply_backlight_snapshot(result);
+        assert!(runtime.backlight.is_none());
+        (result.demand.generation, result.demand.worker_epoch) = (demand.generation, 0);
+        runtime.apply_backlight_snapshot(result);
+        assert!(runtime.backlight.is_none());
+        result.demand = demand;
+        runtime.apply_backlight_snapshot(result);
+        runtime.backlight_worker_retry.failed(Duration::ZERO);
+        assert_eq!(remaining(&runtime), Some(Duration::from_secs(1)));
+        assert_eq!(runtime.backlight, Some(Brightness { percentage: 42 }));
+        runtime.shutdown_backlight_worker();
+        assert!(remaining(&runtime).is_none());
     }
 
     #[test]

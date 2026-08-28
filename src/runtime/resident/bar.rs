@@ -460,10 +460,9 @@ impl ResidentRuntime {
     /// Samples the kernel's CPU and memory counters, redrawing only when a displayed percentage
     /// actually moved, then rearms. An idle machine wakes every second and repaints none of them.
     pub(super) fn advance_stats(&mut self) -> Result<(), String> {
-        let backlight = backlight::read();
+        self.request_backlight_snapshot();
         let battery = battery::read();
-        let hardware_changed = backlight != self.backlight || battery != self.battery;
-        self.backlight = backlight;
+        let hardware_changed = battery != self.battery;
         self.battery = battery;
 
         // Both samplers run unconditionally: each must fold in every interval to keep its delta
@@ -476,6 +475,93 @@ impl ResidentRuntime {
             self.try_render();
         }
         self.stats_timer.arm_after(STATS_INTERVAL)
+    }
+
+    pub(super) fn request_backlight_snapshot(&mut self) {
+        self.backlight_generation = self.backlight_generation.wrapping_add(1);
+        self.pending_backlight_refresh = Some(BacklightSnapshotDemand {
+            generation: self.backlight_generation,
+            worker_epoch: self.backlight_worker_epoch,
+        });
+        self.submit_backlight_snapshot();
+        self.ensure_backlight_worker(self.now());
+    }
+
+    fn submit_backlight_snapshot(&mut self) {
+        if let Some(demand) = self.pending_backlight_refresh
+            && self
+                .backlight_worker
+                .as_ref()
+                .is_some_and(|worker| worker.submit(demand))
+        {
+            self.pending_backlight_refresh = None;
+        }
+    }
+
+    fn ensure_backlight_worker(&mut self, now: Duration) {
+        if self.backlight_worker.is_some()
+            || self.pending_backlight_refresh.is_none()
+            || self.backlight_worker_retry.remaining(now).is_some()
+        {
+            return;
+        }
+        let epoch = self.backlight_worker_epoch.wrapping_add(1);
+        #[cfg(test)]
+        let worker = (self.backlight_worker_start)();
+        #[cfg(not(test))]
+        let worker = BacklightSnapshotWorker::new();
+        match worker {
+            Ok(worker) => {
+                self.backlight_worker_epoch = epoch;
+                if let Some(demand) = self.pending_backlight_refresh.as_mut() {
+                    demand.worker_epoch = epoch;
+                }
+                self.backlight_worker = Some(worker);
+                self.submit_backlight_snapshot();
+            }
+            Err(error) => {
+                self.backlight_worker_retry.failed(now);
+                let message = format!("snapshot worker unavailable; retrying: {error}");
+                self.log.error("bar.backlight", &message);
+            }
+        }
+    }
+
+    pub(super) fn retry_backlight_worker(&mut self, now: Duration) {
+        if self.backlight_worker_retry.remaining(now) == Some(Duration::ZERO) {
+            self.backlight_worker_retry.cancel();
+            self.ensure_backlight_worker(now);
+        }
+    }
+
+    pub(super) fn shutdown_backlight_worker(&mut self) {
+        self.backlight_worker_retry.cancel();
+        drop(self.backlight_worker.take());
+    }
+
+    pub(super) fn drain_backlight_snapshots(&mut self) {
+        let result = self
+            .backlight_worker
+            .as_ref()
+            .and_then(BacklightSnapshotWorker::drain);
+        if let Some(result) = result {
+            self.apply_backlight_snapshot(result);
+        }
+        self.submit_backlight_snapshot();
+    }
+
+    pub(super) fn apply_backlight_snapshot(&mut self, result: BacklightSnapshotResult) {
+        if result.demand.generation != self.backlight_generation
+            || result.demand.worker_epoch != self.backlight_worker_epoch
+        {
+            return;
+        }
+        self.backlight_worker_retry = BacklightWorkerRetry::default();
+        if result.brightness != self.backlight {
+            self.backlight = result.brightness;
+            self.bars.mark_all_dirty();
+            self.try_render();
+        }
     }
 
     /// Starts the audio subscription and takes a first reading, so the modules are correct before
@@ -883,6 +969,7 @@ impl ResidentRuntime {
         }
         backlight::set(target);
         self.backlight = backlight::read();
+        self.request_backlight_snapshot();
         self.bars.mark_all_dirty();
     }
 

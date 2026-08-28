@@ -2,6 +2,7 @@ pub mod apps;
 pub mod audio;
 pub mod audio_worker;
 pub mod backlight;
+pub mod backlight_worker;
 pub mod battery;
 pub mod bluetooth;
 pub mod bluetooth_agent;
