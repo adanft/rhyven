@@ -1835,6 +1835,30 @@ impl ResidentRuntime {
     }
 
     fn reduce_dbus_requests(&mut self, requests: Vec<DbusRequest>) -> Result<(), String> {
+        self.reduce_dbus_requests_with(requests, |invocation| {
+            NotificationDbus::return_error(invocation, c"org.freedesktop.DBus.Error.Failed", c"");
+        })
+    }
+
+    fn reduce_dbus_requests_with(
+        &mut self,
+        requests: Vec<DbusRequest>,
+        mut reject: impl FnMut(*mut c_void),
+    ) -> Result<(), String> {
+        if requests
+            .iter()
+            .any(|request| matches!(request, DbusRequest::FeatureLost))
+        {
+            for invocation in requests.iter().filter_map(DbusRequest::invocation) {
+                reject(invocation);
+            }
+            self.disable_notifications(
+                "notification D-Bus object registration was lost; notifications are disabled",
+            );
+            self.reconcile_toast_hover();
+            return Ok(());
+        }
+
         for request in requests {
             match request {
                 DbusRequest::Notify {
@@ -1845,8 +1869,8 @@ impl ResidentRuntime {
                         .state
                         .receive(*request, self.now(), wall_clock_seconds());
                     let Some(lifecycle) = outcome.accepted else {
-                        if let Some(dbus) = self.dbus.as_ref() {
-                            dbus.return_error(
+                        if self.dbus.is_some() {
+                            NotificationDbus::return_error(
                                 invocation,
                                 c"org.freedesktop.DBus.Error.Failed",
                                 c"",
@@ -1864,8 +1888,8 @@ impl ResidentRuntime {
                 }
                 DbusRequest::Close { invocation, id } => {
                     let Some(lifecycle) = self.lifecycle_for(id) else {
-                        if let Some(dbus) = self.dbus.as_ref() {
-                            dbus.return_error(
+                        if self.dbus.is_some() {
+                            NotificationDbus::return_error(
                                 invocation,
                                 c"org.freedesktop.DBus.Error.Failed",
                                 c"",
@@ -1903,11 +1927,8 @@ impl ResidentRuntime {
                          the name will be taken over if it unregisters",
                     );
                 }
-                DbusRequest::FeatureLost => {
-                    self.disable_notifications(
-                        "notification D-Bus object registration was lost; notifications are disabled",
-                    );
-                }
+                // Handled by the pre-admission gate above.
+                DbusRequest::FeatureLost => {}
             }
         }
         // A new arrival can evict an active record at the cap, and a D-Bus close can remove one
@@ -6409,6 +6430,31 @@ mod tests {
             .expect("repeated feature loss is harmless");
         assert!(runtime.bars.has_output(91));
         assert_eq!(runtime.tray_generation, 17);
+    }
+
+    #[test]
+    fn a_request_queued_before_feature_loss_is_rejected_without_state_admission() {
+        let mut runtime = runtime_with_notification();
+        runtime.state = NotificationState::default();
+        let invocation = std::ptr::NonNull::<c_void>::dangling().as_ptr();
+        let mut completed = Vec::new();
+
+        runtime
+            .reduce_dbus_requests_with(
+                vec![
+                    DbusRequest::Notify {
+                        invocation,
+                        request: Box::new(arriving_request()),
+                    },
+                    DbusRequest::FeatureLost,
+                ],
+                |invocation| completed.push(invocation),
+            )
+            .expect("feature loss rejects the queued request locally");
+
+        assert_eq!(completed, [invocation]);
+        assert!(runtime.state.records().is_empty());
+        assert!(runtime.dbus.is_none());
     }
 
     fn multiline_geometry() -> ConstrainedTextGeometry {

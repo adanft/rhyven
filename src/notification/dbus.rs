@@ -162,6 +162,18 @@ pub(crate) enum DbusRequest {
     FeatureLost,
 }
 
+impl DbusRequest {
+    pub(crate) const fn invocation(&self) -> Option<*mut c_void> {
+        match self {
+            Self::Notify { invocation, .. }
+            | Self::Close { invocation, .. }
+            | Self::Capabilities { invocation }
+            | Self::ServerInformation { invocation } => Some(*invocation),
+            Self::NameReleased | Self::FeatureLost => None,
+        }
+    }
+}
+
 struct CallbackState {
     mailbox: Rc<RefCell<VecDeque<DbusRequest>>>,
     node: *mut c_void,
@@ -326,7 +338,7 @@ impl NotificationDbus {
         };
     }
 
-    pub(crate) fn return_error(&self, invocation: *mut c_void, name: &CStr, message: &CStr) {
+    pub(crate) fn return_error(invocation: *mut c_void, name: &CStr, message: &CStr) {
         // SAFETY: The invocation is owned by the mailbox and GDBus consumes it when returning the error.
         unsafe {
             g_dbus_method_invocation_return_dbus_error(invocation, name.as_ptr(), message.as_ptr())

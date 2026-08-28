@@ -25,6 +25,8 @@ const PANGO_ELLIPSIZE_NONE: c_int = 0;
 const PANGO_ELLIPSIZE_MIDDLE: c_int = 2;
 const PANGO_ELLIPSIZE_END: c_int = 3;
 const PANGO_ANALYSIS_FLAG_IS_ELLIPSIS: u8 = 1 << 1;
+#[cfg(test)]
+const PANGO_ANALYSIS_FLAG_NEED_HYPHEN: u8 = 1 << 2;
 const CAIRO_STATUS_SUCCESS: c_int = 0;
 const CAIRO_FORMAT_ARGB32: c_int = 0;
 const CAIRO_FORMAT_A8: c_int = 2;
@@ -107,6 +109,10 @@ impl PangoLogAttr {
     fn word_boundary(&self) -> bool {
         self.0 & (Self::WORD_START | Self::WORD_END) != 0
     }
+}
+
+const fn analysis_run_is_visible(flags: u8) -> bool {
+    flags & PANGO_ANALYSIS_FLAG_IS_ELLIPSIS == 0
 }
 
 unsafe extern "C" {
@@ -759,7 +765,7 @@ impl LayoutOwner {
             let run = unsafe { pango_layout_iter_get_run_readonly(iter.raw) };
             if let Some(run) = unsafe { run.as_ref() }
                 && let Some(item) = unsafe { run.item.as_ref() }
-                && item.analysis.flags & PANGO_ANALYSIS_FLAG_IS_ELLIPSIS == 0
+                && analysis_run_is_visible(item.analysis.flags)
             {
                 let start = usize::try_from(item.offset)
                     .map_err(|_| "Pango returned an invalid visible run start")?;
@@ -1088,7 +1094,8 @@ const fn cairo_format(format: TextPixelFormat) -> c_int {
 #[cfg(test)]
 mod tests {
     use super::{
-        FontRasterizer, TextPixelFormat, TextRunRequest, convert_argb32_rows_to_rgba,
+        FontRasterizer, PANGO_ANALYSIS_FLAG_IS_ELLIPSIS, PANGO_ANALYSIS_FLAG_NEED_HYPHEN,
+        TextPixelFormat, TextRunRequest, analysis_run_is_visible, convert_argb32_rows_to_rgba,
         is_color_promoted, pango_alignment, pango_lines, pango_width,
     };
     use crate::shared::ui::{Color, FontStack, FontWeight, TextAlignment, TextOverflow};
@@ -1161,6 +1168,12 @@ mod tests {
         assert_eq!(pango_lines(0), 1);
         assert_eq!(pango_lines(1), 1);
         assert_eq!(pango_lines(3), 3);
+    }
+
+    #[test]
+    fn ellipsis_runs_are_hidden_without_hiding_runs_that_need_a_hyphen() {
+        assert!(!analysis_run_is_visible(PANGO_ANALYSIS_FLAG_IS_ELLIPSIS));
+        assert!(analysis_run_is_visible(PANGO_ANALYSIS_FLAG_NEED_HYPHEN));
     }
 
     #[test]
