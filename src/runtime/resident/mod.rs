@@ -37,7 +37,8 @@ use crate::platform::audio_worker::{
 };
 use crate::platform::backlight::{self, Brightness};
 use crate::platform::backlight_worker::{
-    BacklightSnapshotDemand, BacklightSnapshotResult, BacklightSnapshotWorker, BacklightWorkerRetry,
+    BacklightRequest, BacklightSnapshotDemand, BacklightSnapshotResult, BacklightSnapshotWorker,
+    BacklightWorkerRetry,
 };
 use crate::platform::battery::{self, Battery};
 use crate::platform::bluetooth_agent::{AgentEvent, BluetoothAgent, PendingCall};
@@ -418,6 +419,8 @@ struct ResidentRuntime {
     backlight_worker: Option<BacklightSnapshotWorker>,
     backlight_generation: u64,
     backlight_worker_epoch: u64,
+    backlight_intent: u64,
+    desired_backlight: Option<u8>,
     pending_backlight_refresh: Option<BacklightSnapshotDemand>,
     backlight_worker_retry: BacklightWorkerRetry,
     #[cfg(test)]
@@ -810,6 +813,8 @@ impl ResidentRuntime {
             backlight_worker: None,
             backlight_generation: 0,
             backlight_worker_epoch: 0,
+            backlight_intent: 0,
+            desired_backlight: None,
             pending_backlight_refresh: None,
             backlight_worker_retry: BacklightWorkerRetry::default(),
             #[cfg(test)]
@@ -5818,7 +5823,7 @@ mod tests {
                 return Err("worker unavailable".into());
             }
             let seen_tx = seen_tx.clone();
-            BacklightSnapshotWorker::with_test_reader(Box::new(move |demand| {
+            BacklightSnapshotWorker::with_test_executor(Box::new(move |demand| {
                 seen_tx.send(demand).ok().and(None)
             }))
         });
@@ -5840,6 +5845,10 @@ mod tests {
         (result.demand.generation, result.demand.worker_epoch) = (demand.generation, 0);
         runtime.apply_backlight_snapshot(result);
         assert!(runtime.backlight.is_none());
+        (result.demand.worker_epoch, result.demand.intent) =
+            (demand.worker_epoch, demand.intent.wrapping_add(1));
+        runtime.apply_backlight_snapshot(result);
+        assert!(runtime.backlight.is_none());
         result.demand = demand;
         runtime.apply_backlight_snapshot(result);
         runtime.backlight_worker_retry.failed(Duration::ZERO);
@@ -5847,6 +5856,66 @@ mod tests {
         assert_eq!(runtime.backlight, Some(Brightness { percentage: 42 }));
         runtime.shutdown_backlight_worker();
         assert!(remaining(&runtime).is_none());
+    }
+
+    #[test]
+    fn rapid_backlight_scroll_uses_and_coalesces_the_latest_desired_target() {
+        let mut runtime = runtime_with_notification();
+        runtime.backlight = Some(Brightness { percentage: 40 });
+        let (entered_tx, entered_rx) = std::sync::mpsc::channel();
+        let (release_tx, release_rx) = std::sync::mpsc::sync_channel(0);
+        let mut release_rx = Some(release_rx);
+        runtime.backlight_worker_start = Box::new(move || {
+            let entered_tx = entered_tx.clone();
+            let release_rx = release_rx
+                .take()
+                .ok_or_else(|| "worker unexpectedly restarted".to_owned())?;
+            BacklightSnapshotWorker::with_test_executor(Box::new(move |demand| {
+                entered_tx.send(demand).expect("test receiver");
+                release_rx.recv().expect("release work");
+                None
+            }))
+        });
+
+        runtime.scroll_backlight(1);
+        let first = entered_rx.recv().expect("first target");
+        assert_eq!(first.request, BacklightRequest::Target(41));
+        runtime.scroll_backlight(2);
+        runtime.scroll_backlight(-1);
+        assert_eq!(runtime.desired_backlight, Some(42));
+        assert_eq!(runtime.backlight, Some(Brightness { percentage: 40 }));
+        runtime.apply_backlight_snapshot(BacklightSnapshotResult {
+            demand: first,
+            brightness: Some(Brightness { percentage: 41 }),
+        });
+        assert_eq!(runtime.desired_backlight, Some(42));
+        assert_eq!(runtime.backlight, Some(Brightness { percentage: 40 }));
+        release_tx.send(()).expect("release first target");
+        let latest = entered_rx.recv().expect("latest target");
+        assert_eq!(latest.request, BacklightRequest::Target(42));
+        release_tx.send(()).expect("release latest target");
+    }
+
+    #[test]
+    fn failed_backlight_target_never_becomes_authoritative() {
+        let mut runtime = runtime_with_notification();
+        runtime.backlight = Some(Brightness { percentage: 40 });
+        runtime.backlight_worker_epoch = 3;
+        runtime.backlight_intent = 7;
+        runtime.desired_backlight = Some(70);
+        runtime.backlight_generation = 9;
+        runtime.apply_backlight_snapshot(BacklightSnapshotResult {
+            demand: BacklightSnapshotDemand {
+                generation: 9,
+                worker_epoch: 3,
+                intent: 7,
+                request: BacklightRequest::Target(70),
+            },
+            brightness: None,
+        });
+
+        assert!(runtime.backlight.is_none());
+        assert!(runtime.desired_backlight.is_none());
     }
 
     #[test]

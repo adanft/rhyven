@@ -13,9 +13,16 @@
 use std::fs::{read_dir, read_to_string};
 use std::path::{Path, PathBuf};
 #[cfg(not(test))]
-use std::process::{Command, Stdio};
+use std::process::Command;
+#[cfg(not(test))]
+use std::time::{Duration, Instant};
+
+#[cfg(not(test))]
+use super::process;
 
 const BACKLIGHT_ROOT: &str = "/sys/class/backlight";
+#[cfg(not(test))]
+const SET_DEADLINE: Duration = Duration::from_secs(2);
 
 /// One backlight device's current level as a whole percentage.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -68,18 +75,15 @@ pub(crate) fn set(percentage: u8) -> bool {
     let Some(device) = device_name(Path::new(BACKLIGHT_ROOT)) else {
         return false;
     };
-    Command::new("brightnessctl")
-        .args([
-            "--device",
-            &device,
-            "set",
-            &format!("{}%", percentage.min(100)),
-        ])
-        .stdin(Stdio::null())
-        .stdout(Stdio::null())
-        .stderr(Stdio::null())
-        .status()
-        .is_ok_and(|status| status.success())
+    let mut command = Command::new("brightnessctl");
+    command.args([
+        "--device",
+        &device,
+        "set",
+        &format!("{}%", percentage.min(100)),
+    ]);
+    process::status_until(command, Instant::now() + SET_DEADLINE)
+        .is_ok_and(|status| status.is_some_and(|status| status.success()))
 }
 
 /// What the test build runs instead: the command is recorded, and the screen is never touched.

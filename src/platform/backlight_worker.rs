@@ -10,9 +10,16 @@ unsafe extern "C" {
     fn write(fd: i32, buffer: *const u8, count: usize) -> isize;
 }
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum BacklightRequest {
+    Sample,
+    Target(u8),
+}
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) struct BacklightSnapshotDemand {
     pub(crate) generation: u64,
     pub(crate) worker_epoch: u64,
+    pub(crate) intent: u64,
+    pub(crate) request: BacklightRequest,
 }
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) struct BacklightSnapshotResult {
@@ -45,7 +52,7 @@ impl BacklightWorkerRetry {
         self.deadline = None;
     }
 }
-type Reader = Box<dyn Fn(BacklightSnapshotDemand) -> Option<Brightness> + Send>;
+type Executor = Box<dyn Fn(BacklightSnapshotDemand) -> Option<Brightness> + Send>;
 pub(crate) struct BacklightSnapshotWorker {
     demand: Arc<Mutex<Option<BacklightSnapshotDemand>>>,
     result: Arc<Mutex<Option<BacklightSnapshotResult>>>,
@@ -56,13 +63,18 @@ pub(crate) struct BacklightSnapshotWorker {
 }
 impl BacklightSnapshotWorker {
     pub(crate) fn new() -> Result<Self, String> {
-        Self::with_reader(Box::new(|_| backlight::read()))
+        Self::with_executor(Box::new(|demand| {
+            if let BacklightRequest::Target(target) = demand.request {
+                backlight::set(target);
+            }
+            backlight::read()
+        }))
     }
     #[cfg(test)]
-    pub(crate) fn with_test_reader(reader: Reader) -> Result<Self, String> {
-        Self::with_reader(reader)
+    pub(crate) fn with_test_executor(executor: Executor) -> Result<Self, String> {
+        Self::with_executor(executor)
     }
-    fn with_reader(reader: Reader) -> Result<Self, String> {
+    fn with_executor(executor: Executor) -> Result<Self, String> {
         // SAFETY: eventfd has no pointer arguments and returns a newly owned descriptor.
         let fd = unsafe { eventfd(0, 0o2000000 | 0o4000) };
         if fd < 0 {
@@ -81,7 +93,7 @@ impl BacklightSnapshotWorker {
                 let result = Arc::clone(&result);
                 let wake = Arc::clone(&wake);
                 let stopped = Arc::clone(&stopped);
-                move || run(demand, result, wake, stopped, reader)
+                move || run(demand, result, wake, stopped, executor)
             })
             .map_err(|error| format!("unable to start backlight worker: {error}"))?;
         let parker = thread.thread().clone();
@@ -103,6 +115,13 @@ impl BacklightSnapshotWorker {
         }
         match self.demand.try_lock() {
             Ok(mut latest) => {
+                if demand.request == BacklightRequest::Sample
+                    && latest
+                        .as_ref()
+                        .is_some_and(|queued| matches!(queued.request, BacklightRequest::Target(_)))
+                {
+                    return false;
+                }
                 *latest = Some(demand);
                 self.parker.unpark();
                 true
@@ -143,7 +162,7 @@ fn run(
     result: Arc<Mutex<Option<BacklightSnapshotResult>>>,
     wake: Arc<OwnedFd>,
     stopped: Arc<AtomicBool>,
-    reader: Reader,
+    executor: Executor,
 ) {
     loop {
         let next = demand.lock().ok().and_then(|mut latest| latest.take());
@@ -157,7 +176,7 @@ fn run(
         if stopped.load(Ordering::Acquire) {
             return;
         }
-        let brightness = reader(next);
+        let brightness = executor(next);
         if stopped.load(Ordering::Acquire) {
             return;
         }
@@ -186,29 +205,53 @@ mod tests {
     use super::*;
     use crate::platform::timer::{POLLIN, PollFd, poll};
     #[test]
-    fn slow_read_coalesces_demand_and_publishes_only_the_latest_snapshot() {
+    fn latest_target_supersedes_samples_and_earlier_targets() {
         let (entered_tx, entered_rx) = std::sync::mpsc::channel();
+        let (done_tx, done_rx) = std::sync::mpsc::channel();
         let (release_tx, release_rx) = std::sync::mpsc::sync_channel(0);
-        let worker = BacklightSnapshotWorker::with_reader(Box::new(move |demand| {
-            entered_tx.send(demand.generation).expect("test receiver");
-            if demand.generation != 2 {
-                release_rx.recv().expect("release read");
-            }
+        let worker = BacklightSnapshotWorker::with_executor(Box::new(move |demand| {
+            entered_tx.send(demand).expect("test receiver");
+            release_rx.recv().expect("release work");
+            done_tx.send(demand).expect("test receiver");
             None
         }))
         .expect("worker");
-        let demand = |generation| BacklightSnapshotDemand {
+        let demand = |generation, request| BacklightSnapshotDemand {
             generation,
             worker_epoch: 7,
+            intent: generation,
+            request,
         };
-        assert!(worker.submit(demand(1)));
-        assert_eq!(entered_rx.recv().expect("first read"), 1);
-        assert!(worker.submit(demand(2)));
-        assert!(worker.submit(demand(3)));
-        release_tx.send(()).expect("release read");
-        assert_eq!(entered_rx.recv().expect("coalesced read"), 3);
+        assert!(worker.submit(demand(1, BacklightRequest::Target(41))));
+        assert_eq!(entered_rx.recv().expect("first target").generation, 1);
+        assert!(worker.submit(demand(2, BacklightRequest::Sample)));
+        assert!(worker.submit(demand(3, BacklightRequest::Target(43))));
+        assert!(!worker.submit(demand(4, BacklightRequest::Sample)));
+        release_tx.send(()).expect("release first target");
+        assert_eq!(
+            done_rx.recv().expect("completed first target").generation,
+            1
+        );
+        assert_eq!(
+            entered_rx.recv().expect("latest target").request,
+            BacklightRequest::Target(43)
+        );
+        assert!(worker.submit(demand(4, BacklightRequest::Sample)));
         consume(worker.fd());
-        release_tx.send(()).expect("release latest read");
+        release_tx.send(()).expect("release latest target");
+        assert_eq!(
+            done_rx.recv().expect("completed latest target").generation,
+            3
+        );
+        assert_eq!(
+            entered_rx.recv().expect("deferred sample").request,
+            BacklightRequest::Sample
+        );
+        release_tx.send(()).expect("release deferred sample");
+        assert_eq!(
+            done_rx.recv().expect("completed sample").request,
+            BacklightRequest::Sample
+        );
         let mut fd = PollFd {
             fd: worker.fd(),
             events: POLLIN,
@@ -216,7 +259,10 @@ mod tests {
         };
         // SAFETY: fd points to one live PollFd for this bounded wait.
         assert!(unsafe { poll(&mut fd, 1, 1_000) } > 0);
-        assert_eq!(worker.drain().map(|result| result.demand), Some(demand(3)));
+        assert_eq!(
+            worker.drain().map(|result| result.demand),
+            Some(demand(4, BacklightRequest::Sample))
+        );
         assert!(worker.drain().is_none());
     }
     #[test]

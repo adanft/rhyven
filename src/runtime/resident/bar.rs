@@ -478,10 +478,22 @@ impl ResidentRuntime {
     }
 
     pub(super) fn request_backlight_snapshot(&mut self) {
+        if self
+            .pending_backlight_refresh
+            .is_some_and(|demand| matches!(demand.request, BacklightRequest::Target(_)))
+        {
+            return;
+        }
+        self.queue_backlight_request(BacklightRequest::Sample);
+    }
+
+    fn queue_backlight_request(&mut self, request: BacklightRequest) {
         self.backlight_generation = self.backlight_generation.wrapping_add(1);
         self.pending_backlight_refresh = Some(BacklightSnapshotDemand {
             generation: self.backlight_generation,
             worker_epoch: self.backlight_worker_epoch,
+            intent: self.backlight_intent,
+            request,
         });
         self.submit_backlight_snapshot();
         self.ensure_backlight_worker(self.now());
@@ -553,10 +565,12 @@ impl ResidentRuntime {
     pub(super) fn apply_backlight_snapshot(&mut self, result: BacklightSnapshotResult) {
         if result.demand.generation != self.backlight_generation
             || result.demand.worker_epoch != self.backlight_worker_epoch
+            || result.demand.intent != self.backlight_intent
         {
             return;
         }
         self.backlight_worker_retry = BacklightWorkerRetry::default();
+        self.desired_backlight = None;
         if result.brightness != self.backlight {
             self.backlight = result.brightness;
             self.bars.mark_all_dirty();
@@ -959,18 +973,20 @@ impl ResidentRuntime {
     ///
     /// Read back rather than assumed: the tool may be absent or may refuse, and a bar that showed
     /// the level it asked for would be telling the user something untrue about their own screen.
-    fn scroll_backlight(&mut self, notches: i32) {
-        let Some(current) = self.backlight else {
+    pub(super) fn scroll_backlight(&mut self, notches: i32) {
+        let Some(current) = self
+            .desired_backlight
+            .or_else(|| self.backlight.map(|brightness| brightness.percentage))
+        else {
             return;
         };
-        let target = backlight::stepped(current.percentage, notches, BRIGHTNESS_STEP);
-        if target == current.percentage {
+        let target = backlight::stepped(current, notches, BRIGHTNESS_STEP);
+        if target == current {
             return;
         }
-        backlight::set(target);
-        self.backlight = backlight::read();
-        self.request_backlight_snapshot();
-        self.bars.mark_all_dirty();
+        self.backlight_intent = self.backlight_intent.wrapping_add(1);
+        self.desired_backlight = Some(target);
+        self.queue_backlight_request(BacklightRequest::Target(target));
     }
 
     /// Opens a tray item's own menu, which for a good number of applications is the only way in.

@@ -194,6 +194,38 @@ pub(crate) fn output_until(
     })
 }
 
+/// Waits for a silent child until its absolute deadline, killing and reaping its process group.
+pub(crate) fn status_until(
+    mut command: Command,
+    deadline: Instant,
+) -> io::Result<Option<std::process::ExitStatus>> {
+    if Instant::now() >= deadline {
+        return Ok(None);
+    }
+    command
+        .process_group(0)
+        .stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(Stdio::null());
+    let mut child = command.spawn()?;
+    loop {
+        match child.try_wait() {
+            Ok(Some(status)) => return Ok(Some(status)),
+            Ok(None) => {}
+            Err(error) => {
+                terminate_group_and_wait(&mut child);
+                return Err(error);
+            }
+        }
+        let now = Instant::now();
+        if now >= deadline {
+            terminate_group_and_wait(&mut child);
+            return Ok(None);
+        }
+        thread::sleep(deadline.saturating_duration_since(now).min(CHILD_WAIT_STEP));
+    }
+}
+
 fn output_until_with_reader(
     mut command: Command,
     deadline: Instant,
@@ -401,7 +433,8 @@ fn terminal_arguments(terminal: &OsStr, app_argv: &[String]) -> Vec<OsString> {
 mod tests {
     use super::{
         SIGKILL, command_from_argv, handoff_to_reaper, kill, launched, output_until,
-        output_until_with_reader, reap, resolve_terminal_with, spawn, terminal_arguments,
+        output_until_with_reader, reap, resolve_terminal_with, spawn, status_until,
+        terminal_arguments,
     };
     use std::ffi::{OsStr, OsString};
     use std::io::BufRead;
@@ -464,6 +497,16 @@ mod tests {
         let mut command = std::process::Command::new("sleep");
         command.arg("60");
         let result = output_until(command, started + Duration::from_millis(20), 16);
+        assert!(matches!(result, Ok(None)));
+        assert!(started.elapsed() < Duration::from_secs(1));
+    }
+
+    #[test]
+    fn bounded_status_kills_and_reaps_a_stuck_child() {
+        let started = Instant::now();
+        let mut command = std::process::Command::new("sleep");
+        command.arg("60");
+        let result = status_until(command, started + Duration::from_millis(20));
         assert!(matches!(result, Ok(None)));
         assert!(started.elapsed() < Duration::from_secs(1));
     }
