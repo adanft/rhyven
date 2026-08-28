@@ -411,15 +411,17 @@ fn apply_action(
             if let ControlIntent::JoinNetwork { ssid } = intent {
                 return Some(JoinReport {
                     ssid: ssid.clone(),
-                    outcome: wifi::join(ssid, None),
+                    outcome: wifi::join(ssid),
                 });
             }
             apply_intent(intent, bus, snapshot, wired);
             None
         }
+        // Both secret-carrying joins go over the system bus rather than through a command line,
+        // so both are handed it. What a missing bus means is theirs to decide, not this dispatch's.
         WorkerAction::JoinSecret { ssid, password } => Some(JoinReport {
             ssid: ssid.clone(),
-            outcome: wifi::join(ssid, Some(password)),
+            outcome: wifi::join_secured(bus, ssid, password),
         }),
         WorkerAction::JoinEnterprise {
             ssid,
@@ -427,7 +429,7 @@ fn apply_action(
             password,
         } => Some(JoinReport {
             ssid: ssid.clone(),
-            outcome: wifi::join_enterprise(ssid, identity, password),
+            outcome: wifi::join_enterprise(bus, ssid, identity, password),
         }),
     }
 }

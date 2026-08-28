@@ -28,6 +28,10 @@ const SIGNAL_FLAGS_NONE: c_int = 0;
 /// Short on purpose. These calls run inside the one event loop this process has, so a daemon that
 /// has wedged must cost a bounded stall and then a missing reading — never a frozen shell.
 const CALL_TIMEOUT_MS: c_int = 500;
+/// How long a call that changes something may take. Longer than a read on purpose — see
+/// [`SystemBus::call_reply_for_action`].
+#[cfg(not(test))]
+const ACTION_TIMEOUT_MS: c_int = 5_000;
 
 const PROPERTIES_INTERFACE: &str = "org.freedesktop.DBus.Properties";
 const PROPERTIES_CHANGED: &str = "PropertiesChanged";
@@ -433,6 +437,22 @@ impl SystemBus {
         self.read(property)?.as_u32()
     }
 
+    /// A property carrying two unsigned values, such as a device's state and why it reached it.
+    ///
+    /// Read as a pair rather than as two properties because it is one: NetworkManager publishes
+    /// the state and its reason together so a reader cannot pair a fresh reason with a stale
+    /// state, and splitting them here would reintroduce exactly that.
+    /// Gated with the one path that reads it: the test build stubs out wireless activation, so
+    /// nothing there has a device state to ask about.
+    #[cfg(not(test))]
+    pub(crate) fn u32_pair(&self, property: Property<'_>) -> Option<(u32, u32)> {
+        let pair = self.read(property)?;
+        if !pair.is("(uu)") {
+            return None;
+        }
+        Some((pair.child(0)?.as_u32()?, pair.child(1)?.as_u32()?))
+    }
+
     /// One string out of the first entry of an array-of-dictionaries property.
     ///
     /// NetworkManager reports an interface's addresses this way — one dictionary per address,
@@ -585,6 +605,31 @@ impl SystemBus {
 
     /// A method's reply, unwrapped from its tuple, for a caller that has to walk its shape.
     pub(crate) fn call_reply(&self, target: Call<'_>, parameters: *mut c_void) -> Option<Variant> {
+        self.call_reply_within(target, parameters, CALL_TIMEOUT_MS)
+    }
+
+    /// A call that asks a daemon to *do* something, given the time doing it takes.
+    ///
+    /// [`CALL_TIMEOUT_MS`] is sized for reading a property from inside the one event loop this
+    /// process has, where a wedged daemon must cost a bounded stall. Asking NetworkManager to
+    /// create a profile and begin activating it is a different question — it writes a file and
+    /// touches hardware — and it is asked from a worker thread, where waiting costs the shell
+    /// nothing. Answering it in half a second would report a failure the machine did not have.
+    #[cfg(not(test))]
+    pub(crate) fn call_reply_for_action(
+        &self,
+        target: Call<'_>,
+        parameters: *mut c_void,
+    ) -> Option<Variant> {
+        self.call_reply_within(target, parameters, ACTION_TIMEOUT_MS)
+    }
+
+    fn call_reply_within(
+        &self,
+        target: Call<'_>,
+        parameters: *mut c_void,
+        timeout_ms: c_int,
+    ) -> Option<Variant> {
         let (Ok(service), Ok(path), Ok(interface), Ok(method)) = (
             CString::new(target.service),
             CString::new(target.path),
@@ -606,7 +651,7 @@ impl SystemBus {
                 parameters,
                 ptr::null(),
                 CALL_FLAGS_NONE,
-                CALL_TIMEOUT_MS,
+                timeout_ms,
                 ptr::null_mut(),
                 &mut error,
             )

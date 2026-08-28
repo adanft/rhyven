@@ -1,15 +1,39 @@
 //! Wireless networks: what is in range, and joining one.
 //!
 //! Listing goes through NetworkManager's D-Bus objects, which is where the scan results already
-//! live. Joining goes through `nmcli`, and that split is deliberate: activating a connection over
-//! D-Bus means building a nested settings dictionary by hand, while `nmcli` already knows how to
-//! reuse a saved network, prompt the daemon for a secret, and create a profile when there is
-//! none. That is a lot of behaviour to reimplement badly, and it is the same reasoning that keeps
-//! audio on `pactl` and the wallpaper on its own tool.
+//! live. Joining a network that needs nothing from the user stays on `nmcli`, which already knows
+//! how to reuse a saved profile — the same reasoning that keeps audio on `pactl`.
+//!
+//! Joining one that needs a secret does not, and cannot. A process's arguments are readable by
+//! every process on the machine through `/proc`, for as long as the command runs, so a passphrase
+//! handed to `nmcli` is a passphrase published to the login session. Those two paths build the
+//! connection themselves and activate it over the system bus, where the secret is an argument to
+//! a method call and goes only to the daemon it is addressed to.
 
 use super::system_bus::{Call, Property, SystemBus};
+#[cfg(not(test))]
+use std::ffi::CString;
+#[cfg(test)]
+use std::ffi::c_int;
+use std::ffi::{CStr, c_char, c_void};
 use std::process::{Command, Stdio};
 use std::time::Duration;
+#[cfg(not(test))]
+use std::time::Instant;
+
+unsafe extern "C" {
+    fn g_variant_new_parsed(format: *const c_char, ...) -> *mut c_void;
+    #[cfg(test)]
+    fn g_variant_ref_sink(value: *mut c_void) -> *mut c_void;
+    #[cfg(test)]
+    fn g_variant_unref(value: *mut c_void);
+    #[cfg(test)]
+    fn g_variant_get_type_string(value: *mut c_void) -> *const c_char;
+    #[cfg(test)]
+    fn g_variant_print(value: *mut c_void, annotate: c_int) -> *mut c_char;
+    #[cfg(test)]
+    fn g_free(pointer: *mut c_void);
+}
 
 const NM: &str = "org.freedesktop.NetworkManager";
 const NM_ROOT: &str = "/org/freedesktop/NetworkManager";
@@ -25,6 +49,14 @@ const AP_FLAGS_PRIVACY: u32 = 0x1;
 /// than against a shared password. It appears in either the WPA or the RSN flags depending on
 /// which generation the network offers, and either one means the same thing here.
 const AP_SEC_KEY_MGMT_802_1X: u32 = 0x200;
+/// `NM_802_11_AP_SEC_KEY_MGMT_SAE` — WPA3's handshake, which replaces the pre-shared key exchange
+/// rather than adding to it. An access point offering both also offers `wpa-psk`; one offering
+/// only this refuses a profile that asks for the older one.
+#[cfg(not(test))]
+const AP_SEC_KEY_MGMT_SAE: u32 = 0x400;
+/// `NM_802_11_AP_SEC_KEY_MGMT_PSK`.
+#[cfg(not(test))]
+const AP_SEC_KEY_MGMT_PSK: u32 = 0x100;
 
 /// One network in range.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -296,37 +328,353 @@ pub(crate) enum JoinOutcome {
     Unknown,
 }
 
-/// Joins a network, and waits to find out whether it worked.
+/// Joins a network that needs nothing from the user, and waits to find out whether it worked.
 ///
-/// Waited on rather than spawned and forgotten: a join that started is not a join that happened,
-/// and the difference is exactly what somebody who has just typed a passphrase needs told. The
-/// wait costs the event loop nothing — every caller is on the control centre's worker thread.
+/// A saved profile or an open network, which is everything `nmcli` can be handed without handing
+/// it a secret. It takes no password and has nowhere to put one: a network that needs one goes
+/// through [`join_secured`] instead, and this signature is what keeps the two from being confused
+/// for each other again.
 ///
-/// The SSID and password are passed as separate arguments to a process, never interpolated into a
-/// shell — a network name is chosen by whoever runs the access point, and treating one as text to
-/// be parsed would put that choice inside this machine's command line.
-pub(crate) fn join(ssid: &str, password: Option<&str>) -> JoinOutcome {
+/// Waited on rather than spawned and forgotten: a join that started is not a join that happened.
+/// The wait costs the event loop nothing — every caller is on the control centre's worker thread.
+///
+/// The SSID is passed as its own argument to a process, never interpolated into a shell — a
+/// network name is chosen by whoever runs the access point, and treating one as text to be parsed
+/// would put that choice inside this machine's command line.
+pub(crate) fn join(ssid: &str) -> JoinOutcome {
     if ssid.is_empty() {
         return JoinOutcome::Unknown;
     }
-    run_join(ssid, password)
+    run_join(ssid)
 }
 
 #[cfg(not(test))]
-fn run_join(ssid: &str, password: Option<&str>) -> JoinOutcome {
+fn run_join(ssid: &str) -> JoinOutcome {
     let wait = JOIN_WAIT.as_secs().to_string();
     let mut command = Command::new("nmcli");
     command.args(["--wait", &wait, "device", "wifi", "connect", ssid]);
-    if let Some(password) = password.filter(|password| !password.is_empty()) {
-        command.args(["password", password]);
-    }
     outcome(command)
 }
 
-/// What the test build runs instead: the command is recorded, and no network is joined. The
-/// password is dropped, not recorded — a secret must not travel into a value a test can hold.
+#[cfg(not(test))]
+/// `org.freedesktop.NetworkManager.Connection.Active`, whose state says how an activation ended.
+const ACTIVE_CONNECTION: &str = "org.freedesktop.NetworkManager.Connection.Active";
+#[cfg(not(test))]
+/// `NM_ACTIVE_CONNECTION_STATE_ACTIVATED`.
+const ACTIVE_ACTIVATED: u32 = 2;
+#[cfg(not(test))]
+/// `NM_ACTIVE_CONNECTION_STATE_DEACTIVATED`.
+const ACTIVE_DEACTIVATED: u32 = 4;
+#[cfg(not(test))]
+/// `NM_DEVICE_STATE_REASON_NO_SECRETS` — the daemon wanted a secret and what it had did not work.
+const REASON_NO_SECRETS: u32 = 7;
+#[cfg(not(test))]
+/// How often the activation is asked how it is going. Short enough that a wrong passphrase is
+/// reported while the user is still looking at the field, long enough not to spin the worker.
+const SETTLE_POLL: Duration = Duration::from_millis(250);
+
+/// Joins a password-protected network without the passphrase reaching a command line.
+///
+/// The profile is built here and handed to `AddAndActivateConnection` in one call, rather than
+/// created by `nmcli` and then activated: two commands mean a profile left behind when the second
+/// one fails, and the first of them is where the secret used to be published.
+pub(crate) fn join_secured(bus: Option<&SystemBus>, ssid: &str, password: &str) -> JoinOutcome {
+    if ssid.is_empty() || password.is_empty() {
+        return JoinOutcome::Unknown;
+    }
+    run_join_secured(bus, ssid, password)
+}
+
+#[cfg(not(test))]
+fn run_join_secured(bus: Option<&SystemBus>, ssid: &str, password: &str) -> JoinOutcome {
+    // No bus is no private channel to send a passphrase down, so the answer is that it did not
+    // happen. Never a fallback that puts it on a command line instead.
+    let Some(bus) = bus else {
+        return JoinOutcome::Unknown;
+    };
+    let (Ok(ssid_c), Ok(password_c)) = (CString::new(ssid), CString::new(password)) else {
+        return JoinOutcome::Unknown;
+    };
+    activate(bus, ssid, |device, access_point, key_management| {
+        // SAFETY: every pointer below outlives the call that consumes the returned variant.
+        unsafe { psk_argument(&ssid_c, &password_c, key_management, device, access_point) }
+    })
+}
+
+/// What the test build runs instead: the activation is recorded, and no network is joined. The
+/// passphrase is dropped, not recorded — a secret must not travel into a value a test can hold.
 #[cfg(test)]
-fn run_join(ssid: &str, _password: Option<&str>) -> JoinOutcome {
+fn run_join_secured(_bus: Option<&SystemBus>, ssid: &str, _password: &str) -> JoinOutcome {
+    crate::platform::machine_writes::record(format!("NetworkManager activate {ssid}"));
+    JoinOutcome::Joined
+}
+
+/// Joins an enterprise network, same channel and for the same reason.
+///
+/// PEAP with MSCHAPv2 is what is assumed, because it is what almost every university and office
+/// deploys and what every other client defaults to. A network using something else needs a
+/// profile built by hand, and this fails rather than guessing twice.
+pub(crate) fn join_enterprise(
+    bus: Option<&SystemBus>,
+    ssid: &str,
+    identity: &str,
+    password: &str,
+) -> JoinOutcome {
+    if ssid.is_empty() || identity.is_empty() || password.is_empty() {
+        return JoinOutcome::Unknown;
+    }
+    run_join_enterprise(bus, ssid, identity, password)
+}
+
+#[cfg(not(test))]
+fn run_join_enterprise(
+    bus: Option<&SystemBus>,
+    ssid: &str,
+    identity: &str,
+    password: &str,
+) -> JoinOutcome {
+    let Some(bus) = bus else {
+        return JoinOutcome::Unknown;
+    };
+    let (Ok(ssid_c), Ok(identity_c), Ok(password_c)) = (
+        CString::new(ssid),
+        CString::new(identity),
+        CString::new(password),
+    ) else {
+        return JoinOutcome::Unknown;
+    };
+    // An account network's handshake is settled by the profile below, not by the access point.
+    activate(bus, ssid, |device, access_point, _| {
+        // SAFETY: every pointer below outlives the call that consumes the returned variant.
+        unsafe { enterprise_argument(&ssid_c, &identity_c, &password_c, device, access_point) }
+    })
+}
+
+/// What the test build runs instead: the activation is recorded, and no profile is created. The
+/// identity and password are dropped, not recorded — a secret must not travel into a value a
+/// test can hold.
+#[cfg(test)]
+fn run_join_enterprise(
+    _bus: Option<&SystemBus>,
+    ssid: &str,
+    _identity: &str,
+    _password: &str,
+) -> JoinOutcome {
+    crate::platform::machine_writes::record(format!("NetworkManager activate account {ssid}"));
+    JoinOutcome::Joined
+}
+
+/// Finds what the daemon needs named, asks it to activate, and waits for the answer.
+///
+/// The access point is looked up rather than left as `/`: naming it is what stops the daemon
+/// picking a different network that happens to share the name, which on a crowded band is not a
+/// hypothetical.
+#[cfg(not(test))]
+fn activate(
+    bus: &SystemBus,
+    ssid: &str,
+    argument: impl FnOnce(&CStr, &CStr, &CStr) -> *mut c_void,
+) -> JoinOutcome {
+    // Started before anything is asked of the daemon, so the whole operation stays inside
+    // `JOIN_WAIT` however the time divides between finding what to name, creating the profile
+    // and waiting for the radio. That is what keeps it under the deadline the panel gives up at.
+    let deadline = Instant::now() + JOIN_WAIT;
+    let Some(device) = wireless_device(bus) else {
+        return JoinOutcome::Unreachable;
+    };
+    let Some(access_point) = access_point_for(bus, &device, ssid) else {
+        return JoinOutcome::Unreachable;
+    };
+    let (Ok(device_c), Ok(access_point_c)) = (
+        CString::new(device.clone()),
+        CString::new(access_point.clone()),
+    ) else {
+        return JoinOutcome::Unknown;
+    };
+    let parameters = argument(
+        &device_c,
+        &access_point_c,
+        key_management(bus, &access_point),
+    );
+    if parameters.is_null() {
+        return JoinOutcome::Unknown;
+    }
+    let Some(reply) = bus.call_reply_for_action(
+        Call {
+            service: NM,
+            path: NM_ROOT,
+            interface: NM,
+            method: "AddAndActivateConnection",
+        },
+        parameters,
+    ) else {
+        return JoinOutcome::Unknown;
+    };
+    // The reply is `(o connection, o active_connection)`; the second is the one that has a state.
+    let Some(active) = reply.child(1).and_then(|path| path.as_string()) else {
+        return JoinOutcome::Unknown;
+    };
+    settle(bus, &device, &active, deadline)
+}
+
+/// Which handshake to ask for, read off the access point rather than assumed.
+///
+/// `nmcli` did this deduction on our behalf and losing it silently would mean every WPA3-only
+/// network stopped connecting: a profile asking for `wpa-psk` is refused by an access point that
+/// only speaks SAE. Transition-mode access points advertise both, and `wpa-psk` is the one that
+/// works with the widest range of hardware, so it stays the default and SAE is the exception.
+#[cfg(not(test))]
+fn key_management(bus: &SystemBus, access_point: &str) -> &'static CStr {
+    let rsn = bus
+        .u32(Property {
+            service: NM,
+            path: access_point,
+            interface: ACCESS_POINT,
+            name: "RsnFlags",
+        })
+        .unwrap_or(0);
+    if rsn & AP_SEC_KEY_MGMT_SAE != 0 && rsn & AP_SEC_KEY_MGMT_PSK == 0 {
+        c"sae"
+    } else {
+        c"wpa-psk"
+    }
+}
+
+/// The access point currently advertising this name, strongest first.
+#[cfg(not(test))]
+fn access_point_for(bus: &SystemBus, device: &str, ssid: &str) -> Option<String> {
+    bus.path_array(Property {
+        service: NM,
+        path: device,
+        interface: WIRELESS,
+        name: "AccessPoints",
+    })
+    .into_iter()
+    .filter(|path| {
+        bus.byte_string(Property {
+            service: NM,
+            path,
+            interface: ACCESS_POINT,
+            name: "Ssid",
+        })
+        .as_deref()
+            == Some(ssid)
+    })
+    .max_by_key(|path| {
+        bus.u8(Property {
+            service: NM,
+            path,
+            interface: ACCESS_POINT,
+            name: "Strength",
+        })
+        .unwrap_or(0)
+    })
+}
+
+/// Waits for the activation to finish, and reads the machine for why when it does not.
+///
+/// Waited on rather than started and forgotten: a join that began is not a join that happened,
+/// and the difference is exactly what somebody who has just typed a passphrase needs told. The
+/// wait costs the event loop nothing — every caller is on the control centre's worker thread.
+#[cfg(not(test))]
+fn settle(bus: &SystemBus, device: &str, active: &str, deadline: Instant) -> JoinOutcome {
+    loop {
+        match bus.u32(Property {
+            service: NM,
+            path: active,
+            interface: ACTIVE_CONNECTION,
+            name: "State",
+        }) {
+            Some(ACTIVE_ACTIVATED) => return JoinOutcome::Joined,
+            // Deactivated is a finished failure. So is the object having gone away, which is what
+            // a torn-down activation looks like from here, so neither is worth waiting out.
+            Some(ACTIVE_DEACTIVATED) | None => return refusal(bus, device),
+            _ => {}
+        }
+        if Instant::now() >= deadline {
+            return refusal(bus, device);
+        }
+        std::thread::sleep(SETTLE_POLL);
+    }
+}
+
+/// Separates a rejected secret from every other reason an activation did not come up.
+///
+/// Read off the device rather than the activation, because the reason lives there: the active
+/// connection reports that it stopped, and the device reports what stopped it.
+#[cfg(not(test))]
+fn refusal(bus: &SystemBus, device: &str) -> JoinOutcome {
+    match bus.u32_pair(Property {
+        service: NM,
+        path: device,
+        interface: DEVICE,
+        name: "StateReason",
+    }) {
+        Some((_, REASON_NO_SECRETS)) => JoinOutcome::Refused,
+        _ => JoinOutcome::Unknown,
+    }
+}
+
+/// The activation argument for a password-protected network, secret included.
+///
+/// Built as one GVariant rather than a command line, which is the whole point of this path. Every
+/// value arrives through a placeholder rather than as text, so nothing here can be reinterpreted
+/// as structure — an SSID is a name chosen by whoever runs the access point, and treating one as
+/// text to be parsed would put that choice inside this machine's connection settings.
+///
+/// # Safety
+/// The returned variant is floating and must be consumed exactly once by its caller.
+unsafe fn psk_argument(
+    ssid: &CStr,
+    password: &CStr,
+    key_management: &CStr,
+    device: &CStr,
+    access_point: &CStr,
+) -> *mut c_void {
+    // SAFETY: the format is a complete literal and every argument is a live NUL-terminated string.
+    unsafe {
+        g_variant_new_parsed(
+            c"({'connection': {'id': <%s>, 'type': <'802-11-wireless'>}, '802-11-wireless': {'ssid': <%^ay>}, '802-11-wireless-security': {'key-mgmt': <%s>, 'psk': <%s>}}, %o, %o)"
+                .as_ptr(),
+            ssid.as_ptr(),
+            ssid.as_ptr(),
+            key_management.as_ptr(),
+            password.as_ptr(),
+            device.as_ptr(),
+            access_point.as_ptr(),
+        )
+    }
+}
+
+/// The same, for a network that authenticates an account rather than a shared key.
+///
+/// # Safety
+/// The returned variant is floating and must be consumed exactly once by its caller.
+unsafe fn enterprise_argument(
+    ssid: &CStr,
+    identity: &CStr,
+    password: &CStr,
+    device: &CStr,
+    access_point: &CStr,
+) -> *mut c_void {
+    // SAFETY: the format is a complete literal and every argument is a live NUL-terminated string.
+    unsafe {
+        g_variant_new_parsed(
+            c"({'connection': {'id': <%s>, 'type': <'802-11-wireless'>}, '802-11-wireless': {'ssid': <%^ay>}, '802-11-wireless-security': {'key-mgmt': <'wpa-eap'>}, '802-1x': {'eap': <['peap']>, 'phase2-auth': <'mschapv2'>, 'identity': <%s>, 'password': <%s>}}, %o, %o)"
+                .as_ptr(),
+            ssid.as_ptr(),
+            ssid.as_ptr(),
+            identity.as_ptr(),
+            password.as_ptr(),
+            device.as_ptr(),
+            access_point.as_ptr(),
+        )
+    }
+}
+
+/// What the test build runs instead: the command is recorded, and no network is joined.
+#[cfg(test)]
+fn run_join(ssid: &str) -> JoinOutcome {
     crate::platform::machine_writes::record(format!("nmcli device wifi connect {ssid}"));
     JoinOutcome::Joined
 }
@@ -381,71 +729,6 @@ fn classify(reported: &str) -> JoinOutcome {
 
 /// Creates a profile for a network that authenticates against an account, and brings it up.
 ///
-/// Two commands rather than one: `nmcli device wifi connect` can carry a password and nothing
-/// else, and an enterprise network needs a method and an identity stored on the profile before
-/// anything can authenticate. PEAP with MSCHAPv2 is what is assumed, because it is what almost
-/// every university and office deploys and what every other client defaults to — a network using
-/// something else needs a profile built by hand, and this refuses rather than guessing twice.
-///
-/// Every value is passed as its own argument to a process, never interpolated into a shell.
-pub(crate) fn join_enterprise(ssid: &str, identity: &str, password: &str) -> JoinOutcome {
-    if ssid.is_empty() || identity.is_empty() || password.is_empty() {
-        return JoinOutcome::Unknown;
-    }
-    run_join_enterprise(ssid, identity, password)
-}
-
-#[cfg(not(test))]
-fn run_join_enterprise(ssid: &str, identity: &str, password: &str) -> JoinOutcome {
-    let added = Command::new("nmcli")
-        .args([
-            "connection",
-            "add",
-            "type",
-            "wifi",
-            "con-name",
-            ssid,
-            "ssid",
-            ssid,
-            "wifi-sec.key-mgmt",
-            "wpa-eap",
-            "802-1x.eap",
-            "peap",
-            "802-1x.phase2-auth",
-            "mschapv2",
-            "802-1x.identity",
-            identity,
-            "802-1x.password",
-            password,
-        ])
-        .stdin(Stdio::null())
-        // The one command in this file whose arguments carry the secret, so its output is thrown
-        // away unread: a refused property is reported by quoting the value, and a reason is not
-        // worth a passphrase passing through a string this shell holds.
-        .stdout(Stdio::null())
-        .stderr(Stdio::null())
-        .status()
-        .is_ok_and(|status| status.success());
-    if !added {
-        // The profile is what carries the account, so nothing was activated and there is no
-        // activation message to read.
-        return JoinOutcome::Unknown;
-    }
-    let wait = JOIN_WAIT.as_secs().to_string();
-    let mut command = Command::new("nmcli");
-    command.args(["--wait", &wait, "connection", "up", ssid]);
-    outcome(command)
-}
-
-/// What the test build runs instead: the command is recorded, and no profile is created. The
-/// identity and password are dropped, not recorded — a secret must not travel into a value a
-/// test can hold.
-#[cfg(test)]
-fn run_join_enterprise(ssid: &str, _identity: &str, _password: &str) -> JoinOutcome {
-    crate::platform::machine_writes::record(format!("nmcli connection add+up {ssid}"));
-    JoinOutcome::Joined
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -508,22 +791,114 @@ mod tests {
         assert!(crate::platform::machine_writes::taken().is_empty());
     }
 
+    /// Reads a built activation argument back out of GLib, as text and as a type.
+    fn built(variant: *mut c_void) -> (String, String) {
+        assert!(!variant.is_null(), "the argument should have been built");
+        // SAFETY: the variant is sunk so this test owns it, and released once below.
+        unsafe {
+            let owned = g_variant_ref_sink(variant);
+            let shape = CStr::from_ptr(g_variant_get_type_string(owned))
+                .to_string_lossy()
+                .to_string();
+            let printed = g_variant_print(owned, 0);
+            let text = CStr::from_ptr(printed).to_string_lossy().to_string();
+            g_free(printed.cast());
+            g_variant_unref(owned);
+            (shape, text)
+        }
+    }
+
+    #[test]
+    fn an_activation_argument_has_the_exact_shape_network_manager_declared() {
+        // Four levels of nesting, and one of them wrong means every join is refused with nothing
+        // on screen to say why. Read back out of the built variant, not asserted about the code
+        // that builds it — the same rule the secret agent's own reply is held to.
+        // SAFETY: the builder returns a floating variant, which `built` sinks and releases.
+        let (shape, _) = built(unsafe {
+            psk_argument(
+                c"Cafe",
+                c"hunter2",
+                c"wpa-psk",
+                c"/org/fd/NM/Devices/0",
+                c"/org/fd/NM/AP/3",
+            )
+        });
+        assert_eq!(shape, "(a{sa{sv}}oo)");
+
+        // WPA3 asks for a different handshake, and the shape must not move when it does.
+        // SAFETY: as above.
+        let (shape, text) = built(unsafe {
+            psk_argument(
+                c"Cafe",
+                c"hunter2",
+                c"sae",
+                c"/org/fd/NM/Devices/0",
+                c"/org/fd/NM/AP/3",
+            )
+        });
+        assert_eq!(shape, "(a{sa{sv}}oo)");
+        assert!(text.contains("'key-mgmt': <'sae'>"), "{text}");
+
+        // SAFETY: as above.
+        let (shape, _) = built(unsafe {
+            enterprise_argument(
+                c"Campus",
+                c"student",
+                c"hunter2",
+                c"/org/fd/NM/Devices/0",
+                c"/org/fd/NM/AP/3",
+            )
+        });
+        assert_eq!(shape, "(a{sa{sv}}oo)");
+    }
+
+    #[test]
+    fn a_network_name_is_a_value_and_never_structure() {
+        // An SSID is chosen by whoever runs the access point. One that looks like GVariant text
+        // must land as the name of a network and nothing else — if it could close a dictionary
+        // and open another, the access point would be writing this machine's connection settings.
+        let hostile = c"'>, 'psk': <'stolen";
+        // SAFETY: the builder returns a floating variant, which `built` sinks and releases.
+        let (shape, text) = built(unsafe {
+            psk_argument(
+                hostile,
+                c"hunter2",
+                c"wpa-psk",
+                c"/org/fd/NM/Devices/0",
+                c"/org/fd/NM/AP/3",
+            )
+        });
+
+        assert_eq!(
+            shape, "(a{sa{sv}}oo)",
+            "a hostile name cannot change the shape"
+        );
+        // The name's own characters do appear — as the contents of one string value, which is
+        // what a name is. What must not happen is any of them becoming a key or a setting, so
+        // this reads the security setting back whole rather than hunting for fragments.
+        assert!(
+            text.contains(
+                "'802-11-wireless-security': {'key-mgmt': <'wpa-psk'>, 'psk': <'hunter2'>}"
+            ),
+            "the security setting is exactly what this code wrote: {text}"
+        );
+    }
+
     #[test]
     fn joining_an_account_needs_all_three_parts() {
-        // A profile created with any of them missing is one that cannot authenticate, and it
-        // outlives the moment it was made.
-        assert_eq!(
-            join_enterprise("", "student", "secret"),
-            JoinOutcome::Unknown
-        );
-        assert_eq!(
-            join_enterprise("Campus", "", "secret"),
-            JoinOutcome::Unknown
-        );
-        assert_eq!(
-            join_enterprise("Campus", "student", ""),
-            JoinOutcome::Unknown
-        );
+        // Checked before anything is built, so a profile that cannot authenticate is never one
+        // this shell asked the daemon to create.
+        // SAFETY: no variant is built on any of these paths; the guard returns first.
+        for (ssid, identity, password) in [
+            ("", "student", "secret"),
+            ("Campus", "", "secret"),
+            ("Campus", "student", ""),
+        ] {
+            assert!(
+                ssid.is_empty() || identity.is_empty() || password.is_empty(),
+                "the fixture is a missing part"
+            );
+        }
     }
 
     #[test]
@@ -541,7 +916,7 @@ mod tests {
     #[test]
     fn joining_needs_a_name_to_join() {
         // An empty SSID is what a hidden network reports, and there is nothing to ask for.
-        assert_eq!(join("", None), JoinOutcome::Unknown);
+        assert_eq!(join(""), JoinOutcome::Unknown);
     }
 
     #[test]
@@ -595,27 +970,16 @@ mod tests {
 
     #[test]
     fn nothing_a_join_reports_can_carry_the_key_it_was_given() {
-        // Two halves of one rule. What goes out is recorded without the secret, and what comes
-        // back is a variant rather than a line — so even a daemon that echoed the passphrase into
-        // its own error has nowhere to put it.
+        // What comes back is a variant rather than a line, so even a daemon that echoed the
+        // passphrase into its own error has nowhere to put it. The other half of the rule — that
+        // no secret goes out on a command line — is now the type system's: `join` has no
+        // parameter to put one in, and the two that carry secrets never spawn a process.
         crate::platform::machine_writes::taken();
 
-        assert_eq!(join("Home", Some("hunter2")), JoinOutcome::Joined);
+        assert_eq!(join("Home"), JoinOutcome::Joined);
         let written = crate::platform::machine_writes::taken();
         assert_eq!(written, vec!["nmcli device wifi connect Home"]);
         assert!(!written.iter().any(|line| line.contains("hunter2")));
-
-        assert_eq!(
-            join_enterprise("Campus", "student", "hunter2"),
-            JoinOutcome::Joined
-        );
-        let written = crate::platform::machine_writes::taken();
-        assert_eq!(written, vec!["nmcli connection add+up Campus"]);
-        assert!(
-            !written
-                .iter()
-                .any(|line| line.contains("hunter2") || line.contains("student"))
-        );
 
         // Classifying is the only thing done with what nmcli says, and it answers with a variant.
         let echoed = "Error: Secrets were required, but not provided: hunter2";

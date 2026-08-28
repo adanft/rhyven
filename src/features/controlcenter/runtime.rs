@@ -3616,9 +3616,11 @@ mod tests {
 
         feature.perform(ControlIntent::AnswerSecret { accept: true });
 
+        // Over the bus, not through a process: a join carrying a passphrase never reaches a
+        // command line, so what the machine is asked is an activation rather than an `nmcli`.
         assert_eq!(
             [recv_worker_write(&mut feature, &writes)],
-            ["nmcli device wifi connect Home"]
+            ["NetworkManager activate Home"]
         );
         assert_eq!(feature.typed.text(), "hunter2");
         assert_eq!(feature.pending_wifi_password.as_deref(), Some("Home"));
@@ -3754,9 +3756,11 @@ mod tests {
 
         press_key(&mut feature, KeyAction::Activate);
 
+        // Over the bus, not through a process: a join carrying a passphrase never reaches a
+        // command line, so what the machine is asked is an activation rather than an `nmcli`.
         assert_eq!(
             [recv_worker_write(&mut feature, &writes)],
-            ["nmcli device wifi connect Home"]
+            ["NetworkManager activate Home"]
         );
         // And the question it submitted is still the one on screen, waiting to be told.
         assert!(feature.prompt_attempt.is_some());
