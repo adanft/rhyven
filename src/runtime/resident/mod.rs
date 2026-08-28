@@ -75,6 +75,7 @@ use crate::render::Renderer;
 use crate::runtime::bar::{BAR_ANCHOR, BAR_EXCLUSIVE_ZONE, BAR_SIZE, Bar, Bars, FocusAdoption};
 use crate::runtime::icon_cache::IconCache;
 use crate::runtime::layer_surface::{FramePrep, LayerSurface, prepare_frame};
+use crate::runtime::paced_timer::PacedTimer;
 use crate::runtime::scroll::AxisStepAccumulator;
 use crate::runtime::surface_scale::SurfaceScale;
 use crate::shared::ui::Motion;
@@ -465,14 +466,14 @@ struct ResidentRuntime {
     /// the workspaces would never come back.
     hypr_retry_at: Instant,
     /// The clock wakes once a minute, on the boundary.
-    clock: TimerFd,
+    clock: PacedTimer,
     /// The second timed source: CPU and memory counters, which the kernel exposes only as values
     /// to be read rather than as events to be woken by. It wakes once a second but redraws only
     /// when a displayed percentage actually changes, so an idle machine still repaints rarely.
     /// Drives every reading the kernel publishes as a value rather than an event: CPU, memory,
     /// brightness, and charge. One timer for all four, since a second one would wake the process
     /// more often to answer the same kind of question.
-    stats_timer: TimerFd,
+    stats_timer: PacedTimer,
     stats: SystemStats,
     backlight_worker: Option<BacklightSnapshotWorker>,
     backlight_generation: u64,
@@ -879,8 +880,10 @@ impl ResidentRuntime {
             latest_focus: HashMap::new(),
             latest_focused_output: None,
             hypr_retry_at: Instant::now(),
-            clock: TimerFd::new()?,
-            stats_timer: TimerFd::new()?,
+            // Both opened by the first loop turn through the same recovery that replaces them
+            // later. A descriptor this shell cannot open yet is not a reason to refuse to start.
+            clock: PacedTimer::default(),
+            stats_timer: PacedTimer::default(),
             stats: SystemStats::default(),
             backlight_worker: None,
             backlight_generation: 0,
@@ -1049,8 +1052,8 @@ impl ResidentRuntime {
         self.restore_history();
         self.start_store_worker();
         crate::platform::wallpaper::restore();
-        self.advance_clock()?;
-        self.advance_stats()?;
+        self.advance_clock();
+        self.advance_stats();
         self.connect_audio();
         self.connect_system_bus();
         self.connect_tray();
@@ -1062,6 +1065,10 @@ impl ResidentRuntime {
             // one place that comes back around after it has.
             crate::platform::process::reap();
             self.ensure_notification_service(self.now());
+            let opened = self.clock.ensure(self.now());
+            self.note_timer("bar.clock", opened);
+            let opened = self.stats_timer.ensure(self.now());
+            self.note_timer("bar.stats", opened);
             self.ensure_expiry_timer(self.now());
             self.rearm_expiry();
             let plan = self.glib.prepare_poll()?;
@@ -1088,17 +1095,23 @@ impl ResidentRuntime {
                 });
                 index
             });
-            let clock_index = fds.len();
-            fds.push(PollFd {
-                fd: self.clock.fd(),
-                events: POLLIN,
-                revents: 0,
+            let clock_index = self.clock.fd().map(|fd| {
+                let index = fds.len();
+                fds.push(PollFd {
+                    fd,
+                    events: POLLIN,
+                    revents: 0,
+                });
+                index
             });
-            let stats_index = fds.len();
-            fds.push(PollFd {
-                fd: self.stats_timer.fd(),
-                events: POLLIN,
-                revents: 0,
+            let stats_index = self.stats_timer.fd().map(|fd| {
+                let index = fds.len();
+                fds.push(PollFd {
+                    fd,
+                    events: POLLIN,
+                    revents: 0,
+                });
+                index
             });
             let backlight_worker_index = self.backlight_worker.as_ref().map(|worker| {
                 let index = fds.len();
@@ -1230,6 +1243,7 @@ impl ResidentRuntime {
             {
                 self.toggle_center(None);
             }
+            let now = self.now();
             if let Some(timer_index) = timer_index {
                 let revents = fds[timer_index].revents;
                 if revents & (POLLERR | POLLHUP | POLLNVAL) != 0 {
@@ -1249,13 +1263,46 @@ impl ResidentRuntime {
             // comparison per record on the turns nothing is due, and because a deadline that
             // passed while this turn was busy elsewhere should not wait for the next tick.
             self.expire_due();
-            if fds[clock_index].revents & POLLIN != 0 {
-                self.clock.consume()?;
-                self.advance_clock()?;
+            let mut clock_fired = false;
+            if let Some(index) = clock_index {
+                let revents = fds[index].revents;
+                if revents & (POLLERR | POLLHUP | POLLNVAL) != 0 {
+                    let lost = self
+                        .clock
+                        .lose(now, "the descriptor stopped being pollable".into());
+                    self.note_timer("bar.clock", Some(lost));
+                } else if revents & POLLIN != 0 {
+                    let outcome = self.clock.consume(now);
+                    self.note_timer("bar.clock", outcome);
+                    clock_fired = true;
+                }
             }
-            if fds[stats_index].revents & POLLIN != 0 {
-                self.stats_timer.consume()?;
-                self.advance_stats()?;
+            let mut stats_fired = false;
+            if let Some(index) = stats_index {
+                let revents = fds[index].revents;
+                if revents & (POLLERR | POLLHUP | POLLNVAL) != 0 {
+                    let lost = self
+                        .stats_timer
+                        .lose(now, "the descriptor stopped being pollable".into());
+                    self.note_timer("bar.stats", Some(lost));
+                } else if revents & POLLIN != 0 {
+                    let outcome = self.stats_timer.consume(now);
+                    self.note_timer("bar.stats", outcome);
+                    stats_fired = true;
+                }
+            }
+            // Driven by whichever brought the loop back: the descriptor that fired, or the poll
+            // deadline standing in for one while it is being recovered.
+            //
+            // Both, and not only the deadline. A descriptor that fired is the signal itself, and
+            // these are one-shot: the work is what rearms them, so skipping it once because two
+            // monotonic readings disagreed by a microsecond would not delay the next wakeup — it
+            // would end them, with nothing left to ask the poll for either.
+            if clock_fired || self.clock.is_due(now) {
+                self.advance_clock();
+            }
+            if stats_fired || self.stats_timer.is_due(now) {
+                self.advance_stats();
             }
             if backlight_worker_index.is_some_and(|index| fds[index].revents & POLLIN != 0) {
                 self.drain_backlight_snapshots();
@@ -1499,6 +1546,8 @@ impl ResidentRuntime {
             .chain(self.notification_service_retry.remaining(self.now()))
             .chain(self.expiry_timer_retry.remaining(self.now()))
             .chain(self.timerless_expiry_remaining())
+            .chain(self.clock.remaining(self.now()))
+            .chain(self.stats_timer.remaining(self.now()))
             .min()
             .map_or(timeout, |left| {
                 let deadline = i32::try_from(left.as_millis()).unwrap_or(i32::MAX);
@@ -4334,6 +4383,18 @@ impl ResidentRuntime {
             .map(|deadline| deadline.saturating_sub(self.now()))
     }
 
+    /// Reports a paced timer that went bad, once per interval like every other recurring
+    /// diagnostic.
+    ///
+    /// Never fatal. What is lost is the wakeup and not the work: the loop keeps the cadence
+    /// itself, and the descriptor is asked for again under backoff.
+    fn note_timer(&mut self, key: &'static str, outcome: Option<String>) {
+        if let Some(error) = outcome {
+            self.log
+                .error(key, &format!("timer unavailable; retrying: {error}"));
+        }
+    }
+
     /// Gives up a descriptor that stopped working and schedules another attempt at one.
     ///
     /// Expiry itself does not stop while it is gone: the poll deadline falls back to the earliest
@@ -6582,7 +6643,7 @@ mod tests {
         }));
 
         for _ in 0..4 {
-            runtime.advance_stats().expect("the status timer rearms");
+            runtime.advance_stats();
         }
         assert_eq!(reloads.get(), 0);
 
@@ -7495,6 +7556,44 @@ mod tests {
         assert!(!runtime.state.center_open());
     }
 
+    /// A timer that draws a minute used to be able to end the whole session.
+    #[test]
+    fn a_failed_bar_timer_costs_its_cadence_precision_and_not_the_session() {
+        let mut runtime = runtime_with_notification();
+        settle_paced_timers(&mut runtime);
+        runtime.hypr_sockets = None;
+        let now = runtime.now();
+
+        // The descriptor goes bad. What used to happen here was `return Err`, out of the loop and
+        // into `main`, which exits — the bar, the tray and every notification with it.
+        let lost = runtime
+            .clock
+            .lose(now, "synthetic descriptor failure".into());
+        runtime.note_timer("bar.clock", Some(lost));
+        assert!(runtime.clock.fd().is_none());
+
+        // The cadence is the loop's, not the descriptor's, so it survives losing one: the poll is
+        // told to come back for the work, and for the attempt at another descriptor.
+        let remaining = runtime
+            .clock
+            .remaining(now)
+            .expect("a timerless cadence has to be honoured by the poll");
+        assert!(remaining <= Duration::from_secs(60));
+        let timeout = runtime.bounded_timeout(-1);
+        assert!(
+            timeout >= 0,
+            "a loop with a cadence to keep must not sleep forever: got {timeout}"
+        );
+
+        // And the work still runs on the turn it comes due, with no descriptor to announce it.
+        runtime.clock.arm(now, Duration::ZERO);
+        assert!(runtime.clock.is_due(runtime.now()));
+        runtime.advance_clock();
+
+        // Which rearmed it, so it is not owed again immediately.
+        assert!(!runtime.clock.is_due(runtime.now()));
+    }
+
     /// A column allocates a screen-sized buffer for every card its output could hold, so one
     /// with nothing in it is a transparent rectangle costing megabytes per monitor.
     #[test]
@@ -7733,7 +7832,9 @@ mod tests {
     /// The reason losing the timer is survivable: the poll itself becomes the deadline.
     #[test]
     fn expiry_still_wakes_the_loop_while_the_timer_is_missing() {
+        // The clock and the sampler are not what this measures.
         let mut runtime = runtime_with_notification();
+        settle_paced_timers(&mut runtime);
         // Neither of these is what this test is about, and both would bound the poll on their
         // own: a reconnection that is owed, and the countdown bar under a visible toast.
         runtime.hypr_sockets = None;
@@ -7953,6 +8054,21 @@ mod tests {
         assert!(toasts.find_surface(std::ptr::null_mut()).is_none());
         assert!(toasts.find_layer(std::ptr::null_mut()).is_none());
         assert!(!toasts.retire_frame(std::ptr::null_mut()));
+    }
+
+    /// Puts the paced timers in the state a running loop keeps them in: a descriptor open and
+    /// armed, so neither of them is what bounds the timeout an assertion is about.
+    ///
+    /// Without this they are exactly what a shell looks like before its first turn — owed
+    /// immediately, and rightly asking the poll to come straight back.
+    fn settle_paced_timers(runtime: &mut ResidentRuntime) {
+        let now = runtime.now();
+        runtime.clock.arm(now, Duration::from_secs(60));
+        runtime.stats_timer.arm(now, Duration::from_secs(60));
+        assert!(runtime.clock.ensure(now).is_none());
+        assert!(runtime.stats_timer.ensure(now).is_none());
+        assert_eq!(runtime.clock.remaining(now), None);
+        assert_eq!(runtime.stats_timer.remaining(now), None);
     }
 
     fn outputs() -> Vec<NamedOutput> {
@@ -9557,7 +9673,9 @@ mod tests {
 
     #[test]
     fn a_bar_recovery_deadline_bounds_an_infinite_poll_timeout() {
+        // The clock and the sampler are not what this measures.
         let mut runtime = runtime_with_notification();
+        settle_paced_timers(&mut runtime);
         runtime.bars = crate::runtime::bar::Bars::default();
         runtime.center_openings.clear();
         runtime.toast_arrivals.clear();
@@ -9581,6 +9699,7 @@ mod tests {
         assert!(timeout <= 150);
 
         let mut due_runtime = runtime_with_notification();
+        settle_paced_timers(&mut due_runtime);
         due_runtime.bars = crate::runtime::bar::Bars::default();
         due_runtime.center_openings.clear();
         due_runtime.toast_arrivals.clear();
@@ -9599,7 +9718,9 @@ mod tests {
 
     #[test]
     fn a_dropped_compositor_stream_bounds_the_poll_so_it_can_retry() {
+        // The clock and the sampler are not what this measures.
         let mut runtime = runtime_with_notification();
+        settle_paced_timers(&mut runtime);
         runtime.hypr_sockets = Some(crate::platform::hyprland_ipc::SocketPaths {
             request: "/nonexistent/.socket.sock".into(),
             event: "/nonexistent/.socket2.sock".into(),
@@ -9623,7 +9744,9 @@ mod tests {
 
     #[test]
     fn a_visible_countdown_bounds_the_poll_until_it_is_frozen() {
+        // The clock and the sampler are not what this measures.
         let mut runtime = runtime_with_notification();
+        settle_paced_timers(&mut runtime);
         // Nothing else pending, so the countdown is the only thing bounding the wait.
         runtime.hypr_sockets = None;
 
@@ -9648,7 +9771,9 @@ mod tests {
 
     #[test]
     fn an_opening_toast_owes_the_column_a_frame_as_well_as_a_wait() {
+        // The clock and the sampler are not what this measures.
         let mut runtime = runtime_with_notification();
+        settle_paced_timers(&mut runtime);
         // Nothing else moving, so the opening is the only thing either half can be answering.
         runtime.hypr_sockets = None;
         runtime.toast_arrivals.clear();
@@ -9755,7 +9880,9 @@ mod tests {
 
     #[test]
     fn a_movement_is_given_frames_rather_than_one_wait_the_length_of_itself() {
+        // The clock and the sampler are not what this measures.
         let mut runtime = runtime_with_notification();
+        settle_paced_timers(&mut runtime);
         // Nothing else pending, so the movement is the only thing bounding the wait.
         runtime.hypr_sockets = None;
         let spaces = r#"[{"id": 1, "name": "1", "monitor": "DP-1"}, {"id": 2, "name": "2", "monitor": "DP-1"}]"#;

@@ -534,18 +534,22 @@ impl ResidentRuntime {
 
     /// Redraws the bars only when the displayed minute actually changed, then rearms for the
     /// next boundary. A wake that lands inside the same minute costs one comparison.
-    pub(super) fn advance_clock(&mut self) -> Result<(), String> {
+    pub(super) fn advance_clock(&mut self) {
         let now = wall_clock_seconds();
         if self.bars.tick_clock(now) {
             self.bars.mark_all_dirty();
             self.try_render();
         }
-        self.clock.arm_after(Bars::next_clock_wait(now))
+        // Rearmed after the redraw, not before: the wait is measured from the boundary this
+        // reading landed on, and drawing is what proves the reading was used.
+        let monotonic = self.now();
+        let outcome = self.clock.arm(monotonic, Bars::next_clock_wait(now));
+        self.note_timer("bar.clock", outcome);
     }
 
     /// Samples the kernel's CPU and memory counters, redrawing only when a displayed percentage
     /// actually moved, then rearms. An idle machine wakes every second and repaints none of them.
-    pub(super) fn advance_stats(&mut self) -> Result<(), String> {
+    pub(super) fn advance_stats(&mut self) {
         self.request_backlight_snapshot();
         let battery = battery::read();
         let hardware_changed = battery != self.battery;
@@ -560,7 +564,9 @@ impl ResidentRuntime {
             self.bars.mark_all_dirty();
             self.try_render();
         }
-        self.stats_timer.arm_after(STATS_INTERVAL)
+        let monotonic = self.now();
+        let outcome = self.stats_timer.arm(monotonic, STATS_INTERVAL);
+        self.note_timer("bar.stats", outcome);
     }
 
     pub(super) fn request_backlight_snapshot(&mut self) {
