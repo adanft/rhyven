@@ -197,6 +197,8 @@ struct NamedOutput {
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 enum TargetResolution {
+    /// The output whose bar was pressed. Outranks everything below it.
+    Pressed(String),
     Focused(String),
     Fallback(String),
     Unavailable,
@@ -261,7 +263,24 @@ fn connector_name(name: &str) -> bool {
         && name.contains('-')
 }
 
-fn resolve_target(outputs: &[NamedOutput], hypr_json: Option<&str>) -> TargetResolution {
+fn resolve_target(
+    outputs: &[NamedOutput],
+    hypr_json: Option<&str>,
+    origin: Option<u32>,
+) -> TargetResolution {
+    // Where the press came from, when a press is what opened this. Nothing outranks it: the
+    // panel belongs to the control somebody actually touched, and asking the compositor which
+    // monitor it considers focused can only disagree with what they just did. An origin naming
+    // an output that has since gone falls through, which is also what happens when the panel was
+    // opened by the command rather than by a bar.
+    if let Some(name) = origin.and_then(|global| {
+        outputs
+            .iter()
+            .find(|output| output.global == global)
+            .map(|output| output.name.clone())
+    }) {
+        return TargetResolution::Pressed(name);
+    }
     if let Some(name) = hypr_json.and_then(focused_connector_name)
         && outputs.iter().any(|output| output.name == name)
     {
@@ -387,6 +406,12 @@ struct ResidentRuntime {
     /// other session integrations keep receiving events after notification admission is disabled.
     glib: GlibContext,
     notification_ipc: Option<NotificationIpc>,
+    /// The output whose bar opened the centre, so the panel appears on the screen that was
+    /// pressed rather than on whichever one the compositor considers focused.
+    ///
+    /// None when nothing pressed it — the `wayface notifications` command has no origin to
+    /// offer, and neither does a bar that has since gone.
+    center_origin: Option<u32>,
     /// What each distinct body wraps onto, and how wide each distinct sender name draws.
     ///
     /// Keyed by the text rather than by the record it came from. A notification that replaces
@@ -829,6 +854,7 @@ impl ResidentRuntime {
             dbus,
             glib,
             notification_ipc: None,
+            center_origin: None,
             measured_body_lines: HashMap::new(),
             measured_name_widths: HashMap::new(),
             notification_ipc_retry: ServiceRetry::default(),
@@ -1202,7 +1228,7 @@ impl ResidentRuntime {
                 && let Some(NotificationIpcAction::OpenCenter) =
                     server.process_poll(&revents, Instant::now())
             {
-                self.toggle_center();
+                self.toggle_center(None);
             }
             if let Some(timer_index) = timer_index {
                 let revents = fds[timer_index].revents;
@@ -2592,13 +2618,16 @@ impl ResidentRuntime {
     }
 
     /// A repeated center command closes the panel. Without seat input this is its only exit.
-    fn toggle_center(&mut self) {
+    fn toggle_center(&mut self, origin: Option<u32>) {
         if self.dbus.is_none() {
             return;
         }
         if self.state.center_open() {
             self.state.close_center();
+            self.center_origin = None;
         } else {
+            // Recorded before the surface is resolved, which is the one moment it is read.
+            self.center_origin = origin;
             // A reopened center always starts at the newest record.
             self.center_scroll_offset = 0.0;
             // Checked as it opens, which is the one moment somebody is about to read the list.
@@ -3497,17 +3526,18 @@ impl ResidentRuntime {
         // Resolved once per open session: this whole function returns early above the moment
         // `self.center.surface` exists, so a target chosen here holds until the center closes
         // and reopens, without needing a separate sticky flag the way the toast once did.
-        self.target = match resolve_target(&self.outputs, self.hypr_json.as_deref()) {
-            TargetResolution::Focused(name) => Some(name),
-            TargetResolution::Fallback(name) => {
-                self.log.state(
-                    "notifications.output",
-                    "no focused monitor reported; falling back to the first named output",
-                );
-                Some(name)
-            }
-            TargetResolution::Unavailable => None,
-        };
+        self.target =
+            match resolve_target(&self.outputs, self.hypr_json.as_deref(), self.center_origin) {
+                TargetResolution::Pressed(name) | TargetResolution::Focused(name) => Some(name),
+                TargetResolution::Fallback(name) => {
+                    self.log.state(
+                        "notifications.output",
+                        "no focused monitor reported; falling back to the first named output",
+                    );
+                    Some(name)
+                }
+                TargetResolution::Unavailable => None,
+            };
         let Some((global, scale)) = self.target.as_deref().and_then(|target| {
             self.outputs
                 .iter()
@@ -4509,8 +4539,11 @@ impl ResidentRuntime {
 
     /// Which output the question opens on: the same one the centre would use.
     fn prompt_output(&self) -> Option<(u32, i32)> {
-        let target = match resolve_target(&self.outputs, self.hypr_json.as_deref()) {
-            TargetResolution::Focused(name) | TargetResolution::Fallback(name) => name,
+        // No origin: a pairing question is raised by the machine, not pressed into being.
+        let target = match resolve_target(&self.outputs, self.hypr_json.as_deref(), None) {
+            TargetResolution::Pressed(name)
+            | TargetResolution::Focused(name)
+            | TargetResolution::Fallback(name) => name,
             TargetResolution::Unavailable => return None,
         };
         self.outputs
@@ -7802,7 +7835,7 @@ mod tests {
         // Read as flat text, `"focused":true` pairs with the empty name of a nested
         // specialWorkspace, so nothing resolved and every toast landed on a fixed screen.
         assert_eq!(
-            resolve_target(&outputs(), Some(PRETTY_MONITORS)),
+            resolve_target(&outputs(), Some(PRETTY_MONITORS), None),
             TargetResolution::Focused("DP-1".into())
         );
     }
@@ -7824,28 +7857,72 @@ mod tests {
     #[test]
     fn resolver_uses_one_focused_matching_connector() {
         assert_eq!(
-            resolve_target(&outputs(), Some(r#"[{"name":"DP-1","focused":true}]"#)),
+            resolve_target(
+                &outputs(),
+                Some(r#"[{"name":"DP-1","focused":true}]"#),
+                None
+            ),
             TargetResolution::Focused("DP-1".into())
         );
     }
     #[test]
     fn resolver_falls_back_for_missing_or_multiple_focus() {
         assert_eq!(
-            resolve_target(&outputs(), None),
+            resolve_target(&outputs(), None, None),
             TargetResolution::Fallback("DP-1".into())
         );
         assert_eq!(
             resolve_target(
                 &outputs(),
-                Some(r#"[{"name":"DP-1","focused":true},{"name":"HDMI-A-1","focused":true}]"#)
+                Some(r#"[{"name":"DP-1","focused":true},{"name":"HDMI-A-1","focused":true}]"#),
+                None
             ),
             TargetResolution::Fallback("DP-1".into())
         );
     }
+    /// The panel belongs to the screen somebody pressed, not to the one a compositor calls
+    /// focused — those are the same monitor only by coincidence.
+    #[test]
+    fn a_pressed_bar_decides_which_screen_the_centre_opens_on() {
+        // Hyprland says DP-1 is focused. The press came from the other monitor's bar.
+        assert_eq!(
+            resolve_target(
+                &outputs(),
+                Some(r#"[{"name":"DP-1","focused":true}]"#),
+                Some(2)
+            ),
+            TargetResolution::Pressed("HDMI-A-1".into())
+        );
+        // And it still decides when nothing reports a focused monitor at all, which is every
+        // compositor without Hyprland's IPC — where the fallback would otherwise pin the panel
+        // to the same screen forever.
+        assert_eq!(
+            resolve_target(&outputs(), None, Some(2)),
+            TargetResolution::Pressed("HDMI-A-1".into())
+        );
+    }
+
+    /// An origin is a preference, not a promise: the bar that offered it can be gone by now.
+    #[test]
+    fn an_origin_naming_no_live_output_falls_through() {
+        assert_eq!(
+            resolve_target(
+                &outputs(),
+                Some(r#"[{"name":"DP-1","focused":true}]"#),
+                Some(99)
+            ),
+            TargetResolution::Focused("DP-1".into())
+        );
+        assert_eq!(
+            resolve_target(&outputs(), None, Some(99)),
+            TargetResolution::Fallback("DP-1".into())
+        );
+    }
+
     #[test]
     fn resolver_is_unavailable_without_named_outputs() {
         assert_eq!(
-            resolve_target(&[], Some("[]")),
+            resolve_target(&[], Some("[]"), None),
             TargetResolution::Unavailable
         );
     }
@@ -7854,12 +7931,17 @@ mod tests {
         assert_eq!(
             resolve_target(
                 &outputs(),
-                Some(r#"[{"name":"not a connector","focused":true}]"#)
+                Some(r#"[{"name":"not a connector","focused":true}]"#),
+                None
             ),
             TargetResolution::Fallback("DP-1".into())
         );
         assert_eq!(
-            resolve_target(&outputs(), Some(r#"[{"name":"eDP-2","focused":true}]"#)),
+            resolve_target(
+                &outputs(),
+                Some(r#"[{"name":"eDP-2","focused":true}]"#),
+                None
+            ),
             TargetResolution::Fallback("DP-1".into())
         );
     }
@@ -9611,7 +9693,7 @@ mod tests {
     #[test]
     fn keys_are_ignored_while_xkb_is_unavailable() {
         let mut runtime = runtime_with_notification();
-        runtime.toggle_center();
+        runtime.toggle_center(None);
         assert!(runtime.xkb.is_none());
 
         runtime.press_center_key(1);
@@ -9655,12 +9737,12 @@ mod tests {
         let mut runtime = runtime_with_notification();
         assert!(runtime.focus_grab_manager.is_null());
 
-        runtime.toggle_center();
+        runtime.toggle_center(None);
         assert!(runtime.state.center_open());
         // No manager means no grab, and the indicator keeps toggling rather than becoming inert.
         assert!(runtime.focus_grab.is_null());
 
-        runtime.toggle_center();
+        runtime.toggle_center(None);
         assert!(!runtime.state.center_open());
         assert_notification_runtime_remains_alive(&mut runtime);
     }
@@ -9671,12 +9753,12 @@ mod tests {
         assert!(!runtime.state.center_open());
         assert!(runtime.state.history()[0].unread);
 
-        runtime.toggle_center();
+        runtime.toggle_center(None);
 
         assert!(runtime.state.center_open());
         assert!(runtime.state.history().iter().all(|entry| !entry.unread));
 
-        runtime.toggle_center();
+        runtime.toggle_center(None);
 
         assert!(!runtime.state.center_open());
         assert_center_torn_down(&runtime);
@@ -10206,7 +10288,7 @@ mod tests {
         runtime.toast_hover = Some((0, CardZone::WholeCard));
         runtime.toast_expiry_pause = Some(paused);
 
-        runtime.toggle_center();
+        runtime.toggle_center(None);
 
         assert!(runtime.state.center_open());
         assert!(runtime.toast_hover.is_none());

@@ -1156,6 +1156,7 @@ impl ResidentRuntime {
         else {
             return;
         };
+        let origin = bar.output_global;
         let layout = self.bar_layout(bar.surface.width as f32);
         let workspaces = self
             .bars
@@ -1174,7 +1175,7 @@ impl ResidentRuntime {
                 let anchor_x = self
                     .bar_module_geometry_at(surface, x, y)
                     .map(|(_, bounds)| (bounds.x + bounds.width * 0.5).round() as i32);
-                self.press_bar_module(id, anchor_x)
+                self.press_bar_module(id, anchor_x, origin)
             }
             Some(BarIntent::ActivateWorkspace(id)) => self.activate_workspace(id),
             None => {}
@@ -1183,9 +1184,11 @@ impl ResidentRuntime {
 
     /// What pressing each right-side module does. The layout reports only which module was
     /// pressed; every behavior a module has lives here, so adding one never touches geometry.
-    fn press_bar_module(&mut self, id: ModuleId, anchor_x: Option<i32>) {
+    fn press_bar_module(&mut self, id: ModuleId, anchor_x: Option<i32>, origin: u32) {
         match id {
-            ModuleId::Notifications if self.dbus.is_some() => self.toggle_center(),
+            // The panel opens on the screen this bar is on, not on whichever one the compositor
+            // reports as focused — those are the same monitor only by coincidence.
+            ModuleId::Notifications if self.dbus.is_some() => self.toggle_center(Some(origin)),
             ModuleId::Notifications => {}
             // A tray press is sent back to the application that published the item. The
             // position is resolved against the list the frame was drawn from, so an item that
