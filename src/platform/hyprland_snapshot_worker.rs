@@ -6,6 +6,7 @@ use std::os::fd::{AsRawFd, FromRawFd, OwnedFd, RawFd};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex, mpsc};
 use std::thread::{self, JoinHandle, Thread};
+use std::time::Duration;
 
 const EFD_CLOEXEC: i32 = 0o2000000;
 const EFD_NONBLOCK: i32 = 0o4000;
@@ -114,6 +115,64 @@ pub(crate) struct HyprlandSnapshot {
     pub(crate) failed: bool,
 }
 
+/// How long recovery waits after the worker first fails to start.
+const RETRY_INITIAL: Duration = Duration::from_secs(1);
+
+/// The ceiling that wait grows to, so a machine that cannot spare a thread or a descriptor
+/// costs one attempt every half minute rather than a steady stream of failing ones.
+const RETRY_MAX: Duration = Duration::from_secs(30);
+
+/// Bounded backoff for restarting a snapshot worker that failed to start.
+///
+/// Creating the worker needs an eventfd and a thread, and both can fail for reasons that pass:
+/// a descriptor ceiling reached while something else was opening files, a spawn refused under
+/// memory pressure. Without this, one such moment ends workspace updates for the life of the
+/// process, because the event stream stays connected and the compositor retry never re-enters.
+pub(crate) struct HyprlandWorkerRetry {
+    deadline: Option<Duration>,
+    delay: Duration,
+}
+
+impl Default for HyprlandWorkerRetry {
+    fn default() -> Self {
+        Self {
+            deadline: None,
+            delay: RETRY_INITIAL,
+        }
+    }
+}
+
+impl HyprlandWorkerRetry {
+    /// Arms the next attempt. The first failure after a healthy period sets the deadline; further
+    /// failures while one is already armed leave it alone, so the wait cannot be reset to zero by
+    /// a burst of attempts.
+    pub(crate) fn failed(&mut self, now: Duration) {
+        if self.deadline.is_none() {
+            self.deadline = Some(now.saturating_add(self.delay));
+            self.delay = self.delay.saturating_mul(2).min(RETRY_MAX);
+        }
+    }
+
+    pub(crate) fn is_due(&self, now: Duration) -> bool {
+        self.deadline.is_some_and(|deadline| now >= deadline)
+    }
+
+    /// How long until the next attempt, for the poll timeout to sleep no further than.
+    pub(crate) fn remaining(&self, now: Duration) -> Option<Duration> {
+        self.deadline.map(|deadline| deadline.saturating_sub(now))
+    }
+
+    pub(crate) fn cancel(&mut self) {
+        self.deadline = None;
+    }
+
+    /// Forgets the accumulated delay as well as the deadline, so a worker that started and later
+    /// fails again begins its next recovery from one second rather than from the old ceiling.
+    pub(crate) fn healthy(&mut self) {
+        *self = Self::default();
+    }
+}
+
 struct RequestState {
     queued: Option<SnapshotDemand>,
     dispatch: Option<DispatchDemand>,
@@ -134,6 +193,11 @@ impl HyprlandSnapshotWorker {
         Self::with_requester(Box::new(|paths, command| {
             hyprland_ipc::request(paths, command)
         }))
+    }
+
+    #[cfg(test)]
+    pub(crate) fn with_test_requester(requester: Requester) -> Result<Self, String> {
+        Self::with_requester(requester)
     }
 
     fn with_requester(requester: Requester) -> Result<Self, String> {
@@ -348,6 +412,39 @@ fn consume(fd: RawFd) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn worker_retry_backs_off_to_a_ceiling_and_starts_over_once_healthy() {
+        let mut retry = HyprlandWorkerRetry::default();
+        assert!(!retry.is_due(Duration::ZERO));
+        assert_eq!(retry.remaining(Duration::ZERO), None);
+
+        // Failing again while an attempt is already armed must not push the deadline out, or a
+        // burst of attempts would starve the retry it is waiting for.
+        retry.failed(Duration::ZERO);
+        retry.failed(Duration::from_millis(500));
+        assert_eq!(
+            retry.remaining(Duration::ZERO),
+            Some(Duration::from_secs(1))
+        );
+        assert!(!retry.is_due(Duration::from_millis(999)));
+        assert!(retry.is_due(Duration::from_secs(1)));
+
+        let mut now = Duration::ZERO;
+        for delay in [2, 4, 8, 16, 30, 30].map(Duration::from_secs) {
+            retry.cancel();
+            retry.failed(now);
+            assert_eq!(retry.remaining(now), Some(delay));
+            now += delay;
+        }
+
+        // A worker that started clears both the deadline and the accumulated delay, so a later
+        // failure recovers in a second rather than inheriting the ceiling.
+        retry.healthy();
+        assert_eq!(retry.remaining(now), None);
+        retry.failed(now);
+        assert_eq!(retry.remaining(now), Some(Duration::from_secs(1)));
+    }
     #[test]
     fn demand_merge_preserves_full() {
         let mut demand = SnapshotDemand::monitors(1);

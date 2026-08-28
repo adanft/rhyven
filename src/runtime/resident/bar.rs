@@ -134,17 +134,62 @@ impl ResidentRuntime {
         if self.hypr_events.is_some() {
             self.log
                 .state("bar.compositor", "connected to the compositor event stream");
-            self.refresh_workspaces_startup(&paths);
-            if self.hypr_worker.is_none() {
-                match HyprlandSnapshotWorker::new() {
-                    Ok(worker) => self.hypr_worker = Some(worker),
-                    Err(error) => self.log.error(
-                        "bar.compositor",
-                        &format!("could not start snapshot worker: {error}"),
-                    ),
+            // The worker comes up before the first reading is asked for, so that reading goes
+            // to it rather than being taken on this thread. A start that fails still leaves the
+            // demand queued, and recovery hands it over once a later attempt succeeds.
+            self.ensure_hypr_worker(self.now());
+            self.refresh_workspaces();
+        }
+    }
+
+    /// Starts the snapshot worker if it is missing, and hands it whatever the resident thread
+    /// queued while it was gone.
+    ///
+    /// Reconnecting is not enough on its own: the demand that reconnection raises is parked in
+    /// `pending_hypr_demand` while there is nobody to take it, and only a worker drains that.
+    fn ensure_hypr_worker(&mut self, now: Duration) {
+        if self.hypr_worker.is_some() {
+            return;
+        }
+        match self.create_hypr_worker() {
+            Ok(worker) => {
+                self.hypr_worker = Some(worker);
+                self.hypr_worker_retry.healthy();
+                if let Some(demand) = self.pending_hypr_demand.take() {
+                    self.submit_hypr_demand(demand);
+                }
+                if let Some(dispatch) = self.pending_hypr_dispatch.take() {
+                    self.submit_hypr_dispatch(dispatch);
                 }
             }
+            Err(error) => {
+                self.hypr_worker_retry.failed(now);
+                self.log.error(
+                    "bar.compositor",
+                    &format!("snapshot worker unavailable; retrying: {error}"),
+                );
+            }
         }
+    }
+
+    /// Restarts a worker that failed to start, no more often than the backoff allows.
+    ///
+    /// This is the only path back. The compositor retry cannot serve as one, because it returns
+    /// early while the event stream is connected — which is exactly the state a failed worker
+    /// start leaves behind.
+    pub(super) fn retry_hypr_worker(&mut self, now: Duration) {
+        if self.hypr_worker_retry.is_due(now) {
+            self.hypr_worker_retry.cancel();
+            self.ensure_hypr_worker(now);
+        }
+    }
+
+    fn create_hypr_worker(&mut self) -> Result<HyprlandSnapshotWorker, String> {
+        #[cfg(test)]
+        if let Some(start) = self.hypr_worker_start.as_mut() {
+            return start();
+        }
+        HyprlandSnapshotWorker::new()
     }
 
     /// Redraws the bars while a pill is still changing width.
@@ -296,25 +341,6 @@ impl ResidentRuntime {
         demand.connection_epoch = self.hypr_connection_epoch;
         demand.paths = paths;
         self.submit_hypr_demand(demand);
-    }
-
-    fn refresh_workspaces_startup(&mut self, paths: &SocketPaths) {
-        let (Some(workspaces), Some(monitors)) = (
-            hyprland_ipc::request(paths, "j/workspaces"),
-            hyprland_ipc::request(paths, "j/monitors"),
-        ) else {
-            return;
-        };
-        let focused = focused_connector_name(&monitors);
-        let changed =
-            self.bars
-                .adopt_workspaces(&workspaces, &monitors, focused.as_deref(), self.now());
-        self.hypr_json = Some(monitors);
-        self.resolve_presentation();
-        if changed {
-            self.bars.mark_all_dirty();
-            self.try_render();
-        }
     }
 
     fn submit_hypr_demand(&mut self, demand: SnapshotDemand) {
@@ -1780,6 +1806,68 @@ mod tests {
     use super::*;
     use std::sync::atomic::{AtomicUsize, Ordering};
     use std::sync::{Arc, mpsc};
+
+    /// A snapshot worker that fails to start must not end workspace updates for the life of the
+    /// process. The compositor retry cannot recover it — that returns early while the event
+    /// stream is connected, which is exactly the state a failed start leaves behind — so the
+    /// worker owns its own bounded recovery, and the reading raised meanwhile waits for it.
+    #[test]
+    fn a_failed_compositor_worker_recovers_and_takes_the_queued_reading() {
+        let mut runtime = ResidentRuntime::new().expect("test runtime");
+        runtime.hypr_sockets = Some(SocketPaths {
+            request: "/nonexistent/.socket.sock".into(),
+            event: "/nonexistent/.socket2.sock".into(),
+        });
+        // Pushed out so only the worker's own recovery can bound the poll below.
+        runtime.hypr_retry_at = Instant::now() + Duration::from_secs(60);
+        let attempts = Arc::new(AtomicUsize::new(0));
+        let (seen_tx, seen_rx) = mpsc::channel();
+        runtime.hypr_worker_start = Some(Box::new({
+            let attempts = Arc::clone(&attempts);
+            move || {
+                if attempts.fetch_add(1, Ordering::Relaxed) < 1 {
+                    return Err("injected start failure".into());
+                }
+                let seen_tx = seen_tx.clone();
+                HyprlandSnapshotWorker::with_test_requester(Box::new(move |_, command| {
+                    seen_tx.send(command.to_owned()).expect("test receiver");
+                    None
+                }))
+            }
+        }));
+
+        runtime.ensure_hypr_worker(Duration::ZERO);
+        assert!(runtime.hypr_worker.is_none());
+        assert_eq!(
+            runtime.hypr_worker_retry.remaining(Duration::ZERO),
+            Some(Duration::from_secs(1))
+        );
+        // The loop cannot sleep past the attempt it is waiting for.
+        assert!((0..=1_000).contains(&runtime.bounded_timeout(-1)));
+
+        // A compositor event arriving without a worker parks its reading rather than taking it
+        // on this thread, and does not attempt a start of its own.
+        runtime.handle_compositor_events(&[HyprEvent::StateChanged]);
+        assert!(runtime.pending_hypr_demand.is_some());
+        assert_eq!(attempts.load(Ordering::Relaxed), 1);
+
+        runtime.retry_hypr_worker(Duration::from_millis(999));
+        assert_eq!(attempts.load(Ordering::Relaxed), 1);
+
+        runtime.retry_hypr_worker(Duration::from_secs(1));
+        assert_eq!(attempts.load(Ordering::Relaxed), 2);
+        assert!(runtime.hypr_worker.is_some());
+        assert!(runtime.pending_hypr_demand.is_none());
+        assert_eq!(seen_rx.recv().expect("monitors reading"), "j/monitors");
+        assert_eq!(seen_rx.recv().expect("workspaces reading"), "j/workspaces");
+        // A started worker forgets the accumulated delay, not just the deadline.
+        assert_eq!(runtime.hypr_worker_retry.remaining(Duration::ZERO), None);
+        runtime.hypr_worker_retry.failed(Duration::ZERO);
+        assert_eq!(
+            runtime.hypr_worker_retry.remaining(Duration::ZERO),
+            Some(Duration::from_secs(1))
+        );
+    }
 
     #[test]
     fn worker_creation_retries_once_per_deadline_and_submits_latest_demand() {
