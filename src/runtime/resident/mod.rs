@@ -4880,15 +4880,16 @@ fn toast_files(state: &NotificationState) -> Vec<(&[NotificationAction], Option<
 
 /// Each card in history and what it offers, index-parallel to [`card_records`].
 fn card_action_lists(state: &NotificationState) -> Vec<Vec<NotificationAction>> {
+    let actionable = actionable_ids(state);
     state
         .history()
         .iter()
         .map(|entry| {
-            let actionable = state
-                .records()
-                .iter()
-                .any(|record| record.lifecycle.id == entry.id);
-            card_actions(&entry.actions, entry.file.as_deref(), actionable)
+            card_actions(
+                &entry.actions,
+                entry.file.as_deref(),
+                actionable.contains(&entry.id),
+            )
         })
         .collect()
 }
@@ -5202,6 +5203,20 @@ fn toast_card(record: &NotificationRecord) -> CardRecord<'_> {
     }
 }
 
+/// The identities of every record still live, for asking whether one history entry is among them.
+///
+/// A set built once rather than a scan repeated per entry: both callers below ask the same
+/// question of every card they build, and answering it by walking the active records made that
+/// work the product of the two lists rather than the sum — five hundred cards against a hundred
+/// live records is fifty thousand comparisons to answer five hundred questions.
+fn actionable_ids(state: &NotificationState) -> HashSet<NotificationId> {
+    state
+        .records()
+        .iter()
+        .map(|record| record.lifecycle.id)
+        .collect()
+}
+
 fn card_records<'a>(
     state: &'a NotificationState,
     measured: Measured<'a>,
@@ -5217,6 +5232,7 @@ fn card_records<'a>(
         openings,
         ..
     } = measured;
+    let actionable = actionable_ids(state);
     state
         .history()
         .iter()
@@ -5240,10 +5256,7 @@ fn card_records<'a>(
             action_widths: action_widths_at(action_widths, index),
             links: entry.body_links.as_slice(),
             urgency: entry.urgency,
-            actionable: state
-                .records()
-                .iter()
-                .any(|record| record.lifecycle.id == entry.id),
+            actionable: actionable.contains(&entry.id),
             // Never in the centre: a record being read in the panel is not on its way anywhere,
             // so no history card ever wears a countdown bar.
             expiry_fraction: None,
@@ -7310,6 +7323,50 @@ mod tests {
         // And nothing reopens it while the backoff stands, so the wait is real.
         runtime.ensure_expiry_timer(now);
         assert!(runtime.timer.is_none());
+    }
+
+    /// Answering it with a set instead of a scan must not change any of the answers.
+    #[test]
+    fn only_history_entries_with_a_live_record_are_actionable() {
+        let mut runtime = runtime_with_notification();
+        let live = runtime.state.records()[0].lifecycle;
+        let retired = NotificationRequest {
+            summary: "retired".into(),
+            ..arriving_request()
+        };
+        let retired = runtime
+            .state
+            .receive(retired, runtime.now(), TEST_WALL_CLOCK)
+            .accepted
+            .expect("the second notification is admitted");
+        // Closing it leaves the history entry and takes the live record, which is exactly the
+        // difference this flag reports.
+        runtime
+            .state
+            .close(retired, CloseReason::Dismissed, runtime.now());
+        assert_eq!(runtime.state.history().len(), 2);
+
+        let ids = actionable_ids(&runtime.state);
+        assert!(ids.contains(&live.id));
+        assert!(!ids.contains(&retired.id));
+
+        let ages = card_ages(&runtime.state, TEST_WALL_CLOCK);
+        let records = card_records(
+            &runtime.state,
+            Measured {
+                ages: &ages,
+                ..Measured::default()
+            },
+            &HashSet::new(),
+            None,
+        );
+        for record in &records {
+            assert_eq!(
+                record.actionable,
+                record.id == live.id,
+                "a card offers its buttons only while there is something to invoke them on"
+            );
+        }
     }
 
     /// Shaping five hundred bodies costs about seventeen milliseconds and a frame has under
