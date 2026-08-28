@@ -213,33 +213,48 @@ pub(crate) fn output_until(
             return Err(error);
         }
     };
-    let status = loop {
+    let stdout = loop {
         if reader.is_finished() {
-            match child.try_wait() {
-                Ok(Some(status)) => break Ok(Some(status)),
-                Ok(None) => {}
-                Err(error) => {
-                    terminate_group_and_wait(&mut child);
-                    break Err(error);
-                }
+            break match reader.join() {
+                Ok(stdout) => stdout,
+                Err(_) => Err(io::Error::other("child output reader panicked")),
+            };
+        }
+        let now = Instant::now();
+        if now >= deadline {
+            terminate_group_and_wait(&mut child);
+            let stdout = reader
+                .join()
+                .map_err(|_| io::Error::other("child output reader panicked"))?;
+            stdout?;
+            return Ok(None);
+        }
+        thread::sleep(deadline.saturating_duration_since(now).min(CHILD_WAIT_STEP));
+    };
+    if stdout
+        .as_ref()
+        .is_ok_and(|stdout| stdout.len() > max_stdout)
+    {
+        terminate_group_and_wait(&mut child);
+        return Err(io::Error::other("child stdout exceeded its limit"));
+    }
+    let status = loop {
+        match child.try_wait() {
+            Ok(Some(status)) => break status,
+            Ok(None) => {}
+            Err(error) => {
+                terminate_group_and_wait(&mut child);
+                return Err(error);
             }
         }
         let now = Instant::now();
         if now >= deadline {
             terminate_group_and_wait(&mut child);
-            break Ok(None);
+            return Ok(None);
         }
         thread::sleep(deadline.saturating_duration_since(now).min(CHILD_WAIT_STEP));
     };
-    let stdout = reader
-        .join()
-        .map_err(|_| io::Error::other("child output reader panicked"))??;
-    let Some(status) = status? else {
-        return Ok(None);
-    };
-    if stdout.len() > max_stdout {
-        return Err(io::Error::other("child stdout exceeded its limit"));
-    }
+    let stdout = stdout?;
     Ok(Some(Output {
         status,
         stdout,
@@ -372,8 +387,8 @@ fn terminal_arguments(terminal: &OsStr, app_argv: &[String]) -> Vec<OsString> {
 #[cfg(test)]
 mod tests {
     use super::{
-        command_from_argv, handoff_to_reaper, launched, output_until, reap, resolve_terminal_with,
-        spawn, terminal_arguments,
+        SIGKILL, command_from_argv, handoff_to_reaper, kill, launched, output_until, reap,
+        resolve_terminal_with, spawn, terminal_arguments,
     };
     use std::ffi::{OsStr, OsString};
     use std::path::PathBuf;
@@ -454,6 +469,72 @@ mod tests {
         assert_eq!(std::fs::read_to_string(&path).expect("marker"), "ready");
         let _ = std::fs::remove_file(path);
         assert!(started.elapsed() < Duration::from_secs(1));
+    }
+
+    #[test]
+    fn stdout_overflow_terminates_the_child_process_group() {
+        let path = std::env::temp_dir().join(format!("wf-overflow-{}", std::process::id()));
+        let mut command = std::process::Command::new("sh");
+        command
+            .args([
+                "-c",
+                "sleep 60 & printf '%s %s' \"$$\" \"$!\" > \"$1\"; printf 12345",
+                "sh",
+            ])
+            .arg(&path);
+
+        let result = output_until(command, Instant::now() + Duration::from_secs(2), 4);
+        let identifiers = std::fs::read_to_string(&path).expect("process identifiers");
+        let mut identifiers = identifiers.split_whitespace();
+        let group_id = identifiers
+            .next()
+            .expect("group id")
+            .parse::<i32>()
+            .expect("numeric group id");
+        let descendant_id = identifiers
+            .next()
+            .expect("descendant id")
+            .parse::<i32>()
+            .expect("numeric descendant id");
+        let descendant_stopped = wait_for_process_group_member_to_stop(descendant_id, group_id);
+        if !descendant_stopped {
+            // SAFETY: the /proc check immediately above confirmed this recorded child is still
+            // running in the expected group, and the positive id targets only that process.
+            let _ = unsafe { kill(descendant_id, SIGKILL) };
+        }
+        let _ = std::fs::remove_file(path);
+
+        assert_eq!(
+            result.expect_err("overflow must fail").to_string(),
+            "child stdout exceeded its limit"
+        );
+        assert!(
+            descendant_stopped,
+            "the overflow descendant survived in the dedicated process group"
+        );
+    }
+
+    fn wait_for_process_group_member_to_stop(process_id: i32, group_id: i32) -> bool {
+        let deadline = Instant::now() + Duration::from_secs(1);
+        loop {
+            let Some(stat) = std::fs::read_to_string(format!("/proc/{process_id}/stat")).ok()
+            else {
+                return true;
+            };
+            let Some((_, fields)) = stat.rsplit_once(") ") else {
+                return false;
+            };
+            let mut fields = fields.split_whitespace();
+            let state = fields.next();
+            let process_group = fields.nth(1).and_then(|field| field.parse::<i32>().ok());
+            if state == Some("Z") || process_group != Some(group_id) {
+                return true;
+            }
+            if Instant::now() >= deadline {
+                return false;
+            }
+            std::thread::sleep(Duration::from_millis(1));
+        }
     }
 
     #[test]
