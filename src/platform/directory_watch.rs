@@ -92,13 +92,18 @@ impl RefreshDebounce {
 pub(crate) struct DirectoryWatcher {
     fd: OwnedFd,
     directory: PathBuf,
-    directory_name: Option<OsString>,
+    parent_entry: Option<OsString>,
     parent_watch: i32,
     directory_watch: i32,
 }
 
 impl DirectoryWatcher {
     pub(crate) fn open(directory: &Path) -> Result<Self, String> {
+        if !directory.is_absolute() {
+            return Err("watched directory must be an absolute path".into());
+        }
+        CString::new(directory.as_os_str().as_bytes())
+            .map_err(|_| "watched directory contains a NUL byte")?;
         // SAFETY: inotify_init1 has no pointer arguments and returns a newly owned descriptor.
         let fd = unsafe { inotify_init1(IN_CLOEXEC | IN_NONBLOCK) };
         if fd < 0 {
@@ -112,11 +117,14 @@ impl DirectoryWatcher {
         let mut watcher = Self {
             fd,
             directory: directory.to_owned(),
-            directory_name: directory.file_name().map(OsStr::to_owned),
+            parent_entry: None,
             parent_watch: -1,
             directory_watch: -1,
         };
         watcher.refresh_watches();
+        if watcher.parent_watch < 0 && watcher.directory_watch < 0 {
+            return Err("unable to watch the directory or an existing ancestor".into());
+        }
         Ok(watcher)
     }
 
@@ -183,7 +191,7 @@ impl DirectoryWatcher {
         let target_changed = watch == self.parent_watch
             && mask & (PARENT_MASK | INVALIDATION_MASK) != 0
             && (mask & INVALIDATION_MASK != 0
-                || name.is_some_and(|name| Some(name) == self.directory_name.as_deref()));
+                || name.is_some_and(|name| Some(name) == self.parent_entry.as_deref()));
         WatchDecision {
             rescan: target_changed,
             rearm: target_changed,
@@ -192,12 +200,10 @@ impl DirectoryWatcher {
 
     fn refresh_watches(&mut self) {
         self.remove_watches();
-        self.parent_watch = self
-            .directory
-            .parent()
-            .filter(|parent| *parent != self.directory)
-            .and_then(|parent| add_watch(self.fd(), parent, PARENT_MASK | INVALIDATION_MASK))
-            .unwrap_or(-1);
+        if let Some((watch, entry)) = nearest_parent_watch(self.fd(), &self.directory) {
+            self.parent_watch = watch;
+            self.parent_entry = Some(entry);
+        }
         self.directory_watch =
             add_watch(self.fd(), &self.directory, CONTENT_MASK | INVALIDATION_MASK).unwrap_or(-1);
     }
@@ -211,6 +217,7 @@ impl DirectoryWatcher {
         }
         self.directory_watch = -1;
         self.parent_watch = -1;
+        self.parent_entry = None;
     }
 }
 
@@ -227,6 +234,19 @@ fn add_watch(fd: RawFd, path: &Path, mask: u32) -> Option<i32> {
     (watch >= 0).then_some(watch)
 }
 
+/// Watches the nearest existing ancestor and names the next component toward the target.
+fn nearest_parent_watch(fd: RawFd, directory: &Path) -> Option<(i32, OsString)> {
+    let mut entry = directory.file_name()?.to_owned();
+    let mut parent = directory.parent()?;
+    loop {
+        if let Some(watch) = add_watch(fd, parent, PARENT_MASK | INVALIDATION_MASK) {
+            return Some((watch, entry));
+        }
+        entry = parent.file_name()?.to_owned();
+        parent = parent.parent()?;
+    }
+}
+
 fn event_name(bytes: &[u8]) -> Option<OsString> {
     let length = bytes
         .iter()
@@ -239,6 +259,7 @@ fn event_name(bytes: &[u8]) -> Option<OsString> {
 mod tests {
     use super::*;
     use std::fs;
+    use std::os::unix::ffi::OsStringExt;
     use std::time::{SystemTime, UNIX_EPOCH};
 
     fn temporary_directory(name: &str) -> PathBuf {
@@ -319,6 +340,41 @@ mod tests {
 
         assert!(watcher.drain().rescan);
         fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn absent_ancestors_rearm_until_the_target_is_watched() {
+        let root = temporary_directory("absent-target");
+        let config = root.join("config");
+        let target = config.join("wayface");
+        let mut watcher = DirectoryWatcher::open(&target).unwrap();
+
+        assert!(!config.exists());
+        assert!(watcher.parent_watch >= 0);
+        assert_eq!(watcher.parent_entry.as_deref(), Some(OsStr::new("config")));
+        assert_eq!(watcher.directory_watch, -1);
+
+        fs::create_dir(&config).unwrap();
+        fs::create_dir(&target).unwrap();
+        fs::write(target.join("theme"), b"rose-pine\n").unwrap();
+        fs::write(target.join("themes.json"), b"catalogue").unwrap();
+
+        assert!(watcher.drain().rescan);
+        assert!(watcher.directory_watch >= 0);
+        assert_eq!(watcher.parent_entry.as_deref(), Some(OsStr::new("wayface")));
+
+        fs::write(target.join("theme"), b"rose-pine\n").unwrap();
+        assert!(watcher.drain().rescan);
+        drop(watcher);
+        fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn unsafe_watch_paths_degrade_without_installing_a_watcher() {
+        assert!(DirectoryWatcher::open(Path::new("relative/wayface")).is_err());
+        let unrepresentable =
+            PathBuf::from(OsString::from_vec(b"/tmp/wayface-invalid\0watch".to_vec()));
+        assert!(DirectoryWatcher::open(&unrepresentable).is_err());
     }
 
     #[test]

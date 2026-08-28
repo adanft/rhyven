@@ -13,8 +13,8 @@
 
 use super::log::{self, Level};
 use super::secure_dir::{
-    DirectoryAccess, atomic_replace_private, open_or_create_directory, open_owned_file,
-    open_private_file, open_root_path,
+    DirectoryAccess, atomic_replace_private, effective_uid, open_child, open_or_create_directory,
+    open_owned_file, open_private_file, open_root_path, validate_directory_fd,
 };
 use crate::theme::catalogue_file;
 use crate::theme::{Catalogue, CatalogueTheme, Theme};
@@ -34,6 +34,8 @@ const WALLPAPER_FILE: &str = "wallpaper";
 /// A preference is short — a theme key, a path. The cap exists so a file replaced by something
 /// enormous cannot be read into memory before being rejected.
 const MAX_BYTES: usize = 4096;
+const O_RDONLY: u64 = 0;
+const O_DIRECTORY: u64 = 0o200_000;
 
 /// What a bounded catalogue read found.
 pub(crate) enum CatalogueRead {
@@ -62,8 +64,8 @@ pub(crate) fn catalogue() -> Catalogue {
 /// Reopens and validates the custom catalogue without hiding failure behind the built-ins.
 /// Resident callers use that distinction to retain their last known-good palette.
 pub(crate) fn read_catalogue() -> CatalogueRead {
-    let Some(directory) = open_directory() else {
-        return CatalogueRead::Invalid;
+    let Some(directory) = open_existing_directory() else {
+        return CatalogueRead::Missing;
     };
     read_catalogue_in(&directory)
 }
@@ -125,7 +127,15 @@ fn reject_catalogue(error: &str) {
 /// A name, not a theme: what that name resolves to depends on the catalogue in force, and a
 /// stored name that is no longer in one is not an error — it is a theme that was removed.
 pub(crate) fn theme_key() -> Option<String> {
-    theme_in(&open_directory()?)
+    theme_in(&open_existing_directory()?)
+}
+
+/// Reads the catalogue and selected key from one existing secure directory snapshot.
+pub(crate) fn read_theme() -> (CatalogueRead, Option<String>) {
+    let Some(directory) = open_existing_directory() else {
+        return (CatalogueRead::Missing, None);
+    };
+    (read_catalogue_in(&directory), theme_in(&directory))
 }
 
 /// The theme in force: what is stored, resolved against the catalogue.
@@ -144,7 +154,7 @@ pub(crate) fn current_theme() -> Theme {
 /// otherwise rewrite the user's Hyprland theme and reload their session once per theme — which
 /// is exactly what it did before this split existed.
 pub(crate) fn set_theme(theme: &CatalogueTheme) -> Option<()> {
-    set_theme_in(&open_directory()?, theme)
+    set_theme_in(&open_writable_directory()?, theme)
 }
 
 /// Remembers a theme choice and publishes it to the compositor.
@@ -169,16 +179,16 @@ pub(crate) fn apply_theme(theme: &CatalogueTheme) -> Result<(), String> {
 /// Checked on the way out rather than on the way in: a wallpaper can be deleted or moved between
 /// sessions, and a stored path that no longer resolves is not a preference worth acting on.
 pub(crate) fn wallpaper() -> Option<PathBuf> {
-    wallpaper_in(&open_directory()?)
+    wallpaper_in(&open_existing_directory()?)
 }
 
 /// Remembers an applied wallpaper. A path that is not absolute is refused rather than stored,
 /// since resolving it later would depend on a working directory nothing here controls.
 pub(crate) fn set_wallpaper(path: &Path) -> Option<()> {
-    set_wallpaper_in(&open_directory()?, path)
+    set_wallpaper_in(&open_writable_directory()?, path)
 }
 
-// Each preference is read and written against a directory it is handed, and only the four
+// Each preference is read and written against a directory it is handed, and only the public
 // functions above go looking for the user's real one. That is what lets the tests below exercise
 // the atomic rename, the descriptor-relative open, and the parse against a scratch directory they
 // own — rather than against the config of whoever is running them. They used to use the real one,
@@ -230,7 +240,7 @@ fn write(directory: &Directory, name: &str, value: &str) -> Option<()> {
     atomic_replace_private(directory.as_raw(), name, &contents).ok()
 }
 
-/// A handle to `$XDG_CONFIG_HOME/wayface`, created if absent.
+/// A validated handle to `$XDG_CONFIG_HOME/wayface`.
 struct Directory(OwnedFd);
 
 impl Directory {
@@ -260,7 +270,7 @@ fn config_root_from(config_home: Option<&str>, home: Option<&str>) -> Option<Con
 
 /// Where the preference files live, as a path.
 ///
-/// Separate from [`open_directory`], which hands back a descriptor: a watcher has to give the
+/// Separate from [`open_existing_directory`], which hands back a descriptor: a watcher has to give the
 /// kernel a name, and deriving it from the same root selection keeps the two answers from
 /// drifting apart. Nothing is created or opened here — a directory that does not exist yet is
 /// still the right one to watch for, because that is where it will appear.
@@ -276,11 +286,42 @@ pub(crate) fn directory_path() -> Option<PathBuf> {
     Some(config.join(WAYFACE_DIRECTORY))
 }
 
-fn open_directory() -> Option<Directory> {
-    let root = config_root_from(
+fn config_root() -> Option<ConfigRoot> {
+    config_root_from(
         env::var("XDG_CONFIG_HOME").ok().as_deref(),
         env::var("HOME").ok().as_deref(),
-    )?;
+    )
+}
+
+fn open_existing_directory() -> Option<Directory> {
+    open_existing_directory_from(config_root()?)
+}
+
+fn open_existing_directory_from(root: ConfigRoot) -> Option<Directory> {
+    let config = match root {
+        ConfigRoot::Explicit(path) => {
+            open_root_path("XDG_CONFIG_HOME", &path, DirectoryAccess::Owned).ok()?
+        }
+        ConfigRoot::HomeRelative(home) => {
+            let home = open_root_path("HOME", &home, DirectoryAccess::Owned).ok()?;
+            open_existing_child(&home, CONFIG_HOME_FALLBACK, DirectoryAccess::Owned)?
+        }
+    };
+    let wayface = open_existing_child(&config, WAYFACE_DIRECTORY, DirectoryAccess::Private)?;
+    Some(Directory(wayface))
+}
+
+fn open_existing_child(parent: &OwnedFd, name: &str, access: DirectoryAccess) -> Option<OwnedFd> {
+    let directory = open_child(parent.as_raw_fd(), name, O_RDONLY | O_DIRECTORY, 0).ok()?;
+    validate_directory_fd(&directory, effective_uid(), access).ok()?;
+    Some(directory)
+}
+
+fn open_writable_directory() -> Option<Directory> {
+    open_writable_directory_from(config_root()?)
+}
+
+fn open_writable_directory_from(root: ConfigRoot) -> Option<Directory> {
     // The user's own home and config directories are ordinarily group- and world-readable, so
     // they are opened as `Owned`. Only Wayface's own directory below them is required to be
     // `Private` — demanding it of `~/.config` would fail on essentially every machine.
@@ -305,6 +346,18 @@ fn open_directory() -> Option<Directory> {
     )
     .ok()?;
     Some(Directory(wayface))
+}
+
+#[cfg(test)]
+pub(crate) fn read_theme_at(config_root: &Path) -> (CatalogueRead, Option<String>) {
+    let Some(path) = config_root.to_str() else {
+        return (CatalogueRead::Invalid, None);
+    };
+    let Some(directory) = open_existing_directory_from(ConfigRoot::Explicit(path.to_owned()))
+    else {
+        return (CatalogueRead::Missing, None);
+    };
+    (read_catalogue_in(&directory), theme_in(&directory))
 }
 
 #[cfg(test)]
@@ -426,6 +479,34 @@ mod tests {
         // Neither available means nothing can be stored, which is a real environment.
         assert_eq!(config_root_from(None, None), None);
         assert_eq!(config_root_from(Some(""), Some("")), None);
+    }
+
+    #[test]
+    fn reads_do_not_create_the_preference_directory_but_writes_do() {
+        let root = std::env::temp_dir().join(format!(
+            "wayface-preferences-read-write-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap_or_default()
+                .as_nanos()
+        ));
+        std::fs::create_dir(&root).unwrap();
+        let target = root.join(WAYFACE_DIRECTORY);
+
+        let (catalogue, key) = read_theme_at(&root);
+        assert!(matches!(catalogue, CatalogueRead::Missing));
+        assert_eq!(key, None);
+        assert!(!target.exists());
+
+        let directory =
+            open_writable_directory_from(ConfigRoot::Explicit(root.to_str().unwrap().to_owned()))
+                .expect("the writable preference directory is created");
+        assert!(set_theme_in(&directory, Catalogue::built_in().first()).is_some());
+        assert!(target.is_dir());
+
+        drop(directory);
+        std::fs::remove_dir_all(root).unwrap();
     }
 
     /// Exercises a real directory on a real filesystem — its own, not the user's.

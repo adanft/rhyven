@@ -744,7 +744,7 @@ impl ResidentRuntime {
         let timer = dbus.as_ref().map(|_| TimerFd::new()).transpose()?;
         let (mut theme_watch, (theme_catalogue, theme_key)) = watch_then_read(
             || preferences::directory_path().and_then(|path| DirectoryWatcher::open(&path).ok()),
-            || (preferences::read_catalogue(), preferences::theme_key()),
+            preferences::read_theme,
         );
         let (theme_catalogue, theme_from_catalogue_file) = match theme_catalogue {
             preferences::CatalogueRead::Loaded(catalogue) => (catalogue, true),
@@ -1590,9 +1590,7 @@ impl ResidentRuntime {
             self.theme_loader = Some(loader);
             return;
         }
-        self.settle_theme_with(now, || {
-            (preferences::read_catalogue(), preferences::theme_key())
-        });
+        self.settle_theme_with(now, preferences::read_theme);
     }
 
     fn settle_theme_with(&mut self, now: Duration, reload: impl FnOnce() -> ThemeReload) -> bool {
@@ -5938,6 +5936,69 @@ mod tests {
         assert_eq!(watch, Some(()));
         assert_eq!(snapshot, "snapshot");
         assert_eq!(step.get(), 2);
+    }
+
+    #[test]
+    fn creating_an_absent_theme_directory_rearms_and_adopts_once() {
+        const THEMES: &str = r##"{
+            "rose-pine": {
+                "displayName": "Rose Pine",
+                "primary": "#c4a7e7", "on_primary": "#191724",
+                "secondary": "#f6c177", "on_secondary": "#191724",
+                "tertiary": "#9ccfd8", "on_tertiary": "#191724",
+                "error": "#eb6f92", "on_error": "#191724",
+                "surface": "#1f1d2e", "on_surface": "#e0def4",
+                "surface_variant": "#26233a", "on_surface_variant": "#908caa",
+                "outline": "#403d52", "shadow": "#191724",
+                "hover": "#ebbcba", "on_hover": "#191724"
+            }
+        }"##;
+        let root = std::env::temp_dir().join(format!(
+            "wayface-resident-theme-watch-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap_or_default()
+                .as_nanos()
+        ));
+        std::fs::create_dir(&root).unwrap();
+        let config = root.join("config");
+        let target = config.join("wayface");
+        let mut runtime = runtime_with_notification();
+        runtime.theme_watch = Some(DirectoryWatcher::open(&target).unwrap());
+        runtime.theme = Theme::DEFAULT;
+
+        let (catalogue, key) = preferences::read_theme_at(&config);
+        assert!(matches!(catalogue, preferences::CatalogueRead::Missing));
+        assert_eq!(key, None);
+        assert!(!target.exists());
+
+        std::fs::create_dir(&config).unwrap();
+        use std::os::unix::fs::{DirBuilderExt, PermissionsExt};
+        std::fs::DirBuilder::new()
+            .mode(0o700)
+            .create(&target)
+            .unwrap();
+        std::fs::write(target.join("themes.json"), THEMES).unwrap();
+        let theme_path = target.join("theme");
+        std::fs::write(&theme_path, "rose-pine\n").unwrap();
+        std::fs::set_permissions(&theme_path, std::fs::Permissions::from_mode(0o600)).unwrap();
+        runtime.hint_theme_reload();
+        // The parent event rearms the target watch; this second write must coalesce with it.
+        std::fs::write(theme_path, "rose-pine\n").unwrap();
+        runtime.hint_theme_reload();
+
+        let mut reloads = 0;
+        let due = runtime.now() + THEME_SETTLE;
+        assert!(runtime.settle_theme_with(due, || {
+            reloads += 1;
+            preferences::read_theme_at(&config)
+        }));
+
+        assert_eq!(reloads, 1);
+        assert_eq!(runtime.theme.palette, crate::theme::Palette::ROSE_PINE);
+        runtime.theme_watch = None;
+        std::fs::remove_dir_all(root).unwrap();
     }
 
     #[test]
