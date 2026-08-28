@@ -1,5 +1,6 @@
 pub mod apps;
 pub mod audio;
+pub mod audio_worker;
 pub mod backlight;
 pub mod battery;
 pub mod bluetooth;

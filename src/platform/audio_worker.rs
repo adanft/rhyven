@@ -1,0 +1,212 @@
+//! Bounded off-thread audio snapshots for the resident runtime.
+use super::audio::{self, AudioState};
+use std::os::fd::{AsRawFd, FromRawFd, OwnedFd, RawFd};
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, Mutex, TryLockError};
+use std::thread::{self, JoinHandle, Thread};
+
+const EFD_CLOEXEC: i32 = 0o2000000;
+const EFD_NONBLOCK: i32 = 0o4000;
+unsafe extern "C" {
+    fn eventfd(initval: u32, flags: i32) -> i32;
+    fn read(fd: i32, buffer: *mut u8, count: usize) -> isize;
+    fn write(fd: i32, buffer: *const u8, count: usize) -> isize;
+}
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) struct AudioSnapshotDemand {
+    pub(crate) generation: u64,
+    pub(crate) connection_epoch: u64,
+}
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) struct AudioSnapshotResult {
+    pub(crate) demand: AudioSnapshotDemand,
+    pub(crate) state: AudioState,
+}
+type Reader = Box<dyn Fn(AudioSnapshotDemand) -> AudioState + Send>;
+pub(crate) struct AudioSnapshotWorker {
+    demand: Arc<Mutex<Option<AudioSnapshotDemand>>>,
+    result: Arc<Mutex<Option<AudioSnapshotResult>>>,
+    wake: Arc<OwnedFd>,
+    stopped: Arc<AtomicBool>,
+    parker: Thread,
+    thread: Option<JoinHandle<()>>,
+}
+impl AudioSnapshotWorker {
+    pub(crate) fn new() -> Result<Self, String> {
+        Self::with_reader(Box::new(|_| audio::query()))
+    }
+    fn with_reader(reader: Reader) -> Result<Self, String> {
+        // SAFETY: eventfd has no pointer arguments and returns a newly owned descriptor.
+        let fd = unsafe { eventfd(0, EFD_CLOEXEC | EFD_NONBLOCK) };
+        if fd < 0 {
+            let error = std::io::Error::last_os_error();
+            return Err(format!("unable to create audio worker eventfd: {error}"));
+        }
+        // SAFETY: fd was just created and is exclusively owned here.
+        let wake = Arc::new(unsafe { OwnedFd::from_raw_fd(fd) });
+        let demand = Arc::new(Mutex::new(None));
+        let result = Arc::new(Mutex::new(None));
+        let stopped = Arc::new(AtomicBool::new(false));
+        let thread = thread::Builder::new()
+            .name("wayface-audio".into())
+            .spawn({
+                let demand = Arc::clone(&demand);
+                let result = Arc::clone(&result);
+                let wake = Arc::clone(&wake);
+                let stopped = Arc::clone(&stopped);
+                move || run(demand, result, wake, stopped, reader)
+            })
+            .map_err(|error| format!("unable to start audio worker: {error}"))?;
+        let parker = thread.thread().clone();
+        Ok(Self {
+            demand,
+            result,
+            wake,
+            stopped,
+            parker,
+            thread: Some(thread),
+        })
+    }
+    pub(crate) fn fd(&self) -> RawFd {
+        self.wake.as_raw_fd()
+    }
+    pub(crate) fn submit(&self, demand: AudioSnapshotDemand) -> bool {
+        if self.stopped.load(Ordering::Acquire) {
+            return false;
+        }
+        match self.demand.try_lock() {
+            Ok(mut latest) => {
+                *latest = Some(demand);
+                self.parker.unpark();
+                true
+            }
+            Err(TryLockError::WouldBlock) => {
+                signal(self.fd());
+                false
+            }
+            Err(TryLockError::Poisoned(_)) => false,
+        }
+    }
+    pub(crate) fn drain(&self) -> Option<AudioSnapshotResult> {
+        consume(self.fd());
+        match self.result.try_lock() {
+            Ok(mut result) => result.take(),
+            Err(TryLockError::WouldBlock) => {
+                signal(self.fd());
+                None
+            }
+            Err(TryLockError::Poisoned(_)) => None,
+        }
+    }
+    pub(crate) fn shutdown(&mut self) {
+        self.stopped.store(true, Ordering::Release);
+        if let Ok(mut latest) = self.demand.lock() {
+            *latest = None;
+        }
+        self.parker.unpark();
+        if let Some(thread) = self.thread.take() {
+            let _ = thread.join();
+        }
+    }
+}
+impl Drop for AudioSnapshotWorker {
+    fn drop(&mut self) {
+        self.shutdown();
+    }
+}
+fn run(
+    demand: Arc<Mutex<Option<AudioSnapshotDemand>>>,
+    result: Arc<Mutex<Option<AudioSnapshotResult>>>,
+    wake: Arc<OwnedFd>,
+    stopped: Arc<AtomicBool>,
+    reader: Reader,
+) {
+    loop {
+        let next = demand.lock().ok().and_then(|mut latest| latest.take());
+        let Some(next) = next else {
+            if stopped.load(Ordering::Acquire) {
+                return;
+            }
+            thread::park();
+            continue;
+        };
+        if stopped.load(Ordering::Acquire) {
+            return;
+        }
+        let state = reader(next);
+        if stopped.load(Ordering::Acquire) {
+            return;
+        }
+        if let Ok(mut result) = result.lock() {
+            *result = Some(AudioSnapshotResult {
+                demand: next,
+                state,
+            });
+            drop(result);
+            signal(wake.as_raw_fd());
+        }
+    }
+}
+fn signal(fd: RawFd) {
+    let value = 1u64;
+    // SAFETY: value is valid for eight bytes and fd is this worker's nonblocking eventfd.
+    let _ = unsafe { write(fd, (&value as *const u64).cast(), 8) };
+}
+fn consume(fd: RawFd) {
+    let mut value = 0u64;
+    // SAFETY: value is valid writable storage and fd is this worker's eventfd.
+    while unsafe { read(fd, (&mut value as *mut u64).cast(), 8) } == 8 {}
+}
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::platform::timer::{POLLIN, PollFd, poll};
+
+    #[test]
+    fn slow_query_keeps_admission_immediate_and_coalesces_to_latest() {
+        let (entered_tx, entered_rx) = std::sync::mpsc::sync_channel(0);
+        let (release_tx, release_rx) = std::sync::mpsc::sync_channel(0);
+        let (seen_tx, seen_rx) = std::sync::mpsc::channel();
+        let mut worker = AudioSnapshotWorker::with_reader(Box::new({
+            move |demand| {
+                seen_tx.send(demand.generation).expect("test receiver");
+                if demand.generation == 1 {
+                    entered_tx.send(()).expect("test receiver");
+                    release_rx.recv().expect("release query");
+                }
+                AudioState::default()
+            }
+        }))
+        .expect("worker");
+        let demand = |generation| AudioSnapshotDemand {
+            generation,
+            connection_epoch: 4,
+        };
+        assert!(worker.submit(demand(1)));
+        entered_rx.recv().expect("query started");
+        assert_eq!(seen_rx.recv().expect("first query"), 1);
+        assert!(worker.submit(demand(2)));
+        assert!(worker.submit(demand(3)));
+        assert!(seen_rx.try_recv().is_err());
+        release_tx.send(()).expect("release query");
+        assert_eq!(seen_rx.recv().expect("coalesced query"), 3);
+
+        let fd = worker.fd();
+        let mut fd = PollFd {
+            fd,
+            events: POLLIN,
+            revents: 0,
+        };
+        loop {
+            // SAFETY: fd points to one live PollFd for this bounded wait.
+            assert!(unsafe { poll(&mut fd, 1, 1_000) } > 0);
+            let result = worker.drain();
+            if result.is_some_and(|result| result.demand == demand(3)) {
+                break;
+            }
+        }
+        worker.shutdown();
+        worker.shutdown();
+        assert!(!worker.submit(demand(4)));
+    }
+}

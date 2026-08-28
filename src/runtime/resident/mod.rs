@@ -32,6 +32,9 @@ use crate::notification::toast_stack::{
     expanded_surface_height, visible_cards,
 };
 use crate::platform::audio::{self, AudioEvents, AudioState};
+use crate::platform::audio_worker::{
+    AudioSnapshotDemand, AudioSnapshotResult, AudioSnapshotWorker,
+};
 use crate::platform::backlight::{self, Brightness};
 use crate::platform::battery::{self, Battery};
 use crate::platform::bluetooth_agent::{AgentEvent, BluetoothAgent, PendingCall};
@@ -469,6 +472,11 @@ struct ResidentRuntime {
     /// PulseAudio's change stream. Events trigger, a query resolves — so an idle session spawns
     /// nothing, and nothing here samples on a timer.
     audio_events: Option<AudioEvents>,
+    // Declared after the subscription so automatic teardown stops event admission before joining.
+    audio_worker: Option<AudioSnapshotWorker>,
+    audio_generation: u64,
+    audio_connection_epoch: u64,
+    pending_audio_refresh: Option<AudioSnapshotDemand>,
     audio: AudioState,
     /// Earliest moment a dropped audio subscription may be restarted.
     audio_retry_at: Instant,
@@ -808,6 +816,10 @@ impl ResidentRuntime {
             pending_services: None,
             services_dirty: Box::new(false),
             audio_events: None,
+            audio_worker: None,
+            audio_generation: 0,
+            audio_connection_epoch: 0,
+            pending_audio_refresh: None,
             audio: AudioState::default(),
             audio_retry_at: Instant::now(),
             log: Log::default(),
@@ -999,6 +1011,15 @@ impl ResidentRuntime {
                 });
                 index
             });
+            let audio_worker_index = self.audio_worker.as_ref().map(|worker| {
+                let index = fds.len();
+                fds.push(PollFd {
+                    fd: worker.fd(),
+                    events: POLLIN,
+                    revents: 0,
+                });
+                index
+            });
             let glib_start = fds.len();
             fds.extend(plan.fds().map(|(fd, events)| PollFd {
                 fd,
@@ -1123,6 +1144,9 @@ impl ResidentRuntime {
             }
             if audio_index.is_some_and(|index| fds[index].revents != 0) {
                 self.drain_audio_events();
+            }
+            if audio_worker_index.is_some_and(|index| fds[index].revents & POLLIN != 0) {
+                self.drain_audio_snapshots();
             }
             if hypr_index.is_some_and(|index| fds[index].revents != 0) {
                 self.drain_compositor_events();
@@ -5740,6 +5764,71 @@ mod tests {
         };
         assert!(!bar::snapshot_matches_connection(&snapshot, 4));
         assert!(bar::snapshot_matches_connection(&snapshot, 3));
+    }
+
+    #[test]
+    fn stale_audio_snapshots_are_rejected_and_fresh_changes_dirty_only_bars() {
+        let mut runtime = runtime_with_notification();
+        runtime.bars = Bars::default();
+        runtime.bars.push(Bar {
+            output_global: 1,
+            surface: LayerSurface::default(),
+        });
+        runtime.center.pacing.mark_render_succeeded();
+        for toast in runtime.toasts.toasts_mut() {
+            toast.surface.pacing.mark_render_succeeded();
+        }
+        runtime.audio_generation = 5;
+        runtime.audio_connection_epoch = 2;
+        let state = AudioState {
+            sink: audio::Endpoint {
+                volume: 37,
+                muted: false,
+                available: true,
+            },
+            source: audio::Endpoint::default(),
+        };
+        let result = |generation, connection_epoch| AudioSnapshotResult {
+            demand: AudioSnapshotDemand {
+                generation,
+                connection_epoch,
+            },
+            state,
+        };
+
+        runtime.apply_audio_snapshot(result(4, 2));
+        runtime.apply_audio_snapshot(result(5, 1));
+        assert_eq!(runtime.audio, AudioState::default());
+        runtime.apply_audio_snapshot(result(5, 2));
+
+        assert!(
+            runtime.audio == state
+                && runtime.bars.bars()[0].surface.pacing.is_dirty()
+                && !runtime.center.pacing.is_dirty()
+                && !runtime.toasts.toasts()[0].surface.pacing.is_dirty()
+        );
+    }
+
+    #[test]
+    fn rapid_audio_wheel_unmutes_once_and_steps_while_snapshot_is_delayed() {
+        let _ = crate::platform::machine_writes::taken();
+        let mut endpoint = audio::Endpoint {
+            volume: 40,
+            muted: true,
+            available: true,
+        };
+        for expected in 41..=43 {
+            let refresh = bar::step_audio_endpoint(&mut endpoint, audio::Direction::Output, 1);
+            assert!(refresh);
+            assert_eq!((endpoint.volume, endpoint.muted), (expected, false));
+        }
+        let writes = crate::platform::machine_writes::taken();
+        assert_eq!(writes.len(), 4);
+        let unmutes = writes
+            .iter()
+            .filter(|write| write.contains("-mute"))
+            .count();
+        assert_eq!(unmutes, 1);
     }
 
     #[test]

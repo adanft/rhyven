@@ -93,6 +93,24 @@ pub(super) fn stepped_volume(current: u8, notches: i32) -> u8 {
         .clamp(0, 100) as u8
 }
 
+pub(super) fn step_audio_endpoint(
+    endpoint: &mut audio::Endpoint,
+    direction: audio::Direction,
+    notches: i32,
+) -> bool {
+    let was_muted = endpoint.muted;
+    if was_muted && audio::toggle_mute(direction) {
+        endpoint.muted = false;
+    }
+    let target = stepped_volume(endpoint.volume, notches);
+    let volume_changed =
+        target != endpoint.volume && audio::set_volume(*endpoint, direction, target);
+    if volume_changed {
+        endpoint.volume = target;
+    }
+    was_muted || volume_changed
+}
+
 pub(super) fn snapshot_matches_connection(
     snapshot: &HyprlandSnapshot,
     connection_epoch: u64,
@@ -474,7 +492,11 @@ impl ResidentRuntime {
         }
         self.audio_events = AudioEvents::start();
         if self.audio_events.is_some() {
-            self.adopt_audio(audio::query());
+            self.audio_connection_epoch = self.audio_connection_epoch.wrapping_add(1);
+            if self.audio_worker.is_none() {
+                self.audio_worker = AudioSnapshotWorker::new().ok();
+            }
+            self.request_audio_refresh();
         }
     }
 
@@ -607,12 +629,56 @@ impl ResidentRuntime {
             return;
         };
         match events.drain() {
-            Some(true) => self.adopt_audio(audio::query()),
+            Some(true) => self.request_audio_refresh(),
             Some(false) => {}
             None => {
                 self.audio_events = None;
+                self.audio_connection_epoch = self.audio_connection_epoch.wrapping_add(1);
+                self.audio_generation = self.audio_generation.wrapping_add(1);
+                self.pending_audio_refresh = None;
                 self.adopt_audio(AudioState::default());
             }
+        }
+    }
+
+    fn request_audio_refresh(&mut self) {
+        self.audio_generation = self.audio_generation.wrapping_add(1);
+        self.pending_audio_refresh = Some(AudioSnapshotDemand {
+            generation: self.audio_generation,
+            connection_epoch: self.audio_connection_epoch,
+        });
+        self.submit_audio_refresh();
+    }
+
+    fn submit_audio_refresh(&mut self) {
+        let Some(demand) = self.pending_audio_refresh else {
+            return;
+        };
+        if self
+            .audio_worker
+            .as_ref()
+            .is_some_and(|worker| worker.submit(demand))
+        {
+            self.pending_audio_refresh = None;
+        }
+    }
+
+    pub(super) fn drain_audio_snapshots(&mut self) {
+        let result = self
+            .audio_worker
+            .as_ref()
+            .and_then(AudioSnapshotWorker::drain);
+        if let Some(result) = result {
+            self.apply_audio_snapshot(result);
+        }
+        self.submit_audio_refresh();
+    }
+
+    pub(super) fn apply_audio_snapshot(&mut self, result: AudioSnapshotResult) {
+        if result.demand.generation == self.audio_generation
+            && result.demand.connection_epoch == self.audio_connection_epoch
+        {
+            self.adopt_audio(result.state);
         }
     }
 
@@ -691,7 +757,7 @@ impl ResidentRuntime {
 
     fn toggle_endpoint_mute(&mut self, direction: audio::Direction) {
         if audio::toggle_mute(direction) {
-            self.adopt_audio(audio::query());
+            self.request_audio_refresh();
         }
     }
 
@@ -746,8 +812,8 @@ impl ResidentRuntime {
             _ => return,
         };
         let endpoint = match direction {
-            audio::Direction::Output => self.audio.sink,
-            audio::Direction::Input => self.audio.source,
+            audio::Direction::Output => &mut self.audio.sink,
+            audio::Direction::Input => &mut self.audio.source,
         };
         if !endpoint.available {
             return;
@@ -755,26 +821,14 @@ impl ResidentRuntime {
         // Turning the wheel means "I want to hear the difference": a muted endpoint unmutes
         // first, the way the reference's audio service clears mute on any volume change.
         // Without this, scrolling a muted sink silently adjusts a level nobody hears.
-        if endpoint.muted {
-            audio::toggle_mute(direction);
-        }
-        let target = stepped_volume(endpoint.volume, notches);
-        if target != endpoint.volume && audio::set_volume(endpoint, direction, target) {
-            // The cache steps to the level just asked for, so the next notch of the same burst
-            // steps from here rather than from a reading the daemon's change event has not
-            // refreshed yet — without this, every notch before that event lands computes the
-            // same target and a fast scroll moves the level by one. The event remains the
-            // authority: whatever the daemon actually did replaces this the moment it arrives.
-            let cached = match direction {
-                audio::Direction::Output => &mut self.audio.sink,
-                audio::Direction::Input => &mut self.audio.source,
-            };
-            cached.volume = target;
+        let before = *endpoint;
+        let refresh = step_audio_endpoint(endpoint, direction, notches);
+        if *endpoint != before {
             self.bars.mark_all_dirty();
             self.try_render();
         }
-        if endpoint.muted {
-            self.adopt_audio(audio::query());
+        if refresh {
+            self.request_audio_refresh();
         }
     }
 
