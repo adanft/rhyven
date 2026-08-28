@@ -14,6 +14,34 @@ use crate::theme::Theme;
 use std::ffi::OsStr;
 use std::io;
 use std::process::ExitStatus;
+use std::time::{Duration, Instant};
+
+const ACTION_TIMEOUT: Duration = Duration::from_secs(10);
+
+trait TrackedAction {
+    fn program(&self) -> &OsStr;
+    fn try_wait(&mut self) -> io::Result<Option<ExitStatus>>;
+    fn terminate_and_handoff(self: Box<Self>);
+}
+
+impl TrackedAction for process::RunningProcess {
+    fn program(&self) -> &OsStr {
+        self.program()
+    }
+
+    fn try_wait(&mut self) -> io::Result<Option<ExitStatus>> {
+        self.try_wait()
+    }
+
+    fn terminate_and_handoff(self: Box<Self>) {
+        process::RunningProcess::terminate_and_handoff(*self);
+    }
+}
+
+struct RunningAction {
+    process: Box<dyn TrackedAction>,
+    deadline: Instant,
+}
 
 pub(crate) struct PowerMenuFeature {
     model: PowerMenuModel,
@@ -27,7 +55,7 @@ pub(crate) struct PowerMenuFeature {
     height: i32,
     pending_command: Option<DirectCommand>,
     unmap_requested: bool,
-    running_command: Option<process::RunningProcess>,
+    running_command: Option<RunningAction>,
 }
 
 impl Default for PowerMenuFeature {
@@ -62,9 +90,10 @@ impl PowerMenuFeature {
         OverlayEffect::None
     }
 
-    fn launch_pending_with(
+    fn launch_pending_at_with(
         &mut self,
-        launch: impl FnOnce(DirectCommand) -> Result<process::RunningProcess, process::ProcessError>,
+        now: Instant,
+        launch: impl FnOnce(DirectCommand) -> Result<Box<dyn TrackedAction>, process::ProcessError>,
         report: impl FnOnce(&str),
     ) -> OverlayEffect {
         let Some(command) = self.pending_command.take() else {
@@ -73,7 +102,10 @@ impl PowerMenuFeature {
         self.unmap_requested = false;
         match launch(command) {
             Ok(process) => {
-                self.running_command = Some(process);
+                self.running_command = Some(RunningAction {
+                    process,
+                    deadline: now + ACTION_TIMEOUT,
+                });
                 OverlayEffect::None
             }
             Err(error) => {
@@ -83,21 +115,52 @@ impl PowerMenuFeature {
         }
     }
 
-    fn poll_command_with(&mut self, report: impl FnOnce(&str)) -> OverlayEffect {
-        let Some(process) = self.running_command.as_mut() else {
+    fn poll_command_at_with(&mut self, now: Instant, report: impl FnOnce(&str)) -> OverlayEffect {
+        let Some(action) = self.running_command.as_ref() else {
             return OverlayEffect::None;
         };
-        let program = process.program().to_owned();
-        let completion = match process.try_wait() {
-            Ok(None) => return OverlayEffect::None,
-            Ok(Some(status)) => Ok(status),
-            Err(error) => {
-                process.terminate_and_wait();
-                Err(error)
-            }
+        if now >= action.deadline {
+            let program = self
+                .handoff_running()
+                .map(|program| program.to_string_lossy().into_owned())
+                .unwrap_or_else(|| "session action".into());
+            report(&format!("{program} timed out"));
+            return OverlayEffect::Dismiss;
+        }
+        let Some(action) = self.running_command.as_mut() else {
+            return OverlayEffect::None;
         };
-        self.running_command = None;
-        finish_command(&program, completion, report)
+        let program = action.process.program().to_owned();
+        match action.process.try_wait() {
+            Ok(None) => OverlayEffect::None,
+            Ok(Some(status)) => {
+                self.running_command = None;
+                self.clear_pending_action();
+                finish_command(&program, Ok(status), report)
+            }
+            Err(error) => {
+                self.handoff_running();
+                finish_command(&program, Err(error), report)
+            }
+        }
+    }
+
+    fn clear_pending_action(&mut self) {
+        self.pending_command = None;
+        self.unmap_requested = false;
+    }
+
+    fn handoff_running(&mut self) -> Option<std::ffi::OsString> {
+        let action = self.running_command.take();
+        self.clear_pending_action();
+        let action = action?;
+        let program = action.process.program().to_owned();
+        action.process.terminate_and_handoff();
+        Some(program)
+    }
+
+    fn cancel_action(&mut self) {
+        self.handoff_running();
     }
 
     fn on_key(&mut self, input: KeyInput) -> OverlayEffect {
@@ -254,9 +317,16 @@ impl OverlayFeature for PowerMenuFeature {
     }
 
     fn overlay_unmapped(&mut self) -> OverlayEffect {
-        self.launch_pending_with(process::spawn_tracked, |error| {
-            crate::platform::error_notification::notify("Power menu", error);
-        })
+        self.launch_pending_at_with(
+            Instant::now(),
+            |command| {
+                process::spawn_tracked(command)
+                    .map(|process| Box::new(process) as Box<dyn TrackedAction>)
+            },
+            |error| {
+                crate::platform::error_notification::notify("Power menu", error);
+            },
+        )
     }
 
     fn background_active(&self) -> bool {
@@ -264,13 +334,23 @@ impl OverlayFeature for PowerMenuFeature {
     }
 
     fn poll_background(&mut self) -> OverlayEffect {
-        self.poll_command_with(|error| {
+        self.poll_command_at_with(Instant::now(), |error| {
             crate::platform::error_notification::notify("Power menu", error);
         })
     }
 
+    fn cancel_background(&mut self) {
+        self.cancel_action();
+    }
+
     fn scene(&self, width: i32, height: i32, _caret_visible: bool) -> OverlayScene {
         scene::compose(&self.model, &self.theme, width, height)
+    }
+}
+
+impl Drop for PowerMenuFeature {
+    fn drop(&mut self) {
+        self.cancel_action();
     }
 }
 
@@ -321,6 +401,61 @@ const fn redraw_if(changed: bool) -> OverlayEffect {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::cell::Cell;
+    use std::collections::VecDeque;
+    use std::ffi::OsString;
+    use std::os::unix::process::ExitStatusExt;
+    use std::rc::Rc;
+
+    #[derive(Default)]
+    struct FakeReaperState {
+        pending: Cell<usize>,
+        completions: Cell<usize>,
+    }
+
+    struct FakeAction {
+        program: OsString,
+        completions: VecDeque<io::Result<Option<ExitStatus>>>,
+        reaper: Rc<FakeReaperState>,
+    }
+
+    impl TrackedAction for FakeAction {
+        fn program(&self) -> &OsStr {
+            &self.program
+        }
+
+        fn try_wait(&mut self) -> io::Result<Option<ExitStatus>> {
+            self.completions.pop_front().unwrap_or(Ok(None))
+        }
+
+        fn terminate_and_handoff(self: Box<Self>) {
+            self.reaper.pending.set(self.reaper.pending.get() + 1);
+        }
+    }
+
+    fn fake_action(
+        completions: impl IntoIterator<Item = io::Result<Option<ExitStatus>>>,
+        reaper: Rc<FakeReaperState>,
+    ) -> Box<dyn TrackedAction> {
+        Box::new(FakeAction {
+            program: OsString::from("loginctl"),
+            completions: completions.into_iter().collect(),
+            reaper,
+        })
+    }
+
+    fn running_feature(
+        now: Instant,
+        completions: impl IntoIterator<Item = io::Result<Option<ExitStatus>>>,
+        reaper: Rc<FakeReaperState>,
+    ) -> PowerMenuFeature {
+        let mut feature = sized();
+        feature.running_command = Some(RunningAction {
+            process: fake_action(completions, reaper),
+            deadline: now + ACTION_TIMEOUT,
+        });
+        feature
+    }
 
     fn sized_to(width: i32, height: i32) -> PowerMenuFeature {
         let mut feature = PowerMenuFeature::default();
@@ -518,10 +653,12 @@ mod tests {
     fn a_spawn_failure_after_unmap_is_reported_once_and_still_dismisses() {
         let mut feature = sized();
         let mut reports = Vec::new();
+        let now = Instant::now();
         assert_eq!(feature.perform(SessionAction::Lock), OverlayEffect::None);
         assert_eq!(feature.start_background(None), OverlayBackgroundStart::Hide);
 
-        let effect = feature.launch_pending_with(
+        let effect = feature.launch_pending_at_with(
+            now,
             |_| Err(process::ProcessError::Command("blocked".into())),
             |error| reports.push(error.to_owned()),
         );
@@ -532,14 +669,14 @@ mod tests {
 
     #[test]
     fn a_nonzero_action_completion_is_reported_once_after_the_overlay_is_hidden() {
-        use std::os::unix::process::ExitStatusExt;
-
-        let mut reports = Vec::new();
-        let effect = finish_command(
-            OsStr::new("loginctl"),
-            Ok(ExitStatus::from_raw(1 << 8)),
-            |error| reports.push(error.to_owned()),
+        let now = Instant::now();
+        let mut feature = running_feature(
+            now,
+            [Ok(Some(ExitStatus::from_raw(1 << 8)))],
+            Rc::new(FakeReaperState::default()),
         );
+        let mut reports = Vec::new();
+        let effect = feature.poll_command_at_with(now, |error| reports.push(error.to_owned()));
 
         assert_eq!(effect, OverlayEffect::Dismiss);
         assert_eq!(reports.len(), 1);
@@ -548,17 +685,149 @@ mod tests {
 
     #[test]
     fn a_successful_action_completion_dismisses_without_reporting() {
-        use std::os::unix::process::ExitStatusExt;
-
-        let mut reports = Vec::new();
-        let effect = finish_command(
-            OsStr::new("systemctl"),
-            Ok(ExitStatus::from_raw(0)),
-            |error| reports.push(error.to_owned()),
+        let now = Instant::now();
+        let mut feature = running_feature(
+            now,
+            [Ok(Some(ExitStatus::from_raw(0)))],
+            Rc::new(FakeReaperState::default()),
         );
+        let mut reports = Vec::new();
+        let effect = feature.poll_command_at_with(now, |error| reports.push(error.to_owned()));
 
         assert_eq!(effect, OverlayEffect::Dismiss);
         assert!(reports.is_empty());
+        assert!(!feature.background_active());
+    }
+
+    #[test]
+    fn a_timed_out_action_is_handed_off_and_reported_once() {
+        let now = Instant::now();
+        let reaper = Rc::new(FakeReaperState::default());
+        let mut feature = running_feature(now, [Ok(None)], Rc::clone(&reaper));
+        feature.pending_command = build(SessionAction::Lock);
+        feature.unmap_requested = true;
+        let mut reports = Vec::new();
+
+        assert_eq!(
+            feature.poll_command_at_with(now + ACTION_TIMEOUT, |error| {
+                reports.push(error.to_owned());
+            }),
+            OverlayEffect::Dismiss
+        );
+        assert_eq!(reaper.pending.get(), 1);
+        assert_eq!(reaper.completions.get(), 0);
+        assert_eq!(reports, ["loginctl timed out"]);
+        assert!(!feature.background_active());
+        assert_eq!(
+            feature.poll_command_at_with(now + ACTION_TIMEOUT, |error| {
+                reports.push(error.to_owned());
+            }),
+            OverlayEffect::None
+        );
+        assert_eq!(reports.len(), 1);
+        let launches = Cell::new(0);
+        assert_eq!(
+            feature.launch_pending_at_with(
+                now,
+                |_| {
+                    launches.set(launches.get() + 1);
+                    Ok(fake_action([], Rc::clone(&reaper)))
+                },
+                |error| reports.push(error.to_owned()),
+            ),
+            OverlayEffect::None
+        );
+        assert_eq!(launches.get(), 0);
+    }
+
+    #[test]
+    fn control_cancellation_clears_every_action_state_without_repeating() {
+        let now = Instant::now();
+        let reaper = Rc::new(FakeReaperState::default());
+        let mut feature = running_feature(now, [Ok(None)], Rc::clone(&reaper));
+        feature.pending_command = build(SessionAction::Lock);
+        feature.unmap_requested = true;
+
+        feature.cancel_background();
+        feature.cancel_background();
+
+        assert_eq!(reaper.pending.get(), 1);
+        assert_eq!(reaper.completions.get(), 0);
+        assert!(!feature.background_active());
+        assert_eq!(feature.start_background(None), OverlayBackgroundStart::None);
+    }
+
+    #[test]
+    fn a_wait_failure_is_handed_off_and_reported_once() {
+        let now = Instant::now();
+        let reaper = Rc::new(FakeReaperState::default());
+        let mut feature = running_feature(
+            now,
+            [Err(io::Error::other("wait failed"))],
+            Rc::clone(&reaper),
+        );
+        let mut reports = Vec::new();
+
+        let effect = feature.poll_command_at_with(now, |error| reports.push(error.to_owned()));
+
+        assert_eq!(effect, OverlayEffect::Dismiss);
+        assert_eq!(reaper.pending.get(), 1);
+        assert_eq!(reaper.completions.get(), 0);
+        assert_eq!(reports, ["unable to wait for loginctl: wait failed"]);
+        assert!(!feature.background_active());
+        assert_eq!(
+            feature.poll_command_at_with(now, |error| reports.push(error.to_owned())),
+            OverlayEffect::None
+        );
+        assert_eq!(reports.len(), 1);
+    }
+
+    #[test]
+    fn unmap_handoff_launches_once_and_repeated_polls_only_finish_once() {
+        let now = Instant::now();
+        let reaper = Rc::new(FakeReaperState::default());
+        let mut feature = sized();
+        let launches = Cell::new(0);
+        let mut reports = Vec::new();
+        feature.perform(SessionAction::Lock);
+
+        assert_eq!(feature.start_background(None), OverlayBackgroundStart::Hide);
+        assert_eq!(feature.start_background(None), OverlayBackgroundStart::None);
+        assert_eq!(
+            feature.launch_pending_at_with(
+                now,
+                |_| {
+                    launches.set(launches.get() + 1);
+                    Ok(fake_action(
+                        [Ok(None), Ok(None), Ok(Some(ExitStatus::from_raw(0)))],
+                        Rc::clone(&reaper),
+                    ))
+                },
+                |error| reports.push(error.to_owned()),
+            ),
+            OverlayEffect::None
+        );
+        assert_eq!(launches.get(), 1);
+        assert_eq!(
+            feature.poll_command_at_with(now, |error| reports.push(error.to_owned())),
+            OverlayEffect::None
+        );
+        assert_eq!(
+            feature.poll_command_at_with(now, |error| reports.push(error.to_owned())),
+            OverlayEffect::None
+        );
+        assert_eq!(
+            feature.poll_command_at_with(now, |error| reports.push(error.to_owned())),
+            OverlayEffect::Dismiss
+        );
+        assert_eq!(
+            feature.poll_command_at_with(now, |error| reports.push(error.to_owned())),
+            OverlayEffect::None
+        );
+        assert_eq!(launches.get(), 1);
+        assert_eq!(reaper.pending.get(), 0);
+        assert!(reports.is_empty());
+        assert!(!feature.background_active());
     }
 
     #[test]
