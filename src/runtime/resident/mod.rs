@@ -4616,6 +4616,19 @@ impl ResidentRuntime {
 
     fn destroy_center(&mut self) {
         self.release_focus_grab();
+        // What the panel measured is the panel's, and it is gone. Replaced rather than cleared:
+        // clearing a vector keeps the allocation it grew to, so a history of five hundred cards
+        // would leave its rows behind for a panel nobody is looking at — tens of kilobytes of
+        // outer rows plus every action label it had cloned and every link it had shaped.
+        //
+        // Nothing reads them while it is closed: hover and body resolution both return early
+        // without a renderer, and the next open measures from scratch.
+        self.center_body_lines = Vec::new();
+        self.center_body_geometry = Vec::new();
+        self.center_action_widths = Vec::new();
+        self.center_actions = Vec::new();
+        // An opening that will never finish, because there is no longer anything opening.
+        self.center_openings = HashMap::new();
         let synthetic = self.uses_synthetic_proxies();
         if self.pointer_focus == PointerFocus::Center {
             self.pointer_focus = PointerFocus::None;
@@ -7451,6 +7464,35 @@ mod tests {
                 "a card offers its buttons only while there is something to invoke them on"
             );
         }
+    }
+
+    /// A closed panel is not a panel with a smaller list; it is one that measured nothing.
+    #[test]
+    fn closing_the_centre_releases_what_it_measured() {
+        let mut runtime = runtime_with_notification();
+        runtime.center_body_lines = vec![3; 500];
+        runtime.center_action_widths = vec![vec![40.0]; 500];
+        runtime.center_actions = vec![
+            vec![NotificationAction {
+                key: "open".into(),
+                label: "Open".into(),
+            }];
+            500
+        ];
+        runtime
+            .center_openings
+            .insert(runtime.state.history()[0].id, Duration::ZERO);
+
+        runtime.close_center_presentation();
+
+        // Capacity as well as length: clearing a vector keeps what it grew to, which is most of
+        // what there was to give back.
+        assert_eq!(runtime.center_body_lines.capacity(), 0);
+        assert_eq!(runtime.center_action_widths.capacity(), 0);
+        assert_eq!(runtime.center_actions.capacity(), 0);
+        assert_eq!(runtime.center_body_geometry.capacity(), 0);
+        assert!(runtime.center_openings.is_empty());
+        assert!(!runtime.state.center_open());
     }
 
     /// A column allocates a screen-sized buffer for every card its output could hold, so one
