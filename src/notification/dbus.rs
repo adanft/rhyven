@@ -218,6 +218,19 @@ impl Refusal {
             Self::Flooded => "more calls are queued than one loop turn can take",
         }
     }
+
+    /// What the caller is told, which is the half of this a sender can actually act on.
+    ///
+    /// The log reaches whoever is reading it later; this reaches the process that made the call,
+    /// now. Answering a full mailbox with `Failed` told every sender its own call was wrong, so
+    /// the one response that would have worked — send it again in a moment — looked pointless.
+    /// `LimitsExceeded` is the specification's own name for a server that has run out of room.
+    const fn error(self) -> &'static CStr {
+        match self {
+            Self::Malformed => c"org.freedesktop.DBus.Error.Failed",
+            Self::Flooded => c"org.freedesktop.DBus.Error.LimitsExceeded",
+        }
+    }
 }
 
 impl CallbackState {
@@ -547,7 +560,7 @@ unsafe extern "C" fn method_call(
     unsafe {
         g_dbus_method_invocation_return_dbus_error(
             invocation,
-            c"org.freedesktop.DBus.Error.Failed".as_ptr(),
+            refusal.error().as_ptr(),
             c"".as_ptr(),
         );
     }
@@ -1403,6 +1416,17 @@ mod tests {
     fn a_full_mailbox_is_not_reported_as_a_malformed_call() {
         assert_ne!(Refusal::Flooded.describe(), Refusal::Malformed.describe());
         assert_ne!(Refusal::Flooded.slot(), Refusal::Malformed.slot());
+        // The sender is told too, not only the log. A server out of room answers with the
+        // specification's name for exactly that, so "send it again in a moment" is a response
+        // the caller can tell apart from "your call was wrong".
+        assert_eq!(
+            Refusal::Flooded.error().to_str(),
+            Ok("org.freedesktop.DBus.Error.LimitsExceeded")
+        );
+        assert_eq!(
+            Refusal::Malformed.error().to_str(),
+            Ok("org.freedesktop.DBus.Error.Failed")
+        );
         assert!(
             !Refusal::Flooded.describe().contains("specification"),
             "backpressure is not a specification failure: {}",

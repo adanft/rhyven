@@ -2168,9 +2168,14 @@ impl ResidentRuntime {
                         .receive(*request, self.now(), wall_clock_seconds());
                     let Some(lifecycle) = outcome.accepted else {
                         if self.dbus.is_some() {
+                            // The only way a well-formed arrival is not accepted: the active
+                            // list is full of records this one cannot displace. That is the
+                            // server out of room, the same fact the mailbox reports when it
+                            // fills, and it earns the same answer — a sender told `Failed`
+                            // reads it as its own call being wrong and does not try again.
                             NotificationDbus::return_error(
                                 invocation,
-                                c"org.freedesktop.DBus.Error.Failed",
+                                c"org.freedesktop.DBus.Error.LimitsExceeded",
                                 c"",
                             );
                         }
