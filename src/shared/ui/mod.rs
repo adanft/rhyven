@@ -22,7 +22,9 @@ pub(crate) use pill::Pill;
 pub(crate) use rounded_rect::{Border, Clip, Color, CornerRadii, Rect, RoundedRect};
 pub(crate) use scroll::RowGeometry;
 pub(crate) use text::{
-    CursorStop, EditAction, FontStack, FontWeight, IconGlyph, LineMetrics, Text, TextAlignment,
-    TextConstraint, TextCursorMap, TextInput, TextOverflow, TextStyle, stable_baseline_in_box,
+    ConstrainedTextGeometry, CursorStop, EditAction, FontStack, FontWeight, IconGlyph,
+    LineCursorStop, LineMetrics, Text, TextAlignment, TextConstraint, TextCursorMap, TextInput,
+    TextLineGeometry, TextOverflow, TextRangeSpan, TextStyle, VisibleTextSegment,
+    stable_baseline_in_box,
 };
 pub(crate) use toggle::ToggleSwitch;

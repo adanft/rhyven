@@ -107,11 +107,13 @@ pub(crate) enum CenterIntent {
         id: NotificationId,
         key: String,
     },
-    /// A press inside a body line that carries hyperlinks. Resolving it to a target needs font
-    /// metrics, so the runtime finishes what the layout can only locate.
+    /// A press inside a body band that carries hyperlinks. Resolving a visible link or falling
+    /// through to the default action needs shaped geometry, so the runtime finishes it.
     PressBody {
         index: usize,
-        offset: f32,
+        x: f32,
+        y: f32,
+        maximum_lines: u16,
     },
     /// Show the rest of this notification's body, or stop showing it.
     ToggleExpanded(NotificationId),
@@ -484,9 +486,15 @@ impl CenterLayout {
             return Some(match intent {
                 CardIntent::Dismiss => CenterIntent::Dismiss(row.id),
                 CardIntent::InvokeAction { key } => CenterIntent::InvokeAction { id: row.id, key },
-                CardIntent::PressBody { offset } => CenterIntent::PressBody {
+                CardIntent::PressBody {
+                    x,
+                    y,
+                    maximum_lines,
+                } => CenterIntent::PressBody {
                     index: row.index,
-                    offset,
+                    x,
+                    y,
+                    maximum_lines,
                 },
                 CardIntent::ToggleExpanded => CenterIntent::ToggleExpanded(row.id),
             });
@@ -856,7 +864,9 @@ mod tests {
             ),
             Some(CenterIntent::PressBody {
                 index: 1,
-                offset: 9.0,
+                x: 9.0,
+                y: -14.0,
+                maximum_lines: BODY_LINES,
             })
         );
     }

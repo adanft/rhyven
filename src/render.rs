@@ -11,8 +11,9 @@ use crate::platform::icon::{IconPixels, decode_local_image};
 use crate::platform::icon_worker::IconBitmapKey;
 use crate::platform::wayland::{wl_display, wl_surface};
 use crate::shared::ui::{
-    Border, Clip, Color, CornerRadii, FontStack, FontWeight, IconGlyph, LineMetrics, Rect,
-    RoundedRect, Text, TextAlignment, TextCursorMap, TextOverflow, TextStyle, cover_placement,
+    Border, Clip, Color, ConstrainedTextGeometry, CornerRadii, FontStack, FontWeight, IconGlyph,
+    LineMetrics, Rect, RoundedRect, Text, TextAlignment, TextCursorMap, TextOverflow, TextStyle,
+    cover_placement,
 };
 use std::collections::HashMap;
 use std::ffi::c_void;
@@ -588,6 +589,24 @@ impl Renderer {
             0,
             None,
         )
+    }
+
+    /// Shapes a constrained display run into visible multiline hit and range geometry.
+    pub fn constrained_text_geometry(
+        &mut self,
+        text: Text<'_>,
+    ) -> Result<ConstrainedTextGeometry, String> {
+        if text.style.size <= 0.0 || !text.style.size.is_finite() {
+            return Err("text size must be positive".into());
+        }
+        let pixel_size = text.style.size.round().max(1.0) as u32;
+        if self.fonts.is_none() {
+            self.fonts = Some(FontRasterizer::new()?);
+        }
+        let Some(fonts) = self.fonts.as_mut() else {
+            return Err("font rasterizer could not be initialized".into());
+        };
+        fonts.constrained_geometry(text_run_request(text, pixel_size)?)
     }
 
     /// How many lines a run wraps onto at its own constraint, capped by that constraint's line

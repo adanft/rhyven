@@ -124,8 +124,8 @@ impl GlibContext {
         (!context.is_null()).then_some(Self { context })
     }
 
-    /// The raw context, for the few FFI calls that still name it directly.
-    pub(crate) fn as_raw(&self) -> *mut c_void {
+    #[cfg(test)]
+    fn as_raw(&self) -> *mut c_void {
         self.context
     }
 

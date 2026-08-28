@@ -4,6 +4,7 @@
 //! leaves notification delivery untouched. There is deliberately no `/tmp` fallback, because a
 //! world-writable directory cannot hold private notification content.
 
+use crate::notification::markup::BodyLink;
 use crate::notification::model::{
     HistoryRecord, NotificationAction, NotificationId, Urgency, openable_path,
 };
@@ -40,17 +41,19 @@ const IMAGE_HEADER_BYTES: usize = 8;
 const MAXIMUM_IMAGE_BYTES: usize = 64 * 64 * 4 + IMAGE_HEADER_BYTES;
 /// v5 makes sidecar replacement crash-safe. V4 records can be restored because their text columns
 /// are identical, but their unproven sidecars are invalidated during a bounded one-time migration.
-const LEGACY_FORMAT_HEADER: &str = "wayface-notifications v4";
+const LEGACY_V4_FORMAT_HEADER: &str = "wayface-notifications v4";
+const LEGACY_V5_FORMAT_HEADER: &str = "wayface-notifications v5";
 /// Bumped whenever a field is added, which is what makes an older store fail its header check
 /// and be discarded whole rather than parsed with its columns one position out. History is the
 /// one thing here that is cheap to lose and expensive to misread.
-const FORMAT_HEADER: &str = "wayface-notifications v5";
+const FORMAT_HEADER: &str = "wayface-notifications v6";
 /// The plan's retention budget: at most 500 records OR 64 MiB of stored bytes, whichever binds
 /// first. Image sidecars will draw from this same budget when they land. It doubles as the read
 /// bound, because a file larger than anything we would ever write is corrupt by definition.
 const RETENTION_BYTES: usize = 64 * 1024 * 1024;
 const MAXIMUM_RECORDS: usize = 500;
 const MAXIMUM_ACTIONS: usize = 8;
+const MAXIMUM_LINKS: usize = 16;
 /// XDG's documented default when `$XDG_STATE_HOME` is unset or empty.
 const STATE_HOME_FALLBACK: [&str; 2] = [".local", "state"];
 
@@ -143,6 +146,13 @@ pub(crate) struct Snapshot {
     pub(crate) records: Vec<HistoryRecord>,
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Migration {
+    None,
+    V4,
+    V5,
+}
+
 impl StoreRoot {
     pub(crate) fn open() -> Result<Self, String> {
         Self::open_at(resolve_state_root()?)
@@ -200,16 +210,21 @@ impl StoreRoot {
             return Err("stored history exceeds its size bound".into());
         }
         let text = String::from_utf8(bytes).map_err(|_| "stored history is not UTF-8")?;
-        let (mut snapshot, migrated) = decode_for_load(&text)?;
-        if migrated {
+        let (mut snapshot, migration) = decode_for_load(&text)?;
+        if migration == Migration::V4 {
             // V4 sidecars carry no provenance. Saving the text-only snapshot first invalidates at
-            // most the retained record IDs, then publishes v5, so none can be attached here even
+            // most the retained record IDs, then publishes v6, so none can be attached here even
             // when the best-effort rewrite is interrupted or fails.
             let _ = self.save(&snapshot);
             return Ok(snapshot);
         }
         for record in &mut snapshot.records {
             record.image = self.read_image(record.id);
+        }
+        if migration == Migration::V5 {
+            // V5 sidecars are current and proven. Read them before rewriting the text as v6 so
+            // image planning recognizes the same bytes and leaves those files untouched.
+            let _ = self.save(&snapshot);
         }
         Ok(snapshot)
     }
@@ -422,7 +437,7 @@ impl StoreRoot {
     /// the retention budget binds first.
     pub(crate) fn save(&self, snapshot: &Snapshot) -> Result<usize, String> {
         let directory = self.directory_fd();
-        let retained = retained(&snapshot.records);
+        let retained = retained(&snapshot.records)?;
         // Decided before anything is touched, so an unchanged picture can be left exactly where
         // it is instead of being unlinked and written back byte for byte on every save.
         let plans = self.plan_images(retained);
@@ -437,7 +452,7 @@ impl StoreRoot {
         let _ = unlink_child(directory, HISTORY_TEMPORARY);
         let fd = create_private_file(directory, HISTORY_TEMPORARY)
             .map_err(|error| format!("unable to create the history temporary: {error}"))?;
-        let text = encode(snapshot);
+        let text = encode(snapshot)?;
         let persisted = retained.len();
         if let Err(error) = write_all_and_sync(File::from(fd), text.as_bytes()) {
             let _ = unlink_child(directory, HISTORY_TEMPORARY);
@@ -493,6 +508,7 @@ pub(crate) struct NotificationStoreWorker {
     parker: thread::Thread,
     thread: Option<JoinHandle<()>>,
     disabled: bool,
+    detached: bool,
 }
 impl NotificationStoreWorker {
     pub(crate) fn new(store: StoreRoot) -> Result<Self, String> {
@@ -534,6 +550,7 @@ impl NotificationStoreWorker {
             parker,
             thread: Some(thread),
             disabled: false,
+            detached: false,
         })
     }
     pub(crate) fn fd(&self) -> RawFd {
@@ -598,10 +615,22 @@ impl NotificationStoreWorker {
     pub(crate) fn shutdown(&mut self) {
         let _ = self.shutdown_with_latest(None);
     }
+
+    /// Stops admission and wakes the worker without joining from the resident dispatch path.
+    /// The thread owns clones of everything it still needs and exits after any in-flight save.
+    pub(crate) fn cancel_and_detach(&mut self) {
+        self.disabled = true;
+        self.stop.store(true, Ordering::Release);
+        self.parker.unpark();
+        self.thread.take();
+        self.detached = true;
+    }
 }
 impl Drop for NotificationStoreWorker {
     fn drop(&mut self) {
-        self.shutdown()
+        if !self.detached {
+            self.shutdown();
+        }
     }
 }
 fn run_store_worker(
@@ -721,7 +750,7 @@ fn write_all_and_sync(mut file: File, bytes: &[u8]) -> Result<(), String> {
 
 /// Serializes one record per line. Every text field is escaped so it can contain neither a
 /// space nor a newline, which keeps the parser a plain split with no quoting rules.
-fn encode(snapshot: &Snapshot) -> String {
+fn encode(snapshot: &Snapshot) -> Result<String, String> {
     let mut text = String::from(FORMAT_HEADER);
     text.push('\n');
     text.push_str(if snapshot.dnd_enabled {
@@ -729,7 +758,7 @@ fn encode(snapshot: &Snapshot) -> String {
     } else {
         "dnd 0\n"
     });
-    for record in retained(&snapshot.records) {
+    for record in retained(&snapshot.records)? {
         text.push_str("record ");
         text.push_str(&record.id.get().to_string());
         text.push(' ');
@@ -752,6 +781,60 @@ fn encode(snapshot: &Snapshot) -> String {
         // An empty field is how "no file" is spelled: the column is always there, so the action
         // pairs that follow it always start in the same place.
         text.push_str(&escape(record.file.as_deref().unwrap_or_default()));
+        let actions = record.actions.iter().take(MAXIMUM_ACTIONS);
+        text.push(' ');
+        text.push_str(&actions.len().to_string());
+        for action in actions {
+            text.push(' ');
+            text.push_str(&escape(&action.key));
+            text.push(' ');
+            text.push_str(&escape(&action.label));
+        }
+        text.push(' ');
+        text.push_str(&record.body_links.len().to_string());
+        for link in &record.body_links {
+            text.push(' ');
+            text.push_str(&link.range.start.to_string());
+            text.push(' ');
+            text.push_str(&link.range.end.to_string());
+            text.push(' ');
+            text.push_str(&escape(&link.target));
+        }
+        text.push('\n');
+    }
+    Ok(text)
+}
+
+#[cfg(test)]
+fn encode_legacy(snapshot: &Snapshot, header: &str) -> String {
+    let mut text = format!(
+        "{header}\n{}",
+        if snapshot.dnd_enabled {
+            "dnd 1\n"
+        } else {
+            "dnd 0\n"
+        }
+    );
+    for record in retained(&snapshot.records).expect("legacy fixture records are valid") {
+        text.push_str("record ");
+        text.push_str(&record.id.get().to_string());
+        text.push(' ');
+        text.push_str(urgency_code(record.urgency));
+        text.push(' ');
+        text.push_str(if record.unread { "1" } else { "0" });
+        text.push(' ');
+        text.push_str(&record.received_unix.to_string());
+        for field in [
+            record.app_name.as_str(),
+            record.app_icon.as_str(),
+            record.desktop_entry.as_str(),
+            record.summary.as_str(),
+            record.body.as_str(),
+            record.file.as_deref().unwrap_or_default(),
+        ] {
+            text.push(' ');
+            text.push_str(&escape(field));
+        }
         for action in record.actions.iter().take(MAXIMUM_ACTIONS) {
             text.push(' ');
             text.push_str(&escape(&action.key));
@@ -766,10 +849,11 @@ fn encode(snapshot: &Snapshot) -> String {
 /// Applies both retention bounds. History is newest-first, so keeping a prefix is exactly the
 /// deterministic "evict the oldest" rule, and one oversized record cannot starve the newer ones
 /// behind it: the scan stops at the first record that does not fit.
-fn retained(records: &[HistoryRecord]) -> &[HistoryRecord] {
+fn retained(records: &[HistoryRecord]) -> Result<&[HistoryRecord], String> {
     let mut used = FORMAT_HEADER.len() + "\n".len() + "dnd 0\n".len();
     let mut kept = 0;
     for record in records.iter().take(MAXIMUM_RECORDS) {
+        validate_record_links(record)?;
         let line = encoded_record_len(record);
         if used.saturating_add(line) > RETENTION_BYTES {
             break;
@@ -777,7 +861,21 @@ fn retained(records: &[HistoryRecord]) -> &[HistoryRecord] {
         used += line;
         kept += 1;
     }
-    &records[..kept]
+    Ok(&records[..kept])
+}
+
+fn validate_record_links(record: &HistoryRecord) -> Result<(), String> {
+    if record.body_links.len() > MAXIMUM_LINKS {
+        return Err("notification history record exceeds its link bound".into());
+    }
+    if record
+        .body_links
+        .iter()
+        .any(|link| !link.is_valid_for(&record.body))
+    {
+        return Err("notification history record contains an invalid link".into());
+    }
+    Ok(())
 }
 
 /// Measures a record's encoded line without building it, so applying the byte bound costs no
@@ -803,14 +901,30 @@ fn encoded_record_len(record: &HistoryRecord) -> usize {
         + escaped_len(&record.body)
         + 1
         + escaped_len(record.file.as_deref().unwrap_or_default())
+        + 1
+        + decimal_len_usize(record.actions.len().min(MAXIMUM_ACTIONS))
+        + 1
+        + decimal_len_usize(record.body_links.len())
         + "\n".len();
     for action in record.actions.iter().take(MAXIMUM_ACTIONS) {
         length += 1 + escaped_len(&action.key) + 1 + escaped_len(&action.label);
+    }
+    for link in &record.body_links {
+        length += 1
+            + decimal_len_usize(link.range.start)
+            + 1
+            + decimal_len_usize(link.range.end)
+            + 1
+            + escaped_len(&link.target);
     }
     length
 }
 
 fn decimal_len(value: u32) -> usize {
+    value.to_string().len()
+}
+
+fn decimal_len_usize(value: usize) -> usize {
     value.to_string().len()
 }
 
@@ -827,8 +941,16 @@ fn escaped_len(value: &str) -> usize {
 /// Rejects the whole file on any structural problem. Partially trusting a corrupt store would
 /// silently resurrect a subset of history with no way to tell which part survived.
 fn decode(text: &str) -> Result<Snapshot, String> {
+    decode_with(text, FORMAT_HEADER, decode_v6_record)
+}
+
+fn decode_with(
+    text: &str,
+    header: &str,
+    decode_record: fn(&str) -> Result<HistoryRecord, String>,
+) -> Result<Snapshot, String> {
     let mut lines = text.lines();
-    if lines.next() != Some(FORMAT_HEADER) {
+    if lines.next() != Some(header) {
         return Err("stored history has an unsupported format".into());
     }
     let dnd_enabled = match lines.next() {
@@ -849,23 +971,39 @@ fn decode(text: &str) -> Result<Snapshot, String> {
     })
 }
 
-/// Accepts the one legacy format whose record columns are identical to the current format.
-/// The boolean tells `load` that its sidecars have no provenance and must not be read.
-fn decode_for_load(text: &str) -> Result<(Snapshot, bool), String> {
-    if text.lines().next() != Some(LEGACY_FORMAT_HEADER) {
-        return decode(text).map(|snapshot| (snapshot, false));
+/// Keeps both legacy formats isolated from the active writer. V4 and v5 share their record shape,
+/// but only v4 has untrusted sidecars.
+fn decode_for_load(text: &str) -> Result<(Snapshot, Migration), String> {
+    match text.lines().next() {
+        Some(LEGACY_V4_FORMAT_HEADER) => {
+            decode_with(text, LEGACY_V4_FORMAT_HEADER, decode_legacy_record)
+                .map(|snapshot| (snapshot, Migration::V4))
+        }
+        Some(LEGACY_V5_FORMAT_HEADER) => {
+            decode_with(text, LEGACY_V5_FORMAT_HEADER, decode_legacy_record)
+                .map(|snapshot| (snapshot, Migration::V5))
+        }
+        _ => decode(text).map(|snapshot| (snapshot, Migration::None)),
     }
-    let body = text
-        .strip_prefix(LEGACY_FORMAT_HEADER)
-        .ok_or("stored history has an unsupported format")?;
-    let mut migrated = String::with_capacity(FORMAT_HEADER.len().saturating_add(body.len()));
-    migrated.push_str(FORMAT_HEADER);
-    migrated.push_str(body);
-    decode(&migrated).map(|snapshot| (snapshot, true))
 }
 
-fn decode_record(line: &str) -> Result<HistoryRecord, String> {
-    let mut fields = line.split(' ');
+struct DecodedRecordPrefix {
+    image: Option<IconPixels>,
+    file: Option<String>,
+    id: NotificationId,
+    app_name: String,
+    app_icon: String,
+    desktop_entry: String,
+    summary: String,
+    body: String,
+    urgency: Urgency,
+    unread: bool,
+    received_unix: u64,
+}
+
+fn decode_record_prefix(
+    fields: &mut std::str::Split<'_, char>,
+) -> Result<DecodedRecordPrefix, String> {
     if fields.next() != Some("record") {
         return Err("stored history has an unknown entry".into());
     }
@@ -895,6 +1033,24 @@ fn decode_record(line: &str) -> Result<HistoryRecord, String> {
     let file = unescape(next()?)
         .ok()
         .filter(|path| !path.is_empty() && openable_path(path));
+    Ok(DecodedRecordPrefix {
+        image: None,
+        file,
+        id,
+        app_name,
+        app_icon,
+        desktop_entry,
+        summary,
+        body,
+        urgency,
+        unread,
+        received_unix,
+    })
+}
+
+fn decode_legacy_record(line: &str) -> Result<HistoryRecord, String> {
+    let mut fields = line.split(' ');
+    let prefix = decode_record_prefix(&mut fields)?;
     let mut actions = Vec::new();
     while let Some(key) = fields.next() {
         let label = fields
@@ -909,24 +1065,100 @@ fn decode_record(line: &str) -> Result<HistoryRecord, String> {
         });
     }
     Ok(HistoryRecord {
-        // The durable format has no room for a bitmap, so a restored record shows its
-        // application's icon — which is what every record showed before images existed.
-        image: None,
-        file,
-        id,
-        app_name,
-        app_icon,
-        desktop_entry,
-        summary,
-        body,
+        image: prefix.image,
+        file: prefix.file,
+        id: prefix.id,
+        app_name: prefix.app_name,
+        app_icon: prefix.app_icon,
+        desktop_entry: prefix.desktop_entry,
+        summary: prefix.summary,
+        body: prefix.body,
         actions,
-        // The v1 format has no link section, so a restored record keeps its text and loses its
-        // targets. Storing a range without the text it was measured against would be worse.
+        // Legacy records predate durable links. Their text survives and their targets stay empty.
         body_links: Vec::new(),
-        urgency,
-        unread,
-        received_unix,
+        urgency: prefix.urgency,
+        unread: prefix.unread,
+        received_unix: prefix.received_unix,
     })
+}
+
+fn decode_v6_record(line: &str) -> Result<HistoryRecord, String> {
+    let mut fields = line.split(' ');
+    let prefix = decode_record_prefix(&mut fields)?;
+    let action_count = decode_count(
+        fields
+            .next()
+            .ok_or("stored history entry has no action count")?,
+        MAXIMUM_ACTIONS,
+        "action",
+    )?;
+    let mut actions = Vec::with_capacity(action_count);
+    for _ in 0..action_count {
+        let key = fields
+            .next()
+            .ok_or("stored history entry has a truncated action")?;
+        let label = fields
+            .next()
+            .ok_or("stored history entry has an unpaired action")?;
+        actions.push(NotificationAction {
+            key: unescape(key)?,
+            label: unescape(label)?,
+        });
+    }
+    let link_count = decode_count(
+        fields
+            .next()
+            .ok_or("stored history entry has no link count")?,
+        MAXIMUM_LINKS,
+        "link",
+    )?;
+    let mut body_links = Vec::with_capacity(link_count);
+    for _ in 0..link_count {
+        let start = fields
+            .next()
+            .ok_or("stored history entry has a truncated link")?
+            .parse::<usize>()
+            .map_err(|_| "stored history entry has an invalid link start")?;
+        let end = fields
+            .next()
+            .ok_or("stored history entry has a truncated link")?
+            .parse::<usize>()
+            .map_err(|_| "stored history entry has an invalid link end")?;
+        let target = unescape(
+            fields
+                .next()
+                .ok_or("stored history entry has a truncated link")?,
+        )?;
+        let link = BodyLink::new(&prefix.body, start..end, target)
+            .ok_or("stored history entry has an invalid link")?;
+        body_links.push(link);
+    }
+    if fields.next().is_some() {
+        return Err("stored history entry has trailing fields".into());
+    }
+    Ok(HistoryRecord {
+        image: prefix.image,
+        file: prefix.file,
+        id: prefix.id,
+        app_name: prefix.app_name,
+        app_icon: prefix.app_icon,
+        desktop_entry: prefix.desktop_entry,
+        summary: prefix.summary,
+        body: prefix.body,
+        actions,
+        body_links,
+        urgency: prefix.urgency,
+        unread: prefix.unread,
+        received_unix: prefix.received_unix,
+    })
+}
+
+fn decode_count(field: &str, maximum: usize, kind: &str) -> Result<usize, String> {
+    field
+        .parse::<usize>()
+        .ok()
+        .filter(|&count| count <= maximum)
+        .ok_or_else(|| format!("stored history entry has an invalid {kind} count"))
 }
 
 const fn urgency_code(urgency: Urgency) -> &'static str {
@@ -1125,6 +1357,24 @@ mod tests {
         );
     }
 
+    #[test]
+    fn store_worker_can_cancel_without_joining_the_dispatch_path() {
+        let mut worker =
+            NotificationStoreWorker::new_with_saver(|snapshot| Ok(snapshot.records.len()))
+                .expect("test worker starts");
+
+        worker.cancel_and_detach();
+
+        assert!(worker.disabled);
+        assert!(worker.detached);
+        assert!(worker.thread.is_none());
+        assert!(worker.stop.load(Ordering::Acquire));
+        assert_eq!(
+            worker.submit(1, Snapshot::default()),
+            SaveAdmission::Disabled
+        );
+    }
+
     fn temporary_root(label: &str) -> std::path::PathBuf {
         let root = std::env::temp_dir().join(format!(
             "wayface-store-{label}-{}-{:?}",
@@ -1181,11 +1431,72 @@ mod tests {
             records: vec![awkward, record(1, "plain", "body")],
         };
 
-        let encoded = encode(&snapshot);
+        let encoded = encode(&snapshot).expect("valid snapshot encodes");
 
         // Escaping must keep every record on exactly one line: header, dnd, two records.
         assert_eq!(encoded.lines().count(), 4);
         assert_eq!(decode(&encoded), Ok(snapshot));
+    }
+
+    #[test]
+    fn v6_round_trips_exact_links_and_their_click_ranges() {
+        let mut linked = record(8, "links", "prefix linked suffix");
+        linked.body_links = vec![
+            BodyLink::new(
+                &linked.body,
+                7..13,
+                "https://example.com/a b".replace(' ', "%20"),
+            )
+            .expect("valid HTTPS link"),
+            BodyLink::new(&linked.body, 14..20, "mailto:user@example.com".into())
+                .expect("valid mail link"),
+        ];
+        let snapshot = Snapshot {
+            dnd_enabled: false,
+            records: vec![linked],
+        };
+
+        let encoded = encode(&snapshot).expect("linked snapshot encodes");
+        let restored = decode(&encoded).expect("linked snapshot decodes");
+
+        assert_eq!(restored, snapshot);
+        assert_eq!(
+            &restored.records[0].body[restored.records[0].body_links[0].range.clone()],
+            "linked"
+        );
+        assert_eq!(
+            &restored.records[0].body[restored.records[0].body_links[1].range.clone()],
+            "suffix"
+        );
+    }
+
+    #[test]
+    fn v6_rejects_unsafe_malformed_and_non_boundary_links() {
+        for link_fields in [
+            "1 0 0 https://example.com",
+            "1 1 2 https://example.com",
+            "1 0 99 https://example.com",
+            "1 0 2 file:///tmp/local",
+            "1 0 2 https://exa\\smple.com",
+        ] {
+            let text = format!(
+                "{FORMAT_HEADER}\ndnd 0\nrecord 3 1 1 1700000000 app icon entry summary élink  0 {link_fields}\n"
+            );
+            assert!(decode(&text).is_err(), "accepted {link_fields}");
+        }
+
+        let mut invalid = record(4, "invalid", "body");
+        invalid.body_links.push(BodyLink {
+            range: 0..99,
+            target: "https://example.com".into(),
+        });
+        assert!(
+            encode(&Snapshot {
+                dnd_enabled: false,
+                records: vec![invalid],
+            })
+            .is_err()
+        );
     }
 
     #[test]
@@ -1196,14 +1507,15 @@ mod tests {
         let valid = encode(&Snapshot {
             dnd_enabled: false,
             records: Vec::new(),
-        });
+        })
+        .expect("empty snapshot encodes");
         for path in ["relative/one.png", "file:///etc/passwd", "~/one.png"] {
-            let line = format!("{valid}record 3 1 1 1700000000 app icon entry s b {path}\n");
+            let line = format!("{valid}record 3 1 1 1700000000 app icon entry s b {path} 0 0\n");
             let restored = decode(&line).expect("the record itself is well formed");
             assert_eq!(restored.records[0].file, None, "{path} came back");
         }
         // And one that is stays.
-        let line = format!("{valid}record 3 1 1 1700000000 app icon entry s b /tmp/one.png\n");
+        let line = format!("{valid}record 3 1 1 1700000000 app icon entry s b /tmp/one.png 0 0\n");
         assert_eq!(
             decode(&line).expect("well formed").records[0]
                 .file
@@ -1219,7 +1531,10 @@ mod tests {
                 dnd_enabled,
                 records: Vec::new(),
             };
-            assert_eq!(decode(&encode(&snapshot)), Ok(snapshot));
+            assert_eq!(
+                decode(&encode(&snapshot).expect("snapshot encodes")),
+                Ok(snapshot)
+            );
         }
     }
 
@@ -1228,12 +1543,13 @@ mod tests {
         let valid = encode(&Snapshot {
             dnd_enabled: false,
             records: vec![record(1, "kept", "body")],
-        });
+        })
+        .expect("valid snapshot encodes");
 
         assert!(decode("").is_err());
         // Neither an older nor a newer format is half-trusted: only this exact one is read.
         assert!(decode("wayface-notifications v3\ndnd 0\n").is_err());
-        assert!(decode("wayface-notifications v6\ndnd 0\n").is_err());
+        assert!(decode("wayface-notifications v7\ndnd 0\n").is_err());
         assert!(decode("wayface-notifications v5\n").is_err());
         assert!(decode("wayface-notifications v5\ndnd maybe\n").is_err());
         // One bad entry invalidates the file: a partial restore would silently lose records
@@ -1292,12 +1608,21 @@ mod tests {
                 label: String::new(),
             },
         ];
+        awkward.body_links = vec![
+            BodyLink::new(
+                &awkward.body,
+                0..4,
+                "https://example.com/a path".replace(' ', "%20"),
+            )
+            .expect("valid link"),
+        ];
 
         for sample in [record(1, "", ""), record(42, "plain", "body"), awkward] {
             let encoded = encode(&Snapshot {
                 dnd_enabled: false,
                 records: vec![sample.clone()],
-            });
+            })
+            .expect("sample encodes");
             let line = encoded
                 .strip_prefix(&format!("{FORMAT_HEADER}\ndnd 0\n"))
                 .expect("the header is written first");
@@ -1317,7 +1642,7 @@ mod tests {
         let newest = bulky[0].id;
         let oldest = bulky[bulky.len() - 1].id;
 
-        let kept = retained(&bulky);
+        let kept = retained(&bulky).expect("records are valid");
 
         assert_eq!(kept.len(), bulky.len());
         assert_eq!(kept[0].id, newest);
@@ -1333,17 +1658,48 @@ mod tests {
             .collect();
         let newest = records[0].id;
 
-        let kept = retained(&records);
+        let kept = retained(&records).expect("records are valid");
         let encoded = encode(&Snapshot {
             dnd_enabled: false,
             records: records.clone(),
-        });
+        })
+        .expect("snapshot encodes");
 
         assert!(kept.len() < records.len());
         assert_eq!(kept[0].id, newest);
         assert!(encoded.len() <= RETENTION_BYTES);
         // What the store writes is exactly what it reports keeping.
         assert_eq!(encoded.lines().count(), kept.len() + 2);
+    }
+
+    #[test]
+    fn link_heavy_history_stays_inside_the_64_mib_retention_budget() {
+        let target = format!("https://{}", "x".repeat(2 * 1024 - "https://".len()));
+        let mut records: Vec<_> = (1..=300_u32)
+            .rev()
+            .map(|id| record(id, "summary", &format!("a{}", "b".repeat(200_000))))
+            .collect();
+        for record in &mut records {
+            record.body_links = (0..MAXIMUM_LINKS)
+                .map(|_| BodyLink::new(&record.body, 0..1, target.clone()).expect("bounded link"))
+                .collect();
+        }
+
+        let kept = retained(&records).expect("link-heavy records are valid");
+        let encoded = encode(&Snapshot {
+            dnd_enabled: false,
+            records: records.clone(),
+        })
+        .expect("link-heavy snapshot encodes");
+
+        assert!(kept.len() < records.len());
+        assert!(encoded.len() <= RETENTION_BYTES);
+        assert_eq!(encoded.lines().count(), kept.len() + 2);
+        let measured = FORMAT_HEADER.len()
+            + 1
+            + "dnd 0\n".len()
+            + kept.iter().map(encoded_record_len).sum::<usize>();
+        assert_eq!(encoded.len(), measured);
     }
 
     #[test]
@@ -1355,7 +1711,7 @@ mod tests {
                 .collect(),
         };
 
-        let encoded = encode(&snapshot);
+        let encoded = encode(&snapshot).expect("snapshot encodes");
 
         assert_eq!(encoded.lines().count(), MAXIMUM_RECORDS + 2);
         assert_eq!(
@@ -1366,7 +1722,7 @@ mod tests {
             MAXIMUM_RECORDS
         );
         let overflowing =
-            format!("{encoded}record 9999 1 1 1700000000 app icon entry extra body\n");
+            format!("{encoded}record 9999 1 1 1700000000 app icon entry extra body 0 0\n");
         assert!(decode(&overflowing).is_err());
     }
 
@@ -1642,16 +1998,15 @@ mod tests {
     fn sidecar_removal_failure_keeps_the_previous_history_authoritative() {
         let root = temporary_root("image-invalidation-removal-failure");
         let mut store = StoreRoot::open_at(explicit(&root)).expect("the store opens");
+        let previous_snapshot = Snapshot {
+            dnd_enabled: false,
+            records: vec![with_image(record(1, "previous", "body"), 2)],
+        };
         store
-            .save(&Snapshot {
-                dnd_enabled: false,
-                records: vec![with_image(record(1, "previous", "body"), 2)],
-            })
+            .save(&previous_snapshot)
             .expect("the previous snapshot saves");
         let history = root.join("wayface/notifications/history");
-        let previous = fs::read_to_string(&history)
-            .expect("the previous history is readable")
-            .replacen(FORMAT_HEADER, LEGACY_FORMAT_HEADER, 1);
+        let previous = encode_legacy(&previous_snapshot, LEGACY_V4_FORMAT_HEADER);
         fs::write(&history, &previous).expect("the legacy history is installed");
         store.images = File::open(&history)
             .expect("the history descriptor opens")
@@ -1726,9 +2081,7 @@ mod tests {
         };
         store.save(&snapshot).expect("the current snapshot saves");
         let history = root.join("wayface/notifications/history");
-        let legacy = fs::read_to_string(&history)
-            .expect("the current history is readable")
-            .replacen(FORMAT_HEADER, LEGACY_FORMAT_HEADER, 1);
+        let legacy = encode_legacy(&snapshot, LEGACY_V4_FORMAT_HEADER);
         fs::write(&history, legacy).expect("the legacy header is installed");
 
         let restored = store.load().expect("the legacy snapshot migrates");
@@ -1736,6 +2089,40 @@ mod tests {
         assert_eq!(restored.records[0].summary, "legacy");
         assert!(restored.records[0].image.is_none());
         assert!(!root.join("wayface/notifications/images/7").exists());
+        assert_eq!(
+            fs::read_to_string(&history)
+                .expect("the migrated history is readable")
+                .lines()
+                .next(),
+            Some(FORMAT_HEADER)
+        );
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn v5_migration_preserves_records_actions_and_image_sidecars() {
+        let root = temporary_root("image-v5-migration");
+        let store = StoreRoot::open_at(explicit(&root)).expect("the store opens");
+        let mut legacy_record = with_image(record(9, "legacy v5", "body"), 2);
+        legacy_record.file = Some("/tmp/capture.png".into());
+        legacy_record.actions = vec![NotificationAction {
+            key: "open".into(),
+            label: "Open".into(),
+        }];
+        let snapshot = Snapshot {
+            dnd_enabled: true,
+            records: vec![legacy_record],
+        };
+        store.save(&snapshot).expect("the current snapshot saves");
+        let history = root.join("wayface/notifications/history");
+        fs::write(&history, encode_legacy(&snapshot, LEGACY_V5_FORMAT_HEADER))
+            .expect("the v5 history is installed");
+
+        let restored = store.load().expect("the v5 snapshot migrates");
+
+        assert_eq!(restored, snapshot);
+        assert!(restored.records[0].body_links.is_empty());
+        assert!(root.join("wayface/notifications/images/9").exists());
         assert_eq!(
             fs::read_to_string(&history)
                 .expect("the migrated history is readable")
@@ -1873,7 +2260,7 @@ mod tests {
         let snapshot = three_pictures();
         store.save(&snapshot).expect("the first snapshot saves");
 
-        let plans = store.plan_images(retained(&snapshot.records));
+        let plans = store.plan_images(retained(&snapshot.records).expect("records are valid"));
 
         // No plan asks for an unlink, so the save issues none, so there is no moment during it
         // at which the directory is any emptier than it was before.
@@ -1969,7 +2356,7 @@ mod tests {
 
         let restarted = StoreRoot::open_at(explicit(&root)).expect("the store reopens");
         let restored = restarted.load().expect("the snapshot loads");
-        let plans = restarted.plan_images(retained(&restored.records));
+        let plans = restarted.plan_images(retained(&restored.records).expect("records are valid"));
         restarted.save(&restored).expect("the first save succeeds");
 
         assert!(plans.iter().all(|plan| !plan.invalidate));

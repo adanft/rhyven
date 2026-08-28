@@ -120,6 +120,18 @@ impl Server {
         })
     }
 
+    #[cfg(test)]
+    pub(crate) fn test_stub() -> Self {
+        let descriptor = || fs::File::open("/dev/null").expect("test descriptor").into();
+        Self {
+            _root: descriptor(),
+            directory: descriptor(),
+            _lock: descriptor(),
+            listener: descriptor(),
+            peers: Vec::new(),
+        }
+    }
+
     pub(crate) fn append_poll_fds(&self, fds: &mut Vec<PollFd>) -> usize {
         let start = fds.len();
         fds.push(PollFd {

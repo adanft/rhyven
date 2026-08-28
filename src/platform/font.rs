@@ -11,8 +11,8 @@ use super::cairo::{
     cairo_surface_destroy, cairo_surface_flush, cairo_surface_status,
 };
 use crate::shared::ui::{
-    Color, CursorStop, FontStack, FontWeight, LineMetrics, TextAlignment, TextCursorMap,
-    TextOverflow,
+    Color, ConstrainedTextGeometry, CursorStop, FontStack, FontWeight, LineCursorStop, LineMetrics,
+    TextAlignment, TextCursorMap, TextLineGeometry, TextOverflow, VisibleTextSegment,
 };
 use std::ffi::{c_char, c_double, c_int, c_void};
 use std::ops::Range;
@@ -24,6 +24,7 @@ const PANGO_ALIGN_RIGHT: c_int = 2;
 const PANGO_ELLIPSIZE_NONE: c_int = 0;
 const PANGO_ELLIPSIZE_MIDDLE: c_int = 2;
 const PANGO_ELLIPSIZE_END: c_int = 3;
+const PANGO_ANALYSIS_FLAG_IS_ELLIPSIS: u8 = 1 << 1;
 const CAIRO_STATUS_SUCCESS: c_int = 0;
 const CAIRO_FORMAT_ARGB32: c_int = 0;
 const CAIRO_FORMAT_A8: c_int = 2;
@@ -53,6 +54,41 @@ struct PangoFontDescription {
 #[repr(C)]
 struct PangoLayoutLine {
     _private: [u8; 0],
+}
+
+#[repr(C)]
+struct PangoLayoutIter {
+    _private: [u8; 0],
+}
+
+#[repr(C)]
+struct PangoAnalysis {
+    shape_engine: *mut c_void,
+    lang_engine: *mut c_void,
+    font: *mut c_void,
+    level: u8,
+    gravity: u8,
+    flags: u8,
+    script: u8,
+    language: *mut c_void,
+    extra_attrs: *mut c_void,
+}
+
+#[repr(C)]
+struct PangoItem {
+    offset: c_int,
+    length: c_int,
+    num_chars: c_int,
+    analysis: PangoAnalysis,
+}
+
+#[repr(C)]
+struct PangoGlyphItem {
+    item: *mut PangoItem,
+    glyphs: *mut c_void,
+    y_offset: c_int,
+    start_x_offset: c_int,
+    end_x_offset: c_int,
 }
 
 #[repr(transparent)]
@@ -119,6 +155,26 @@ unsafe extern "C" {
         layout: *mut PangoLayout,
         line: c_int,
     ) -> *mut PangoLayoutLine;
+    fn pango_layout_get_iter(layout: *mut PangoLayout) -> *mut PangoLayoutIter;
+    fn pango_layout_iter_free(iter: *mut PangoLayoutIter);
+    fn pango_layout_iter_get_line_readonly(iter: *mut PangoLayoutIter) -> *mut PangoLayoutLine;
+    fn pango_layout_iter_get_line_extents(
+        iter: *mut PangoLayoutIter,
+        ink_rect: *mut PangoRectangle,
+        logical_rect: *mut PangoRectangle,
+    );
+    fn pango_layout_iter_get_baseline(iter: *mut PangoLayoutIter) -> c_int;
+    fn pango_layout_iter_next_line(iter: *mut PangoLayoutIter) -> c_int;
+    fn pango_layout_iter_get_run_readonly(iter: *mut PangoLayoutIter) -> *mut PangoGlyphItem;
+    fn pango_layout_iter_next_run(iter: *mut PangoLayoutIter) -> c_int;
+    fn pango_layout_line_get_start_index(line: *mut PangoLayoutLine) -> c_int;
+    fn pango_layout_line_get_length(line: *mut PangoLayoutLine) -> c_int;
+    fn pango_layout_line_index_to_x(
+        line: *mut PangoLayoutLine,
+        index: c_int,
+        trailing: c_int,
+        x_pos: *mut c_int,
+    );
     fn pango_layout_line_get_x_ranges(
         line: *mut PangoLayoutLine,
         start_index: c_int,
@@ -337,6 +393,16 @@ impl FontRasterizer {
     ) -> Result<TextCursorMap, String> {
         let layout = self.create_layout(request)?;
         layout.cursor_map(request.content, revision, selection)
+    }
+
+    /// Produces visible, byte-indexed line geometry for the exact constrained layout rasterized
+    /// by [`Self::rasterize`].
+    pub fn constrained_geometry(
+        &mut self,
+        request: TextRunRequest<'_>,
+    ) -> Result<ConstrainedTextGeometry, String> {
+        let layout = self.create_layout(request)?;
+        layout.constrained_geometry(request.content)
     }
 
     /// Returns Pango's logical single-line metrics for the requested font.
@@ -572,6 +638,147 @@ struct LayoutOwner {
 }
 
 impl LayoutOwner {
+    fn constrained_geometry(&self, text: &str) -> Result<ConstrainedTextGeometry, String> {
+        let mut byte_offsets: Vec<usize> = text.char_indices().map(|(index, _)| index).collect();
+        byte_offsets.push(text.len());
+        let mut attr_count = 0;
+        // SAFETY: `raw` is live; Pango retains ownership of the readonly attributes.
+        let attrs = unsafe { pango_layout_get_log_attrs_readonly(self.raw, &mut attr_count) };
+        let attr_count =
+            usize::try_from(attr_count).map_err(|_| "Pango returned invalid log attributes")?;
+        if attrs.is_null() || attr_count < byte_offsets.len() {
+            return Err("Pango returned incomplete log attributes".into());
+        }
+        // SAFETY: Pango reports `attr_count` live entries for this unchanged layout.
+        let attrs = unsafe { std::slice::from_raw_parts(attrs, attr_count) };
+        let visible_ranges = self.visible_ranges(text.len())?;
+        let iter = LayoutIterOwner::new(self.raw)?;
+        let mut lines = Vec::new();
+        loop {
+            // SAFETY: `iter.raw` is live and points at the current line.
+            let line = unsafe { pango_layout_iter_get_line_readonly(iter.raw) };
+            if line.is_null() {
+                break;
+            }
+            // SAFETY: the line belongs to this unchanged layout.
+            let start = unsafe { pango_layout_line_get_start_index(line) };
+            let length = unsafe { pango_layout_line_get_length(line) };
+            let start =
+                usize::try_from(start).map_err(|_| "Pango returned an invalid line start")?;
+            let length =
+                usize::try_from(length).map_err(|_| "Pango returned an invalid line length")?;
+            let end = start
+                .checked_add(length)
+                .filter(|&end| end <= text.len())
+                .ok_or("Pango returned an invalid line range")?;
+            if !text.is_char_boundary(start) || !text.is_char_boundary(end) {
+                return Err("Pango returned a line outside UTF-8 boundaries".into());
+            }
+            let mut logical = PangoRectangle {
+                x: 0,
+                y: 0,
+                width: 0,
+                height: 0,
+            };
+            // SAFETY: `iter.raw` is live and `logical` is writable.
+            unsafe {
+                pango_layout_iter_get_line_extents(iter.raw, std::ptr::null_mut(), &mut logical)
+            };
+            // SAFETY: `iter.raw` is live and names the same current line.
+            let baseline = unsafe { pango_layout_iter_get_baseline(iter.raw) };
+            let mut stops = Vec::new();
+            for (character, &byte) in byte_offsets.iter().enumerate() {
+                if byte < start || byte > end {
+                    continue;
+                }
+                if !visible_ranges
+                    .iter()
+                    .any(|range| range.start <= byte && byte <= range.end)
+                {
+                    continue;
+                }
+                let attr = &attrs[character];
+                if byte != start && byte != end && !attr.cursor_position() {
+                    continue;
+                }
+                let index = c_int::try_from(byte).map_err(|_| "text index exceeds Pango limits")?;
+                let mut x = 0;
+                // SAFETY: the line is live, `index` lies on it, and `x` is writable.
+                unsafe { pango_layout_line_index_to_x(line, index, 0, &mut x) };
+                let stop = LineCursorStop {
+                    byte,
+                    x: x as f32 / PANGO_SCALE as f32,
+                };
+                // Ellipsized bytes collapse to one cursor position. Keeping only the first makes
+                // the collapsed tail non-visible while retaining the ellipsis boundary itself.
+                if stops
+                    .last()
+                    .is_none_or(|previous: &LineCursorStop| previous.x != stop.x)
+                {
+                    stops.push(stop);
+                }
+            }
+            let segments = stops
+                .windows(2)
+                .filter_map(|pair| {
+                    let left = pair[0];
+                    let right = pair[1];
+                    (left.byte < right.byte
+                        && left.x != right.x
+                        && visible_ranges
+                            .iter()
+                            .any(|range| range.start <= left.byte && right.byte <= range.end))
+                    .then_some(VisibleTextSegment {
+                        bytes: left.byte..right.byte,
+                        x: left.x.min(right.x)..left.x.max(right.x),
+                    })
+                })
+                .collect();
+            if !stops.is_empty() {
+                lines.push(TextLineGeometry {
+                    top: logical.y as f32 / PANGO_SCALE as f32,
+                    bottom: logical.y.saturating_add(logical.height) as f32 / PANGO_SCALE as f32,
+                    baseline: baseline as f32 / PANGO_SCALE as f32,
+                    stops,
+                    segments,
+                });
+            }
+            // SAFETY: `iter.raw` is live; zero means the current line was the last one.
+            if unsafe { pango_layout_iter_next_line(iter.raw) } == 0 {
+                break;
+            }
+        }
+        Ok(ConstrainedTextGeometry::from_shaped(text.len(), lines))
+    }
+
+    fn visible_ranges(&self, text_len: usize) -> Result<Vec<Range<usize>>, String> {
+        let iter = LayoutIterOwner::new(self.raw)?;
+        let mut ranges = Vec::new();
+        loop {
+            // SAFETY: `iter.raw` is live. A null run is the visual end of a line.
+            let run = unsafe { pango_layout_iter_get_run_readonly(iter.raw) };
+            if let Some(run) = unsafe { run.as_ref() }
+                && let Some(item) = unsafe { run.item.as_ref() }
+                && item.analysis.flags & PANGO_ANALYSIS_FLAG_IS_ELLIPSIS == 0
+            {
+                let start = usize::try_from(item.offset)
+                    .map_err(|_| "Pango returned an invalid visible run start")?;
+                let length = usize::try_from(item.length)
+                    .map_err(|_| "Pango returned an invalid visible run length")?;
+                let end = start
+                    .checked_add(length)
+                    .filter(|&end| end <= text_len)
+                    .ok_or("Pango returned an invalid visible run range")?;
+                ranges.push(start..end);
+            }
+            // SAFETY: `iter.raw` is live; zero means there is no later run.
+            if unsafe { pango_layout_iter_next_run(iter.raw) } == 0 {
+                break;
+            }
+        }
+        Ok(ranges)
+    }
+
     fn cursor_map(
         &self,
         text: &str,
@@ -719,6 +926,29 @@ impl LayoutOwner {
         baseline
             .checked_div(PANGO_SCALE)
             .ok_or("Pango returned an invalid baseline".to_string())
+    }
+}
+
+struct LayoutIterOwner {
+    raw: *mut PangoLayoutIter,
+}
+
+impl LayoutIterOwner {
+    fn new(layout: *mut PangoLayout) -> Result<Self, String> {
+        // SAFETY: `layout` is live and Pango returns an iterator owned by the caller.
+        let raw = unsafe { pango_layout_get_iter(layout) };
+        (!raw.is_null())
+            .then_some(Self { raw })
+            .ok_or_else(|| "Pango could not iterate the text layout".into())
+    }
+}
+
+impl Drop for LayoutIterOwner {
+    fn drop(&mut self) {
+        if !self.raw.is_null() {
+            // SAFETY: this wrapper owns the iterator returned by Pango.
+            unsafe { pango_layout_iter_free(self.raw) };
+        }
     }
 }
 
@@ -931,6 +1161,77 @@ mod tests {
         assert_eq!(pango_lines(0), 1);
         assert_eq!(pango_lines(1), 1);
         assert_eq!(pango_lines(3), 3);
+    }
+
+    #[test]
+    fn constrained_geometry_distinguishes_lines_and_hides_ellipsized_text() {
+        let mut fonts = FontRasterizer::new().expect("font rasterizer should initialize");
+        let content = "first second third fourth fifth sixth seventh eighth ninth tenth";
+        let request = |maximum_lines| TextRunRequest {
+            weight: FontWeight::default(),
+            content,
+            font_stack: FontStack::UI,
+            pixel_size: 16,
+            maximum_width: Some(80),
+            maximum_lines,
+            alignment: TextAlignment::Start,
+            overflow: TextOverflow::EndEllipsis,
+            color: Color::srgb8(255, 255, 255),
+        };
+
+        let all = fonts
+            .constrained_geometry(request(10))
+            .expect("multiline geometry");
+        let lines = all.range_spans(0..content.len());
+        assert!(lines.len() >= 3, "paragraph used {} lines", lines.len());
+        let x = lines[0].x.start + 1.0;
+        assert_ne!(
+            all.pointer_byte(x, (lines[0].top + lines[0].bottom) * 0.5),
+            all.pointer_byte(x, (lines[1].top + lines[1].bottom) * 0.5)
+        );
+        let third_byte = all
+            .pointer_byte(
+                lines[2].x.start + 1.0,
+                (lines[2].top + lines[2].bottom) * 0.5,
+            )
+            .expect("third line is hit-testable");
+        assert!(third_byte > 0);
+
+        let clipped = fonts
+            .constrained_geometry(request(2))
+            .expect("ellipsized geometry");
+        let tail = content.find("ninth").expect("tail start")..content.len();
+        assert!(clipped.range_spans(tail).is_empty());
+    }
+
+    #[test]
+    fn constrained_geometry_keeps_multibyte_ranges_on_utf8_boundaries() {
+        let mut fonts = FontRasterizer::new().expect("font rasterizer should initialize");
+        let content = "éclair\n链接";
+        let geometry = fonts
+            .constrained_geometry(TextRunRequest {
+                weight: FontWeight::default(),
+                content,
+                font_stack: FontStack::UI,
+                pixel_size: 16,
+                maximum_width: Some(120),
+                maximum_lines: 2,
+                alignment: TextAlignment::Start,
+                overflow: TextOverflow::EndEllipsis,
+                color: Color::srgb8(255, 255, 255),
+            })
+            .expect("UTF-8 geometry");
+        let link = content.find('链').expect("link start")..content.len();
+        let spans = geometry.range_spans(link.clone());
+        assert_eq!(spans.len(), 1);
+        let byte = geometry
+            .pointer_byte(
+                (spans[0].x.start + spans[0].x.end) * 0.5,
+                (spans[0].top + spans[0].bottom) * 0.5,
+            )
+            .expect("visible UTF-8 byte");
+        assert!(content.is_char_boundary(byte));
+        assert!(link.contains(&byte));
     }
 
     #[test]

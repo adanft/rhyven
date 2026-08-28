@@ -11,9 +11,17 @@ use crate::theme::{Metrics, Palette};
 /// Every color below names a role; the shades themselves live in [`crate::theme`].
 use crate::platform::icon::IconPixels;
 use crate::shared::ui::{
-    Border, Color, ControlColors, CornerRadii, FontStack, FontWeight, IconGlyph, Pill, Rect,
-    RoundedRect, Text, TextAlignment, TextConstraint, TextOverflow, TextStyle, control, pill,
+    Border, Color, ConstrainedTextGeometry, ControlColors, CornerRadii, FontStack, FontWeight,
+    IconGlyph, Pill, Rect, RoundedRect, Text, TextAlignment, TextConstraint, TextOverflow,
+    TextStyle, control, pill,
 };
+
+type CardOutput<'text, 'output> = (
+    &'output mut Vec<RoundedRect>,
+    &'output mut Vec<Text<'text>>,
+    &'output mut Vec<IconGlyph<'text>>,
+    &'output mut Vec<(Rect, Text<'text>)>,
+);
 
 pub(crate) const CARD_WIDTH: f32 = 380.0;
 /// The tallest a card can be: a body at its line cap with a full block of buttons under it.
@@ -599,8 +607,38 @@ pub(crate) enum CardIntent {
     },
     /// Resolving a body press to a link needs font metrics, which no pure layout owns.
     PressBody {
-        offset: f32,
+        x: f32,
+        /// Relative to the first body baseline, matching Pango's multiline line geometry.
+        y: f32,
+        maximum_lines: u16,
     },
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum BodyActivation<'a> {
+    Link(&'a str),
+    DefaultAction,
+    Inert,
+}
+
+/// Resolves actual visible link geometry before the card's default action.
+pub(crate) fn resolve_body_activation<'a>(
+    links: &'a [BodyLink],
+    geometry: &ConstrainedTextGeometry,
+    x: f32,
+    y: f32,
+    has_default_action: bool,
+) -> BodyActivation<'a> {
+    if let Some(byte) = geometry.pointer_byte_from_baseline(x, y)
+        && let Some(link) = links.iter().find(|link| link.range.contains(&byte))
+    {
+        return BodyActivation::Link(&link.target);
+    }
+    if has_default_action {
+        BodyActivation::DefaultAction
+    } else {
+        BodyActivation::Inert
+    }
 }
 
 /// Which zone of a card the pointer sits over, for hover feedback.
@@ -829,10 +867,18 @@ impl Card {
         &self.actions[..self.action_count]
     }
 
+    /// Coordinates inside the body run, with Y measured from its first rendered baseline.
+    pub(crate) fn body_position(&self, x: f32, y: f32) -> (f32, f32) {
+        (
+            x - self.layout.body_row.x,
+            y - (self.layout.body_row.y + BODY_FIRST_BASELINE),
+        )
+    }
+
     /// The zone under a point, including pointer-only card surface feedback.
     ///
-    /// Shared by [`Self::hit`] and hover resolution so the priority order (dismiss, expand,
-    /// action, link-capable body, default action, then inert surface) exists in exactly one place.
+    /// Shared by [`Self::hit`] and hover resolution. Explicit controls resolve here; the runtime
+    /// refines a link-capable body against shaped geometry before falling through to default.
     pub(crate) fn locate(&self, x: f32, y: f32, record: &CardRecord<'_>) -> Option<CardZone> {
         if self.dismiss.contains(x, y) {
             return Some(CardZone::Dismiss);
@@ -865,9 +911,14 @@ impl Card {
             CardZone::Action(index) => Some(CardIntent::InvokeAction {
                 key: record.actions[index].key.clone(),
             }),
-            CardZone::Body => Some(CardIntent::PressBody {
-                offset: x - self.layout.body_row.x,
-            }),
+            CardZone::Body => {
+                let (x, y) = self.body_position(x, y);
+                Some(CardIntent::PressBody {
+                    x,
+                    y,
+                    maximum_lines: record.shaped_body_lines(),
+                })
+            }
             CardZone::WholeCard => Some(CardIntent::InvokeAction {
                 key: DEFAULT_ACTION.to_owned(),
             }),
@@ -907,12 +958,7 @@ impl Card {
         hover: Option<CardZone>,
         factor: f32,
         colors: CardColors,
-        output: (
-            &mut Vec<RoundedRect>,
-            &mut Vec<Text<'a>>,
-            &mut Vec<IconGlyph<'a>>,
-            &mut Vec<(Rect, Text<'a>)>,
-        ),
+        output: CardOutput<'a, '_>,
     ) {
         let (shapes, text, icon_glyphs, scissored_text) = output;
         // The stored shapes carry geometry; the frame's palette supplies the ink.
@@ -2640,7 +2686,11 @@ mod tests {
                 card.layout.body_row.y + 1.0,
                 &subject
             ),
-            Some(CardIntent::PressBody { offset: 7.0 })
+            Some(CardIntent::PressBody {
+                x: 7.0,
+                y: 1.0 - BODY_FIRST_BASELINE,
+                maximum_lines: BODY_LINES,
+            })
         );
         // Bare card surface is inert, and a body without links stays inert too.
         assert_eq!(

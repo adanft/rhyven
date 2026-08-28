@@ -493,7 +493,7 @@ impl ResidentRuntime {
         if self.session_bus.is_some() {
             return;
         }
-        let Some(bus) = self.dbus.with_thread_default(SystemBus::connect_session) else {
+        let Some(bus) = self.glib.with_thread_default(SystemBus::connect_session) else {
             return;
         };
         if tray::watcher_present(&bus) {
@@ -502,7 +502,7 @@ impl ResidentRuntime {
         // Claimed under this loop's own context: everything GDBus dispatches for the watcher —
         // method calls, property reads, the name callbacks — lands in whichever context was
         // thread-default at registration, and the global default one is iterated by nobody here.
-        self.tray_watcher = self.dbus.with_thread_default(|| TrayWatcher::claim(&bus));
+        self.tray_watcher = self.glib.with_thread_default(|| TrayWatcher::claim(&bus));
         self.session_bus = Some(bus);
         self.submit_tray_snapshot();
     }
@@ -687,7 +687,7 @@ impl ResidentRuntime {
             ModuleId::Microphone => self.toggle_endpoint_mute(audio::Direction::Input),
             ModuleId::Bluetooth => self.toggle_bluetooth_radio(),
             ModuleId::Wifi => self.toggle_wireless_radio(),
-            ModuleId::Notifications => self.toggle_dnd(),
+            ModuleId::Notifications if self.dbus.is_some() => self.toggle_dnd(),
             _ => {}
         }
     }
@@ -908,7 +908,8 @@ impl ResidentRuntime {
     /// pressed; every behavior a module has lives here, so adding one never touches geometry.
     fn press_bar_module(&mut self, id: ModuleId, anchor_x: Option<i32>) {
         match id {
-            ModuleId::Notifications => self.toggle_center(),
+            ModuleId::Notifications if self.dbus.is_some() => self.toggle_center(),
+            ModuleId::Notifications => {}
             // A tray press is sent back to the application that published the item. The
             // position is resolved against the list the frame was drawn from, so an item that
             // vanished between the draw and the press activates nothing rather than its
@@ -1266,10 +1267,12 @@ impl ResidentRuntime {
         right.extend(self.backlight.map(bar_modules::backlight));
         right.extend(self.battery.map(bar_modules::battery));
         right.push(bar_modules::microphone(self.audio.source));
-        right.push(bar_modules::notifications(IndicatorState::resolve(
-            self.state.dnd_enabled(),
-            !self.state.history().is_empty(),
-        )));
+        if self.dbus.is_some() {
+            right.push(bar_modules::notifications(IndicatorState::resolve(
+                self.state.dnd_enabled(),
+                !self.state.history().is_empty(),
+            )));
+        }
         right.push(bar_modules::date(self.bars.date()));
         // Stamped as the lists leave, so the render, press, and hover paths all budget the same
         // widths for the same strings. A string the cache has not met yet keeps `None` and the

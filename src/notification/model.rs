@@ -164,8 +164,7 @@ pub(crate) struct HistoryRecord {
     pub(crate) summary: String,
     pub(crate) body: String,
     pub(crate) actions: Vec<NotificationAction>,
-    /// Not persisted: the durable format has no link section yet, so restored records keep
-    /// their text and lose their targets rather than storing a half-trusted range.
+    /// Validated byte ranges persisted with the body in history v6.
     pub(crate) body_links: Vec<BodyLink>,
     pub(crate) urgency: Urgency,
     pub(crate) unread: bool,

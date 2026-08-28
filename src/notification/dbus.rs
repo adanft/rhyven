@@ -4,7 +4,7 @@ use super::markup;
 use super::model::{
     NotificationAction, NotificationId, NotificationRequest, Timeout, Urgency, openable_path,
 };
-use crate::platform::glib_context::{GlibContext, GlibPoll};
+use crate::platform::glib_context::GlibContext;
 use crate::platform::icon::IconPixels;
 use std::cell::{Cell, RefCell};
 use std::collections::VecDeque;
@@ -25,6 +25,7 @@ const INTROSPECTION_XML: &CStr = c"<node><interface name='org.freedesktop.Notifi
 const BUS_NAME: &CStr = c"org.freedesktop.Notifications";
 const OBJECT_PATH: &CStr = c"/org/freedesktop/Notifications";
 const INTERFACE: &CStr = c"org.freedesktop.Notifications";
+const CAPABILITIES: [&CStr; 3] = [c"actions", c"body", c"body-hyperlinks"];
 /// The hint naming a local file the notification is about.
 ///
 /// Wayface's own, rather than one of the specification's. Nothing standard means "this
@@ -76,7 +77,6 @@ static VTABLE: GDbusInterfaceVTable = GDbusInterfaceVTable {
 };
 
 unsafe extern "C" {
-    fn g_main_context_iteration(context: *mut c_void, may_block: c_int) -> c_int;
     fn g_variant_unref(value: *mut c_void);
     fn g_variant_n_children(value: *mut c_void) -> usize;
     fn g_variant_get_child_value(value: *mut c_void, index: usize) -> *mut c_void;
@@ -210,16 +210,12 @@ impl Drop for CallbackState {
 }
 
 pub(crate) struct NotificationDbus {
-    context: GlibContext,
     owner_id: c_uint,
     state: Rc<CallbackState>,
 }
 
 impl NotificationDbus {
-    pub(crate) fn new() -> Result<Self, String> {
-        let Some(context) = GlibContext::new() else {
-            return Err("unable to create a GLib main context for notifications".into());
-        };
+    pub(crate) fn new(context: &GlibContext) -> Result<Self, String> {
         let mailbox = Rc::new(RefCell::new(VecDeque::with_capacity(MAX_MAILBOX)));
         let mut error = ptr::null_mut();
         // SAFETY: The XML is static and NUL-terminated; GLib returns an owned node-info on success.
@@ -259,24 +255,7 @@ impl NotificationDbus {
             unsafe { drop_callback_state(callback_state) };
             return Err("unable to request the notification session-bus name".into());
         }
-        Ok(Self {
-            context,
-            owner_id,
-            state,
-        })
-    }
-
-    /// Runs `body` with this runtime's private main context pushed as thread-default.
-    pub(crate) fn with_thread_default<T>(&self, body: impl FnOnce() -> T) -> T {
-        self.context.with_thread_default(body)
-    }
-
-    pub(crate) fn prepare_poll(&mut self) -> Result<GlibPoll, String> {
-        self.context.prepare_poll()
-    }
-
-    pub(crate) fn complete_poll(&mut self, plan: GlibPoll, revents: &[i16]) -> Result<(), String> {
-        self.context.complete_poll(plan, revents)
+        Ok(Self { owner_id, state })
     }
 
     pub(crate) fn take_requests(&self) -> Vec<DbusRequest> {
@@ -318,14 +297,11 @@ impl NotificationDbus {
         // `actions` earns its place because the center renders the buttons, invocation reaches
         // the reducer, and the reducer emits ActionInvoked before exactly one close. `body`
         // earns its place because toast and center both display body text.
-        // `body-hyperlinks` joins them now that links are parsed, underlined, hit-tested, and
-        // handed to xdg-open. `body-markup` still stays out: markup is stripped, not rendered,
-        // because the renderer draws one style per run.
-        let capabilities = [
-            c"actions".as_ptr(),
-            c"body".as_ptr(),
-            c"body-hyperlinks".as_ptr(),
-        ];
+        // `body-hyperlinks` joins them because activation and underline geometry use the exact
+        // constrained multiline Pango layout and restored v6 links retain the same validated byte
+        // ranges. `body-markup` stays out: markup is stripped, not rendered, because the renderer
+        // draws one style per run.
+        let capabilities = CAPABILITIES.map(CStr::as_ptr);
         let mut child =
             unsafe { g_variant_new_strv(capabilities.as_ptr(), capabilities.len() as isize) };
         // SAFETY: The invocation is owned by the mailbox and every advertised capability is supported.
@@ -411,12 +387,10 @@ impl NotificationDbus {
 
 impl Drop for NotificationDbus {
     fn drop(&mut self) {
-        // SAFETY: Name ownership is released once; the callback state remains retained by GBus until its destroy callback.
-        unsafe {
-            if self.owner_id != 0 {
-                g_bus_unown_name(self.owner_id);
-            }
-            while g_main_context_iteration(self.context.as_raw(), 0) != 0 {}
+        // SAFETY: Name ownership is released once; the callback state remains retained by GBus
+        // until its destroy callback runs on the resident runtime's independently owned context.
+        if self.owner_id != 0 {
+            unsafe { g_bus_unown_name(self.owner_id) };
         }
     }
 }
@@ -1009,7 +983,15 @@ fn bounded_string(parameters: *mut c_void, index: usize) -> Result<String, ()> {
 #[cfg(test)]
 mod tests {
 
-    use super::{INTROSPECTION_XML, admits, percent_decoded};
+    use super::{CAPABILITIES, INTROSPECTION_XML, admits, percent_decoded};
+
+    #[test]
+    fn capabilities_are_the_exact_end_to_end_set() {
+        assert_eq!(
+            CAPABILITIES.map(|capability| capability.to_str().expect("capability is UTF-8")),
+            ["actions", "body", "body-hyperlinks"]
+        );
+    }
 
     /// The interface this server exports, against the specification it claims to implement.
     ///

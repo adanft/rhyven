@@ -29,6 +29,34 @@ pub(crate) struct BodyLink {
     pub target: String,
 }
 
+impl BodyLink {
+    /// Creates one link only when its byte range and target are safe for both rendering and
+    /// persistence. Every ingress uses this same boundary.
+    pub(crate) fn new(body: &str, range: Range<usize>, target: String) -> Option<Self> {
+        (range.start < range.end
+            && range.end <= body.len()
+            && body.is_char_boundary(range.start)
+            && body.is_char_boundary(range.end)
+            && Self::target_is_valid(&target))
+        .then_some(Self { range, target })
+    }
+
+    pub(crate) fn is_valid_for(&self, body: &str) -> bool {
+        Self::new(body, self.range.clone(), self.target.clone()).is_some()
+    }
+
+    fn target_is_valid(target: &str) -> bool {
+        let lowered = target.to_ascii_lowercase();
+        !target.is_empty()
+            && target.len() <= MAX_TARGET_BYTES
+            && ALLOWED_SCHEMES
+                .iter()
+                .any(|scheme| lowered.starts_with(scheme))
+            && !target.contains(char::is_whitespace)
+            && !target.contains('\0')
+    }
+}
+
 /// Body text with every tag removed and every supported entity decoded.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub(crate) struct SanitizedBody {
@@ -88,7 +116,7 @@ pub(crate) fn sanitize(raw: &str) -> SanitizedBody {
 
     // An unclosed link still covers the text it opened over.
     if let Some((start, target)) = open_link {
-        push_link(&mut links, start..text.len(), target);
+        push_link(&mut links, &text, start..text.len(), target);
     }
     SanitizedBody { text, links }
 }
@@ -122,7 +150,7 @@ fn apply_tag(
         }
         Tag::LinkClose => {
             if let Some((start, target)) = open_link.take() {
-                push_link(links, start..text.len(), target);
+                push_link(links, text, start..text.len(), target);
             }
         }
         Tag::Image(alt) => text.push_str(alt),
@@ -130,9 +158,11 @@ fn apply_tag(
 }
 
 /// A link with no text cannot be hit-tested, so it would only be an invisible target.
-fn push_link(links: &mut Vec<BodyLink>, range: Range<usize>, target: String) {
-    if range.start < range.end && links.len() < MAX_LINKS {
-        links.push(BodyLink { range, target });
+fn push_link(links: &mut Vec<BodyLink>, body: &str, range: Range<usize>, target: String) {
+    if links.len() < MAX_LINKS
+        && let Some(link) = BodyLink::new(body, range, target)
+    {
+        links.push(link);
     }
 }
 
@@ -189,14 +219,7 @@ fn tag_end(raw: &str, start: usize) -> Option<usize> {
 /// `file://` and any handler-specific scheme included, resolves to no link at all.
 fn link_target(attributes: &str) -> Option<String> {
     let target = attribute(attributes, "href")?;
-    let lowered = target.to_ascii_lowercase();
-    (target.len() <= MAX_TARGET_BYTES
-        && ALLOWED_SCHEMES
-            .iter()
-            .any(|scheme| lowered.starts_with(scheme))
-        && !target.contains(char::is_whitespace)
-        && !target.contains('\0'))
-    .then_some(target)
+    BodyLink::target_is_valid(&target).then_some(target)
 }
 
 /// Reads one attribute value, decoding entities inside it. Query strings routinely arrive with
@@ -443,6 +466,27 @@ mod tests {
             "a".repeat(MAX_TARGET_BYTES)
         );
         assert!(links(&long).is_empty());
+    }
+
+    #[test]
+    fn body_link_validation_rejects_invalid_ranges_and_targets() {
+        let body = "éclair";
+        assert!(BodyLink::new(body, 0..2, "https://example.com".into()).is_some());
+        for range in [0..0, Range { start: 2, end: 1 }, 0..body.len() + 1, 1..2] {
+            assert!(BodyLink::new(body, range, "https://example.com".into()).is_none());
+        }
+        for target in [
+            "",
+            "file:///tmp/local",
+            "javascript:alert(1)",
+            "https://exa mple.com",
+            "https://example.com/\nnext",
+            "https://example.com/\0tail",
+        ] {
+            assert!(BodyLink::new(body, 0..2, target.into()).is_none());
+        }
+        assert!(BodyLink::new(body, 0..2, "HTTP://example.com".into()).is_some());
+        assert!(BodyLink::new(body, 0..2, "mailto:user@example.com".into()).is_some());
     }
 
     #[test]

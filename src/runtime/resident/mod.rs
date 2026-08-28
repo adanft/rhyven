@@ -12,9 +12,9 @@ use crate::bluetooth::pairing::{
 };
 use crate::bluetooth::prompt::{self, PromptLayout, PromptStrings, PromptZone};
 use crate::notification::card::{
-    BODY_LINES, BODY_SIZE, CARD_WIDTH, CardColors, CardIntent, CardRecord, CardZone,
-    DEFAULT_ACTION, EXPANDED_BODY_LINES, HEADER_SIZE, UNDERLINE_HEIGHT, UNDERLINE_OFFSET,
-    body_width,
+    BODY_LINES, BODY_SIZE, BodyActivation, CARD_WIDTH, CardColors, CardIntent, CardRecord,
+    CardZone, DEFAULT_ACTION, EXPANDED_BODY_LINES, HEADER_SIZE, UNDERLINE_HEIGHT, UNDERLINE_OFFSET,
+    body_width, resolve_body_activation,
 };
 use crate::notification::center::{
     CenterIntent, CenterLayout, CenterPalette, CenterZone, PANEL_HEIGHT as CENTER_HEIGHT,
@@ -36,6 +36,7 @@ use crate::platform::backlight::{self, Brightness};
 use crate::platform::battery::{self, Battery};
 use crate::platform::bluetooth_agent::{AgentEvent, BluetoothAgent, PendingCall};
 use crate::platform::directory_watch::{DirectoryWatcher, RefreshDebounce};
+use crate::platform::glib_context::GlibContext;
 use crate::platform::hyprland_ipc::{self, EventStream, HyprEvent, SocketPaths};
 use crate::platform::hyprland_snapshot_worker::{
     DispatchDemand, HyprlandSnapshot, HyprlandSnapshotWorker, SnapshotDemand,
@@ -71,8 +72,9 @@ use crate::runtime::surface_scale::SurfaceScale;
 use crate::shared::ui::Motion;
 use crate::shared::ui::motion;
 use crate::shared::ui::{
-    Clip, Color, CornerRadii, EditAction, FontStack, FontWeight, IconGlyph, Rect, RoundedRect,
-    Text, TextAlignment, TextConstraint, TextCursorMap, TextInput, TextOverflow, TextStyle,
+    Clip, Color, ConstrainedTextGeometry, CornerRadii, EditAction, FontStack, FontWeight,
+    IconGlyph, Rect, RoundedRect, Text, TextAlignment, TextConstraint, TextInput, TextOverflow,
+    TextRangeSpan, TextStyle,
 };
 use crate::theme::{CatalogueTheme, Theme};
 use std::cmp::Reverse;
@@ -357,7 +359,10 @@ impl Toasts {
 /// because it shares this runtime's Wayland connection, listener tables, and poll cycle.
 struct ResidentRuntime {
     state: NotificationState,
-    dbus: NotificationDbus,
+    dbus: Option<NotificationDbus>,
+    /// The resident loop owns GLib dispatch independently of any one D-Bus feature. The tray and
+    /// other session integrations keep receiving events after notification admission is disabled.
+    glib: GlibContext,
     notification_ipc: Option<NotificationIpc>,
     /// Absent when the state path is unusable, in which case history lives only in memory.
     store: Option<StoreRoot>,
@@ -454,7 +459,7 @@ struct ResidentRuntime {
     icon_cache: IconCache,
     /// Persistence is coalescible: many changes in one loop turn produce one write.
     history_dirty: bool,
-    timer: TimerFd,
+    timer: Option<TimerFd>,
     started: Instant,
     display: *mut wl_display,
     registry: *mut wl_registry,
@@ -515,6 +520,10 @@ struct ResidentRuntime {
     /// rather than hit-testing stale geometry.
     toast_body_lines: Vec<u16>,
     center_body_lines: Vec<u16>,
+    /// Visible multiline byte geometry from the last paint, index-parallel to each host's cards.
+    /// Pointer motion reads these caches instead of reshaping text on every event.
+    toast_body_geometry: Vec<Option<ConstrainedTextGeometry>>,
+    center_body_geometry: Vec<Option<ConstrainedTextGeometry>>,
     /// Each visible card's measured action-label widths, from that host's last paint.
     ///
     /// Cached for the same reason the body-line counts beside it are: a button is now as wide as
@@ -691,11 +700,33 @@ impl Drop for ResidentRuntime {
 
 impl ResidentRuntime {
     fn new() -> Result<Self, String> {
+        Self::new_with_notification_dbus(NotificationDbus::new)
+    }
+
+    fn new_with_notification_dbus(
+        create_dbus: impl FnOnce(&GlibContext) -> Result<NotificationDbus, String>,
+    ) -> Result<Self, String> {
+        let glib = GlibContext::new()
+            .ok_or_else(|| "unable to create the resident GLib main context".to_string())?;
+        let dbus = match create_dbus(&glib) {
+            Ok(dbus) => Some(dbus),
+            Err(error) => {
+                log::line(
+                    Level::State,
+                    "notifications.dbus",
+                    &format!("notifications are disabled: {error}"),
+                );
+                None
+            }
+        };
+        let store = dbus.as_ref().and_then(|_| open_store());
+        let timer = dbus.as_ref().map(|_| TimerFd::new()).transpose()?;
         Ok(Self {
             state: NotificationState::default(),
-            dbus: NotificationDbus::new()?,
+            dbus,
+            glib,
             notification_ipc: None,
-            store: open_store(),
+            store,
             store_worker: None,
             history_generation: 0,
             bars: Bars::default(),
@@ -739,7 +770,7 @@ impl ResidentRuntime {
             icons: IconWorker::new().ok(),
             icon_cache: IconCache::new(),
             history_dirty: false,
-            timer: TimerFd::new()?,
+            timer,
             started: Instant::now(),
             display: ptr::null_mut(),
             registry: ptr::null_mut(),
@@ -770,6 +801,8 @@ impl ResidentRuntime {
             center_scroll_offset: 0.0,
             toast_body_lines: Vec::new(),
             center_body_lines: Vec::new(),
+            toast_body_geometry: Vec::new(),
+            center_body_geometry: Vec::new(),
             toast_name_widths: Vec::new(),
             toast_action_widths: Vec::new(),
             center_action_widths: Vec::new(),
@@ -876,7 +909,7 @@ impl ResidentRuntime {
             // one place that comes back around after it has.
             crate::platform::process::reap();
             self.rearm_expiry()?;
-            let plan = self.dbus.prepare_poll()?;
+            let plan = self.glib.prepare_poll()?;
             let mut fds = Vec::with_capacity(28);
             let wayland_index = if self.display.is_null() {
                 None
@@ -891,11 +924,14 @@ impl ResidentRuntime {
                     revents: 0,
                 });
             }
-            let timer_index = fds.len();
-            fds.push(PollFd {
-                fd: self.timer.fd(),
-                events: POLLIN,
-                revents: 0,
+            let timer_index = self.timer.as_ref().map(|timer| {
+                let index = fds.len();
+                fds.push(PollFd {
+                    fd: timer.fd(),
+                    events: POLLIN,
+                    revents: 0,
+                });
+                index
             });
             let clock_index = fds.len();
             fds.push(PollFd {
@@ -1007,7 +1043,7 @@ impl ResidentRuntime {
                 .iter()
                 .map(|fd| fd.revents)
                 .collect();
-            self.dbus.complete_poll(plan, &glib_revents)?;
+            self.glib.complete_poll(plan, &glib_revents)?;
             self.ensure_notification_ipc()?;
             let ipc_revents: Option<Vec<_>> = ipc_start.map(|(start, count)| {
                 fds[start..start + count]
@@ -1021,12 +1057,16 @@ impl ResidentRuntime {
             {
                 self.toggle_center();
             }
-            if fds[timer_index].revents & (POLLERR | POLLHUP | POLLNVAL) != 0 {
-                return Err("notification expiry timer became unavailable".into());
-            }
-            if fds[timer_index].revents & POLLIN != 0 {
-                self.timer.consume()?;
-                self.expire_due()?;
+            if let Some(timer_index) = timer_index {
+                if fds[timer_index].revents & (POLLERR | POLLHUP | POLLNVAL) != 0 {
+                    return Err("notification expiry timer became unavailable".into());
+                }
+                if fds[timer_index].revents & POLLIN != 0 {
+                    if let Some(timer) = self.timer.as_ref() {
+                        timer.consume()?;
+                    }
+                    self.expire_due()?;
+                }
             }
             if fds[clock_index].revents & POLLIN != 0 {
                 self.clock.consume()?;
@@ -1543,12 +1583,12 @@ impl ResidentRuntime {
     /// Connects to the system bus, subscribes to each daemon's change signals, and takes a first
     /// reading so the modules are correct before anything changes.
     ///
-    /// The connection is created under the notification runtime's own main context, which is what
+    /// The connection is created under the resident runtime's own main context, which is what
     /// puts every signal it later delivers onto the poll cycle already running here. Without a
     /// system bus the three readings stay absent and nothing else is affected.
     fn connect_system_bus(&mut self) {
         let flag: *mut c_void = std::ptr::from_mut::<bool>(&mut self.services_dirty).cast();
-        let mut bus = match self.dbus.with_thread_default(SystemBus::connect) {
+        let mut bus = match self.glib.with_thread_default(SystemBus::connect) {
             Some(bus) => bus,
             None => return,
         };
@@ -1556,7 +1596,7 @@ impl ResidentRuntime {
         // subscription delivers to the thread-default context of the subscribing call, and
         // outside the push that is the global default context nothing here ever iterates —
         // the signals would arrive and the flag would never be set.
-        self.dbus.with_thread_default(|| {
+        self.glib.with_thread_default(|| {
             for service in system_services::WATCHED_SERVICES {
                 bus.watch_properties(service, flag);
             }
@@ -1573,7 +1613,7 @@ impl ResidentRuntime {
         // lands in the poll cycle that can draw the question rather than in a default context
         // nothing here iterates.
         self.bluetooth_agent = self
-            .dbus
+            .glib
             .with_thread_default(|| BluetoothAgent::register(&bus));
         if self.bluetooth_agent.is_none() {
             self.log.state(
@@ -1707,7 +1747,9 @@ impl ResidentRuntime {
     }
 
     fn ensure_notification_ipc(&mut self) -> Result<(), String> {
-        if self.notification_ipc.is_none() && self.dbus.owns_name() {
+        if self.notification_ipc.is_none()
+            && self.dbus.as_ref().is_some_and(NotificationDbus::owns_name)
+        {
             self.notification_ipc = Some(NotificationIpc::start()?);
         }
         Ok(())
@@ -1784,7 +1826,16 @@ impl ResidentRuntime {
     }
 
     fn reduce_mailbox(&mut self) -> Result<(), String> {
-        for request in self.dbus.take_requests() {
+        let requests = self
+            .dbus
+            .as_ref()
+            .map(NotificationDbus::take_requests)
+            .unwrap_or_default();
+        self.reduce_dbus_requests(requests)
+    }
+
+    fn reduce_dbus_requests(&mut self, requests: Vec<DbusRequest>) -> Result<(), String> {
+        for request in requests {
             match request {
                 DbusRequest::Notify {
                     invocation,
@@ -1794,15 +1845,18 @@ impl ResidentRuntime {
                         .state
                         .receive(*request, self.now(), wall_clock_seconds());
                     let Some(lifecycle) = outcome.accepted else {
-                        self.dbus.return_error(
-                            invocation,
-                            c"org.freedesktop.DBus.Error.Failed",
-                            c"",
-                        );
+                        if let Some(dbus) = self.dbus.as_ref() {
+                            dbus.return_error(
+                                invocation,
+                                c"org.freedesktop.DBus.Error.Failed",
+                                c"",
+                            );
+                        }
                         continue;
                     };
-                    self.dbus
-                        .return_notification_id(invocation, lifecycle.id.get());
+                    if let Some(dbus) = self.dbus.as_ref() {
+                        dbus.return_notification_id(invocation, lifecycle.id.get());
+                    }
                     self.emit_effects(outcome.effects)?;
                     self.toasts.mark_all_dirty();
                     self.center.pacing.mark_dirty();
@@ -1810,25 +1864,33 @@ impl ResidentRuntime {
                 }
                 DbusRequest::Close { invocation, id } => {
                     let Some(lifecycle) = self.lifecycle_for(id) else {
-                        self.dbus.return_error(
-                            invocation,
-                            c"org.freedesktop.DBus.Error.Failed",
-                            c"",
-                        );
+                        if let Some(dbus) = self.dbus.as_ref() {
+                            dbus.return_error(
+                                invocation,
+                                c"org.freedesktop.DBus.Error.Failed",
+                                c"",
+                            );
+                        }
                         continue;
                     };
                     let outcome = self
                         .state
                         .close(lifecycle, CloseReason::Requested, self.now());
-                    self.dbus.return_empty(invocation);
+                    if let Some(dbus) = self.dbus.as_ref() {
+                        dbus.return_empty(invocation);
+                    }
                     self.emit_effects(outcome.effects)?;
                     self.toasts.mark_all_dirty();
                 }
                 DbusRequest::Capabilities { invocation } => {
-                    self.dbus.return_capabilities(invocation)
+                    if let Some(dbus) = self.dbus.as_ref() {
+                        dbus.return_capabilities(invocation);
+                    }
                 }
                 DbusRequest::ServerInformation { invocation } => {
-                    self.dbus.return_server_information(invocation)
+                    if let Some(dbus) = self.dbus.as_ref() {
+                        dbus.return_server_information(invocation);
+                    }
                 }
                 // Another notification server holds the name. The request stays queued, so the
                 // shell keeps running and takes the name over if that server unregisters.
@@ -1842,7 +1904,9 @@ impl ResidentRuntime {
                     );
                 }
                 DbusRequest::FeatureLost => {
-                    return Err("notification service lost its session-bus name".into());
+                    self.disable_notifications(
+                        "notification D-Bus object registration was lost; notifications are disabled",
+                    );
                 }
             }
         }
@@ -1850,6 +1914,39 @@ impl ResidentRuntime {
         // directly — either can shift the toast the pointer is still sitting on.
         self.reconcile_toast_hover();
         Ok(())
+    }
+
+    fn disable_notifications(&mut self, message: &str) {
+        let was_enabled = self.dbus.take().is_some();
+        self.notification_ipc = None;
+        self.destroy_toasts();
+        self.destroy_center();
+        self.timer = None;
+        self.store = None;
+        if let Some(mut worker) = self.store_worker.take() {
+            worker.cancel_and_detach();
+        }
+        self.history_dirty = false;
+        self.state = NotificationState::default();
+        self.expanded.clear();
+        self.center_focus = None;
+        self.toast_arrivals.clear();
+        self.toast_content.clear();
+        self.departing_toasts.clear();
+        self.center_openings.clear();
+        self.toast_openings.clear();
+        self.toast_body_lines.clear();
+        self.center_body_lines.clear();
+        self.toast_body_geometry.clear();
+        self.center_body_geometry.clear();
+        self.toast_name_widths.clear();
+        self.toast_action_widths.clear();
+        self.center_action_widths.clear();
+        self.toast_actions.clear();
+        self.center_actions.clear();
+        if was_enabled {
+            self.log.state("notifications.dbus", message);
+        }
     }
 
     fn resolve_presentation(&mut self) {
@@ -2178,6 +2275,9 @@ impl ResidentRuntime {
 
     /// A repeated center command closes the panel. Without seat input this is its only exit.
     fn toggle_center(&mut self) {
+        if self.dbus.is_none() {
+            return;
+        }
         if self.state.center_open() {
             self.state.close_center();
         } else {
@@ -2467,7 +2567,14 @@ impl ResidentRuntime {
         };
         let records = toast_records(&self.state, &self.departing_toasts, measured);
         let stack = ToastStack::new(self.state.visible_capacity());
-        let hover = stack.hover(x, y, &records);
+        let hover = refined_toast_hover(
+            stack,
+            stack.hover(x, y, &records),
+            &records,
+            &self.toast_body_geometry,
+            x,
+            y,
+        );
         let hovered = stack
             .card_at(x, y, &records)
             .and_then(|index| self.lifecycle_for_toast(index));
@@ -2508,7 +2615,14 @@ impl ResidentRuntime {
         }
         let records = toast_records(&self.state, &self.departing_toasts, measured);
         let stack = ToastStack::new(self.state.visible_capacity());
-        let hover = stack.hover(x, y, &records);
+        let hover = refined_toast_hover(
+            stack,
+            stack.hover(x, y, &records),
+            &records,
+            &self.toast_body_geometry,
+            x,
+            y,
+        );
         // The index exists only while resolving this exact geometry. What survives the frame is
         // the lifecycle token, so replacement and reflow cannot redirect pause ownership.
         let hovered = stack
@@ -2571,7 +2685,16 @@ impl ResidentRuntime {
             &self.expanded,
             self.center_focus,
         );
-        let hover = CenterLayout::new().hover(x, y, &records, self.center_scroll_offset);
+        let layout = CenterLayout::new();
+        let hover = refined_center_hover(
+            layout,
+            layout.hover(x, y, &records, self.center_scroll_offset),
+            &records,
+            &self.center_body_geometry,
+            self.center_scroll_offset,
+            x,
+            y,
+        );
         drop(records);
         if self.center_hover == hover {
             return;
@@ -2695,10 +2818,22 @@ impl ResidentRuntime {
                     .invoke_action(lifecycle, &key, self.now())
                     .effects
             }
-            CardIntent::PressBody { offset } => {
-                self.open_toast_link(lifecycle, offset);
-                return;
-            }
+            CardIntent::PressBody {
+                x,
+                y,
+                maximum_lines,
+            } => match self.resolve_toast_body(lifecycle, x, y, maximum_lines) {
+                ResolvedBodyActivation::Link(target) => {
+                    open_target(&target);
+                    return;
+                }
+                ResolvedBodyActivation::DefaultAction => {
+                    self.state
+                        .invoke_action(lifecycle, DEFAULT_ACTION, self.now())
+                        .effects
+                }
+                ResolvedBodyActivation::Inert => return,
+            },
         };
         if let Err(error) = self.emit_effects(effects) {
             self.log.error(
@@ -2712,33 +2847,42 @@ impl ResidentRuntime {
         self.try_render();
     }
 
-    fn open_toast_link(&mut self, lifecycle: LifecycleToken, offset: f32) {
+    fn resolve_toast_body(
+        &mut self,
+        lifecycle: LifecycleToken,
+        x: f32,
+        y: f32,
+        maximum_lines: u16,
+    ) -> ResolvedBodyActivation {
         let Some(record) = self
             .state
             .records()
             .iter()
             .find(|record| record.lifecycle == lifecycle)
         else {
-            return;
+            return ResolvedBodyActivation::Inert;
         };
-        let Some(renderer) = self.toasts.measuring_renderer() else {
-            return;
-        };
-        let Ok(map) = renderer.constrained_cursor_map(body_text(&record.body)) else {
-            return;
-        };
-        let Some(byte) = map.pointer_stop(offset) else {
-            return;
-        };
-        let Some(target) = record
-            .body_links
+        let has_default_action = record
+            .actions
             .iter()
-            .find(|link| link.range.contains(&byte))
-            .map(|link| link.target.clone())
-        else {
-            return;
+            .any(|action| action.key == DEFAULT_ACTION);
+        let Some(renderer) = self.toasts.measuring_renderer() else {
+            return if has_default_action {
+                ResolvedBodyActivation::DefaultAction
+            } else {
+                ResolvedBodyActivation::Inert
+            };
         };
-        open_target(&target);
+        let Ok(geometry) =
+            renderer.constrained_text_geometry(body_text(&record.body, maximum_lines))
+        else {
+            return if has_default_action {
+                ResolvedBodyActivation::DefaultAction
+            } else {
+                ResolvedBodyActivation::Inert
+            };
+        };
+        resolved_body_activation(&record.body_links, &geometry, x, y, has_default_action)
     }
 
     /// Resolves a press inside the center. A press that hits nothing is inert.
@@ -2871,7 +3015,30 @@ impl ResidentRuntime {
                     self.center_focus,
                 );
             }
-            CenterIntent::PressBody { index, offset } => self.open_body_link(index, offset),
+            CenterIntent::PressBody {
+                index,
+                x,
+                y,
+                maximum_lines,
+            } => {
+                let Some(record) = self.state.history().get(index) else {
+                    return;
+                };
+                let id = record.id;
+                match self.resolve_center_body(index, x, y, maximum_lines) {
+                    ResolvedBodyActivation::Link(target) => {
+                        open_target(&target);
+                        return;
+                    }
+                    ResolvedBodyActivation::DefaultAction => {
+                        return self.apply_center_intent(CenterIntent::InvokeAction {
+                            id,
+                            key: DEFAULT_ACTION.to_owned(),
+                        });
+                    }
+                    ResolvedBodyActivation::Inert => return,
+                }
+            }
             // A history entry whose record already closed or expired has nothing to invoke.
             CenterIntent::InvokeAction { id, key } => {
                 // Before the live-record check, because this is the whole point: the sender is
@@ -2905,33 +3072,43 @@ impl ResidentRuntime {
         self.try_render();
     }
 
-    /// Resolves a body press to a hyperlink and opens it.
+    /// Resolves a center body press to a visible link, then to the card's default action.
     ///
     /// The line is shaped under the same constraint it is drawn with, so the byte the pointer
-    /// lands on is the byte the user sees. A press that lands outside every link range opens
-    /// nothing: the body is otherwise inert.
-    fn open_body_link(&mut self, index: usize, offset: f32) {
+    /// lands on is the byte the user sees. A miss falls through to `default` only while the record
+    /// remains actionable.
+    fn resolve_center_body(
+        &mut self,
+        index: usize,
+        x: f32,
+        y: f32,
+        maximum_lines: u16,
+    ) -> ResolvedBodyActivation {
         let Some(record) = self.state.history().get(index) else {
-            return;
+            return ResolvedBodyActivation::Inert;
         };
+        let has_default_action = self.lifecycle_for(record.id.get()).is_some()
+            && record
+                .actions
+                .iter()
+                .any(|action| action.key == DEFAULT_ACTION);
         let Some(renderer) = self.center.renderer.as_mut() else {
-            return;
+            return if has_default_action {
+                ResolvedBodyActivation::DefaultAction
+            } else {
+                ResolvedBodyActivation::Inert
+            };
         };
-        let Ok(map) = renderer.constrained_cursor_map(body_text(&record.body)) else {
-            return;
-        };
-        let Some(byte) = map.pointer_stop(offset) else {
-            return;
-        };
-        let Some(target) = record
-            .body_links
-            .iter()
-            .find(|link| link.range.contains(&byte))
-            .map(|link| link.target.clone())
+        let Ok(geometry) =
+            renderer.constrained_text_geometry(body_text(&record.body, maximum_lines))
         else {
-            return;
+            return if has_default_action {
+                ResolvedBodyActivation::DefaultAction
+            } else {
+                ResolvedBodyActivation::Inert
+            };
         };
-        open_target(&target);
+        resolved_body_activation(&record.body_links, &geometry, x, y, has_default_action)
     }
 
     fn scroll_center(&mut self, delta_rows: i32) {
@@ -3223,21 +3400,22 @@ impl ResidentRuntime {
         self.prune_toast_expansion();
         let expanded = self.toast_expanded;
         let now = self.now();
+        let measured = Measured {
+            ages: &ages,
+            widths: &widths,
+            lines: &lines,
+            action_widths: &action_widths,
+            actions: &actions,
+            arrivals: &arrivals,
+            openings: &openings,
+            expanded,
+            now,
+        };
+        let records = toast_records(&self.state, &self.departing_toasts, measured);
+        self.toast_body_geometry = body_geometries(self.toasts.measuring_renderer(), &records);
+        drop(records);
         for index in 0..self.toasts.toasts().len() {
-            self.render_toast(
-                index,
-                Measured {
-                    ages: &ages,
-                    widths: &widths,
-                    lines: &lines,
-                    action_widths: &action_widths,
-                    actions: &actions,
-                    arrivals: &arrivals,
-                    openings: &openings,
-                    expanded,
-                    now,
-                },
-            );
+            self.render_toast(index, measured);
         }
     }
 
@@ -3290,17 +3468,18 @@ impl ResidentRuntime {
             if records[card_index].links.is_empty() {
                 continue;
             }
-            let Some(renderer) = self.toasts.measuring_renderer() else {
-                break;
-            };
-            let Ok(map) = renderer.constrained_cursor_map(body_text(records[card_index].body))
+            let Some(geometry) = self
+                .toast_body_geometry
+                .get(card_index)
+                .and_then(Option::as_ref)
             else {
                 continue;
             };
             shapes.extend(underlines(
-                &map,
+                geometry,
                 records[card_index].links,
                 card.layout.body_row,
+                None,
                 factor,
                 CardColors::resolve(&self.theme.palette),
             ));
@@ -3419,6 +3598,7 @@ impl ResidentRuntime {
             &self.expanded,
             self.center_focus,
         );
+        self.center_body_geometry = body_geometries(self.center.renderer.as_mut(), &records);
         let layout = CenterLayout::new();
         self.center_scroll_offset = if reveal_focus || focus_replaced.is_some() {
             center_offset_for_focus(
@@ -3433,7 +3613,15 @@ impl ResidentRuntime {
         let resolved_hover = (self.pointer_focus == PointerFocus::Center)
             .then(|| {
                 let (x, y) = self.pointer_position;
-                layout.hover(x, y, &records, self.center_scroll_offset)
+                refined_center_hover(
+                    layout,
+                    layout.hover(x, y, &records, self.center_scroll_offset),
+                    &records,
+                    &self.center_body_geometry,
+                    self.center_scroll_offset,
+                    x,
+                    y,
+                )
             })
             .flatten();
         let hover_changed = self.center_hover != resolved_hover;
@@ -3460,29 +3648,21 @@ impl ResidentRuntime {
             if record.links.is_empty() {
                 continue;
             }
-            let Some(renderer) = self.center.renderer.as_mut() else {
-                break;
-            };
-            let Ok(map) = renderer.constrained_cursor_map(body_text(record.body)) else {
+            let Some(geometry) = self
+                .center_body_geometry
+                .get(row.index)
+                .and_then(Option::as_ref)
+            else {
                 continue;
             };
-            let first_shape = shapes.len();
             shapes.extend(underlines(
-                &map,
+                geometry,
                 record.links,
                 row.card.layout.body_row,
+                row.clip,
                 factor,
                 CardColors::resolve(&self.theme.palette),
             ));
-            if let Some(clip) = row.clip {
-                let clip = Clip {
-                    bounds: scaled_rect(clip, factor),
-                    radii: CornerRadii::all(0.0),
-                };
-                for shape in &mut shapes[first_shape..] {
-                    shape.clip = Some(clip);
-                }
-            }
         }
         let slots: Vec<_> = rows
             .iter()
@@ -3618,24 +3798,29 @@ impl ResidentRuntime {
     }
 
     fn emit_effects(&self, effects: Vec<NotificationEffect>) -> Result<(), String> {
+        let Some(dbus) = self.dbus.as_ref() else {
+            return Ok(());
+        };
         for effect in effects {
             match effect {
                 NotificationEffect::ActionInvoked { lifecycle, key } => {
-                    self.dbus.emit_action_invoked(lifecycle.id.get(), &key)?;
+                    dbus.emit_action_invoked(lifecycle.id.get(), &key)?;
                 }
                 NotificationEffect::Close { lifecycle, reason } => {
-                    self.dbus
-                        .emit_closed(lifecycle.id.get(), close_reason_code(reason))?;
+                    dbus.emit_closed(lifecycle.id.get(), close_reason_code(reason))?;
                 }
             }
         }
         Ok(())
     }
     fn rearm_expiry(&self) -> Result<(), String> {
+        let Some(timer) = self.timer.as_ref() else {
+            return Ok(());
+        };
         self.state.next_deadline().map_or_else(
-            || self.timer.disarm(),
+            || timer.disarm(),
             |deadline| {
-                self.timer.arm_after(
+                timer.arm_after(
                     deadline
                         .saturating_sub(self.now())
                         .max(Duration::from_nanos(1)),
@@ -4537,9 +4722,9 @@ fn card_records<'a>(
         .collect()
 }
 
-/// The exact `Text` the center draws for a body line. Measurement and drawing must agree, so
-/// both go through this one description.
-fn body_text(body: &str) -> Text<'_> {
+/// The exact constrained body run both notification hosts draw. Measurement and drawing must
+/// agree, so activation, underlines, and rendering all go through this description.
+fn body_text(body: &str, maximum_lines: u16) -> Text<'_> {
     Text {
         content: body,
         baseline: (0.0, 0.0),
@@ -4548,7 +4733,7 @@ fn body_text(body: &str) -> Text<'_> {
         style: TextStyle::new(FontStack::UI, BODY_SIZE, Color::TRANSPARENT),
         constraint: Some(TextConstraint {
             maximum_width: body_width(),
-            maximum_lines: 1,
+            maximum_lines,
             alignment: TextAlignment::Start,
             overflow: TextOverflow::EndEllipsis,
         }),
@@ -4558,32 +4743,179 @@ fn body_text(body: &str) -> Text<'_> {
 /// Marks each link with a rule under the glyphs it actually covers. A link scrolled past the
 /// ellipsis has no caret positions and is silently skipped, because it is not on screen.
 fn underlines(
-    map: &TextCursorMap,
+    geometry: &ConstrainedTextGeometry,
     links: &[BodyLink],
     body: Rect,
+    host_clip: Option<Rect>,
     factor: f32,
     colors: CardColors,
 ) -> Vec<RoundedRect> {
-    links
+    let Some(first_baseline) = geometry.first_baseline() else {
+        return Vec::new();
+    };
+    let clip = host_clip
+        .and_then(|host| rect_intersection(body, host))
+        .unwrap_or(body);
+    let spans: Vec<TextRangeSpan> = links
         .iter()
-        .filter_map(|link| {
-            let start = map.caret_x(link.range.start)?;
-            let end = map.caret_x(link.range.end)?;
-            (end > start).then(|| {
-                RoundedRect::new(
-                    Rect::new(
-                        body.x + start,
-                        body.y + UNDERLINE_OFFSET,
-                        end - start,
-                        UNDERLINE_HEIGHT,
-                    ),
-                    CornerRadii::all(0.0),
-                    colors.text_muted,
-                )
-                .scaled(factor)
-            })
+        .flat_map(|link| geometry.range_spans(link.range.clone()))
+        .collect();
+    spans
+        .into_iter()
+        .map(|span| {
+            let mut underline = RoundedRect::new(
+                Rect::new(
+                    body.x + span.x.start,
+                    body.y + UNDERLINE_OFFSET + span.baseline - first_baseline,
+                    span.x.end - span.x.start,
+                    UNDERLINE_HEIGHT,
+                ),
+                CornerRadii::all(0.0),
+                colors.text_muted,
+            );
+            underline.clip = Some(Clip {
+                bounds: clip,
+                radii: CornerRadii::all(0.0),
+            });
+            underline.scaled(factor)
         })
         .collect()
+}
+
+fn rect_intersection(left: Rect, right: Rect) -> Option<Rect> {
+    let x = left.x.max(right.x);
+    let y = left.y.max(right.y);
+    let right_edge = (left.x + left.width).min(right.x + right.width);
+    let bottom = (left.y + left.height).min(right.y + right.height);
+    (right_edge > x && bottom > y).then(|| Rect::new(x, y, right_edge - x, bottom - y))
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+enum ResolvedBodyActivation {
+    Link(String),
+    DefaultAction,
+    Inert,
+}
+
+fn resolved_body_activation(
+    links: &[BodyLink],
+    geometry: &ConstrainedTextGeometry,
+    x: f32,
+    y: f32,
+    has_default_action: bool,
+) -> ResolvedBodyActivation {
+    match resolve_body_activation(links, geometry, x, y, has_default_action) {
+        BodyActivation::Link(target) => ResolvedBodyActivation::Link(target.to_owned()),
+        BodyActivation::DefaultAction => ResolvedBodyActivation::DefaultAction,
+        BodyActivation::Inert => ResolvedBodyActivation::Inert,
+    }
+}
+
+fn body_geometries(
+    renderer: Option<&mut Renderer>,
+    records: &[CardRecord<'_>],
+) -> Vec<Option<ConstrainedTextGeometry>> {
+    let Some(renderer) = renderer else {
+        return Vec::new();
+    };
+    records
+        .iter()
+        .map(|record| {
+            if record.links.is_empty() {
+                None
+            } else {
+                renderer
+                    .constrained_text_geometry(body_text(record.body, record.shaped_body_lines()))
+                    .ok()
+            }
+        })
+        .collect()
+}
+
+fn refined_card_hover(
+    zone: CardZone,
+    card: &crate::notification::card::Card,
+    record: &CardRecord<'_>,
+    geometry: Option<&ConstrainedTextGeometry>,
+    x: f32,
+    y: f32,
+) -> CardZone {
+    if zone != CardZone::Body {
+        return zone;
+    }
+    let has_default_action = record.actionable
+        && record
+            .actions
+            .iter()
+            .any(|action| action.key == DEFAULT_ACTION);
+    let Some(geometry) = geometry else {
+        return if has_default_action {
+            CardZone::WholeCard
+        } else {
+            CardZone::Surface
+        };
+    };
+    let (x, y) = card.body_position(x, y);
+    match resolve_body_activation(record.links, geometry, x, y, has_default_action) {
+        BodyActivation::Link(_) => CardZone::Body,
+        BodyActivation::DefaultAction => CardZone::WholeCard,
+        BodyActivation::Inert => CardZone::Surface,
+    }
+}
+
+fn refined_toast_hover(
+    stack: ToastStack,
+    hover: Option<(usize, CardZone)>,
+    records: &[CardRecord<'_>],
+    geometries: &[Option<ConstrainedTextGeometry>],
+    x: f32,
+    y: f32,
+) -> Option<(usize, CardZone)> {
+    let (index, zone) = hover?;
+    let cards = stack.cards(records);
+    let card = cards.get(index)?;
+    let record = records.get(index)?;
+    Some((
+        index,
+        refined_card_hover(
+            zone,
+            card,
+            record,
+            geometries.get(index).and_then(Option::as_ref),
+            x,
+            y,
+        ),
+    ))
+}
+
+fn refined_center_hover(
+    layout: CenterLayout,
+    hover: Option<CenterZone>,
+    records: &[CardRecord<'_>],
+    geometries: &[Option<ConstrainedTextGeometry>],
+    scroll_offset: f32,
+    x: f32,
+    y: f32,
+) -> Option<CenterZone> {
+    let Some(CenterZone::Card(index, zone)) = hover else {
+        return hover;
+    };
+    let row = layout
+        .rows(records, scroll_offset)
+        .into_iter()
+        .find(|row| row.index == index)?;
+    let record = records.get(index)?;
+    Some(CenterZone::Card(
+        index,
+        refined_card_hover(
+            zone,
+            &row.card,
+            record,
+            geometries.get(index).and_then(Option::as_ref),
+            x,
+            y,
+        ),
+    ))
 }
 
 /// Hands a validated target to the desktop handler with literal arguments and no shell. The
@@ -6010,11 +6342,167 @@ mod tests {
 
     fn assert_notification_runtime_remains_alive(runtime: &mut ResidentRuntime) {
         assert_eq!(runtime.state.records().len(), 1);
+        assert!(runtime.dbus.is_some());
         let plan = runtime
-            .dbus
+            .glib
             .prepare_poll()
-            .expect("presentation teardown must not stop D-Bus polling");
+            .expect("presentation teardown must not stop GLib polling");
         assert!(plan.timeout() >= -1);
+    }
+
+    #[test]
+    fn notification_constructor_failure_keeps_the_resident_glib_loop_available() {
+        let runtime = ResidentRuntime::new_with_notification_dbus(|_| {
+            Err("synthetic notification export failure".into())
+        })
+        .expect("resident runtime");
+
+        assert!(runtime.dbus.is_none());
+        assert!(runtime.notification_ipc.is_none());
+        assert!(runtime.timer.is_none());
+        assert!(runtime.store.is_none());
+        let plan = runtime.glib.prepare_poll().expect("shared GLib polling");
+        assert!(plan.timeout() >= -1);
+        drop(plan);
+    }
+
+    #[test]
+    fn feature_lost_removes_only_notifications_and_is_idempotent() {
+        let mut runtime = runtime_with_notification();
+        let lifecycle = runtime.state.records()[0].lifecycle;
+        runtime.notification_ipc = Some(NotificationIpc::test_stub());
+        arm_center_surface(&mut runtime);
+        runtime.bars.push(crate::runtime::bar::Bar {
+            output_global: 91,
+            surface: LayerSurface::default(),
+        });
+        runtime.tray_generation = 17;
+        runtime.hypr_connection_epoch = 23;
+
+        runtime
+            .reduce_dbus_requests(vec![DbusRequest::FeatureLost])
+            .expect("feature loss is notification-local");
+
+        assert!(runtime.dbus.is_none());
+        assert!(runtime.notification_ipc.is_none());
+        assert!(runtime.timer.is_none());
+        assert!(runtime.store.is_none());
+        assert!(runtime.store_worker.is_none());
+        assert!(runtime.state.records().is_empty());
+        assert_presentation_torn_down(&runtime);
+        assert_center_torn_down(&runtime);
+        assert!(runtime.bars.has_output(91));
+        assert_eq!(runtime.tray_generation, 17);
+        assert_eq!(runtime.hypr_connection_epoch, 23);
+        assert!(runtime.glib.prepare_poll().is_ok());
+        assert!(
+            runtime
+                .emit_effects(vec![NotificationEffect::Close {
+                    lifecycle,
+                    reason: CloseReason::Dismissed,
+                }])
+                .is_ok()
+        );
+
+        runtime
+            .reduce_dbus_requests(vec![DbusRequest::FeatureLost])
+            .expect("repeated feature loss is harmless");
+        assert!(runtime.bars.has_output(91));
+        assert_eq!(runtime.tray_generation, 17);
+    }
+
+    fn multiline_geometry() -> ConstrainedTextGeometry {
+        use crate::shared::ui::{LineCursorStop, TextLineGeometry, VisibleTextSegment};
+
+        ConstrainedTextGeometry::from_shaped(
+            12,
+            vec![
+                TextLineGeometry {
+                    top: 0.0,
+                    bottom: 10.0,
+                    baseline: 8.0,
+                    stops: vec![
+                        LineCursorStop { byte: 0, x: 0.0 },
+                        LineCursorStop { byte: 5, x: 50.0 },
+                    ],
+                    segments: vec![VisibleTextSegment {
+                        bytes: 0..5,
+                        x: 0.0..50.0,
+                    }],
+                },
+                TextLineGeometry {
+                    top: 10.0,
+                    bottom: 20.0,
+                    baseline: 18.0,
+                    stops: vec![
+                        LineCursorStop { byte: 6, x: 0.0 },
+                        LineCursorStop { byte: 12, x: 60.0 },
+                    ],
+                    segments: vec![VisibleTextSegment {
+                        bytes: 6..12,
+                        x: 0.0..60.0,
+                    }],
+                },
+            ],
+        )
+    }
+
+    #[test]
+    fn body_activation_uses_both_axes_then_falls_through_to_default() {
+        let geometry = multiline_geometry();
+        let links = [BodyLink {
+            range: 6..12,
+            target: "https://example.com/second".into(),
+        }];
+
+        assert_eq!(
+            resolved_body_activation(&links, &geometry, 25.0, 10.0, true),
+            ResolvedBodyActivation::Link("https://example.com/second".into())
+        );
+        assert_eq!(
+            resolved_body_activation(&links, &geometry, 25.0, 0.0, true),
+            ResolvedBodyActivation::DefaultAction
+        );
+        assert_eq!(
+            resolved_body_activation(&links, &geometry, 25.0, 0.0, false),
+            ResolvedBodyActivation::Inert
+        );
+    }
+
+    #[test]
+    fn wrapped_underlines_share_body_clipping_and_add_center_viewport_clipping() {
+        let geometry = multiline_geometry();
+        let links = [BodyLink {
+            range: 0..12,
+            target: "https://example.com".into(),
+        }];
+        let body = Rect::new(10.0, 20.0, 100.0, 20.0);
+        let colors = CardColors::resolve(&Theme::DEFAULT.palette);
+
+        let toast = underlines(&geometry, &links, body, None, 1.0, colors);
+        let center = underlines(
+            &geometry,
+            &links,
+            body,
+            Some(Rect::new(0.0, 25.0, 200.0, 10.0)),
+            1.0,
+            colors,
+        );
+
+        assert_eq!(toast.len(), 2);
+        assert_eq!(toast[0].bounds.x, 10.0);
+        assert_eq!(toast[1].bounds.x, 10.0);
+        assert_eq!(toast[1].bounds.y - toast[0].bounds.y, 10.0);
+        assert!(
+            toast
+                .iter()
+                .all(|shape| { shape.clip.is_some_and(|clip| clip.bounds == body) })
+        );
+        assert!(center.iter().all(|shape| {
+            shape
+                .clip
+                .is_some_and(|clip| clip.bounds == Rect::new(10.0, 25.0, 100.0, 10.0))
+        }));
     }
 
     #[test]
