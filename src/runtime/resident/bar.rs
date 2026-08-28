@@ -31,6 +31,10 @@ const BRIGHTNESS_STEP: i32 = 1;
 /// interval the reading is understood to describe — a slower sample would average away exactly
 /// the short bursts a load module exists to show.
 const STATS_INTERVAL: Duration = Duration::from_secs(1);
+/// How many sampler turns pass between full reads of the tray. Thirty seconds: long enough that
+/// the cost of a read stops mattering, short enough that an application which changed its icon
+/// without saying so is wrong for a moment rather than for the session.
+pub(super) const TRAY_RECONCILE_TICKS: u32 = 30;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(super) enum WorkspaceEventRoute {
@@ -558,7 +562,7 @@ impl ResidentRuntime {
         // Both samplers run unconditionally: each must fold in every interval to keep its delta
         // meaningful, whether or not anything else moved.
         let traffic_changed = self.traffic.sample(STATS_INTERVAL);
-        self.submit_tray_snapshot();
+        self.reconcile_tray();
 
         if self.stats.sample() || hardware_changed || traffic_changed {
             self.bars.mark_all_dirty();
@@ -709,7 +713,67 @@ impl ResidentRuntime {
         // method calls, property reads, the name callbacks — lands in whichever context was
         // thread-default at registration, and the global default one is iterated by nobody here.
         self.tray_watcher = self.glib.with_thread_default(|| TrayWatcher::claim(&bus));
+        // What replaces asking the bus every second. Two subscriptions cover everything the tray
+        // can do: the watcher says when an item appears or goes — including one whose process
+        // died, which it reports as an unregistration — and the item interface says when one
+        // changes its icon, title or status.
+        //
+        // Subscribed under this loop's own context, exactly as the watcher above is claimed: a
+        // GDBus subscription delivers to whichever context was thread-default when it was made,
+        // and outside this push that is the global default one, which nothing here iterates.
+        let flag: *mut c_void = std::ptr::from_mut::<bool>(&mut self.tray_dirty).cast();
+        let mut bus = bus;
+        self.glib.with_thread_default(|| {
+            bus.watch_interface(tray::WATCHER_INTERFACE, Some(tray::WATCHER_PATH), flag);
+            // Any path: an item's object path is chosen by the application that publishes it.
+            bus.watch_interface(tray::ITEM_INTERFACE, None, flag);
+        });
         self.session_bus = Some(bus);
+        self.submit_tray_snapshot();
+    }
+
+    /// Re-reads the tray, but only when something on the bus said it moved.
+    ///
+    /// Called every loop turn and almost always does nothing. Reading one item costs seven D-Bus
+    /// round trips — and an eighth carrying its whole bitmap when it publishes pixels rather than
+    /// an icon name — each of which wakes the application that owns it. Doing that once a second
+    /// meant waking every tray application several times a second to ask about an icon that had
+    /// not changed since the last time.
+    pub(super) fn refresh_tray(&mut self) {
+        let announced = std::mem::replace(&mut *self.tray_dirty, false);
+        // The other half, and not a belt on the same braces: when this process is the watcher,
+        // an item registering is something it is told directly, and whether the daemon reflects
+        // a connection's own broadcast back to it is not a thing to hang a visible path on.
+        let watcher = self
+            .tray_watcher
+            .as_ref()
+            .filter(|watcher| watcher.active());
+        let moved = match (watcher, self.tray_local_items.as_deref()) {
+            (Some(watcher), Some(previous)) => watcher.items_differ(previous),
+            // The watcher itself appeared or went, which moves the list by definition.
+            (Some(_), None) | (None, Some(_)) => true,
+            (None, None) => false,
+        };
+        if !announced && !moved {
+            return;
+        }
+        // Copied only now that something actually moved, rather than once a turn to find out.
+        self.tray_local_items = watcher.map(TrayWatcher::items);
+        self.tray_reconcile_ticks = 0;
+        self.submit_tray_snapshot();
+    }
+
+    /// Reads the tray back from the bus on a slow cadence, whatever the signals have said.
+    ///
+    /// Not a poll wearing a longer interval: the signals are what keep the tray current, and this
+    /// is what keeps it correct. An application that changes its icon without announcing it — and
+    /// they exist — would otherwise leave the wrong one on the bar for the rest of the session.
+    pub(super) fn reconcile_tray(&mut self) {
+        self.tray_reconcile_ticks = self.tray_reconcile_ticks.saturating_add(1);
+        if self.tray_reconcile_ticks < TRAY_RECONCILE_TICKS {
+            return;
+        }
+        self.tray_reconcile_ticks = 0;
         self.submit_tray_snapshot();
     }
 

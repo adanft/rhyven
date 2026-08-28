@@ -284,6 +284,15 @@ impl TrayWatcher {
     pub(crate) fn items(&self) -> Vec<String> {
         self.state.borrow().items.clone()
     }
+
+    /// Whether the registered entries differ from what the caller last saw.
+    ///
+    /// Asked on every loop turn, so it compares in place rather than handing out a copy to be
+    /// compared against. The list is short, but a clone per turn to answer a question that almost
+    /// always comes back "nothing moved" is a clone per turn for nothing.
+    pub(crate) fn items_differ(&self, previous: &[String]) -> bool {
+        self.state.borrow().items != previous
+    }
 }
 
 impl Drop for TrayWatcher {

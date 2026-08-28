@@ -86,6 +86,8 @@ use crate::shared::ui::{
     TextRangeSpan, TextStyle,
 };
 use crate::theme::{CatalogueTheme, Theme};
+#[cfg(test)]
+use bar::TRAY_RECONCILE_TICKS;
 use std::cmp::Reverse;
 use std::collections::{HashMap, HashSet};
 use std::ffi::{CStr, c_char, c_void};
@@ -541,6 +543,24 @@ struct ResidentRuntime {
     /// life of the connection, and a flag that moved with the runtime would leave that pointer
     /// aimed at freed memory.
     services_dirty: Box<bool>,
+    /// Set by any signal a tray item or the watcher emits, and cleared by the refresh it asks
+    /// for. Boxed so the address handed to GDBus survives this runtime moving.
+    tray_dirty: Box<bool>,
+    /// The watcher's own item list as of the last read.
+    ///
+    /// When this process is the watcher, a registration is something it learns directly rather
+    /// than over the bus — and whether the daemon reflects a connection's own broadcast back to
+    /// it is not a thing to build a visible path on. The list is local and two entries long, so
+    /// comparing it costs nothing and depends on nothing.
+    tray_local_items: Option<Vec<String>>,
+    /// Turns of the sampler since the tray was last reconciled against the bus.
+    ///
+    /// The signals above are what make the tray current; this is what makes it *correct*. An
+    /// application that changes its icon without announcing it, or a signal missed in the window
+    /// before a subscription lands, would otherwise leave a wrong icon on the bar for as long as
+    /// the session runs. Reading everything back occasionally costs a fraction of what reading it
+    /// every second did and removes that outcome entirely.
+    tray_reconcile_ticks: u32,
     /// PulseAudio's change stream. Events trigger, a query resolves — so an idle session spawns
     /// nothing, and nothing here samples on a timer.
     audio_events: Option<AudioEvents>,
@@ -916,6 +936,9 @@ impl ResidentRuntime {
             services_generation: 0,
             pending_services: None,
             services_dirty: Box::new(false),
+            tray_dirty: Box::new(false),
+            tray_local_items: None,
+            tray_reconcile_ticks: 0,
             audio_events: None,
             audio_worker: None,
             audio_generation: 0,
@@ -1351,6 +1374,7 @@ impl ResidentRuntime {
             self.retry_hypr_worker(self.now());
             self.retry_hypr_snapshot(self.now());
             self.refresh_system_services();
+            self.refresh_tray();
             self.reduce_mailbox();
             self.resolve_presentation();
             self.sweep_measurements();
@@ -7554,6 +7578,81 @@ mod tests {
         assert_eq!(runtime.center_body_geometry.capacity(), 0);
         assert!(runtime.center_openings.is_empty());
         assert!(!runtime.state.center_open());
+    }
+
+    /// The tray used to be read from the bus every second, which woke every application that
+    /// published an item several times a second to ask about an icon that had not changed.
+    #[test]
+    fn the_tray_is_read_when_the_bus_says_so_and_not_on_a_clock() {
+        let mut runtime = runtime_with_notification();
+        let before = runtime.tray_generation;
+
+        // A turn with nothing announced reads nothing. This is the ordinary turn.
+        runtime.refresh_tray();
+        assert_eq!(
+            runtime.tray_generation, before,
+            "silence costs no round trips"
+        );
+
+        // A signal from an item or the watcher sets the flag the subscriptions write to.
+        *runtime.tray_dirty = true;
+        runtime.refresh_tray();
+        assert!(
+            !*runtime.tray_dirty,
+            "the flag is consumed, so one signal asks for one read"
+        );
+
+        // And it stays consumed: a burst of signals between two turns is still one read.
+        let after_first = runtime.tray_generation;
+        runtime.refresh_tray();
+        assert_eq!(runtime.tray_generation, after_first);
+    }
+
+    /// When this process is the watcher, a registration is something it is told directly — and
+    /// whether the daemon hands a connection its own broadcast back is not a thing to depend on.
+    #[test]
+    fn the_watchers_own_list_moving_is_enough_to_read_the_tray_back() {
+        let mut runtime = runtime_with_notification();
+        assert!(!*runtime.tray_dirty, "no signal was announced");
+        assert_eq!(runtime.tray_local_items, None);
+
+        // Nothing local and nothing announced: nothing read.
+        runtime.refresh_tray();
+        assert_eq!(runtime.tray_local_items, None);
+
+        // A list that moved is a read, with no signal involved at all.
+        runtime.tray_local_items = Some(vec![":1.5".into()]);
+        runtime.refresh_tray();
+        assert_eq!(
+            runtime.tray_local_items, None,
+            "the read adopts what the watcher actually holds, which here is nothing"
+        );
+    }
+
+    /// Signals keep the tray current; the slow read is what keeps it correct.
+    #[test]
+    fn the_tray_is_still_reconciled_for_applications_that_change_without_saying_so() {
+        let mut runtime = runtime_with_notification();
+        runtime.tray_reconcile_ticks = 0;
+
+        // Twenty-nine sampler turns pass without reading anything back.
+        for _ in 1..TRAY_RECONCILE_TICKS {
+            runtime.reconcile_tray();
+        }
+        assert_eq!(runtime.tray_reconcile_ticks, TRAY_RECONCILE_TICKS - 1);
+
+        // The thirtieth reads, and the count starts again.
+        runtime.reconcile_tray();
+        assert_eq!(runtime.tray_reconcile_ticks, 0);
+
+        // A read driven by a signal counts as a reconciliation, so an active tray never pays for
+        // both — the backstop is for silence, not for traffic.
+        for _ in 0..5 {
+            runtime.reconcile_tray();
+        }
+        *runtime.tray_dirty = true;
+        runtime.refresh_tray();
+        assert_eq!(runtime.tray_reconcile_ticks, 0);
     }
 
     /// A timer that draws a minute used to be able to end the whole session.

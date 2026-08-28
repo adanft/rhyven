@@ -13,9 +13,11 @@ use super::icon::IconPixels;
 use super::system_bus::{Call, Property, SystemBus};
 
 const WATCHER_SERVICE: &str = "org.kde.StatusNotifierWatcher";
-const WATCHER_PATH: &str = "/StatusNotifierWatcher";
-const WATCHER_INTERFACE: &str = "org.kde.StatusNotifierWatcher";
-const ITEM_INTERFACE: &str = "org.kde.StatusNotifierItem";
+/// The watcher's object path, and the interface it answers on. Exported because the runtime
+/// subscribes to the signals this interface emits rather than asking it what changed.
+pub(crate) const WATCHER_PATH: &str = "/StatusNotifierWatcher";
+pub(crate) const WATCHER_INTERFACE: &str = "org.kde.StatusNotifierWatcher";
+pub(crate) const ITEM_INTERFACE: &str = "org.kde.StatusNotifierItem";
 
 /// The watcher property listing every registered item.
 const REGISTERED_ITEMS: Property<'static> = Property {

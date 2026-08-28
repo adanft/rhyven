@@ -908,6 +908,45 @@ impl SystemBus {
     /// The narrow sibling of [`Self::watch_properties`]: same flag-only callback, but scoped to
     /// a named interface, member and path rather than to every property change a service makes —
     /// the shape a menu's own change announcements have.
+    /// Subscribes to every signal one interface emits, from any sender, optionally on one path.
+    ///
+    /// The tray needs exactly this shape and nothing narrower. Its items belong to whichever
+    /// applications happen to be running, on object paths they choose for themselves, and the set
+    /// changes while the shell does — so naming a sender would mean one subscription per item,
+    /// created and torn down against a list that these very signals are what report changes to.
+    /// One subscription for the interface outlives every item that will ever use it.
+    pub(crate) fn watch_interface(
+        &mut self,
+        interface: &str,
+        path: Option<&str>,
+        flag: *mut c_void,
+    ) -> Option<()> {
+        let interface = CString::new(interface).ok()?;
+        let path = path.map(CString::new).transpose().ok()?;
+        // SAFETY: every pointer is live for the duration of the call, and a null sender, path or
+        // member means "any" to GDBus. `flag` outlives this connection, which the caller
+        // guarantees by owning both.
+        let id = unsafe {
+            g_dbus_connection_signal_subscribe(
+                self.connection,
+                ptr::null(),
+                interface.as_ptr(),
+                ptr::null(),
+                path.as_ref().map_or(ptr::null(), |path| path.as_ptr()),
+                ptr::null(),
+                SIGNAL_FLAGS_NONE,
+                Some(on_properties_changed),
+                flag,
+                None,
+            )
+        };
+        if id == 0 {
+            return None;
+        }
+        self.subscriptions.push(id);
+        Some(())
+    }
+
     pub(crate) fn watch_signal(
         &mut self,
         service: &str,
