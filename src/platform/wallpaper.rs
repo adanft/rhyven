@@ -20,6 +20,14 @@ use std::time::{Duration, Instant};
 pub(crate) const PAGE_SIZE: usize = 12;
 const APPLY_TIMEOUT: Duration = Duration::from_secs(15);
 const THUMBNAIL_QUEUE_CAPACITY: usize = PAGE_SIZE;
+/// Every item yielded by `read_dir` consumes this budget, whether it is usable or not. The
+/// filesystem decides that iteration order, so discovery intentionally promises only the accepted
+/// wallpapers from this bounded prefix, sorted afterward, not the lexicographically first files in
+/// the whole directory.
+const MAX_SCANNED_DIRECTORY_ENTRIES: usize = 1024;
+/// Forty-two full pages plus one partial page of accepted supported wallpapers: large enough for a
+/// local collection, bounded so gallery state and filtering cannot grow without limit.
+const MAX_DISCOVERED_WALLPAPERS: usize = 512;
 const THUMBNAIL_CACHE_DIRECTORY: &str = "wayface/wallpaper-thumbnails";
 const THUMBNAIL_CACHE_BUDGET: u64 = 16 * 1024 * 1024;
 const THUMBNAIL_CACHE_MAX_DIMENSION: u32 = 512;
@@ -853,9 +861,10 @@ impl GalleryWorker {
             slot.discovery = None;
             ready.notify_one();
         }
-        if let Some(thread) = self.thread.take() {
-            let _ = thread.join();
-        }
+        // Native image decoders cannot always be interrupted. Dropping the handle detaches the
+        // worker while its Arc-owned demand, result, wake, and timing resources remain alive until
+        // it observes `stopped` and exits; none of those resources can reach Wayland or UI state.
+        drop(self.thread.take());
     }
 }
 
@@ -949,7 +958,13 @@ fn run_discovery(
     timing: Option<&Arc<Mutex<ThumbnailTiming>>>,
 ) {
     let started = timing.map(|_| Instant::now());
-    let entries = discover_in(directory.as_path());
+    let entries = match discover_in_with(directory.as_path(), || {
+        discovery_generation_is_current(demand, generation)
+    }) {
+        Ok(Some(entries)) => Ok(entries),
+        Ok(None) => return,
+        Err(error) => Err(error),
+    };
     if let Some(started) = started {
         report_discovery(
             started.elapsed(),
@@ -1038,6 +1053,7 @@ fn consume_wake(fd: RawFd) {
 #[cfg(test)]
 mod gallery_worker_tests {
     use super::*;
+    use std::sync::mpsc;
 
     #[test]
     fn disabled_thumbnail_timing_has_no_probe() {
@@ -1164,6 +1180,65 @@ mod gallery_worker_tests {
     }
 
     #[test]
+    fn shutdown_returns_without_waiting_for_a_blocked_worker() {
+        // SAFETY: eventfd has no pointer arguments and returns a newly owned descriptor.
+        let wake = unsafe { eventfd(0, EFD_CLOEXEC | EFD_NONBLOCK) };
+        assert!(wake >= 0);
+        // SAFETY: `wake` is a non-negative descriptor newly returned above.
+        let wake = Arc::new(unsafe { OwnedFd::from_raw_fd(wake) });
+        let demand = Arc::new((
+            Mutex::new(DemandSlot {
+                latest: None,
+                discovery: None,
+                current_discovery: 0,
+                current_thumbnail: 0,
+                stopped: false,
+            }),
+            Condvar::new(),
+        ));
+        let updates = Arc::new(Mutex::new(ResultQueue {
+            discovery: None,
+            updates: std::collections::VecDeque::new(),
+        }));
+        let (blocked_tx, blocked_rx) = mpsc::sync_channel(0);
+        let (release_tx, release_rx) = mpsc::sync_channel(0);
+        let (done_tx, done_rx) = mpsc::channel();
+        let worker_demand = Arc::clone(&demand);
+        let worker_wake = Arc::clone(&wake);
+        let thread = thread::spawn(move || {
+            blocked_tx.send(()).unwrap();
+            release_rx.recv().unwrap();
+            let stopped = worker_demand.0.lock().unwrap().stopped;
+            signal_wake(worker_wake.as_raw_fd());
+            done_tx.send(stopped).unwrap();
+        });
+        let worker = GalleryWorker {
+            demand,
+            updates,
+            wake,
+            timing: None,
+            thread: Some(thread),
+        };
+        blocked_rx.recv().unwrap();
+        let (shutdown_tx, shutdown_rx) = mpsc::channel();
+        let shutdown = thread::spawn(move || {
+            let mut worker = worker;
+            worker.shutdown();
+            shutdown_tx.send(()).unwrap();
+        });
+
+        let returned_before_release = shutdown_rx.recv_timeout(Duration::from_secs(1)).is_ok();
+
+        release_tx.send(()).unwrap();
+        assert!(done_rx.recv_timeout(Duration::from_secs(1)).unwrap());
+        shutdown.join().unwrap();
+        assert!(
+            returned_before_release,
+            "shutdown waited for the blocked worker"
+        );
+    }
+
+    #[test]
     fn consuming_the_wake_drains_all_pending_signals() {
         // SAFETY: eventfd has no pointer arguments and returns a newly owned descriptor.
         let wake = unsafe { eventfd(0, EFD_CLOEXEC | EFD_NONBLOCK) };
@@ -1188,7 +1263,13 @@ mod gallery_worker_tests {
     }
 }
 
-fn discover_in(directory: &Path) -> Result<Vec<Entry>, String> {
+fn discover_in_with(
+    directory: &Path,
+    mut is_current: impl FnMut() -> bool,
+) -> Result<Option<Vec<Entry>>, String> {
+    if !is_current() {
+        return Ok(None);
+    }
     let metadata = fs::symlink_metadata(directory).map_err(|error| {
         format!(
             "cannot read wallpaper directory {}: {error}",
@@ -1201,29 +1282,60 @@ fn discover_in(directory: &Path) -> Result<Vec<Entry>, String> {
             directory.display()
         ));
     }
-    let mut entries = Vec::new();
-    for entry in fs::read_dir(directory).map_err(|error| {
-        format!(
-            "cannot read wallpaper directory {}: {error}",
-            directory.display()
-        )
-    })? {
-        let entry =
-            entry.map_err(|error| format!("cannot inspect wallpaper directory: {error}"))?;
-        let path = entry.path();
-        let Some(format) = ImageFormat::from_path(&path) else {
+    let entries = fs::read_dir(directory)
+        .map_err(|error| {
+            format!(
+                "cannot read wallpaper directory {}: {error}",
+                directory.display()
+            )
+        })?
+        .map(|entry| entry.map_err(|error| format!("cannot inspect wallpaper directory: {error}")));
+    discover_entries_with(
+        entries,
+        |entry| {
+            let path = entry.path();
+            let is_file = entry
+                .file_type()
+                .map_err(|error| format!("cannot inspect wallpaper {}: {error}", path.display()))?
+                .is_file();
+            Ok(ScannedDirectoryEntry { path, is_file })
+        },
+        is_current,
+    )
+}
+
+struct ScannedDirectoryEntry {
+    path: PathBuf,
+    is_file: bool,
+}
+
+fn discover_entries_with<T>(
+    entries: impl IntoIterator<Item = Result<T, String>>,
+    mut inspect: impl FnMut(T) -> Result<ScannedDirectoryEntry, String>,
+    mut is_current: impl FnMut() -> bool,
+) -> Result<Option<Vec<Entry>>, String> {
+    let mut accepted = Vec::new();
+    for entry in entries.into_iter().take(MAX_SCANNED_DIRECTORY_ENTRIES) {
+        if !is_current() {
+            return Ok(None);
+        }
+        let entry = inspect(entry?)?;
+        if !entry.is_file {
+            continue;
+        }
+        let Some(format) = ImageFormat::from_path(&entry.path) else {
             continue;
         };
-        if entry
-            .file_type()
-            .map_err(|error| format!("cannot inspect wallpaper {}: {error}", path.display()))?
-            .is_file()
-        {
-            entries.push(Entry { path, format });
+        accepted.push(Entry {
+            path: entry.path,
+            format,
+        });
+        if accepted.len() == MAX_DISCOVERED_WALLPAPERS {
+            break;
         }
     }
-    entries.sort_by(|left, right| left.path.cmp(&right.path));
-    Ok(entries)
+    accepted.sort_by(|left, right| left.path.cmp(&right.path));
+    Ok(Some(accepted))
 }
 
 /// Re-applies the wallpaper this user last chose.
@@ -1272,13 +1384,29 @@ fn is_regular_file(path: &Path) -> bool {
 /// the compositor's wallpaper daemon was slow to answer would be the wrong outcome. A stored
 /// path that turns out to be unusable is refused on the way back out.
 pub(crate) fn spawn_detached(path: PathBuf) -> Result<(), String> {
-    preferences::set_wallpaper(&path);
-    let executable = std::env::current_exe()
-        .map_err(|error| format!("unable to locate the wayface binary: {error}"))?;
-    apply_process_command(&executable, &path)
-        .spawn()
-        .map_err(|error| format!("unable to start wallpaper application: {error}"))?;
-    Ok(())
+    spawn_detached_with(
+        path,
+        |path| preferences::set_wallpaper(path).is_some(),
+        |path| {
+            let executable = std::env::current_exe()
+                .map_err(|error| format!("unable to locate the wayface binary: {error}"))?;
+            apply_process_command(&executable, path)
+                .spawn()
+                .map_err(|error| format!("unable to start wallpaper application: {error}"))?;
+            Ok(())
+        },
+    )
+}
+
+fn spawn_detached_with(
+    path: PathBuf,
+    persist: impl FnOnce(&Path) -> bool,
+    launch: impl FnOnce(&Path) -> Result<(), String>,
+) -> Result<(), String> {
+    if !persist(&path) {
+        return Err("unable to write the wallpaper preference".into());
+    }
+    launch(&path)
 }
 
 fn apply_process_command(executable: &Path, path: &Path) -> Command {
@@ -1402,7 +1530,7 @@ mod tests {
     }
 
     #[test]
-    fn discovery_keeps_all_direct_regular_supported_files_in_stable_order() {
+    fn ordinary_discovery_is_bounded_filtered_and_sorted() {
         let root = temporary_directory("discover");
         fs::write(root.join("z.webp"), []).unwrap();
         fs::write(root.join("a.png"), []).unwrap();
@@ -1412,7 +1540,7 @@ mod tests {
             fs::write(root.join(format!("wallpaper-{index:02}.jpg")), []).unwrap();
         }
 
-        let entries = discover_in(&root).unwrap();
+        let entries = discover_in_with(&root, || true).unwrap().unwrap();
         assert_eq!(entries.len(), 32);
         assert!(entries.windows(2).all(|pair| pair[0].path <= pair[1].path));
         assert!(entries.iter().all(|entry| {
@@ -1422,6 +1550,87 @@ mod tests {
                 .is_none_or(|extension| extension != "txt")
         }));
         fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn discovery_stops_at_its_explicit_entry_bound() {
+        let root = temporary_directory("discover-cap");
+        for index in 0..=MAX_DISCOVERED_WALLPAPERS {
+            fs::write(root.join(format!("wallpaper-{index:04}.png")), []).unwrap();
+        }
+
+        let entries = discover_in_with(&root, || true).unwrap().unwrap();
+
+        assert_eq!(entries.len(), MAX_DISCOVERED_WALLPAPERS);
+        assert!(entries.windows(2).all(|pair| pair[0].path <= pair[1].path));
+        fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn unsupported_entries_exhaust_the_total_scan_budget_before_later_wallpapers() {
+        let inspected = std::cell::Cell::new(0);
+        let unsupported = (0..MAX_SCANNED_DIRECTORY_ENTRIES).map(|index| {
+            Ok(ScannedDirectoryEntry {
+                path: PathBuf::from(format!("/wallpapers/unsupported-{index}.txt")),
+                is_file: index % 2 == 0,
+            })
+        });
+        let supported = std::iter::once(Ok(ScannedDirectoryEntry {
+            path: PathBuf::from("/wallpapers/after-budget.png"),
+            is_file: true,
+        }));
+
+        let entries = discover_entries_with(
+            unsupported.chain(supported).inspect(|_| {
+                inspected.set(inspected.get() + 1);
+            }),
+            Ok,
+            || true,
+        )
+        .unwrap()
+        .unwrap();
+
+        assert!(entries.is_empty());
+        assert_eq!(inspected.get(), MAX_SCANNED_DIRECTORY_ENTRIES);
+    }
+
+    #[test]
+    fn discovery_cancellation_is_checked_between_directory_entries() {
+        let root = temporary_directory("discover-cancel");
+        for index in 0..8 {
+            fs::write(root.join(format!("wallpaper-{index}.png")), []).unwrap();
+        }
+        let mut checks = 0;
+
+        let entries = discover_in_with(&root, || {
+            checks += 1;
+            checks <= 3
+        })
+        .unwrap();
+
+        assert!(entries.is_none());
+        assert_eq!(checks, 4);
+        fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn persistence_failure_prevents_detached_helper_launch() {
+        let launched = std::cell::Cell::new(0);
+
+        let result = spawn_detached_with(
+            PathBuf::from("/wallpapers/one.png"),
+            |_| false,
+            |_| {
+                launched.set(launched.get() + 1);
+                Ok(())
+            },
+        );
+
+        assert_eq!(
+            result,
+            Err("unable to write the wallpaper preference".into())
+        );
+        assert_eq!(launched.get(), 0);
     }
 
     #[test]

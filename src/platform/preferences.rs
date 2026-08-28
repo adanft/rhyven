@@ -192,8 +192,8 @@ fn read(directory: &Directory, name: &str) -> Option<String> {
 
 /// Writes one preference.
 ///
-/// Failure is silent and feature-local: a choice that cannot be written is still one the user
-/// gets to see until they restart, and a dialog about a config directory would be a worse answer.
+/// Failure is returned as `None` for the feature boundary to handle. Wallpaper application refuses
+/// to launch and reports the failure; other preferences retain their own documented policy.
 fn write(directory: &Directory, name: &str, value: &str) -> Option<()> {
     let mut contents = Vec::with_capacity(value.len().saturating_add(1));
     contents.extend_from_slice(value.as_bytes());

@@ -496,9 +496,7 @@ impl WallpaperFeature {
         self.selected = index;
         self.scroll = self.layout().window.reveal(self.scroll, index);
         self.selection_started = true;
-        if let Err(error) = launch(path) {
-            report(&error);
-        }
+        report_selection_result(launch(path), report);
         self.query.clear();
         self.pending_clipboard = None;
         OverlayEffect::Dismiss
@@ -637,6 +635,12 @@ impl WallpaperFeature {
         self.hovered = hovered;
         self.hovered_chip = chip;
         OverlayEffect::Redraw
+    }
+}
+
+fn report_selection_result(result: Result<(), String>, report: impl FnOnce(&str)) {
+    if let Err(error) = result {
+        report(&error);
     }
 }
 
@@ -1476,6 +1480,18 @@ mod tests {
         assert_eq!(effect, OverlayEffect::Dismiss);
         assert_eq!(reports, ["cannot start worker"]);
         assert!(feature.selection_started);
+    }
+
+    #[test]
+    fn a_persistence_failure_is_reported_once_through_the_selector_path() {
+        let mut reports = Vec::new();
+
+        report_selection_result(
+            Err("unable to write the wallpaper preference".into()),
+            |error| reports.push(error.to_owned()),
+        );
+
+        assert_eq!(reports, ["unable to write the wallpaper preference"]);
     }
 
     #[test]
