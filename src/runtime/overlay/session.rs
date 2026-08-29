@@ -349,6 +349,9 @@ pub(crate) struct OverlaySession<F> {
     height: i32,
     input: SessionInput,
     pointer_axis: AxisStepAccumulator,
+    /// When this session started, which is what the scroll accumulator measures its rate from.
+    /// A touchpad is held to one step per interval, and an interval needs a clock.
+    started: std::time::Instant,
     frame_callback: *mut wl_callback,
     unmap_callback: *mut wl_callback,
     mapping: SurfaceMapping,
@@ -436,6 +439,7 @@ impl<F: OverlayFeature> OverlaySession<F> {
             height: 0,
             input: SessionInput::default(),
             pointer_axis: AxisStepAccumulator::default(),
+            started: std::time::Instant::now(),
             frame_callback: ptr::null_mut(),
             unmap_callback: ptr::null_mut(),
             mapping: SurfaceMapping::default(),
@@ -2330,7 +2334,7 @@ unsafe extern "C" fn pointer_axis<F: OverlayFeature>(
 }
 unsafe extern "C" fn pointer_frame<F: OverlayFeature>(data: *mut c_void, _: *mut wl_pointer) {
     if let Some(app) = unsafe { app_from_data::<F>(data) } {
-        let rows = app.pointer_axis.frame();
+        let rows = app.pointer_axis.frame(app.started.elapsed());
         if rows != 0 {
             app.handle_input(app.input.pointer_scroll(rows));
             if let Some((x, y)) = app.input.pointer_position() {
@@ -2364,7 +2368,7 @@ unsafe extern "C" fn pointer_axis_stop<F: OverlayFeature>(
     if axis == WL_POINTER_AXIS_VERTICAL_SCROLL
         && let Some(app) = unsafe { app_from_data::<F>(data) }
     {
-        let rows = app.pointer_axis.stop();
+        let rows = app.pointer_axis.stop(app.started.elapsed());
         if rows != 0 {
             app.handle_input(app.input.pointer_scroll(rows));
             if let Some((x, y)) = app.input.pointer_position() {

@@ -6589,7 +6589,7 @@ unsafe extern "C" fn pointer_axis(
 }
 unsafe extern "C" fn pointer_frame(data: *mut c_void, _: *mut wl_pointer) {
     if let Some(app) = unsafe { app(data) } {
-        let steps = app.pointer_axis.frame();
+        let steps = app.pointer_axis.frame(app.now());
         app.apply_axis_steps(steps);
         // The coalescing point every motion in this batch settles at, same as scroll above.
         // Resolved after scrolling, so hover reflects the center's post-scroll layout.
@@ -6611,7 +6611,7 @@ unsafe extern "C" fn pointer_axis_stop(data: *mut c_void, _: *mut wl_pointer, _:
     if axis == WL_POINTER_AXIS_VERTICAL_SCROLL
         && let Some(app) = unsafe { app(data) }
     {
-        let steps = app.pointer_axis.stop();
+        let steps = app.pointer_axis.stop(app.now());
         app.apply_axis_steps(steps);
         app.resolve_hover();
     }
@@ -9538,7 +9538,7 @@ mod tests {
         let notches = |value: i32| {
             let mut axis = AxisStepAccumulator::default();
             axis.accumulate(value);
-            -axis.frame()
+            -axis.frame(Duration::ZERO)
         };
 
         assert!(notches(-15 * 256) > 0, "a push away from the user raises");
@@ -10860,7 +10860,7 @@ mod tests {
 
         assert_eq!(runtime.pointer_focus, PointerFocus::None);
         assert!(!runtime.keyboard_on_center);
-        assert_eq!(runtime.pointer_axis.stop(), 0);
+        assert_eq!(runtime.pointer_axis.stop(Duration::ZERO), 0);
         assert_center_torn_down(&runtime);
     }
 
