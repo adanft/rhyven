@@ -49,7 +49,20 @@ const UPTIME_POLL: Duration = Duration::from_secs(60);
 /// would return the same list it already had, and then the next read would be a full interval
 /// away — a scan whose results show up later than if none had been asked for.
 const SCAN_SETTLE: Duration = Duration::from_millis(1_500);
-const SCAN_BURST: Duration = Duration::from_secs(25);
+/// How long a Wi-Fi scan is waited for before the panel stops waiting.
+///
+/// A ceiling and not a duration. What ends a scan is the adapter reporting that it finished, and
+/// on this machine that lands in about a second and a half — this is only reached when no reading
+/// covers the adapter any more, which is what happens if another section is opened mid-scan.
+const SCAN_GIVE_UP: Duration = Duration::from_secs(25);
+
+/// How long a Bluetooth discovery this panel started is allowed to run.
+///
+/// A duration and not a ceiling: every second of it is a radio actually looking, and devices
+/// arrive across the whole of it because they advertise on their own intervals. The same number
+/// as the Wi-Fi ceiling above and not the same decision — one is how long a radio works, the
+/// other is how long a panel waits, and they agree today by coincidence rather than by rule.
+const DISCOVERY_LIMIT: Duration = Duration::from_secs(25);
 
 /// How long the panel waits for a join to report before it says nothing did.
 ///
@@ -1046,7 +1059,7 @@ impl ControlCenterFeature {
         self.scan_baseline = self.wifi_last_scan;
         // The ceiling, not the duration: what ends the mark is the adapter saying it finished,
         // and this is only what ends it when the adapter never says so.
-        self.scan_deadline = Some(now + SCAN_BURST);
+        self.scan_deadline = Some(now + SCAN_GIVE_UP);
         self.next_network = now + SCAN_SETTLE;
     }
 
@@ -1442,9 +1455,8 @@ impl ControlCenterFeature {
                 if scanning {
                     self.restart_spin(now);
                 }
-                // Given the same span a Wi-Fi burst is given at most, so one press cannot leave
-                // a radio looking for the rest of the session.
-                self.bluetooth_deadline = scanning.then(|| now + SCAN_BURST);
+                // Bounded, so one press cannot leave a radio looking for the rest of the session.
+                self.bluetooth_deadline = scanning.then(|| now + DISCOVERY_LIMIT);
                 self.submit_external(WorkerAction::Intent(ControlIntent::SetBluetoothScanning(
                     scanning,
                 )))
@@ -2979,7 +2991,7 @@ mod tests {
     fn pressing_a_running_scan_stops_it_in_either_radio() {
         let mut feature = fixture();
         feature.wifi_scanning = true;
-        feature.scan_deadline = Some(Instant::now() + SCAN_BURST);
+        feature.scan_deadline = Some(Instant::now() + SCAN_GIVE_UP);
         feature.scan_baseline = Some(7);
 
         feature.perform(ControlIntent::RescanWifi);
