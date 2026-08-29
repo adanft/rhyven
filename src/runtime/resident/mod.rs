@@ -6059,6 +6059,40 @@ unsafe extern "C" fn output_name(data: *mut c_void, output: *mut wl_output, name
     }
 }
 unsafe extern "C" fn output_description(_: *mut c_void, _: *mut wl_output, _: *const c_char) {}
+/// Which of this shell's surfaces a layer event is about.
+///
+/// A value rather than a chain of `else if`, because the chain had a hole in it: toasts, the
+/// centre and the bars were each named and the pairing question was not, so a configure meant for
+/// it fell through to nothing. Nothing is a legitimate answer here — a layer this shell no longer
+/// owns still sends its last events — which is exactly why a missing arm looked like one.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum LayerOwner {
+    Toast,
+    Center,
+    Prompt,
+    Bar,
+    None,
+}
+
+fn layer_owner(app: &ResidentRuntime, layer: *mut zwlr_layer_surface_v1) -> LayerOwner {
+    if app
+        .toasts
+        .toasts()
+        .iter()
+        .any(|t| t.surface.owns_layer(layer))
+    {
+        LayerOwner::Toast
+    } else if app.center.owns_layer(layer) {
+        LayerOwner::Center
+    } else if app.prompt.owns_layer(layer) {
+        LayerOwner::Prompt
+    } else if app.bars.bars().iter().any(|b| b.surface.owns_layer(layer)) {
+        LayerOwner::Bar
+    } else {
+        LayerOwner::None
+    }
+}
+
 unsafe extern "C" fn layer_configure(
     data: *mut c_void,
     layer: *mut zwlr_layer_surface_v1,
@@ -6071,12 +6105,24 @@ unsafe extern "C" fn layer_configure(
     };
     // SAFETY: the acknowledged proxy is the live layer surface that sent this configure.
     unsafe {
-        if let Some(toast) = app.toasts.find_layer(layer) {
-            toast.surface.configure(serial, width, height);
-        } else if app.center.owns_layer(layer) {
-            app.center.configure(serial, width, height);
-        } else if let Some(bar) = app.bars.find_layer(layer) {
-            bar.surface.configure(serial, width, height);
+        match layer_owner(app, layer) {
+            LayerOwner::Toast => {
+                if let Some(toast) = app.toasts.find_layer(layer) {
+                    toast.surface.configure(serial, width, height);
+                }
+            }
+            LayerOwner::Center => app.center.configure(serial, width, height),
+            // The pairing question. Missing from this chain, its surface was created, given a
+            // size and committed — and then never acknowledged, so it never counted as
+            // configured, so it could never render. BlueZ asked, the shell answered nothing, and
+            // the only place that showed was the other device timing out.
+            LayerOwner::Prompt => app.prompt.configure(serial, width, height),
+            LayerOwner::Bar => {
+                if let Some(bar) = app.bars.find_layer(layer) {
+                    bar.surface.configure(serial, width, height);
+                }
+            }
+            LayerOwner::None => {}
         }
     }
 }
@@ -6085,6 +6131,12 @@ unsafe extern "C" fn layer_closed(data: *mut c_void, layer: *mut zwlr_layer_surf
         // A closed center is a feature-local dismissal, not a presentation failure.
         if app.center.owns_layer(layer) {
             app.close_center_presentation();
+            return;
+        }
+        // And a closed question is the compositor taking the dialog away, which is the same
+        // thing as nobody answering it: the device is told rather than left waiting.
+        if app.prompt.owns_layer(layer) {
+            app.fail_pairing("the compositor closed the pairing question");
             return;
         }
         // A bar that the compositor closes takes only its own output's bar with it. Falling
@@ -6922,6 +6974,31 @@ mod tests {
 
     use crate::bluetooth::pairing::PairingRequest;
     use crate::notification::model::HistoryRecord;
+
+    /// Every surface this shell puts on a layer has to be findable from a layer event.
+    #[test]
+    fn every_layer_this_shell_owns_is_recognised_from_its_own_layer() {
+        let mut runtime = runtime_with_notification();
+        // Distinct addresses, because every dangling pointer is the same one and a fixture's
+        // toast already holds it.
+        let prompt = 0x1000 as *mut zwlr_layer_surface_v1;
+        let centre = 0x2000 as *mut zwlr_layer_surface_v1;
+        runtime.prompt.layer = prompt;
+
+        // The one the chain used to drop. Toasts, the centre and the bars were each named in it
+        // and the question was not, so a configure meant for it fell through to nothing — and
+        // nothing is a legitimate answer here, which is why the hole looked like one.
+        assert_eq!(layer_owner(&runtime, prompt), LayerOwner::Prompt);
+
+        // The centre, on the same footing.
+        runtime.prompt.layer = std::ptr::null_mut();
+        runtime.center.layer = centre;
+        assert_eq!(layer_owner(&runtime, centre), LayerOwner::Center);
+
+        // And a layer nobody owns is still nobody's, which is the answer a hole imitates.
+        runtime.center.layer = std::ptr::null_mut();
+        assert_eq!(layer_owner(&runtime, centre), LayerOwner::None);
+    }
 
     fn asking(runtime: &mut ResidentRuntime, prompt: PairingPrompt) {
         assert!(runtime.pairing.ask(PairingRequest {
