@@ -622,6 +622,9 @@ struct ResidentRuntime {
     /// which is usable but not the intended gesture.
     focus_grab_manager: *mut hyprland_focus_grab_manager_v1,
     focus_grab: *mut hyprland_focus_grab_v1,
+    /// Which surface the live grab names, so a change of owner is noticed rather than a grab
+    /// being retaken every time anything is redrawn.
+    focus_grabbed: *mut wl_surface,
     focus_grab_listener: FocusGrabListener,
     /// Present only on compositors that implement it. Without it every clickable keeps the
     /// default arrow cursor, which is usable but not the intended affordance.
@@ -995,6 +998,7 @@ impl ResidentRuntime {
             layer_shell_global: None,
             focus_grab_manager: ptr::null_mut(),
             focus_grab: ptr::null_mut(),
+            focus_grabbed: ptr::null_mut(),
             focus_grab_listener: FocusGrabListener {
                 cleared: focus_grab_cleared,
             },
@@ -3766,20 +3770,42 @@ impl ResidentRuntime {
             surface_set_buffer_scale(self.center.surface, self.center.scale.buffer_scale());
             surface_commit(self.center.surface);
         }
-        self.grab_focus_for_center();
+        self.sync_focus_grab();
     }
 
-    /// Limits input focus to the center while it is open, so a press anywhere else dismisses it
-    /// instead of reaching whatever is underneath. The indicator then only ever opens: while the
-    /// center is up, its own press is consumed as an outside click.
-    fn grab_focus_for_center(&mut self) {
-        if self.focus_grab_manager.is_null()
-            || !self.focus_grab.is_null()
-            || self.center.surface.is_null()
-        {
+    /// Which surface owns input right now, or none.
+    ///
+    /// A pairing question outranks the panel it opens over. That is not a preference: the control
+    /// centre is a separate process on the same layer and it is a modal, so it holds a focus grab
+    /// of its own — and a grab routes every press to what it names and nothing to anyone else. A
+    /// question drawn over that reads as being underneath, because its input is.
+    ///
+    /// The notification centre keeps it otherwise, which is the rule this started as: a press
+    /// anywhere else dismisses the centre instead of reaching whatever is beneath it.
+    fn focus_grab_surface(&self) -> *mut wl_surface {
+        if !self.prompt.surface.is_null() && self.pairing.pending().is_some() {
+            return self.prompt.surface;
+        }
+        self.center.surface
+    }
+
+    /// Points the grab at whichever surface owns input, taking or dropping one as that changes.
+    fn sync_focus_grab(&mut self) {
+        let wanted = self.focus_grab_surface();
+        if wanted == self.focus_grabbed {
             return;
         }
-        // SAFETY: the manager and the center surface are live proxies owned by this runtime.
+        // Dropped and retaken rather than amended: the protocol has no way to narrow a grab to
+        // fewer surfaces, and a grab still naming the panel would keep the panel's presses.
+        self.release_focus_grab();
+        if wanted.is_null() || self.focus_grab_manager.is_null() {
+            return;
+        }
+        if self.uses_synthetic_proxies() {
+            self.focus_grabbed = wanted;
+            return;
+        }
+        // SAFETY: the manager and the chosen surface are live proxies owned by this runtime.
         unsafe {
             self.focus_grab = focus_grab_create(self.focus_grab_manager);
             if self.focus_grab.is_null() {
@@ -3792,12 +3818,14 @@ impl ResidentRuntime {
                 self.focus_grab = ptr::null_mut();
                 return;
             }
-            focus_grab_add_surface(self.focus_grab, self.center.surface);
+            focus_grab_add_surface(self.focus_grab, wanted);
             focus_grab_commit(self.focus_grab);
         }
+        self.focus_grabbed = wanted;
     }
 
     fn release_focus_grab(&mut self) {
+        self.focus_grabbed = ptr::null_mut();
         let grab = std::mem::replace(&mut self.focus_grab, ptr::null_mut());
         if self.uses_synthetic_proxies() {
             return;
@@ -4791,6 +4819,10 @@ impl ResidentRuntime {
             surface_set_buffer_scale(self.prompt.surface, self.prompt.scale.buffer_scale());
             surface_commit(self.prompt.surface);
         }
+        // Input moves to the question now that it has a surface to move to. Without this the
+        // panel it opened over keeps every press, because that panel is a modal in a process of
+        // its own and holds the compositor's grab.
+        self.sync_focus_grab();
     }
 
     /// Which output the question opens on: the same one the centre would use.
@@ -4819,6 +4851,8 @@ impl ResidentRuntime {
         self.keyboard_on_prompt = false;
         // SAFETY: the prompt surface owns every proxy it destroys here.
         unsafe { self.prompt.destroy(synthetic) };
+        // And input goes back to whatever is still open rather than to nothing at all.
+        self.sync_focus_grab();
     }
 
     fn destroy_center(&mut self) {
@@ -6381,12 +6415,22 @@ unsafe extern "C" fn pointer_axis_discrete(
 /// The compositor reports that a press landed outside every whitelisted surface. That gesture
 /// means dismiss, and it is the only way the center closes by pointer.
 unsafe extern "C" fn focus_grab_cleared(data: *mut c_void, _: *mut hyprland_focus_grab_v1) {
-    if let Some(app) = unsafe { app(data) }
-        && app.state.center_open()
-    {
+    let Some(app) = (unsafe { app(data) }) else {
+        return;
+    };
+    // Whose grab this was, before letting go of it. The proxy is inert once cleared, so holding
+    // it would leave `sync_focus_grab` believing input is still ours to hand out.
+    let was_centre = app.focus_grabbed == app.center.surface;
+    app.release_focus_grab();
+    // Only the centre's own grab dismisses the centre. A question holds one too and covers the
+    // whole output, so nothing about that one being cleared says a press landed outside a panel.
+    if was_centre && app.state.center_open() {
         app.close_center_presentation();
         app.try_render();
+        return;
     }
+    // A question outliving its grab would be a question nobody can press, so it asks again.
+    app.sync_focus_grab();
 }
 unsafe extern "C" fn keyboard_keymap(
     data: *mut c_void,
@@ -7094,6 +7138,33 @@ mod tests {
             ),
             Some(PromptZone::Accept)
         );
+    }
+
+    /// Input follows the question, because the panel it opens over holds a grab of its own.
+    ///
+    /// The control centre is a separate process on the same layer, and it is a modal: it takes
+    /// the compositor's focus grab, which routes every press to it and nothing to anyone else.
+    /// A question drawn over that is a question that cannot be pressed — it looked like it was
+    /// underneath, which is what was reported, and it was the input that was underneath.
+    #[test]
+    fn a_pairing_question_takes_the_input_grab_from_whatever_is_already_open() {
+        let mut runtime = runtime_with_notification();
+        runtime.center.surface = 0x2000 as *mut wl_surface;
+        runtime.prompt.surface = 0x1000 as *mut wl_surface;
+
+        // With nothing asked, the notification centre owns input exactly as it always has.
+        assert_eq!(runtime.focus_grab_surface(), runtime.center.surface);
+
+        // A device waiting on an answer outranks a panel somebody opened.
+        asking(&mut runtime, PairingPrompt::Confirm { passkey: 42 });
+        assert_eq!(runtime.focus_grab_surface(), runtime.prompt.surface);
+
+        // And when the question is gone, input goes back to whatever is still open rather than
+        // to nothing at all.
+        runtime.prompt.surface = std::ptr::null_mut();
+        assert_eq!(runtime.focus_grab_surface(), runtime.center.surface);
+        runtime.center.surface = std::ptr::null_mut();
+        assert!(runtime.focus_grab_surface().is_null());
     }
 
     /// Every surface this shell puts on a layer has to be findable from a layer event.
