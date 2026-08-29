@@ -10,7 +10,7 @@
 //! session spawns nothing at all. That is the same rule the status bar plan already applies to
 //! compositor state: events trigger, a request resolves.
 
-use crate::platform::pipewire::StreamIdentities;
+use crate::platform::wireplumber::Session;
 use std::cell::RefCell;
 use std::io::{self, Read};
 use std::os::fd::{AsRawFd, RawFd};
@@ -535,73 +535,60 @@ fn property(line: &str, key: &str) -> Option<String> {
 }
 
 thread_local! {
-    /// One registry connection per thread that reads streams, opened on the first reading and
-    /// closed with the thread — which for the panel's worker is when the panel closes.
+    /// One session per thread that reads streams, opened on the first reading and closed with the
+    /// thread — which for the panel's refresh worker is when the panel closes.
     ///
-    /// Thread-local rather than shared because it is not `Sync`: PipeWire dispatches on whichever
-    /// thread drives its loop, and two threads driving one connection is a data race the type
-    /// system would not catch through a `static`.
-    static IDENTITIES: RefCell<Identities> = const { RefCell::new(Identities::Untried) };
+    /// Thread-local because a WirePlumber core dispatches on the context that created it, and a
+    /// context is turned by one thread at a time. Two threads sharing one would be a data race a
+    /// `static` would not have caught.
+    static SESSION: RefCell<Manager> = const { RefCell::new(Manager::Untried) };
 }
 
-/// What this thread has found out about talking to PipeWire.
+/// What this thread has found out about talking to the session manager.
 ///
-/// Three states and not two, because "no connection" has to tell a first reading apart from a
-/// machine that has none: a failed connect retried on every reading would cost more than the
-/// answer it is looking for, and a machine without a sound server will not grow one while a panel
-/// is open.
-enum Identities {
+/// Three states and not two, because "no session" has to tell a first reading apart from a
+/// machine that has none: reconnecting on every reading would cost more than the answer, and a
+/// machine without a session manager will not grow one while a panel is open.
+enum Manager {
     Untried,
     Absent,
-    Live(StreamIdentities),
+    Live(Session),
 }
 
 /// Every application currently playing something.
 ///
-/// Read from `pactl`, then asked again of PipeWire directly for what the PulseAudio shim will not
-/// repeat. A stream that reaches the shim over the native protocol arrives with its identity
-/// reduced to whatever toolkit opened it — "SDL Application" for every game built on SDL — and the
-/// executable that would have named it is published on the client object the shim does not
-/// forward. So the levels stay the shim's, because those are what a write addresses, and only the
-/// name, the executable and the nominated icon are filled in from underneath it.
-pub(crate) fn streams() -> Vec<Stream> {
-    let mut streams = parse_streams(&run_list("sink-inputs").unwrap_or_default());
-    identify(&mut streams);
-    streams
-}
-
-/// Fills in what `pactl` could not say about each stream.
+/// Asked of WirePlumber, which is the session manager PipeWire actually runs under and holds all
+/// of this already: the nodes, what they published about themselves, and their levels. `pactl` is
+/// the fallback and no longer the source — it is a fork, an exec and a page of text per reading,
+/// from a shim that answers for the PulseAudio protocol and drops what natively-connected
+/// programs publish about themselves.
 ///
-/// Only the empty fields. What the shim did report is what a write is addressed by and what every
-/// existing reading agrees with, so a second opinion is for the gaps and never for the answers.
-/// A machine with no reachable PipeWire leaves every stream exactly as it was read.
-fn identify(streams: &mut [Stream]) {
-    if streams.is_empty() {
-        return;
-    }
-    IDENTITIES.with_borrow_mut(|held| {
-        if matches!(held, Identities::Untried) {
-            *held = StreamIdentities::start().map_or(Identities::Absent, Identities::Live);
+/// The rows are still keyed by `object.serial`, which is the number the shim calls a sink input
+/// and therefore the number every write below is still addressed by.
+pub(crate) fn streams() -> Vec<Stream> {
+    SESSION.with_borrow_mut(|held| {
+        if matches!(held, Manager::Untried) {
+            *held = Session::start().map_or(Manager::Absent, Manager::Live);
         }
-        let Identities::Live(monitor) = held else {
-            return;
+        let Manager::Live(session) = held else {
+            return parse_streams(&run_list("sink-inputs").unwrap_or_default());
         };
-        monitor.settle();
-        for stream in streams {
-            let Some(identity) = monitor.identity(stream.id) else {
-                continue;
-            };
-            if stream.name.is_empty()
-                && let Some(name) = identity.name
-            {
-                stream.name = name;
-            }
-            stream.binary = stream.binary.take().or(identity.binary);
-            stream.app_id = stream.app_id.take().or(identity.app_id);
-            stream.icon_name = stream.icon_name.take().or(identity.icon_name);
-            stream.media = stream.media.take().or(identity.media);
-        }
-    });
+        session.refresh();
+        session
+            .streams()
+            .into_iter()
+            .map(|node| Stream {
+                id: node.id,
+                name: node.name,
+                volume: node.volume,
+                muted: node.muted,
+                media: node.media,
+                binary: node.binary,
+                app_id: node.app_id,
+                icon_name: node.icon_name,
+            })
+            .collect()
+    })
 }
 
 /// Sets one stream's volume, leaving every other application alone.

@@ -140,6 +140,15 @@ impl GlibContext {
         unsafe { g_main_context_iteration(self.context, 0) };
     }
 
+    /// The context itself, for a library that takes one rather than reading the thread-default.
+    ///
+    /// WirePlumber is the caller: a core is constructed against a named context and every task it
+    /// later creates dispatches there. Handing it the thread-default instead is how its callbacks
+    /// end up on a context nothing in this process turns.
+    pub(crate) fn as_ptr(&self) -> *mut c_void {
+        self.context
+    }
+
     /// Runs `body` with this context pushed as thread-default.
     ///
     /// Anything GLib creates inside binds its dispatch here, and therefore to the poll cycle this

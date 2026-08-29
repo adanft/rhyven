@@ -172,24 +172,16 @@ fn main() {
             }
         },
         cli::Command::ListStreams => {
-            let mut streams = platform::pipewire::StreamIdentities::start()
-                .expect("PipeWire must be reachable to list streams");
-            streams.settle();
             for stream in platform::audio::streams() {
-                let identity = streams.identity(stream.id);
                 println!(
-                    "{}\tpactl[name={:?} binary={:?} icon={:?}]\n\tpipewire[{}]",
+                    "{}\t{}\tvol={}{}\tbinary={}\ticon={}\tmedia={}",
                     stream.id,
                     stream.name,
-                    stream.binary,
-                    stream.icon_name,
-                    identity.map_or_else(
-                        || "sin respuesta".to_owned(),
-                        |identity| format!(
-                            "name={:?} binary={:?} icon={:?} app_id={:?}",
-                            identity.name, identity.binary, identity.icon_name, identity.app_id
-                        )
-                    )
+                    stream.volume,
+                    if stream.muted { " muted" } else { "" },
+                    stream.binary.as_deref().unwrap_or("-"),
+                    stream.icon_name.as_deref().unwrap_or("-"),
+                    stream.media.as_deref().unwrap_or("-"),
                 );
             }
         }

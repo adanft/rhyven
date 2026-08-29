@@ -1,0 +1,472 @@
+//! The sound server asked directly, through the session manager that already models it.
+//!
+//! Everything this shell knows about audio has come through `pactl` — a fork, an exec and a page
+//! of text per reading, from a shim that answers for the PulseAudio protocol and drops what
+//! natively-connected programs publish. WirePlumber is the session manager PipeWire actually runs
+//! under, and it holds all of it already: the nodes, their properties, their levels.
+//!
+//! It is GObject, which is why it lands here rather than on raw `libpipewire`. Levels live behind
+//! `mixer-api`, a module that answers in `GVariant` and spares this shell the SPA pod builder —
+//! the one part of the PipeWire interface with no exported symbols at all, and the one that would
+//! have needed C of our own. And a WirePlumber core is driven by a `GMainContext`, which is the
+//! machinery [`GlibContext`] was already written for.
+//!
+//! Nothing here is asynchronous to its caller. The connection, the module and the object manager
+//! all arrive by callback, and each is waited for by turning the context a bounded step at a time
+//! — the same bargain the rest of this shell makes with a reading it cannot draw without.
+
+use crate::platform::glib_context::GlibContext;
+use std::cell::Cell;
+use std::ffi::{CStr, c_char, c_double, c_int, c_uint, c_void};
+use std::ptr;
+use std::sync::Once;
+use std::time::{Duration, Instant};
+
+/// `WP_INIT_PIPEWIRE` — this shell wants the sound server initialised and nothing else. The other
+/// flags redirect logging, which is a decision belonging to whoever is reading the log.
+const INIT_PIPEWIRE: c_int = 0xf;
+
+/// `WP_PROXY_FEATURE_BOUND | WP_PIPEWIRE_OBJECT_FEATURE_INFO` — an id and a property list, which
+/// is what a row is drawn from. The parameter features beyond these carry formats, profiles and
+/// routes that nothing here reads yet, and each is another round trip per object.
+const FEATURES_MINIMAL: u32 = (1 << 0) | (1 << 4);
+
+/// How long the machinery may take to answer before a reading gives up and says it has nothing.
+///
+/// Generous next to the eight milliseconds this measures at, because it covers a session manager
+/// that is still starting rather than the ordinary case — and short enough that a panel which
+/// opens on a keypress cannot be held by it.
+/// `WP_MIXER_API_VOLUME_SCALE_CUBIC` — the perceptual scale, which is the one a slider is drawn
+/// on and the one every other reading in this shell already uses.
+const SCALE_CUBIC: c_int = 1;
+
+/// The nodes that play and the clients that own them.
+const WATCHES: u8 = 2;
+
+/// How many turns a reading takes before it trusts that it has caught up.
+const REFRESH_TURNS: usize = 4;
+
+const READY_TIMEOUT: Duration = Duration::from_millis(1500);
+
+/// What one playing program looks like to the session manager.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct NodeReading {
+    /// `object.serial`, which is what the PulseAudio shim calls this stream and therefore what
+    /// every write in this shell still addresses. The session manager's own bound id is a
+    /// different number and stays inside this module, where the mixer wants it.
+    pub id: u32,
+    pub name: String,
+    pub volume: u8,
+    pub muted: bool,
+    pub media: Option<String>,
+    pub binary: Option<String>,
+    pub app_id: Option<String>,
+    pub icon_name: Option<String>,
+}
+
+#[link(name = "wireplumber-0.5")]
+unsafe extern "C" {
+    fn wp_init(flags: c_int);
+    fn wp_core_new(context: *mut c_void, conf: *mut c_void, properties: *mut c_void)
+    -> *mut c_void;
+    fn wp_core_connect(core: *mut c_void) -> c_int;
+    fn wp_core_disconnect(core: *mut c_void);
+    fn wp_core_load_component(
+        core: *mut c_void,
+        component: *const c_char,
+        kind: *const c_char,
+        arguments: *mut c_void,
+        provides: *const c_char,
+        cancellable: *mut c_void,
+        callback: Option<unsafe extern "C" fn(*mut c_void, *mut c_void, *mut c_void)>,
+        data: *mut c_void,
+    );
+    fn wp_core_install_object_manager(core: *mut c_void, manager: *mut c_void);
+    fn wp_plugin_find(core: *mut c_void, name: *const c_char) -> *mut c_void;
+    fn wp_object_manager_new() -> *mut c_void;
+    fn wp_object_manager_add_interest_full(manager: *mut c_void, interest: *mut c_void);
+    fn wp_object_manager_request_object_features(
+        manager: *mut c_void,
+        object_type: usize,
+        features: u32,
+    );
+    fn wp_object_manager_new_iterator(manager: *mut c_void) -> *mut c_void;
+    fn wp_object_interest_new_type(object_type: usize) -> *mut c_void;
+    fn wp_node_get_type() -> usize;
+    fn wp_client_get_type() -> usize;
+    fn wp_global_proxy_get_type() -> usize;
+    fn wp_proxy_get_bound_id(proxy: *mut c_void) -> c_uint;
+    fn wp_pipewire_object_get_property(object: *mut c_void, key: *const c_char) -> *const c_char;
+    fn wp_iterator_next(iterator: *mut c_void, item: *mut GValue) -> c_int;
+    fn wp_iterator_unref(iterator: *mut c_void);
+}
+
+#[link(name = "gobject-2.0")]
+unsafe extern "C" {
+    fn g_object_unref(object: *mut c_void);
+    fn g_value_unset(value: *mut GValue);
+    fn g_value_get_object(value: *const GValue) -> *mut c_void;
+    /// Variadic, and declared as one: the arguments a signal takes are the signal's own, and a
+    /// fixed signature here would be a different calling convention than the one being called.
+    fn g_signal_emit_by_name(instance: *mut c_void, signal: *const c_char, ...);
+    /// Variadic like the signal emitter, and for the same reason.
+    fn g_object_set(object: *mut c_void, property: *const c_char, ...);
+    fn g_signal_connect_data(
+        instance: *mut c_void,
+        signal: *const c_char,
+        handler: *mut c_void,
+        data: *mut c_void,
+        destroy: *mut c_void,
+        flags: c_int,
+    ) -> u64;
+}
+
+#[link(name = "glib-2.0")]
+unsafe extern "C" {
+    fn g_variant_lookup(
+        variant: *mut c_void,
+        key: *const c_char,
+        format: *const c_char,
+        ...
+    ) -> c_int;
+    fn g_variant_unref(variant: *mut c_void);
+}
+
+/// `GValue` is opaque here — it is only ever zeroed, filled by the iterator and read back through
+/// `g_value_get_object`. Its size is fixed by the GObject ABI: a type tag and two eight-byte
+/// slots.
+#[repr(C)]
+#[derive(Default)]
+struct GValue {
+    type_: usize,
+    data: [u64; 2],
+}
+
+/// What the callbacks below have to say back to whoever is waiting for them.
+/// How many of the two watches have reported themselves installed.
+///
+/// Counted rather than flagged because both are waited for: returning while the client watch is
+/// still empty would hand back a first reading in which every natively-connected program is
+/// missing its executable, which is the whole reason that watch exists.
+#[derive(Default)]
+struct Ready {
+    installed: Cell<u8>,
+}
+
+/// A live session: the connection, the nodes it is watching, and the module that knows their
+/// levels.
+pub(crate) struct Session {
+    context: GlibContext,
+    core: *mut c_void,
+    manager: *mut c_void,
+    /// A second watch, on the objects that own the first.
+    ///
+    /// A natively-connected program publishes its executable on its client and not on the node
+    /// that plays its audio — the node only points back with `client.id`. Without this the row
+    /// for such a program carries the toolkit's name and nothing to look an icon up by.
+    clients: *mut c_void,
+    mixer: *mut c_void,
+    ready: Box<Ready>,
+}
+
+impl Session {
+    /// Connects, loads what is needed and waits for all of it.
+    ///
+    /// `None` on any failure, which the caller reads as "ask the way you used to": a shell that
+    /// refused to show a mixer because a session manager was slow would be worse than one that
+    /// shows the reading it already had.
+    pub(crate) fn start() -> Option<Self> {
+        static INIT: Once = Once::new();
+        INIT.call_once(|| unsafe { wp_init(INIT_PIPEWIRE) });
+
+        let context = GlibContext::new()?;
+        // Everything below captures whichever context is thread-default when it is created, which
+        // is what binds the callbacks to this session's own turning rather than to a context
+        // nobody iterates.
+        let mut session = context
+            .with_thread_default(|| {
+                // Named rather than left to the thread-default, and pushed as thread-default anyway:
+                // the core dispatches where it is told, and the tasks its later calls create capture
+                // whatever is default when they are made. Getting either wrong puts the callbacks on
+                // a context nothing here turns, and the wait below then only ever times out.
+                let core =
+                    unsafe { wp_core_new(context.as_ptr(), ptr::null_mut(), ptr::null_mut()) };
+                if core.is_null() {
+                    return None;
+                }
+                if unsafe { wp_core_connect(core) } == 0 {
+                    unsafe { g_object_unref(core) };
+                    return None;
+                }
+                Some((core, unsafe { wp_object_manager_new() }, unsafe {
+                    wp_object_manager_new()
+                }))
+            })
+            .map(|(core, manager, clients)| Self {
+                context,
+                core,
+                manager,
+                clients,
+                mixer: ptr::null_mut(),
+                ready: Box::default(),
+            })?;
+
+        session.watch_nodes();
+        session.load_mixer();
+        session.wait_until_ready();
+        // The mixer as well as the watches. Without it every level reads back full, and a mixer
+        // drawn at full for everything is a worse answer than the one `pactl` still gives: it
+        // does not look like a failure, it looks like the machine.
+        (session.ready.installed.get() == WATCHES && !session.mixer.is_null()).then_some(session)
+    }
+
+    /// Asks to be told about every node, with the id and properties a row needs.
+    fn watch_nodes(&mut self) {
+        self.context.with_thread_default(|| unsafe {
+            let interest = wp_object_interest_new_type(wp_node_get_type());
+            wp_object_manager_add_interest_full(self.manager, interest);
+            // Asked of the proxy interface rather than of nodes specifically, because that is
+            // where an id and a property list are defined.
+            wp_object_manager_request_object_features(
+                self.manager,
+                wp_global_proxy_get_type(),
+                FEATURES_MINIMAL,
+            );
+            g_signal_connect_data(
+                self.manager,
+                c"installed".as_ptr(),
+                on_installed as *mut c_void,
+                ptr::from_mut(self.ready.as_mut()).cast(),
+                ptr::null_mut(),
+                0,
+            );
+            let interest = wp_object_interest_new_type(wp_client_get_type());
+            wp_object_manager_add_interest_full(self.clients, interest);
+            wp_object_manager_request_object_features(
+                self.clients,
+                wp_global_proxy_get_type(),
+                FEATURES_MINIMAL,
+            );
+            g_signal_connect_data(
+                self.clients,
+                c"installed".as_ptr(),
+                on_installed as *mut c_void,
+                ptr::from_mut(self.ready.as_mut()).cast(),
+                ptr::null_mut(),
+                0,
+            );
+            // Both installed together, so neither is waited for while the other is still being
+            // described.
+            wp_core_install_object_manager(self.core, self.manager);
+            wp_core_install_object_manager(self.core, self.clients);
+        });
+    }
+
+    /// One property of the client that owns a node, when there is one.
+    fn client_property(&self, client_id: u32, key: &CStr) -> Option<String> {
+        let iterator = unsafe { wp_object_manager_new_iterator(self.clients) };
+        if iterator.is_null() {
+            return None;
+        }
+        let mut found = None;
+        let mut item = GValue::default();
+        while unsafe { wp_iterator_next(iterator, &raw mut item) } != 0 {
+            let client = unsafe { g_value_get_object(&raw const item) };
+            if !client.is_null() && unsafe { wp_proxy_get_bound_id(client) } == client_id {
+                found = unsafe {
+                    let value = wp_pipewire_object_get_property(client, key.as_ptr());
+                    (!value.is_null())
+                        .then(|| CStr::from_ptr(value).to_string_lossy().into_owned())
+                        .filter(|value| !value.is_empty())
+                };
+            }
+            unsafe { g_value_unset(&raw mut item) };
+            if found.is_some() {
+                break;
+            }
+        }
+        unsafe { wp_iterator_unref(iterator) };
+        found
+    }
+
+    /// Loads the module that knows a node's level, which is the one thing its properties do not
+    /// say.
+    fn load_mixer(&mut self) {
+        self.context.with_thread_default(|| unsafe {
+            wp_core_load_component(
+                self.core,
+                c"libwireplumber-module-mixer-api".as_ptr(),
+                c"module".as_ptr(),
+                ptr::null_mut(),
+                ptr::null(),
+                ptr::null_mut(),
+                // No completion callback: what this wants to know is whether the plugin is there,
+                // and the wait above asks the core that directly.
+                None,
+                ptr::null_mut(),
+            );
+        });
+    }
+
+    /// Turns the context until both halves are usable, or the budget runs out.
+    ///
+    /// The module is waited for by looking for it rather than by being told about it. Loading a
+    /// component both loads and enables it, so the plugin appearing in the core is the same news
+    /// the completion callback would have carried — and it is the news this actually needs, which
+    /// is that levels can be read now.
+    fn wait_until_ready(&mut self) {
+        let deadline = Instant::now() + READY_TIMEOUT;
+        while Instant::now() < deadline {
+            self.context.with_thread_default(|| self.context.iterate());
+            if self.mixer.is_null() {
+                self.mixer = unsafe { wp_plugin_find(self.core, c"mixer-api".as_ptr()) };
+                if !self.mixer.is_null() {
+                    // The module answers on a linear amplitude scale by default, and every other
+                    // reading in this shell is the perceptual one — `pactl` reports 83% where the
+                    // linear value is 0.58, because 0.83 cubed is 0.58. Asking for cubic here is
+                    // what makes a level read back as the number that was written.
+                    unsafe {
+                        g_object_set(
+                            self.mixer,
+                            c"scale".as_ptr(),
+                            SCALE_CUBIC,
+                            ptr::null::<c_void>(),
+                        )
+                    };
+                }
+            }
+            if self.ready.installed.get() == WATCHES && !self.mixer.is_null() {
+                return;
+            }
+            // A turn dispatches what is already ready and returns at once, so without this the
+            // wait would be a spin at full speed for as long as the budget lasts.
+            std::thread::sleep(Duration::from_millis(1));
+        }
+    }
+
+    /// Takes in whatever the session manager has said since the last reading.
+    ///
+    /// The watches are live, but only while something turns the context, and between readings
+    /// nothing does — this thread is asleep on a condvar. So a reading begins by catching up.
+    pub(crate) fn refresh(&self) {
+        self.context.with_thread_default(|| {
+            // A turn dispatches what is ready and returns, and dispatching can leave more behind
+            // it. A handful of them costs nothing when there is nothing waiting — each is a poll
+            // with no timeout — and spares a reading from lagging a turn behind the machine.
+            for _ in 0..REFRESH_TURNS {
+                self.context.iterate();
+            }
+        });
+    }
+
+    /// Every program currently playing something.
+    pub(crate) fn streams(&self) -> Vec<NodeReading> {
+        let mut readings = Vec::new();
+        let iterator = unsafe { wp_object_manager_new_iterator(self.manager) };
+        if iterator.is_null() {
+            return readings;
+        }
+        let mut item = GValue::default();
+        while unsafe { wp_iterator_next(iterator, &raw mut item) } != 0 {
+            let node = unsafe { g_value_get_object(&raw const item) };
+            if !node.is_null()
+                && let Some(reading) = self.read_node(node)
+            {
+                readings.push(reading);
+            }
+            unsafe { g_value_unset(&raw mut item) };
+        }
+        unsafe { wp_iterator_unref(iterator) };
+        readings
+    }
+
+    /// One node, if it is a program playing rather than somewhere sound goes.
+    fn read_node(&self, node: *mut c_void) -> Option<NodeReading> {
+        let property = |key: &CStr| unsafe {
+            let value = wp_pipewire_object_get_property(node, key.as_ptr());
+            (!value.is_null())
+                .then(|| CStr::from_ptr(value).to_string_lossy().into_owned())
+                .filter(|value| !value.is_empty())
+        };
+        if property(c"media.class").as_deref() != Some("Stream/Output/Audio") {
+            return None;
+        }
+        // Two identities, and they are not interchangeable. The mixer is asked by bound id; the
+        // row is keyed by the serial, because that is the number a level is written against for
+        // as long as writes still go through `pactl`.
+        let bound = unsafe { wp_proxy_get_bound_id(node) };
+        let id = property(c"object.serial").and_then(|serial| serial.parse().ok())?;
+        let (volume, muted) = self.level(bound);
+        Some(NodeReading {
+            id,
+            // The node's own name is the floor. Every stream has one, and a row without a name is
+            // one nobody can tell from the row above it.
+            name: property(c"application.name")
+                .or_else(|| property(c"node.name"))
+                .unwrap_or_default(),
+            volume,
+            muted,
+            media: property(c"media.name"),
+            // The node first, then the client it belongs to: the node is the stream and describes
+            // it best, and the client is where a natively-connected program put its executable.
+            binary: property(c"application.process.binary").or_else(|| {
+                property(c"client.id")
+                    .and_then(|id| id.parse().ok())
+                    .and_then(|id| self.client_property(id, c"application.process.binary"))
+            }),
+            app_id: property(c"application.id"),
+            icon_name: property(c"application.icon-name"),
+        })
+    }
+
+    /// What the mixer says one node is set to.
+    ///
+    /// Full and unmuted with no module to ask, which [`Session::start`] refuses to hand back a
+    /// session without — this is the guard behind that promise rather than a fallback anyone is
+    /// expected to reach.
+    fn level(&self, id: u32) -> (u8, bool) {
+        if self.mixer.is_null() {
+            return (100, false);
+        }
+        let mut variant: *mut c_void = ptr::null_mut();
+        unsafe {
+            g_signal_emit_by_name(
+                self.mixer,
+                c"get-volume".as_ptr(),
+                id as c_uint,
+                &raw mut variant,
+            );
+        }
+        if variant.is_null() {
+            return (100, false);
+        }
+        let mut volume: c_double = 1.0;
+        let mut muted: c_int = 0;
+        unsafe {
+            g_variant_lookup(variant, c"volume".as_ptr(), c"d".as_ptr(), &raw mut volume);
+            g_variant_lookup(variant, c"mute".as_ptr(), c"b".as_ptr(), &raw mut muted);
+            g_variant_unref(variant);
+        }
+        let percent = (volume * 100.0).round().clamp(0.0, 100.0) as u8;
+        (percent, muted != 0)
+    }
+}
+
+impl Drop for Session {
+    fn drop(&mut self) {
+        unsafe {
+            if !self.mixer.is_null() {
+                g_object_unref(self.mixer);
+            }
+            g_object_unref(self.clients);
+            g_object_unref(self.manager);
+            wp_core_disconnect(self.core);
+            g_object_unref(self.core);
+        }
+    }
+}
+
+unsafe extern "C" fn on_installed(_manager: *mut c_void, data: *mut c_void) {
+    let ready = unsafe { &*data.cast::<Ready>() };
+    ready.installed.set(ready.installed.get().saturating_add(1));
+}
