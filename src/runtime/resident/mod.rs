@@ -655,6 +655,8 @@ struct ResidentRuntime {
     prompt: LayerSurface,
     /// Which answer the pointer is over, if either.
     prompt_hover: Option<PromptZone>,
+    /// The cursor shape the question last asked for, so it asks again only when it changes.
+    prompt_cursor: u32,
     /// When an unanswered question gives up on its own.
     ///
     /// A device cannot be left holding a connection forever because nobody was at the machine,
@@ -1022,6 +1024,7 @@ impl ResidentRuntime {
             center: LayerSurface::default(),
             prompt: LayerSurface::default(),
             prompt_hover: None,
+            prompt_cursor: WP_CURSOR_SHAPE_DEVICE_V1_SHAPE_DEFAULT,
             prompt_deadline: None,
             prompt_blocked: false,
             pairing: PairingState::default(),
@@ -4665,7 +4668,22 @@ impl ResidentRuntime {
     }
 
     fn resolve_prompt_hover(&mut self, x: f32, y: f32) {
-        let hovered = self.prompt_layout().and_then(|layout| layout.zone_at(x, y));
+        let layout = self.prompt_layout();
+        let hovered = layout.and_then(|layout| layout.zone_at(x, y));
+        // Only the prompts that asked for something have a band to type into. On a code this
+        // machine is displaying, a caret would offer typing that goes nowhere.
+        let typing_band = layout.is_some_and(|layout| {
+            self.pairing
+                .pending()
+                .is_some_and(|request| request.prompt.needs_input())
+                && layout.band().contains(x, y)
+        });
+        let shape = cursor_shape_for_prompt_hover(hovered, typing_band);
+        // Sent on change rather than on every motion, which is the rule the centre's hover keeps:
+        // a cursor request per pointer event is a request per pixel crossed.
+        if std::mem::replace(&mut self.prompt_cursor, shape) != shape {
+            self.apply_cursor_shape(shape);
+        }
         if std::mem::replace(&mut self.prompt_hover, hovered) == hovered {
             return;
         }
@@ -4872,6 +4890,7 @@ impl ResidentRuntime {
             self.pointer_focus = PointerFocus::None;
         }
         self.prompt_hover = None;
+        self.prompt_cursor = WP_CURSOR_SHAPE_DEVICE_V1_SHAPE_DEFAULT;
         self.keyboard_on_prompt = false;
         // SAFETY: the prompt surface owns every proxy it destroys here.
         unsafe { self.prompt.destroy(synthetic) };
@@ -5008,6 +5027,20 @@ fn cursor_shape_for_card_hover(hover: Option<CardZone>) -> u32 {
     match hover {
         Some(zone) if zone.uses_pointer_cursor() => WP_CURSOR_SHAPE_DEVICE_V1_SHAPE_POINTER,
         _ => WP_CURSOR_SHAPE_DEVICE_V1_SHAPE_DEFAULT,
+    }
+}
+
+/// What the pointer looks like over a pairing question.
+///
+/// The same three answers the panel's own question gives, because it is the same question: a hand
+/// over something that answers a press, a caret over a band being typed into, and the arrow
+/// everywhere else. A dialog whose buttons never change the cursor is a dialog that looks painted
+/// on, which is half of why its accepting answer read as unpressable.
+fn cursor_shape_for_prompt_hover(hover: Option<PromptZone>, typing_band: bool) -> u32 {
+    match (hover, typing_band) {
+        (Some(_), _) => WP_CURSOR_SHAPE_DEVICE_V1_SHAPE_POINTER,
+        (None, true) => WP_CURSOR_SHAPE_DEVICE_V1_SHAPE_TEXT,
+        (None, false) => WP_CURSOR_SHAPE_DEVICE_V1_SHAPE_DEFAULT,
     }
 }
 
@@ -7140,6 +7173,37 @@ mod tests {
             // allowed to punch through a fullscreen client.
             assert!(PROMPT_LAYER >= TOAST_LAYER);
         }
+    }
+
+    /// The pointer says what a question offers, exactly as the panel's own question does.
+    ///
+    /// A dialog whose buttons never change the cursor looks painted on. It was half of why the
+    /// accepting answer read as unpressable: it did not light up and the pointer did not change,
+    /// so nothing at all said the button was under the hand.
+    #[test]
+    fn a_pairing_question_tells_the_pointer_what_it_is_over() {
+        use crate::platform::wayland::{
+            WP_CURSOR_SHAPE_DEVICE_V1_SHAPE_DEFAULT as ARROW,
+            WP_CURSOR_SHAPE_DEVICE_V1_SHAPE_POINTER as HAND,
+            WP_CURSOR_SHAPE_DEVICE_V1_SHAPE_TEXT as CARET,
+        };
+        // A hand over either answer, whichever it is.
+        for zone in [PromptZone::Accept, PromptZone::Reject] {
+            assert_eq!(cursor_shape_for_prompt_hover(Some(zone), false), HAND);
+            // An answer outranks the band under it, which cannot overlap it anyway.
+            assert_eq!(cursor_shape_for_prompt_hover(Some(zone), true), HAND);
+        }
+        // A caret only over a band that takes typing.
+        assert_eq!(cursor_shape_for_prompt_hover(None, true), CARET);
+        assert_eq!(cursor_shape_for_prompt_hover(None, false), ARROW);
+
+        // And the surface starts and ends with the arrow, so a question going away does not
+        // leave a hand over the desktop it uncovered.
+        let mut runtime = runtime_with_notification();
+        assert_eq!(runtime.prompt_cursor, ARROW);
+        runtime.prompt_cursor = HAND;
+        runtime.destroy_prompt();
+        assert_eq!(runtime.prompt_cursor, ARROW);
     }
 
     /// The question is laid out where a press is tested, which is the logical surface.
