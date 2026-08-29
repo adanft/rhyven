@@ -48,6 +48,17 @@ const REFRESH_TURNS: usize = 4;
 
 const READY_TIMEOUT: Duration = Duration::from_millis(1500);
 
+/// One place sound can go or come from.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct DeviceReading {
+    /// The internal name, which is what a selection sends back.
+    pub name: String,
+    /// What a reader sees. The nickname when the card gave one, because it names the device in
+    /// use where the long description spells out the card and the profile together.
+    pub description: String,
+    pub is_default: bool,
+}
+
 /// What one playing program looks like to the session manager.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) struct NodeReading {
@@ -166,6 +177,8 @@ pub(crate) struct Session {
     /// for such a program carries the toolkit's name and nothing to look an icon up by.
     clients: *mut c_void,
     mixer: *mut c_void,
+    /// The module that says which device sound goes to when nothing else was chosen.
+    defaults: *mut c_void,
     ready: Box<Ready>,
 }
 
@@ -208,16 +221,20 @@ impl Session {
                 manager,
                 clients,
                 mixer: ptr::null_mut(),
+                defaults: ptr::null_mut(),
                 ready: Box::default(),
             })?;
 
         session.watch_nodes();
-        session.load_mixer();
+        session.load_modules();
         session.wait_until_ready();
         // The mixer as well as the watches. Without it every level reads back full, and a mixer
         // drawn at full for everything is a worse answer than the one `pactl` still gives: it
         // does not look like a failure, it looks like the machine.
-        (session.ready.installed.get() == WATCHES && !session.mixer.is_null()).then_some(session)
+        (session.ready.installed.get() == WATCHES
+            && !session.mixer.is_null()
+            && !session.defaults.is_null())
+        .then_some(session)
     }
 
     /// Asks to be told about every node, with the id and properties a row needs.
@@ -289,22 +306,27 @@ impl Session {
         found
     }
 
-    /// Loads the module that knows a node's level, which is the one thing its properties do not
-    /// say.
-    fn load_mixer(&mut self) {
+    /// Loads the two modules that know what a node's properties do not say: what it is set to,
+    /// and whether it is the one sound goes to.
+    fn load_modules(&mut self) {
         self.context.with_thread_default(|| unsafe {
-            wp_core_load_component(
-                self.core,
-                c"libwireplumber-module-mixer-api".as_ptr(),
-                c"module".as_ptr(),
-                ptr::null_mut(),
-                ptr::null(),
-                ptr::null_mut(),
-                // No completion callback: what this wants to know is whether the plugin is there,
-                // and the wait above asks the core that directly.
-                None,
-                ptr::null_mut(),
-            );
+            for module in [
+                c"libwireplumber-module-mixer-api",
+                c"libwireplumber-module-default-nodes-api",
+            ] {
+                wp_core_load_component(
+                    self.core,
+                    module.as_ptr(),
+                    c"module".as_ptr(),
+                    ptr::null_mut(),
+                    ptr::null(),
+                    ptr::null_mut(),
+                    // No completion callback: what this wants to know is whether the plugin is
+                    // there, and the wait below asks the core that directly.
+                    None,
+                    ptr::null_mut(),
+                );
+            }
         });
     }
 
@@ -335,7 +357,13 @@ impl Session {
                     };
                 }
             }
-            if self.ready.installed.get() == WATCHES && !self.mixer.is_null() {
+            if self.defaults.is_null() {
+                self.defaults = unsafe { wp_plugin_find(self.core, c"default-nodes-api".as_ptr()) };
+            }
+            if self.ready.installed.get() == WATCHES
+                && !self.mixer.is_null()
+                && !self.defaults.is_null()
+            {
                 return;
             }
             // A turn dispatches what is already ready and returns at once, so without this the
@@ -380,14 +408,74 @@ impl Session {
         readings
     }
 
+    /// Every place sound can go, or come from, in one direction.
+    ///
+    /// The class is the session manager's own — `Audio/Sink` for where sound goes, `Audio/Source`
+    /// for where it comes from — and the same watch already holds both, so this is a filter over
+    /// what has been read rather than another round trip.
+    pub(crate) fn devices(&self, media_class: &CStr) -> Vec<DeviceReading> {
+        let default = self.default_node(media_class);
+        let mut devices = Vec::new();
+        let iterator = unsafe { wp_object_manager_new_iterator(self.manager) };
+        if iterator.is_null() {
+            return devices;
+        }
+        let mut item = GValue::default();
+        while unsafe { wp_iterator_next(iterator, &raw mut item) } != 0 {
+            let node = unsafe { g_value_get_object(&raw const item) };
+            if !node.is_null()
+                && let Some(device) = self.read_device(node, media_class, default)
+            {
+                devices.push(device);
+            }
+            unsafe { g_value_unset(&raw mut item) };
+        }
+        unsafe { wp_iterator_unref(iterator) };
+        devices
+    }
+
+    /// Which node sound goes to in one direction when nothing else was chosen.
+    ///
+    /// Asked by id rather than by the configured name, because a name is only set once somebody
+    /// has chosen one — a machine nobody has configured still has a default, and it is this.
+    fn default_node(&self, media_class: &CStr) -> u32 {
+        let mut id: c_uint = c_uint::MAX;
+        unsafe {
+            g_signal_emit_by_name(
+                self.defaults,
+                c"get-default-node".as_ptr(),
+                media_class.as_ptr(),
+                &raw mut id,
+            );
+        }
+        id
+    }
+
+    /// One node, if it is a device in the direction being asked about.
+    fn read_device(
+        &self,
+        node: *mut c_void,
+        media_class: &CStr,
+        default: u32,
+    ) -> Option<DeviceReading> {
+        let property = |key: &CStr| unsafe { node_property(node, key) };
+        if property(c"media.class").as_deref() != media_class.to_str().ok() {
+            return None;
+        }
+        let name = property(c"node.name")?;
+        Some(DeviceReading {
+            // The nickname first: a card names the device in use and has half a panel to do it
+            // in, where the long form is the card plus the profile spelled out and what a reader
+            // loses to that is the end — the half that says which device it is.
+            description: property(c"node.nick").or_else(|| property(c"node.description"))?,
+            is_default: unsafe { wp_proxy_get_bound_id(node) } == default,
+            name,
+        })
+    }
+
     /// One node, if it is a program playing rather than somewhere sound goes.
     fn read_node(&self, node: *mut c_void) -> Option<NodeReading> {
-        let property = |key: &CStr| unsafe {
-            let value = wp_pipewire_object_get_property(node, key.as_ptr());
-            (!value.is_null())
-                .then(|| CStr::from_ptr(value).to_string_lossy().into_owned())
-                .filter(|value| !value.is_empty())
-        };
+        let property = |key: &CStr| unsafe { node_property(node, key) };
         if property(c"media.class").as_deref() != Some("Stream/Output/Audio") {
             return None;
         }
@@ -455,6 +543,9 @@ impl Session {
 impl Drop for Session {
     fn drop(&mut self) {
         unsafe {
+            if !self.defaults.is_null() {
+                g_object_unref(self.defaults);
+            }
             if !self.mixer.is_null() {
                 g_object_unref(self.mixer);
             }
@@ -463,6 +554,16 @@ impl Drop for Session {
             wp_core_disconnect(self.core);
             g_object_unref(self.core);
         }
+    }
+}
+
+/// One property of one object, or nothing when it published none.
+unsafe fn node_property(object: *mut c_void, key: &CStr) -> Option<String> {
+    unsafe {
+        let value = wp_pipewire_object_get_property(object, key.as_ptr());
+        (!value.is_null())
+            .then(|| CStr::from_ptr(value).to_string_lossy().into_owned())
+            .filter(|value| !value.is_empty())
     }
 }
 

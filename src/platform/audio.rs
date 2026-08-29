@@ -12,6 +12,7 @@
 
 use crate::platform::wireplumber::Session;
 use std::cell::RefCell;
+use std::ffi::CStr;
 use std::io::{self, Read};
 use std::os::fd::{AsRawFd, RawFd};
 use std::os::unix::process::CommandExt;
@@ -279,6 +280,15 @@ impl Direction {
         match self {
             Self::Output => "set-sink-mute",
             Self::Input => "set-source-mute",
+        }
+    }
+
+    /// The session manager's own name for this direction, which is how a device is recognised
+    /// and how the default one is asked for.
+    const fn media_class(self) -> &'static CStr {
+        match self {
+            Self::Output => c"Audio/Sink",
+            Self::Input => c"Audio/Source",
         }
     }
 
@@ -609,9 +619,34 @@ pub(crate) fn toggle_stream_mute(id: u32) -> bool {
 
 /// Lists the devices in one direction, marking the current default.
 pub(crate) fn devices(kind: Direction) -> Vec<Device> {
-    let default = run(kind.default_query(), "").unwrap_or_default();
-    let listing = run_list(kind.list_command()).unwrap_or_default();
-    let mut devices: Vec<_> = parse_devices(&listing, default.trim())
+    let read = SESSION.with_borrow_mut(|held| {
+        if matches!(held, Manager::Untried) {
+            *held = Session::start().map_or(Manager::Absent, Manager::Live);
+        }
+        let Manager::Live(session) = held else {
+            return None;
+        };
+        session.refresh();
+        Some(
+            session
+                .devices(kind.media_class())
+                .into_iter()
+                .map(|device| Device {
+                    name: device.name,
+                    description: device.description,
+                    is_default: device.is_default,
+                })
+                .collect::<Vec<_>>(),
+        )
+    });
+    let read = read.unwrap_or_else(|| {
+        let default = run(kind.default_query(), "").unwrap_or_default();
+        parse_devices(
+            &run_list(kind.list_command()).unwrap_or_default(),
+            default.trim(),
+        )
+    });
+    let mut devices: Vec<_> = read
         .into_iter()
         .filter(|device| kind != Direction::Input || is_capture_source(&device.name))
         .collect();
