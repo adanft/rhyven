@@ -3893,8 +3893,14 @@ impl ResidentRuntime {
             self.pairing_typed.text(),
             self.pairing_typed.cursor(),
         );
+        // The layout a press is tested against, not one measured from this frame's buffer: the
+        // pair the renderer is handed is in device pixels and the scene is scaled on the way out,
+        // so laying out from it would place the answers where nobody is pressing.
+        let Some(layout) = self.prompt_layout() else {
+            return;
+        };
         let composed = prompt::compose(
-            PromptLayout::new(width, height, &scratch),
+            layout,
             self.prompt_hover,
             self.prompt.scale.factor(),
             &self.theme.palette,
@@ -7058,6 +7064,36 @@ mod tests {
             // allowed to punch through a fullscreen client.
             assert!(PROMPT_LAYER >= TOAST_LAYER);
         }
+    }
+
+    /// The question is laid out where a press is tested, which is the logical surface.
+    ///
+    /// The renderer is handed device pixels and the scene is scaled on its way out, so a layout
+    /// measured from that pair would place the answers at twice their size on a doubled screen —
+    /// drawn in one place and pressed in another.
+    #[test]
+    fn a_question_is_laid_out_in_the_units_a_press_arrives_in() {
+        let mut runtime = runtime_with_notification();
+        runtime.prompt.surface = 0x1000 as *mut wl_surface;
+        runtime.prompt.width = 1920;
+        runtime.prompt.height = 1080;
+        runtime.prompt.scale = SurfaceScale::Integer(2);
+        asking(&mut runtime, PairingPrompt::Confirm { passkey: 42 });
+
+        let layout = runtime.prompt_layout().expect("a question is up");
+        // The logical output, not the 3840x2160 buffer it is painted into.
+        assert_eq!(layout.modal.scrim, Rect::new(0.0, 0.0, 1920.0, 1080.0));
+        assert_eq!(runtime.prompt.physical_size(), Some((3840, 2160)));
+
+        // And a press in the middle of the accepting answer lands on it.
+        let accept = layout.button(PromptZone::Accept);
+        assert_eq!(
+            layout.zone_at(
+                accept.x + accept.width * 0.5,
+                accept.y + accept.height * 0.5
+            ),
+            Some(PromptZone::Accept)
+        );
     }
 
     /// Every surface this shell puts on a layer has to be findable from a layer event.
