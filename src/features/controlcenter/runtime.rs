@@ -653,7 +653,11 @@ impl ControlCenterFeature {
                 self.wifi_scanning,
             );
             self.uptime = snapshot.uptime;
-            self.pending_refresh = false;
+            // The demand is cleared where it is submitted, not here. A reading answers the
+            // request that produced it and says nothing about one made since — and one made
+            // since is exactly what a demand still standing here is, because `flush` above only
+            // leaves it standing when the worker was too busy to take it. Clearing it dropped
+            // that request, and whatever asked for it waited for the next three-second turn.
             self.settle_wifi_attempt(now);
             due = true;
         }
@@ -700,12 +704,15 @@ impl ControlCenterFeature {
         if !relevant {
             return OverlayEffect::None;
         }
-        self.audio = audio::query();
-        self.outputs = audio::devices(audio::Direction::Output);
-        self.inputs = audio::devices(audio::Direction::Input);
-        self.streams = audio::streams();
-        let changed = self.rebuilt_changed();
-        self.redraw_if(changed)
+        // Asked for, not read here. Reading it is nine `pactl` processes — about thirty-seven
+        // milliseconds — and this runs on the panel's own loop, so a volume change made anywhere
+        // else on the machine froze the panel for that long. Holding a volume key froze it
+        // repeatedly, because every event took its own reading.
+        //
+        // The worker takes it instead, and the demand coalesces: a burst of events is one
+        // reading, off the thread that draws.
+        self.pending_refresh = true;
+        OverlayEffect::None
     }
 
     /// Moves one slider, drawing the new value at once and sending it at most so often.
