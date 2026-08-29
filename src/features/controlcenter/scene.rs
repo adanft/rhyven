@@ -896,7 +896,12 @@ impl Layout {
         let row = self.row_for(controls, index);
         Some(Rect::new(
             row.x + row.width - TRACK_INSET - CHEVRON_SIZE,
-            row.y + (ROW_HEIGHT - CHEVRON_SIZE) * 0.5,
+            // Against the row it is in and not against what a row usually stands, which is the
+            // same measure the badge and the mute beside it already take. The two agree on every
+            // row that exists today — a section is headed by a card and a card is the ordinary
+            // height — and they stop agreeing the moment one is not, with this one riding five
+            // pixels high and the others where they belong.
+            row.y + (row.height - CHEVRON_SIZE) * 0.5,
             CHEVRON_SIZE,
             CHEVRON_SIZE,
         ))
@@ -1095,7 +1100,8 @@ impl Layout {
         let row = self.row_for(controls, index);
         Rect::new(
             row.x + row.width - TRACK_INSET - SWITCH_WIDTH - Self::section_inset(controls, index),
-            row.y + (ROW_HEIGHT - SWITCH_HEIGHT) * 0.5,
+            // Measured off the row, for the reason the chevron above is.
+            row.y + (row.height - SWITCH_HEIGHT) * 0.5,
             SWITCH_WIDTH,
             SWITCH_HEIGHT,
         )
@@ -6181,6 +6187,42 @@ mod tests {
             );
             assert_ne!(knob_fill(None), Some(colors.text));
         }
+    }
+
+    /// Every control a row carries centres against that row, whatever height it stands.
+    #[test]
+    fn a_rows_controls_centre_against_the_row_and_not_against_a_usual_height() {
+        // A section headed by something taller than a card. No panel builds one today — the five
+        // section heads are all cards — which is exactly why the two that measured off the
+        // constant went unnoticed.
+        let controls = vec![Control {
+            id: ControlId::WifiNetworks,
+            section: Some(Section::Wifi),
+            glyph: "x",
+            label: "tall".into(),
+            kind: ControlKind::Info {
+                detail: None,
+                state: String::new(),
+                healthy: true,
+            },
+        }];
+        let layout = Layout::anchored(1920, 1080, 960.0, &controls, 0);
+        let row = layout.row_for(&controls, 0);
+        assert_ne!(
+            row.height, ROW_HEIGHT,
+            "the point of this row is that it is not the usual one"
+        );
+        let centre = row.y + row.height * 0.5;
+        let off = |r: Rect| (r.y + r.height * 0.5) - centre;
+
+        let chevron = layout.chevron(&controls, 0).expect("a section head opens");
+        assert!(
+            off(chevron).abs() < 0.5,
+            "the chevron sits {:+.1} off the middle of its row",
+            off(chevron)
+        );
+        assert!(off(layout.switch(&controls, 0)).abs() < 0.5);
+        assert!(off(layout.glyph_for(&controls, 0)).abs() < 0.5);
     }
 
     /// The scan control as one row, hovered or not.
