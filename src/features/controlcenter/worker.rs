@@ -235,7 +235,7 @@ impl RefreshWorker {
                     let end = mailbox.actions.len().min(ACTION_BATCH);
                     let actions = mailbox.actions.drain(..end).collect::<Vec<_>>();
                     drop(mailbox);
-                    let (snapshot, reported) = apply_actions(
+                    let reported = apply_actions(
                         actions,
                         scope,
                         &mut wired,
@@ -248,12 +248,29 @@ impl RefreshWorker {
                         #[cfg(not(test))]
                         read_snapshot,
                     );
+                    // Handed over before the reading below, not with it. This is the answer
+                    // somebody is holding a modal open for, and the reading is housekeeping —
+                    // taken from a daemon that has just been made busy by the very act being
+                    // reported on, so it is the slowest it ever is exactly here. Publishing them
+                    // together made a wireless refusal arrive after the panel had given up
+                    // waiting, and "the network did not say why" is what it says when nothing
+                    // arrives, not when nothing was said.
+                    if let Some(reported) = reported {
+                        let mut mailbox = lock.lock().expect("control center worker mailbox");
+                        mailbox.join = Some(reported);
+                        drop(mailbox);
+                        // SAFETY: the wake descriptor is owned by this worker for its lifetime.
+                        // SAFETY: the wake descriptor is owned by this worker for its lifetime.
+                        let value = 1u64.to_ne_bytes();
+                        let _ = unsafe { write(wake, value.as_ptr(), value.len()) };
+                    }
+                    #[cfg(test)]
+                    let snapshot = worker_reader.as_ref()(scope);
+                    #[cfg(not(test))]
+                    let snapshot = read_snapshot(scope);
                     generation = generation.wrapping_add(1);
                     let mut mailbox = lock.lock().expect("control center worker mailbox");
                     publish(&mut mailbox.result, generation, snapshot);
-                    if let Some(reported) = reported {
-                        mailbox.join = Some(reported);
-                    }
                     drop(mailbox);
                     let value = 1u64.to_ne_bytes();
                     let _ = unsafe { write(wake, value.as_ptr(), value.len()) };
@@ -408,7 +425,7 @@ fn apply_actions(
     #[cfg(test)] reader: &(dyn Fn(SnapshotScope) -> ControlCenterSnapshot + Send + Sync),
     #[cfg(not(test))] _observer: Option<&()>,
     #[cfg(not(test))] reader: fn(SnapshotScope) -> ControlCenterSnapshot,
-) -> (ControlCenterSnapshot, Option<JoinReport>) {
+) -> Option<JoinReport> {
     #[cfg(test)]
     let bus = None;
     #[cfg(not(test))]
@@ -426,7 +443,7 @@ fn apply_actions(
             observer();
         }
     }
-    (reader(scope), reported)
+    reported
 }
 
 /// Carries out one action, and reports back when it is one whose outcome somebody is waiting on.
@@ -668,6 +685,43 @@ fn read_snapshot(scope: SnapshotScope) -> ControlCenterSnapshot {
 #[cfg(test)]
 mod tests {
     use super::*;
+    /// The answer somebody is holding a modal open for does not wait for housekeeping.
+    ///
+    /// It used to be handed back together with the reading taken after the action — a reading
+    /// from a daemon the action had just made busy, so the slowest it ever is. A wireless
+    /// refusal then arrived after the panel had already given up, and "the network did not say
+    /// why" is what it says when nothing arrives, not when nothing was said.
+    #[test]
+    fn a_join_is_answered_without_waiting_for_the_reading_that_follows_it() {
+        let mut wired = WiredMemory::default();
+        let taken = std::sync::atomic::AtomicUsize::new(0);
+        let reader = |scope: SnapshotScope| {
+            taken.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+            read_snapshot(scope)
+        };
+
+        let reported = apply_actions(
+            vec![WorkerAction::JoinSecret {
+                ssid: "Cafe".into(),
+                password: "hunter2".into(),
+            }],
+            SnapshotScope::default(),
+            &mut wired,
+            None,
+            &reader,
+        );
+
+        let reported = reported.expect("a join answers");
+        assert_eq!(reported.ssid, "Cafe");
+        // One reading, not two: the one the actions are carried out against. Whatever the caller
+        // takes afterwards is its own business, and the answer above no longer sits behind it.
+        assert_eq!(
+            taken.load(std::sync::atomic::Ordering::Relaxed),
+            1,
+            "the answer is produced before anything is read back"
+        );
+    }
+
     #[test]
     fn slider_releases_remain_ordered_after_draft_coalescing() {
         let mut mailbox = Mailbox::default();
