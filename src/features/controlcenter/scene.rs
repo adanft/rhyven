@@ -147,6 +147,21 @@ const ACTION_HEIGHT: f32 = ACTION_PILL.height;
 /// measurement for that affordance, so the panel offers the same target a toast and a modal do.
 const CONTROL_SIZE: f32 = control::SIZE;
 
+/// How large the control at an application level's trailing edge stands.
+///
+/// The picture at the other end of the same row, rather than the shell's standalone control size.
+/// Those two are that row's two ends and a reader takes them in together — where a toast's dismiss
+/// or a modal's stands alone on a surface with nothing beside it to be measured against, and
+/// twenty-four is right there. At twenty-four here the one control on the row read thin against
+/// the twenty-eight opposite it.
+const MUTE_SIZE: f32 = APP_ICON;
+
+/// The mark inside it, at the proportion the shell's control keeps.
+///
+/// Written as that proportion rather than as the number it comes to, so growing the circle cannot
+/// leave the mark behind — which is the half of this that was actually making it look thin.
+const MUTE_GLYPH_SIZE: f32 = MUTE_SIZE * control::GLYPH_SIZE / control::SIZE;
+
 /// The program's picture at a per-application level's leading edge.
 ///
 /// The glyph ladder's largest step rather than a number of its own: this is a mark that is the
@@ -1058,10 +1073,10 @@ impl Layout {
         app_stream(controls.get(index))?;
         let row = self.row_for(controls, index);
         Some(Rect::new(
-            row.x + row.width - TRACK_INSET - CONTROL_SIZE,
-            row.y + (row.height - CONTROL_SIZE) * 0.5,
-            CONTROL_SIZE,
-            CONTROL_SIZE,
+            row.x + row.width - TRACK_INSET - MUTE_SIZE,
+            row.y + (row.height - MUTE_SIZE) * 0.5,
+            MUTE_SIZE,
+            MUTE_SIZE,
         ))
     }
 
@@ -1927,8 +1942,8 @@ fn draw_app_level(
         scene.text.push(glyph_text(
             model::volume_glyph(value, muted),
             mute,
-            mute.glyph_baseline(control::GLYPH_SIZE),
-            control::GLYPH_SIZE,
+            mute.glyph_baseline(MUTE_GLYPH_SIZE),
+            MUTE_GLYPH_SIZE,
             if muted && !hovered {
                 colors.on_accent
             } else {
@@ -6159,6 +6174,32 @@ mod tests {
         let glyphs = compose(view(&controls)).rotated_icon_glyphs;
         assert_eq!(glyphs.len(), 1);
         assert_eq!(glyphs[0].glyph.content, "\u{f110}");
+    }
+
+    /// A row's two ends are the same size, because a reader takes them in together.
+    #[test]
+    fn an_applications_mute_matches_the_picture_at_the_other_end_of_its_row() {
+        let controls = vec![app_row("mpv", 60, false, model::AppStream::default())];
+        let layout = Layout::anchored(1920, 1080, 960.0, &controls, 0);
+        let picture = layout.glyph_for(&controls, 0);
+        let mute = layout.mute(&controls, 0).expect("the row carries one");
+
+        assert_eq!(mute.width, picture.width, "the two ends disagree");
+        assert_eq!(mute.height, picture.height);
+        // Bigger than the shell's standalone control, which is what it used to be — and which is
+        // still right where one stands alone with nothing beside it to be measured against.
+        assert!(mute.width > control::SIZE);
+        assert_eq!(
+            wifi_scan_action(layout.row_for(&controls, 0)).width,
+            control::SIZE,
+            "a control standing on its own did not grow with it"
+        );
+        // And the mark grew with the circle rather than being left behind in it, at the
+        // proportion a mark keeps on its surface everywhere in this shell.
+        const {
+            assert!(MUTE_GLYPH_SIZE > control::GLYPH_SIZE);
+            assert!(MUTE_GLYPH_SIZE / MUTE_SIZE == control::GLYPH_SIZE / control::SIZE);
+        }
     }
 
     /// An application's mute sits on the same ground a card's badge does.
