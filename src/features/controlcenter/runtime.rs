@@ -390,23 +390,29 @@ impl Default for ControlCenterFeature {
             Some(context) => context.with_thread_default(SystemBus::connect),
             None => None,
         };
-        let networks = bus.as_ref().map(wifi::networks).unwrap_or_default();
+        // The panel opens with every section closed, so none of the lists a section hides is on
+        // screen yet. Reading them here is the same work the three-second reading stopped doing
+        // for the same reason — and here it is worse, because it is the delay between pressing
+        // the control and seeing the panel: a wireless scan, two device listings, the streams and
+        // the Bluetooth enumeration are about thirty-three milliseconds of it.
+        //
+        // Opening a section asks for its list, which is what makes leaving them out safe.
         let mut feature = Self {
             field_cursor_map: None,
             field_metrics: None,
             pointer_edit: editor::EditorPointer::default(),
             audio: audio::query(),
-            outputs: audio::devices(audio::Direction::Output),
-            inputs: audio::devices(audio::Direction::Input),
-            streams: audio::streams(),
+            outputs: Vec::new(),
+            inputs: Vec::new(),
+            streams: Vec::new(),
             apps: None,
-            networks: networks.clone(),
+            networks: Vec::new(),
             wifi_scanning: false,
             spin_step: 0,
             spin_stepped: None,
             scan_deadline: None,
-            last_nonempty_networks: networks,
-            bluetooth_devices: bluetooth::devices(bus.as_ref()),
+            last_nonempty_networks: Vec::new(),
+            bluetooth_devices: Vec::new(),
             adapters: bus
                 .as_ref()
                 .map(network_devices::devices)

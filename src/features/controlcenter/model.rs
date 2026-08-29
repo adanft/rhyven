@@ -3459,6 +3459,58 @@ mod tests {
         assert_eq!(busy.press_intent(None), None);
     }
 
+    /// The panel opens with every section closed, and none of the lists a section hides is read
+    /// until one is opened. What the closed rows say has to come from somewhere else, or opening
+    /// the panel would show rows that know nothing about the machine.
+    #[test]
+    fn the_closed_rows_say_what_the_machine_is_doing_without_any_of_the_lists() {
+        let services = SystemServices {
+            wireless_enabled: Some(true),
+            wireless: Some(WirelessConnection {
+                ssid: Some("Home".into()),
+                strength: 72,
+            }),
+            bluetooth: Some(BluetoothState::Powered),
+            bluetooth_connected: 2,
+            ..SystemServices::default()
+        };
+
+        // Every list empty, exactly as a freshly opened panel holds them.
+        let rows = controls(
+            AudioInputs {
+                state: audio(Endpoint::default(), Endpoint::default()),
+                outputs: Vec::new(),
+                inputs: Vec::new(),
+                streams: Vec::new(),
+            },
+            None,
+            &services,
+            Vec::new(),
+            BluetoothInputs::default(),
+        );
+
+        let said = |id: ControlId| match &rows
+            .iter()
+            .find(|row| row.id == id)
+            .unwrap_or_else(|| panic!("{id:?} is drawn"))
+            .kind
+        {
+            ControlKind::Switch { state, .. } => state.clone(),
+            other => panic!("{id:?} is a switch, not {other:?}"),
+        };
+
+        let wireless = said(ControlId::Wireless);
+        assert!(
+            wireless.contains("Home") && wireless.contains("72"),
+            "the network in use comes from the service reading, not from the scan: {wireless:?}"
+        );
+        let bluetooth = said(ControlId::Bluetooth);
+        assert!(
+            bluetooth.contains('2'),
+            "how many devices are connected comes from the service reading too: {bluetooth:?}"
+        );
+    }
+
     #[test]
     fn wifi_has_no_false_empty_state_before_scan_answers() {
         let on = SystemServices {
