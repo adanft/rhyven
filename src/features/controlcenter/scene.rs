@@ -2008,14 +2008,13 @@ fn draw_row(
             // until the pointer was already on it — and a surface that arrives with the pointer
             // changes shape as it comes.
             //
-            // Running and pointed at look the same, and that is the point: both are the state
-            // where something is happening to this control rather than the state where it sits
-            // waiting. A scan already running refuses a press — `target_at` and `press_intent`
-            // both do — so the tone says "busy" here where elsewhere it says "aimed at".
-            let lit = busy || hovered;
+            // The ground never moves except under the pointer. Running is something the control
+            // is doing, not something being done to it, and a surface that changed tone while a
+            // scan ran would be answering a press that a scan refuses — `target_at` and
+            // `press_intent` both turn one away. What says "running" is the mark, below.
             scene.shapes.push(control::circle(
                 action,
-                if lit {
+                if hovered {
                     colors.control.hover
                 } else {
                     colors.panel
@@ -2025,7 +2024,17 @@ fn draw_row(
             // `targets` does not offer a busy scan, so today nothing can highlight one — but a
             // control whose look depends on that staying true is one hover feedback returns to
             // the moment the target list grows a case, promising a press that is still refused.
-            let ink = colors.control.mark(lit);
+            // Pointed at, the hover tone's own foreground so the mark stays legible on it.
+            // Running, the accent — the tone this panel lights everything that is doing
+            // something in, and the one thing about this control that is meant to change while
+            // it runs.
+            let ink = if hovered {
+                colors.control.mark(true)
+            } else if busy {
+                colors.accent
+            } else {
+                colors.control.mark(false)
+            };
             if busy {
                 // The scanning mark is a ring of discrete spokes, and the phase it is given is
                 // stepped by that same count — see `motion::SPIN_SPOKES`. Turned by anything
@@ -6394,7 +6403,7 @@ mod tests {
     }
 
     #[test]
-    fn a_running_scan_wears_the_tone_a_pointed_at_control_wears() {
+    fn a_running_scan_says_so_with_its_mark_and_not_with_its_ground() {
         let scanning = |busy| {
             vec![Control {
                 id: ControlId::WifiScan,
@@ -6427,30 +6436,31 @@ mod tests {
                 .style
         };
 
-        // Running and pointed at wear one tone, and that is the point: both are the state where
-        // something is happening to this control rather than the state where it waits. A running
-        // scan answers no press — `target_at` and `press_intent` both turn one away — so here
-        // that tone says "busy" where elsewhere it says "aimed at".
+        // The ground does not move. Running is something this control is doing, not something
+        // being done to it, and a surface changing tone while a scan ran would be answering a
+        // press that a scan refuses — `target_at` and `press_intent` both turn one away.
         assert_eq!(
             pill(&idle, None)
                 .expect("a resting control still stands on something")
                 .fill,
             COLORS.panel
         );
-        let running = pill(&busy, None).expect("a running scan fills");
+        let running = pill(&busy, None).expect("a running scan still stands on it");
         assert_eq!(running.radii, CornerRadii::all(action.width * 0.5));
-        assert_eq!(running.fill, COLORS.control.hover);
-        assert_ne!(running.fill, COLORS.panel);
-        assert_eq!(spinning(None).color, COLORS.control.hover_ink);
+        assert_eq!(running.fill, COLORS.panel, "the ground moved with the scan");
+        // What says "running" is the mark, in the accent this panel lights everything that is
+        // doing something in.
+        assert_eq!(spinning(None).color, COLORS.accent);
+        assert_ne!(spinning(None).color, COLORS.text_muted);
         // At the same size as the resting mark, so the control does not resize as a scan starts.
         assert_eq!(spinning(None).size, control::GLYPH_SIZE);
 
-        // And hover changes nothing while it runs, because the press it would promise is
-        // refused.
+        // And the pointer is answered while it runs the way it is answered at rest, because the
+        // ground is the one thing that says where the pointer is.
         let hover = Some(ControlTarget::Glyph(0));
         assert_eq!(
             pill(&busy, hover)
-                .expect("a running scan stays filled")
+                .expect("a running scan stays on its ground")
                 .fill,
             COLORS.control.hover
         );
