@@ -78,6 +78,13 @@ const DISCOVERY_LIMIT: Duration = Duration::from_secs(15);
 /// It has to outlast the wait `nmcli` is given, or the question would give up on an answer that
 /// was still on its way and tell the user silence when a reason was seconds out.
 const JOIN_DEADLINE: Duration = Duration::from_secs(20);
+/// How long a device may be marked as being paired or connected before the row stops waiting.
+///
+/// Longer than a network's, because the two wait on different things: a join waits on a radio,
+/// and a pairing waits on a person picking up the other device, finding the notification, and
+/// comparing six digits. The resident shell holds its question open for ninety seconds for that
+/// reason, and a row that gave up first would offer to pair a device already being paired.
+const PAIRING_DEADLINE: Duration = Duration::from_secs(90);
 const _: () = assert!(JOIN_DEADLINE.as_secs() > wifi::JOIN_WAIT.as_secs());
 
 /// What the modal says about a join that came back refused, unreachable, or unexplained.
@@ -387,6 +394,11 @@ pub(crate) struct ControlCenterFeature {
     pending_secret: Option<PendingSecret>,
     pending_wifi_password: Option<String>,
     pending_wifi_attempt: Option<(String, bool, Instant)>,
+    /// The device being paired, connected or disconnected: its path, the state that was asked
+    /// for, and when to stop waiting. The same mark a network being joined leaves, for the same
+    /// reason — pairing waits on a person comparing a code against another screen, and a row
+    /// that still offers to pair while that is happening is a row saying nothing was pressed.
+    pending_bluetooth_attempt: Option<(String, bool, Instant)>,
     /// The enterprise network being joined, if one is. Started by pressing it rather than by
     /// anything asking: there is no profile yet for NetworkManager to request secrets against.
     joining: Option<String>,
@@ -508,6 +520,7 @@ impl Default for ControlCenterFeature {
             pending_secret: None,
             pending_wifi_password: None,
             pending_wifi_attempt: None,
+            pending_bluetooth_attempt: None,
             joining: None,
             identity: TextInput::default(),
             typing_password: false,
@@ -691,6 +704,26 @@ impl ControlCenterFeature {
         settled
     }
 
+    /// Whether the adapter has done what was asked of it, or the wait has run out.
+    ///
+    /// Settled on what the adapter reports rather than on the call returning: `Pair` returns when
+    /// BlueZ is done with it, and what the panel is drawing is the device's own state.
+    fn settle_bluetooth_attempt(&mut self, now: Instant) -> bool {
+        let settled =
+            self.pending_bluetooth_attempt
+                .as_ref()
+                .is_some_and(|(path, desired, deadline)| {
+                    self.bluetooth_devices
+                        .iter()
+                        .any(|device| device.path == *path && device.connected == *desired)
+                        || now >= *deadline
+                });
+        if settled {
+            self.pending_bluetooth_attempt = None;
+        }
+        settled
+    }
+
     /// Re-reads whatever has fallen due, and redraws only if the panel changed.
     fn reconcile(&mut self) -> OverlayEffect {
         let now = Instant::now();
@@ -740,6 +773,7 @@ impl ControlCenterFeature {
             // leaves it standing when the worker was too busy to take it. Clearing it dropped
             // that request, and whatever asked for it waited for the next three-second turn.
             self.settle_wifi_attempt(now);
+            self.settle_bluetooth_attempt(now);
             // After the readings above are in, because what it compares is what they say.
             self.report_settled();
             due = true;
@@ -1172,6 +1206,9 @@ impl ControlCenterFeature {
         if let Some((_, _, deadline)) = self.pending_wifi_attempt {
             due = due.min(deadline);
         }
+        if let Some((_, _, deadline)) = self.pending_bluetooth_attempt {
+            due = due.min(deadline);
+        }
         // A scan window owes two things: the next sweep inside it and its own end. A cycle that
         // slept past either would leave the mark turning over a radio that had stopped.
         if let Some(deadline) = self.scan_deadline {
@@ -1341,6 +1378,20 @@ impl ControlCenterFeature {
         let mut rows = sectioned(rows, self.open_section);
         // Every network list, not the first: the joined, saved and available buckets are each
         // their own row now, and the attempt may name a network in any of them.
+        if let Some((path, _, _)) = self.pending_bluetooth_attempt.as_ref() {
+            for row in rows
+                .iter_mut()
+                .filter(|row| row.id == ControlId::BluetoothDevices)
+            {
+                if let ControlKind::Devices { options } = &mut row.kind
+                    // Matched on the row's own `name`, which for a device is its object path:
+                    // the human name is the line under it, and two headsets can share one.
+                    && let Some(option) = options.iter_mut().find(|option| &option.name == path)
+                {
+                    option.action = RowAction::Busy;
+                }
+            }
+        }
         if let Some((ssid, _, _)) = self.pending_wifi_attempt.as_ref() {
             for row in rows
                 .iter_mut()
@@ -1474,6 +1525,25 @@ impl ControlCenterFeature {
                 self.submit_external(WorkerAction::Intent(ControlIntent::SetBluetoothScanning(
                     scanning,
                 )))
+            }
+            ControlIntent::UseBluetoothDevice { path } => {
+                // The state being asked for, so the mark clears on the adapter agreeing rather
+                // than on a timer: pairing an unknown device connects it, and pressing a
+                // connected one takes it down.
+                let desired = !self
+                    .bluetooth_devices
+                    .iter()
+                    .any(|device| device.path == path && device.connected);
+                if self.pending_bluetooth_attempt.is_none() {
+                    self.pending_bluetooth_attempt =
+                        Some((path.clone(), desired, Instant::now() + PAIRING_DEADLINE));
+                }
+                let effect =
+                    self.submit_external(WorkerAction::Intent(ControlIntent::UseBluetoothDevice {
+                        path,
+                    }));
+                self.rebuild();
+                effect
             }
             intent => self.submit_external(WorkerAction::Intent(intent)),
         }
@@ -2657,6 +2727,7 @@ mod tests {
             pending_secret: None,
             pending_wifi_password: None,
             pending_wifi_attempt: None,
+            pending_bluetooth_attempt: None,
             audio: AudioState {
                 sink: Endpoint {
                     volume: 40,
@@ -3782,6 +3853,69 @@ mod tests {
 
         assert!(feature.open_section.is_none());
         assert_eq!(feature.rows.len(), closed);
+    }
+
+    /// A device being paired or connected says so, exactly as a network being joined does.
+    ///
+    /// Pairing waits on a person reading a code off one screen and comparing it against another.
+    /// Nothing said that was happening: the press left no mark, the row kept offering to pair,
+    /// and the panel only changed a poll later when the adapter happened to agree. Reported as
+    /// "I press pair and the interface does not change, as if I never clicked".
+    #[test]
+    fn a_device_being_used_says_so_until_the_adapter_agrees() {
+        let path = "/org/bluez/hci0/dev_11_22_33_44_55_66";
+        let mut feature = with_a_network();
+        feature.bluetooth_devices = vec![BluetoothDevice {
+            path: path.into(),
+            name: "Headphones".into(),
+            paired: false,
+            connected: false,
+            icon: None,
+            battery: None,
+        }];
+        feature.open_section = Some(Section::Bluetooth);
+        feature.rebuild();
+
+        let action = |feature: &ControlCenterFeature| {
+            feature
+                .rows
+                .iter()
+                .find(|row| row.id == ControlId::BluetoothDevices)
+                .and_then(|row| match &row.kind {
+                    ControlKind::Devices { options } => options
+                        .iter()
+                        .find(|option| option.description == "Headphones"),
+                    _ => None,
+                })
+                .map(|option| option.action)
+        };
+        assert_eq!(action(&feature), Some(RowAction::Link { pair: true }));
+
+        feature.perform(ControlIntent::UseBluetoothDevice { path: path.into() });
+        assert_eq!(
+            action(&feature),
+            Some(RowAction::Busy),
+            "the press left no mark on the row it was aimed at"
+        );
+
+        // And it settles when the adapter reports what was asked for, not on a timer.
+        feature.bluetooth_devices[0].paired = true;
+        feature.bluetooth_devices[0].connected = true;
+        assert!(feature.settle_bluetooth_attempt(Instant::now()));
+        feature.rebuild();
+        assert_ne!(action(&feature), Some(RowAction::Busy));
+    }
+
+    /// An attempt nobody answers has to end, or the row waits for the rest of the session.
+    #[test]
+    fn an_unanswered_pairing_stops_waiting_on_its_own() {
+        let path = "/org/bluez/hci0/dev_11_22_33_44_55_66";
+        let mut feature = with_a_network();
+        feature.pending_bluetooth_attempt =
+            Some((path.into(), true, Instant::now() - Duration::from_secs(1)));
+
+        assert!(feature.settle_bluetooth_attempt(Instant::now()));
+        assert!(feature.pending_bluetooth_attempt.is_none());
     }
 
     #[test]
