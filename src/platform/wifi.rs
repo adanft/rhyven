@@ -23,6 +23,13 @@ use std::time::Instant;
 
 unsafe extern "C" {
     fn g_variant_new_parsed(format: *const c_char, ...) -> *mut c_void;
+    fn g_variant_new_fixed_array(
+        element_type: *const c_void,
+        elements: *const c_void,
+        n_elements: usize,
+        element_size: usize,
+    ) -> *mut c_void;
+    fn g_variant_type_checked_(kind: *const c_char) -> *const c_void;
     #[cfg(test)]
     fn g_variant_ref_sink(value: *mut c_void) -> *mut c_void;
     #[cfg(test)]
@@ -615,6 +622,29 @@ fn refusal(bus: &SystemBus, device: &str) -> JoinOutcome {
     }
 }
 
+/// The SSID as the bytes the access point actually broadcasts.
+///
+/// Not GVariant's bytestring form, which is what `%^ay` builds and which carries the terminating
+/// NUL with it: a name sent as seven bytes for six letters matches nothing on the air, so
+/// NetworkManager creates a profile for a network that is not there, fails to associate, and says
+/// nothing about why. The name has to be exactly its own bytes and no more.
+///
+/// # Safety
+/// The returned variant is floating and is consumed by the format that takes it.
+unsafe fn ssid_bytes(ssid: &CStr) -> *mut c_void {
+    let bytes = ssid.to_bytes();
+    // SAFETY: `y` is a valid type string, and the slice is live for the duration of the copy
+    // GLib makes here.
+    unsafe {
+        g_variant_new_fixed_array(
+            g_variant_type_checked_(c"y".as_ptr()),
+            bytes.as_ptr().cast(),
+            bytes.len(),
+            1,
+        )
+    }
+}
+
 /// The activation argument for a password-protected network, secret included.
 ///
 /// Built as one GVariant rather than a command line, which is the whole point of this path. Every
@@ -634,10 +664,10 @@ unsafe fn psk_argument(
     // SAFETY: the format is a complete literal and every argument is a live NUL-terminated string.
     unsafe {
         g_variant_new_parsed(
-            c"({'connection': {'id': <%s>, 'type': <'802-11-wireless'>}, '802-11-wireless': {'ssid': <%^ay>}, '802-11-wireless-security': {'key-mgmt': <%s>, 'psk': <%s>}}, %o, %o)"
+            c"({'connection': {'id': <%s>, 'type': <'802-11-wireless'>}, '802-11-wireless': {'ssid': <%@ay>}, '802-11-wireless-security': {'key-mgmt': <%s>, 'psk': <%s>}}, %o, %o)"
                 .as_ptr(),
             ssid.as_ptr(),
-            ssid.as_ptr(),
+            ssid_bytes(ssid),
             key_management.as_ptr(),
             password.as_ptr(),
             device.as_ptr(),
@@ -660,10 +690,10 @@ unsafe fn enterprise_argument(
     // SAFETY: the format is a complete literal and every argument is a live NUL-terminated string.
     unsafe {
         g_variant_new_parsed(
-            c"({'connection': {'id': <%s>, 'type': <'802-11-wireless'>}, '802-11-wireless': {'ssid': <%^ay>}, '802-11-wireless-security': {'key-mgmt': <'wpa-eap'>}, '802-1x': {'eap': <['peap']>, 'phase2-auth': <'mschapv2'>, 'identity': <%s>, 'password': <%s>}}, %o, %o)"
+            c"({'connection': {'id': <%s>, 'type': <'802-11-wireless'>}, '802-11-wireless': {'ssid': <%@ay>}, '802-11-wireless-security': {'key-mgmt': <'wpa-eap'>}, '802-1x': {'eap': <['peap']>, 'phase2-auth': <'mschapv2'>, 'identity': <%s>, 'password': <%s>}}, %o, %o)"
                 .as_ptr(),
             ssid.as_ptr(),
-            ssid.as_ptr(),
+            ssid_bytes(ssid),
             identity.as_ptr(),
             password.as_ptr(),
             device.as_ptr(),
@@ -850,6 +880,37 @@ mod tests {
             )
         });
         assert_eq!(shape, "(a{sa{sv}}oo)");
+    }
+
+    /// The shape being right is not the same as the name being right.
+    ///
+    /// This is the test that was missing when the activation was first written: it checked the
+    /// type signature, which was correct, and never the value. GVariant's bytestring form —
+    /// which `%^ay` builds — carries the terminating NUL, so a six-letter name went out as seven
+    /// bytes. NetworkManager matched it against nothing on the air and failed to associate with
+    /// no reason to give, which is exactly what the panel then showed.
+    #[test]
+    fn the_name_on_the_air_is_the_name_that_goes_out() {
+        // SAFETY: the builder returns a floating variant, which `built` sinks and releases.
+        let (_, text) = built(unsafe {
+            psk_argument(
+                c"FRANCO",
+                c"hunter2",
+                c"wpa-psk",
+                c"/org/fd/NM/Devices/0",
+                c"/org/fd/NM/AP/3",
+            )
+        });
+
+        // Six letters, six bytes, and nothing after them.
+        assert!(
+            text.contains("'ssid': <[byte 0x46, 0x52, 0x41, 0x4e, 0x43, 0x4f]>"),
+            "the name has to be exactly its own bytes: {text}"
+        );
+        assert!(
+            !text.contains("0x00"),
+            "a trailing NUL makes the name match nothing on the air: {text}"
+        );
     }
 
     #[test]
