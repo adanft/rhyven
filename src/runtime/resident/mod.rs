@@ -1145,15 +1145,16 @@ impl ResidentRuntime {
                 });
                 index
             });
-            let audio_index = self.audio_events.as_ref().map(|events| {
-                let index = fds.len();
+            // Only the fallback child has a descriptor of its own, and it is added without an
+            // index: the drain below runs every cycle either way, so nothing needs to ask
+            // afterwards which slot it landed in.
+            if let Some(fd) = self.audio_events.as_ref().and_then(AudioEvents::fd) {
                 fds.push(PollFd {
-                    fd: events.fd(),
+                    fd,
                     events: POLLIN,
                     revents: 0,
                 });
-                index
-            });
+            }
             let audio_worker_index = self.audio_worker.as_ref().map(|worker| {
                 let index = fds.len();
                 fds.push(PollFd {
@@ -1330,9 +1331,12 @@ impl ResidentRuntime {
             if backlight_worker_index.is_some_and(|index| fds[index].revents & POLLIN != 0) {
                 self.drain_backlight_snapshots();
             }
-            if audio_index.is_some_and(|index| fds[index].revents != 0) {
-                self.drain_audio_events();
-            }
+            // Asked every cycle rather than only when a descriptor says so. A watched session
+            // listens on this loop's own GLib context, which the completed poll above has just
+            // turned, so by here whatever arrived has already been delivered and the only
+            // question left is whether any of it mattered. The fallback child has a descriptor,
+            // and reading it when it has nothing costs one syscall that returns immediately.
+            self.drain_audio_events();
             if audio_worker_index.is_some_and(|index| fds[index].revents & POLLIN != 0) {
                 self.drain_audio_snapshots();
             }

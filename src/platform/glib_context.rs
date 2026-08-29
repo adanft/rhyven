@@ -147,10 +147,6 @@ impl GlibContext {
     /// WirePlumber is the caller: a core is constructed against a named context and every task it
     /// later creates dispatches there. Handing it the thread-default instead is how its callbacks
     /// end up on a context nothing in this process turns.
-    #[cfg_attr(
-        test,
-        expect(dead_code, reason = "the audio session it exists for is live-only")
-    )]
     pub(crate) fn as_ptr(&self) -> *mut c_void {
         self.context
     }
@@ -233,8 +229,24 @@ impl GlibContext {
         } != 0
             || plan.ready
         {
-            // SAFETY: check or prepare reported ready work for this acquired context.
-            unsafe { g_main_context_dispatch(self.context) };
+            // Dispatched with this context as thread-default, because some of what dispatches
+            // here reads that rather than being told. WirePlumber is the caller that proved it:
+            // its callbacks were registered against this context and simply never ran, so a
+            // volume moved by anything else on the machine went unnoticed — no error, no
+            // warning, a bar that had stopped listening and no way to tell from one that had
+            // nothing to hear.
+            //
+            // Nothing else here loses by it. Every GDBus connection this context carries was
+            // created with it thread-default already, so dispatching the same way is what those
+            // connections were built expecting.
+            //
+            // SAFETY: check or prepare reported ready work for this acquired context, and the
+            // context is pushed and popped on this thread strictly around the dispatch.
+            unsafe {
+                g_main_context_push_thread_default(self.context);
+                g_main_context_dispatch(self.context);
+                g_main_context_pop_thread_default(self.context);
+            }
         }
         // SAFETY: prepare_poll acquired this private context.
         unsafe { g_main_context_release(self.context) };

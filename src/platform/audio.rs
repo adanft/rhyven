@@ -10,6 +10,7 @@
 //! session spawns nothing at all. That is the same rule the status bar plan already applies to
 //! compositor state: events trigger, a request resolves.
 
+use crate::platform::glib_context::GlibContext;
 use crate::platform::wireplumber::Session;
 #[cfg(not(test))]
 use std::cell::RefCell;
@@ -107,8 +108,58 @@ unsafe extern "C" {
     fn getppid() -> i32;
 }
 
-/// A live subscription to PulseAudio's change events.
-pub(crate) struct AudioEvents {
+/// A live subscription to what is happening to audio on this machine.
+///
+/// Two shapes, and the ordinary one costs nothing. The session manager reports changes on a
+/// context its owner already folds into a poll, so it needs no descriptor and no child: the
+/// signals arrive on the same turn of the same cycle as everything else GLib carries for that
+/// loop. A machine with no session manager falls back to the child this shell used to spawn
+/// always — because a subscription is a client of the sound server, the server admits a fixed
+/// number of them, and every one not spawned is one that cannot be left behind holding a slot.
+pub(crate) enum AudioEvents {
+    Watched(Session),
+    Subscribed(Subscription),
+}
+
+impl AudioEvents {
+    /// Subscribes, preferring the session manager and falling back to a child.
+    pub(crate) fn start(context: &GlibContext) -> Option<Self> {
+        Session::start_on(context)
+            .map(Self::Watched)
+            .or_else(|| Subscription::start().map(Self::Subscribed))
+    }
+
+    /// The descriptor this needs in the caller's poll, when it needs one at all.
+    ///
+    /// Nothing for a watched session: what it listens on is the caller's own context, already in
+    /// that poll and already turned by it.
+    pub(crate) fn fd(&self) -> Option<RawFd> {
+        match self {
+            Self::Watched(_) => None,
+            Self::Subscribed(subscription) => Some(subscription.fd()),
+        }
+    }
+
+    /// Reports whether anything happened worth a refresh.
+    ///
+    /// `None` means the subscription ended and the caller should start again — a sound server
+    /// restarting must not require restarting Wayface, the same way a compositor restart does
+    /// not.
+    pub(crate) fn drain(&mut self) -> Option<bool> {
+        match self {
+            Self::Watched(session) => session.connected().then(|| session.take_changed()),
+            Self::Subscribed(subscription) => subscription.drain(),
+        }
+    }
+}
+
+/// A live subscription to PulseAudio's change events, for a machine with no session manager.
+///
+/// Kept for the same reason every `pactl` path below it is kept: a shell that stopped noticing
+/// volume changes on a machine it could still read would be worse than one that spawns a child
+/// to hear them. On the ordinary machine nothing here runs — the session manager answers first,
+/// and this child is never spawned at all.
+pub(crate) struct Subscription {
     child: Child,
     stdout: ChildStdout,
     buffer: Vec<u8>,
@@ -116,7 +167,7 @@ pub(crate) struct AudioEvents {
     skipping: bool,
 }
 
-impl AudioEvents {
+impl Subscription {
     /// Starts the subscription, or `None` when there is no PulseAudio client to start.
     ///
     /// The child is tied to this process's lifetime before it ever runs `pactl`. It has to be:
@@ -124,7 +175,7 @@ impl AudioEvents {
     /// clients, and one left behind holds its slot for as long as it lives. Enough of them and
     /// the server refuses every client on the machine — which is every application's audio, not
     /// only this shell's, and it stays broken until somebody finds the orphans and kills them.
-    pub(crate) fn start() -> Option<Self> {
+    fn start() -> Option<Self> {
         // Read before the fork, so the child can tell "still ours" from "already reparented"
         // exactly, rather than by guessing at which process adopts an orphan on this machine.
         let parent = std::process::id();
@@ -164,7 +215,7 @@ impl AudioEvents {
         })
     }
 
-    pub(crate) fn fd(&self) -> RawFd {
+    fn fd(&self) -> RawFd {
         self.stdout.as_raw_fd()
     }
 
@@ -172,7 +223,7 @@ impl AudioEvents {
     ///
     /// `None` means the subscription ended and the caller should restart it — a PulseAudio
     /// restart must not require restarting Wayface, the same way a Hyprland restart does not.
-    pub(crate) fn drain(&mut self) -> Option<bool> {
+    fn drain(&mut self) -> Option<bool> {
         let mut chunk = [0_u8; 4096];
         loop {
             match self.stdout.read(&mut chunk) {
@@ -218,14 +269,14 @@ impl AudioEvents {
     }
 }
 
-impl Drop for AudioEvents {
+impl Drop for Subscription {
     /// The subscription is a child of this process and must not outlive it. Killing before
     /// reaping keeps a shutdown from blocking on a process that would otherwise never exit.
     ///
     /// This covers the ordinary ways a subscription ends — one dropped to be restarted, and a
     /// shell that returns from its own main loop. It cannot cover the common one: a shell is
     /// usually stopped by a signal, and a signalled process runs no destructor at all. That is
-    /// what the kernel-side tie in [`AudioEvents::start`] is for.
+    /// what the kernel-side tie in [`Subscription::start`] is for.
     fn drop(&mut self) {
         let _ = self.child.kill();
         let _ = self.child.wait();

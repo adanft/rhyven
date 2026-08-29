@@ -93,6 +93,7 @@ unsafe extern "C" {
     -> *mut c_void;
     fn wp_core_connect(core: *mut c_void) -> c_int;
     fn wp_core_disconnect(core: *mut c_void);
+    fn wp_core_is_connected(core: *mut c_void) -> c_int;
     fn wp_core_load_component(
         core: *mut c_void,
         component: *const c_char,
@@ -177,12 +178,21 @@ struct GValue {
 #[derive(Default)]
 struct Ready {
     installed: Cell<u8>,
+    /// Set by every signal that means a reading would now say something different: a level moved,
+    /// a program started or stopped playing, a device appeared. Cleared by whoever asks.
+    changed: Cell<bool>,
 }
 
 /// A live session: the connection, the nodes it is watching, and the module that knows their
 /// levels.
 pub(crate) struct Session {
-    context: GlibContext,
+    /// Owned when this session turns its own context, absent when it was built against one the
+    /// caller already folds into a poll and therefore already turns.
+    ///
+    /// Two shapes because there are two uses. A reading taken from a worker thread has nobody
+    /// else driving anything and has to drive itself; a subscription that lives beside a poll
+    /// cycle must not turn that cycle's context behind its back.
+    owned: Option<GlibContext>,
     core: *mut c_void,
     manager: *mut c_void,
     /// A second watch, on the objects that own the first.
@@ -204,10 +214,24 @@ impl Session {
     /// refused to show a mixer because a session manager was slow would be worse than one that
     /// shows the reading it already had.
     pub(crate) fn start() -> Option<Self> {
+        let context = GlibContext::new()?;
+        let mut session = Self::build(&context)?;
+        session.owned = Some(context);
+        Some(session)
+    }
+
+    /// Opens a session against a context the caller already turns.
+    ///
+    /// For a subscription living beside a poll cycle: the descriptors are already in that poll,
+    /// so this needs none of its own and must never turn the context itself.
+    pub(crate) fn start_on(context: &GlibContext) -> Option<Self> {
+        Self::build(context)
+    }
+
+    fn build(context: &GlibContext) -> Option<Self> {
         static INIT: Once = Once::new();
         INIT.call_once(|| unsafe { wp_init(INIT_PIPEWIRE) });
 
-        let context = GlibContext::new()?;
         // Everything below captures whichever context is thread-default when it is created, which
         // is what binds the callbacks to this session's own turning rather than to a context
         // nobody iterates.
@@ -231,7 +255,7 @@ impl Session {
                 }))
             })
             .map(|(core, manager, clients)| Self {
-                context,
+                owned: None,
                 core,
                 manager,
                 clients,
@@ -240,9 +264,9 @@ impl Session {
                 ready: Box::default(),
             })?;
 
-        session.watch_nodes();
-        session.load_modules();
-        session.wait_until_ready();
+        session.watch_nodes(context);
+        session.load_modules(context);
+        session.wait_until_ready(context);
         // The mixer as well as the watches. Without it every level reads back full, and a mixer
         // drawn at full for everything is a worse answer than the one `pactl` still gives: it
         // does not look like a failure, it looks like the machine.
@@ -253,8 +277,8 @@ impl Session {
     }
 
     /// Asks to be told about every node, with the id and properties a row needs.
-    fn watch_nodes(&mut self) {
-        self.context.with_thread_default(|| unsafe {
+    fn watch_nodes(&mut self, context: &GlibContext) {
+        context.with_thread_default(|| unsafe {
             let interest = wp_object_interest_new_type(wp_node_get_type());
             wp_object_manager_add_interest_full(self.manager, interest);
             // Asked of the proxy interface rather than of nodes specifically, because that is
@@ -289,6 +313,19 @@ impl Session {
             );
             // Both installed together, so neither is waited for while the other is still being
             // described.
+            // What a subscription is for. A watch reports its own list changing, and the mixer
+            // reports a level moving — between them that is every reason a reading would now say
+            // something different.
+            for manager in [self.manager, self.clients] {
+                g_signal_connect_data(
+                    manager,
+                    c"objects-changed".as_ptr(),
+                    on_objects_changed as *mut c_void,
+                    ptr::from_mut(self.ready.as_mut()).cast(),
+                    ptr::null_mut(),
+                    0,
+                );
+            }
             wp_core_install_object_manager(self.core, self.manager);
             wp_core_install_object_manager(self.core, self.clients);
         });
@@ -323,8 +360,8 @@ impl Session {
 
     /// Loads the two modules that know what a node's properties do not say: what it is set to,
     /// and whether it is the one sound goes to.
-    fn load_modules(&mut self) {
-        self.context.with_thread_default(|| unsafe {
+    fn load_modules(&mut self, context: &GlibContext) {
+        context.with_thread_default(|| unsafe {
             for module in [
                 c"libwireplumber-module-mixer-api",
                 c"libwireplumber-module-default-nodes-api",
@@ -351,13 +388,23 @@ impl Session {
     /// component both loads and enables it, so the plugin appearing in the core is the same news
     /// the completion callback would have carried — and it is the news this actually needs, which
     /// is that levels can be read now.
-    fn wait_until_ready(&mut self) {
+    fn wait_until_ready(&mut self, context: &GlibContext) {
         let deadline = Instant::now() + READY_TIMEOUT;
         while Instant::now() < deadline {
-            self.context.with_thread_default(|| self.context.iterate());
+            context.with_thread_default(|| context.iterate());
             if self.mixer.is_null() {
                 self.mixer = unsafe { wp_plugin_find(self.core, c"mixer-api".as_ptr()) };
                 if !self.mixer.is_null() {
+                    unsafe {
+                        g_signal_connect_data(
+                            self.mixer,
+                            c"changed".as_ptr(),
+                            on_mixer_changed as *mut c_void,
+                            ptr::from_mut(self.ready.as_mut()).cast(),
+                            ptr::null_mut(),
+                            0,
+                        )
+                    };
                     // The module answers on a linear amplitude scale by default, and every other
                     // reading in this shell is the perceptual one — `pactl` reports 83% where the
                     // linear value is 0.58, because 0.83 cubed is 0.58. Asking for cubic here is
@@ -387,6 +434,17 @@ impl Session {
         }
     }
 
+    /// Whether anything has changed since this was last asked, clearing the answer.
+    pub(crate) fn take_changed(&self) -> bool {
+        self.ready.changed.replace(false)
+    }
+
+    /// Whether the connection is still up. A session manager that restarted takes its objects
+    /// with it, and a subscription to nothing reports nothing forever unless somebody notices.
+    pub(crate) fn connected(&self) -> bool {
+        unsafe { wp_core_is_connected(self.core) != 0 }
+    }
+
     /// Takes in whatever the session manager has said since the last reading.
     ///
     /// The watches are live, but only while something turns the context, and between readings
@@ -396,8 +454,14 @@ impl Session {
     }
 
     /// Turns the context until it has nothing left to dispatch.
+    ///
+    /// Nothing at all when the context belongs to a poll cycle: that cycle turns it as part of
+    /// its own dispatch, and turning it from here would run its sources behind its back.
     fn drain(&self) {
-        self.context.with_thread_default(|| {
+        let Some(context) = self.owned.as_ref() else {
+            return;
+        };
+        context.with_thread_default(|| {
             // Drained rather than turned a fixed number of times. What arrives on the socket is
             // not the answer: a level reaches this shell through the node, then through the
             // module's own watch, then into the cache a reading asks — each hop scheduled behind
@@ -408,7 +472,7 @@ impl Session {
             // by the time the last was dispatched, and a reading cannot wait for silence that
             // never comes.
             for _ in 0..DRAIN_LIMIT {
-                if !self.context.iterate() {
+                if !context.iterate() {
                     break;
                 }
             }
@@ -794,6 +858,18 @@ unsafe fn node_property(object: *mut c_void, key: &CStr) -> Option<String> {
             .then(|| CStr::from_ptr(value).to_string_lossy().into_owned())
             .filter(|value| !value.is_empty())
     }
+}
+
+unsafe extern "C" fn on_objects_changed(_manager: *mut c_void, data: *mut c_void) {
+    let ready = unsafe { &*data.cast::<Ready>() };
+    ready.changed.set(true);
+}
+
+/// The mixer names the node whose level moved. Which one is not read: a subscription says that
+/// something changed, and what changed is what the reading after it is for.
+unsafe extern "C" fn on_mixer_changed(_mixer: *mut c_void, _id: c_uint, data: *mut c_void) {
+    let ready = unsafe { &*data.cast::<Ready>() };
+    ready.changed.set(true);
 }
 
 unsafe extern "C" fn on_installed(_manager: *mut c_void, data: *mut c_void) {

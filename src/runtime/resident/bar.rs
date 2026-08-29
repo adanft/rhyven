@@ -683,7 +683,9 @@ impl ResidentRuntime {
         if self.audio_events.is_some() {
             return;
         }
-        self.audio_events = AudioEvents::start();
+        // On the loop's own context, so the signals arrive on the same turn as everything else
+        // GLib carries for it and the subscription needs no descriptor of its own.
+        self.audio_events = AudioEvents::start(&self.glib);
         if self.audio_events.is_some() {
             self.audio_connection_epoch = self.audio_connection_epoch.wrapping_add(1);
             self.request_audio_refresh();

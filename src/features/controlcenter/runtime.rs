@@ -289,7 +289,6 @@ pub(crate) struct ControlCenterFeature {
     audio_events: Option<AudioEvents>,
     /// Where the audio descriptor landed in what this cycle asked to watch, so its result is
     /// told apart from the bus's.
-    audio_source: Option<usize>,
     /// How many of this cycle's descriptors belong to the bus. GLib refuses a result count that
     /// is not exactly its own, so anything appended after them has to be sliced off first.
     bus_sources: usize,
@@ -432,8 +431,9 @@ impl Default for ControlCenterFeature {
             services: bus.as_ref().map(system_services::read).unwrap_or_default(),
             scroll: 0,
             uptime: crate::platform::system_stats::uptime(),
-            audio_events: AudioEvents::start(),
-            audio_source: None,
+            // On this overlay's own context, so the signals arrive on the same turn as the bus's
+            // do and the subscription needs no descriptor of its own.
+            audio_events: context.as_ref().and_then(AudioEvents::start),
             bus_sources: 0,
             // Due immediately after the first cycle rather than on open: the values above were
             // just read, and re-reading them before anything could have moved would be a poll
@@ -721,7 +721,7 @@ impl ControlCenterFeature {
         let relevant = match self.audio_events.as_mut().map(AudioEvents::drain) {
             Some(Some(relevant)) => relevant,
             Some(None) => {
-                self.audio_events = AudioEvents::start();
+                self.audio_events = self.context.as_ref().and_then(AudioEvents::start);
                 true
             }
             None => return OverlayEffect::None,
@@ -1942,13 +1942,11 @@ impl OverlayFeature for ControlCenterFeature {
                 .fds
                 .push((worker.fd(), crate::platform::timer::POLLIN));
         }
-        self.audio_source = self.audio_events.as_ref().map(|events| {
-            let index = sources.fds.len();
-            sources
-                .fds
-                .push((events.fd(), crate::platform::timer::POLLIN));
-            index
-        });
+        // Only the fallback child has a descriptor of its own; a watched session listens on this
+        // overlay's own context, which is already in this set.
+        if let Some(fd) = self.audio_events.as_ref().and_then(AudioEvents::fd) {
+            sources.fds.push((fd, crate::platform::timer::POLLIN));
+        }
         // Whichever comes first: the bus has its own deadlines, and so does this panel. Taking
         // the later of the two would let one of them run late for the length of the other.
         let now = Instant::now();
@@ -1971,12 +1969,11 @@ impl OverlayFeature for ControlCenterFeature {
         if let Some(worker) = self.worker.as_ref() {
             worker.drain_event();
         }
-        let audio = match self.audio_source {
-            Some(index) if revents.get(index).is_some_and(|ready| *ready != 0) => {
-                self.drain_audio()
-            }
-            _ => OverlayEffect::None,
-        };
+        // Asked every cycle rather than when a descriptor says so. The subscription listens on
+        // this overlay's own context, which the bus dispatch above has just turned, so by here
+        // whatever arrived has already been delivered and the only question left is whether any
+        // of it mattered.
+        let audio = self.drain_audio();
         let polled = self.reconcile();
         // Redrawn on its own clock rather than waiting for a reading to change: the whole point
         // of the indicator is that it moves while nothing else does. Only when it actually
@@ -2450,7 +2447,6 @@ mod tests {
             // No subscription and no deadline that will ever come due: a unit test must not
             // spawn a PulseAudio client, and nothing here is measuring real time.
             audio_events: None,
-            audio_source: None,
             bus_sources: 0,
             next_network: Instant::now() + Duration::from_secs(3_600),
             next_uptime: Instant::now() + Duration::from_secs(3_600),
