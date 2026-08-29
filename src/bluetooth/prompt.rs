@@ -14,13 +14,18 @@ use crate::shared::ui::{
     Border, Color, CornerRadii, FontStack, FontWeight, Rect, RoundedRect, Text, TextAlignment,
     TextConstraint, TextOverflow, TextStyle,
 };
+use crate::shared::ui::{Modal, modal};
 use crate::theme::Palette;
 
-pub(crate) const WIDTH: i32 = 360;
-pub(crate) const HEIGHT: i32 = 176;
+/// How wide the dialog is drawn, and how tall.
+///
+/// The measure the control centre's own question is drawn at, taken from it rather than restated.
+/// Two questions this shell asks are one width, or one of them reads as a second program's window
+/// opening over the first — and a number copied here would agree until somebody changed the other.
+pub(crate) const WIDTH: f32 = crate::features::controlcenter::scene::PANEL_WIDTH;
+pub(crate) const HEIGHT: f32 = 176.0;
 
 const PADDING: f32 = 16.0;
-const RADIUS: f32 = 16.0;
 const BORDER: f32 = 1.0;
 /// The question itself, which is the one line the user has to read before deciding.
 const QUESTION_SIZE: f32 = 14.0;
@@ -55,15 +60,27 @@ pub(crate) struct PromptScene<'a> {
 }
 
 /// The surface's geometry, which never depends on the question — only on the surface size.
+///
+/// The surface is the whole output and the dialog sits in the middle of it, which is what makes
+/// this a question rather than a small window that happened to open: the scrim takes every press
+/// the dialog does not, so nothing behind it can be reached while a device is waiting. It used to
+/// be a three-hundred-and-sixty pixel surface of its own, with nothing behind it dimmed and
+/// nothing saying it was owed an answer.
 #[derive(Debug, Clone, Copy)]
 pub(crate) struct PromptLayout {
+    pub modal: Modal,
     pub panel: Rect,
 }
 
 impl PromptLayout {
     pub(crate) fn new(width: i32, height: i32) -> Self {
+        // Its own height rather than one grown from its blocks: every question here is the same
+        // shape — a line, a band, two answers — and one that changed height between them would
+        // move the buttons under a hand already reaching for them.
+        let modal = Modal::centered(width, height, WIDTH, &[HEIGHT - modal::PADDING * 2.0]);
         Self {
-            panel: Rect::new(0.0, 0.0, width as f32, height as f32),
+            modal,
+            panel: modal.dialog,
         }
     }
 
@@ -193,7 +210,17 @@ pub(crate) fn compose<'a>(
     scratch: &'a PromptStrings,
 ) -> PromptScene<'a> {
     let mut scene = PromptScene::default();
-    let mut panel = RoundedRect::new(layout.panel, CornerRadii::all(RADIUS), palette.background);
+    // The scrim first, under everything. It is what makes this modal rather than merely on top:
+    // whatever is behind is hushed, and every press the dialog does not take lands here instead
+    // of on the desktop somebody can no longer see properly.
+    scene
+        .shapes
+        .push(Modal::backdrop(layout.modal.scrim, palette).scaled(factor));
+    let mut panel = RoundedRect::new(
+        layout.panel,
+        CornerRadii::all(modal::RADIUS),
+        Modal::dialog_color(palette),
+    );
     // Outlined, for the same reason every other floating panel here is: it lands over arbitrary
     // wallpaper, and a hairline is what separates it from a backdrop that shares its tone.
     panel.border = Some(Border {
@@ -384,7 +411,7 @@ mod tests {
     fn accepting_sits_where_every_other_confirm_in_this_shell_sits() {
         // On the right. A user pressing by muscle memory must not refuse a pairing they meant to
         // accept, and the two must not overlap at all.
-        let layout = PromptLayout::new(WIDTH, HEIGHT);
+        let layout = PromptLayout::new(1920, 1080);
         let accept = layout.button(PromptZone::Accept);
         let reject = layout.button(PromptZone::Reject);
 
@@ -401,7 +428,7 @@ mod tests {
     fn only_the_two_answers_answer() {
         // The question and the code are inert. A stray press anywhere near a pairing dialog must
         // not be able to confirm one.
-        let layout = PromptLayout::new(WIDTH, HEIGHT);
+        let layout = PromptLayout::new(1920, 1080);
         let accept = layout.button(PromptZone::Accept);
 
         assert_eq!(
@@ -512,12 +539,32 @@ mod tests {
     }
 
     #[test]
-    fn everything_drawn_stays_inside_the_surface() {
-        let layout = PromptLayout::new(WIDTH, HEIGHT);
+    fn the_dialog_sits_on_a_scrim_that_covers_the_whole_surface() {
+        let layout = PromptLayout::new(1920, 1080);
         let scratch = PromptStrings::new(&request(PairingPrompt::Confirm { passkey: 42 }), "", 0);
         let scene = compose(layout, None, 1.0, &Theme::DEFAULT.palette, &scratch);
 
-        for shape in &scene.shapes {
+        // The scrim is the surface, and it is drawn first so everything else lands on it. This
+        // is what makes the question modal rather than merely on top: what is behind is hushed,
+        // and a press that misses the dialog lands here instead of on the desktop.
+        let scrim = scene.shapes.first().expect("something is drawn");
+        assert_eq!(scrim.bounds, Rect::new(0.0, 0.0, 1920.0, 1080.0));
+        assert_eq!(
+            *scrim,
+            Modal::backdrop(layout.modal.scrim, &Theme::DEFAULT.palette)
+        );
+
+        // And the dialog is smaller than the surface and centred in it, rather than being it.
+        assert!(layout.panel.width < layout.modal.scrim.width);
+        assert!(layout.panel.height < layout.modal.scrim.height);
+        let inset = |a: f32, b: f32| (a - b).abs() < 0.5;
+        assert!(inset(
+            layout.panel.x,
+            layout.modal.scrim.width - (layout.panel.x + layout.panel.width)
+        ));
+
+        // Everything after the scrim stays inside the dialog.
+        for shape in scene.shapes.iter().skip(1) {
             assert!(shape.bounds.x >= layout.panel.x);
             assert!(shape.bounds.y >= layout.panel.y);
             assert!(shape.bounds.x + shape.bounds.width <= layout.panel.x + layout.panel.width);
@@ -532,7 +579,7 @@ mod tests {
         // This is the one band in the shell that is read rather than typed into, so it keeps the
         // size and the centring that a comparison needs. A password field elsewhere takes its own
         // panel's reading size and lays out from its leading edge; the two are not the same thing.
-        let layout = PromptLayout::new(WIDTH, HEIGHT);
+        let layout = PromptLayout::new(1920, 1080);
         let scratch = PromptStrings::new(&request(PairingPrompt::Confirm { passkey: 42 }), "", 0);
         let scene = compose(layout, None, 1.0, &Theme::DEFAULT.palette, &scratch);
         let code = scene

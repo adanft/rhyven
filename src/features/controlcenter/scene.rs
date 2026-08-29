@@ -15,7 +15,7 @@ use crate::theme::{Palette, Theme};
 
 /// How wide the panel is drawn. Shared with the question this panel opens, which is asked at the
 /// same measure so it does not read as a second program's window opening over the first.
-pub(super) const PANEL_WIDTH: f32 = 420.0;
+pub(crate) const PANEL_WIDTH: f32 = 420.0;
 const PANEL_PADDING: f32 = 12.0;
 const PANEL_RADIUS: f32 = 16.0;
 /// Where the panel's top edge sits: just under the bar, exactly the reference's own offset —

@@ -3,7 +3,7 @@
 pub(crate) mod model;
 mod prompt;
 mod runtime;
-mod scene;
+pub(crate) mod scene;
 mod worker;
 
 pub(crate) use runtime::run;

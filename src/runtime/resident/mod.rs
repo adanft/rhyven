@@ -119,6 +119,8 @@ const CENTER_LAYER: u32 = LAYER_TOP;
 const PROMPT_LAYER: u32 = LAYER_OVERLAY;
 const TOAST_LAYER: u32 = LAYER_OVERLAY;
 const ANCHOR_TOP: u32 = 1;
+const ANCHOR_BOTTOM: u32 = 2;
+const ANCHOR_LEFT: u32 = 4;
 const ANCHOR_RIGHT: u32 = 8;
 /// The center is anchored to two edges, so it sits in the corner instead of being centered
 /// along one edge like the toast column.
@@ -134,9 +136,15 @@ const CENTER_MARGIN: i32 = 24;
 /// dialog over somebody's desktop, and a device holding a connection open, because nobody was at
 /// the machine when the question arrived.
 const PAIRING_TIMEOUT: Duration = Duration::from_secs(90);
-/// A pairing question sits in the middle of the screen and takes the keyboard, because it is the
-/// one thing here that is genuinely modal: something outside is waiting on an answer.
-const PROMPT_ANCHOR: u32 = 0;
+/// A pairing question takes the whole output and the keyboard, because it is the one thing here
+/// that is genuinely modal: something outside is waiting on an answer, and nothing behind it
+/// should be reachable until it has one.
+///
+/// All four edges, which is how layer-shell spells "fill this output" — the dialog is then
+/// centred inside that surface rather than being the surface, so the scrim it sits on can take
+/// every press the dialog does not. Anchored to nothing, it was a small window over an undimmed
+/// desktop: modal in what it was owed and in nothing that could be seen.
+const PROMPT_ANCHOR: u32 = ANCHOR_TOP | ANCHOR_RIGHT | ANCHOR_BOTTOM | ANCHOR_LEFT;
 /// The longest legacy Bluetooth PIN. A passkey is six digits and fits well inside it.
 const MAX_PAIRING_TYPED: usize = 16;
 
@@ -4738,11 +4746,8 @@ impl ResidentRuntime {
                 self.destroy_prompt();
                 return;
             }
-            layer_set_size(
-                self.prompt.layer,
-                prompt::WIDTH as u32,
-                prompt::HEIGHT as u32,
-            );
+            // Zero on both, which layer-shell reads as "whatever the anchors give you".
+            layer_set_size(self.prompt.layer, 0, 0);
             // Anchored to nothing, which is how layer-shell spells "centre me".
             layer_set_anchor(self.prompt.layer, PROMPT_ANCHOR);
             layer_set_margin(self.prompt.layer, 0, 0, 0, 0);
