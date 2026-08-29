@@ -744,19 +744,41 @@ impl ControlCenterFeature {
     /// Settled on what the adapter reports rather than on the call returning: `Pair` returns when
     /// BlueZ is done with it, and what the panel is drawing is the device's own state.
     fn settle_bluetooth_attempt(&mut self, now: Instant) -> bool {
-        let settled =
-            self.pending_bluetooth_attempt
-                .as_ref()
-                .is_some_and(|(path, aim, deadline)| {
-                    self.bluetooth_devices
-                        .iter()
-                        .any(|device| device.path == *path && aim.reached(device))
-                        || now >= *deadline
-                });
-        if settled {
-            self.pending_bluetooth_attempt = None;
+        let Some((path, aim, deadline)) = self.pending_bluetooth_attempt.clone() else {
+            return false;
+        };
+        let reached = |aim: DeviceAim, devices: &[BluetoothDevice]| {
+            devices
+                .iter()
+                .any(|device| device.path == path && aim.reached(device))
+        };
+        let done = reached(aim, &self.bluetooth_devices);
+        if !done && now < deadline {
+            return false;
         }
-        settled
+        self.pending_bluetooth_attempt = None;
+        // Pairing is half the act. BlueZ bonds and stops there — it raises a link to do the
+        // bonding, which is why a device reads as connected for a moment and then drops — so a
+        // pairing that worked leaves a device the user asked to use sitting there unused, waiting
+        // for a second press nobody knew was owed. The panel takes that press itself.
+        //
+        // Only on a pairing that actually landed, and only when the link is not already up: a
+        // device that came up with the bonding needs nothing, and a pairing that ran out of time
+        // is not one to chase.
+        if done && aim == DeviceAim::Pair && !reached(DeviceAim::Connect, &self.bluetooth_devices) {
+            self.pending_bluetooth_attempt = Some((
+                path.clone(),
+                DeviceAim::Connect,
+                now + DeviceAim::Connect.deadline(),
+            ));
+            // Re-read rather than told what to do: the worker picks the call from the device's
+            // own state, which by now says paired, and choosing here would be a second opinion
+            // about which act this is.
+            self.submit_external(WorkerAction::Intent(ControlIntent::UseBluetoothDevice {
+                path,
+            }));
+        }
+        true
     }
 
     /// Re-reads whatever has fallen due, and redraws only if the panel changed.
@@ -3945,6 +3967,62 @@ mod tests {
         assert_ne!(action(&feature), Some(RowAction::Busy));
     }
 
+    /// Pressing pair pairs *and* connects, because that is what pressing pair means.
+    ///
+    /// BlueZ's `Pair` bonds and stops. It raises a link to do the bonding, so the device reads as
+    /// connected for a second or two and then drops — which is the "it looks connected and then
+    /// it is not" that was reported. Pairing then left a device sitting in the known list waiting
+    /// for a second press nobody asked for.
+    #[test]
+    fn pairing_a_device_goes_on_to_connect_it() {
+        let path = "/org/bluez/hci0/dev_11_22_33_44_55_66";
+        let mut feature = with_a_network();
+        feature.bluetooth_devices = vec![BluetoothDevice {
+            path: path.into(),
+            name: "Headphones".into(),
+            paired: false,
+            connected: false,
+            icon: None,
+            battery: None,
+        }];
+        feature.open_section = Some(Section::Bluetooth);
+        feature.rebuild();
+        feature.perform(ControlIntent::UseBluetoothDevice { path: path.into() });
+        feature.pending_actions.clear();
+
+        // BlueZ finishes bonding. It is paired, and it is not connected.
+        feature.bluetooth_devices[0].paired = true;
+        assert!(feature.settle_bluetooth_attempt(Instant::now()));
+
+        // So the panel goes on with the other half of the act, without being asked twice.
+        assert!(
+            feature.pending_actions.iter().any(|action| matches!(
+                action,
+                WorkerAction::Intent(ControlIntent::UseBluetoothDevice { path: asked })
+                    if asked == path
+            )),
+            "pairing stopped halfway and waited for a second press"
+        );
+        // And it keeps saying so, rather than going quiet between the two halves.
+        assert_eq!(
+            feature
+                .pending_bluetooth_attempt
+                .as_ref()
+                .map(|(_, aim, _)| *aim),
+            Some(DeviceAim::Connect)
+        );
+
+        // Once it is connected there is nothing left to chase.
+        feature.bluetooth_devices[0].connected = true;
+        feature.pending_actions.clear();
+        assert!(feature.settle_bluetooth_attempt(Instant::now()));
+        assert!(feature.pending_bluetooth_attempt.is_none());
+        assert!(
+            feature.pending_actions.is_empty(),
+            "a connected device was chased anyway"
+        );
+    }
+
     /// Every state a device can be in, and what its row offers in each.
     ///
     /// Written down because the flow was asked about and the answer was not obvious from any one
@@ -4032,8 +4110,12 @@ mod tests {
             "a paired device is what pairing was waiting for"
         );
 
-        // And it now offers both of a known device's controls: what to do with it, and forgetting
-        // it. Neither is the waiting word.
+        // The wait that ends here is the pairing's. What follows is the connect it goes on to
+        // make, and when that lands the row offers both of a known device's controls: what to do
+        // with it, and forgetting it. Neither is the waiting word.
+        feature.bluetooth_devices[0].connected = true;
+        assert!(feature.settle_bluetooth_attempt(Instant::now()));
+        assert!(feature.pending_bluetooth_attempt.is_none());
         feature.rebuild();
         let option = feature
             .rows
