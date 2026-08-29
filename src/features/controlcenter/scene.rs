@@ -1747,6 +1747,20 @@ fn wifi_scan_action(row: Rect) -> Rect {
 /// is playing sharing a line with the reading, its track directly under those words, and the
 /// control that silences it standing at the trailing edge against the whole block. Every measure
 /// comes from [`Layout`], so what answers a press is what was drawn.
+/// What a level's knob is filled with, in one place because there are two families of level and
+/// one slider style between them.
+///
+/// Pointed at, it answers the pointer before it answers its own state — the rule the mute beside
+/// it already follows. Silenced, it goes quiet rather than dark, which is what the fill beside it
+/// does. Otherwise it is the panel's ground.
+fn knob_fill(colors: Colors, muted: bool, hovered: bool) -> Color {
+    match (muted, hovered) {
+        (_, true) => colors.control.hover,
+        (true, false) => colors.text_muted,
+        (false, false) => colors.panel,
+    }
+}
+
 fn draw_app_level(
     scene: &mut OverlayScene,
     layout: Layout,
@@ -1860,20 +1874,19 @@ fn draw_app_level(
             },
         ));
     }
-    // The knob wears the shell's control pair, like every other shape a pointer lands on: the
-    // raised surface at rest, the hover tone under the pointer. It was drawn in the text tone,
-    // which is the one colour on this panel that means words — a white disc riding an accent fill
-    // read as a gap in the track rather than as the thing that moves along it, and it said nothing
-    // when the pointer arrived.
+    // The panel's own ground at rest, and the hover tone under the pointer.
+    //
+    // The ground rather than the raised surface the round controls sit on, because a knob is not
+    // a button standing on the panel — it is the panel showing through the track, which is what
+    // makes the accent either side of it read as how far the level has come. It was drawn in the
+    // text tone before, which is the one colour here that means words: a near-white disc riding
+    // an accent fill read as a gap rather than as the thing that moves along it, and it said
+    // nothing at all when the pointer arrived on it.
     let knob_hovered = highlighted(ControlTarget::Track(index));
     let mut knob = RoundedRect::new(
         handle,
         CornerRadii::all(HANDLE_SIZE * 0.5),
-        if muted && !knob_hovered {
-            colors.text_muted
-        } else {
-            colors.control.fill(knob_hovered)
-        },
+        knob_fill(colors, muted, knob_hovered),
     );
     // The accent ring is what ties the knob to the fill it rides on.
     if !muted {
@@ -2307,16 +2320,12 @@ fn draw_row(
             }
             if quick {
                 let handle = layout.handle(all, index, *value);
-                // The same pair the plated levels wear, for the same reason.
+                // The same tones the plated levels wear, for the same reason.
                 let knob_hovered = highlighted(ControlTarget::Track(index));
                 let mut knob = RoundedRect::new(
                     handle,
                     CornerRadii::all(HANDLE_SIZE * 0.5),
-                    if muted && !knob_hovered {
-                        colors.text_muted
-                    } else {
-                        colors.control.fill(knob_hovered)
-                    },
+                    knob_fill(colors, muted, knob_hovered),
                 );
                 // The accent ring is what ties the knob to the fill it rides on.
                 if !muted {
@@ -6109,12 +6118,12 @@ mod tests {
 
             assert_eq!(
                 knob_fill(None),
-                Some(colors.control.fill(false)),
-                "at rest it is the surface behind it, not the tone words are written in"
+                Some(colors.panel),
+                "at rest it is the panel's own ground, not the tone words are written in"
             );
             assert_eq!(
                 knob_fill(Some(ControlTarget::Track(0))),
-                Some(colors.control.fill(true)),
+                Some(colors.control.hover),
                 "and under the pointer it is the hover tone the rest of the panel uses"
             );
             assert_ne!(knob_fill(None), Some(colors.text));
@@ -6704,7 +6713,7 @@ mod tests {
             );
             assert!(
                 scene.shapes.iter().any(|shape| shape.bounds == knob
-                    && shape.fill == colors.control.fill(false)
+                    && shape.fill == colors.panel
                     && shape
                         .border
                         .is_some_and(|border| border.color == colors.accent)),
