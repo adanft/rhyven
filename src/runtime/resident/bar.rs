@@ -1137,6 +1137,12 @@ impl ResidentRuntime {
             return;
         }
         let (x, y) = self.pointer_position;
+        if crate::runtime::scroll::narrating() {
+            eprintln!(
+                "scroll: {notches} notch(es) at {x},{y} over {:?}",
+                self.bar_module_at(surface, x, y)
+            );
+        }
         let direction = match self.bar_module_at(surface, x, y) {
             Some(ModuleId::Sound) => audio::Direction::Output,
             Some(ModuleId::Microphone) => audio::Direction::Input,

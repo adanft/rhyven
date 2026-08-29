@@ -1,5 +1,16 @@
 use std::time::Duration;
 
+/// Whether to narrate what arrives on the scroll axis and what this makes of it.
+///
+/// Off unless `WAYFACE_SCROLL_DIAGNOSTICS` is set to something, because a line per report is a
+/// line a hundred times a second while a finger is moving. On, it is the only way to tell the
+/// three things that look identical from a chair: reports that never arrive, reports that arrive
+/// and never reach a step, and steps that reach nothing willing to act on them.
+pub(crate) fn narrating() -> bool {
+    static NARRATING: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *NARRATING.get_or_init(|| std::env::var_os("WAYFACE_SCROLL_DIAGNOSTICS").is_some())
+}
+
 /// What is doing the scrolling, as the compositor announces it before each batch.
 ///
 /// It has to be known, because the two kinds do not report in the same unit and reading them as
@@ -86,6 +97,9 @@ impl AxisStepAccumulator {
 
     /// What the compositor says is scrolling, announced before the batch it describes.
     pub(crate) fn source(&mut self, source: AxisSource) {
+        if narrating() && source != self.source {
+            eprintln!("scroll: source is now {source:?}");
+        }
         self.source = source;
     }
 
@@ -106,6 +120,14 @@ impl AxisStepAccumulator {
 
         // Nobody counted these. What follows holds them to a rate.
         let travel = std::mem::take(&mut self.frame_continuous);
+        if narrating() {
+            eprintln!(
+                "scroll: frame travel={travel} remainder={} source={:?} at={}ms",
+                self.remainder,
+                self.source,
+                now.as_millis()
+            );
+        }
         if travel == 0 {
             return 0;
         }
@@ -142,6 +164,9 @@ impl AxisStepAccumulator {
         }
         self.remainder = self.remainder.saturating_sub(sign.saturating_mul(per_step));
         self.last_step = Some((now, sign));
+        if narrating() {
+            eprintln!("scroll: step {sign}");
+        }
         sign
     }
 
@@ -157,6 +182,9 @@ impl AxisStepAccumulator {
     /// Noctalia does — its handler increments a serial and returns. What the next arrival does
     /// with it is start clean, which is all this was ever for.
     pub(crate) fn end_gesture(&mut self) {
+        if narrating() {
+            eprintln!("scroll: the gesture ended");
+        }
         self.ended = true;
         self.frame_continuous = 0;
         self.frame_discrete = None;

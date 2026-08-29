@@ -6577,6 +6577,14 @@ unsafe extern "C" fn pointer_axis(
     axis: u32,
     value: i32,
 ) {
+    if let Some(app) = unsafe { app(data) }
+        && crate::runtime::scroll::narrating()
+    {
+        eprintln!(
+            "scroll: axis {axis} value {value} over {:?}",
+            app.pointer_focus
+        );
+    }
     if axis == WL_POINTER_AXIS_VERTICAL_SCROLL
         && let Some(app) = unsafe { app(data) }
         && matches!(
