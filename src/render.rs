@@ -135,6 +135,8 @@ unsafe extern "C" {
     fn glAttachShader(program: u32, shader: u32);
     fn glLinkProgram(program: u32);
     fn glGetProgramiv(program: u32, pname: u32, params: *mut i32);
+    fn glGetProgramInfoLog(program: u32, capacity: i32, length: *mut i32, log: *mut u8);
+    fn glGetShaderInfoLog(shader: u32, capacity: i32, length: *mut i32, log: *mut u8);
     fn glDeleteProgram(program: u32);
     fn glUseProgram(program: u32);
     fn glGetAttribLocation(program: u32, name: *const i8) -> i32;
@@ -289,6 +291,16 @@ pub struct Renderer {
     rounded_rect_program: u32,
     text_program: u32,
     image_program: u32,
+    /// Why the image program could not be built, once it has failed.
+    ///
+    /// Kept for two reasons. It is said out loud once instead of never: a program that will not
+    /// link takes every icon, every wallpaper thumbnail and the avatar down together, and all the
+    /// caller could see was the same fallback a missing icon draws. And it stops the retry: the
+    /// program name stays zero on failure, so without this the shell rebuilt the same shaders and
+    /// got the same refusal for every image in every frame, for the rest of the session.
+    image_program_failure: Option<String>,
+    /// Whether the sentence above has been said. One per session, not one per icon per frame.
+    reported_image_failure: bool,
     fonts: Option<FontRasterizer>,
     text_runs: HashMap<TextRunKey, TextRunTexture>,
     icons: HashMap<IconTextureKey, Option<IconTexture>>,
@@ -396,6 +408,8 @@ impl Renderer {
             rounded_rect_program: 0,
             text_program: 0,
             image_program: 0,
+            image_program_failure: None,
+            reported_image_failure: false,
             fonts: None,
             text_runs: HashMap::new(),
             icons: HashMap::new(),
@@ -477,14 +491,22 @@ impl Renderer {
                 match self.draw_icon(width, height, icon) {
                     Ok(true) => {}
                     Ok(false) => self.draw_icon_glyph(width, height, icon.fallback)?,
-                    Err(_) => self.draw_icon_glyph(width, height, icon.fallback)?,
+                    // An icon that could not be drawn falls back to its glyph either way — but a
+                    // renderer that cannot draw ANY icon is not a missing picture, and the two
+                    // looked identical from a chair for exactly as long as this said nothing.
+                    Err(error) => {
+                        self.report_image_failure(&error);
+                        self.draw_icon_glyph(width, height, icon.fallback)?;
+                    }
                 }
                 if icon.clip.is_some() {
                     glDisable(GL_SCISSOR_TEST);
                 }
             }
             for image in scene.images {
-                let _ = self.draw_image(width, height, image);
+                if let Err(error) = self.draw_image(width, height, image) {
+                    self.report_image_failure(&error);
+                }
             }
             // Over everything the surface itself drew, and under the editor's layers: a field
             // inside a modal still gets its selection, its glyphs and its caret on top of the
@@ -875,6 +897,23 @@ impl Renderer {
         Ok(())
     }
 
+    /// Says once why no picture in this shell can be drawn.
+    ///
+    /// Once, on the first frame that meets it, and never again — the alternative is a line per
+    /// icon per frame, which is a log nobody reads about a fault nobody can miss. It goes to
+    /// stderr rather than through a logger because a renderer owns none: it is handed a scene and
+    /// a surface, and adding a logger to it to say one sentence would be the wrong trade.
+    fn report_image_failure(&mut self, error: &str) {
+        if self.reported_image_failure {
+            return;
+        }
+        self.reported_image_failure = true;
+        eprintln!(
+            "wayface: no picture can be drawn on this display — {error}\n\
+             wayface: every icon, wallpaper and avatar will fall back to a glyph"
+        );
+    }
+
     unsafe fn draw_icon_glyph(
         &mut self,
         surface_width: i32,
@@ -1139,9 +1178,18 @@ impl Renderer {
         pixels: &IconPixels,
         texture: u32,
     ) -> Result<bool, String> {
+        if let Some(failure) = &self.image_program_failure {
+            return Err(failure.clone());
+        }
         if self.image_program == 0 {
-            self.image_program = unsafe { create_image_program() }
-                .map_err(|error| format!("image program failure: {error}"))?;
+            match unsafe { create_image_program() } {
+                Ok(program) => self.image_program = program,
+                Err(error) => {
+                    let failure = format!("image program failure: {error}");
+                    self.image_program_failure = Some(failure.clone());
+                    return Err(failure);
+                }
+            }
         }
         let program = self.image_program;
         unsafe { glUseProgram(program) };
@@ -1248,9 +1296,18 @@ impl Renderer {
         let Some(placement) = cover_placement(image.bounds, texture.width, texture.height) else {
             return Ok(());
         };
+        if let Some(failure) = &self.image_program_failure {
+            return Err(failure.clone());
+        }
         if self.image_program == 0 {
-            self.image_program = unsafe { create_image_program() }
-                .map_err(|error| format!("image program failure: {error}"))?;
+            match unsafe { create_image_program() } {
+                Ok(program) => self.image_program = program,
+                Err(error) => {
+                    let failure = format!("image program failure: {error}");
+                    self.image_program_failure = Some(failure.clone());
+                    return Err(failure);
+                }
+            }
         }
         let program = self.image_program;
         unsafe { glUseProgram(program) };
@@ -1413,12 +1470,24 @@ unsafe fn set_scissor(clip: Rect, surface_width: i32, surface_height: i32) {
     }
 }
 
-unsafe fn create_rounded_rect_program() -> Result<u32, String> {
-    const VERTEX: &[u8] = br#"attribute vec2 a_position;
+/// Every shader program this renderer builds, as the pair of sources it is linked from.
+///
+/// A table rather than three pairs of constants nobody can reach, because the one rule these
+/// sources have to obey is about a pair and not about a file: a uniform named in both stages is
+/// one variable, and the two declarations of it have to agree.
+const GL_INFO_LOG_LENGTH: u32 = 0x8B84;
+
+const SHADER_PROGRAMS: [(&str, &[u8], &[u8]); 3] = [
+    ("rounded rect", ROUNDED_RECT_VERTEX, ROUNDED_RECT_FRAGMENT),
+    ("text", TEXT_VERTEX, TEXT_FRAGMENT),
+    ("image", IMAGE_VERTEX, IMAGE_FRAGMENT),
+];
+
+const ROUNDED_RECT_VERTEX: &[u8] = br#"attribute vec2 a_position;
 uniform vec2 u_surface_size;
 uniform vec2 u_rect_origin;
-uniform vec2 u_rect_size;
-varying vec2 v_local_position;
+uniform highp vec2 u_rect_size;
+varying highp vec2 v_local_position;
 
 void main() {
     v_local_position = a_position;
@@ -1426,8 +1495,8 @@ void main() {
     vec2 ndc = (position / u_surface_size) * 2.0 - 1.0;
     gl_Position = vec4(ndc.x, -ndc.y, 0.0, 1.0);
 }"#;
-    const FRAGMENT: &[u8] = br#"precision mediump float;
-uniform vec2 u_rect_size;
+const ROUNDED_RECT_FRAGMENT: &[u8] = br#"precision mediump float;
+uniform highp vec2 u_rect_size;
 uniform vec4 u_radii;
 uniform vec4 u_fill;
 uniform vec4 u_border_color;
@@ -1436,7 +1505,7 @@ uniform float u_softness;
 uniform vec2 u_clip_origin;
 uniform vec2 u_clip_size;
 uniform vec4 u_clip_radii;
-varying vec2 v_local_position;
+varying highp vec2 v_local_position;
 
 float rounded_rect_distance(vec2 point, vec2 size, vec4 radii) {
     vec2 half_size = size * 0.5;
@@ -1483,8 +1552,9 @@ void main() {
     gl_FragColor = vec4(interior_rgb * outer_coverage * clip_coverage, alpha);
 }"#;
 
-    let vertex = unsafe { compile_shader(GL_VERTEX_SHADER, VERTEX)? };
-    let fragment = unsafe { compile_shader(GL_FRAGMENT_SHADER, FRAGMENT)? };
+unsafe fn create_rounded_rect_program() -> Result<u32, String> {
+    let vertex = unsafe { compile_shader(GL_VERTEX_SHADER, SHADER_PROGRAMS[0].1)? };
+    let fragment = unsafe { compile_shader(GL_FRAGMENT_SHADER, SHADER_PROGRAMS[0].2)? };
     let program = unsafe { glCreateProgram() };
     unsafe {
         glAttachShader(program, vertex);
@@ -1497,27 +1567,29 @@ void main() {
     unsafe { glGetProgramiv(program, GL_LINK_STATUS, &mut linked) };
     if linked == 0 {
         unsafe { glDeleteProgram(program) };
-        return Err("could not link rounded-rect shader program".into());
+        let reason = unsafe { info_log(program, glGetProgramiv, glGetProgramInfoLog) };
+        return Err(format!(
+            "the rounded-rect shader program would not link: {reason}"
+        ));
     }
     Ok(program)
 }
 
-unsafe fn create_text_program() -> Result<u32, String> {
-    const VERTEX: &[u8] = br#"attribute vec2 a_position;
+const TEXT_VERTEX: &[u8] = br#"attribute vec2 a_position;
 attribute vec2 a_texcoord;
 uniform vec2 u_surface_size;
-varying vec2 v_texcoord;
+varying highp vec2 v_texcoord;
 
 void main() {
     v_texcoord = a_texcoord;
     vec2 ndc = (a_position / u_surface_size) * 2.0 - 1.0;
     gl_Position = vec4(ndc.x, -ndc.y, 0.0, 1.0);
 }"#;
-    const FRAGMENT: &[u8] = br#"precision mediump float;
+const TEXT_FRAGMENT: &[u8] = br#"precision mediump float;
 uniform vec4 u_color;
 uniform float u_native;
 uniform sampler2D u_glyph;
-varying vec2 v_texcoord;
+varying highp vec2 v_texcoord;
 
 void main() {
     vec4 texel = texture2D(u_glyph, v_texcoord);
@@ -1529,8 +1601,9 @@ void main() {
     gl_FragColor = color;
 }"#;
 
-    let vertex = unsafe { compile_shader(GL_VERTEX_SHADER, VERTEX)? };
-    let fragment = unsafe { compile_shader(GL_FRAGMENT_SHADER, FRAGMENT)? };
+unsafe fn create_text_program() -> Result<u32, String> {
+    let vertex = unsafe { compile_shader(GL_VERTEX_SHADER, SHADER_PROGRAMS[1].1)? };
+    let fragment = unsafe { compile_shader(GL_FRAGMENT_SHADER, SHADER_PROGRAMS[1].2)? };
     let program = unsafe { glCreateProgram() };
     unsafe {
         glAttachShader(program, vertex);
@@ -1543,18 +1616,21 @@ void main() {
     unsafe { glGetProgramiv(program, GL_LINK_STATUS, &mut linked) };
     if linked == 0 {
         unsafe { glDeleteProgram(program) };
-        return Err("could not link text shader program".into());
+        let reason = unsafe { info_log(program, glGetProgramiv, glGetProgramInfoLog) };
+        return Err(format!(
+            "the {} shader program would not link: {reason}",
+            SHADER_PROGRAMS[1].0
+        ));
     }
     Ok(program)
 }
 
-unsafe fn create_image_program() -> Result<u32, String> {
-    const VERTEX: &[u8] = br#"attribute vec2 a_position;
+const IMAGE_VERTEX: &[u8] = br#"attribute vec2 a_position;
 attribute vec2 a_texcoord;
 uniform vec2 u_surface_size;
-    uniform vec4 u_image_bounds;
-varying vec2 v_texcoord;
-varying vec2 v_local;
+    uniform highp vec4 u_image_bounds;
+varying highp vec2 v_texcoord;
+varying highp vec2 v_local;
 
 void main() {
     v_texcoord = a_texcoord;
@@ -1562,12 +1638,12 @@ void main() {
     vec2 ndc = (a_position / u_surface_size) * 2.0 - 1.0;
     gl_Position = vec4(ndc.x, -ndc.y, 0.0, 1.0);
 }"#;
-    const FRAGMENT: &[u8] = br#"precision mediump float;
+const IMAGE_FRAGMENT: &[u8] = br#"precision mediump float;
 uniform sampler2D u_image;
-    uniform vec4 u_image_bounds;
+    uniform highp vec4 u_image_bounds;
     uniform float u_corner_radius;
-varying vec2 v_texcoord;
-varying vec2 v_local;
+varying highp vec2 v_texcoord;
+varying highp vec2 v_local;
 
 float rounded_rect_distance(vec2 centered, vec2 half_size) {
     vec2 q = abs(centered) - half_size;
@@ -1586,8 +1662,10 @@ void main() {
     vec4 premultiplied = vec4(sample.rgb * sample.a, sample.a);
     gl_FragColor = premultiplied * coverage;
 }"#;
-    let vertex = unsafe { compile_shader(GL_VERTEX_SHADER, VERTEX)? };
-    let fragment = unsafe { compile_shader(GL_FRAGMENT_SHADER, FRAGMENT)? };
+
+unsafe fn create_image_program() -> Result<u32, String> {
+    let vertex = unsafe { compile_shader(GL_VERTEX_SHADER, SHADER_PROGRAMS[2].1)? };
+    let fragment = unsafe { compile_shader(GL_FRAGMENT_SHADER, SHADER_PROGRAMS[2].2)? };
     let program = unsafe { glCreateProgram() };
     unsafe {
         glAttachShader(program, vertex);
@@ -1600,7 +1678,11 @@ void main() {
     unsafe { glGetProgramiv(program, GL_LINK_STATUS, &mut linked) };
     if linked == 0 {
         unsafe { glDeleteProgram(program) };
-        return Err("could not link image shader program".into());
+        let reason = unsafe { info_log(program, glGetProgramiv, glGetProgramInfoLog) };
+        return Err(format!(
+            "the {} shader program would not link: {reason}",
+            SHADER_PROGRAMS[2].0
+        ));
     }
     Ok(program)
 }
@@ -1808,6 +1890,34 @@ fn contained_icon_bounds(bounds: Rect, image_width: i32, image_height: i32) -> R
     )
 }
 
+/// What the driver said about a shader or a program it refused.
+///
+/// Kept, because the alternative is what this file used to do: report "could not link" and throw
+/// the reason away. A uniform declared at two precisions across two stages is one line of driver
+/// output and an afternoon of guessing, and which of the two it is depends entirely on whether
+/// anybody wrote this down.
+///
+/// The reader is handed in because the two calls that produce these logs differ in nothing but
+/// their name, and a wrapper each would be two copies of the same twenty lines.
+unsafe fn info_log(
+    name: u32,
+    length_of: unsafe extern "C" fn(u32, u32, *mut i32),
+    read: unsafe extern "C" fn(u32, i32, *mut i32, *mut u8),
+) -> String {
+    let mut capacity = 0;
+    // SAFETY: the caller passes a live shader or program name and the matching reader.
+    unsafe { length_of(name, GL_INFO_LOG_LENGTH, &mut capacity) };
+    if capacity <= 1 {
+        return "the driver gave no reason".into();
+    }
+    let mut buffer = vec![0u8; capacity as usize];
+    let mut written = 0;
+    // SAFETY: the buffer is exactly the capacity the driver asked for.
+    unsafe { read(name, capacity, &mut written, buffer.as_mut_ptr()) };
+    buffer.truncate(written.max(0) as usize);
+    String::from_utf8_lossy(&buffer).trim().to_owned()
+}
+
 unsafe fn compile_shader(shader_type: u32, source: &[u8]) -> Result<u32, String> {
     let shader = unsafe { glCreateShader(shader_type) };
     let source_ptr = source.as_ptr().cast();
@@ -1819,8 +1929,16 @@ unsafe fn compile_shader(shader_type: u32, source: &[u8]) -> Result<u32, String>
     let mut compiled = 0;
     unsafe { glGetShaderiv(shader, GL_COMPILE_STATUS, &mut compiled) };
     if compiled == 0 {
+        // Named by the stage that failed rather than by one program's name. Every program in this
+        // file compiles through here, and all three of them used to report themselves as the
+        // rounded-rect one.
+        let stage = match shader_type {
+            GL_VERTEX_SHADER => "vertex",
+            _ => "fragment",
+        };
+        let reason = unsafe { info_log(shader, glGetShaderiv, glGetShaderInfoLog) };
         unsafe { glDeleteShader(shader) };
-        return Err("could not compile rounded-rect shader".into());
+        return Err(format!("the {stage} shader would not compile: {reason}"));
     }
     Ok(shader)
 }
@@ -2100,6 +2218,83 @@ const fn should_evict_text_run_cache(entry_count: usize) -> bool {
 
 #[cfg(test)]
 mod tests {
+
+    /// Anything named in both stages carries its own precision in both.
+    ///
+    /// The two stages of a program are compiled apart and linked together, and a uniform named in
+    /// both of them is one variable — so the spec requires the two declarations to agree on
+    /// precision, and a link that finds them disagreeing fails outright.
+    ///
+    /// The trap is that agreeing takes more than writing the same line twice. GLSL ES gives a
+    /// fragment shader no default precision for `float` at all, which is why every fragment source
+    /// here opens by declaring one; a vertex shader is handed `highp` without asking. So the same
+    /// line, copied into both, is `highp` on one side and whatever the fragment declared on the
+    /// other. `u_image_bounds` was exactly that, and the image program stopped linking on any
+    /// driver that enforces it — which is most of them, but not the one this was written on.
+    ///
+    /// Nothing on screen said so. Both callers of the image program turn a failure into the same
+    /// fallback a missing icon draws, so every icon in the launcher, every wallpaper thumbnail and
+    /// the avatar went blank together and none of them said why.
+    ///
+    /// Read from the sources rather than from a live context, because there is no context in a
+    /// test and the mistake is in the text.
+    #[test]
+    fn a_uniform_shared_between_two_stages_states_its_precision_in_both() {
+        /// Every uniform a stage declares, and the precision written on it.
+        fn uniforms(source: &[u8]) -> Vec<(String, Option<String>)> {
+            let text = String::from_utf8_lossy(source);
+            text.lines()
+                .filter_map(|line| {
+                    let line = line.trim();
+                    // Varyings keep the rule uniforms keep, and for the same reason: one name
+                    // across two stages is one thing, declared twice. Every varying in this file
+                    // was breaking it — including the text program's, which links anyway on the
+                    // driver that refused the image program's uniform. A rule enforced unevenly
+                    // is still a rule, and the next driver may pick the other one.
+                    line.strip_prefix("uniform ")
+                        .or_else(|| line.strip_prefix("varying "))
+                })
+                .filter_map(|rest| {
+                    let declaration = rest.split(';').next()?;
+                    let mut words = declaration.split_whitespace();
+                    let first = words.next()?;
+                    let name = declaration.split_whitespace().last()?.to_owned();
+                    let precision =
+                        matches!(first, "lowp" | "mediump" | "highp").then(|| first.to_owned());
+                    Some((name, precision))
+                })
+                .collect()
+        }
+
+        for (program, vertex, fragment) in SHADER_PROGRAMS {
+            let in_vertex = uniforms(vertex);
+            let in_fragment = uniforms(fragment);
+            for (name, vertex_precision) in &in_vertex {
+                let Some((_, fragment_precision)) =
+                    in_fragment.iter().find(|(other, _)| other == name)
+                else {
+                    continue;
+                };
+                // Stated on both, and the same. An unstated one is not "the default" — the two
+                // stages have different defaults, which is the whole of how this happened.
+                assert!(
+                    vertex_precision.is_some(),
+                    "the {program} program's vertex stage declares {name} with no precision, and \
+                     its fragment stage names the same uniform: in a vertex shader that is highp \
+                     by default and the two will not agree"
+                );
+                assert!(
+                    fragment_precision.is_some(),
+                    "the {program} program's fragment stage declares {name} with no precision, \
+                     and its vertex stage names the same uniform"
+                );
+                assert_eq!(
+                    vertex_precision, fragment_precision,
+                    "the {program} program declares {name} at two precisions, and will not link"
+                );
+            }
+        }
+    }
     #[test]
     fn zero_turn_preserves_axis_aligned_icon_quad() {
         let bounds = Rect::new(10.0, 20.0, 4.0, 2.0);
