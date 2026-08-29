@@ -31,6 +31,14 @@ const PANEL_MAX_HEIGHT: f32 = 624.0;
 const ROW_HEIGHT: f32 = 54.0;
 /// A heading is one muted line: barely taller than its own text.
 const HEADING_HEIGHT: f32 = 18.0;
+
+/// How tall a heading that carries a control stands.
+///
+/// The plain headings are the words and nothing else. This one has the rescan on it, and the
+/// control is taller than the words — at the heading's own height it hung three pixels over the
+/// row at each end, and the section's clip took them: the circle a pointer brought with it
+/// arrived cut off at the top and the bottom.
+const SCAN_HEIGHT: f32 = CONTROL_SIZE;
 /// An info row is taller than a control row. It stacks a name over a reading where a control
 /// keeps one line, and the reference gives it its own height rather than squeezing two lines
 /// into the space made for one.
@@ -423,7 +431,8 @@ impl Layout {
             // moves, and the lone name centres in it rather than holding the upper line's place.
             Some(ControlKind::Info { .. }) if controls[index].is_compact() => ROW_HEIGHT,
             Some(ControlKind::Info { .. }) => INFO_HEIGHT,
-            Some(ControlKind::Heading | ControlKind::Scan { .. }) => HEADING_HEIGHT,
+            Some(ControlKind::Scan { .. }) => SCAN_HEIGHT,
+            Some(ControlKind::Heading) => HEADING_HEIGHT,
             Some(ControlKind::Empty { .. }) => EMPTY_HEIGHT,
             _ => ROW_HEIGHT,
         }
@@ -1757,7 +1766,9 @@ fn pressable_scan(control: &Control) -> bool {
 fn wifi_scan_action(row: Rect) -> Rect {
     let size = CONTROL_SIZE;
     Rect::new(
-        row.x + row.width - size,
+        // Held off the edge by what every other trailing control is held off by. It used to sit
+        // flush against it, alone among them in touching the side of the panel.
+        row.x + row.width - TRACK_INSET - size,
         row.y + (row.height - size) * 0.5,
         size,
         size,
@@ -6135,11 +6146,20 @@ mod tests {
             },
         }];
         let layout = Layout::anchored(1920, 1080, 960.0, &controls, 0);
-        assert_eq!(layout.row_for(&controls, 0).height, HEADING_HEIGHT);
-        assert_eq!(
-            wifi_scan_action(layout.row_for(&controls, 0)).width,
-            CONTROL_SIZE
+        let row = layout.row_for(&controls, 0);
+        let action = wifi_scan_action(row);
+        assert_eq!(action.width, CONTROL_SIZE);
+        // It fits. On the plain heading's height it stood three pixels over the row at each end,
+        // and what clipped those was the section it lives in — so the circle a pointer brought
+        // with it arrived cut off top and bottom.
+        assert!(
+            action.y >= row.y && action.y + action.height <= row.y + row.height,
+            "the control hangs {:.1} over the top and {:.1} under the bottom",
+            row.y - action.y,
+            (action.y + action.height) - (row.y + row.height)
         );
+        // And held off the side by what every other trailing control is held off by.
+        assert_eq!(row.x + row.width - (action.x + action.width), TRACK_INSET);
         let scene = compose(view(&controls));
         assert!(
             scene
