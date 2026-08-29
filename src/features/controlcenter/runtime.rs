@@ -769,6 +769,44 @@ impl ControlCenterFeature {
         self.redraw_if(changed)
     }
 
+    /// Moves one level by a step a notch, or reports nothing when this row is not one to move.
+    ///
+    /// The value stepped from is the draft when there is one, so a wheel spun faster than the
+    /// write interval keeps counting from where it left off rather than from the last reading —
+    /// which is behind by however many notches went out since.
+    ///
+    /// Saturating at both ends: a wheel at zero must not come back at full, which is the one
+    /// mistake in a volume control that is heard rather than seen.
+    fn wheel_level(&mut self, index: usize, notches: i32) -> Option<OverlayEffect> {
+        let row = self.rows.get(index)?;
+        let ControlKind::Slider { value, .. } = row.kind else {
+            return None;
+        };
+        // Asked with the value it already has: what is being tested is whether this row answers
+        // a level at all, not what any particular level would mean.
+        row.slide_intent(value)?;
+        let current = self
+            .draft
+            .filter(|draft| draft.id == row.id)
+            .map_or(value, |draft| draft.percent);
+        let next = i32::from(current)
+            .saturating_add(notches.saturating_mul(i32::from(SLIDER_STEP)))
+            .clamp(0, 100) as u8;
+        if next == current {
+            // Already at the end it was pushed towards. The list must not move instead: a wheel
+            // aimed at a level that is already full is still aimed at the level.
+            return Some(OverlayEffect::None);
+        }
+        let effect = self.slide_to(index, next);
+        // A wheel never lets go, so the settle a release would have set is set here and pushed
+        // forward by every further notch. Without it the draft outlives the gesture and the
+        // panel keeps drawing a value nothing will ever check.
+        if let Some(draft) = self.draft.as_mut() {
+            draft.settles_at = Some(Instant::now() + SLIDER_SETTLE);
+        }
+        Some(effect)
+    }
+
     /// Sends what the draft is showing, if it is due and is not what already went out.
     ///
     /// Reports whether anything was written, so a caller can tell a slider that moved from one
@@ -2173,6 +2211,16 @@ impl OverlayFeature for ControlCenterFeature {
             SessionInputEvent::PointerScrolled { .. } if self.prompt.is_some() => {
                 OverlayEffect::None
             }
+            // A wheel over a level moves that level, which is what a wheel over a level means
+            // everywhere else — on the bar, and in every mixer this panel sits beside. The list
+            // still moves everywhere it is not over one.
+            SessionInputEvent::PointerScrolled { rows }
+                if rows != 0
+                    && let Some(ControlTarget::Track(index)) = self.pointer_hover
+                    && let Some(effect) = self.wheel_level(index, -rows) =>
+            {
+                effect
+            }
             SessionInputEvent::PointerScrolled { rows } if rows != 0 => {
                 let next = self.layout().scroll_by(&self.rows, rows);
                 if next == self.scroll {
@@ -2967,6 +3015,55 @@ mod tests {
             "a network the radio cannot see is not one this machine is on, and the row was still \
              offering to disconnect from it"
         );
+    }
+
+    /// A wheel over a level is aimed at the level, not at the list under it.
+    #[test]
+    fn the_wheel_moves_the_level_it_is_pointed_at_rather_than_the_list() {
+        let (mut feature, writes) = observed_fixture();
+        let row = slider_row(&feature);
+        let track = feature.layout().track(&feature.rows, row);
+        let x = (track.x + track.width * 0.5) as i32;
+        let y = (track.y + track.height * 0.5) as i32;
+        feature.handle_input(SessionInputEvent::PointerMoved { x, y });
+        assert_eq!(feature.pointer_hover, Some(ControlTarget::Track(row)));
+        let before = feature.scroll;
+        let level = match feature.rows[row].kind {
+            ControlKind::Slider { value, .. } => value,
+            _ => unreachable!("the fixture has an output volume slider"),
+        };
+
+        // The wheel reports downward motion as positive, so this is a push away from the user.
+        feature.handle_input(SessionInputEvent::PointerScrolled { rows: -3 });
+
+        assert_eq!(
+            drafted(&feature),
+            Some(level + 3),
+            "three notches away from the user raise the level by three"
+        );
+        assert_eq!(feature.scroll, before, "the list must not have moved");
+        assert_eq!(
+            [recv_worker_write(&mut feature, &writes)],
+            ["pactl set-sink-volume @DEFAULT_SINK@ {}%".replace("{}", &(level + 3).to_string())]
+        );
+        // A wheel never lets go, so the settle a release would have set has to be set anyway or
+        // the draft outlives the gesture.
+        assert!(feature.draft.and_then(|draft| draft.settles_at).is_some());
+    }
+
+    /// And a wheel anywhere else still moves the list, which is the whole gesture it used to be.
+    #[test]
+    fn the_wheel_away_from_a_level_still_scrolls() {
+        let mut feature = fixture();
+        // Short enough that the rows do not all fit, because a list with room for everything has
+        // nowhere to scroll to and would pass this without proving anything.
+        feature.resized(1920, 240);
+        feature.pointer_hover = None;
+
+        feature.handle_input(SessionInputEvent::PointerScrolled { rows: 3 });
+
+        assert!(feature.scroll > 0, "the list moved");
+        assert!(feature.draft.is_none(), "and no level was touched");
     }
 
     #[test]
