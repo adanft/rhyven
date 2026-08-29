@@ -1275,9 +1275,6 @@ pub(crate) fn controls(
             .partition(|device| device.connected);
         let (paired, available): (Vec<_>, Vec<_>) =
             rest.into_iter().partition(|device| device.paired);
-        // Whether anything at all is known, before the buckets consume the lists: the words a
-        // person is owed when the radio is on and silent are different from an empty stretch.
-        let nothing_known = connected.is_empty() && paired.is_empty() && available.is_empty();
         // Connected first inside the group it belongs to, so the one being used is the one read.
         let mut known = connected;
         known.extend(paired);
@@ -1289,18 +1286,12 @@ pub(crate) fn controls(
         }
         // The available list stands even empty: it is what the scan the runtime heads it with
         // fills, and an empty list of options takes no height at all.
+        //
+        // And nothing stands under it. A card explaining that it is empty used to, which is a
+        // box saying what the empty space beside the scan control already says — the heading is
+        // that control, so a reader looking at a heading with nothing under it is looking at the
+        // button that fills it.
         controls.push(device_list(available, "Available devices"));
-        if nothing_known {
-            controls.push(Control {
-                id: ControlId::BluetoothDevices,
-                section: None,
-                glyph: GLYPH_BLUETOOTH,
-                label: "No devices found".to_owned(),
-                kind: ControlKind::Empty {
-                    detail: "Start scanning to discover nearby Bluetooth devices.".to_owned(),
-                },
-            });
-        }
     }
     // Always, whatever the count, because this is a card's whole contents rather than a row in
     // a list of rows. A card that opened onto nothing is a control that does nothing, and a list
@@ -1769,9 +1760,9 @@ mod tests {
                 // panel that stopped working.
                 ControlId::WifiNetworks,
                 // A powered radio always heads its available list and offers to scan, whether
-                // or not it has found anything; the found devices ride under their headings,
-                // and a radio that knows nothing at all says so in the reference's own words.
-                ControlId::BluetoothDevices,
+                // or not it has found anything, and the found devices ride under their headings.
+                // One row and not two: a radio that knows nothing at all used to add a card
+                // saying so, under a heading that is the scan control and says it already.
                 ControlId::BluetoothDevices,
                 ControlId::Heading("Output volume"),
                 ControlId::OutputLevel,
@@ -2951,6 +2942,33 @@ mod tests {
         };
         assert_eq!(state, "Off");
         assert!(!healthy);
+    }
+
+    /// A radio that has found nothing shows nothing, which is what having found nothing is.
+    #[test]
+    fn a_radio_that_knows_no_devices_puts_no_card_under_its_heading() {
+        let services = SystemServices {
+            bluetooth: Some(BluetoothState::Powered),
+            ..SystemServices::default()
+        };
+        let rows = controls(
+            AudioInputs::default(),
+            None,
+            &services,
+            Vec::new(),
+            BluetoothInputs::default(),
+        );
+
+        assert!(
+            rows.iter().any(|row| row.id == ControlId::BluetoothDevices),
+            "the available list still stands, because the scan is what fills it"
+        );
+        assert!(
+            !rows
+                .iter()
+                .any(|row| matches!(row.kind, ControlKind::Empty { .. })),
+            "and nothing stands under it saying that it is empty"
+        );
     }
 
     #[test]
