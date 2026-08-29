@@ -2448,12 +2448,20 @@ fn draw_row(
                     ));
                 }
                 if let Some(remove) = remove_action {
-                    // A word, as the reference offers it — "Forget" — on a pill that only
-                    // surfaces under the pointer. Accent because it is an offer the row takes,
-                    // which is the one thing its tone has to say.
-                    if remove_hovered {
-                        scene.shapes.push(pill::capsule(remove, colors.row_hover));
-                    }
+                    // A word, as the reference offers it — "Forget" — on the same pill its
+                    // neighbour wears. It used to surface only under the pointer, which put two
+                    // controls on one entry answering a press two different ways: the row's own
+                    // action always visibly, and this one only once somebody had found it. A
+                    // surface that arrives with the pointer does not say a thing can be pressed
+                    // until the pointer is already on it.
+                    scene.shapes.push(pill::capsule(
+                        remove,
+                        if remove_hovered {
+                            colors.row_hover
+                        } else {
+                            colors.panel
+                        },
+                    ));
                     scene.text.push(text(
                         REMOVE_LABEL,
                         ACTION_PILL.label_box(remove),
@@ -5558,6 +5566,51 @@ mod tests {
             !layout
                 .targets(&controls)
                 .contains(&ControlTarget::Entry { row: 0, option: 1 })
+        );
+    }
+
+    /// Two controls on one entry answer a press the same way, or one of them is hidden.
+    #[test]
+    fn forget_stands_on_the_same_pill_the_rows_own_action_does() {
+        let controls = [wifi_control(vec![DeviceOption {
+            name: "Home Network".into(),
+            description: "Home Network".into(),
+            meta: None,
+            is_default: false,
+            removable: true,
+            action: RowAction::Pick,
+            glyph: None,
+            locked: false,
+        }])];
+        let colors = Colors::resolve(&Theme::DEFAULT.palette);
+        let layout = Layout::anchored(1920, 1080, 960.0, &controls[..], 0);
+        let action = layout
+            .device_action(&controls[..], 0, 0)
+            .expect("the row offers its own action");
+        let remove = layout
+            .remove(&controls[..], 0, 0)
+            .expect("and a removable entry offers Forget");
+        let filled = |hover: Option<ControlTarget>, bounds: Rect| {
+            let mut panel = view(&controls[..]);
+            panel.pointer_hover = hover;
+            compose(panel)
+                .shapes
+                .iter()
+                .find(|shape| shape.bounds == bounds)
+                .map(|shape| shape.fill)
+        };
+
+        // At rest both stand on the panel's own tone. Neither arrives with the pointer.
+        assert_eq!(filled(None, action), Some(colors.panel));
+        assert_eq!(
+            filled(None, remove),
+            Some(colors.panel),
+            "Forget had no surface until it was pointed at"
+        );
+        // And each takes the hover tone when it is the one being pointed at.
+        assert_eq!(
+            filled(Some(ControlTarget::Remove { row: 0, option: 0 }), remove),
+            Some(colors.row_hover)
         );
     }
 
