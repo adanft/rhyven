@@ -1965,15 +1965,25 @@ impl ResidentRuntime {
         // Exported under this loop's own context, so everything BlueZ later calls on the agent
         // lands in the poll cycle that can draw the question rather than in a default context
         // nothing here iterates.
-        self.bluetooth_agent = self
+        let registered = self
             .glib
             .with_thread_default(|| BluetoothAgent::register(&bus));
-        if self.bluetooth_agent.is_none() {
-            self.log.state(
+        match registered {
+            None => self.log.state(
                 "bluetooth.agent",
-                "no pairing agent was registered; pairing started elsewhere cannot be answered here",
-            );
+                "no pairing agent was registered; no pairing can be answered here",
+            ),
+            // Registered but not the default: BlueZ has somebody else to ask when a device starts
+            // a pairing on its own. Worth saying out loud, because the shape of that failure is a
+            // question appearing on the other device and nothing appearing on this one.
+            Some((_, false)) => self.log.state(
+                "bluetooth.agent",
+                "registered, but another agent holds the default; pairing started from the other \
+                 device will be answered there and not here",
+            ),
+            Some((_, true)) => {}
         }
+        self.bluetooth_agent = registered.map(|(agent, _)| agent);
         self.system_bus = Some(bus);
     }
 

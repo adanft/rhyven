@@ -221,15 +221,18 @@ impl BluetoothAgent {
     /// Registration and the default-agent request are separate asks, and only the first is
     /// required: another agent may already hold the default, and losing that race still leaves a
     /// working agent for devices this shell initiates pairing with.
-    pub(crate) fn register(bus: &super::system_bus::SystemBus) -> Option<Self> {
+    pub(crate) fn register(bus: &super::system_bus::SystemBus) -> Option<(Self, bool)> {
         let agent = Self::export(bus)?;
         if !agent.tell_bluez("RegisterAgent", bus) {
             return None;
         }
-        // Best effort. Another agent already holding the default still leaves this one usable for
-        // pairings this shell starts itself.
-        agent.tell_bluez("RequestDefaultAgent", bus);
-        Some(agent)
+        // Best effort, and reported. Another agent already holding the default still leaves this
+        // one usable for pairings this shell starts itself — but not for the ones it does not,
+        // and those are the ones that arrive unasked from the other device. Losing this used to
+        // cost nothing visible and exactly that: a phone showing a code and a desktop showing
+        // nothing, with no way to tell that from a shell that never registered at all.
+        let default = agent.tell_bluez("RequestDefaultAgent", bus);
+        Some((agent, default))
     }
 
     /// Exports the object, without telling BlueZ it is there.
