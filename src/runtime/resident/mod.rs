@@ -623,6 +623,11 @@ struct ResidentRuntime {
     /// A device cannot be left holding a connection forever because nobody was at the machine,
     /// and a dialog nobody dismissed must not sit over the desktop until the session ends.
     prompt_deadline: Option<Duration>,
+    /// Whether the open question has already said it cannot be drawn.
+    ///
+    /// Once per question and not once per cycle: the check runs on every turn of the loop, and a
+    /// reason repeated sixty times a second is a reason nobody reads.
+    prompt_blocked: bool,
     /// The pairing question being asked, with no D-Bus in it.
     pairing: PairingState,
     /// The reply channel BlueZ is still waiting on for that question.
@@ -980,6 +985,7 @@ impl ResidentRuntime {
             prompt: LayerSurface::default(),
             prompt_hover: None,
             prompt_deadline: None,
+            prompt_blocked: false,
             pairing: PairingState::default(),
             pending_call: None,
             pairing_typed: TextInput::default(),
@@ -1995,7 +2001,16 @@ impl ResidentRuntime {
         if let Some(agent) = self.bluetooth_agent.as_ref() {
             for event in agent.drain() {
                 match event {
-                    AgentEvent::Ask(call) => self.open_pairing(call),
+                    AgentEvent::Ask(call) => {
+                        // Said out loud, because the two ways this fails look identical from a
+                        // chair: a question nobody asked us, and a question we were asked and
+                        // could not draw. Only one of them prints this.
+                        self.log.state(
+                            "bluetooth.prompt",
+                            &format!("asked about {}", call.request.device),
+                        );
+                        self.open_pairing(call);
+                    }
                     // BlueZ withdrew it. The question goes with it — leaving a dialog up for a
                     // device that stopped asking would be inviting an answer nobody is waiting
                     // for.
@@ -2380,6 +2395,11 @@ impl ResidentRuntime {
     }
 
     fn resolve_presentation(&mut self) {
+        // Before the shared guard rather than after it. Everything below draws nothing when the
+        // compositor is not there to draw on, which is the right silence for a bar and the wrong
+        // one for a question: this one carries the same checks itself so it can say which of them
+        // stopped it, and saying so is the whole point.
+        self.resolve_prompt();
         if self.presentation_disabled
             || self.display.is_null()
             || self.compositor.is_null()
@@ -2389,7 +2409,6 @@ impl ResidentRuntime {
             return;
         }
         self.resolve_toasts();
-        self.resolve_prompt();
         self.resolve_center();
         self.resolve_bars();
         self.try_render();
@@ -4644,15 +4663,41 @@ impl ResidentRuntime {
             self.destroy_prompt();
             return;
         }
-        if !self.prompt.surface.is_null()
-            || self.presentation_disabled
-            || self.display.is_null()
-            || self.compositor.is_null()
-            || self.compositor_version < 3
-            || self.layer_shell.is_null()
-        {
+        if !self.prompt.surface.is_null() {
             return;
         }
+        // Every reason this cannot be shown, said once per question.
+        //
+        // A pairing question the machine cannot draw is the one failure nobody can see from the
+        // outside: the other device shows a code and waits, this one shows nothing, and there is
+        // no difference on screen between a shell that was never asked and one that was asked
+        // and had nowhere to put it. Each of these used to return in silence.
+        let blocked = if self.presentation_disabled {
+            Some("presentation is switched off")
+        } else if self.display.is_null() {
+            Some("there is no display connection")
+        } else if self.compositor.is_null() {
+            Some("the compositor global is missing")
+        } else if self.compositor_version < 3 {
+            Some("the compositor is older than this needs")
+        } else if self.layer_shell.is_null() {
+            Some("the layer shell global is missing")
+        } else if self.prompt_output().is_none() {
+            Some("no output would take it")
+        } else {
+            None
+        };
+        if let Some(reason) = blocked {
+            if !self.prompt_blocked {
+                self.prompt_blocked = true;
+                self.log.state(
+                    "bluetooth.prompt",
+                    &format!("a pairing question cannot be shown: {reason}"),
+                );
+            }
+            return;
+        }
+        self.prompt_blocked = false;
         let Some((global, scale)) = self.prompt_output() else {
             return;
         };
@@ -4710,6 +4755,8 @@ impl ResidentRuntime {
     }
 
     fn destroy_prompt(&mut self) {
+        // The next question starts from silence rather than inheriting this one's complaint.
+        self.prompt_blocked = false;
         let synthetic = self.uses_synthetic_proxies();
         if self.pointer_focus == PointerFocus::Prompt {
             self.pointer_focus = PointerFocus::None;
