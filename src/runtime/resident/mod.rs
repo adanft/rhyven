@@ -6611,8 +6611,9 @@ unsafe extern "C" fn pointer_axis_stop(data: *mut c_void, _: *mut wl_pointer, _:
     if axis == WL_POINTER_AXIS_VERTICAL_SCROLL
         && let Some(app) = unsafe { app(data) }
     {
-        let steps = app.pointer_axis.stop(app.now());
-        app.apply_axis_steps(steps);
+        // Noted, not acted on: a finger pausing is not a scroll, and what it gathered belongs to
+        // whatever arrives next. Taking a step here is what made a slow swipe do nothing at all.
+        app.pointer_axis.end_gesture();
         app.resolve_hover();
     }
 }
@@ -10860,7 +10861,7 @@ mod tests {
 
         assert_eq!(runtime.pointer_focus, PointerFocus::None);
         assert!(!runtime.keyboard_on_center);
-        assert_eq!(runtime.pointer_axis.stop(Duration::ZERO), 0);
+        assert_eq!(runtime.pointer_axis.frame(Duration::ZERO), 0);
         assert_center_torn_down(&runtime);
     }
 

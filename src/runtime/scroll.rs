@@ -58,6 +58,9 @@ pub(crate) struct AxisStepAccumulator {
     last_step: Option<(Duration, i32)>,
     /// When anything last arrived, so a pause can end the gesture it belonged to.
     last_event: Option<Duration>,
+    /// Whether the gesture is over and the next arrival begins a new one. Noticed rather than
+    /// acted on: a finger that pauses ends a gesture, and a gesture ending is not a scroll.
+    ended: bool,
 }
 
 impl AxisStepAccumulator {
@@ -68,9 +71,18 @@ impl AxisStepAccumulator {
     /// delivers a dozen steps before it can be noticed. Raising the threshold changes how many
     /// and not that it happens. A rate is what actually holds it.
     const CONTINUOUS_STEP_INTERVAL: Duration = Duration::from_millis(80);
-    /// A quiet longer than this ends a gesture, so what was left over from a flick cannot bank
-    /// into the next one and tip it into a step it never asked for.
-    const GESTURE_GAP: Duration = Duration::from_millis(100);
+    /// A quiet longer than this ends a gesture — a safety net, and nothing more.
+    ///
+    /// The real signal is `axis_stop`, which the compositor sends when a continuous source stops:
+    /// that is a fact, and this is a guess. It was a tenth of a second, which is shorter than the
+    /// gap between reports from a finger moving slowly — libinput only speaks when enough travel
+    /// has gathered, so a careful drag arrives further apart than a quick one. Every report was
+    /// then read as a gesture of its own, the travel was thrown away before it could reach a
+    /// step, and scrolling slowly did nothing whatever. Scrolling fast worked, which is exactly
+    /// how it was reported.
+    ///
+    /// A second is past any pause inside one movement and well short of two deliberate ones.
+    const GESTURE_GAP: Duration = Duration::from_secs(1);
 
     /// What the compositor says is scrolling, announced before the batch it describes.
     pub(crate) fn source(&mut self, source: AxisSource) {
@@ -103,7 +115,8 @@ impl AxisStepAccumulator {
         let paused = self
             .last_event
             .is_none_or(|last| now.saturating_sub(last) > Self::GESTURE_GAP);
-        if paused || (self.remainder != 0 && self.remainder.signum() != travel.signum()) {
+        let reversed = self.remainder != 0 && self.remainder.signum() != travel.signum();
+        if std::mem::take(&mut self.ended) || paused || reversed {
             self.remainder = 0;
         }
         self.last_event = Some(now);
@@ -132,24 +145,21 @@ impl AxisStepAccumulator {
         sign
     }
 
-    /// The end of a gesture: whatever it had left to say, and then a clean slate.
+    /// Notes that a gesture ended. It does not act, and it does not throw anything away.
     ///
-    /// No bonus for what is left over. This used to add the sign of the remainder whatever the
-    /// remainder was, so a hair of travel and most of a step were both worth one — and it only
-    /// ever ran on a touchpad, because `axis_stop` arrives for a finger and never for a wheel.
-    /// With the rate above doing the holding back, the threshold is small enough that a real
-    /// flick has already asked for its step by the time the fingers lift.
-    pub(crate) fn stop(&mut self, now: Duration) -> i32 {
-        let steps = self.frame(now);
-        // The source outlives the gesture — the next batch announces its own, and until it does
-        // this is still the device that was scrolling — and so does the moment of the last step,
-        // which is what the rate is measured from.
-        let source = self.source;
-        let last_step = self.last_step;
-        self.reset();
-        self.source = source;
-        self.last_step = last_step;
-        steps
+    /// This used to take a step and clear the accumulator, and that was the whole of why a slow
+    /// swipe did nothing. `axis_stop` arrives for a finger whenever the travel pauses — not only
+    /// when the fingers lift — so a careful drag is punctuated by them, and each one discarded
+    /// the travel gathered since the last. Only a fast flick, arriving as one unbroken burst,
+    /// ever reached a step. The report was exact: it works if you scroll very fast.
+    ///
+    /// So the end of a gesture is recorded and acted on by whatever arrives next, which is what
+    /// Noctalia does — its handler increments a serial and returns. What the next arrival does
+    /// with it is start clean, which is all this was ever for.
+    pub(crate) fn end_gesture(&mut self) {
+        self.ended = true;
+        self.frame_continuous = 0;
+        self.frame_discrete = None;
     }
 
     pub(crate) fn discrete(&mut self, steps: i32) {
@@ -166,6 +176,45 @@ impl AxisStepAccumulator {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// A slow, deliberate swipe gets there. It is not a race.
+    ///
+    /// libinput sends `axis_stop` for a finger whenever the travel pauses — not only when the
+    /// fingers lift — so a careful two-finger drag is punctuated by them. Ending the gesture used
+    /// to throw the accumulated travel away, which meant a slow swipe never got near a step: it
+    /// was reset every time the finger hesitated. Only a fast flick, which arrives as one
+    /// unbroken burst, ever crossed the threshold.
+    ///
+    /// Reported exactly that way: scrolling does nothing unless it is done very fast.
+    ///
+    /// Noctalia's `axis_stop` increments a serial and does nothing else. The end of a gesture is
+    /// a fact to be noticed by the next thing that arrives, not an event that acts on its own.
+    #[test]
+    fn a_slow_swipe_arrives_even_when_the_reports_are_far_apart() {
+        let mut axis = AxisStepAccumulator::default();
+        axis.source(AxisSource::Finger);
+
+        // Twenty-four pixels of finger, reported one pixel at a time and an eighth of a second
+        // apart — a careful drag, where libinput only speaks once enough travel has gathered.
+        let mut steps = 0;
+        for report in 0..24 {
+            axis.accumulate(256);
+            steps += axis.frame(Duration::from_millis(report * 120));
+        }
+        assert!(
+            steps >= 1,
+            "a slow twenty-four pixel swipe asked for {steps} steps"
+        );
+
+        // And two swipes a long way apart are still two swipes: the second does not begin
+        // part-way to a step because the first left something behind.
+        let mut apart = AxisStepAccumulator::default();
+        apart.source(AxisSource::Finger);
+        apart.accumulate(19 * 256);
+        assert_eq!(apart.frame(Duration::from_millis(0)), 0);
+        apart.accumulate(256);
+        assert_eq!(apart.frame(Duration::from_secs(30)), 0);
+    }
 
     /// A flick asks for what a flick asks for, however fast the finger was going.
     ///
@@ -224,49 +273,49 @@ mod tests {
         assert_eq!(axis.frame(Duration::from_millis(200)), 1);
     }
 
-    /// What is left over belongs to the gesture that produced it — a pause ends one, and so does
-    /// turning round.
+    /// What is left over belongs to the gesture that produced it.
     ///
-    /// Bank it into the next gesture and a flick begins already part-way to a step it never asked
-    /// for, which is felt as a scroll that overshoots by one in whichever direction was used last.
+    /// Bank it into the next one and a swipe begins already part-way to a step it never asked
+    /// for, felt as an overshoot of one in whichever direction was used last. The compositor says
+    /// when a gesture ended — that is what `axis_stop` is — and turning round says it too.
     #[test]
     fn what_is_left_over_belongs_to_the_gesture_that_produced_it() {
         let mut axis = AxisStepAccumulator::default();
         axis.source(AxisSource::Finger);
 
-        // Most of a step, and then a long quiet.
+        // Most of a step, and then the fingers lift.
         axis.accumulate(19 * 256);
         assert_eq!(axis.frame(Duration::from_millis(0)), 0);
+        axis.end_gesture();
 
-        // The next gesture starts from nothing rather than from nearly-a-step.
+        // The next swipe starts from nothing rather than from nearly-a-step.
         axis.accumulate(2 * 256);
-        assert_eq!(axis.frame(Duration::from_millis(500)), 0);
+        assert_eq!(axis.frame(Duration::from_millis(10)), 0);
 
-        // A leftover in one direction, parked by a pause.
+        // A leftover in one direction, and then a turn. Left to fight it, twenty-one units the
+        // other way would net out to nothing; a step back is a step back.
+        axis.end_gesture();
         axis.accumulate(19 * 256);
-        assert_eq!(axis.frame(Duration::from_millis(1000)), 0);
-
-        // Turning round does not have to undo it first: a step back is a step back. Left to
-        // fight the leftover, twenty-one units the other way would net out to nothing.
+        assert_eq!(axis.frame(Duration::from_millis(20)), 0);
         axis.accumulate(-21 * 256);
-        assert_eq!(axis.frame(Duration::from_millis(1010)), -1);
+        assert_eq!(axis.frame(Duration::from_millis(30)), -1);
     }
 
-    /// Lifting the fingers ends the gesture and awards nothing for what was left.
+    /// Ending a gesture is a note about the past, not a scroll of its own.
     #[test]
-    fn ending_a_gesture_awards_nothing_for_what_is_left() {
+    fn ending_a_gesture_is_not_itself_a_scroll() {
         let mut axis = AxisStepAccumulator::default();
         axis.source(AxisSource::Finger);
 
-        // A twitch. It used to be worth a whole step, because the sign of the remainder was
-        // added whatever the remainder was.
+        // A twitch, then the fingers lift. It used to be worth a whole step: the end of a gesture
+        // both took one and cleared what was gathered, which is the wrong half of each.
         axis.accumulate(2 * 256);
-        assert_eq!(axis.stop(Duration::from_millis(0)), 0);
-        assert_eq!(axis.stop(Duration::from_millis(1)), 0);
+        axis.end_gesture();
+        assert_eq!(axis.frame(Duration::from_millis(0)), 0);
 
-        // A real flick has already asked for its step before the fingers lift.
-        axis.accumulate(40 * 256);
-        assert_eq!(axis.stop(Duration::from_millis(500)), 1);
+        // And what the twitch gathered does not survive into the next gesture.
+        axis.accumulate(19 * 256);
+        assert_eq!(axis.frame(Duration::from_millis(10)), 0);
     }
 
     #[test]
@@ -276,7 +325,8 @@ mod tests {
         assert_eq!(axis.frame(Duration::ZERO), 0);
         axis.discrete(4);
         assert_eq!(axis.frame(Duration::ZERO), 4);
-        assert_eq!(axis.stop(Duration::ZERO), 0);
+        axis.end_gesture();
+        assert_eq!(axis.frame(Duration::ZERO), 0);
     }
 
     #[test]
@@ -287,7 +337,8 @@ mod tests {
 
         assert_eq!(axis.frame(Duration::ZERO), 3);
         assert_eq!(axis.frame(Duration::ZERO), 0);
-        assert_eq!(axis.stop(Duration::ZERO), 0);
+        axis.end_gesture();
+        assert_eq!(axis.frame(Duration::ZERO), 0);
     }
 
     #[test]

@@ -2368,7 +2368,10 @@ unsafe extern "C" fn pointer_axis_stop<F: OverlayFeature>(
     if axis == WL_POINTER_AXIS_VERTICAL_SCROLL
         && let Some(app) = unsafe { app_from_data::<F>(data) }
     {
-        let rows = app.pointer_axis.stop(app.started.elapsed());
+        // Noted, not acted on: a finger pausing is not a scroll, and what it gathered belongs to
+        // whatever arrives next.
+        app.pointer_axis.end_gesture();
+        let rows = 0;
         if rows != 0 {
             app.handle_input(app.input.pointer_scroll(rows));
             if let Some((x, y)) = app.input.pointer_position() {
