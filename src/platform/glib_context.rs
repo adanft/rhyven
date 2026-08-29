@@ -134,10 +134,12 @@ impl GlibContext {
     /// For a thread that paces itself — a worker sleeping on its own condition variable — this is
     /// the whole main-loop obligation: everything GLib queued since the last call runs now, on
     /// this thread, and the call returns at once either way.
-    pub(crate) fn iterate(&self) {
+    /// Reports whether a source was dispatched, which is how a caller draining the context knows
+    /// there is nothing left to drain.
+    pub(crate) fn iterate(&self) -> bool {
         // SAFETY: the context is owned by this type; a zero `may_block` makes this a bounded
         // dispatch rather than a wait.
-        unsafe { g_main_context_iteration(self.context, 0) };
+        unsafe { g_main_context_iteration(self.context, 0) != 0 }
     }
 
     /// The context itself, for a library that takes one rather than reading the thread-default.
@@ -145,6 +147,10 @@ impl GlibContext {
     /// WirePlumber is the caller: a core is constructed against a named context and every task it
     /// later creates dispatches there. Handing it the thread-default instead is how its callbacks
     /// end up on a context nothing in this process turns.
+    #[cfg_attr(
+        test,
+        expect(dead_code, reason = "the audio session it exists for is live-only")
+    )]
     pub(crate) fn as_ptr(&self) -> *mut c_void {
         self.context
     }

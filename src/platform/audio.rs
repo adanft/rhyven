@@ -11,6 +11,7 @@
 //! compositor state: events trigger, a request resolves.
 
 use crate::platform::wireplumber::Session;
+#[cfg(not(test))]
 use std::cell::RefCell;
 use std::ffi::CStr;
 use std::io::{self, Read};
@@ -237,21 +238,29 @@ impl Drop for AudioEvents {
 /// drift from what the user is looking at if anything else adjusted the same device meanwhile.
 pub(crate) fn set_volume(target: Endpoint, kind: Direction, percent: u8) -> bool {
     let percent = percent.min(100);
-    run_command(
-        kind.set_volume_command(),
-        kind.name(),
-        &format!("{percent}%"),
-    )
-    .is_some()
-        && target.available
+    let written = with_session(|session| session.set_endpoint_level(kind.media_class(), percent))
+        .unwrap_or_else(|| {
+            run_command(
+                kind.set_volume_command(),
+                kind.name(),
+                &format!("{percent}%"),
+            )
+            .is_some()
+        });
+    written && target.available
 }
 
 /// Flips an endpoint's mute state.
 ///
-/// `toggle` rather than an explicit on/off: the daemon owns the current state, and computing the
-/// opposite here would race anything else that muted the same device between the read and write.
+/// Read and flipped rather than asked to toggle, because the session manager offers no toggle.
+///
+/// That reopens a window `pactl`'s own `toggle` closed: anything else muting the same device
+/// between the read and the write is overwritten rather than respected. It is the width of one
+/// signal round trip through a module already in memory — tens of microseconds against the tens
+/// of milliseconds a fork and an exec used to cost — and the fallback below still toggles.
 pub(crate) fn toggle_mute(kind: Direction) -> bool {
-    run_command(kind.set_mute_command(), kind.name(), "toggle").is_some()
+    with_session(|session| session.toggle_endpoint_mute(kind.media_class()))
+        .unwrap_or_else(|| run_command(kind.set_mute_command(), kind.name(), "toggle").is_some())
 }
 
 /// Which end of the audio path a control is addressing.
@@ -544,6 +553,9 @@ fn property(line: &str, key: &str) -> Option<String> {
     (!value.is_empty()).then(|| value.to_owned())
 }
 
+// Both of these belong to the live path only. The test build stubs `with_session` out, so a
+// session is never opened there and neither the state nor the slot it lives in has a use.
+#[cfg(not(test))]
 thread_local! {
     /// One session per thread that reads streams, opened on the first reading and closed with the
     /// thread — which for the panel's refresh worker is when the panel closes.
@@ -559,10 +571,43 @@ thread_local! {
 /// Three states and not two, because "no session" has to tell a first reading apart from a
 /// machine that has none: reconnecting on every reading would cost more than the answer, and a
 /// machine without a session manager will not grow one while a panel is open.
+#[cfg(not(test))]
 enum Manager {
     Untried,
     Absent,
     Live(Session),
+}
+
+/// Runs `body` against this thread's session, or reports nothing when the machine has none.
+///
+/// Every reading and every write below goes through here, so the fallback to `pactl` is decided
+/// in one place rather than in each of them — and so the test build can close the whole path in
+/// one place rather than in each of them.
+#[cfg(not(test))]
+fn with_session<T>(body: impl FnOnce(&Session) -> T) -> Option<T> {
+    SESSION.with_borrow_mut(|held| {
+        if matches!(held, Manager::Untried) {
+            *held = Session::start().map_or(Manager::Absent, Manager::Live);
+        }
+        let Manager::Live(session) = held else {
+            return None;
+        };
+        session.refresh();
+        Some(body(session))
+    })
+}
+
+/// What the test build does instead: there is no session, so everything falls through to the
+/// `pactl` path — whose writes are recorded rather than run.
+///
+/// The seam has to be here and not further down. A write that reached the session manager would
+/// change the developer's own volume, which is exactly what [`machine_writes`] exists to prevent,
+/// and it would reach it without passing the command recorder that prevents it.
+///
+/// [`machine_writes`]: super::machine_writes
+#[cfg(test)]
+fn with_session<T>(_body: impl FnOnce(&Session) -> T) -> Option<T> {
+    None
 }
 
 /// Every application currently playing something.
@@ -576,14 +621,7 @@ enum Manager {
 /// The rows are still keyed by `object.serial`, which is the number the shim calls a sink input
 /// and therefore the number every write below is still addressed by.
 pub(crate) fn streams() -> Vec<Stream> {
-    SESSION.with_borrow_mut(|held| {
-        if matches!(held, Manager::Untried) {
-            *held = Session::start().map_or(Manager::Absent, Manager::Live);
-        }
-        let Manager::Live(session) = held else {
-            return parse_streams(&run_list("sink-inputs").unwrap_or_default());
-        };
-        session.refresh();
+    with_session(|session| {
         session
             .streams()
             .into_iter()
@@ -599,45 +637,39 @@ pub(crate) fn streams() -> Vec<Stream> {
             })
             .collect()
     })
+    .unwrap_or_else(|| parse_streams(&run_list("sink-inputs").unwrap_or_default()))
 }
 
 /// Sets one stream's volume, leaving every other application alone.
 pub(crate) fn set_stream_volume(id: u32, percent: u8) -> bool {
-    run_command(
-        "set-sink-input-volume",
-        &id.to_string(),
-        &format!("{}%", percent.min(100)),
-    )
-    .is_some()
+    with_session(|session| session.set_stream_level(id, percent)).unwrap_or_else(|| {
+        run_command(
+            "set-sink-input-volume",
+            &id.to_string(),
+            &format!("{}%", percent.min(100)),
+        )
+        .is_some()
+    })
 }
 
-/// Flips one stream's mute, for the same reason the device mute is a toggle: the server owns the
-/// current state, and computing the opposite here would race anything else changing it.
+/// Flips one stream's mute, read and written for the same reason [`toggle_mute`] is.
 pub(crate) fn toggle_stream_mute(id: u32) -> bool {
-    run_command("set-sink-input-mute", &id.to_string(), "toggle").is_some()
+    with_session(|session| session.toggle_stream_mute(id))
+        .unwrap_or_else(|| run_command("set-sink-input-mute", &id.to_string(), "toggle").is_some())
 }
 
 /// Lists the devices in one direction, marking the current default.
 pub(crate) fn devices(kind: Direction) -> Vec<Device> {
-    let read = SESSION.with_borrow_mut(|held| {
-        if matches!(held, Manager::Untried) {
-            *held = Session::start().map_or(Manager::Absent, Manager::Live);
-        }
-        let Manager::Live(session) = held else {
-            return None;
-        };
-        session.refresh();
-        Some(
-            session
-                .devices(kind.media_class())
-                .into_iter()
-                .map(|device| Device {
-                    name: device.name,
-                    description: device.description,
-                    is_default: device.is_default,
-                })
-                .collect::<Vec<_>>(),
-        )
+    let read = with_session(|session| {
+        session
+            .devices(kind.media_class())
+            .into_iter()
+            .map(|device| Device {
+                name: device.name,
+                description: device.description,
+                is_default: device.is_default,
+            })
+            .collect::<Vec<_>>()
     });
     let read = read.unwrap_or_else(|| {
         let default = run(kind.default_query(), "").unwrap_or_default();
@@ -671,7 +703,8 @@ fn sort_output_devices(devices: &mut [Device]) {
 
 /// Makes a device the default for its direction.
 pub(crate) fn set_default_device(kind: Direction, name: &str) -> bool {
-    run_command(kind.set_default_command(), name, "").is_some()
+    with_session(|session| session.set_default_device(kind.media_class(), name))
+        .unwrap_or_else(|| run_command(kind.set_default_command(), name, "").is_some())
 }
 
 /// Runs a `pactl list` with no target argument.
@@ -692,6 +725,12 @@ fn run_list(command: &str) -> Option<String> {
 
 /// Reads both endpoints. Runs only in response to an event, never on a timer.
 pub(crate) fn query() -> AudioState {
+    if let Some(state) = with_session(|session| AudioState {
+        sink: endpoint_of(session, Direction::Output),
+        source: endpoint_of(session, Direction::Input),
+    }) {
+        return state;
+    }
     let deadline = Instant::now() + QUERY_TIMEOUT;
     AudioState {
         sink: query_endpoint(("get-sink-volume", "get-sink-mute", DEFAULT_SINK), deadline),
@@ -700,6 +739,21 @@ pub(crate) fn query() -> AudioState {
             deadline,
         ),
     }
+}
+
+/// One endpoint as the session manager reports it.
+///
+/// Unavailable when there is no default node in that direction, which is the same distinction the
+/// text queries below draw: no answer and "silent" are different facts, and a machine with no
+/// microphone must not be drawn as one turned all the way down.
+fn endpoint_of(session: &Session, kind: Direction) -> Endpoint {
+    session
+        .endpoint(kind.media_class())
+        .map_or_else(Endpoint::default, |(volume, muted)| Endpoint {
+            volume,
+            muted,
+            available: true,
+        })
 }
 
 /// One endpoint's volume and mute state.

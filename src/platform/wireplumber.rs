@@ -15,9 +15,14 @@
 //! all arrive by callback, and each is waited for by turning the context a bounded step at a time
 //! — the same bargain the rest of this shell makes with a reading it cannot draw without.
 
+// Nothing here runs under `cfg(test)`: the audio module closes the whole session path there, so
+// that a unit test cannot change the developer's own volume. What is unused in that build is
+// unused because of that decision rather than because it was left behind.
+#![cfg_attr(test, allow(dead_code))]
+
 use crate::platform::glib_context::GlibContext;
 use std::cell::Cell;
-use std::ffi::{CStr, c_char, c_double, c_int, c_uint, c_void};
+use std::ffi::{CStr, CString, c_char, c_double, c_int, c_uint, c_void};
 use std::ptr;
 use std::sync::Once;
 use std::time::{Duration, Instant};
@@ -43,8 +48,14 @@ const SCALE_CUBIC: c_int = 1;
 /// The nodes that play and the clients that own them.
 const WATCHES: u8 = 2;
 
-/// How many turns a reading takes before it trusts that it has caught up.
-const REFRESH_TURNS: usize = 4;
+/// How many turns a reading will take before it stops waiting for the context to go quiet.
+const DRAIN_LIMIT: usize = 64;
+
+/// How long a write waits for the machine to report back what it was told.
+///
+/// Sized against the quarter of a second a slider waits before reading itself back, because that
+/// reading is what this exists to be correct for.
+const CONFIRM_TIMEOUT: Duration = Duration::from_millis(200);
 
 const READY_TIMEOUT: Duration = Duration::from_millis(1500);
 
@@ -141,6 +152,10 @@ unsafe extern "C" {
         ...
     ) -> c_int;
     fn g_variant_unref(variant: *mut c_void);
+    /// Variadic, and used here with no placeholders at all: every value this module sends is
+    /// written into the text itself, so there is nothing for the varargs to carry.
+    fn g_variant_new_parsed(format: *const c_char, ...) -> *mut c_void;
+    fn g_variant_ref_sink(variant: *mut c_void) -> *mut c_void;
 }
 
 /// `GValue` is opaque here — it is only ever zeroed, filled by the iterator and read back through
@@ -377,12 +392,25 @@ impl Session {
     /// The watches are live, but only while something turns the context, and between readings
     /// nothing does — this thread is asleep on a condvar. So a reading begins by catching up.
     pub(crate) fn refresh(&self) {
+        self.drain();
+    }
+
+    /// Turns the context until it has nothing left to dispatch.
+    fn drain(&self) {
         self.context.with_thread_default(|| {
-            // A turn dispatches what is ready and returns, and dispatching can leave more behind
-            // it. A handful of them costs nothing when there is nothing waiting — each is a poll
-            // with no timeout — and spares a reading from lagging a turn behind the machine.
-            for _ in 0..REFRESH_TURNS {
-                self.context.iterate();
+            // Drained rather than turned a fixed number of times. What arrives on the socket is
+            // not the answer: a level reaches this shell through the node, then through the
+            // module's own watch, then into the cache a reading asks — each hop scheduled behind
+            // the last. Four turns left a slider reading its old value for the better part of a
+            // second after the machine had already moved.
+            //
+            // Capped all the same, because a busy server can always have produced one more thing
+            // by the time the last was dispatched, and a reading cannot wait for silence that
+            // never comes.
+            for _ in 0..DRAIN_LIMIT {
+                if !self.context.iterate() {
+                    break;
+                }
             }
         });
     }
@@ -537,6 +565,207 @@ impl Session {
         }
         let percent = (volume * 100.0).round().clamp(0.0, 100.0) as u8;
         (percent, muted != 0)
+    }
+}
+
+/// The writing half.
+impl Session {
+    /// The id the mixer answers for, from the serial a row is keyed by.
+    ///
+    /// The two numbers are different and this is the only place they meet. A write sent against
+    /// the wrong one lands on another program or on nothing, and neither says so.
+    fn bound_for_serial(&self, serial: u32) -> Option<u32> {
+        let iterator = unsafe { wp_object_manager_new_iterator(self.manager) };
+        if iterator.is_null() {
+            return None;
+        }
+        let mut found = None;
+        let mut item = GValue::default();
+        while unsafe { wp_iterator_next(iterator, &raw mut item) } != 0 {
+            let node = unsafe { g_value_get_object(&raw const item) };
+            if !node.is_null()
+                && unsafe { node_property(node, c"object.serial") }
+                    .and_then(|value| value.parse::<u32>().ok())
+                    == Some(serial)
+            {
+                found = Some(unsafe { wp_proxy_get_bound_id(node) });
+            }
+            unsafe { g_value_unset(&raw mut item) };
+            if found.is_some() {
+                break;
+            }
+        }
+        unsafe { wp_iterator_unref(iterator) };
+        found
+    }
+
+    /// The node sound goes to in one direction, which is what a device control addresses.
+    fn endpoint_bound(&self, media_class: &CStr) -> Option<u32> {
+        let id = self.default_node(media_class);
+        (id != c_uint::MAX).then_some(id)
+    }
+
+    /// What one endpoint is set to, for the reading a device slider is drawn from.
+    pub(crate) fn endpoint(&self, media_class: &CStr) -> Option<(u8, bool)> {
+        self.endpoint_bound(media_class).map(|id| self.level(id))
+    }
+
+    /// Sets one stream's level, leaving every other program alone.
+    pub(crate) fn set_stream_level(&self, serial: u32, percent: u8) -> bool {
+        self.bound_for_serial(serial)
+            .is_some_and(|id| self.write_level(id, Some(percent), None))
+    }
+
+    /// Flips one stream's mute.
+    pub(crate) fn toggle_stream_mute(&self, serial: u32) -> bool {
+        self.bound_for_serial(serial)
+            .is_some_and(|id| self.write_level(id, None, Some(!self.level(id).1)))
+    }
+
+    /// Sets the level of whatever sound is going to, or coming from.
+    pub(crate) fn set_endpoint_level(&self, media_class: &CStr, percent: u8) -> bool {
+        self.endpoint_bound(media_class)
+            .is_some_and(|id| self.write_level(id, Some(percent), None))
+    }
+
+    /// Flips the mute of whatever sound is going to, or coming from.
+    pub(crate) fn toggle_endpoint_mute(&self, media_class: &CStr) -> bool {
+        self.endpoint_bound(media_class)
+            .is_some_and(|id| self.write_level(id, None, Some(!self.level(id).1)))
+    }
+
+    /// Chooses which device sound goes to.
+    ///
+    /// Confirmed like a level is, and for the same reason: the signal returning true says the
+    /// choice was taken, not that a reading would show it. Left unconfirmed, a panel asked twice
+    /// in a row lands on the wrong device — the first press appears to do nothing because the
+    /// reading beside it is from before, and the second is then made against that stale answer.
+    pub(crate) fn set_default_device(&self, media_class: &CStr, name: &str) -> bool {
+        let Ok(text) = CString::new(name) else {
+            return false;
+        };
+        let chosen = self.bound_for_name(name);
+        let mut accepted: c_int = 0;
+        unsafe {
+            g_signal_emit_by_name(
+                self.defaults,
+                c"set-default-configured-node-name".as_ptr(),
+                media_class.as_ptr(),
+                text.as_ptr(),
+                &raw mut accepted,
+            );
+        }
+        if accepted == 0 {
+            return false;
+        }
+        let Some(chosen) = chosen else {
+            // Nothing to watch for. The choice was taken, and saying otherwise would report a
+            // refusal that did not happen.
+            return true;
+        };
+        let deadline = Instant::now() + CONFIRM_TIMEOUT;
+        while Instant::now() < deadline {
+            self.drain();
+            if self.default_node(media_class) == chosen {
+                break;
+            }
+            std::thread::sleep(Duration::from_millis(2));
+        }
+        true
+    }
+
+    /// The id of the node a selection names.
+    fn bound_for_name(&self, name: &str) -> Option<u32> {
+        let iterator = unsafe { wp_object_manager_new_iterator(self.manager) };
+        if iterator.is_null() {
+            return None;
+        }
+        let mut found = None;
+        let mut item = GValue::default();
+        while unsafe { wp_iterator_next(iterator, &raw mut item) } != 0 {
+            let node = unsafe { g_value_get_object(&raw const item) };
+            if !node.is_null()
+                && unsafe { node_property(node, c"node.name") }.as_deref() == Some(name)
+            {
+                found = Some(unsafe { wp_proxy_get_bound_id(node) });
+            }
+            unsafe { g_value_unset(&raw mut item) };
+            if found.is_some() {
+                break;
+            }
+        }
+        unsafe { wp_iterator_unref(iterator) };
+        found
+    }
+
+    /// Writes a level, a mute, or both, to one node the mixer knows.
+    ///
+    /// The value is on the cubic scale the module was set to at connect, so the number written is
+    /// the number a slider is showing rather than the amplitude behind it.
+    fn write_level(&self, id: u32, percent: Option<u8>, muted: Option<bool>) -> bool {
+        let mut fields = Vec::new();
+        if let Some(percent) = percent {
+            fields.push(format!(
+                "'volume': <{:.6}>",
+                f64::from(percent.min(100)) / 100.0
+            ));
+        }
+        if let Some(muted) = muted {
+            fields.push(format!("'mute': <{muted}>"));
+        }
+        if fields.is_empty() {
+            return false;
+        }
+        let Ok(text) = CString::new(format!("{{{}}}", fields.join(", "))) else {
+            return false;
+        };
+        let mut accepted: c_int = 0;
+        unsafe {
+            // Parsed literals are floating; sinking makes this one owned, so the release below
+            // drops exactly the reference taken here rather than one the signal took.
+            let variant = g_variant_ref_sink(g_variant_new_parsed(text.as_ptr()));
+            if variant.is_null() {
+                return false;
+            }
+            g_signal_emit_by_name(
+                self.mixer,
+                c"set-volume".as_ptr(),
+                id as c_uint,
+                variant,
+                &raw mut accepted,
+            );
+            g_variant_unref(variant);
+        }
+        if accepted == 0 {
+            return false;
+        }
+        self.confirm(id, percent, muted)
+    }
+
+    /// Waits for the module to report back what was just written to it.
+    ///
+    /// The module answers from a cache, and the cache is filled by the change coming back around
+    /// through the server — so the signal returning true only means the request was taken, not
+    /// that a reading would show it. A caller reads back a quarter of a second later to see what
+    /// the machine actually did with what it was told, and without this that reading is the value
+    /// from before the write: the slider snaps back to where it was, and the log says the machine
+    /// refused something it had already done.
+    ///
+    /// Bounded, and a timeout is not a failure. The write was accepted; only the confirmation is
+    /// missing, and reporting that as a refusal would undo a change that had already happened.
+    fn confirm(&self, id: u32, percent: Option<u8>, muted: Option<bool>) -> bool {
+        let deadline = Instant::now() + CONFIRM_TIMEOUT;
+        while Instant::now() < deadline {
+            self.drain();
+            let (level, is_muted) = self.level(id);
+            if percent.is_none_or(|percent| level == percent.min(100))
+                && muted.is_none_or(|muted| is_muted == muted)
+            {
+                return true;
+            }
+            std::thread::sleep(Duration::from_millis(2));
+        }
+        true
     }
 }
 
