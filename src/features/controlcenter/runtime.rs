@@ -1196,31 +1196,24 @@ impl ControlCenterFeature {
         rows
     }
 
-    /// Re-reads whatever a write may have changed.
+    /// Asks for a reading of whatever a write may have changed.
     ///
     /// Reading back rather than assuming the write landed: a daemon can refuse — no permission, a
     /// hardware rfkill switch, an adapter that vanished — and a control that moved anyway would
     /// be telling the user something untrue about their own machine.
+    ///
+    /// Asked of the worker rather than taken here. Taking it here meant eleven synchronous bus
+    /// reads on the panel's own loop, each of which waits up to half a second — and the moment
+    /// this runs is the moment NetworkManager is busiest, because what just happened is that
+    /// somebody answered a wireless password. Idle it measured forty milliseconds; with the
+    /// daemon associating it is seconds, and for that long the panel answers nothing at all.
+    ///
+    /// Nothing at all includes the control socket another invocation uses to reach it, whose
+    /// handshake gives up after two. That is what turned a slow reading into "wayface stopped":
+    /// pressing the control again found an overlay that could not answer, and the new process
+    /// exited rather than reaching the one already up.
     fn refresh(&mut self) -> OverlayEffect {
-        self.audio = audio::query();
-        self.outputs = audio::devices(audio::Direction::Output);
-        self.inputs = audio::devices(audio::Direction::Input);
-        self.streams = audio::streams();
-        self.brightness = backlight::read();
-        if let Some(bus) = self.bus.as_ref() {
-            self.services = system_services::read(bus);
-            let fresh = wifi::networks(bus);
-            retain_wifi_answer(
-                &mut self.last_nonempty_networks,
-                &mut self.networks,
-                fresh,
-                self.wifi_scanning,
-            );
-            self.adapters = network_devices::devices(bus);
-            self.bluetooth_adapter = bluetooth::adapter(bus);
-            self.wired_profiles = network_devices::profiles(bus);
-        }
-        self.bluetooth_devices = bluetooth::devices(self.bus.as_ref());
+        self.pending_refresh = true;
         self.rebuild();
         OverlayEffect::Redraw
     }
@@ -2901,6 +2894,43 @@ mod tests {
         feature.fold(index);
         assert_eq!(feature.open_section, None);
         assert!(feature.pending_refresh);
+    }
+
+    /// The panel has to keep answering while the machine works, and it was not.
+    ///
+    /// Re-reading here meant eleven bus reads on the panel's own loop, half a second each at
+    /// worst — and this runs right after a wireless password is answered, when NetworkManager is
+    /// busiest. The control socket another invocation reaches it through gives up after two
+    /// seconds, so a slow reading read as "wayface stopped".
+    #[test]
+    fn a_reading_owed_after_an_answer_is_asked_for_rather_than_taken() {
+        let mut feature = fixture();
+        feature.pending_refresh = false;
+
+        let effect = feature.refresh();
+
+        assert!(
+            feature.pending_refresh,
+            "the reading is owed, and the worker is what takes it"
+        );
+        assert!(
+            matches!(effect, OverlayEffect::Redraw),
+            "the rows are rebuilt from what is already held, so the panel answers immediately"
+        );
+    }
+
+    /// The declined half of the same question takes the same path.
+    #[test]
+    fn declining_a_wireless_question_does_not_read_the_bus_on_the_panels_loop() {
+        let mut feature = fixture();
+        feature.joining = Some("Campus".into());
+        feature.pending_refresh = false;
+
+        let effect = feature.answer_enterprise(false);
+
+        assert_eq!(feature.joining, None, "the question closed");
+        assert!(feature.pending_refresh, "and asked for a reading");
+        assert!(matches!(effect, OverlayEffect::Redraw));
     }
 
     #[test]
