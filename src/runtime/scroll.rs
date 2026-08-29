@@ -161,6 +161,9 @@ impl AxisStepAccumulator {
             );
         }
         if whole == 0 {
+            if narrating() {
+                eprintln!("scroll:   keeping {} for the next report", self.remainder);
+            }
             return 0;
         }
         let sign = whole.signum();
@@ -212,6 +215,15 @@ impl AxisStepAccumulator {
     }
 
     pub(crate) fn reset(&mut self) {
+        // Narrated because it is the last thing that can explain gathered travel vanishing
+        // between one report and the next, and the four places that call it are all supposed to
+        // be about the pointer leaving or a surface going away — none of them about scrolling.
+        if narrating() && self.remainder != 0 {
+            eprintln!(
+                "scroll:   RESET threw away {} of gathered travel",
+                self.remainder
+            );
+        }
         self.remainder = 0;
         self.frame_continuous = 0;
         self.frame_discrete = None;
