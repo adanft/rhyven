@@ -3894,7 +3894,7 @@ impl ResidentRuntime {
             self.pairing_typed.cursor(),
         );
         let composed = prompt::compose(
-            self.prompt_layout(),
+            PromptLayout::new(width, height, &scratch),
             self.prompt_hover,
             self.prompt.scale.factor(),
             &self.theme.palette,
@@ -4599,12 +4599,27 @@ impl ResidentRuntime {
     fn uses_synthetic_proxies(&self) -> bool {
         false
     }
-    fn prompt_layout(&self) -> PromptLayout {
-        PromptLayout::new(self.prompt.width, self.prompt.height)
+    /// Where the pairing question's parts are, when there is a question.
+    ///
+    /// Measured from the question itself rather than from the surface alone: how tall the dialog
+    /// stands and how wide its answers are both follow from what is being asked, so nothing here
+    /// can be answered without knowing that.
+    fn prompt_layout(&self) -> Option<PromptLayout> {
+        let request = self.pairing.pending()?;
+        let scratch = PromptStrings::new(
+            request,
+            self.pairing_typed.text(),
+            self.pairing_typed.cursor(),
+        );
+        Some(PromptLayout::new(
+            self.prompt.width,
+            self.prompt.height,
+            &scratch,
+        ))
     }
 
     fn resolve_prompt_hover(&mut self, x: f32, y: f32) {
-        let hovered = self.prompt_layout().zone_at(x, y);
+        let hovered = self.prompt_layout().and_then(|layout| layout.zone_at(x, y));
         if std::mem::replace(&mut self.prompt_hover, hovered) == hovered {
             return;
         }
@@ -4617,7 +4632,7 @@ impl ResidentRuntime {
     /// Only the two buttons answer. A press anywhere else on the surface does nothing at all: a
     /// stray press near a pairing dialog must not be able to confirm one.
     fn press_prompt(&mut self, x: f32, y: f32) {
-        match self.prompt_layout().zone_at(x, y) {
+        match self.prompt_layout().and_then(|layout| layout.zone_at(x, y)) {
             Some(PromptZone::Accept) => self.accept_pairing(),
             Some(PromptZone::Reject) => self.answer_pairing(PairingAnswer::Reject),
             None => {}

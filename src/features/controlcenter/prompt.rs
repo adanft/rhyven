@@ -56,17 +56,11 @@ const CONTROL_SIZE: f32 = control::SIZE;
 /// already costs, so it sits the same distance from the end as from the top and bottom.
 const REVEAL_INSET: f32 = (field::HEIGHT - CONTROL_SIZE) * 0.5;
 
-/// What an answer measures: the shell's labelled pill, at this surface's own padding.
-///
-/// Height and the rule — an answer is its word plus its padding, rounded to a capsule, with the word
-/// laid out inside that padding — are [`pill`]'s, shared with the device rows this question opens
-/// over and with a notification card's commands. Only the padding is this surface's own: a dialog's
-/// pair of answers is the one thing on screen being asked for, and it carries more air around its
-/// words than a row of commands packed across a card does.
-const ANSWER_PILL: Pill = Pill::new(pill::HEIGHT, METRICS.space.lg * 2.0);
+/// What an answer measures, and the word on it: the shell's, shared with the pairing question so
+/// the two dialogs cannot drift into two shapes for the same answer.
+const ANSWER_PILL: Pill = modal::ANSWER_PILL;
 const BUTTON_HEIGHT: f32 = ANSWER_PILL.height;
-/// A word on an answer, at the size this panel already sets its action words in.
-const BUTTON_TEXT_SIZE: f32 = METRICS.typography.caption;
+const BUTTON_TEXT_SIZE: f32 = modal::ANSWER_TEXT_SIZE;
 /// What the question abandons on: the reference's word for the second answer, in every dialog.
 const CANCEL: &str = "Cancel";
 

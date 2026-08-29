@@ -11,37 +11,44 @@
 
 use crate::bluetooth::pairing::{PairingPrompt, PairingRequest};
 use crate::shared::ui::{
-    Border, Color, CornerRadii, FontStack, FontWeight, Rect, RoundedRect, Text, TextAlignment,
+    Color, CornerRadii, FontStack, FontWeight, Rect, RoundedRect, Text, TextAlignment,
     TextConstraint, TextOverflow, TextStyle,
 };
-use crate::shared::ui::{Modal, modal};
-use crate::theme::Palette;
+use crate::shared::ui::{Modal, field, modal};
+use crate::theme::{Metrics, Palette, Theme};
 
-/// How wide the dialog is drawn, and how tall.
+const METRICS: Metrics = Theme::DEFAULT.metrics;
+
+/// How wide the dialog is drawn.
 ///
 /// The measure the control centre's own question is drawn at, taken from it rather than restated.
 /// Two questions this shell asks are one width, or one of them reads as a second program's window
 /// opening over the first — and a number copied here would agree until somebody changed the other.
+///
+/// There is no matching height, and that is the point: the dialog is as tall as the blocks it
+/// holds, exactly as the passphrase question next door is. A fixed one was what left a question
+/// with no code to show holding a band's worth of nothing.
 pub(crate) const WIDTH: f32 = crate::features::controlcenter::scene::PANEL_WIDTH;
-pub(crate) const HEIGHT: f32 = 176.0;
 
-const PADDING: f32 = 16.0;
-const BORDER: f32 = 1.0;
-/// The question itself, which is the one line the user has to read before deciding.
-const QUESTION_SIZE: f32 = 14.0;
-const QUESTION_TOP: f32 = 20.0;
+/// The question itself, in the type the shell's other dialog sets its heading in — one dialog's
+/// heading and the other's must not be two sizes of the same line.
+const QUESTION_SIZE: f32 = METRICS.typography.title;
 const QUESTION_LINES: u16 = 2;
-const QUESTION_LINE_HEIGHT: f32 = 19.0;
-/// The band holding the code, or the field it is typed into.
-const BAND_HEIGHT: f32 = 38.0;
-const BAND_RADIUS: f32 = 10.0;
+/// Between the question's two lines, the step every pair of stacked lines in this shell keeps.
+const QUESTION_LINE_GAP: f32 = METRICS.space.xxs;
+const QUESTION_HEIGHT: f32 =
+    QUESTION_SIZE * QUESTION_LINES as f32 + QUESTION_LINE_GAP * (QUESTION_LINES - 1) as f32;
 /// A code has to be read off one screen and compared against another, so it is set larger than
-/// anything else here: a six-digit number in label type is a number people get wrong.
+/// anything else here: a six-digit number in label type is a number people get wrong. The one
+/// measurement this surface owns, and the only thing about it that is not the passphrase question.
 const CODE_SIZE: f32 = 22.0;
-const BUTTON_HEIGHT: f32 = 32.0;
-const BUTTON_GAP: f32 = 8.0;
-const BUTTON_RADIUS: f32 = 10.0;
-const BUTTON_SIZE: f32 = 13.0;
+// Larger than the question over it and the answers under it, which is the whole reason it is not
+// simply the reading size: at label type a six-digit code is a code people compare wrong.
+const _: () = assert!(CODE_SIZE > QUESTION_SIZE);
+const _: () = assert!(CODE_SIZE > modal::ANSWER_TEXT_SIZE);
+/// The word that refuses. Its partner is the question's own, because what accepting is called
+/// depends on what is being asked.
+const REJECT: &str = "Reject";
 /// What marks where typing lands.
 const CARET: char = '\u{2502}';
 
@@ -70,46 +77,80 @@ pub(crate) struct PromptScene<'a> {
 pub(crate) struct PromptLayout {
     pub modal: Modal,
     pub panel: Rect,
+    /// Whether this question shows a code at all. Two of the seven ask only for a yes, and a
+    /// fixed shape gave them a band's worth of empty sheet to hold.
+    banded: bool,
+    /// What accepting is called, which is what its pill is measured around.
+    accept: &'static str,
 }
 
 impl PromptLayout {
-    pub(crate) fn new(width: i32, height: i32) -> Self {
-        // Its own height rather than one grown from its blocks: every question here is the same
-        // shape — a line, a band, two answers — and one that changed height between them would
-        // move the buttons under a hand already reaching for them.
-        let modal = Modal::centered(width, height, WIDTH, &[HEIGHT - modal::PADDING * 2.0]);
-        Self {
-            modal,
-            panel: modal.dialog,
+    /// Measured from the strings the frame will draw, for the reason the passphrase question is:
+    /// what a question holds decides how tall it stands, and how wide an answer is depends on the
+    /// word written on it.
+    pub(crate) fn new(width: i32, height: i32, scratch: &PromptStrings) -> Self {
+        let mut layout = Self {
+            modal: Modal::centered(width, height, WIDTH, &[]),
+            panel: Rect::new(0.0, 0.0, 0.0, 0.0),
+            banded: scratch.detail.is_some(),
+            accept: scratch.accept,
+        };
+        layout.modal = Modal::centered(width, height, WIDTH, &layout.blocks());
+        layout.panel = layout.modal.dialog;
+        layout
+    }
+
+    /// The content column, in the order it is read: the question, the band when there is one, and
+    /// the two answers.
+    pub(crate) fn blocks(self) -> Vec<f32> {
+        let mut blocks = Vec::with_capacity(3);
+        blocks.push(QUESTION_HEIGHT);
+        if self.banded {
+            blocks.push(field::HEIGHT);
         }
+        blocks.push(modal::ANSWER_PILL.height);
+        blocks
     }
 
-    fn band(self) -> Rect {
-        Rect::new(
-            self.panel.x + PADDING,
-            self.panel.y + QUESTION_TOP + f32::from(QUESTION_LINES) * QUESTION_LINE_HEIGHT,
-            (self.panel.width - PADDING * 2.0).max(0.0),
-            BAND_HEIGHT,
-        )
+    fn block(self, index: usize) -> Rect {
+        self.modal.block(&self.blocks(), index)
     }
 
-    /// The two answers, laid out along the bottom.
+    /// The line the user has to read before deciding.
+    pub(crate) fn question(self) -> Rect {
+        self.block(0)
+    }
+
+    /// The band holding the code, or the field it is typed into. The band a passphrase is typed
+    /// into, at its height and its corners: one shell, one thing that holds a secret.
+    pub(crate) fn band(self) -> Rect {
+        self.block(1)
+    }
+
+    fn answers(self) -> Rect {
+        self.block(self.blocks().len() - 1)
+    }
+
+    /// The two words, in the order they are read: refusing first, then accepting.
+    fn labels(self) -> [&'static str; 2] {
+        [REJECT, self.accept]
+    }
+
+    fn widths(self) -> [f32; 2] {
+        self.labels()
+            .map(|label| modal::ANSWER_PILL.budgeted(label))
+    }
+
+    /// The two answers, packed against the trailing edge and each as wide as its own word.
     ///
     /// Accepting sits on the right, where every other confirm in this shell puts it, so a user
     /// pressing by muscle memory cannot refuse a pairing they meant to accept.
     pub(crate) fn button(self, zone: PromptZone) -> Rect {
-        let available = (self.panel.width - PADDING * 2.0 - BUTTON_GAP).max(0.0);
-        let width = available * 0.5;
-        let left = match zone {
-            PromptZone::Reject => self.panel.x + PADDING,
-            PromptZone::Accept => self.panel.x + PADDING + width + BUTTON_GAP,
+        let index = match zone {
+            PromptZone::Reject => 0,
+            PromptZone::Accept => 1,
         };
-        Rect::new(
-            left,
-            self.panel.y + self.panel.height - PADDING - BUTTON_HEIGHT,
-            width,
-            BUTTON_HEIGHT,
-        )
+        Modal::trailing_row(self.answers(), &self.widths(), index)
     }
 
     /// What a press lands on, or nothing.
@@ -215,29 +256,19 @@ pub(crate) fn compose<'a>(
     // of on the desktop somebody can no longer see properly.
     scene
         .shapes
-        .push(Modal::backdrop(layout.modal.scrim, palette).scaled(factor));
-    let mut panel = RoundedRect::new(
-        layout.panel,
-        CornerRadii::all(modal::RADIUS),
-        Modal::dialog_color(palette),
-    );
-    // Outlined, for the same reason every other floating panel here is: it lands over arbitrary
-    // wallpaper, and a hairline is what separates it from a backdrop that shares its tone.
-    panel.border = Some(Border {
-        width: BORDER,
-        color: palette.border,
-    });
-    scene.shapes.push(panel.scaled(factor));
+        .push(layout.modal.scrim_shape(palette).scaled(factor));
+    // The shell's sheet, and no border of its own: the scrim already parts it from everything
+    // behind, which is the reason the shared sheet gives for drawing none.
+    scene
+        .shapes
+        .push(layout.modal.dialog_shape(palette).scaled(factor));
 
+    let question = layout.question();
     scene.text.push(run(
         &scratch.question,
-        Rect::new(
-            layout.panel.x + PADDING,
-            layout.panel.y + QUESTION_TOP,
-            (layout.panel.width - PADDING * 2.0).max(0.0),
-            f32::from(QUESTION_LINES) * QUESTION_LINE_HEIGHT,
-        ),
-        layout.panel.y + QUESTION_TOP,
+        question,
+        Rect::new(question.x, question.y, question.width, QUESTION_SIZE)
+            .text_baseline(QUESTION_SIZE),
         QUESTION_SIZE,
         palette.text,
         TextAlignment::Start,
@@ -249,12 +280,17 @@ pub(crate) fn compose<'a>(
     if let Some(detail) = scratch.detail.as_ref() {
         let band = layout.band();
         scene.shapes.push(
-            RoundedRect::new(band, CornerRadii::all(BAND_RADIUS), palette.surface).scaled(factor),
+            RoundedRect::new(
+                band,
+                CornerRadii::all(field::RADIUS),
+                field::fill(false, palette),
+            )
+            .scaled(factor),
         );
         scene.text.push(run(
             detail,
             band,
-            band.y + band.height * 0.5 + CODE_SIZE * 0.35,
+            band.text_baseline(CODE_SIZE),
             CODE_SIZE,
             palette.text,
             TextAlignment::Center,
@@ -265,7 +301,7 @@ pub(crate) fn compose<'a>(
     }
 
     for (zone, label) in [
-        (PromptZone::Reject, "Reject"),
+        (PromptZone::Reject, REJECT),
         (PromptZone::Accept, scratch.accept),
     ] {
         let bounds = layout.button(zone);
@@ -277,14 +313,15 @@ pub(crate) fn compose<'a>(
             (PromptZone::Reject, true) => palette.surface_hover,
             (PromptZone::Reject, false) => palette.surface,
         };
-        scene
-            .shapes
-            .push(RoundedRect::new(bounds, CornerRadii::all(BUTTON_RADIUS), fill).scaled(factor));
+        // A capsule, which is what every answer and every pill in this shell is.
+        scene.shapes.push(
+            RoundedRect::new(bounds, CornerRadii::all(bounds.height * 0.5), fill).scaled(factor),
+        );
         scene.text.push(run(
             label,
             bounds,
-            bounds.y + bounds.height * 0.5 + BUTTON_SIZE * 0.35,
-            BUTTON_SIZE,
+            bounds.text_baseline(modal::ANSWER_TEXT_SIZE),
+            modal::ANSWER_TEXT_SIZE,
             match zone {
                 PromptZone::Accept => palette.on_accent,
                 PromptZone::Reject => palette.text,
@@ -399,6 +436,11 @@ mod tests {
         }
     }
 
+    /// The question every geometry test below is measured against, and the strings it draws.
+    fn confirming() -> PromptStrings {
+        PromptStrings::new(&request(PairingPrompt::Confirm { passkey: 42 }), "", 0)
+    }
+
     fn request(prompt: PairingPrompt) -> PairingRequest {
         PairingRequest {
             name: None,
@@ -411,7 +453,7 @@ mod tests {
     fn accepting_sits_where_every_other_confirm_in_this_shell_sits() {
         // On the right. A user pressing by muscle memory must not refuse a pairing they meant to
         // accept, and the two must not overlap at all.
-        let layout = PromptLayout::new(1920, 1080);
+        let layout = PromptLayout::new(1920, 1080, &confirming());
         let accept = layout.button(PromptZone::Accept);
         let reject = layout.button(PromptZone::Reject);
 
@@ -428,7 +470,7 @@ mod tests {
     fn only_the_two_answers_answer() {
         // The question and the code are inert. A stray press anywhere near a pairing dialog must
         // not be able to confirm one.
-        let layout = PromptLayout::new(1920, 1080);
+        let layout = PromptLayout::new(1920, 1080, &confirming());
         let accept = layout.button(PromptZone::Accept);
 
         assert_eq!(
@@ -542,7 +584,7 @@ mod tests {
     #[test]
     fn a_question_composes_at_every_size_a_surface_goes_through() {
         for (width, height) in [(0, 0), (1, 1), (200, 120), (1920, 1080), (3840, 2160)] {
-            let layout = PromptLayout::new(width, height);
+            let layout = PromptLayout::new(width, height, &confirming());
             let scratch =
                 PromptStrings::new(&request(PairingPrompt::Confirm { passkey: 42 }), "", 0);
             let scene = compose(layout, None, 1.0, &Theme::DEFAULT.palette, &scratch);
@@ -565,7 +607,7 @@ mod tests {
 
     #[test]
     fn the_dialog_sits_on_a_scrim_that_covers_the_whole_surface() {
-        let layout = PromptLayout::new(1920, 1080);
+        let layout = PromptLayout::new(1920, 1080, &confirming());
         let scratch = PromptStrings::new(&request(PairingPrompt::Confirm { passkey: 42 }), "", 0);
         let scene = compose(layout, None, 1.0, &Theme::DEFAULT.palette, &scratch);
 
@@ -604,7 +646,7 @@ mod tests {
         // This is the one band in the shell that is read rather than typed into, so it keeps the
         // size and the centring that a comparison needs. A password field elsewhere takes its own
         // panel's reading size and lays out from its leading edge; the two are not the same thing.
-        let layout = PromptLayout::new(1920, 1080);
+        let layout = PromptLayout::new(1920, 1080, &confirming());
         let scratch = PromptStrings::new(&request(PairingPrompt::Confirm { passkey: 42 }), "", 0);
         let scene = compose(layout, None, 1.0, &Theme::DEFAULT.palette, &scratch);
         let code = scene
@@ -614,11 +656,53 @@ mod tests {
             .expect("the code");
 
         assert_eq!(code.style.size, CODE_SIZE);
-        assert!(CODE_SIZE > QUESTION_SIZE);
-        assert!(CODE_SIZE > BUTTON_SIZE);
         assert_eq!(
             code.constraint.expect("the code is constrained").alignment,
             TextAlignment::Center
         );
+    }
+
+    /// The one rule this surface owes the shell: it is measured like the other question.
+    ///
+    /// A pairing question and a Wi-Fi passphrase are the same act — the shell stopping to ask one
+    /// thing over a dimmed screen — so they are laid out by the same vocabulary rather than by two
+    /// sets of numbers that happen to look close. Everything asserted here is read from the shared
+    /// modules, so the day one of them moves this fails rather than the two drifting apart.
+    #[test]
+    fn a_pairing_question_is_measured_like_the_shell_s_other_question() {
+        use crate::shared::ui::{field, pill};
+        let palette = &Theme::DEFAULT.palette;
+        let layout = PromptLayout::new(1920, 1080, &confirming());
+        let scratch = PromptStrings::new(&request(PairingPrompt::Confirm { passkey: 42 }), "", 0);
+        let scene = compose(layout, None, 1.0, palette, &scratch);
+
+        // The sheet is the shell's sheet. No border of its own: the scrim under it is what parts
+        // it from everything behind, which is the reason `dialog_shape` gives for having none.
+        assert_eq!(scene.shapes[1], layout.modal.dialog_shape(palette));
+
+        // The dialog is as tall as what it holds, like every other modal here, rather than a
+        // number that has to be edited by hand when a block changes.
+        assert_eq!(
+            layout.panel.height,
+            Modal::content_height(&layout.blocks()) + modal::PADDING * 2.0
+        );
+
+        // The band a code is read from is the band a passphrase is typed into.
+        let band = layout.band();
+        assert_eq!(band.height, field::HEIGHT);
+        assert_eq!(band, layout.modal.block(&layout.blocks(), 1));
+
+        // The answers are the shell's pills, packed against the trailing edge and each as wide as
+        // its own word — not two halves of the sheet.
+        let accept = layout.button(PromptZone::Accept);
+        let reject = layout.button(PromptZone::Reject);
+        for button in [accept, reject] {
+            assert_eq!(button.height, pill::HEIGHT);
+        }
+        assert_eq!(accept.width, modal::ANSWER_PILL.budgeted("Confirm"));
+        assert_eq!(reject.width, modal::ANSWER_PILL.budgeted("Reject"));
+        let content = layout.modal.content();
+        assert_eq!(accept.x + accept.width, content.x + content.width);
+        assert_eq!(reject.x + reject.width + modal::GAP, accept.x);
     }
 }

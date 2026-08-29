@@ -10,6 +10,7 @@
 //! Sourced from [`crate::theme`] for the reason [`super::field`] gives: the ladder is the shell's
 //! vocabulary, and a surface that named its own measurements would be a copy wearing a shared name.
 
+use super::pill::{self, Pill};
 use super::{Color, CornerRadii, Rect, RoundedRect};
 use crate::theme::{Metrics, Palette, Theme};
 
@@ -25,6 +26,20 @@ pub(crate) const PADDING: f32 = METRICS.space.xl;
 pub(crate) const GAP: f32 = METRICS.space.lg;
 /// The dialog's corners: the shell's panel step, which is what a sheet this size is.
 pub(crate) const RADIUS: f32 = METRICS.radius.xl;
+/// What one of a modal's answers measures: the shell's labelled pill, at a dialog's own padding.
+///
+/// Height and the rule — an answer is its word plus its padding, rounded to a capsule — are
+/// [`pill`]'s, shared with the rows a question opens over. Only the padding is a dialog's own: a
+/// pair of answers is the one thing on screen being asked for, and it carries more air around its
+/// words than a row of commands packed across a card does.
+///
+/// Here rather than in one of the two questions that draw them, because that is what the last two
+/// dialogs proved: the pairing question restated every one of these numbers slightly differently
+/// and read as a second program's window opening over the first.
+pub(crate) const ANSWER_PILL: Pill = Pill::new(pill::HEIGHT, METRICS.space.lg * 2.0);
+/// A word on an answer, at the size this shell sets every action word in.
+pub(crate) const ANSWER_TEXT_SIZE: f32 = METRICS.typography.caption;
+
 /// The closest the dialog may come to a screen edge. A modal is not anchored to anything, so it
 /// keeps the same air outside it that it keeps inside it, and a short display shrinks the dialog
 /// rather than pushing it off the screen.
