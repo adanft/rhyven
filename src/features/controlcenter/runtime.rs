@@ -222,6 +222,16 @@ pub(crate) struct ControlCenterFeature {
     worker: Option<RefreshWorker>,
     applied_generation: u64,
     pending_refresh: bool,
+    /// A level whose write has been let go of and whose reading has not come back yet.
+    ///
+    /// Kept rather than read for, because the reading that answers it is the worker's. The panel
+    /// runs its own connection to the sound server for anything it asks on this thread, and that
+    /// connection has its own cache of what every level is set to — filled by the change coming
+    /// back around from a write made on the *other* one. Asked here a quarter of a second after
+    /// the hand let go, it answers with the value from before the write, which the panel then
+    /// adopts: the slider jumps back, and the log says the machine refused a change it had
+    /// already made.
+    settled: Option<(ControlId, u8)>,
     pending_actions: VecDeque<WorkerAction>,
     /// The system bus, absent when there is none to reach. Without it the network, Bluetooth,
     /// and power rows simply do not appear — the panel still offers whatever else it can.
@@ -446,6 +456,7 @@ impl Default for ControlCenterFeature {
             worker: RefreshWorker::new(),
             applied_generation: 0,
             pending_refresh: false,
+            settled: None,
             pending_actions: VecDeque::new(),
             typed: TextInput::default(),
             revealed: false,
@@ -684,6 +695,8 @@ impl ControlCenterFeature {
             // leaves it standing when the worker was too busy to take it. Clearing it dropped
             // that request, and whatever asked for it waited for the next three-second turn.
             self.settle_wifi_attempt(now);
+            // After the readings above are in, because what it compares is what they say.
+            self.report_settled();
             due = true;
         }
         // Taken on its own rather than with the reading above, because it has to survive a stale
@@ -939,28 +952,38 @@ impl ControlCenterFeature {
             return false;
         };
         self.draft = None;
-        self.audio = audio::query();
-        self.streams = audio::streams();
-        self.brightness = backlight::read();
+        // Asked of the worker rather than read here. The worker is the thread that wrote this
+        // level and waited for the sound server to say so, and the reading it takes afterwards
+        // is that same connection answering — where a reading taken on this thread would be a
+        // second connection answering from a cache the write never touched.
+        self.settled = Some((draft.id, draft.percent));
+        self.pending_refresh = true;
+        true
+    }
+
+    /// Compares a settled level against what the reading that followed it says.
+    ///
+    /// Only once, and only against a reading taken after the write: a value the machine clamped
+    /// or refused is worth saying, and one that simply had not arrived yet is not.
+    fn report_settled(&mut self) {
+        let Some((id, asked)) = self.settled.take() else {
+            return;
+        };
         let actual = self
             .rows_for_state()
             .into_iter()
-            .find(|row| row.id == draft.id)
+            .find(|row| row.id == id)
             .and_then(|row| match row.kind {
                 ControlKind::Slider { value, .. } => Some(value),
                 _ => None,
             });
-        if let Some(actual) = actual.filter(|actual| *actual != draft.percent) {
+        if let Some(actual) = actual.filter(|actual| *actual != asked) {
             crate::platform::log::line(
                 crate::platform::log::Level::State,
                 "controlcenter.slider",
-                &format!(
-                    "asked for {}% and the machine reports {actual}%",
-                    draft.percent
-                ),
+                &format!("asked for {asked}% and the machine reports {actual}%"),
             );
         }
-        true
     }
 
     /// Asks the adapter to look again, and brings the read-back forward to meet the answer.
@@ -2512,6 +2535,7 @@ mod tests {
             worker: None,
             applied_generation: 0,
             pending_refresh: false,
+            settled: None,
             pending_actions: VecDeque::new(),
             typed: TextInput::default(),
             revealed: false,
@@ -3090,6 +3114,38 @@ mod tests {
             feature.rows[row].kind,
             ControlKind::Slider { value: 100, .. }
         ));
+    }
+
+    /// The reading that answers a settled level is the worker's, not one taken here.
+    #[test]
+    fn a_settled_level_waits_for_the_workers_reading_rather_than_taking_its_own() {
+        let (mut feature, _writes) = observed_fixture();
+        let row = slider_row(&feature);
+        let id = feature.rows[row].id;
+        let held = feature.audio;
+        feature.slide_to(row, 33);
+        // Let go, and then let its quarter-second pass.
+        feature.draft = feature.draft.map(|draft| SliderDraft {
+            settles_at: Some(Instant::now() - Duration::from_millis(1)),
+            ..draft
+        });
+
+        assert!(feature.settle_draft(Instant::now()));
+
+        assert!(feature.draft.is_none(), "the draft ended");
+        assert_eq!(
+            feature.settled,
+            Some((id, 33)),
+            "and what it asked for is remembered for the reading to answer"
+        );
+        assert!(feature.pending_refresh, "which the worker is asked to take");
+        // And nothing was read here. A reading taken on this thread comes from a second
+        // connection to the sound server whose cache the write never touched, so it answers with
+        // the value from before it — which the panel would then adopt, snapping the slider back.
+        assert_eq!(
+            feature.audio, held,
+            "the panel's own reading was not replaced by one taken on this thread"
+        );
     }
 
     #[test]
