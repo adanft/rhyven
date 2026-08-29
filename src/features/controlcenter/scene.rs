@@ -1914,8 +1914,14 @@ fn draw_app_level(
             mute,
             if muted && !hovered {
                 colors.accent
+            } else if hovered {
+                colors.control.hover
             } else {
-                colors.control.fill(hovered)
+                // The panel's own ground, which is what a card's badge sits on when the thing it
+                // switches is off — a hole in the row rather than a chip raised out of it. This
+                // wore the raised surface instead, so the one control on an application's row
+                // stood proud of every badge above it while saying the same kind of thing.
+                colors.panel
             },
         ));
         scene.text.push(glyph_text(
@@ -6153,6 +6159,37 @@ mod tests {
         let glyphs = compose(view(&controls)).rotated_icon_glyphs;
         assert_eq!(glyphs.len(), 1);
         assert_eq!(glyphs[0].glyph.content, "\u{f110}");
+    }
+
+    /// An application's mute sits on the same ground a card's badge does.
+    #[test]
+    fn an_applications_mute_is_a_hole_in_its_row_and_not_a_chip_on_it() {
+        let controls = vec![app_row("mpv", 60, false, model::AppStream::default())];
+        let colors = Colors::resolve(&Theme::DEFAULT.palette);
+        let layout = Layout::anchored(1920, 1080, 960.0, &controls, 0);
+        let mute = layout
+            .mute(&controls, 0)
+            .expect("an application's level carries one");
+        let filled = |hover: Option<ControlTarget>| {
+            let mut panel = view(&controls);
+            panel.pointer_hover = hover;
+            compose(panel)
+                .shapes
+                .iter()
+                .find(|shape| shape.bounds == mute)
+                .map(|shape| shape.fill)
+        };
+
+        assert_eq!(
+            filled(None),
+            Some(colors.panel),
+            "it used to stand proud of every badge above it, on the raised surface"
+        );
+        assert_ne!(filled(None), Some(colors.control.background));
+        assert_eq!(
+            filled(Some(ControlTarget::Mute(0))),
+            Some(colors.control.hover)
+        );
     }
 
     /// A knob answers the pointer the way every other control on this panel does.
