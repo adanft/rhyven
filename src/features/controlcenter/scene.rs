@@ -418,7 +418,9 @@ impl Layout {
             }
             // A compact report is a card among cards and takes the card height — the reference
             // sizes every card the same 54. The taller info height belongs to the detail
-            // reports, which stack a name over an address.
+            // reports, which stack a name over an address, and a report with nothing to stack
+            // keeps it too: the row's own height is untouched so nothing above or below it
+            // moves, and the lone name centres in it rather than holding the upper line's place.
             Some(ControlKind::Info { .. }) if controls[index].is_compact() => ROW_HEIGHT,
             Some(ControlKind::Info { .. }) => INFO_HEIGHT,
             Some(ControlKind::Heading | ControlKind::Scan { .. }) => HEADING_HEIGHT,

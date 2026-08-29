@@ -958,12 +958,10 @@ pub(crate) fn bluetooth_adapter_control(adapter: &AdapterInfo) -> Control {
         glyph: GLYPH_BLUETOOTH_ADAPTER,
         label: adapter.name.clone(),
         kind: ControlKind::Info {
-            // What the glyph's press toggles, in the reference's own words. The connection
-            // count already lives on the Bluetooth card above; repeating it here would spend
-            // the one line this row has on a fact said louder elsewhere.
-            detail: Some("Discoverable by nearby devices".to_owned()),
-            // Discoverable is worth saying out loud: it is the state where anything nearby can
-            // see this machine, and it is meant to last a minute rather than a session.
+            // Nothing. The line under the name used to spell out what the word beside it already
+            // says: the state reads "Visible" or "Hidden", and "Discoverable by nearby devices"
+            // is that same fact written long, on a row whose one job is to name the adapter.
+            detail: None,
             // The reference's words: a powered adapter reports whether anything nearby can
             // see it, which is the one state here that is meant to last a minute, not a session.
             state: if !adapter.powered {
@@ -2956,14 +2954,19 @@ mod tests {
     }
 
     #[test]
-    fn the_adapter_row_explains_what_its_press_toggles() {
-        // The reference's own words: the detail line labels discoverability, which is the one
-        // thing pressing this row changes. The connection count lives on the Bluetooth card.
-        let ControlKind::Info { detail, .. } = bluetooth_adapter_control(&radio(true, false)).kind
-        else {
-            panic!("the adapter must draw as an info row");
-        };
-        assert_eq!(detail.as_deref(), Some("Discoverable by nearby devices"));
+    fn the_adapter_row_names_the_adapter_and_says_the_rest_in_one_word() {
+        // It used to spell out "Discoverable by nearby devices" under the name, which is the
+        // word beside it written long: the state already reads Visible or Hidden, and a line
+        // that repeats the line next to it is a line the row spent on nothing.
+        for (discoverable, word) in [(true, "Visible"), (false, "Hidden")] {
+            let ControlKind::Info { detail, state, .. } =
+                bluetooth_adapter_control(&radio(true, discoverable)).kind
+            else {
+                panic!("the adapter must draw as an info row");
+            };
+            assert_eq!(detail, None);
+            assert_eq!(state, word);
+        }
     }
 
     #[test]
