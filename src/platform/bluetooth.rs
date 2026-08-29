@@ -123,11 +123,44 @@ pub(crate) struct Device {
     pub name: String,
     pub paired: bool,
     pub connected: bool,
+    /// Whether this machine accepts the device's connections without asking again.
+    ///
+    /// Read as well as written, because it decides an act rather than only recording one: while
+    /// a device is untrusted BlueZ asks the agent to authorise every service it wants to use, and
+    /// a phone offers more than a dozen. That is the pairing question appearing five times over —
+    /// not one question repeated, but one per profile.
+    pub trusted: bool,
     /// The kind BlueZ decoded from the device's class — `audio-headset`, `input-mouse` — for
     /// the mark a list row draws ahead of the name. Absent when BlueZ decoded nothing.
     pub icon: Option<String>,
     /// The battery percentage, for the devices that report one.
     pub battery: Option<u8>,
+}
+
+/// What pressing a device's own control does, given what the adapter says about it.
+///
+/// One decision in one place. It used to be taken twice — once by the worker choosing which call
+/// to make, and once by the panel choosing what to wait for — and two readings of the same three
+/// booleans is how the panel ended up waiting for a state nobody had asked for.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum DeviceAct {
+    /// Bond, then trust, then bring the link up. `Pair` bonds and stops there, so a press that
+    /// meant "use this" is only half done when it returns — and the trust in the middle is what
+    /// stops BlueZ asking to authorise every profile the device then wants.
+    Pair,
+    /// Bring the link up on a device already bonded, trusting it first because nothing has.
+    TrustAndConnect,
+    Connect,
+    Disconnect,
+}
+
+pub(crate) const fn act_for(device: &Device) -> DeviceAct {
+    match (device.connected, device.paired, device.trusted) {
+        (true, ..) => DeviceAct::Disconnect,
+        (false, true, true) => DeviceAct::Connect,
+        (false, true, false) => DeviceAct::TrustAndConnect,
+        (false, false, _) => DeviceAct::Pair,
+    }
 }
 
 /// Turns a hardware address into the object path BlueZ publishes it under.
@@ -176,6 +209,15 @@ pub(crate) fn devices(bus: Option<&SystemBus>) -> Vec<Device> {
                     interface: DEVICE,
                     name: "Icon",
                 })
+            }),
+            trusted: bus.is_some_and(|bus| {
+                bus.bool(Property {
+                    service: BLUEZ,
+                    path: &path,
+                    interface: DEVICE,
+                    name: "Trusted",
+                })
+                .unwrap_or(false)
             }),
             battery: bus.and_then(|bus| {
                 bus.u8(Property {
@@ -308,6 +350,42 @@ fn device_call(bus: &SystemBus, path: &str, method: &'static str) -> bool {
 mod tests {
     use super::*;
 
+    /// One press, and what it means in every state a device can be in.
+    ///
+    /// Taken here and nowhere else. It used to be decided twice — once by the worker choosing the
+    /// call and once by the panel choosing what to wait for — and the two disagreed about what
+    /// pairing was: `Pair` bonds and stops, so the panel waited for a connection nobody had asked
+    /// for while the device sat there bonded and idle.
+    #[test]
+    fn one_press_means_one_act_whatever_state_the_device_is_in() {
+        let device = |paired, trusted, connected| Device {
+            path: "/org/bluez/hci0/dev_AA".to_owned(),
+            name: "Headphones".to_owned(),
+            paired,
+            trusted,
+            connected,
+            icon: None,
+            battery: None,
+        };
+
+        // Unknown: bond with it. Everything else follows from that landing.
+        assert_eq!(act_for(&device(false, false, false)), DeviceAct::Pair);
+        // Bonded but never trusted — a pairing that came from the other end, or one whose trust
+        // never landed. Trust it before the link goes up, or BlueZ asks to authorise every
+        // profile the device wants and the question comes back once per profile.
+        assert_eq!(
+            act_for(&device(true, false, false)),
+            DeviceAct::TrustAndConnect
+        );
+        // Bonded and trusted: nothing to do but bring it up. This is the second press on a device
+        // used before, which is the one press that always worked.
+        assert_eq!(act_for(&device(true, true, false)), DeviceAct::Connect);
+        // Up: the press takes it down, whatever else is true of it.
+        for trusted in [true, false] {
+            assert_eq!(act_for(&device(true, trusted, true)), DeviceAct::Disconnect);
+        }
+    }
+
     #[test]
     fn an_address_becomes_the_path_bluez_publishes_it_under() {
         assert_eq!(
@@ -365,6 +443,7 @@ mod tests {
                 path: "/c".into(),
                 name: "Zulu".into(),
                 paired: false,
+                trusted: false,
                 connected: false,
                 icon: None,
                 battery: None,
@@ -373,6 +452,7 @@ mod tests {
                 path: "/a".into(),
                 name: "Alpha".into(),
                 paired: true,
+                trusted: true,
                 connected: false,
                 icon: None,
                 battery: None,
@@ -381,6 +461,7 @@ mod tests {
                 path: "/b".into(),
                 name: "Bravo".into(),
                 paired: true,
+                trusted: true,
                 connected: true,
                 icon: None,
                 battery: None,

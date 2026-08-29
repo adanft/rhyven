@@ -94,6 +94,15 @@ enum DeviceAim {
 }
 
 impl DeviceAim {
+    /// What the panel is waiting for, given what the worker is about to do.
+    const fn of(act: bluetooth::DeviceAct) -> Self {
+        match act {
+            bluetooth::DeviceAct::Pair => Self::Pair,
+            bluetooth::DeviceAct::Connect | bluetooth::DeviceAct::TrustAndConnect => Self::Connect,
+            bluetooth::DeviceAct::Disconnect => Self::Disconnect,
+        }
+    }
+
     /// What the adapter has to report for the wait to be over.
     fn reached(self, device: &BluetoothDevice) -> bool {
         match self {
@@ -1584,17 +1593,16 @@ impl ControlCenterFeature {
                 )))
             }
             ControlIntent::UseBluetoothDevice { path } => {
-                // Read the same way the worker reads it, so the mark waits for the act that was
-                // actually performed rather than for one it assumed.
-                let aim = match self
+                // Read from the same decision the worker acts on, rather than from a second
+                // reading of the same three booleans — two readings is how the mark ended up
+                // waiting for a state nobody had asked for.
+                let aim = self
                     .bluetooth_devices
                     .iter()
                     .find(|device| device.path == path)
-                {
-                    Some(device) if device.connected => DeviceAim::Disconnect,
-                    Some(device) if device.paired => DeviceAim::Connect,
-                    _ => DeviceAim::Pair,
-                };
+                    .map_or(DeviceAim::Pair, |device| {
+                        DeviceAim::of(bluetooth::act_for(device))
+                    });
                 if self.pending_bluetooth_attempt.is_none() {
                     self.pending_bluetooth_attempt =
                         Some((path.clone(), aim, Instant::now() + aim.deadline()));
@@ -3930,6 +3938,7 @@ mod tests {
             path: path.into(),
             name: "Headphones".into(),
             paired: false,
+            trusted: false,
             connected: false,
             icon: None,
             battery: None,
@@ -3981,6 +3990,7 @@ mod tests {
             path: path.into(),
             name: "Headphones".into(),
             paired: false,
+            trusted: false,
             connected: false,
             icon: None,
             battery: None,
@@ -4041,6 +4051,7 @@ mod tests {
                 path: path.into(),
                 name: "Headphones".into(),
                 paired,
+                trusted: paired,
                 connected,
                 icon: None,
                 battery: None,
@@ -4095,6 +4106,7 @@ mod tests {
             path: path.into(),
             name: "Headphones".into(),
             paired: false,
+            trusted: false,
             connected: false,
             icon: None,
             battery: None,
@@ -4153,6 +4165,7 @@ mod tests {
             path: "/org/bluez/hci0/dev_11_22_33_44_55_66".into(),
             name: "Headphones".into(),
             paired: true,
+            trusted: true,
             connected: false,
             icon: None,
             battery: None,

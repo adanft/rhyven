@@ -555,12 +555,23 @@ fn apply_intent(
                     .flatten()
                     .find(|device| device.path == *path)
             {
-                if device.connected {
-                    bluetooth::disconnect(bus, path);
-                } else if device.paired {
-                    bluetooth::connect(bus, path);
-                } else {
-                    bluetooth::pair(bus, path);
+                match bluetooth::act_for(device) {
+                    bluetooth::DeviceAct::Disconnect => {
+                        bluetooth::disconnect(bus, path);
+                    }
+                    bluetooth::DeviceAct::Connect => {
+                        bluetooth::connect(bus, path);
+                    }
+                    // Trusted before the link goes up, never after: an untrusted device makes
+                    // BlueZ ask the agent to authorise every profile it wants, and a phone offers
+                    // more than a dozen. That is the pairing question appearing five times over.
+                    bluetooth::DeviceAct::TrustAndConnect => {
+                        bluetooth::trust(bus, path);
+                        bluetooth::connect(bus, path);
+                    }
+                    bluetooth::DeviceAct::Pair => {
+                        bluetooth::pair(bus, path);
+                    }
                 }
             }
         }
