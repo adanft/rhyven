@@ -790,18 +790,20 @@ impl ControlCenterFeature {
         // Only on a pairing that actually landed, and only when the link is not already up: a
         // device that came up with the bonding needs nothing, and a pairing that ran out of time
         // is not one to chase.
-        if done && aim == DeviceAim::Pair && !reached(DeviceAim::Connect, &self.bluetooth_devices) {
+        // Whatever the adapter says about the link right now. BlueZ raises one to do the bonding
+        // and drops it when the bonding ends, so a reading taken inside that second says the act
+        // is already finished — and what follows it is a device bonded and idle.
+        if done && aim == DeviceAim::Pair {
             self.pending_bluetooth_attempt = Some((
                 path.clone(),
                 DeviceAim::Connect,
                 now + DeviceAim::Connect.deadline(),
             ));
-            // Re-read rather than told what to do: the worker picks the call from the device's
-            // own state, which by now says paired, and choosing here would be a second opinion
-            // about which act this is.
-            self.submit_external(WorkerAction::Intent(ControlIntent::UseBluetoothDevice {
-                path,
-            }));
+            // Named rather than left to be read again, for the same reason: asked to choose from
+            // a reading taken inside that second, the worker chooses to disconnect.
+            self.submit_external(WorkerAction::Intent(
+                ControlIntent::ConnectBluetoothDevice { path },
+            ));
         }
         true
     }
@@ -3984,8 +3986,13 @@ mod tests {
             "the press left no mark on the row it was aimed at"
         );
 
-        // And it settles when the adapter reports what was asked for, not on a timer.
+        // It settles when the adapter reports what was asked for, not on a timer — and a pairing
+        // that landed goes on to the link, so the row keeps saying so through both halves.
         feature.bluetooth_devices[0].paired = true;
+        assert!(feature.settle_bluetooth_attempt(Instant::now()));
+        feature.rebuild();
+        assert_eq!(action(&feature), Some(RowAction::Busy), "still connecting");
+
         feature.bluetooth_devices[0].connected = true;
         assert!(feature.settle_bluetooth_attempt(Instant::now()));
         feature.rebuild();
@@ -4049,7 +4056,7 @@ mod tests {
         assert!(
             feature.pending_actions.iter().any(|action| matches!(
                 action,
-                WorkerAction::Intent(ControlIntent::UseBluetoothDevice { path: asked })
+                WorkerAction::Intent(ControlIntent::ConnectBluetoothDevice { path: asked })
                     if asked == path
             )),
             "pairing stopped halfway and waited for a second press"
@@ -4071,6 +4078,50 @@ mod tests {
         assert!(
             feature.pending_actions.is_empty(),
             "a connected device was chased anyway"
+        );
+    }
+
+    /// The link BlueZ raises to do the bonding must not be mistaken for the link being up.
+    ///
+    /// Measured on the machine: `Pair` takes about a second, and `Connected` reads true for that
+    /// second and false again the moment bonding ends. A panel reading the adapter twice a second
+    /// lands inside that window regularly — and both halves of this act used to be skipped by it.
+    /// The chain read "already connected, nothing to do" and stopped; the worker, asked to choose
+    /// again from the same reading, would have chosen to disconnect. Either way the device ends
+    /// bonded and idle, which is the two-press pairing that would not go away.
+    #[test]
+    fn a_link_raised_to_do_the_bonding_does_not_end_the_act() {
+        let path = "/org/bluez/hci0/dev_04_CD_E0_0C_10_34";
+        let mut feature = with_a_network();
+        feature.bluetooth_devices = vec![BluetoothDevice {
+            path: path.into(),
+            name: "LD-S001".into(),
+            paired: false,
+            trusted: false,
+            connected: false,
+            icon: None,
+            battery: None,
+        }];
+        feature.open_section = Some(Section::Bluetooth);
+        feature.rebuild();
+        feature.perform(ControlIntent::UseBluetoothDevice { path: path.into() });
+        feature.pending_actions.clear();
+
+        // The reading lands inside the bonding: paired already, and the adapter's own link up.
+        feature.bluetooth_devices[0].paired = true;
+        feature.bluetooth_devices[0].connected = true;
+        assert!(feature.settle_bluetooth_attempt(Instant::now()));
+
+        // The act goes on regardless, and it says exactly what it wants rather than asking for
+        // the state to be read a second time — a second reading inside that window chooses to
+        // disconnect the device the user just asked to use.
+        assert!(
+            feature.pending_actions.iter().any(|action| matches!(
+                action,
+                WorkerAction::Intent(ControlIntent::ConnectBluetoothDevice { path: asked })
+                    if asked == path
+            )),
+            "the bonding's own link was taken for the act being finished"
         );
     }
 

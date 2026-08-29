@@ -557,6 +557,15 @@ pub(crate) enum ControlIntent {
     UseBluetoothDevice {
         path: String,
     },
+    /// Bring this device's link up, whatever the adapter says about it right now.
+    ///
+    /// Named rather than read, because the one moment this is sent is the moment the adapter
+    /// cannot be trusted to say: BlueZ raises a link to do the bonding and drops it again, so a
+    /// reading taken inside that second says "connected" about a device that is about to be
+    /// idle — and asking what to do from that reading answers "disconnect it".
+    ConnectBluetoothDevice {
+        path: String,
+    },
     ToggleStreamMute {
         id: u32,
     },

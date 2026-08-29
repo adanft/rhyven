@@ -539,6 +539,15 @@ fn apply_intent(
                 bluetooth::set_discovering(bus, *value);
             }
         }
+        ControlIntent::ConnectBluetoothDevice { path } => {
+            if let Some(bus) = bus {
+                // Trusted first, always: an untrusted device makes BlueZ ask the agent to
+                // authorise every profile it wants, and setting a flag that is already set costs
+                // one property write.
+                bluetooth::trust(bus, path);
+                bluetooth::connect(bus, path);
+            }
+        }
         ControlIntent::ForgetBluetoothDevice { path } => {
             if let Some(bus) = bus {
                 bluetooth::forget(bus, path);
