@@ -137,6 +137,20 @@ pub(crate) struct Device {
     pub battery: Option<u8>,
 }
 
+/// Whether BlueZ has finished bonding with one device.
+///
+/// Read on its own rather than off the list, because the caller asking is the agent's side of the
+/// shell: it has one path and no reason to enumerate the adapter for it.
+pub(crate) fn is_paired(bus: &SystemBus, path: &str) -> bool {
+    bus.bool(Property {
+        service: BLUEZ,
+        path,
+        interface: DEVICE,
+        name: "Paired",
+    })
+    .unwrap_or(false)
+}
+
 /// What pressing a device's own control does, given what the adapter says about it.
 ///
 /// One decision in one place. It used to be taken twice — once by the worker choosing which call
