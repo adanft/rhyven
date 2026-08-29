@@ -1,13 +1,20 @@
 //! Bluetooth devices: what is around, and what to do with one.
 //!
-//! Listing goes through `bluetoothctl`, which already flattens BlueZ's object tree into one line
-//! per device. Acting goes over D-Bus, and that split is not a convenience: `Device1.Pair()`
-//! routes the pairing conversation through whichever agent is registered, which is this shell's.
-//! Asking `bluetoothctl` to pair would route it through the agent `bluetoothctl` registers for
-//! itself, and the passkey would appear in a terminal nobody has open.
+//! All of it over D-Bus, listing included.
+//!
+//! Acting had to be: `Device1.Pair()` routes the pairing conversation through whichever agent is
+//! registered, which is this shell's. Asking `bluetoothctl` to pair would route it through the
+//! agent `bluetoothctl` registers for itself, and the passkey would appear in a terminal nobody
+//! has open.
+//!
+//! Listing did not have to be, and was anyway. Three `bluetoothctl` processes a turn — one per
+//! filter — each flattening BlueZ's object tree into lines of text for this module to parse the
+//! booleans back out of, plus a property read per device for everything the tool does not print.
+//! `GetManagedObjects` is one call carrying every device and every property it has, which is
+//! fewer calls than the tool cost and no processes at all. It matters more than it used to: the
+//! panel reads twice a second while a press is still out.
 
-use super::system_bus::{Call, Property, SystemBus};
-use std::process::{Command, Stdio};
+use super::system_bus::{Call, Property, SystemBus, Variant};
 
 const BLUEZ: &str = "org.bluez";
 const ADAPTER_PATH: &str = "/org/bluez/hci0";
@@ -16,6 +23,7 @@ const ADAPTER: &str = "org.bluez.Adapter1";
 /// BlueZ publishes a device's battery on its own interface, on the same object path, and only
 /// for devices that report one.
 const BATTERY: &str = "org.bluez.Battery1";
+const OBJECT_MANAGER: &str = "org.freedesktop.DBus.ObjectManager";
 
 /// The adapter itself, as opposed to what it can see.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -177,74 +185,25 @@ pub(crate) const fn act_for(device: &Device) -> DeviceAct {
     }
 }
 
-/// Turns a hardware address into the object path BlueZ publishes it under.
-///
-/// The mapping is mechanical — colons become underscores — which is why listing can go through a
-/// tool that reports addresses while acting goes over D-Bus, with nothing having to correlate the
-/// two by name.
-pub(crate) fn device_path(address: &str) -> Option<String> {
-    let address = address.trim();
-    if address.len() != 17 || !address.bytes().all(|b| b.is_ascii_hexdigit() || b == b':') {
-        return None;
-    }
-    Some(format!("{ADAPTER_PATH}/dev_{}", address.replace(':', "_")))
-}
-
-/// Parses one `bluetoothctl devices` line: `Device AA:BB:CC:DD:EE:FF Name`.
-pub(crate) fn parse_device_line(line: &str) -> Option<(String, String)> {
-    let rest = line.trim().strip_prefix("Device ")?;
-    let (address, name) = rest.split_once(' ')?;
-    let path = device_path(address)?;
-    let name = name.trim();
-    // A device that has not announced a name reports its address again. Showing that twice is no
-    // worse than showing it once, and inventing a label would be worse than either.
-    Some((path, name.to_owned()))
-}
-
 /// Every device in range or remembered, connected first.
 ///
 /// The bus, when there is one, adds what `bluetoothctl` does not say: the kind BlueZ decoded
 /// from each device's class and its battery, both read best-effort — a device that publishes
 /// neither costs two absent properties and stays a plain row.
 pub(crate) fn devices(bus: Option<&SystemBus>) -> Vec<Device> {
-    let all = list("");
-    let paired = list("Paired");
-    let connected = list("Connected");
-
-    let mut devices: Vec<Device> = all
-        .into_iter()
-        .map(|(path, name)| Device {
-            paired: paired.iter().any(|(known, _)| *known == path),
-            connected: connected.iter().any(|(known, _)| *known == path),
-            icon: bus.and_then(|bus| {
-                bus.string(Property {
-                    service: BLUEZ,
-                    path: &path,
-                    interface: DEVICE,
-                    name: "Icon",
-                })
-            }),
-            trusted: bus.is_some_and(|bus| {
-                bus.bool(Property {
-                    service: BLUEZ,
-                    path: &path,
-                    interface: DEVICE,
-                    name: "Trusted",
-                })
-                .unwrap_or(false)
-            }),
-            battery: bus.and_then(|bus| {
-                bus.u8(Property {
-                    service: BLUEZ,
-                    path: &path,
-                    interface: BATTERY,
-                    name: "Percentage",
-                })
-            }),
-            path,
-            name,
-        })
-        .collect();
+    let Some(bus) = bus else {
+        return Vec::new();
+    };
+    let reply = bus.call_reply(
+        Call {
+            service: BLUEZ,
+            path: "/",
+            interface: OBJECT_MANAGER,
+            method: "GetManagedObjects",
+        },
+        std::ptr::null_mut(),
+    );
+    let mut devices = reply.as_ref().map(decode_devices).unwrap_or_default();
     devices.sort_by(|left, right| {
         // Connected first, then remembered, then everything else alphabetically. A list a user
         // opens is usually about something already theirs.
@@ -257,18 +216,53 @@ pub(crate) fn devices(bus: Option<&SystemBus>) -> Vec<Device> {
     devices
 }
 
-fn list(filter: &str) -> Vec<(String, String)> {
-    let mut command = Command::new("bluetoothctl");
-    command.arg("devices");
-    if !filter.is_empty() {
-        command.arg(filter);
-    }
-    let Ok(output) = command.stdin(Stdio::null()).stderr(Stdio::null()).output() else {
+/// Every device in one reply, decoded from the tree BlueZ publishes them as.
+///
+/// Pure, so the shape can be exercised against the exact bytes BlueZ sends without an adapter to
+/// send them — which is the whole reason this stopped going through a command-line tool. Reading
+/// the list used to be three `bluetoothctl` processes per turn, one per filter, each parsing a
+/// line of text back into the booleans it had just been given; and the panel reads twice a second
+/// while a press is out. This is one call that already carries every property, and it is the same
+/// tree the adapter announces changes to.
+fn decode_devices(reply: &Variant) -> Vec<Device> {
+    let Some(objects) = reply.child(0) else {
         return Vec::new();
     };
-    String::from_utf8_lossy(&output.stdout)
-        .lines()
-        .filter_map(parse_device_line)
+    (0..objects.count())
+        .filter_map(|index| {
+            let entry = objects.child(index)?;
+            let path = entry.child(0)?.as_string()?;
+            let device = entry.child(1)?.lookup(DEVICE)?;
+            // The alias first, because that is the name a person gave it and the one they will
+            // recognise, then the name it broadcasts. A device that has said neither is one BlueZ
+            // knows nothing about yet, and a row named after an object path is not a row.
+            let name = device
+                .lookup("Alias")
+                .and_then(|value| value.as_string())
+                .or_else(|| device.lookup("Name").and_then(|value| value.as_string()))?;
+            let flag = |key: &str| {
+                device
+                    .lookup(key)
+                    .and_then(|value| value.as_bool())
+                    .unwrap_or(false)
+            };
+            Some(Device {
+                paired: flag("Paired"),
+                trusted: flag("Trusted"),
+                connected: flag("Connected"),
+                icon: device.lookup("Icon").and_then(|value| value.as_string()),
+                // Its own interface on the same object, published only by the devices that
+                // report one — which is why its absence is a device without a battery rather
+                // than a device that failed to be read.
+                battery: entry
+                    .child(1)
+                    .and_then(|interfaces| interfaces.lookup(BATTERY))
+                    .and_then(|battery| battery.lookup("Percentage"))
+                    .and_then(|value| value.as_u8()),
+                path,
+                name,
+            })
+        })
         .collect()
 }
 
@@ -400,54 +394,73 @@ mod tests {
         }
     }
 
+    /// The tree BlueZ actually publishes, decoded into the rows a panel draws.
+    ///
+    /// The exact wire shape, written out rather than fetched: `GetManagedObjects` answers with
+    /// every object it manages, most of which are not devices at all — the adapter itself, the
+    /// agent manager, a device's battery on its own interface beside it. Reading it is picking
+    /// the devices out of that, and this is the one place that knows how.
     #[test]
-    fn an_address_becomes_the_path_bluez_publishes_it_under() {
-        assert_eq!(
-            device_path("AA:BB:CC:DD:EE:FF").as_deref(),
-            Some("/org/bluez/hci0/dev_AA_BB_CC_DD_EE_FF")
-        );
+    fn every_device_in_one_reply_becomes_a_row() {
+        let reply = Variant::parsed(
+            r#"(@a{oa{sa{sv}}} {
+                '/org/bluez/hci0': {
+                    'org.bluez.Adapter1': {'Powered': <true>}
+                },
+                '/org/bluez/hci0/dev_04_CD_E0_0C_10_34': {
+                    'org.bluez.Device1': {
+                        'Alias': <'LD-S001'>,
+                        'Name': <'LD S001'>,
+                        'Paired': <true>,
+                        'Trusted': <true>,
+                        'Connected': <false>,
+                        'Icon': <'audio-headset'>
+                    },
+                    'org.bluez.Battery1': {'Percentage': <byte 72>}
+                },
+                '/org/bluez/hci0/dev_11_22_33_44_55_66': {
+                    'org.bluez.Device1': {'Name': <'Nearby thing'>}
+                }
+            },)"#,
+        )
+        .expect("the reply parses");
+
+        let devices = decode_devices(&reply);
+
+        // The adapter is not a device, and neither is anything else without that interface.
+        assert_eq!(devices.len(), 2);
+
+        let known = &devices[0];
+        assert_eq!(known.path, "/org/bluez/hci0/dev_04_CD_E0_0C_10_34");
+        // The alias wins: it is the name a person gave it, and the one they will recognise.
+        assert_eq!(known.name, "LD-S001");
+        assert!(known.paired && known.trusted && !known.connected);
+        assert_eq!(known.icon.as_deref(), Some("audio-headset"));
+        // Read off the interface beside the device's own, which is where BlueZ puts it.
+        assert_eq!(known.battery, Some(72));
+
+        // Everything a device does not say is false or absent rather than a device dropped.
+        let bare = &devices[1];
+        assert_eq!(bare.name, "Nearby thing");
+        assert!(!bare.paired && !bare.trusted && !bare.connected);
+        assert_eq!(bare.icon, None);
+        assert_eq!(bare.battery, None);
     }
 
+    /// A device BlueZ knows no name for is not a row, because a row named after an object path is
+    /// not a row: nobody can check one against the thing in their hand.
     #[test]
-    fn something_that_is_not_an_address_addresses_nothing() {
-        // A malformed path would be sent to BlueZ as an object that does not exist, and the error
-        // would arrive as a failed action with no explanation.
-        assert!(device_path("").is_none());
-        assert!(device_path("AA:BB:CC").is_none());
-        assert!(device_path("ZZ:BB:CC:DD:EE:FF").is_none());
-        assert!(device_path("AA-BB-CC-DD-EE-FF").is_none());
-    }
+    fn a_device_that_has_not_said_what_it_is_called_is_not_listed() {
+        let reply = Variant::parsed(
+            r#"(@a{oa{sa{sv}}} {
+                '/org/bluez/hci0/dev_11_22_33_44_55_66': {
+                    'org.bluez.Device1': {'Paired': <false>}
+                }
+            },)"#,
+        )
+        .expect("the reply parses");
 
-    #[test]
-    fn a_listing_line_carries_the_path_and_the_name() {
-        let parsed = parse_device_line("Device 11:22:33:44:55:66 Pixel Buds Pro");
-
-        assert_eq!(
-            parsed,
-            Some((
-                "/org/bluez/hci0/dev_11_22_33_44_55_66".to_owned(),
-                "Pixel Buds Pro".to_owned()
-            ))
-        );
-    }
-
-    #[test]
-    fn a_device_with_no_name_reports_its_address_and_that_is_kept() {
-        // Inventing a label would be worse than showing the address twice.
-        let parsed = parse_device_line("Device 11:22:33:44:55:66 11-22-33-44-55-66");
-
-        assert_eq!(
-            parsed.map(|(_, name)| name),
-            Some("11-22-33-44-55-66".into())
-        );
-    }
-
-    #[test]
-    fn a_line_that_is_not_a_device_yields_nothing() {
-        assert!(parse_device_line("").is_none());
-        assert!(parse_device_line("Controller AA:BB:CC:DD:EE:FF hci0 [default]").is_none());
-        assert!(parse_device_line("Device").is_none());
-        assert!(parse_device_line("Device 11:22:33:44:55:66").is_none());
+        assert!(decode_devices(&reply).is_empty());
     }
 
     #[test]

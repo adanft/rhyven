@@ -188,7 +188,7 @@ impl Variant {
             .then(|| unsafe { g_variant_get_uint32(self.0) })
     }
 
-    fn as_u8(&self) -> Option<u8> {
+    pub(crate) fn as_u8(&self) -> Option<u8> {
         // SAFETY: as above.
         self.is("y").then(|| unsafe { g_variant_get_byte(self.0) })
     }
