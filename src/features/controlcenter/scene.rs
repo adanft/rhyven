@@ -1860,13 +1860,19 @@ fn draw_app_level(
             },
         ));
     }
+    // The knob wears the shell's control pair, like every other shape a pointer lands on: the
+    // raised surface at rest, the hover tone under the pointer. It was drawn in the text tone,
+    // which is the one colour on this panel that means words — a white disc riding an accent fill
+    // read as a gap in the track rather than as the thing that moves along it, and it said nothing
+    // when the pointer arrived.
+    let knob_hovered = highlighted(ControlTarget::Track(index));
     let mut knob = RoundedRect::new(
         handle,
         CornerRadii::all(HANDLE_SIZE * 0.5),
-        if muted {
+        if muted && !knob_hovered {
             colors.text_muted
         } else {
-            colors.text
+            colors.control.fill(knob_hovered)
         },
     );
     // The accent ring is what ties the knob to the fill it rides on.
@@ -2301,13 +2307,15 @@ fn draw_row(
             }
             if quick {
                 let handle = layout.handle(all, index, *value);
+                // The same pair the plated levels wear, for the same reason.
+                let knob_hovered = highlighted(ControlTarget::Track(index));
                 let mut knob = RoundedRect::new(
                     handle,
                     CornerRadii::all(HANDLE_SIZE * 0.5),
-                    if muted {
+                    if muted && !knob_hovered {
                         colors.text_muted
                     } else {
-                        colors.text
+                        colors.control.fill(knob_hovered)
                     },
                 );
                 // The accent ring is what ties the knob to the fill it rides on.
@@ -6079,6 +6087,40 @@ mod tests {
         assert_eq!(glyphs[0].glyph.content, "\u{f110}");
     }
 
+    /// A knob answers the pointer the way every other control on this panel does.
+    #[test]
+    fn a_levels_knob_takes_the_hover_tone_and_never_the_text_one() {
+        for controls in [
+            vec![quick_row(60)],
+            vec![app_row("mpv", 60, false, model::AppStream::default())],
+        ] {
+            let colors = Colors::resolve(&Theme::DEFAULT.palette);
+            let layout = Layout::anchored(1920, 1080, 960.0, &controls, 0);
+            let knob = layout.handle(&controls, 0, 60);
+            let knob_fill = |hover| {
+                let mut view = view(&controls);
+                view.pointer_hover = hover;
+                compose(view)
+                    .shapes
+                    .iter()
+                    .find(|shape| shape.bounds == knob)
+                    .map(|shape| shape.fill)
+            };
+
+            assert_eq!(
+                knob_fill(None),
+                Some(colors.control.fill(false)),
+                "at rest it is the surface behind it, not the tone words are written in"
+            );
+            assert_eq!(
+                knob_fill(Some(ControlTarget::Track(0))),
+                Some(colors.control.fill(true)),
+                "and under the pointer it is the hover tone the rest of the panel uses"
+            );
+            assert_ne!(knob_fill(None), Some(colors.text));
+        }
+    }
+
     /// The scan control as one row, hovered or not.
     fn scan_control(controls: &[Control], hover: Option<ControlTarget>) -> OverlayScene {
         let mut view = view(controls);
@@ -6662,7 +6704,7 @@ mod tests {
             );
             assert!(
                 scene.shapes.iter().any(|shape| shape.bounds == knob
-                    && shape.fill == colors.text
+                    && shape.fill == colors.control.fill(false)
                     && shape
                         .border
                         .is_some_and(|border| border.color == colors.accent)),
