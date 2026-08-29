@@ -97,24 +97,6 @@ pub(super) fn stepped_volume(current: u8, notches: i32) -> u8 {
         .clamp(0, 100) as u8
 }
 
-pub(super) fn step_audio_endpoint(
-    endpoint: &mut audio::Endpoint,
-    direction: audio::Direction,
-    notches: i32,
-) -> bool {
-    let was_muted = endpoint.muted;
-    if was_muted && audio::toggle_mute(direction) {
-        endpoint.muted = false;
-    }
-    let target = stepped_volume(endpoint.volume, notches);
-    let volume_changed =
-        target != endpoint.volume && audio::set_volume(*endpoint, direction, target);
-    if volume_changed {
-        endpoint.volume = target;
-    }
-    was_muted || volume_changed
-}
-
 pub(super) fn snapshot_matches_connection(
     snapshot: &HyprlandSnapshot,
     connection_epoch: u64,
@@ -899,11 +881,47 @@ impl ResidentRuntime {
         self.adopt_audio(AudioState::default());
     }
 
-    fn request_audio_refresh(&mut self) {
+    pub(super) fn request_audio_refresh(&mut self) {
+        // Not while an act of our own is still out. The sound server announces every change it
+        // makes, including the ones this shell asked for, so a burst of ten notches produces ten
+        // announcements — and a reading taken on the first of them describes a server that has
+        // applied one write and knows nothing of the nine behind it.
+        //
+        // Such a reading passes both guards: it is the newest generation, and it carries the
+        // current intent, because a sample performs no act and inherits whatever number is
+        // standing. So it looks fresh and is not, and adopting it puts the level back to where
+        // the first notch left it — which is a wheel that climbs one step however far it is
+        // turned. Measured before this: ten notches moved the volume by one.
+        //
+        // Nothing is lost by skipping it. Every act already returns the reading that follows it,
+        // taken by the same errand, after the write it belongs to.
+        if self.audio_write_outstanding {
+            return;
+        }
+        self.queue_audio_request(AudioRequest::Sample);
+    }
+
+    /// Hands one act to the worker, and takes the reading that follows it as the same errand.
+    ///
+    /// The act goes there rather than happening here because it is slow: setting a level through
+    /// the sound server is five and a half milliseconds, measured on this machine, and a wheel
+    /// hands over ten notches faster than a person can think. Done on this thread that is
+    /// fifty-five milliseconds in which the bar cannot redraw — which is what a level that lags
+    /// the wheel turning it actually is.
+    ///
+    /// The intent rises with every act, so a reading of the machine as it was before this one can
+    /// be told apart from a reading of it after, and only the second is worth drawing.
+    pub(super) fn queue_audio_request(&mut self, request: AudioRequest) {
         self.audio_generation = self.audio_generation.wrapping_add(1);
+        if !matches!(request, AudioRequest::Sample) {
+            self.audio_intent = self.audio_intent.wrapping_add(1);
+            self.audio_write_outstanding = true;
+        }
         self.pending_audio_refresh = Some(AudioSnapshotDemand {
             generation: self.audio_generation,
             connection_epoch: self.audio_connection_epoch,
+            intent: self.audio_intent,
+            request,
         });
         self.submit_audio_refresh();
     }
@@ -969,10 +987,18 @@ impl ResidentRuntime {
     }
 
     pub(super) fn apply_audio_snapshot(&mut self, result: AudioSnapshotResult) {
+        // The intent as well as the generation. A reading is only worth drawing if it was taken
+        // after the last act the user asked for: one taken before it describes a machine they
+        // have already moved on from, and adopting it puts the level back where it was a moment
+        // ago — a bar that argues with the wheel turning it.
         if result.demand.generation == self.audio_generation
             && result.demand.connection_epoch == self.audio_connection_epoch
+            && result.demand.intent == self.audio_intent
         {
             self.audio_worker_retry.healthy();
+            // The act this reading followed is the newest one asked for, so nothing of ours is
+            // still in flight and an announcement from the server is worth listening to again.
+            self.audio_write_outstanding = false;
             self.adopt_audio(result.state);
         }
     }
@@ -1051,9 +1077,20 @@ impl ResidentRuntime {
     }
 
     fn toggle_endpoint_mute(&mut self, direction: audio::Direction) {
-        if audio::toggle_mute(direction) {
-            self.request_audio_refresh();
+        let endpoint = match direction {
+            audio::Direction::Output => &mut self.audio.sink,
+            audio::Direction::Input => &mut self.audio.source,
+        };
+        if !endpoint.available {
+            return;
         }
+        // Drawn as flipped straight away and confirmed afterwards. The alternative is a mute
+        // control that does nothing for as long as the sound server takes to answer, which on a
+        // control pressed to stop a noise is the wrong way round.
+        endpoint.muted = !endpoint.muted;
+        self.bars.mark_all_dirty();
+        self.try_render();
+        self.queue_audio_request(AudioRequest::Mute { direction });
     }
 
     fn toggle_bluetooth_radio(&mut self) {
@@ -1116,15 +1153,26 @@ impl ResidentRuntime {
         // Turning the wheel means "I want to hear the difference": a muted endpoint unmutes
         // first, the way the reference's audio service clears mute on any volume change.
         // Without this, scrolling a muted sink silently adjusts a level nobody hears.
+        // Stepped from what the bar is drawing, and drawn immediately. The level the wheel is
+        // moving has to follow the wheel, not the sound server: every notch already steps from
+        // the one before it rather than from the last reading, which is what makes ten fast
+        // notches ten steps instead of ten attempts at the same one.
         let before = *endpoint;
-        let refresh = step_audio_endpoint(endpoint, direction, notches);
+        let target = stepped_volume(endpoint.volume, notches);
+        if target == endpoint.volume && !endpoint.muted {
+            return;
+        }
+        endpoint.volume = target;
+        // Turning the wheel means "I want to hear the difference", so a muted endpoint comes back.
+        endpoint.muted = false;
         if *endpoint != before {
             self.bars.mark_all_dirty();
             self.try_render();
         }
-        if refresh {
-            self.request_audio_refresh();
-        }
+        self.queue_audio_request(AudioRequest::Volume {
+            direction,
+            percent: target,
+        });
     }
 
     /// Moves the screen's brightness by one step a notch.

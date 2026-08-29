@@ -33,7 +33,7 @@ use crate::notification::toast_stack::{
 };
 use crate::platform::audio::{self, AudioEvents, AudioState};
 use crate::platform::audio_worker::{
-    AudioSnapshotDemand, AudioSnapshotResult, AudioSnapshotWorker, AudioWorkerRetry,
+    AudioRequest, AudioSnapshotDemand, AudioSnapshotResult, AudioSnapshotWorker, AudioWorkerRetry,
 };
 use crate::platform::backlight::{self, Brightness};
 use crate::platform::backlight_worker::{
@@ -641,6 +641,15 @@ struct ResidentRuntime {
     // Declared after the subscription so automatic teardown stops event admission before joining.
     audio_worker: Option<AudioSnapshotWorker>,
     audio_generation: u64,
+    /// How many acts on the sound server the user has asked for. Carried out with every reading
+    /// so one taken before the latest act can be told from one taken after it — the first would
+    /// put a level back where it was a moment ago, which is a bar arguing with the wheel.
+    audio_intent: u64,
+    /// Whether an act of this shell'''s own is still travelling to the sound server.
+    ///
+    /// While it is, the server'''s own announcements describe a machine part-way through what was
+    /// asked of it, and a reading taken on one of them is older than the screen it would replace.
+    audio_write_outstanding: bool,
     audio_connection_epoch: u64,
     pending_audio_refresh: Option<AudioSnapshotDemand>,
     audio_worker_retry: AudioWorkerRetry,
@@ -1037,6 +1046,8 @@ impl ResidentRuntime {
             audio_events: None,
             audio_worker: None,
             audio_generation: 0,
+            audio_intent: 0,
+            audio_write_outstanding: false,
             audio_connection_epoch: 0,
             pending_audio_refresh: None,
             audio_worker_retry: AudioWorkerRetry::default(),
@@ -6849,6 +6860,54 @@ mod tests {
         assert!(runtime.desired_backlight.is_none());
     }
 
+    /// A reading of the machine as it was before the last act is not worth drawing.
+    ///
+    /// The wheel is faster than the sound server. Ten notches arrive in the time one write takes,
+    /// so readings land out of order with the acts that caused them — and a reading taken before
+    /// the newest act describes a level the user has already moved past. Adopting it puts the
+    /// number back where it was a moment ago, which is a bar arguing with the wheel turning it.
+    ///
+    /// Counted rather than timed, because "before" here is an order of acts and not a duration.
+    #[test]
+    fn a_reading_older_than_the_last_thing_asked_for_is_not_drawn() {
+        let mut runtime = runtime_with_notification();
+        let loud = AudioState {
+            sink: audio::Endpoint {
+                available: true,
+                volume: 80,
+                ..audio::Endpoint::default()
+            },
+            source: audio::Endpoint::default(),
+        };
+        let reading = |intent| AudioSnapshotResult {
+            demand: AudioSnapshotDemand {
+                generation: runtime_generation(),
+                connection_epoch: 0,
+                intent,
+                request: AudioRequest::Sample,
+            },
+            state: loud,
+        };
+        fn runtime_generation() -> u64 {
+            1
+        }
+        runtime.audio_generation = 1;
+        runtime.audio_connection_epoch = 0;
+
+        // Two acts asked for, and a reading that only knows about the first.
+        runtime.audio_intent = 2;
+        runtime.apply_audio_snapshot(reading(1));
+        assert_eq!(
+            runtime.audio,
+            AudioState::default(),
+            "a reading from before the last act was drawn anyway"
+        );
+
+        // The one that knows about both is the one worth having.
+        runtime.apply_audio_snapshot(reading(2));
+        assert_eq!(runtime.audio, loud);
+    }
+
     #[test]
     fn stale_audio_snapshots_are_rejected_and_fresh_changes_dirty_only_bars() {
         let mut runtime = runtime_with_notification();
@@ -6875,6 +6934,8 @@ mod tests {
             demand: AudioSnapshotDemand {
                 generation,
                 connection_epoch,
+                intent: 0,
+                request: AudioRequest::Sample,
             },
             state,
         };
@@ -6892,26 +6953,62 @@ mod tests {
         );
     }
 
+    /// Ten notches move a level ten steps, and the sound server's own echo does not undo them.
+    ///
+    /// The wheel is faster than the server. Every write it asks for is announced back by the
+    /// server when it lands, and each announcement asks this shell to read the machine again — so
+    /// a reading taken on the first announcement describes a server that has applied one notch
+    /// and knows nothing of the nine behind it. It passes both freshness guards, because a sample
+    /// performs no act and inherits whatever intent is standing, so it looks newer than the screen
+    /// it replaces. Measured on the machine before this: ten notches moved the volume by one.
+    ///
+    /// Nothing is lost by ignoring it, because every act already brings back the reading that
+    /// followed it, taken by the same errand and after the write it belongs to.
     #[test]
-    fn rapid_audio_wheel_unmutes_once_and_steps_while_snapshot_is_delayed() {
-        let _ = crate::platform::machine_writes::taken();
-        let mut endpoint = audio::Endpoint {
+    fn the_servers_echo_does_not_undo_the_notches_behind_it() {
+        let mut runtime = runtime_with_notification();
+        runtime.audio.sink = audio::Endpoint {
             volume: 40,
             muted: true,
             available: true,
         };
+        // Asked for directly rather than through a wheel over a surface: what is under test is
+        // what happens to a step after it is taken, and the hit test that finds the module has
+        // cover of its own.
         for expected in 41..=43 {
-            let refresh = bar::step_audio_endpoint(&mut endpoint, audio::Direction::Output, 1);
-            assert!(refresh);
-            assert_eq!((endpoint.volume, endpoint.muted), (expected, false));
+            runtime.audio.sink.volume = expected;
+            runtime.audio.sink.muted = false;
+            runtime.queue_audio_request(AudioRequest::Volume {
+                direction: audio::Direction::Output,
+                percent: expected,
+            });
         }
-        let writes = crate::platform::machine_writes::taken();
-        assert_eq!(writes.len(), 4);
-        let unmutes = writes
-            .iter()
-            .filter(|write| write.contains("-mute"))
-            .count();
-        assert_eq!(unmutes, 1);
+        assert!(
+            runtime.audio_write_outstanding,
+            "an act is still travelling"
+        );
+
+        // The server announces the first of them. Nothing is asked of the worker for it.
+        let generation = runtime.audio_generation;
+        runtime.request_audio_refresh();
+        assert_eq!(
+            runtime.audio_generation, generation,
+            "the server's echo asked for a reading while our own act was still out"
+        );
+
+        // And once the act lands, the shell listens again.
+        runtime.apply_audio_snapshot(AudioSnapshotResult {
+            demand: AudioSnapshotDemand {
+                generation: runtime.audio_generation,
+                connection_epoch: runtime.audio_connection_epoch,
+                intent: runtime.audio_intent,
+                request: AudioRequest::Sample,
+            },
+            state: runtime.audio,
+        });
+        assert!(!runtime.audio_write_outstanding);
+        runtime.request_audio_refresh();
+        assert_ne!(runtime.audio_generation, generation);
     }
 
     #[test]

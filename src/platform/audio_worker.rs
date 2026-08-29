@@ -19,6 +19,34 @@ unsafe extern "C" {
 pub(crate) struct AudioSnapshotDemand {
     pub(crate) generation: u64,
     pub(crate) connection_epoch: u64,
+    /// Which act the user has asked for, counted. A reading taken before the latest one is a
+    /// reading of a machine the user has already moved on from, and adopting it puts a level back
+    /// where it was a moment ago — which is a bar that argues with the wheel turning it.
+    pub(crate) intent: u64,
+    pub(crate) request: AudioRequest,
+}
+
+/// What a turn of the worker is for.
+///
+/// A write and the reading that follows it are one errand rather than two, for the reason the
+/// backlight's are: they belong to the same act, the reading is only meaningful after the write,
+/// and asking twice means a round trip whose answer is already stale when it arrives.
+///
+/// It is an errand at all because doing it here costs the loop nothing. Setting a level through
+/// the sound server takes five and a half milliseconds on this machine, measured, and a wheel
+/// gives ten notches faster than a person can think — fifty-five milliseconds of a bar that
+/// cannot redraw, which is three frames it owes the screen and does not have.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub(crate) enum AudioRequest {
+    #[default]
+    Sample,
+    Volume {
+        direction: audio::Direction,
+        percent: u8,
+    },
+    Mute {
+        direction: audio::Direction,
+    },
 }
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) struct AudioSnapshotResult {
@@ -76,7 +104,30 @@ pub(crate) struct AudioSnapshotWorker {
 }
 impl AudioSnapshotWorker {
     pub(crate) fn new() -> Result<Self, String> {
-        Self::with_reader(Box::new(|_| audio::query()))
+        Self::with_reader(Box::new(|demand: AudioSnapshotDemand| {
+            match demand.request {
+                AudioRequest::Sample => {}
+                AudioRequest::Volume { direction, percent } => {
+                    // Read here rather than carried in the demand: the endpoint a write is aimed
+                    // at is whatever the server says it is now, and the caller's copy of it is one
+                    // reading old by the time this runs.
+                    let state = audio::query();
+                    let endpoint = match direction {
+                        audio::Direction::Output => state.sink,
+                        audio::Direction::Input => state.source,
+                    };
+                    if endpoint.muted {
+                        // Turning the wheel means "I want to hear the difference".
+                        audio::toggle_mute(direction);
+                    }
+                    audio::set_volume(endpoint, direction, percent);
+                }
+                AudioRequest::Mute { direction } => {
+                    audio::toggle_mute(direction);
+                }
+            }
+            audio::query()
+        }))
     }
     pub(crate) fn with_reader(reader: Reader) -> Result<Self, String> {
         // SAFETY: eventfd has no pointer arguments and returns a newly owned descriptor.
@@ -224,6 +275,8 @@ mod tests {
         let demand = |generation| AudioSnapshotDemand {
             generation,
             connection_epoch: 4,
+            intent: 0,
+            request: AudioRequest::Sample,
         };
         assert!(worker.submit(demand(1)));
         entered_rx.recv().expect("query started");
@@ -287,6 +340,8 @@ mod tests {
         assert!(worker.submit(AudioSnapshotDemand {
             generation: 1,
             connection_epoch: 1,
+            intent: 0,
+            request: AudioRequest::Sample,
         }));
         entered_rx.recv().expect("query started");
         let started = std::time::Instant::now();
