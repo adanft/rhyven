@@ -101,9 +101,23 @@ mod bar;
 /// the whole screen, and a bar that stayed painted over it would be refusing.
 const LAYER_BOTTOM: u32 = 1;
 const LAYER_TOP: u32 = 2;
-/// The toast alone requests this, one level above `LAYER_TOP` — an urgent, transient
-/// interruption is worth punching through a fullscreen client; the bar and center are not.
+/// The toast and the pairing question request this, one level above `LAYER_TOP` — an urgent,
+/// transient interruption is worth punching through a fullscreen client; the bar and center are
+/// not.
+///
+/// The question shared `LAYER_TOP` with the centre, which is the same level: which of the two
+/// lands on top is then the compositor's to decide, and it decided against the one with a device
+/// waiting on it. A question nobody can see is a question nobody answers.
 const LAYER_OVERLAY: u32 = 3;
+
+/// Which level each surface asks for, named so the relationships between them can be stated.
+///
+/// A question waiting on a device outranks the panel somebody opened, and the panel outranks
+/// nothing at all — these used to be the same level, and which landed on top was then a matter
+/// of what the compositor happened to do with two surfaces that asked for the same thing.
+const CENTER_LAYER: u32 = LAYER_TOP;
+const PROMPT_LAYER: u32 = LAYER_OVERLAY;
+const TOAST_LAYER: u32 = LAYER_OVERLAY;
 const ANCHOR_TOP: u32 = 1;
 const ANCHOR_RIGHT: u32 = 8;
 /// The center is anchored to two edges, so it sits in the corner instead of being centered
@@ -2698,7 +2712,7 @@ impl ResidentRuntime {
                 self.layer_shell,
                 surface.surface,
                 output,
-                LAYER_OVERLAY,
+                TOAST_LAYER,
                 self.layer_shell_version,
             );
             let data = (self as *mut Self).cast();
@@ -3711,7 +3725,7 @@ impl ResidentRuntime {
                 self.layer_shell,
                 self.center.surface,
                 output,
-                LAYER_TOP,
+                CENTER_LAYER,
                 self.layer_shell_version,
             );
             let data = (self as *mut Self).cast();
@@ -4713,7 +4727,7 @@ impl ResidentRuntime {
                 self.layer_shell,
                 self.prompt.surface,
                 output,
-                LAYER_TOP,
+                PROMPT_LAYER,
                 self.layer_shell_version,
             );
             let data = (self as *mut Self).cast();
@@ -6974,6 +6988,20 @@ mod tests {
 
     use crate::bluetooth::pairing::PairingRequest;
     use crate::notification::model::HistoryRecord;
+
+    /// A question with a device waiting on it outranks the panel somebody opened.
+    #[test]
+    fn a_pairing_question_sits_above_the_panel_rather_than_beside_it() {
+        const {
+            // They used to be the same level, and which landed on top was then whatever the
+            // compositor did with two surfaces asking for the same thing. It put the question
+            // under the panel, and a question nobody can see is a question nobody answers.
+            assert!(PROMPT_LAYER > CENTER_LAYER);
+            // And a question is at least as urgent as a toast, which is the other thing here
+            // allowed to punch through a fullscreen client.
+            assert!(PROMPT_LAYER >= TOAST_LAYER);
+        }
+    }
 
     /// Every surface this shell puts on a layer has to be findable from a layer event.
     #[test]
