@@ -49,6 +49,14 @@ const UPTIME_POLL: Duration = Duration::from_secs(60);
 /// would return the same list it already had, and then the next read would be a full interval
 /// away — a scan whose results show up later than if none had been asked for.
 const SCAN_SETTLE: Duration = Duration::from_millis(1_500);
+/// How soon the machine is read again while an act on a device is still out.
+///
+/// The three-second turn is what the panel keeps when nothing is happening. While a press is
+/// waiting on a property to flip, it is up to three seconds of "please wait" after the thing has
+/// already happened — and for a pairing it is three seconds before the connect that finishes the
+/// act even starts. Shorter for exactly as long as something is owed, which is the rule a Wi-Fi
+/// sweep already keeps with [`SCAN_SETTLE`].
+const ATTEMPT_SETTLE: Duration = Duration::from_millis(600);
 /// The longest a Wi-Fi sweep is waited for before the panel stops waiting on it.
 ///
 /// A ceiling, not a duration. How long a sweep takes is not this shell's to decide: the radio
@@ -748,6 +756,14 @@ impl ControlCenterFeature {
         settled
     }
 
+    /// How long until the machine is read again.
+    fn network_poll(&self) -> Duration {
+        match self.pending_bluetooth_attempt.is_some() {
+            true => ATTEMPT_SETTLE,
+            false => NETWORK_POLL,
+        }
+    }
+
     /// Whether the adapter has done what was asked of it, or the wait has run out.
     ///
     /// Settled on what the adapter reports rather than on the call returning: `Pair` returns when
@@ -798,7 +814,7 @@ impl ControlCenterFeature {
         // The slider's own deadlines first: what the user is holding is more urgent than
         // anything on a three-second clock, and settling one changes what the rows say.
         if now >= self.next_network || now >= self.next_uptime {
-            self.next_network = now + NETWORK_POLL;
+            self.next_network = now + self.network_poll();
             self.next_uptime = now + UPTIME_POLL;
             self.pending_refresh = true;
             due = true;
@@ -3974,6 +3990,31 @@ mod tests {
         assert!(feature.settle_bluetooth_attempt(Instant::now()));
         feature.rebuild();
         assert_ne!(action(&feature), Some(RowAction::Busy));
+    }
+
+    /// The panel looks more often while it is waiting on something it asked for.
+    ///
+    /// A pairing lands, and nothing happens until the next read — so the connect that finishes
+    /// the act was starting up to a full turn late, with "please wait" on screen for a device
+    /// that had already been bonded for three seconds.
+    #[test]
+    fn the_panel_reads_the_machine_sooner_while_a_press_is_still_out() {
+        let path = "/org/bluez/hci0/dev_11_22_33_44_55_66";
+        let mut feature = with_a_network();
+        assert_eq!(feature.network_poll(), NETWORK_POLL);
+
+        feature.pending_bluetooth_attempt = Some((
+            path.into(),
+            DeviceAim::Pair,
+            Instant::now() + PAIRING_DEADLINE,
+        ));
+        assert_eq!(feature.network_poll(), ATTEMPT_SETTLE);
+        assert!(ATTEMPT_SETTLE < NETWORK_POLL);
+
+        // And it goes back to its own pace the moment nothing is owed, rather than reading the
+        // machine twice a second for the rest of the session.
+        feature.pending_bluetooth_attempt = None;
+        assert_eq!(feature.network_poll(), NETWORK_POLL);
     }
 
     /// Pressing pair pairs *and* connects, because that is what pressing pair means.
