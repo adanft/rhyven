@@ -2185,7 +2185,7 @@ impl ResidentRuntime {
             LinkStep::GiveUp => {
                 self.pairing_link = None;
                 self.log
-                    .state("bluetooth.agent", "a pairing never finished bonding");
+                    .state("bluetooth.link", "gave up: it never reported itself bonded");
             }
             LinkStep::Wait => {
                 if due && let Some(link) = self.pairing_link.as_mut() {
@@ -2272,6 +2272,10 @@ impl ResidentRuntime {
             // just said yes to is half an act: the link still has to go up, and the panel that
             // asked for it is already gone.
             let now = self.now();
+            self.log.state(
+                "bluetooth.link",
+                &format!("following {} through to a link", request.device),
+            );
             self.pairing_link = Some(PairingLink {
                 device: request.device.clone(),
                 next: now.saturating_add(LINK_POLL),
