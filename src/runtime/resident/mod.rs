@@ -889,6 +889,16 @@ struct ResidentRuntime {
 }
 
 pub(crate) fn run() -> Result<(), String> {
+    // Said at the start rather than at the first scroll, so "it printed nothing" can be told
+    // apart from "it printed nothing because no scroll ever reached it". Without this line the
+    // two are the same silence, and the second is the more interesting of them.
+    if crate::runtime::scroll::narrating() {
+        log::line(
+            Level::State,
+            "scroll",
+            "narrating every axis event; this shell is the one listening",
+        );
+    }
     ResidentRuntime::new()?.run()
 }
 
