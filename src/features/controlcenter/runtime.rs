@@ -49,25 +49,17 @@ const UPTIME_POLL: Duration = Duration::from_secs(60);
 /// would return the same list it already had, and then the next read would be a full interval
 /// away — a scan whose results show up later than if none had been asked for.
 const SCAN_SETTLE: Duration = Duration::from_millis(1_500);
-/// How long a Wi-Fi scan asked for here keeps asking.
+/// The longest a Wi-Fi sweep is waited for before the panel stops waiting on it.
 ///
-/// One sweep is over in about a second — every access point beacons on a known channel, so the
-/// radio walks past all of them and has heard everyone. What one sweep cannot hear is a network
-/// that is only sometimes in reach, or one that comes up while somebody is looking, and those are
-/// exactly what a person opens this list to find. So the window keeps asking across it rather
-/// than asking once, which is what the same window does for the other radio.
-const SCAN_WINDOW: Duration = Duration::from_secs(5);
-
-/// How often it asks again inside that window.
+/// A ceiling, not a duration. How long a sweep takes is not this shell's to decide: the radio
+/// walks its own channels — fifty-one of them on this adapter — and the adapter publishes the
+/// moment it finished. Measured here that lands between nine tenths of a second and one and a
+/// quarter, and it would land somewhere else on a radio with a different band plan, which is why
+/// the number that ends a sweep is read rather than chosen.
 ///
-/// Short enough that the window holds more than one ask — a sweep is over in about a second, so
-/// this fits three across five. A repeat as long as the window would be one sweep with the mark
-/// turning after it, which is what this window exists not to be.
-///
-/// The daemon keeps the real limit: it refuses a request that arrives too soon after the last,
-/// and a refusal costs an unchanged list, which is what the user would have seen anyway. This is
-/// only how often it is worth offering.
-const SCAN_REPEAT: Duration = Duration::from_secs(2);
+/// This is only what ends the waiting when no reading covers the adapter any more — which is
+/// what happens if another section is opened while a sweep is out.
+const SCAN_CEILING: Duration = Duration::from_secs(5);
 
 /// How long a Bluetooth discovery this panel started is allowed to run.
 ///
@@ -302,11 +294,6 @@ pub(crate) struct ControlCenterFeature {
     /// and a clock long enough not to stop early left it turning for twenty-five seconds after a
     /// scan that took one and a half.
     scan_baseline: Option<i64>,
-    /// When the next request inside an open scan window goes out.
-    ///
-    /// A window is a window of asking, not of waiting: one sweep hears everyone shouting right
-    /// now, and what it cannot hear is what starts shouting a moment later.
-    next_scan: Option<Instant>,
     /// When a Bluetooth discovery this panel started is given up on.
     ///
     /// The one radio whose looking has no end of its own: a Wi-Fi scan is a burst the daemon
@@ -481,7 +468,6 @@ impl Default for ControlCenterFeature {
             spin_stepped: None,
             scan_deadline: None,
             scan_baseline: None,
-            next_scan: None,
             bluetooth_deadline: None,
             wifi_last_scan: None,
             last_nonempty_networks: Vec::new(),
@@ -770,15 +756,6 @@ impl ControlCenterFeature {
             self.prompt_attempt = None;
             self.pending_wifi_attempt = None;
             self.prompt_error = Some(REASON_SILENT.to_owned());
-            due = true;
-        }
-        // Another sweep inside the open window. The daemon refuses one that comes too soon, and
-        // a refusal costs an unchanged list — which is why the interval here can be a guess and
-        // the real limit does not have to be kept twice.
-        if self.wifi_scanning && self.next_scan.is_some_and(|at| now >= at) {
-            self.next_scan = Some(now + SCAN_REPEAT);
-            self.pending_actions
-                .push_back(WorkerAction::Intent(ControlIntent::RescanWifi));
             due = true;
         }
         if self.wifi_scanning && self.scan_deadline.is_some_and(|deadline| now >= deadline) {
@@ -1088,8 +1065,7 @@ impl ControlCenterFeature {
         self.wifi_scanning = true;
         self.restart_spin(now);
         self.scan_baseline = self.wifi_last_scan;
-        self.scan_deadline = Some(now + SCAN_WINDOW);
-        self.next_scan = Some(now + SCAN_REPEAT);
+        self.scan_deadline = Some(now + SCAN_CEILING);
         self.next_network = now + SCAN_SETTLE;
     }
 
@@ -1102,17 +1078,18 @@ impl ControlCenterFeature {
         self.wifi_scanning = false;
         self.scan_deadline = None;
         self.scan_baseline = None;
-        self.next_scan = None;
     }
 
-    /// Reads the list again when the adapter reports having finished a sweep.
+    /// Ends a sweep when the adapter reports having finished one since it was asked for.
     ///
-    /// The adapter publishes when it last finished looking, which is the only exact word on when
-    /// results exist. The window carries on — it is a window of asking, and one sweep hearing
-    /// everyone shouting now says nothing about what starts shouting next — but there is no
-    /// reason to sit on what this sweep found until the ordinary clock comes round.
+    /// The adapter publishes the moment it last finished looking, which is the only exact word on
+    /// when a sweep is over. Nothing else has one: a clock can only guess, and a guess safe
+    /// enough never to cut a sweep short is a mark left turning after every sweep that finished
+    /// sooner. So the sweep ends when that moment moves past what it read before asking, and the
+    /// list is read at once rather than on the ordinary clock.
     ///
-    /// `None` is not news: a reading that did not cover this says nothing about the scan.
+    /// `None` is not news: a reading that did not cover this says nothing about the sweep, and
+    /// the ceiling is what ends one nothing is covering.
     fn settle_wifi_scan(&mut self, last: Option<i64>) {
         let Some(last) = last else {
             return;
@@ -1120,7 +1097,7 @@ impl ControlCenterFeature {
         let moved = self.wifi_last_scan != Some(last);
         self.wifi_last_scan = Some(last);
         if moved && self.wifi_scanning {
-            self.scan_baseline = Some(last);
+            self.stop_wifi_scan();
             self.next_network = Instant::now();
         }
     }
@@ -1197,9 +1174,6 @@ impl ControlCenterFeature {
         }
         // A scan window owes two things: the next sweep inside it and its own end. A cycle that
         // slept past either would leave the mark turning over a radio that had stopped.
-        if let Some(at) = self.next_scan {
-            due = due.min(at);
-        }
         if let Some(deadline) = self.scan_deadline {
             due = due.min(deadline);
         }
@@ -2711,7 +2685,6 @@ mod tests {
             spin_stepped: None,
             scan_deadline: None,
             scan_baseline: None,
-            next_scan: None,
             bluetooth_deadline: None,
             wifi_last_scan: None,
             last_nonempty_networks: Vec::new(),
@@ -3027,48 +3000,17 @@ mod tests {
         );
     }
 
-    /// The numbers have to hold a shape, not just a value.
+    /// The ceiling has to clear a real sweep, and the discovery has to outlast it.
     #[test]
-    fn a_scan_window_holds_more_than_one_ask() {
+    fn a_sweeps_ceiling_never_cuts_a_sweep_short() {
         const {
-            // Otherwise the window is one sweep with a mark turning after it, which is the thing
-            // it was made to stop being.
-            assert!(SCAN_REPEAT.as_millis() * 2 <= SCAN_WINDOW.as_millis());
-            // And the discovery runs longer, because it hears devices as they get round to
-            // speaking rather than all at once.
-            assert!(DISCOVERY_LIMIT.as_millis() > SCAN_WINDOW.as_millis());
+            // Measured on this machine a sweep lands near a second, and the ceiling has to clear
+            // that by enough that no ordinary radio is cut off before it finishes.
+            assert!(SCAN_CEILING.as_millis() >= 3_000);
+            // And the discovery is the longer of the two, because it hears devices as they get
+            // round to speaking rather than all at once.
+            assert!(DISCOVERY_LIMIT.as_millis() > SCAN_CEILING.as_millis());
         }
-    }
-
-    /// A window is a window of asking, not of waiting.
-    #[test]
-    fn an_open_wifi_window_keeps_asking_until_it_closes() {
-        let mut feature = fixture();
-        feature.wifi_scanning = true;
-        feature.scan_deadline = Some(Instant::now() + SCAN_WINDOW);
-        feature.next_scan = Some(Instant::now() - Duration::from_millis(1));
-        feature.pending_actions.clear();
-
-        feature.reconcile();
-
-        assert!(
-            feature
-                .pending_actions
-                .iter()
-                .any(|action| matches!(action, WorkerAction::Intent(ControlIntent::RescanWifi))),
-            "one sweep is everything shouting now; the window is for what shouts next"
-        );
-        assert!(
-            feature.next_scan.is_some_and(|at| at > Instant::now()),
-            "and the next one is already owed"
-        );
-
-        // The window's own end closes it, and nothing asks again after that.
-        feature.scan_deadline = Some(Instant::now() - Duration::from_millis(1));
-        feature.pending_actions.clear();
-        feature.reconcile();
-        assert!(!feature.wifi_scanning);
-        assert!(feature.next_scan.is_none());
     }
 
     /// One rule for both radios: pressing a scan that is running stops it.
@@ -3076,7 +3018,7 @@ mod tests {
     fn pressing_a_running_scan_stops_it_in_either_radio() {
         let mut feature = fixture();
         feature.wifi_scanning = true;
-        feature.scan_deadline = Some(Instant::now() + SCAN_WINDOW);
+        feature.scan_deadline = Some(Instant::now() + SCAN_CEILING);
         feature.scan_baseline = Some(7);
 
         feature.perform(ControlIntent::RescanWifi);
@@ -3114,27 +3056,32 @@ mod tests {
         assert!(feature.bluetooth_deadline.is_none());
     }
 
-    /// A finished sweep is read at once; the window it belongs to carries on regardless.
+    /// A sweep ends when the adapter says it ended, and its results are read there and then.
     #[test]
-    fn a_finished_sweep_is_read_back_without_ending_the_window() {
+    fn a_sweep_ends_when_the_adapter_reports_finishing_it() {
         let mut feature = fixture();
         feature.wifi_last_scan = Some(100);
         feature.wifi_scanning = true;
         feature.scan_baseline = Some(100);
+        feature.scan_deadline = Some(Instant::now() + SCAN_CEILING);
         feature.next_network = Instant::now() + Duration::from_secs(3);
 
         // A reading that did not cover it says nothing, and one from the same moment is the
-        // sweep already read.
+        // sweep it already knew about.
         feature.settle_wifi_scan(None);
         feature.settle_wifi_scan(Some(100));
-        assert!(feature.next_network > Instant::now() + Duration::from_secs(1));
+        assert!(feature.wifi_scanning, "neither of those is a sweep ending");
 
-        // A later one is a sweep that has just finished: read now rather than on the clock.
+        // A later one is the sweep being over.
         feature.settle_wifi_scan(Some(101));
-        assert!(feature.next_network <= Instant::now());
+        assert!(!feature.wifi_scanning);
         assert!(
-            feature.wifi_scanning,
-            "one sweep finishing does not close a window of asking"
+            feature.scan_deadline.is_none(),
+            "the ceiling that would have ended it is dropped with it"
+        );
+        assert!(
+            feature.next_network <= Instant::now(),
+            "and what it found is read now rather than on the ordinary clock"
         );
     }
 
