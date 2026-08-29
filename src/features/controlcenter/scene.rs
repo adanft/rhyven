@@ -83,6 +83,16 @@ const META_SIZE: f32 = VALUE_SIZE - 1.0;
 /// ones that survived, so their geometry is exactly what it was.
 const TRACK_HEIGHT: f32 = 8.0;
 const HANDLE_SIZE: f32 = 14.0;
+/// How tall a level is to a pointer.
+///
+/// Not the row. A track is eight pixels of the fifty-four a row stands, and a level that answered
+/// all fifty-four took the pointer from the card it sits in: aiming anywhere on a volume card lit
+/// its slider and gave the wheel to it, including the half of the card that is the name.
+///
+/// Not the eight either, because a target that thin is one nobody hits. The handle is fourteen and
+/// this is that with air either side — the smallest a pointer lands on without being aimed, and
+/// still less than half the row.
+const TRACK_GRAB: f32 = 24.0;
 /// A quick control is a mark and a level and nothing else — no name, because the mark is the
 /// name, and no reading, because the fill is the reading.
 const QUICK_ICON_WIDTH: f32 = 22.0;
@@ -1050,6 +1060,22 @@ impl Layout {
         ))
     }
 
+    /// The rectangle a level answers a pointer in: its track, given enough height to be hit.
+    ///
+    /// Only where a drag *starts*, and where the wheel and the highlight apply. A drag already
+    /// running follows the pointer by its x alone and leaves this behind, which is what lets the
+    /// area be small without a slider slipping out from under the hand holding it.
+    pub(crate) fn track_grab(self, controls: &[Control], index: usize) -> Rect {
+        let track = self.track(controls, index);
+        let height = TRACK_GRAB.max(track.height);
+        Rect::new(
+            track.x,
+            track.y + (track.height - height) * 0.5,
+            track.width,
+            height,
+        )
+    }
+
     /// Where the handle sits for a level, so a press and the thing it drags agree on one place.
     pub(crate) fn handle(self, controls: &[Control], index: usize, value: u8) -> Rect {
         let track = self.track(controls, index);
@@ -1260,9 +1286,7 @@ impl Layout {
                     }
                     // A track is a thin band and hard to hit, so the whole row's height accepts a
                     // press anywhere along its length.
-                    let track = self.track(controls, index);
-                    let row = self.row_for(controls, index);
-                    if x >= track.x && x <= track.x + track.width && row.contains(x, y) {
+                    if self.track_grab(controls, index).contains(x, y) {
                         return Some(ControlTarget::Track(index));
                     }
                 }
@@ -4808,6 +4832,40 @@ mod tests {
         assert!(
             ((switch.y + switch.height * 0.5) - (row.y + row.height * 0.5)).abs() < CENTRED,
             "the control it stands beside centres in the same band"
+        );
+    }
+
+    /// A level answers where it is drawn, not everywhere the row it sits in reaches.
+    #[test]
+    fn a_level_answers_its_track_rather_than_its_whole_row() {
+        let controls = [Control {
+            id: ControlId::Stream(1),
+            ..slider()
+        }];
+        let layout = Layout::anchored(1920, 1080, 960.0, &controls, 0);
+        let row = layout.row_for(&controls, 0);
+        let track = layout.track(&controls, 0);
+        let x = track.x + track.width * 0.5;
+
+        assert_eq!(
+            layout.target_at(x, track.y + track.height * 0.5, &controls),
+            Some(ControlTarget::Track(0)),
+            "the track itself answers"
+        );
+        assert_ne!(
+            layout.target_at(x, row.y + 1.0, &controls),
+            Some(ControlTarget::Track(0)),
+            "the top of the row, where the name is, does not"
+        );
+        // And it is still reachable without being aimed at: the handle is fourteen pixels and
+        // the area is wider than that on both sides of the track's middle.
+        assert_eq!(
+            layout.target_at(
+                x,
+                track.y + track.height * 0.5 - HANDLE_SIZE * 0.5,
+                &controls
+            ),
+            Some(ControlTarget::Track(0)),
         );
     }
 
