@@ -14,7 +14,7 @@ use crate::shared::ui::{
     Color, CornerRadii, FontStack, FontWeight, Rect, RoundedRect, Text, TextAlignment,
     TextConstraint, TextOverflow, TextStyle,
 };
-use crate::shared::ui::{ControlColors, Modal, field, modal};
+use crate::shared::ui::{ControlColors, Modal, control, field, modal};
 use crate::theme::{Metrics, Palette, Theme};
 
 const METRICS: Metrics = Theme::DEFAULT.metrics;
@@ -30,21 +30,31 @@ const METRICS: Metrics = Theme::DEFAULT.metrics;
 /// with no code to show holding a band's worth of nothing.
 pub(crate) const WIDTH: f32 = crate::features::controlcenter::scene::PANEL_WIDTH;
 
-/// The question itself, in the type the shell's other dialog sets its heading in — one dialog's
-/// heading and the other's must not be two sizes of the same line.
-const QUESTION_SIZE: f32 = METRICS.typography.title;
-const QUESTION_LINES: u16 = 2;
-/// Between the question's two lines, the step every pair of stacked lines in this shell keeps.
-const QUESTION_LINE_GAP: f32 = METRICS.space.xxs;
-const QUESTION_HEIGHT: f32 =
-    QUESTION_SIZE * QUESTION_LINES as f32 + QUESTION_LINE_GAP * (QUESTION_LINES - 1) as f32;
+/// The act, at the size a heading takes here — the measure and the weight the shell's other
+/// dialog sets "Connect to Wi-Fi" in, so one dialog's heading and the other's are one heading.
+const TITLE_SIZE: f32 = METRICS.typography.title;
+/// Who is asking, at the size supporting detail takes and a weight lighter, so the two lines read
+/// as a name over a note rather than as two headings. The other dialog names the network here;
+/// this one names the device, which is the same fact in the same place.
+const SUBTITLE_SIZE: f32 = METRICS.typography.caption;
+/// Between a name and the line under it, exactly as every other pair in this shell keeps it.
+const TITLE_GAP: f32 = METRICS.space.xxs;
+const HEADER_HEIGHT: f32 = TITLE_SIZE + TITLE_GAP + SUBTITLE_SIZE;
+/// The glyph control that abandons the question, and its measure: the shell's one such shape,
+/// taken from where it is defined rather than restated.
+const CONTROL_SIZE: f32 = control::SIZE;
+const GLYPH_CLOSE: &str = control::DISMISS_GLYPH;
+const _: () = assert!(HEADER_HEIGHT >= CONTROL_SIZE);
 /// A code has to be read off one screen and compared against another, so it is set larger than
 /// anything else here: a six-digit number in label type is a number people get wrong. The one
 /// measurement this surface owns, and the only thing about it that is not the passphrase question.
 const CODE_SIZE: f32 = 22.0;
 // Larger than the question over it and the answers under it, which is the whole reason it is not
 // simply the reading size: at label type a six-digit code is a code people compare wrong.
-const _: () = assert!(CODE_SIZE > QUESTION_SIZE);
+const _: () = assert!(CODE_SIZE > TITLE_SIZE);
+// Larger than the size the same band takes when it is being typed into, which is the whole of
+// why the two readings are not one.
+const _: () = assert!(CODE_SIZE > field::TEXT_SIZE);
 const _: () = assert!(CODE_SIZE > modal::ANSWER_TEXT_SIZE);
 /// The word that refuses. Its partner is the question's own, because what accepting is called
 /// depends on what is being asked.
@@ -57,6 +67,9 @@ const CARET: char = '\u{2502}';
 pub(crate) enum PromptZone {
     Accept,
     Reject,
+    /// The circle at the heading's trailing end. It refuses, which is what abandoning a question
+    /// a device is waiting on means — the same thing this shell's other dialog's cross does.
+    Close,
 }
 
 /// Everything the surface draws, in the order it draws it.
@@ -104,7 +117,7 @@ impl PromptLayout {
     /// the two answers.
     pub(crate) fn blocks(self) -> Vec<f32> {
         let mut blocks = Vec::with_capacity(3);
-        blocks.push(QUESTION_HEIGHT);
+        blocks.push(HEADER_HEIGHT);
         if self.banded {
             blocks.push(field::HEIGHT);
         }
@@ -116,9 +129,46 @@ impl PromptLayout {
         self.modal.block(&self.blocks(), index)
     }
 
-    /// The line the user has to read before deciding.
-    pub(crate) fn question(self) -> Rect {
+    /// The heading band: both lines and the close control share it, and therefore its centre.
+    pub(crate) fn header(self) -> Rect {
         self.block(0)
+    }
+
+    /// What the heading's words get once the close control has taken its side.
+    fn heading_column(self) -> Rect {
+        let header = self.header();
+        Rect::new(
+            header.x,
+            header.y,
+            (header.width - CONTROL_SIZE - modal::GAP).max(0.0),
+            header.height,
+        )
+    }
+
+    pub(crate) fn title(self) -> Rect {
+        let column = self.heading_column();
+        Rect::new(column.x, column.y, column.width, TITLE_SIZE)
+    }
+
+    pub(crate) fn subtitle(self) -> Rect {
+        let column = self.heading_column();
+        Rect::new(
+            column.x,
+            column.y + TITLE_SIZE + TITLE_GAP,
+            column.width,
+            SUBTITLE_SIZE,
+        )
+    }
+
+    /// The circle that abandons the question, centred in the heading beside the words.
+    pub(crate) fn close(self) -> Rect {
+        let header = self.header();
+        Rect::new(
+            header.x + header.width - CONTROL_SIZE,
+            header.y + (header.height - CONTROL_SIZE) * 0.5,
+            CONTROL_SIZE,
+            CONTROL_SIZE,
+        )
     }
 
     /// The band holding the code, or the field it is typed into. The band a passphrase is typed
@@ -149,6 +199,8 @@ impl PromptLayout {
         let index = match zone {
             PromptZone::Reject => 0,
             PromptZone::Accept => 1,
+            // Not an answer in the row; it has its own place in the heading.
+            PromptZone::Close => return Rect::new(0.0, 0.0, 0.0, 0.0),
         };
         Modal::trailing_row(self.answers(), &self.widths(), index)
     }
@@ -158,76 +210,67 @@ impl PromptLayout {
     /// Only the two buttons answer. The question and the code are deliberately inert: a stray
     /// press anywhere near a pairing dialog must not be able to confirm one.
     pub(crate) fn zone_at(self, x: f32, y: f32) -> Option<PromptZone> {
+        if self.close().contains(x, y) {
+            return Some(PromptZone::Close);
+        }
         [PromptZone::Accept, PromptZone::Reject]
             .into_iter()
             .find(|zone| self.button(*zone).contains(x, y))
     }
+
+    /// Whether a press here lands on the backdrop, which abandons the question — the rule the
+    /// panel's own dialog keeps, and the one thing a scrim covering the screen is for.
+    pub(crate) fn dismisses(self, x: f32, y: f32) -> bool {
+        self.modal.dismisses(x, y)
+    }
 }
 
-/// The question, the value beside it, and the word on the accepting button.
+/// The act, the value under it, and the word on the accepting button.
 ///
-/// One place, so the surface and any test of it agree on what a given prompt says.
+/// One place, so the surface and any test of it agree on what a given prompt says. Split into an
+/// act and a subject for the reason the panel's own dialog is: "Connect to Wi-Fi" over a network
+/// name reads as one question about one thing, and a paragraph naming the thing inline reads as
+/// a sentence somebody has to parse before they can act.
 pub(crate) fn wording(
     request: &PairingRequest,
     typed: &str,
-) -> (String, Option<String>, &'static str) {
-    // Whoever is asking, by the name they will be recognised under. Nameless — a device that has
-    // told BlueZ nothing about itself yet — falls back to the words this always used, because a
-    // path is not a name and nobody can check one against the thing in their hand.
-    let named = |with: &str, without: &'static str| {
-        request
-            .name
-            .as_deref()
-            .map_or_else(|| without.to_owned(), |name| with.replace("{}", name))
-    };
+) -> (&'static str, Option<String>, &'static str) {
     match &request.prompt {
         PairingPrompt::Confirm { passkey } => (
-            named(
-                "Does this code match {}?",
-                "Does this code match the other device?",
-            ),
+            "Does this code match?",
             Some(format!("{passkey:06}")),
             "Confirm",
         ),
         PairingPrompt::DisplayPasskey { passkey, entered } => (
-            named("Type this code on {}", "Type this code on the other device"),
+            "Type this code on the device",
             // The digits already accepted are dropped rather than dimmed: what is left is what
             // the user still has to type, which is the only part they can act on.
             Some(format!("{passkey:06}")[usize::from(*entered).min(6)..].to_owned()),
             "Done",
         ),
-        PairingPrompt::DisplayPin { pin } => (
-            named("Type this PIN on {}", "Type this PIN on the other device"),
-            Some(pin.clone()),
-            "Done",
-        ),
+        PairingPrompt::DisplayPin { pin } => {
+            ("Type this PIN on the device", Some(pin.clone()), "Done")
+        }
         PairingPrompt::RequestPasskey => (
-            named(
-                "Type the code shown on {}",
-                "Type the code shown on the other device",
-            ),
+            "Enter the code shown on the device",
             Some(typed.to_owned()),
             "Send",
         ),
-        PairingPrompt::RequestPin => (
-            named("Type {}'s PIN", "Type the other device's PIN"),
-            Some(typed.to_owned()),
-            "Send",
-        ),
-        PairingPrompt::Authorize => (
-            named("Pair with {}?", "Pair with this device?"),
-            None,
-            "Pair",
-        ),
-        PairingPrompt::AuthorizeService { .. } => (
-            named(
-                "Let {} use another service?",
-                "Let this device use another service?",
-            ),
-            None,
-            "Allow",
-        ),
+        PairingPrompt::RequestPin => ("Enter the device's PIN", Some(typed.to_owned()), "Send"),
+        PairingPrompt::Authorize => ("Pair with this device?", None, "Pair"),
+        PairingPrompt::AuthorizeService { .. } => ("Allow another service?", None, "Allow"),
     }
+}
+
+/// Who is asking, by the name they will be recognised under.
+///
+/// A device BlueZ knows no name for says so rather than showing a path: a path is not a name, and
+/// nobody can check one against the thing in their hand.
+pub(crate) fn subject(request: &PairingRequest) -> String {
+    request
+        .name
+        .clone()
+        .unwrap_or_else(|| "Unknown device".to_owned())
 }
 
 /// The typed value with a caret in it, for the prompts that are being typed into.
@@ -265,16 +308,46 @@ pub(crate) fn compose<'a>(
         .shapes
         .push(layout.modal.dialog_shape(palette).scaled(factor));
 
-    let question = layout.question();
+    // The act, then who is asking, then the way out — the heading the panel's own dialog draws,
+    // in the same order and at the same measures.
+    let title = layout.title();
     scene.text.push(run(
-        &scratch.question,
-        question,
-        Rect::new(question.x, question.y, question.width, QUESTION_SIZE)
-            .text_baseline(QUESTION_SIZE),
-        QUESTION_SIZE,
+        scratch.title,
+        title,
+        title.text_baseline(TITLE_SIZE),
+        TITLE_SIZE,
         palette.text,
         TextAlignment::Start,
-        QUESTION_LINES,
+        1,
+        FontWeight::Medium,
+        factor,
+    ));
+    let subtitle = layout.subtitle();
+    scene.text.push(run(
+        &scratch.subject,
+        subtitle,
+        subtitle.text_baseline(SUBTITLE_SIZE),
+        SUBTITLE_SIZE,
+        palette.text_muted,
+        TextAlignment::Start,
+        1,
+        FontWeight::Regular,
+        factor,
+    ));
+
+    let close = layout.close();
+    let closing = hovered == Some(PromptZone::Close);
+    scene
+        .shapes
+        .push(control::circle(close, controls.fill(closing)).scaled(factor));
+    scene.text.push(run(
+        GLYPH_CLOSE,
+        close,
+        close.glyph_baseline(control::GLYPH_SIZE),
+        control::GLYPH_SIZE,
+        controls.mark(closing),
+        TextAlignment::Center,
+        1,
         FontWeight::Medium,
         factor,
     ));
@@ -289,15 +362,33 @@ pub(crate) fn compose<'a>(
             )
             .scaled(factor),
         );
+        // A band being typed into is the field the panel's own question is: the shell's reading
+        // size, laid out from the leading edge, inside the same padding. A code being read off
+        // one screen and compared against another is not — it is set larger and centred, because
+        // at label type a six-digit number is a number people get wrong.
+        let (size, alignment, weight, column) = match scratch.typed {
+            true => (
+                field::TEXT_SIZE,
+                TextAlignment::Start,
+                FontWeight::Medium,
+                Rect::new(
+                    band.x + field::PADDING,
+                    band.y,
+                    (band.width - field::PADDING * 2.0).max(0.0),
+                    band.height,
+                ),
+            ),
+            false => (CODE_SIZE, TextAlignment::Center, FontWeight::Semibold, band),
+        };
         scene.text.push(run(
             detail,
-            band,
-            band.text_baseline(CODE_SIZE),
-            CODE_SIZE,
+            column,
+            band.text_baseline(size),
+            size,
             palette.text,
-            TextAlignment::Center,
+            alignment,
             1,
-            FontWeight::Semibold,
+            weight,
             factor,
         ));
     }
@@ -319,6 +410,8 @@ pub(crate) fn compose<'a>(
             (_, true) => controls.hover,
             (PromptZone::Accept, false) => palette.primary,
             (PromptZone::Reject, false) => controls.background,
+            // Drawn in the heading, not in the answers row.
+            (PromptZone::Close, false) => continue,
         };
         // A capsule, which is what every answer and every pill in this shell is.
         scene.shapes.push(
@@ -335,6 +428,7 @@ pub(crate) fn compose<'a>(
                 (_, true) => controls.hover_ink,
                 (PromptZone::Accept, false) => palette.on_accent,
                 (PromptZone::Reject, false) => palette.text,
+                (PromptZone::Close, false) => palette.text,
             },
             TextAlignment::Center,
             1,
@@ -348,14 +442,19 @@ pub(crate) fn compose<'a>(
 /// The strings one frame draws, owned for as long as that frame borrows them.
 #[derive(Debug, Default)]
 pub(crate) struct PromptStrings {
-    pub question: String,
+    /// Whether the band is typed into or read off. A band being typed into is the shell's field
+    /// and reads like one; a code being compared against another screen is not, and is the one
+    /// thing on this surface that is legitimately its own.
+    pub typed: bool,
+    pub title: &'static str,
+    pub subject: String,
     pub detail: Option<String>,
     pub accept: &'static str,
 }
 
 impl PromptStrings {
     pub(crate) fn new(request: &PairingRequest, typed: &str, cursor: usize) -> Self {
-        let (question, detail, accept) = wording(request, typed);
+        let (title, detail, accept) = wording(request, typed);
         // Only the prompts being typed into carry a caret. On a code this machine is displaying,
         // a caret would be a character the user tries to type on the other device.
         let detail = match request.prompt.needs_input() {
@@ -363,7 +462,9 @@ impl PromptStrings {
             false => detail,
         };
         Self {
-            question,
+            typed: request.prompt.needs_input(),
+            title,
+            subject: subject(request),
             detail,
             accept,
         }
@@ -423,25 +524,25 @@ mod tests {
                 name: Some("Redragon Gaming Headset".into()),
                 prompt: prompt.clone(),
             };
-            let question = wording(&named, "").0;
-            assert!(
-                question.contains("Redragon Gaming Headset"),
-                "{prompt:?} asked about nothing in particular: {question:?}"
-            );
+            // The act is the heading and the device is the line under it, which is where the
+            // panel's own dialog puts the network it is about.
+            assert_eq!(subject(&named), "Redragon Gaming Headset");
+            assert!(!wording(&named, "").0.is_empty());
 
-            // And a device BlueZ knows no name for says what it always said, never a path.
+            // And a device BlueZ knows no name for says so, never a path: a path is not a name,
+            // and nobody can check one against the thing in their hand.
             let nameless = PairingRequest {
                 name: None,
                 ..named
             };
-            let question = wording(&nameless, "").0;
+            let said = subject(&nameless);
             assert!(
-                question.contains("device"),
-                "{prompt:?} lost its wording: {question:?}"
+                said.contains("device"),
+                "{prompt:?} lost its wording: {said:?}"
             );
             assert!(
-                !question.contains("/org/bluez"),
-                "a path is not a name: {question:?}"
+                !said.contains("/org/bluez"),
+                "a path is not a name: {said:?}"
             );
         }
     }
@@ -584,8 +685,8 @@ mod tests {
                 uuid: "0000110b-0000-1000-8000-00805f9b34fb".to_owned(),
             },
         ] {
-            let (question, _, accept) = wording(&request(prompt), "");
-            assert!(!question.is_empty());
+            let (title, _, accept) = wording(&request(prompt), "");
+            assert!(!title.is_empty());
             assert!(!accept.is_empty());
         }
     }
@@ -647,8 +748,8 @@ mod tests {
             assert!(shape.bounds.x + shape.bounds.width <= layout.panel.x + layout.panel.width);
             assert!(shape.bounds.y + shape.bounds.height <= layout.panel.y + layout.panel.height);
         }
-        // The question, the code, and both answers.
-        assert_eq!(scene.text.len(), 4);
+        // The act, the device, the mark that abandons, the code, and both answers.
+        assert_eq!(scene.text.len(), 6);
     }
 
     #[test]
@@ -699,6 +800,101 @@ mod tests {
         let hover = ControlColors::resolve(palette).hover;
         assert_eq!(accept_lit, hover);
         assert_eq!(reject_lit, hover);
+    }
+
+    /// The heading is the other dialog's heading: an act, who it is about, and a way out.
+    ///
+    /// It used to be a paragraph — the act and the device folded into one sentence, with no way
+    /// out but the answers. Two dialogs the same shell raises over the same screen, one of them a
+    /// heading over a name and the other a line of prose, do not read as one program.
+    #[test]
+    fn the_heading_is_shaped_like_the_other_dialog_s() {
+        let scratch = confirming();
+        let layout = PromptLayout::new(1920, 1080, &scratch);
+        let (title, subtitle, close) = (layout.title(), layout.subtitle(), layout.close());
+
+        // Two lines stacked at the shell's own step, both inside the heading band.
+        assert_eq!(title.height, TITLE_SIZE);
+        assert_eq!(subtitle.height, SUBTITLE_SIZE);
+        assert_eq!(subtitle.y, title.y + TITLE_SIZE + TITLE_GAP);
+        assert_eq!(title.y, layout.header().y);
+        assert_eq!(
+            subtitle.y + subtitle.height,
+            layout.header().y + layout.header().height
+        );
+
+        // The words stop short of the control rather than running under it.
+        assert_eq!(title.x, layout.header().x);
+        assert_eq!(title.x + title.width + modal::GAP, close.x);
+        assert_eq!(subtitle.width, title.width);
+
+        // And the control is the shell's one control shape, centred in the band beside them.
+        assert_eq!(close.width, control::SIZE);
+        assert_eq!(close.height, control::SIZE);
+        assert_eq!(
+            close.y + close.height * 0.5,
+            layout.header().y + layout.header().height * 0.5
+        );
+        assert_eq!(
+            close.x + close.width,
+            layout.header().x + layout.header().width
+        );
+    }
+
+    /// Both ways out of the other dialog exist here, and both refuse.
+    #[test]
+    fn a_question_can_be_abandoned_the_way_the_other_dialog_is_abandoned() {
+        let scratch = confirming();
+        let layout = PromptLayout::new(1920, 1080, &scratch);
+        let close = layout.close();
+
+        assert_eq!(
+            layout.zone_at(close.x + close.width * 0.5, close.y + close.height * 0.5),
+            Some(PromptZone::Close)
+        );
+        // A press on the backdrop is outside the sheet, and a press on the sheet is not.
+        assert!(layout.dismisses(2.0, 2.0));
+        assert!(!layout.dismisses(layout.panel.x + 2.0, layout.panel.y + 2.0));
+        // The sheet itself still answers nothing: a stray press on it must not confirm a pairing.
+        assert_eq!(
+            layout.zone_at(layout.panel.x + 2.0, layout.panel.y + 2.0),
+            None
+        );
+    }
+
+    /// A band being typed into is the field the other dialog types into.
+    ///
+    /// The two bands were one size and one alignment: a PIN somebody was typing was set at the
+    /// size of a code being compared off another screen, and centred, which is not what typing
+    /// into a field looks like anywhere else in this shell.
+    #[test]
+    fn a_band_being_typed_into_reads_like_the_other_dialog_s_field() {
+        let palette = &Theme::DEFAULT.palette;
+        // The band's own run: the fourth thing said, after the act, the device and the cross.
+        let drawn = |prompt| {
+            let scratch = PromptStrings::new(&request(prompt), "1234", 4);
+            let layout = PromptLayout::new(1920, 1080, &scratch);
+            let scene = compose(layout, None, 1.0, palette, &scratch);
+            let band = &scene.text[3];
+            (layout, band.style.size, band.constraint, band.baseline.0)
+        };
+
+        // Typed: the shell's reading size, from the leading edge, inside the field's own padding.
+        let (layout, size, constraint, x) = drawn(PairingPrompt::RequestPin);
+        assert_eq!(size, field::TEXT_SIZE);
+        assert_eq!(
+            constraint.expect("the band is constrained").alignment,
+            TextAlignment::Start
+        );
+        assert_eq!(x, layout.band().x + field::PADDING);
+
+        // Read: larger and centred, which is the one measurement this surface owns.
+        let (_, size, constraint, _) = drawn(PairingPrompt::Confirm { passkey: 42 });
+        assert_eq!(size, CODE_SIZE);
+        assert_eq!(
+            constraint.expect("the code is constrained").alignment,
+            TextAlignment::Center
+        );
     }
 
     /// The one rule this surface owes the shell: it is measured like the other question.

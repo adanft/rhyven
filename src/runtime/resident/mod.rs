@@ -4705,13 +4705,26 @@ impl ResidentRuntime {
             &match zone {
                 Some(PromptZone::Accept) => "pressed: accepting".to_owned(),
                 Some(PromptZone::Reject) => "pressed: refusing".to_owned(),
+                Some(PromptZone::Close) => "pressed: abandoning".to_owned(),
                 None => format!("pressed at {x}x{y}, which is on neither answer"),
             },
         );
         match zone {
             Some(PromptZone::Accept) => self.accept_pairing(),
-            Some(PromptZone::Reject) => self.answer_pairing(PairingAnswer::Reject),
-            None => {}
+            // Abandoning refuses, because a device is waiting either way and silence is the one
+            // answer BlueZ cannot act on. Both exits the panel's own dialog offers — its cross
+            // and a press on the backdrop — arrive here.
+            Some(PromptZone::Reject | PromptZone::Close) => {
+                self.answer_pairing(PairingAnswer::Reject);
+            }
+            None => {
+                if self
+                    .prompt_layout()
+                    .is_some_and(|layout| layout.dismisses(x, y))
+                {
+                    self.answer_pairing(PairingAnswer::Reject);
+                }
+            }
         }
     }
 
