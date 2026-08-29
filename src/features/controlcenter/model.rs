@@ -247,16 +247,45 @@ fn stream_icon(stream: &Stream, apps: &[AppEntry]) -> Option<AppIcon> {
             icon_name: icon.clone(),
         });
     }
-    // Nothing in the database answered. The stream's own nomination is a themed icon name like
-    // any other, and an approximate picture beats an empty slot.
+    // Nothing in the database answered, so what is left are the names the stream carried. A
+    // nomination that names the program comes first, then the executable, and a nomination that
+    // only names a category comes last — behind the executable it was hiding, and still ahead of
+    // drawing nothing.
     stream
         .icon_name
         .clone()
+        .filter(|name| !is_category_icon(name))
         .or_else(|| stream.binary.clone())
+        .or_else(|| stream.icon_name.clone())
         .map(|icon_name| AppIcon {
             desktop_entry: String::new(),
             icon_name,
         })
+}
+
+/// Whether a nominated icon names a shelf rather than what is on it.
+///
+/// The icon naming specification reserves `applications-` for categories — the picture a menu
+/// heading wears, not one of the entries under it — and keeps two more names for "a program,
+/// unspecified". A toolkit that nominates one of these has said what kind of thing is playing and
+/// not what is playing: SDL offers `applications-games` for every game ever built on it, which is
+/// the one answer that is equally true of all of them and useful about none.
+///
+/// So it loses to the executable, which is the name the kernel supplied rather than one the
+/// program chose. It does not lose to nothing: a shelf is still a picture, and the slot is there
+/// either way.
+///
+/// The ordering is by what a name means and not by whether a theme happens to define it, because
+/// this function reads no filesystem and the tests above would have to scan one if it did. A
+/// program whose executable no theme has an icon for therefore falls to the row's own lettered
+/// mark rather than to the shelf — which is the trade: an exact picture for the programs a theme
+/// knows, against a lettered mark for the ones it does not.
+fn is_category_icon(name: &str) -> bool {
+    name.starts_with("applications-")
+        || matches!(
+            name,
+            "application-x-executable" | "application-default-icon"
+        )
 }
 
 /// One name reduced to what two spellings of the same program have in common.
@@ -2266,6 +2295,46 @@ mod tests {
             .expect("a nominated name is still a name");
         assert_eq!(icon.icon_name, "audacious");
         assert_eq!(icon.desktop_entry, "");
+    }
+
+    #[test]
+    fn a_category_the_toolkit_nominated_loses_to_the_program_behind_it() {
+        // What a natively-connected game looks like. SDL names itself rather than the game, and
+        // nominates the whole shelf the game sits on — so the one name here that identifies a
+        // program rather than describing a kind of program is the executable.
+        let streams = vec![Stream {
+            binary: Some("dota2".into()),
+            icon_name: Some("applications-games".into()),
+            ..stream(7, "SDL Application", 80, false)
+        }];
+        let mut rows = mixer(streams.clone());
+
+        attach_stream_icons(&mut rows, &streams, &[]);
+
+        let icon = app_of(&rows, ControlId::Stream(7))
+            .icon
+            .as_ref()
+            .expect("an executable is a name to try");
+        assert_eq!(icon.icon_name, "dota2");
+    }
+
+    #[test]
+    fn a_category_is_still_drawn_when_it_is_the_only_thing_offered() {
+        // Demoted, not discarded. A program that named a shelf and nothing else has still said
+        // more than a row with an empty slot says, so the shelf is drawn.
+        let streams = vec![Stream {
+            icon_name: Some("applications-games".into()),
+            ..stream(7, "SDL Application", 80, false)
+        }];
+        let mut rows = mixer(streams.clone());
+
+        attach_stream_icons(&mut rows, &streams, &[]);
+
+        let icon = app_of(&rows, ControlId::Stream(7))
+            .icon
+            .as_ref()
+            .expect("a shelf beats an empty slot");
+        assert_eq!(icon.icon_name, "applications-games");
     }
 
     #[test]
