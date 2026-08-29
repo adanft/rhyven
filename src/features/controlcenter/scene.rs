@@ -1686,7 +1686,13 @@ fn card_state(control: &Control) -> Option<&str> {
 ///
 /// One place rather than one match in the layout and another in the drawing: the pill is sized by
 /// this word, so a second spelling of it would be a pill measured for a word nobody draws.
-fn action_word(device: &DeviceOption) -> &'static str {
+/// The word a device row's trailing control speaks.
+///
+/// Crate-visible so the panel's own tests can assert what a device in a given state actually
+/// offers: the group it lands in, the word on its control and whether it can be forgotten are
+/// three decisions taken in three files, and the only way to see the flow is to read all three
+/// together.
+pub(crate) fn action_word(device: &DeviceOption) -> &'static str {
     match (device.action, device.is_default) {
         (RowAction::Pick, true) => "Active",
         (RowAction::Pick, false) => "Use",

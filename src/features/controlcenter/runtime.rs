@@ -78,7 +78,42 @@ const DISCOVERY_LIMIT: Duration = Duration::from_secs(15);
 /// It has to outlast the wait `nmcli` is given, or the question would give up on an answer that
 /// was still on its way and tell the user silence when a reason was seconds out.
 const JOIN_DEADLINE: Duration = Duration::from_secs(20);
-/// How long a device may be marked as being paired or connected before the row stops waiting.
+/// What was asked of a device, which is the only thing that says the wait is over.
+///
+/// Chosen exactly as the worker chooses which call to make, because a mark that settled on
+/// something other than what was actually asked is a row waiting for a state nobody requested —
+/// which is what waiting on "connected" after a `Pair` was.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum DeviceAim {
+    /// Bond with a device the adapter does not know. BlueZ's `Pair` bonds and stops there, so
+    /// this is over the moment the device is paired: connecting it is the press after, which is
+    /// the second of the two controls a known device offers.
+    Pair,
+    Connect,
+    Disconnect,
+}
+
+impl DeviceAim {
+    /// What the adapter has to report for the wait to be over.
+    fn reached(self, device: &BluetoothDevice) -> bool {
+        match self {
+            Self::Pair => device.paired,
+            Self::Connect => device.connected,
+            Self::Disconnect => !device.connected,
+        }
+    }
+
+    /// How long to wait for it. Pairing waits on a person comparing six digits; the other two
+    /// wait on a radio, which is the same thing a network join waits on.
+    const fn deadline(self) -> Duration {
+        match self {
+            Self::Pair => PAIRING_DEADLINE,
+            Self::Connect | Self::Disconnect => JOIN_DEADLINE,
+        }
+    }
+}
+
+/// How long a device may be marked as being paired before the row stops waiting.
 ///
 /// Longer than a network's, because the two wait on different things: a join waits on a radio,
 /// and a pairing waits on a person picking up the other device, finding the notification, and
@@ -398,7 +433,7 @@ pub(crate) struct ControlCenterFeature {
     /// for, and when to stop waiting. The same mark a network being joined leaves, for the same
     /// reason — pairing waits on a person comparing a code against another screen, and a row
     /// that still offers to pair while that is happening is a row saying nothing was pressed.
-    pending_bluetooth_attempt: Option<(String, bool, Instant)>,
+    pending_bluetooth_attempt: Option<(String, DeviceAim, Instant)>,
     /// The enterprise network being joined, if one is. Started by pressing it rather than by
     /// anything asking: there is no profile yet for NetworkManager to request secrets against.
     joining: Option<String>,
@@ -712,10 +747,10 @@ impl ControlCenterFeature {
         let settled =
             self.pending_bluetooth_attempt
                 .as_ref()
-                .is_some_and(|(path, desired, deadline)| {
+                .is_some_and(|(path, aim, deadline)| {
                     self.bluetooth_devices
                         .iter()
-                        .any(|device| device.path == *path && device.connected == *desired)
+                        .any(|device| device.path == *path && aim.reached(device))
                         || now >= *deadline
                 });
         if settled {
@@ -1527,16 +1562,20 @@ impl ControlCenterFeature {
                 )))
             }
             ControlIntent::UseBluetoothDevice { path } => {
-                // The state being asked for, so the mark clears on the adapter agreeing rather
-                // than on a timer: pairing an unknown device connects it, and pressing a
-                // connected one takes it down.
-                let desired = !self
+                // Read the same way the worker reads it, so the mark waits for the act that was
+                // actually performed rather than for one it assumed.
+                let aim = match self
                     .bluetooth_devices
                     .iter()
-                    .any(|device| device.path == path && device.connected);
+                    .find(|device| device.path == path)
+                {
+                    Some(device) if device.connected => DeviceAim::Disconnect,
+                    Some(device) if device.paired => DeviceAim::Connect,
+                    _ => DeviceAim::Pair,
+                };
                 if self.pending_bluetooth_attempt.is_none() {
                     self.pending_bluetooth_attempt =
-                        Some((path.clone(), desired, Instant::now() + PAIRING_DEADLINE));
+                        Some((path.clone(), aim, Instant::now() + aim.deadline()));
                 }
                 let effect =
                     self.submit_external(WorkerAction::Intent(ControlIntent::UseBluetoothDevice {
@@ -3906,13 +3945,119 @@ mod tests {
         assert_ne!(action(&feature), Some(RowAction::Busy));
     }
 
+    /// Every state a device can be in, and what its row offers in each.
+    ///
+    /// Written down because the flow was asked about and the answer was not obvious from any one
+    /// place: the group comes from `paired`, the word comes from `connected`, and whether it can
+    /// be forgotten comes from `paired` again — three decisions in three files.
+    ///
+    /// A device nobody has paired offers one control and that is correct: there is no pairing to
+    /// remove, and a control offering to remove nothing is a control that lies. Everything the
+    /// adapter remembers offers two.
+    #[test]
+    fn what_a_device_offers_in_each_state_it_can_be_in() {
+        let path = "/org/bluez/hci0/dev_11_22_33_44_55_66";
+        let listed = |paired, connected| {
+            let mut feature = with_a_network();
+            feature.bluetooth_devices = vec![BluetoothDevice {
+                path: path.into(),
+                name: "Headphones".into(),
+                paired,
+                connected,
+                icon: None,
+                battery: None,
+            }];
+            feature.open_section = Some(Section::Bluetooth);
+            feature.rebuild();
+            let row = feature
+                .rows
+                .iter()
+                .find(|row| row.id == ControlId::BluetoothDevices)
+                .expect("a device list");
+            let ControlKind::Devices { options } = &row.kind else {
+                panic!("not a device list");
+            };
+            let option = options.first().expect("the device");
+            (
+                row.label.clone(),
+                scene::action_word(option),
+                option.removable,
+            )
+        };
+
+        // In range and unknown: one control, and pairing is what it offers.
+        assert_eq!(
+            listed(false, false),
+            ("Available devices".to_owned(), "Pair", false)
+        );
+        // Remembered and idle: the group changes, and now there are two — connect it, or forget
+        // it. This is the state a device lands in the moment BlueZ finishes bonding.
+        assert_eq!(
+            listed(true, false),
+            ("Known devices".to_owned(), "Connect", true)
+        );
+        // Remembered and in use: still two, and the first one now takes the link down.
+        assert_eq!(
+            listed(true, true),
+            ("Known devices".to_owned(), "Disconnect", true)
+        );
+    }
+
+    /// Pairing is done when the device is paired. Connecting is a second press.
+    ///
+    /// The mark waited on the device reporting itself connected whatever had been asked of it,
+    /// and `Pair` does not connect — BlueZ bonds and stops. So a device that paired perfectly
+    /// well moved into the known list still saying "please wait", with its own action inert and
+    /// only the control that forgets it left to press. One button where there are two.
+    #[test]
+    fn a_pairing_settles_on_being_paired_and_not_on_being_connected() {
+        let path = "/org/bluez/hci0/dev_11_22_33_44_55_66";
+        let mut feature = with_a_network();
+        feature.bluetooth_devices = vec![BluetoothDevice {
+            path: path.into(),
+            name: "Headphones".into(),
+            paired: false,
+            connected: false,
+            icon: None,
+            battery: None,
+        }];
+        feature.open_section = Some(Section::Bluetooth);
+        feature.rebuild();
+        feature.perform(ControlIntent::UseBluetoothDevice { path: path.into() });
+
+        // BlueZ bonded it. It is not connected, and nothing said it would be.
+        feature.bluetooth_devices[0].paired = true;
+        assert!(
+            feature.settle_bluetooth_attempt(Instant::now()),
+            "a paired device is what pairing was waiting for"
+        );
+
+        // And it now offers both of a known device's controls: what to do with it, and forgetting
+        // it. Neither is the waiting word.
+        feature.rebuild();
+        let option = feature
+            .rows
+            .iter()
+            .find(|row| row.id == ControlId::BluetoothDevices)
+            .and_then(|row| match &row.kind {
+                ControlKind::Devices { options } => options.first(),
+                _ => None,
+            })
+            .expect("the device is listed");
+        assert_eq!(option.action, RowAction::Link { pair: false });
+        assert!(option.removable, "a known device offers to be forgotten");
+    }
+
     /// An attempt nobody answers has to end, or the row waits for the rest of the session.
     #[test]
     fn an_unanswered_pairing_stops_waiting_on_its_own() {
         let path = "/org/bluez/hci0/dev_11_22_33_44_55_66";
         let mut feature = with_a_network();
-        feature.pending_bluetooth_attempt =
-            Some((path.into(), true, Instant::now() - Duration::from_secs(1)));
+        feature.pending_bluetooth_attempt = Some((
+            path.into(),
+            DeviceAim::Pair,
+            Instant::now() - Duration::from_secs(1),
+        ));
 
         assert!(feature.settle_bluetooth_attempt(Instant::now()));
         assert!(feature.pending_bluetooth_attempt.is_none());
