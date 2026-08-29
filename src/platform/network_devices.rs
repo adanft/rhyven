@@ -58,7 +58,13 @@ impl LinkState {
             0..=STATE_UNAVAILABLE => Self::Unavailable,
             STATE_DISCONNECTED => Self::Disconnected,
             STATE_ACTIVATED => Self::Connected,
-            _ => Self::Connecting,
+            // Only the stages on the way up. What lies above `activated` is the way back down —
+            // deactivating, and failed — and a device that failed is not one still trying: it
+            // stops there. Reading those as waiting left "Connecting" on the card for as long as
+            // the device sat in them, which after a refused password is until something else
+            // moves it.
+            state if state < STATE_ACTIVATED => Self::Connecting,
+            _ => Self::Disconnected,
         }
     }
 
@@ -440,6 +446,21 @@ mod tests {
         }
     }
 
+    /// What is above `activated` is not on its way up.
+    #[test]
+    fn a_device_that_stopped_is_not_a_device_still_trying() {
+        // Deactivating is on its way down, and failed has arrived: neither is a wait that ends on
+        // its own. Reading them as waiting is what left "Connecting" under a radio that had
+        // already given up on a refused password, with nothing coming to correct it.
+        for state in [110, 120] {
+            assert_eq!(
+                LinkState::from_wire(state),
+                LinkState::Disconnected,
+                "state {state} is not a device still connecting"
+            );
+        }
+    }
+
     #[test]
     fn a_device_nobody_manages_reads_as_unavailable() {
         // Same as no radio and no cable, because the answer to "why is this not working" is the
@@ -468,9 +489,18 @@ mod tests {
 
     #[test]
     fn a_state_network_manager_has_not_defined_yet_still_says_something() {
-        // The enumeration has grown before. An unknown value reading as a wait is wrong for one
-        // second; reading as nothing at all would blank the card.
-        assert_eq!(LinkState::from_wire(u32::MAX), LinkState::Connecting);
+        // The enumeration has grown before, and whatever it grows by has to leave a label on the
+        // card rather than blanking it.
+        //
+        // A value above `activated` reads as not connected rather than as a wait. That used to be
+        // the other way round, on the reasoning that an unknown value reading as a wait is only
+        // wrong for a second — true of the stages on the way up, and not true of the two that are
+        // already defined above it: deactivating is on its way down and failed has arrived. The
+        // structure of the enumeration is what decides it, not the novelty of the number.
+        assert_eq!(LinkState::from_wire(u32::MAX), LinkState::Disconnected);
+        assert_eq!(LinkState::from_wire(u32::MAX).label(), "Not connected");
+        // Below it, an unknown stage is still a wait, which is what that reasoning was for.
+        assert_eq!(LinkState::from_wire(95), LinkState::Connecting);
     }
 
     fn saved(name: &str, interface: Option<&str>, active: bool) -> Profile {

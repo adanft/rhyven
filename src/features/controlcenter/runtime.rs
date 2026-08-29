@@ -122,8 +122,14 @@ fn retain_wifi_answer(
         *displayed = fresh;
     } else if !fresh.is_empty() {
         for old in retained.iter_mut() {
-            if let Some(new) = fresh.iter().find(|network| network.ssid == old.ssid) {
-                *old = new.clone();
+            match fresh.iter().find(|network| network.ssid == old.ssid) {
+                Some(new) => *old = new.clone(),
+                // Kept in the list so it does not flicker out from under a pointer, but no longer
+                // carrying what it was doing: an answer that did see other networks and did not
+                // see this one is an answer that this one is not there, and a network the radio
+                // cannot see is not one this machine is on. Left as it was, the row went on
+                // offering to disconnect from something already out of range.
+                None => old.active = false,
             }
         }
         *displayed = retained.clone();
@@ -2931,6 +2937,40 @@ mod tests {
         assert_eq!(feature.joining, None, "the question closed");
         assert!(feature.pending_refresh, "and asked for a reading");
         assert!(matches!(effect, OverlayEffect::Redraw));
+    }
+
+    /// A row kept so the list does not flicker must not keep claiming what it was doing.
+    #[test]
+    fn a_network_the_radio_stopped_seeing_stops_claiming_to_be_the_one_in_use() {
+        let network = |ssid: &str, active: bool| Network {
+            ssid: ssid.into(),
+            strength: 80,
+            secured: true,
+            enterprise: false,
+            active,
+            known: true,
+        };
+        let mut retained = vec![network("FRANCO", true), network("Vecino", false)];
+        let mut displayed = Vec::new();
+
+        // An answer that saw other networks and did not see FRANCO. Not a scan that found
+        // nothing — that one is an answer about the radio, not about any network.
+        retain_wifi_answer(
+            &mut retained,
+            &mut displayed,
+            vec![network("Vecino", false)],
+            false,
+        );
+
+        let franco = displayed
+            .iter()
+            .find(|entry| entry.ssid == "FRANCO")
+            .expect("the row stays, so the list does not flicker out from under a pointer");
+        assert!(
+            !franco.active,
+            "a network the radio cannot see is not one this machine is on, and the row was still \
+             offering to disconnect from it"
+        );
     }
 
     #[test]
