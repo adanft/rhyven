@@ -117,6 +117,10 @@ const LAYER_OVERLAY: u32 = 3;
 /// of what the compositor happened to do with two surfaces that asked for the same thing.
 const CENTER_LAYER: u32 = LAYER_TOP;
 const PROMPT_LAYER: u32 = LAYER_OVERLAY;
+/// A pairing question takes the seat outright while it is up. It is the one surface here a device
+/// is waiting on, it accepts a typed PIN, and it opens over a panel that asks for the same thing —
+/// asking for less leaves the panel holding the pointer.
+const PROMPT_KEYBOARD_MODE: u32 = KEYBOARD_EXCLUSIVE;
 const TOAST_LAYER: u32 = LAYER_OVERLAY;
 const ANCHOR_TOP: u32 = 1;
 const ANCHOR_BOTTOM: u32 = 2;
@@ -197,6 +201,14 @@ const WL_KEY_STATE_PRESSED: u32 = 1;
 /// Layer-shell on-demand keyboard focus. It needs version 4; below that the only alternative
 /// is exclusive focus, which a non-modal panel must not take.
 const KEYBOARD_ON_DEMAND: u32 = 2;
+/// The layer-shell mode that takes the seat outright, and the mode the shell's other modal — the
+/// control centre, in a process of its own — already asks for.
+///
+/// It is not only about keys. A compositor keeps its exclusive layer surfaces in its input
+/// manager, and while one exists the pointer goes to it rather than to whatever is drawn on top:
+/// a question asking for less than that is a question the seat never offers a press to, however
+/// far above the panel it is painted. That is what "it shows on top and cannot be clicked" was.
+const KEYBOARD_EXCLUSIVE: u32 = 1;
 const KEYBOARD_NONE: u32 = 0;
 const WL_POINTER_BUTTON_STATE_PRESSED: u32 = 1;
 const WL_POINTER_AXIS_VERTICAL_SCROLL: u32 = 0;
@@ -4666,7 +4678,19 @@ impl ResidentRuntime {
     /// Only the two buttons answer. A press anywhere else on the surface does nothing at all: a
     /// stray press near a pairing dialog must not be able to confirm one.
     fn press_prompt(&mut self, x: f32, y: f32) {
-        match self.prompt_layout().and_then(|layout| layout.zone_at(x, y)) {
+        let zone = self.prompt_layout().and_then(|layout| layout.zone_at(x, y));
+        // Said out loud, because a question that cannot be pressed looks exactly like a question
+        // nobody pressed. Which of the two it is has cost this surface four attempts to tell
+        // apart, and the answer is one line either way.
+        self.log.state(
+            "bluetooth.prompt.press",
+            &match zone {
+                Some(PromptZone::Accept) => "pressed: accepting".to_owned(),
+                Some(PromptZone::Reject) => "pressed: refusing".to_owned(),
+                None => format!("pressed at {x}x{y}, which is on neither answer"),
+            },
+        );
+        match zone {
             Some(PromptZone::Accept) => self.accept_pairing(),
             Some(PromptZone::Reject) => self.answer_pairing(PairingAnswer::Reject),
             None => {}
@@ -4815,7 +4839,7 @@ impl ResidentRuntime {
             layer_set_anchor(self.prompt.layer, PROMPT_ANCHOR);
             layer_set_margin(self.prompt.layer, 0, 0, 0, 0);
             layer_set_exclusive_zone(self.prompt.layer, 0);
-            layer_set_keyboard_interactivity(self.prompt.layer, self.center_keyboard_mode());
+            layer_set_keyboard_interactivity(self.prompt.layer, PROMPT_KEYBOARD_MODE);
             surface_set_buffer_scale(self.prompt.surface, self.prompt.scale.buffer_scale());
             surface_commit(self.prompt.surface);
         }
@@ -6313,6 +6337,14 @@ unsafe extern "C" fn pointer_enter(
         } else {
             PointerFocus::None
         };
+        if app.pointer_focus == PointerFocus::Prompt {
+            // The fact the last four attempts at this surface were all missing: whether the seat
+            // ever offers it a pointer at all.
+            app.log.state(
+                "bluetooth.prompt.pointer",
+                "the pointer reached the question",
+            );
+        }
         app.pointer_position = fixed_point(x, y);
         // On enter the cursor is undefined until this client announces one; the compositor
         // keeps showing the previous client's cursor otherwise. Hover resolution stays at
@@ -7138,6 +7170,33 @@ mod tests {
             ),
             Some(PromptZone::Accept)
         );
+    }
+
+    /// The question asks the seat for as much as the panel it opens over does.
+    ///
+    /// The control centre is a separate process and a modal: it asks for exclusive keyboard
+    /// interactivity. A compositor keeps its exclusive layer surfaces in its input manager and
+    /// hands the pointer to one while any exists, so a question asking for less than that is a
+    /// question the seat never offers a press to — however far above the panel it is drawn. It
+    /// asked for on-demand, and the panel's own passphrase question, drawn inside that exclusive
+    /// surface, was pressable the whole time this one was not.
+    #[test]
+    fn a_pairing_question_asks_the_seat_for_as_much_as_the_panel_it_opens_over() {
+        const {
+            assert!(PROMPT_KEYBOARD_MODE == KEYBOARD_EXCLUSIVE);
+            // Strictly more than the notification centre, which is content to be typed into when
+            // somebody points at it and must not take the seat off whatever is already up.
+            assert!(PROMPT_KEYBOARD_MODE != KEYBOARD_ON_DEMAND);
+            assert!(PROMPT_KEYBOARD_MODE != KEYBOARD_NONE);
+        }
+        // And it asks for it whatever the compositor's layer-shell version is. On-demand arrived
+        // in version four, so the centre has to fall back to asking for nothing on an older one —
+        // exclusive has been there since the first, and a question falling back to nothing is a
+        // question that cannot be typed into.
+        let mut runtime = runtime_with_notification();
+        runtime.layer_shell_version = 1;
+        assert_eq!(runtime.center_keyboard_mode(), KEYBOARD_NONE);
+        assert_eq!(PROMPT_KEYBOARD_MODE, KEYBOARD_EXCLUSIVE);
     }
 
     /// Input follows the question, because the panel it opens over holds a grab of its own.
