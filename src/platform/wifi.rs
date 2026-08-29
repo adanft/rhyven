@@ -517,11 +517,48 @@ fn activate(
     ) else {
         return JoinOutcome::Unknown;
     };
-    // The reply is `(o connection, o active_connection)`; the second is the one that has a state.
+    // The reply is `(o connection, o active_connection)`: the profile this call created, and the
+    // activation of it that has a state to watch.
+    let created = reply.child(0).and_then(|path| path.as_string());
     let Some(active) = reply.child(1).and_then(|path| path.as_string()) else {
         return JoinOutcome::Unknown;
     };
-    settle(bus, &device, &active, deadline)
+    let outcome = settle(bus, &device, &active, deadline);
+    if outcome == JoinOutcome::Refused
+        && let Some(created) = created
+    {
+        // Taken back out. Every attempt asks the daemon to create a profile, and one built around
+        // a key the network refused is not a network this machine knows — it is a wrong password
+        // typed once. Left behind they accumulate, one per attempt, each named after a network
+        // that cannot be reached through it.
+        //
+        // Only on a refusal, and not merely on running out of time: an association still in
+        // progress when the wait ends may yet come up — a slow handshake, a slow lease — and
+        // deleting its profile would take down the connection that was about to work. Time
+        // running out says nothing happened yet, not that it failed.
+        //
+        // And only what this call made. A profile that was already there is somebody's saved
+        // network, and one failed attempt is no reason to take it from them.
+        forget_created(bus, &created);
+    }
+    outcome
+}
+
+/// Removes a profile this activation created and could not bring up.
+#[cfg(not(test))]
+fn forget_created(bus: &SystemBus, connection: &str) {
+    bus.call(
+        Call {
+            service: NM,
+            path: connection,
+            interface: "org.freedesktop.NetworkManager.Settings.Connection",
+            method: "Delete",
+        },
+        // `Delete` takes no arguments, and null is how that is said. An empty options dictionary
+        // would be one argument too many, and the call would be refused for its signature rather
+        // than carried out.
+        std::ptr::null_mut(),
+    );
 }
 
 /// Which handshake to ask for, read off the access point rather than assumed.
