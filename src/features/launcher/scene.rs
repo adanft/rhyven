@@ -82,6 +82,7 @@ pub(super) fn scene(view: LauncherView<'_>, caret_visible: bool) -> OverlayScene
                 icon_name: icon_name.clone(),
             }),
             bounds: content.icon_bounds,
+            clip: None,
             fallback,
         });
     }

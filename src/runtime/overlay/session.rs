@@ -1135,17 +1135,25 @@ impl<F: OverlayFeature> OverlaySession<F> {
             .map(|icon| icon.fallback.clone())
             .collect();
         let icon_fallbacks = physical_icon_glyphs(&icon_fallbacks, scale);
+        let icon_clips: Vec<_> = scene
+            .icons
+            .iter()
+            .map(|icon| icon.clip.map(|clip| scale_rect(clip, scale)))
+            .collect();
         let mut icons: Vec<_> = icon_keys
             .iter()
             .zip(icon_bounds.iter())
             .zip(icon_fallbacks.iter())
-            .map(|((bitmap, bounds), fallback)| RenderIcon {
+            .zip(icon_clips.iter())
+            .map(|(((bitmap, bounds), fallback), clip)| RenderIcon {
                 bitmap: bitmap.as_ref(),
                 pixels: bitmap
                     .as_ref()
                     .and_then(|bitmap| self.icon_cache.pixels(bitmap)),
                 bounds: *bounds,
-                clip: None,
+                // Scaled with the bounds it cuts, or the two would disagree about where the fold
+                // is on any display that is not one-to-one.
+                clip: *clip,
                 fallback: *fallback,
             })
             .collect();

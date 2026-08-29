@@ -389,6 +389,7 @@ pub(crate) fn compose(
                     icon_name: icon.to_owned(),
                 }),
                 bounds: slot,
+                clip: None,
                 fallback: OverlayIconGlyph {
                     content: ICON_FALLBACK.into(),
                     visual_bounds: slot,

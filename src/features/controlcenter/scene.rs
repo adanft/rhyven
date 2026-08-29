@@ -1521,6 +1521,7 @@ pub(crate) fn compose(view: View<'_>) -> OverlayScene {
             let shapes_before = scene.shapes.len();
             let text_before = scene.text.len();
             let rotated_before = scene.rotated_icon_glyphs.len();
+            let icons_before = scene.icons.len();
             draw_row(
                 &mut scene,
                 layout,
@@ -1556,6 +1557,13 @@ pub(crate) fn compose(view: View<'_>) -> OverlayScene {
                 scene
                     .clipped_icon_glyphs
                     .extend(rotated.into_iter().map(|glyph| (viewport, glyph)));
+                // A row's picture is cut at the same edge as everything else in it. Left whole it
+                // was drawn wherever its bounds landed — which for the last row of the list is
+                // past the bottom of the panel, an application's logo floating on the desktop
+                // under a card that had already been cut off.
+                for icon in &mut scene.icons[icons_before..] {
+                    icon.clip = Some(viewport);
+                }
             }
         }
     }
@@ -1756,6 +1764,7 @@ fn draw_app_level(
         // Nothing resolved is still a row about an application. The generic mark reads in the
         // muted ink rather than in the row's own: it is standing in for a picture, not saying
         // anything the picture would not have said.
+        clip: None,
         fallback: OverlayIconGlyph {
             content: control.glyph.to_owned(),
             visual_bounds: slot,
@@ -2916,15 +2925,54 @@ mod tests {
         );
     }
 
+    /// A section whose rows carry pictures, which is the layer the sweep below used to miss.
+    fn output_open_controls() -> Vec<Control> {
+        // Only one section's detail is ever in the list — `sectioned` removes the rest — so the
+        // wired rows come out before the application ones go in, or these would be laid out after
+        // them and fall outside the viewport entirely.
+        let mut controls: Vec<Control> = ethernet_open_controls()
+            .into_iter()
+            .filter(|control| !model::is_section_detail(control.id, Section::Ethernet))
+            .collect();
+        controls.push(Control {
+            id: ControlId::Heading("Application Volumes"),
+            section: None,
+            glyph: "a",
+            label: "Application Volumes".into(),
+            kind: ControlKind::Heading,
+        });
+        // Enough of them that the last ones fall past the fold at every height swept below.
+        for id in 0..12 {
+            controls.push(Control {
+                id: ControlId::Stream(id),
+                section: None,
+                glyph: "s",
+                label: format!("Firefox {id}"),
+                kind: ControlKind::Slider {
+                    value: 80,
+                    muted: false,
+                    app: Some(model::AppStream {
+                        subtitle: Some("Play Chess Online".into()),
+                        icon: Some(model::AppIcon {
+                            desktop_entry: "firefox.desktop".into(),
+                            icon_name: "firefox".into(),
+                        }),
+                    }),
+                },
+            });
+        }
+        controls
+    }
+
     #[test]
     fn an_open_section_never_draws_past_the_panels_own_bottom() {
-        let controls = ethernet_open_controls();
+        let controls = output_open_controls();
         for height in [1080, 800, 600, 535] {
             let layout =
-                Layout::anchored_open(1920, height, 960.0, &controls, 0, Some(Section::Ethernet));
+                Layout::anchored_open(1920, height, 960.0, &controls, 0, Some(Section::Output));
             let bottom = layout.panel.y + layout.panel.height;
             let mut opened = view(&controls);
-            opened.open = Some(Section::Ethernet);
+            opened.open = Some(Section::Output);
             opened.height = height;
             let scene = compose(opened);
             for text in &scene.text {
@@ -2958,6 +3006,19 @@ mod tests {
                 assert!(
                     shape_bottom <= bottom + 0.5 || clipped,
                     "at height {height}: a shape reaches {shape_bottom} past panel bottom {bottom} without a clip",
+                );
+            }
+            // The one layer this sweep used to skip. A row's picture is not text and not a glyph,
+            // and left unconfined it was drawn whole wherever its bounds landed — an application's
+            // logo on the desktop below, under a card the fold had already cut.
+            for icon in &scene.icons {
+                let icon_bottom = icon.bounds.y + icon.bounds.height;
+                let clipped = icon
+                    .clip
+                    .is_some_and(|clip| clip.y + clip.height <= bottom + 0.5);
+                assert!(
+                    icon_bottom <= bottom + 0.5 || clipped,
+                    "at height {height}: a picture reaches {icon_bottom} past panel bottom {bottom} without a clip",
                 );
             }
         }

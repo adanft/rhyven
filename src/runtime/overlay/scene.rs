@@ -101,6 +101,12 @@ impl Hash for BitmapIconRequest {
 pub(crate) struct OverlayIcon {
     pub(crate) bitmap: Option<BitmapIconSlot>,
     pub(crate) bounds: Rect,
+    /// The rectangle this icon is cut to, when it belongs to something that scrolls.
+    ///
+    /// A picture is the one part of a row that was never confined: shapes, words and glyphs are
+    /// all cut at the fold, and the bitmap beside them was drawn whole wherever its bounds landed
+    /// — which for the last row of a scrolling list is past the bottom of the panel.
+    pub(crate) clip: Option<Rect>,
     pub(crate) fallback: OverlayIconGlyph,
 }
 
@@ -221,6 +227,7 @@ mod tests {
                     icon_name: "example".into(),
                 }),
                 bounds: fallback.visual_bounds,
+                clip: None,
                 fallback: fallback.clone(),
             }],
             icon_requests: vec![BitmapIconRequest {
