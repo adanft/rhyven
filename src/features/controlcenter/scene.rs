@@ -2002,29 +2002,30 @@ fn draw_row(
             // A circle whatever it measures, because the radius is half its width — the shape a
             // notification card's controls take.
             //
-            // Nothing is drawn behind the mark at rest: the heading it sits in is words on the
-            // panel, and the panel is already the surface this mark reads against. A disc there
-            // would be a plate under one glyph on a row that has none.
+            // Drawn at rest as well, on the panel's own ground, which is where every badge and
+            // every mute in this panel stands. It used to appear only under the pointer or while
+            // a scan ran, so the one control on that heading did not say it could be pressed
+            // until the pointer was already on it — and a surface that arrives with the pointer
+            // changes shape as it comes.
             //
-            // A scan already running refuses a press — `target_at` and `press_intent` both do —
-            // so it takes the row's own tone, which is the one state where this control carries
-            // a surface at all: a mark turning on a disc that appeared when the scan started
-            // says the control is busy rather than merely pointed at.
-            if busy || hovered {
-                scene.shapes.push(control::circle(
-                    action,
-                    if busy {
-                        colors.row
-                    } else {
-                        colors.control.fill(hovered)
-                    },
-                ));
-            }
+            // Running and pointed at look the same, and that is the point: both are the state
+            // where something is happening to this control rather than the state where it sits
+            // waiting. A scan already running refuses a press — `target_at` and `press_intent`
+            // both do — so the tone says "busy" here where elsewhere it says "aimed at".
+            let lit = busy || hovered;
+            scene.shapes.push(control::circle(
+                action,
+                if lit {
+                    colors.control.hover
+                } else {
+                    colors.panel
+                },
+            ));
             // Hover is ignored outright while a scan runs rather than merely never arriving.
             // `targets` does not offer a busy scan, so today nothing can highlight one — but a
             // control whose look depends on that staying true is one hover feedback returns to
             // the moment the target list grows a case, promising a press that is still refused.
-            let ink = colors.control.mark(hovered && !busy);
+            let ink = colors.control.mark(lit);
             if busy {
                 // The scanning mark is a ring of discrete spokes, and the phase it is given is
                 // stepped by that same count — see `motion::SPIN_SPOKES`. Turned by anything
@@ -6333,7 +6334,7 @@ mod tests {
     }
 
     #[test]
-    fn the_scan_control_stands_on_the_panel_until_it_is_pointed_at() {
+    fn the_scan_control_stands_on_the_panels_ground_before_it_is_pointed_at() {
         let controls = vec![Control {
             id: ControlId::WifiScan,
             section: None,
@@ -6361,10 +6362,12 @@ mod tests {
                 .style
         };
 
-        // Nothing behind the mark at rest. The heading it sits in is words on the panel, so the
-        // panel is already the surface this mark reads against, and a disc there would be a
-        // plate under one glyph on a row that has none.
-        assert!(pill(None).is_none());
+        // The panel's own ground behind the mark at rest, which is where every badge and every
+        // mute in this panel stands. Nothing stood there before, so the one control on that
+        // heading did not say it could be pressed until the pointer was already on it.
+        let resting = pill(None).expect("a control says it can be pressed before it is");
+        assert_eq!(resting.fill, COLORS.panel);
+        assert_eq!(resting.radii, CornerRadii::all(action.width * 0.5));
         assert_eq!(mark(None).color, COLORS.text_muted);
 
         // Under the pointer it takes the shell's one control pair — a circle whatever it
@@ -6391,7 +6394,7 @@ mod tests {
     }
 
     #[test]
-    fn a_busy_scan_control_is_the_one_state_that_carries_a_surface() {
+    fn a_running_scan_wears_the_tone_a_pointed_at_control_wears() {
         let scanning = |busy| {
             vec![Control {
                 id: ControlId::WifiScan,
@@ -6424,16 +6427,21 @@ mod tests {
                 .style
         };
 
-        // A running scan answers no press — `target_at` and `press_intent` both turn one away —
-        // and it is the only state this control fills in. The resting mark stands on the panel,
-        // so a disc arriving with the scan is what says "running" rather than a change of tone
-        // between two surfaces the eye has to compare.
-        assert!(pill(&idle, None).is_none());
+        // Running and pointed at wear one tone, and that is the point: both are the state where
+        // something is happening to this control rather than the state where it waits. A running
+        // scan answers no press — `target_at` and `press_intent` both turn one away — so here
+        // that tone says "busy" where elsewhere it says "aimed at".
+        assert_eq!(
+            pill(&idle, None)
+                .expect("a resting control still stands on something")
+                .fill,
+            COLORS.panel
+        );
         let running = pill(&busy, None).expect("a running scan fills");
         assert_eq!(running.radii, CornerRadii::all(action.width * 0.5));
-        assert_eq!(running.fill, COLORS.row);
+        assert_eq!(running.fill, COLORS.control.hover);
         assert_ne!(running.fill, COLORS.panel);
-        assert_eq!(spinning(None).color, COLORS.text_muted);
+        assert_eq!(spinning(None).color, COLORS.control.hover_ink);
         // At the same size as the resting mark, so the control does not resize as a scan starts.
         assert_eq!(spinning(None).size, control::GLYPH_SIZE);
 
@@ -6444,9 +6452,9 @@ mod tests {
             pill(&busy, hover)
                 .expect("a running scan stays filled")
                 .fill,
-            COLORS.row
+            COLORS.control.hover
         );
-        assert_eq!(spinning(hover).color, COLORS.text_muted);
+        assert_eq!(spinning(hover).color, COLORS.control.hover_ink);
     }
 
     #[test]
