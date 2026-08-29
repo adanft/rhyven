@@ -14,7 +14,7 @@ use crate::shared::ui::{
     Color, CornerRadii, FontStack, FontWeight, Rect, RoundedRect, Text, TextAlignment,
     TextConstraint, TextOverflow, TextStyle,
 };
-use crate::shared::ui::{Modal, field, modal};
+use crate::shared::ui::{ControlColors, Modal, field, modal};
 use crate::theme::{Metrics, Palette, Theme};
 
 const METRICS: Metrics = Theme::DEFAULT.metrics;
@@ -251,6 +251,8 @@ pub(crate) fn compose<'a>(
     scratch: &'a PromptStrings,
 ) -> PromptScene<'a> {
     let mut scene = PromptScene::default();
+    // The shell's control tones, resolved once, exactly as the passphrase question resolves them.
+    let controls = ControlColors::resolve(palette);
     // The scrim first, under everything. It is what makes this modal rather than merely on top:
     // whatever is behind is hushed, and every press the dialog does not take lands here instead
     // of on the desktop somebody can no longer see properly.
@@ -305,13 +307,18 @@ pub(crate) fn compose<'a>(
         (PromptZone::Accept, scratch.accept),
     ] {
         let bounds = layout.button(zone);
-        let hovered = hovered == Some(zone);
-        // The accepting button wears the accent so the two are told apart without reading them,
+        let lit = hovered == Some(zone);
+        // Under the pointer both answers take the shell's one hover accent. Accepting used to
+        // wear the same tone lit or not, so the only way to find out whether the pointer was even
+        // on it was to press and watch — and what follows a press is the question closing, which
+        // is also what a press that missed looks like.
+        //
+        // At rest accepting keeps the accent, so the two are told apart without reading them,
         // which is what stops a hurried press from being the wrong one.
-        let fill = match (zone, hovered) {
-            (PromptZone::Accept, _) => palette.primary,
-            (PromptZone::Reject, true) => palette.surface_hover,
-            (PromptZone::Reject, false) => palette.surface,
+        let fill = match (zone, lit) {
+            (_, true) => controls.hover,
+            (PromptZone::Accept, false) => palette.primary,
+            (PromptZone::Reject, false) => controls.background,
         };
         // A capsule, which is what every answer and every pill in this shell is.
         scene.shapes.push(
@@ -322,9 +329,12 @@ pub(crate) fn compose<'a>(
             bounds,
             bounds.text_baseline(modal::ANSWER_TEXT_SIZE),
             modal::ANSWER_TEXT_SIZE,
-            match zone {
-                PromptZone::Accept => palette.on_accent,
-                PromptZone::Reject => palette.text,
+            // The fill and the ink are one decision: a word left in the resting tone over the
+            // hover accent was never measured against what is now behind it.
+            match (zone, lit) {
+                (_, true) => controls.hover_ink,
+                (PromptZone::Accept, false) => palette.on_accent,
+                (PromptZone::Reject, false) => palette.text,
             },
             TextAlignment::Center,
             1,
@@ -660,6 +670,35 @@ mod tests {
             code.constraint.expect("the code is constrained").alignment,
             TextAlignment::Center
         );
+    }
+
+    /// Both answers answer the pointer, because a button that never reacts reads as a button
+    /// that never took the press.
+    ///
+    /// Accepting wore the accent at rest and the same accent under the pointer, so the only way
+    /// to learn whether it was even reachable was to press it and watch what happened next — and
+    /// what happened next was a question closing, which is also what a missed press looks like.
+    #[test]
+    fn both_answers_answer_the_pointer() {
+        let palette = &Theme::DEFAULT.palette;
+        let scratch = confirming();
+        let layout = PromptLayout::new(1920, 1080, &scratch);
+        let answers = |hovered| {
+            let scene = compose(layout, hovered, 1.0, palette, &scratch);
+            let shapes = &scene.shapes[scene.shapes.len() - 2..];
+            [shapes[0].fill, shapes[1].fill]
+        };
+
+        let [reject, accept] = answers(None);
+        let [reject_lit, _] = answers(Some(PromptZone::Reject));
+        let [_, accept_lit] = answers(Some(PromptZone::Accept));
+
+        assert_ne!(reject, reject_lit, "refusing already reacted");
+        assert_ne!(accept, accept_lit, "accepting reacts to the pointer too");
+        // And both take the shell's one hover accent, rather than each inventing a tone.
+        let hover = ControlColors::resolve(palette).hover;
+        assert_eq!(accept_lit, hover);
+        assert_eq!(reject_lit, hover);
     }
 
     /// The one rule this surface owes the shell: it is measured like the other question.

@@ -562,10 +562,12 @@ pub(crate) fn compose(scene: &mut OverlayScene, width: i32, height: i32, view: P
             // press that finishes fastest.
             if refuses {
                 recessed(palette)
+            } else if lit {
+                controls.hover
             } else if accepting {
                 palette.primary
             } else {
-                controls.fill(lit)
+                controls.background
             },
         ));
         confine(
@@ -585,10 +587,10 @@ pub(crate) fn compose(scene: &mut OverlayScene, width: i32, height: i32, view: P
                 // accepted answer would make the two answers weigh the same.
                 if refuses {
                     palette.text_muted
-                } else if accepting {
-                    palette.on_accent
                 } else if lit {
                     controls.hover_ink
+                } else if accepting {
+                    palette.on_accent
                 } else {
                     palette.text
                 },
@@ -1356,6 +1358,37 @@ mod tests {
         assert_eq!(ink(&scene, "Connect"), Some(PALETTE.on_accent));
         // Weighted against the answer beside it, which is what makes it the one being offered.
         assert_ne!(PALETTE.primary, CONTROL.fill(false));
+    }
+
+    /// Both answers answer the pointer. An answer that never reacts reads as one that never took
+    /// the press, and accepting wore the accent lit or not.
+    #[test]
+    fn both_answers_answer_the_pointer() {
+        let control = secret("hunter2", true);
+        let layout = layout_of(&control);
+        let fill = |option, hover| {
+            let mut view = view(&control);
+            view.hover = hover;
+            shape_at(&drawn(view), layout.answer(option))
+                .expect("every answer paints its own pill")
+                .fill
+        };
+
+        for option in 0..2 {
+            assert_ne!(
+                fill(option, None),
+                fill(option, Some(PromptTarget::Answer(option))),
+                "answer {option} did not react to the pointer"
+            );
+            // One hover accent for the pair, rather than each inventing a tone.
+            assert_eq!(
+                fill(option, Some(PromptTarget::Answer(option))),
+                CONTROL.hover
+            );
+        }
+        // And at rest they still weigh differently: accepting is the one being offered.
+        assert_eq!(fill(0, None), PALETTE.primary);
+        assert_ne!(fill(1, None), PALETTE.primary);
     }
 
     #[test]
