@@ -2015,6 +2015,20 @@ impl ResidentRuntime {
         self.system_bus = Some(bus);
     }
 
+    /// Retires a finished frame callback from whichever surface was waiting on it.
+    ///
+    /// Every surface, in one place. The callback is destroyed by the handler above whether or not
+    /// anybody claims it, so a surface left out of this keeps a pointer to freed memory and hands
+    /// it to `wl_proxy_destroy` a second time when it is torn down. The pairing question was left
+    /// out, and did exactly that the first time a question was cancelled after it had drawn — a
+    /// double free that only became reachable once the question could be drawn at all.
+    fn retire_frame(&mut self, callback: *mut wl_callback) -> bool {
+        self.toasts.retire_frame(callback)
+            || self.center.retire_frame(callback)
+            || self.prompt.retire_frame(callback)
+            || self.bars.retire_frame(callback)
+    }
+
     /// Takes whatever BlueZ asked while this cycle was waiting.
     ///
     /// The question is held rather than answered: nothing here knows what the user will say, and
@@ -6441,10 +6455,7 @@ unsafe extern "C" fn keyboard_repeat_info(_: *mut c_void, _: *mut wl_keyboard, _
 unsafe extern "C" fn frame_done(data: *mut c_void, callback: *mut wl_callback, _: u32) {
     if let Some(app) = unsafe { app(data) } {
         unsafe { proxy_destroy(callback.cast()) };
-        if app.toasts.retire_frame(callback)
-            || app.center.retire_frame(callback)
-            || app.bars.retire_frame(callback)
-        {
+        if app.retire_frame(callback) {
             app.try_render();
         }
     }
@@ -6993,6 +7004,32 @@ mod tests {
 
     use crate::bluetooth::pairing::PairingRequest;
     use crate::notification::model::HistoryRecord;
+
+    /// A frame callback belongs to whichever surface asked for it, and every one is asked.
+    #[test]
+    fn a_finished_frame_is_retired_from_the_surface_that_asked_for_it() {
+        let mut runtime = runtime_with_notification();
+        // Distinct addresses: every dangling pointer is the same one, and a fixture's toast
+        // already holds it.
+        let prompt = 0x3000 as *mut wl_callback;
+        let centre = 0x4000 as *mut wl_callback;
+        runtime.prompt.frame = prompt;
+        runtime.center.frame = centre;
+
+        // The question was missing from this chain. The handler destroys the callback whether or
+        // not anybody claims it, so an unclaimed one stayed on its surface as a pointer to freed
+        // memory — and went to `wl_proxy_destroy` a second time when the question was torn down.
+        assert!(runtime.retire_frame(prompt), "nobody claimed the question");
+        assert!(
+            runtime.prompt.frame.is_null(),
+            "claimed and still holding the freed pointer"
+        );
+
+        assert!(runtime.retire_frame(centre));
+        assert!(runtime.center.frame.is_null());
+        // And one nobody asked for is nobody's, which is what an unclaimed callback has to stay.
+        assert!(!runtime.retire_frame(0x5000 as *mut wl_callback));
+    }
 
     /// A question with a device waiting on it outranks the panel somebody opened.
     #[test]

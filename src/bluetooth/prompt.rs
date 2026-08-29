@@ -538,6 +538,31 @@ mod tests {
         }
     }
 
+    /// The sizes a surface actually passes through: nothing, then whatever the output is.
+    #[test]
+    fn a_question_composes_at_every_size_a_surface_goes_through() {
+        for (width, height) in [(0, 0), (1, 1), (200, 120), (1920, 1080), (3840, 2160)] {
+            let layout = PromptLayout::new(width, height);
+            let scratch =
+                PromptStrings::new(&request(PairingPrompt::Confirm { passkey: 42 }), "", 0);
+            let scene = compose(layout, None, 1.0, &Theme::DEFAULT.palette, &scratch);
+            assert!(
+                !scene.shapes.is_empty(),
+                "{width}x{height} drew nothing at all"
+            );
+            for shape in &scene.shapes {
+                assert!(
+                    shape.bounds.width >= 0.0 && shape.bounds.height >= 0.0,
+                    "{width}x{height} produced a negative rectangle: {:?}",
+                    shape.bounds
+                );
+            }
+            // And a press has to be answerable without leaving the surface.
+            let _ = layout.zone_at(0.0, 0.0);
+            let _ = layout.zone_at(width as f32, height as f32);
+        }
+    }
+
     #[test]
     fn the_dialog_sits_on_a_scrim_that_covers_the_whole_surface() {
         let layout = PromptLayout::new(1920, 1080);
