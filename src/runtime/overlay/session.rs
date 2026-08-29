@@ -19,7 +19,7 @@ use crate::platform::wayland::*;
 use crate::render::{RenderIcon, RenderImage, RenderScene, Renderer};
 use crate::runtime::icon_cache::IconCache;
 use crate::runtime::overlay::SessionInputEvent;
-use crate::runtime::scroll::AxisStepAccumulator;
+use crate::runtime::scroll::{AxisSource, AxisStepAccumulator};
 use crate::runtime::surface_scale::{SurfaceScale, select_surface_scale};
 use crate::shared::ui::{
     FontStack, IconGlyph, LineMetrics, Rect, Text, TextConstraint, TextCursorMap, TextStyle,
@@ -473,7 +473,7 @@ impl<F: OverlayFeature> OverlaySession<F> {
                 button: pointer_button::<F>,
                 axis: pointer_axis::<F>,
                 frame: pointer_frame::<F>,
-                axis_source: pointer_axis_source,
+                axis_source: pointer_axis_source::<F>,
                 axis_stop: pointer_axis_stop::<F>,
                 axis_discrete: pointer_axis_discrete::<F>,
             },
@@ -2340,7 +2340,21 @@ unsafe extern "C" fn pointer_frame<F: OverlayFeature>(data: *mut c_void, _: *mut
         }
     }
 }
-unsafe extern "C" fn pointer_axis_source(_: *mut c_void, _: *mut wl_pointer, _: u32) {}
+/// What the compositor says is about to scroll, which is the difference between fifteen units
+/// meaning a wheel detent and fifteen units meaning fifteen pixels of finger.
+///
+/// It arrives before the batch it describes, and this used to throw it away — on both surfaces.
+/// The one device whose numbers needed it was therefore the one device read as if it were the
+/// other.
+unsafe extern "C" fn pointer_axis_source<F: OverlayFeature>(
+    data: *mut c_void,
+    _: *mut wl_pointer,
+    source: u32,
+) {
+    if let Some(app) = unsafe { app_from_data::<F>(data) } {
+        app.pointer_axis.source(AxisSource::from_wayland(source));
+    }
+}
 unsafe extern "C" fn pointer_axis_stop<F: OverlayFeature>(
     data: *mut c_void,
     _: *mut wl_pointer,

@@ -76,7 +76,7 @@ use crate::runtime::bar::{BAR_ANCHOR, BAR_EXCLUSIVE_ZONE, BAR_SIZE, Bar, Bars, F
 use crate::runtime::icon_cache::IconCache;
 use crate::runtime::layer_surface::{FramePrep, LayerSurface, prepare_frame};
 use crate::runtime::paced_timer::PacedTimer;
-use crate::runtime::scroll::AxisStepAccumulator;
+use crate::runtime::scroll::{AxisSource, AxisStepAccumulator};
 use crate::runtime::surface_scale::SurfaceScale;
 use crate::shared::ui::Motion;
 use crate::shared::ui::motion;
@@ -6596,7 +6596,17 @@ unsafe extern "C" fn pointer_frame(data: *mut c_void, _: *mut wl_pointer) {
         app.resolve_hover();
     }
 }
-unsafe extern "C" fn pointer_axis_source(_: *mut c_void, _: *mut wl_pointer, _: u32) {}
+/// What the compositor says is about to scroll, which is the difference between fifteen units
+/// meaning a wheel detent and fifteen units meaning fifteen pixels of finger.
+///
+/// It arrives before the batch it describes, and this used to throw it away — on both surfaces.
+/// The one device whose numbers needed it was therefore the one device read as if it were the
+/// other.
+unsafe extern "C" fn pointer_axis_source(data: *mut c_void, _: *mut wl_pointer, source: u32) {
+    if let Some(app) = unsafe { app(data) } {
+        app.pointer_axis.source(AxisSource::from_wayland(source));
+    }
+}
 unsafe extern "C" fn pointer_axis_stop(data: *mut c_void, _: *mut wl_pointer, _: u32, axis: u32) {
     if axis == WL_POINTER_AXIS_VERTICAL_SCROLL
         && let Some(app) = unsafe { app(data) }
