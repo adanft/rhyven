@@ -494,7 +494,15 @@ fn apply_intent(
 ) {
     match intent {
         ControlIntent::SetVolume { direction, percent } => {
-            audio::set_volume(snapshot.audio.sink, *direction, *percent);
+            // The endpoint this write is addressed to, not always the output one. What the
+            // argument is for is the availability behind the write — a level written to hardware
+            // that is not there did not land — and answering that for the speakers when the
+            // microphone was moved is answering about the wrong device.
+            let endpoint = match direction {
+                audio::Direction::Output => snapshot.audio.sink,
+                audio::Direction::Input => snapshot.audio.source,
+            };
+            audio::set_volume(endpoint, *direction, *percent);
         }
         ControlIntent::SetStreamVolume { id, percent } => {
             audio::set_stream_volume(*id, *percent);
