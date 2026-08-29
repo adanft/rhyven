@@ -15,6 +15,7 @@ use crate::platform::battery::{Battery, ChargeState};
 use crate::platform::network::{Throughput, format_rate};
 use crate::platform::system_services::{BluetoothState, PowerProfile, WirelessConnection};
 use crate::platform::tray::{ItemStatus, TrayItem};
+use crate::shared::ui::volume;
 
 /// A bell.
 const GLYPH_NOTIFICATIONS: &str = "\u{f009a}";
@@ -52,18 +53,9 @@ fn load_tint(percentage: u8, warning: u8, danger: u8) -> ModuleTint {
 }
 
 /// A speaker at each of the three levels, and the crossed-out speaker that means silence.
-const GLYPH_VOLUME_LOW: &str = "\u{f026}";
-const GLYPH_VOLUME_MEDIUM: &str = "\u{f027}";
-const GLYPH_VOLUME_HIGH: &str = "\u{f028}";
-const GLYPH_VOLUME_MUTED: &str = "\u{eee8}";
 /// A microphone, and the crossed-out microphone that means silence.
 const GLYPH_MICROPHONE: &str = "\u{ed03}";
 const GLYPH_MICROPHONE_MUTED: &str = "\u{f131}";
-
-/// Where the speaker glyph gains another wave. Thirds, so each of the three glyphs covers an
-/// equal share of the range and none of them is the one you almost always see.
-const VOLUME_MEDIUM: u8 = 34;
-const VOLUME_HIGH: u8 = 67;
 
 /// Output volume.
 ///
@@ -72,23 +64,19 @@ const VOLUME_HIGH: u8 = 67;
 /// bare glyph — there is no level to state.
 pub(crate) fn sound(endpoint: Endpoint) -> ModuleContent {
     if !endpoint.available {
-        return ModuleContent::glyph(ModuleId::Sound, GLYPH_VOLUME_MUTED, ModuleTint::Muted);
+        return ModuleContent::glyph(ModuleId::Sound, volume::MUTED, ModuleTint::Muted);
     }
     if endpoint.muted {
         return ModuleContent::valued(
             ModuleId::Sound,
-            GLYPH_VOLUME_MUTED,
+            volume::MUTED,
             format!("{}%", endpoint.volume),
             ModuleTint::Muted,
         );
     }
-    let glyph = if endpoint.volume < VOLUME_MEDIUM {
-        GLYPH_VOLUME_LOW
-    } else if endpoint.volume < VOLUME_HIGH {
-        GLYPH_VOLUME_MEDIUM
-    } else {
-        GLYPH_VOLUME_HIGH
-    };
+    // The shell's one ramp, shared with the control centre rather than restated here — the two
+    // stated it separately and had already drifted a third of the range apart.
+    let glyph = volume::ramp(endpoint.volume);
     ModuleContent::valued(
         ModuleId::Sound,
         glyph,
@@ -453,12 +441,27 @@ mod tests {
 
     #[test]
     fn the_speaker_gains_a_wave_at_each_third() {
-        assert_eq!(sound(live(0)).glyph, GLYPH_VOLUME_LOW);
-        assert_eq!(sound(live(33)).glyph, GLYPH_VOLUME_LOW);
-        assert_eq!(sound(live(34)).glyph, GLYPH_VOLUME_MEDIUM);
-        assert_eq!(sound(live(66)).glyph, GLYPH_VOLUME_MEDIUM);
-        assert_eq!(sound(live(67)).glyph, GLYPH_VOLUME_HIGH);
-        assert_eq!(sound(live(100)).glyph, GLYPH_VOLUME_HIGH);
+        assert_eq!(sound(live(0)).glyph, volume::OFF);
+        assert_eq!(sound(live(33)).glyph, volume::OFF);
+        assert_eq!(sound(live(34)).glyph, volume::LOW);
+        assert_eq!(sound(live(66)).glyph, volume::LOW);
+        assert_eq!(sound(live(67)).glyph, volume::UP);
+        assert_eq!(sound(live(100)).glyph, volume::UP);
+    }
+
+    /// The bar sits a hand's width above the control centre and they draw the same level.
+    #[test]
+    fn the_bar_and_the_control_centre_wear_the_same_speaker() {
+        use crate::features::controlcenter::model::volume_glyph;
+        // From one upward: at nothing the two part on purpose, the panel calling it silence and
+        // the bar keeping the ramp because it writes the number beside it.
+        for volume in 1..=100u8 {
+            assert_eq!(
+                sound(live(volume)).glyph,
+                volume_glyph(volume, false),
+                "the two disagree at {volume}%"
+            );
+        }
     }
 
     #[test]
@@ -471,10 +474,10 @@ mod tests {
 
         // Mute is a lid, not a loss: the level stays visible, dimmed, so unmuting is never a
         // surprise. Only an endpoint that does not exist has no level to state.
-        assert_eq!(sound(muted).glyph, GLYPH_VOLUME_MUTED);
+        assert_eq!(sound(muted).glyph, volume::MUTED);
         assert_eq!(sound(muted).tint, ModuleTint::Muted);
         assert_eq!(sound(muted).value(), Some("80%"));
-        assert_eq!(sound(Endpoint::default()).glyph, GLYPH_VOLUME_MUTED);
+        assert_eq!(sound(Endpoint::default()).glyph, volume::MUTED);
         assert!(sound(Endpoint::default()).value().is_none());
         assert_eq!(sound(live(80)).value(), Some("80%"));
     }

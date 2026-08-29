@@ -15,6 +15,7 @@ use crate::platform::network_devices::LinkState;
 use crate::platform::network_devices::{Adapter, NetworkDevice, Profile};
 use crate::platform::system_services::{BluetoothState, SystemServices, WirelessConnection};
 use crate::platform::wifi::Network;
+use crate::shared::ui::volume;
 
 /// A control the panel can offer, in the order they are laid out.
 ///
@@ -600,9 +601,6 @@ pub(crate) enum ControlIntent {
 
 /// The speaker at each level, the crossed-out speaker, and the marks for a device and a
 /// per-application stream — the same vocabulary the bar and the reference speak.
-const GLYPH_VOLUME_LOW: &str = "\u{f026}";
-const GLYPH_VOLUME_HIGH: &str = "\u{f028}";
-const GLYPH_VOLUME_MUTED: &str = "\u{eee8}";
 const GLYPH_OUTPUT_DEVICE: &str = "\u{f04c3}";
 const GLYPH_STREAM: &str = "\u{f0386}";
 const GLYPH_INPUT: &str = "\u{ed03}";
@@ -636,15 +634,17 @@ const GLYPH_BLUETOOTH_ADAPTER: &str = "\u{f00b3}";
 pub(crate) const GLYPH_SCAN_IDLE: &str = "\u{f0453}";
 pub(crate) const GLYPH_SCAN_BUSY: &str = "\u{f110}";
 
-/// Which speaker mark a level wears — the reference's two tiers, with muted and silent
-/// collapsing to the crossed-out speaker: a level nothing comes out at is not a level.
+/// Which speaker mark a level wears.
+///
+/// Muted and silent collapse to the crossed-out speaker: a level nothing comes out at is not a
+/// level. Everything above that is the shell's shared ramp — this panel used to run its own, two
+/// speakers wide and stepping at forty, so a level the bar drew with one wave arrived here with
+/// none or with two depending on which side of that it fell.
 pub(crate) const fn volume_glyph(volume: u8, muted: bool) -> &'static str {
     if muted || volume == 0 {
-        GLYPH_VOLUME_MUTED
-    } else if volume < 40 {
-        GLYPH_VOLUME_LOW
+        volume::MUTED
     } else {
-        GLYPH_VOLUME_HIGH
+        volume::ramp(volume)
     }
 }
 
@@ -2471,14 +2471,21 @@ mod tests {
     }
 
     #[test]
-    fn the_speaker_keeps_the_references_two_tiers_and_mute_covers_silence() {
-        // Muted or silent collapse to the crossed-out speaker; under forty is the low tier;
-        // everything else is the high one — no middle tier, exactly as the reference draws it.
-        assert_eq!(volume_glyph(80, true), GLYPH_VOLUME_MUTED);
-        assert_eq!(volume_glyph(0, false), GLYPH_VOLUME_MUTED);
-        assert_eq!(volume_glyph(39, false), GLYPH_VOLUME_LOW);
-        assert_eq!(volume_glyph(40, false), GLYPH_VOLUME_HIGH);
-        assert_eq!(volume_glyph(100, false), GLYPH_VOLUME_HIGH);
+    fn the_speaker_walks_the_shells_own_ramp_and_mute_covers_silence() {
+        // Muted or silent collapse to the crossed-out speaker. Everything above that is the ramp
+        // the bar walks, because the bar is a hand's width above this panel and the two used to
+        // draw one level two different ways: this ran two speakers stepping at forty where that
+        // runs three in thirds, so a level at fifty wore one wave up there and two down here.
+        assert_eq!(volume_glyph(80, true), volume::MUTED);
+        assert_eq!(volume_glyph(0, false), volume::MUTED);
+        assert_eq!(volume_glyph(1, false), volume::OFF);
+        assert_eq!(volume_glyph(33, false), volume::OFF);
+        assert_eq!(volume_glyph(34, false), volume::LOW);
+        assert_eq!(volume_glyph(66, false), volume::LOW);
+        assert_eq!(volume_glyph(67, false), volume::UP);
+        assert_eq!(volume_glyph(100, false), volume::UP);
+        // The level a level nobody moved sits at, which is the one this used to get wrong.
+        assert_eq!(volume_glyph(50, false), volume::ramp(50));
     }
 
     #[test]

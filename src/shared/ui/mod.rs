@@ -10,6 +10,7 @@ mod rounded_rect;
 mod scroll;
 mod text;
 mod toggle;
+pub(crate) mod volume;
 
 pub(crate) use control::ControlColors;
 pub(crate) use field::{Field, FieldLead};
