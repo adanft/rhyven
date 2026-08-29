@@ -311,138 +311,10 @@ print("%dx%d" % (monitors[0]["width"], monitors[0]["height"])) if monitors else 
 printf '  nested session       %s at %s\n' "$NESTED_DISPLAY" "$NESTED_MODE"
 nested hyprctl dismissnotify >/dev/null 2>&1
 
-# ---------------------------------------------------------------------------
-# The sampler
-#
-# Reads the kernel's own accounting for every process running the binary under
-# test, five times a second, into one line per sample per process. It knows
-# nothing about scenarios: the shell below starts one, runs it for a window,
-# and stops it.
-# ---------------------------------------------------------------------------
+# The sampler lives in scripts/sample-proc.py, because the control centre sweep
+# reads the same numbers and two copies of an accounting reader is one copy that
+# goes quietly wrong.
 
-cat >"$ROOT/sample.py" <<'SAMPLER'
-"""Samples /proc for every process running one binary, at a fixed cadence."""
-
-import os
-import sys
-import time
-
-BINARY, RUNTIME, OUTPUT, SECONDS = (
-    sys.argv[1], sys.argv[2], sys.argv[3], float(sys.argv[4])
-)
-CADENCE = 0.2
-MARKER = f"XDG_RUNTIME_DIR={RUNTIME}".encode()
-
-
-def matching_pids():
-    """Every live process of this shell inside the nested session, and no other.
-
-    Two tests, and both are needed. The executable, read through /proc/<pid>/exe
-    rather than the command line, because the command line is what a process was
-    asked to be and the link is what it is. And this run's own runtime directory,
-    read out of the process environment, because whoever runs this very likely
-    has the same binary from the same checkout already running on their real
-    screen — and counting that reports their desktop as the cost of opening a
-    launcher in here. It did, the first two times this was run.
-
-    The runtime directory and not the Wayland display, which was the second
-    attempt and no better: a nested compositor names its socket by the first
-    number free in its own runtime directory, and the first number free is one.
-    So does the session outside. Both are `wayland-1`, and the marker matched
-    the shell it was meant to exclude. The runtime directory is a fresh mktemp
-    per run, which nothing else on the machine can be inside.
-    """
-    found = []
-    for entry in os.listdir("/proc"):
-        if not entry.isdigit():
-            continue
-        try:
-            if os.readlink(f"/proc/{entry}/exe") != BINARY:
-                continue
-            with open(f"/proc/{entry}/environ", "rb") as handle:
-                if MARKER not in handle.read().split(b"\0"):
-                    continue
-        except OSError:
-            continue
-        found.append(int(entry))
-    return found
-
-
-def read(path):
-    try:
-        with open(path, encoding="utf-8", errors="replace") as handle:
-            return handle.read()
-    except OSError:
-        return ""
-
-
-def fields(text, *names):
-    """The named lines of a colon-separated /proc file, as integers."""
-    wanted = {name: 0 for name in names}
-    for line in text.splitlines():
-        key, _, value = line.partition(":")
-        if key in wanted:
-            digits = "".join(ch for ch in value if ch.isdigit())
-            wanted[key] = int(digits) if digits else 0
-    return wanted
-
-
-def sample(pid):
-    stat = read(f"/proc/{pid}/stat")
-    if not stat:
-        return None
-    # The command sits in parentheses and may contain spaces, so everything is
-    # counted from the closing one rather than from the start of the line.
-    tail = stat[stat.rfind(")") + 2:].split()
-    if len(tail) < 20:
-        return None
-    rollup = fields(read(f"/proc/{pid}/smaps_rollup"), "Pss", "Private_Dirty", "Rss")
-    status = fields(
-        read(f"/proc/{pid}/status"),
-        "Threads",
-        "voluntary_ctxt_switches",
-        "nonvoluntary_ctxt_switches",
-    )
-    try:
-        descriptors = len(os.listdir(f"/proc/{pid}/fd"))
-    except OSError:
-        descriptors = 0
-    return {
-        "pid": pid,
-        "utime": int(tail[11]),
-        "stime": int(tail[12]),
-        "threads": status["Threads"],
-        "vctx": status["voluntary_ctxt_switches"],
-        "nvctx": status["nonvoluntary_ctxt_switches"],
-        "pss": rollup["Pss"],
-        "private": rollup["Private_Dirty"],
-        "rss": rollup["Rss"],
-        "fds": descriptors,
-    }
-
-
-COLUMNS = [
-    "at", "pid", "utime", "stime", "threads",
-    "vctx", "nvctx", "pss", "private", "rss", "fds",
-]
-
-started = time.monotonic()
-with open(OUTPUT, "w", encoding="utf-8") as out:
-    out.write(",".join(COLUMNS) + "\n")
-    while True:
-        now = time.monotonic()
-        elapsed = now - started
-        if elapsed > SECONDS:
-            break
-        for pid in matching_pids():
-            row = sample(pid)
-            if row is None:
-                continue
-            row["at"] = round(elapsed, 3)
-            out.write(",".join(str(row[column]) for column in COLUMNS) + "\n")
-        out.flush()
-        time.sleep(max(0.0, CADENCE - (time.monotonic() - now)))
-SAMPLER
 
 # ---------------------------------------------------------------------------
 # The reporter
@@ -468,9 +340,18 @@ def load(path):
             if len(values) != len(header):
                 continue
             row = dict(zip(header, values))
-            row["at"] = float(row["at"])
-            for key in header[1:]:
-                row[key] = int(row[key])
+            # The two clocks are read as clocks and everything else as a count.
+            # Named rather than taken by position: when the wall clock was added
+            # in front, a loop that coerced "everything after the first column"
+            # swallowed the offset too, truncated it to whole seconds, and read
+            # five samples of one process as five processes. Idle went from
+            # fifty-nine megabytes to two hundred and ninety-eight, which is the
+            # only reason it was noticed.
+            for key in ("epoch", "at"):
+                row[key] = float(row[key])
+            for key in header:
+                if key not in ("epoch", "at"):
+                    row[key] = int(row[key])
             rows.append(row)
     return rows
 
@@ -582,7 +463,7 @@ measure() {
         SURFACE_PID=$!
         sleep "$SETTLE"
     fi
-    python3 "$ROOT/sample.py" "$WAYFACE_BIN" "$ROOT/run" "$OUT/$name.csv" \
+    python3 "$REPO/scripts/sample-proc.py" "$WAYFACE_BIN" "$ROOT/run" "$OUT/$name.csv" \
         "$SECONDS_PER_SCENARIO"
     if [ -n "$SURFACE_PID" ]; then
         kill "$SURFACE_PID" 2>/dev/null
@@ -664,6 +545,27 @@ for entry in sorted(os.listdir("/proc"), key=lambda e: int(e) if e.isdigit() els
 PIDS
 }
 
+# Which process is currently answering notifications on the session bus.
+#
+# Asked rather than assumed. The shell takes org.freedesktop.Notifications, one
+# process on a session may hold it, and the session running this very likely has
+# a shell of its own already holding it — in which case the nested one never got
+# it, and firing notifications here would measure somebody else's shell drawing
+# them on somebody else's screen.
+notification_owner() {
+    busctl --user call org.freedesktop.DBus /org/freedesktop/DBus \
+        org.freedesktop.DBus GetConnectionUnixProcessID s \
+        org.freedesktop.Notifications 2>/dev/null | awk '{print $2}'
+}
+
+# Whether that process is one of ours in here.
+nested_owns_notifications() {
+    local owner
+    owner=$(notification_owner)
+    [ -n "$owner" ] || return 1
+    nested_pids | cut -d' ' -f1 | grep -qx "$owner"
+}
+
 # ---------------------------------------------------------------------------
 # The shell under test
 # ---------------------------------------------------------------------------
@@ -694,6 +596,30 @@ measure screenshot "$WAYFACE_BIN" screenshot
 measure wallpaper "$WAYFACE_BIN" wallpaper
 measure power-menu "$WAYFACE_BIN" powermenu
 measure theme-selector "$WAYFACE_BIN" theme
+
+# What arriving notifications cost, when this shell is the one they arrive at.
+#
+# Skipped rather than faked when it is not. The name is held by one process on a
+# session, and the session running this very likely has a shell already holding
+# it: firing notifications then would measure that shell drawing them on the
+# real screen, and report the number here as the nested one's.
+printf '  %-26s' "toast-burst"
+if command -v notify-send >/dev/null 2>&1 && nested_owns_notifications; then
+    for index in $(seq 1 10); do
+        nested notify-send "Toast $index" "what a notification costs to arrive" \
+            >/dev/null 2>&1 || true
+    done
+    python3 "$REPO/scripts/sample-proc.py" "$WAYFACE_BIN" "$ROOT/run" "$OUT/toast-burst.csv" \
+        "$SECONDS_PER_SCENARIO"
+    SCENARIOS="$SCENARIOS toast-burst"
+    printf 'done\n'
+    reap
+elif command -v notify-send >/dev/null 2>&1; then
+    printf 'skipped: pid %s holds the notification name\n' "$(notification_owner)"
+    printf '    %s\n' "stop the shell on your real screen to measure this one's toasts"
+else
+    printf 'skipped: notify-send is not installed\n'
+fi
 
 python3 "$ROOT/report.py" "$OUT" $SCENARIOS
 

@@ -602,6 +602,12 @@ NESTED_PID=""
 INJECTOR_PID=""
 WAYFACE_PID=""
 BAR_PID=""
+# The cost sampler and the step timeline it is read against. Declared here with
+# everything else the run owns, because `step` writes the timeline and `step`
+# runs long before the block that starts the sampler.
+COST_TIMELINE="$OUT/cost-timeline.tsv"
+COST_SAMPLES="$OUT/cost-samples.csv"
+COST_PID=""
 RULES_INSTALLED=0
 PARENT_MODE="" # lua or legacy; decided by rules_install
 NESTED_WINDOW_CLASS="aquamarine"
@@ -705,6 +711,13 @@ teardown() {
     # leaving them moved is leaving the machine changed. Harmless before the
     # starting state was ever taken: it puts nothing back that it never read.
     command -v restore_starting_state >/dev/null 2>&1 && restore_starting_state
+
+    # The sampler is stopped before anything it was watching, so its last
+    # reading is of a session still standing rather than of one being torn down.
+    if [ -n "$COST_PID" ]; then
+        kill -TERM "$COST_PID" 2>/dev/null
+        wait "$COST_PID" 2>/dev/null
+    fi
 
     # Closing the command pipe lets the injector exit on its own.
     exec 9>&- || true
@@ -2059,6 +2072,10 @@ step() {
     fi
 
     STEP_LABEL="$label"
+    # When this step began, on the wall clock, so the sampler running beside it
+    # can be sliced by step afterwards. One line, appended: measuring must not
+    # be able to change what the step below does or how long it takes.
+    printf '%s\t%s\n' "$(date +%s.%N)" "$label" >>"$COST_TIMELINE" 2>/dev/null
 
     local before_err
     before_err=$(wc -l <"$OUT/wayface.err")
@@ -2180,7 +2197,22 @@ skip_step() {
     record "$(printf '%02d-%-31s %-8s %-12s%s' "$STEP_INDEX" "$1" skipped - "$2")"
 }
 
+# The cost of every step, sampled beside it rather than around it.
+#
+# One sampler for the whole run, and the timeline above says which step each
+# reading belongs to. The alternative — starting and stopping a sampler per step
+# — would put a process spawn inside the very measurement it is taking, and this
+# sweep has over a hundred steps.
+cost_sampling_start() {
+    [ -z "$COST_PID" ] || return 0
+    : >"$COST_TIMELINE"
+    python3 "$REPO/scripts/sample-proc.py" "$WAYFACE_BIN" "$ROOT/run" \
+        "$COST_SAMPLES" 3600 >/dev/null 2>&1 &
+    COST_PID=$!
+}
+
 open_panel() {
+    cost_sampling_start
     nested "$WAYFACE_BIN" controlcenter "$ANCHOR_X" \
         >>"$OUT/wayface.out" 2>>"$OUT/wayface.err" &
     WAYFACE_PID=$!
@@ -2998,7 +3030,14 @@ for name, state in now.items():
         print(name, was[name], state)
         break
 ' "$MUTES_BEFORE" "$MUTES_AFTER")
+            # All three, not just the identity. The branch below reads the state
+            # a stream ended in, and under --safe the press that would have
+            # changed one never ran — so nothing was ever read into it, and the
+            # whole run ended on an unbound variable two checks later instead of
+            # reporting the skip it was in the middle of.
             MUTED_ID=""
+            MUTED_WAS=""
+            MUTED_NOW=""
             if [ -z "$MUTED_STREAM" ]; then
                 flunk "pressing a stream's mute control flips that stream" \
                     'one stream changes its mute state' \
@@ -3723,6 +3762,11 @@ restore_starting_state
         printf '\nThe injector refused these commands:\n'
         grep '^error:' "$OUT/injector.out" | sed 's/^/  /'
         printf '\n'
+    fi
+
+    if [ -s "$COST_SAMPLES" ] && [ -s "$COST_TIMELINE" ]; then
+        printf '\nWhat each step cost\n'
+        python3 "$REPO/scripts/step-cost.py" "$COST_SAMPLES" "$COST_TIMELINE" 12
     fi
 
     printf '\nKnown coverage gap: the control centre has no power-profile row. Power\n'
