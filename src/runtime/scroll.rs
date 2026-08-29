@@ -261,6 +261,34 @@ mod tests {
         assert_eq!(apart.frame(Duration::from_secs(30)), 0);
     }
 
+    /// Travel too small for a step is kept, and the next report adds to it.
+    ///
+    /// The whole of what this type is for. Without it a finger moving gently asks for nothing
+    /// however long it moves, because no single report of a slow drag is a step on its own —
+    /// which is exactly what was reported: it works only if you scroll very fast.
+    #[test]
+    fn travel_too_small_for_a_step_is_kept_for_the_next_report() {
+        let mut axis = AxisStepAccumulator::default();
+        axis.source(AxisSource::Finger);
+
+        // Five pixels at a time, against a step of twenty. Four of them are a step; none of them
+        // is one alone.
+        for report in 0..3 {
+            axis.accumulate(5 * 256);
+            assert_eq!(
+                axis.frame(Duration::from_millis(report * 7)),
+                0,
+                "report {report} asked for a step on its own"
+            );
+        }
+        axis.accumulate(5 * 256);
+        assert_eq!(
+            axis.frame(Duration::from_millis(21)),
+            1,
+            "twenty pixels of finger, gathered five at a time, asked for nothing"
+        );
+    }
+
     /// A flick asks for what a flick asks for, however fast the finger was going.
     ///
     /// This is the part a bigger threshold cannot do. A touchpad reports as fast as the finger
