@@ -272,6 +272,12 @@ pub(crate) struct ControlCenterFeature {
     /// and a clock long enough not to stop early left it turning for twenty-five seconds after a
     /// scan that took one and a half.
     scan_baseline: Option<i64>,
+    /// When a Bluetooth discovery this panel started is given up on.
+    ///
+    /// The one radio whose looking has no end of its own: a Wi-Fi scan is a burst the daemon
+    /// finishes, and a discovery runs until something stops it. Left alone it ran for as long as
+    /// the panel was open, which is a radio kept awake by a button somebody pressed once.
+    bluetooth_deadline: Option<Instant>,
     /// The last reading of it, kept so a scan asked for while the section is shut still has
     /// something to be measured against when it opens.
     wifi_last_scan: Option<i64>,
@@ -440,6 +446,7 @@ impl Default for ControlCenterFeature {
             spin_stepped: None,
             scan_deadline: None,
             scan_baseline: None,
+            bluetooth_deadline: None,
             wifi_last_scan: None,
             last_nonempty_networks: Vec::new(),
             bluetooth_devices: Vec::new(),
@@ -734,6 +741,24 @@ impl ControlCenterFeature {
             self.scan_deadline = None;
             due = true;
         }
+        // A discovery nobody stopped is stopped here. Unlike the Wi-Fi clock above this ends the
+        // looking itself and not the mark over it, because a discovery has no end of its own.
+        if self
+            .bluetooth_deadline
+            .is_some_and(|deadline| now >= deadline)
+        {
+            self.bluetooth_deadline = None;
+            if self
+                .bluetooth_adapter
+                .as_ref()
+                .is_some_and(|adapter| adapter.discovering)
+            {
+                self.pending_actions.push_back(WorkerAction::Intent(
+                    ControlIntent::SetBluetoothScanning(false),
+                ));
+            }
+            due = true;
+        }
         if !due {
             return OverlayEffect::None;
         }
@@ -1023,6 +1048,17 @@ impl ControlCenterFeature {
         // and this is only what ends it when the adapter never says so.
         self.scan_deadline = Some(now + SCAN_BURST);
         self.next_network = now + SCAN_SETTLE;
+    }
+
+    /// Stops waiting for a scan, whether or not the adapter has finished one.
+    ///
+    /// All this ends is the mark and the clock behind it. There is no stopping the scan: the
+    /// daemon exposes only a request, so the burst it started runs its course and its results
+    /// arrive on the panel's own reading either way.
+    fn stop_wifi_scan(&mut self) {
+        self.wifi_scanning = false;
+        self.scan_deadline = None;
+        self.scan_baseline = None;
     }
 
     /// Ends a scan when the adapter reports having finished one since it was asked.
@@ -1386,6 +1422,15 @@ impl ControlCenterFeature {
                 self.rebuild();
                 OverlayEffect::Redraw
             }
+            // One rule for both radios: pressing a scan that is running stops it, and pressing
+            // one that is not starts it. Stopping a Wi-Fi scan is local, because the daemon
+            // offers no way to stop one — what it stops is this panel's waiting, and the scan
+            // itself is over in about a second either way.
+            ControlIntent::RescanWifi if self.wifi_scanning => {
+                self.stop_wifi_scan();
+                self.rebuild();
+                OverlayEffect::Redraw
+            }
             ControlIntent::RescanWifi => {
                 self.rescan_wifi();
                 let effect = self.submit_external(WorkerAction::Intent(ControlIntent::RescanWifi));
@@ -1393,9 +1438,13 @@ impl ControlCenterFeature {
                 effect
             }
             ControlIntent::SetBluetoothScanning(scanning) => {
+                let now = Instant::now();
                 if scanning {
-                    self.restart_spin(Instant::now());
+                    self.restart_spin(now);
                 }
+                // Given the same span a Wi-Fi burst is given at most, so one press cannot leave
+                // a radio looking for the rest of the session.
+                self.bluetooth_deadline = scanning.then(|| now + SCAN_BURST);
                 self.submit_external(WorkerAction::Intent(ControlIntent::SetBluetoothScanning(
                     scanning,
                 )))
@@ -2610,6 +2659,7 @@ mod tests {
             spin_stepped: None,
             scan_deadline: None,
             scan_baseline: None,
+            bluetooth_deadline: None,
             wifi_last_scan: None,
             last_nonempty_networks: Vec::new(),
             bluetooth_devices: Vec::new(),
@@ -2922,6 +2972,49 @@ mod tests {
                 .any(|(_, text)| text.content == "Wired connection 1"),
             "the connection profile row is missing from a panel with room for it",
         );
+    }
+
+    /// One rule for both radios: pressing a scan that is running stops it.
+    #[test]
+    fn pressing_a_running_scan_stops_it_in_either_radio() {
+        let mut feature = fixture();
+        feature.wifi_scanning = true;
+        feature.scan_deadline = Some(Instant::now() + SCAN_BURST);
+        feature.scan_baseline = Some(7);
+
+        feature.perform(ControlIntent::RescanWifi);
+
+        assert!(!feature.wifi_scanning, "a second press asks it to stop");
+        assert!(feature.scan_deadline.is_none());
+    }
+
+    /// A discovery nobody stops is stopped anyway, because it has no end of its own.
+    #[test]
+    fn a_bluetooth_discovery_left_running_is_given_up_on() {
+        let mut feature = fixture();
+        feature.bluetooth_adapter = Some(AdapterInfo {
+            name: "hci0".into(),
+            powered: true,
+            discoverable: false,
+            discovering: true,
+        });
+
+        feature.perform(ControlIntent::SetBluetoothScanning(true));
+        assert!(feature.bluetooth_deadline.is_some(), "the clock is wound");
+
+        // Let it run out with the radio still looking.
+        feature.bluetooth_deadline = Some(Instant::now() - Duration::from_millis(1));
+        feature.pending_actions.clear();
+        feature.reconcile();
+
+        assert!(
+            feature.pending_actions.iter().any(|action| matches!(
+                action,
+                WorkerAction::Intent(ControlIntent::SetBluetoothScanning(false))
+            )),
+            "nothing asked the radio to stop looking"
+        );
+        assert!(feature.bluetooth_deadline.is_none());
     }
 
     /// The mark stops when the adapter says the scan is over, not when a clock gives up on it.
