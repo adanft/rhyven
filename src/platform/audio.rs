@@ -733,15 +733,18 @@ pub(crate) fn devices(kind: Direction) -> Vec<Device> {
         .into_iter()
         .filter(|device| kind != Direction::Input || is_capture_source(&device.name))
         .collect();
-    if kind == Direction::Output {
-        sort_output_devices(&mut devices);
-    }
-
+    sort_devices(&mut devices);
     devices
 }
 
-/// Orders output devices with the active device first, then a stable human-readable order.
-fn sort_output_devices(devices: &mut [Device]) {
+/// Orders devices with the active one first, then a stable human-readable order.
+///
+/// Both directions, because both are lists somebody picks from. Only the outputs were sorted, and
+/// what the inputs had instead was whatever order the sound server happened to hand them over in
+/// — which puts the microphone in use wherever it lands and is free to move it between one
+/// reading and the next. A list that reorders itself under a pointer is one where the device that
+/// gets picked is the one that arrived, not the one that was aimed at.
+fn sort_devices(devices: &mut [Device]) {
     devices.sort_by(|left, right| {
         right.is_default.cmp(&left.is_default).then_with(|| {
             left.description
@@ -886,7 +889,7 @@ mod tests {
     use super::*;
 
     #[test]
-    fn output_devices_sort_active_then_description_then_name() {
+    fn devices_sort_active_then_description_then_name() {
         let mut outputs = vec![
             Device {
                 name: "zeta".into(),
@@ -909,7 +912,7 @@ mod tests {
                 is_default: true,
             },
         ];
-        sort_output_devices(&mut outputs);
+        sort_devices(&mut outputs);
 
         assert_eq!(
             outputs
