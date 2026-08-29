@@ -1098,7 +1098,14 @@ AUDIO_PILL_X=$((CONTENT_X + CONTENT_W - PANEL_PADDING - 24))
 ENTRY_BODY_X=$((CONTENT_X + 120))
 
 # The Wi-Fi rescan control is a 24px circle at the right end of its heading row.
-RESCAN_X=$((CONTENT_X + CONTENT_W - CONTROL_SIZE / 2))
+# The scan control's own centre. It is held off the trailing edge by the inset
+# every plated row keeps, which it did not used to be — `wifi_scan_action` says
+# so itself: "It used to sit flush against it, alone among them in touching the
+# side of the panel." This kept aiming at where it was flush, which is its right
+# edge now: a press twelve pixels out, landing on the boundary pixel of a
+# twenty-four pixel circle and missing. Both scan controls have been pressed and
+# neither has started a scan for it.
+RESCAN_X=$((CONTENT_X + CONTENT_W - TRACK_INSET - CONTROL_SIZE / 2))
 rescan_y() { echo $(($1 + HEADING_HEIGHT / 2)); }
 # The Bluetooth "Scan for devices" switch is a 44x24 switch on a full-width row.
 
@@ -3246,7 +3253,8 @@ wifi_layout
 # pointer it takes the hover tone, and while a scan runs it fills with the row's
 # own tone, the one state that gives it a surface, because a running scan
 # refuses a press (scene.rs, the `WifiScan` branch of `draw_row`).
-RESCAN_BOX="$((CONTENT_X + CONTENT_W - CONTROL_SIZE)) $((WIFI_SCAN_ROW - 3)) $CONTROL_SIZE $CONTROL_SIZE"
+RESCAN_BOX="$((CONTENT_X + CONTENT_W - TRACK_INSET - CONTROL_SIZE)) \
+$((WIFI_SCAN_ROW - 3)) $CONTROL_SIZE $CONTROL_SIZE"
 
 expect_colour 'opening Wi-Fi puts the rescan mark to work' row $RESCAN_BOX
 SPIN_ONE=$(signature_of $RESCAN_BOX)
