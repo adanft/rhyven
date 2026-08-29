@@ -442,7 +442,13 @@ unsafe extern "C" fn on_method_call(
     push(
         mailbox,
         AgentEvent::Ask(PendingCall {
-            request: PairingRequest { device, prompt },
+            // Nameless here: this runs on the bus callback and has no connection of its own to
+            // ask BlueZ with. Whoever opens the question resolves it, once.
+            request: PairingRequest {
+                device,
+                name: None,
+                prompt,
+            },
             invocation,
             reply,
         }),

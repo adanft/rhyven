@@ -113,37 +113,59 @@ pub(crate) fn wording(
     request: &PairingRequest,
     typed: &str,
 ) -> (String, Option<String>, &'static str) {
+    // Whoever is asking, by the name they will be recognised under. Nameless — a device that has
+    // told BlueZ nothing about itself yet — falls back to the words this always used, because a
+    // path is not a name and nobody can check one against the thing in their hand.
+    let named = |with: &str, without: &'static str| {
+        request
+            .name
+            .as_deref()
+            .map_or_else(|| without.to_owned(), |name| with.replace("{}", name))
+    };
     match &request.prompt {
         PairingPrompt::Confirm { passkey } => (
-            "Does this code match the other device?".to_owned(),
+            named(
+                "Does this code match {}?",
+                "Does this code match the other device?",
+            ),
             Some(format!("{passkey:06}")),
             "Confirm",
         ),
         PairingPrompt::DisplayPasskey { passkey, entered } => (
-            "Type this code on the other device".to_owned(),
+            named("Type this code on {}", "Type this code on the other device"),
             // The digits already accepted are dropped rather than dimmed: what is left is what
             // the user still has to type, which is the only part they can act on.
             Some(format!("{passkey:06}")[usize::from(*entered).min(6)..].to_owned()),
             "Done",
         ),
         PairingPrompt::DisplayPin { pin } => (
-            "Type this PIN on the other device".to_owned(),
+            named("Type this PIN on {}", "Type this PIN on the other device"),
             Some(pin.clone()),
             "Done",
         ),
         PairingPrompt::RequestPasskey => (
-            "Type the code shown on the other device".to_owned(),
+            named(
+                "Type the code shown on {}",
+                "Type the code shown on the other device",
+            ),
             Some(typed.to_owned()),
             "Send",
         ),
         PairingPrompt::RequestPin => (
-            "Type the other device's PIN".to_owned(),
+            named("Type {}'s PIN", "Type the other device's PIN"),
             Some(typed.to_owned()),
             "Send",
         ),
-        PairingPrompt::Authorize => ("Pair with this device?".to_owned(), None, "Pair"),
+        PairingPrompt::Authorize => (
+            named("Pair with {}?", "Pair with this device?"),
+            None,
+            "Pair",
+        ),
         PairingPrompt::AuthorizeService { .. } => (
-            "Let this device use another service?".to_owned(),
+            named(
+                "Let {} use another service?",
+                "Let this device use another service?",
+            ),
             None,
             "Allow",
         ),
@@ -304,8 +326,55 @@ mod tests {
     use super::*;
     use crate::theme::Theme;
 
+    /// Every question names who is asking, or says the same thing it always said.
+    #[test]
+    fn a_question_names_the_device_asking_when_bluez_knows_its_name() {
+        let prompts = [
+            PairingPrompt::Confirm { passkey: 42 },
+            PairingPrompt::DisplayPasskey {
+                passkey: 42,
+                entered: 0,
+            },
+            PairingPrompt::DisplayPin { pin: "1234".into() },
+            PairingPrompt::RequestPasskey,
+            PairingPrompt::RequestPin,
+            PairingPrompt::Authorize,
+            PairingPrompt::AuthorizeService {
+                uuid: "0000110b-0000-1000-8000-00805f9b34fb".into(),
+            },
+        ];
+        for prompt in prompts {
+            let named = PairingRequest {
+                device: "/org/bluez/hci0/dev_AA".into(),
+                name: Some("Redragon Gaming Headset".into()),
+                prompt: prompt.clone(),
+            };
+            let question = wording(&named, "").0;
+            assert!(
+                question.contains("Redragon Gaming Headset"),
+                "{prompt:?} asked about nothing in particular: {question:?}"
+            );
+
+            // And a device BlueZ knows no name for says what it always said, never a path.
+            let nameless = PairingRequest {
+                name: None,
+                ..named
+            };
+            let question = wording(&nameless, "").0;
+            assert!(
+                question.contains("device"),
+                "{prompt:?} lost its wording: {question:?}"
+            );
+            assert!(
+                !question.contains("/org/bluez"),
+                "a path is not a name: {question:?}"
+            );
+        }
+    }
+
     fn request(prompt: PairingPrompt) -> PairingRequest {
         PairingRequest {
+            name: None,
             device: "/org/bluez/hci0/dev_00_11_22_33_44_55".to_owned(),
             prompt,
         }

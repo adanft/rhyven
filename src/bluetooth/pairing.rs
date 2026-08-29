@@ -47,6 +47,16 @@ pub(crate) struct PairingRequest {
     /// The BlueZ object path of the device asking. Kept because the reply is routed by it and
     /// because a name can change under us while the question is open.
     pub device: String,
+    /// What to call it, taken once when the question opened.
+    ///
+    /// Taken once for the same reason the path is kept: a device may be renamed, or stop
+    /// answering, while somebody is reading the question — and a question that changed who it
+    /// was about halfway through would be worse than one that named nothing.
+    ///
+    /// `None` when BlueZ knows no name for it. The wording then falls back to what it always
+    /// said, because a path is not a name and showing one would be answering "which device" with
+    /// something nobody can check against the thing in their hand.
+    pub name: Option<String>,
     pub prompt: PairingPrompt,
 }
 
@@ -152,6 +162,7 @@ mod tests {
 
     fn request(device: &str, prompt: PairingPrompt) -> PairingRequest {
         PairingRequest {
+            name: None,
             device: device.into(),
             prompt,
         }

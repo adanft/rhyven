@@ -2018,7 +2018,14 @@ impl ResidentRuntime {
     /// and can fall back. Replacing would drop the open question silently and leave the first
     /// device waiting on an answer nobody is going to give.
     fn open_pairing(&mut self, call: PendingCall) {
-        let request = call.request.clone();
+        let mut request = call.request.clone();
+        // Asked once, here, and carried for as long as the question is open. The agent runs on a
+        // bus callback with no connection to ask with, and asking again later could answer about
+        // a device renamed since — a question that changed who it was about halfway through.
+        request.name = self
+            .system_bus
+            .as_ref()
+            .and_then(|bus| crate::platform::bluetooth::device_name(bus, &request.device));
         if !self.pairing.ask(request) {
             call.abandon();
             return;
@@ -6861,6 +6868,7 @@ mod tests {
 
     fn asking(runtime: &mut ResidentRuntime, prompt: PairingPrompt) {
         assert!(runtime.pairing.ask(PairingRequest {
+            name: None,
             device: "/org/bluez/hci0/dev_00_11_22_33_44_55".to_owned(),
             prompt,
         }));
@@ -6935,6 +6943,7 @@ mod tests {
         asking(&mut runtime, PairingPrompt::Confirm { passkey: 1 });
 
         assert!(!runtime.pairing.ask(PairingRequest {
+            name: None,
             device: "/org/bluez/hci0/dev_66_77_88_99_aa_bb".to_owned(),
             prompt: PairingPrompt::Confirm { passkey: 2 },
         }));

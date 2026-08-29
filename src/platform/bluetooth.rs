@@ -217,6 +217,24 @@ fn list(filter: &str) -> Vec<(String, String)> {
 }
 
 /// Starts pairing, which is what hands the conversation to this shell's agent.
+/// What to call the device at one object path.
+///
+/// The alias first, because that is the name a person gave it and the one they will recognise,
+/// then the name it broadcasts. `None` when BlueZ knows neither, which is a device that has said
+/// nothing about itself yet — and a prompt is better off saying nothing than saying a path.
+pub(crate) fn device_name(bus: &SystemBus, path: &str) -> Option<String> {
+    let property = |name: &'static str| {
+        bus.string(Property {
+            service: BLUEZ,
+            path,
+            interface: DEVICE,
+            name,
+        })
+        .filter(|value| !value.trim().is_empty())
+    };
+    property("Alias").or_else(|| property("Name"))
+}
+
 pub(crate) fn pair(bus: &SystemBus, path: &str) -> bool {
     device_call(bus, path, "Pair")
 }
