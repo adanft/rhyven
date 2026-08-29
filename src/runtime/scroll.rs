@@ -138,7 +138,15 @@ impl AxisStepAccumulator {
             .last_event
             .is_none_or(|last| now.saturating_sub(last) > Self::GESTURE_GAP);
         let reversed = self.remainder != 0 && self.remainder.signum() != travel.signum();
-        if std::mem::take(&mut self.ended) || paused || reversed {
+        let ended = std::mem::take(&mut self.ended);
+        if ended || paused || reversed {
+            if narrating() {
+                eprintln!(
+                    "scroll:   starting over (ended={ended} paused={paused} reversed={reversed}, \
+                     last was {:?})",
+                    self.last_event
+                );
+            }
             self.remainder = 0;
         }
         self.last_event = Some(now);
@@ -146,6 +154,12 @@ impl AxisStepAccumulator {
         self.remainder = self.remainder.saturating_add(travel);
         let per_step = self.source.units_per_step();
         let whole = self.remainder / per_step;
+        if narrating() {
+            eprintln!(
+                "scroll:   gathered {} of {per_step} needed, so {whole} whole",
+                self.remainder
+            );
+        }
         if whole == 0 {
             return 0;
         }
@@ -156,6 +170,9 @@ impl AxisStepAccumulator {
         let too_soon = self
             .last_step
             .is_some_and(|(at, _)| now.saturating_sub(at) < Self::CONTINUOUS_STEP_INTERVAL);
+        if narrating() {
+            eprintln!("scroll:   turning={turning} too_soon={too_soon}");
+        }
         if !turning && too_soon {
             // Dropped rather than banked, or a held-back step fires late and lands after the
             // finger has already stopped.
