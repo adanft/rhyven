@@ -56,22 +56,30 @@ const SCAN_SETTLE: Duration = Duration::from_millis(1_500);
 /// that is only sometimes in reach, or one that comes up while somebody is looking, and those are
 /// exactly what a person opens this list to find. So the window keeps asking across it rather
 /// than asking once, which is what the same window does for the other radio.
-const SCAN_WINDOW: Duration = Duration::from_secs(25);
+const SCAN_WINDOW: Duration = Duration::from_secs(5);
 
 /// How often it asks again inside that window.
 ///
-/// The daemon keeps the real limit — it refuses a request that arrives too soon after the last,
+/// Short enough that the window holds more than one ask — a sweep is over in about a second, so
+/// this fits three across five. A repeat as long as the window would be one sweep with the mark
+/// turning after it, which is what this window exists not to be.
+///
+/// The daemon keeps the real limit: it refuses a request that arrives too soon after the last,
 /// and a refusal costs an unchanged list, which is what the user would have seen anyway. This is
 /// only how often it is worth offering.
-const SCAN_REPEAT: Duration = Duration::from_secs(5);
+const SCAN_REPEAT: Duration = Duration::from_secs(2);
 
 /// How long a Bluetooth discovery this panel started is allowed to run.
 ///
-/// A duration and not a ceiling: every second of it is a radio actually looking, and devices
-/// arrive across the whole of it because they advertise on their own intervals. The same number
-/// as the Wi-Fi ceiling above and not the same decision — one is how long a radio works, the
-/// other is how long a panel waits, and they agree today by coincidence rather than by rule.
-const DISCOVERY_LIMIT: Duration = Duration::from_secs(25);
+/// Every second of it is a radio actually looking, and unlike a Wi-Fi sweep it is one continuous
+/// stretch rather than a series of asks: devices arrive across the whole of it because they
+/// advertise on their own intervals, and one that has not spoken by the fifth second may simply
+/// speak on the tenth.
+///
+/// Longer than the Wi-Fi window for that reason and not by coincidence — one radio hears
+/// everyone in a second and has to be asked again to hear anyone new, the other hears people as
+/// they get round to speaking.
+const DISCOVERY_LIMIT: Duration = Duration::from_secs(15);
 
 /// How long the panel waits for a join to report before it says nothing did.
 ///
@@ -3017,6 +3025,19 @@ mod tests {
                 .any(|(_, text)| text.content == "Wired connection 1"),
             "the connection profile row is missing from a panel with room for it",
         );
+    }
+
+    /// The numbers have to hold a shape, not just a value.
+    #[test]
+    fn a_scan_window_holds_more_than_one_ask() {
+        const {
+            // Otherwise the window is one sweep with a mark turning after it, which is the thing
+            // it was made to stop being.
+            assert!(SCAN_REPEAT.as_millis() * 2 <= SCAN_WINDOW.as_millis());
+            // And the discovery runs longer, because it hears devices as they get round to
+            // speaking rather than all at once.
+            assert!(DISCOVERY_LIMIT.as_millis() > SCAN_WINDOW.as_millis());
+        }
     }
 
     /// A window is a window of asking, not of waiting.
