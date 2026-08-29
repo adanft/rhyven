@@ -281,6 +281,17 @@ pub(crate) fn trust(bus: &SystemBus, path: &str) -> bool {
     )
 }
 
+/// Asks BlueZ to do something to one device, and does not wait for it to finish.
+///
+/// The short read timeout on purpose, not by oversight. `Pair` waits on a person picking up
+/// another device and comparing six digits, and `Connect` waits on a radio: no timeout worth
+/// having covers either, and the reply is discarded by every caller here anyway. What the panel
+/// draws is the device's own state, which BlueZ reports as it changes.
+///
+/// So the wait is kept short and the message is what matters — GDBus stops listening, BlueZ
+/// carries on regardless, and the outcome arrives as a property. Lengthening it would block the
+/// worker on a call whose answer nobody reads, and delay the very reading that says the act
+/// landed. If a caller ever needs the answer, it needs a different call, not a longer one.
 fn device_call(bus: &SystemBus, path: &str, method: &'static str) -> bool {
     bus.call(
         Call {
