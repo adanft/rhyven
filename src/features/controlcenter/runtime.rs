@@ -8,7 +8,7 @@ use super::model::{
 };
 use super::prompt::{self, EditingField, PromptLayout, PromptTarget, PromptView};
 use super::scene::{self, ControlTarget, Layout};
-use super::worker::{JoinReport, RefreshAdmission, RefreshWorker, WorkerAction};
+use super::worker::{JoinReport, RefreshAdmission, RefreshWorker, SnapshotScope, WorkerAction};
 use crate::platform::apps::{self, AppEntry};
 use crate::platform::audio::{self, AudioEvents, AudioState, Device, Stream};
 use crate::platform::backlight::{self, Brightness};
@@ -104,6 +104,13 @@ fn wifi_scan_eligible(
     reveals_networks(before, after) && wifi_scan_available(wireless_enabled, adapters, scanning)
 }
 
+/// Takes a reading that was asked for, and leaves what the panel has when it was not.
+fn adopt<T>(held: &mut T, reading: Option<T>) {
+    if let Some(reading) = reading {
+        *held = reading;
+    }
+}
+
 fn retain_wifi_answer(
     retained: &mut Vec<Network>,
     displayed: &mut Vec<Network>,
@@ -179,14 +186,16 @@ fn shown(field: &TextInput) -> String {
 pub(crate) struct ControlCenterSnapshot {
     pub(crate) bus_available: bool,
     pub(crate) audio: AudioState,
-    pub(crate) outputs: Vec<Device>,
-    pub(crate) inputs: Vec<Device>,
-    pub(crate) streams: Vec<Stream>,
-    pub(crate) networks: Vec<Network>,
+    /// Absent means this reading was not asked to cover it, which is not the same as empty: the
+    /// panel keeps what it had rather than blanking a list it simply did not re-read.
+    pub(crate) outputs: Option<Vec<Device>>,
+    pub(crate) inputs: Option<Vec<Device>>,
+    pub(crate) streams: Option<Vec<Stream>>,
+    pub(crate) networks: Option<Vec<Network>>,
     pub(crate) adapters: Vec<NetworkDevice>,
     pub(crate) bluetooth_adapter: Option<AdapterInfo>,
-    pub(crate) wired_profiles: Vec<Profile>,
-    pub(crate) bluetooth_devices: Vec<BluetoothDevice>,
+    pub(crate) wired_profiles: Option<Vec<Profile>>,
+    pub(crate) bluetooth_devices: Option<Vec<BluetoothDevice>>,
     pub(crate) brightness: Option<Brightness>,
     pub(crate) services: SystemServices,
     pub(crate) uptime: Option<String>,
@@ -635,23 +644,27 @@ impl ControlCenterFeature {
         {
             self.applied_generation = generation;
             self.audio = snapshot.audio;
-            self.outputs = snapshot.outputs;
-            self.inputs = snapshot.inputs;
-            self.streams = snapshot.streams;
+            // Each of these is adopted only when the reading covered it. Absent is "not asked",
+            // and what the panel already holds is the best answer to that.
+            adopt(&mut self.outputs, snapshot.outputs);
+            adopt(&mut self.inputs, snapshot.inputs);
+            adopt(&mut self.streams, snapshot.streams);
             if snapshot.bus_available {
                 self.services = snapshot.services;
                 self.adapters = snapshot.adapters;
                 self.bluetooth_adapter = snapshot.bluetooth_adapter;
-                self.wired_profiles = snapshot.wired_profiles;
-                self.bluetooth_devices = snapshot.bluetooth_devices;
+                adopt(&mut self.wired_profiles, snapshot.wired_profiles);
+                adopt(&mut self.bluetooth_devices, snapshot.bluetooth_devices);
             }
             self.brightness = snapshot.brightness;
-            retain_wifi_answer(
-                &mut self.last_nonempty_networks,
-                &mut self.networks,
-                snapshot.networks,
-                self.wifi_scanning,
-            );
+            if let Some(networks) = snapshot.networks {
+                retain_wifi_answer(
+                    &mut self.last_nonempty_networks,
+                    &mut self.networks,
+                    networks,
+                    self.wifi_scanning,
+                );
+            }
             self.uptime = snapshot.uptime;
             // The demand is cleared where it is submitted, not here. A reading answers the
             // request that produced it and says nothing about one made since — and one made
@@ -783,7 +796,7 @@ impl ControlCenterFeature {
         let Some(worker) = self.worker.as_ref() else {
             return;
         };
-        match worker.submit_action(action.clone()) {
+        match worker.submit_action(action.clone(), self.snapshot_scope()) {
             RefreshAdmission::Accepted | RefreshAdmission::Coalesced => {
                 self.pending_refresh = true;
             }
@@ -806,13 +819,21 @@ impl ControlCenterFeature {
         }
     }
 
+    /// What a reading has to cover right now: the one section whose list is on screen.
+    fn snapshot_scope(&self) -> SnapshotScope {
+        SnapshotScope {
+            open: self.open_section,
+        }
+    }
+
     fn flush_pending_actions(&mut self) {
+        let scope = self.snapshot_scope();
         let Some(worker) = self.worker.as_ref() else {
             return;
         };
         if self.pending_refresh
             && matches!(
-                worker.submit(),
+                worker.submit(scope),
                 RefreshAdmission::Accepted | RefreshAdmission::Coalesced
             )
         {
@@ -820,7 +841,7 @@ impl ControlCenterFeature {
         }
         if let Some(intent) = self.pending_actions.pop_front() {
             if matches!(
-                worker.submit_action(intent.clone()),
+                worker.submit_action(intent.clone(), scope),
                 RefreshAdmission::Accepted | RefreshAdmission::Coalesced
             ) {
                 self.pending_refresh = true;
@@ -1199,10 +1220,11 @@ impl ControlCenterFeature {
     }
 
     fn submit_external(&mut self, action: WorkerAction) -> OverlayEffect {
+        let scope = self.snapshot_scope();
         let admission = self
             .worker
             .as_ref()
-            .map(|worker| worker.submit_action(action.clone()));
+            .map(|worker| worker.submit_action(action.clone(), scope));
         match admission {
             Some(RefreshAdmission::Accepted | RefreshAdmission::Coalesced) => {
                 self.pending_refresh = true;
@@ -1421,6 +1443,12 @@ impl ControlCenterFeature {
         if before == Some(Section::Wifi) && self.open_section != before {
             self.wifi_scanning = false;
             self.scan_deadline = None;
+        }
+        // Opening a section is the moment its list is needed, and a reading taken while it was
+        // closed did not cover it. Asking here is what makes reading by scope work at all: the
+        // list arrives with the section rather than at the next three-second turn.
+        if self.open_section != before {
+            self.pending_refresh = true;
         }
         self.rebuild();
         OverlayEffect::Redraw
@@ -2789,19 +2817,19 @@ mod tests {
         let snapshot = ControlCenterSnapshot {
             bus_available: true,
             audio: feature.audio,
-            outputs: feature.outputs.clone(),
-            inputs: feature.inputs.clone(),
-            streams: feature.streams.clone(),
-            networks: feature.networks.clone(),
+            outputs: Some(feature.outputs.clone()),
+            inputs: Some(feature.inputs.clone()),
+            streams: Some(feature.streams.clone()),
+            networks: Some(feature.networks.clone()),
             adapters: feature.adapters.clone(),
             bluetooth_adapter: feature.bluetooth_adapter.clone(),
-            wired_profiles: feature.wired_profiles.clone(),
-            bluetooth_devices: feature.bluetooth_devices.clone(),
+            wired_profiles: Some(feature.wired_profiles.clone()),
+            bluetooth_devices: Some(feature.bluetooth_devices.clone()),
             brightness: feature.brightness,
             services: feature.services.clone(),
             uptime: feature.uptime.clone(),
         };
-        feature.worker = RefreshWorker::new_with_observer(sender, move || snapshot.clone());
+        feature.worker = RefreshWorker::new_with_observer(sender, move |_scope| snapshot.clone());
         (feature, receiver)
     }
 
@@ -2822,6 +2850,51 @@ mod tests {
             }
         }
         panic!("worker write did not arrive within the bounded reconciliation loop")
+    }
+
+    /// A reading that did not cover a list says so by leaving it out, and leaving it out has to
+    /// mean "keep what you have" — not "there is nothing".
+    #[test]
+    fn a_source_a_reading_skipped_leaves_what_the_panel_already_held() {
+        let mut held = vec!["kept".to_owned()];
+        adopt(&mut held, None);
+        assert_eq!(held, vec!["kept".to_owned()], "absent is not empty");
+
+        adopt(&mut held, Some(Vec::new()));
+        assert!(
+            held.is_empty(),
+            "a reading that covered it and found nothing is an answer, and replaces"
+        );
+
+        adopt(&mut held, Some(vec!["fresh".to_owned()]));
+        assert_eq!(held, vec!["fresh".to_owned()]);
+    }
+
+    /// Reading by scope only works if opening a section asks for the list it just revealed.
+    #[test]
+    fn opening_a_section_asks_for_the_list_it_reveals() {
+        let mut feature = fixture();
+        let index = feature
+            .rows
+            .iter()
+            .position(|row| row.section.is_some())
+            .expect("the panel has a section to open");
+        let section = feature.rows[index].section;
+        feature.pending_refresh = false;
+
+        feature.fold(index);
+
+        assert_eq!(feature.open_section, section, "the section opened");
+        assert!(
+            feature.pending_refresh,
+            "a reading taken while it was closed did not cover this list, so one is owed now"
+        );
+
+        // And closing it asks too: the scope narrowed, and what the panel shows narrowed with it.
+        feature.pending_refresh = false;
+        feature.fold(index);
+        assert_eq!(feature.open_section, None);
+        assert!(feature.pending_refresh);
     }
 
     #[test]

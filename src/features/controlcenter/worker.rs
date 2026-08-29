@@ -1,4 +1,4 @@
-use super::model::ControlIntent;
+use super::model::{ControlIntent, Section};
 use super::runtime::ControlCenterSnapshot;
 use crate::platform::system_bus::SystemBus;
 use crate::platform::wifi::JoinOutcome;
@@ -18,6 +18,20 @@ unsafe extern "C" {
 }
 const EFD_CLOEXEC: i32 = 0x80000;
 const EFD_NONBLOCK: i32 = 0x800;
+
+/// What one reading has to cover.
+///
+/// The panel draws at most one section's list at a time, and reading a list nobody is looking at
+/// costs exactly what reading one they are looking at costs: a wireless scan is ten milliseconds
+/// and a Bluetooth enumeration is five, whether or not the rows they fill are on screen.
+///
+/// Carried with the demand rather than read from the panel, because the worker has no panel to
+/// ask — and because a demand that coalesces has to say what it was for.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub(crate) struct SnapshotScope {
+    /// The section whose list is open, when one is.
+    pub(crate) open: Option<Section>,
+}
 
 #[derive(Debug, PartialEq, Eq)]
 pub(crate) enum RefreshAdmission {
@@ -75,6 +89,13 @@ struct WiredMemory {
 #[derive(Default)]
 struct Mailbox {
     demand: bool,
+    /// What the panel has open, as of the last thing it said — a demand or an action.
+    ///
+    /// Kept beside the demand rather than inside it, because an action needs it too: carrying out
+    /// a press on a Bluetooth device means finding that device in the reading taken alongside it,
+    /// and a reading scoped to nothing would have no list to find it in. Replaced rather than
+    /// merged: what is open *now* is what any reading is for.
+    scope: SnapshotScope,
     actions: VecDeque<WorkerAction>,
     result: Option<(u64, ControlCenterSnapshot)>,
     /// What the last join reported, waiting to be collected.
@@ -128,10 +149,11 @@ fn queue_action(mailbox: &mut Mailbox, action: WorkerAction) -> RefreshAdmission
     RefreshAdmission::Accepted
 }
 
-fn admit(mailbox: &mut Mailbox) -> RefreshAdmission {
+fn admit(mailbox: &mut Mailbox, scope: SnapshotScope) -> RefreshAdmission {
     if mailbox.stopping {
         return RefreshAdmission::Busy;
     }
+    mailbox.scope = scope;
     if mailbox.demand {
         return RefreshAdmission::Coalesced;
     }
@@ -161,7 +183,7 @@ impl RefreshWorker {
     #[cfg(test)]
     pub(crate) fn new_with_observer(
         observer: SyncSender<String>,
-        reader: impl Fn() -> ControlCenterSnapshot + Send + Sync + 'static,
+        reader: impl Fn(SnapshotScope) -> ControlCenterSnapshot + Send + Sync + 'static,
     ) -> Option<Self> {
         Self::new_inner(
             Some(Arc::new(move || {
@@ -176,7 +198,7 @@ impl RefreshWorker {
     fn new_inner(
         #[cfg(test)] observer: Option<Arc<dyn Fn() + Send + Sync>>,
         #[cfg(not(test))] _observer: Option<()>,
-        #[cfg(test)] reader: Arc<dyn Fn() -> ControlCenterSnapshot + Send + Sync>,
+        #[cfg(test)] reader: Arc<dyn Fn(SnapshotScope) -> ControlCenterSnapshot + Send + Sync>,
         #[cfg(not(test))] _reader: (),
     ) -> Option<Self> {
         let wake = unsafe { eventfd(0, EFD_CLOEXEC | EFD_NONBLOCK) };
@@ -206,11 +228,16 @@ impl RefreshWorker {
                         break;
                     }
                     mailbox.demand = false;
+                    // Whatever the panel last said it had open. An action batch that arrived
+                    // without a demand still needs it: the reading taken beside the action is
+                    // what the action looks its own target up in.
+                    let scope = mailbox.scope;
                     let end = mailbox.actions.len().min(ACTION_BATCH);
                     let actions = mailbox.actions.drain(..end).collect::<Vec<_>>();
                     drop(mailbox);
                     let (snapshot, reported) = apply_actions(
                         actions,
+                        scope,
                         &mut wired,
                         #[cfg(test)]
                         worker_observer.as_deref(),
@@ -246,7 +273,11 @@ impl RefreshWorker {
         let _ = &self.observer;
         self.wake
     }
-    pub(crate) fn submit_action(&self, intent: WorkerAction) -> RefreshAdmission {
+    pub(crate) fn submit_action(
+        &self,
+        intent: WorkerAction,
+        scope: SnapshotScope,
+    ) -> RefreshAdmission {
         let (lock, signal) = &*self.state;
         let mut mailbox = match lock.try_lock() {
             Ok(mailbox) => mailbox,
@@ -265,6 +296,9 @@ impl RefreshWorker {
                 return RefreshAdmission::Busy;
             }
         };
+        // Recorded even when the queue refuses the action: what the panel has open is a fact
+        // about the panel, not about whether this particular press was taken.
+        mailbox.scope = scope;
         let admission = queue_action(&mut mailbox, intent);
         if admission != RefreshAdmission::Busy {
             signal.notify_one();
@@ -273,13 +307,13 @@ impl RefreshWorker {
         }
         admission
     }
-    pub(crate) fn submit(&self) -> RefreshAdmission {
+    pub(crate) fn submit(&self, scope: SnapshotScope) -> RefreshAdmission {
         let (lock, signal) = &*self.state;
         let Ok(mut mailbox) = lock.try_lock() else {
             self.signal_event();
             return RefreshAdmission::Busy;
         };
-        let admission = admit(&mut mailbox);
+        let admission = admit(&mut mailbox, scope);
         if admission == RefreshAdmission::Accepted {
             signal.notify_one();
         }
@@ -368,17 +402,18 @@ fn same_resource(left: &WorkerAction, right: &WorkerAction) -> bool {
 
 fn apply_actions(
     actions: Vec<WorkerAction>,
+    scope: SnapshotScope,
     wired: &mut WiredMemory,
     #[cfg(test)] observer: Option<&(dyn Fn() + Send + Sync)>,
-    #[cfg(test)] reader: &(dyn Fn() -> ControlCenterSnapshot + Send + Sync),
+    #[cfg(test)] reader: &(dyn Fn(SnapshotScope) -> ControlCenterSnapshot + Send + Sync),
     #[cfg(not(test))] _observer: Option<&()>,
-    #[cfg(not(test))] reader: fn() -> ControlCenterSnapshot,
+    #[cfg(not(test))] reader: fn(SnapshotScope) -> ControlCenterSnapshot,
 ) -> (ControlCenterSnapshot, Option<JoinReport>) {
     #[cfg(test)]
     let bus = None;
     #[cfg(not(test))]
     let bus = SystemBus::connect();
-    let before = reader();
+    let before = reader(scope);
     let mut reported = None;
     for intent in actions {
         // The last join in a batch wins: two of them is somebody who answered twice, and the
@@ -391,7 +426,7 @@ fn apply_actions(
             observer();
         }
     }
-    (reader(), reported)
+    (reader(scope), reported)
 }
 
 /// Carries out one action, and reports back when it is one whose outcome somebody is waiting on.
@@ -486,9 +521,13 @@ fn apply_intent(
         }
         ControlIntent::UseBluetoothDevice { path } => {
             if let Some(bus) = bus
+                // The list is only read while its section is open, which is the only place this
+                // press can come from — and a press against a list that is not there does nothing
+                // rather than guessing.
                 && let Some(device) = snapshot
                     .bluetooth_devices
                     .iter()
+                    .flatten()
                     .find(|device| device.path == *path)
             {
                 if device.connected {
@@ -517,7 +556,7 @@ fn apply_intent(
         ControlIntent::SetEthernet(up) => {
             if let Some(bus) = bus {
                 let Some(profile) = network_devices::wired_toggle_target(
-                    &snapshot.wired_profiles,
+                    snapshot.wired_profiles.as_deref().unwrap_or_default(),
                     &snapshot.adapters,
                     wired.taken_down.as_deref(),
                     *up,
@@ -584,29 +623,42 @@ fn set_wired(bus: &SystemBus, wired: &mut WiredMemory, path: String, up: bool) {
     wired.taken_down = (!up).then_some(path);
 }
 
-fn read_snapshot() -> ControlCenterSnapshot {
+/// Reads what the panel is showing, and nothing it is not.
+///
+/// Every source below that is `None` was not asked for, which the panel reads as "keep what you
+/// have" rather than "there is nothing". The difference matters: a list blanked because nobody
+/// was looking at it would be empty for the moment after its section is opened again.
+///
+/// What stays unconditional is what the collapsed rows themselves are drawn from — the volume and
+/// brightness readings, the service states each toggle shows, the adapter a row names. Only the
+/// lists a section hides are conditional, because only they are what a closed section stops
+/// drawing.
+fn read_snapshot(scope: SnapshotScope) -> ControlCenterSnapshot {
+    let open = scope.open;
     let bus = SystemBus::connect();
     let (services, networks, adapters, bluetooth_adapter, wired_profiles) = match bus.as_ref() {
         Some(bus) => (
             system_services::read(bus),
-            wifi::networks(bus),
+            (open == Some(Section::Wifi)).then(|| wifi::networks(bus)),
             network_devices::devices(bus),
             bluetooth::adapter(bus),
-            network_devices::profiles(bus),
+            (open == Some(Section::Ethernet)).then(|| network_devices::profiles(bus)),
         ),
-        None => (Default::default(), Vec::new(), Vec::new(), None, Vec::new()),
+        None => (Default::default(), None, Vec::new(), None, None),
     };
     ControlCenterSnapshot {
         bus_available: bus.is_some(),
         audio: audio::query(),
-        outputs: audio::devices(audio::Direction::Output),
-        inputs: audio::devices(audio::Direction::Input),
-        streams: audio::streams(),
+        outputs: (open == Some(Section::Output)).then(|| audio::devices(audio::Direction::Output)),
+        inputs: (open == Some(Section::Input)).then(|| audio::devices(audio::Direction::Input)),
+        // The output card hides the applications as well as the devices sound could go to.
+        streams: (open == Some(Section::Output)).then(audio::streams),
         networks,
         adapters,
         bluetooth_adapter,
         wired_profiles,
-        bluetooth_devices: bluetooth::devices(bus.as_ref()),
+        bluetooth_devices: (open == Some(Section::Bluetooth))
+            .then(|| bluetooth::devices(bus.as_ref())),
         brightness: backlight::read(),
         services,
         uptime: crate::platform::system_stats::uptime(),
@@ -687,23 +739,57 @@ mod tests {
         assert_eq!(actions.len(), 2);
     }
 
+    /// An action is carried out against the reading taken beside it, so that reading has to
+    /// cover the list the action names.
+    #[test]
+    fn an_action_carries_what_the_panel_has_open() {
+        let mut mailbox = Mailbox::default();
+        let bluetooth = SnapshotScope {
+            open: Some(Section::Bluetooth),
+        };
+        mailbox.scope = bluetooth;
+
+        // A press with no reading owed alongside it. The batch is still read at this scope —
+        // scoped to nothing, a press on a Bluetooth device would look for it in a list that was
+        // never read and quietly do nothing.
+        queue_action(
+            &mut mailbox,
+            WorkerAction::Intent(ControlIntent::UseBluetoothDevice {
+                path: "/dev/0".into(),
+            }),
+        );
+        assert!(!mailbox.demand, "no reading was asked for");
+        assert_eq!(
+            mailbox.scope, bluetooth,
+            "the scope is the panel's, not the demand's"
+        );
+    }
+
     #[test]
     fn mailbox_admission_coalesces_pending_demand() {
         let mut m = Mailbox::default();
-        assert_eq!(admit(&mut m), RefreshAdmission::Accepted);
-        assert_eq!(admit(&mut m), RefreshAdmission::Coalesced);
+        let closed = SnapshotScope::default();
+        let wifi = SnapshotScope {
+            open: Some(Section::Wifi),
+        };
+        assert_eq!(admit(&mut m, closed), RefreshAdmission::Accepted);
+        assert_eq!(admit(&mut m, wifi), RefreshAdmission::Coalesced);
+        // Replaced rather than merged: a demand made while a section was closed and taken after
+        // it opened has to cover the list that is now on screen, or the panel opens onto rows it
+        // will not fill until the next turn.
+        assert_eq!(m.scope, wifi);
     }
     #[test]
     fn busy_submit_wakes_event_loop_and_retries_after_contention() {
         let w = RefreshWorker::new().expect("worker starts");
         let g = w.state.0.lock().expect("mailbox lock");
-        assert_eq!(w.submit(), RefreshAdmission::Busy);
+        assert_eq!(w.submit(SnapshotScope::default()), RefreshAdmission::Busy);
         let mut b = [0u8; 8];
         assert_eq!(unsafe { read(w.fd(), b.as_mut_ptr(), b.len()) }, 8);
         drop(g);
         assert!((0..10_000).any(|_| {
             std::thread::yield_now();
-            w.submit() == RefreshAdmission::Accepted
+            w.submit(SnapshotScope::default()) == RefreshAdmission::Accepted
         }));
     }
     #[test]
