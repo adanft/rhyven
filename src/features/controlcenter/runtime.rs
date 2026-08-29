@@ -1183,7 +1183,6 @@ impl ControlCenterFeature {
                                     busy: self.wifi_scanning,
                                     // A burst that ends on its own: asking again while it runs
                                     // would ask for what is already happening.
-                                    stoppable: false,
                                 },
                             },
                         );
@@ -1230,7 +1229,6 @@ impl ControlCenterFeature {
                         kind: ControlKind::Scan {
                             busy: discovering,
                             // This one runs until it is turned off, so pressing it again stops it.
-                            stoppable: true,
                         },
                     },
                 );

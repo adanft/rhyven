@@ -1748,16 +1748,15 @@ struct RowPaint {
 
 /// The circle that rescans, right-aligned in the heading it shares.
 ///
-/// Whether a scan row answers a press right now.
+/// Whether a scan row answers a press right now, which is always.
 ///
-/// A bounded burst does not while it runs: pressing it again asks for what is already happening.
-/// A scan that runs until it is turned off does, because pressing it again is how it is turned
-/// off — the same mark, in the same place, for the two ways a radio can be asked to look around.
+/// Both, in either state — the same mark, in the same place, for the two ways a radio can be
+/// asked to look around. What a press means is the difference and it lives in `press_intent`:
+/// one stops what it started, the other asks again for something that cannot be stopped. A
+/// control that answered nothing for the second and a half its mark was turning was a control
+/// that looked broken exactly while it was working.
 fn pressable_scan(control: &Control) -> bool {
-    match control.kind {
-        ControlKind::Scan { busy, stoppable } => !busy || stoppable,
-        _ => false,
-    }
+    matches!(control.kind, ControlKind::Scan { .. })
 }
 
 /// Sized to exactly what a notification card's own controls measure. The two are the same kind of
@@ -2020,10 +2019,9 @@ fn draw_row(
                     colors.panel
                 },
             ));
-            // Hover is ignored outright while a scan runs rather than merely never arriving.
-            // `targets` does not offer a busy scan, so today nothing can highlight one — but a
-            // control whose look depends on that staying true is one hover feedback returns to
-            // the moment the target list grows a case, promising a press that is still refused.
+            // Hover wins over running, because a running scan is pressed like any other: there
+            // is nothing to promise that is not delivered. This used to read the other way, back
+            // when `targets` withheld a busy scan and nothing could highlight one.
             // Pointed at, the hover tone's own foreground so the mark stays legible on it.
             // Running, the accent — the tone this panel lights everything that is doing
             // something in, and the one thing about this control that is meant to change while
@@ -6150,10 +6148,7 @@ mod tests {
             section: None,
             glyph: "\u{f0453}",
             label: "Available networks".into(),
-            kind: ControlKind::Scan {
-                busy: false,
-                stoppable: false,
-            },
+            kind: ControlKind::Scan { busy: false },
         }];
         let layout = Layout::anchored(1920, 1080, 960.0, &controls, 0);
         let row = layout.row_for(&controls, 0);
@@ -6181,27 +6176,26 @@ mod tests {
     }
 
     #[test]
-    fn busy_wifi_scan_spins_without_accepting_input() {
+    fn a_spinning_wifi_scan_still_answers_the_pointer() {
         let controls = vec![Control {
             id: ControlId::WifiScan,
             section: None,
             glyph: "\u{f110}",
             label: "Available networks".into(),
-            kind: ControlKind::Scan {
-                busy: true,
-                stoppable: false,
-            },
+            kind: ControlKind::Scan { busy: true },
         }];
         let layout = Layout::anchored(1920, 1080, 960.0, &controls, 0);
         let action = wifi_scan_action(layout.row_for(&controls, 0));
-        assert!(!layout.targets(&controls).contains(&ControlTarget::Glyph(0)));
+        // It used to answer nothing for the second and a half its mark was turning, which is a
+        // control that looks broken exactly while it is working.
+        assert!(layout.targets(&controls).contains(&ControlTarget::Glyph(0)));
         assert_eq!(
             layout.target_at(
                 action.x + action.width / 2.0,
                 action.y + action.height / 2.0,
                 &controls
             ),
-            None
+            Some(ControlTarget::Glyph(0))
         );
         let glyphs = compose(view(&controls)).rotated_icon_glyphs;
         assert_eq!(glyphs.len(), 1);
@@ -6349,10 +6343,7 @@ mod tests {
             section: None,
             glyph: "\u{f0453}",
             label: "Available networks".into(),
-            kind: ControlKind::Scan {
-                busy: false,
-                stoppable: false,
-            },
+            kind: ControlKind::Scan { busy: false },
         }];
         let layout = Layout::anchored(1920, 1080, 960.0, &controls, 0);
         let action = wifi_scan_action(layout.row_for(&controls, 0));
@@ -6410,10 +6401,7 @@ mod tests {
                 section: None,
                 glyph: if busy { "\u{f110}" } else { "\u{f0453}" },
                 label: "Available networks".into(),
-                kind: ControlKind::Scan {
-                    busy,
-                    stoppable: false,
-                },
+                kind: ControlKind::Scan { busy },
             }]
         };
         let idle = scanning(false);

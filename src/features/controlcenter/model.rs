@@ -99,10 +99,12 @@ pub(crate) enum ControlKind {
     /// Looking for what is out there, drawn on the heading of the list it fills rather than as a
     /// card of its own — the same shape for either radio, because it is the same errand.
     ///
-    /// `stoppable` is what separates the two: a Wi-Fi scan is a bounded burst that ends on its
-    /// own, so pressing it again while it runs would ask for something already happening; a
-    /// Bluetooth scan runs until it is turned off, so pressing it again is how it stops.
-    Scan { busy: bool, stoppable: bool },
+    /// A press always means something, in both radios, in either state — what it means is what
+    /// differs. A Bluetooth scan runs until it is turned off, so pressing it again turns it off.
+    /// A Wi-Fi scan is a burst NetworkManager ends on its own and offers no way to stop, so
+    /// pressing it again asks for another; the daemon rate-limits that itself, which is the one
+    /// place that rule belongs.
+    Scan { busy: bool },
     /// A list of devices, one of them the current default.
     ///
     /// The labels are long — a device is called "AD107 High Definition Audio Controller Digital
@@ -1572,10 +1574,9 @@ impl Control {
             (ControlId::BluetoothScan, ControlKind::Switch { on, .. }) => {
                 Some(ControlIntent::SetBluetoothScanning(!on))
             }
-            (ControlId::WifiScan, ControlKind::Scan { busy: false, .. }) => {
-                Some(ControlIntent::RescanWifi)
-            }
-            (ControlId::WifiScan, ControlKind::Scan { busy: true, .. }) => None,
+            // Whatever it is doing: there is no stopping a Wi-Fi scan, so a second press asks
+            // for another one rather than answering nothing at all.
+            (ControlId::WifiScan, ControlKind::Scan { .. }) => Some(ControlIntent::RescanWifi),
             (ControlId::BluetoothScan, ControlKind::Scan { busy, .. }) => {
                 Some(ControlIntent::SetBluetoothScanning(!busy))
             }
@@ -3431,20 +3432,14 @@ mod tests {
             section: None,
             glyph: GLYPH_SCAN_IDLE,
             label: "Available devices".to_owned(),
-            kind: ControlKind::Scan {
-                busy: false,
-                stoppable: true,
-            },
+            kind: ControlKind::Scan { busy: false },
         };
         assert_eq!(
             scan.press_intent(None),
             Some(ControlIntent::SetBluetoothScanning(true))
         );
         let busy = Control {
-            kind: ControlKind::Scan {
-                busy: true,
-                stoppable: true,
-            },
+            kind: ControlKind::Scan { busy: true },
             ..scan
         };
         assert_eq!(
@@ -3533,27 +3528,24 @@ mod tests {
     }
 
     #[test]
-    fn wifi_scan_action_is_idle_only() {
+    fn a_wifi_scan_asks_again_rather_than_answering_nothing() {
         let idle = Control {
             id: ControlId::WifiScan,
             section: None,
             glyph: "\u{f0453}",
             label: "Available networks".into(),
-            kind: ControlKind::Scan {
-                busy: false,
-                stoppable: false,
-            },
+            kind: ControlKind::Scan { busy: false },
         };
         assert_eq!(idle.press_intent(None), Some(ControlIntent::RescanWifi));
         let busy = Control {
             glyph: "\u{f110}",
-            kind: ControlKind::Scan {
-                busy: true,
-                stoppable: false,
-            },
+            kind: ControlKind::Scan { busy: true },
             ..idle
         };
-        assert_eq!(busy.press_intent(None), None);
+        // Running asks for another rather than answering nothing. There is no stopping a Wi-Fi
+        // scan — the daemon offers only RequestScan — and it rate-limits a second one itself,
+        // which is the one place that rule belongs.
+        assert_eq!(busy.press_intent(None), Some(ControlIntent::RescanWifi));
     }
 
     /// The panel opens with every section closed, and none of the lists a section hides is read
