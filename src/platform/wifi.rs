@@ -188,6 +188,24 @@ fn merge(networks: &mut Vec<Network>, candidate: Network) {
 /// NetworkManager refuses one that arrives too soon after the last, which is the rate limit
 /// this shell wants and does not have to keep for itself: a refusal costs an unchanged list,
 /// which is what the user would have seen anyway.
+/// When the adapter last finished looking, on the kernel's own boot clock.
+///
+/// The one thing that says a scan is over. Without it a panel showing a scan can only guess with
+/// a timer, and a timer that guesses long leaves a mark turning for twenty-five seconds after a
+/// scan that took one and a half — which is what this shell was doing.
+///
+/// `None` when there is no wireless device or the daemon does not answer, which a caller reads as
+/// "no news", not as "just finished".
+pub(crate) fn last_scan(bus: &SystemBus) -> Option<i64> {
+    let device = wireless_device(bus)?;
+    bus.i64(Property {
+        service: NM,
+        path: &device,
+        interface: WIRELESS,
+        name: "LastScan",
+    })
+}
+
 pub(crate) fn request_scan(bus: &SystemBus) -> bool {
     let Some(device) = wireless_device(bus) else {
         return false;

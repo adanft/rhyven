@@ -111,6 +111,7 @@ unsafe extern "C" {
     fn g_variant_get_byte(value: *mut c_void) -> u8;
     fn g_variant_get_uint32(value: *mut c_void) -> u32;
     fn g_variant_get_int32(value: *mut c_void) -> i32;
+    fn g_variant_get_int64(value: *mut c_void) -> i64;
     fn g_variant_n_children(value: *mut c_void) -> usize;
     fn g_variant_get_boolean(value: *mut c_void) -> c_int;
     fn g_variant_is_of_type(value: *mut c_void, kind: *const c_void) -> c_int;
@@ -190,6 +191,11 @@ impl Variant {
     fn as_u8(&self) -> Option<u8> {
         // SAFETY: as above.
         self.is("y").then(|| unsafe { g_variant_get_byte(self.0) })
+    }
+
+    pub(crate) fn as_i64(&self) -> Option<i64> {
+        // SAFETY: guarded by the type check, which is what makes the read well-defined.
+        self.is("x").then(|| unsafe { g_variant_get_int64(self.0) })
     }
 
     pub(crate) fn as_i32(&self) -> Option<i32> {
@@ -435,6 +441,11 @@ impl SystemBus {
     /// A property carrying an unsigned 32-bit value, such as a device type or a flag set.
     pub(crate) fn u32(&self, property: Property<'_>) -> Option<u32> {
         self.read(property)?.as_u32()
+    }
+
+    /// A property carrying a signed sixty-four-bit count — a timestamp, in the one case here.
+    pub(crate) fn i64(&self, property: Property<'_>) -> Option<i64> {
+        self.read(property)?.as_i64()
     }
 
     /// A property carrying two unsigned values, such as a device's state and why it reached it.

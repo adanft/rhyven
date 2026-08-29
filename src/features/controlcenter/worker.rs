@@ -661,16 +661,20 @@ fn set_wired(bus: &SystemBus, wired: &mut WiredMemory, path: String, up: bool) {
 fn read_snapshot(scope: SnapshotScope) -> ControlCenterSnapshot {
     let open = scope.open;
     let bus = SystemBus::connect();
-    let (services, networks, adapters, bluetooth_adapter, wired_profiles) = match bus.as_ref() {
-        Some(bus) => (
-            system_services::read(bus),
-            (open == Some(Section::Wifi)).then(|| wifi::networks(bus)),
-            network_devices::devices(bus),
-            bluetooth::adapter(bus),
-            (open == Some(Section::Ethernet)).then(|| network_devices::profiles(bus)),
-        ),
-        None => (Default::default(), None, Vec::new(), None, None),
-    };
+    let (services, networks, wifi_last_scan, adapters, bluetooth_adapter, wired_profiles) =
+        match bus.as_ref() {
+            Some(bus) => (
+                system_services::read(bus),
+                (open == Some(Section::Wifi)).then(|| wifi::networks(bus)),
+                (open == Some(Section::Wifi))
+                    .then(|| wifi::last_scan(bus))
+                    .flatten(),
+                network_devices::devices(bus),
+                bluetooth::adapter(bus),
+                (open == Some(Section::Ethernet)).then(|| network_devices::profiles(bus)),
+            ),
+            None => (Default::default(), None, None, Vec::new(), None, None),
+        };
     ControlCenterSnapshot {
         bus_available: bus.is_some(),
         audio: audio::query(),
@@ -679,6 +683,7 @@ fn read_snapshot(scope: SnapshotScope) -> ControlCenterSnapshot {
         // The output card hides the applications as well as the devices sound could go to.
         streams: (open == Some(Section::Output)).then(audio::streams),
         networks,
+        wifi_last_scan,
         adapters,
         bluetooth_adapter,
         wired_profiles,

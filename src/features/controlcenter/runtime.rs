@@ -198,6 +198,10 @@ pub(crate) struct ControlCenterSnapshot {
     pub(crate) inputs: Option<Vec<Device>>,
     pub(crate) streams: Option<Vec<Stream>>,
     pub(crate) networks: Option<Vec<Network>>,
+    /// When the adapter last finished looking, which is the one thing that says a scan is over.
+    /// Absent means the reading did not cover it — the same "keep what you have" every other
+    /// optional field here means.
+    pub(crate) wifi_last_scan: Option<i64>,
     pub(crate) adapters: Vec<NetworkDevice>,
     pub(crate) bluetooth_adapter: Option<AdapterInfo>,
     pub(crate) wired_profiles: Option<Vec<Profile>>,
@@ -262,6 +266,15 @@ pub(crate) struct ControlCenterFeature {
     /// When that mark last moved, so a busy cycle cannot turn it faster than its own step.
     spin_stepped: Option<Instant>,
     scan_deadline: Option<Instant>,
+    /// What the adapter last reported finishing before this scan was asked for.
+    ///
+    /// The scan is over when this moves. Without it the mark could only be turned by a clock,
+    /// and a clock long enough not to stop early left it turning for twenty-five seconds after a
+    /// scan that took one and a half.
+    scan_baseline: Option<i64>,
+    /// The last reading of it, kept so a scan asked for while the section is shut still has
+    /// something to be measured against when it opens.
+    wifi_last_scan: Option<i64>,
     last_nonempty_networks: Vec<Network>,
     /// What the adapter knows about. Empty when the radio is off, which is also when it is not
     /// offered.
@@ -426,6 +439,8 @@ impl Default for ControlCenterFeature {
             spin_step: 0,
             spin_stepped: None,
             scan_deadline: None,
+            scan_baseline: None,
+            wifi_last_scan: None,
             last_nonempty_networks: Vec::new(),
             bluetooth_devices: Vec::new(),
             adapters: bus
@@ -688,6 +703,7 @@ impl ControlCenterFeature {
                     self.wifi_scanning,
                 );
             }
+            self.settle_wifi_scan(snapshot.wifi_last_scan);
             self.uptime = snapshot.uptime;
             // The demand is cleared where it is submitted, not here. A reading answers the
             // request that produced it and says nothing about one made since — and one made
@@ -1002,8 +1018,33 @@ impl ControlCenterFeature {
         let now = Instant::now();
         self.wifi_scanning = true;
         self.restart_spin(now);
+        self.scan_baseline = self.wifi_last_scan;
+        // The ceiling, not the duration: what ends the mark is the adapter saying it finished,
+        // and this is only what ends it when the adapter never says so.
         self.scan_deadline = Some(now + SCAN_BURST);
         self.next_network = now + SCAN_SETTLE;
+    }
+
+    /// Ends a scan when the adapter reports having finished one since it was asked.
+    ///
+    /// The adapter publishes when it last finished looking, so a scan is over the moment that
+    /// moves past what it read before the request went out. Nothing else can say it: a clock can
+    /// only guess, and a clock long enough never to stop early left the mark turning for
+    /// twenty-five seconds after a scan that took one and a half.
+    ///
+    /// `None` is not news. A reading that did not cover this says nothing about the scan, and a
+    /// scan asked for while its section was shut has nothing to be measured against until the
+    /// section opens — the deadline is what ends that one.
+    fn settle_wifi_scan(&mut self, last: Option<i64>) {
+        let Some(last) = last else {
+            return;
+        };
+        self.wifi_last_scan = Some(last);
+        if self.wifi_scanning && self.scan_baseline != Some(last) {
+            self.wifi_scanning = false;
+            self.scan_deadline = None;
+            self.scan_baseline = None;
+        }
     }
 
     /// Whether an adapter is looking for something right now.
@@ -2568,6 +2609,8 @@ mod tests {
             spin_step: 0,
             spin_stepped: None,
             scan_deadline: None,
+            scan_baseline: None,
+            wifi_last_scan: None,
             last_nonempty_networks: Vec::new(),
             bluetooth_devices: Vec::new(),
             adapters: Vec::new(),
@@ -2881,6 +2924,31 @@ mod tests {
         );
     }
 
+    /// The mark stops when the adapter says the scan is over, not when a clock gives up on it.
+    #[test]
+    fn a_scan_ends_when_the_adapter_reports_finishing_one() {
+        let mut feature = fixture();
+        feature.wifi_last_scan = Some(100);
+        feature.wifi_scanning = true;
+        feature.scan_baseline = Some(100);
+        feature.scan_deadline = Some(Instant::now() + Duration::from_secs(25));
+
+        // A reading that did not cover it says nothing, and a reading from before the request
+        // landed says the adapter has not finished since.
+        feature.settle_wifi_scan(None);
+        assert!(feature.wifi_scanning, "an uncovered reading is not news");
+        feature.settle_wifi_scan(Some(100));
+        assert!(feature.wifi_scanning, "the same moment is not a new scan");
+
+        // And one from after it is the scan being over.
+        feature.settle_wifi_scan(Some(101));
+        assert!(!feature.wifi_scanning);
+        assert!(
+            feature.scan_deadline.is_none(),
+            "the clock that would have ended it is dropped with it"
+        );
+    }
+
     fn observed_fixture() -> (ControlCenterFeature, std::sync::mpsc::Receiver<String>) {
         let (sender, receiver) = std::sync::mpsc::sync_channel(8);
         let _ = crate::platform::machine_writes::taken();
@@ -2892,6 +2960,7 @@ mod tests {
             inputs: Some(feature.inputs.clone()),
             streams: Some(feature.streams.clone()),
             networks: Some(feature.networks.clone()),
+            wifi_last_scan: None,
             adapters: feature.adapters.clone(),
             bluetooth_adapter: feature.bluetooth_adapter.clone(),
             wired_profiles: Some(feature.wired_profiles.clone()),
