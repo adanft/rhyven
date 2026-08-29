@@ -41,6 +41,9 @@ pub(crate) enum Command {
     ResolveIcon(String),
     DecodeIcon(PathBuf),
     ListApps,
+    /// Every playing stream as the sound server describes it, which is not what the PulseAudio
+    /// shim repeats. The diagnostic for a row wearing the wrong name or the wrong picture.
+    ListStreams,
 }
 
 #[derive(Debug, PartialEq, Eq)]
@@ -85,6 +88,12 @@ pub(crate) fn parse(arguments: impl IntoIterator<Item = String>) -> Result<Comma
         .is_some_and(|argument| argument == "--list-apps")
     {
         return Ok(Command::ListApps);
+    }
+    if arguments
+        .first()
+        .is_some_and(|argument| argument == "--list-streams")
+    {
+        return Ok(Command::ListStreams);
     }
 
     match arguments.as_slice() {

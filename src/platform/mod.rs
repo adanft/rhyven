@@ -27,6 +27,7 @@ pub mod network;
 pub mod network_devices;
 pub mod notification_ipc;
 pub mod notification_store;
+pub mod pipewire;
 pub mod preferences;
 pub mod process;
 pub mod retry;

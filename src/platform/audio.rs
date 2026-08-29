@@ -10,6 +10,8 @@
 //! session spawns nothing at all. That is the same rule the status bar plan already applies to
 //! compositor state: events trigger, a request resolves.
 
+use crate::platform::pipewire::StreamIdentities;
+use std::cell::RefCell;
 use std::io::{self, Read};
 use std::os::fd::{AsRawFd, RawFd};
 use std::os::unix::process::CommandExt;
@@ -532,9 +534,74 @@ fn property(line: &str, key: &str) -> Option<String> {
     (!value.is_empty()).then(|| value.to_owned())
 }
 
+thread_local! {
+    /// One registry connection per thread that reads streams, opened on the first reading and
+    /// closed with the thread — which for the panel's worker is when the panel closes.
+    ///
+    /// Thread-local rather than shared because it is not `Sync`: PipeWire dispatches on whichever
+    /// thread drives its loop, and two threads driving one connection is a data race the type
+    /// system would not catch through a `static`.
+    static IDENTITIES: RefCell<Identities> = const { RefCell::new(Identities::Untried) };
+}
+
+/// What this thread has found out about talking to PipeWire.
+///
+/// Three states and not two, because "no connection" has to tell a first reading apart from a
+/// machine that has none: a failed connect retried on every reading would cost more than the
+/// answer it is looking for, and a machine without a sound server will not grow one while a panel
+/// is open.
+enum Identities {
+    Untried,
+    Absent,
+    Live(StreamIdentities),
+}
+
 /// Every application currently playing something.
+///
+/// Read from `pactl`, then asked again of PipeWire directly for what the PulseAudio shim will not
+/// repeat. A stream that reaches the shim over the native protocol arrives with its identity
+/// reduced to whatever toolkit opened it — "SDL Application" for every game built on SDL — and the
+/// executable that would have named it is published on the client object the shim does not
+/// forward. So the levels stay the shim's, because those are what a write addresses, and only the
+/// name, the executable and the nominated icon are filled in from underneath it.
 pub(crate) fn streams() -> Vec<Stream> {
-    parse_streams(&run_list("sink-inputs").unwrap_or_default())
+    let mut streams = parse_streams(&run_list("sink-inputs").unwrap_or_default());
+    identify(&mut streams);
+    streams
+}
+
+/// Fills in what `pactl` could not say about each stream.
+///
+/// Only the empty fields. What the shim did report is what a write is addressed by and what every
+/// existing reading agrees with, so a second opinion is for the gaps and never for the answers.
+/// A machine with no reachable PipeWire leaves every stream exactly as it was read.
+fn identify(streams: &mut [Stream]) {
+    if streams.is_empty() {
+        return;
+    }
+    IDENTITIES.with_borrow_mut(|held| {
+        if matches!(held, Identities::Untried) {
+            *held = StreamIdentities::start().map_or(Identities::Absent, Identities::Live);
+        }
+        let Identities::Live(monitor) = held else {
+            return;
+        };
+        monitor.settle();
+        for stream in streams {
+            let Some(identity) = monitor.identity(stream.id) else {
+                continue;
+            };
+            if stream.name.is_empty()
+                && let Some(name) = identity.name
+            {
+                stream.name = name;
+            }
+            stream.binary = stream.binary.take().or(identity.binary);
+            stream.app_id = stream.app_id.take().or(identity.app_id);
+            stream.icon_name = stream.icon_name.take().or(identity.icon_name);
+            stream.media = stream.media.take().or(identity.media);
+        }
+    });
 }
 
 /// Sets one stream's volume, leaving every other application alone.
