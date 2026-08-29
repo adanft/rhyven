@@ -1101,7 +1101,6 @@ ENTRY_BODY_X=$((CONTENT_X + 120))
 RESCAN_X=$((CONTENT_X + CONTENT_W - CONTROL_SIZE / 2))
 rescan_y() { echo $(($1 + HEADING_HEIGHT / 2)); }
 # The Bluetooth "Scan for devices" switch is a 44x24 switch on a full-width row.
-SCAN_SWITCH_X=$((CONTENT_X + CONTENT_W - PANEL_PADDING - SWITCH_WIDTH / 2))
 
 # --- the password modal, from src/features/controlcenter/prompt.rs -----------
 #
@@ -1555,14 +1554,44 @@ signature_of() { # x y w h
 # nested compositor draws its cursor into the frame, and a cursor sitting on the
 # probe column reads as the end of the panel — so the column nearest the pointer
 # is left out and the furthest reading of the rest is taken.
-PANEL_PROBE_COLUMNS="$((CONTENT_X + 200)) $((CONTENT_X + 300)) $((CONTENT_X + 370))"
+# Columns to look down when asking how tall the panel is. Every one of them
+# sits inside a card, and none in the six-pixel channel between the two: a
+# column landing in that channel reads the seam between two surfaces, which
+# belongs to no palette role, and the scan below stops at the first band that
+# belongs to nothing. That is not a hypothetical. The set was 200, 300 and 370
+# past the content's leading edge; the channel runs from 195 to 201; and the
+# pointer-avoidance below disqualified the other two whenever the pointer was
+# on the right-hand card. The one survivor read the seam, the scan stopped at
+# the first row of cards, and a six-hundred-pixel panel measured a hundred and
+# seventy-five. Three sections failed their height check for it, and the
+# screenshots taken in the same breath show them drawn perfectly.
+#
+# Five rather than three, so the guard below can disqualify two and still leave
+# a choice.
+PANEL_PROBE_COLUMNS="$((CONTENT_X + 90)) $((CONTENT_X + 150)) $((CONTENT_X + 290)) \
+$((CONTENT_X + 340)) $((CONTENT_X + 370))"
 
 panel_bottom() {
     local column found="none" answer distance
+    # The pointer is drawn into the frame, and its own pixels belong to no role,
+    # so a column running through it stops the scan at the cursor. Columns near
+    # it are left out — but never all of them: if the pointer disqualifies every
+    # one, the furthest is used anyway, because a measurement taken through a
+    # cursor is still better than no measurement at all, and returning "none"
+    # here reads downstream as "the shell is gone".
+    local usable="" furthest="" furthest_distance=-1
     for column in $PANEL_PROBE_COLUMNS; do
         distance=$((column - POINTER_X))
         [ "$distance" -lt 0 ] && distance=$((-distance))
+        if [ "$distance" -gt "$furthest_distance" ]; then
+            furthest_distance=$distance
+            furthest=$column
+        fi
         [ "$distance" -le 60 ] && continue
+        usable="$usable $column"
+    done
+    [ -n "$usable" ] || usable="$furthest"
+    for column in $usable; do
         answer=$(row_bands "$column" "$PANEL_Y" "$SCREEN_H" 1 |
             awk '$4 == "other" && $3 > 20 { exit } { last = $2 }
                  END { print (last == "" ? "none" : last) }')
@@ -3474,41 +3503,37 @@ else
         sec_take $HEADING_HEIGHT
         sec_take "$(devices_height "$BT_PAIRED" 0)"
     fi
+    # "Available devices", with the scan control on the heading's own trailing
+    # end — the same shape the Wi-Fi list's rescan has, and the same one this
+    # model gives it. It was two rows here: a heading, then a row of its own for
+    # the switch, then a row saying nothing had been found. Neither of those two
+    # is drawn any more, and the model kept charging the panel a hundred and
+    # twenty-one pixels for them — which put the switch below the panel's real
+    # bottom, where the press guard refused to click it. The Bluetooth scan went
+    # unmeasured for exactly that.
     sec_take $HEADING_HEIGHT
     BT_AVAILABLE_HEADING=$SEC_TOP
-    sec_take $ROW_HEIGHT
-    BT_SCAN_ROW=$SEC_TOP
-    BT_NOTHING_KNOWN=0
-    if [ "$BT_CONNECTED" -eq 0 ] && [ "$BT_PAIRED" -eq 0 ]; then
-        BT_NOTHING_KNOWN=1
-        sec_take $EMPTY_HEIGHT
-        BT_EMPTY_ROW=$SEC_TOP
-    fi
+    BT_SCAN_ROW=$BT_AVAILABLE_HEADING
     BLUETOOTH_HEIGHT=$(panel_height_for 1 $(top_line_heights) $SEC_HEIGHTS)
 
     step open-bluetooth-section change plain 2.5 -- \
         "move $(body_x "$COL0_X") $(line_mid $LINE_BLUETOOTH)" "click left"
     expect_panel_height 'opening Bluetooth grows the panel by exactly its rows' \
         "$BLUETOOTH_HEIGHT"
-    expect_colour 'the scan row is drawn where the model puts it' row \
-        $((CONTENT_X + 120)) $((BT_SCAN_ROW + 3)) 40 5
-    if [ "$BT_NOTHING_KNOWN" -eq 1 ]; then
-        expect_colour 'an adapter that knows nothing says so in its own row' row \
-            $((CONTENT_X + 120)) $((BT_EMPTY_ROW + 3)) 40 5
-    fi
-
     step hover-bluetooth-adapter any plain 0.4 -- \
         "move $ENTRY_BODY_X $((BT_ADAPTER + INFO_HEIGHT / 2))"
     press_guarded bluetooth-discoverable STATE 1.5 \
         "$((CONTENT_X + REPORT_INSET + QUICK_ICON_WIDTH / 2))" "$((BT_ADAPTER + INFO_HEIGHT / 2))"
 
-    BT_SCAN_SWITCH_Y=$((BT_SCAN_ROW + ROW_HEIGHT / 2))
+    # The heading's own middle, and the control at its trailing end: the switch
+    # is drawn on the heading rather than under it.
+    BT_SCAN_SWITCH_Y=$((BT_SCAN_ROW + HEADING_HEIGHT / 2))
     # The toggle itself has no hovered look (scene.rs:1825-1841) — what lights
     # when the pointer is on this row is the row's own badge, so that is what
     # gets asserted rather than the switch.
-    step hover-bluetooth-scan-switch any plain 0.5 -- "move $SCAN_SWITCH_X $BT_SCAN_SWITCH_Y"
+    step hover-bluetooth-scan-switch any plain 0.5 -- "move $RESCAN_X $BT_SCAN_SWITCH_Y"
 
-    press_guarded bluetooth-scan-on STATE 3.0 "$SCAN_SWITCH_X" "$BT_SCAN_SWITCH_Y"
+    press_guarded bluetooth-scan-on STATE 3.0 "$RESCAN_X" "$BT_SCAN_SWITCH_Y"
     expect_value 'the scan switch really starts a discovery' on \
         "$(settle_to bluetooth_discovering on 8)"
     # A discovering adapter's badge is the same spoked mark the Wi-Fi scan
@@ -3533,7 +3558,7 @@ else
         skip_step hover-bluetooth-device 'the scan turned up no device row to hover'
     fi
 
-    press_guarded bluetooth-scan-off STATE 2.5 "$SCAN_SWITCH_X" "$BT_SCAN_SWITCH_Y"
+    press_guarded bluetooth-scan-off STATE 2.5 "$RESCAN_X" "$BT_SCAN_SWITCH_Y"
     expect_value 'pressing it again stops the discovery' off \
         "$(settle_to bluetooth_discovering off 8)"
 
