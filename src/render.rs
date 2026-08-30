@@ -278,7 +278,7 @@ pub struct RenderIcon<'a> {
 /// Every one of these answers the same question — which pixels belong to the arriving picture
 /// yet — and differs only in the order it answers it in. `Whole` is the answer for an image that
 /// is simply drawn, which is nearly all of them.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Default)]
 pub enum ImageReveal {
     #[default]
     Whole,

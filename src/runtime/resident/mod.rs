@@ -729,6 +729,8 @@ struct ResidentRuntime {
     wallpaper_image: Option<wallpaper::DecodedWallpaper>,
     /// The picture being replaced, while it is still on screen underneath the new one.
     wallpaper_fade: Option<wallpaper::Fade>,
+    /// The shape the last change took, so the next one is never the same.
+    wallpaper_reveal_last: crate::render::ImageReveal,
     /// What has been asked of the worker and not yet come back.
     wallpaper_awaiting: Option<(std::path::PathBuf, Vec<(i32, i32)>)>,
     /// When the choice was seen to have moved, so the wait from picking to seeing has a number.
@@ -1159,6 +1161,7 @@ impl ResidentRuntime {
             wallpapers: wallpaper::Wallpapers::default(),
             wallpaper_image: None,
             wallpaper_fade: None,
+            wallpaper_reveal_last: crate::render::ImageReveal::Whole,
             wallpaper_awaiting: None,
             wallpaper_changed_at: None,
             render_cost: [Duration::ZERO; RENDER_TARGETS.len()],

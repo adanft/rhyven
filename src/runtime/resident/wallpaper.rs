@@ -31,24 +31,42 @@ pub(super) struct DecodedWallpaper {
     pub(super) pixels: crate::platform::icon::IconPixels,
 }
 
-/// Which shape a change takes, read from the same directory the choice lives in.
+/// Every shape a change can take, which is what a change picks from.
+const REVEALS: [crate::render::ImageReveal; 4] = [
+    crate::render::ImageReveal::Fade,
+    crate::render::ImageReveal::Disc,
+    crate::render::ImageReveal::Pixels,
+    crate::render::ImageReveal::Wipe,
+];
+
+/// The shape the next change takes: any of them except the one before it.
 ///
-/// Named rather than numbered so the file says what it means to anybody who opens it, and
-/// anything unrecognised falls back to the fade rather than refusing: a misspelling should cost
-/// a different animation, not a background.
-fn chosen_reveal() -> crate::render::ImageReveal {
-    reveal_named(crate::platform::preferences::wallpaper_reveal().as_deref())
+/// Excluded rather than merely unlikely, because chance that repeats does not read as chance —
+/// the same effect twice running looks like a setting somebody forgot to vary, which is the
+/// opposite of what picking at random is for.
+fn reveal_after(previous: crate::render::ImageReveal, roll: u64) -> crate::render::ImageReveal {
+    // Indexed into the whole set and stepped past a collision, rather than indexed into the set
+    // with the previous one removed. Removing it renumbers the rest differently depending on
+    // which was removed, and rolls that arrive in step then walk a cycle that misses one shape
+    // entirely — which a test caught, having fed it exactly such rolls.
+    let count = REVEALS.len() as u64;
+    let chosen = REVEALS[(roll % count) as usize];
+    if chosen == previous {
+        return REVEALS[((roll + 1) % count) as usize];
+    }
+    chosen
 }
 
-/// The naming alone, so what the file may say is pinned without a file.
-fn reveal_named(written: Option<&str>) -> crate::render::ImageReveal {
-    use crate::render::ImageReveal;
-    match written {
-        Some("disc" | "circle" | "circulo") => ImageReveal::Disc,
-        Some("pixels" | "pixeles" | "blocks") => ImageReveal::Pixels,
-        Some("wipe" | "curtain" | "cortina" | "barrido") => ImageReveal::Wipe,
-        _ => ImageReveal::Fade,
-    }
+/// A number nobody chose, from the only clock this shell already reads.
+///
+/// Good enough to pick one of four and no more than that is asked of it: a wallpaper animation
+/// nobody can predict is a nicety, not a secret.
+fn roll() -> u64 {
+    std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map_or(0, |since| u64::from(since.subsec_nanos()))
+        .wrapping_mul(6_364_136_223_846_793_005)
+        >> 33
 }
 
 /// How long one background takes to replace another.
@@ -109,31 +127,41 @@ mod tests {
     }
 
     #[test]
-    fn a_named_effect_is_understood_and_anything_else_falls_back() {
-        use crate::render::ImageReveal;
-
-        // The file is meant to be opened and edited, so it takes words, and more than one word
-        // for the same thing where the obvious name differs between languages.
-        for (written, expected) in [
-            ("disc", ImageReveal::Disc),
-            ("circulo", ImageReveal::Disc),
-            ("pixels", ImageReveal::Pixels),
-            ("pixeles", ImageReveal::Pixels),
-            ("wipe", ImageReveal::Wipe),
-            ("cortina", ImageReveal::Wipe),
-            ("fade", ImageReveal::Fade),
-            // A misspelling costs a different animation, not a background.
-            ("dsic", ImageReveal::Fade),
-            ("", ImageReveal::Fade),
-        ] {
-            assert_eq!(
-                reveal_named(Some(written)),
-                expected,
-                "{written:?} was not understood"
-            );
+    fn a_change_never_takes_the_shape_the_one_before_it_took() {
+        // Chance that repeats does not read as chance: the same effect twice running looks like
+        // a setting somebody forgot to vary, which is the opposite of picking at random.
+        for previous in REVEALS {
+            for roll in 0..64 {
+                assert_ne!(
+                    reveal_after(previous, roll),
+                    previous,
+                    "{previous:?} came up again after itself at roll {roll}"
+                );
+            }
         }
-        // And nothing written at all is the shell's own default rather than no change shown.
-        assert_eq!(reveal_named(None), ImageReveal::Fade);
+    }
+
+    #[test]
+    fn every_shape_comes_up_given_enough_changes() {
+        // A picker that quietly never reached one of them would look like it worked, and the
+        // effect nobody ever saw would be a feature nobody knew was missing.
+        let mut seen = std::collections::HashSet::new();
+        let mut previous = crate::render::ImageReveal::Whole;
+        for roll in 0..64 {
+            previous = reveal_after(previous, roll);
+            seen.insert(previous);
+        }
+        assert_eq!(seen.len(), REVEALS.len(), "reached only {seen:?}");
+    }
+
+    #[test]
+    fn the_first_change_of_a_session_may_take_any_shape() {
+        // Nothing came before it, so nothing is excluded — all four remain available rather
+        // than one being quietly unreachable at startup.
+        let opening: std::collections::HashSet<_> = (0..64)
+            .map(|roll| reveal_after(crate::render::ImageReveal::Whole, roll))
+            .collect();
+        assert_eq!(opening.len(), REVEALS.len());
     }
 
     #[test]
@@ -560,12 +588,14 @@ impl ResidentRuntime {
                     // The picture on screen becomes the one being left, unless there was none —
                     // the first background of a session arrives over nothing and has nothing to
                     // fade from, so it simply appears.
+                    let chosen = reveal_after(self.wallpaper_reveal_last, roll());
+                    self.wallpaper_reveal_last = chosen;
                     self.wallpaper_fade = self.wallpaper_image.take().and_then(|leaving| {
                         (leaving.path != result.path).then(|| Fade {
                             from: leaving.pixels,
                             source: leaving.path,
                             started: Instant::now(),
-                            reveal: chosen_reveal(),
+                            reveal: chosen,
                         })
                     });
                     self.wallpaper_image = Some(DecodedWallpaper {
