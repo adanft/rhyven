@@ -116,6 +116,13 @@ impl Wallpapers {
         Some((wallpaper.surface.surface, wanted.buffer_scale()))
     }
 
+    /// Owes every background a frame, for when the choice underneath them changed.
+    pub(super) fn mark_all_dirty(&mut self) {
+        for wallpaper in &mut self.wallpapers {
+            wallpaper.surface.pacing.mark_dirty();
+        }
+    }
+
     pub(super) fn at_mut(&mut self, index: usize) -> Option<&mut Wallpaper> {
         self.wallpapers.get_mut(index)
     }

@@ -896,6 +896,13 @@ struct ResidentRuntime {
     /// sibling name and renamed over the real one, so even one deliberate change arrives as
     /// more than one hint.
     theme_settle: RefreshDebounce,
+    /// The same directory holds the chosen wallpaper, so the same watch already reports it.
+    /// A debounce of its own, because a theme changing is not a reason to repaint three
+    /// full-screen backgrounds and a wallpaper changing is not a reason to re-read a palette.
+    wallpaper_settle: RefreshDebounce,
+    /// What the backgrounds were last drawn for, so an unrelated write to the directory does
+    /// not repaint them.
+    wallpaper_chosen: Option<std::path::PathBuf>,
     /// Which notifications the user opened to read in full.
     ///
     /// Kept by identity rather than by position: history shifts as notifications arrive and are
@@ -1195,6 +1202,8 @@ impl ResidentRuntime {
             toast_surface: expanded_surface_height(DEFAULT_VISIBLE_CARDS, EXPANDED_BODY_LINES),
             theme_watch,
             theme_settle,
+            wallpaper_settle: RefreshDebounce::default(),
+            wallpaper_chosen: preferences::wallpaper(),
             expanded: HashSet::new(),
             center_focus: None,
             toast_hover: None,
@@ -1601,6 +1610,7 @@ impl ResidentRuntime {
                 Instant::now(),
             );
             self.settle_theme();
+            self.settle_wallpaper();
             self.drain_pairing();
             // Before anything reads the column: a toast that stopped being visible this turn has
             // to already be a leaving one by the time it is drawn, or it blinks out for the frame
@@ -2115,7 +2125,26 @@ impl ResidentRuntime {
         };
         if watch.drain().rescan {
             self.theme_settle.hint(now, THEME_SETTLE);
+            self.wallpaper_settle.hint(now, THEME_SETTLE);
         }
+    }
+
+    /// Re-reads the chosen wallpaper once the hints have stopped, and repaints only if it
+    /// moved.
+    ///
+    /// Read here rather than every turn: this is a file, and a file read on the loop is the
+    /// thing this shell spent a day proving it must not do.
+    fn settle_wallpaper(&mut self) {
+        let now = self.now();
+        if !self.wallpaper_settle.take_due(now) {
+            return;
+        }
+        let chosen = preferences::wallpaper();
+        if chosen == self.wallpaper_chosen {
+            return;
+        }
+        self.wallpaper_chosen = chosen;
+        self.wallpapers.mark_all_dirty();
     }
 
     /// Re-reads the stored theme once the hints have stopped.
