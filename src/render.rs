@@ -1748,9 +1748,13 @@ float reveal_mask(highp vec2 local, highp vec2 size) {
         // so it stays a circle on a screen that is not one.
         highp vec2 centered = local - size * 0.5;
         highp float longest = length(size * 0.5);
-        highp float radius = t * (longest + longest * 0.15);
-        highp float softness = max(longest * 0.06, 1.0);
-        return 1.0 - smoothstep(radius - softness, radius + softness, length(centered));
+        // Reaching one pixel past the far corner at the end, and one short of the middle at the
+        // start, so nothing at all shows at nothing and no corner is left half-shown at all.
+        highp float radius = t * (longest + 2.0) - 1.0;
+        // One pixel, which is as hard as an edge gets on a screen. Zero is not harder, it is
+        // jagged: a diagonal with no transition at all steps between whole pixels and reads as
+        // a staircase, which is the artefact rather than the shape.
+        return 1.0 - smoothstep(radius - 1.0, radius + 1.0, length(centered));
     }
     if (u_reveal < 3.5) {
         // Blocks arriving in a scattered order rather than in rows, so the picture assembles
@@ -1758,16 +1762,21 @@ float reveal_mask(highp vec2 local, highp vec2 size) {
         highp float block = max(min(size.x, size.y) / 24.0, 1.0);
         highp vec2 cell = floor(local / block);
         highp float scatter = fract(sin(dot(cell, vec2(12.9898, 78.233))) * 43758.5453);
-        // Each block waits its turn and then takes a short moment of its own, so the edge of the
-        // sweep is a scatter of half-drawn blocks rather than a line of them appearing at once.
-        return clamp((t * 1.35 - scatter * 0.35) * 6.0, 0.0, 1.0);
+        // Each block waits its turn and then arrives whole. Nothing is half-drawn: a block is
+        // the unit here, so fading one in would be a soft edge drawn at block size.
+        return step(scatter, t * 1.35 - 0.35);
     }
     // A curtain crossing left to right, its edge soft and leaning, so it reads as something
     // being drawn across rather than a straight line sliding.
+    // The lean stays: it is the shape the curtain has, not a blur on its edge. A perfectly
+    // vertical line reads as a wipe effect; a leaning one reads as something drawn across.
     highp float lean = (local.y / max(size.y, 1.0) - 0.5) * 0.18;
-    highp float band = max(size.x * 0.18, 1.0);
-    highp float edge = (t * (size.x + band * 2.0)) - band;
-    return 1.0 - smoothstep(edge, edge + band, local.x + lean * size.x);
+    // The lean pushes the edge off both sides, so the sweep has to start further left and end
+    // further right than the surface -- otherwise a corner is already showing at nothing, and
+    // another is still hidden at everything.
+    highp float reach = size.x * 0.09;
+    highp float edge = t * (size.x + reach * 2.0 + 2.0) - reach - 1.0;
+    return 1.0 - smoothstep(edge, edge + 1.0, local.x + lean * size.x);
 }
 
 float rounded_rect_distance(vec2 centered, vec2 half_size) {
