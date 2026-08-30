@@ -729,6 +729,8 @@ struct ResidentRuntime {
     wallpaper_image: Option<wallpaper::DecodedWallpaper>,
     /// What has been asked of the worker and not yet come back.
     wallpaper_awaiting: Option<(std::path::PathBuf, Vec<(i32, i32)>)>,
+    /// When the choice was seen to have moved, so the wait from picking to seeing has a number.
+    wallpaper_changed_at: Option<Instant>,
     /// What each surface cost this turn, and what they cost together.
     ///
     /// Cleared at the top of every turn. The total is kept beside the parts so a stretch can be
@@ -1155,6 +1157,7 @@ impl ResidentRuntime {
             wallpapers: wallpaper::Wallpapers::default(),
             wallpaper_image: None,
             wallpaper_awaiting: None,
+            wallpaper_changed_at: None,
             render_cost: [Duration::ZERO; RENDER_TARGETS.len()],
             render_elapsed: Duration::ZERO,
             log: Log::default(),
@@ -1854,6 +1857,10 @@ impl ResidentRuntime {
             .theme_settle
             .timeout(self.now())
             .into_iter()
+            // Its own deadline rather than the theme's. Both are hinted by the same watch today,
+            // so leaving this out slept exactly as long by accident — and would have stopped
+            // doing so the moment either interval changed.
+            .chain(self.wallpaper_settle.timeout(self.now()))
             .chain(self.audio_worker_retry.remaining(self.now()))
             .chain(self.backlight_worker_retry.remaining(self.now()))
             .chain(self.hypr_worker_retry.remaining(self.now()))
@@ -2169,6 +2176,7 @@ impl ResidentRuntime {
             return;
         }
         self.wallpaper_chosen = chosen;
+        self.wallpaper_changed_at = Some(Instant::now());
         self.wallpapers.mark_all_dirty();
     }
 

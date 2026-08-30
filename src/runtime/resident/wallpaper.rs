@@ -315,6 +315,12 @@ impl ResidentRuntime {
         };
         if result.is_ok() {
             wallpaper.surface.pacing.mark_render_succeeded();
+            // The whole wait, from noticing the choice moved to the last background showing it.
+            // Reported once per change rather than once per output, because what a person waited
+            // for is the picture arriving, not each monitor's share of it.
+            if let Some(started) = self.wallpaper_changed_at.take() {
+                crate::platform::log::slow("wallpaper.change", started.elapsed(), " to appear");
+            }
             return;
         }
         // Reported and torn down after the borrow ends, because both reach the whole runtime.

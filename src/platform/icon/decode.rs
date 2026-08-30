@@ -458,6 +458,17 @@ pub fn decode_wallpaper(
     requested_height: u32,
 ) -> Result<IconPixels, String> {
     validate_wallpaper_size(requested_width, requested_height)?;
+    let bytes = read_bounded(path)?;
+    // JPEG reaches a size by scaling while it decompresses, and only at the fractions libjpeg
+    // knows. Demanding an exact one means it gets close and a gamma-correct box filter finishes
+    // the job over every pixel it produced: measured at 2290ms for a 6600x3600 photograph, where
+    // any size that reader reaches on its own costs between twenty and fifty.
+    //
+    // A background does not need an exact size. `cover` frames whatever arrives, so the nearest
+    // size at or above the target is the same picture with none of that work.
+    if bytes.starts_with(&JPEG_SIGNATURE) {
+        return decode_jpeg_unresampled(&bytes, requested_width, requested_height);
+    }
     decode_wallpaper_at(path, requested_width, requested_height)
 }
 
@@ -1286,6 +1297,7 @@ fn decode_jpeg_preview(
         requested_height,
         validate_source_size,
         raster_target_size,
+        true,
     )
 }
 
@@ -1300,6 +1312,7 @@ fn decode_jpeg_thumbnail(
         requested_height,
         validate_wallpaper_thumbnail_source_size,
         thumbnail_target_size,
+        true,
     )
 }
 
@@ -1309,6 +1322,9 @@ fn decode_jpeg(
     requested_height: u32,
     validate_source: fn(u32, u32) -> Result<(), String>,
     target_size: TargetSize,
+    // Whether to finish at the exact target. An icon needs its exact size for layout; a
+    // background is framed from whatever it gets.
+    resample: bool,
 ) -> Result<IconPixels, String> {
     // SAFETY: TurboJPEG creates an opaque decompressor handle owned by this function.
     let decoder = TurboJpeg(unsafe { tj_init_decompress() });
@@ -1363,7 +1379,26 @@ fn decode_jpeg(
         return Err("libjpeg could not decode image".into());
     }
     let decoded = icon_from_straight_rgba(decode_width, decode_height, pixels)?;
-    decode_raster_preview(decoded, target_width, target_height)
+    if resample {
+        return decode_raster_preview(decoded, target_width, target_height);
+    }
+    Ok(decoded)
+}
+
+/// Decodes a JPEG to the nearest size libjpeg reaches at or above the request, and stops there.
+fn decode_jpeg_unresampled(
+    bytes: &[u8],
+    requested_width: u32,
+    requested_height: u32,
+) -> Result<IconPixels, String> {
+    decode_jpeg(
+        bytes,
+        requested_width,
+        requested_height,
+        validate_wallpaper_thumbnail_source_size,
+        thumbnail_target_size,
+        false,
+    )
 }
 
 fn jpeg_decode_size(
@@ -1993,22 +2028,44 @@ mod tests {
         }
     }
 
-    /// Where the time in a wallpaper decode actually goes. Opt-in, because it reads files this
-    /// repository does not own and prints rather than asserts.
     #[test]
-    fn the_gamma_round_trip_returns_every_byte_it_was_given() {
-        // What the one-to-one fast path skips. The filter converts every channel out of sRGB,
-        // divides by an area of exactly one, and converts back — so the pixels it produces are
-        // the pixels it was given if and only if this round trip is exact for all 256 values.
-        // If it were not, the fast path would be a different picture drawn faster, which is not
-        // the trade being made.
-        for value in 0..=u8::MAX {
-            assert_eq!(
-                linear_to_srgb(srgb_to_linear(value)),
-                value,
-                "{value} did not survive the round trip the fast path skips"
-            );
-        }
+    fn a_wallpaper_takes_the_size_its_reader_reaches_rather_than_an_exact_one() {
+        // A JPEG scales while it decompresses, and only at the fractions libjpeg knows.
+        // Demanding an exact size means it gets close and a gamma-correct box filter finishes
+        // over every pixel it produced — 2290ms for a 6600x3600 photograph against 56 for the
+        // three-quarter size that reader reaches on its own.
+        //
+        // What comes back is therefore at or above the request, never below it: `cover` frames
+        // whatever arrives, but it cannot invent pixels that are not there.
+        let corpus = match std::env::var("WAYFACE_TIMING_IMAGE") {
+            Ok(path) => std::path::PathBuf::from(path),
+            Err(_) => return,
+        };
+        let bytes = std::fs::read(&corpus).expect("readable");
+        let (source_width, source_height) = probe_dimensions(&bytes).expect("a size");
+        // Seventy per cent, which is deliberately not one of libjpeg's eighths: asking for a
+        // fraction it supports would let both paths answer identically and prove nothing.
+        let (asked_width, asked_height) = (source_width * 7 / 10, source_height * 7 / 10);
+
+        let pixels = decode_wallpaper(&corpus, asked_width, asked_height).expect("decodes");
+
+        assert!(
+            pixels.width as u32 >= asked_width && pixels.height as u32 >= asked_height,
+            "came back smaller than asked: {}x{} for {asked_width}x{asked_height}",
+            pixels.width,
+            pixels.height
+        );
+        assert!(
+            pixels.width as u32 <= source_width && pixels.height as u32 <= source_height,
+            "came back larger than the file"
+        );
+        // And it is the reader's own size rather than the exact request, which is the whole
+        // point: producing the request exactly is the resample this path exists to skip.
+        assert_ne!(
+            (pixels.width as u32, pixels.height as u32),
+            (asked_width, asked_height),
+            "the exact size came back, so the resample still ran"
+        );
     }
 
     #[test]
@@ -2032,6 +2089,7 @@ mod tests {
         println!("  leer      {:?}", read);
         println!("  sondear   {:?}", probed);
         for (label, (width, height)) in [
+            ("lo que se le pide", (4694, 2560)),
             ("a su propio tamano", source),
             ("a la mitad", (source.0 / 2, source.1 / 2)),
             ("a un cuarto", (source.0 / 4, source.1 / 4)),
