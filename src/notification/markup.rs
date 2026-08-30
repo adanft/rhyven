@@ -64,6 +64,70 @@ pub(crate) struct SanitizedBody {
     pub links: Vec<BodyLink>,
 }
 
+/// The schemes a bare address in plain text may carry.
+///
+/// Narrower than what an anchor may name. An anchor is something the sender wrote as a link on
+/// purpose; this is a guess made about ordinary text, and a guess should reach for less.
+const AUTOLINK_SCHEMES: [&str; 2] = ["https://", "http://"];
+
+/// Trailing characters that end a sentence rather than an address.
+///
+/// A link at the end of a line is usually followed by punctuation belonging to the sentence, and
+/// swallowing it hands a broken address to whatever opens it. Closing brackets go too, since
+/// they are far more often the other half of an opening one than part of a path.
+const TRAILING: [char; 10] = ['.', ',', ';', ':', '!', '?', ')', ']', '}', '"'];
+
+/// Finds addresses somebody typed into the text rather than marked up as links.
+///
+/// The specification lets a body carry `<a href>`, and plenty of senders never use it: they put
+/// the address in the message and expect whatever shows it to notice. One that is not noticed is
+/// a link that cannot be opened, which is how a share arrives and goes nowhere.
+///
+/// Ranges already claimed by an anchor are left alone, so a marked-up link whose text happens to
+/// be its own address is not found twice.
+fn autolink(text: &str, links: &mut Vec<BodyLink>) {
+    let mut index = 0;
+    while index < text.len() {
+        let Some((start, scheme)) = AUTOLINK_SCHEMES
+            .iter()
+            .filter_map(|scheme| text[index..].find(scheme).map(|at| (index + at, *scheme)))
+            .min_by_key(|(at, _)| *at)
+        else {
+            return;
+        };
+        index = start + scheme.len();
+        // Not an address if it is the tail of a longer word, which is what a scheme found in the
+        // middle of one is.
+        if text[..start]
+            .chars()
+            .next_back()
+            .is_some_and(|previous| previous.is_alphanumeric())
+        {
+            continue;
+        }
+        let mut end = text[start..]
+            .find(|character: char| character.is_whitespace() || character == '<')
+            .map_or(text.len(), |at| start + at);
+        while end > index && text[..end].ends_with(TRAILING) {
+            end -= text[..end].chars().next_back().map_or(0, char::len_utf8);
+        }
+        if end <= index {
+            continue;
+        }
+        if links
+            .iter()
+            .any(|link| link.range.start < end && start < link.range.end)
+        {
+            index = end;
+            continue;
+        }
+        if let Some(link) = BodyLink::new(text, start..end, text[start..end].to_owned()) {
+            links.push(link);
+        }
+        index = end;
+    }
+}
+
 /// Removes markup from `raw`, keeping its text and any usable hyperlink targets.
 pub(crate) fn sanitize(raw: &str) -> SanitizedBody {
     let mut text = String::with_capacity(raw.len());
@@ -118,6 +182,10 @@ pub(crate) fn sanitize(raw: &str) -> SanitizedBody {
     if let Some((start, target)) = open_link {
         push_link(&mut links, &text, start..text.len(), target);
     }
+    // After the markup rather than during it, so this looks at the text a person will read:
+    // entities are already decoded and tags are already gone, and an address split across a tag
+    // boundary was never one address.
+    autolink(&text, &mut links);
     SanitizedBody { text, links }
 }
 
@@ -388,6 +456,79 @@ mod tests {
         assert_eq!(text("<b>never closed"), "never closed");
         assert_eq!(text("stray </b> close"), "stray  close");
         assert_eq!(text("<<b>>nested"), "<>nested");
+    }
+
+    #[test]
+    fn the_address_that_prompted_this_becomes_a_link() {
+        // The real one, from a real notification that showed it as plain text.
+        let Ok(url) = std::env::var("WAYFACE_LINK_SAMPLE") else {
+            return;
+        };
+        let body = sanitize(&format!("Papo: {url}"));
+
+        assert_eq!(
+            body.links.first().map(|link| link.target.as_str()),
+            Some(url.as_str())
+        );
+    }
+
+    #[test]
+    fn an_address_typed_into_the_text_becomes_a_link() {
+        // What arrives from senders that never use the markup at all: the address is simply in
+        // the message, and a link nobody notices is a share that goes nowhere.
+        let body = sanitize("mira esto https://www.dropbox.com/scl/fo/abc/DEF?rlkey=xyz&dl=0 dale");
+
+        assert_eq!(body.links.len(), 1);
+        assert_eq!(
+            body.links[0].target,
+            "https://www.dropbox.com/scl/fo/abc/DEF?rlkey=xyz&dl=0"
+        );
+        assert_eq!(
+            &body.text[body.links[0].range.clone()],
+            body.links[0].target
+        );
+    }
+
+    #[test]
+    fn a_sentence_that_ends_after_an_address_keeps_its_punctuation_out_of_it() {
+        // A full stop after a link belongs to the sentence, and handing it to whatever opens the
+        // address gives it one that does not exist.
+        for written in [
+            "see https://example.com/x.",
+            "see https://example.com/x,",
+            "see (https://example.com/x)",
+            "see https://example.com/x!?",
+        ] {
+            let body = sanitize(written);
+            assert_eq!(
+                body.links.first().map(|link| link.target.as_str()),
+                Some("https://example.com/x"),
+                "{written:?} kept the wrong end"
+            );
+        }
+    }
+
+    #[test]
+    fn a_scheme_in_the_middle_of_a_word_is_not_an_address() {
+        assert!(sanitize("xhttps://example.com").links.is_empty());
+        assert!(sanitize("nothttp://example.com").links.is_empty());
+    }
+
+    #[test]
+    fn an_address_already_marked_up_is_not_found_a_second_time() {
+        let body = sanitize("<a href='https://example.com'>https://example.com</a>");
+
+        assert_eq!(body.links.len(), 1);
+        assert_eq!(body.links[0].target, "https://example.com");
+    }
+
+    #[test]
+    fn a_scheme_this_shell_will_not_open_stays_plain_text() {
+        // The anchor path refuses these; a guess made about ordinary text should refuse at least
+        // as much, since nothing said they were meant to be opened at all.
+        assert!(sanitize("file:///etc/passwd").links.is_empty());
+        assert!(sanitize("ftp://example.com/x").links.is_empty());
+        assert!(sanitize("javascript:alert(1)").links.is_empty());
     }
 
     #[test]
