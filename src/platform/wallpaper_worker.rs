@@ -27,21 +27,25 @@ unsafe extern "C" {
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) struct WallpaperRequest {
-    /// Which output asked, so a reply that outlived its surface can be discarded.
-    pub output_global: u32,
     pub path: PathBuf,
-    /// The surface's own size, which is what the image has to cover.
-    pub width: i32,
-    pub height: i32,
+    /// Every output the image has to cover, because it is one image for all of them.
+    ///
+    /// Decoded once at the size the most demanding of them needs, and framed per output while
+    /// drawing. One decode per output read the same file three times to produce three images
+    /// that differ only in how much of each is shown — three quarters of a second each, and
+    /// three copies of the same photograph in memory.
+    pub outputs: Vec<(i32, i32)>,
 }
 
 #[derive(Debug)]
 pub(crate) struct WallpaperResult {
-    pub output_global: u32,
     pub path: PathBuf,
-    pub width: i32,
-    pub height: i32,
+    /// What the request asked to cover, so a reply for a set of outputs that has since changed
+    /// can be recognised as stale.
+    pub outputs: Vec<(i32, i32)>,
     pub pixels: Result<IconPixels, String>,
+    /// How long the decode took, so the wait between picking and seeing has a number.
+    pub spent: std::time::Duration,
 }
 
 pub(crate) struct WallpaperWorker {
@@ -137,23 +141,37 @@ impl Drop for WallpaperWorker {
 /// source owns, and inventing those pixels here costs seconds for a magnification the renderer
 /// does while drawing. Without a readable header the larger edge is asked for instead, which
 /// still covers most arrangements.
+/// The size to decode at: what covers the most demanding output, capped by what the file holds.
+///
+/// One size for every output, because one image serves them all and each is framed while
+/// drawing. Capped because covering a portrait output with a landscape image wants more width
+/// than the source owns, and inventing those pixels costs seconds for a magnification the
+/// renderer does for nothing.
 pub(crate) fn request_size(
     source: Option<(u32, u32)>,
-    width: i32,
-    height: i32,
+    outputs: &[(i32, i32)],
 ) -> Option<(u32, u32)> {
-    let fallback = u32::try_from(width.max(height)).ok()?.max(1);
+    let largest = outputs
+        .iter()
+        .filter(|(width, height)| *width > 0 && *height > 0)
+        .map(|(width, height)| u32::try_from(*width.max(height)).unwrap_or(1))
+        .max()?
+        .max(1);
     let Some((source_width, source_height)) = source else {
-        return Some((fallback, fallback));
+        return Some((largest, largest));
     };
-    let (_, _, covered_width, covered_height) = super::wallpaper::cover(
-        (width as f32, height as f32),
-        (source_width as f32, source_height as f32),
-    )?;
-    Some((
-        (covered_width.ceil().max(1.0) as u32).min(source_width),
-        (covered_height.ceil().max(1.0) as u32).min(source_height),
-    ))
+    let mut wanted = (1_u32, 1_u32);
+    for (width, height) in outputs {
+        let Some((_, _, covered_width, covered_height)) = super::wallpaper::cover(
+            (*width as f32, *height as f32),
+            (source_width as f32, source_height as f32),
+        ) else {
+            continue;
+        };
+        wanted.0 = wanted.0.max(covered_width.ceil().max(1.0) as u32);
+        wanted.1 = wanted.1.max(covered_height.ceil().max(1.0) as u32);
+    }
+    Some((wanted.0.min(source_width), wanted.1.min(source_height)))
 }
 
 fn run(
@@ -166,16 +184,17 @@ fn run(
         if cancelled.load(Ordering::Acquire) {
             return;
         }
+        let started = std::time::Instant::now();
         let pixels = decode(&request);
+        let spent = started.elapsed();
         if cancelled.load(Ordering::Acquire) {
             return;
         }
         let result = WallpaperResult {
-            output_global: request.output_global,
             path: request.path,
-            width: request.width,
-            height: request.height,
+            outputs: request.outputs,
             pixels,
+            spent,
         };
         // A refused result is a decode nobody is waiting for any more, which is what a full
         // queue means here. Blocking on it would hold the next request behind a reply the loop
@@ -190,8 +209,8 @@ fn run(
 fn decode(request: &WallpaperRequest) -> Result<IconPixels, String> {
     let bytes = std::fs::read(&request.path)
         .map_err(|error| format!("cannot read {}: {error}", request.path.display()))?;
-    let (width, height) = request_size(probe_dimensions(&bytes), request.width, request.height)
-        .ok_or("the output has no size to cover")?;
+    let (width, height) = request_size(probe_dimensions(&bytes), &request.outputs)
+        .ok_or("there is no output to cover")?;
     decode_wallpaper(&request.path, width, height)
 }
 
@@ -215,35 +234,57 @@ fn consume(fd: RawFd) {
 mod tests {
     use super::*;
 
+    /// The three this session actually has, in the order they are laid out.
+    const THREE: [(i32, i32); 3] = [(2560, 1440), (1920, 1080), (1440, 2560)];
+
+    #[test]
+    fn one_decode_serves_every_output_at_the_size_the_most_demanding_needs() {
+        // The portrait output is the one that wants the most width from a landscape image, and
+        // it is the one that decides. The other two are framed from the same pixels.
+        assert_eq!(request_size(Some((3840, 2160)), &THREE), Some((3840, 2160)));
+    }
+
+    #[test]
+    fn the_output_that_needs_most_decides_wherever_it_sits_in_the_list() {
+        // A source large enough that the cap does not bite, so what is asked for is the widest
+        // cover rather than whichever output happened to be considered last. With the cap in
+        // play these two answers coincide, which is why this case exists.
+        assert_eq!(
+            request_size(Some((8000, 8000)), &[(3840, 2160), (800, 600)]),
+            Some((3840, 3840))
+        );
+        assert_eq!(
+            request_size(Some((8000, 8000)), &[(800, 600), (3840, 2160)]),
+            Some((3840, 3840))
+        );
+    }
+
     #[test]
     fn a_request_never_asks_for_more_pixels_than_the_file_holds() {
-        // A landscape image covering a portrait output wants 4551 by 2560, which a 1920 by 1080
-        // file does not have. Asking for them cost seconds of blocked event loop.
+        // Covering the portrait output wants 4551 by 2560, which a 1920 by 1080 file does not
+        // have. Asking for them cost seconds for a magnification the renderer does anyway.
+        assert_eq!(request_size(Some((1920, 1080)), &THREE), Some((1920, 1080)));
+    }
+
+    #[test]
+    fn a_source_larger_than_every_cover_is_asked_for_only_what_covers() {
+        // A single landscape output takes a quarter of a 3840 by 2160 photograph's pixels.
         assert_eq!(
-            request_size(Some((1920, 1080)), 1440, 2560),
+            request_size(Some((3840, 2160)), &[(1920, 1080)]),
             Some((1920, 1080))
         );
     }
 
     #[test]
-    fn a_source_larger_than_the_cover_is_asked_for_only_what_covers() {
-        // Decoding all of a 3840 by 2160 photograph to fill a 1920 by 1080 output would pay for
-        // four times the pixels that get drawn.
-        assert_eq!(
-            request_size(Some((3840, 2160)), 1920, 1080),
-            Some((1920, 1080))
-        );
-    }
-
-    #[test]
-    fn an_unreadable_header_falls_back_to_the_larger_edge() {
-        // Vector sources have no pixel size to report. Fitting the larger edge still covers most
+    fn an_unreadable_header_falls_back_to_the_largest_edge_of_any_output() {
+        // Vector sources have no pixel size to report. The largest edge still covers most
         // arrangements, and is softer rather than wrong where the proportions disagree.
-        assert_eq!(request_size(None, 1440, 2560), Some((2560, 2560)));
+        assert_eq!(request_size(None, &THREE), Some((2560, 2560)));
     }
 
     #[test]
-    fn an_output_with_no_size_is_not_decoded_for() {
-        assert_eq!(request_size(Some((1920, 1080)), 0, 0), None);
+    fn nothing_worth_covering_is_not_decoded_for() {
+        assert_eq!(request_size(Some((1920, 1080)), &[]), None);
+        assert_eq!(request_size(Some((1920, 1080)), &[(0, 0)]), None);
     }
 }

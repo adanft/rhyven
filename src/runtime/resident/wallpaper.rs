@@ -24,20 +24,6 @@ const WALLPAPER_EXCLUSIVE_ZONE: i32 = -1;
 pub(super) struct Wallpaper {
     pub(super) output_global: u32,
     pub(super) surface: LayerSurface,
-    /// The chosen image decoded for this output, with what it was decoded for.
-    ///
-    /// Held here rather than once for the runtime because the outputs are not the same size, so
-    /// one cache between them is no cache at all: each output's decode evicted the last one's,
-    /// and every pass decoded every image again. Measured at three point eight seconds of
-    /// blocked event loop before it was one per surface.
-    pub(super) decoded: Option<(
-        std::path::PathBuf,
-        i32,
-        i32,
-        crate::platform::icon::IconPixels,
-    )>,
-    /// What has been asked of the worker and not yet come back.
-    pub(super) awaiting: Option<(std::path::PathBuf, i32, i32)>,
 }
 
 #[derive(Default)]
@@ -46,6 +32,10 @@ pub(super) struct Wallpapers {
 }
 
 impl Wallpapers {
+    pub(super) fn iter(&self) -> impl Iterator<Item = &Wallpaper> {
+        self.wallpapers.iter()
+    }
+
     pub(super) fn outputs(&self) -> Vec<u32> {
         self.wallpapers
             .iter()
@@ -183,8 +173,6 @@ impl ResidentRuntime {
             self.wallpapers.push(Wallpaper {
                 output_global,
                 surface,
-                decoded: None,
-                awaiting: None,
             });
             return;
         }
@@ -223,8 +211,6 @@ impl ResidentRuntime {
         self.wallpapers.push(Wallpaper {
             output_global,
             surface,
-            decoded: None,
-            awaiting: None,
         });
     }
 
@@ -236,6 +222,9 @@ impl ResidentRuntime {
         let Some(path) = crate::platform::preferences::wallpaper() else {
             return;
         };
+        if !self.wallpaper_ready(&path) {
+            return;
+        }
         for index in 0..self.wallpapers.outputs().len() {
             self.render_wallpaper(index, &path);
         }
@@ -266,15 +255,12 @@ impl ResidentRuntime {
             };
         // Covered against the surface in its own pixels, which is what the renderer draws in.
         // Anything that hangs over an edge is clipped by the surface rather than trimmed here.
-        if !self.wallpaper_ready(index, path, width, height) {
-            return;
-        }
-        // Taken once. The pixels and the renderer are different fields of the same surface, so
-        // one borrow reaches both; two calls would ask for the collection twice over.
-        let Some(wallpaper) = self.wallpapers.at_mut(index) else {
+        // Different fields of the runtime, so one borrow of the image and one of the surface
+        // do not collide. Taken in this order because the scene holds the first.
+        let Some((_, _, pixels)) = self.wallpaper_image.as_ref() else {
             return;
         };
-        let Some((_, _, _, pixels)) = wallpaper.decoded.as_ref() else {
+        let Some(wallpaper) = self.wallpapers.wallpapers.get_mut(index) else {
             return;
         };
         // Covered against the surface in its own pixels, which is what the renderer draws in.
@@ -326,85 +312,66 @@ impl ResidentRuntime {
         self.destroy_wallpaper(global);
     }
 
-    /// Whether this output already holds the image it needs, and asks for it when it does not.
+    /// Whether the one decoded image is ready, and asks for it when it is not.
     ///
-    /// Asking is all this does. The decode is seconds of processor for a photograph the size of
-    /// a monitor, and this runs where the event loop turns.
-    fn wallpaper_ready(
-        &mut self,
-        index: usize,
-        path: &std::path::Path,
-        width: i32,
-        height: i32,
-    ) -> bool {
-        let Some(wallpaper) = self.wallpapers.at_mut(index) else {
+    /// One image for every output. The framing is per output and happens while drawing, so
+    /// decoding per output read the same file once per monitor to produce pictures that differ
+    /// only in how much of each is shown.
+    fn wallpaper_ready(&mut self, path: &std::path::Path) -> bool {
+        let outputs: Vec<(i32, i32)> = self
+            .wallpapers
+            .iter()
+            .map(|wallpaper| (wallpaper.surface.width, wallpaper.surface.height))
+            .filter(|(width, height)| *width > 0 && *height > 0)
+            .collect();
+        if outputs.is_empty() {
             return false;
-        };
-        if wallpaper
-            .decoded
+        }
+        if self
+            .wallpaper_image
             .as_ref()
-            .is_some_and(|(kept, kept_width, kept_height, _)| {
-                kept == path && *kept_width == width && *kept_height == height
-            })
+            .is_some_and(|(kept, kept_outputs, _)| kept == path && *kept_outputs == outputs)
         {
             return true;
         }
-        // Asked once per outstanding decode rather than once per frame: a surface that owes a
-        // frame owes it every turn until it draws, and a queue of identical requests would push
-        // out the ones for the other outputs.
-        let wanted = (path.to_path_buf(), width, height);
-        if wallpaper.awaiting.as_ref() == Some(&wanted) {
+        // Asked once per outstanding decode. A surface owing a frame owes it every turn until it
+        // draws, and a queue of identical requests would be a queue of the same work.
+        if self.wallpaper_awaiting.as_ref() == Some(&(path.to_path_buf(), outputs.clone())) {
             return false;
         }
-        let output_global = wallpaper.output_global;
         let Some(worker) = self.wallpaper_worker.as_ref() else {
             return false;
         };
-        let submitted = worker.submit(crate::platform::wallpaper_worker::WallpaperRequest {
-            output_global,
+        if worker.submit(crate::platform::wallpaper_worker::WallpaperRequest {
             path: path.to_path_buf(),
-            width,
-            height,
-        });
-        if submitted && let Some(wallpaper) = self.wallpapers.at_mut(index) {
-            wallpaper.awaiting = Some(wanted);
+            outputs: outputs.clone(),
+        }) {
+            self.wallpaper_awaiting = Some((path.to_path_buf(), outputs));
         }
         false
     }
 
-    /// Takes whatever the worker finished and gives it to the output that asked.
+    /// Takes whatever the worker finished and gives every background a frame to draw it in.
     pub(super) fn drain_wallpaper_worker(&mut self) {
         let Some(worker) = self.wallpaper_worker.as_ref() else {
             return;
         };
         for result in worker.drain() {
-            let Some(index) = self
-                .wallpapers
-                .outputs()
-                .iter()
-                .position(|global| *global == result.output_global)
-            else {
-                // The output left while this was being decoded. Nothing to give it to.
-                continue;
-            };
+            self.wallpaper_awaiting = None;
             match result.pixels {
                 Ok(pixels) => {
-                    if let Some(wallpaper) = self.wallpapers.at_mut(index) {
-                        wallpaper.awaiting = None;
-                        wallpaper.decoded =
-                            Some((result.path, result.width, result.height, pixels));
-                        wallpaper.surface.pacing.mark_dirty();
-                    }
-                }
-                Err(error) => {
-                    if let Some(wallpaper) = self.wallpapers.at_mut(index) {
-                        wallpaper.awaiting = None;
-                    }
-                    self.log.error(
+                    crate::platform::log::slow(
                         "wallpaper.decode",
-                        &format!("{:?} is unusable: {error}", result.path),
+                        result.spent,
+                        &format!(" for {} output(s)", result.outputs.len()),
                     );
+                    self.wallpaper_image = Some((result.path, result.outputs, pixels));
+                    self.wallpapers.mark_all_dirty();
                 }
+                Err(error) => self.log.error(
+                    "wallpaper.decode",
+                    &format!("{:?} is unusable: {error}", result.path),
+                ),
             }
         }
     }
