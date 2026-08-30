@@ -129,9 +129,11 @@ mod tests {
     fn sized(sizes: &[(i32, i32)]) -> Wallpapers {
         let mut wallpapers = Wallpapers::default();
         for (width, height) in sizes {
-            let mut surface = LayerSurface::default();
-            surface.width = *width;
-            surface.height = *height;
+            let surface = LayerSurface {
+                width: *width,
+                height: *height,
+                ..LayerSurface::default()
+            };
             wallpapers.push(Wallpaper {
                 output_global: 0,
                 surface,
