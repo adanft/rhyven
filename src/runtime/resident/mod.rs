@@ -67,6 +67,7 @@ use crate::platform::timer::{POLLERR, POLLHUP, POLLIN, POLLNVAL, PollFd, TimerFd
 use crate::platform::tray::{self, TrayItem};
 use crate::platform::tray_watcher::TrayWatcher;
 use crate::platform::tray_worker::{TraySnapshotRequest, TrayWorker};
+use crate::platform::wallpaper_worker::WallpaperWorker;
 use crate::platform::wayland::*;
 use crate::platform::xkb::{KeyAction, KeyInput, Keyboard as XkbKeyboard};
 use crate::render::RenderIcon;
@@ -641,6 +642,8 @@ struct ResidentRuntime {
     /// daemons.
     session_bus: Option<SystemBus>,
     tray_worker: Option<TrayWorker>,
+    /// Decodes backgrounds, which are photographs the size of a monitor and take seconds.
+    wallpaper_worker: Option<WallpaperWorker>,
     tray_generation: u64,
     tray_refresh_pending: bool,
     tray: Vec<TrayItem>,
@@ -1112,6 +1115,7 @@ impl ResidentRuntime {
             system_bus: None,
             session_bus: None,
             tray_worker: TrayWorker::new().ok(),
+            wallpaper_worker: WallpaperWorker::new().ok(),
             tray_generation: 0,
             tray_refresh_pending: false,
             tray: Vec::new(),
@@ -1397,6 +1401,15 @@ impl ResidentRuntime {
                 });
                 index
             });
+            let wallpaper_worker_index = self.wallpaper_worker.as_ref().map(|worker| {
+                let index = fds.len();
+                fds.push(PollFd {
+                    fd: worker.fd(),
+                    events: POLLIN,
+                    revents: 0,
+                });
+                index
+            });
             let tray_index = self.tray_worker.as_ref().map(|worker| {
                 let index = fds.len();
                 fds.push(PollFd {
@@ -1582,6 +1595,9 @@ impl ResidentRuntime {
             }
             if hypr_worker_index.is_some_and(|index| fds[index].revents & POLLIN != 0) {
                 self.drain_hypr_snapshots();
+            }
+            if wallpaper_worker_index.is_some_and(|index| fds[index].revents & POLLIN != 0) {
+                self.drain_wallpaper_worker();
             }
             if tray_index.is_some_and(|index| fds[index].revents & POLLIN != 0) {
                 self.drain_tray();
