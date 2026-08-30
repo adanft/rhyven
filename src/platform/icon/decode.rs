@@ -701,6 +701,14 @@ struct PngThumbnail {
     target_width: u32,
     target_height: u32,
     accumulators: Vec<RgbaAccumulator>,
+    /// Rows copied straight through, when the target is the source's own size.
+    ///
+    /// The filter below is a gamma-correct box: every source pixel is converted out of sRGB,
+    /// summed into a 32-byte accumulator per target pixel, divided by the area it covers, and
+    /// converted back. At a scale of one that whole round trip is the identity, and it is not
+    /// cheap — a wallpaper-sized target spends two `pow` per channel each way and asks for a
+    /// hundred and thirty megabytes of accumulators to do it.
+    direct: Option<Vec<u8>>,
 }
 
 #[derive(Clone, Copy, Default)]
@@ -719,6 +727,7 @@ impl PngThumbnail {
             target_width: 0,
             target_height: 0,
             accumulators: Vec::new(),
+            direct: None,
         }
     }
 
@@ -743,17 +752,37 @@ impl PngThumbnail {
             self.target_height = target_height;
             let pixel_count = usize::try_from(u64::from(target_width) * u64::from(target_height))
                 .map_err(|_| "icon pixel buffer length overflows")?;
-            self.accumulators
-                .try_reserve_exact(pixel_count)
-                .map_err(|_| "cannot allocate PNG thumbnail accumulator")?;
-            self.accumulators
-                .resize(pixel_count, RgbaAccumulator::default());
+            if (target_width, target_height) == (source_width, source_height) {
+                self.direct = Some(allocate_zeroed(rgba_byte_len(
+                    target_width,
+                    target_height,
+                )?)?);
+            } else {
+                self.accumulators
+                    .try_reserve_exact(pixel_count)
+                    .map_err(|_| "cannot allocate PNG thumbnail accumulator")?;
+                self.accumulators
+                    .resize(pixel_count, RgbaAccumulator::default());
+            }
         }
         if (source_width, source_height) != (self.source_width, self.source_height)
             || y >= source_height
             || row.len() != rgba_byte_len(source_width, 1)?
         {
             return Err("PNG row dimensions are invalid".into());
+        }
+
+        if let Some(pixels) = self.direct.as_mut() {
+            let offset = usize::try_from(u64::from(y) * u64::from(self.target_width) * 4)
+                .map_err(|_| "icon row offset overflows")?;
+            let end = offset
+                .checked_add(row.len())
+                .ok_or("icon row offset overflows")?;
+            pixels
+                .get_mut(offset..end)
+                .ok_or("PNG row falls outside its image")?
+                .copy_from_slice(row);
+            return Ok(());
         }
 
         let x_scale = f64::from(source_width) / f64::from(self.target_width);
@@ -794,6 +823,9 @@ impl PngThumbnail {
     fn finish(self) -> Result<IconPixels, String> {
         if self.source_width == 0 {
             return Err("PNG did not contain image rows".into());
+        }
+        if let Some(pixels) = self.direct {
+            return icon_from_straight_rgba(self.target_width, self.target_height, pixels);
         }
         let area = f64::from(self.source_width) / f64::from(self.target_width)
             * f64::from(self.source_height)
@@ -1957,6 +1989,60 @@ mod tests {
                 probe_dimensions(head),
                 Some((37, 19)),
                 "{name} was not read at its own size"
+            );
+        }
+    }
+
+    /// Where the time in a wallpaper decode actually goes. Opt-in, because it reads files this
+    /// repository does not own and prints rather than asserts.
+    #[test]
+    fn the_gamma_round_trip_returns_every_byte_it_was_given() {
+        // What the one-to-one fast path skips. The filter converts every channel out of sRGB,
+        // divides by an area of exactly one, and converts back — so the pixels it produces are
+        // the pixels it was given if and only if this round trip is exact for all 256 values.
+        // If it were not, the fast path would be a different picture drawn faster, which is not
+        // the trade being made.
+        for value in 0..=u8::MAX {
+            assert_eq!(
+                linear_to_srgb(srgb_to_linear(value)),
+                value,
+                "{value} did not survive the round trip the fast path skips"
+            );
+        }
+    }
+
+    #[test]
+    fn wallpaper_decode_timings() {
+        let Ok(path) = std::env::var("WAYFACE_TIMING_IMAGE") else {
+            return;
+        };
+        let path = std::path::Path::new(&path);
+        let started = std::time::Instant::now();
+        let bytes = std::fs::read(path).expect("readable");
+        let read = started.elapsed();
+        let started = std::time::Instant::now();
+        let source = probe_dimensions(&bytes).expect("a size");
+        let probed = started.elapsed();
+        println!(
+            "  archivo   {} bytes, {}x{}",
+            bytes.len(),
+            source.0,
+            source.1
+        );
+        println!("  leer      {:?}", read);
+        println!("  sondear   {:?}", probed);
+        for (label, (width, height)) in [
+            ("a su propio tamano", source),
+            ("a la mitad", (source.0 / 2, source.1 / 2)),
+            ("a un cuarto", (source.0 / 4, source.1 / 4)),
+        ] {
+            let started = std::time::Instant::now();
+            let pixels = decode_wallpaper(path, width, height).expect("decodes");
+            println!(
+                "  {label:<20} {:?}  -> {}x{}",
+                started.elapsed(),
+                pixels.width,
+                pixels.height
             );
         }
     }
