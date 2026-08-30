@@ -464,22 +464,18 @@ impl ResidentRuntime {
     /// The path is read once for all of them: the choice is one path, so asking the disk about
     /// it per output would be the same answer fetched three times.
     pub(super) fn render_wallpapers(&mut self) {
-        // The settled choice rather than the file it came from. This runs once per surface per
-        // frame, and during a change that is sixty times a second: reading the disk here was a
-        // file opened, read and closed for a value already held, on the one thread that must
-        // never wait for anything.
-        let Some(path) = self.wallpaper_chosen.clone() else {
-            return;
-        };
-        if !self.wallpaper_ready(&path) {
+        // Nothing is copied to get here. The settled choice is a field, and the decoded image
+        // holds the path it was decoded from, so drawing needs neither the file it came from nor
+        // a copy of its name — both of which this asked for once a frame.
+        if !self.wallpaper_ready() {
             return;
         }
         for index in 0..self.wallpapers.len() {
-            self.render_wallpaper(index, &path);
+            self.render_wallpaper(index);
         }
     }
 
-    fn render_wallpaper(&mut self, index: usize, path: &std::path::Path) {
+    fn render_wallpaper(&mut self, index: usize) {
         let now = self.now();
         let data = (self as *mut Self).cast();
         let listener = &self.frame_listener;
@@ -505,7 +501,7 @@ impl ResidentRuntime {
         let Some(decoded) = self.wallpaper_image.as_ref() else {
             return;
         };
-        let pixels = &decoded.pixels;
+        let (pixels, path) = (&decoded.pixels, decoded.path.as_path());
         // Framed by the renderer rather than here. `cover_placement` already crops an image to
         // the proportions of the rectangle it is given, so handing it the surface says exactly
         // what oversized bounds said — and this way the geometry stays on screen instead of
@@ -538,13 +534,22 @@ impl ResidentRuntime {
                 .map_or(crate::render::ImageReveal::Whole, |fade| fade.reveal),
             progress: arriving,
         };
-        let images: Vec<_> = leaving.into_iter().chain(std::iter::once(image)).collect();
+        // At most two, so they live on the stack. A vector here was a heap allocation per
+        // surface per frame, and during a change that is three of them sixty times a second.
+        let both;
+        let images: &[RenderImage<'_>] = match leaving {
+            Some(leaving) => {
+                both = [leaving, image];
+                &both
+            }
+            None => std::slice::from_ref(&image),
+        };
         let scene = RenderScene {
             shapes: &[],
             text: &[],
             icon_glyphs: &[],
             icons: &[],
-            images: &images,
+            images,
             editor_clip: None,
             confined_text: &[],
             underlays: &[],
@@ -585,7 +590,10 @@ impl ResidentRuntime {
     /// One image for every output. The framing is per output and happens while drawing, so
     /// decoding per output read the same file once per monitor to produce pictures that differ
     /// only in how much of each is shown.
-    fn wallpaper_ready(&mut self, path: &std::path::Path) -> bool {
+    fn wallpaper_ready(&mut self) -> bool {
+        let Some(path) = self.wallpaper_chosen.as_deref() else {
+            return false;
+        };
         // Compared without building anything, because the answer is almost always yes and this
         // runs per frame. The list is only gathered on the rarer path that has to ask for a
         // decode, which happens once per change rather than once per frame.
@@ -602,7 +610,11 @@ impl ResidentRuntime {
         }
         // Asked once per outstanding decode. A surface owing a frame owes it every turn until it
         // draws, and a queue of identical requests would be a queue of the same work.
-        if self.wallpaper_awaiting.as_ref() == Some(&(path.to_path_buf(), outputs.clone())) {
+        if self
+            .wallpaper_awaiting
+            .as_ref()
+            .is_some_and(|(awaited, sized_for)| awaited == path && *sized_for == outputs)
+        {
             return false;
         }
         let Some(worker) = self.wallpaper_worker.as_ref() else {
