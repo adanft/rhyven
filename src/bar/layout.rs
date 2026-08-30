@@ -971,7 +971,20 @@ fn pill_width(workspace: &Workspace) -> f32 {
 /// The style module values are drawn in, at logical scale, for the host to measure them with.
 /// Color plays no part in shaping, so any serves; the measured width is what matters.
 pub(crate) fn value_measure_style() -> TextStyle {
-    TextStyle::new(FontStack::UI, LABEL_SIZE, Color::TRANSPARENT)
+    bar_text_style(LABEL_SIZE, Color::TRANSPARENT)
+}
+
+/// Every word this bar sets, in the one face it sets them in.
+///
+/// One place, because a reading is measured through this and painted through this, and the two
+/// have to agree about everything that changes an advance. They did not: measuring took the
+/// style's default weight and painting asked for Semibold, which is wider, so every reading was
+/// budgeted a little narrower than it would be drawn. The ones whose overflow landed past that
+/// edge came out as an ellipsis where a number should have been.
+///
+/// The reference's bar text is Semibold throughout; Medium reads a weight lighter.
+fn bar_text_style(size: f32, color: Color) -> TextStyle {
+    TextStyle::new(FontStack::UI, size, color).with_weight(crate::shared::ui::FontWeight::Semibold)
 }
 
 /// One mark, composed into the box it is given rather than set from a baseline.
@@ -1018,9 +1031,7 @@ fn label(
     Text {
         content,
         baseline: (baseline.0 * factor, baseline.1 * factor),
-        // The reference's bar text is Semibold throughout; Medium reads a weight lighter.
-        style: TextStyle::new(FontStack::UI, size * factor, color)
-            .with_weight(crate::shared::ui::FontWeight::Semibold),
+        style: bar_text_style(size * factor, color),
         constraint: Some(TextConstraint {
             maximum_width: (maximum_width * factor).max(0.0),
             maximum_lines: 1,
@@ -1032,6 +1043,39 @@ fn label(
 
 #[cfg(test)]
 mod tests {
+
+    /// A reading is measured in the face it is drawn in, or the measurement is of another string.
+    ///
+    /// The bar sizes each reading from a real shaping pass and then draws it clipped to that
+    /// width with an ellipsis. So the two have to agree about everything that changes an advance,
+    /// and they did not: measuring took the style's default weight and drawing asked for
+    /// Semibold, which is wider. Every reading was therefore budgeted a little narrower than it
+    /// would be painted, and the ones whose overflow landed past the edge — a percentage that had
+    /// grown a digit, a longer throughput — came out as an ellipsis instead of a number.
+    #[test]
+    fn a_reading_is_measured_in_the_face_it_is_drawn_in() {
+        let drawn = label(
+            "100%",
+            (0.0, 0.0),
+            LABEL_SIZE,
+            Color::TRANSPARENT,
+            1000.0,
+            TextAlignment::Start,
+            1.0,
+        );
+        let measured = value_measure_style();
+        let painted = drawn.style;
+
+        assert_eq!(
+            painted.weight, measured.weight,
+            "measured in another weight"
+        );
+        assert_eq!(painted.size, measured.size, "measured at another size");
+        assert_eq!(
+            painted.font_stack, measured.font_stack,
+            "measured in another family"
+        );
+    }
     use super::*;
     use crate::bar::model::IndicatorState;
     use crate::theme::Theme;
