@@ -1258,12 +1258,22 @@ impl Renderer {
         let surface_size = unsafe { glGetUniformLocation(program, c"u_surface_size".as_ptr()) };
         let image_bounds = unsafe { glGetUniformLocation(program, c"u_image_bounds".as_ptr()) };
         let corner_radius = unsafe { glGetUniformLocation(program, c"u_corner_radius".as_ptr()) };
+        // The same program draws whole images and images arriving over others, so it carries
+        // uniforms this path has no use for. A uniform nobody writes is zero, and zero here is
+        // an icon multiplied into nothing — which is what every icon became when these were
+        // added and only the other caller was taught to set them.
+        let opacity = unsafe { glGetUniformLocation(program, c"u_opacity".as_ptr()) };
+        let reveal = unsafe { glGetUniformLocation(program, c"u_reveal".as_ptr()) };
+        let progress = unsafe { glGetUniformLocation(program, c"u_progress".as_ptr()) };
         let image = unsafe { glGetUniformLocation(program, c"u_image".as_ptr()) };
         if position < 0
             || texcoord < 0
             || surface_size < 0
             || image_bounds < 0
             || corner_radius < 0
+            || opacity < 0
+            || reveal < 0
+            || progress < 0
             || image < 0
         {
             return Err(
@@ -1304,6 +1314,9 @@ impl Renderer {
                 image_bounds_values[3],
             );
             glUniform1f(corner_radius, icon_corner_radius);
+            glUniform1f(opacity, 1.0);
+            glUniform1f(reveal, ImageReveal::Whole.as_uniform());
+            glUniform1f(progress, 1.0);
             glUniform1i(image, 0);
             glActiveTexture(GL_TEXTURE0);
             glBindTexture(GL_TEXTURE_2D, texture);
