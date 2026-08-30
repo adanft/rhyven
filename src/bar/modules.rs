@@ -451,6 +451,21 @@ mod tests {
 
     /// The bar sits a hand's width above the control centre and they draw the same level.
     #[test]
+    fn the_bar_and_the_control_centre_wear_the_same_stance() {
+        use crate::features::controlcenter::model::power_profile_glyph;
+        // Two features name these marks, because tying an overlay's drawing to the resident
+        // service's would be worse than keeping them in step here — which is exactly the
+        // arrangement the speaker below already has.
+        for profile in PowerProfile::ALL {
+            assert_eq!(
+                power_profile(profile).glyph,
+                power_profile_glyph(profile),
+                "the two disagree about {profile:?}"
+            );
+        }
+    }
+
+    #[test]
     fn the_bar_and_the_control_centre_wear_the_same_speaker() {
         use crate::features::controlcenter::model::volume_glyph;
         // From one upward: at nothing the two part on purpose, the panel calling it silence and

@@ -2,9 +2,9 @@
 
 use super::model::{
     AudioInputs, BluetoothInputs, Control, ControlId, ControlIntent, ControlKind, GLYPH_SCAN_BUSY,
-    GLYPH_SCAN_IDLE, RowAction, Section, adapter_control, attach_stream_icons,
-    bluetooth_adapter_control, controls, enterprise_control, ethernet_control, heading_control,
-    secret_control, sectioned, wired_profiles_control,
+    GLYPH_SCAN_IDLE, Quick, RowAction, Section, adapter_control, attach_stream_icons,
+    bluetooth_adapter_control, compacted, controls, enterprise_control, ethernet_control,
+    heading_control, secret_control, sectioned, wired_profiles_control,
 };
 use super::prompt::{self, EditingField, PromptLayout, PromptTarget, PromptView};
 use super::scene::{self, ControlTarget, Layout};
@@ -389,6 +389,12 @@ pub(crate) struct ControlCenterFeature {
     /// Which list is showing. At most one: the panel exists to be read at a glance, and two long
     /// lists open at once is the panel this was added to prevent.
     open_section: Option<Section>,
+    /// Which card this panel was opened on, when it was opened on one.
+    ///
+    /// `None` is the whole panel, opened from the control centre module, and nothing about it
+    /// changes. `Some` is the compact panel a level or a radio module opens: that one card
+    /// showing, already unfolded, with the rest of them a strip of marks above it.
+    compact: Option<Quick>,
     brightness: Option<Brightness>,
     services: SystemServices,
     /// How many whole lines the body is scrolled past. Lines, not pixels: overlay text has no
@@ -595,6 +601,7 @@ impl Default for ControlCenterFeature {
             prompt_attempt: None,
             pending_clipboard: None,
             open_section: None,
+            compact: None,
             rows: Vec::new(),
             pointer_hover: None,
             pointer: None,
@@ -628,7 +635,11 @@ fn same_action_resource(left: &WorkerAction, right: &WorkerAction) -> bool {
         (ControlIntent::SetVolume { .. }, ControlIntent::SetVolume { .. })
         | (ControlIntent::SetBrightness { .. }, ControlIntent::SetBrightness { .. })
         | (ControlIntent::SetWireless(_), ControlIntent::SetWireless(_))
-        | (ControlIntent::SetBluetooth(_), ControlIntent::SetBluetooth(_)) => true,
+        | (ControlIntent::SetBluetooth(_), ControlIntent::SetBluetooth(_))
+        // One machine, one stance. The button computes its target from the profile the panel
+        // last heard about, so mashing it before the daemon answers sends the same target over
+        // and over — and once the answer lands, the newest target is the only one worth sending.
+        | (ControlIntent::SetPowerProfile(_), ControlIntent::SetPowerProfile(_)) => true,
         (
             ControlIntent::SetStreamVolume { id: a, .. },
             ControlIntent::SetStreamVolume { id: b, .. },
@@ -647,6 +658,34 @@ impl ControlCenterFeature {
             self.scroll,
             self.open_section,
         )
+    }
+
+    /// What a press on one of the compact row's buttons means: what its card's badge meant.
+    ///
+    /// It turns the thing on and off. It opens nothing — the list under the buttons is the one
+    /// the panel was opened with, and a button that changed it would be a second way of steering
+    /// this panel that the card it stands for never had.
+    fn press_quick(&mut self, row: usize, option: usize) -> OverlayEffect {
+        let Some(ControlKind::Quicks { marks }) = self.rows.get(row).map(|row| &row.kind) else {
+            return OverlayEffect::None;
+        };
+        match marks.get(option).and_then(|mark| mark.intent.clone()) {
+            Some(intent) => self.perform(intent),
+            None => OverlayEffect::None,
+        }
+    }
+
+    /// Opens the panel on one card, or on all of them when given nothing.
+    ///
+    /// The card's section is unfolded here rather than waiting for a press, because unfolding is
+    /// the whole point: a module that opened the panel and then asked the user to press the same
+    /// thing again would have spent a press to move a pointer.
+    fn open_compact(&mut self, quick: Option<Quick>) {
+        self.compact = quick;
+        if let Some(quick) = quick {
+            self.open_section = quick.section();
+        }
+        self.rebuild();
     }
 
     fn rebuild(&mut self) {
@@ -672,7 +711,14 @@ impl ControlCenterFeature {
         if self.apps.is_none() && !self.streams.is_empty() {
             self.apps = Some(apps::discover());
         }
-        self.rows = self.rows_for_state();
+        let built = self.rows_for_state();
+        // The same panel either way. Compact only collapses the cards that head sections into
+        // one row of buttons; the levels, the open list and everything else stay exactly where
+        // the whole panel puts them.
+        self.rows = match self.compact {
+            Some(_) => compacted(built, self.services.power_profile),
+            None => built,
+        };
         // The question is not one of them. It is asked on its own scrim in front of the whole
         // panel, so the rows behind it stay exactly the rows the panel had.
         // An attempt already out. Only the two questions that start one can be busy — the agent's
@@ -1665,6 +1711,7 @@ impl ControlCenterFeature {
         }
         match layout.target_at(x, y, &self.rows) {
             Some(ControlTarget::Entry { .. }) => OverlayEffect::None,
+            Some(ControlTarget::Quick { row, option }) => self.press_quick(row, option),
             Some(ControlTarget::Track(index)) => {
                 self.dragging = Some(index);
                 let percent = layout.percent_at(&self.rows, index, x);
@@ -1707,6 +1754,7 @@ impl ControlCenterFeature {
                 OverlayEffect::None
             }
             Some(ControlTarget::Chevron(index)) => self.fold(index),
+            Some(ControlTarget::Quick { row, option }) => self.press_quick(row, option),
             Some(ControlTarget::Glyph(index) | ControlTarget::Mute(index)) => {
                 match self.rows[index].press_intent(None) {
                     Some(intent) => self.perform(intent),
@@ -2393,7 +2441,8 @@ impl OverlayFeature for ControlCenterFeature {
                 | ControlTarget::Mute(_)
                 | ControlTarget::Remove { .. }
                 | ControlTarget::Track(_)
-                | ControlTarget::Option { .. },
+                | ControlTarget::Option { .. }
+                | ControlTarget::Quick { .. },
             ) => Some(PointerCursor::Pointer),
             Some(ControlTarget::Entry { .. }) | None => None,
         }
@@ -2621,6 +2670,7 @@ impl OverlayFeature for ControlCenterFeature {
 
 pub(crate) fn run(
     anchor_x: Option<i32>,
+    quick: Option<Quick>,
     control: crate::platform::control::Server,
 ) -> Result<(), String> {
     let mut feature = ControlCenterFeature::default();
@@ -2630,6 +2680,7 @@ pub(crate) fn run(
     if let Some(anchor_x) = anchor_x {
         feature.anchor_x = anchor_x as f32;
     }
+    feature.open_compact(quick);
     OverlaySession::with_control(feature, control).run()
 }
 
@@ -2882,6 +2933,7 @@ mod tests {
             bluetooth_adapter: None,
             wired_profiles: Vec::new(),
             open_section: None,
+            compact: None,
             rows: Vec::new(),
             pointer_hover: None,
             pointer: None,
@@ -3486,6 +3538,161 @@ mod tests {
 
         assert!(feature.scroll > 0, "the list moved");
         assert!(feature.draft.is_none(), "and no level was touched");
+    }
+
+    /// A compact panel is the same panel: the levels stay, the list stays, and the cards that
+    /// open lists become one row of buttons with the named one already unfolded.
+    #[test]
+    fn opening_on_a_card_collapses_the_cards_and_unfolds_the_one_named() {
+        let mut feature = with_a_network();
+        feature.services.wireless_enabled = Some(true);
+        feature.services.bluetooth = Some(BluetoothState::Powered);
+
+        feature.open_compact(Some(Quick::Wifi));
+
+        assert_eq!(feature.open_section, Some(Section::Wifi));
+        let ids: Vec<_> = feature.rows.iter().map(|row| row.id).collect();
+        assert!(ids.contains(&ControlId::Quicks), "{ids:?}");
+        assert!(!ids.contains(&ControlId::Wireless), "{ids:?}");
+        assert!(!ids.contains(&ControlId::Bluetooth), "{ids:?}");
+        // Everything else is where the whole panel puts it.
+        assert!(ids.contains(&ControlId::Brightness), "{ids:?}");
+        assert!(ids.contains(&ControlId::WifiNetworks), "{ids:?}");
+    }
+
+    /// A button is its card's badge with the words taken away, so it carries the badge's own
+    /// intent: turn the thing on or off. Not the card's chevron, which is what opened its list.
+    #[test]
+    fn a_button_carries_the_intent_its_cards_badge_carried() {
+        let mut whole = with_a_network();
+        whole.services.wireless_enabled = Some(true);
+        whole.services.bluetooth = Some(BluetoothState::Powered);
+        whole.open_compact(None);
+        let from_cards: Vec<_> = whole
+            .rows
+            .iter()
+            .filter(|row| !row.is_level())
+            .filter_map(|row| {
+                Quick::ALL
+                    .into_iter()
+                    .find(|quick| quick.control() == Some(row.id))
+                    .map(|quick| (quick, row.press_intent(None)))
+            })
+            .collect();
+
+        let mut compact = with_a_network();
+        compact.services.wireless_enabled = Some(true);
+        compact.services.bluetooth = Some(BluetoothState::Powered);
+        compact.open_compact(Some(Quick::Wifi));
+        let from_buttons: Vec<_> = compact
+            .rows
+            .iter()
+            .find_map(|row| match &row.kind {
+                ControlKind::Quicks { marks } => Some(marks.clone()),
+                _ => None,
+            })
+            .expect("the buttons are a row")
+            .into_iter()
+            .map(|mark| (mark.quick, mark.intent))
+            .collect();
+
+        assert!(!from_cards.is_empty(), "the whole panel has these cards");
+        // Every card's badge, in order — and then the stance, which stands for no card and so
+        // has nowhere else in an order the rows decide.
+        assert_eq!(from_buttons[..from_cards.len()], from_cards[..]);
+        assert_eq!(
+            from_buttons[from_cards.len()..],
+            [(
+                Quick::PowerProfile,
+                Some(ControlIntent::SetPowerProfile(PowerProfile::Performance))
+            )]
+        );
+        assert!(
+            from_cards
+                .iter()
+                .any(|(quick, intent)| *quick == Quick::Bluetooth
+                    && *intent == Some(ControlIntent::SetBluetooth(false))),
+            "{from_cards:?}"
+        );
+    }
+
+    /// And pressing one changes nothing about what the panel is showing. The list under the
+    /// buttons is the one the panel was opened with, whichever button is pressed.
+    #[test]
+    fn pressing_a_button_opens_nothing_and_moves_nothing() {
+        let mut feature = with_a_network();
+        feature.services.wireless_enabled = Some(true);
+        feature.services.bluetooth = Some(BluetoothState::Powered);
+        feature.open_compact(Some(Quick::Wifi));
+        let row = feature
+            .rows
+            .iter()
+            .position(|row| row.id == ControlId::Quicks)
+            .expect("the buttons are a row");
+        let option = match &feature.rows[row].kind {
+            ControlKind::Quicks { marks } => marks
+                .iter()
+                .position(|mark| mark.quick == Quick::Bluetooth)
+                .expect("this machine has an adapter, so it has a button"),
+            _ => unreachable!("that row is the buttons"),
+        };
+        let button = feature.layout().quick_buttons(&feature.rows, row)[option];
+        let before = feature.open_section;
+        let showing: Vec<_> = feature.rows.iter().map(|row| row.id).collect();
+
+        feature.press(
+            button.x + button.width * 0.5,
+            button.y + button.height * 0.5,
+        );
+
+        assert_eq!(feature.open_section, before);
+        assert_eq!(feature.compact, Some(Quick::Wifi));
+        assert_eq!(
+            feature.rows.iter().map(|row| row.id).collect::<Vec<_>>(),
+            showing
+        );
+    }
+
+    /// A button is pressable, so it lights and claims the cursor like everything else that is.
+    #[test]
+    fn a_pointer_on_a_button_lights_it_and_shows_it_can_be_pressed() {
+        let mut feature = with_a_network();
+        feature.services.wireless_enabled = Some(true);
+        feature.open_compact(Some(Quick::Wifi));
+        let row = feature
+            .rows
+            .iter()
+            .position(|row| row.id == ControlId::Quicks)
+            .expect("the buttons are a row");
+        let button = feature.layout().quick_buttons(&feature.rows, row)[0];
+
+        feature.handle_input(SessionInputEvent::PointerMoved {
+            x: (button.x + button.width * 0.5) as i32,
+            y: (button.y + button.height * 0.5) as i32,
+        });
+
+        assert_eq!(
+            feature.pointer_hover,
+            Some(ControlTarget::Quick { row, option: 0 })
+        );
+        assert_eq!(feature.hovered_cursor(), Some(PointerCursor::Pointer));
+    }
+
+    /// The whole panel is what it always was: opened with no card named, every card is still its
+    /// own row and no button row exists.
+    #[test]
+    fn the_whole_panel_names_no_card_and_collapses_nothing() {
+        let mut feature = with_a_network();
+        feature.services.wireless_enabled = Some(true);
+        feature.services.bluetooth = Some(BluetoothState::Powered);
+
+        feature.open_compact(None);
+
+        let ids: Vec<_> = feature.rows.iter().map(|row| row.id).collect();
+        assert!(!ids.contains(&ControlId::Quicks), "{ids:?}");
+        assert!(ids.contains(&ControlId::Wireless), "{ids:?}");
+        assert!(ids.contains(&ControlId::Bluetooth), "{ids:?}");
+        assert!(ids.contains(&ControlId::Brightness), "{ids:?}");
     }
 
     /// The header card is not the list, and a wheel on it is not aimed at the list.

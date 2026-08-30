@@ -404,6 +404,10 @@ fn same_resource(left: &WorkerAction, right: &WorkerAction) -> bool {
         // fighting itself over a resource with exactly one state.
         | (ControlIntent::SetEthernet(_), ControlIntent::SetEthernet(_))
         | (ControlIntent::SetBluetooth(_), ControlIntent::SetBluetooth(_))
+        // One machine, one stance. The button computes its target from the profile the panel
+        // last heard about, so mashing it before the daemon answers sends the same target over
+        // and over — and once the answer lands, the newest target is the only one worth sending.
+        | (ControlIntent::SetPowerProfile(_), ControlIntent::SetPowerProfile(_))
         | (ControlIntent::SetBluetoothScanning(_), ControlIntent::SetBluetoothScanning(_))
         | (
             ControlIntent::SetBluetoothDiscoverable(_),
@@ -527,6 +531,11 @@ fn apply_intent(
         ControlIntent::SetBluetooth(value) => {
             if let Some(bus) = bus {
                 system_services::set_bluetooth_powered(bus, *value);
+            }
+        }
+        ControlIntent::SetPowerProfile(profile) => {
+            if let Some(bus) = bus {
+                system_services::set_power_profile(bus, *profile);
             }
         }
         ControlIntent::SetBluetoothDiscoverable(value) => {
@@ -794,6 +803,33 @@ mod tests {
         assert!(matches!(
             mailbox.actions.front(),
             Some(WorkerAction::Intent(ControlIntent::SetEthernet(true)))
+        ));
+    }
+
+    #[test]
+    fn mashing_the_stance_button_coalesces_into_one_write() {
+        // One machine has one stance. The button computes its target from the profile the panel
+        // last heard about, so presses before the daemon answers all name the same one — and once
+        // it answers, the newest is the only target worth sending.
+        use crate::platform::system_services::PowerProfile;
+        let mut mailbox = Mailbox::default();
+        for profile in [
+            PowerProfile::Performance,
+            PowerProfile::Performance,
+            PowerProfile::PowerSaver,
+        ] {
+            queue_action(
+                &mut mailbox,
+                WorkerAction::Intent(ControlIntent::SetPowerProfile(profile)),
+            );
+        }
+
+        assert_eq!(mailbox.actions.len(), 1);
+        assert!(matches!(
+            mailbox.actions.front(),
+            Some(WorkerAction::Intent(ControlIntent::SetPowerProfile(
+                PowerProfile::PowerSaver
+            )))
         ));
     }
 

@@ -1043,6 +1043,28 @@ fn label(
 
 #[cfg(test)]
 mod tests {
+    /// The bar and the control centre draw a stance in the same hue.
+    ///
+    /// The two draw it differently — the bar tints a glyph, the panel fills a plate behind one —
+    /// so what they can share is the palette role underneath, and this is what stops a retune
+    /// from moving one without the other. The same arrangement holds their marks together.
+    #[test]
+    fn a_stance_wears_one_hue_on_the_bar_and_on_the_panel() {
+        use super::{BarColors, tint_color};
+        use crate::bar::modules::power_profile;
+        use crate::platform::system_services::PowerProfile;
+        use crate::shared::ui::stance::power_profile_tone;
+        use crate::theme::Theme;
+
+        let palette = &Theme::DEFAULT.palette;
+        for profile in PowerProfile::ALL {
+            assert_eq!(
+                tint_color(power_profile(profile).tint, BarColors::resolve(palette)),
+                power_profile_tone(profile, palette),
+                "the two disagree about {profile:?}"
+            );
+        }
+    }
 
     /// A reading is measured in the face it is drawn in, or the measurement is of another string.
     ///

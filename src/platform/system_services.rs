@@ -37,6 +37,16 @@ impl PowerProfile {
     /// ordered choices in this shell read.
     pub(crate) const ALL: [Self; 3] = [Self::PowerSaver, Self::Balanced, Self::Performance];
 
+    /// The next profile a press steps to, wrapping past the last.
+    ///
+    /// Here rather than at either place that cycles, because there are two of them — the bar
+    /// module and the panel's own button — and a machine whose stance stepped one way from the
+    /// bar and another way from the panel would be answering the same gesture twice.
+    pub(crate) fn next(self) -> Self {
+        let at = Self::ALL.iter().position(|profile| *profile == self);
+        Self::ALL[at.map_or(0, |at| (at + 1) % Self::ALL.len())]
+    }
+
     /// The name the daemon knows this profile by, which is also what a write sends back.
     pub(crate) const fn key(self) -> &'static str {
         match self {

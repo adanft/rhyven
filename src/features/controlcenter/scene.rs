@@ -6,6 +6,7 @@ use crate::runtime::overlay::{
     BitmapIconRequest, BitmapIconSlot, OverlayIcon, OverlayIconGlyph, OverlayImage,
     OverlayRotatedIconGlyph, OverlayScene, OverlayText,
 };
+use crate::shared::ui::stance;
 use crate::shared::ui::{
     Border, Clip, Color, ControlColors, CornerRadii, FontStack, Pill, Rect, RoundedRect,
     RowGeometry, TextAlignment, TextConstraint, TextOverflow, TextStyle, ToggleSwitch, control,
@@ -54,6 +55,22 @@ const ROW_RADIUS: f32 = 12.0;
 /// having opened the panel, where a name and an uptime are two facts about the machine that are
 /// otherwise nowhere on screen.
 const HEADER_HEIGHT: f32 = 88.0;
+/// How big one quick button is, drawn square.
+///
+/// A card's own height, because that is what it is: the compact panel keeps the cards it always
+/// had and only stops writing their names. A button one card tall makes their row exactly the
+/// height the row of cards it replaced would have been, so nothing below it moves by a number
+/// this panel does not already use anywhere else.
+const QUICK_BUTTON: f32 = ROW_HEIGHT;
+/// The mark inside a quick button. A step above a card's badge mark, because the mark is now the
+/// whole of what the button says — there is no name beside it carrying the other half.
+const QUICK_GLYPH_SIZE: f32 = BADGE_GLYPH_SIZE + 2.0;
+/// How tall the row that holds them stands: the buttons, and the card's own air around them.
+///
+/// They sit in a card, exactly as the person and the uptime at the top do. Loose on the panel
+/// they were five separate things that happened to be in a line; in a card they are one control
+/// with five parts, which is what they are.
+const QUICK_ROW_HEIGHT: f32 = QUICK_BUTTON + PANEL_PADDING * 2.0;
 const USER_NAME_SIZE: f32 = 16.0;
 const USER_UPTIME_SIZE: f32 = 12.0;
 
@@ -292,6 +309,13 @@ pub(crate) enum ControlTarget {
         row: usize,
         option: usize,
     },
+    /// One button of the compact row. Its own variant for the same reason [`Self::Mute`] is: a
+    /// device entry's `Option` already means "one of this row's listed things", and a button is
+    /// a card standing in one row rather than an entry in a list.
+    Quick {
+        row: usize,
+        option: usize,
+    },
 }
 
 /// The panel's geometry for one surface size and row count.
@@ -370,7 +394,7 @@ impl Layout {
             showing.iter().sum::<f32>() + ROW_GAP * (showing.len().saturating_sub(1)) as f32
         };
         let safe_available = (height as f32 - 16.0).clamp(0.0, PANEL_MAX_HEIGHT);
-        let natural = HEADER_HEIGHT + ROW_GAP + measured + PANEL_PADDING * 2.0;
+        let natural = probe.above_body() + measured + PANEL_PADDING * 2.0;
         // An open section takes all the height the display allows, up to the shared ceiling.
         // A fraction-of-the-screen cap looked tidy on a tall display and, on a short one,
         // pushed a section's last rows below the fold with nothing on screen to say so —
@@ -431,6 +455,7 @@ impl Layout {
             // moves, and the lone name centres in it rather than holding the upper line's place.
             Some(ControlKind::Info { .. }) if controls[index].is_compact() => ROW_HEIGHT,
             Some(ControlKind::Info { .. }) => INFO_HEIGHT,
+            Some(ControlKind::Quicks { .. }) => QUICK_ROW_HEIGHT,
             Some(ControlKind::Scan { .. }) => SCAN_HEIGHT,
             Some(ControlKind::Heading) => HEADING_HEIGHT,
             Some(ControlKind::Empty { .. }) => EMPTY_HEIGHT,
@@ -540,6 +565,16 @@ impl Layout {
         self.device_word(controls, index, option)
     }
 
+    /// How much of the panel stands above the body: the card at the top, and the air under it.
+    ///
+    /// One expression rather than eleven copies of it. Every measurement of the body — where it
+    /// starts, how much room it has, how far it can scroll — is that number subtracted from the
+    /// panel, and eleven places subtracting it by hand is eleven chances to subtract a different
+    /// thing.
+    fn above_body(self) -> f32 {
+        HEADER_HEIGHT + ROW_GAP
+    }
+
     /// A row's bounds, accounting for every row above it that may be taller than the default.
     /// Where one control sits, given that compact ones share their line with a neighbour.
     ///
@@ -551,8 +586,7 @@ impl Layout {
         let line = Self::line_of(controls, index).unwrap_or(0);
         let base_y = self.panel.y
             + PANEL_PADDING
-            + HEADER_HEIGHT
-            + ROW_GAP
+            + self.above_body()
             + self
                 .line_heights(controls)
                 .into_iter()
@@ -620,7 +654,7 @@ impl Layout {
     fn scroll_offset(self, controls: &[Control], index: usize) -> f32 {
         if self.open.is_none() {
             let lines = self.line_heights(controls);
-            let room = self.panel.height - HEADER_HEIGHT - ROW_GAP - PANEL_PADDING * 2.0;
+            let room = self.panel.height - self.above_body() - PANEL_PADDING * 2.0;
             return RowGeometry::new(&lines, room, ROW_GAP).offset(self.scroll);
         }
         let Some(open) = self.open else { return 0.0 };
@@ -653,8 +687,7 @@ impl Layout {
         let first_line = Self::line_of(controls, first).unwrap_or(0);
         let top = self.panel.y
             + PANEL_PADDING
-            + HEADER_HEIGHT
-            + ROW_GAP
+            + self.above_body()
             + self
                 .line_heights(controls)
                 .into_iter()
@@ -681,7 +714,7 @@ impl Layout {
     /// one place rather than measured twice and left to drift apart.
     pub(crate) fn scroll_viewport(self, controls: &[Control]) -> Rect {
         self.detail_viewport(controls).unwrap_or_else(|| {
-            let top = self.panel.y + PANEL_PADDING + HEADER_HEIGHT + ROW_GAP;
+            let top = self.panel.y + PANEL_PADDING + self.above_body();
             let bottom = self.panel.y + self.panel.height - PANEL_PADDING;
             Rect::new(
                 self.panel.x + PANEL_PADDING,
@@ -703,7 +736,7 @@ impl Layout {
             scroll: 0,
             open: None,
         };
-        let room = PANEL_MAX_HEIGHT - HEADER_HEIGHT - ROW_GAP - PANEL_PADDING * 2.0;
+        let room = PANEL_MAX_HEIGHT - probe.above_body() - PANEL_PADDING * 2.0;
         let lines = probe.line_heights(controls);
         let window = RowGeometry::new(&lines, room, ROW_GAP).window(0);
         window
@@ -715,7 +748,7 @@ impl Layout {
     fn detail_max_scroll(self, controls: &[Control], open: Option<Section>) -> usize {
         let Some(open) = open else {
             let lines = self.line_heights(controls);
-            let room = self.panel.height - HEADER_HEIGHT - ROW_GAP - PANEL_PADDING * 2.0;
+            let room = self.panel.height - self.above_body() - PANEL_PADDING * 2.0;
             return RowGeometry::new(&lines, room, ROW_GAP).last_page_first();
         };
         let Some(first) = controls
@@ -742,7 +775,7 @@ impl Layout {
     pub(crate) fn max_scroll_for(self, controls: &[Control]) -> usize {
         if self.open.is_none() {
             let lines = self.line_heights(controls);
-            let room = self.panel.height - HEADER_HEIGHT - ROW_GAP - PANEL_PADDING * 2.0;
+            let room = self.panel.height - self.above_body() - PANEL_PADDING * 2.0;
             return RowGeometry::new(&lines, room, ROW_GAP).last_page_first();
         }
         self.detail_max_scroll(controls, self.open)
@@ -756,7 +789,7 @@ impl Layout {
             open: None,
         };
         let lines = probe.line_heights(controls);
-        let room = PANEL_MAX_HEIGHT - HEADER_HEIGHT - ROW_GAP - PANEL_PADDING * 2.0;
+        let room = PANEL_MAX_HEIGHT - probe.above_body() - PANEL_PADDING * 2.0;
         RowGeometry::new(&lines, room, ROW_GAP).last_page_first()
     }
 
@@ -769,7 +802,7 @@ impl Layout {
     pub(crate) fn scroll_by(self, controls: &[Control], delta: i32) -> usize {
         let Some(open) = self.open else {
             let lines = self.line_heights(controls);
-            let room = self.panel.height - HEADER_HEIGHT - ROW_GAP - PANEL_PADDING * 2.0;
+            let room = self.panel.height - self.above_body() - PANEL_PADDING * 2.0;
             return RowGeometry::new(&lines, room, ROW_GAP).scroll_by(self.scroll, delta);
         };
         let Some(first) = controls
@@ -793,7 +826,7 @@ impl Layout {
         let target_line = Self::target_line(controls, target);
         let lines = self.line_heights(controls);
         let Some(open) = self.open else {
-            let room = self.panel.height - HEADER_HEIGHT - ROW_GAP - PANEL_PADDING * 2.0;
+            let room = self.panel.height - self.above_body() - PANEL_PADDING * 2.0;
             return RowGeometry::new(&lines, room, ROW_GAP).reveal(self.scroll, target_line);
         };
         let Some(first) = controls
@@ -936,6 +969,52 @@ impl Layout {
             CHEVRON_SIZE,
             CHEVRON_SIZE,
         ))
+    }
+
+    /// Where each button of the compact row sits, in order. Empty on any other row.
+    ///
+    /// Square and a fixed size, spread across the row with equal air between them and centred as
+    /// a group once that air reaches its cap. Sharing the width instead would make the buttons
+    /// themselves change size with how much hardware the machine has, so the same panel would
+    /// draw a different-sized Wi-Fi button on a laptop and on a desktop.
+    pub(crate) fn quick_buttons(self, controls: &[Control], index: usize) -> Vec<Rect> {
+        let Some(ControlKind::Quicks { marks }) = controls.get(index).map(|row| &row.kind) else {
+            return Vec::new();
+        };
+        if marks.is_empty() {
+            return Vec::new();
+        }
+        // Inside the card's own air, the way everything the header card holds is.
+        let card = self.row_for(controls, index);
+        let row = Rect::new(
+            card.x + PANEL_PADDING,
+            card.y + PANEL_PADDING,
+            (card.width - PANEL_PADDING * 2.0).max(0.0),
+            QUICK_BUTTON,
+        );
+        let count = marks.len() as f32;
+        // What is left over after the buttons, shared evenly between them. The row is theirs, so
+        // they take its whole width rather than huddling in the middle of it — and never less
+        // than the gap two cards keep on one line, which is what stops them touching if a panel
+        // ever holds more of them than it has room to spread.
+        let spare = row.width - QUICK_BUTTON * count;
+        let gap = if marks.len() > 1 {
+            (spare / (count - 1.0)).max(ROW_GAP)
+        } else {
+            0.0
+        };
+        let span = QUICK_BUTTON * count + gap * (count - 1.0);
+        let start = row.x + (row.width - span) * 0.5;
+        (0..marks.len())
+            .map(|at| {
+                Rect::new(
+                    start + at as f32 * (QUICK_BUTTON + gap),
+                    row.y,
+                    QUICK_BUTTON,
+                    QUICK_BUTTON,
+                )
+            })
+            .collect()
     }
 
     /// A slider's draggable track.
@@ -1174,6 +1253,11 @@ impl Layout {
                 targets.push(ControlTarget::Glyph(index));
             }
             match &control.kind {
+                ControlKind::Quicks { marks } => {
+                    for option in 0..marks.len() {
+                        targets.push(ControlTarget::Quick { row: index, option });
+                    }
+                }
                 // A level with no hardware behind it offers no track: a walk that landed on it
                 // would put the keyboard on a control that answers nothing.
                 ControlKind::Slider { .. } if control.can_act() => {
@@ -1232,7 +1316,8 @@ impl Layout {
             | ControlTarget::Track(index) => index,
             ControlTarget::Entry { row, .. }
             | ControlTarget::Remove { row, .. }
-            | ControlTarget::Option { row, .. } => row,
+            | ControlTarget::Option { row, .. }
+            | ControlTarget::Quick { row, .. } => row,
         }
     }
 
@@ -1309,6 +1394,15 @@ impl Layout {
                 return Some(ControlTarget::Glyph(index));
             }
             match &control.kind {
+                ControlKind::Quicks { .. } => {
+                    if let Some(option) = self
+                        .quick_buttons(controls, index)
+                        .into_iter()
+                        .position(|button| button.contains(x, y))
+                    {
+                        return Some(ControlTarget::Quick { row: index, option });
+                    }
+                }
                 // A level with no hardware behind it answers neither a press nor a drag, and
                 // resolving to nothing is also what keeps the pointer from lighting on it.
                 ControlKind::Slider { .. } if !control.can_act() => {}
@@ -1590,6 +1684,7 @@ pub(crate) fn compose(view: View<'_>) -> OverlayScene {
                 controls,
                 RowPaint {
                     open,
+                    palette: theme.palette,
                     pointer_hover,
                     keyboard_focus,
                     colors,
@@ -1712,15 +1807,6 @@ pub(crate) fn action_word(device: &DeviceOption) -> &'static str {
     }
 }
 
-/// Whether a card's badge is lit: the thing it stands for is on, or up, or in use.
-fn card_is_lit(control: &Control) -> bool {
-    match control.kind {
-        ControlKind::Switch { on, .. } => on,
-        ControlKind::Info { healthy, .. } => healthy,
-        _ => false,
-    }
-}
-
 /// Where a name and the reading under it go so that the block they make centres in `within`.
 ///
 /// One rule for every row that stacks the two, and for every one of them that has only the name
@@ -1750,6 +1836,9 @@ fn stacked_baselines(within: Rect, title: f32, detail: Option<f32>) -> (f32, Opt
 #[derive(Debug, Clone, Copy)]
 struct RowPaint {
     open: Option<Section>,
+    /// The roles a row may need that are not among the panel's own named slots — the three hues a
+    /// stance wears, which the bar draws from the same roles.
+    palette: Palette,
     pointer_hover: Option<ControlTarget>,
     keyboard_focus: Option<ControlTarget>,
     colors: Colors,
@@ -1985,6 +2074,7 @@ fn draw_row(
 ) {
     let RowPaint {
         open,
+        palette,
         pointer_hover,
         keyboard_focus,
         colors,
@@ -1993,6 +2083,59 @@ fn draw_row(
     let highlighted = |target| pointer_hover == Some(target) || keyboard_focus == Some(target);
     let control = &all[index];
     let bounds = layout.row_for(all, index);
+    // The cards this row stands for, as buttons. Each says the same two things its card said —
+    // which thing it is, and whether that thing is on — in a mark and a fill instead of a name
+    // and a word.
+    if let ControlKind::Quicks { marks } = &control.kind {
+        // The card first, on the rung a card sits on: these are one control with five parts, and
+        // a plate is what says so.
+        scene.shapes.push(RoundedRect::new(
+            bounds,
+            CornerRadii::all(ROW_RADIUS),
+            colors.row,
+        ));
+        for (option, (mark, button)) in marks
+            .iter()
+            .zip(layout.quick_buttons(all, index))
+            .enumerate()
+        {
+            // A card's badge exactly, because that is now what this is — a mark inside a card.
+            // The accent while the thing is on, the panel's own floor while it is off so the
+            // button reads as a hole in the plate, and the hover tone under the pointer.
+            let lit = highlighted(ControlTarget::Quick { row: index, option });
+            scene.shapes.push(RoundedRect::new(
+                button,
+                CornerRadii::all(ROW_RADIUS),
+                if lit {
+                    colors.row_hover
+                } else if let Some(stance) = mark.stance {
+                    // The one button whose fill says more than on or off: a stance is always one
+                    // of three and each wears its own hue, exactly as the bar tints the same
+                    // module. The hover is untouched — a pointer means the same thing here as
+                    // everywhere else on this panel.
+                    stance::power_profile_tone(stance, &palette)
+                } else if mark.on {
+                    colors.accent
+                } else {
+                    colors.panel
+                },
+            ));
+            // Every filled badge writes in the fill's own foreground: accent and hover fills
+            // alike drown ordinary ink.
+            scene.text.push(glyph_text(
+                mark.glyph,
+                button,
+                button.glyph_baseline(QUICK_GLYPH_SIZE),
+                QUICK_GLYPH_SIZE,
+                if lit || mark.on {
+                    colors.on_accent
+                } else {
+                    colors.text
+                },
+            ));
+        }
+        return;
+    }
     // A heading is words on the panel and nothing else: no card, no badge, nothing to press.
     if matches!(
         control.kind,
@@ -2148,7 +2291,7 @@ fn draw_row(
     // paints a card's badge from its state alone — its accent while the thing is on, the floor
     // while it is off — and never from what pressing it would do. A muted endpoint is off, and a
     // live link is on.
-    let lit = card_is_lit(control);
+    let lit = model::card_is_lit(control);
     if glyph_hovered || card {
         scene.shapes.push(RoundedRect::new(
             glyph_bounds,
@@ -2350,6 +2493,9 @@ fn draw_row(
     }
 
     match &control.kind {
+        // Drawn whole above, where the row returns. Named here only because the match is
+        // exhaustive and a button shares nothing with a card's badge, name and trailing control.
+        ControlKind::Quicks { .. } => {}
         ControlKind::Slider { value, .. } => {
             let track = layout.track(all, index);
             scene.shapes.push(RoundedRect::new(
@@ -2805,6 +2951,9 @@ mod tests {
             },
             ControlTarget::Mute(index) => layout.mute(controls, index)?,
             ControlTarget::Entry { row, option } => layout.device(controls, row, option),
+            ControlTarget::Quick { row, option } => {
+                *layout.quick_buttons(controls, row).get(option)?
+            }
             ControlTarget::Remove { row, option } => layout.remove(controls, row, option)?,
             ControlTarget::Option { row, option } => match &controls[row].kind {
                 ControlKind::Devices { .. } => layout.device_action(controls, row, option)?,
@@ -5150,6 +5299,263 @@ mod tests {
                 value: 50,
                 muted: false,
                 app: None,
+            },
+        }
+    }
+
+    /// The buttons are a row of the panel, so they are square and evenly placed inside it — not
+    /// stretched to fill it, which would make the same card a different size on a machine with
+    /// more hardware than on one with less.
+    #[test]
+    fn the_buttons_are_square_evenly_spaced_and_centred_in_their_row() {
+        let controls = vec![quicks(4)];
+        let layout = Layout::anchored_open(1920, 1080, 960.0, &controls, 0, None);
+        let card = layout.row_for(&controls, 0);
+        // The card's own air around them, the same air the header card keeps.
+        let row = Rect::new(
+            card.x + PANEL_PADDING,
+            card.y + PANEL_PADDING,
+            card.width - PANEL_PADDING * 2.0,
+            QUICK_BUTTON,
+        );
+        let buttons = layout.quick_buttons(&controls, 0);
+
+        assert_eq!(card.height, QUICK_BUTTON + PANEL_PADDING * 2.0);
+        assert_eq!(buttons.len(), 4);
+        for button in &buttons {
+            assert_eq!((button.width, button.height), (QUICK_BUTTON, QUICK_BUTTON));
+            assert_eq!(button.y, row.y);
+            assert!(button.x >= row.x, "{button:?} breaks the card's air");
+            assert!(
+                button.x + button.width <= row.x + row.width,
+                "{button:?} breaks the card's air"
+            );
+        }
+        // One gap, not several, and the group sits in the middle of what is left.
+        let gaps: Vec<f32> = buttons
+            .windows(2)
+            .map(|pair| pair[1].x - (pair[0].x + pair[0].width))
+            .collect();
+        assert!(
+            gaps.windows(2).all(|pair| pair[0] == pair[1]),
+            "uneven gaps: {gaps:?}"
+        );
+        let leading = buttons[0].x - row.x;
+        let trailing = row.x + row.width - (buttons[3].x + buttons[3].width);
+        assert!(
+            (leading - trailing).abs() < 0.001,
+            "{leading} vs {trailing}"
+        );
+    }
+
+    /// Every card this panel can ever have a button for fits in one row without touching.
+    ///
+    /// The count is decided by the model, not by the geometry: one button per section, and the
+    /// panel declares its sections in one place. This is the test that says the row still holds
+    /// them — the day somebody adds enough sections to overflow it, this fails and says so rather
+    /// than the buttons quietly reaching past the panel.
+    #[test]
+    fn every_section_this_panel_can_have_gets_a_button_that_fits() {
+        let most = crate::features::controlcenter::model::Quick::ALL
+            .into_iter()
+            .filter(|quick| quick.section().is_some())
+            .count();
+        let controls = vec![quicks(most)];
+        let layout = Layout::anchored_open(1920, 1080, 960.0, &controls, 0, None);
+        let card = layout.row_for(&controls, 0);
+        let buttons = layout.quick_buttons(&controls, 0);
+
+        assert_eq!(buttons.len(), most);
+        assert!(
+            buttons[0].x >= card.x + PANEL_PADDING,
+            "the first button breaks the card's air"
+        );
+        let last = buttons[most - 1];
+        assert!(
+            last.x + last.width <= card.x + card.width - PANEL_PADDING,
+            "the last button breaks the card's air"
+        );
+        for pair in buttons.windows(2) {
+            assert!(
+                pair[1].x - (pair[0].x + pair[0].width) >= ROW_GAP,
+                "two buttons stand closer than two cards on one line"
+            );
+        }
+    }
+
+    /// The row is what a press resolves against, so every button answers and the air between
+    /// them does not.
+    #[test]
+    fn every_button_answers_a_press_and_the_air_between_them_does_not() {
+        let controls = vec![quicks(4)];
+        let layout = Layout::anchored_open(1920, 1080, 960.0, &controls, 0, None);
+        let buttons = layout.quick_buttons(&controls, 0);
+
+        for (option, button) in buttons.iter().enumerate() {
+            assert_eq!(
+                layout.target_at(
+                    button.x + button.width * 0.5,
+                    button.y + button.height * 0.5,
+                    &controls
+                ),
+                Some(ControlTarget::Quick { row: 0, option })
+            );
+        }
+        assert_eq!(
+            layout.target_at(
+                buttons[0].x + buttons[0].width + 1.0,
+                buttons[0].y + buttons[0].height * 0.5,
+                &controls
+            ),
+            None
+        );
+        // And the keyboard reaches each of them, in the same order.
+        assert_eq!(
+            layout.targets(&controls),
+            (0..4)
+                .map(|option| ControlTarget::Quick { row: 0, option })
+                .collect::<Vec<_>>()
+        );
+    }
+
+    /// The three fills are the whole of what a button says, so each is checked where the panel
+    /// draws it rather than where it is chosen.
+    #[test]
+    fn a_button_says_on_off_and_pointed_at_in_three_fills() {
+        use crate::features::controlcenter::model::{Quick, QuickMark};
+        let controls = vec![Control {
+            kind: ControlKind::Quicks {
+                marks: vec![
+                    QuickMark {
+                        quick: Quick::Wifi,
+                        glyph: "",
+                        on: true,
+                        intent: None,
+                        stance: None,
+                    },
+                    QuickMark {
+                        quick: Quick::Bluetooth,
+                        glyph: "",
+                        on: false,
+                        intent: None,
+                        stance: None,
+                    },
+                    QuickMark {
+                        quick: Quick::Sound,
+                        glyph: "",
+                        on: false,
+                        intent: None,
+                        stance: None,
+                    },
+                ],
+            },
+            ..quicks(1)
+        }];
+        let layout = Layout::anchored_open(1920, 1080, 960.0, &controls, 0, None);
+        let buttons = layout.quick_buttons(&controls, 0);
+        let mut view = view(&controls);
+        // The pointer on the last one, which is off — so the hover tone is told apart from both
+        // the accent and the plate rather than only from one of them.
+        view.pointer_hover = Some(ControlTarget::Quick { row: 0, option: 2 });
+
+        let scene = compose(view);
+        let fill = |at: usize| {
+            scene
+                .shapes
+                .iter()
+                .find(|shape| shape.bounds == buttons[at])
+                .map(|shape| shape.fill)
+                .expect("every button is drawn")
+        };
+
+        assert_eq!(fill(0), COLORS.accent, "on");
+        assert_eq!(fill(1), COLORS.panel, "off");
+        assert_eq!(fill(2), COLORS.row_hover, "under the pointer");
+        // The card they sit in, which is what makes the off tone read at all: on the panel's own
+        // floor an off button would be a mark with no shape behind it.
+        assert_eq!(
+            scene
+                .shapes
+                .iter()
+                .find(|shape| shape.bounds == layout.row_for(&controls, 0))
+                .map(|shape| shape.fill),
+            Some(COLORS.row)
+        );
+        assert_ne!(COLORS.row, COLORS.panel);
+    }
+
+    /// The one button whose fill says which of three, not on or off — drawn in the hue the bar
+    /// gives the same stance. Its hover is untouched: a pointer means the same thing here as
+    /// everywhere else on the panel.
+    #[test]
+    fn the_stance_button_wears_its_own_hue_and_the_ordinary_hover() {
+        use crate::features::controlcenter::model::{Quick, QuickMark, power_profile_glyph};
+        use crate::platform::system_services::PowerProfile;
+        use crate::shared::ui::stance::power_profile_tone;
+
+        for profile in PowerProfile::ALL {
+            let controls = vec![Control {
+                kind: ControlKind::Quicks {
+                    marks: vec![QuickMark {
+                        quick: Quick::PowerProfile,
+                        glyph: power_profile_glyph(profile),
+                        on: true,
+                        intent: None,
+                        stance: Some(profile),
+                    }],
+                },
+                ..quicks(1)
+            }];
+            let layout = Layout::anchored_open(1920, 1080, 960.0, &controls, 0, None);
+            let button = layout.quick_buttons(&controls, 0)[0];
+            let fill = |view: View<'_>| {
+                compose(view)
+                    .shapes
+                    .iter()
+                    .find(|shape| shape.bounds == button)
+                    .map(|shape| shape.fill)
+                    .expect("the button is drawn")
+            };
+
+            assert_eq!(
+                fill(view(&controls)),
+                power_profile_tone(profile, &Theme::DEFAULT.palette),
+                "{profile:?} did not wear its own hue"
+            );
+            // Not the accent every other filled button takes, or the hue would be saying nothing.
+            if power_profile_tone(profile, &Theme::DEFAULT.palette) != COLORS.accent {
+                assert_ne!(fill(view(&controls)), COLORS.accent, "{profile:?}");
+            }
+
+            let mut pointed = view(&controls);
+            pointed.pointer_hover = Some(ControlTarget::Quick { row: 0, option: 0 });
+            assert_eq!(
+                fill(pointed),
+                COLORS.row_hover,
+                "{profile:?} under a pointer"
+            );
+        }
+    }
+
+    fn quicks(count: usize) -> Control {
+        Control {
+            id: ControlId::Quicks,
+            section: None,
+            glyph: "",
+            label: String::new(),
+            kind: ControlKind::Quicks {
+                marks: crate::features::controlcenter::model::Quick::ALL
+                    .into_iter()
+                    .filter(|quick| quick.section().is_some())
+                    .take(count)
+                    .map(|quick| crate::features::controlcenter::model::QuickMark {
+                        quick,
+                        glyph: "",
+                        on: false,
+                        intent: None,
+                        stance: None,
+                    })
+                    .collect(),
             },
         }
     }

@@ -7,6 +7,7 @@
 //! notifications own; it calls across through `pub(super)` seams and nothing else.
 
 use super::*;
+use crate::features::controlcenter::model::Quick;
 
 /// Distinct measured strings kept before the width cache starts over.
 const VALUE_WIDTH_CACHE_LIMIT: usize = 4096;
@@ -1391,24 +1392,29 @@ impl ResidentRuntime {
             // The profile module acts in place: a press steps to the next profile, the way the
             // reference's does. It is a three-state switch, and a switch opens nothing.
             ModuleId::PowerProfile => self.cycle_power_profile(),
-            // Everything the control centre can actually change opens it. A module that shows a
-            // level the user can adjust and then does nothing when pressed is the shell knowing
-            // where to send them and refusing to.
-            ModuleId::ControlCenter
-            | ModuleId::Wifi
-            | ModuleId::Bluetooth
-            | ModuleId::Sound
-            | ModuleId::Microphone => self.open_control_centre(anchor_x),
+            // The whole panel, which is what this module has always meant: it names no one
+            // control, so it opens all of them.
+            ModuleId::ControlCenter => self.open_control_centre(anchor_x, None),
+            // Everything the control centre can actually change opens it on its own card. A
+            // module that shows a level the user can adjust and then does nothing when pressed is
+            // the shell knowing where to send them and refusing to; one that opened the whole
+            // panel made them find, among a dozen cards, the one they had just pressed.
+            ModuleId::Wifi => self.open_control_centre(anchor_x, Some(Quick::Wifi)),
+            ModuleId::Bluetooth => self.open_control_centre(anchor_x, Some(Quick::Bluetooth)),
+            ModuleId::Sound => self.open_control_centre(anchor_x, Some(Quick::Sound)),
+            ModuleId::Microphone => self.open_control_centre(anchor_x, Some(Quick::Microphone)),
+            // The backlight opens on its own level. It used to open nothing, on the reasoning
+            // that the wheel was all its module promised and a whole panel would out-promise it —
+            // which was true of the whole panel and is not true of one card.
+            ModuleId::Backlight => self.open_control_centre(anchor_x, Some(Quick::Brightness)),
             // Readings with nothing behind them. Throughput, load, and the date are facts rather
             // than settings, and a panel opened from one would have nothing in it about the thing
-            // that was pressed. The backlight sits here too: the reference gives it the wheel
-            // and nothing else, and a press that opened a panel would out-promise its module.
+            // that was pressed.
             ModuleId::Processor
             | ModuleId::Ram
             | ModuleId::NetworkThroughput
             | ModuleId::Battery
-            | ModuleId::Date
-            | ModuleId::Backlight => {}
+            | ModuleId::Date => {}
         }
     }
 
@@ -1417,9 +1423,7 @@ impl ResidentRuntime {
         let Some(current) = self.services.power_profile else {
             return;
         };
-        let all = crate::platform::system_services::PowerProfile::ALL;
-        let position = all.iter().position(|profile| *profile == current);
-        let next = all[position.map_or(0, |position| (position + 1) % all.len())];
+        let next = current.next();
         let accepted = self
             .system_bus
             .as_ref()
@@ -1445,7 +1449,7 @@ impl ResidentRuntime {
     /// The binary is found by asking the running process where it lives rather than by name on
     /// `PATH`: a shell started from a build directory has to open its own panel, not whichever
     /// older copy happens to be installed.
-    fn open_control_centre(&mut self, anchor_x: Option<i32>) {
+    fn open_control_centre(&mut self, anchor_x: Option<i32>, quick: Option<Quick>) {
         let Ok(executable) = std::env::current_exe() else {
             return;
         };
@@ -1453,10 +1457,17 @@ impl ResidentRuntime {
             return;
         };
         // Where the pressed module sits goes along, the same way the tray menu's anchor does:
-        // the overlay is its own process, and its arguments are the only way across.
+        // the overlay is its own process, and its arguments are the only way across. The card
+        // travels the same way, and it is also what the running panel is known by, so pressing
+        // one module twice closes it and a different one replaces it in one press.
         let mut argv = vec![executable.to_owned(), "controlcenter".to_owned()];
         if let Some(anchor_x) = anchor_x {
             argv.push(anchor_x.to_string());
+        }
+        if let Some(quick) = quick {
+            // The card is the second position, so an absent anchor would put it in the first,
+            // where it still reads correctly: the parser decides by shape, not by position.
+            argv.push(quick.token().to_owned());
         }
         self.launch(&argv, "bar.controlcentre");
     }

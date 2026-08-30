@@ -8,6 +8,7 @@ pub(crate) mod motion;
 pub(crate) mod pill;
 mod rounded_rect;
 mod scroll;
+pub(crate) mod stance;
 mod text;
 mod toggle;
 pub(crate) mod volume;

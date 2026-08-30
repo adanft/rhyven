@@ -1,6 +1,7 @@
+use crate::features::controlcenter::model::Quick;
 use std::path::PathBuf;
 
-pub(crate) const USAGE: &str = "Usage: wayface [command]\n\nWithout a command, run the resident notification service.\n\nCommands:\n  notifications         Open the resident notification center\n  launcher              Show the application launcher\n  screenshot            Show local screenshot options\n  wallpaper             Show local wallpaper selection\n  powermenu             Show session and power actions\n  controlcenter [X]     Show quick controls, centred on screen x X\n  theme                 Show the theme chooser\n  theme list            List themes\n  theme NAME            Select a theme\n  traymenu SVC PATH [X Y]  Show a tray item's own menu\n\nLegacy utility flags:\n  --resolve-icon=NAME   Print the resolved icon path\n  --decode-icon=PATH    Validate and decode an icon\n  --list-apps           List discovered applications";
+pub(crate) const USAGE: &str = "Usage: wayface [command]\n\nWithout a command, run the resident notification service.\n\nCommands:\n  notifications         Open the resident notification center\n  launcher              Show the application launcher\n  screenshot            Show local screenshot options\n  wallpaper             Show local wallpaper selection\n  powermenu             Show session and power actions\n  controlcenter [X] [CARD]  Show quick controls, centred on screen x X. CARD opens\n                        compact on one of sound, microphone, wifi, ethernet,\n                        bluetooth, brightness\n  theme                 Show the theme chooser\n  theme list            List themes\n  theme NAME            Select a theme\n  traymenu SVC PATH [X Y]  Show a tray item's own menu\n\nLegacy utility flags:\n  --resolve-icon=NAME   Print the resolved icon path\n  --decode-icon=PATH    Validate and decode an icon\n  --list-apps           List discovered applications";
 
 #[derive(Debug, PartialEq, Eq)]
 pub(crate) enum Command {
@@ -22,6 +23,9 @@ pub(crate) enum Command {
     /// module rather than in the middle of the screen. Absent when typed by hand.
     ControlCenter {
         anchor_x: Option<i32>,
+        /// Which fixed card to open on, showing that one expanded above a strip of the rest.
+        /// Absent opens the whole panel, which is what the control centre module itself does.
+        quick: Option<Quick>,
     },
     ThemeSelector,
     /// Print the available themes and which one is selected.
@@ -115,11 +119,29 @@ pub(crate) fn parse(arguments: impl IntoIterator<Item = String>) -> Result<Comma
             path: path.to_string(),
             anchor: x.parse().ok().zip(y.parse().ok()),
         }),
-        [command] if command == "controlcenter" => Ok(Command::ControlCenter { anchor_x: None }),
+        [command] if command == "controlcenter" => Ok(Command::ControlCenter {
+            anchor_x: None,
+            quick: None,
+        }),
+        // One argument is either the anchor or the card, and it cannot be both: no card is
+        // written as a number. Deciding by shape rather than by position is what lets a person
+        // type `controlcenter wifi` without also having to know where the panel should hang.
+        [command, one] if command == "controlcenter" && Quick::from_token(one).is_some() => {
+            Ok(Command::ControlCenter {
+                anchor_x: None,
+                quick: Quick::from_token(one),
+            })
+        }
         // A coordinate that will not parse is dropped rather than refused, exactly as the tray
         // menu's is: the panel is still worth opening, just at its resting place.
         [command, x] if command == "controlcenter" => Ok(Command::ControlCenter {
             anchor_x: x.parse().ok(),
+            quick: None,
+        }),
+        // Both, which is what the bar sends: where the module sits, and which card it is about.
+        [command, x, quick] if command == "controlcenter" => Ok(Command::ControlCenter {
+            anchor_x: x.parse().ok(),
+            quick: Quick::from_token(quick),
         }),
         [command, rest @ ..] if command == "screenshot-capture" => match rest {
             [target, cursor, delay] | [target, cursor, delay, _] => {
@@ -152,12 +174,57 @@ pub(crate) fn parse(arguments: impl IntoIterator<Item = String>) -> Result<Comma
 
 #[cfg(test)]
 mod tests {
-    use super::{Command, ParseError, parse};
+    use super::{Command, ParseError, Quick, parse};
     use std::path::PathBuf;
 
     #[test]
     fn no_arguments_start_the_resident_service() {
         assert_eq!(parse([]), Ok(Command::Service));
+    }
+
+    /// One argument decides by shape, not by position: a number is where the panel hangs, a word
+    /// is which card it opens on, and neither can be read as the other.
+    #[test]
+    fn a_lone_control_centre_argument_is_read_as_what_it_looks_like() {
+        assert_eq!(
+            parse(["controlcenter".into(), "wifi".into()]),
+            Ok(Command::ControlCenter {
+                anchor_x: None,
+                quick: Some(Quick::Wifi)
+            })
+        );
+        assert_eq!(
+            parse(["controlcenter".into(), "500".into()]),
+            Ok(Command::ControlCenter {
+                anchor_x: Some(500),
+                quick: None
+            })
+        );
+    }
+
+    /// What the bar sends: where the module sits, and which card it is about.
+    #[test]
+    fn the_bar_sends_both_the_anchor_and_the_card() {
+        assert_eq!(
+            parse(["controlcenter".into(), "1620".into(), "brightness".into()]),
+            Ok(Command::ControlCenter {
+                anchor_x: Some(1620),
+                quick: Some(Quick::Brightness)
+            })
+        );
+    }
+
+    /// A card nobody has is still worth opening the panel for. Refusing would turn a typo into a
+    /// press that does nothing at all, where dropping it opens the whole panel.
+    #[test]
+    fn an_unknown_card_opens_the_whole_panel_rather_than_nothing() {
+        assert_eq!(
+            parse(["controlcenter".into(), "1620".into(), "toaster".into()]),
+            Ok(Command::ControlCenter {
+                anchor_x: Some(1620),
+                quick: None
+            })
+        );
     }
 
     #[test]
