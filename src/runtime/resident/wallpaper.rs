@@ -502,25 +502,14 @@ impl ResidentRuntime {
                 }
                 FramePrep::Ready { width, height } => (width, height),
             };
-        // Covered against the surface in its own pixels, which is what the renderer draws in.
-        // Anything that hangs over an edge is clipped by the surface rather than trimmed here.
-        // Different fields of the runtime, so one borrow of the image and one of the surface
-        // do not collide. Taken in this order because the scene holds the first.
         let Some(decoded) = self.wallpaper_image.as_ref() else {
             return;
         };
         let pixels = &decoded.pixels;
-        let Some(wallpaper) = self.wallpapers.wallpapers.get_mut(index) else {
-            return;
-        };
-        // Covered against the surface in its own pixels, which is what the renderer draws in.
-        // Anything that hangs over an edge is clipped by the surface rather than trimmed here.
-        let Some((x, y, covered_width, covered_height)) = crate::platform::wallpaper::cover(
-            (width as f32, height as f32),
-            (pixels.width as f32, pixels.height as f32),
-        ) else {
-            return;
-        };
+        // Framed by the renderer rather than here. `cover_placement` already crops an image to
+        // the proportions of the rectangle it is given, so handing it the surface says exactly
+        // what oversized bounds said — and this way the geometry stays on screen instead of
+        // being drawn three times too wide and clipped.
         // The leaving picture underneath at full strength and the arriving one over it, so the
         // blend is the arriving one appearing rather than both being half-there. Each is framed
         // for this surface on its own, since two pictures need not share proportions.
@@ -528,25 +517,19 @@ impl ResidentRuntime {
             .wallpaper_fade
             .as_ref()
             .map_or(1.0, |fade| fade.progress(Instant::now()));
-        let leaving = self.wallpaper_fade.as_ref().and_then(|fade| {
-            let (x, y, width, height) = crate::platform::wallpaper::cover(
-                (width as f32, height as f32),
-                (fade.from.width as f32, fade.from.height as f32),
-            )?;
-            Some(RenderImage {
-                source: fade.source.as_path(),
-                pixels: Some(&fade.from),
-                bounds: Rect::new(x, y, width, height),
-                corner_radius: 0.0,
-                opacity: 1.0,
-                reveal: crate::render::ImageReveal::Whole,
-                progress: 1.0,
-            })
+        let leaving = self.wallpaper_fade.as_ref().map(|fade| RenderImage {
+            source: fade.source.as_path(),
+            pixels: Some(&fade.from),
+            bounds: Rect::new(0.0, 0.0, width as f32, height as f32),
+            corner_radius: 0.0,
+            opacity: 1.0,
+            reveal: crate::render::ImageReveal::Whole,
+            progress: 1.0,
         });
         let image = RenderImage {
             source: path,
             pixels: Some(pixels),
-            bounds: Rect::new(x, y, covered_width, covered_height),
+            bounds: Rect::new(0.0, 0.0, width as f32, height as f32),
             corner_radius: 0.0,
             opacity: 1.0,
             reveal: self
