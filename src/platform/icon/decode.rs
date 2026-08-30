@@ -476,8 +476,14 @@ pub fn decode_wallpaper(
     //
     // The cost is the difference between the file and what covers, which is bounded: the request
     // is already capped to the source, so this is never more than that cap gave back.
-    let (width, height) = probe_dimensions(&bytes).unwrap_or((requested_width, requested_height));
-    decode_wallpaper_at(path, width, height)
+    if let Some((width, height)) = probe_dimensions(&bytes) {
+        return decode_wallpaper_at(path, width, height);
+    }
+    // A vector has no size of its own to reach; it draws at whichever one it is given. Handed to
+    // the reader directly because the shared path below validates against the icon limit, and a
+    // wallpaper asks for five times it — which is why an SVG chosen as a background used to be
+    // refused outright rather than drawn.
+    decode_svg(&bytes, requested_width, requested_height)
 }
 
 /// Decodes a wallpaper preview, streaming PNG rows into the requested thumbnail.
@@ -2034,6 +2040,25 @@ mod tests {
                 "{name} was not read at its own size"
             );
         }
+    }
+
+    #[test]
+    fn a_vector_background_is_drawn_at_the_size_it_is_asked_for() {
+        // The picker accepts `.svg`, and choosing one used to be refused: vectors fall through
+        // to the shared reader, which validates against the icon limit of 512 while a background
+        // asks for five times it. Nothing was drawn and nothing said why.
+        //
+        // A vector has no size of its own, so unlike every other format there is no natural one
+        // to fall back to — it draws at whichever it is given.
+        let svg = br#"<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 16 9"><rect width="16" height="9" fill="navy"/></svg>"#;
+        let mut path = std::path::PathBuf::from(env!("CARGO_MANIFEST_DIR"));
+        path.push("target/wallpaper-vector.svg");
+        std::fs::write(&path, svg).expect("writable");
+
+        let pixels = decode_wallpaper(&path, 2560, 1440).expect("a vector background decodes");
+
+        assert_eq!((pixels.width, pixels.height), (2560, 1440));
+        let _ = std::fs::remove_file(&path);
     }
 
     #[test]
