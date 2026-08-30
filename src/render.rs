@@ -277,6 +277,12 @@ pub struct RenderImage<'a> {
     pub source: &'a Path,
     pub pixels: Option<&'a IconPixels>,
     pub bounds: Rect,
+    /// How much of this image reaches the surface, from nothing to all of it.
+    ///
+    /// One is every image that is simply drawn. Anything less is one picture being replaced by
+    /// another: both are drawn, the arriving one over the leaving one, and this is what decides
+    /// how far along that is.
+    pub opacity: f32,
     /// Physical radius used by the image shader's antialiased clip.
     pub corner_radius: f32,
 }
@@ -1337,12 +1343,14 @@ impl Renderer {
         let surface_size = unsafe { glGetUniformLocation(program, c"u_surface_size".as_ptr()) };
         let image_bounds = unsafe { glGetUniformLocation(program, c"u_image_bounds".as_ptr()) };
         let corner_radius = unsafe { glGetUniformLocation(program, c"u_corner_radius".as_ptr()) };
+        let opacity = unsafe { glGetUniformLocation(program, c"u_opacity".as_ptr()) };
         let sampler = unsafe { glGetUniformLocation(program, c"u_image".as_ptr()) };
         if position < 0
             || texcoord < 0
             || surface_size < 0
             || image_bounds < 0
             || corner_radius < 0
+            || opacity < 0
             || sampler < 0
         {
             return Err(
@@ -1390,6 +1398,7 @@ impl Renderer {
                 bounds.height,
             );
             glUniform1f(corner_radius, image.corner_radius);
+            glUniform1f(opacity, image.opacity);
             glUniform1i(sampler, 0);
             glActiveTexture(GL_TEXTURE0);
             glBindTexture(GL_TEXTURE_2D, texture.texture);
@@ -1663,6 +1672,7 @@ const IMAGE_FRAGMENT: &[u8] = br#"precision mediump float;
 uniform sampler2D u_image;
     uniform highp vec4 u_image_bounds;
     uniform float u_corner_radius;
+    uniform float u_opacity;
 varying highp vec2 v_texcoord;
 varying highp vec2 v_local;
 
@@ -1681,7 +1691,7 @@ void main() {
         discard;
     }
     vec4 premultiplied = vec4(sample.rgb * sample.a, sample.a);
-    gl_FragColor = premultiplied * coverage;
+    gl_FragColor = premultiplied * coverage * clamp(u_opacity, 0.0, 1.0);
 }"#;
 
 unsafe fn create_image_program() -> Result<u32, String> {

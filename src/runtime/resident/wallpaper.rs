@@ -288,6 +288,7 @@ impl ResidentRuntime {
             pixels: Some(pixels),
             bounds: Rect::new(x, y, covered_width, covered_height),
             corner_radius: 0.0,
+            opacity: 1.0,
         };
         let scene = RenderScene {
             shapes: &[],
