@@ -106,6 +106,7 @@ unsafe extern "C" {
         context: EglContext,
     ) -> u32;
     fn eglSwapBuffers(display: EglDisplay, surface: EglSurface) -> u32;
+    fn eglSwapInterval(display: EglDisplay, interval: i32) -> u32;
     fn eglDestroySurface(display: EglDisplay, surface: EglSurface) -> u32;
     fn eglDestroyContext(display: EglDisplay, context: EglContext) -> u32;
 }
@@ -451,6 +452,19 @@ impl Renderer {
         self.height = height;
         if unsafe { eglMakeCurrent(self.display, self.surface, self.surface, self.context) } == 0 {
             return Err("eglMakeCurrent failed".into());
+        }
+        // This client already paces itself: nothing is drawn until the compositor's frame
+        // callback for the previous frame has come back. At the default interval of one, EGL
+        // paces us a second time, and its wait is a blocking one inside the swap.
+        //
+        // Those two agree until a surface stops being composited — a window covering it whole,
+        // which is what fullscreen is. The compositor then owes it no frames, so the swap waits
+        // for one that will never arrive and takes the event loop down with it: every bar on
+        // every output stops answering, notifications stop arriving, and nothing opens, until the
+        // window that covered it goes away. The frame callback is the only pacing this client
+        // wants, and it is the one that knows how to stop waiting.
+        if unsafe { eglSwapInterval(self.display, 0) } == 0 {
+            return Err("eglSwapInterval(0) failed".into());
         }
         if self.icon_cache_invalidated {
             unsafe { self.clear_icon_textures() };
