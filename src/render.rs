@@ -553,7 +553,14 @@ impl Renderer {
             if scene.editor_clip.is_some() || !scene.scissored_text.is_empty() {
                 glDisable(GL_SCISSOR_TEST);
             }
-            if eglSwapBuffers(self.display, self.surface) == 0 {
+            // Timed because this is the call that took the shell down. It blocked forever on a
+            // frame the compositor was never going to send, and nothing anywhere said so: the
+            // fault was found with `/proc` counters after the fact. A swap that reports its own
+            // length says it on the first one.
+            let started = std::time::Instant::now();
+            let swapped = eglSwapBuffers(self.display, self.surface);
+            crate::platform::log::slow("render.swap", started.elapsed(), "");
+            if swapped == 0 {
                 return Err("eglSwapBuffers failed".into());
             }
         }

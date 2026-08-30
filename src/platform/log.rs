@@ -32,6 +32,7 @@ use std::fs::File;
 use std::io::Write;
 use std::os::fd::{AsRawFd, RawFd};
 use std::sync::OnceLock;
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::{Duration, Instant};
 
 /// The file lines are appended to, and the name it is rotated to once it is full.
@@ -41,6 +42,80 @@ const ROTATED_NAME: &str = "wayface.log.1";
 /// the whole cost of the feature on disk, which is the point: a log that can grow without bound
 /// is a log that eventually fills somebody's home directory to report that something is wrong.
 const SIZE_LIMIT: u64 = 1024 * 1024;
+
+/// How long an operation may take before it is worth a line, and before it is worth one whether
+/// anybody asked or not.
+///
+/// The lower figure is a shell's own budget: a frame at sixty hertz is sixteen milliseconds, so
+/// fifty is already three of them and something a person would feel. The upper one is not a
+/// budget at all — a second is long past anything this shell does on purpose, and a report of it
+/// is a report of a fault.
+const SLOW_DEBUG: Duration = Duration::from_millis(50);
+const SLOW_UNCONDITIONAL: Duration = Duration::from_secs(1);
+
+/// Reports an operation that took too long, at the level its duration earns.
+///
+/// This exists because of an afternoon spent proving by hand that the event loop had stopped:
+/// seventy seconds of no wakeups, established with `/proc` counters, against a log that had
+/// nothing to say. The thing that stopped it was one call inside a swap. A shell that timed its
+/// own swaps would have said `render.swap took 4300ms` on the first one, and the afternoon would
+/// have been ten seconds.
+///
+/// Which is why the upper threshold is not a debug line. Debug is off, and a fault nobody had
+/// the foresight to turn logging on for is exactly the fault this is for.
+pub(crate) fn slow(key: &'static str, elapsed: Duration, detail: &str) {
+    let Some(level) = slow_level(elapsed) else {
+        return;
+    };
+    if level == Level::State && !admit_slow(elapsed_millis()) {
+        return;
+    }
+    line(
+        level,
+        key,
+        &format!("took {}ms{detail}", elapsed.as_millis()),
+    );
+}
+
+/// What a duration earns, kept separate from reporting it so the thresholds can be pinned
+/// without a clock or an output to capture.
+const fn slow_level(elapsed: Duration) -> Option<Level> {
+    if elapsed.as_millis() >= SLOW_UNCONDITIONAL.as_millis() {
+        Some(Level::State)
+    } else if elapsed.as_millis() >= SLOW_DEBUG.as_millis() {
+        Some(Level::Debug)
+    } else {
+        None
+    }
+}
+
+/// Whether an unconditional slow report may speak now.
+///
+/// One timestamp for all of them, compared and swapped rather than locked, because the callers
+/// that most need this are inside rendering and a lock there is the class of bug this whole
+/// function exists to have caught. The cost of one timestamp instead of one per key is that a
+/// repeating slow operation can mask a different one for an interval; the cost of a lock is the
+/// event loop.
+static LAST_SLOW: AtomicU64 = AtomicU64::new(0);
+
+fn admit_slow(now: u64) -> bool {
+    let interval = Log::INTERVAL.as_millis() as u64;
+    let last = LAST_SLOW.load(Ordering::Relaxed);
+    if last != 0 && now.saturating_sub(last) < interval {
+        return false;
+    }
+    LAST_SLOW
+        .compare_exchange(last, now, Ordering::Relaxed, Ordering::Relaxed)
+        .is_ok()
+}
+
+/// Milliseconds since the first call, which is all a rate limit needs and the only monotonic
+/// reading that fits in an integer nothing has to lock.
+fn elapsed_millis() -> u64 {
+    static START: OnceLock<Instant> = OnceLock::new();
+    // Never zero, so a first report is not mistaken for no report having happened.
+    START.get_or_init(Instant::now).elapsed().as_millis() as u64 + 1
+}
 
 /// What asks for the level below the unconditional two.
 const LEVEL_ENV: &str = "WAYFACE_LOG_LEVEL";
@@ -261,6 +336,29 @@ mod tests {
             .read_to_string(&mut text)
             .expect("the file is readable");
         text
+    }
+
+    #[test]
+    fn a_duration_earns_its_level_at_the_thresholds_and_not_before() {
+        assert_eq!(slow_level(Duration::from_millis(49)), None);
+        assert_eq!(slow_level(SLOW_DEBUG), Some(Level::Debug));
+        assert_eq!(slow_level(Duration::from_millis(999)), Some(Level::Debug));
+        // A second is past anything this shell does on purpose, so it is reported whether or not
+        // anybody had the foresight to turn debug on — which is the whole point of the level.
+        assert_eq!(slow_level(SLOW_UNCONDITIONAL), Some(Level::State));
+        assert_eq!(slow_level(Duration::from_secs(60)), Some(Level::State));
+    }
+
+    #[test]
+    fn an_unconditional_slow_report_speaks_once_per_interval() {
+        LAST_SLOW.store(0, Ordering::Relaxed);
+        let interval = Log::INTERVAL.as_millis() as u64;
+
+        assert!(admit_slow(1_000));
+        // A fault that recurs every turn must not become the output.
+        assert!(!admit_slow(1_000 + interval - 1));
+        assert!(admit_slow(1_000 + interval));
+        LAST_SLOW.store(0, Ordering::Relaxed);
     }
 
     #[test]

@@ -1202,7 +1202,18 @@ impl ResidentRuntime {
         self.connect_tray();
         self.connect_compositor();
         self.connect_wayland();
+        // When the last turn stopped waiting and started working. Everything this loop does
+        // outside the poll is supposed to be brief; the poll itself is supposed to be long, so
+        // timing the whole turn would report sleeping as if it were work.
+        let mut working_since: Option<Instant> = None;
         loop {
+            // A turn that took a second did not take a second doing this shell's work. It was
+            // blocked in something that had no business blocking, which is a class of fault
+            // rather than one fault: the swap that caused it once is timed where it lives, and
+            // this catches whichever call does it next.
+            if let Some(started) = working_since.take() {
+                log::slow("loop.turn", started.elapsed(), "");
+            }
             // Whatever the last turn's overlays left behind. Here rather than where they are
             // launched: a press is not when the thing it opened has finished, and the loop is the
             // one place that comes back around after it has.
@@ -1368,6 +1379,7 @@ impl ResidentRuntime {
                 }
                 return Err("unable to poll notification runtime file descriptors".into());
             }
+            working_since = Some(Instant::now());
             self.finish_wayland(wayland_index.map(|index| fds[index].revents))?;
             let glib_revents: Vec<_> = fds[glib_start..glib_start + plan.count()]
                 .iter()
