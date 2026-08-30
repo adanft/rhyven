@@ -327,6 +327,126 @@ pub fn decode_local_image(
     }
 }
 
+/// The size an image says it is, read from its header without decoding it.
+///
+/// A wallpaper has to be decoded at the size that covers its output, and that size cannot be
+/// worked out until the proportions of the file are known. Decoding twice to learn them would
+/// pay for the whole image to find out how wide it is.
+///
+/// `None` for anything whose header this cannot read — vector sources have no pixel size to
+/// report, and a caller that cannot learn one falls back to fitting, which is worse but not
+/// wrong.
+pub fn probe_dimensions(bytes: &[u8]) -> Option<(u32, u32)> {
+    if bytes.starts_with(&PNG_SIGNATURE) {
+        return probe_png(bytes);
+    }
+    if bytes.starts_with(&JPEG_SIGNATURE) {
+        return probe_jpeg(bytes);
+    }
+    if is_webp(bytes) {
+        return probe_webp(bytes);
+    }
+    if is_gif(bytes) {
+        return probe_gif(bytes);
+    }
+    if bytes.starts_with(&BMP_SIGNATURE) {
+        return probe_bmp(bytes);
+    }
+    None
+}
+
+/// IHDR is the first chunk and its position is fixed by the specification.
+fn probe_png(bytes: &[u8]) -> Option<(u32, u32)> {
+    if bytes.get(12..16)? != b"IHDR" {
+        return None;
+    }
+    Some((
+        u32::from_be_bytes(bytes.get(16..20)?.try_into().ok()?),
+        u32::from_be_bytes(bytes.get(20..24)?.try_into().ok()?),
+    ))
+}
+
+/// JPEG keeps its size in a start-of-frame marker, which sits after however many other segments
+/// the encoder chose to write first, so the segment chain is walked rather than indexed into.
+fn probe_jpeg(bytes: &[u8]) -> Option<(u32, u32)> {
+    let mut at = 2;
+    loop {
+        // Padding between segments is legal and is written as repeated 0xFF.
+        while bytes.get(at) == Some(&0xFF) && bytes.get(at + 1) == Some(&0xFF) {
+            at += 1;
+        }
+        if *bytes.get(at)? != 0xFF {
+            return None;
+        }
+        let marker = *bytes.get(at + 1)?;
+        // Start of scan: the entropy-coded data begins and no header follows it.
+        if marker == 0xDA {
+            return None;
+        }
+        let length = usize::from(u16::from_be_bytes(
+            bytes.get(at + 2..at + 4)?.try_into().ok()?,
+        ));
+        // Every start-of-frame carries the size. The three that do not are restart-interval,
+        // Huffman-table and arithmetic-coding markers sharing the 0xC prefix.
+        if (0xC0..=0xCF).contains(&marker) && !matches!(marker, 0xC4 | 0xC8 | 0xCC) {
+            return Some((
+                u32::from(u16::from_be_bytes(
+                    bytes.get(at + 7..at + 9)?.try_into().ok()?,
+                )),
+                u32::from(u16::from_be_bytes(
+                    bytes.get(at + 5..at + 7)?.try_into().ok()?,
+                )),
+            ));
+        }
+        at = at.checked_add(2)?.checked_add(length)?;
+    }
+}
+
+/// WebP has three container shapes and each keeps its size somewhere different.
+fn probe_webp(bytes: &[u8]) -> Option<(u32, u32)> {
+    match bytes.get(12..16)? {
+        // Extended: a 24-bit width and height, each stored one less than it is.
+        b"VP8X" => {
+            let width = u32::from(*bytes.get(24)?)
+                | u32::from(*bytes.get(25)?) << 8
+                | u32::from(*bytes.get(26)?) << 16;
+            let height = u32::from(*bytes.get(27)?)
+                | u32::from(*bytes.get(28)?) << 8
+                | u32::from(*bytes.get(29)?) << 16;
+            Some((width + 1, height + 1))
+        }
+        // Lossy: fourteen bits of each, after the frame's start code.
+        b"VP8 " => {
+            let width = u32::from(u16::from_le_bytes(bytes.get(26..28)?.try_into().ok()?)) & 0x3FFF;
+            let height =
+                u32::from(u16::from_le_bytes(bytes.get(28..30)?.try_into().ok()?)) & 0x3FFF;
+            Some((width, height))
+        }
+        // Lossless: fourteen bits each again, packed across a little-endian run.
+        b"VP8L" => {
+            let packed = u32::from_le_bytes(bytes.get(21..25)?.try_into().ok()?);
+            Some(((packed & 0x3FFF) + 1, ((packed >> 14) & 0x3FFF) + 1))
+        }
+        _ => None,
+    }
+}
+
+/// The logical screen descriptor, immediately after the six-byte signature.
+fn probe_gif(bytes: &[u8]) -> Option<(u32, u32)> {
+    Some((
+        u32::from(u16::from_le_bytes(bytes.get(6..8)?.try_into().ok()?)),
+        u32::from(u16::from_le_bytes(bytes.get(8..10)?.try_into().ok()?)),
+    ))
+}
+
+/// The info header's width and height are signed, and a negative height means the rows are
+/// stored top-down rather than bottom-up — the same picture either way.
+fn probe_bmp(bytes: &[u8]) -> Option<(u32, u32)> {
+    let width = i32::from_le_bytes(bytes.get(18..22)?.try_into().ok()?);
+    let height = i32::from_le_bytes(bytes.get(22..26)?.try_into().ok()?);
+    Some((u32::try_from(width).ok()?, height.unsigned_abs()))
+}
+
 /// Decodes a wallpaper at the size a whole output needs, rather than a preview's.
 ///
 /// The same readers as the thumbnail below — the difference is only what target size is
@@ -1776,6 +1896,79 @@ fn linear_to_srgb(component: f64) -> u8 {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// The first bytes a real encoder wrote for a 37 by 19 image.
+    const PNG_HEAD: [u8; 48] = [
+        137, 80, 78, 71, 13, 10, 26, 10, 0, 0, 0, 13, 73, 72, 68, 82, 0, 0, 0, 37, 0, 0, 0, 19, 1,
+        3, 0, 0, 0, 45, 115, 86, 240, 0, 0, 0, 32, 99, 72, 82, 77, 0, 0, 122, 38, 0, 0, 128,
+    ];
+    /// The first bytes a real encoder wrote for a 37 by 19 image. Longer than the others
+    /// because a JPEG's size sits behind however many segments the encoder chose to write
+    /// first — here, a JFIF header and two quantisation tables.
+    const JPEG_HEAD: [u8; 180] = [
+        255, 216, 255, 224, 0, 16, 74, 70, 73, 70, 0, 1, 1, 0, 0, 1, 0, 1, 0, 0, 255, 219, 0, 67,
+        0, 3, 2, 2, 2, 2, 2, 3, 2, 2, 2, 3, 3, 3, 3, 4, 6, 4, 4, 4, 4, 4, 8, 6, 6, 5, 6, 9, 8, 10,
+        10, 9, 8, 9, 9, 10, 12, 15, 12, 10, 11, 14, 11, 9, 9, 13, 17, 13, 14, 15, 16, 16, 17, 16,
+        10, 12, 18, 19, 18, 16, 19, 15, 16, 16, 16, 255, 219, 0, 67, 1, 3, 3, 3, 4, 3, 4, 8, 4, 4,
+        8, 16, 11, 9, 11, 16, 16, 16, 16, 16, 16, 16, 16, 16, 16, 16, 16, 16, 16, 16, 16, 16, 16,
+        16, 16, 16, 16, 16, 16, 16, 16, 16, 16, 16, 16, 16, 16, 16, 16, 16, 16, 16, 16, 16, 16, 16,
+        16, 16, 16, 16, 16, 16, 16, 16, 16, 255, 192, 0, 17, 8, 0, 19, 0, 37, 3, 1, 17, 0, 2, 17,
+        1, 3, 17, 1, 255, 196, 0,
+    ];
+    /// The first bytes a real encoder wrote for a 37 by 19 image.
+    const BMP_HEAD: [u8; 48] = [
+        66, 77, 218, 8, 0, 0, 0, 0, 0, 0, 138, 0, 0, 0, 124, 0, 0, 0, 37, 0, 0, 0, 19, 0, 0, 0, 1,
+        0, 24, 0, 0, 0, 0, 0, 80, 8, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0,
+    ];
+    /// The first bytes a real encoder wrote for a 37 by 19 image.
+    const GIF_HEAD: [u8; 48] = [
+        71, 73, 70, 56, 57, 97, 37, 0, 19, 0, 240, 0, 0, 255, 0, 0, 0, 0, 0, 33, 249, 4, 0, 0, 0,
+        0, 0, 44, 0, 0, 0, 0, 37, 0, 19, 0, 0, 2, 24, 132, 143, 169, 203, 237, 15, 163, 156, 180,
+    ];
+    /// The first bytes a real encoder wrote for a 37 by 19 image.
+    const WEBP_LOSSY_HEAD: [u8; 48] = [
+        82, 73, 70, 70, 78, 0, 0, 0, 87, 69, 66, 80, 86, 80, 56, 32, 66, 0, 0, 0, 80, 3, 0, 157, 1,
+        42, 37, 0, 19, 0, 62, 145, 70, 158, 75, 37, 163, 162, 161, 165, 104, 0, 176, 18, 9, 103, 0,
+        206,
+    ];
+    /// The first bytes a real encoder wrote for a 37 by 19 image.
+    const WEBP_LOSSLESS_HEAD: [u8; 36] = [
+        82, 73, 70, 70, 28, 0, 0, 0, 87, 69, 66, 80, 86, 80, 56, 76, 15, 0, 0, 0, 47, 36, 128, 4,
+        0, 7, 16, 253, 143, 254, 7, 34, 162, 255, 1, 0,
+    ];
+
+    /// Every raster format this shell reads, sized so no field could be mistaken for another:
+    /// 37 by 19 is prime in both axes, asymmetric, and small enough that reading the wrong
+    /// offset would show up as a number nothing in the file is.
+    ///
+    /// Real encoder output rather than bytes assembled here, because a header this hand-wrote
+    /// would only prove the probe agrees with whoever wrote the test.
+    #[test]
+    fn a_header_reports_the_size_its_file_actually_is() {
+        for (name, head) in [
+            ("png", PNG_HEAD.as_slice()),
+            ("jpeg", JPEG_HEAD.as_slice()),
+            ("bmp", BMP_HEAD.as_slice()),
+            ("gif", GIF_HEAD.as_slice()),
+            ("webp lossy", WEBP_LOSSY_HEAD.as_slice()),
+            ("webp lossless", WEBP_LOSSLESS_HEAD.as_slice()),
+        ] {
+            assert_eq!(
+                probe_dimensions(head),
+                Some((37, 19)),
+                "{name} was not read at its own size"
+            );
+        }
+    }
+
+    #[test]
+    fn a_header_that_says_nothing_is_admitted_as_nothing() {
+        // Vector sources have no pixel size to report, and neither does a truncated file. The
+        // caller falls back to fitting, which is worse than covering but is not wrong.
+        assert_eq!(probe_dimensions(b"<svg viewBox=\"0 0 37 19\"/>"), None);
+        assert_eq!(probe_dimensions(&[]), None);
+        assert_eq!(probe_dimensions(&PNG_SIGNATURE), None);
+    }
     use std::time::{SystemTime, UNIX_EPOCH};
 
     const GENERATED_JPEG: &str = concat!(

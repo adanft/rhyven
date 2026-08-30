@@ -6,6 +6,7 @@ mod theme;
 
 pub use decode::{
     decode, decode_local_image, decode_wallpaper, decode_wallpaper_thumbnail, fit_rgba,
+    probe_dimensions,
 };
 pub use theme::{check_theme_changed, resolve, resolve_in_dir};
 

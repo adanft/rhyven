@@ -718,13 +718,6 @@ struct ResidentRuntime {
     /// properly says nothing at all.
     audio_reported_health: bar::AudioHealth,
     wallpapers: wallpaper::Wallpapers,
-    /// The chosen image decoded once, with the path and surface size it was decoded for.
-    wallpaper_decoded: Option<(
-        std::path::PathBuf,
-        i32,
-        i32,
-        crate::platform::icon::IconPixels,
-    )>,
     /// What each surface cost this turn, and what they cost together.
     ///
     /// Cleared at the top of every turn. The total is kept beside the parts so a stretch can be
@@ -1141,7 +1134,6 @@ impl ResidentRuntime {
             audio_retry_at: Instant::now(),
             audio_reported_health: bar::AudioHealth::Full,
             wallpapers: wallpaper::Wallpapers::default(),
-            wallpaper_decoded: None,
             render_cost: [Duration::ZERO; RENDER_TARGETS.len()],
             render_elapsed: Duration::ZERO,
             log: Log::default(),

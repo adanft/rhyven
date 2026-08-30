@@ -24,6 +24,18 @@ const WALLPAPER_EXCLUSIVE_ZONE: i32 = -1;
 pub(super) struct Wallpaper {
     pub(super) output_global: u32,
     pub(super) surface: LayerSurface,
+    /// The chosen image decoded for this output, with what it was decoded for.
+    ///
+    /// Held here rather than once for the runtime because the outputs are not the same size, so
+    /// one cache between them is no cache at all: each output's decode evicted the last one's,
+    /// and every pass decoded every image again. Measured at three point eight seconds of
+    /// blocked event loop before it was one per surface.
+    pub(super) decoded: Option<(
+        std::path::PathBuf,
+        i32,
+        i32,
+        crate::platform::icon::IconPixels,
+    )>,
 }
 
 #[derive(Default)]
@@ -162,6 +174,7 @@ impl ResidentRuntime {
             self.wallpapers.push(Wallpaper {
                 output_global,
                 surface,
+                decoded: None,
             });
             return;
         }
@@ -200,6 +213,7 @@ impl ResidentRuntime {
         self.wallpapers.push(Wallpaper {
             output_global,
             surface,
+            decoded: None,
         });
     }
 
@@ -241,12 +255,19 @@ impl ResidentRuntime {
             };
         // Covered against the surface in its own pixels, which is what the renderer draws in.
         // Anything that hangs over an edge is clipped by the surface rather than trimmed here.
-        if !self.wallpaper_pixels(path, width, height) {
+        if !self.ensure_wallpaper_pixels(index, path, width, height) {
             return;
         }
-        let Some((_, _, _, pixels)) = self.wallpaper_decoded.as_ref() else {
+        // Taken once. The pixels and the renderer are different fields of the same surface, so
+        // one borrow reaches both; two calls would ask for the collection twice over.
+        let Some(wallpaper) = self.wallpapers.at_mut(index) else {
             return;
         };
+        let Some((_, _, _, pixels)) = wallpaper.decoded.as_ref() else {
+            return;
+        };
+        // Covered against the surface in its own pixels, which is what the renderer draws in.
+        // Anything that hangs over an edge is clipped by the surface rather than trimmed here.
         let Some((x, y, covered_width, covered_height)) = crate::platform::wallpaper::cover(
             (width as f32, height as f32),
             (pixels.width as f32, pixels.height as f32),
@@ -259,7 +280,7 @@ impl ResidentRuntime {
             bounds: Rect::new(x, y, covered_width, covered_height),
             corner_radius: 0.0,
         };
-        let scene = super::RenderScene {
+        let scene = RenderScene {
             shapes: &[],
             text: &[],
             icon_glyphs: &[],
@@ -273,9 +294,6 @@ impl ResidentRuntime {
             editor_overlays: &[],
             overlays: &[],
         };
-        let Some(wallpaper) = self.wallpapers.at_mut(index) else {
-            return;
-        };
         let target = wallpaper.surface.surface;
         // SAFETY: this background's renderer and surface were prepared for exactly this frame.
         let result = unsafe {
@@ -288,36 +306,43 @@ impl ResidentRuntime {
         };
         if result.is_ok() {
             wallpaper.surface.pacing.mark_render_succeeded();
-        } else {
-            let global = wallpaper.output_global;
-            self.log
-                .error("wallpaper.render", "a background could not be drawn");
-            self.destroy_wallpaper(global);
+            return;
         }
+        // Reported and torn down after the borrow ends, because both reach the whole runtime.
+        let global = wallpaper.output_global;
+        self.log
+            .error("wallpaper.render", "a background could not be drawn");
+        self.destroy_wallpaper(global);
     }
 
-    /// The decoded image for one output, kept until the choice or the surface changes.
+    /// Decodes the chosen image for one output, unless that output already holds it.
     ///
-    /// Decoded here rather than left to the renderer, whose own path is bounded at five hundred
-    /// and twelve pixels for previews and icons. Held rather than decoded per frame: a frame is
-    /// owed every time anything above this redraws, and a wallpaper changes when somebody picks
-    /// one.
-    fn wallpaper_pixels(&mut self, path: &std::path::Path, width: i32, height: i32) -> bool {
-        if self
-            .wallpaper_decoded
-            .as_ref()
+    /// Never asks for more pixels than the file has. Covering a portrait monitor with a
+    /// landscape image wants more width than the source owns, and inventing it here costs
+    /// seconds of blocked event loop for a magnification the GPU does while drawing.
+    fn ensure_wallpaper_pixels(
+        &mut self,
+        index: usize,
+        path: &std::path::Path,
+        width: i32,
+        height: i32,
+    ) -> bool {
+        let held = self
+            .wallpapers
+            .at_mut(index)
+            .and_then(|wallpaper| wallpaper.decoded.as_ref())
             .is_some_and(|(kept, kept_width, kept_height, _)| {
                 kept == path && *kept_width == width && *kept_height == height
-            })
-        {
+            });
+        if held {
             return true;
         }
-        let Ok(size) = u32::try_from(width.max(height)) else {
-            return false;
-        };
-        match crate::platform::icon::decode_wallpaper(path, size, size) {
+        let (request_width, request_height) = self.wallpaper_request(path, width, height);
+        match crate::platform::icon::decode_wallpaper(path, request_width, request_height) {
             Ok(pixels) => {
-                self.wallpaper_decoded = Some((path.to_path_buf(), width, height, pixels));
+                if let Some(wallpaper) = self.wallpapers.at_mut(index) {
+                    wallpaper.decoded = Some((path.to_path_buf(), width, height, pixels));
+                }
                 true
             }
             Err(error) => {
@@ -325,10 +350,36 @@ impl ResidentRuntime {
                     "wallpaper.decode",
                     &format!("{path:?} is unusable: {error}"),
                 );
-                self.wallpaper_decoded = None;
+                if let Some(wallpaper) = self.wallpapers.at_mut(index) {
+                    wallpaper.decoded = None;
+                }
                 false
             }
         }
+    }
+
+    /// The size to decode at: what covers the output, capped by what the file actually holds.
+    ///
+    /// Without a readable header — a vector source, or a format whose size this cannot find —
+    /// the larger edge is asked for instead, which still covers most arrangements.
+    fn wallpaper_request(&self, path: &std::path::Path, width: i32, height: i32) -> (u32, u32) {
+        let fallback = u32::try_from(width.max(height)).unwrap_or(1).max(1);
+        let Some((source_width, source_height)) = std::fs::read(path)
+            .ok()
+            .and_then(|bytes| crate::platform::icon::probe_dimensions(&bytes))
+        else {
+            return (fallback, fallback);
+        };
+        let Some((_, _, covered_width, covered_height)) = crate::platform::wallpaper::cover(
+            (width as f32, height as f32),
+            (source_width as f32, source_height as f32),
+        ) else {
+            return (fallback, fallback);
+        };
+        (
+            (covered_width.ceil().max(1.0) as u32).min(source_width),
+            (covered_height.ceil().max(1.0) as u32).min(source_height),
+        )
     }
 
     fn destroy_wallpaper(&mut self, output_global: u32) {
