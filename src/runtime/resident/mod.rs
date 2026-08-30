@@ -99,6 +99,40 @@ mod bar;
 
 /// The bar's own layer. `bottom`, matching the reference: a fullscreen window is asking to be
 /// the whole screen, and a bar that stayed painted over it would be refusing.
+/// How many stretches one turn of the loop is divided into: the Wayland dispatch that carries
+/// this client's callbacks, the bus, the timers, the workers' descriptors, and the upkeep that
+/// closes the turn.
+const TURN_PHASES: usize = 5;
+/// How much of a slow turn a stretch must hold to be worth naming. A turn is only reported at
+/// all once it is long, and naming every stretch of it would bury the one that mattered under
+/// four that did not.
+const TURN_PHASE_SHARE: u32 = 10;
+
+/// Where a slow turn's time went, longest first, as a sentence to hang off the duration.
+///
+/// Only the stretches holding a tenth of it or more, because the point is to name the one that
+/// blocked rather than to account for every microsecond: a turn spent entirely in one place says
+/// so in one clause, and one spread evenly across five says that by naming none of them.
+fn turn_breakdown(phases: &[(&'static str, Duration)]) -> String {
+    let total: Duration = phases.iter().map(|(_, spent)| *spent).sum();
+    if total.is_zero() {
+        return String::new();
+    }
+    let mut named: Vec<_> = phases
+        .iter()
+        .filter(|(_, spent)| spent.as_micros() * u128::from(TURN_PHASE_SHARE) >= total.as_micros())
+        .collect();
+    named.sort_by_key(|(_, spent)| std::cmp::Reverse(*spent));
+    if named.is_empty() {
+        return String::new();
+    }
+    let parts: Vec<_> = named
+        .iter()
+        .map(|(name, spent)| format!("{name} {}ms", spent.as_millis()))
+        .collect();
+    format!(", in {}", parts.join(" then "))
+}
+
 const LAYER_BOTTOM: u32 = 1;
 const LAYER_TOP: u32 = 2;
 /// The toast and the pairing question request this, one level above `LAYER_TOP` — an urgent,
@@ -1202,18 +1236,12 @@ impl ResidentRuntime {
         self.connect_tray();
         self.connect_compositor();
         self.connect_wayland();
-        // When the last turn stopped waiting and started working. Everything this loop does
-        // outside the poll is supposed to be brief; the poll itself is supposed to be long, so
-        // timing the whole turn would report sleeping as if it were work.
-        let mut working_since: Option<Instant> = None;
+        // Where a turn's work went, refilled every turn and never regrown. Kept because a turn
+        // that took a second is a fault, and one that only says how long it took leaves the
+        // reader exactly where `/proc` counters left this shell's author: certain that something
+        // blocked, with no idea what.
+        let mut phases: Vec<(&'static str, Duration)> = Vec::with_capacity(TURN_PHASES);
         loop {
-            // A turn that took a second did not take a second doing this shell's work. It was
-            // blocked in something that had no business blocking, which is a class of fault
-            // rather than one fault: the swap that caused it once is timed where it lives, and
-            // this catches whichever call does it next.
-            if let Some(started) = working_since.take() {
-                log::slow("loop.turn", started.elapsed(), "");
-            }
             // Whatever the last turn's overlays left behind. Here rather than where they are
             // launched: a press is not when the thing it opened has finished, and the loop is the
             // one place that comes back around after it has.
@@ -1379,8 +1407,21 @@ impl ResidentRuntime {
                 }
                 return Err("unable to poll notification runtime file descriptors".into());
             }
-            working_since = Some(Instant::now());
+            // Everything this loop does outside the poll is supposed to be brief; the poll
+            // itself is supposed to be long, so timing the whole turn would report sleeping as
+            // if it were work.
+            let turn_started = Instant::now();
+            phases.clear();
+            // Wayland dispatch is where this client's callbacks run, so it carries the input
+            // this turn received and the frame it drew — a swap included.
             self.finish_wayland(wayland_index.map(|index| fds[index].revents))?;
+            let mut mark = turn_started;
+            let mut phase = |name: &'static str, phases: &mut Vec<(&'static str, Duration)>| {
+                let now = Instant::now();
+                phases.push((name, now.saturating_duration_since(mark)));
+                mark = now;
+            };
+            phase("wayland", &mut phases);
             let glib_revents: Vec<_> = fds[glib_start..glib_start + plan.count()]
                 .iter()
                 .map(|fd| fd.revents)
@@ -1399,6 +1440,7 @@ impl ResidentRuntime {
             {
                 self.toggle_center(None);
             }
+            phase("dbus", &mut phases);
             let now = self.now();
             if let Some(timer_index) = timer_index {
                 let revents = fds[timer_index].revents;
@@ -1460,6 +1502,7 @@ impl ResidentRuntime {
             if stats_fired || self.stats_timer.is_due(now) {
                 self.advance_stats();
             }
+            phase("timers", &mut phases);
             if backlight_worker_index.is_some_and(|index| fds[index].revents & POLLIN != 0) {
                 self.drain_backlight_snapshots();
             }
@@ -1497,6 +1540,7 @@ impl ResidentRuntime {
             if theme_index.is_some_and(|index| fds[index].revents != 0) {
                 self.hint_theme_reload();
             }
+            phase("workers", &mut phases);
             self.settle_theme();
             self.drain_pairing();
             // Before anything reads the column: a toast that stopped being visible this turn has
@@ -1515,6 +1559,17 @@ impl ResidentRuntime {
             self.resolve_presentation();
             self.sweep_measurements();
             self.persist_history();
+            phase("upkeep", &mut phases);
+            drop(phase);
+            // A turn that took a second did not take a second doing this shell's work. It was
+            // blocked in something that had no business blocking, which is a class of fault
+            // rather than one fault: the swap that caused it once is timed where it lives, and
+            // this catches whichever call does it next — and now says which one.
+            log::slow(
+                "loop.turn",
+                turn_started.elapsed(),
+                &turn_breakdown(&phases),
+            );
         }
     }
 
@@ -6788,6 +6843,57 @@ mod tests {
     use super::*;
     use crate::notification::toast_stack::surface_height;
     use crate::platform::icon::IconPixels;
+
+    #[test]
+    fn a_turn_spent_in_one_place_names_that_place_and_nothing_else() {
+        let breakdown = turn_breakdown(&[
+            ("wayland", Duration::from_millis(190)),
+            ("dbus", Duration::from_millis(1)),
+            ("timers", Duration::ZERO),
+            ("workers", Duration::from_millis(2)),
+            ("upkeep", Duration::ZERO),
+        ]);
+
+        // The whole point: 193ms and a reader who still has to guess is 193ms wasted twice.
+        assert_eq!(breakdown, ", in wayland 190ms");
+    }
+
+    #[test]
+    fn the_stretches_that_held_it_are_named_longest_first() {
+        let breakdown = turn_breakdown(&[
+            ("wayland", Duration::from_millis(40)),
+            ("dbus", Duration::from_millis(60)),
+            ("timers", Duration::ZERO),
+            ("workers", Duration::ZERO),
+            ("upkeep", Duration::ZERO),
+        ]);
+
+        assert_eq!(breakdown, ", in dbus 60ms then wayland 40ms");
+    }
+
+    #[test]
+    fn a_turn_spread_evenly_names_every_stretch_because_none_of_them_stands_out() {
+        // Five stretches of a fifth each all clear the share, so all five are named. That is the
+        // honest answer rather than a failure of the filter: a turn with nothing dominating it
+        // was not blocked in one place, and a reader who sees five clauses knows to stop looking
+        // for the one call that did it.
+        let even = Duration::from_millis(20);
+        let breakdown = turn_breakdown(&[
+            ("wayland", even),
+            ("dbus", even),
+            ("timers", even),
+            ("workers", even),
+            ("upkeep", even),
+        ]);
+
+        assert_eq!(breakdown.matches("then").count(), 4);
+    }
+
+    #[test]
+    fn a_turn_that_took_no_time_has_nothing_to_say_about_where() {
+        assert_eq!(turn_breakdown(&[("wayland", Duration::ZERO)]), "");
+        assert_eq!(turn_breakdown(&[]), "");
+    }
 
     #[test]
     fn stale_snapshot_epoch_is_rejected_after_reconnect() {
