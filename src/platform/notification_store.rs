@@ -13,7 +13,9 @@ use crate::platform::secure_dir::{
     DirectoryAccess, create_private_file, open_or_create_directory, open_private_file,
     rename_child, sync_directory, unlink_child,
 };
-use crate::platform::state_dir::{StateRoot, open_state_home, resolve_state_root};
+use crate::platform::state_dir::{
+    APPLICATION_DIRECTORY, StateRoot, open_state_home, resolve_state_root,
+};
 use std::collections::hash_map::DefaultHasher;
 use std::collections::{HashMap, HashSet};
 use std::fs::File;
@@ -24,7 +26,6 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 use std::thread::{self, JoinHandle};
 
-const APPLICATION_DIRECTORY: &str = "wayface";
 const STORE_DIRECTORY: &str = "notifications";
 const HISTORY_NAME: &str = "history";
 const HISTORY_TEMPORARY: &str = "history.new";

@@ -20,6 +20,7 @@ pub(crate) const O_WRONLY: u64 = 1;
 pub(crate) const O_RDWR: u64 = 2;
 pub(crate) const O_EXCL: u64 = 0o200;
 pub(crate) const O_CREAT: u64 = 0o100;
+pub(crate) const O_APPEND: u64 = 0o2000;
 pub(crate) const O_CLOEXEC: u64 = 0o2000000;
 pub(crate) const O_DIRECTORY: u64 = 0o200000;
 

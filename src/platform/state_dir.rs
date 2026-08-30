@@ -13,6 +13,10 @@ use crate::platform::secure_dir::{DirectoryAccess, open_or_create_directory, ope
 use std::env;
 use std::os::fd::{AsRawFd, OwnedFd};
 
+/// The one directory this shell owns beneath the state home. Everything it keeps between runs
+/// lives under this name, so a person clearing it out has exactly one thing to delete.
+pub(crate) const APPLICATION_DIRECTORY: &str = "wayface";
+
 /// XDG's documented default when `$XDG_STATE_HOME` is unset or empty.
 const STATE_HOME_FALLBACK: [&str; 2] = [".local", "state"];
 
