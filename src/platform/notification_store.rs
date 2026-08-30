@@ -11,11 +11,11 @@ use crate::notification::model::{
 use crate::platform::icon::IconPixels;
 use crate::platform::secure_dir::{
     DirectoryAccess, create_private_file, open_or_create_directory, open_private_file,
-    open_root_path, rename_child, sync_directory, unlink_child,
+    rename_child, sync_directory, unlink_child,
 };
+use crate::platform::state_dir::{StateRoot, open_state_home, resolve_state_root};
 use std::collections::hash_map::DefaultHasher;
 use std::collections::{HashMap, HashSet};
-use std::env;
 use std::fs::File;
 use std::hash::Hasher;
 use std::io::{Read, Write};
@@ -54,18 +54,6 @@ const RETENTION_BYTES: usize = 64 * 1024 * 1024;
 const MAXIMUM_RECORDS: usize = 500;
 const MAXIMUM_ACTIONS: usize = 8;
 const MAXIMUM_LINKS: usize = 16;
-/// XDG's documented default when `$XDG_STATE_HOME` is unset or empty.
-const STATE_HOME_FALLBACK: [&str; 2] = [".local", "state"];
-
-/// Where the state root comes from, resolved before any descriptor is opened.
-#[derive(Debug, Clone, PartialEq, Eq)]
-enum StateRoot {
-    /// An absolute `$XDG_STATE_HOME`.
-    Explicit(String),
-    /// An absolute `$HOME`, with `.local/state` opened beneath it.
-    HomeRelative(String),
-}
-
 /// The opened notification store directory. Holding every ancestor descriptor keeps later
 /// operations bound to the exact directories that were validated.
 #[derive(Debug)]
@@ -1211,49 +1199,6 @@ fn unescape(value: &str) -> Result<String, String> {
     Ok(unescaped)
 }
 
-/// The one place that reads the environment.
-fn resolve_state_root() -> Result<StateRoot, String> {
-    let state_home = env::var_os("XDG_STATE_HOME")
-        .map(|value| value.into_string())
-        .transpose()
-        .map_err(|_| "XDG_STATE_HOME is not valid UTF-8".to_string())?;
-    let home = env::var_os("HOME")
-        .map(|value| value.into_string())
-        .transpose()
-        .map_err(|_| "HOME is not valid UTF-8".to_string())?;
-    state_root_from(state_home.as_deref(), home.as_deref())
-}
-
-/// Pure selection between the two roots. An empty `$XDG_STATE_HOME` counts as unset, which is
-/// what the XDG base directory specification requires.
-fn state_root_from(state_home: Option<&str>, home: Option<&str>) -> Result<StateRoot, String> {
-    if let Some(path) = state_home.filter(|path| !path.is_empty()) {
-        return Ok(StateRoot::Explicit(path.to_owned()));
-    }
-    home.map(|home| StateRoot::HomeRelative(home.to_owned()))
-        .ok_or_else(|| "XDG_STATE_HOME or HOME is required for notification history".into())
-}
-
-/// Opens the state home, creating `.local/state` beneath `$HOME` when it is missing.
-///
-/// Shared XDG ancestors only have to be owned by this user. Requiring `0700` of them would
-/// disable storage on any ordinary system, where `~/.local` is `0755`.
-fn open_state_home(root: StateRoot) -> Result<OwnedFd, String> {
-    match root {
-        StateRoot::Explicit(path) => {
-            open_root_path("XDG_STATE_HOME", &path, DirectoryAccess::Owned)
-        }
-        StateRoot::HomeRelative(home) => {
-            let mut directory = open_root_path("HOME", &home, DirectoryAccess::Owned)?;
-            for name in STATE_HOME_FALLBACK {
-                directory =
-                    open_or_create_directory(directory.as_raw_fd(), name, DirectoryAccess::Owned)?;
-            }
-            Ok(directory)
-        }
-    }
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1826,34 +1771,6 @@ mod tests {
 
         assert!(error.contains("size bound"));
         let _ = fs::remove_dir_all(&root);
-    }
-
-    #[test]
-    fn an_explicit_state_home_wins_over_home() {
-        assert_eq!(
-            state_root_from(Some("/explicit/state"), Some("/home/tester")),
-            Ok(StateRoot::Explicit("/explicit/state".into()))
-        );
-    }
-
-    #[test]
-    fn an_absent_or_empty_state_home_falls_back_to_home() {
-        for state_home in [None, Some("")] {
-            assert_eq!(
-                state_root_from(state_home, Some("/home/tester")),
-                Ok(StateRoot::HomeRelative("/home/tester".into()))
-            );
-        }
-        assert!(state_root_from(None, None).is_err());
-    }
-
-    #[test]
-    fn a_relative_state_home_is_refused_before_any_descriptor_opens() {
-        let error = open_state_home(StateRoot::Explicit("relative/state".into()))
-            .expect_err("a relative root is unusable");
-
-        assert!(error.contains("XDG_STATE_HOME"));
-        assert!(error.contains("absolute"));
     }
 
     #[test]

@@ -35,6 +35,7 @@ mod screenshot_notification;
 pub mod secret_agent;
 pub mod secure_dir;
 mod settings;
+pub mod state_dir;
 pub mod system_bus;
 pub mod system_services;
 pub mod system_services_worker;
