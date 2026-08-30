@@ -5065,11 +5065,19 @@ impl ResidentRuntime {
         // An opening that will never finish, because there is no longer anything opening.
         self.center_openings = HashMap::new();
         let synthetic = self.uses_synthetic_proxies();
+        // Only when the pointer was on the panel that is going. `resolve_presentation` runs
+        // every turn of the loop and tears this down whenever the centre is not open — which is
+        // nearly always — so clearing the accumulator here cleared it a hundred times a second,
+        // and what it cleared was travel the bar had gathered under a finger.
+        //
+        // A wheel never felt it: the compositor counts its detents and the gathered travel is
+        // not what a wheel uses. A finger has nothing else, so a touchpad only ever worked when
+        // one report was a whole step by itself — which is to say when the swipe was fast.
         if self.pointer_focus == PointerFocus::Center {
             self.pointer_focus = PointerFocus::None;
+            self.pointer_axis.reset();
         }
         self.keyboard_on_center = false;
-        self.pointer_axis.reset();
         // SAFETY: the center surface owns every proxy it destroys here.
         unsafe { self.center.destroy(synthetic) };
     }
@@ -7576,6 +7584,41 @@ mod tests {
         runtime.pairing_link = None;
         assert_eq!(runtime.link_wakeup(60_000), 60_000);
         assert_eq!(runtime.link_wakeup(-1), -1);
+    }
+
+    /// Tearing down a panel that is not there does nothing, and touches nothing.
+    ///
+    /// `resolve_presentation` runs on every turn of the loop, and it tears the notification
+    /// centre down whenever the centre is not open — which is nearly always. That teardown ran
+    /// its whole body each time, and part of its body was clearing the scroll accumulator.
+    ///
+    /// So every turn of the loop threw away travel gathered on the bar. A wheel never noticed:
+    /// its detents are counted by the compositor and the gathered travel is not what it uses. A
+    /// finger has nothing else — so a touchpad only ever worked when one single report was a
+    /// whole step by itself, which is to say when the swipe was fast. Reported exactly that way,
+    /// four times, and this is what it was.
+    #[test]
+    fn tearing_down_a_panel_that_is_not_there_keeps_what_the_bar_was_gathering() {
+        let mut runtime = runtime_with_notification();
+        assert!(runtime.center.surface.is_null(), "no centre is open here");
+
+        // Half a step of finger, gathered on the bar.
+        runtime
+            .pointer_axis
+            .source(crate::runtime::scroll::AxisSource::Finger);
+        runtime.pointer_axis.accumulate(10 * 256);
+        assert_eq!(runtime.pointer_axis.frame(Duration::from_millis(0)), 0);
+
+        // A turn of the loop, which tears down a centre that was never up.
+        runtime.destroy_center();
+
+        // The other half arrives and the two make a step, as they would have without the turn.
+        runtime.pointer_axis.accumulate(10 * 256);
+        assert_eq!(
+            runtime.pointer_axis.frame(Duration::from_millis(10)),
+            1,
+            "a turn of the loop threw away what the bar had gathered"
+        );
     }
 
     /// Input follows the question, because the panel it opens over holds a grab of its own.
