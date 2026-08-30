@@ -1380,6 +1380,39 @@ pub(crate) fn command_arguments(path: &Path) -> Result<[OsString; 8], String> {
     ])
 }
 
+/// Where an image sits on an output so that it covers it whole.
+///
+/// The rule the previous daemon used by default, and so the one this shell has always shown:
+/// scale until neither edge falls short, centre it, and let the surface clip whatever hangs
+/// over. Every other arrangement — fitting inside, stretching, tiling — is a different answer
+/// to the same question, and this is the one already in front of you.
+///
+/// Returned in the output's own pixels, with the origin free to be negative: that is what
+/// overflow looks like, and the caller draws it rather than trimming it.
+pub(crate) fn cover(output: (f32, f32), image: (f32, f32)) -> Option<(f32, f32, f32, f32)> {
+    let ((screen_width, screen_height), (image_width, image_height)) = (output, image);
+    if !(screen_width > 0.0 && screen_height > 0.0 && image_width > 0.0 && image_height > 0.0) {
+        return None;
+    }
+    if !(screen_width.is_finite()
+        && screen_height.is_finite()
+        && image_width.is_finite()
+        && image_height.is_finite())
+    {
+        return None;
+    }
+    // The larger of the two scales is what leaves no gap; the smaller would leave one edge short.
+    let scale = (screen_width / image_width).max(screen_height / image_height);
+    let width = image_width * scale;
+    let height = image_height * scale;
+    Some((
+        (screen_width - width) / 2.0,
+        (screen_height - height) / 2.0,
+        width,
+        height,
+    ))
+}
+
 fn is_regular_file(path: &Path) -> bool {
     fs::symlink_metadata(path).is_ok_and(|metadata| metadata.file_type().is_file())
 }
@@ -1483,6 +1516,42 @@ mod tests {
     use super::*;
     use std::os::unix::ffi::OsStringExt;
     use std::time::{SystemTime, UNIX_EPOCH};
+
+    #[test]
+    fn an_image_wider_than_its_output_keeps_its_height_and_overflows_sideways() {
+        // 32:9 onto 16:9. Height matches exactly; the extra width hangs off both edges evenly.
+        let (x, y, width, height) = cover((1920.0, 1080.0), (3840.0, 1080.0)).expect("covers");
+
+        assert_eq!((y, height), (0.0, 1080.0));
+        assert_eq!(width, 3840.0);
+        assert_eq!(x, -960.0, "the overflow is split, not pushed to one side");
+    }
+
+    #[test]
+    fn an_image_taller_than_its_output_keeps_its_width_and_overflows_upwards() {
+        let (x, y, width, height) = cover((1920.0, 1080.0), (1920.0, 2160.0)).expect("covers");
+
+        assert_eq!((x, width), (0.0, 1920.0));
+        assert_eq!(height, 2160.0);
+        assert_eq!(y, -540.0);
+    }
+
+    #[test]
+    fn a_small_image_is_scaled_up_rather_than_left_with_a_gap() {
+        // Covering means covering. Leaving a 640x360 image at its own size would show the
+        // compositor through three quarters of the screen.
+        let (x, y, width, height) = cover((1920.0, 1080.0), (640.0, 360.0)).expect("covers");
+
+        assert_eq!((x, y, width, height), (0.0, 0.0, 1920.0, 1080.0));
+    }
+
+    #[test]
+    fn nothing_with_a_zero_or_impossible_side_is_covered_at_all() {
+        assert_eq!(cover((1920.0, 1080.0), (0.0, 360.0)), None);
+        assert_eq!(cover((0.0, 1080.0), (640.0, 360.0)), None);
+        assert_eq!(cover((1920.0, 1080.0), (f32::NAN, 360.0)), None);
+        assert_eq!(cover((1920.0, f32::INFINITY), (640.0, 360.0)), None);
+    }
 
     fn temporary_directory(name: &str) -> PathBuf {
         let path = std::env::temp_dir().join(format!(

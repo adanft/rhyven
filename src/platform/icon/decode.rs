@@ -327,6 +327,20 @@ pub fn decode_local_image(
     }
 }
 
+/// Decodes a wallpaper at the size a whole output needs, rather than a preview's.
+///
+/// The same readers as the thumbnail below — the difference is only what target size is
+/// admitted. A preview is bounded by what a card can show; a wallpaper is bounded by the
+/// monitor it has to cover, which is an order of magnitude more pixels and still one texture.
+pub fn decode_wallpaper(
+    path: &Path,
+    requested_width: u32,
+    requested_height: u32,
+) -> Result<IconPixels, String> {
+    validate_wallpaper_size(requested_width, requested_height)?;
+    decode_wallpaper_at(path, requested_width, requested_height)
+}
+
 /// Decodes a wallpaper preview, streaming PNG rows into the requested thumbnail.
 pub fn decode_wallpaper_thumbnail(
     path: &Path,
@@ -334,6 +348,15 @@ pub fn decode_wallpaper_thumbnail(
     requested_height: u32,
 ) -> Result<IconPixels, String> {
     validate_requested_size(requested_width, requested_height)?;
+    decode_wallpaper_at(path, requested_width, requested_height)
+}
+
+/// The readers themselves, with the target size already admitted by whichever caller asked.
+fn decode_wallpaper_at(
+    path: &Path,
+    requested_width: u32,
+    requested_height: u32,
+) -> Result<IconPixels, String> {
     if !regular_icon_file(path) {
         return Err("image path is not a regular file".into());
     }
@@ -358,6 +381,29 @@ pub fn decode_wallpaper_thumbnail(
         );
     }
     decode_local_image(path, requested_width, requested_height)
+}
+
+/// The largest edge and pixel count a wallpaper target may ask for.
+///
+/// Wide enough for an eight-thousand-pixel output plus the overflow a crop leaves when the
+/// image and the monitor disagree about their proportions, and no wider: this bounds one
+/// texture, and a texture that cannot be bounded is a monitor's worth of memory per surprise.
+const MAX_WALLPAPER_DIMENSION: u32 = 8192;
+const MAX_WALLPAPER_TARGET_PIXELS: u32 = 8192 * 4320;
+
+fn validate_wallpaper_size(width: u32, height: u32) -> Result<(), String> {
+    let pixels = width
+        .checked_mul(height)
+        .ok_or("requested wallpaper dimensions overflow")?;
+    if width == 0
+        || height == 0
+        || width > MAX_WALLPAPER_DIMENSION
+        || height > MAX_WALLPAPER_DIMENSION
+        || pixels > MAX_WALLPAPER_TARGET_PIXELS
+    {
+        return Err("requested wallpaper dimensions exceed the decoder limit".into());
+    }
+    Ok(())
 }
 
 fn validate_requested_size(width: u32, height: u32) -> Result<(), String> {
