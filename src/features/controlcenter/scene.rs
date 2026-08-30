@@ -669,12 +669,17 @@ impl Layout {
         ))
     }
 
-    /// The bounds a device list is confined to, whether or not its section is the open one.
+    /// The part of the panel that moves: the open section's own viewport when a section is open,
+    /// and the body under the header card otherwise.
     ///
     /// A list whose section is folded away has no detail viewport of its own, so it takes the
     /// panel's own body instead: either way there is one edge past which a card is not there at
     /// all, as opposed to being there and cut.
-    fn list_viewport(self, controls: &[Control]) -> Rect {
+    ///
+    /// It is also the only region a wheel is answered over, and the two are the same rect for the
+    /// same reason — it is the part of the panel that has somewhere to go — so they are read from
+    /// one place rather than measured twice and left to drift apart.
+    pub(crate) fn scroll_viewport(self, controls: &[Control]) -> Rect {
         self.detail_viewport(controls).unwrap_or_else(|| {
             let top = self.panel.y + PANEL_PADDING + HEADER_HEIGHT + ROW_GAP;
             let bottom = self.panel.y + self.panel.height - PANEL_PADDING;
@@ -2423,7 +2428,7 @@ fn draw_row(
             }
         }
         ControlKind::Devices { options } => {
-            let viewport = layout.list_viewport(all);
+            let viewport = layout.scroll_viewport(all);
             for (option, device) in options.iter().enumerate() {
                 let entry = layout.device(all, index, option);
                 // Only a card wholly past an edge is skipped. One the edge crosses is drawn

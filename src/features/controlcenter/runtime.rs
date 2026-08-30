@@ -2536,7 +2536,18 @@ impl OverlayFeature for ControlCenterFeature {
                 effect
             }
             SessionInputEvent::PointerScrolled { rows } if rows != 0 => {
-                let next = self.layout().scroll_by(&self.rows, rows);
+                let layout = self.layout();
+                // A wheel moves what is under it. The header card is fixed and, while a section
+                // is open, so is every card above it — a wheel there was moving a list somewhere
+                // else on the panel, which reads as the panel answering a gesture nobody aimed
+                // at it.
+                if !self
+                    .pointer
+                    .is_some_and(|(x, y)| layout.scroll_viewport(&self.rows).contains(x, y))
+                {
+                    return OverlayEffect::None;
+                }
+                let next = layout.scroll_by(&self.rows, rows);
                 if next == self.scroll {
                     return OverlayEffect::None;
                 }
@@ -3456,19 +3467,98 @@ mod tests {
         assert!(feature.draft.and_then(|draft| draft.settles_at).is_some());
     }
 
-    /// And a wheel anywhere else still moves the list, which is the whole gesture it used to be.
+    /// And a wheel anywhere else in the body still moves the list, which is the whole gesture it
+    /// used to be.
     #[test]
     fn the_wheel_away_from_a_level_still_scrolls() {
         let mut feature = fixture();
         // Short enough that the rows do not all fit, because a list with room for everything has
         // nowhere to scroll to and would pass this without proving anything.
         feature.resized(1920, 240);
+        let body = feature.layout().scroll_viewport(&feature.rows);
+        feature.handle_input(SessionInputEvent::PointerMoved {
+            x: (body.x + body.width * 0.5) as i32,
+            y: (body.y + body.height * 0.5) as i32,
+        });
         feature.pointer_hover = None;
 
         feature.handle_input(SessionInputEvent::PointerScrolled { rows: 3 });
 
         assert!(feature.scroll > 0, "the list moved");
         assert!(feature.draft.is_none(), "and no level was touched");
+    }
+
+    /// The header card is not the list, and a wheel on it is not aimed at the list.
+    #[test]
+    fn the_wheel_on_the_header_card_moves_nothing() {
+        let mut feature = fixture();
+        // The same cramped panel the test above scrolls, so the only difference between them is
+        // where the pointer is.
+        feature.resized(1920, 240);
+        let layout = feature.layout();
+        let body = layout.scroll_viewport(&feature.rows);
+        assert!(
+            layout.panel.y < body.y,
+            "the header stands above the body, or there is nothing to aim at"
+        );
+        feature.handle_input(SessionInputEvent::PointerMoved {
+            x: (layout.panel.x + layout.panel.width * 0.5) as i32,
+            y: (layout.panel.y + (body.y - layout.panel.y) * 0.5) as i32,
+        });
+
+        assert!(matches!(
+            feature.handle_input(SessionInputEvent::PointerScrolled { rows: 3 }),
+            OverlayEffect::None
+        ));
+        assert_eq!(feature.scroll, 0, "the list stayed where it was");
+    }
+
+    /// With a section open, everything above it is fixed too. Those cards are what the open list
+    /// was scrolled past, not part of it.
+    #[test]
+    fn the_wheel_on_a_card_above_an_open_section_moves_nothing() {
+        let mut feature = open_on_the_network_list();
+        // Enough of them that the open list has somewhere to go. One network scrolls nowhere, and
+        // a refusal proved against a list that could not move anyway proves nothing.
+        feature.networks = (0..12)
+            .map(|index| Network {
+                enterprise: false,
+                ssid: format!("Net {index}"),
+                known: false,
+                strength: 70,
+                secured: true,
+                active: false,
+            })
+            .collect();
+        feature.rebuild();
+        feature.resized(1920, 1080);
+        let layout = feature.layout();
+        let detail = layout.scroll_viewport(&feature.rows);
+        assert!(
+            detail.y > layout.panel.y,
+            "the open section starts below something, or there is nothing to aim above it"
+        );
+
+        // Proved to move first, so that refusing it afterwards is a refusal rather than a list
+        // with nowhere to go passing on its own emptiness.
+        feature.handle_input(SessionInputEvent::PointerMoved {
+            x: (detail.x + detail.width * 0.5) as i32,
+            y: (detail.y + detail.height * 0.5) as i32,
+        });
+        feature.handle_input(SessionInputEvent::PointerScrolled { rows: 3 });
+        assert!(feature.scroll > 0, "the open list scrolls");
+        feature.scroll = 0;
+
+        feature.handle_input(SessionInputEvent::PointerMoved {
+            x: (detail.x + detail.width * 0.5) as i32,
+            y: (detail.y - 1.0) as i32,
+        });
+
+        assert!(matches!(
+            feature.handle_input(SessionInputEvent::PointerScrolled { rows: 3 }),
+            OverlayEffect::None
+        ));
+        assert_eq!(feature.scroll, 0, "the open list stayed where it was");
     }
 
     #[test]
