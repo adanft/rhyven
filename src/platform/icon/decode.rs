@@ -469,7 +469,15 @@ pub fn decode_wallpaper(
     if bytes.starts_with(&JPEG_SIGNATURE) {
         return decode_jpeg_unresampled(&bytes, requested_width, requested_height);
     }
-    decode_wallpaper_at(path, requested_width, requested_height)
+    // Everything else reaches exactly one size on its own: the one the file is. A PNG cannot
+    // scale while it inflates, so asking it for anything smaller runs the same box filter over
+    // every pixel it produced — measured at 2700ms for a 5120x2880 source, where the file's own
+    // size takes the copy-through path instead.
+    //
+    // The cost is the difference between the file and what covers, which is bounded: the request
+    // is already capped to the source, so this is never more than that cap gave back.
+    let (width, height) = probe_dimensions(&bytes).unwrap_or((requested_width, requested_height));
+    decode_wallpaper_at(path, width, height)
 }
 
 /// Decodes a wallpaper preview, streaming PNG rows into the requested thumbnail.
@@ -2026,6 +2034,28 @@ mod tests {
                 "{name} was not read at its own size"
             );
         }
+    }
+
+    #[test]
+    fn a_reader_that_cannot_scale_is_asked_for_the_only_size_it_has() {
+        // PNG inflates whole; it reaches exactly one size, the file's own. Asking it for
+        // anything smaller ran a gamma-correct box filter over every pixel it produced, which is
+        // the 2700ms this test exists to keep out. The JPEG rule above missed this because JPEG
+        // can scale and PNG cannot, and the two were fixed as one thing.
+        let mut source = std::path::PathBuf::from(env!("CARGO_MANIFEST_DIR"));
+        source.push("target/wallpaper-probe.png");
+        let Ok(bytes) = std::fs::read(&source) else {
+            return;
+        };
+        let (width, height) = probe_dimensions(&bytes).expect("a size");
+
+        let pixels = decode_wallpaper(&source, width / 2, height / 2).expect("decodes");
+
+        assert_eq!(
+            (pixels.width as u32, pixels.height as u32),
+            (width, height),
+            "a half-size request came back resampled rather than at the file's own size"
+        );
     }
 
     #[test]
