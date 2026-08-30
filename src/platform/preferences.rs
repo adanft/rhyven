@@ -31,6 +31,7 @@ const THEME_FILE: &str = "theme";
 /// machines: the shell ships its own and nobody has to write one.
 const THEMES_FILE: &str = "themes.json";
 const WALLPAPER_FILE: &str = "wallpaper";
+const WALLPAPER_REVEAL_FILE: &str = "wallpaper-reveal";
 /// A preference is short — a theme key, a path. The cap exists so a file replaced by something
 /// enormous cannot be read into memory before being rejected.
 const MAX_BYTES: usize = 4096;
@@ -180,6 +181,16 @@ pub(crate) fn apply_theme(theme: &CatalogueTheme) -> Result<(), String> {
 /// sessions, and a stored path that no longer resolves is not a preference worth acting on.
 pub(crate) fn wallpaper() -> Option<PathBuf> {
     wallpaper_in(&open_existing_directory()?)
+}
+
+/// How one background replaces another, as a bare name in the same directory as the choice.
+///
+/// A word rather than a number, because a file somebody may open and edit should say what it
+/// means. An unrecognised one is not an error worth refusing over — it means the same as having
+/// written nothing, which is the shell's own default.
+pub(crate) fn wallpaper_reveal() -> Option<String> {
+    let directory = open_existing_directory()?;
+    read(&directory, WALLPAPER_REVEAL_FILE).map(|value| value.trim().to_lowercase())
 }
 
 /// Remembers an applied wallpaper. A path that is not absolute is refused rather than stored,

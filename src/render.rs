@@ -273,16 +273,49 @@ pub struct RenderIcon<'a> {
 }
 
 /// A physical local image request with caller-owned bounds and aspect-ratio policy.
+/// The shape one picture takes as it replaces another.
+///
+/// Every one of these answers the same question — which pixels belong to the arriving picture
+/// yet — and differs only in the order it answers it in. `Whole` is the answer for an image that
+/// is simply drawn, which is nearly all of them.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum ImageReveal {
+    #[default]
+    Whole,
+    /// All of it at once, growing stronger.
+    Fade,
+    /// A circle opening from the middle outwards.
+    Disc,
+    /// Blocks arriving in a scattered order.
+    Pixels,
+    /// A curtain crossing from the left, its edge soft and leaning.
+    Wipe,
+}
+
+impl ImageReveal {
+    /// What the shader is told, which is a number because a shader has no enums.
+    const fn as_uniform(self) -> f32 {
+        match self {
+            Self::Whole => 0.0,
+            Self::Fade => 1.0,
+            Self::Disc => 2.0,
+            Self::Pixels => 3.0,
+            Self::Wipe => 4.0,
+        }
+    }
+}
+
 pub struct RenderImage<'a> {
     pub source: &'a Path,
     pub pixels: Option<&'a IconPixels>,
     pub bounds: Rect,
     /// How much of this image reaches the surface, from nothing to all of it.
     ///
-    /// One is every image that is simply drawn. Anything less is one picture being replaced by
-    /// another: both are drawn, the arriving one over the leaving one, and this is what decides
-    /// how far along that is.
+    /// One is every image that is simply drawn. Anything less dims the whole of it evenly.
     pub opacity: f32,
+    /// The shape this image takes as it arrives over another, and how far along that is.
+    pub reveal: ImageReveal,
+    pub progress: f32,
     /// Physical radius used by the image shader's antialiased clip.
     pub corner_radius: f32,
 }
@@ -1344,6 +1377,8 @@ impl Renderer {
         let image_bounds = unsafe { glGetUniformLocation(program, c"u_image_bounds".as_ptr()) };
         let corner_radius = unsafe { glGetUniformLocation(program, c"u_corner_radius".as_ptr()) };
         let opacity = unsafe { glGetUniformLocation(program, c"u_opacity".as_ptr()) };
+        let reveal = unsafe { glGetUniformLocation(program, c"u_reveal".as_ptr()) };
+        let progress = unsafe { glGetUniformLocation(program, c"u_progress".as_ptr()) };
         let sampler = unsafe { glGetUniformLocation(program, c"u_image".as_ptr()) };
         if position < 0
             || texcoord < 0
@@ -1351,6 +1386,8 @@ impl Renderer {
             || image_bounds < 0
             || corner_radius < 0
             || opacity < 0
+            || reveal < 0
+            || progress < 0
             || sampler < 0
         {
             return Err(
@@ -1399,6 +1436,8 @@ impl Renderer {
             );
             glUniform1f(corner_radius, image.corner_radius);
             glUniform1f(opacity, image.opacity);
+            glUniform1f(reveal, image.reveal.as_uniform());
+            glUniform1f(progress, image.progress);
             glUniform1i(sampler, 0);
             glActiveTexture(GL_TEXTURE0);
             glBindTexture(GL_TEXTURE_2D, texture.texture);
@@ -1673,8 +1712,50 @@ uniform sampler2D u_image;
     uniform highp vec4 u_image_bounds;
     uniform float u_corner_radius;
     uniform float u_opacity;
+    uniform float u_reveal;
+    uniform float u_progress;
 varying highp vec2 v_texcoord;
 varying highp vec2 v_local;
+
+/// Which pixels of this image have arrived yet, from none of them to all.
+///
+/// One picture replacing another is a question asked per pixel rather than per frame: the
+/// shapes below differ only in the order they answer it in. A soft edge on each, because a hard
+/// one is a cut travelling across the screen rather than a picture arriving.
+float reveal_mask(highp vec2 local, highp vec2 size) {
+    highp float t = clamp(u_progress, 0.0, 1.0);
+    if (u_reveal < 0.5) {
+        return 1.0;
+    }
+    if (u_reveal < 1.5) {
+        return t;
+    }
+    if (u_reveal < 2.5) {
+        // A circle opening from the middle. Measured in pixels rather than in the unit square,
+        // so it stays a circle on a screen that is not one.
+        highp vec2 centered = local - size * 0.5;
+        highp float longest = length(size * 0.5);
+        highp float radius = t * (longest + longest * 0.15);
+        highp float softness = max(longest * 0.06, 1.0);
+        return 1.0 - smoothstep(radius - softness, radius + softness, length(centered));
+    }
+    if (u_reveal < 3.5) {
+        // Blocks arriving in a scattered order rather than in rows, so the picture assembles
+        // from everywhere at once instead of filling like a glass.
+        highp float block = max(min(size.x, size.y) / 24.0, 1.0);
+        highp vec2 cell = floor(local / block);
+        highp float scatter = fract(sin(dot(cell, vec2(12.9898, 78.233))) * 43758.5453);
+        // Each block waits its turn and then takes a short moment of its own, so the edge of the
+        // sweep is a scatter of half-drawn blocks rather than a line of them appearing at once.
+        return clamp((t * 1.35 - scatter * 0.35) * 6.0, 0.0, 1.0);
+    }
+    // A curtain crossing left to right, its edge soft and leaning, so it reads as something
+    // being drawn across rather than a straight line sliding.
+    highp float lean = (local.y / max(size.y, 1.0) - 0.5) * 0.18;
+    highp float band = max(size.x * 0.18, 1.0);
+    highp float edge = (t * (size.x + band * 2.0)) - band;
+    return 1.0 - smoothstep(edge, edge + band, local.x + lean * size.x);
+}
 
 float rounded_rect_distance(vec2 centered, vec2 half_size) {
     vec2 q = abs(centered) - half_size;
@@ -1691,7 +1772,8 @@ void main() {
         discard;
     }
     vec4 premultiplied = vec4(sample.rgb * sample.a, sample.a);
-    gl_FragColor = premultiplied * coverage * clamp(u_opacity, 0.0, 1.0);
+    float revealed = reveal_mask(v_local, size);
+    gl_FragColor = premultiplied * coverage * clamp(u_opacity, 0.0, 1.0) * revealed;
 }"#;
 
 unsafe fn create_image_program() -> Result<u32, String> {

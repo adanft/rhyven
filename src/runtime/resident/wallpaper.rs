@@ -31,6 +31,26 @@ pub(super) struct DecodedWallpaper {
     pub(super) pixels: crate::platform::icon::IconPixels,
 }
 
+/// Which shape a change takes, read from the same directory the choice lives in.
+///
+/// Named rather than numbered so the file says what it means to anybody who opens it, and
+/// anything unrecognised falls back to the fade rather than refusing: a misspelling should cost
+/// a different animation, not a background.
+fn chosen_reveal() -> crate::render::ImageReveal {
+    reveal_named(crate::platform::preferences::wallpaper_reveal().as_deref())
+}
+
+/// The naming alone, so what the file may say is pinned without a file.
+fn reveal_named(written: Option<&str>) -> crate::render::ImageReveal {
+    use crate::render::ImageReveal;
+    match written {
+        Some("disc" | "circle" | "circulo") => ImageReveal::Disc,
+        Some("pixels" | "pixeles" | "blocks") => ImageReveal::Pixels,
+        Some("wipe" | "curtain" | "cortina" | "barrido") => ImageReveal::Wipe,
+        _ => ImageReveal::Fade,
+    }
+}
+
 /// How long one background takes to replace another.
 ///
 /// The daemon this shell replaced faded over a second, and a cut where a fade used to be reads
@@ -44,6 +64,9 @@ pub(super) struct Fade {
     pub(super) from: crate::platform::icon::IconPixels,
     pub(super) source: std::path::PathBuf,
     pub(super) started: Instant,
+    /// Read once when the change begins, so editing the preference mid-change cannot make one
+    /// half of it a different animation from the other.
+    pub(super) reveal: crate::render::ImageReveal,
 }
 
 impl Fade {
@@ -79,9 +102,38 @@ mod tests {
                 },
                 source: std::path::PathBuf::from("/leaving.png"),
                 started,
+                reveal: crate::render::ImageReveal::Fade,
             },
             started,
         )
+    }
+
+    #[test]
+    fn a_named_effect_is_understood_and_anything_else_falls_back() {
+        use crate::render::ImageReveal;
+
+        // The file is meant to be opened and edited, so it takes words, and more than one word
+        // for the same thing where the obvious name differs between languages.
+        for (written, expected) in [
+            ("disc", ImageReveal::Disc),
+            ("circulo", ImageReveal::Disc),
+            ("pixels", ImageReveal::Pixels),
+            ("pixeles", ImageReveal::Pixels),
+            ("wipe", ImageReveal::Wipe),
+            ("cortina", ImageReveal::Wipe),
+            ("fade", ImageReveal::Fade),
+            // A misspelling costs a different animation, not a background.
+            ("dsic", ImageReveal::Fade),
+            ("", ImageReveal::Fade),
+        ] {
+            assert_eq!(
+                reveal_named(Some(written)),
+                expected,
+                "{written:?} was not understood"
+            );
+        }
+        // And nothing written at all is the shell's own default rather than no change shown.
+        assert_eq!(reveal_named(None), ImageReveal::Fade);
     }
 
     #[test]
@@ -387,6 +439,8 @@ impl ResidentRuntime {
                 bounds: Rect::new(x, y, width, height),
                 corner_radius: 0.0,
                 opacity: 1.0,
+                reveal: crate::render::ImageReveal::Whole,
+                progress: 1.0,
             })
         });
         let image = RenderImage {
@@ -394,7 +448,12 @@ impl ResidentRuntime {
             pixels: Some(pixels),
             bounds: Rect::new(x, y, covered_width, covered_height),
             corner_radius: 0.0,
-            opacity: arriving,
+            opacity: 1.0,
+            reveal: self
+                .wallpaper_fade
+                .as_ref()
+                .map_or(crate::render::ImageReveal::Whole, |fade| fade.reveal),
+            progress: arriving,
         };
         let images: Vec<_> = leaving.into_iter().chain(std::iter::once(image)).collect();
         let scene = RenderScene {
@@ -506,6 +565,7 @@ impl ResidentRuntime {
                             from: leaving.pixels,
                             source: leaving.path,
                             started: Instant::now(),
+                            reveal: chosen_reveal(),
                         })
                     });
                     self.wallpaper_image = Some(DecodedWallpaper {

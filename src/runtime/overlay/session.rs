@@ -1796,6 +1796,8 @@ fn physical_images(entries: &[OverlayImage], scale: f32) -> Vec<RenderImage<'_>>
             bounds: scale_rect(image.bounds, scale),
             corner_radius: image.corner_radius * scale,
             opacity: 1.0,
+            reveal: crate::render::ImageReveal::Whole,
+            progress: 1.0,
         })
         .collect()
 }
