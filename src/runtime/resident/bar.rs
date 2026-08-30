@@ -16,6 +16,40 @@ const HYPR_RETRY_INTERVAL: Duration = Duration::from_secs(2);
 /// How long to wait before restarting a dropped audio subscription.
 const AUDIO_RETRY_INTERVAL: Duration = Duration::from_secs(5);
 
+/// How well this shell can hear the sound server.
+///
+/// Three states rather than two, because the middle one existed and said nothing. When the
+/// session manager does not answer, `AudioEvents::start` falls back to watching a helper process
+/// and returns successfully — so a shell running on the fallback looked exactly like one running
+/// on WirePlumber, to the log and to anybody reading it.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(super) enum AudioHealth {
+    /// Subscribed to the session manager, which is what this shell wants.
+    Full,
+    /// The session manager did not answer and a helper process is being watched instead.
+    Degraded,
+    /// Neither answered. The bar keeps everything but its volume.
+    Absent,
+}
+
+/// What this shell is actually listening to, whatever it asked for.
+fn audio_health(events: Option<&AudioEvents>) -> AudioHealth {
+    match events {
+        Some(AudioEvents::Watched(_)) => AudioHealth::Full,
+        Some(AudioEvents::Subscribed(_)) => AudioHealth::Degraded,
+        None => AudioHealth::Absent,
+    }
+}
+
+/// What a change in that is worth saying, if anything.
+///
+/// Silence while nothing changes, so a retry every five seconds does not become a stream — and
+/// a stream is what people learn to filter out. Silence too for a shell that has been fully
+/// connected from the start: this log is deliberately not a record of the shell doing its job.
+fn audio_news(now: AudioHealth, reported: AudioHealth) -> Option<AudioHealth> {
+    (now != reported).then_some(now)
+}
+
 /// How far one notch of the wheel moves a level on the bar. One percent per notch, matching the
 /// reference: fine enough to land exactly where you meant, and a wheel's own repeat rate
 /// supplies the speed.
@@ -668,6 +702,30 @@ impl ResidentRuntime {
         // On the loop's own context, so the signals arrive on the same turn as everything else
         // GLib carries for it and the subscription needs no descriptor of its own.
         self.audio_events = AudioEvents::start(&self.glib);
+        if let Some(health) = audio_news(
+            audio_health(self.audio_events.as_ref()),
+            self.audio_reported_health,
+        ) {
+            self.audio_reported_health = health;
+            match health {
+                // The bar keeps everything but its volume, and this retries every five seconds
+                // without ever having said so.
+                AudioHealth::Absent => self.log.state(
+                    "bar.audio",
+                    "no sound server answering; the bar keeps everything but its volume",
+                ),
+                // The state that existed and was invisible: a helper process stands in for the
+                // session manager, and every reading afterwards comes from the lesser source.
+                AudioHealth::Degraded => self.log.state(
+                    "bar.audio",
+                    "the session manager did not answer; watching a helper process instead",
+                ),
+                AudioHealth::Full => self.log.state(
+                    "bar.audio",
+                    "the session manager answered; volume is live again",
+                ),
+            }
+        }
         if self.audio_events.is_some() {
             self.audio_connection_epoch = self.audio_connection_epoch.wrapping_add(1);
             self.request_audio_refresh();
@@ -1995,6 +2053,24 @@ impl ResidentRuntime {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn each_change_in_what_this_shell_can_hear_is_said_once_and_no_more() {
+        use AudioHealth::{Absent, Degraded, Full};
+
+        // A shell that connects properly says nothing: this log is not a record of it working.
+        assert_eq!(audio_news(Full, Full), None);
+        // Losing the session manager for a helper process is the state that existed and was
+        // invisible, which is the whole reason for three of these rather than two.
+        assert_eq!(audio_news(Degraded, Full), Some(Degraded));
+        // And having said it, the retry five seconds later says nothing more.
+        assert_eq!(audio_news(Degraded, Degraded), None);
+        assert_eq!(audio_news(Absent, Absent), None);
+        // Every other move is news, in both directions.
+        assert_eq!(audio_news(Absent, Degraded), Some(Absent));
+        assert_eq!(audio_news(Full, Absent), Some(Full));
+        assert_eq!(audio_news(Full, Degraded), Some(Full));
+    }
     use std::sync::atomic::{AtomicUsize, Ordering};
     use std::sync::{Arc, mpsc};
 

@@ -692,6 +692,13 @@ struct ResidentRuntime {
     audio: AudioState,
     /// Earliest moment a dropped audio subscription may be restarted.
     audio_retry_at: Instant,
+    /// The last thing said out loud about how well this shell can hear the sound server.
+    ///
+    /// Held so each change is reported once rather than every five seconds for as long as it
+    /// lasts. A retry that speaks each time it fails turns a missing dependency into a stream,
+    /// and a stream is what people filter out. Starts at `Full` so a shell that connects
+    /// properly says nothing at all.
+    audio_reported_health: bar::AudioHealth,
     log: Log,
     /// Icon decoding runs off the event loop; its descriptor joins the poll set.
     icons: Option<IconWorker>,
@@ -1099,6 +1106,7 @@ impl ResidentRuntime {
             audio_worker_start: None,
             audio: AudioState::default(),
             audio_retry_at: Instant::now(),
+            audio_reported_health: bar::AudioHealth::Full,
             log: Log::default(),
             icons: IconWorker::new().ok(),
             icon_cache: IconCache::new(),
@@ -1560,7 +1568,6 @@ impl ResidentRuntime {
             self.sweep_measurements();
             self.persist_history();
             phase("upkeep", &mut phases);
-            drop(phase);
             // A turn that took a second did not take a second doing this shell's work. It was
             // blocked in something that had no business blocking, which is a class of fault
             // rather than one fault: the swap that caused it once is timed where it lives, and
