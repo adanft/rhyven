@@ -897,7 +897,7 @@ pub(crate) fn run() -> Result<(), String> {
     // two are the same silence, and the second is the more interesting of them.
     if crate::runtime::scroll::narrating() {
         log::line(
-            Level::State,
+            Level::Debug,
             "scroll",
             "narrating every axis event; this shell is the one listening",
         );
@@ -6601,9 +6601,11 @@ unsafe extern "C" fn pointer_axis(
     if let Some(app) = unsafe { app(data) }
         && crate::runtime::scroll::narrating()
     {
-        eprintln!(
-            "scroll: axis {axis} value {value} over {:?}",
-            app.pointer_focus
+        let focus = app.pointer_focus;
+        log::line(
+            Level::Debug,
+            "scroll",
+            &format!("axis {axis} value {value} over {focus:?}"),
         );
     }
     if axis == WL_POINTER_AXIS_VERTICAL_SCROLL

@@ -1138,9 +1138,11 @@ impl ResidentRuntime {
         }
         let (x, y) = self.pointer_position;
         if crate::runtime::scroll::narrating() {
-            eprintln!(
-                "scroll: {notches} notch(es) at {x},{y} over {:?}",
-                self.bar_module_at(surface, x, y)
+            let module = self.bar_module_at(surface, x, y);
+            crate::platform::log::line(
+                crate::platform::log::Level::Debug,
+                "scroll",
+                &format!("{notches} notch(es) at {x},{y} over {module:?}"),
             );
         }
         let direction = match self.bar_module_at(surface, x, y) {

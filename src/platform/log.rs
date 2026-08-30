@@ -9,6 +9,12 @@
 //! interval, so a condition that recurs every turn cannot flood the output. And the table of
 //! keys is capped, so a failure that invents new keys cannot grow memory with itself.
 //!
+//! Beneath those sits [`Level::Debug`], which is off unless `WAYFACE_LOG_LEVEL=debug` asks for
+//! it. That is not a retreat from the paragraph above: what is said unconditionally is still
+//! only what a person can act on. Debug is the other thing a log is for — the surrounding
+//! account that makes a failure legible when it does arrive, and the reason a level is worth
+//! configuring at all is precisely that this one is off by default.
+//!
 //! Lines go to standard error and, once [`open_file`] has been called, to a file beneath the
 //! state directory as well. Standard error is where a person running this from a terminal looks;
 //! the file is where the lines survive when the compositor is the one that started us and our
@@ -21,6 +27,7 @@ use crate::platform::secure_dir::{
     rename_child,
 };
 use crate::platform::state_dir::{APPLICATION_DIRECTORY, open_state_home, resolve_state_root};
+use std::ffi::OsStr;
 use std::fs::File;
 use std::io::Write;
 use std::os::fd::{AsRawFd, RawFd};
@@ -34,6 +41,40 @@ const ROTATED_NAME: &str = "wayface.log.1";
 /// the whole cost of the feature on disk, which is the point: a log that can grow without bound
 /// is a log that eventually fills somebody's home directory to report that something is wrong.
 const SIZE_LIMIT: u64 = 1024 * 1024;
+
+/// What asks for the level below the unconditional two.
+const LEVEL_ENV: &str = "WAYFACE_LOG_LEVEL";
+
+/// Whether debug lines are printed. Read once, because a level that could change mid-run would
+/// make two halves of one investigation disagree about what was worth recording.
+static DEBUG: OnceLock<bool> = OnceLock::new();
+
+pub(crate) fn debug_enabled() -> bool {
+    *DEBUG.get_or_init(|| debug_requested(std::env::var_os(LEVEL_ENV).as_deref()))
+}
+
+/// The decision alone, so it can be tested without an environment to mutate.
+///
+/// Only `debug` turns it on. An unrecognised value leaves it off rather than guessing, and says
+/// so: somebody who wrote `verbose` and got silence deserves to be told why, not to conclude the
+/// switch is broken and stop trusting it.
+fn debug_requested(value: Option<&OsStr>) -> bool {
+    let Some(value) = value.and_then(|value| value.to_str()) else {
+        return false;
+    };
+    let value = value.trim();
+    if value.eq_ignore_ascii_case("debug") {
+        return true;
+    }
+    if !value.is_empty() {
+        eprintln!(
+            "wayface {} error log.level: {LEVEL_ENV}={value} is not a level this shell has; \
+             only `debug` turns anything on",
+            stamp()
+        );
+    }
+    false
+}
 
 /// The opened file, or `None` when it could not be opened. Resolved once and never reopened.
 ///
@@ -87,14 +128,20 @@ fn open_log_file_in(directory: RawFd) -> Result<File, String> {
         .map_err(|error| format!("unable to open {LOG_NAME}: {error}"))
 }
 
-/// What a line is about. There is no verbosity setting: both levels are things worth reading,
-/// and a level nobody would disable is not a level worth configuring.
+/// What a line is about.
+///
+/// `Error` and `State` are unconditional, because a shell that could be told to stop reporting
+/// what broke is a shell that will be, and then the report nobody turned back on is the one that
+/// mattered. `Debug` is the level worth configuring: it is off, so turning it on is a decision
+/// somebody makes while looking for something.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) enum Level {
     /// Something failed. The feature it belongs to is degraded or gone.
     Error,
     /// A feature became unavailable or came back. Useful for correlating, not a failure itself.
     State,
+    /// What was happening around the other two. Printed only when asked for.
+    Debug,
 }
 
 impl Level {
@@ -102,6 +149,7 @@ impl Level {
         match self {
             Self::Error => "error",
             Self::State => "state",
+            Self::Debug => "debug",
         }
     }
 }
@@ -149,9 +197,15 @@ impl Log {
 }
 
 /// Writes one line without rate limiting, for conditions that are one-shot by construction —
-/// startup checks and transitions that cannot repeat. Everything that can recur goes through
-/// [`Log`] instead, so the two never diverge in format.
+/// startup checks and transitions that cannot repeat — and for debug narration, where the
+/// repetition is the point: a stream that dropped its repeats would hide exactly the pattern
+/// somebody turned it on to see. Everything else that can recur goes through [`Log`], so the two
+/// never diverge in format.
 pub(crate) fn line(level: Level, key: &'static str, message: &str) {
+    // The one gate, so a direct caller and a rate-limited one cannot disagree about it.
+    if level == Level::Debug && !debug_enabled() {
+        return;
+    }
     let line = format!("wayface {} {} {key}: {message}\n", stamp(), level.label());
     eprint!("{line}");
     // Built whole and written once, so an appending write from another thread lands beside this
@@ -207,6 +261,32 @@ mod tests {
             .read_to_string(&mut text)
             .expect("the file is readable");
         text
+    }
+
+    #[test]
+    fn only_the_word_debug_asks_for_the_level_below_the_unconditional_two() {
+        assert!(debug_requested(Some(OsStr::new("debug"))));
+        // Case and surrounding blanks are how a person types an environment variable, not a
+        // different intent.
+        assert!(debug_requested(Some(OsStr::new("DEBUG"))));
+        assert!(debug_requested(Some(OsStr::new("  Debug  "))));
+    }
+
+    #[test]
+    fn an_absent_or_unrecognised_level_leaves_debug_off() {
+        assert!(!debug_requested(None));
+        assert!(!debug_requested(Some(OsStr::new(""))));
+        // Guessing that `verbose` or `trace` meant debug would make the switch mean whatever the
+        // reader hoped, and the one value that works would stop being discoverable.
+        assert!(!debug_requested(Some(OsStr::new("verbose"))));
+        assert!(!debug_requested(Some(OsStr::new("trace"))));
+        assert!(!debug_requested(Some(OsStr::new("error"))));
+    }
+
+    #[test]
+    fn every_level_is_distinguishable_by_its_label() {
+        let labels = [Level::Error, Level::State, Level::Debug].map(Level::label);
+        assert_eq!(labels, ["error", "state", "debug"]);
     }
 
     #[test]

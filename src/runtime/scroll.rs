@@ -2,13 +2,16 @@ use std::time::Duration;
 
 /// Whether to narrate what arrives on the scroll axis and what this makes of it.
 ///
-/// Off unless `WAYFACE_SCROLL_DIAGNOSTICS` is set to something, because a line per report is a
-/// line a hundred times a second while a finger is moving. On, it is the only way to tell the
-/// three things that look identical from a chair: reports that never arrive, reports that arrive
-/// and never reach a step, and steps that reach nothing willing to act on them.
+/// A line per report is a line a hundred times a second while a finger is moving, so this is off
+/// until somebody asks. On, it is the only way to tell the three things that look identical from
+/// a chair: reports that never arrive, reports that arrive and never reach a step, and steps that
+/// reach nothing willing to act on them.
+///
+/// It used to have a switch of its own. One switch per investigation is how a shell ends up with
+/// a drawer of them, each remembered by whoever added it and nobody else, so this asks the log
+/// what level it is running at like everything else does.
 pub(crate) fn narrating() -> bool {
-    static NARRATING: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-    *NARRATING.get_or_init(|| std::env::var_os("WAYFACE_SCROLL_DIAGNOSTICS").is_some())
+    crate::platform::log::debug_enabled()
 }
 
 /// What is doing the scrolling, as the compositor announces it before each batch.
@@ -137,11 +140,15 @@ impl AxisStepAccumulator {
         let per_step = self.source.units_per_step();
         let steps = self.take_one_step(now, per_step);
         if narrating() {
-            eprintln!(
-                "scroll: {:?} travel={travel}{} holding {} of {per_step} -> {steps}",
-                self.source,
-                if stale { " (fresh gesture)" } else { "" },
-                self.remainder
+            crate::platform::log::line(
+                crate::platform::log::Level::Debug,
+                "scroll",
+                &format!(
+                    "{:?} travel={travel}{} holding {} of {per_step} -> {steps}",
+                    self.source,
+                    if stale { " (fresh gesture)" } else { "" },
+                    self.remainder
+                ),
             );
         }
         steps
@@ -199,9 +206,10 @@ impl AxisStepAccumulator {
         // between one report and the next, and the four places that call it are all supposed to
         // be about the pointer leaving or a surface going away — none of them about scrolling.
         if narrating() && self.remainder != 0 {
-            eprintln!(
-                "scroll:   RESET threw away {} of gathered travel",
-                self.remainder
+            crate::platform::log::line(
+                crate::platform::log::Level::Debug,
+                "scroll",
+                &format!("RESET threw away {} of gathered travel", self.remainder),
             );
         }
         self.remainder = 0;

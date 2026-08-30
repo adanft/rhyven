@@ -145,6 +145,26 @@ fn launched() -> &'static Mutex<Vec<RunningProcess>> {
 }
 
 pub(crate) fn spawn(command: DirectCommand) -> Result<(), ProcessError> {
+    // Every surface this shell opens leaves through here, and until now none of them said so.
+    // A measured sweep could open eight of them in eighty seconds and leave a log holding two
+    // startup lines — nothing broke, so nothing spoke, and a failure arriving into that silence
+    // has nothing around it to be read against.
+    if crate::platform::log::debug_enabled() {
+        let arguments: Vec<_> = command
+            .arguments
+            .iter()
+            .map(|argument| argument.to_string_lossy())
+            .collect();
+        crate::platform::log::line(
+            crate::platform::log::Level::Debug,
+            "process.spawn",
+            &format!(
+                "{} {}",
+                command.program.to_string_lossy(),
+                arguments.join(" ")
+            ),
+        );
+    }
     let process = spawn_tracked(command)?;
     if let Ok(mut launched) = launched().lock() {
         launched.push(process);
