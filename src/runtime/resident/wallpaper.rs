@@ -20,6 +20,17 @@ const WALLPAPER_SIZE: (u32, u32) = (0, 0);
 /// shrink this one, which for a background means a strip of bare compositor along an edge.
 const WALLPAPER_EXCLUSIVE_ZONE: i32 = -1;
 
+/// The one decoded background and what it was decoded for.
+///
+/// Named rather than a tuple because three of its four parts are only meaningful next to a
+/// label: a path, a list of output sizes and an image are not self-describing in that order.
+pub(super) struct DecodedWallpaper {
+    pub(super) path: std::path::PathBuf,
+    /// The outputs this was sized to cover. A set that has since changed means it is stale.
+    pub(super) outputs: Vec<(i32, i32)>,
+    pub(super) pixels: crate::platform::icon::IconPixels,
+}
+
 /// One background, bound to the output it belongs to.
 pub(super) struct Wallpaper {
     pub(super) output_global: u32,
@@ -257,9 +268,10 @@ impl ResidentRuntime {
         // Anything that hangs over an edge is clipped by the surface rather than trimmed here.
         // Different fields of the runtime, so one borrow of the image and one of the surface
         // do not collide. Taken in this order because the scene holds the first.
-        let Some((_, _, pixels)) = self.wallpaper_image.as_ref() else {
+        let Some(decoded) = self.wallpaper_image.as_ref() else {
             return;
         };
+        let pixels = &decoded.pixels;
         let Some(wallpaper) = self.wallpapers.wallpapers.get_mut(index) else {
             return;
         };
@@ -330,7 +342,7 @@ impl ResidentRuntime {
         if self
             .wallpaper_image
             .as_ref()
-            .is_some_and(|(kept, kept_outputs, _)| kept == path && *kept_outputs == outputs)
+            .is_some_and(|kept| kept.path == path && kept.outputs == outputs)
         {
             return true;
         }
@@ -365,7 +377,11 @@ impl ResidentRuntime {
                         result.spent,
                         &format!(" for {} output(s)", result.outputs.len()),
                     );
-                    self.wallpaper_image = Some((result.path, result.outputs, pixels));
+                    self.wallpaper_image = Some(DecodedWallpaper {
+                        path: result.path,
+                        outputs: result.outputs,
+                        pixels,
+                    });
                     self.wallpapers.mark_all_dirty();
                 }
                 Err(error) => self.log.error(

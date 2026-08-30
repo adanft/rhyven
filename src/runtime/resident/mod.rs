@@ -726,11 +726,7 @@ struct ResidentRuntime {
     /// One image for every monitor rather than one each: the framing differs per output and is
     /// done while drawing, so three decodes produced three copies of the same photograph that
     /// differed only in how much of each was shown.
-    wallpaper_image: Option<(
-        std::path::PathBuf,
-        Vec<(i32, i32)>,
-        crate::platform::icon::IconPixels,
-    )>,
+    wallpaper_image: Option<wallpaper::DecodedWallpaper>,
     /// What has been asked of the worker and not yet come back.
     wallpaper_awaiting: Option<(std::path::PathBuf, Vec<(i32, i32)>)>,
     /// What each surface cost this turn, and what they cost together.
