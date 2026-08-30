@@ -31,13 +31,6 @@ pub(crate) fn notify(summary: &str, detail: &str) {
     );
 }
 
-/// Delivers before returning, for an internal worker process that is about to exit.
-pub(crate) fn notify_blocking(summary: &str, detail: &str) {
-    if let Ok(child) = command(summary, detail).spawn() {
-        wait(child);
-    }
-}
-
 fn command(summary: &str, detail: &str) -> Command {
     let mut command = Command::new("notify-send");
     command

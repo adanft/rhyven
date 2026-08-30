@@ -1278,7 +1278,6 @@ impl ResidentRuntime {
     fn run(&mut self) -> Result<(), String> {
         self.restore_history();
         self.start_store_worker();
-        crate::platform::wallpaper::restore();
         self.advance_clock();
         self.advance_stats();
         self.connect_audio();

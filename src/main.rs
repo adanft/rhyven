@@ -63,12 +63,6 @@ fn main() {
                 std::process::exit(1);
             }
         }
-        cli::Command::WallpaperApply(path) => {
-            if let Err(error) = platform::wallpaper::apply_blocking(path) {
-                eprintln!("wayface: {error}");
-                std::process::exit(1);
-            }
-        }
         cli::Command::PowerMenu => {
             if let Err(error) = run_overlay(
                 platform::control::Command::PowerMenu,

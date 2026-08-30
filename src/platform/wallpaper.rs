@@ -1,16 +1,18 @@
-//! Bounded local wallpaper discovery and `awww` application.
+//! Bounded local wallpaper discovery and the choice made from it.
+//!
+//! Applying used to mean handing the file to a separate daemon and hoping. The shell draws its
+//! own background now, so this stores the decision and the surfaces read it — what is left here
+//! is finding the images and remembering which one was picked.
 
-use super::{error_notification, preferences};
+use super::preferences;
 use crate::platform::icon::{IconPixels, decode_wallpaper_thumbnail};
-use std::ffi::{OsStr, OsString};
+use std::ffi::OsStr;
 use std::fs::{self, File, OpenOptions};
 use std::io::{Read, Write};
 use std::os::fd::{AsRawFd, FromRawFd, OwnedFd, RawFd};
 use std::os::unix::ffi::OsStrExt;
 use std::os::unix::fs::{OpenOptionsExt, PermissionsExt};
-use std::os::unix::process::CommandExt;
 use std::path::{Path, PathBuf};
-use std::process::{Command, Stdio};
 use std::sync::{Arc, Condvar, Mutex};
 use std::thread;
 use std::thread::JoinHandle;
@@ -18,7 +20,6 @@ use std::time::{Duration, Instant};
 
 /// How many thumbnails one view of the gallery holds: four columns by three rows.
 pub(crate) const PAGE_SIZE: usize = 12;
-const APPLY_TIMEOUT: Duration = Duration::from_secs(15);
 const THUMBNAIL_QUEUE_CAPACITY: usize = PAGE_SIZE;
 /// Every item yielded by `read_dir` consumes this budget, whether it is usable or not. The
 /// filesystem decides that iteration order, so discovery intentionally promises only the accepted
@@ -139,10 +140,17 @@ impl WallpaperDirectory {
     }
 }
 
+/// Names the directory to look for wallpapers in, overriding the default beneath `$HOME`.
+///
+/// Renamed with the daemon it was named after. Nothing carries the old name forward: it pointed
+/// at a directory rather than at that daemon, and a variable named after something this shell no
+/// longer speaks to would outlive its own meaning.
+const WALLPAPERS_DIR_ENV: &str = "WAYFACE_WALLPAPERS_DIR";
+
 /// Resolves the wallpaper root once at overlay startup.
 pub(crate) fn wallpaper_directory() -> Result<WallpaperDirectory, String> {
     wallpaper_directory_from(
-        std::env::var_os("AWWW_WALLPAPERS_DIR").as_deref(),
+        std::env::var_os(WALLPAPERS_DIR_ENV).as_deref(),
         std::env::var_os("HOME").as_deref(),
     )
 }
@@ -1345,41 +1353,6 @@ fn discover_entries_with<T>(
     Ok(Some(accepted))
 }
 
-/// Re-applies the wallpaper this user last chose.
-///
-/// Called once when the resident process starts, which is what makes the choice outlive a reboot
-/// rather than only a logout. Nothing is applied when nothing was stored, and nothing is stored
-/// again — this is a restore, not a new decision.
-pub(crate) fn restore() {
-    let Some(path) = preferences::wallpaper() else {
-        return;
-    };
-    let task = thread::Builder::new()
-        .name("wayface-wallpaper-restore".into())
-        .spawn(move || {
-            // Silent on failure. A wallpaper daemon that is not up yet at login is ordinary, and
-            // a notification about it would fire on every boot.
-            let _ = apply(path);
-        });
-    drop(task);
-}
-
-pub(crate) fn command_arguments(path: &Path) -> Result<[OsString; 8], String> {
-    if !path.is_absolute() || !is_regular_file(path) {
-        return Err("selected wallpaper is no longer a regular local file".into());
-    }
-    Ok([
-        OsString::from("img"),
-        path.as_os_str().to_owned(),
-        OsString::from("--transition-type"),
-        OsString::from("center"),
-        OsString::from("--transition-duration"),
-        OsString::from("1.0"),
-        OsString::from("--transition-fps"),
-        OsString::from("60"),
-    ])
-}
-
 /// Where an image sits on an output so that it covers it whole.
 ///
 /// The rule the previous daemon used by default, and so the one this shell has always shown:
@@ -1417,103 +1390,22 @@ fn is_regular_file(path: &Path) -> bool {
     fs::symlink_metadata(path).is_ok_and(|metadata| metadata.file_type().is_file())
 }
 
-/// Starts detached wallpaper application that remains alive after the overlay closes.
+/// Remembers the wallpaper somebody picked.
 ///
-/// The choice is remembered before the application is attempted, not after. Applying is what
-/// takes time and what can fail; the user has already made the decision, and losing it because
-/// the compositor's wallpaper daemon was slow to answer would be the wrong outcome. A stored
-/// path that turns out to be unusable is refused on the way back out.
+/// Storing is all this does now. The shell watches the directory this writes into and repaints
+/// its own backgrounds when the path underneath them moves, where this used to hand the file to
+/// a separate daemon and hope.
 pub(crate) fn spawn_detached(path: PathBuf) -> Result<(), String> {
-    spawn_detached_with(
-        path,
-        |path| preferences::set_wallpaper(path).is_some(),
-        |path| {
-            let executable = std::env::current_exe()
-                .map_err(|error| format!("unable to locate the wayface binary: {error}"))?;
-            apply_process_command(&executable, path)
-                .spawn()
-                .map_err(|error| format!("unable to start wallpaper application: {error}"))?;
-            Ok(())
-        },
-    )
-}
-
-fn spawn_detached_with(
-    path: PathBuf,
-    persist: impl FnOnce(&Path) -> bool,
-    launch: impl FnOnce(&Path) -> Result<(), String>,
-) -> Result<(), String> {
-    if !persist(&path) {
-        return Err("unable to write the wallpaper preference".into());
+    if !path.is_absolute() || !is_regular_file(&path) {
+        return Err("selected wallpaper is no longer a regular local file".into());
     }
-    launch(&path)
-}
-
-fn apply_process_command(executable: &Path, path: &Path) -> Command {
-    let mut command = Command::new(executable);
-    command
-        .arg("wallpaper-apply")
-        .arg(path)
-        .process_group(0)
-        .stdin(Stdio::null())
-        .stdout(Stdio::null())
-        .stderr(Stdio::null());
-    command
-}
-
-/// Runs the detached half to completion and reports its failure before this process exits.
-pub(crate) fn apply_blocking(path: PathBuf) -> Result<(), String> {
-    let result = apply(path);
-    if let Err(error) = &result {
-        error_notification::notify_blocking("Wallpaper", error);
-    }
-    result
-}
-
-fn apply(path: PathBuf) -> Result<(), String> {
-    let arguments = command_arguments(&path)?;
-    let mut child = Command::new("awww")
-        .args(arguments)
-        .process_group(0)
-        .stdin(Stdio::null())
-        .stdout(Stdio::null())
-        .stderr(Stdio::null())
-        .spawn()
-        .map_err(|error| awww_start_error(&error))?;
-    let started = Instant::now();
-    loop {
-        if started.elapsed() >= APPLY_TIMEOUT {
-            terminate_and_wait(&mut child);
-            return Err("wallpaper application timed out".into());
-        }
-        match child.try_wait() {
-            Ok(Some(status)) if status.success() => return Ok(()),
-            Ok(Some(status)) => return Err(format!("awww exited with status {status}")),
-            Ok(None) => thread::sleep(Duration::from_millis(10)),
-            Err(error) => {
-                terminate_and_wait(&mut child);
-                return Err(awww_wait_error(&error));
-            }
-        }
-    }
-}
-
-fn awww_start_error(detail: &impl std::fmt::Display) -> String {
-    format!("cannot start awww: {detail}")
-}
-
-fn awww_wait_error(detail: &impl std::fmt::Display) -> String {
-    format!("cannot wait for awww: {detail}")
-}
-
-fn terminate_and_wait(child: &mut std::process::Child) {
-    let _ = child.kill();
-    let _ = child.wait();
+    preferences::set_wallpaper(&path).ok_or_else(|| "unable to remember the wallpaper".to_string())
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::ffi::OsString;
     use std::os::unix::ffi::OsStringExt;
     use std::time::{SystemTime, UNIX_EPOCH};
 
@@ -1563,18 +1455,6 @@ mod tests {
         ));
         fs::create_dir_all(&path).unwrap();
         path
-    }
-
-    #[test]
-    fn detached_apply_dispatches_the_internal_subcommand_with_a_literal_path() {
-        let command = apply_process_command(
-            Path::new("/opt/wayface/bin/wayface"),
-            Path::new("/wall papers/a; b.png"),
-        );
-        let arguments: Vec<_> = command.get_args().collect();
-
-        assert_eq!(command.get_program(), "/opt/wayface/bin/wayface");
-        assert_eq!(arguments, ["wallpaper-apply", "/wall papers/a; b.png"]);
     }
 
     #[test]
@@ -1690,26 +1570,6 @@ mod tests {
     }
 
     #[test]
-    fn persistence_failure_prevents_detached_helper_launch() {
-        let launched = std::cell::Cell::new(0);
-
-        let result = spawn_detached_with(
-            PathBuf::from("/wallpapers/one.png"),
-            |_| false,
-            |_| {
-                launched.set(launched.get() + 1);
-                Ok(())
-            },
-        );
-
-        assert_eq!(
-            result,
-            Err("unable to write the wallpaper preference".into())
-        );
-        assert_eq!(launched.get(), 0);
-    }
-
-    #[test]
     fn wallpaper_directory_prefers_a_nonempty_absolute_override() {
         assert_eq!(
             wallpaper_directory_from(
@@ -1745,40 +1605,6 @@ mod tests {
         assert!(
             wallpaper_directory_from(Some(OsStr::new("relative")), Some(OsStr::new("home")))
                 .is_err()
-        );
-    }
-
-    #[test]
-    fn command_uses_literal_awww_arguments_for_an_absolute_regular_file() {
-        let root = temporary_directory("command");
-        let path = root.join("space name.png");
-        fs::write(&path, []).unwrap();
-        assert_eq!(
-            command_arguments(&path).unwrap(),
-            [
-                "img",
-                path.to_str().unwrap(),
-                "--transition-type",
-                "center",
-                "--transition-duration",
-                "1.0",
-                "--transition-fps",
-                "60",
-            ]
-            .map(OsString::from)
-        );
-        fs::remove_dir_all(root).unwrap();
-    }
-
-    #[test]
-    fn application_failures_include_the_underlying_error_detail() {
-        assert_eq!(
-            awww_start_error(&"missing executable"),
-            "cannot start awww: missing executable"
-        );
-        assert_eq!(
-            awww_wait_error(&"interrupted wait"),
-            "cannot wait for awww: interrupted wait"
         );
     }
 
