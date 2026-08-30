@@ -85,7 +85,7 @@ const TRAILING: [char; 10] = ['.', ',', ';', ':', '!', '?', ')', ']', '}', '"'];
 ///
 /// Ranges already claimed by an anchor are left alone, so a marked-up link whose text happens to
 /// be its own address is not found twice.
-fn autolink(text: &str, links: &mut Vec<BodyLink>) {
+fn autolink(text: &str, seams: &[usize], links: &mut Vec<BodyLink>) {
     let mut index = 0;
     while index < text.len() {
         let Some((start, scheme)) = AUTOLINK_SCHEMES
@@ -108,6 +108,11 @@ fn autolink(text: &str, links: &mut Vec<BodyLink>) {
         let mut end = text[start..]
             .find(|character: char| character.is_whitespace() || character == '<')
             .map_or(text.len(), |at| start + at);
+        // And no further than the first place a tag was taken out, since what follows it was
+        // never part of the same run of text.
+        if let Some(seam) = seams.iter().find(|seam| **seam > start) {
+            end = end.min(*seam);
+        }
         while end > index && text[..end].ends_with(TRAILING) {
             end -= text[..end].chars().next_back().map_or(0, char::len_utf8);
         }
@@ -133,6 +138,10 @@ pub(crate) fn sanitize(raw: &str) -> SanitizedBody {
     let mut text = String::with_capacity(raw.len());
     let mut links = Vec::new();
     let mut open_link: Option<(usize, String)> = None;
+    // Where a tag stood before it was removed. Text either side of one was never adjacent, so an
+    // address cannot run across it: a sender who wrote a link and then emphasised the next word
+    // wrote two things, and joining them sends somebody somewhere they were never offered.
+    let mut seams: Vec<usize> = Vec::new();
     let bytes = raw.as_bytes();
     let mut index = 0;
 
@@ -141,6 +150,9 @@ pub(crate) fn sanitize(raw: &str) -> SanitizedBody {
             b'<' => match parse_tag(raw, index) {
                 Some((tag, next)) => {
                     apply_tag(&tag, &mut text, &mut links, &mut open_link);
+                    if seams.last() != Some(&text.len()) {
+                        seams.push(text.len());
+                    }
                     index = next;
                 }
                 // A `<` that starts no well-formed tag is ordinary text, not a parse failure.
@@ -182,10 +194,10 @@ pub(crate) fn sanitize(raw: &str) -> SanitizedBody {
     if let Some((start, target)) = open_link {
         push_link(&mut links, &text, start..text.len(), target);
     }
-    // After the markup rather than during it, so this looks at the text a person will read:
-    // entities are already decoded and tags are already gone, and an address split across a tag
-    // boundary was never one address.
-    autolink(&text, &mut links);
+    // After the markup rather than during it, so this looks at the text a person will read,
+    // with entities decoded and tags gone. Where those tags stood is carried along, because the
+    // text is now continuous across places it never was.
+    autolink(&text, &seams, &mut links);
     SanitizedBody { text, links }
 }
 
@@ -469,6 +481,19 @@ mod tests {
         assert_eq!(
             body.links.first().map(|link| link.target.as_str()),
             Some(url.as_str())
+        );
+    }
+
+    #[test]
+    fn an_address_stops_where_a_tag_stood() {
+        // Markup is removed before this looks at the text, so what a tag separated becomes
+        // adjacent. A sender who wrote a link and then emphasised the next word wrote two
+        // things, and joining them sends somebody to an address nobody offered.
+        let body = sanitize("https://example.com/x<b>y</b>");
+
+        assert_eq!(
+            body.links.first().map(|link| link.target.as_str()),
+            Some("https://example.com/x")
         );
     }
 
