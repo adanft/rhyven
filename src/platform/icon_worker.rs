@@ -17,9 +17,6 @@ use std::thread::{self, JoinHandle};
 
 const JOB_CAPACITY: usize = 16;
 const RESULT_CAPACITY: usize = 8;
-const ICON_DIAGNOSTICS_MAX_BYTES: usize = 1024;
-const ICON_DIAGNOSTICS_MAX_NAMES: usize = 16;
-const ICON_DIAGNOSTICS_MAX_NAME_BYTES: usize = 128;
 const EFD_CLOEXEC: i32 = 0o2000000;
 const EFD_NONBLOCK: i32 = 0o4000;
 
@@ -59,40 +56,6 @@ pub enum Admission {
     Accepted,
     Full,
     Closed,
-}
-
-struct IconDiagnostics {
-    names: Vec<String>,
-}
-
-impl IconDiagnostics {
-    fn from_environment() -> Option<Self> {
-        let value = std::env::var("WAYFACE_ICON_DIAGNOSTICS").ok()?;
-        let names = parse_icon_diagnostic_names(&value)?
-            .into_iter()
-            .map(str::to_owned)
-            .collect();
-        Some(Self { names })
-    }
-
-    fn matches(&self, icon_name: &str) -> bool {
-        self.names.iter().any(|name| name == icon_name)
-    }
-}
-
-fn parse_icon_diagnostic_names(value: &str) -> Option<Vec<&str>> {
-    if value.is_empty() || value.len() > ICON_DIAGNOSTICS_MAX_BYTES {
-        return None;
-    }
-    let names: Vec<_> = value.split(',').collect();
-    if names.len() > ICON_DIAGNOSTICS_MAX_NAMES
-        || names
-            .iter()
-            .any(|name| name.is_empty() || name.len() > ICON_DIAGNOSTICS_MAX_NAME_BYTES)
-    {
-        return None;
-    }
-    Some(names)
 }
 
 pub struct IconWorker {
@@ -189,15 +152,15 @@ fn run_worker(
     wake: Arc<OwnedFd>,
     cancelled: Arc<AtomicBool>,
 ) {
-    let diagnostics = IconDiagnostics::from_environment();
+    // Asked once, outside the loop: the level cannot change while this thread runs, and a
+    // question per icon would be a question per icon for an answer that never moves.
+    let narrating = crate::platform::log::debug_enabled();
     while let Ok(request) = jobs.recv() {
         if cancelled.load(Ordering::Acquire) {
             break;
         }
         let (resolved, pixels) = resolve_key(&request.key);
-        if let Some(diagnostics) = &diagnostics
-            && diagnostics.matches(&request.key.icon_name)
-        {
+        if narrating {
             report_icon_diagnostic(&request.key, &resolved, &pixels);
         }
         if cancelled.load(Ordering::Acquire) {
@@ -295,9 +258,14 @@ fn report_icon_diagnostic(
         Ok(_) => "none",
         Err(error) => error,
     };
-    eprintln!(
-        "wayface-icon diagnostic desktop_entry={:?} requested={}x{} icon_name={:?} canonical_path={} source_extension={:?} decoded={} error={:?}",
-        key.desktop_entry, key.width, key.height, key.icon_name, path, extension, decoded, error,
+    crate::platform::log::line(
+        crate::platform::log::Level::Debug,
+        "icon.resolve",
+        &format!(
+            "desktop_entry={:?} requested={}x{} icon_name={:?} canonical_path={path} \
+             source_extension={extension:?} decoded={decoded} error={error:?}",
+            key.desktop_entry, key.width, key.height, key.icon_name,
+        ),
     );
 }
 
@@ -470,45 +438,6 @@ mod tests {
         let current = request(2);
         assert!(result_is_current(&current, 2));
         assert!(!result_is_current(&request(1), 2));
-    }
-
-    #[test]
-    fn diagnostic_parser_accepts_exact_comma_separated_names() {
-        assert_eq!(
-            parse_icon_diagnostic_names("btop,chromium,kitty"),
-            Some(vec!["btop", "chromium", "kitty"])
-        );
-    }
-
-    #[test]
-    fn diagnostic_parser_disables_empty_or_oversized_filters() {
-        assert_eq!(parse_icon_diagnostic_names(""), None);
-        assert_eq!(
-            parse_icon_diagnostic_names(&"a".repeat(ICON_DIAGNOSTICS_MAX_BYTES + 1)),
-            None
-        );
-    }
-
-    #[test]
-    fn diagnostic_parser_disables_too_many_or_overlong_names() {
-        assert_eq!(
-            parse_icon_diagnostic_names(&vec!["icon"; ICON_DIAGNOSTICS_MAX_NAMES + 1].join(",")),
-            None
-        );
-        assert_eq!(
-            parse_icon_diagnostic_names(&"a".repeat(ICON_DIAGNOSTICS_MAX_NAME_BYTES + 1)),
-            None
-        );
-    }
-
-    #[test]
-    fn diagnostics_match_only_exact_icon_names() {
-        let diagnostics = IconDiagnostics {
-            names: vec!["btop".into(), "chromium".into()],
-        };
-        assert!(diagnostics.matches("btop"));
-        assert!(!diagnostics.matches("btop-symbolic"));
-        assert!(!diagnostics.matches("chrome"));
     }
 
     #[test]

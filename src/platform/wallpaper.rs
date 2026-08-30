@@ -39,8 +39,6 @@ const THUMBNAIL_CACHE_MAGIC: [u8; 8] = *b"WFTHMB01";
 /// contain-sized and would have kept every portrait blurry from the cache alone.
 const THUMBNAIL_CACHE_VERSION: u32 = 2;
 const THUMBNAIL_CACHE_HEADER_BYTES: usize = 72;
-/// Set to `1` to emit bounded wallpaper thumbnail timing records to stderr.
-const THUMBNAIL_TIMING_ENV: &str = "WAYFACE_WALLPAPER_THUMBNAIL_TIMING";
 const EFD_CLOEXEC: i32 = 0o2000000;
 const EFD_NONBLOCK: i32 = 0o4000;
 
@@ -661,12 +659,12 @@ impl ThumbnailTiming {
         page.snapshot.decode_failed += usize::from(!succeeded);
         page.snapshot.decode_total += elapsed;
         page.snapshot.decode_max = page.snapshot.decode_max.max(elapsed);
-        eprintln!(
-            "wayface_wallpaper_thumbnail_timing event=thumbnail_decode duration_us={} decoded={} decode_failed={}",
+        record(&format!(
+            "event=thumbnail_decode duration_us={} decoded={} decode_failed={}",
             elapsed.as_micros(),
             page.snapshot.decoded,
             page.snapshot.decode_failed,
-        );
+        ));
     }
 
     fn record_delivery(&mut self, generation: u64) {
@@ -680,12 +678,12 @@ impl ThumbnailTiming {
         page.snapshot.delivered += 1;
         let elapsed = page.started.elapsed();
         if page.snapshot.delivered == 1 {
-            eprintln!(
-                "wayface_wallpaper_thumbnail_timing event=first_thumbnail_delivered duration_us={} delivered={} expected={}",
+            record(&format!(
+                "event=first_thumbnail_delivered duration_us={} delivered={} expected={}",
                 elapsed.as_micros(),
                 page.snapshot.delivered,
                 page.snapshot.expected,
-            );
+            ));
         }
         if page.snapshot.delivered == page.snapshot.expected {
             report_page_complete(elapsed, &page.snapshot);
@@ -698,21 +696,30 @@ fn thumbnail_timing(enabled: bool) -> Option<ThumbnailTiming> {
 }
 
 fn thumbnail_timing_enabled() -> bool {
-    std::env::var_os(THUMBNAIL_TIMING_ENV).is_some_and(|value| value.to_str() == Some("1"))
+    crate::platform::log::debug_enabled()
 }
 
-fn report_discovery(elapsed: Duration, entries: usize, failed: bool) {
-    eprintln!(
-        "wayface_wallpaper_thumbnail_timing event=discovery duration_us={} entries={} failed={}",
-        elapsed.as_micros(),
-        entries,
-        usize::from(failed),
+/// One timing record, under the key that used to be the prefix of every line.
+fn record(message: &str) {
+    crate::platform::log::line(
+        crate::platform::log::Level::Debug,
+        "wallpaper.timing",
+        message,
     );
 }
 
+fn report_discovery(elapsed: Duration, entries: usize, failed: bool) {
+    record(&format!(
+        "event=discovery duration_us={} entries={} failed={}",
+        elapsed.as_micros(),
+        entries,
+        usize::from(failed),
+    ));
+}
+
 fn report_page_complete(elapsed: Duration, snapshot: &TimingSnapshot) {
-    eprintln!(
-        "wayface_wallpaper_thumbnail_timing event=visible_page_complete duration_us={} delivered={} expected={} decoded={} decode_failed={} decode_total_us={} decode_max_us={}",
+    record(&format!(
+        "event=visible_page_complete duration_us={} delivered={} expected={} decoded={} decode_failed={} decode_total_us={} decode_max_us={}",
         elapsed.as_micros(),
         snapshot.delivered,
         snapshot.expected,
@@ -720,7 +727,7 @@ fn report_page_complete(elapsed: Duration, snapshot: &TimingSnapshot) {
         snapshot.decode_failed,
         snapshot.decode_total.as_micros(),
         snapshot.decode_max.as_micros(),
-    );
+    ));
 }
 
 /// Owns the single gallery worker. It never accesses Wayland, UI, or renderer state.
