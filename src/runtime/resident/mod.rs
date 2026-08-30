@@ -97,6 +97,9 @@ use std::time::{Duration, Instant};
 /// The status bar's hosting half: everything that exists only to put modules on a bar.
 mod bar;
 
+/// The background every other surface is drawn in front of.
+mod wallpaper;
+
 /// The bar's own layer. `bottom`, matching the reference: a fullscreen window is asking to be
 /// the whole screen, and a bar that stayed painted over it would be refusing.
 /// How many stretches one turn of the loop is divided into: the Wayland dispatch that carries
@@ -109,7 +112,8 @@ const TURN_PHASES: usize = 5;
 /// stretch triggered it, which is usually the Wayland dispatch answering a frame callback but
 /// need not be. So it is measured where it happens and discounted from the stretch that
 /// contains it, and every clause in a breakdown still adds up to the turn.
-const RENDER_TARGETS: [&str; 4] = [
+const RENDER_TARGETS: [&str; 5] = [
+    "render.wallpaper",
     "render.toasts",
     "render.prompt",
     "render.center",
@@ -145,6 +149,8 @@ fn turn_breakdown(phases: &[(&'static str, Duration)]) -> String {
     format!(", in {}", parts.join(" then "))
 }
 
+/// Below every window, which is where a background belongs and nowhere else.
+const LAYER_BACKGROUND: u32 = 0;
 const LAYER_BOTTOM: u32 = 1;
 const LAYER_TOP: u32 = 2;
 /// The toast and the pairing question request this, one level above `LAYER_TOP` — an urgent,
@@ -711,6 +717,14 @@ struct ResidentRuntime {
     /// and a stream is what people filter out. Starts at `Full` so a shell that connects
     /// properly says nothing at all.
     audio_reported_health: bar::AudioHealth,
+    wallpapers: wallpaper::Wallpapers,
+    /// The chosen image decoded once, with the path and surface size it was decoded for.
+    wallpaper_decoded: Option<(
+        std::path::PathBuf,
+        i32,
+        i32,
+        crate::platform::icon::IconPixels,
+    )>,
     /// What each surface cost this turn, and what they cost together.
     ///
     /// Cleared at the top of every turn. The total is kept beside the parts so a stretch can be
@@ -1126,6 +1140,8 @@ impl ResidentRuntime {
             audio: AudioState::default(),
             audio_retry_at: Instant::now(),
             audio_reported_health: bar::AudioHealth::Full,
+            wallpapers: wallpaper::Wallpapers::default(),
+            wallpaper_decoded: None,
             render_cost: [Duration::ZERO; RENDER_TARGETS.len()],
             render_elapsed: Duration::ZERO,
             log: Log::default(),
@@ -2244,6 +2260,7 @@ impl ResidentRuntime {
             || self.center.retire_frame(callback)
             || self.prompt.retire_frame(callback)
             || self.bars.retire_frame(callback)
+            || self.wallpapers.retire_frame(callback)
     }
 
     /// Takes whatever BlueZ asked while this cycle was waiting.
@@ -2727,6 +2744,7 @@ impl ResidentRuntime {
         }
         self.resolve_toasts();
         self.resolve_center();
+        self.resolve_wallpapers();
         self.resolve_bars();
         self.try_render();
     }
@@ -4162,14 +4180,18 @@ impl ResidentRuntime {
         // Wayland dispatch, but not only there. Charging it to the stretch it happened in is
         // what keeps a breakdown's clauses adding up to the turn.
         let mut mark = Instant::now();
-        self.render_toasts();
+        // First, because it is behind everything: a background that drew after the surfaces in
+        // front of it would still be correct, and putting it last would read as if it were.
+        self.render_wallpapers();
         mark = self.note_render(0, mark);
-        self.render_prompt();
+        self.render_toasts();
         mark = self.note_render(1, mark);
-        self.render_center();
+        self.render_prompt();
         mark = self.note_render(2, mark);
+        self.render_center();
+        mark = self.note_render(3, mark);
         self.render_bars();
-        self.note_render(3, mark);
+        self.note_render(4, mark);
     }
 
     /// Closes one stretch of the turn, charging it the wall time it took minus whatever of that
@@ -5267,6 +5289,7 @@ impl ResidentRuntime {
         self.destroy_prompt();
         self.destroy_center();
         self.destroy_bars();
+        self.destroy_wallpapers();
         self.target = None;
         self.layer_shell = ptr::null_mut();
     }
@@ -6553,6 +6576,7 @@ unsafe extern "C" fn output_description(_: *mut c_void, _: *mut wl_output, _: *c
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum LayerOwner {
     Toast,
+    Wallpaper,
     Center,
     Prompt,
     Bar,
@@ -6573,6 +6597,8 @@ fn layer_owner(app: &ResidentRuntime, layer: *mut zwlr_layer_surface_v1) -> Laye
         LayerOwner::Prompt
     } else if app.bars.bars().iter().any(|b| b.surface.owns_layer(layer)) {
         LayerOwner::Bar
+    } else if app.wallpapers.find_layer_ref(layer) {
+        LayerOwner::Wallpaper
     } else {
         LayerOwner::None
     }
@@ -6594,6 +6620,11 @@ unsafe extern "C" fn layer_configure(
             LayerOwner::Toast => {
                 if let Some(toast) = app.toasts.find_layer(layer) {
                     toast.surface.configure(serial, width, height);
+                }
+            }
+            LayerOwner::Wallpaper => {
+                if let Some(wallpaper) = app.wallpapers.find_layer(layer) {
+                    wallpaper.surface.configure(serial, width, height);
                 }
             }
             LayerOwner::Center => app.center.configure(serial, width, height),
@@ -6969,7 +7000,7 @@ mod tests {
         // Two hundred milliseconds of Wayland dispatch, a hundred and eighty of which was a
         // frame callback drawing bars.
         runtime.render_elapsed = Duration::from_millis(180);
-        runtime.render_cost[3] = Duration::from_millis(180);
+        runtime.render_cost[4] = Duration::from_millis(180);
         runtime.note_phase(
             "wayland",
             &mut phases,
