@@ -49,6 +49,19 @@ const UPTIME_POLL: Duration = Duration::from_secs(60);
 /// would return the same list it already had, and then the next read would be a full interval
 /// away — a scan whose results show up later than if none had been asked for.
 const SCAN_SETTLE: Duration = Duration::from_millis(1_500);
+/// How far a read-back may sit from what was asked before it stops being rounding and starts
+/// being a refusal. One percent, because that is the panel's own resolution: a device whose
+/// steps do not land on every percent cannot answer any closer than this, and reporting it
+/// would be reporting arithmetic.
+const SLIDER_TOLERANCE: u8 = 1;
+
+/// Whether a read-back is far enough from the request to be a refusal rather than rounding.
+///
+/// Separate from reporting it so the line between the two can be pinned without an output to
+/// capture, which is how the rest of this shell's logging decisions are tested.
+const fn slider_diverged(asked: u8, actual: u8) -> bool {
+    actual.abs_diff(asked) > SLIDER_TOLERANCE
+}
 /// How soon the machine is read again while an act on a device is still out.
 ///
 /// The three-second turn is what the panel keeps when nothing is happening. While a press is
@@ -1145,6 +1158,13 @@ impl ControlCenterFeature {
     ///
     /// Only once, and only against a reading taken after the write: a value the machine clamped
     /// or refused is worth saying, and one that simply had not arrived yet is not.
+    ///
+    /// Nor is one the device merely rounded. A percent is the finest thing this panel can ask
+    /// for, and neither a sound server holding a float nor a backlight holding raw levels has a
+    /// step that lands on every one of them — so a reading a percent away is the same request
+    /// expressed in the steps that device actually has. Saying so unconditionally made an
+    /// ordinary drag report a fault, and a log that reports ordinary things is one nobody reads
+    /// when it reports a real one.
     fn report_settled(&mut self) {
         let Some((id, asked)) = self.settled.take() else {
             return;
@@ -1157,7 +1177,7 @@ impl ControlCenterFeature {
                 ControlKind::Slider { value, .. } => Some(value),
                 _ => None,
             });
-        if let Some(actual) = actual.filter(|actual| *actual != asked) {
+        if let Some(actual) = actual.filter(|actual| slider_diverged(asked, *actual)) {
             crate::platform::log::line(
                 crate::platform::log::Level::State,
                 "controlcenter.slider",
@@ -3478,6 +3498,19 @@ mod tests {
     }
 
     /// The reading that answers a settled level is the worker's, not one taken here.
+    #[test]
+    fn a_rounded_read_back_is_not_a_refusal_and_a_clamped_one_is() {
+        // What the machine did with what it was told, when the step it has does not land on the
+        // percent it was given. Ordinary, and it used to print a line every time.
+        assert!(!slider_diverged(62, 63));
+        assert!(!slider_diverged(62, 61));
+        assert!(!slider_diverged(62, 62));
+        // Refused outright, or clamped to a limit. Both are worth saying, and both survive.
+        assert!(slider_diverged(62, 60));
+        assert!(slider_diverged(80, 100));
+        assert!(slider_diverged(40, 0));
+    }
+
     #[test]
     fn a_settled_level_waits_for_the_workers_reading_rather_than_taking_its_own() {
         let (mut feature, _writes) = observed_fixture();
