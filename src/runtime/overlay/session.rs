@@ -2372,16 +2372,9 @@ unsafe extern "C" fn pointer_axis_stop<F: OverlayFeature>(
         && let Some(app) = unsafe { app_from_data::<F>(data) }
     {
         // Noted, not acted on: a finger pausing is not a scroll, and what it gathered belongs to
-        // whatever arrives next.
+        // whatever arrives next. Taking a step here is what made a slow swipe do nothing at all,
+        // so this callback ends the gesture and dispatches nothing.
         app.pointer_axis.end_gesture();
-        let rows = 0;
-        if rows != 0 {
-            app.handle_input(app.input.pointer_scroll(rows));
-            if let Some((x, y)) = app.input.pointer_position() {
-                app.handle_input(SessionInputEvent::PointerMoved { x, y });
-            }
-            unsafe { app.sync_cursor_shape() };
-        }
     }
 }
 unsafe extern "C" fn pointer_axis_discrete<F: OverlayFeature>(
