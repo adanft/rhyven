@@ -496,6 +496,27 @@ measure() {
     printf 'done\n'
 }
 
+# Once through before anything is read.
+#
+# The first surface a cold session opens pays for what every surface after it will
+# use: the icon theme index, the font cache, the shader programs, and the pages of
+# the binary itself. That is not its cost, and reading it as one was wrong by a
+# factor that mattered — a first run reported the launcher at +107M against +49M
+# on the second, and moved the idle line by nine megabytes while it was at it.
+#
+# The launcher warms the most of it, so it is the one sent through. What it leaves
+# behind is torn down the same way a scenario's is, and nothing about it is read.
+warm_up() {
+    printf '  %-26s' "warm-up"
+    nested "$WAYFACE_BIN" launcher >"$OUT/warm-up.log" 2>&1 &
+    local pid=$!
+    sleep "$SETTLE"
+    kill "$pid" 2>/dev/null
+    wait "$pid" 2>/dev/null
+    reap
+    printf 'done\n'
+}
+
 # Stops everything this shell has running in the nested session except what was
 # running before the scenarios began.
 reap() {
@@ -597,6 +618,8 @@ nested_pids | while read -r pid rest; do
 done
 printf '\n'
 printf 'measuring %ss per scenario\n\n' "$SECONDS_PER_SCENARIO"
+
+warm_up
 
 # The line everything else is read against: the bar, the tray, the notification
 # service and every worker they own, with nothing open on top.
