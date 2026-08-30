@@ -31,6 +31,92 @@ pub(super) struct DecodedWallpaper {
     pub(super) pixels: crate::platform::icon::IconPixels,
 }
 
+/// How long one background takes to replace another.
+///
+/// The daemon this shell replaced faded over a second, and a cut where a fade used to be reads
+/// as something breaking rather than something changing. Shorter than that: a second of waiting
+/// for a picture you already chose is a second of the shell disagreeing with you about whether
+/// it heard.
+pub(super) const FADE: Duration = Duration::from_millis(400);
+
+/// The picture being replaced, and how far along its replacement is.
+pub(super) struct Fade {
+    pub(super) from: crate::platform::icon::IconPixels,
+    pub(super) source: std::path::PathBuf,
+    pub(super) started: Instant,
+}
+
+impl Fade {
+    /// How much of the arriving picture is showing, from none of it to all of it.
+    ///
+    /// Eased rather than linear: a crossfade at a constant rate spends its middle at half of
+    /// each, which reads as a grey moment rather than one picture becoming another.
+    pub(super) fn progress(&self, now: Instant) -> f32 {
+        let elapsed = now.saturating_duration_since(self.started).as_secs_f32();
+        let linear = (elapsed / FADE.as_secs_f32()).clamp(0.0, 1.0);
+        linear * linear * (3.0 - 2.0 * linear)
+    }
+
+    pub(super) fn remaining(&self, now: Instant) -> Option<Duration> {
+        FADE.checked_sub(now.saturating_duration_since(self.started))
+            .filter(|left| !left.is_zero())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// A fade whose start is known, so the wall clock never enters the arithmetic.
+    fn fade() -> (Fade, Instant) {
+        let started = Instant::now();
+        (
+            Fade {
+                from: crate::platform::icon::IconPixels {
+                    width: 1,
+                    height: 1,
+                    pixels: vec![0, 0, 0, 255],
+                },
+                source: std::path::PathBuf::from("/leaving.png"),
+                started,
+            },
+            started,
+        )
+    }
+
+    #[test]
+    fn a_fade_begins_at_none_of_the_new_picture_and_ends_at_all_of_it() {
+        let (fade, started) = fade();
+
+        assert_eq!(fade.progress(started), 0.0);
+        assert_eq!(fade.progress(started + FADE), 1.0);
+        // Past its end it stays finished rather than running on into a value the shader clamps.
+        assert_eq!(fade.progress(started + FADE * 3), 1.0);
+    }
+
+    #[test]
+    fn a_fade_is_eased_rather_than_constant() {
+        let (fade, started) = fade();
+
+        // At the midpoint a constant rate and an eased one agree: half of each picture. The
+        // difference is at the quarters, where eased moves slower, so the change begins and ends
+        // gently instead of starting at full speed.
+        assert!((fade.progress(started + FADE / 2) - 0.5).abs() < 0.001);
+        assert!(fade.progress(started + FADE / 4) < 0.25);
+        assert!(fade.progress(started + FADE * 3 / 4) > 0.75);
+    }
+
+    #[test]
+    fn a_fade_that_has_run_its_length_owes_no_more_frames() {
+        let (fade, started) = fade();
+
+        assert!(fade.remaining(started).is_some());
+        assert!(fade.remaining(started + FADE / 2).is_some());
+        assert!(fade.remaining(started + FADE).is_none());
+        assert!(fade.remaining(started + FADE * 2).is_none());
+    }
+}
+
 /// One background, bound to the output it belongs to.
 pub(super) struct Wallpaper {
     pub(super) output_global: u32,
@@ -283,19 +369,40 @@ impl ResidentRuntime {
         ) else {
             return;
         };
+        // The leaving picture underneath at full strength and the arriving one over it, so the
+        // blend is the arriving one appearing rather than both being half-there. Each is framed
+        // for this surface on its own, since two pictures need not share proportions.
+        let arriving = self
+            .wallpaper_fade
+            .as_ref()
+            .map_or(1.0, |fade| fade.progress(Instant::now()));
+        let leaving = self.wallpaper_fade.as_ref().and_then(|fade| {
+            let (x, y, width, height) = crate::platform::wallpaper::cover(
+                (width as f32, height as f32),
+                (fade.from.width as f32, fade.from.height as f32),
+            )?;
+            Some(RenderImage {
+                source: fade.source.as_path(),
+                pixels: Some(&fade.from),
+                bounds: Rect::new(x, y, width, height),
+                corner_radius: 0.0,
+                opacity: 1.0,
+            })
+        });
         let image = RenderImage {
             source: path,
             pixels: Some(pixels),
             bounds: Rect::new(x, y, covered_width, covered_height),
             corner_radius: 0.0,
-            opacity: 1.0,
+            opacity: arriving,
         };
+        let images: Vec<_> = leaving.into_iter().chain(std::iter::once(image)).collect();
         let scene = RenderScene {
             shapes: &[],
             text: &[],
             icon_glyphs: &[],
             icons: &[],
-            images: std::slice::from_ref(&image),
+            images: &images,
             editor_clip: None,
             confined_text: &[],
             underlays: &[],
@@ -370,6 +477,13 @@ impl ResidentRuntime {
         false
     }
 
+    /// How much of a crossfade is left, or nothing when no picture is being replaced.
+    pub(super) fn wallpaper_fade_remaining(&self) -> Option<Duration> {
+        self.wallpaper_fade
+            .as_ref()
+            .and_then(|fade| fade.remaining(Instant::now()))
+    }
+
     /// Takes whatever the worker finished and gives every background a frame to draw it in.
     pub(super) fn drain_wallpaper_worker(&mut self) {
         let Some(worker) = self.wallpaper_worker.as_ref() else {
@@ -384,6 +498,16 @@ impl ResidentRuntime {
                         result.spent,
                         &format!(" for {} output(s)", result.outputs.len()),
                     );
+                    // The picture on screen becomes the one being left, unless there was none —
+                    // the first background of a session arrives over nothing and has nothing to
+                    // fade from, so it simply appears.
+                    self.wallpaper_fade = self.wallpaper_image.take().and_then(|leaving| {
+                        (leaving.path != result.path).then(|| Fade {
+                            from: leaving.pixels,
+                            source: leaving.path,
+                            started: Instant::now(),
+                        })
+                    });
                     self.wallpaper_image = Some(DecodedWallpaper {
                         path: result.path,
                         outputs: result.outputs,

@@ -727,6 +727,8 @@ struct ResidentRuntime {
     /// done while drawing, so three decodes produced three copies of the same photograph that
     /// differed only in how much of each was shown.
     wallpaper_image: Option<wallpaper::DecodedWallpaper>,
+    /// The picture being replaced, while it is still on screen underneath the new one.
+    wallpaper_fade: Option<wallpaper::Fade>,
     /// What has been asked of the worker and not yet come back.
     wallpaper_awaiting: Option<(std::path::PathBuf, Vec<(i32, i32)>)>,
     /// When the choice was seen to have moved, so the wait from picking to seeing has a number.
@@ -1156,6 +1158,7 @@ impl ResidentRuntime {
             audio_reported_health: bar::AudioHealth::Full,
             wallpapers: wallpaper::Wallpapers::default(),
             wallpaper_image: None,
+            wallpaper_fade: None,
             wallpaper_awaiting: None,
             wallpaper_changed_at: None,
             render_cost: [Duration::ZERO; RENDER_TARGETS.len()],
@@ -1861,6 +1864,13 @@ impl ResidentRuntime {
             // so leaving this out slept exactly as long by accident — and would have stopped
             // doing so the moment either interval changed.
             .chain(self.wallpaper_settle.timeout(self.now()))
+            // A crossfade is a movement: without this it finishes on whatever unrelated event
+            // happens next, which is a jump with a wait in front of it rather than a fade.
+            .chain(
+                self.wallpaper_fade
+                    .as_ref()
+                    .and_then(|fade| fade.remaining(Instant::now())),
+            )
             .chain(self.audio_worker_retry.remaining(self.now()))
             .chain(self.backlight_worker_retry.remaining(self.now()))
             .chain(self.hypr_worker_retry.remaining(self.now()))

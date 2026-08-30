@@ -286,6 +286,13 @@ impl ResidentRuntime {
         if self.center_opening_remaining().is_some() {
             self.center.pacing.mark_dirty();
         }
+        if self.wallpaper_fade_remaining().is_some() {
+            self.wallpapers.mark_all_dirty();
+        } else {
+            // Dropped once it is over, so the picture it was leaving stops being held in memory
+            // and nothing keeps asking for frames on its behalf.
+            self.wallpaper_fade = None;
+        }
         self.try_render();
     }
 
