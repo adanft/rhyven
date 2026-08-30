@@ -103,6 +103,18 @@ mod bar;
 /// this client's callbacks, the bus, the timers, the workers' descriptors, and the upkeep that
 /// closes the turn.
 const TURN_PHASES: usize = 5;
+/// The four surfaces one pass of the renderer visits, named for the breakdown.
+///
+/// Rendering is not a stretch of the turn the way the others are: it happens inside whichever
+/// stretch triggered it, which is usually the Wayland dispatch answering a frame callback but
+/// need not be. So it is measured where it happens and discounted from the stretch that
+/// contains it, and every clause in a breakdown still adds up to the turn.
+const RENDER_TARGETS: [&str; 4] = [
+    "render.toasts",
+    "render.prompt",
+    "render.center",
+    "render.bars",
+];
 /// How much of a slow turn a stretch must hold to be worth naming. A turn is only reported at
 /// all once it is long, and naming every stretch of it would bury the one that mattered under
 /// four that did not.
@@ -699,6 +711,13 @@ struct ResidentRuntime {
     /// and a stream is what people filter out. Starts at `Full` so a shell that connects
     /// properly says nothing at all.
     audio_reported_health: bar::AudioHealth,
+    /// What each surface cost this turn, and what they cost together.
+    ///
+    /// Cleared at the top of every turn. The total is kept beside the parts so a stretch can be
+    /// asked how much of its own wall time was rendering, without summing four numbers each
+    /// time a boundary is crossed.
+    render_cost: [Duration; RENDER_TARGETS.len()],
+    render_elapsed: Duration,
     log: Log,
     /// Icon decoding runs off the event loop; its descriptor joins the poll set.
     icons: Option<IconWorker>,
@@ -1107,6 +1126,8 @@ impl ResidentRuntime {
             audio: AudioState::default(),
             audio_retry_at: Instant::now(),
             audio_reported_health: bar::AudioHealth::Full,
+            render_cost: [Duration::ZERO; RENDER_TARGETS.len()],
+            render_elapsed: Duration::ZERO,
             log: Log::default(),
             icons: IconWorker::new().ok(),
             icon_cache: IconCache::new(),
@@ -1420,16 +1441,20 @@ impl ResidentRuntime {
             // if it were work.
             let turn_started = Instant::now();
             phases.clear();
+            self.render_cost = [Duration::ZERO; RENDER_TARGETS.len()];
+            self.render_elapsed = Duration::ZERO;
             // Wayland dispatch is where this client's callbacks run, so it carries the input
             // this turn received and the frame it drew — a swap included.
             self.finish_wayland(wayland_index.map(|index| fds[index].revents))?;
             let mut mark = turn_started;
-            let mut phase = |name: &'static str, phases: &mut Vec<(&'static str, Duration)>| {
-                let now = Instant::now();
-                phases.push((name, now.saturating_duration_since(mark)));
-                mark = now;
-            };
-            phase("wayland", &mut phases);
+            let mut rendered = Duration::ZERO;
+            self.note_phase(
+                "wayland",
+                &mut phases,
+                &mut mark,
+                &mut rendered,
+                Instant::now(),
+            );
             let glib_revents: Vec<_> = fds[glib_start..glib_start + plan.count()]
                 .iter()
                 .map(|fd| fd.revents)
@@ -1448,7 +1473,13 @@ impl ResidentRuntime {
             {
                 self.toggle_center(None);
             }
-            phase("dbus", &mut phases);
+            self.note_phase(
+                "dbus",
+                &mut phases,
+                &mut mark,
+                &mut rendered,
+                Instant::now(),
+            );
             let now = self.now();
             if let Some(timer_index) = timer_index {
                 let revents = fds[timer_index].revents;
@@ -1510,7 +1541,13 @@ impl ResidentRuntime {
             if stats_fired || self.stats_timer.is_due(now) {
                 self.advance_stats();
             }
-            phase("timers", &mut phases);
+            self.note_phase(
+                "timers",
+                &mut phases,
+                &mut mark,
+                &mut rendered,
+                Instant::now(),
+            );
             if backlight_worker_index.is_some_and(|index| fds[index].revents & POLLIN != 0) {
                 self.drain_backlight_snapshots();
             }
@@ -1548,7 +1585,13 @@ impl ResidentRuntime {
             if theme_index.is_some_and(|index| fds[index].revents != 0) {
                 self.hint_theme_reload();
             }
-            phase("workers", &mut phases);
+            self.note_phase(
+                "workers",
+                &mut phases,
+                &mut mark,
+                &mut rendered,
+                Instant::now(),
+            );
             self.settle_theme();
             self.drain_pairing();
             // Before anything reads the column: a toast that stopped being visible this turn has
@@ -1567,11 +1610,18 @@ impl ResidentRuntime {
             self.resolve_presentation();
             self.sweep_measurements();
             self.persist_history();
-            phase("upkeep", &mut phases);
+            self.note_phase(
+                "upkeep",
+                &mut phases,
+                &mut mark,
+                &mut rendered,
+                Instant::now(),
+            );
             // A turn that took a second did not take a second doing this shell's work. It was
             // blocked in something that had no business blocking, which is a class of fault
             // rather than one fault: the swap that caused it once is timed where it lives, and
             // this catches whichever call does it next — and now says which one.
+            self.push_render_phases(&mut phases);
             log::slow(
                 "loop.turn",
                 turn_started.elapsed(),
@@ -4107,10 +4157,67 @@ impl ResidentRuntime {
     }
 
     fn try_render(&mut self) {
+        // Timed per surface and accumulated across the turn, because this is called from
+        // wherever something decided a frame was owed — usually a frame callback inside the
+        // Wayland dispatch, but not only there. Charging it to the stretch it happened in is
+        // what keeps a breakdown's clauses adding up to the turn.
+        let mut mark = Instant::now();
         self.render_toasts();
+        mark = self.note_render(0, mark);
         self.render_prompt();
+        mark = self.note_render(1, mark);
         self.render_center();
+        mark = self.note_render(2, mark);
         self.render_bars();
+        self.note_render(3, mark);
+    }
+
+    /// Closes one stretch of the turn, charging it the wall time it took minus whatever of that
+    /// was spent rendering.
+    ///
+    /// The discount is what makes the clauses add up. Rendering happens inside whichever stretch
+    /// asked for it — nearly always the Wayland dispatch answering a frame callback — so leaving
+    /// it in would have that stretch swallow the very thing a reader is trying to find, and
+    /// naming it separately as well would count it twice.
+    /// The moment is passed in rather than read here, so a test can hold a stretch open for a
+    /// known length and check what it was charged. Read from the clock at every call site, which
+    /// is the only place that has one.
+    fn note_phase(
+        &self,
+        name: &'static str,
+        phases: &mut Vec<(&'static str, Duration)>,
+        mark: &mut Instant,
+        rendered: &mut Duration,
+        now: Instant,
+    ) {
+        let drawing = self.render_elapsed.saturating_sub(*rendered);
+        phases.push((
+            name,
+            now.saturating_duration_since(*mark).saturating_sub(drawing),
+        ));
+        *mark = now;
+        *rendered = self.render_elapsed;
+    }
+
+    /// Adds what each surface cost, for the stretches to have been discounted against.
+    ///
+    /// Surfaces that drew nothing are left out rather than named at zero: a breakdown is read to
+    /// find where the time went, and four clauses saying nowhere is four clauses of nothing.
+    fn push_render_phases(&self, phases: &mut Vec<(&'static str, Duration)>) {
+        for (target, spent) in RENDER_TARGETS.iter().zip(self.render_cost) {
+            if !spent.is_zero() {
+                phases.push((target, spent));
+            }
+        }
+    }
+
+    /// Charges one surface's pass to this turn and hands back the moment it ended.
+    fn note_render(&mut self, target: usize, mark: Instant) -> Instant {
+        let now = Instant::now();
+        let spent = now.saturating_duration_since(mark);
+        self.render_cost[target] = self.render_cost[target].saturating_add(spent);
+        self.render_elapsed = self.render_elapsed.saturating_add(spent);
+        now
     }
 
     /// Draws the open pairing question.
@@ -6850,6 +6957,71 @@ mod tests {
     use super::*;
     use crate::notification::toast_stack::surface_height;
     use crate::platform::icon::IconPixels;
+
+    #[test]
+    fn a_stretch_is_charged_what_it_took_minus_what_it_spent_drawing() {
+        let mut runtime = runtime_with_notification();
+        let mut phases = Vec::new();
+        let started = Instant::now();
+        let mut mark = started;
+        let mut rendered = Duration::ZERO;
+
+        // Two hundred milliseconds of Wayland dispatch, a hundred and eighty of which was a
+        // frame callback drawing bars.
+        runtime.render_elapsed = Duration::from_millis(180);
+        runtime.render_cost[3] = Duration::from_millis(180);
+        runtime.note_phase(
+            "wayland",
+            &mut phases,
+            &mut mark,
+            &mut rendered,
+            started + Duration::from_millis(200),
+        );
+        runtime.push_render_phases(&mut phases);
+
+        // The dispatch is charged what is left once the drawing is handed over. Leaving it in
+        // would have the stretch swallow the very thing a reader is looking for, and naming it
+        // in both places would count it twice.
+        assert_eq!(phases[0], ("wayland", Duration::from_millis(20)));
+        assert_eq!(phases[1], ("render.bars", Duration::from_millis(180)));
+        // The two clauses add up to the stretch, which is the property this exists to keep.
+        assert_eq!(phases[0].1 + phases[1].1, Duration::from_millis(200));
+        // And nothing that drew nothing is named at all.
+        assert_eq!(phases.len(), 2);
+    }
+
+    #[test]
+    fn a_later_stretch_is_only_charged_the_drawing_that_happened_inside_it() {
+        let mut runtime = runtime_with_notification();
+        let mut phases = Vec::new();
+        let started = Instant::now();
+        let mut mark = started;
+        let mut rendered = Duration::ZERO;
+
+        // A dispatch of a hundred, eighty of it drawing.
+        runtime.render_elapsed = Duration::from_millis(80);
+        runtime.note_phase(
+            "wayland",
+            &mut phases,
+            &mut mark,
+            &mut rendered,
+            started + Duration::from_millis(100),
+        );
+        // Then upkeep of fifty, ten of it drawing — ninety on the cumulative total, which is not
+        // what this stretch owes. Discounting the total rather than the stretch's own share
+        // would charge upkeep for the dispatch's drawing and bring it to nothing.
+        runtime.render_elapsed = Duration::from_millis(90);
+        runtime.note_phase(
+            "upkeep",
+            &mut phases,
+            &mut mark,
+            &mut rendered,
+            started + Duration::from_millis(150),
+        );
+
+        assert_eq!(phases[0], ("wayland", Duration::from_millis(20)));
+        assert_eq!(phases[1], ("upkeep", Duration::from_millis(40)));
+    }
 
     #[test]
     fn a_turn_spent_in_one_place_names_that_place_and_nothing_else() {
