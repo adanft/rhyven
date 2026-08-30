@@ -126,6 +126,50 @@ mod tests {
         )
     }
 
+    fn sized(sizes: &[(i32, i32)]) -> Wallpapers {
+        let mut wallpapers = Wallpapers::default();
+        for (width, height) in sizes {
+            let mut surface = LayerSurface::default();
+            surface.width = *width;
+            surface.height = *height;
+            wallpapers.push(Wallpaper {
+                output_global: 0,
+                surface,
+            });
+        }
+        wallpapers
+    }
+
+    #[test]
+    fn an_image_sized_for_these_surfaces_is_recognised_without_building_a_list() {
+        let wallpapers = sized(&[(2560, 1440), (1920, 1080), (1440, 2560)]);
+
+        assert!(wallpapers.cover_the_same(&[(2560, 1440), (1920, 1080), (1440, 2560)]));
+        // A monitor that left, one that arrived, one that changed resolution, and the same
+        // three in a different arrangement: all of them mean the image was sized for something
+        // that is no longer there.
+        assert!(!wallpapers.cover_the_same(&[(2560, 1440), (1920, 1080)]));
+        assert!(!wallpapers.cover_the_same(&[
+            (2560, 1440),
+            (1920, 1080),
+            (1440, 2560),
+            (800, 600)
+        ]));
+        assert!(!wallpapers.cover_the_same(&[(2560, 1440), (1920, 1200), (1440, 2560)]));
+        assert!(!wallpapers.cover_the_same(&[(1920, 1080), (2560, 1440), (1440, 2560)]));
+    }
+
+    #[test]
+    fn a_surface_with_no_size_yet_is_not_something_to_cover() {
+        // A surface exists before the compositor has configured it. Counting it would ask for a
+        // decode sized against a zero, and treating it as a change would ask again every frame
+        // until it settled.
+        let wallpapers = sized(&[(2560, 1440), (0, 0)]);
+
+        assert_eq!(wallpapers.sizes(), vec![(2560, 1440)]);
+        assert!(wallpapers.cover_the_same(&[(2560, 1440)]));
+    }
+
     #[test]
     fn a_change_never_takes_the_shape_the_one_before_it_took() {
         // Chance that repeats does not read as chance: the same effect twice running looks like
@@ -209,8 +253,30 @@ pub(super) struct Wallpapers {
 }
 
 impl Wallpapers {
-    pub(super) fn iter(&self) -> impl Iterator<Item = &Wallpaper> {
-        self.wallpapers.iter()
+    /// Every surface's size, for deciding what one image has to cover.
+    pub(super) fn sizes(&self) -> Vec<(i32, i32)> {
+        self.wallpapers
+            .iter()
+            .map(|wallpaper| (wallpaper.surface.width, wallpaper.surface.height))
+            .filter(|(width, height)| *width > 0 && *height > 0)
+            .collect()
+    }
+
+    /// Whether a decoded image was sized for exactly the surfaces standing now.
+    ///
+    /// Answered by walking rather than by building a list to compare against: this is asked once
+    /// per surface per frame, and the answer is almost always yes.
+    pub(super) fn cover_the_same(&self, sized_for: &[(i32, i32)]) -> bool {
+        let mut live = self
+            .wallpapers
+            .iter()
+            .map(|wallpaper| (wallpaper.surface.width, wallpaper.surface.height))
+            .filter(|(width, height)| *width > 0 && *height > 0);
+        sized_for.iter().all(|size| live.next() == Some(*size)) && live.next().is_none()
+    }
+
+    pub(super) fn len(&self) -> usize {
+        self.wallpapers.len()
     }
 
     pub(super) fn outputs(&self) -> Vec<u32> {
@@ -396,13 +462,17 @@ impl ResidentRuntime {
     /// The path is read once for all of them: the choice is one path, so asking the disk about
     /// it per output would be the same answer fetched three times.
     pub(super) fn render_wallpapers(&mut self) {
-        let Some(path) = crate::platform::preferences::wallpaper() else {
+        // The settled choice rather than the file it came from. This runs once per surface per
+        // frame, and during a change that is sixty times a second: reading the disk here was a
+        // file opened, read and closed for a value already held, on the one thread that must
+        // never wait for anything.
+        let Some(path) = self.wallpaper_chosen.clone() else {
             return;
         };
         if !self.wallpaper_ready(&path) {
             return;
         }
-        for index in 0..self.wallpapers.outputs().len() {
+        for index in 0..self.wallpapers.len() {
             self.render_wallpaper(index, &path);
         }
     }
@@ -531,21 +601,19 @@ impl ResidentRuntime {
     /// decoding per output read the same file once per monitor to produce pictures that differ
     /// only in how much of each is shown.
     fn wallpaper_ready(&mut self, path: &std::path::Path) -> bool {
-        let outputs: Vec<(i32, i32)> = self
-            .wallpapers
-            .iter()
-            .map(|wallpaper| (wallpaper.surface.width, wallpaper.surface.height))
-            .filter(|(width, height)| *width > 0 && *height > 0)
-            .collect();
-        if outputs.is_empty() {
-            return false;
-        }
+        // Compared without building anything, because the answer is almost always yes and this
+        // runs per frame. The list is only gathered on the rarer path that has to ask for a
+        // decode, which happens once per change rather than once per frame.
         if self
             .wallpaper_image
             .as_ref()
-            .is_some_and(|kept| kept.path == path && kept.outputs == outputs)
+            .is_some_and(|kept| kept.path == path && self.wallpapers.cover_the_same(&kept.outputs))
         {
             return true;
+        }
+        let outputs = self.wallpapers.sizes();
+        if outputs.is_empty() {
+            return false;
         }
         // Asked once per outstanding decode. A surface owing a frame owes it every turn until it
         // draws, and a queue of identical requests would be a queue of the same work.
