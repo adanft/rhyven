@@ -295,8 +295,21 @@ NESTED_DISPLAY=$(cd "$ROOT/run" && ls wayland-* 2>/dev/null | grep -v '\.lock$' 
 sleep "$SETTLE"
 
 PULSE_ADDRESS="unix:$XDG_RUNTIME_DIR/pulse/native"
+# The session's own runtime directory, kept before the override below replaces it.
+#
+# The shell reaches its sound server through WirePlumber, which looks for a socket under
+# XDG_RUNTIME_DIR — and this harness gives the nested session a runtime directory of its own,
+# which has no such socket. Forwarding only PULSE_SERVER was not enough, because nothing here
+# speaks to PulseAudio.
+#
+# What that cost was a day of measurements. `AudioEvents::start` falls back to watching a helper
+# process and returns successfully, so the nested shell ran degraded and looked identical to a
+# healthy one. That fallback costs three times the wakeups: the control centre measured 29 per
+# second here against 12 in an ordinary session, and the difference was read as the panel's.
+PIPEWIRE_DIR="$XDG_RUNTIME_DIR"
 nested() {
     env XDG_RUNTIME_DIR="$ROOT/run" \
+        PIPEWIRE_RUNTIME_DIR="$PIPEWIRE_DIR" \
         WAYLAND_DISPLAY="$NESTED_DISPLAY" \
         HYPRLAND_INSTANCE_SIGNATURE="$NESTED_SIGNATURE" \
         PULSE_SERVER="$PULSE_ADDRESS" \
