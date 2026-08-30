@@ -889,9 +889,6 @@ struct ResidentRuntime {
 }
 
 pub(crate) fn run() -> Result<(), String> {
-    // Before the first line, so nothing this process has to say is written only to a descriptor
-    // the compositor handed us and nobody is reading.
-    log::open_file();
     // Said at the start rather than at the first scroll, so "it printed nothing" can be told
     // apart from "it printed nothing because no scroll ever reached it". Without this line the
     // two are the same silence, and the second is the more interesting of them.
