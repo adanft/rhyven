@@ -260,7 +260,6 @@ const BUTTON_PRESSED: u32 = 1;
 const AXIS_VERTICAL: u32 = 0;
 /// `wl_pointer.axis_source.wheel`.
 const AXIS_SOURCE_WHEEL: u32 = 0;
-const AXIS_SOURCE_FINGER: u32 = 1;
 /// `wl_keyboard.keymap_format.xkb_v1`.
 const KEYMAP_FORMAT_XKB_V1: u32 = 1;
 /// `wl_keyboard.key_state`.
@@ -715,65 +714,6 @@ impl Injector {
         }
     }
 
-    /// One report of finger travel, the way a touchpad sends it: a continuous value, no count
-    /// of detents, and no `axis_stop` until the caller says the fingers lifted.
-    ///
-    /// A caveat worth the ink: driven through this compositor's virtual pointer, the source was
-    /// observed arriving at the client as a wheel rather than a finger, and the continuous value
-    /// as nothing at all. So this reproduces the *shape* of a touchpad stream and not a touchpad,
-    /// and what a finger actually does still has to be checked on one.
-    ///
-    /// Kept apart from `scroll` because the difference between the two is the whole point. A
-    /// wheel's number is detents and a finger's is pixels, and a harness that can only send the
-    /// first cannot test what happens to the second — which is how a touchpad went unexercised
-    /// through three attempts at fixing it.
-    fn finger(&self, pixels: i32) {
-        let time = self.now();
-        // SAFETY: a live virtual pointer this client created; opcodes 5 and 3 are `axis_source`
-        // and `axis`.
-        unsafe {
-            marshal(
-                self.pointer.cast(),
-                5,
-                ptr::null(),
-                self.pointer_version,
-                &mut [wl_argument {
-                    u: AXIS_SOURCE_FINGER,
-                }],
-            );
-            marshal(
-                self.pointer.cast(),
-                3,
-                ptr::null(),
-                self.pointer_version,
-                &mut [
-                    wl_argument { u: time },
-                    wl_argument { u: AXIS_VERTICAL },
-                    wl_argument {
-                        f: pixels.saturating_mul(256),
-                    },
-                ],
-            );
-            self.frame();
-        }
-    }
-
-    /// The fingers leaving the pad, which is `axis_stop` and nothing else.
-    fn finger_stop(&self) {
-        let time = self.now();
-        // SAFETY: opcode 6 is `axis_stop`.
-        unsafe {
-            marshal(
-                self.pointer.cast(),
-                6,
-                ptr::null(),
-                self.pointer_version,
-                &mut [wl_argument { u: time }, wl_argument { u: AXIS_VERTICAL }],
-            );
-            self.frame();
-        }
-    }
-
     /// # Safety
     /// `self.pointer` must be live.
     unsafe fn frame(&self) {
@@ -1103,14 +1043,6 @@ fn run_command(injector: &Injector, line: &str) -> Result<bool, String> {
                 .map_err(|_| format!("scroll wants a whole number of notches, got {rest:?}"))?;
             injector.scroll(steps);
         }
-        "finger" => {
-            let pixels: i32 = rest
-                .trim()
-                .parse()
-                .map_err(|_| format!("finger wants a whole number of pixels, got {rest:?}"))?;
-            injector.finger(pixels);
-        }
-        "finger-stop" => injector.finger_stop(),
         "type" => injector.type_text(rest)?,
         "key" => {
             let code =

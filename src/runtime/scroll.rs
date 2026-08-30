@@ -97,9 +97,6 @@ impl AxisStepAccumulator {
 
     /// What the compositor says is scrolling, announced before the batch it describes.
     pub(crate) fn source(&mut self, source: AxisSource) {
-        if narrating() && source != self.source {
-            eprintln!("scroll: source is now {source:?}");
-        }
         self.source = source;
     }
 
@@ -118,64 +115,53 @@ impl AxisStepAccumulator {
             return steps;
         }
 
-        // Nobody counted these. What follows holds them to a rate.
+        // Nobody counted these, so what follows holds them to a rate.
         let travel = std::mem::take(&mut self.frame_continuous);
-        if narrating() {
-            eprintln!(
-                "scroll: frame travel={travel} remainder={} source={:?} at={}ms",
-                self.remainder,
-                self.source,
-                now.as_millis()
-            );
-        }
         if travel == 0 {
             return 0;
         }
-        // A pause ends the gesture that produced the leftover, and so does turning round: in both
+        // A pause ends the gesture the leftover belonged to, and so does turning round: in both
         // cases what is left belongs to a movement that is over, and banking it starts the next
         // one part-way to a step it never asked for.
-        let paused = self
-            .last_event
-            .is_none_or(|last| now.saturating_sub(last) > Self::GESTURE_GAP);
-        let reversed = self.remainder != 0 && self.remainder.signum() != travel.signum();
-        let ended = std::mem::take(&mut self.ended);
-        if ended || paused || reversed {
-            if narrating() {
-                eprintln!(
-                    "scroll:   starting over (ended={ended} paused={paused} reversed={reversed}, \
-                     last was {:?})",
-                    self.last_event
-                );
-            }
+        let stale = std::mem::take(&mut self.ended)
+            || self
+                .last_event
+                .is_none_or(|last| now.saturating_sub(last) > Self::GESTURE_GAP)
+            || (self.remainder != 0 && self.remainder.signum() != travel.signum());
+        if stale {
             self.remainder = 0;
         }
         self.last_event = Some(now);
-
         self.remainder = self.remainder.saturating_add(travel);
+
         let per_step = self.source.units_per_step();
-        let whole = self.remainder / per_step;
+        let steps = self.take_one_step(now, per_step);
         if narrating() {
             eprintln!(
-                "scroll:   gathered {} of {per_step} needed, so {whole} whole",
+                "scroll: {:?} travel={travel}{} holding {} of {per_step} -> {steps}",
+                self.source,
+                if stale { " (fresh gesture)" } else { "" },
                 self.remainder
             );
         }
-        if whole == 0 {
-            if narrating() {
-                eprintln!("scroll:   keeping {} for the next report", self.remainder);
-            }
+        steps
+    }
+
+    /// At most one step, and no sooner than the rate allows.
+    ///
+    /// One at a time however far the finger went: the travel says a step is owed and the rate
+    /// says how often one may be taken. A touchpad reports as fast as the finger moves, so a
+    /// threshold alone fires a dozen times in the length of a flick — which is a distance a
+    /// bigger threshold cannot fix, only renumber.
+    fn take_one_step(&mut self, now: Duration, per_step: i32) -> i32 {
+        if self.remainder / per_step == 0 {
             return 0;
         }
-        let sign = whole.signum();
-        // One at a time, however far the finger went: the distance says a step is owed and the
-        // rate says how often one may be taken.
+        let sign = self.remainder.signum();
         let turning = self.last_step.is_none_or(|(_, last)| last != sign);
         let too_soon = self
             .last_step
             .is_some_and(|(at, _)| now.saturating_sub(at) < Self::CONTINUOUS_STEP_INTERVAL);
-        if narrating() {
-            eprintln!("scroll:   turning={turning} too_soon={too_soon}");
-        }
         if !turning && too_soon {
             // Dropped rather than banked, or a held-back step fires late and lands after the
             // finger has already stopped.
@@ -184,9 +170,6 @@ impl AxisStepAccumulator {
         }
         self.remainder = self.remainder.saturating_sub(sign.saturating_mul(per_step));
         self.last_step = Some((now, sign));
-        if narrating() {
-            eprintln!("scroll: step {sign}");
-        }
         sign
     }
 
@@ -202,9 +185,6 @@ impl AxisStepAccumulator {
     /// Noctalia does — its handler increments a serial and returns. What the next arrival does
     /// with it is start clean, which is all this was ever for.
     pub(crate) fn end_gesture(&mut self) {
-        if narrating() {
-            eprintln!("scroll: the gesture ended");
-        }
         self.ended = true;
         self.frame_continuous = 0;
         self.frame_discrete = None;
