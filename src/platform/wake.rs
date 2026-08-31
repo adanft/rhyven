@@ -116,28 +116,77 @@ impl WakeChannel {
     }
 }
 
+/// Asking, from a test, the one question a worker's wake exists to answer.
+///
+/// A worker's own result is not that answer. Every `drain` here clears the wake and takes the
+/// result in one call, so a test that checks only the result passes just as well when the wake is
+/// never cleared — which is how eleven workers came to share a wake nothing proved. Reading the
+/// descriptor the way the loop reads it is what makes the other half observable.
 #[cfg(test)]
-mod tests {
-    use super::*;
+pub(crate) mod probe {
     use crate::platform::timer::{POLLIN, PollFd, poll};
+    use std::os::fd::RawFd;
+    use std::time::{Duration, Instant};
 
-    /// Whether the loop would be woken right now, asked the way the loop asks it.
-    fn readable(channel: &WakeChannel) -> bool {
-        let mut fd = PollFd {
-            fd: channel.as_raw_fd(),
+    /// Whether the loop would be woken by this descriptor right now.
+    pub(crate) fn is_woken(fd: RawFd) -> bool {
+        let mut poll_fd = PollFd {
+            fd,
             events: POLLIN,
             revents: 0,
         };
-        // SAFETY: one live PollFd, and a zero timeout, so this reports the current state and
+        // SAFETY: one live PollFd and a zero timeout, so this reports the state as it stands and
         // returns rather than waiting for one to arrive.
-        let ready = unsafe { poll(&mut fd, 1, 0) };
-        ready > 0 && fd.revents & POLLIN != 0
+        let ready = unsafe { poll(&mut poll_fd, 1, 0) };
+        ready > 0 && poll_fd.revents & POLLIN != 0
+    }
+
+    /// The same question, allowing `within` for a worker thread to get around to answering it.
+    ///
+    /// For the signal half, where the wake is raised by another thread and asking too early would
+    /// report a race rather than a defect.
+    pub(crate) fn woken_within(fd: RawFd, within: Duration) -> bool {
+        let deadline = Instant::now() + within;
+        while Instant::now() < deadline {
+            if is_woken(fd) {
+                return true;
+            }
+            std::thread::yield_now();
+        }
+        is_woken(fd)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::probe::is_woken;
+    use super::*;
+    use std::time::Duration;
+
+    fn readable(channel: &WakeChannel) -> bool {
+        is_woken(channel.as_raw_fd())
     }
 
     #[test]
     fn a_fresh_channel_has_nothing_pending() {
         let channel = WakeChannel::new().expect("wake channel");
         assert!(!readable(&channel));
+    }
+
+    /// The waiting form must not invent a wake that never came, or every test built on it would
+    /// pass against a worker that signals nothing.
+    #[test]
+    fn waiting_for_a_wake_that_never_comes_reports_it_did_not() {
+        let channel = WakeChannel::new().expect("wake channel");
+        assert!(!probe::woken_within(
+            channel.as_raw_fd(),
+            Duration::from_millis(20)
+        ));
+        channel.signal();
+        assert!(probe::woken_within(
+            channel.as_raw_fd(),
+            Duration::from_millis(20)
+        ));
     }
 
     #[test]

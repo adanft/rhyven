@@ -157,6 +157,7 @@ fn run(
 mod tests {
     use super::*;
     use crate::platform::timer::{POLLIN, PollFd, poll};
+    use crate::platform::wake::probe::is_woken;
     #[test]
     fn latest_target_supersedes_samples_and_earlier_targets() {
         let (entered_tx, entered_rx) = std::sync::mpsc::channel();
@@ -217,5 +218,8 @@ mod tests {
             Some(demand(4, BacklightRequest::Sample))
         );
         assert!(worker.drain().is_none());
+        // Taking the reading must also settle the wake, or the loop spins on a readiness
+        // nothing cleared.
+        assert!(!is_woken(worker.fd()));
     }
 }

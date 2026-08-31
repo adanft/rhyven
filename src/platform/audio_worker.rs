@@ -190,6 +190,7 @@ fn run(
 mod tests {
     use super::*;
     use crate::platform::timer::{POLLIN, PollFd, poll};
+    use crate::platform::wake::probe::is_woken;
     use std::time::Duration;
 
     #[test]
@@ -237,6 +238,9 @@ mod tests {
                 break;
             }
         }
+        // Taking the reading must also settle the wake, or the loop spins on a readiness
+        // nothing cleared.
+        assert!(!is_woken(worker.fd()));
         worker.shutdown();
         worker.shutdown();
         assert!(!worker.submit(demand(4)));

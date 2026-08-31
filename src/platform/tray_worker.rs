@@ -142,6 +142,8 @@ fn run(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::platform::wake::probe::{is_woken, woken_within};
+    use std::time::Duration;
     fn worker_with(reader: SnapshotReader) -> TrayWorker {
         let wake = Arc::new(WakeChannel::new().expect("wake channel"));
         let cancelled = Arc::new(AtomicBool::new(false));
@@ -192,6 +194,31 @@ mod tests {
         let result = worker.results.as_ref().unwrap().recv().unwrap();
         assert_eq!(result.generation, 1);
         assert!(result.items.is_ok());
+    }
+
+    /// The half of the contract a returned snapshot cannot show.
+    ///
+    /// `drain` clears the wake and collects the results in one call, so a test that checks only
+    /// what came back passes just as well when the descriptor the loop watches is never touched.
+    /// A loop that is never woken shows a tray frozen at whatever it last drew; one that is never
+    /// settled spins on a wake nothing cleared.
+    #[test]
+    fn a_published_snapshot_wakes_the_loop_and_draining_settles_it() {
+        let worker = worker_with(Box::new(|_| Ok(Vec::new())));
+        assert!(!is_woken(worker.fd()), "nothing has been published yet");
+        assert!(worker.submit(TraySnapshotRequest {
+            generation: 7,
+            local_entries: None,
+        }));
+        assert!(
+            woken_within(worker.fd(), Duration::from_secs(2)),
+            "a published snapshot must wake the loop that polls for it"
+        );
+        assert_eq!(worker.drain()[0].generation, 7);
+        assert!(
+            !is_woken(worker.fd()),
+            "a drained wake must stop waking the loop"
+        );
     }
 
     #[test]

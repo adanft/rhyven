@@ -1178,6 +1178,7 @@ fn unescape(value: &str) -> Result<String, String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::platform::wake::probe::{is_woken, woken_within};
     use std::fs;
     use std::os::unix::fs::MetadataExt;
     use std::os::unix::fs::PermissionsExt;
@@ -1275,6 +1276,33 @@ mod tests {
         assert_eq!(
             worker.submit(2, Snapshot::default()),
             SaveAdmission::Disabled
+        );
+    }
+
+    /// The half of the contract a returned result cannot show.
+    ///
+    /// `drain` clears the wake and takes the result in one call, so a test that checks only what
+    /// came back passes just as well when the descriptor the loop watches is never touched. A loop
+    /// never woken leaves the reading sitting there unread; one never settled spins on a wake that
+    /// nothing cleared.
+    #[test]
+    fn a_saved_snapshot_wakes_the_loop_and_draining_settles_it() {
+        let mut worker =
+            NotificationStoreWorker::new_with_saver(|snapshot| Ok(snapshot.records.len()))
+                .expect("test worker starts");
+        assert!(!is_woken(worker.fd()), "nothing has been saved yet");
+        assert_eq!(
+            worker.submit(1, Snapshot::default()),
+            SaveAdmission::Accepted
+        );
+        assert!(
+            woken_within(worker.fd(), std::time::Duration::from_secs(2)),
+            "a completed save must wake the loop that polls for it"
+        );
+        assert_eq!(worker.drain().map(|result| result.generation), Some(1));
+        assert!(
+            !is_woken(worker.fd()),
+            "a drained wake must stop waking the loop"
         );
     }
 

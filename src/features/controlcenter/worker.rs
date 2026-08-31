@@ -708,7 +708,7 @@ fn read_snapshot(scope: SnapshotScope) -> ControlCenterSnapshot {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::platform::timer::{POLLIN, PollFd, poll};
+    use crate::platform::wake::probe::is_woken;
     /// The answer somebody is holding a modal open for does not wait for housekeeping.
     ///
     /// It used to be handed back together with the reading taken after the action — a reading
@@ -891,15 +891,7 @@ mod tests {
         assert_eq!(w.submit(SnapshotScope::default()), RefreshAdmission::Busy);
         // A submit that could not take the mailbox still wakes the loop, so the panel comes back
         // for the demand it could not queue.
-        let mut poll_fd = PollFd {
-            fd: w.fd(),
-            events: POLLIN,
-            revents: 0,
-        };
-        // SAFETY: one live PollFd and a zero timeout, so this reports the current state rather
-        // than waiting for one to arrive.
-        let ready = unsafe { poll(&mut poll_fd, 1, 0) };
-        assert!(ready > 0 && poll_fd.revents & POLLIN != 0);
+        assert!(is_woken(w.fd()));
         drop(g);
         assert!((0..10_000).any(|_| {
             std::thread::yield_now();

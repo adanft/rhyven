@@ -329,6 +329,7 @@ fn publish(slot: &Arc<Mutex<VecDeque<HyprlandSnapshot>>>, incoming: HyprlandSnap
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::platform::wake::probe::{is_woken, woken_within};
 
     #[test]
     fn demand_merge_preserves_full() {
@@ -354,6 +355,41 @@ mod tests {
             vec!["aaa".to_owned(), "bbb".to_owned()]
         );
     }
+    /// The half of the contract a returned snapshot cannot show.
+    ///
+    /// `drain` clears the wake and takes the snapshot in one call, so a test that checks only what
+    /// came back passes just as well when the descriptor the loop watches is never touched. A loop
+    /// never woken leaves the bar showing the workspaces it already had; one never settled spins
+    /// on a wake nothing cleared.
+    #[test]
+    fn a_published_snapshot_wakes_the_loop_and_draining_settles_it() {
+        let mut worker = HyprlandSnapshotWorker::with_requester(Box::new(|_paths, command| {
+            Some(
+                if command == "j/monitors" {
+                    "monitors"
+                } else {
+                    "workspaces"
+                }
+                .into(),
+            )
+        }))
+        .expect("test worker starts");
+        assert!(!is_woken(worker.fd()), "nothing has been read yet");
+        while !worker.submit(SnapshotDemand::monitors(1)) {
+            std::thread::yield_now();
+        }
+        assert!(
+            woken_within(worker.fd(), std::time::Duration::from_secs(2)),
+            "a published snapshot must wake the loop that polls for it"
+        );
+        assert!(!worker.drain().is_empty());
+        assert!(
+            !is_woken(worker.fd()),
+            "a drained wake must stop waking the loop"
+        );
+        worker.shutdown();
+    }
+
     #[test]
     fn submit_wakes_worker_and_shutdown_joins() {
         let (commands, invoked) = mpsc::sync_channel(2);

@@ -130,20 +130,7 @@ fn publish(slot: &Arc<Mutex<Option<Result>>>, result: Result, wake: &WakeChannel
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::platform::timer::{POLLIN, PollFd, poll};
-
-    /// Whether the loop polling this worker would be woken right now.
-    fn wake_is_readable(fd: RawFd) -> bool {
-        let mut poll_fd = PollFd {
-            fd,
-            events: POLLIN,
-            revents: 0,
-        };
-        // SAFETY: one live PollFd and a zero timeout, so this reports the current state rather
-        // than waiting for one to arrive.
-        let ready = unsafe { poll(&mut poll_fd, 1, 0) };
-        ready > 0 && poll_fd.revents & POLLIN != 0
-    }
+    use crate::platform::wake::probe::is_woken;
     fn failure(generation: u64) -> Result {
         Result {
             generation,
@@ -155,7 +142,14 @@ mod tests {
         let worker = SystemServicesWorker::new().expect("worker");
         publish(&worker.results, failure(1), &worker.wake);
         publish(&worker.results, failure(2), &worker.wake);
+        assert!(
+            is_woken(worker.fd()),
+            "a published result must wake the loop that polls for it"
+        );
         assert_eq!(worker.drain()[0].generation, 2);
+        // Taking the reading must also settle the wake, or the loop spins on a readiness
+        // nothing cleared.
+        assert!(!is_woken(worker.fd()));
     }
     #[test]
     fn busy_drain_retains_wake() {
@@ -169,7 +163,7 @@ mod tests {
         drop(guard);
         // The wake outlives the contended drain that could not take the result, so the loop is
         // told to come back for it.
-        assert!(wake_is_readable(worker.fd()));
+        assert!(is_woken(worker.fd()));
     }
     #[test]
     fn eventfd_drain_and_shutdown_are_safe() {
