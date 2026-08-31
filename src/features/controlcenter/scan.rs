@@ -11,6 +11,7 @@
 //! comparison only works because it happens before the new reading is stored — which is the kind
 //! of thing that has to be said next to the code that depends on it.
 
+use crate::shared::ui::motion;
 use std::time::{Duration, Instant};
 
 /// How long to keep waiting when nothing is reading the adapter any more.
@@ -166,5 +167,161 @@ mod tests {
             !window.has_expired(start + CEILING * 2),
             "a stopped window expires no further"
         );
+    }
+}
+
+/// A mark that turns in whole spokes on a clock of its own.
+///
+/// [`Motion`] runs once and finishes; this one turns for as long as something is busy and stops
+/// where it stands. Counted rather than accumulated, and stepped against the clock rather than
+/// once per cycle: a panel wakes for the bus and for an audio subscription too, and an indicator
+/// that took a step on each of those would turn at the speed of whatever else the machine
+/// happened to be saying.
+#[derive(Debug, Default, Clone, Copy)]
+pub(super) struct Spinner {
+    /// Which spoke the mark stands on.
+    ///
+    /// Whole spokes out of the ring's own count, which is why it is counted at all: the mark is
+    /// drawn as designed at those angles and smeared between two of them at every other.
+    spoke: u32,
+    /// When it last moved, so a busy cycle cannot turn it faster than its own step.
+    stepped: Option<Instant>,
+}
+
+impl Spinner {
+    /// Puts the mark back on its first spoke, with its step still to come.
+    ///
+    /// The step clock starts here rather than on the first cycle that finds the mark running.
+    /// Started there, it stood on its first spoke for two whole steps at the beginning of every
+    /// turn — one to start the clock and one to come due — and the cycle in between had nothing
+    /// to wait for.
+    pub(super) fn restart(&mut self, now: Instant) {
+        self.spoke = 0;
+        self.stepped = Some(now);
+    }
+
+    /// How far round the mark stands, as a fraction of one turn.
+    pub(super) fn turns(&self) -> f32 {
+        self.spoke as f32 / motion::SPIN_SPOKES as f32
+    }
+
+    /// Moves the mark on when its step falls due, and says whether it moved.
+    ///
+    /// A mark with no clock yet — something that was already busy when the panel opened — takes
+    /// this cycle to start one rather than to step. It is already drawn on the spoke it stands
+    /// on, so nothing is lost by measuring the first step from here.
+    pub(super) fn step(&mut self, now: Instant) -> bool {
+        let Some(stepped) = self.stepped else {
+            self.stepped = Some(now);
+            return false;
+        };
+        if now.saturating_duration_since(stepped) < motion::SPIN_STEP {
+            return false;
+        }
+        self.stepped = Some(now);
+        self.spoke = (self.spoke + 1) % motion::SPIN_SPOKES;
+        true
+    }
+
+    /// How long a cycle may wait before the mark owes a step.
+    ///
+    /// Never nothing. A wait of zero does not mean "wake immediately" to the timer this becomes:
+    /// an `it_value` of zero is the exact value that disarms a timerfd, and a loop survives one
+    /// only because it clamps the ask back up. Something already busy when the panel opened has
+    /// no step clock yet, and a whole step is the longest it can owe.
+    pub(super) fn until_step(&self, now: Instant) -> Duration {
+        self.stepped.map_or(motion::SPIN_STEP, |stepped| {
+            motion::SPIN_STEP.saturating_sub(now.saturating_duration_since(stepped))
+        })
+    }
+}
+
+#[cfg(test)]
+mod spinner_tests {
+    use super::*;
+
+    #[test]
+    fn a_restart_puts_the_mark_on_its_first_spoke_with_a_full_step_to_come() {
+        let mut spinner = Spinner::default();
+        let start = Instant::now();
+        spinner.restart(start);
+        assert_eq!(spinner.turns(), 0.0);
+        assert_eq!(
+            spinner.until_step(start),
+            motion::SPIN_STEP,
+            "the clock starts here, so the first step is a whole one away"
+        );
+        assert!(
+            !spinner.step(start),
+            "and it does not move on the cycle that started it"
+        );
+    }
+
+    /// The mark is measured against the clock, not counted per cycle.
+    ///
+    /// A panel wakes for the bus and for an audio subscription too. An indicator that stepped on
+    /// each of those would turn at the speed of whatever else the machine happened to be saying.
+    #[test]
+    fn the_mark_steps_on_its_own_clock_and_not_once_per_cycle() {
+        let mut spinner = Spinner::default();
+        let start = Instant::now();
+        spinner.restart(start);
+
+        // Three cycles inside one step move it no further than none would.
+        assert!(!spinner.step(start + motion::SPIN_STEP / 4));
+        assert!(!spinner.step(start + motion::SPIN_STEP / 3));
+        assert!(!spinner.step(start + motion::SPIN_STEP / 2));
+        assert_eq!(spinner.turns(), 0.0);
+
+        assert!(spinner.step(start + motion::SPIN_STEP), "the step came due");
+        assert!(spinner.turns() > 0.0);
+    }
+
+    /// Whole spokes only. The mark is drawn as designed at those angles and smeared at every
+    /// other, so a fraction of a spoke is a rendering fault rather than a finer animation.
+    #[test]
+    fn the_mark_only_ever_stands_on_a_whole_spoke() {
+        let mut spinner = Spinner::default();
+        let mut now = Instant::now();
+        spinner.restart(now);
+        let spokes = motion::SPIN_SPOKES;
+
+        for expected in 1..=spokes {
+            now += motion::SPIN_STEP;
+            assert!(spinner.step(now));
+            let landed = spinner.turns() * spokes as f32;
+            assert_eq!(
+                landed,
+                (expected % spokes) as f32,
+                "a whole spoke, never between two"
+            );
+        }
+        assert_eq!(spinner.turns(), 0.0, "and it comes all the way round");
+    }
+
+    /// The wait must never be zero.
+    ///
+    /// A wait of zero does not mean "wake immediately" to the timer this becomes: an `it_value`
+    /// of zero is the exact value that disarms a timerfd, and a loop survives one only because it
+    /// clamps the ask back up.
+    #[test]
+    fn the_wait_it_asks_for_is_never_nothing() {
+        let fresh = Spinner::default();
+        let now = Instant::now();
+        assert_eq!(
+            fresh.until_step(now),
+            motion::SPIN_STEP,
+            "something already busy when the panel opened owes a whole step"
+        );
+
+        let mut spinner = Spinner::default();
+        spinner.restart(now);
+        for elapsed in [0, 1, 50, 199] {
+            let at = now + Duration::from_millis(elapsed);
+            assert!(
+                !spinner.until_step(at).is_zero(),
+                "a wait of zero disarms the timer it becomes"
+            );
+        }
     }
 }
