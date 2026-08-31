@@ -4146,3 +4146,378 @@ mod tests {
         assert!(!rows.iter().any(|row| row.id == ControlId::WifiNetworks));
     }
 }
+
+/// One scan control, for a radio that is looking or could be asked to.
+///
+/// Two radios offer this and both draw it the same way: the mark says whether it is looking, and
+/// pressing it means the opposite of whatever that says. Written out twice it was two places for
+/// one glyph pair to disagree.
+pub(crate) fn scan_control(id: ControlId, label: &str, busy: bool) -> Control {
+    Control {
+        id,
+        section: None,
+        glyph: if busy {
+            GLYPH_SCAN_BUSY
+        } else {
+            GLYPH_SCAN_IDLE
+        },
+        label: label.to_owned(),
+        kind: ControlKind::Scan { busy },
+    }
+}
+
+/// Everything the panel's rows are built from, as one value.
+///
+/// Seventeen readings passed as seventeen arguments would be seventeen chances to pass them in the
+/// wrong order, and they are one fact anyway: what the machine said and what the person is in the
+/// middle of doing about it. Borrowed rather than owned, because assembling a row list must not
+/// cost a copy of every device on the machine.
+///
+/// What the shell holds and this does not: no worker, no clock, no scan window. A held slider
+/// arrives as the value it is holding, and an attempt in flight as the name it is against — the
+/// two facts the rows need, not the machinery behind them.
+pub(crate) struct Readings<'a> {
+    pub(crate) audio: AudioState,
+    pub(crate) outputs: &'a [Device],
+    pub(crate) inputs: &'a [Device],
+    pub(crate) streams: &'a [Stream],
+    /// What the desktop database calls each program, which only the shell has read.
+    pub(crate) apps: &'a [AppEntry],
+    pub(crate) networks: &'a [Network],
+    pub(crate) bluetooth_devices: &'a [BluetoothDevice],
+    pub(crate) adapters: &'a [NetworkDevice],
+    pub(crate) bluetooth_adapter: Option<&'a AdapterInfo>,
+    pub(crate) wired_profiles: &'a [Profile],
+    pub(crate) brightness: Option<Brightness>,
+    pub(crate) services: &'a SystemServices,
+    pub(crate) open_section: Option<Section>,
+    /// Whether a wireless sweep this panel asked for is still out.
+    pub(crate) wifi_scanning: bool,
+    /// The object path of a device being joined, so its row can say it is busy.
+    pub(crate) joining_device: Option<&'a str>,
+    /// The name of a network being joined, for the same reason.
+    pub(crate) joining_network: Option<&'a str>,
+    /// A slider the person has under their hand, and the value they are holding it at.
+    pub(crate) held_slider: Option<(ControlId, u8)>,
+}
+
+/// Assembles the panel's rows from one set of readings.
+///
+/// Every piece of this already lived here — the cards, the headings, the folding, the compacting.
+/// Only the order they go in was elsewhere, in a runtime that also owns a worker and a socket and
+/// a clock, where it could not be exercised without one.
+///
+/// Pure: nothing here reads a bus or writes a field. Given the same readings it builds the same
+/// list, which is what makes the arrangement testable at all.
+pub(crate) fn rows(readings: &Readings<'_>) -> Vec<Control> {
+    let mut rows = controls(
+        AudioInputs {
+            state: readings.audio,
+            outputs: readings.outputs.to_vec(),
+            inputs: readings.inputs.to_vec(),
+            streams: readings.streams.to_vec(),
+        },
+        readings.brightness,
+        readings.services,
+        readings.networks.to_vec(),
+        BluetoothInputs {
+            devices: readings.bluetooth_devices.to_vec(),
+        },
+    );
+    // The rows are what the sound server said; what a program's icon is called is what the
+    // desktop database says, and only the shell has read that.
+    attach_stream_icons(&mut rows, readings.streams, readings.apps);
+    // The wired card sits with the radios rather than under the diagnostics: it answers the
+    // same question they do — is this way of reaching the network doing anything — and
+    // reading it means looking in one place instead of two.
+    if let Some(wired) = readings
+        .adapters
+        .iter()
+        .find(|device| device.adapter == Adapter::Wired)
+    {
+        let before_wireless = rows
+            .iter()
+            .position(|row| row.id == ControlId::Wireless)
+            .unwrap_or(rows.len());
+        rows.insert(before_wireless, ethernet_control(wired));
+    }
+    // The readings go in before the fold, not after, because each one belongs to a card:
+    // the wired diagnostics under the cable, the wireless under the radio, the adapter's own
+    // report under Bluetooth. Appended afterwards they could only ever hang loose at the
+    // bottom of the panel, three rows of detail with nothing saying what they were detail of.
+    for device in readings.adapters {
+        match device.adapter {
+            Adapter::Wired => {
+                rows.push(heading_control("Ethernet info"));
+                rows.push(adapter_control(device));
+            }
+            Adapter::Wireless => {
+                // The first row of the wireless stretch, whichever group opens it. The heading
+                // a group may carry has to be named here, not just its list: the report goes
+                // above the whole stretch, and matching only the lists would slide it in under
+                // a heading and leave that heading over the report.
+                let at = rows
+                    .iter()
+                    .position(|row| {
+                        row.id == ControlId::WifiNetworks
+                            || row.id == ControlId::Heading("Known networks")
+                    })
+                    .unwrap_or(rows.len());
+                let radio_on = at < rows.len();
+                rows.insert(at, heading_control("Wi-Fi info"));
+                rows.insert(at + 1, adapter_control(device));
+                // Headed only while the radio is on: "Available networks" over a section
+                // that already says the radio is off would argue with it. The scan heads
+                // the LAST network list — the in-range group it fills — with the known
+                // group standing above it.
+                if radio_on {
+                    let available = rows
+                        .iter()
+                        .rposition(|row| row.id == ControlId::WifiNetworks)
+                        .unwrap_or(rows.len());
+                    // A burst that ends on its own: asking again while it runs would ask for
+                    // what is already happening.
+                    rows.insert(
+                        available,
+                        scan_control(
+                            ControlId::WifiScan,
+                            "Available networks",
+                            readings.wifi_scanning,
+                        ),
+                    );
+                }
+            }
+        }
+    }
+    if let Some(profiles) = wired_profiles_control(readings.wired_profiles) {
+        rows.push(heading_control("Connection profiles"));
+        rows.push(profiles);
+    }
+    if let Some(adapter) = readings.bluetooth_adapter {
+        // The adapter's own report opens the section, as the reference's info card does —
+        // pushed to the back it could only hang under the lists it explains.
+        let at = rows
+            .iter()
+            .position(|row| {
+                matches!(
+                    row.id,
+                    ControlId::Heading("Known devices" | "Available devices")
+                ) || row.id == ControlId::BluetoothDevices
+            })
+            .unwrap_or(rows.len());
+        rows.insert(at, heading_control("Bluetooth info"));
+        rows.insert(at + 1, bluetooth_adapter_control(adapter));
+        // And the scan heads the LAST device list — the in-range group it fills — exactly
+        // as the Wi-Fi scan heads the networks in range, with the known group above it.
+        if let Some(available) = rows
+            .iter()
+            .rposition(|row| row.id == ControlId::BluetoothDevices)
+        {
+            // This one runs until it is turned off, so pressing it again stops it.
+            rows.insert(
+                available,
+                scan_control(
+                    ControlId::BluetoothScan,
+                    "Available devices",
+                    adapter.discovering,
+                ),
+            );
+        }
+    }
+    let mut rows = sectioned(rows, readings.open_section);
+    // Every network list, not the first: the joined, saved and available buckets are each
+    // their own row now, and the attempt may name a network in any of them.
+    mark_busy(
+        &mut rows,
+        ControlId::BluetoothDevices,
+        readings.joining_device,
+    );
+    mark_busy(&mut rows, ControlId::WifiNetworks, readings.joining_network);
+    // A value the user is holding outranks the last reading. This is also what keeps the
+    // three-second poll from overwriting a drag in progress with a level from before it
+    // started — a stale answer cannot reach the screen because it is not what is drawn.
+    if let Some((held, percent)) = readings.held_slider
+        && let Some(row) = rows.iter_mut().find(|row| row.id == held)
+        && let ControlKind::Slider { value, .. } = &mut row.kind
+    {
+        *value = percent;
+    }
+    rows
+}
+
+/// Marks the option an attempt is against as busy, wherever it sits.
+///
+/// Matched on the row's own `name`, which for a device is its object path: the human name is the
+/// line under it, and two headsets can share one.
+fn mark_busy(rows: &mut [Control], list: ControlId, name: Option<&str>) {
+    let Some(name) = name else {
+        return;
+    };
+    for row in rows.iter_mut().filter(|row| row.id == list) {
+        if let ControlKind::Devices { options } = &mut row.kind
+            && let Some(option) = options.iter_mut().find(|option| option.name == name)
+        {
+            option.action = RowAction::Busy;
+        }
+    }
+}
+
+#[cfg(test)]
+mod row_tests {
+    use super::*;
+    use crate::platform::network_devices::LinkState;
+
+    fn wireless(on: bool) -> NetworkDevice {
+        NetworkDevice {
+            adapter: Adapter::Wireless,
+            interface: "wlan0".into(),
+            address: None,
+            state: if on {
+                LinkState::Connected
+            } else {
+                LinkState::Disconnected
+            },
+            carrier: on,
+        }
+    }
+
+    fn readings<'a>(
+        adapters: &'a [NetworkDevice],
+        networks: &'a [Network],
+        services: &'a SystemServices,
+    ) -> Readings<'a> {
+        Readings {
+            audio: AudioState::default(),
+            outputs: &[],
+            inputs: &[],
+            streams: &[],
+            apps: &[],
+            networks,
+            bluetooth_devices: &[],
+            adapters,
+            bluetooth_adapter: None,
+            wired_profiles: &[],
+            brightness: None,
+            services,
+            open_section: None,
+            wifi_scanning: false,
+            joining_device: None,
+            joining_network: None,
+            held_slider: None,
+        }
+    }
+
+    fn wireless_services() -> SystemServices {
+        SystemServices {
+            wireless_enabled: Some(true),
+            ..SystemServices::default()
+        }
+    }
+
+    /// The adapter's own report opens the wireless stretch, above whatever heads its lists.
+    ///
+    /// Pushed to the back it could only hang under the lists it explains, and matched against the
+    /// list alone it would slide in under a heading and leave that heading over the report.
+    #[test]
+    fn an_adapter_report_opens_its_stretch_rather_than_trailing_it() {
+        let adapters = [wireless(true)];
+        let services = wireless_services();
+        // Folded, a section's details are hidden; the arrangement is what an open one shows.
+        let mut open = readings(&adapters, &[], &services);
+        open.open_section = Some(Section::Wifi);
+        let built = rows(&open);
+
+        let info = built
+            .iter()
+            .position(|row| row.id == ControlId::Heading("Wi-Fi info"))
+            .expect("the wireless stretch is headed by its report");
+        let lists = built
+            .iter()
+            .position(|row| row.id == ControlId::WifiNetworks);
+        if let Some(lists) = lists {
+            assert!(
+                info < lists,
+                "the report stands above the lists it explains"
+            );
+        }
+    }
+
+    /// The scan is offered only while the radio is on.
+    ///
+    /// "Available networks" over a section that already says the radio is off would argue with it.
+    #[test]
+    fn a_radio_that_is_off_is_not_offered_a_scan() {
+        // Off means the radio is switched off, not merely unassociated: a wireless card that
+        // is on and joined to nothing still has something to scan for.
+        let adapters = [wireless(false)];
+        let dark = SystemServices {
+            wireless_enabled: Some(false),
+            ..SystemServices::default()
+        };
+        // Asked of an open section: folded, every detail is hidden and the absence proves nothing.
+        let mut open = readings(&adapters, &[], &dark);
+        open.open_section = Some(Section::Wifi);
+        assert!(
+            !rows(&open).iter().any(|row| row.id == ControlId::WifiScan),
+            "a radio that is off has nothing to scan for"
+        );
+
+        // And one that is on is offered it, so the assertion above is refusing rather than
+        // failing to look.
+        let lit_services = wireless_services();
+        let mut lit = readings(&adapters, &[], &lit_services);
+        lit.open_section = Some(Section::Wifi);
+        assert!(rows(&lit).iter().any(|row| row.id == ControlId::WifiScan));
+    }
+
+    /// A slider under a hand outranks the last reading.
+    ///
+    /// This is what keeps the poll from overwriting a drag in progress with a level from before it
+    /// started: a stale answer cannot reach the screen because it is not what is drawn.
+    #[test]
+    fn a_slider_being_held_outranks_what_the_machine_last_said() {
+        let services = SystemServices::default();
+        let mut base = readings(&[], &[], &services);
+        base.brightness = Some(Brightness { percentage: 20 });
+
+        let unheld = rows(&base);
+        let shown = |built: &[Control]| {
+            built.iter().find_map(|row| match row.kind {
+                ControlKind::Slider { value, .. } if row.id == ControlId::Brightness => Some(value),
+                _ => None,
+            })
+        };
+        assert_eq!(shown(&unheld), Some(20), "the reading, with nothing held");
+
+        base.held_slider = Some((ControlId::Brightness, 75));
+        assert_eq!(
+            shown(&rows(&base)),
+            Some(75),
+            "and the held value once there is one"
+        );
+    }
+
+    /// The same readings build the same rows, which is the whole reason this is a function.
+    #[test]
+    fn the_same_readings_build_the_same_rows() {
+        let adapters = [wireless(true)];
+        let services = wireless_services();
+        let first = rows(&readings(&adapters, &[], &services));
+        let again = rows(&readings(&adapters, &[], &services));
+        assert_eq!(
+            first.iter().map(|row| row.id).collect::<Vec<_>>(),
+            again.iter().map(|row| row.id).collect::<Vec<_>>()
+        );
+    }
+
+    /// Both radios draw the scan the same way, which is why there is one builder for it.
+    #[test]
+    fn a_scan_control_says_what_the_radio_is_doing() {
+        let idle = scan_control(ControlId::WifiScan, "Available networks", false);
+        let busy = scan_control(ControlId::BluetoothScan, "Available devices", true);
+        assert_eq!(idle.glyph, GLYPH_SCAN_IDLE);
+        assert_eq!(busy.glyph, GLYPH_SCAN_BUSY);
+        assert!(matches!(idle.kind, ControlKind::Scan { busy: false }));
+        assert!(matches!(busy.kind, ControlKind::Scan { busy: true }));
+    }
+}

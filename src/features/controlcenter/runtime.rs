@@ -1,10 +1,9 @@
 //! The control centre as an overlay feature: reads on open, writes on press.
 
+use super::model;
 use super::model::{
-    AudioInputs, BluetoothInputs, Control, ControlId, ControlIntent, ControlKind, GLYPH_SCAN_BUSY,
-    GLYPH_SCAN_IDLE, Quick, RowAction, Section, adapter_control, attach_stream_icons,
-    bluetooth_adapter_control, compacted, controls, enterprise_control, ethernet_control,
-    heading_control, secret_control, sectioned, wired_profiles_control,
+    Control, ControlId, ControlIntent, ControlKind, Quick, Readings, Section, compacted,
+    enterprise_control, secret_control,
 };
 use super::prompt::{self, EditingField, PromptLayout, PromptTarget, PromptView};
 #[cfg(test)]
@@ -1284,184 +1283,37 @@ impl ControlCenterFeature {
         due.saturating_duration_since(now)
     }
 
+    /// The rows this panel would draw for what it currently knows.
+    ///
+    /// The arrangement itself lives in the model, beside every card it assembles. What the shell
+    /// still owns is the gathering: which of its sixty fields are readings and which are its own
+    /// machinery, and that a slider under a hand outranks the last thing the machine said.
     fn rows_for_state(&self) -> Vec<Control> {
-        let rows = controls(
-            AudioInputs {
-                state: self.audio,
-                outputs: self.outputs.clone(),
-                inputs: self.inputs.clone(),
-                streams: self.streams.clone(),
-            },
-            self.brightness,
-            &self.services,
-            self.networks.clone(),
-            BluetoothInputs {
-                devices: self.bluetooth_devices.clone(),
-            },
-        );
-        let mut rows = rows;
-        // The rows are what the sound server said; what a program's icon is called is what the
-        // desktop database says, and only this side has read that.
-        attach_stream_icons(
-            &mut rows,
-            &self.streams,
-            self.apps.as_deref().unwrap_or_default(),
-        );
-        // The wired card sits with the radios rather than under the diagnostics: it answers the
-        // same question they do — is this way of reaching the network doing anything — and
-        // reading it means looking in one place instead of two.
-        if let Some(wired) = self
-            .adapters
-            .iter()
-            .find(|device| device.adapter == Adapter::Wired)
-        {
-            let before_wireless = rows
-                .iter()
-                .position(|row| row.id == ControlId::Wireless)
-                .unwrap_or(rows.len());
-            rows.insert(before_wireless, ethernet_control(wired));
-        }
-        // The readings go in before the fold, not after, because each one belongs to a card:
-        // the wired diagnostics under the cable, the wireless under the radio, the adapter's own
-        // report under Bluetooth. Appended afterwards they could only ever hang loose at the
-        // bottom of the panel, three rows of detail with nothing saying what they were detail of.
-        for device in &self.adapters {
-            // The reference heads each stretch of the expanded section, and each adapter's own
-            // report opens its section: the info card first, the lists after.
-            match device.adapter {
-                Adapter::Wired => {
-                    rows.push(heading_control("Ethernet info"));
-                    rows.push(adapter_control(device));
-                }
-                Adapter::Wireless => {
-                    // The first row of the wireless stretch, whichever group opens it. The heading
-                    // a group may carry has to be named here, not just its list: the report goes
-                    // above the whole stretch, and matching only the lists would slide it in under
-                    // a heading and leave that heading over the report.
-                    let at = rows
-                        .iter()
-                        .position(|row| {
-                            row.id == ControlId::WifiNetworks
-                                || row.id == ControlId::Heading("Known networks")
-                        })
-                        .unwrap_or(rows.len());
-                    let radio_on = at < rows.len();
-                    rows.insert(at, heading_control("Wi-Fi info"));
-                    rows.insert(at + 1, adapter_control(device));
-                    // Headed only while the radio is on: "Available networks" over a section
-                    // that already says the radio is off would argue with it. The scan heads
-                    // the LAST network list — the in-range group it fills — with the known
-                    // group standing above it.
-                    if radio_on {
-                        let available = rows
-                            .iter()
-                            .rposition(|row| row.id == ControlId::WifiNetworks)
-                            .unwrap_or(rows.len());
-                        rows.insert(
-                            available,
-                            Control {
-                                id: ControlId::WifiScan,
-                                section: None,
-                                glyph: if self.scan.is_running() {
-                                    GLYPH_SCAN_BUSY
-                                } else {
-                                    GLYPH_SCAN_IDLE
-                                },
-                                label: "Available networks".to_owned(),
-                                kind: ControlKind::Scan {
-                                    busy: self.scan.is_running(),
-                                    // A burst that ends on its own: asking again while it runs
-                                    // would ask for what is already happening.
-                                },
-                            },
-                        );
-                    }
-                }
-            }
-        }
-        if let Some(profiles) = wired_profiles_control(&self.wired_profiles) {
-            rows.push(heading_control("Connection profiles"));
-            rows.push(profiles);
-        }
-        if let Some(adapter) = self.bluetooth_adapter.as_ref() {
-            // The adapter's own report opens the section, as the reference's info card does —
-            // pushed to the back it could only hang under the lists it explains.
-            let at = rows
-                .iter()
-                .position(|row| {
-                    matches!(
-                        row.id,
-                        ControlId::Heading("Known devices" | "Available devices")
-                    ) || row.id == ControlId::BluetoothDevices
-                })
-                .unwrap_or(rows.len());
-            rows.insert(at, heading_control("Bluetooth info"));
-            rows.insert(at + 1, bluetooth_adapter_control(adapter));
-            // And the scan heads the LAST device list — the in-range group it fills — exactly
-            // as the Wi-Fi scan heads the networks in range, with the known group above it.
-            let discovering = adapter.discovering;
-            if let Some(available) = rows
-                .iter()
-                .rposition(|row| row.id == ControlId::BluetoothDevices)
-            {
-                rows.insert(
-                    available,
-                    Control {
-                        id: ControlId::BluetoothScan,
-                        section: None,
-                        glyph: if discovering {
-                            GLYPH_SCAN_BUSY
-                        } else {
-                            GLYPH_SCAN_IDLE
-                        },
-                        label: "Available devices".to_owned(),
-                        kind: ControlKind::Scan {
-                            busy: discovering,
-                            // This one runs until it is turned off, so pressing it again stops it.
-                        },
-                    },
-                );
-            }
-        }
-        let mut rows = sectioned(rows, self.open_section);
-        // Every network list, not the first: the joined, saved and available buckets are each
-        // their own row now, and the attempt may name a network in any of them.
-        if let Some((path, _, _)) = self.pending_bluetooth_attempt.as_ref() {
-            for row in rows
-                .iter_mut()
-                .filter(|row| row.id == ControlId::BluetoothDevices)
-            {
-                if let ControlKind::Devices { options } = &mut row.kind
-                    // Matched on the row's own `name`, which for a device is its object path:
-                    // the human name is the line under it, and two headsets can share one.
-                    && let Some(option) = options.iter_mut().find(|option| &option.name == path)
-                {
-                    option.action = RowAction::Busy;
-                }
-            }
-        }
-        if let Some((ssid, _, _)) = self.pending_wifi_attempt.as_ref() {
-            for row in rows
-                .iter_mut()
-                .filter(|row| row.id == ControlId::WifiNetworks)
-            {
-                if let ControlKind::Devices { options } = &mut row.kind
-                    && let Some(option) = options.iter_mut().find(|option| &option.name == ssid)
-                {
-                    option.action = RowAction::Busy;
-                }
-            }
-        }
-        // A value the user is holding outranks the last reading. This is also what keeps the
-        // three-second poll from overwriting a drag in progress with a level from before it
-        // started — a stale answer cannot reach the screen because it is not what is drawn.
-        if let Some(draft) = self.draft
-            && let Some(row) = rows.iter_mut().find(|row| row.id == draft.id)
-            && let ControlKind::Slider { value, .. } = &mut row.kind
-        {
-            *value = draft.percent;
-        }
-        rows
+        model::rows(&Readings {
+            audio: self.audio,
+            outputs: &self.outputs,
+            inputs: &self.inputs,
+            streams: &self.streams,
+            apps: self.apps.as_deref().unwrap_or_default(),
+            networks: &self.networks,
+            bluetooth_devices: &self.bluetooth_devices,
+            adapters: &self.adapters,
+            bluetooth_adapter: self.bluetooth_adapter.as_ref(),
+            wired_profiles: &self.wired_profiles,
+            brightness: self.brightness,
+            services: &self.services,
+            open_section: self.open_section,
+            wifi_scanning: self.scan.is_running(),
+            joining_device: self
+                .pending_bluetooth_attempt
+                .as_ref()
+                .map(|(path, _, _)| path.as_str()),
+            joining_network: self
+                .pending_wifi_attempt
+                .as_ref()
+                .map(|(ssid, _, _)| ssid.as_str()),
+            held_slider: self.draft.map(|draft| (draft.id, draft.percent)),
+        })
     }
 
     /// Asks for a reading of whatever a write may have changed.
