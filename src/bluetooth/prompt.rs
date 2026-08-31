@@ -15,9 +15,7 @@ use crate::shared::ui::{
     TextConstraint, TextOverflow, TextStyle,
 };
 use crate::shared::ui::{ControlColors, Modal, control, field, modal};
-use crate::theme::{Metrics, Palette, Theme};
-
-const METRICS: Metrics = Theme::DEFAULT.metrics;
+use crate::theme::Palette;
 
 /// How wide the dialog is drawn.
 ///
@@ -30,28 +28,13 @@ const METRICS: Metrics = Theme::DEFAULT.metrics;
 /// with no code to show holding a band's worth of nothing.
 pub(crate) const WIDTH: f32 = crate::features::controlcenter::scene::PANEL_WIDTH;
 
-/// The act, at the size a heading takes here — the measure and the weight the shell's other
-/// dialog sets "Connect to Wi-Fi" in, so one dialog's heading and the other's are one heading.
-const TITLE_SIZE: f32 = METRICS.typography.title;
-/// Who is asking, at the size supporting detail takes and a weight lighter, so the two lines read
-/// as a name over a note rather than as two headings. The other dialog names the network here;
-/// this one names the device, which is the same fact in the same place.
-const SUBTITLE_SIZE: f32 = METRICS.typography.caption;
-/// Between a name and the line under it, exactly as every other pair in this shell keeps it.
-const TITLE_GAP: f32 = METRICS.space.xxs;
-const HEADER_HEIGHT: f32 = TITLE_SIZE + TITLE_GAP + SUBTITLE_SIZE;
-/// The glyph control that abandons the question, and its measure: the shell's one such shape,
-/// taken from where it is defined rather than restated.
-const CONTROL_SIZE: f32 = control::SIZE;
-const GLYPH_CLOSE: &str = control::DISMISS_GLYPH;
-const _: () = assert!(HEADER_HEIGHT >= CONTROL_SIZE);
 /// A code has to be read off one screen and compared against another, so it is set larger than
 /// anything else here: a six-digit number in label type is a number people get wrong. The one
 /// measurement this surface owns, and the only thing about it that is not the passphrase question.
 const CODE_SIZE: f32 = 22.0;
 // Larger than the question over it and the answers under it, which is the whole reason it is not
 // simply the reading size: at label type a six-digit code is a code people compare wrong.
-const _: () = assert!(CODE_SIZE > TITLE_SIZE);
+const _: () = assert!(CODE_SIZE > modal::TITLE_SIZE);
 // Larger than the size the same band takes when it is being typed into, which is the whole of
 // why the two readings are not one.
 const _: () = assert!(CODE_SIZE > field::TEXT_SIZE);
@@ -117,7 +100,7 @@ impl PromptLayout {
     /// the two answers.
     pub(crate) fn blocks(self) -> Vec<f32> {
         let mut blocks = Vec::with_capacity(3);
-        blocks.push(HEADER_HEIGHT);
+        blocks.push(modal::HEADING_HEIGHT);
         if self.banded {
             blocks.push(field::HEIGHT);
         }
@@ -129,46 +112,14 @@ impl PromptLayout {
         self.modal.block(&self.blocks(), index)
     }
 
+    /// The heading band, which is [`modal::Heading`]'s to lay out and this question's to place.
+    pub(crate) fn heading(self) -> modal::Heading {
+        modal::Heading::new(self.header())
+    }
+
     /// The heading band: both lines and the close control share it, and therefore its centre.
     pub(crate) fn header(self) -> Rect {
         self.block(0)
-    }
-
-    /// What the heading's words get once the close control has taken its side.
-    fn heading_column(self) -> Rect {
-        let header = self.header();
-        Rect::new(
-            header.x,
-            header.y,
-            (header.width - CONTROL_SIZE - modal::GAP).max(0.0),
-            header.height,
-        )
-    }
-
-    pub(crate) fn title(self) -> Rect {
-        let column = self.heading_column();
-        Rect::new(column.x, column.y, column.width, TITLE_SIZE)
-    }
-
-    pub(crate) fn subtitle(self) -> Rect {
-        let column = self.heading_column();
-        Rect::new(
-            column.x,
-            column.y + TITLE_SIZE + TITLE_GAP,
-            column.width,
-            SUBTITLE_SIZE,
-        )
-    }
-
-    /// The circle that abandons the question, centred in the heading beside the words.
-    pub(crate) fn close(self) -> Rect {
-        let header = self.header();
-        Rect::new(
-            header.x + header.width - CONTROL_SIZE,
-            header.y + (header.height - CONTROL_SIZE) * 0.5,
-            CONTROL_SIZE,
-            CONTROL_SIZE,
-        )
     }
 
     /// The band holding the code, or the field it is typed into. The band a passphrase is typed
@@ -210,7 +161,7 @@ impl PromptLayout {
     /// Only the two buttons answer. The question and the code are deliberately inert: a stray
     /// press anywhere near a pairing dialog must not be able to confirm one.
     pub(crate) fn zone_at(self, x: f32, y: f32) -> Option<PromptZone> {
-        if self.close().contains(x, y) {
+        if self.heading().close().contains(x, y) {
             return Some(PromptZone::Close);
         }
         [PromptZone::Accept, PromptZone::Reject]
@@ -310,24 +261,24 @@ pub(crate) fn compose<'a>(
 
     // The act, then who is asking, then the way out — the heading the panel's own dialog draws,
     // in the same order and at the same measures.
-    let title = layout.title();
+    let title = layout.heading().title();
     scene.text.push(run(
         scratch.title,
         title,
-        title.text_baseline(TITLE_SIZE),
-        TITLE_SIZE,
+        title.text_baseline(modal::TITLE_SIZE),
+        modal::TITLE_SIZE,
         palette.text,
         TextAlignment::Start,
         1,
         FontWeight::Medium,
         factor,
     ));
-    let subtitle = layout.subtitle();
+    let subtitle = layout.heading().subtitle();
     scene.text.push(run(
         &scratch.subject,
         subtitle,
-        subtitle.text_baseline(SUBTITLE_SIZE),
-        SUBTITLE_SIZE,
+        subtitle.text_baseline(modal::SUBTITLE_SIZE),
+        modal::SUBTITLE_SIZE,
         palette.text_muted,
         TextAlignment::Start,
         1,
@@ -335,13 +286,13 @@ pub(crate) fn compose<'a>(
         factor,
     ));
 
-    let close = layout.close();
+    let close = layout.heading().close();
     let closing = hovered == Some(PromptZone::Close);
     scene
         .shapes
         .push(control::circle(close, controls.fill(closing)).scaled(factor));
     scene.text.push(run(
-        GLYPH_CLOSE,
+        modal::CLOSE_GLYPH,
         close,
         close.glyph_baseline(control::GLYPH_SIZE),
         control::GLYPH_SIZE,
@@ -802,43 +753,24 @@ mod tests {
         assert_eq!(reject_lit, hover);
     }
 
-    /// The heading is the other dialog's heading: an act, who it is about, and a way out.
+    /// The question puts its heading first, and gives it the band a heading needs.
     ///
-    /// It used to be a paragraph — the act and the device folded into one sentence, with no way
-    /// out but the answers. Two dialogs the same shell raises over the same screen, one of them a
-    /// heading over a name and the other a line of prose, do not read as one program.
+    /// What is *in* a heading is [`modal::Heading`]'s and tested there. What this decides is that
+    /// the pairing question leads with one — it used to lead with a paragraph, the act and the
+    /// device folded into a sentence, with no way out but the answers.
     #[test]
-    fn the_heading_is_shaped_like_the_other_dialog_s() {
+    fn the_question_leads_with_a_heading() {
         let scratch = confirming();
         let layout = PromptLayout::new(1920, 1080, &scratch);
-        let (title, subtitle, close) = (layout.title(), layout.subtitle(), layout.close());
+        let band = layout.header();
 
-        // Two lines stacked at the shell's own step, both inside the heading band.
-        assert_eq!(title.height, TITLE_SIZE);
-        assert_eq!(subtitle.height, SUBTITLE_SIZE);
-        assert_eq!(subtitle.y, title.y + TITLE_SIZE + TITLE_GAP);
-        assert_eq!(title.y, layout.header().y);
         assert_eq!(
-            subtitle.y + subtitle.height,
-            layout.header().y + layout.header().height
+            band.y,
+            layout.panel.y + modal::PADDING,
+            "first in the sheet"
         );
-
-        // The words stop short of the control rather than running under it.
-        assert_eq!(title.x, layout.header().x);
-        assert_eq!(title.x + title.width + modal::GAP, close.x);
-        assert_eq!(subtitle.width, title.width);
-
-        // And the control is the shell's one control shape, centred in the band beside them.
-        assert_eq!(close.width, control::SIZE);
-        assert_eq!(close.height, control::SIZE);
-        assert_eq!(
-            close.y + close.height * 0.5,
-            layout.header().y + layout.header().height * 0.5
-        );
-        assert_eq!(
-            close.x + close.width,
-            layout.header().x + layout.header().width
-        );
+        assert_eq!(band.height, modal::HEADING_HEIGHT);
+        assert_eq!(band.width, layout.panel.width - modal::PADDING * 2.0);
     }
 
     /// Both ways out of the other dialog exist here, and both refuse.
@@ -846,7 +778,7 @@ mod tests {
     fn a_question_can_be_abandoned_the_way_the_other_dialog_is_abandoned() {
         let scratch = confirming();
         let layout = PromptLayout::new(1920, 1080, &scratch);
-        let close = layout.close();
+        let close = layout.heading().close();
 
         assert_eq!(
             layout.zone_at(close.x + close.width * 0.5, close.y + close.height * 0.5),

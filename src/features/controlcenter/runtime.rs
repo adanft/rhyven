@@ -5355,7 +5355,7 @@ mod tests {
             ssid: "Home".into(),
         });
         type_text(&mut feature, "hunter2");
-        let heading = modal(&feature).title();
+        let heading = modal(&feature).heading().title();
         press_at(&mut feature, heading.x + 2.0, heading.y + 1.0);
         assert_eq!(feature.pending_wifi_password.as_deref(), Some("Home"));
         assert!(dialog.contains(heading.x + 2.0, heading.y + 1.0));
@@ -5372,7 +5372,7 @@ mod tests {
             type_text(&mut feature, "hunter2");
             let layout = modal(&feature);
             let (x, y) = if press_close {
-                let close = layout.close();
+                let close = layout.heading().close();
                 (close.x + close.width * 0.5, close.y + close.height * 0.5)
             } else {
                 (2.0, 2.0)
@@ -5436,7 +5436,7 @@ mod tests {
         let layout = modal(&feature);
         let band = layout.band(0);
         let text_band = layout.text_band(0);
-        let heading = layout.title();
+        let heading = layout.heading().title();
         let middle = band.y + band.height * 0.5;
         let mut at = |x: f32, y: f32| {
             feature.handle_input(SessionInputEvent::PointerMoved {

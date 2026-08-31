@@ -32,30 +32,14 @@ const MAX_WIDTH: f32 = scene::PANEL_WIDTH;
 /// What the question is called. Fixed rather than taken from the row, because the row's label is
 /// the line under this one — "Connect to Wi-Fi" names the act, and the subtitle names the network.
 const TITLE: &str = "Connect to Wi-Fi";
-/// The act, at the size a control label takes. Medium is the shell's default weight, which is the
-/// weight the reference sets this line in.
-const TITLE_SIZE: f32 = METRICS.typography.title;
-/// The network, at the size supporting detail takes, and one weight lighter so the two lines read
-/// as a name over a note rather than as two headings.
-const SUBTITLE_SIZE: f32 = METRICS.typography.caption;
-/// Between a name and the line under it, exactly as every other pair in this shell keeps it.
-const TITLE_GAP: f32 = METRICS.space.xxs;
-/// The heading band: both lines, which is taller than the close control beside them, so the control
-/// centres in the band rather than the band growing around it.
-const HEADER_HEIGHT: f32 = TITLE_SIZE + TITLE_GAP + SUBTITLE_SIZE;
-const _: () = assert!(HEADER_HEIGHT >= CONTROL_SIZE);
 
 /// What went wrong last time, said between the field and the answers. Supporting detail's size, in
 /// the palette's error tone.
 const ERROR_SIZE: f32 = METRICS.typography.caption;
 
-/// A glyph control that answers a press. The shell's one measurement for that affordance, taken
-/// from where it is defined rather than restated: a shell with two nearly-matching control shapes
-/// reads as two accidents, and the whole point of one shape is being learned once.
-const CONTROL_SIZE: f32 = control::SIZE;
 /// How much air the reveal mark keeps at the field's trailing end: whatever centring it vertically
 /// already costs, so it sits the same distance from the end as from the top and bottom.
-const REVEAL_INSET: f32 = (field::HEIGHT - CONTROL_SIZE) * 0.5;
+const REVEAL_INSET: f32 = (field::HEIGHT - control::SIZE) * 0.5;
 
 /// What an answer measures, and the word on it: the shell's, shared with the pairing question so
 /// the two dialogs cannot drift into two shapes for the same answer.
@@ -73,9 +57,6 @@ pub(crate) const FIELD_TEXT_SIZE: f32 = field::TEXT_SIZE;
 /// what is hidden.
 const GLYPH_EYE: &str = "\u{f0208}";
 const GLYPH_EYE_OFF: &str = "\u{f0209}";
-/// The mark that abandons the question: the shell's own dismiss mark, which is what a notification
-/// toast closes with. Taken from where it is defined, so the two cannot drift into two crosses.
-const GLYPH_CLOSE: &str = control::DISMISS_GLYPH;
 
 /// What a control refusing a press is drawn in: flush with the sheet, so nothing is raised that will
 /// not answer.
@@ -166,7 +147,7 @@ impl PromptLayout {
     /// when there is one, and the answers.
     fn blocks(self) -> Vec<f32> {
         let mut blocks = Vec::with_capacity(self.fields + 3);
-        blocks.push(HEADER_HEIGHT);
+        blocks.push(modal::HEADING_HEIGHT);
         blocks.resize(1 + self.fields, field::HEIGHT);
         if self.failed {
             blocks.push(ERROR_SIZE);
@@ -179,46 +160,14 @@ impl PromptLayout {
         self.modal.block(&self.blocks(), index)
     }
 
+    /// The heading band, which is [`modal::Heading`]'s to lay out and this question's to place.
+    pub(crate) fn heading(self) -> modal::Heading {
+        modal::Heading::new(self.header())
+    }
+
     /// The heading band: the two lines and the close control share it, and therefore its centre.
     pub(crate) fn header(self) -> Rect {
         self.block(0)
-    }
-
-    /// What the heading's text gets once the close control has taken its side.
-    fn heading_column(self) -> Rect {
-        let header = self.header();
-        Rect::new(
-            header.x,
-            header.y,
-            (header.width - CONTROL_SIZE - modal::GAP).max(0.0),
-            header.height,
-        )
-    }
-
-    pub(crate) fn title(self) -> Rect {
-        let column = self.heading_column();
-        Rect::new(column.x, column.y, column.width, TITLE_SIZE)
-    }
-
-    pub(crate) fn subtitle(self) -> Rect {
-        let column = self.heading_column();
-        Rect::new(
-            column.x,
-            column.y + TITLE_SIZE + TITLE_GAP,
-            column.width,
-            SUBTITLE_SIZE,
-        )
-    }
-
-    /// The circle that abandons the question, centred in the heading at its trailing end.
-    pub(crate) fn close(self) -> Rect {
-        let header = self.header();
-        Rect::new(
-            header.x + header.width - CONTROL_SIZE,
-            header.y + (header.height - CONTROL_SIZE) * 0.5,
-            CONTROL_SIZE,
-            CONTROL_SIZE,
-        )
     }
 
     /// One field's band.
@@ -246,7 +195,7 @@ impl PromptLayout {
         Rect::new(
             band.x,
             band.y,
-            (band.width - CONTROL_SIZE - REVEAL_INSET * 2.0).max(0.0),
+            (band.width - control::SIZE - REVEAL_INSET * 2.0).max(0.0),
             band.height,
         )
     }
@@ -258,10 +207,10 @@ impl PromptLayout {
         }
         let band = self.band(self.secret_band());
         Some(Rect::new(
-            band.x + band.width - CONTROL_SIZE - REVEAL_INSET,
-            band.y + (band.height - CONTROL_SIZE) * 0.5,
-            CONTROL_SIZE,
-            CONTROL_SIZE,
+            band.x + band.width - control::SIZE - REVEAL_INSET,
+            band.y + (band.height - control::SIZE) * 0.5,
+            control::SIZE,
+            control::SIZE,
         ))
     }
 
@@ -317,7 +266,7 @@ impl PromptLayout {
 
     /// Which part of the question a press here reaches, or nothing where it reaches none.
     pub(crate) fn target_at(self, x: f32, y: f32) -> Option<PromptTarget> {
-        if self.close().contains(x, y) {
+        if self.heading().close().contains(x, y) {
             return Some(PromptTarget::Close);
         }
         if self.reveal().is_some_and(|eye| eye.contains(x, y)) {
@@ -387,26 +336,26 @@ pub(crate) fn compose(scene: &mut OverlayScene, width: i32, height: i32, view: P
     scene.overlays.push(layout.modal.scrim_shape(palette));
     scene.overlays.push(layout.modal.dialog_shape(palette));
 
-    let title = layout.title();
+    let title = layout.heading().title();
     confine(
         scene,
         sheet,
         text(
             TITLE,
             title,
-            title.text_baseline(TITLE_SIZE),
-            TITLE_SIZE,
+            title.text_baseline(modal::TITLE_SIZE),
+            modal::TITLE_SIZE,
             palette.text,
             TextAlignment::Start,
         ),
     );
-    let subtitle = layout.subtitle();
+    let subtitle = layout.heading().subtitle();
     // The row's own label, which already names the network this is about.
     let mut note = text(
         &control.label,
         subtitle,
-        subtitle.text_baseline(SUBTITLE_SIZE),
-        SUBTITLE_SIZE,
+        subtitle.text_baseline(modal::SUBTITLE_SIZE),
+        modal::SUBTITLE_SIZE,
         palette.text_muted,
         TextAlignment::Start,
     );
@@ -416,8 +365,8 @@ pub(crate) fn compose(scene: &mut OverlayScene, width: i32, height: i32, view: P
     draw_control(
         scene,
         sheet,
-        layout.close(),
-        GLYPH_CLOSE,
+        layout.heading().close(),
+        modal::CLOSE_GLYPH,
         hovered(PromptTarget::Close),
         controls,
     );
@@ -789,7 +738,7 @@ mod tests {
                 // And everything it holds is inside it, at every one of those sizes.
                 for band in [
                     layout.header(),
-                    layout.close(),
+                    layout.heading().close(),
                     layout.band(0),
                     layout.answer(0),
                     layout.answer(1),
@@ -870,18 +819,13 @@ mod tests {
             ink(&scene, "Enter password for Cafe"),
             Some(PALETTE.text_muted)
         );
-        // Two lines, close enough to read as one block and far enough apart to read as two.
+        // How the two lines stack and how they clear the way out is [`modal::Heading`]'s, and
+        // tested there. What is this question's is that it leads with one, and what it says.
+        assert_eq!(layout.header().height, modal::HEADING_HEIGHT);
         assert_eq!(
-            layout.subtitle().y - layout.title().y,
-            TITLE_SIZE + TITLE_GAP
-        );
-        // And neither of them runs under the control that closes the question.
-        let column = layout.title();
-        assert!(column.x + column.width <= layout.close().x);
-        assert_eq!(
-            layout.close().y + layout.close().height * 0.5,
-            layout.header().y + layout.header().height * 0.5,
-            "the close control sits off the heading's centre"
+            layout.header().y,
+            layout.modal.dialog.y + modal::PADDING,
+            "first in the sheet"
         );
     }
 
@@ -992,7 +936,7 @@ mod tests {
             layout.target_at(x, y)
         };
 
-        assert_eq!(at(layout.close()), Some(PromptTarget::Close));
+        assert_eq!(at(layout.heading().close()), Some(PromptTarget::Close));
         assert_eq!(
             at(layout.reveal().expect("the eye")),
             Some(PromptTarget::Reveal)
@@ -1000,7 +944,7 @@ mod tests {
         assert_eq!(at(layout.answer(0)), Some(PromptTarget::Answer(0)));
         assert_eq!(at(layout.answer(1)), Some(PromptTarget::Answer(1)));
         // The heading, and the field the eye sits in.
-        assert_eq!(at(layout.title()), None);
+        assert_eq!(at(layout.heading().title()), None);
         assert_eq!(at(layout.text_band(0)), None);
     }
 
@@ -1260,7 +1204,7 @@ mod tests {
         let toast = CardColors::resolve(&PALETTE).control;
         let control = secret("hunter2", false);
         let layout = layout_of(&control);
-        let close = layout.close();
+        let close = layout.heading().close();
         let drawn_with = |hover| {
             let mut view = view(&control);
             view.hover = hover;
@@ -1269,7 +1213,7 @@ mod tests {
         let pill =
             |hover| shape_at(&drawn_with(hover), close).expect("a circle under the close mark");
         let mark = |hover| {
-            run(&drawn_with(hover), GLYPH_CLOSE)
+            run(&drawn_with(hover), modal::CLOSE_GLYPH)
                 .expect("the mark that abandons the question")
                 .style
         };
@@ -1281,7 +1225,7 @@ mod tests {
         assert_eq!(pill(None).radii, CornerRadii::all(control::SIZE * 0.5));
         // The mark, which is the half that had drifted: it used to be set at the size of the whole
         // circle, so a cross twice the toast's filled the surface it was supposed to sit on.
-        assert_eq!(GLYPH_CLOSE, control::DISMISS_GLYPH);
+        assert_eq!(modal::CLOSE_GLYPH, control::DISMISS_GLYPH);
         assert_eq!(mark(None).size, control::GLYPH_SIZE);
         assert!(control::GLYPH_SIZE < control::SIZE);
 
@@ -1463,13 +1407,12 @@ mod tests {
             assert!(MAX_WIDTH == scene::PANEL_WIDTH);
             assert!(BUTTON_HEIGHT == pill::HEIGHT);
             assert!(ANSWER_PILL.height == pill::HEIGHT);
-            assert!(CONTROL_SIZE == control::SIZE);
-            assert!(TITLE_SIZE == METRICS.typography.title);
-            assert!(SUBTITLE_SIZE == METRICS.typography.caption);
+            assert!(control::SIZE == control::SIZE);
+            assert!(modal::TITLE_SIZE == METRICS.typography.title);
+            assert!(modal::SUBTITLE_SIZE == METRICS.typography.caption);
             assert!(ERROR_SIZE == METRICS.typography.caption);
             assert!(BUTTON_TEXT_SIZE == METRICS.typography.caption);
             assert!(ANSWER_PILL.padding == METRICS.space.lg * 2.0);
-            assert!(TITLE_GAP == METRICS.space.xxs);
             assert!(FIELD_TEXT_SIZE == field::TEXT_SIZE);
             assert!(REVEAL_INSET == (field::HEIGHT - control::SIZE) * 0.5);
         }
@@ -1486,7 +1429,10 @@ mod tests {
         assert_eq!(layout.modal.dialog.width, MAX_WIDTH);
         assert_eq!(eye.width, control::SIZE);
         assert_eq!(
-            run(&scene, GLYPH_CLOSE).expect("the close mark").style.size,
+            run(&scene, modal::CLOSE_GLYPH)
+                .expect("the close mark")
+                .style
+                .size,
             control::GLYPH_SIZE
         );
         assert_eq!(

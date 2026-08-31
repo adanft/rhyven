@@ -1,8 +1,10 @@
 //! The shell's one modal: a scrim over the whole surface, and a dialog centred on it.
 //!
-//! Geometry and the two surfaces under it, and nothing else. What a modal asks — a heading, a
-//! field, an error, a pair of answers — is the caller's, and it says so by handing over the height
-//! of each block it wants stacked. The reference this was adapted from has no modal component at
+//! Geometry and the two surfaces under it. What a modal asks — a field, an error, a pair of
+//! answers — is the caller's, and it says so by handing over the height of each block it wants
+//! stacked. The heading is not: both questions this shell raises wrote the same one, and one of
+//! them carried a test named for agreeing with the other. That is a decision with two copies and
+//! no owner, so it lives here now, the way [`ANSWER_PILL`] already does and for the same reason. The reference this was adapted from has no modal component at
 //! all: the same scrim and the same centred box are hand-rolled in seven of its files, and its own
 //! two dialogs already disagree about how wide a dialog is. One place to ask means the next one
 //! cannot fork.
@@ -10,6 +12,7 @@
 //! Sourced from [`crate::theme`] for the reason [`super::field`] gives: the ladder is the shell's
 //! vocabulary, and a surface that named its own measurements would be a copy wearing a shared name.
 
+use super::control;
 use super::pill::{self, Pill};
 use super::{Color, CornerRadii, Rect, RoundedRect};
 use crate::theme::{Metrics, Palette, Theme};
@@ -44,6 +47,76 @@ pub(crate) const ANSWER_TEXT_SIZE: f32 = METRICS.typography.caption;
 /// keeps the same air outside it that it keeps inside it, and a short display shrinks the dialog
 /// rather than pushing it off the screen.
 pub(crate) const MARGIN: f32 = METRICS.space.xl;
+
+/// The act, at the shell's heading step.
+pub(crate) const TITLE_SIZE: f32 = METRICS.typography.title;
+/// Who the act is about, one rung down. A name under a question reads as one thing being asked
+/// about; the same name folded into a sentence reads as prose.
+pub(crate) const SUBTITLE_SIZE: f32 = METRICS.typography.caption;
+/// Between the two lines: the shell's smallest step, because they are one heading and not two.
+const TITLE_GAP: f32 = METRICS.space.xxs;
+/// The heading band, which both lines and the way out share.
+pub(crate) const HEADING_HEIGHT: f32 = TITLE_SIZE + TITLE_GAP + SUBTITLE_SIZE;
+/// The mark that abandons the question: the shell's one such shape, taken from where it is
+/// defined rather than restated.
+pub(crate) const CLOSE_GLYPH: &str = control::DISMISS_GLYPH;
+/// The band is taller than the mark beside it, so the mark centres in the band rather than the
+/// band growing around it. Held at compile time because every rule below assumes it.
+const _: () = assert!(HEADING_HEIGHT >= control::SIZE);
+
+/// A modal question's heading: an act, who it is about, and a way out.
+///
+/// Built from the band the dialog gave it, so a question decides where its heading sits and this
+/// decides what is in it. Both questions had all of this written out, identically, down to the
+/// arithmetic that keeps the words clear of the mark.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub(crate) struct Heading {
+    band: Rect,
+}
+
+impl Heading {
+    pub(crate) const fn new(band: Rect) -> Self {
+        Self { band }
+    }
+
+    /// What the words get once the mark has taken its side.
+    ///
+    /// Short of it by a gap rather than up against it: a title that ran under the mark would be
+    /// ellipsised behind something the eye reads as part of the sentence.
+    fn column(self) -> Rect {
+        Rect::new(
+            self.band.x,
+            self.band.y,
+            (self.band.width - control::SIZE - GAP).max(0.0),
+            self.band.height,
+        )
+    }
+
+    pub(crate) fn title(self) -> Rect {
+        let column = self.column();
+        Rect::new(column.x, column.y, column.width, TITLE_SIZE)
+    }
+
+    pub(crate) fn subtitle(self) -> Rect {
+        let column = self.column();
+        Rect::new(
+            column.x,
+            column.y + TITLE_SIZE + TITLE_GAP,
+            column.width,
+            SUBTITLE_SIZE,
+        )
+    }
+
+    /// The way out, centred in the band at its far edge.
+    pub(crate) fn close(self) -> Rect {
+        Rect::new(
+            self.band.x + self.band.width - control::SIZE,
+            self.band.y + (self.band.height - control::SIZE) * 0.5,
+            control::SIZE,
+            control::SIZE,
+        )
+    }
+}
 
 /// The scrim and the dialog on it, for one surface size.
 #[derive(Debug, Clone, Copy, PartialEq)]
@@ -166,6 +239,53 @@ impl Modal {
 
 #[cfg(test)]
 mod tests {
+
+    /// The heading is one shape, which is the whole reason it is here.
+    ///
+    /// Both questions this shell raises had this written out, and the pairing question carried a
+    /// test named for agreeing with the other one — a test that could only ever check the copy it
+    /// was written beside. Asserted as relationships, not as numbers: a retune of the type ladder
+    /// should move the heading, not fail this.
+    #[test]
+    fn a_heading_stacks_two_lines_and_keeps_them_clear_of_the_way_out() {
+        let band = Rect::new(40.0, 60.0, 320.0, HEADING_HEIGHT);
+        let heading = Heading::new(band);
+        let (title, subtitle, close) = (heading.title(), heading.subtitle(), heading.close());
+
+        // Two lines stacked at the shell's own step, both inside the band.
+        assert_eq!(title.height, TITLE_SIZE);
+        assert_eq!(subtitle.height, SUBTITLE_SIZE);
+        assert_eq!(subtitle.y, title.y + TITLE_SIZE + TITLE_GAP);
+        assert_eq!(title.y, band.y);
+        assert_eq!(
+            subtitle.y + subtitle.height,
+            band.y + band.height,
+            "the two lines are exactly the band"
+        );
+
+        // The words stop short of the mark rather than running under it.
+        assert_eq!(title.x, band.x);
+        assert_eq!(title.x + title.width + GAP, close.x);
+        assert_eq!(subtitle.width, title.width);
+
+        // And the mark is the shell's one control shape, centred in the band beside them.
+        assert_eq!((close.width, close.height), (control::SIZE, control::SIZE));
+        assert_eq!(close.y + close.height * 0.5, band.y + band.height * 0.5);
+        assert_eq!(close.x + close.width, band.x + band.width);
+    }
+
+    /// A band too narrow for the mark yields no negative column.
+    ///
+    /// The dialog clamps its own width to the screen, so a very short display can hand the heading
+    /// a band narrower than the mark it must hold. A width computed by subtraction would go
+    /// negative there and a rectangle of negative width hit-tests as nothing at all.
+    #[test]
+    fn a_band_narrower_than_the_way_out_still_yields_a_usable_column() {
+        let heading = Heading::new(Rect::new(0.0, 0.0, control::SIZE * 0.5, HEADING_HEIGHT));
+        assert_eq!(heading.title().width, 0.0);
+        assert_eq!(heading.subtitle().width, 0.0);
+        assert!(heading.close().width > 0.0, "the way out never disappears");
+    }
     use super::*;
 
     const BLOCKS: [f32; 3] = [30.0, 42.0, 28.0];
