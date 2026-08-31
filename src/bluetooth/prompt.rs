@@ -265,11 +265,9 @@ pub(crate) fn compose<'a>(
     scene.text.push(run(
         scratch.title,
         title,
-        title.text_baseline(modal::TITLE_SIZE),
         modal::TITLE_SIZE,
         palette.text,
         TextAlignment::Start,
-        1,
         FontWeight::Medium,
         factor,
     ));
@@ -277,11 +275,9 @@ pub(crate) fn compose<'a>(
     scene.text.push(run(
         &scratch.subject,
         subtitle,
-        subtitle.text_baseline(modal::SUBTITLE_SIZE),
         modal::SUBTITLE_SIZE,
         palette.text_muted,
         TextAlignment::Start,
-        1,
         FontWeight::Regular,
         factor,
     ));
@@ -291,15 +287,11 @@ pub(crate) fn compose<'a>(
     scene
         .shapes
         .push(control::circle(close, controls.fill(closing)).scaled(factor));
-    scene.text.push(run(
+    scene.text.push(mark(
         modal::CLOSE_GLYPH,
         close,
-        close.glyph_baseline(control::GLYPH_SIZE),
         control::GLYPH_SIZE,
         controls.mark(closing),
-        TextAlignment::Center,
-        1,
-        FontWeight::Medium,
         factor,
     ));
 
@@ -334,11 +326,9 @@ pub(crate) fn compose<'a>(
         scene.text.push(run(
             detail,
             column,
-            band.text_baseline(size),
             size,
             palette.text,
             alignment,
-            1,
             weight,
             factor,
         ));
@@ -371,7 +361,6 @@ pub(crate) fn compose<'a>(
         scene.text.push(run(
             label,
             bounds,
-            bounds.text_baseline(modal::ANSWER_TEXT_SIZE),
             modal::ANSWER_TEXT_SIZE,
             // The fill and the ink are one decision: a word left in the resting tone over the
             // hover accent was never measured against what is now behind it.
@@ -382,7 +371,6 @@ pub(crate) fn compose<'a>(
                 (PromptZone::Close, false) => palette.text,
             },
             TextAlignment::Center,
-            1,
             FontWeight::Medium,
             factor,
         ));
@@ -422,26 +410,53 @@ impl PromptStrings {
     }
 }
 
-#[allow(clippy::too_many_arguments)]
+/// One line of the question's words, laid out in `bounds`.
+///
+/// The baseline is taken from the rect rather than passed: every caller computed
+/// `bounds.text_baseline(size)` from the two arguments it was already handing over, which is a
+/// third value to keep in agreement with the other two for no decision gained. The band the code
+/// sits in proves it costs nothing — it passes an inset column while reading the baseline off the
+/// band, and the two are the same number because a baseline depends on `y` and `height` alone.
+///
+/// One line, because a question's title, its subject, its code and its answers are each one line
+/// and a second would grow the sheet after it was measured.
 fn run(
     content: &str,
     bounds: Rect,
-    baseline: f32,
     size: f32,
     color: Color,
     alignment: TextAlignment,
-    lines: u16,
     weight: FontWeight,
     factor: f32,
 ) -> Text<'_> {
     Text {
         content,
-        baseline: (bounds.x * factor, baseline * factor),
+        baseline: (bounds.x * factor, bounds.text_baseline(size) * factor),
         style: TextStyle::new(FontStack::UI, size * factor, color).with_weight(weight),
         constraint: Some(TextConstraint {
             maximum_width: (bounds.width * factor).max(0.0),
-            maximum_lines: lines,
+            maximum_lines: 1,
             alignment,
+            overflow: TextOverflow::EndEllipsis,
+        }),
+    }
+}
+
+/// One symbol centred in the square it names.
+///
+/// Its own function rather than an argument on [`run`]: a symbol is centred by a different rule —
+/// the symbols face carries line metrics far taller than its ink, so the text rule lands a glyph
+/// visibly low — and it is always centred and always at the one weight. Passing those three as
+/// arguments would ask every caller to restate what "a mark" means.
+fn mark(content: &str, bounds: Rect, size: f32, color: Color, factor: f32) -> Text<'_> {
+    Text {
+        content,
+        baseline: (bounds.x * factor, bounds.glyph_baseline(size) * factor),
+        style: TextStyle::new(FontStack::UI, size * factor, color).with_weight(FontWeight::Medium),
+        constraint: Some(TextConstraint {
+            maximum_width: (bounds.width * factor).max(0.0),
+            maximum_lines: 1,
+            alignment: TextAlignment::Center,
             overflow: TextOverflow::EndEllipsis,
         }),
     }
@@ -701,6 +716,48 @@ mod tests {
         }
         // The act, the device, the mark that abandons, the code, and both answers.
         assert_eq!(scene.text.len(), 6);
+    }
+
+    /// Where each line sits, which nothing here asserted.
+    ///
+    /// The tests reached into `scene.text` already, but only ever for the x. Both baselines could
+    /// be replaced by the top of their rect and every one of them still passed — so the rule that
+    /// centres a line in its band was carried by no test at all.
+    ///
+    /// Two rules, and the difference is the point: a symbol centred by the text rule lands
+    /// visibly low, because the symbols face carries line metrics far taller than its ink.
+    #[test]
+    fn every_line_sits_on_the_rule_its_own_rect_gives_it() {
+        let scratch = confirming();
+        let layout = PromptLayout::new(1920, 1080, &scratch);
+        let scene = compose(layout, None, 1.0, &Theme::DEFAULT.palette, &scratch);
+        let heading = layout.heading();
+
+        // The act and the device, each centred in its own line of the heading.
+        assert_eq!(
+            scene.text[0].baseline.1,
+            heading.title().text_baseline(modal::TITLE_SIZE)
+        );
+        assert_eq!(
+            scene.text[1].baseline.1,
+            heading.subtitle().text_baseline(modal::SUBTITLE_SIZE)
+        );
+
+        // The mark that abandons the question, on the symbol rule rather than the text one.
+        let close = heading.close();
+        assert_eq!(
+            scene.text[2].baseline.1,
+            close.glyph_baseline(control::GLYPH_SIZE)
+        );
+        assert_ne!(
+            scene.text[2].baseline.1,
+            close.text_baseline(control::GLYPH_SIZE),
+            "a symbol centred by the text rule sits visibly low"
+        );
+
+        // And none of them at the top of its rect, which is where a dropped rule would put them.
+        assert_ne!(scene.text[0].baseline.1, heading.title().y);
+        assert_ne!(scene.text[2].baseline.1, close.y);
     }
 
     #[test]
