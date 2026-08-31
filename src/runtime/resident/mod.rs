@@ -2,11 +2,6 @@
 //! GLib/Wayland/timerfd poll loop. The bar's hosting lives in [`bar`]; what remains here is
 //! the loop itself and the notification surfaces it owns.
 
-use crate::bar::layout::{
-    BarColors, BarContent, BarIntent, BarLayout, BarModules, BarZone, value_measure_style,
-};
-use crate::bar::model::{IndicatorState, ModuleContent, ModuleId};
-use crate::bar::modules as bar_modules;
 use crate::bluetooth::pairing::{
     LinkStep, PairingAnswer, PairingEnd, PairingLink, PairingPrompt, PairingState, link_step,
     parse_passkey,
@@ -32,21 +27,27 @@ use crate::notification::toast_stack::{
     DEFAULT_VISIBLE_CARDS, SURFACE_WIDTH as TOAST_WIDTH, ToastStack, expanded_body_budget,
     expanded_surface_height, visible_cards,
 };
-use crate::platform::audio::{self, AudioEvents, AudioState};
-use crate::platform::audio_worker::{
-    AudioRequest, AudioSnapshotDemand, AudioSnapshotResult, AudioSnapshotWorker,
-};
-use crate::platform::backlight::{self, Brightness};
-use crate::platform::backlight_worker::{
-    BacklightRequest, BacklightSnapshotDemand, BacklightSnapshotResult, BacklightSnapshotWorker,
-};
-use crate::platform::battery::{self, Battery};
+#[cfg(test)]
+use crate::platform::audio;
+use crate::platform::audio::{AudioEvents, AudioState};
+#[cfg(test)]
+use crate::platform::audio_worker::{AudioRequest, AudioSnapshotResult};
+use crate::platform::audio_worker::{AudioSnapshotDemand, AudioSnapshotWorker};
+use crate::platform::backlight::Brightness;
+#[cfg(test)]
+use crate::platform::backlight_worker::{BacklightRequest, BacklightSnapshotResult};
+use crate::platform::backlight_worker::{BacklightSnapshotDemand, BacklightSnapshotWorker};
+use crate::platform::battery::Battery;
 use crate::platform::bluetooth_agent::{AgentEvent, BluetoothAgent, PendingCall};
 use crate::platform::directory_watch::{DirectoryWatcher, RefreshDebounce};
 use crate::platform::glib_context::GlibContext;
-use crate::platform::hyprland_ipc::{self, EventStream, HyprEvent, SocketPaths};
+#[cfg(test)]
+use crate::platform::hyprland_ipc::HyprEvent;
+use crate::platform::hyprland_ipc::{self, EventStream, SocketPaths};
+#[cfg(test)]
+use crate::platform::hyprland_snapshot_worker::HyprlandSnapshot;
 use crate::platform::hyprland_snapshot_worker::{
-    DispatchDemand, HyprlandSnapshot, HyprlandSnapshotWorker, SnapshotDemand, SnapshotKind,
+    DispatchDemand, HyprlandSnapshotWorker, SnapshotDemand, SnapshotKind,
 };
 use crate::platform::icon_worker::{Admission, IconBitmapKey, IconRequest, IconWorker};
 use crate::platform::local_time::relative_age;
@@ -57,23 +58,24 @@ use crate::platform::notification_ipc::{
 };
 use crate::platform::notification_store::{NotificationStoreWorker, Snapshot, StoreRoot};
 use crate::platform::preferences;
-use crate::platform::process;
 use crate::platform::retry::ServiceRetry;
 use crate::platform::system_bus::SystemBus;
 use crate::platform::system_services::{self, SystemServices};
 use crate::platform::system_services_worker::{Demand as ServicesDemand, SystemServicesWorker};
 use crate::platform::system_stats::SystemStats;
 use crate::platform::timer::{POLLERR, POLLHUP, POLLIN, POLLNVAL, PollFd, TimerFd, poll};
-use crate::platform::tray::{self, TrayItem};
+use crate::platform::tray::TrayItem;
 use crate::platform::tray_watcher::TrayWatcher;
-use crate::platform::tray_worker::{TraySnapshotRequest, TrayWorker};
+use crate::platform::tray_worker::TrayWorker;
 use crate::platform::wallpaper_worker::WallpaperWorker;
 use crate::platform::wayland::*;
 use crate::platform::xkb::{KeyAction, KeyInput, Keyboard as XkbKeyboard};
 use crate::render::RenderIcon;
 use crate::render::RenderScene;
 use crate::render::Renderer;
-use crate::runtime::bar::{BAR_ANCHOR, BAR_EXCLUSIVE_ZONE, BAR_SIZE, Bar, Bars, FocusAdoption};
+use crate::runtime::bar::Bars;
+#[cfg(test)]
+use crate::runtime::bar::{Bar, FocusAdoption};
 use crate::runtime::icon_cache::IconCache;
 use crate::runtime::layer_surface::{FramePrep, LayerSurface, prepare_frame};
 use crate::runtime::paced_timer::PacedTimer;

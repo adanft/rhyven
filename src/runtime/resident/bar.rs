@@ -6,8 +6,62 @@
 //! wheel on them means. `mod.rs` keeps the loop, the shared input callbacks, and everything
 //! notifications own; it calls across through `pub(super)` seams and nothing else.
 
-use super::*;
+// Named rather than glob-imported. The `use super::*` that stood here pulled the parent's
+// whole namespace in, and most of what came through it was not the parent's at all —
+// platform types, the bar's own model, Wayland — reached through the runtime because the
+// glob made that free. They come from where they live now, and what is left against super
+// is the real coupling: the items this file shares with the impl it continues.
+use super::{
+    ICON_FALLBACK, LAYER_BOTTOM, PointerFocus, ResidentRuntime, VALUE_MEASURE_SLACK,
+    cursor_shape_for_hover, focused_connector_name, scaled_rect, wall_clock_seconds,
+};
+use crate::bar::layout::{
+    BarColors, BarContent, BarIntent, BarLayout, BarModules, BarZone, value_measure_style,
+};
+use crate::bar::model::{IndicatorState, ModuleContent, ModuleId};
+use crate::bar::modules as bar_modules;
 use crate::features::controlcenter::model::Quick;
+use crate::notification::card::CardColors;
+use crate::platform::audio;
+use crate::platform::audio::{AudioEvents, AudioState};
+use crate::platform::audio_worker::{
+    AudioRequest, AudioSnapshotDemand, AudioSnapshotResult, AudioSnapshotWorker,
+};
+use crate::platform::backlight;
+use crate::platform::backlight_worker::{
+    BacklightRequest, BacklightSnapshotDemand, BacklightSnapshotResult, BacklightSnapshotWorker,
+};
+use crate::platform::battery;
+use crate::platform::hyprland_ipc;
+#[cfg(test)]
+use crate::platform::hyprland_ipc::SocketPaths;
+use crate::platform::hyprland_ipc::{EventStream, HyprEvent};
+use crate::platform::hyprland_snapshot_worker::{
+    DispatchDemand, HyprlandSnapshot, HyprlandSnapshotWorker, SnapshotDemand, SnapshotKind,
+};
+use crate::platform::icon_worker::{Admission, IconBitmapKey, IconRequest};
+use crate::platform::process;
+use crate::platform::retry::ServiceRetry;
+use crate::platform::system_bus::SystemBus;
+use crate::platform::system_services;
+use crate::platform::system_services_worker::Demand as ServicesDemand;
+use crate::platform::tray;
+use crate::platform::tray::TrayItem;
+use crate::platform::tray_watcher::TrayWatcher;
+use crate::platform::tray_worker::{TraySnapshotRequest, TrayWorker};
+use crate::platform::wayland::{
+    add_listener, compositor_create_surface, layer_set_anchor, layer_set_exclusive_zone,
+    layer_set_keyboard_interactivity, layer_set_margin, layer_set_size, layer_shell_get_surface,
+    surface_commit, surface_set_buffer_scale, wl_surface,
+};
+use crate::render::{RenderIcon, RenderScene};
+use crate::runtime::bar::{BAR_ANCHOR, BAR_EXCLUSIVE_ZONE, BAR_SIZE, Bar, Bars, FocusAdoption};
+use crate::runtime::layer_surface::{FramePrep, LayerSurface, prepare_frame};
+use crate::runtime::surface_scale::SurfaceScale;
+use crate::shared::ui::{FontStack, IconGlyph, Rect, TextStyle};
+use std::collections::HashMap;
+use std::ffi::c_void;
+use std::time::{Duration, Instant};
 
 /// Distinct measured strings kept before the width cache starts over.
 const VALUE_WIDTH_CACHE_LIMIT: usize = 4096;
