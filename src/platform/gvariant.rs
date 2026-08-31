@@ -29,6 +29,7 @@ unsafe extern "C" {
     fn g_variant_get_int32(value: *mut c_void) -> i32;
     fn g_variant_get_int64(value: *mut c_void) -> i64;
     fn g_variant_n_children(value: *mut c_void) -> usize;
+    fn g_variant_is_container(value: *mut c_void) -> c_int;
     fn g_variant_is_of_type(value: *mut c_void, kind: *const c_void) -> c_int;
     fn g_variant_type_checked_(kind: *const c_char) -> *const c_void;
     fn g_variant_ref(value: *mut c_void) -> *mut c_void;
@@ -91,9 +92,19 @@ impl Variant {
     }
 
     /// One element of a tuple or the value inside a variant box.
+    ///
+    /// Bounded here rather than left to GLib. Asking for a child a container does not have is an
+    /// assertion failure there, which logs a CRITICAL and aborts outright under
+    /// `G_DEBUG=fatal-criticals` — and every caller is a decoder reading whatever a daemon on the
+    /// bus chose to send, where a tuple of the wrong length is bad input rather than a bug. The
+    /// hand-rolled readers this type replaced each checked the length first; the check belongs
+    /// here, once, rather than in each of them again.
     pub(crate) fn child(&self, index: usize) -> Option<Self> {
-        // SAFETY: `self.0` is a live variant; GLib returns an owned reference.
-        // SAFETY: `self.0` is a live variant, so GLib returns either null or an owned reference.
+        if index >= self.count() {
+            return None;
+        }
+
+        // SAFETY: the index is inside the container, so GLib returns an owned reference.
         unsafe { Self::own(g_variant_get_child_value(self.0, index)) }
     }
 
@@ -184,9 +195,21 @@ impl Variant {
         Some(found)
     }
 
+    /// How many elements a container holds, and zero for anything that is not one.
+    ///
+    /// The container check is not decoration. `g_variant_n_children` on a scalar is not a
+    /// CRITICAL that logs and carries on — it is a `GLib:ERROR` that aborts the process outright,
+    /// so a decoder that counted before it knew the shape would take the whole shell down over a
+    /// malformed reply.
     pub(crate) fn count(&self) -> usize {
-        // SAFETY: `n_children` is defined for every container type and returns zero otherwise.
-        unsafe { g_variant_n_children(self.0) }
+        // SAFETY: `self.0` is a live variant, and the container check is what makes the count
+        // below defined rather than fatal.
+        unsafe {
+            if g_variant_is_container(self.0) == 0 {
+                return 0;
+            }
+            g_variant_n_children(self.0)
+        }
     }
 
     /// A variant built from GLib's text notation, so a decoder can be exercised against the
@@ -311,6 +334,20 @@ mod tests {
 
     /// Pinned because a comment here used to claim the opposite, and the next person to read it
     /// would otherwise have to build a variant and probe GLib to find out which was true.
+    /// Reading past the end of a tuple is what a decoder does when a daemon sends the wrong
+    /// shape. It must answer nothing, quietly: GLib's own assertion logs a CRITICAL and aborts
+    /// the process under `G_DEBUG=fatal-criticals`, which this suite runs elsewhere.
+    #[test]
+    fn asking_for_a_child_a_container_does_not_have_answers_nothing() {
+        let tuple = parsed("('one', 'two')");
+        assert_eq!(tuple.count(), 2);
+        assert!(tuple.child(2).is_none());
+        assert!(tuple.child(usize::MAX).is_none());
+
+        // A value that is not a container has no children at all.
+        assert!(parsed("@u 42").child(0).is_none());
+    }
+
     #[test]
     fn a_dictionary_member_arrives_already_unboxed() {
         let dictionary = parsed("{'id': <'Cafe WiFi'>}");

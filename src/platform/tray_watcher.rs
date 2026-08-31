@@ -11,6 +11,7 @@
 //! only when that owner exits — at which point every application's tray library sees the name
 //! change hands and registers its item again, here.
 
+use super::gvariant::Variant;
 use super::system_bus::SystemBus;
 use std::cell::RefCell;
 use std::ffi::{CStr, CString, c_char, c_int, c_uint, c_void};
@@ -131,9 +132,6 @@ unsafe extern "C" {
     fn g_bus_unown_name(owner_id: c_uint);
     fn g_variant_new(format: *const c_char, ...) -> *mut c_void;
     fn g_variant_new_strv(strv: *const *const c_char, length: isize) -> *mut c_void;
-    fn g_variant_get_child_value(value: *mut c_void, index: usize) -> *mut c_void;
-    fn g_variant_get_string(value: *mut c_void, length: *mut usize) -> *const c_char;
-    fn g_variant_unref(value: *mut c_void);
     fn g_object_ref(object: *mut c_void) -> *mut c_void;
     fn g_object_unref(object: *mut c_void);
 }
@@ -365,23 +363,26 @@ unsafe extern "C" fn on_name_lost(_: *mut c_void, _: *const c_char, data: *mut c
 /// One string argument out of a method call or signal's parameter tuple.
 ///
 /// # Safety
-/// `parameters` must be a live tuple variant with a string at `index`.
+/// `parameters` must be null or a live tuple variant GDBus holds for this call.
 unsafe fn string_at(parameters: *mut c_void, index: usize) -> Option<String> {
-    if parameters.is_null() {
-        return None;
-    }
-    // SAFETY: the caller guarantees the tuple shape; the child is owned and released here, and
-    // the string is copied out before that.
-    unsafe {
-        let child = g_variant_get_child_value(parameters, index);
-        if child.is_null() {
-            return None;
-        }
-        let raw = g_variant_get_string(child, ptr::null_mut());
-        let text = (!raw.is_null()).then(|| CStr::from_ptr(raw).to_string_lossy().into_owned());
-        g_variant_unref(child);
-        text
-    }
+    // SAFETY: the caller guarantees a live tuple, and the borrow releases the reference it took
+    // when it goes out of scope here.
+    unsafe { Variant::borrowed(parameters) }?
+        .child(index)?
+        .as_string()
+}
+
+/// Which bus name a `NameOwnerChanged` signal says has gone, if it says one has.
+///
+/// The signal carries `(name, old_owner, new_owner)` and fires for arrivals as well as
+/// departures. An empty new owner is the departure: the name has no process behind it any more.
+/// Split out from the callback because the indices and that emptiness rule are the whole decision
+/// — reading argument one instead of two would quietly turn every arrival into a departure and
+/// clear the tray, and nothing about a live bus is needed to prove which is which.
+fn departed_name(parameters: &Variant) -> Option<String> {
+    let name = parameters.child(0)?.as_string()?;
+    let new_owner = parameters.child(2)?.as_string()?;
+    (new_owner.is_empty() && !name.is_empty()).then_some(name)
 }
 
 /// Emits one watcher signal, with `parameters` consumed or null for none.
@@ -516,16 +517,14 @@ unsafe extern "C" fn on_name_owner_changed(
     parameters: *mut c_void,
     data: *mut c_void,
 ) {
-    // `(name, old_owner, new_owner)`; an empty new owner is a process gone from the bus.
-    // SAFETY: the daemon's signal carries three strings.
-    let (Some(name), Some(new_owner)) = (unsafe { string_at(parameters, 0) }, unsafe {
-        string_at(parameters, 2)
-    }) else {
+    // SAFETY: the daemon holds the signal's arguments for this call, and the borrow releases the
+    // reference it took when it goes out of scope.
+    let Some(name) = unsafe { Variant::borrowed(parameters) }
+        .as_ref()
+        .and_then(departed_name)
+    else {
         return;
     };
-    if !new_owner.is_empty() || name.is_empty() {
-        return;
-    }
     // SAFETY: `data` is the subscription's leaked clone, alive while subscribed.
     let Some(state) = (unsafe { state_from(data) }) else {
         return;
@@ -563,6 +562,48 @@ mod tests {
     }
 
     const ORDERING_CHILD: &str = "WAYFACE_TEST_TRAY_WATCHER_ORDERING_CHILD";
+
+    fn signal(name: &str, old_owner: &str, new_owner: &str) -> Variant {
+        Variant::parsed(&format!("('{name}', '{old_owner}', '{new_owner}')"))
+            .expect("GLib parses this literal")
+    }
+
+    /// A departure is an empty third argument, and the third is the one that has to be read.
+    ///
+    /// Reading the second instead would report a departure for every arrival — every old owner is
+    /// empty when a name is first taken — and the tray would clear itself as applications started.
+    #[test]
+    fn a_name_with_no_owner_left_is_the_one_reported_gone() {
+        assert_eq!(
+            departed_name(&signal("org.example.Item", ":1.42", "")).as_deref(),
+            Some("org.example.Item")
+        );
+    }
+
+    #[test]
+    fn a_name_that_just_arrived_is_not_a_departure() {
+        // The shape of every arrival: nothing owned it before, something owns it now.
+        assert_eq!(
+            departed_name(&signal("org.example.Item", "", ":1.42")),
+            None
+        );
+        // And a change of owner is not a departure either.
+        assert_eq!(
+            departed_name(&signal("org.example.Item", ":1.41", ":1.42")),
+            None
+        );
+    }
+
+    #[test]
+    fn a_signal_without_a_name_is_ignored_rather_than_matched_against_everything() {
+        assert_eq!(departed_name(&signal("", ":1.42", "")), None);
+    }
+
+    #[test]
+    fn a_signal_that_is_not_the_declared_shape_reports_nothing() {
+        let wrong = Variant::parsed("('org.example.Item',)").expect("GLib parses this literal");
+        assert_eq!(departed_name(&wrong), None);
+    }
 
     #[test]
     fn the_watcher_outlives_the_bus_it_was_exported_on() {
