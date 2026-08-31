@@ -338,14 +338,13 @@ pub(crate) struct Layout {
 }
 
 impl Layout {
-    /// Hangs the panel under the bar, horizontally centred on the module that opened it and
-    /// clamped to the screen — the reference's placement. Sized to its actual rows: a device
-    /// list is taller than a slider, so a fixed row height would either clip the list or leave
-    /// a gap under everything else.
+    /// The panel with nothing expanded, which is what most of this file's tests want.
     ///
-    /// Up to a ceiling. Past that the body scrolls: a panel taller than the screen it opened on
-    /// has controls at the bottom that nobody can reach by any means at all.
-    #[allow(dead_code)]
+    /// `#[cfg(test)]` rather than an allow for being unused: every one of its ninety-two callers
+    /// is a test, and saying so is the difference between a wrapper that exists for the suite and
+    /// one that production forgot to call. The build proves it — gated out, the binary still
+    /// links.
+    #[cfg(test)]
     pub(crate) fn anchored(
         width: i32,
         height: i32,
@@ -356,6 +355,17 @@ impl Layout {
         Self::anchored_open(width, height, anchor_x, controls, scroll, None)
     }
 
+    /// Hangs the panel under the bar, horizontally centred on the module that opened it and
+    /// clamped to the screen — the reference's placement. Sized to its actual rows: a device
+    /// list is taller than a slider, so a fixed row height would either clip the list or leave
+    /// a gap under everything else.
+    ///
+    /// Up to a ceiling. Past that the body scrolls: a panel taller than the screen it opened on
+    /// has controls at the bottom that nobody can reach by any means at all.
+    ///
+    /// This is what production calls. The paragraphs above used to sit on the wrapper beside it,
+    /// which production never reaches — the explanation of how a panel is placed was on the one
+    /// function that only the tests use.
     pub(crate) fn anchored_open(
         width: i32,
         height: i32,
