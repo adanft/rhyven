@@ -41,6 +41,16 @@ pub(crate) const fn panel_plate(palette: &Palette) -> Color {
     palette.background
 }
 
+/// A stretch of words that points somewhere else.
+///
+/// The theme's own informational tone, which is a blue in every palette this shell ships. Named
+/// for the situation rather than taken as a colour, so a theme whose blue is not its `info` says
+/// so once here instead of every surface picking a blue of its own — and so a link is never a
+/// hardcoded hue standing outside the palette it sits on.
+pub(crate) const fn link(palette: &Palette) -> Color {
+    palette.info
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -55,6 +65,7 @@ mod tests {
             assert_eq!(under_pointer(palette), under_pointer(palette));
             assert_eq!(on_accent_fill(palette), on_accent_fill(palette));
             assert_eq!(panel_plate(palette), panel_plate(palette));
+            assert_eq!(link(palette), link(palette));
         }
     }
 
@@ -63,6 +74,29 @@ mod tests {
     /// Not decoration: a hover that resolved to the plate it sits on would be invisible, and text
     /// on an accent fill that matched the fill would be too. A palette that collapsed any pair
     /// would look like a rendering fault rather than like the theme it is.
+    /// A link has to be legible as a link.
+    ///
+    /// Same ink as the words around it and it is not a link at all — it just reads as text that
+    /// happens to open something when pressed, which nobody discovers.
+    #[test]
+    fn a_link_is_never_the_same_ink_as_the_words_around_it() {
+        for theme in ThemeId::ALL {
+            let palette = &theme.palette();
+            assert_ne!(
+                link(palette),
+                palette.text,
+                "{}: a link the colour of the body is not a link",
+                theme.label()
+            );
+            assert_ne!(
+                link(palette),
+                panel_plate(palette),
+                "{}: a link the colour of the sheet is invisible",
+                theme.label()
+            );
+        }
+    }
+
     #[test]
     fn the_three_stay_distinct_in_every_theme() {
         for theme in ThemeId::ALL {

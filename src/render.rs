@@ -13,7 +13,7 @@ use crate::platform::wayland::{wl_display, wl_surface};
 use crate::shared::ui::{
     Border, Clip, Color, ConstrainedTextGeometry, CornerRadii, FontStack, FontWeight, IconGlyph,
     LineMetrics, Rect, RoundedRect, Text, TextAlignment, TextCursorMap, TextOverflow, TextStyle,
-    cover_placement,
+    Tint, cover_placement,
 };
 use std::collections::HashMap;
 use std::ffi::c_void;
@@ -197,6 +197,12 @@ struct TextRunKey {
     /// quantized rgb. Alpha is excluded because it is never baked: the shader applies it at
     /// draw time, and keying on it would mint a texture per frame of a fade.
     color: Option<[u8; 3]>,
+    /// The tinted ranges, which are part of what the bitmap holds rather than of how it is drawn.
+    ///
+    /// A run with a link bakes its colors for the same reason a color font does, so two bodies
+    /// that read the same and link differently are two bitmaps. Empty for every other run, which
+    /// keeps their keys exactly the size they were.
+    tints: Vec<(usize, usize, [u8; 3])>,
 }
 
 impl TextRunKey {
@@ -218,7 +224,22 @@ impl TextRunKey {
             overflow: text
                 .constraint
                 .map_or(TextOverflow::Clip, |constraint| constraint.overflow),
-            color: promoted_key_color(text.content, text.style.color),
+            color: baked_key_color(text.content, text.style.color, text.tints),
+            tints: text
+                .tints
+                .iter()
+                .map(|tint| {
+                    (
+                        tint.start,
+                        tint.end,
+                        [
+                            quantized_channel(tint.color.red),
+                            quantized_channel(tint.color.green),
+                            quantized_channel(tint.color.blue),
+                        ],
+                    )
+                })
+                .collect(),
         })
     }
 }
@@ -634,6 +655,7 @@ impl Renderer {
                 alignment: TextAlignment::Start,
                 overflow: TextOverflow::Clip,
                 color: text.style.color,
+                tints: text.tints,
             },
             revision,
             selection,
@@ -667,6 +689,7 @@ impl Renderer {
                     .map_or(TextAlignment::Start, |constraint| constraint.alignment),
                 overflow: constraint.map_or(TextOverflow::Clip, |constraint| constraint.overflow),
                 color: text.style.color,
+                tints: text.tints,
             },
             0,
             None,
@@ -729,6 +752,7 @@ impl Renderer {
             alignment: TextAlignment::Start,
             overflow: TextOverflow::Clip,
             color: style.color,
+            tints: &[],
         })
     }
 
@@ -754,6 +778,7 @@ impl Renderer {
             alignment: TextAlignment::Start,
             overflow: TextOverflow::Clip,
             color: style.color,
+            tints: &[],
         })
     }
 
@@ -2200,6 +2225,7 @@ fn text_run_request<'a>(text: Text<'a>, pixel_size: u32) -> Result<TextRunReques
             .constraint
             .map_or(TextOverflow::Clip, |constraint| constraint.overflow),
         color: text.style.color,
+        tints: text.tints,
     })
 }
 
@@ -2268,7 +2294,9 @@ fn icon_glyph_run_key(icon_glyph: IconGlyph<'_>, pixel_size: u32) -> TextRunKey 
         overflow: TextOverflow::Clip,
         // Symbol glyphs live in the private use area, which never promotes, so in practice
         // every icon glyph keeps today's color-shared cache entry.
-        color: promoted_key_color(icon_glyph.content, icon_glyph.style.color),
+        color: baked_key_color(icon_glyph.content, icon_glyph.style.color, &[]),
+        // An icon glyph is one symbol in one color; there is no range of it to tint.
+        tints: Vec::new(),
     }
 }
 
@@ -2283,13 +2311,17 @@ fn icon_glyph_run_request<'a>(icon_glyph: IconGlyph<'a>, pixel_size: u32) -> Tex
         alignment: TextAlignment::Start,
         overflow: TextOverflow::Clip,
         color: icon_glyph.style.color,
+        tints: &[],
     }
 }
 
-/// The rgb a color-promoted run bakes into its texture, quantized for cache keying, or `None`
-/// for the tintable runs that share one texture across every color.
-fn promoted_key_color(content: &str, color: Color) -> Option<[u8; 3]> {
-    is_color_promoted(content).then(|| {
+/// The rgb a run bakes into its texture, quantized for cache keying, or `None` for the tintable
+/// runs that share one texture across every color.
+///
+/// Two kinds bake: a color-promoted run, whose glyphs no color font paints, and a run carrying
+/// tints, whose bitmap holds more than one color and so cannot be tinted with one at draw time.
+fn baked_key_color(content: &str, color: Color, tints: &[Tint]) -> Option<[u8; 3]> {
+    (is_color_promoted(content) || !tints.is_empty()).then(|| {
         [
             quantized_channel(color.red),
             quantized_channel(color.green),
@@ -2464,6 +2496,7 @@ mod tests {
                 alignment: TextAlignment::Start,
                 overflow: TextOverflow::EndEllipsis,
             }),
+            tints: &[],
         }
     }
 
@@ -2589,6 +2622,7 @@ mod tests {
             baseline: (0.0, 0.0),
             style: TextStyle::new(FontStack::UI, 16.0, Color::TRANSPARENT),
             constraint: None,
+            tints: &[],
         };
         let centered = Text {
             content: "office",
@@ -2600,6 +2634,7 @@ mod tests {
                 alignment: TextAlignment::Center,
                 overflow: TextOverflow::EndEllipsis,
             }),
+            tints: &[],
         };
 
         assert_ne!(TextRunKey::new(base, 16), TextRunKey::new(centered, 16));
@@ -2608,6 +2643,7 @@ mod tests {
             baseline: (0.0, 0.0),
             style: TextStyle::new(FontStack::SYMBOLS, 16.0, Color::TRANSPARENT),
             constraint: None,
+            tints: &[],
         };
         assert_ne!(TextRunKey::new(base, 16), TextRunKey::new(symbols, 16));
     }
@@ -2619,6 +2655,7 @@ mod tests {
             baseline: (0.0, 0.0),
             style: TextStyle::new(FontStack::UI, 16.0, color),
             constraint: None,
+            tints: &[],
         };
 
         // Tintable runs keep today's color-independent sharing: one alpha texture serves

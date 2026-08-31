@@ -1038,6 +1038,7 @@ fn label(
             alignment,
             overflow: TextOverflow::EndEllipsis,
         }),
+        tints: &[],
     }
 }
 
@@ -1289,6 +1290,7 @@ mod tests {
                     alignment: TextAlignment::Start,
                     overflow: TextOverflow::EndEllipsis,
                     color: Color::srgb8(255, 255, 255),
+                    tints: &[],
                 })
                 .expect("every mark the bar draws should measure");
             assert!(

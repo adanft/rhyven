@@ -1028,6 +1028,7 @@ impl<F: OverlayFeature> OverlaySession<F> {
                     ),
                     style,
                     constraint: None,
+                    tints: &[],
                 },
                 request.revision,
                 request.selection.clone(),
@@ -1700,6 +1701,7 @@ fn physical_text(entries: &[OverlayText], scale: f32) -> Vec<Text<'_>> {
                 baseline: (entry.baseline.0 * scale, entry.baseline.1 * scale),
                 style,
                 constraint,
+                tints: &[],
             }
         })
         .collect()

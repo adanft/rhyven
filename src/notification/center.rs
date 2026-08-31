@@ -4,13 +4,13 @@
 //! the controls that belong to the center itself rather than to any one notification.
 
 use super::card::{
-    CARD_GAP, CARD_WIDTH, Card, CardColors, CardIntent, CardRecord, CardZone, label,
+    CARD_GAP, CARD_WIDTH, Card, CardColors, CardIntent, CardRecord, CardZone, body_tints, label,
 };
 use super::model::NotificationId;
 use crate::shared::ui::role;
 use crate::shared::ui::{
     Border, Clip, Color, CornerRadii, IconGlyph, Rect, RoundedRect, RowGeometry, Text,
-    TextAlignment,
+    TextAlignment, Tint,
 };
 use crate::theme::Palette;
 
@@ -292,6 +292,10 @@ impl CenterLayout {
         factor: f32,
         palette: CenterPalette,
         title_scratch: &'a mut String,
+        // Where the body links' tinted ranges live while the scene borrows them, for the reason
+        // the title's own scratch exists: a run holds them for as long as it is drawn, and this
+        // function's locals do not outlive what it returns.
+        tint_scratch: &'a mut Vec<Vec<Tint>>,
     ) -> CenterScene<'a> {
         let CenterPalette {
             chrome,
@@ -403,6 +407,11 @@ impl CenterLayout {
                 factor,
             ));
         }
+        *tint_scratch = records
+            .iter()
+            .map(|record| body_tints(record.links, colors.link))
+            .collect();
+        let tints = &*tint_scratch;
         for row in &rows {
             let zone = hover.and_then(|zone| match zone {
                 CenterZone::Card(index, zone) if index == row.index => Some(zone),
@@ -419,6 +428,7 @@ impl CenterLayout {
                 zone,
                 factor,
                 colors,
+                &tints[row.index],
                 (&mut shapes, &mut text, &mut icon_glyphs, &mut clipped_text),
             );
             if let Some(clip) = row.clip {
@@ -714,7 +724,17 @@ mod tests {
         assert!(row.card.dismiss.y + row.card.dismiss.height > viewport.y);
 
         let mut scratch = String::new();
-        let scene = layout.scene(&records, false, offset, None, 1.0, PALETTE, &mut scratch);
+        let mut tints_0 = Vec::new();
+        let scene = layout.scene(
+            &records,
+            false,
+            offset,
+            None,
+            1.0,
+            PALETTE,
+            &mut scratch,
+            &mut tints_0,
+        );
         for control in [expand, row.card.dismiss] {
             let shape = scene
                 .shapes
@@ -954,10 +974,20 @@ mod tests {
     fn header_controls_rest_bare_and_light_up_under_the_pointer() {
         let layout = CenterLayout::new();
         let mut a = String::new();
+        let mut tints_1 = Vec::new();
         let mut b = String::new();
-        let unhovered = layout.scene(&[], false, 0.0, None, 1.0, PALETTE, &mut a);
-        let dnd_hovered =
-            layout.scene(&[], false, 0.0, Some(CenterZone::Dnd), 1.0, PALETTE, &mut b);
+        let unhovered = layout.scene(&[], false, 0.0, None, 1.0, PALETTE, &mut a, &mut tints_1);
+        let mut tints_2 = Vec::new();
+        let dnd_hovered = layout.scene(
+            &[],
+            false,
+            0.0,
+            Some(CenterZone::Dnd),
+            1.0,
+            PALETTE,
+            &mut b,
+            &mut tints_2,
+        );
 
         // Both header controls rest with no fill of their own; hovering one adds exactly its
         // own shape. The clear control is not offered at all over an empty list.
@@ -968,7 +998,17 @@ mod tests {
     #[test]
     fn an_empty_center_draws_its_header_and_an_empty_state_instead_of_cards() {
         let mut scratch = String::new();
-        let scene = CenterLayout::new().scene(&[], false, 0.0, None, 1.0, PALETTE, &mut scratch);
+        let mut tints_3 = Vec::new();
+        let scene = CenterLayout::new().scene(
+            &[],
+            false,
+            0.0,
+            None,
+            1.0,
+            PALETTE,
+            &mut scratch,
+            &mut tints_3,
+        );
 
         // No clear control over an empty list: it could only ever do nothing.
         assert_eq!(contents(&scene), vec![TITLE_LABEL, DND_GLYPH, EMPTY_LABEL]);
@@ -981,8 +1021,17 @@ mod tests {
         let records = records(&entries);
 
         let mut scratch1 = String::new();
-        let scene =
-            CenterLayout::new().scene(&records, false, 0.0, None, 1.0, PALETTE, &mut scratch1);
+        let mut tints_4 = Vec::new();
+        let scene = CenterLayout::new().scene(
+            &records,
+            false,
+            0.0,
+            None,
+            1.0,
+            PALETTE,
+            &mut scratch1,
+            &mut tints_4,
+        );
 
         // The panel alone, plus two shapes per card: the header controls rest bare.
         assert_eq!(scene.shapes.len(), 1 + 2 * 2);
@@ -996,6 +1045,7 @@ mod tests {
         let entries = entries(2);
         let records = records(&entries);
         let mut scratch = String::new();
+        let mut tints_5 = Vec::new();
         let scene = CenterLayout::new().scene(
             &records,
             false,
@@ -1004,6 +1054,7 @@ mod tests {
             1.0,
             PALETTE,
             &mut scratch,
+            &mut tints_5,
         );
 
         assert_eq!(
@@ -1025,7 +1076,17 @@ mod tests {
         let mut scratch2 = String::new();
         let offset = SCROLL_STEP * 10.0;
         let rows = layout.rows(&records, offset);
-        let scene = layout.scene(&records, false, offset, None, 1.0, PALETTE, &mut scratch2);
+        let mut tints_6 = Vec::new();
+        let scene = layout.scene(
+            &records,
+            false,
+            offset,
+            None,
+            1.0,
+            PALETTE,
+            &mut scratch2,
+            &mut tints_6,
+        );
 
         assert_eq!(scene.shapes.len(), 1 + rows.len() * 2);
         assert!(rows[0].index > 0);
@@ -1037,11 +1098,41 @@ mod tests {
         let layout = CenterLayout::new();
 
         let mut scratch3 = String::new();
-        let off = layout.scene(&[], false, 0.0, None, 1.0, PALETTE, &mut scratch3);
+        let mut tints_7 = Vec::new();
+        let off = layout.scene(
+            &[],
+            false,
+            0.0,
+            None,
+            1.0,
+            PALETTE,
+            &mut scratch3,
+            &mut tints_7,
+        );
         let mut scratch4 = String::new();
-        let on = layout.scene(&[], true, 0.0, None, 1.0, PALETTE, &mut scratch4);
+        let mut tints_8 = Vec::new();
+        let on = layout.scene(
+            &[],
+            true,
+            0.0,
+            None,
+            1.0,
+            PALETTE,
+            &mut scratch4,
+            &mut tints_8,
+        );
         let mut scratch5 = String::new();
-        let scaled = layout.scene(&[], false, 0.0, None, 2.0, PALETTE, &mut scratch5);
+        let mut tints_9 = Vec::new();
+        let scaled = layout.scene(
+            &[],
+            false,
+            0.0,
+            None,
+            2.0,
+            PALETTE,
+            &mut scratch5,
+            &mut tints_9,
+        );
 
         // In force, the button is a filled circle; at rest it draws nothing at all.
         assert_eq!(on.shapes.len(), off.shapes.len() + 1);
@@ -1123,7 +1214,17 @@ mod tests {
         assert!(rows[1..].iter().all(|row| row.clip.is_none()));
 
         let mut scratch = String::new();
-        let scene = layout.scene(&records, false, offset, None, 1.0, PALETTE, &mut scratch);
+        let mut tints_10 = Vec::new();
+        let scene = layout.scene(
+            &records,
+            false,
+            offset,
+            None,
+            1.0,
+            PALETTE,
+            &mut scratch,
+            &mut tints_10,
+        );
         assert!(
             scene
                 .clipped_text
@@ -1145,6 +1246,7 @@ mod tests {
         let visible_hover = layout.hover(viewport.x + 4.0, viewport.y + 1.0, &records, offset);
         assert_eq!(visible_hover, Some(CenterZone::Card(1, CardZone::Surface)));
         let mut hovered_scratch = String::new();
+        let mut tints_11 = Vec::new();
         let hovered = layout.scene(
             &records,
             false,
@@ -1153,6 +1255,7 @@ mod tests {
             1.0,
             PALETTE,
             &mut hovered_scratch,
+            &mut tints_11,
         );
         let clipped_surface = hovered
             .shapes
@@ -1190,7 +1293,17 @@ mod tests {
 
         for offset in [0.0, 150.0, layout.max_scroll_offset(&records)] {
             let mut scratch = String::new();
-            let scene = layout.scene(&records, false, offset, None, 1.0, PALETTE, &mut scratch);
+            let mut tints_12 = Vec::new();
+            let scene = layout.scene(
+                &records,
+                false,
+                offset,
+                None,
+                1.0,
+                PALETTE,
+                &mut scratch,
+                &mut tints_12,
+            );
             for row in layout.rows(&records, offset) {
                 let band = row.card.body_band(1.0);
                 let (clip, body) = scene

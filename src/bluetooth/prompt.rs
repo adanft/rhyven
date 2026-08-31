@@ -439,6 +439,7 @@ fn run(
             alignment,
             overflow: TextOverflow::EndEllipsis,
         }),
+        tints: &[],
     }
 }
 
@@ -459,6 +460,7 @@ fn mark(content: &str, bounds: Rect, size: f32, color: Color, factor: f32) -> Te
             alignment: TextAlignment::Center,
             overflow: TextOverflow::EndEllipsis,
         }),
+        tints: &[],
     }
 }
 

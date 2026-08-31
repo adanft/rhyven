@@ -4311,11 +4311,15 @@ impl ResidentRuntime {
         let records = toast_records(&self.state, self.departures.leaving(), measured);
         let records = records.as_slice();
         let stack = ToastStack::new(self.state.visible_capacity());
+        // Scratch for the bodies' link ranges; the scene borrows it for this frame, like the
+        // centre's counted title.
+        let mut tint_scratch = Vec::new();
         let composed = stack.scene(
             records,
             hover,
             factor,
             CardColors::resolve(&self.theme.palette),
+            &mut tint_scratch,
         );
         let mut shapes = composed.shapes;
         // Underlines are the only part of a card that needs measurement, so both hosts add
@@ -4489,6 +4493,7 @@ impl ResidentRuntime {
         // Scratch for the counted title; the scene borrows it for this frame, like the bar's
         // pill labels.
         let mut title_scratch = String::new();
+        let mut tint_scratch = Vec::new();
         let composed = CenterLayout::new().scene(
             &records,
             self.state.dnd_enabled(),
@@ -4497,6 +4502,7 @@ impl ResidentRuntime {
             self.center.scale.factor(),
             CenterPalette::resolve(&self.theme.palette),
             &mut title_scratch,
+            &mut tint_scratch,
         );
         let mut shapes = composed.shapes;
         // Underlines are the only part of the center that needs measurement, so they are added
@@ -5467,6 +5473,7 @@ fn measured_body_text(body: &str) -> Text<'_> {
             alignment: TextAlignment::Start,
             overflow: TextOverflow::EndEllipsis,
         }),
+        tints: &[],
     }
 }
 
@@ -5483,6 +5490,7 @@ fn app_name_text(app_name: &str) -> Text<'_> {
             alignment: TextAlignment::Start,
             overflow: TextOverflow::Clip,
         }),
+        tints: &[],
     }
 }
 
@@ -5921,6 +5929,7 @@ fn body_text(body: &str, maximum_lines: u16) -> Text<'_> {
             alignment: TextAlignment::Start,
             overflow: TextOverflow::EndEllipsis,
         }),
+        tints: &[],
     }
 }
 

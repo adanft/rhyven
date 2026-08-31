@@ -14,7 +14,7 @@ use crate::platform::icon::IconPixels;
 use crate::shared::ui::{
     Border, Color, ConstrainedTextGeometry, ControlColors, CornerRadii, FontStack, FontWeight,
     IconGlyph, Pill, Rect, RoundedRect, Text, TextAlignment, TextConstraint, TextOverflow,
-    TextStyle, control, pill,
+    TextStyle, Tint, control, pill,
 };
 
 type CardOutput<'text, 'output> = (
@@ -254,6 +254,8 @@ pub(crate) struct CardColors {
     pub card_border: Color,
     /// The outline of whichever card the pointer is currently inside.
     pub card_hover_border: Color,
+    /// What a stretch of the body pointing somewhere else reads in.
+    pub link: Color,
     pub header_text: Color,
     /// Behind every pressable thing on a card, and what its mark reads in: the glyph circles that
     /// close and open it, and the buttons the sender attached.
@@ -302,6 +304,7 @@ impl CardColors {
             },
             card_border: palette.border,
             card_hover_border: role::under_pointer(palette),
+            link: role::link(palette),
             focus_ring: palette.primary,
             header_text: palette.text_subtle,
             control: ControlColors::resolve(palette),
@@ -319,6 +322,25 @@ impl CardColors {
             accent_critical: palette.danger,
         }
     }
+}
+
+/// The body's hyperlinks as ranges of ink, for the run that draws them.
+///
+/// Built by the host rather than inside `compose`, because the run borrows them for as long as it
+/// is drawn and a list made inside would die at the end of the call. The card is `Copy` and cannot
+/// own one either, so the host holds it beside the records it is already holding.
+pub(crate) fn body_tints(links: &[BodyLink], color: Color) -> Vec<Tint> {
+    links
+        .iter()
+        .map(|link| Tint {
+            start: link.range.start,
+            end: link.range.end,
+            color,
+            // Ruled as well as coloured: a hue alone is a link only to a reader who can tell it
+            // from the words around it.
+            underlined: true,
+        })
+        .collect()
 }
 
 /// Everything a card draws, borrowed from whichever record its host holds. The center reads it
@@ -959,6 +981,7 @@ impl Card {
         hover: Option<CardZone>,
         factor: f32,
         colors: CardColors,
+        tints: &'a [Tint],
         output: CardOutput<'a, '_>,
     ) {
         let (shapes, text, icon_glyphs, scissored_text) = output;
@@ -1070,7 +1093,7 @@ impl Card {
         // shapes it once at the height it is moving toward and hands it to the host clipped, so
         // the extra lines are revealed rather than re-shaped into existence line by line; a
         // resting one is already exactly as tall as it shaped, and needs no clip to stay inside.
-        let body = lines_label(
+        let mut body = lines_label(
             record.body,
             (
                 self.layout.bounds.x + TEXT_INSET,
@@ -1083,6 +1106,10 @@ impl Card {
             factor,
             record.shaped_body_lines(),
         );
+        // The stretches that point somewhere else, in the theme's own informational tone. The
+        // ranges are into this exact body: the same bytes the pointer resolves a press against,
+        // so what reads as a link and what answers as one cannot disagree.
+        body.tints = tints;
         if record.body_band_moving() {
             scissored_text.push((self.body_band(factor), body));
         } else {
@@ -1339,6 +1366,7 @@ fn weighted_lines_label(
             alignment,
             overflow: TextOverflow::EndEllipsis,
         }),
+        tints: &[],
     }
 }
 
@@ -1405,6 +1433,7 @@ mod tests {
             hover,
             1.0,
             COLORS,
+            &[],
             (&mut Vec::new(), &mut text, &mut glyphs, &mut Vec::new()),
         );
         (text, glyphs)
@@ -1423,6 +1452,7 @@ mod tests {
             hover,
             factor,
             COLORS,
+            &[],
             (shapes, text, &mut Vec::new(), &mut Vec::new()),
         );
     }
@@ -2103,6 +2133,7 @@ mod tests {
             None,
             factor,
             COLORS,
+            &[],
             (&mut Vec::new(), &mut text, &mut Vec::new(), &mut scissored),
         );
         (text, scissored)
@@ -2727,6 +2758,7 @@ mod tests {
             None,
             1.0,
             COLORS,
+            &[],
             (&mut shapes, &mut text, &mut icon_glyphs, &mut Vec::new()),
         );
 
@@ -2806,6 +2838,7 @@ mod tests {
                 None,
                 factor,
                 COLORS,
+                &[],
                 (
                     &mut Vec::new(),
                     &mut Vec::new(),

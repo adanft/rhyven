@@ -8,9 +8,9 @@
 use super::cairo::{CairoContext, Context, ImageSurface};
 use crate::shared::ui::{
     Color, ConstrainedTextGeometry, CursorStop, FontStack, FontWeight, LineCursorStop, LineMetrics,
-    TextAlignment, TextCursorMap, TextLineGeometry, TextOverflow, VisibleTextSegment,
+    TextAlignment, TextCursorMap, TextLineGeometry, TextOverflow, Tint, VisibleTextSegment,
 };
-use std::ffi::{c_char, c_double, c_int, c_void};
+use std::ffi::{c_char, c_double, c_int, c_uint, c_void};
 use std::ops::Range;
 
 const PANGO_SCALE: i32 = 1024;
@@ -41,6 +41,27 @@ struct PangoRectangle {
 #[repr(C)]
 struct PangoLayout {
     _private: [u8; 0],
+}
+
+/// `PANGO_UNDERLINE_SINGLE`, the one rule this shell draws under anything.
+const PANGO_UNDERLINE_SINGLE: c_int = 1;
+
+#[repr(C)]
+struct PangoAttrList {
+    _private: [u8; 0],
+}
+
+/// The head of every `PangoAttribute`, which is the part callers are meant to fill in.
+///
+/// Pango documents these three as the public prefix of the struct — a class pointer it owns and
+/// the byte range the attribute covers — and every constructor returns one with the range set to
+/// the whole text. Declared as a prefix rather than the whole struct because the tail differs per
+/// attribute kind and nothing here reads it.
+#[repr(C)]
+struct PangoAttribute {
+    klass: *const c_void,
+    start_index: c_uint,
+    end_index: c_uint,
 }
 
 #[repr(C)]
@@ -116,6 +137,12 @@ unsafe extern "C" {
     fn pango_cairo_create_layout(context: *mut CairoContext) -> *mut PangoLayout;
     fn pango_cairo_update_layout(context: *mut CairoContext, layout: *mut PangoLayout);
     fn pango_cairo_show_layout(context: *mut CairoContext, layout: *mut PangoLayout);
+    fn pango_attr_list_new() -> *mut PangoAttrList;
+    fn pango_attr_list_unref(list: *mut PangoAttrList);
+    fn pango_attr_list_insert(list: *mut PangoAttrList, attribute: *mut PangoAttribute);
+    fn pango_attr_foreground_new(red: u16, green: u16, blue: u16) -> *mut PangoAttribute;
+    fn pango_attr_underline_new(underline: c_int) -> *mut PangoAttribute;
+    fn pango_layout_set_attributes(layout: *mut PangoLayout, attributes: *mut PangoAttrList);
     fn pango_layout_set_text(layout: *mut PangoLayout, text: *const c_char, length: c_int);
     fn pango_layout_set_font_description(
         layout: *mut PangoLayout,
@@ -217,6 +244,64 @@ unsafe extern "C" {}
 #[link(name = "glib-2.0")]
 unsafe extern "C" {}
 
+/// A Pango attribute list owned for as long as the layout is being built.
+///
+/// `pango_layout_set_attributes` takes its own reference rather than the caller's, so the list
+/// still has to be released here — and inserting an attribute hands it to the list, which is why
+/// nothing below frees an attribute itself.
+struct AttrListOwner {
+    raw: *mut PangoAttrList,
+}
+
+impl AttrListOwner {
+    fn new() -> Option<Self> {
+        // SAFETY: Pango returns a list owned by this caller, or null if it could not allocate.
+        let raw = unsafe { pango_attr_list_new() };
+        (!raw.is_null()).then_some(Self { raw })
+    }
+
+    /// Colours one byte range of the layout's text.
+    ///
+    /// Silently skips an attribute Pango could not allocate: a link drawn in the body's own ink
+    /// is a link that still opens, and refusing to draw the notification at all would be a worse
+    /// answer to being out of memory than one word in the wrong colour.
+    fn tint(&self, tint: Tint) {
+        let component = |value: f32| (value.clamp(0.0, 1.0) * f32::from(u16::MAX)) as u16;
+        // SAFETY: Pango returns an attribute owned by this caller; its first three fields are the
+        // documented public prefix, and `insert` takes ownership of what it is given.
+        unsafe {
+            let attribute = pango_attr_foreground_new(
+                component(tint.color.red),
+                component(tint.color.green),
+                component(tint.color.blue),
+            );
+            if attribute.is_null() {
+                return;
+            }
+            (*attribute).start_index = tint.start as c_uint;
+            (*attribute).end_index = tint.end as c_uint;
+            pango_attr_list_insert(self.raw, attribute);
+            if !tint.underlined {
+                return;
+            }
+            let rule = pango_attr_underline_new(PANGO_UNDERLINE_SINGLE);
+            if rule.is_null() {
+                return;
+            }
+            (*rule).start_index = tint.start as c_uint;
+            (*rule).end_index = tint.end as c_uint;
+            pango_attr_list_insert(self.raw, rule);
+        }
+    }
+}
+
+impl Drop for AttrListOwner {
+    fn drop(&mut self) {
+        // SAFETY: `raw` is a live list this owner allocated and hands to nobody else.
+        unsafe { pango_attr_list_unref(self.raw) };
+    }
+}
+
 /// Complete physical-pixel text-run inputs used for Pango shaping.
 #[derive(Debug, Clone, Copy)]
 pub struct TextRunRequest<'a> {
@@ -234,6 +319,9 @@ pub struct TextRunRequest<'a> {
     /// renderer applies it at draw time — and shaping never reads any of it, so measurement
     /// stays color-independent.
     pub color: Color,
+    /// Byte ranges of `content` drawn in ink of their own. A run with any of these bakes its
+    /// colours into the bitmap, because a coverage mask carries one colour and these are several.
+    pub tints: &'a [Tint],
 }
 
 /// How `RasterizedText::pixels` are encoded.
@@ -318,7 +406,10 @@ impl FontRasterizer {
         let layout = self.create_layout(request)?;
         let (ink, _) = layout.pixel_extents();
         let baseline = layout.baseline_pixels()?;
-        let format = if is_color_promoted(request.content) {
+        // Tints force the same choice a color font does, and for the same reason: one coverage
+        // byte per pixel can be tinted with one color at draw time, and a run with a link in it
+        // is two.
+        let format = if is_color_promoted(request.content) || !request.tints.is_empty() {
             TextPixelFormat::Rgba
         } else {
             TextPixelFormat::Alpha
@@ -487,6 +578,18 @@ impl FontRasterizer {
             // whatever the caller reserved. A multi-line run therefore has to accept an
             // ellipsis; a caller that wants none must shorten the text itself.
             pango_layout_set_height(layout.raw, -pango_lines(request.maximum_lines));
+        }
+        // Colour attributes carry no metrics, so every measurement path shares this one layout
+        // builder unchanged: a link is the same width as the words it is made of.
+        if !request.tints.is_empty()
+            && let Some(attributes) = AttrListOwner::new()
+        {
+            for tint in request.tints {
+                attributes.tint(*tint);
+            }
+            // SAFETY: both pointers are live, and Pango takes its own reference to the list —
+            // which `attributes` releases when it goes out of scope at the end of this block.
+            unsafe { pango_layout_set_attributes(layout.raw, attributes.raw) };
         }
         Ok(layout)
     }
@@ -1064,6 +1167,7 @@ mod tests {
             alignment: TextAlignment::Start,
             overflow: TextOverflow::EndEllipsis,
             color: Color::srgb8(255, 255, 255),
+            tints: &[],
         };
         let raster = fonts
             .rasterize(request)
@@ -1086,6 +1190,7 @@ mod tests {
             alignment: TextAlignment::Start,
             overflow: TextOverflow::EndEllipsis,
             color: Color::srgb8(255, 255, 255),
+            tints: &[],
         };
 
         let single = fonts.rasterize(run(1)).expect("one line rasterizes");
@@ -1127,6 +1232,7 @@ mod tests {
             alignment: TextAlignment::Start,
             overflow: TextOverflow::EndEllipsis,
             color: Color::srgb8(255, 255, 255),
+            tints: &[],
         };
 
         let all = fonts
@@ -1169,6 +1275,7 @@ mod tests {
                 alignment: TextAlignment::Start,
                 overflow: TextOverflow::EndEllipsis,
                 color: Color::srgb8(255, 255, 255),
+                tints: &[],
             })
             .expect("UTF-8 geometry");
         let link = content.find('链').expect("link start")..content.len();
@@ -1198,6 +1305,7 @@ mod tests {
                 alignment: TextAlignment::Start,
                 overflow: TextOverflow::Clip,
                 color: Color::srgb8(255, 255, 255),
+                tints: &[],
             })
             .expect("UI font metrics should be available");
 
@@ -1224,6 +1332,7 @@ mod tests {
                 alignment: TextAlignment::Start,
                 overflow: TextOverflow::EndEllipsis,
                 color: Color::srgb8(255, 255, 255),
+                tints: &[],
             })
             .expect("a wrapped paragraph should measure");
 
@@ -1292,6 +1401,7 @@ mod tests {
             alignment: TextAlignment::Start,
             overflow: TextOverflow::Clip,
             color: Color::srgb8(255, 255, 255),
+            tints: &[],
         };
 
         let promoted = fonts.rasterize(run("\u{1f642}")).expect("emoji rasterizes");

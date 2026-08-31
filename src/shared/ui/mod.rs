@@ -28,7 +28,7 @@ pub(crate) use scroll::RowGeometry;
 pub(crate) use text::{
     ConstrainedTextGeometry, CursorStop, EditAction, FontStack, FontWeight, IconGlyph,
     LineCursorStop, LineMetrics, Text, TextAlignment, TextConstraint, TextCursorMap, TextInput,
-    TextLineGeometry, TextOverflow, TextRangeSpan, TextStyle, VisibleTextSegment,
+    TextLineGeometry, TextOverflow, TextRangeSpan, TextStyle, Tint, VisibleTextSegment,
     stable_baseline_in_box,
 };
 pub(crate) use toggle::ToggleSwitch;

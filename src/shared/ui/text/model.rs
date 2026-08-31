@@ -141,6 +141,25 @@ pub struct TextConstraint {
     pub overflow: TextOverflow,
 }
 
+/// A byte range of a run's content drawn in ink of its own.
+///
+/// Ranges rather than separate runs, because a run is shaped and wrapped as one paragraph: two
+/// runs cannot flow into each other's lines, so a link split out as its own would break the line
+/// the sentence was wrapping onto. The range is into `Text::content`, and the shaper is the one
+/// that knows where those bytes landed on screen.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct Tint {
+    pub start: usize,
+    pub end: usize,
+    pub color: Color,
+    /// Whether the stretch is also ruled underneath.
+    ///
+    /// Its own field rather than implied by the colour, because the two answer different readers:
+    /// the colour says "this is not ordinary text" to anyone who can tell the two hues apart, and
+    /// the rule says it to everyone else.
+    pub underlined: bool,
+}
+
 /// Stateless visual text positioned by its logical baseline.
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub struct Text<'a> {
@@ -148,6 +167,9 @@ pub struct Text<'a> {
     pub baseline: (f32, f32),
     pub style: TextStyle,
     pub constraint: Option<TextConstraint>,
+    /// Stretches of `content` that take their own ink. Empty for every run that is one colour,
+    /// which is almost all of them.
+    pub tints: &'a [Tint],
 }
 
 /// An icon glyph whose ink is composed inside a requested visual box.
@@ -224,6 +246,7 @@ mod tests {
                 alignment: TextAlignment::Center,
                 overflow: TextOverflow::EndEllipsis,
             }),
+            tints: &[],
         };
 
         assert_eq!(text.style, style);
