@@ -13,6 +13,8 @@
 //! happened to hold it. Its accessors check the variant's type before reading it, so a read that
 //! would be undefined returns `None` instead of depending on the caller having checked first.
 
+#[cfg(test)]
+use std::ffi::CStr;
 use std::ffi::{CString, c_char, c_int, c_void};
 
 unsafe extern "C" {
@@ -39,6 +41,12 @@ unsafe extern "C" {
     fn g_variant_new_parsed(format: *const c_char, ...) -> *mut c_void;
     #[cfg(test)]
     fn g_variant_ref_sink(value: *mut c_void) -> *mut c_void;
+    #[cfg(test)]
+    fn g_variant_get_type_string(value: *mut c_void) -> *const c_char;
+    #[cfg(test)]
+    fn g_variant_print(value: *mut c_void, annotate: c_int) -> *mut c_char;
+    #[cfg(test)]
+    fn g_free(memory: *mut c_void);
 }
 
 /// An owned `GVariant`, unreferenced when it goes out of scope.
@@ -229,6 +237,33 @@ impl Variant {
         unsafe { Self::own(g_variant_ref_sink(g_variant_new_parsed(text.as_ptr()))) }
     }
 
+    /// The variant's type signature, for a test that wants the shape in its failure message
+    /// rather than only a boolean from [`Self::is`].
+    #[cfg(test)]
+    pub(crate) fn type_string(&self) -> String {
+        // SAFETY: `self.0` is a live variant, and GLib returns a pointer it owns, valid for as
+        // long as the variant is — so it is copied here rather than kept.
+        unsafe { CStr::from_ptr(g_variant_get_type_string(self.0)) }
+            .to_string_lossy()
+            .into_owned()
+    }
+
+    /// The variant in GLib's text notation — the other end of [`Self::parsed`].
+    ///
+    /// What a builder's test needs: reading a built value back out of GLib proves the shape that
+    /// went in, where asserting about the code that built it only proves the code was run.
+    #[cfg(test)]
+    pub(crate) fn printed(&self) -> String {
+        // SAFETY: `self.0` is a live variant; GLib allocates the text and hands ownership over,
+        // which is why it is copied and then freed here.
+        unsafe {
+            let raw = g_variant_print(self.0, 0);
+            let text = CStr::from_ptr(raw).to_string_lossy().into_owned();
+            g_free(raw.cast());
+            text
+        }
+    }
+
     /// A byte array decoded as text, which is how D-Bus carries a name that is not guaranteed to
     /// be valid UTF-8 — a wireless SSID being the example this client actually meets.
     pub(crate) fn as_byte_string(&self) -> Option<String> {
@@ -358,6 +393,19 @@ mod tests {
 
         // A value that is not a container has no children at all.
         assert!(parsed("@u 42").child(0).is_none());
+    }
+
+    /// `parsed` and `printed` are the two ends of one round trip, and a builder's test is only
+    /// worth anything if the second really reads GLib rather than echoing the first.
+    #[test]
+    fn a_variant_prints_back_the_shape_and_the_value_it_was_built_from() {
+        let tuple = parsed("('Cafe', @u 7)");
+        assert_eq!(tuple.type_string(), "(su)");
+        assert_eq!(tuple.printed(), "('Cafe', 7)");
+
+        let nested = parsed("{'key-mgmt': <'sae'>}");
+        assert_eq!(nested.type_string(), "a{sv}");
+        assert!(nested.printed().contains("'key-mgmt': <'sae'>"));
     }
 
     #[test]

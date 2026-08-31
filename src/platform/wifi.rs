@@ -10,11 +10,11 @@
 //! connection themselves and activate it over the system bus, where the secret is an argument to
 //! a method call and goes only to the daemon it is addressed to.
 
+#[cfg(test)]
+use super::gvariant::Variant;
 use super::system_bus::{Call, Property, SystemBus};
 #[cfg(not(test))]
 use std::ffi::CString;
-#[cfg(test)]
-use std::ffi::c_int;
 use std::ffi::{CStr, c_char, c_void};
 use std::process::{Command, Stdio};
 use std::time::Duration;
@@ -32,14 +32,6 @@ unsafe extern "C" {
     fn g_variant_type_checked_(kind: *const c_char) -> *const c_void;
     #[cfg(test)]
     fn g_variant_ref_sink(value: *mut c_void) -> *mut c_void;
-    #[cfg(test)]
-    fn g_variant_unref(value: *mut c_void);
-    #[cfg(test)]
-    fn g_variant_get_type_string(value: *mut c_void) -> *const c_char;
-    #[cfg(test)]
-    fn g_variant_print(value: *mut c_void, annotate: c_int) -> *mut c_char;
-    #[cfg(test)]
-    fn g_free(pointer: *mut c_void);
 }
 
 const NM: &str = "org.freedesktop.NetworkManager";
@@ -876,21 +868,14 @@ mod tests {
         assert!(crate::platform::machine_writes::taken().is_empty());
     }
 
-    /// Reads a built activation argument back out of GLib, as text and as a type.
+    /// Reads a built activation argument back out of GLib, as a type and as text.
     fn built(variant: *mut c_void) -> (String, String) {
         assert!(!variant.is_null(), "the argument should have been built");
-        // SAFETY: the variant is sunk so this test owns it, and released once below.
-        unsafe {
-            let owned = g_variant_ref_sink(variant);
-            let shape = CStr::from_ptr(g_variant_get_type_string(owned))
-                .to_string_lossy()
-                .to_string();
-            let printed = g_variant_print(owned, 0);
-            let text = CStr::from_ptr(printed).to_string_lossy().to_string();
-            g_free(printed.cast());
-            g_variant_unref(owned);
-            (shape, text)
-        }
+        // SAFETY: sinking the floating variant is what makes this reference owned, and the
+        // wrapper releases exactly that one.
+        let owned = unsafe { Variant::own(g_variant_ref_sink(variant)) }
+            .expect("the argument should have been built");
+        (owned.type_string(), owned.printed())
     }
 
     #[test]
