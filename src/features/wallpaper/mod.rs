@@ -1198,46 +1198,6 @@ fn move_grid_selection(
     (target != selected).then_some(target)
 }
 
-/// Which row of the grid one entry falls on.
-#[cfg(test)]
-fn row_for_index(index: usize) -> usize {
-    index / COLUMNS
-}
-
-/// How many rows the gallery has in total.
-#[cfg(test)]
-fn row_count(count: usize) -> usize {
-    count.div_ceil(COLUMNS)
-}
-
-/// The furthest the grid can be scrolled before it would show empty rows past the last entry.
-#[cfg(test)]
-fn max_scroll(count: usize) -> usize {
-    row_count(count).saturating_sub(ROWS)
-}
-
-#[cfg(test)]
-fn clamp_scroll(scroll: usize, count: usize) -> usize {
-    scroll.min(max_scroll(count))
-}
-
-/// The smallest scroll that brings `index` into view, given where the grid already is.
-///
-/// It moves only as far as it must, and only in the direction it must: an entry already on screen
-/// leaves the grid alone. Scrolling to put every newly-selected entry on the top row would make
-/// arrowing along a row jump the whole grid under the pointer.
-#[cfg(test)]
-fn scroll_to_reveal(scroll: usize, index: usize) -> usize {
-    let row = row_for_index(index);
-    if row < scroll {
-        row
-    } else if row >= scroll + ROWS {
-        row + 1 - ROWS
-    } else {
-        scroll
-    }
-}
-
 struct GalleryLayout {
     panel: Rect,
     /// One entry per visible slot, holding the whole card — thumbnail and label together. A press
@@ -1678,22 +1638,35 @@ mod tests {
         assert_eq!(feature.panel_bounds(1920, 1080), before);
     }
 
+    /// The grid a full-size output gets, taken from the layout rather than from `COLUMNS` and
+    /// `ROWS`.
+    ///
+    /// The two are not the same thing. The layout fits as many columns and rows as the panel
+    /// holds and clamps them to those maxima, so a smaller output gets a smaller grid — and a
+    /// test that scrolled a hardcoded four-by-three would be describing a grid this feature only
+    /// sometimes has. These tests used to carry their own copies of the scroll arithmetic written
+    /// against the constants, and breaking the real `GridWindow` failed none of them.
+    fn full_window() -> GridWindow {
+        GalleryLayout::centered(1920, 1080).window
+    }
+
     #[test]
     fn the_grid_scrolls_by_rows_and_stops_before_it_shows_empty_ones() {
-        assert_eq!(row_count(0), 0);
-        assert_eq!(row_count(1), 1);
-        assert_eq!(row_count(COLUMNS), 1);
-        assert_eq!(row_count(COLUMNS + 1), 2);
-        assert_eq!(row_for_index(0), 0);
-        assert_eq!(row_for_index(COLUMNS - 1), 0);
-        assert_eq!(row_for_index(COLUMNS), 1);
+        let window = full_window();
+        assert_eq!(
+            window.capacity(),
+            PAGE_SIZE,
+            "the worker's page is one screenful; nothing else states that"
+        );
 
         // A gallery that fits needs no scroll at all, and one that does not stops with its last
         // row at the bottom rather than scrolling into blank space beneath it.
-        assert_eq!(max_scroll(PAGE_SIZE), 0);
-        assert_eq!(max_scroll(PAGE_SIZE + 1), 1);
-        assert_eq!(clamp_scroll(99, PAGE_SIZE + 1), 1);
-        assert_eq!(clamp_scroll(0, 0), 0);
+        assert_eq!(window.max_scroll(0), 0);
+        assert_eq!(window.max_scroll(1), 0);
+        assert_eq!(window.max_scroll(PAGE_SIZE), 0);
+        assert_eq!(window.max_scroll(PAGE_SIZE + 1), 1);
+        assert_eq!(window.clamp_scroll(99, PAGE_SIZE + 1), 1);
+        assert_eq!(window.clamp_scroll(0, 0), 0);
     }
 
     #[test]
@@ -1716,13 +1689,14 @@ mod tests {
 
     #[test]
     fn revealing_an_entry_moves_the_grid_as_little_as_it_can() {
+        let window = full_window();
         // Already on screen: nothing moves. Arrowing along a row must not jump the whole grid.
-        assert_eq!(scroll_to_reveal(0, 0), 0);
-        assert_eq!(scroll_to_reveal(0, PAGE_SIZE - 1), 0);
+        assert_eq!(window.reveal(0, 0), 0);
+        assert_eq!(window.reveal(0, PAGE_SIZE - 1), 0);
         // One row past the bottom scrolls by exactly one row, not to the top of the entry's row.
-        assert_eq!(scroll_to_reveal(0, PAGE_SIZE), 1);
+        assert_eq!(window.reveal(0, PAGE_SIZE), 1);
         // Above the view, the entry's own row becomes the first.
-        assert_eq!(scroll_to_reveal(5, 0), 0);
+        assert_eq!(window.reveal(5, 0), 0);
     }
 
     #[test]
@@ -2011,8 +1985,12 @@ mod tests {
 
     #[test]
     fn selection_scroll_is_derived_from_the_selected_index() {
-        assert_eq!(scroll_to_reveal(0, PAGE_SIZE), 1);
-        assert_eq!(scroll_to_reveal(0, 108), row_for_index(108) + 1 - ROWS);
+        let window = full_window();
+        assert_eq!(window.reveal(0, PAGE_SIZE), 1);
+        assert_eq!(
+            window.reveal(0, 108),
+            108 / window.columns + 1 - window.rows
+        );
     }
 
     #[test]
@@ -2230,10 +2208,10 @@ mod tests {
         // Scrolled as far as it goes, the window runs out at the final entry rather than padding
         // itself out with empty slots dressed up as wallpapers.
         let count = PAGE_SIZE * 3 + 2;
-        let scroll = max_scroll(count);
+        let scroll = layout.window.max_scroll(count);
         assert_eq!(
             layout.visible_indices(count, scroll).collect::<Vec<_>>(),
-            (scroll * COLUMNS..count).collect::<Vec<_>>()
+            (scroll * layout.window.columns..count).collect::<Vec<_>>()
         );
     }
 
@@ -2247,9 +2225,10 @@ mod tests {
             move_grid_selection(106, 109, COLUMNS, Direction::Down),
             Some(108)
         );
-        assert_eq!(row_for_index(108), 27);
-        assert_eq!(clamp_scroll(99, 109), max_scroll(109));
-        assert_eq!(clamp_scroll(0, 0), 0);
+        let window = full_window();
+        assert_eq!(108 / window.columns, 27);
+        assert_eq!(window.clamp_scroll(99, 109), window.max_scroll(109));
+        assert_eq!(window.clamp_scroll(0, 0), 0);
     }
 
     #[test]
