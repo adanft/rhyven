@@ -5,6 +5,7 @@ use super::clipboard_state::{
 use super::input::{PointerButton, SessionInput};
 use super::pacing::RenderPacing;
 use super::pump::{PumpSource, SessionPump};
+use super::registry::Bound;
 use super::scene::{
     OverlayIconGlyph, OverlayImage, OverlayRotatedIconGlyph, OverlayScene, OverlayText,
     TextCursorMapRequest,
@@ -296,31 +297,25 @@ pub(crate) struct OverlaySession<F> {
     feature: F,
     display: *mut wl_display,
     registry: *mut wl_registry,
-    compositor: *mut wl_compositor,
-    compositor_name: Option<u32>,
+    compositor: Bound<wl_compositor>,
     compositor_version: u32,
-    layer_shell: *mut zwlr_layer_shell_v1,
-    layer_shell_name: Option<u32>,
+    layer_shell: Bound<zwlr_layer_shell_v1>,
     layer_shell_version: u32,
     surface: *mut wl_surface,
     layer: *mut zwlr_layer_surface_v1,
-    seat: *mut wl_seat,
-    seat_name: Option<u32>,
+    seat: Bound<wl_seat>,
     pointer: *mut wl_pointer,
     keyboard: *mut wl_keyboard,
     clipboard: ClipboardState,
-    data_device_manager: *mut wl_data_device_manager,
-    data_device_manager_name: Option<u32>,
+    data_device_manager: Bound<wl_data_device_manager>,
     data_device: *mut wl_data_device,
-    cursor_shape_manager: *mut wp_cursor_shape_manager_v1,
-    cursor_shape_manager_name: Option<u32>,
+    cursor_shape_manager: Bound<wp_cursor_shape_manager_v1>,
     cursor_shape_device: *mut wp_cursor_shape_device_v1,
     /// Present only on compositors that implement it. Hyprland keeps pointer focus on this
     /// surface while the pointer is outside its input region, delivers the closing press here,
     /// then clears the grab. Without it the press simply passes through to whatever is underneath,
     /// so the session loses outside-click-dismiss and keeps only Escape.
-    focus_grab_manager: *mut hyprland_focus_grab_manager_v1,
-    focus_grab_manager_name: Option<u32>,
+    focus_grab_manager: Bound<hyprland_focus_grab_manager_v1>,
     focus_grab: *mut hyprland_focus_grab_v1,
     focus_grab_listener: FocusGrabListener,
     /// Captured only at `pointer_enter`, per the protocol: `set_shape` must carry the latest
@@ -335,10 +330,8 @@ pub(crate) struct OverlaySession<F> {
     drag_offer: *mut wl_data_offer,
     clipboard_read: Option<ClipboardRead>,
     clipboard_writes: Vec<ClipboardWrite>,
-    viewporter: *mut wp_viewporter,
-    viewporter_name: Option<u32>,
-    fractional_scale_manager: *mut wp_fractional_scale_manager_v1,
-    fractional_scale_manager_name: Option<u32>,
+    viewporter: Bound<wp_viewporter>,
+    fractional_scale_manager: Bound<wp_fractional_scale_manager_v1>,
     viewport: *mut wp_viewport,
     fractional_scale: *mut wp_fractional_scale_v1,
     preferred_fractional_scale: u32,
@@ -391,27 +384,21 @@ impl<F: OverlayFeature> OverlaySession<F> {
             feature,
             display: ptr::null_mut(),
             registry: ptr::null_mut(),
-            compositor: ptr::null_mut(),
-            compositor_name: None,
+            compositor: Bound::absent(),
             compositor_version: 0,
-            layer_shell: ptr::null_mut(),
-            layer_shell_name: None,
+            layer_shell: Bound::absent(),
             layer_shell_version: 0,
             surface: ptr::null_mut(),
             layer: ptr::null_mut(),
-            seat: ptr::null_mut(),
-            seat_name: None,
+            seat: Bound::absent(),
             pointer: ptr::null_mut(),
             keyboard: ptr::null_mut(),
             clipboard: ClipboardState::new(),
-            data_device_manager: ptr::null_mut(),
-            data_device_manager_name: None,
+            data_device_manager: Bound::absent(),
             data_device: ptr::null_mut(),
-            cursor_shape_manager: ptr::null_mut(),
-            cursor_shape_manager_name: None,
+            cursor_shape_manager: Bound::absent(),
             cursor_shape_device: ptr::null_mut(),
-            focus_grab_manager: ptr::null_mut(),
-            focus_grab_manager_name: None,
+            focus_grab_manager: Bound::absent(),
             focus_grab: ptr::null_mut(),
             focus_grab_listener: FocusGrabListener {
                 cleared: focus_grab_cleared::<F>,
@@ -425,10 +412,8 @@ impl<F: OverlayFeature> OverlaySession<F> {
             drag_offer: ptr::null_mut(),
             clipboard_read: None,
             clipboard_writes: Vec::new(),
-            viewporter: ptr::null_mut(),
-            viewporter_name: None,
-            fractional_scale_manager: ptr::null_mut(),
-            fractional_scale_manager_name: None,
+            viewporter: Bound::absent(),
+            fractional_scale_manager: Bound::absent(),
             viewport: ptr::null_mut(),
             fractional_scale: ptr::null_mut(),
             preferred_fractional_scale: 120,
@@ -545,10 +530,10 @@ impl<F: OverlayFeature> OverlaySession<F> {
                     .take()
                     .unwrap_or_else(|| "Wayland interface discovery failed".into()));
             }
-            if self.compositor.is_null()
+            if !self.compositor.is_bound()
                 || self.compositor_version < 3
-                || self.layer_shell.is_null()
-                || self.seat.is_null()
+                || !self.layer_shell.is_bound()
+                || !self.seat.is_bound()
             {
                 return Err(
                     "the compositor does not offer wl_compositor v3, wlr-layer-shell, or wl_seat"
@@ -556,12 +541,12 @@ impl<F: OverlayFeature> OverlaySession<F> {
                 );
             }
             self.icon_worker = Some(IconWorker::new()?);
-            self.surface = compositor_create_surface(self.compositor);
+            self.surface = compositor_create_surface(self.compositor.proxy());
             if self.surface.is_null() {
                 return Err("unable to create the layer-shell surface".into());
             }
             self.layer = layer_shell_get_surface(
-                self.layer_shell,
+                self.layer_shell.proxy(),
                 self.surface,
                 ptr::null_mut(),
                 3,
@@ -1004,7 +989,7 @@ impl<F: OverlayFeature> OverlaySession<F> {
     /// reachable. Recomputed on every render turn, not only on resize: a panel like the
     /// wallpaper gallery's can grow once its content finishes loading, independent of any resize.
     fn apply_panel_input_region(&mut self) {
-        if self.surface.is_null() || self.compositor.is_null() {
+        if self.surface.is_null() || !self.compositor.is_bound() {
             return;
         }
         // A menu keeps its whole surface as input: with no focus grab to catch an outside
@@ -1017,7 +1002,7 @@ impl<F: OverlayFeature> OverlaySession<F> {
         // SAFETY: the compositor and surface are live, and the region is destroyed after the
         // compositor has copied it.
         unsafe {
-            let handle = compositor_create_region(self.compositor);
+            let handle = compositor_create_region(self.compositor.proxy());
             if handle.is_null() {
                 return;
             }
@@ -1245,7 +1230,7 @@ impl<F: OverlayFeature> OverlaySession<F> {
         let Some(text) = bounded_clipboard_text(&text) else {
             return false;
         };
-        if self.data_device_manager.is_null()
+        if !self.data_device_manager.is_bound()
             || self.data_device.is_null()
             || !can_replace_clipboard_source(
                 self.clipboard_source.is_some(),
@@ -1255,7 +1240,8 @@ impl<F: OverlayFeature> OverlaySession<F> {
             return false;
         }
         // SAFETY: the manager and data device belong to the active seat for this session.
-        let source = unsafe { data_device_manager_create_data_source(self.data_device_manager) };
+        let source =
+            unsafe { data_device_manager_create_data_source(self.data_device_manager.proxy()) };
         let data = (self as *mut Self).cast();
         if source.is_null()
             || unsafe { add_listener(source.cast(), &self.data_source_listener, data) }.is_err()
@@ -1483,16 +1469,16 @@ impl<F: OverlayFeature> OverlaySession<F> {
 
     unsafe fn sync_fractional_surface(&mut self, data: *mut c_void) {
         if self.surface.is_null()
-            || self.viewporter.is_null()
-            || self.fractional_scale_manager.is_null()
+            || !self.viewporter.is_bound()
+            || !self.fractional_scale_manager.is_bound()
             || !self.viewport.is_null()
         {
             return;
         }
-        let viewport = unsafe { viewporter_get_viewport(self.viewporter, self.surface) };
+        let viewport = unsafe { viewporter_get_viewport(self.viewporter.proxy(), self.surface) };
         let scale = unsafe {
             fractional_scale_manager_get_fractional_scale(
-                self.fractional_scale_manager,
+                self.fractional_scale_manager.proxy(),
                 self.surface,
             )
         };
@@ -1520,13 +1506,15 @@ impl<F: OverlayFeature> OverlaySession<F> {
         if !self.feature.is_modal() {
             return;
         }
-        if self.focus_grab_manager.is_null() || !self.focus_grab.is_null() || self.surface.is_null()
+        if !self.focus_grab_manager.is_bound()
+            || !self.focus_grab.is_null()
+            || self.surface.is_null()
         {
             return;
         }
         // SAFETY: the manager and the surface are live proxies owned by this session.
         unsafe {
-            self.focus_grab = focus_grab_create(self.focus_grab_manager);
+            self.focus_grab = focus_grab_create(self.focus_grab_manager.proxy());
             if self.focus_grab.is_null() {
                 return;
             }
@@ -1543,14 +1531,15 @@ impl<F: OverlayFeature> OverlaySession<F> {
     }
 
     unsafe fn sync_cursor_shape_device(&mut self) {
-        if self.cursor_shape_manager.is_null()
+        if !self.cursor_shape_manager.is_bound()
             || self.pointer.is_null()
             || !self.cursor_shape_device.is_null()
         {
             return;
         }
-        let device =
-            unsafe { cursor_shape_manager_get_pointer(self.cursor_shape_manager, self.pointer) };
+        let device = unsafe {
+            cursor_shape_manager_get_pointer(self.cursor_shape_manager.proxy(), self.pointer)
+        };
         if !device.is_null() {
             self.cursor_shape_device = device;
         }
@@ -1625,12 +1614,15 @@ impl<F> OverlaySession<F> {
 
 impl<F> OverlaySession<F> {
     unsafe fn ensure_data_device(&mut self, data: *mut c_void) {
-        if self.seat.is_null() || self.data_device_manager.is_null() || !self.data_device.is_null()
+        if !self.seat.is_bound()
+            || !self.data_device_manager.is_bound()
+            || !self.data_device.is_null()
         {
             return;
         }
-        let device =
-            unsafe { data_device_manager_get_data_device(self.data_device_manager, self.seat) };
+        let device = unsafe {
+            data_device_manager_get_data_device(self.data_device_manager.proxy(), self.seat.proxy())
+        };
         if device.is_null()
             || unsafe { add_listener(device.cast(), &self.data_device_listener, data) }.is_err()
         {
@@ -1838,14 +1830,14 @@ impl<F> Drop for OverlaySession<F> {
             for output in &self.outputs {
                 proxy_destroy(output.proxy.cast());
             }
-            proxy_destroy(self.seat.cast());
-            proxy_destroy(self.data_device_manager.cast());
-            proxy_destroy(self.cursor_shape_manager.cast());
-            proxy_destroy(self.focus_grab_manager.cast());
-            proxy_destroy(self.fractional_scale_manager.cast());
-            proxy_destroy(self.viewporter.cast());
-            proxy_destroy(self.layer_shell.cast());
-            proxy_destroy(self.compositor.cast());
+            proxy_destroy(self.seat.proxy().cast());
+            proxy_destroy(self.data_device_manager.proxy().cast());
+            proxy_destroy(self.cursor_shape_manager.release_raw());
+            proxy_destroy(self.focus_grab_manager.release_raw());
+            proxy_destroy(self.fractional_scale_manager.release_raw());
+            proxy_destroy(self.viewporter.release_raw());
+            proxy_destroy(self.layer_shell.proxy().cast());
+            proxy_destroy(self.compositor.proxy().cast());
             proxy_destroy(self.registry.cast());
             if !self.display.is_null() {
                 wl_display_disconnect(self.display);
@@ -1876,59 +1868,67 @@ unsafe extern "C" fn registry_global<F: OverlayFeature>(
     }
     let interface = unsafe { CStr::from_ptr(interface) }.to_bytes();
     unsafe {
-        if interface == b"wl_compositor" && app.compositor.is_null() {
-            app.compositor = registry_bind(
-                registry,
+        if interface == b"wl_compositor" && !app.compositor.is_bound() {
+            app.compositor.bind(
+                registry_bind(
+                    registry,
+                    name,
+                    c"wl_compositor".as_ptr(),
+                    version.min(4),
+                    &raw const wl_compositor_interface,
+                )
+                .cast(),
                 name,
-                c"wl_compositor".as_ptr(),
-                version.min(4),
-                &raw const wl_compositor_interface,
-            )
-            .cast();
-            app.compositor_name = Some(name);
+            );
             app.compositor_version = version.min(4);
-        } else if interface == b"zwlr_layer_shell_v1" && app.layer_shell.is_null() {
-            app.layer_shell = registry_bind(
-                registry,
+        } else if interface == b"zwlr_layer_shell_v1" && !app.layer_shell.is_bound() {
+            app.layer_shell.bind(
+                registry_bind(
+                    registry,
+                    name,
+                    c"zwlr_layer_shell_v1".as_ptr(),
+                    version.min(4),
+                    &raw const ZWLR_LAYER_SHELL_V1_INTERFACE,
+                )
+                .cast(),
                 name,
-                c"zwlr_layer_shell_v1".as_ptr(),
-                version.min(4),
-                &raw const ZWLR_LAYER_SHELL_V1_INTERFACE,
-            )
-            .cast();
-            app.layer_shell_name = Some(name);
+            );
             app.layer_shell_version = version.min(4);
-        } else if interface == b"wl_seat" && app.seat.is_null() {
-            app.seat = registry_bind(
-                registry,
+        } else if interface == b"wl_seat" && !app.seat.is_bound() {
+            app.seat.bind(
+                registry_bind(
+                    registry,
+                    name,
+                    c"wl_seat".as_ptr(),
+                    version.min(5),
+                    &raw const wl_seat_interface,
+                )
+                .cast(),
                 name,
-                c"wl_seat".as_ptr(),
-                version.min(5),
-                &raw const wl_seat_interface,
-            )
-            .cast();
-            app.seat_name = Some(name);
-            if app.seat.is_null()
-                || add_listener(app.seat.cast(), &app.seat_listener, data).is_err()
+            );
+            if !app.seat.is_bound()
+                || add_listener(app.seat.proxy().cast(), &app.seat_listener, data).is_err()
             {
                 app.fail("unable to register the wl_seat listener");
             } else {
                 app.ensure_data_device(data);
             }
-        } else if interface == b"wl_data_device_manager" && app.data_device_manager.is_null() {
-            app.data_device_manager = registry_bind(
-                registry,
+        } else if interface == b"wl_data_device_manager" && !app.data_device_manager.is_bound() {
+            app.data_device_manager.bind(
+                registry_bind(
+                    registry,
+                    name,
+                    c"wl_data_device_manager".as_ptr(),
+                    version.min(1),
+                    &raw const wl_data_device_manager_interface,
+                )
+                .cast(),
                 name,
-                c"wl_data_device_manager".as_ptr(),
-                version.min(1),
-                &raw const wl_data_device_manager_interface,
-            )
-            .cast();
-            if app.data_device_manager.is_null() {
-                app.fail("unable to bind wl_data_device_manager");
-            } else {
-                app.data_device_manager_name = Some(name);
+            );
+            if app.data_device_manager.is_bound() {
                 app.ensure_data_device(data);
+            } else {
+                app.fail("unable to bind wl_data_device_manager");
             }
         } else if interface == b"wl_output" {
             let output: *mut wl_output = registry_bind(
@@ -1951,61 +1951,71 @@ unsafe extern "C" fn registry_global<F: OverlayFeature>(
                     output_name: None,
                 });
             }
-        } else if interface == b"wp_viewporter" && app.viewporter.is_null() {
-            app.viewporter = registry_bind(
-                registry,
+        } else if interface == b"wp_viewporter" && !app.viewporter.is_bound() {
+            app.viewporter.bind(
+                registry_bind(
+                    registry,
+                    name,
+                    c"wp_viewporter".as_ptr(),
+                    version.min(1),
+                    &raw const WP_VIEWPORTER_INTERFACE,
+                )
+                .cast(),
                 name,
-                c"wp_viewporter".as_ptr(),
-                version.min(1),
-                &raw const WP_VIEWPORTER_INTERFACE,
-            )
-            .cast();
-            if !app.viewporter.is_null() {
-                app.viewporter_name = Some(name);
+            );
+            if app.viewporter.is_bound() {
                 app.sync_fractional_surface(data);
                 app.apply_buffer_scale();
             }
         } else if interface == b"wp_fractional_scale_manager_v1"
-            && app.fractional_scale_manager.is_null()
+            && !app.fractional_scale_manager.is_bound()
         {
-            app.fractional_scale_manager = registry_bind(
-                registry,
+            app.fractional_scale_manager.bind(
+                registry_bind(
+                    registry,
+                    name,
+                    c"wp_fractional_scale_manager_v1".as_ptr(),
+                    version.min(1),
+                    &raw const WP_FRACTIONAL_SCALE_MANAGER_V1_INTERFACE,
+                )
+                .cast(),
                 name,
-                c"wp_fractional_scale_manager_v1".as_ptr(),
-                version.min(1),
-                &raw const WP_FRACTIONAL_SCALE_MANAGER_V1_INTERFACE,
-            )
-            .cast();
-            if !app.fractional_scale_manager.is_null() {
-                app.fractional_scale_manager_name = Some(name);
+            );
+            if app.fractional_scale_manager.is_bound() {
                 app.sync_fractional_surface(data);
                 app.apply_buffer_scale();
             }
-        } else if interface == b"wp_cursor_shape_manager_v1" && app.cursor_shape_manager.is_null() {
-            app.cursor_shape_manager = registry_bind(
-                registry,
+        } else if interface == b"wp_cursor_shape_manager_v1" && !app.cursor_shape_manager.is_bound()
+        {
+            app.cursor_shape_manager.bind(
+                registry_bind(
+                    registry,
+                    name,
+                    c"wp_cursor_shape_manager_v1".as_ptr(),
+                    version.min(1),
+                    &raw const WP_CURSOR_SHAPE_MANAGER_V1_INTERFACE,
+                )
+                .cast(),
                 name,
-                c"wp_cursor_shape_manager_v1".as_ptr(),
-                version.min(1),
-                &raw const WP_CURSOR_SHAPE_MANAGER_V1_INTERFACE,
-            )
-            .cast();
-            if !app.cursor_shape_manager.is_null() {
-                app.cursor_shape_manager_name = Some(name);
+            );
+            if app.cursor_shape_manager.is_bound() {
                 app.sync_cursor_shape_device();
             }
-        } else if interface == b"hyprland_focus_grab_manager_v1" && app.focus_grab_manager.is_null()
+        } else if interface == b"hyprland_focus_grab_manager_v1"
+            && !app.focus_grab_manager.is_bound()
         {
-            app.focus_grab_manager = registry_bind(
-                registry,
+            app.focus_grab_manager.bind(
+                registry_bind(
+                    registry,
+                    name,
+                    c"hyprland_focus_grab_manager_v1".as_ptr(),
+                    version.min(1),
+                    &raw const HYPRLAND_FOCUS_GRAB_MANAGER_V1_INTERFACE,
+                )
+                .cast(),
                 name,
-                c"hyprland_focus_grab_manager_v1".as_ptr(),
-                version.min(1),
-                &raw const HYPRLAND_FOCUS_GRAB_MANAGER_V1_INTERFACE,
-            )
-            .cast();
-            if !app.focus_grab_manager.is_null() {
-                app.focus_grab_manager_name = Some(name);
+            );
+            if app.focus_grab_manager.is_bound() {
                 app.grab_focus_for_panel();
             }
         }
@@ -2021,57 +2031,46 @@ unsafe extern "C" fn registry_remove<F: OverlayFeature>(
         return;
     };
     unsafe {
-        if app.compositor_name == Some(name) {
+        if app.compositor.is(name) {
             app.destroy_surface();
-            proxy_destroy(app.compositor.cast());
-            app.compositor = ptr::null_mut();
+            proxy_destroy(app.compositor.release_raw());
             app.fail("wl_compositor was removed");
-        } else if app.layer_shell_name == Some(name) {
+        } else if app.layer_shell.is(name) {
             app.destroy_surface();
-            proxy_destroy(app.layer_shell.cast());
-            app.layer_shell = ptr::null_mut();
+            proxy_destroy(app.layer_shell.release_raw());
             app.fail("wlr-layer-shell was removed");
-        } else if app.seat_name == Some(name) {
+        } else if app.seat.is(name) {
             app.destroy_clipboard(ClipboardSerialTransition::SeatLost);
             proxy_destroy(app.cursor_shape_device.cast());
             proxy_destroy(app.pointer.cast());
             proxy_destroy(app.keyboard.cast());
-            proxy_destroy(app.seat.cast());
+            proxy_destroy(app.seat.release_raw());
             app.pointer = ptr::null_mut();
             app.cursor_shape_device = ptr::null_mut();
             app.keyboard = ptr::null_mut();
-            app.seat = ptr::null_mut();
             app.fail("wl_seat was removed");
-        } else if app.data_device_manager_name == Some(name) {
+        } else if app.data_device_manager.is(name) {
             app.destroy_clipboard(ClipboardSerialTransition::ManagerRemoved);
-            proxy_destroy(app.data_device_manager.cast());
-            app.data_device_manager = ptr::null_mut();
-            app.data_device_manager_name = None;
-        } else if app.cursor_shape_manager_name == Some(name) {
+            proxy_destroy(app.data_device_manager.release_raw());
+        } else if app.cursor_shape_manager.is(name) {
             proxy_destroy(app.cursor_shape_device.cast());
             app.cursor_shape_device = ptr::null_mut();
-            proxy_destroy(app.cursor_shape_manager.cast());
-            app.cursor_shape_manager = ptr::null_mut();
-            app.cursor_shape_manager_name = None;
-        } else if app.focus_grab_manager_name == Some(name) {
+            proxy_destroy(app.cursor_shape_manager.release_raw());
+        } else if app.focus_grab_manager.is(name) {
             focus_grab_destroy(app.focus_grab);
             app.focus_grab = ptr::null_mut();
-            proxy_destroy(app.focus_grab_manager.cast());
-            app.focus_grab_manager = ptr::null_mut();
-            app.focus_grab_manager_name = None;
-        } else if app.viewporter_name == Some(name) {
+            proxy_destroy(app.focus_grab_manager.release_raw());
+        } else if app.viewporter.is(name) {
             proxy_destroy(app.fractional_scale.cast());
             app.fractional_scale = ptr::null_mut();
             app.viewport = ptr::null_mut();
-            proxy_destroy(app.viewporter.cast());
-            app.viewporter = ptr::null_mut();
+            proxy_destroy(app.viewporter.release_raw());
             app.apply_buffer_scale();
-        } else if app.fractional_scale_manager_name == Some(name) {
+        } else if app.fractional_scale_manager.is(name) {
             proxy_destroy(app.viewport.cast());
             app.viewport = ptr::null_mut();
             app.fractional_scale = ptr::null_mut();
-            proxy_destroy(app.fractional_scale_manager.cast());
-            app.fractional_scale_manager = ptr::null_mut();
+            proxy_destroy(app.fractional_scale_manager.release_raw());
             app.apply_buffer_scale();
         } else if let Some(index) = app.outputs.iter().position(|output| output.name == name) {
             let output = app.outputs.swap_remove(index);
@@ -2691,6 +2690,7 @@ unsafe extern "C" fn data_source_cancelled<F: OverlayFeature>(
 
 #[cfg(test)]
 mod tests {
+    use super::super::registry::Bound;
     use super::{
         ClipboardOffer, ClipboardSerialTransition, ClipboardSource, OverlayEffect, OverlayFeature,
         OverlayIconGlyph, OverlayRotatedIconGlyph, OverlayScene, OverlaySession, SurfaceMapping,
@@ -3048,7 +3048,7 @@ mod tests {
     #[test]
     fn data_device_manager_removal_tears_down_clipboard_state() {
         let mut session = OverlaySession::with_optional_control(Feature::default(), None);
-        session.data_device_manager_name = Some(29);
+        session.data_device_manager = Bound::claimed(29);
         session
             .clipboard
             .transition_serial(ClipboardSerialTransition::Authorized(17));
@@ -3066,8 +3066,11 @@ mod tests {
             )
         };
 
-        assert!(session.data_device_manager.is_null());
-        assert_eq!(session.data_device_manager_name, None);
+        assert!(!session.data_device_manager.is_bound());
+        assert!(
+            !session.data_device_manager.is(29),
+            "the name goes with the proxy, so a reused one cannot match this global again"
+        );
         assert!(session.clipboard_source.is_none());
         assert_eq!(session.clipboard.selection_serial(), None);
     }

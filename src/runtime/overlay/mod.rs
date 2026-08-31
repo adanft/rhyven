@@ -5,6 +5,7 @@ pub(crate) mod editor;
 mod input;
 pub(crate) mod pacing;
 mod pump;
+mod registry;
 mod scene;
 mod session;
 
