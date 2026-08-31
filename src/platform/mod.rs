@@ -15,6 +15,7 @@ pub mod error_notification;
 pub mod font;
 pub mod gio;
 pub mod glib_context;
+pub mod gvariant;
 pub mod hyprland_ipc;
 pub mod hyprland_snapshot_worker;
 pub mod icon;

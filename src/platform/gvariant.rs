@@ -1,0 +1,305 @@
+//! Reading a value the bus handed over, decided once.
+//!
+//! A `GVariant` is how every D-Bus reply on this machine arrives, and reading one has more edges
+//! than it looks: the string accessor returns a borrowed pointer through an out-parameter, returns
+//! null when the variant is not the type you assumed, and carries bytes that are not promised to
+//! be UTF-8.
+//!
+//! Six modules had each answered that separately, and no two answers matched. Two never checked
+//! the pointer for null. Three never bounded the length. Two replaced invalid UTF-8 with
+//! substitutes while two refused it. All six were reading the same kind of value off the same bus.
+//!
+//! This type is the answer that was already the best of them, moved out of the bus client that
+//! happened to hold it. Its accessors check the variant's type before reading it, so a read that
+//! would be undefined returns `None` instead of depending on the caller having checked first.
+
+use std::ffi::{CString, c_char, c_int, c_void};
+
+unsafe extern "C" {
+    fn g_variant_get_child_value(value: *mut c_void, index: usize) -> *mut c_void;
+    fn g_variant_lookup_value(
+        dictionary: *mut c_void,
+        key: *const c_char,
+        expected: *const c_void,
+    ) -> *mut c_void;
+    fn g_variant_get_string(value: *mut c_void, length: *mut usize) -> *const c_char;
+    fn g_variant_get_byte(value: *mut c_void) -> u8;
+    fn g_variant_get_boolean(value: *mut c_void) -> c_int;
+    fn g_variant_get_uint32(value: *mut c_void) -> u32;
+    fn g_variant_get_int32(value: *mut c_void) -> i32;
+    fn g_variant_get_int64(value: *mut c_void) -> i64;
+    fn g_variant_n_children(value: *mut c_void) -> usize;
+    fn g_variant_is_of_type(value: *mut c_void, kind: *const c_void) -> c_int;
+    fn g_variant_type_checked_(kind: *const c_char) -> *const c_void;
+    fn g_variant_unref(value: *mut c_void);
+    #[cfg(test)]
+    fn g_variant_new_parsed(format: *const c_char, ...) -> *mut c_void;
+    #[cfg(test)]
+    fn g_variant_ref_sink(value: *mut c_void) -> *mut c_void;
+}
+
+/// An owned `GVariant`, unreferenced when it goes out of scope.
+///
+/// Every read below borrows from a variant rather than taking ownership of what it points at, so
+/// the lifetime has to be explicit somewhere. Making it a type means no path can return a string
+/// that outlives the memory holding it.
+/// An owned GVariant.
+///
+/// Exposed because one reply on this bus is a shape rather than a value: a menu arrives as a tree
+/// of tuples inside arrays inside variants, and the module that understands that tree should be
+/// the one that walks it — not a growing set of one-off accessors here that each know one step of
+/// somebody else's structure.
+pub(crate) struct Variant(*mut c_void);
+
+impl Variant {
+    /// Wraps a pointer GLib has just given us ownership of.
+    ///
+    /// Crate-visible because getting that pointer is somebody else's job: a bus client makes the
+    /// call and is handed a reply, and this is where that reply becomes something with a lifetime.
+    /// Null is not an error here — it is what GLib returns for a reply that never came — so it
+    /// becomes `None` rather than a variant whose drop would hand null back to `g_variant_unref`.
+    ///
+    /// # Safety
+    /// `raw` must be null or a reference to a live `GVariant` that this call takes ownership of.
+    /// Nothing is dereferenced here, but the drop releases exactly that reference, so a pointer
+    /// that is neither null nor an owned variant is a double free or worse a whole scope later.
+    /// While this lived inside one file that argument could be read off the page; crate-visible,
+    /// it has to be made by every caller, which is what marking it unsafe asks them to do.
+    pub(crate) unsafe fn own(raw: *mut c_void) -> Option<Self> {
+        // `then`, not `then_some`: the eager form would build a `Variant(null)` whose drop
+        // hands the null to `g_variant_unref`.
+        (!raw.is_null()).then(|| Self(raw))
+    }
+
+    /// One element of a tuple or the value inside a variant box.
+    pub(crate) fn child(&self, index: usize) -> Option<Self> {
+        // SAFETY: `self.0` is a live variant; GLib returns an owned reference.
+        // SAFETY: `self.0` is a live variant, so GLib returns either null or an owned reference.
+        unsafe { Self::own(g_variant_get_child_value(self.0, index)) }
+    }
+
+    pub(crate) fn is(&self, kind: &str) -> bool {
+        let Ok(kind) = CString::new(kind) else {
+            return false;
+        };
+        // SAFETY: both pointers are live and NUL-terminated for the duration of the call.
+        unsafe {
+            let checked = g_variant_type_checked_(kind.as_ptr());
+            !checked.is_null() && g_variant_is_of_type(self.0, checked) != 0
+        }
+    }
+
+    pub(crate) fn as_string(&self) -> Option<String> {
+        if !self.is("s") && !self.is("o") {
+            return None;
+        }
+        let mut length: usize = 0;
+        // SAFETY: the variant is a string type, checked above; GLib returns a borrowed pointer
+        // valid for as long as this variant lives, and it is copied before returning.
+        unsafe {
+            let raw = g_variant_get_string(self.0, &mut length);
+            if raw.is_null() {
+                return None;
+            }
+            let bytes = std::slice::from_raw_parts(raw.cast::<u8>(), length);
+            String::from_utf8(bytes.to_vec()).ok()
+        }
+    }
+
+    pub(crate) fn as_bool(&self) -> Option<bool> {
+        // SAFETY: as above.
+        self.is("b")
+            .then(|| unsafe { g_variant_get_boolean(self.0) } != 0)
+    }
+
+    pub(crate) fn as_u32(&self) -> Option<u32> {
+        // SAFETY: guarded by the type check, which is what makes the read well-defined.
+        self.is("u")
+            .then(|| unsafe { g_variant_get_uint32(self.0) })
+    }
+
+    pub(crate) fn as_u8(&self) -> Option<u8> {
+        // SAFETY: as above.
+        self.is("y").then(|| unsafe { g_variant_get_byte(self.0) })
+    }
+
+    pub(crate) fn as_i64(&self) -> Option<i64> {
+        // SAFETY: guarded by the type check, which is what makes the read well-defined.
+        self.is("x").then(|| unsafe { g_variant_get_int64(self.0) })
+    }
+
+    pub(crate) fn as_i32(&self) -> Option<i32> {
+        // SAFETY: guarded by the type check, which is what makes the read well-defined.
+        self.is("i").then(|| unsafe { g_variant_get_int32(self.0) })
+    }
+
+    /// A byte array's contents, without trying to read them as text.
+    pub(crate) fn as_bytes(&self) -> Option<Vec<u8>> {
+        self.is("ay").then(|| {
+            (0..self.count())
+                .filter_map(|index| self.child(index)?.as_u8())
+                .collect()
+        })
+    }
+
+    /// The value a dictionary holds under `key`, unboxed from its variant.
+    pub(crate) fn lookup(&self, key: &str) -> Option<Self> {
+        let key = CString::new(key).ok()?;
+        // SAFETY: both pointers are live for the call; GLib returns an owned reference or null.
+        // SAFETY: both pointers are live for the call; GLib returns null or an owned reference.
+        let found = unsafe {
+            Self::own(g_variant_lookup_value(
+                self.0,
+                key.as_ptr(),
+                std::ptr::null(),
+            ))
+        }?;
+        // `lookup_value` with no expected type hands back the `v` still boxed.
+        if found.is("v") {
+            return found.child(0);
+        }
+        Some(found)
+    }
+
+    pub(crate) fn count(&self) -> usize {
+        // SAFETY: `n_children` is defined for every container type and returns zero otherwise.
+        unsafe { g_variant_n_children(self.0) }
+    }
+
+    /// A variant built from GLib's text notation, so a decoder can be exercised against the
+    /// exact wire shapes an application sends without a bus to send them over.
+    #[cfg(test)]
+    pub(crate) fn parsed(text: &str) -> Option<Self> {
+        let text = CString::new(text).ok()?;
+        // SAFETY: a parsed literal is floating; sinking it is what makes this variant owned, so
+        // the drop below releases exactly the reference taken here.
+        unsafe { Self::own(g_variant_ref_sink(g_variant_new_parsed(text.as_ptr()))) }
+    }
+
+    /// A byte array decoded as text, which is how D-Bus carries a name that is not guaranteed to
+    /// be valid UTF-8 — a wireless SSID being the example this client actually meets.
+    pub(crate) fn as_byte_string(&self) -> Option<String> {
+        if !self.is("ay") {
+            return None;
+        }
+        let bytes: Vec<u8> = (0..self.count())
+            .filter_map(|index| self.child(index)?.as_u8())
+            .collect();
+        // An SSID is arbitrary bytes by specification. One that is not text is refused rather
+        // than shown as replacement characters, since a name nobody can read is not a name.
+        String::from_utf8(bytes)
+            .ok()
+            .filter(|ssid| !ssid.is_empty())
+    }
+}
+
+impl Drop for Variant {
+    fn drop(&mut self) {
+        // SAFETY: this type owns exactly one reference, released exactly once.
+        unsafe { g_variant_unref(self.0) };
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn parsed(text: &str) -> Variant {
+        Variant::parsed(text).expect("GLib parses this literal")
+    }
+
+    #[test]
+    fn a_string_reads_back_as_its_text() {
+        assert_eq!(parsed("'hello'").as_string().as_deref(), Some("hello"));
+        assert_eq!(
+            parsed("@o '/org/example'").as_string().as_deref(),
+            Some("/org/example")
+        );
+    }
+
+    /// The decision six modules had each answered differently.
+    ///
+    /// `g_variant_get_string` on a variant that is not a string returns null, and every caller
+    /// that dereferenced it without checking was one wrong assumption away from undefined
+    /// behaviour. Here the type is checked before the read, so the wrong assumption is a `None`.
+    #[test]
+    fn reading_a_value_as_the_wrong_type_answers_nothing_rather_than_guessing() {
+        let number = parsed("@u 42");
+        assert_eq!(number.as_string(), None, "a number is not text");
+        assert_eq!(number.as_bool(), None, "a number is not a boolean");
+        assert_eq!(number.as_i32(), None, "a u32 is not an i32");
+        assert_eq!(number.as_u32(), Some(42), "and it is what it says it is");
+
+        let text = parsed("'42'");
+        assert_eq!(
+            text.as_u32(),
+            None,
+            "text that looks like a number is still text"
+        );
+    }
+
+    #[test]
+    fn a_tuple_is_walked_by_position() {
+        let tuple = parsed("('name', @u 7, true)");
+        assert_eq!(tuple.count(), 3);
+        assert_eq!(
+            tuple.child(0).and_then(|c| c.as_string()).as_deref(),
+            Some("name")
+        );
+        assert_eq!(tuple.child(1).and_then(|c| c.as_u32()), Some(7));
+        assert_eq!(tuple.child(2).and_then(|c| c.as_bool()), Some(true));
+    }
+
+    /// A dictionary hands its values back still boxed in a variant; unboxing them is the reason
+    /// `lookup` exists rather than callers pairing every lookup with a `child(0)`.
+    #[test]
+    fn a_dictionary_value_comes_back_unboxed() {
+        let dictionary = parsed("{'ssid': <'home'>, 'strength': <@y 80>}");
+        assert_eq!(
+            dictionary
+                .lookup("ssid")
+                .and_then(|v| v.as_string())
+                .as_deref(),
+            Some("home")
+        );
+        assert_eq!(
+            dictionary.lookup("strength").and_then(|v| v.as_u8()),
+            Some(80)
+        );
+        assert!(dictionary.lookup("absent").is_none());
+    }
+
+    /// The other divergence: two modules replaced invalid UTF-8 with substitute characters and
+    /// two refused it. A wireless name is arbitrary bytes by specification, and one nobody can
+    /// read is not a name — so it is refused, and refused the same way everywhere.
+    #[test]
+    fn a_byte_string_that_is_not_text_is_refused_rather_than_substituted() {
+        // Written as an explicit array rather than GLib's `b'...'` notation, which appends a
+        // NUL the wire format does not carry: NetworkManager publishes an SSID as raw bytes.
+        let home = parsed("[@y 0x68, @y 0x6f, @y 0x6d, @y 0x65]");
+        assert_eq!(home.as_byte_string().as_deref(), Some("home"));
+        assert_eq!(parsed("[@y 0xff, @y 0xfe]").as_byte_string(), None);
+        assert_eq!(
+            parsed("@ay []").as_byte_string(),
+            None,
+            "an empty name is not a name"
+        );
+    }
+
+    #[test]
+    fn a_byte_array_is_readable_as_bytes_whether_or_not_it_is_text() {
+        assert_eq!(
+            parsed("[@y 0xff, @y 0xfe]").as_bytes(),
+            Some(vec![0xff, 0xfe])
+        );
+        assert_eq!(parsed("'not an array'").as_bytes(), None);
+    }
+
+    /// Null is what GLib returns for a reply that never came, and it must not become a variant
+    /// whose drop hands null back to `g_variant_unref`.
+    #[test]
+    fn owning_nothing_yields_nothing() {
+        // SAFETY: null is exactly the input this guards against; nothing is dereferenced.
+        assert!(unsafe { Variant::own(std::ptr::null_mut()) }.is_none());
+    }
+}

@@ -45,6 +45,8 @@ struct GError {
     message: *mut c_char,
 }
 
+pub(crate) use super::gvariant::Variant;
+
 unsafe extern "C" {
     fn g_bus_get_sync(
         bus_type: c_int,
@@ -99,169 +101,9 @@ unsafe extern "C" {
         n_elements: usize,
         element_size: usize,
     ) -> *mut c_void;
-    #[cfg(test)]
-    fn g_variant_ref_sink(value: *mut c_void) -> *mut c_void;
-    fn g_variant_get_child_value(value: *mut c_void, index: usize) -> *mut c_void;
-    fn g_variant_lookup_value(
-        dictionary: *mut c_void,
-        key: *const c_char,
-        expected: *const c_void,
-    ) -> *mut c_void;
-    fn g_variant_get_string(value: *mut c_void, length: *mut usize) -> *const c_char;
-    fn g_variant_get_byte(value: *mut c_void) -> u8;
-    fn g_variant_get_uint32(value: *mut c_void) -> u32;
-    fn g_variant_get_int32(value: *mut c_void) -> i32;
-    fn g_variant_get_int64(value: *mut c_void) -> i64;
-    fn g_variant_n_children(value: *mut c_void) -> usize;
-    fn g_variant_get_boolean(value: *mut c_void) -> c_int;
-    fn g_variant_is_of_type(value: *mut c_void, kind: *const c_void) -> c_int;
     fn g_variant_type_checked_(kind: *const c_char) -> *const c_void;
-    fn g_variant_unref(value: *mut c_void);
     fn g_error_free(error: *mut GError);
     fn g_object_unref(object: *mut c_void);
-}
-
-/// An owned `GVariant`, unreferenced when it goes out of scope.
-///
-/// Every read below borrows from a variant rather than taking ownership of what it points at, so
-/// the lifetime has to be explicit somewhere. Making it a type means no path can return a string
-/// that outlives the memory holding it.
-/// An owned GVariant.
-///
-/// Exposed because one reply on this bus is a shape rather than a value: a menu arrives as a tree
-/// of tuples inside arrays inside variants, and the module that understands that tree should be
-/// the one that walks it — not a growing set of one-off accessors here that each know one step of
-/// somebody else's structure.
-pub(crate) struct Variant(*mut c_void);
-
-impl Variant {
-    /// Wraps a pointer GLib has just given us ownership of.
-    fn own(raw: *mut c_void) -> Option<Self> {
-        // `then`, not `then_some`: the eager form would build a `Variant(null)` whose drop
-        // hands the null to `g_variant_unref`.
-        (!raw.is_null()).then(|| Self(raw))
-    }
-
-    /// One element of a tuple or the value inside a variant box.
-    pub(crate) fn child(&self, index: usize) -> Option<Self> {
-        // SAFETY: `self.0` is a live variant; GLib returns an owned reference.
-        Self::own(unsafe { g_variant_get_child_value(self.0, index) })
-    }
-
-    pub(crate) fn is(&self, kind: &str) -> bool {
-        let Ok(kind) = CString::new(kind) else {
-            return false;
-        };
-        // SAFETY: both pointers are live and NUL-terminated for the duration of the call.
-        unsafe {
-            let checked = g_variant_type_checked_(kind.as_ptr());
-            !checked.is_null() && g_variant_is_of_type(self.0, checked) != 0
-        }
-    }
-
-    pub(crate) fn as_string(&self) -> Option<String> {
-        if !self.is("s") && !self.is("o") {
-            return None;
-        }
-        let mut length: usize = 0;
-        // SAFETY: the variant is a string type, checked above; GLib returns a borrowed pointer
-        // valid for as long as this variant lives, and it is copied before returning.
-        unsafe {
-            let raw = g_variant_get_string(self.0, &mut length);
-            if raw.is_null() {
-                return None;
-            }
-            let bytes = std::slice::from_raw_parts(raw.cast::<u8>(), length);
-            String::from_utf8(bytes.to_vec()).ok()
-        }
-    }
-
-    pub(crate) fn as_bool(&self) -> Option<bool> {
-        // SAFETY: as above.
-        self.is("b")
-            .then(|| unsafe { g_variant_get_boolean(self.0) } != 0)
-    }
-
-    pub(crate) fn as_u32(&self) -> Option<u32> {
-        // SAFETY: guarded by the type check, which is what makes the read well-defined.
-        self.is("u")
-            .then(|| unsafe { g_variant_get_uint32(self.0) })
-    }
-
-    pub(crate) fn as_u8(&self) -> Option<u8> {
-        // SAFETY: as above.
-        self.is("y").then(|| unsafe { g_variant_get_byte(self.0) })
-    }
-
-    pub(crate) fn as_i64(&self) -> Option<i64> {
-        // SAFETY: guarded by the type check, which is what makes the read well-defined.
-        self.is("x").then(|| unsafe { g_variant_get_int64(self.0) })
-    }
-
-    pub(crate) fn as_i32(&self) -> Option<i32> {
-        // SAFETY: guarded by the type check, which is what makes the read well-defined.
-        self.is("i").then(|| unsafe { g_variant_get_int32(self.0) })
-    }
-
-    /// A byte array's contents, without trying to read them as text.
-    fn as_bytes(&self) -> Option<Vec<u8>> {
-        self.is("ay").then(|| {
-            (0..self.count())
-                .filter_map(|index| self.child(index)?.as_u8())
-                .collect()
-        })
-    }
-
-    /// The value a dictionary holds under `key`, unboxed from its variant.
-    pub(crate) fn lookup(&self, key: &str) -> Option<Self> {
-        let key = CString::new(key).ok()?;
-        // SAFETY: both pointers are live for the call; GLib returns an owned reference or null.
-        let found =
-            Self::own(unsafe { g_variant_lookup_value(self.0, key.as_ptr(), std::ptr::null()) })?;
-        // `lookup_value` with no expected type hands back the `v` still boxed.
-        if found.is("v") {
-            return found.child(0);
-        }
-        Some(found)
-    }
-
-    pub(crate) fn count(&self) -> usize {
-        // SAFETY: `n_children` is defined for every container type and returns zero otherwise.
-        unsafe { g_variant_n_children(self.0) }
-    }
-
-    /// A variant built from GLib's text notation, so a decoder can be exercised against the
-    /// exact wire shapes an application sends without a bus to send them over.
-    #[cfg(test)]
-    pub(crate) fn parsed(text: &str) -> Option<Self> {
-        let text = CString::new(text).ok()?;
-        // SAFETY: a parsed literal is floating; sinking it is what makes this variant owned, so
-        // the drop below releases exactly the reference taken here.
-        Self::own(unsafe { g_variant_ref_sink(g_variant_new_parsed(text.as_ptr())) })
-    }
-
-    /// A byte array decoded as text, which is how D-Bus carries a name that is not guaranteed to
-    /// be valid UTF-8 — a wireless SSID being the example this client actually meets.
-    fn as_byte_string(&self) -> Option<String> {
-        if !self.is("ay") {
-            return None;
-        }
-        let bytes: Vec<u8> = (0..self.count())
-            .filter_map(|index| self.child(index)?.as_u8())
-            .collect();
-        // An SSID is arbitrary bytes by specification. One that is not text is refused rather
-        // than shown as replacement characters, since a name nobody can read is not a name.
-        String::from_utf8(bytes)
-            .ok()
-            .filter(|ssid| !ssid.is_empty())
-    }
-}
-
-impl Drop for Variant {
-    fn drop(&mut self) {
-        // SAFETY: this type owns exactly one reference, released exactly once.
-        unsafe { g_variant_unref(self.0) };
-    }
 }
 
 /// Names one property on one object, which is the only thing this client ever reads.
@@ -367,7 +209,9 @@ impl SystemBus {
         }
         // `Get` answers `(v)`: a one-element tuple holding a boxed value. Both layers are
         // unwrapped here so no caller has to know the shape of a properties reply.
-        Variant::own(reply)?.child(0)?.child(0)
+        // SAFETY: the call above returned without setting an error, so `reply` is the owned
+        // variant GLib transferred for a successful call.
+        unsafe { Variant::own(reply) }?.child(0)?.child(0)
     }
 
     pub(crate) fn string(&self, property: Property<'_>) -> Option<String> {
@@ -566,7 +410,9 @@ impl SystemBus {
             return false;
         }
         // A successful `Set` answers with an empty tuple, which still has to be released.
-        drop(Variant::own(reply));
+        // SAFETY: the call above returned without setting an error, so `reply` is the owned
+        // variant GLib transferred for a successful call.
+        drop(unsafe { Variant::own(reply) });
         true
     }
 
@@ -610,7 +456,9 @@ impl SystemBus {
             unsafe { g_error_free(error) };
             return false;
         }
-        drop(Variant::own(reply));
+        // SAFETY: the call above returned without setting an error, so `reply` is the owned
+        // variant GLib transferred for a successful call.
+        drop(unsafe { Variant::own(reply) });
         true
     }
 
@@ -672,7 +520,9 @@ impl SystemBus {
             unsafe { g_error_free(error) };
             return None;
         }
-        Variant::own(reply)
+        // SAFETY: the call above returned without setting an error, so `reply` is the owned
+        // variant GLib transferred for a successful call.
+        unsafe { Variant::own(reply) }
     }
 
     /// One string out of a method's reply, dug out by walking a path of dictionary keys.
@@ -713,7 +563,9 @@ impl SystemBus {
             return None;
         }
         // The reply is a tuple; its one member is the map to walk.
-        let mut value = Variant::own(reply)?.child(0)?;
+        // SAFETY: the call above returned without setting an error, so `reply` is the owned
+        // variant GLib transferred for a successful call.
+        let mut value = unsafe { Variant::own(reply) }?.child(0)?;
         for key in keys {
             value = value.lookup(key)?;
         }
