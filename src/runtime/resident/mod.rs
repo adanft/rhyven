@@ -6999,6 +6999,60 @@ mod tests {
         assert!(bar::snapshot_matches_connection(&snapshot, 3));
     }
 
+    /// A sample folded into a queued brightness change is answered, not owed.
+    ///
+    /// The worker refuses it because setting the brightness reads it afterwards, so the reading
+    /// this sample wanted is already on its way. Holding it to offer again asks twice for one
+    /// reading — and until the answers were told apart, "come back next cycle" and "you already
+    /// have this coming" were the same `false`.
+    #[test]
+    fn a_sample_the_worker_folded_into_a_queued_change_stops_being_owed() {
+        let mut runtime = runtime_with_notification();
+        runtime.hypr_sockets = None;
+        let (release_tx, release_rx) = std::sync::mpsc::sync_channel::<()>(0);
+        let (entered_tx, entered_rx) = std::sync::mpsc::channel();
+        let worker = BacklightSnapshotWorker::with_test_executor(Box::new(move |demand| {
+            entered_tx.send(demand).ok();
+            release_rx.recv().ok();
+            None
+        }))
+        .expect("test worker");
+
+        // One change occupies the worker and a second occupies its mailbox, which is what makes
+        // the sample below foldable rather than merely late.
+        let change = |generation| BacklightSnapshotDemand {
+            generation,
+            worker_epoch: 0,
+            intent: 0,
+            request: BacklightRequest::Target(41),
+        };
+        for generation in [1, 2] {
+            assert!(
+                (0..10_000).any(|_| {
+                    std::thread::yield_now();
+                    worker.submit(change(generation))
+                        == crate::platform::backlight_worker::Admission::Accepted
+                }),
+                "the worker never took change {generation}"
+            );
+            if generation == 1 {
+                entered_rx.recv().expect("the first change is under way");
+            }
+        }
+
+        runtime.backlight_worker = Some(worker);
+        runtime.backlight_worker_epoch = 0;
+        runtime.backlight_intent = 0;
+        runtime.request_backlight_snapshot();
+
+        assert!(
+            runtime.pending_backlight_refresh.is_none(),
+            "a folded sample is answered by the change that folded it, not owed again"
+        );
+        let _ = release_tx.try_send(());
+        assert_notification_runtime_remains_alive(&mut runtime);
+    }
+
     #[test]
     fn backlight_worker_recovers_latest_demand_and_teardown_cancels() {
         let mut runtime = runtime_with_notification();

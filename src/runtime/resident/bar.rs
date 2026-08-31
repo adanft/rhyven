@@ -674,13 +674,25 @@ impl ResidentRuntime {
     }
 
     fn submit_backlight_snapshot(&mut self) {
-        if let Some(demand) = self.pending_backlight_refresh
-            && self
-                .backlight_worker
-                .as_ref()
-                .is_some_and(|worker| worker.submit(demand))
-        {
-            self.pending_backlight_refresh = None;
+        use crate::platform::backlight_worker::Admission;
+
+        let Some(demand) = self.pending_backlight_refresh else {
+            return;
+        };
+        let Some(worker) = self.backlight_worker.as_ref() else {
+            return;
+        };
+        match worker.submit(demand) {
+            // Coalesced counts as answered. The sample was dropped because a brightness change is
+            // already queued, and setting the brightness reads it afterwards — holding the sample
+            // to offer again is asking a second time for a reading already on its way.
+            Admission::Accepted | Admission::Coalesced => self.pending_backlight_refresh = None,
+            // The worker held its mailbox for an instant. The demand stays owed and the next cycle
+            // offers it again.
+            Admission::Busy => {}
+            // Kept for the worker that replaces this one: the retry above builds a new one, and
+            // whatever this demand was for is still wanted.
+            Admission::Closed => {}
         }
     }
 

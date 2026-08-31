@@ -331,6 +331,22 @@ mod tests {
     use super::*;
     use crate::platform::wake::probe::{is_woken, woken_within};
 
+    /// Offers a demand until the worker takes it, which is the contract rather than a workaround.
+    ///
+    /// `submit` is nonblocking: it answers `false` whenever the worker thread happens to be
+    /// holding the mailbox, and that thread takes the lock every time round its loop — including
+    /// the pass it makes on startup, before anything has parked it. A test that demanded success
+    /// from a single try was asserting it had won that race.
+    fn accepted(worker: &HyprlandSnapshotWorker, demand: SnapshotDemand) {
+        assert!(
+            (0..10_000).any(|_| {
+                std::thread::yield_now();
+                worker.submit(demand.clone())
+            }),
+            "the worker never took the demand"
+        );
+    }
+
     #[test]
     fn demand_merge_preserves_full() {
         let mut demand = SnapshotDemand::monitors(1);
@@ -382,10 +398,29 @@ mod tests {
             woken_within(worker.fd(), std::time::Duration::from_secs(2)),
             "a published snapshot must wake the loop that polls for it"
         );
-        assert!(!worker.drain().is_empty());
+        // Drained until it yields, the way the loop does, because one call is allowed to answer
+        // "nothing": `drain` takes the result slot with `try_lock`, and the wake fires after the
+        // publish releases it. A single drain that lands in that window is correct and empty —
+        // and the publish which held the lock signals again straight after, so nothing is lost.
+        // Demanding a result from one try was asserting a race, and it lost about once in four
+        // under load.
         assert!(
-            !is_woken(worker.fd()),
-            "a drained wake must stop waking the loop"
+            (0..10_000).any(|_| {
+                std::thread::yield_now();
+                !worker.drain().is_empty()
+            }),
+            "the published snapshot never arrived"
+        );
+        // Settles, rather than settles instantly. The publish releases the result slot before it
+        // signals, so a drain can take the result and have the signal land immediately after —
+        // one wake too many, never one too few. What must be true is that draining ends it: a
+        // wake nothing can clear is what spins the loop.
+        assert!(
+            (0..10_000).any(|_| {
+                worker.drain();
+                !is_woken(worker.fd())
+            }),
+            "draining never settled the wake"
         );
         worker.shutdown();
     }
@@ -639,7 +674,7 @@ mod tests {
         let guard = worker.state.lock().unwrap();
         assert!(!worker.submit(SnapshotDemand::urgent(7, "5c3287b0a690".into())));
         drop(guard);
-        assert!(worker.submit(SnapshotDemand::urgent(7, "5c3287b0a690".into())));
+        accepted(&worker, SnapshotDemand::urgent(7, "5c3287b0a690".into()));
         for _ in 0..10_000 {
             if let Some(result) = worker.drain().into_iter().next() {
                 assert_eq!(result.clients.as_deref(), Some("clients"));

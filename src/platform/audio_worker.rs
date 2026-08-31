@@ -193,6 +193,22 @@ mod tests {
     use crate::platform::wake::probe::is_woken;
     use std::time::Duration;
 
+    /// Offers a demand until the worker takes it, which is the contract rather than a workaround.
+    ///
+    /// `submit` is nonblocking: it answers `false` whenever the worker thread happens to be
+    /// holding the mailbox, and that thread takes the lock every time round its loop — including
+    /// the pass it makes on startup, before anything has parked it. A test that demanded success
+    /// from a single try was asserting it had won that race.
+    fn accepted(worker: &AudioSnapshotWorker, demand: AudioSnapshotDemand) {
+        assert!(
+            (0..10_000).any(|_| {
+                std::thread::yield_now();
+                worker.submit(demand)
+            }),
+            "the worker never took the demand"
+        );
+    }
+
     #[test]
     fn slow_query_keeps_admission_immediate_and_coalesces_to_latest() {
         let (entered_tx, entered_rx) = std::sync::mpsc::sync_channel(0);
@@ -215,11 +231,11 @@ mod tests {
             intent: 0,
             request: AudioRequest::Sample,
         };
-        assert!(worker.submit(demand(1)));
+        accepted(&worker, demand(1));
         entered_rx.recv().expect("query started");
         assert_eq!(seen_rx.recv().expect("first query"), 1);
-        assert!(worker.submit(demand(2)));
-        assert!(worker.submit(demand(3)));
+        accepted(&worker, demand(2));
+        accepted(&worker, demand(3));
         assert!(seen_rx.try_recv().is_err());
         release_tx.send(()).expect("release query");
         assert_eq!(seen_rx.recv().expect("coalesced query"), 3);
@@ -261,12 +277,15 @@ mod tests {
             AudioState::default()
         }))
         .expect("worker");
-        assert!(worker.submit(AudioSnapshotDemand {
-            generation: 1,
-            connection_epoch: 1,
-            intent: 0,
-            request: AudioRequest::Sample,
-        }));
+        accepted(
+            &worker,
+            AudioSnapshotDemand {
+                generation: 1,
+                connection_epoch: 1,
+                intent: 0,
+                request: AudioRequest::Sample,
+            },
+        );
         entered_rx.recv().expect("query started");
         let started = std::time::Instant::now();
         worker.shutdown();

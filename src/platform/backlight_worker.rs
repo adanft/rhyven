@@ -30,6 +30,25 @@ pub(crate) struct BacklightSnapshotWorker {
     parker: Thread,
     thread: Option<JoinHandle<()>>,
 }
+/// What became of a demand offered to the worker.
+///
+/// The shell's word for this, shared with [`super::system_services_worker`] and
+/// [`crate::features::controlcenter::worker`]: a demand is taken, folded into one already queued,
+/// refused for this instant, or refused for good.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum Admission {
+    Accepted,
+    /// A reading request dropped because a brightness change is already queued.
+    ///
+    /// Not a refusal to come back to. Setting the brightness reads it afterwards, so the answer
+    /// this sample wanted is already on its way — asking again only asks twice for one reading.
+    Coalesced,
+    /// The worker held its own mailbox at that instant. Worth offering again next cycle.
+    Busy,
+    /// Stopped, or its mailbox poisoned. Nothing will be taken again.
+    Closed,
+}
+
 impl BacklightSnapshotWorker {
     pub(crate) fn new() -> Result<Self, String> {
         Self::with_executor(Box::new(|demand| {
@@ -72,9 +91,14 @@ impl BacklightSnapshotWorker {
     pub(crate) fn fd(&self) -> RawFd {
         self.wake.as_raw_fd()
     }
-    pub(crate) fn submit(&self, demand: BacklightSnapshotDemand) -> bool {
+    /// Offers a demand to the worker, and says what became of it.
+    ///
+    /// Three different answers used to be one `false`, and the one caller there is treated all of
+    /// them as "come back next cycle". Two of them are not that: a coalesced sample is already
+    /// answered, and a closed worker will never answer anything.
+    pub(crate) fn submit(&self, demand: BacklightSnapshotDemand) -> Admission {
         if self.stopped.load(Ordering::Acquire) {
-            return false;
+            return Admission::Closed;
         }
         match self.demand.try_lock() {
             Ok(mut latest) => {
@@ -83,17 +107,17 @@ impl BacklightSnapshotWorker {
                         .as_ref()
                         .is_some_and(|queued| matches!(queued.request, BacklightRequest::Target(_)))
                 {
-                    return false;
+                    return Admission::Coalesced;
                 }
                 *latest = Some(demand);
                 self.parker.unpark();
-                true
+                Admission::Accepted
             }
             Err(TryLockError::WouldBlock) => {
                 self.wake.signal();
-                false
+                Admission::Busy
             }
-            Err(TryLockError::Poisoned(_)) => false,
+            Err(TryLockError::Poisoned(_)) => Admission::Closed,
         }
     }
     pub(crate) fn drain(&self) -> Option<BacklightSnapshotResult> {
@@ -158,6 +182,23 @@ mod tests {
     use super::*;
     use crate::platform::timer::{POLLIN, PollFd, poll};
     use crate::platform::wake::probe::is_woken;
+    /// Offers a demand until the worker takes it, which is the contract rather than a workaround.
+    ///
+    /// `submit` answers `Busy` whenever the worker thread happens to be holding the mailbox, and
+    /// it takes that lock every time round its loop — including the pass it makes on startup.
+    /// A test that demanded acceptance from a single try was asserting it had won that race; this
+    /// one failed about once in twenty under load.
+    fn accepted(worker: &BacklightSnapshotWorker, demand: BacklightSnapshotDemand) {
+        for _ in 0..10_000 {
+            match worker.submit(demand) {
+                Admission::Accepted => return,
+                Admission::Busy => std::thread::yield_now(),
+                other => panic!("generation {}: {other:?}", demand.generation),
+            }
+        }
+        panic!("generation {} was never taken", demand.generation);
+    }
+
     #[test]
     fn latest_target_supersedes_samples_and_earlier_targets() {
         let (entered_tx, entered_rx) = std::sync::mpsc::channel();
@@ -176,11 +217,17 @@ mod tests {
             intent: generation,
             request,
         };
-        assert!(worker.submit(demand(1, BacklightRequest::Target(41))));
+        accepted(&worker, demand(1, BacklightRequest::Target(41)));
         assert_eq!(entered_rx.recv().expect("first target").generation, 1);
-        assert!(worker.submit(demand(2, BacklightRequest::Sample)));
-        assert!(worker.submit(demand(3, BacklightRequest::Target(43))));
-        assert!(!worker.submit(demand(4, BacklightRequest::Sample)));
+        accepted(&worker, demand(2, BacklightRequest::Sample));
+        accepted(&worker, demand(3, BacklightRequest::Target(43)));
+        // Refused on its merits, not for the instant: the queued target reads the brightness after
+        // setting it, so this sample's answer is already coming. `Busy` here would mean the
+        // opposite — offer it again — which is what one bit could not tell apart.
+        assert_eq!(
+            worker.submit(demand(4, BacklightRequest::Sample)),
+            Admission::Coalesced
+        );
         release_tx.send(()).expect("release first target");
         assert_eq!(
             done_rx.recv().expect("completed first target").generation,
@@ -190,7 +237,7 @@ mod tests {
             entered_rx.recv().expect("latest target").request,
             BacklightRequest::Target(43)
         );
-        assert!(worker.submit(demand(4, BacklightRequest::Sample)));
+        accepted(&worker, demand(4, BacklightRequest::Sample));
         worker.wake.drain();
         release_tx.send(()).expect("release latest target");
         assert_eq!(
