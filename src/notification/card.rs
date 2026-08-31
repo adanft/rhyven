@@ -336,9 +336,6 @@ pub(crate) fn body_tints(links: &[BodyLink], color: Color) -> Vec<Tint> {
             start: link.range.start,
             end: link.range.end,
             color,
-            // Ruled as well as coloured: a hue alone is a link only to a reader who can tell it
-            // from the words around it.
-            underlined: true,
         })
         .collect()
 }

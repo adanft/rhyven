@@ -43,9 +43,6 @@ struct PangoLayout {
     _private: [u8; 0],
 }
 
-/// `PANGO_UNDERLINE_SINGLE`, the one rule this shell draws under anything.
-const PANGO_UNDERLINE_SINGLE: c_int = 1;
-
 #[repr(C)]
 struct PangoAttrList {
     _private: [u8; 0],
@@ -141,7 +138,6 @@ unsafe extern "C" {
     fn pango_attr_list_unref(list: *mut PangoAttrList);
     fn pango_attr_list_insert(list: *mut PangoAttrList, attribute: *mut PangoAttribute);
     fn pango_attr_foreground_new(red: u16, green: u16, blue: u16) -> *mut PangoAttribute;
-    fn pango_attr_underline_new(underline: c_int) -> *mut PangoAttribute;
     fn pango_layout_set_attributes(layout: *mut PangoLayout, attributes: *mut PangoAttrList);
     fn pango_layout_set_text(layout: *mut PangoLayout, text: *const c_char, length: c_int);
     fn pango_layout_set_font_description(
@@ -281,16 +277,6 @@ impl AttrListOwner {
             (*attribute).start_index = tint.start as c_uint;
             (*attribute).end_index = tint.end as c_uint;
             pango_attr_list_insert(self.raw, attribute);
-            if !tint.underlined {
-                return;
-            }
-            let rule = pango_attr_underline_new(PANGO_UNDERLINE_SINGLE);
-            if rule.is_null() {
-                return;
-            }
-            (*rule).start_index = tint.start as c_uint;
-            (*rule).end_index = tint.end as c_uint;
-            pango_attr_list_insert(self.raw, rule);
         }
     }
 }

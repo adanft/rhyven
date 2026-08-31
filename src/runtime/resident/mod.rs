@@ -5964,7 +5964,10 @@ fn underlines(
                     UNDERLINE_HEIGHT,
                 ),
                 CornerRadii::all(0.0),
-                colors.text_muted,
+                // The link's own ink, so the rule and the words it sits under are one thing. It
+                // was the body's muted tone, which read as a rule somebody drew rather than as
+                // part of the link.
+                colors.link,
             );
             underline.clip = Some(Clip {
                 bounds: clip,
@@ -9209,6 +9212,47 @@ mod tests {
                 .clip
                 .is_some_and(|clip| clip.bounds == Rect::new(10.0, 25.0, 100.0, 10.0))
         }));
+    }
+
+    /// The rule and the words it sits under are one link, so they are one ink.
+    ///
+    /// This test did not exist while the rule was drawn in the body's muted tone and the words in
+    /// the link's, and nothing else looked: the shell drew a blue link with a white line under it
+    /// and every one of two thousand tests passed. The agreement is asserted against
+    /// `card::body_tints`, which is what the run is actually given, rather than against a colour
+    /// named again here — two constants restating each other would agree however wrong they were.
+    #[test]
+    fn a_link_and_the_rule_under_it_are_drawn_in_one_ink() {
+        let geometry = multiline_geometry();
+        let links = [BodyLink {
+            range: 0..12,
+            target: "https://example.com".into(),
+        }];
+        let body = Rect::new(10.0, 20.0, 100.0, 20.0);
+
+        for theme in crate::theme::ThemeId::ALL {
+            let palette = theme.palette();
+            let colors = CardColors::resolve(&palette);
+            let rules = underlines(&geometry, &links, body, None, 1.0, colors);
+            let tints = crate::notification::card::body_tints(&links, colors.link);
+
+            assert!(!rules.is_empty(), "{}: a link is ruled", theme.label());
+            assert_eq!(tints.len(), links.len());
+            for rule in &rules {
+                assert_eq!(
+                    rule.fill,
+                    tints[0].color,
+                    "{}: the rule is not the ink of the words above it",
+                    theme.label()
+                );
+                assert_ne!(
+                    rule.fill,
+                    colors.text_primary,
+                    "{}: a link ruled in the body's own ink reads as an underlined sentence",
+                    theme.label()
+                );
+            }
+        }
     }
 
     #[test]

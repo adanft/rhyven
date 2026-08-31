@@ -152,12 +152,6 @@ pub struct Tint {
     pub start: usize,
     pub end: usize,
     pub color: Color,
-    /// Whether the stretch is also ruled underneath.
-    ///
-    /// Its own field rather than implied by the colour, because the two answer different readers:
-    /// the colour says "this is not ordinary text" to anyone who can tell the two hues apart, and
-    /// the rule says it to everyone else.
-    pub underlined: bool,
 }
 
 /// Stateless visual text positioned by its logical baseline.
