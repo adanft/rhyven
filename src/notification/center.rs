@@ -7,6 +7,7 @@ use super::card::{
     CARD_GAP, CARD_WIDTH, Card, CardColors, CardIntent, CardRecord, CardZone, label,
 };
 use super::model::NotificationId;
+use crate::shared::ui::role;
 use crate::shared::ui::{
     Border, Clip, Color, CornerRadii, IconGlyph, Rect, RoundedRect, RowGeometry, Text,
     TextAlignment,
@@ -50,7 +51,7 @@ impl CenterPalette {
 impl CenterColors {
     pub(crate) const fn resolve(palette: &Palette) -> Self {
         Self {
-            panel_background: palette.background,
+            panel_background: role::panel_plate(palette),
             panel_border: palette.border,
             // The header's do-not-disturb circle, filled while in force.
             dnd_active: palette.primary,

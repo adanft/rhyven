@@ -5,6 +5,7 @@
 
 use super::model::{ConfirmChoice, PowerMenuModel, SessionAction, Step};
 use crate::runtime::overlay::{OverlayScene, OverlayText};
+use crate::shared::ui::role;
 use crate::shared::ui::{
     Color, CornerRadii, FontStack, Modal, Rect, RoundedRect, TextAlignment, TextConstraint,
     TextOverflow, TextStyle,
@@ -48,7 +49,7 @@ struct Colors {
 impl Colors {
     const fn resolve(palette: &Palette) -> Self {
         Self {
-            tile: palette.background,
+            tile: role::panel_plate(palette),
             quiet: palette.surface,
         }
     }

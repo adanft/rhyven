@@ -6,6 +6,7 @@ use crate::runtime::overlay::{
     BitmapIconRequest, BitmapIconSlot, OverlayIcon, OverlayIconGlyph, OverlayImage,
     OverlayRotatedIconGlyph, OverlayScene, OverlayText,
 };
+use crate::shared::ui::role;
 use crate::shared::ui::stance;
 use crate::shared::ui::{
     Border, Clip, Color, ControlColors, CornerRadii, FontStack, Pill, Rect, RoundedRect,
@@ -257,10 +258,10 @@ pub(crate) struct Colors {
 impl Colors {
     pub(crate) const fn resolve(palette: &Palette) -> Self {
         Self {
-            panel: palette.background,
+            panel: role::panel_plate(palette),
             panel_border: palette.border,
             row: palette.surface,
-            row_hover: palette.secondary,
+            row_hover: role::under_pointer(palette),
             text: palette.text,
             text_muted: palette.text_muted,
             // The reference's accent for lit badges, lit subtitles and slider fills is its
@@ -271,7 +272,7 @@ impl Colors {
             control: ControlColors::resolve(palette),
             track: palette.surface_raised,
             slider_track: palette.border,
-            on_accent: palette.on_accent,
+            on_accent: role::on_accent_fill(palette),
         }
     }
 }

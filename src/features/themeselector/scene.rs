@@ -5,6 +5,7 @@
 
 use crate::runtime::overlay::editor;
 use crate::runtime::overlay::{OverlayScene, OverlayText};
+use crate::shared::ui::role;
 use crate::shared::ui::{
     Border, Color, CornerRadii, Field, FieldLead, FontStack, GridWindow, LineMetrics, Modal, Rect,
     RoundedRect, TextAlignment, TextConstraint, TextCursorMap, TextInput, TextOverflow, TextStyle,
@@ -429,7 +430,7 @@ fn append_search_field(scene: &mut OverlayScene, layout: Layout, view: &View<'_>
                 text: palette.text,
                 placeholder: palette.text_muted,
                 selection: palette.primary,
-                selected_text: palette.on_accent,
+                selected_text: role::on_accent_fill(palette),
                 caret: palette.text,
             },
         },

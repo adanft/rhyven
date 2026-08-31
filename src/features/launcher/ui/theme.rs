@@ -5,6 +5,7 @@
 //! vocabulary, the feature owns its layout.
 
 use crate::shared::ui::Color;
+use crate::shared::ui::role;
 use crate::theme::{Metrics, Palette, Theme};
 
 const METRICS: Metrics = Theme::DEFAULT.metrics;
@@ -81,15 +82,15 @@ pub struct Colors {
 impl Colors {
     pub const fn resolve(palette: &Palette) -> Self {
         Self {
-            panel_background: palette.background,
+            panel_background: role::panel_plate(palette),
             input_placeholder: palette.text_muted,
             input_text: palette.text,
             input_selection: palette.primary,
-            input_selected_text: palette.on_accent,
+            input_selected_text: role::on_accent_fill(palette),
             input_caret: palette.text,
             app_grid_selected_fill: palette.primary,
-            app_grid_hover_fill: palette.secondary,
-            app_grid_label_on_fill: palette.on_accent,
+            app_grid_hover_fill: role::under_pointer(palette),
+            app_grid_label_on_fill: role::on_accent_fill(palette),
         }
     }
 }

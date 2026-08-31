@@ -13,6 +13,7 @@ use crate::runtime::overlay::{
     OverlayFeature, OverlayImage, OverlayScene, OverlaySession, OverlayText, PointerButton,
     PointerCursor, SessionInputEvent, TextCursorMapFeedback, TextLineMetricsFeedback,
 };
+use crate::shared::ui::role;
 use crate::shared::ui::{
     Border, Color, CornerRadii, EditAction, Field, FieldLead, FontStack, GridWindow, LineMetrics,
     Modal, Rect, RoundedRect, TextAlignment, TextConstraint, TextCursorMap, TextInput,
@@ -102,15 +103,15 @@ struct Colors {
 impl Colors {
     const fn resolve(palette: &Palette) -> Self {
         Self {
-            panel: palette.background,
+            panel: role::panel_plate(palette),
             accent: palette.primary,
-            hover: palette.secondary,
+            hover: role::under_pointer(palette),
             applied: palette.info,
             card: palette.surface,
             field: palette.surface,
             text: palette.text,
             placeholder: palette.text_muted,
-            on_accent: palette.on_accent,
+            on_accent: role::on_accent_fill(palette),
         }
     }
 }

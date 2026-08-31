@@ -4,6 +4,7 @@ use crate::platform::dbusmenu::{EntryKind, MenuEntry, ToggleKind, ToggleState};
 use crate::runtime::overlay::{
     BitmapIconRequest, BitmapIconSlot, OverlayIcon, OverlayIconGlyph, OverlayScene, OverlayText,
 };
+use crate::shared::ui::role;
 use crate::shared::ui::{
     Border, Color, CornerRadii, FontStack, FontWeight, Rect, RoundedRect, TextAlignment,
     TextConstraint, TextOverflow, TextStyle,
@@ -78,11 +79,11 @@ struct Colors {
 impl Colors {
     const fn resolve(palette: &Palette) -> Self {
         Self {
-            panel: palette.background,
+            panel: role::panel_plate(palette),
             panel_border: palette.border,
-            row_hover: palette.secondary,
+            row_hover: role::under_pointer(palette),
             text: palette.text,
-            text_hover: palette.on_accent,
+            text_hover: role::on_accent_fill(palette),
             text_muted: palette.text_muted,
             text_disabled: palette.border,
             separator: palette.border,

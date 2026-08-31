@@ -14,6 +14,7 @@ use super::model::{Control, ControlKind};
 use super::scene;
 use crate::runtime::overlay::editor;
 use crate::runtime::overlay::{OverlayScene, OverlayText};
+use crate::shared::ui::role;
 use crate::shared::ui::{
     Color, ControlColors, Field, FieldLead, FontStack, FontWeight, InputLayout, LineMetrics, Modal,
     Pill, Rect, TextAlignment, TextConstraint, TextCursorMap, TextInput, TextOverflow, TextStyle,
@@ -471,7 +472,7 @@ pub(crate) fn compose(scene: &mut OverlayScene, width: i32, height: i32, view: P
                         text: palette.text,
                         placeholder: palette.text_muted,
                         selection: palette.primary,
-                        selected_text: palette.on_accent,
+                        selected_text: role::on_accent_fill(palette),
                         caret: palette.text,
                     },
                 },

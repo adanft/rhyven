@@ -6,6 +6,7 @@
 
 use super::markup::BodyLink;
 use super::model::{NotificationAction, NotificationId, Urgency};
+use crate::shared::ui::role;
 use crate::theme::{Metrics, Palette};
 
 /// Every color below names a role; the shades themselves live in [`crate::theme`].
@@ -300,7 +301,7 @@ impl CardColors {
                 palette.background
             },
             card_border: palette.border,
-            card_hover_border: palette.secondary,
+            card_hover_border: role::under_pointer(palette),
             focus_ring: palette.primary,
             header_text: palette.text_subtle,
             control: ControlColors::resolve(palette),

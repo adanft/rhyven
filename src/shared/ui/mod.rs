@@ -6,6 +6,7 @@ pub(crate) mod input;
 pub(crate) mod modal;
 pub(crate) mod motion;
 pub(crate) mod pill;
+pub(crate) mod role;
 mod rounded_rect;
 mod scroll;
 pub(crate) mod stance;

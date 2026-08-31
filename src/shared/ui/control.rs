@@ -9,6 +9,7 @@
 //! Sourced from [`crate::theme`] for the reason [`super::field`] gives: the ladder is the shell's
 //! vocabulary, and a control that named its own tones would be a copy wearing a shared name.
 
+use super::role;
 use super::{Color, CornerRadii, Rect, RoundedRect};
 use crate::theme::{Metrics, Palette, Theme};
 
@@ -61,7 +62,7 @@ impl ControlColors {
             ink: palette.text_muted,
             // Hover wears the accent the reference's `hover` role carries, which lands in this
             // theme's secondary slot.
-            hover: palette.secondary,
+            hover: role::under_pointer(palette),
             hover_ink: palette.on_accent,
         }
     }

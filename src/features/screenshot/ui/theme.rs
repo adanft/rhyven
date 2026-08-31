@@ -1,6 +1,7 @@
 //! The screenshot panel's colours, named against the shared palette.
 
 use crate::shared::ui::Color;
+use crate::shared::ui::role;
 use crate::theme::Palette;
 
 // Sizes live in `layout`, beside the geometry that uses them: this module owns only what changes
@@ -30,10 +31,10 @@ pub(crate) struct Colors {
 impl Colors {
     pub(crate) const fn resolve(palette: &Palette) -> Self {
         Self {
-            panel: palette.background,
-            hover: palette.secondary,
+            panel: role::panel_plate(palette),
+            hover: role::under_pointer(palette),
             accent: palette.primary,
-            on_accent: palette.on_accent,
+            on_accent: role::on_accent_fill(palette),
             track_off: palette.surface_hover,
             text: palette.text,
             focus: palette.info,
