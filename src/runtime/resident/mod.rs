@@ -24,8 +24,8 @@ use crate::notification::model::{
 };
 use crate::notification::state::{NotificationEffect, NotificationState};
 use crate::notification::toast_stack::{
-    DEFAULT_VISIBLE_CARDS, SURFACE_WIDTH as TOAST_WIDTH, ToastStack, expanded_body_budget,
-    expanded_surface_height, visible_cards,
+    ColumnFrame, DEFAULT_VISIBLE_CARDS, DepartingToast, Departures, SURFACE_WIDTH as TOAST_WIDTH,
+    ToastStack, expanded_body_budget, expanded_surface_height, visible_cards,
 };
 #[cfg(test)]
 use crate::platform::audio;
@@ -829,13 +829,7 @@ struct ResidentRuntime {
     /// Cloned once when a toast appears rather than once per frame: a record carries an image,
     /// and copying five of those sixty times a second to be ready for a departure that may never
     /// come is paying continuously for something that happens once.
-    toast_content: HashMap<LifecycleToken, (usize, NotificationRecord)>,
-    /// The toasts that have left the presentation and are still on their way off the surface.
-    ///
-    /// They belong to the runtime and not to the state, because the state is right that they are
-    /// gone: nothing here can be answered, expire, or be counted against the visible capacity.
-    /// All that is left of them is a picture finishing a movement.
-    departing_toasts: Vec<DepartingToast>,
+    departures: Departures,
     /// When each card in the centre was last opened or closed, while it is still moving.
     ///
     /// Only the ones in flight. A card that has finished has nothing left to remember, and
@@ -1176,8 +1170,7 @@ impl ResidentRuntime {
             toast_actions: Vec::new(),
             center_actions: Vec::new(),
             toast_arrivals: MotionSet::lasting(motion::NORMAL),
-            toast_content: HashMap::new(),
-            departing_toasts: Vec::new(),
+            departures: Departures::default(),
             center_openings: HashMap::new(),
             toast_openings: MotionSet::lasting(motion::SHORT),
             toast_expanded: None,
@@ -1894,64 +1887,23 @@ impl ResidentRuntime {
     fn settle_toast_departures(&mut self) {
         let now = self.now();
         let visible = self.state.visible_toasts().to_vec();
-
-        // What is on screen now is what can leave later, so its content is kept while it is
-        // there and dropped once it has finished going. The slot is kept with it, because where
-        // a card was is the only thing about it the state stops being able to answer.
         let ages = toast_ages(&self.state, wall_clock_seconds());
-        for (slot, token) in visible.iter().enumerate() {
-            if let Some(record) = self
-                .state
-                .records()
-                .iter()
-                .find(|record| record.lifecycle == *token)
-            {
-                let held = self
-                    .toast_content
-                    .entry(*token)
-                    .or_insert_with(|| (slot, record.clone()));
-                held.0 = slot;
-            }
-        }
-
-        let left: Vec<_> = self
-            .toast_content
-            .keys()
-            .copied()
-            .filter(|token| !visible.contains(token))
-            .collect();
-        for token in left {
-            let Some((slot, record)) = self.toast_content.remove(&token) else {
-                continue;
-            };
-            self.departing_toasts.push(DepartingToast {
-                record,
-                // Its age and width where it was, not where the list is now: both are
-                // index-parallel to what is still visible, and this one no longer is.
-                age: ages.get(slot).cloned().unwrap_or_default(),
-                app_name_width: width_at(&self.toast_name_widths, slot),
-                body_lines: lines_at(&self.toast_body_lines, slot),
-                slot,
-                motion: Motion::starting(now, motion::SHORT),
-            });
-        }
-        // Earliest slot first, so inserting them back into the column is one pass in order.
-        self.departing_toasts
-            .sort_by_key(|departing| departing.slot);
-
-        // Gone once the movement is: a card past the edge is one nothing is left to draw.
-        self.departing_toasts
-            .retain(|departing| departing.motion.remaining(now).is_some());
-        self.toast_content
-            .retain(|token, _| visible.contains(token));
+        let records: Vec<_> = self.state.records().to_vec();
+        self.departures.settle(
+            &ColumnFrame {
+                visible: &visible,
+                records: &records,
+                ages: &ages,
+                app_name_widths: &self.toast_name_widths,
+                body_lines: &self.toast_body_lines,
+            },
+            now,
+        );
     }
 
     /// How long until every leaving toast is gone, or nothing when they all are.
     fn toast_departure_remaining(&self) -> Option<Duration> {
-        self.departing_toasts
-            .iter()
-            .filter_map(|departing| departing.motion.remaining(self.now()))
-            .max()
+        self.departures.remaining(self.now())
     }
 
     /// How far each card in the centre has opened, index-parallel to the history.
@@ -2686,8 +2638,7 @@ impl ResidentRuntime {
         self.expanded.clear();
         self.center_focus = None;
         self.toast_arrivals.clear();
-        self.toast_content.clear();
-        self.departing_toasts.clear();
+        self.departures.clear();
         self.center_openings.clear();
         self.toast_openings.clear();
         self.toast_body_lines.clear();
@@ -2905,9 +2856,7 @@ impl ResidentRuntime {
     /// is in exactly that state — gone from the state, not yet leaving — and asking only the
     /// other two would take its column away underneath it.
     fn toast_column_has_content(&self) -> bool {
-        !self.state.visible_toasts().is_empty()
-            || !self.departing_toasts.is_empty()
-            || !self.toast_content.is_empty()
+        !self.state.visible_toasts().is_empty() || !self.departures.is_empty()
     }
 
     fn resolve_toasts(&mut self) {
@@ -3310,7 +3259,7 @@ impl ResidentRuntime {
         }
         let region = ToastStack::new(self.state.visible_capacity()).input_region(&toast_records(
             &self.state,
-            &self.departing_toasts,
+            self.departures.leaving(),
             measured,
         ));
         let Some(surface) = self
@@ -3379,7 +3328,7 @@ impl ResidentRuntime {
             now,
             ..Measured::default()
         };
-        let records = toast_records(&self.state, &self.departing_toasts, measured);
+        let records = toast_records(&self.state, self.departures.leaving(), measured);
         let stack = ToastStack::new(self.state.visible_capacity());
         let hover = refined_toast_hover(
             stack,
@@ -3427,7 +3376,7 @@ impl ResidentRuntime {
         if self.toasts.find_surface(surface).is_none() {
             return false;
         }
-        let records = toast_records(&self.state, &self.departing_toasts, measured);
+        let records = toast_records(&self.state, self.departures.leaving(), measured);
         let stack = ToastStack::new(self.state.visible_capacity());
         let hover = refined_toast_hover(
             stack,
@@ -3474,7 +3423,7 @@ impl ResidentRuntime {
     /// press meant for the card under the pointer to the one above it, for as long as anything
     /// was leaving.
     fn lifecycle_for_toast(&self, index: usize) -> Option<LifecycleToken> {
-        toast_tokens(&self.state, &self.departing_toasts)
+        toast_tokens(&self.state, self.departures.leaving())
             .get(index)
             .copied()
             .flatten()
@@ -3589,7 +3538,7 @@ impl ResidentRuntime {
         let lines = self.measured_toast_lines();
         let records = toast_records(
             &self.state,
-            &self.departing_toasts,
+            self.departures.leaving(),
             Measured {
                 ages: &ages,
                 lines: &lines,
@@ -4349,7 +4298,7 @@ impl ResidentRuntime {
             expanded,
             now,
         };
-        let records = toast_records(&self.state, &self.departing_toasts, measured);
+        let records = toast_records(&self.state, self.departures.leaving(), measured);
         self.toast_body_geometry = body_geometries(self.toasts.measuring_renderer(), &records);
         drop(records);
         // Measuring above needed a renderer, and the render below is what creates one. On the
@@ -4401,7 +4350,7 @@ impl ResidentRuntime {
         self.resolve_toast_hover_for_frame(target, measured);
         self.apply_toast_input_region_for(index, measured);
         let hover = self.hover_for(index);
-        let records = toast_records(&self.state, &self.departing_toasts, measured);
+        let records = toast_records(&self.state, self.departures.leaving(), measured);
         let records = records.as_slice();
         let stack = ToastStack::new(self.state.visible_capacity());
         let composed = stack.scene(
@@ -5684,28 +5633,6 @@ fn action_label_widths(renderer: Option<&mut Renderer>, labels: &[Vec<&str>]) ->
 /// about text that is never drawn.
 fn action_label_style() -> TextStyle {
     TextStyle::new(FontStack::UI, HEADER_SIZE, Color::TRANSPARENT).with_weight(FontWeight::Medium)
-}
-
-/// One toast that has left, still finishing its way off the surface.
-struct DepartingToast {
-    /// The whole record as it was, because everything the card draws is read from it and the
-    /// state no longer has any of it.
-    record: NotificationRecord,
-    /// Its age at the moment it left. Frozen: a card on its way out reporting a fresher age
-    /// every frame would be a notification still happening.
-    age: String,
-    /// The sender's drawn width when it was last measured.
-    ///
-    /// Carried for the same reason the age is. The measurements a frame takes are parallel to
-    /// what is visible, and this card is not — so it keeps the width it had rather than being
-    /// drawn as though nothing had ever measured it.
-    app_name_width: f32,
-    /// How many lines its body wrapped onto, so it keeps the height it had rather than
-    /// collapsing to one line on its way out.
-    body_lines: u16,
-    /// Where in the column it was, so the stack it is leaving closes from the right place.
-    slot: usize,
-    motion: Motion,
 }
 
 /// What one paint measured, index-parallel to the records it measured.
@@ -8178,12 +8105,11 @@ mod tests {
             .find(|record| record.lifecycle == visible[1])
             .expect("the record is live")
             .clone();
-        runtime.departing_toasts.push(DepartingToast {
+        runtime.departures.push_leaving(DepartingToast {
             record: leaving,
             age: "now".to_owned(),
             app_name_width: 64.0,
             body_lines: 1,
-            slot: 1,
             motion: Motion::starting(runtime.now(), motion::SHORT),
         });
 
@@ -8259,8 +8185,8 @@ mod tests {
         let token = runtime.state.visible_toasts()[0];
 
         runtime.settle_toast_departures();
-        assert!(runtime.toast_content.contains_key(&token));
-        assert!(runtime.departing_toasts.is_empty());
+        assert!(runtime.departures.is_showing(&token));
+        assert!(runtime.departures.leaving().is_empty());
 
         // Closed, so the state drops it and this is the turn that notices.
         let outcome = runtime
@@ -8269,14 +8195,14 @@ mod tests {
         drop(outcome);
         runtime.settle_toast_departures();
 
-        assert_eq!(runtime.departing_toasts.len(), 1);
-        assert!(!runtime.toast_content.contains_key(&token));
+        assert_eq!(runtime.departures.leaving().len(), 1);
+        assert!(!runtime.departures.is_showing(&token));
         assert!(runtime.toast_departure_remaining().is_some());
 
         // And once the movement is over it is gone, rather than kept for a session.
         runtime.started = std::time::Instant::now() - motion::SHORT * 4;
         runtime.settle_toast_departures();
-        assert!(runtime.departing_toasts.is_empty());
+        assert!(runtime.departures.leaving().is_empty());
         assert_eq!(runtime.toast_departure_remaining(), None);
     }
 
@@ -8874,7 +8800,7 @@ mod tests {
         // One turn of the loop with the card up, which is what puts it in the held content the
         // departure is later noticed against.
         runtime.settle_toast_departures();
-        assert!(!runtime.toast_content.is_empty());
+        assert!(!runtime.departures.is_empty());
 
         // A close reduced from the mailbox lands after departures are settled and before the
         // presentation is resolved: gone from the state, not yet leaving. The column has to
@@ -8883,7 +8809,7 @@ mod tests {
             .state
             .close(lifecycle, CloseReason::Dismissed, runtime.now());
         assert!(runtime.state.visible_toasts().is_empty());
-        assert!(runtime.departing_toasts.is_empty());
+        assert!(runtime.departures.leaving().is_empty());
         runtime.resolve_toasts();
         assert!(
             runtime.toasts.has_output(TOAST_OUTPUT_GLOBAL),
@@ -8892,7 +8818,10 @@ mod tests {
 
         runtime.settle_toast_departures();
         assert!(runtime.state.visible_toasts().is_empty());
-        assert!(!runtime.departing_toasts.is_empty(), "the card is leaving");
+        assert!(
+            !runtime.departures.leaving().is_empty(),
+            "the card is leaving"
+        );
         runtime.resolve_toasts();
         assert!(
             runtime.toasts.has_output(TOAST_OUTPUT_GLOBAL),
@@ -8900,7 +8829,7 @@ mod tests {
         );
 
         // Once the movement is over there is nothing left to present.
-        runtime.departing_toasts.clear();
+        runtime.departures.clear();
         runtime.resolve_toasts();
         assert!(runtime.toasts.toasts().is_empty());
         // And the capacity the state admits by is untouched by any of it: it is a property of
@@ -10128,7 +10057,7 @@ mod tests {
 
         let toasts = toast_records(
             &runtime.state,
-            &runtime.departing_toasts,
+            runtime.departures.leaving(),
             Measured {
                 ages: &ages,
                 ..Measured::default()
@@ -10219,7 +10148,7 @@ mod tests {
 
         let records = toast_records(
             &runtime.state,
-            &runtime.departing_toasts,
+            runtime.departures.leaving(),
             Measured {
                 ages: &ages,
                 lines: &[u16::MAX],
@@ -10242,7 +10171,7 @@ mod tests {
 
         let records = toast_records(
             &runtime.state,
-            &runtime.departing_toasts,
+            runtime.departures.leaving(),
             Measured {
                 ages: &ages,
                 lines: &[BODY_LINES],
@@ -10373,7 +10302,7 @@ mod tests {
 
         let records = toast_records(
             &runtime.state,
-            &runtime.departing_toasts,
+            runtime.departures.leaving(),
             Measured {
                 ages: &ages,
                 lines: &[
@@ -10624,7 +10553,7 @@ mod tests {
         let ages = toast_ages(&runtime.state, wall_clock_seconds());
         let records = toast_records(
             &runtime.state,
-            &runtime.departing_toasts,
+            runtime.departures.leaving(),
             Measured {
                 ages: &ages,
                 ..Measured::default()
@@ -10668,7 +10597,7 @@ mod tests {
         let ages = toast_ages(&runtime.state, wall_clock_seconds());
         let records = toast_records(
             &runtime.state,
-            &runtime.departing_toasts,
+            runtime.departures.leaving(),
             Measured {
                 ages: &ages,
                 ..Measured::default()
@@ -10717,7 +10646,7 @@ mod tests {
         let ages = toast_ages(&runtime.state, wall_clock_seconds());
         let records = toast_records(
             &runtime.state,
-            &runtime.departing_toasts,
+            runtime.departures.leaving(),
             Measured {
                 ages: &ages,
                 ..Measured::default()
@@ -10741,7 +10670,7 @@ mod tests {
         let center_age = card_ages(&runtime.state, wall_clock_seconds());
         let toast = toast_records(
             &runtime.state,
-            &runtime.departing_toasts,
+            runtime.departures.leaving(),
             Measured {
                 ages: &toast_age,
                 ..Measured::default()
@@ -10920,7 +10849,7 @@ mod tests {
         runtime.bars = crate::runtime::bar::Bars::default();
         runtime.center_openings.clear();
         runtime.toast_arrivals.clear();
-        runtime.departing_toasts.clear();
+        runtime.departures.clear();
         runtime.hypr_sockets = None;
         let mut surface = LayerSurface::default();
         surface.pacing.mark_dirty();
@@ -10944,7 +10873,7 @@ mod tests {
         due_runtime.bars = crate::runtime::bar::Bars::default();
         due_runtime.center_openings.clear();
         due_runtime.toast_arrivals.clear();
-        due_runtime.departing_toasts.clear();
+        due_runtime.departures.clear();
         due_runtime.hypr_sockets = None;
         let mut due_surface = LayerSurface::default();
         due_surface.pacing.mark_dirty();
@@ -11018,7 +10947,7 @@ mod tests {
         // Nothing else moving, so the opening is the only thing either half can be answering.
         runtime.hypr_sockets = None;
         runtime.toast_arrivals.clear();
-        runtime.departing_toasts.clear();
+        runtime.departures.clear();
         let token = runtime.state.visible_toasts()[0];
         runtime.state.pause_expiry(token, runtime.now());
         assert!(!runtime.toast_column_owes_a_frame());
@@ -11050,7 +10979,7 @@ mod tests {
         };
 
         // The visible timed toast wears its remaining fraction, read at this frame's clock.
-        let records = toast_records(&runtime.state, &runtime.departing_toasts, measured);
+        let records = toast_records(&runtime.state, runtime.departures.leaving(), measured);
         assert_eq!(records.len(), 1);
         let fraction = records[0]
             .expiry_fraction
@@ -11060,7 +10989,7 @@ mod tests {
         // Paused, the card still sees a bar — the frozen remainder rather than a live clock.
         let token = runtime.state.visible_toasts()[0];
         runtime.state.pause_expiry(token, now);
-        let paused = toast_records(&runtime.state, &runtime.departing_toasts, measured);
+        let paused = toast_records(&runtime.state, runtime.departures.leaving(), measured);
         assert!(paused[0].expiry_fraction.is_some());
 
         // The centre reads the very same state and never wears one: a record being read in the
@@ -11587,7 +11516,7 @@ mod tests {
 
         let records = toast_records(
             &runtime.state,
-            &runtime.departing_toasts,
+            runtime.departures.leaving(),
             Measured {
                 arrivals: &[1.0],
                 now: Duration::from_millis(300),

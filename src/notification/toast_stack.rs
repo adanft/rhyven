@@ -9,7 +9,10 @@ use super::card::{
     BODY_LINE_HEIGHT, BODY_LINES, CARD_GAP, CARD_WIDTH, Card, CardColors, CardIntent, CardRecord,
     CardZone, EXPANDED_BODY_LINES, TYPICAL_CARD_HEIGHT,
 };
+use super::model::{LifecycleToken, NotificationRecord};
+use crate::shared::ui::motion::{self, Motion};
 use crate::shared::ui::{IconGlyph, Rect, RoundedRect, Text};
+use std::time::Duration;
 
 /// How far in from the right edge of the output the cards sit.
 ///
@@ -408,7 +411,157 @@ mod tests {
         BODY_LINES, DEFAULT_ACTION, MAX_CARD_HEIGHT, TIMEOUT_BAR_HEIGHT,
     };
     use crate::notification::markup::BodyLink;
-    use crate::notification::model::{NotificationAction, NotificationId, Urgency};
+    use crate::notification::model::{
+        LifecycleGeneration, NotificationAction, NotificationId, Urgency,
+    };
+
+    fn token(id: u32) -> LifecycleToken {
+        LifecycleToken {
+            id: NotificationId::new(id).expect("a nonzero id"),
+            generation: LifecycleGeneration::new(0),
+        }
+    }
+
+    fn departing_record(id: u32) -> NotificationRecord {
+        NotificationRecord {
+            lifecycle: token(id),
+            app_name: format!("app {id}"),
+            app_icon: String::new(),
+            desktop_entry: String::new(),
+            summary: format!("summary {id}"),
+            body: String::new(),
+            actions: Vec::new(),
+            urgency: Urgency::Normal,
+            body_links: Vec::new(),
+            resident: false,
+            received_at: Duration::ZERO,
+            received_unix: 0,
+            timeout: None,
+            deadline: None,
+            paused_remaining: None,
+            image: None,
+            file: None,
+        }
+    }
+
+    struct Frame {
+        visible: Vec<LifecycleToken>,
+        records: Vec<NotificationRecord>,
+        ages: Vec<String>,
+        widths: Vec<f32>,
+        lines: Vec<u16>,
+    }
+
+    fn frame_of(ids: &[u32]) -> Frame {
+        let visible: Vec<_> = ids.iter().map(|id| token(*id)).collect();
+        let records: Vec<_> = ids.iter().map(|id| departing_record(*id)).collect();
+        let ages: Vec<_> = ids.iter().map(|id| format!("{id}m")).collect();
+        let widths: Vec<_> = ids.iter().map(|id| f32::from(*id as u16) * 10.0).collect();
+        let lines: Vec<_> = ids.iter().map(|id| *id as u16).collect();
+        Frame {
+            visible,
+            records,
+            ages,
+            widths,
+            lines,
+        }
+    }
+
+    fn settle(departures: &mut Departures, ids: &[u32], now: Duration) {
+        let f = frame_of(ids);
+        departures.settle(
+            &ColumnFrame {
+                visible: &f.visible,
+                records: &f.records,
+                ages: &f.ages,
+                app_name_widths: &f.widths,
+                body_lines: &f.lines,
+            },
+            now,
+        );
+    }
+
+    /// A card leaving keeps the slot it was in, and the measurements taken for that slot.
+    ///
+    /// Both are index-parallel to what is *visible*, and a departing card no longer is. Taking
+    /// them by its position in the new list would dress it in another card's age and width; a
+    /// zeroed slot would close the column from the top whatever left.
+    #[test]
+    fn a_departing_card_keeps_the_slot_and_the_measurements_it_had() {
+        let mut departures = Departures::default();
+        settle(&mut departures, &[1, 2, 3], Duration::ZERO);
+        assert!(departures.leaving().is_empty(), "nothing has left yet");
+
+        // The middle one goes.
+        settle(&mut departures, &[1, 3], Duration::from_millis(1));
+        let leaving = departures.leaving();
+        assert_eq!(leaving.len(), 1);
+        assert_eq!(
+            leaving[0].age, "2m",
+            "its own age, not the one now at that index"
+        );
+        assert_eq!(leaving[0].app_name_width, 20.0);
+        assert_eq!(leaving[0].body_lines, 2);
+        assert_eq!(leaving[0].record.summary, "summary 2");
+    }
+
+    /// Several leaving at once come back in column order, so re-inserting them is one pass.
+    #[test]
+    fn cards_that_left_together_are_ordered_by_where_they_were() {
+        let mut departures = Departures::default();
+        settle(&mut departures, &[1, 2, 3, 4], Duration::ZERO);
+        // The first and the third go on the same turn, in the wrong order for the column.
+        settle(&mut departures, &[2, 4], Duration::from_millis(1));
+
+        // Their own summaries, in the order the column will re-insert them.
+        let order: Vec<_> = departures
+            .leaving()
+            .iter()
+            .map(|d| d.record.summary.clone())
+            .collect();
+        assert_eq!(
+            order,
+            vec!["summary 1".to_owned(), "summary 3".to_owned()],
+            "earliest slot first, whatever order the map yielded them in"
+        );
+    }
+
+    /// A card is dropped once its movement is over, and not before.
+    #[test]
+    fn a_card_is_kept_until_it_has_finished_leaving_and_then_dropped() {
+        let mut departures = Departures::default();
+        let start = Duration::from_secs(10);
+        settle(&mut departures, &[1], start);
+        settle(&mut departures, &[], start);
+        assert_eq!(departures.leaving().len(), 1, "still on its way out");
+        assert!(departures.remaining(start).is_some());
+
+        settle(&mut departures, &[], start + motion::SHORT / 2);
+        assert_eq!(departures.leaving().len(), 1, "halfway is still on screen");
+
+        settle(&mut departures, &[], start + motion::SHORT);
+        assert!(
+            departures.leaving().is_empty(),
+            "past the edge, nothing to draw"
+        );
+        assert!(departures.remaining(start + motion::SHORT).is_none());
+        assert!(departures.is_empty(), "and the column is holding nothing");
+    }
+
+    /// What is shown is swept against what is visible, or the mirror grows for the session.
+    #[test]
+    fn the_column_stops_holding_what_it_is_no_longer_showing() {
+        let mut departures = Departures::default();
+        settle(&mut departures, &[1, 2], Duration::ZERO);
+        assert!(departures.is_showing(&token(1)));
+
+        settle(&mut departures, &[2], Duration::ZERO);
+        assert!(
+            !departures.is_showing(&token(1)),
+            "it left, so it is not shown"
+        );
+        assert!(departures.is_showing(&token(2)));
+    }
 
     #[test]
     fn a_taller_screen_holds_a_longer_column() {
@@ -1304,5 +1457,160 @@ mod tests {
         // The body reaches the toast, which is the whole point of sharing the card.
         assert!(contents.contains(&"body 1"));
         assert!(contents.contains(&"body 2"));
+    }
+}
+
+/// A card the column is showing, remembered so it can still be drawn once it is not.
+///
+/// Everything here is frozen at the moment the card left. The state stops being able to answer
+/// for a record it no longer holds, and the measurements a frame takes are index-parallel to what
+/// is *visible* — which this card no longer is. Carrying its own copies is what lets it slide out
+/// looking like the card that was there, rather than one that was never measured.
+pub(crate) struct DepartingToast {
+    /// The whole record as it was, because everything the card draws is read from it.
+    pub(crate) record: NotificationRecord,
+    /// Its age at the moment it left. Frozen: a card on its way out reporting a fresher age every
+    /// frame would be a notification still happening.
+    pub(crate) age: String,
+    /// The sender's drawn width when it was last measured.
+    pub(crate) app_name_width: f32,
+    /// How many lines its body wrapped onto, so it keeps the height it had rather than collapsing
+    /// to one line on its way out.
+    pub(crate) body_lines: u16,
+    pub(crate) motion: Motion,
+}
+
+/// What one frame knew about the column, for the cards that are about to stop being in it.
+///
+/// Passed as one value because these are one fact — the shaping and the ordering the last frame
+/// did — and a caller that supplied some and defaulted the rest would freeze a departing card
+/// against measurements nobody took.
+pub(crate) struct ColumnFrame<'a> {
+    pub(crate) visible: &'a [LifecycleToken],
+    pub(crate) records: &'a [NotificationRecord],
+    pub(crate) ages: &'a [String],
+    pub(crate) app_name_widths: &'a [f32],
+    pub(crate) body_lines: &'a [u16],
+}
+
+/// One card as the column last saw it, kept so it can leave looking like itself.
+struct Shown {
+    slot: usize,
+    record: NotificationRecord,
+    age: String,
+    app_name_width: f32,
+    body_lines: u16,
+}
+
+/// What the column is showing, and what is on its way out of it.
+///
+/// The two belong together and could not be split: a card can only start leaving because it was
+/// being shown, and what it takes with it — its record, its age, its measured width, its slot —
+/// is exactly what the showing half was holding. Kept apart, one would be a mirror of the state
+/// nobody swept and the other a list of cards with nothing to draw.
+#[derive(Default)]
+pub(crate) struct Departures {
+    /// What each visible token looked like on the last frame it was visible.
+    ///
+    /// Updated every frame rather than captured once, because a card's age and measurements
+    /// change while it is on screen and what it must leave with is the last ones it actually had.
+    shown: std::collections::HashMap<LifecycleToken, Shown>,
+    /// Cards still sliding out, earliest slot first.
+    leaving: Vec<DepartingToast>,
+}
+
+impl Departures {
+    /// Takes one frame's account of the column: remembers what is on screen, starts anything that
+    /// has just left, and drops anything that has finished going.
+    pub(crate) fn settle(&mut self, frame: &ColumnFrame<'_>, now: Duration) {
+        // What is on screen now is what can leave later, so its content is kept while it is there
+        // and dropped once it has finished going. The slot is kept with it, because where a card
+        // was is the only thing about it the state stops being able to answer.
+        for (slot, token) in frame.visible.iter().enumerate() {
+            let Some(record) = frame
+                .records
+                .iter()
+                .find(|record| record.lifecycle == *token)
+            else {
+                continue;
+            };
+            // Everything is read at this card's own index in the frame it is still part of.
+            // Reading it later, at the index it used to hold, would dress it in whatever card
+            // has since moved into that slot.
+            self.shown.insert(
+                *token,
+                Shown {
+                    slot,
+                    record: record.clone(),
+                    age: frame.ages.get(slot).cloned().unwrap_or_default(),
+                    app_name_width: frame.app_name_widths.get(slot).copied().unwrap_or(0.0),
+                    body_lines: frame.body_lines.get(slot).copied().unwrap_or(BODY_LINES),
+                },
+            );
+        }
+
+        // Gathered in column order rather than in whatever order the map yields, so what goes
+        // into `leaving` is ordered by construction. Sorting afterwards would give the same
+        // answer and be untestable: a map's order is arbitrary, so a test could only catch a
+        // missing sort on the runs where the arbitrary order happened to be wrong.
+        let mut left: Vec<_> = self
+            .shown
+            .iter()
+            .filter(|(token, _)| !frame.visible.contains(token))
+            .map(|(token, shown)| (shown.slot, *token))
+            .collect();
+        left.sort_unstable_by_key(|(slot, _)| *slot);
+        for (_, token) in left {
+            let Some(shown) = self.shown.remove(&token) else {
+                continue;
+            };
+            self.leaving.push(DepartingToast {
+                record: shown.record,
+                age: shown.age,
+                app_name_width: shown.app_name_width,
+                body_lines: shown.body_lines,
+                motion: Motion::starting(now, motion::SHORT),
+            });
+        }
+        // Gone once the movement is: a card past the edge is one nothing is left to draw.
+        self.leaving
+            .retain(|departing| departing.motion.remaining(now).is_some());
+        self.shown.retain(|token, _| frame.visible.contains(token));
+    }
+
+    /// The cards still going, earliest slot first.
+    pub(crate) fn leaving(&self) -> &[DepartingToast] {
+        &self.leaving
+    }
+
+    /// How long until every leaving card is gone, or nothing when they all are.
+    pub(crate) fn remaining(&self, now: Duration) -> Option<Duration> {
+        self.leaving
+            .iter()
+            .filter_map(|departing| departing.motion.remaining(now))
+            .max()
+    }
+
+    /// Whether the column is holding anything at all — shown or leaving.
+    pub(crate) fn is_empty(&self) -> bool {
+        self.shown.is_empty() && self.leaving.is_empty()
+    }
+
+    /// Whether a token is one the column is currently showing.
+    #[cfg(test)]
+    pub(crate) fn is_showing(&self, token: &LifecycleToken) -> bool {
+        self.shown.contains_key(token)
+    }
+
+    /// Forgets everything, for a column being torn down.
+    pub(crate) fn clear(&mut self) {
+        self.shown.clear();
+        self.leaving.clear();
+    }
+
+    /// Starts a card leaving, for a test that wants one mid-flight without a frame to produce it.
+    #[cfg(test)]
+    pub(crate) fn push_leaving(&mut self, departing: DepartingToast) {
+        self.leaving.push(departing);
     }
 }
