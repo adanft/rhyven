@@ -5,11 +5,7 @@
 //! Pango resolves the requested family and its system fallback chain, while Cairo
 //! produces bounded grayscale-alpha bitmaps on the renderer thread.
 
-use super::cairo::{
-    CairoContext, CairoSurface, cairo_create, cairo_destroy, cairo_image_surface_create,
-    cairo_image_surface_get_data, cairo_image_surface_get_stride, cairo_status,
-    cairo_surface_destroy, cairo_surface_flush, cairo_surface_status,
-};
+use super::cairo::{CairoContext, Context, ImageSurface};
 use crate::shared::ui::{
     Color, ConstrainedTextGeometry, CursorStop, FontStack, FontWeight, LineCursorStop, LineMetrics,
     TextAlignment, TextCursorMap, TextLineGeometry, TextOverflow, VisibleTextSegment,
@@ -27,7 +23,6 @@ const PANGO_ELLIPSIZE_END: c_int = 3;
 const PANGO_ANALYSIS_FLAG_IS_ELLIPSIS: u8 = 1 << 1;
 #[cfg(test)]
 const PANGO_ANALYSIS_FLAG_NEED_HYPHEN: u8 = 1 << 2;
-const CAIRO_STATUS_SUCCESS: c_int = 0;
 const CAIRO_FORMAT_ARGB32: c_int = 0;
 const CAIRO_FORMAT_A8: c_int = 2;
 const CAIRO_OPERATOR_CLEAR: c_int = 0;
@@ -340,28 +335,30 @@ impl FontRasterizer {
         }
         validate_bitmap_bounds(ink.width, ink.height, format.bytes_per_pixel())?;
         let surface = ImageSurface::new(cairo_format(format), ink.width, ink.height)?;
-        let context = CairoContextOwner::new(&surface)?;
+        let context = Context::new(&surface)?;
         // SAFETY: The context and layout are live; translating by the ink origin crops the layout exactly.
         unsafe {
-            cairo_set_operator(context.raw, CAIRO_OPERATOR_CLEAR);
-            cairo_paint(context.raw);
-            cairo_set_operator(context.raw, CAIRO_OPERATOR_OVER);
+            cairo_set_operator(context.as_raw(), CAIRO_OPERATOR_CLEAR);
+            cairo_paint(context.as_raw());
+            cairo_set_operator(context.as_raw(), CAIRO_OPERATOR_OVER);
             // A promoted run bakes its opaque rgb so the glyphs no color font paints match
             // the tinted alpha path exactly. The run alpha stays with the renderer, which
             // applies it at draw time for both formats — baking it too would apply it twice.
             match format {
-                TextPixelFormat::Alpha => cairo_set_source_rgba(context.raw, 1.0, 1.0, 1.0, 1.0),
+                TextPixelFormat::Alpha => {
+                    cairo_set_source_rgba(context.as_raw(), 1.0, 1.0, 1.0, 1.0)
+                }
                 TextPixelFormat::Rgba => cairo_set_source_rgba(
-                    context.raw,
+                    context.as_raw(),
                     f64::from(request.color.red),
                     f64::from(request.color.green),
                     f64::from(request.color.blue),
                     1.0,
                 ),
             }
-            cairo_move_to(context.raw, -f64::from(ink.x), -f64::from(ink.y));
-            pango_cairo_update_layout(context.raw, layout.raw);
-            pango_cairo_show_layout(context.raw, layout.raw);
+            cairo_move_to(context.as_raw(), -f64::from(ink.x), -f64::from(ink.y));
+            pango_cairo_update_layout(context.as_raw(), layout.raw);
+            pango_cairo_show_layout(context.as_raw(), layout.raw);
         }
         context.check_status()?;
         let pixels = match format {
@@ -462,9 +459,9 @@ impl FontRasterizer {
         let text = std::ffi::CString::new(request.content)
             .map_err(|_| "text runs cannot contain NUL bytes")?;
         let surface = ImageSurface::new(CAIRO_FORMAT_A8, 1, 1)?;
-        let context = CairoContextOwner::new(&surface)?;
+        let context = Context::new(&surface)?;
         // SAFETY: The Cairo context is live and Pango returns a GObject owned by the caller.
-        let raw = unsafe { pango_cairo_create_layout(context.raw) };
+        let raw = unsafe { pango_cairo_create_layout(context.as_raw()) };
         if raw.is_null() {
             return Err("Pango could not create a text layout".into());
         }
@@ -495,40 +492,19 @@ impl FontRasterizer {
     }
 }
 
-struct ImageSurface {
-    raw: *mut CairoSurface,
+trait TextPixels {
+    fn copy_alpha_pixels(&self, width: i32, height: i32) -> Result<Vec<u8>, String>;
+    fn copy_rgba_pixels(&self, width: i32, height: i32) -> Result<Vec<u8>, String>;
 }
 
-impl ImageSurface {
-    fn new(format: c_int, width: i32, height: i32) -> Result<Self, String> {
-        // SAFETY: Cairo creates and returns an owned image surface for positive dimensions.
-        let raw = unsafe { cairo_image_surface_create(format, width, height) };
-        if raw.is_null() || unsafe { cairo_surface_status(raw) } != CAIRO_STATUS_SUCCESS {
-            if !raw.is_null() {
-                // SAFETY: `raw` was returned by Cairo and has not been destroyed.
-                unsafe { cairo_surface_destroy(raw) };
-            }
-            return Err("Cairo could not create a text image surface".into());
-        }
-        Ok(Self { raw })
-    }
-
+impl TextPixels for ImageSurface {
     fn copy_alpha_pixels(&self, width: i32, height: i32) -> Result<Vec<u8>, String> {
-        // SAFETY: Flushing makes Cairo's image memory current before reading it.
-        unsafe { cairo_surface_flush(self.raw) };
-        let stride = unsafe { cairo_image_surface_get_stride(self.raw) };
-        let data = unsafe { cairo_image_surface_get_data(self.raw) };
-        if stride < width || data.is_null() {
-            return Err("Cairo returned an invalid alpha image surface".into());
-        }
+        let (source, stride) = self.rows(height)?;
         let width = usize::try_from(width).map_err(|_| "text bitmap width is negative")?;
         let height = usize::try_from(height).map_err(|_| "text bitmap height is negative")?;
-        let stride = usize::try_from(stride).map_err(|_| "text bitmap stride is negative")?;
-        let source_len = stride
-            .checked_mul(height)
-            .ok_or("text bitmap is too large")?;
-        // SAFETY: Cairo owns at least `stride * height` bytes for this flushed A8 image surface.
-        let source = unsafe { std::slice::from_raw_parts(data, source_len) };
+        if stride < width {
+            return Err("Cairo returned an invalid alpha image surface".into());
+        }
         let mut pixels = Vec::with_capacity(
             width
                 .checked_mul(height)
@@ -541,21 +517,9 @@ impl ImageSurface {
     }
 
     fn copy_rgba_pixels(&self, width: i32, height: i32) -> Result<Vec<u8>, String> {
-        // SAFETY: Flushing makes Cairo's image memory current before reading it.
-        unsafe { cairo_surface_flush(self.raw) };
-        let stride = unsafe { cairo_image_surface_get_stride(self.raw) };
-        let data = unsafe { cairo_image_surface_get_data(self.raw) };
-        if data.is_null() {
-            return Err("Cairo returned an invalid color image surface".into());
-        }
+        let (source, stride) = self.rows(height)?;
         let width = usize::try_from(width).map_err(|_| "text bitmap width is negative")?;
         let height = usize::try_from(height).map_err(|_| "text bitmap height is negative")?;
-        let stride = usize::try_from(stride).map_err(|_| "text bitmap stride is negative")?;
-        let source_len = stride
-            .checked_mul(height)
-            .ok_or("text bitmap is too large")?;
-        // SAFETY: Cairo owns at least `stride * height` bytes for this flushed ARGB32 image surface.
-        let source = unsafe { std::slice::from_raw_parts(data, source_len) };
         convert_argb32_rows_to_rgba(source, width, height, stride)
     }
 }
@@ -595,47 +559,18 @@ fn convert_argb32_rows_to_rgba(
     Ok(pixels)
 }
 
-impl Drop for ImageSurface {
-    fn drop(&mut self) {
-        if !self.raw.is_null() {
-            // SAFETY: This wrapper is the sole owner of the Cairo surface.
-            unsafe { cairo_surface_destroy(self.raw) };
-        }
-    }
+/// What a text rasterization owes on top of the shared context: a failure that names this
+/// module's job rather than Cairo's, since a status checked after drawing is a render that went
+/// wrong and not a context that could not be made.
+trait RasterStatus {
+    fn check_status(&self) -> Result<(), String>;
 }
 
-struct CairoContextOwner {
-    raw: *mut CairoContext,
-}
-
-impl CairoContextOwner {
-    fn new(surface: &ImageSurface) -> Result<Self, String> {
-        // SAFETY: `surface.raw` is live for this context's complete lifetime.
-        let raw = unsafe { cairo_create(surface.raw) };
-        if raw.is_null() || unsafe { cairo_status(raw) } != CAIRO_STATUS_SUCCESS {
-            if !raw.is_null() {
-                // SAFETY: `raw` was returned by Cairo and has not been destroyed.
-                unsafe { cairo_destroy(raw) };
-            }
-            return Err("Cairo could not create a drawing context".into());
-        }
-        Ok(Self { raw })
-    }
-
+impl RasterStatus for Context {
     fn check_status(&self) -> Result<(), String> {
-        // SAFETY: `raw` is a live Cairo context owned by this wrapper.
-        (unsafe { cairo_status(self.raw) } == CAIRO_STATUS_SUCCESS)
+        self.is_ok()
             .then_some(())
             .ok_or_else(|| "Cairo failed while rasterizing text".into())
-    }
-}
-
-impl Drop for CairoContextOwner {
-    fn drop(&mut self) {
-        if !self.raw.is_null() {
-            // SAFETY: This wrapper is the sole owner of the Cairo context.
-            unsafe { cairo_destroy(self.raw) };
-        }
     }
 }
 

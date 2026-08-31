@@ -1,8 +1,4 @@
-use super::super::cairo::{
-    CairoSurface, cairo_create, cairo_destroy, cairo_image_surface_create,
-    cairo_image_surface_get_data, cairo_image_surface_get_stride, cairo_status,
-    cairo_surface_destroy, cairo_surface_flush, cairo_surface_status,
-};
+use super::super::cairo::{Context, ImageSurface};
 use super::IconPixels;
 use std::ffi::{c_char, c_int, c_uchar, c_void};
 use std::fs::{self, File};
@@ -66,7 +62,6 @@ struct RsvgRectangle {
 const PNG_IMAGE_VERSION: u32 = 1;
 const PNG_FORMAT_RGBA: u32 = 0x03;
 const CAIRO_FORMAT_ARGB32: c_int = 0;
-const CAIRO_STATUS_SUCCESS: c_int = 0;
 
 #[link(name = "png16")]
 unsafe extern "C" {
@@ -1723,32 +1718,10 @@ fn decode_svg(bytes: &[u8], width: u32, height: u32) -> Result<IconPixels, Strin
     if handle.is_null() {
         return Err("librsvg could not load icon image".into());
     }
-    // SAFETY: Cairo creates a new surface or error surface for the validated positive dimensions.
-    let surface = unsafe { cairo_image_surface_create(CAIRO_FORMAT_ARGB32, width_i32, height_i32) };
-    if surface.is_null() {
-        // SAFETY: `handle` is an owned GObject returned by librsvg.
-        unsafe { g_object_unref(handle) };
-        return Err("Cairo could not create icon surface".into());
-    }
-    // SAFETY: `surface` remains live until the cleanup below.
-    if unsafe { cairo_surface_status(surface) } != CAIRO_STATUS_SUCCESS {
-        // SAFETY: Both objects are exclusively owned by this function.
-        unsafe {
-            cairo_surface_destroy(surface);
-            g_object_unref(handle)
-        };
-        return Err("Cairo could not allocate icon surface".into());
-    }
-    // SAFETY: `surface` is a live Cairo image surface.
-    let context = unsafe { cairo_create(surface) };
-    if context.is_null() {
-        // SAFETY: Both objects are exclusively owned by this function.
-        unsafe {
-            cairo_surface_destroy(surface);
-            g_object_unref(handle)
-        };
-        return Err("Cairo could not create icon context".into());
-    }
+    // SAFETY: `handle` is an owned GObject returned by librsvg above, released exactly once.
+    let handle = scopeguard(handle);
+    let surface = ImageSurface::new(CAIRO_FORMAT_ARGB32, width_i32, height_i32)?;
+    let context = Context::new(&surface)?;
     let viewport = RsvgRectangle {
         x: 0.0,
         y: 0.0,
@@ -1758,28 +1731,39 @@ fn decode_svg(bytes: &[u8], width: u32, height: u32) -> Result<IconPixels, Strin
     // SAFETY: The handle, context, and viewport remain valid for the synchronous render call.
     let rendered = unsafe {
         rsvg_handle_render_document(
-            handle,
-            context.cast(),
+            handle.raw,
+            context.as_raw().cast(),
             &raw const viewport,
             std::ptr::null_mut(),
         )
     } != 0;
-    // SAFETY: The context and surface remain live while their status is queried.
-    let succeeded = rendered
-        && unsafe { cairo_status(context) } == CAIRO_STATUS_SUCCESS
-        && unsafe { cairo_surface_status(surface) } == CAIRO_STATUS_SUCCESS;
-    let result = if succeeded {
-        copy_cairo_argb32(surface, width, height)
-    } else {
-        Err("librsvg could not render icon image".into())
-    };
-    // SAFETY: The context, surface, and handle are exclusively owned by this function.
-    unsafe {
-        cairo_destroy(context);
-        cairo_surface_destroy(surface);
-        g_object_unref(handle)
-    };
-    result
+    // Asked after drawing: Cairo reports a failed render by entering an error state rather than
+    // by saying so, and either object can be the one that entered it.
+    if !rendered || !context.is_ok() || !surface.is_ok() {
+        return Err("librsvg could not render icon image".into());
+    }
+    copy_cairo_argb32(&surface, width, height)
+}
+
+/// An owned librsvg handle, released when it goes out of scope.
+///
+/// The one resource in this render that is not Cairo's, and the reason the cleanup here used to
+/// be a ladder: every early return had to remember it on top of whatever else was open.
+struct RsvgHandle {
+    raw: *mut c_void,
+}
+
+/// # Safety
+/// `raw` must be a non-null handle librsvg has transferred ownership of.
+fn scopeguard(raw: *mut c_void) -> RsvgHandle {
+    RsvgHandle { raw }
+}
+
+impl Drop for RsvgHandle {
+    fn drop(&mut self) {
+        // SAFETY: this value is the sole owner of the handle, released exactly once.
+        unsafe { g_object_unref(self.raw) };
+    }
 }
 
 fn svg_target_size(requested_width: u32, requested_height: u32) -> (u32, u32) {
@@ -1787,32 +1771,19 @@ fn svg_target_size(requested_width: u32, requested_height: u32) -> (u32, u32) {
 }
 
 fn copy_cairo_argb32(
-    surface: *mut CairoSurface,
+    surface: &ImageSurface,
     width: u32,
     height: u32,
 ) -> Result<IconPixels, String> {
-    // SAFETY: `surface` is live and flushing makes completed Cairo writes visible to its image data.
-    unsafe { cairo_surface_flush(surface) };
-    // SAFETY: `surface` remains live during this data copy.
-    let stride = unsafe { cairo_image_surface_get_stride(surface) };
-    let stride = usize::try_from(stride).map_err(|_| "Cairo icon row stride is invalid")?;
+    let height_i32 = i32::try_from(height).map_err(|_| "icon height overflows")?;
+    let (source, stride) = surface.rows(height_i32)?;
     let row_bytes = usize::try_from(width)
         .map_err(|_| "icon width overflows memory size")?
         .checked_mul(4)
         .ok_or("icon row length overflows")?;
-    let source_len = stride
-        .checked_mul(usize::try_from(height).map_err(|_| "icon height overflows memory size")?)
-        .ok_or("Cairo icon byte length overflows")?;
     if stride < row_bytes {
         return Err("Cairo icon row stride is invalid".into());
     }
-    // SAFETY: A live Cairo image surface exposes `stride * height` bytes after flush.
-    let data = unsafe { cairo_image_surface_get_data(surface) };
-    if data.is_null() {
-        return Err("Cairo icon pixels are unavailable".into());
-    }
-    // SAFETY: `data` points to the readable surface storage described above.
-    let source = unsafe { std::slice::from_raw_parts(data, source_len) };
     let mut pixels = allocate_zeroed(rgba_byte_len(width, height)?)?;
     for (source_row, target_row) in source
         .chunks_exact(stride)
