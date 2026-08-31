@@ -7233,6 +7233,41 @@ mod tests {
         assert!(remaining(&runtime).is_none());
     }
 
+    /// The other half of the gate the recovery reads.
+    ///
+    /// Its sibling above proves an attempt that has come due runs. Nothing proved that one still
+    /// waiting stays waiting, so a gate stuck permanently open passed the whole suite — and a
+    /// worker the machine cannot spawn would then be retried on every turn of the loop instead of
+    /// once a second, which is the outcome the backoff exists to prevent.
+    #[test]
+    fn backlight_recovery_waits_out_the_deadline_it_armed() {
+        let mut runtime = runtime_with_notification();
+        runtime.hypr_sockets = None;
+        let attempts = std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let counted = std::sync::Arc::clone(&attempts);
+        let taken = || attempts.load(std::sync::atomic::Ordering::Relaxed);
+        runtime.backlight_worker_start = Box::new(move || {
+            counted.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+            Err("worker unavailable".into())
+        });
+
+        // The queued reading takes the first attempt, which fails and arms recovery.
+        runtime.request_backlight_snapshot();
+        assert_eq!(taken(), 1);
+        assert!(runtime.pending_backlight_refresh.is_some());
+
+        // That deadline was armed against the runtime's own elapsed clock. Re-arm it on the
+        // test's, so the wait either side of it is exact rather than approximately a second.
+        runtime.backlight_worker_retry.healthy();
+        runtime.backlight_worker_retry.failed(Duration::ZERO);
+
+        runtime.retry_backlight_worker(Duration::from_millis(999));
+        assert_eq!(taken(), 1, "recovery ran a millisecond before it was owed");
+
+        runtime.retry_backlight_worker(Duration::from_secs(1));
+        assert_eq!(taken(), 2, "recovery did not run once its deadline came");
+    }
+
     #[test]
     fn rapid_backlight_scroll_uses_and_coalesces_the_latest_desired_target() {
         let mut runtime = runtime_with_notification();

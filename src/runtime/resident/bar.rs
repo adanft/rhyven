@@ -660,7 +660,7 @@ impl ResidentRuntime {
     }
 
     pub(super) fn retry_backlight_worker(&mut self, now: Duration) {
-        if self.backlight_worker_retry.remaining(now) == Some(Duration::ZERO) {
+        if self.backlight_worker_retry.is_due(now) {
             self.backlight_worker_retry.cancel();
             self.ensure_backlight_worker(now);
         }
