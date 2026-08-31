@@ -379,6 +379,167 @@ pub const WP_CURSOR_SHAPE_DEVICE_V1_SHAPE_POINTER: u32 = 4;
 /// "Text may be selected", per the protocol's own wording. The I-beam over a text field.
 pub const WP_CURSOR_SHAPE_DEVICE_V1_SHAPE_TEXT: u32 = 9;
 
+// The enumerated values the protocols define, kept here because this is the module that answers
+// to the upstream XML.
+//
+// Both runtimes had been declaring these for themselves. The resident one named `wl_keyboard`'s
+// pressed state `WL_KEY_STATE_PRESSED` and the overlay named the same value
+// `WL_KEYBOARD_KEY_STATE_PRESSED`; the overlay asked for its anchor and its keyboard mode as bare
+// `1 | 2 | 4 | 8` and `1`, which name nothing at all. One protocol, three spellings, and the rule
+// this file exists to keep — check a manually maintained value against the upstream XML before
+// changing it — cannot be kept for values written somewhere else.
+
+/// `wl_seat.capability.pointer`. A bit, not a number: capabilities arrive OR'd together.
+pub const WL_SEAT_CAPABILITY_POINTER: u32 = 1;
+/// `wl_seat.capability.keyboard`.
+pub const WL_SEAT_CAPABILITY_KEYBOARD: u32 = 2;
+
+/// `wl_keyboard.key_state.pressed`. The other value is `released`, so this is the whole test.
+pub const WL_KEYBOARD_KEY_STATE_PRESSED: u32 = 1;
+
+/// `wl_pointer.button_state.pressed`. Same shape as the keyboard's and a different enum: the two
+/// agreeing on `1` is the protocol's business and not something to rely on.
+pub const WL_POINTER_BUTTON_STATE_PRESSED: u32 = 1;
+/// `wl_pointer.axis.vertical_scroll`.
+pub const WL_POINTER_AXIS_VERTICAL_SCROLL: u32 = 0;
+
+/// `wl_output.mode.current`, the one mode flag that matters here: the mode the output is running.
+pub const WL_OUTPUT_MODE_CURRENT: u32 = 1;
+
+/// Pointer coordinates arrive as `wl_fixed` — 24.8 fixed point in surface-local logical pixels,
+/// which is the same space this shell's layout uses.
+pub const WL_FIXED_FRACTION_BITS: i32 = 8;
+
+/// `zwlr_layer_shell_v1.layer.background`, below every window, which is where a background belongs
+/// and nowhere else.
+pub const LAYER_BACKGROUND: u32 = 0;
+/// `zwlr_layer_shell_v1.layer.bottom`.
+pub const LAYER_BOTTOM: u32 = 1;
+/// `zwlr_layer_shell_v1.layer.top`.
+pub const LAYER_TOP: u32 = 2;
+/// `zwlr_layer_shell_v1.layer.overlay`, one level above [`LAYER_TOP`].
+///
+/// The order among these four is the protocol's, and it is the whole reason a surface can outrank
+/// another by asking for a different one. Two surfaces that ask for the same level leave which
+/// lands on top to the compositor.
+pub const LAYER_OVERLAY: u32 = 3;
+
+/// `zwlr_layer_surface_v1.anchor.top`. Four single bits, OR'd to anchor to several edges at once.
+pub const ANCHOR_TOP: u32 = 1;
+/// `zwlr_layer_surface_v1.anchor.bottom`.
+pub const ANCHOR_BOTTOM: u32 = 2;
+/// `zwlr_layer_surface_v1.anchor.left`.
+pub const ANCHOR_LEFT: u32 = 4;
+/// `zwlr_layer_surface_v1.anchor.right`.
+pub const ANCHOR_RIGHT: u32 = 8;
+
+/// `zwlr_layer_surface_v1.keyboard_interactivity.none`.
+pub const KEYBOARD_NONE: u32 = 0;
+/// `zwlr_layer_surface_v1.keyboard_interactivity.exclusive`, which takes the seat outright.
+///
+/// It is not only about keys. A compositor keeps its exclusive layer surfaces in its input
+/// manager, and while one exists the pointer goes to it rather than to whatever is drawn on top.
+pub const KEYBOARD_EXCLUSIVE: u32 = 1;
+/// `zwlr_layer_surface_v1.keyboard_interactivity.on_demand`. Needs interface version 4; below that
+/// the only alternative is exclusive focus, which a non-modal panel must not take.
+pub const KEYBOARD_ON_DEMAND: u32 = 2;
+
+/// `BTN_LEFT` from `linux/input-event-codes.h`, which is what `wl_pointer.button` carries.
+pub const BTN_LEFT: u32 = 0x110;
+/// `BTN_RIGHT`.
+pub const BTN_RIGHT: u32 = 0x111;
+/// `BTN_MIDDLE`.
+pub const BTN_MIDDLE: u32 = 0x112;
+
+#[cfg(test)]
+mod protocol_values {
+    use super::*;
+
+    /// The layer enum is ordered, and this shell's stacking depends on the order rather than on
+    /// the numbers. A toast outranks the centre because `overlay` is above `top`.
+    #[test]
+    fn the_four_layers_are_ordered_the_way_the_protocol_orders_them() {
+        let levels = [LAYER_BACKGROUND, LAYER_BOTTOM, LAYER_TOP, LAYER_OVERLAY];
+        for pair in levels.windows(2) {
+            assert!(
+                pair[0] < pair[1],
+                "{} does not sit below {}",
+                pair[0],
+                pair[1]
+            );
+        }
+        assert_eq!(
+            levels,
+            [0, 1, 2, 3],
+            "four contiguous levels, and no fifth to ask for"
+        );
+    }
+
+    /// The anchors are four distinct single bits, because they are OR'd.
+    ///
+    /// A duplicate would not fail: it would anchor to the wrong edge, and the surface would
+    /// simply appear somewhere else.
+    #[test]
+    fn each_anchor_is_its_own_bit() {
+        let edges = [ANCHOR_TOP, ANCHOR_BOTTOM, ANCHOR_LEFT, ANCHOR_RIGHT];
+        let mut seen = 0;
+        for edge in edges {
+            assert_eq!(edge.count_ones(), 1, "{edge} is not a single bit");
+            assert_eq!(seen & edge, 0, "{edge} repeats an edge already claimed");
+            seen |= edge;
+        }
+        assert_eq!(seen, 0b1111, "all four edges, and nothing else");
+    }
+
+    /// Seat capabilities arrive OR'd together, so these are bits too.
+    #[test]
+    fn each_seat_capability_is_its_own_bit() {
+        assert_eq!(WL_SEAT_CAPABILITY_POINTER.count_ones(), 1);
+        assert_eq!(WL_SEAT_CAPABILITY_KEYBOARD.count_ones(), 1);
+        assert_eq!(
+            WL_SEAT_CAPABILITY_POINTER & WL_SEAT_CAPABILITY_KEYBOARD,
+            0,
+            "a seat with a pointer must not read as a seat with a keyboard"
+        );
+    }
+
+    /// The three keyboard modes are distinct, and asking for none is zero.
+    ///
+    /// Two of them colliding is what "it shows on top and cannot be clicked" was: a surface that
+    /// meant to take the seat asking for something else instead.
+    #[test]
+    fn the_keyboard_modes_are_three_distinct_answers() {
+        let modes = [KEYBOARD_NONE, KEYBOARD_EXCLUSIVE, KEYBOARD_ON_DEMAND];
+        for (index, mode) in modes.iter().enumerate() {
+            assert!(
+                !modes[..index].contains(mode),
+                "two keyboard modes share a value"
+            );
+        }
+        assert_eq!(KEYBOARD_NONE, 0, "asking for nothing is the zero");
+    }
+
+    /// The pointer buttons are the three consecutive codes the kernel gives them.
+    #[test]
+    fn the_pointer_buttons_are_the_kernels_three() {
+        assert_eq!(BTN_LEFT, 0x110);
+        assert_eq!(BTN_RIGHT, BTN_LEFT + 1);
+        assert_eq!(BTN_MIDDLE, BTN_LEFT + 2);
+    }
+
+    /// `wl_fixed` is 24.8, so one logical pixel is 256 and the fraction round-trips.
+    #[test]
+    fn a_fixed_point_coordinate_is_twenty_four_point_eight() {
+        let one_pixel = 1 << WL_FIXED_FRACTION_BITS;
+        assert_eq!(one_pixel, 256);
+        for logical in [0.0_f32, 1.0, 12.5, 1919.75] {
+            let fixed = (logical * one_pixel as f32) as i32;
+            let back = fixed as f32 / one_pixel as f32;
+            assert_eq!(back, logical, "{logical} did not survive the round trip");
+        }
+    }
+}
+
 unsafe fn marshal(
     proxy: *mut c_void,
     opcode: u32,

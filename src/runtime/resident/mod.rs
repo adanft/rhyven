@@ -152,19 +152,6 @@ fn turn_breakdown(phases: &[(&'static str, Duration)]) -> String {
     format!(", in {}", parts.join(" then "))
 }
 
-/// Below every window, which is where a background belongs and nowhere else.
-const LAYER_BACKGROUND: u32 = 0;
-const LAYER_BOTTOM: u32 = 1;
-const LAYER_TOP: u32 = 2;
-/// The toast and the pairing question request this, one level above `LAYER_TOP` — an urgent,
-/// transient interruption is worth punching through a fullscreen client; the bar and center are
-/// not.
-///
-/// The question shared `LAYER_TOP` with the centre, which is the same level: which of the two
-/// lands on top is then the compositor's to decide, and it decided against the one with a device
-/// waiting on it. A question nobody can see is a question nobody answers.
-const LAYER_OVERLAY: u32 = 3;
-
 /// Which level each surface asks for, named so the relationships between them can be stated.
 ///
 /// A question waiting on a device outranks the panel somebody opened, and the panel outranks
@@ -177,10 +164,6 @@ const PROMPT_LAYER: u32 = LAYER_OVERLAY;
 /// asking for less leaves the panel holding the pointer.
 const PROMPT_KEYBOARD_MODE: u32 = KEYBOARD_EXCLUSIVE;
 const TOAST_LAYER: u32 = LAYER_OVERLAY;
-const ANCHOR_TOP: u32 = 1;
-const ANCHOR_BOTTOM: u32 = 2;
-const ANCHOR_LEFT: u32 = 4;
-const ANCHOR_RIGHT: u32 = 8;
 /// The center is anchored to two edges, so it sits in the corner instead of being centered
 /// along one edge like the toast column.
 const CENTER_ANCHOR: u32 = ANCHOR_TOP | ANCHOR_RIGHT;
@@ -250,31 +233,6 @@ type ThemeLoader = Box<dyn FnMut() -> ThemeReload>;
 
 /// Drawn while a bitmap is decoding and kept when none resolves, so the slot is never blank.
 const ICON_FALLBACK: &str = "\u{f009c}";
-const WL_SEAT_CAPABILITY_POINTER: u32 = 1;
-const WL_SEAT_CAPABILITY_KEYBOARD: u32 = 2;
-const WL_KEY_STATE_PRESSED: u32 = 1;
-/// Layer-shell on-demand keyboard focus. It needs version 4; below that the only alternative
-/// is exclusive focus, which a non-modal panel must not take.
-const KEYBOARD_ON_DEMAND: u32 = 2;
-/// The layer-shell mode that takes the seat outright, and the mode the shell's other modal — the
-/// control centre, in a process of its own — already asks for.
-///
-/// It is not only about keys. A compositor keeps its exclusive layer surfaces in its input
-/// manager, and while one exists the pointer goes to it rather than to whatever is drawn on top:
-/// a question asking for less than that is a question the seat never offers a press to, however
-/// far above the panel it is painted. That is what "it shows on top and cannot be clicked" was.
-const KEYBOARD_EXCLUSIVE: u32 = 1;
-const KEYBOARD_NONE: u32 = 0;
-const WL_POINTER_BUTTON_STATE_PRESSED: u32 = 1;
-const WL_POINTER_AXIS_VERTICAL_SCROLL: u32 = 0;
-const BTN_LEFT: u32 = 0x110;
-/// The one mode flag that matters here: the mode the output is actually running.
-const WL_OUTPUT_MODE_CURRENT: u32 = 1;
-const BTN_RIGHT: u32 = 0x111;
-const BTN_MIDDLE: u32 = 0x112;
-/// Wayland delivers pointer coordinates as 24.8 fixed point in surface-local logical pixels,
-/// which is the same space the center layout uses.
-const WL_FIXED_FRACTION_BITS: i32 = 8;
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 struct NamedOutput {
@@ -6864,7 +6822,7 @@ unsafe extern "C" fn keyboard_key(
     key: u32,
     state: u32,
 ) {
-    if state != WL_KEY_STATE_PRESSED {
+    if state != WL_KEYBOARD_KEY_STATE_PRESSED {
         return;
     }
     let Some(app) = (unsafe { app(data) }) else {
@@ -9866,14 +9824,13 @@ mod tests {
 
         // SAFETY: every callback receives the live test runtime and null, unused proxy values.
         unsafe {
-            pointer_axis_discrete(data, ptr::null_mut(), WL_POINTER_AXIS_VERTICAL_SCROLL, 3);
-            pointer_axis(
-                data,
-                ptr::null_mut(),
-                0,
-                WL_POINTER_AXIS_VERTICAL_SCROLL,
-                15 * 256,
-            );
+            // The axis is given as the number that comes down the wire rather than as the
+            // constant naming it, so this checks the constant too: passing the symbol to the
+            // handler that compares against the same symbol agrees with itself whatever the
+            // value is.
+            const VERTICAL_SCROLL: u32 = 0;
+            pointer_axis_discrete(data, ptr::null_mut(), VERTICAL_SCROLL, 3);
+            pointer_axis(data, ptr::null_mut(), 0, VERTICAL_SCROLL, 15 * 256);
             pointer_frame(data, ptr::null_mut());
         }
 

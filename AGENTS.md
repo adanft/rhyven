@@ -19,7 +19,11 @@ Wayface is a session-scoped Wayland shell client for an existing compositor. It 
 
 ## Module boundaries
 
-- `src/platform/wayland.rs`: the only module that knows Wayland protocol opcodes and Wayland C ABI details.
+- `src/platform/wayland.rs`: the only module that knows Wayland protocol opcodes, Wayland C ABI
+  details, and the enumerated values the protocols define. Both runtimes used to declare the
+  layer, anchor, keyboard-interactivity, seat-capability, key-state, axis and button values for
+  themselves; the rule below — check a manually maintained value against the upstream XML — can
+  only be kept where the values live.
 - `src/platform/font.rs`: the only module that knows Fontconfig/FreeType/Pango/PangoCairo and text-specific Cairo C ABI details. Resolve text families through Pango descriptions and system fallback; never hardcode font paths.
 - `src/platform/cairo.rs`: the only module that knows shared Cairo image-surface and context C ABI
   details used by text and icon rasterization. Its surface and context destroy themselves, and its

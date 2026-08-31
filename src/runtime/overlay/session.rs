@@ -31,14 +31,6 @@ use std::os::fd::{AsRawFd, FromRawFd, OwnedFd, RawFd};
 use std::ptr;
 use std::time::Duration;
 
-const WL_SEAT_CAPABILITY_POINTER: u32 = 1;
-const WL_SEAT_CAPABILITY_KEYBOARD: u32 = 2;
-const WL_POINTER_BUTTON_STATE_PRESSED: u32 = 1;
-const WL_POINTER_AXIS_VERTICAL_SCROLL: u32 = 0;
-const WL_KEYBOARD_KEY_STATE_PRESSED: u32 = 1;
-const BTN_LEFT: u32 = 0x110;
-const BTN_RIGHT: u32 = 0x111;
-const BTN_MIDDLE: u32 = 0x112;
 const ICON_THEME_POLL_INTERVAL: Duration = Duration::from_secs(60);
 const MAX_ICON_DIMENSION: u32 = 512;
 /// The only interaction results an overlay feature may request from its session.
@@ -558,9 +550,12 @@ impl<F: OverlayFeature> OverlaySession<F> {
             let data = (&mut self as *mut Self).cast();
             add_listener(self.surface.cast(), &self.surface_listener, data)?;
             layer_set_size(self.layer, 0, 0);
-            layer_set_anchor(self.layer, 1 | 2 | 4 | 8);
+            layer_set_anchor(
+                self.layer,
+                ANCHOR_TOP | ANCHOR_BOTTOM | ANCHOR_LEFT | ANCHOR_RIGHT,
+            );
             layer_set_exclusive_zone(self.layer, -1);
-            layer_set_keyboard_interactivity(self.layer, 1);
+            layer_set_keyboard_interactivity(self.layer, KEYBOARD_EXCLUSIVE);
             add_listener(self.layer.cast(), &self.layer_listener, data)?;
             self.sync_fractional_surface(data);
             self.apply_buffer_scale();
@@ -2803,19 +2798,13 @@ mod tests {
 
         // SAFETY: every callback receives the live test session and null, unused proxy values.
         unsafe {
-            super::pointer_axis_discrete::<Feature>(
-                data,
-                ptr::null_mut(),
-                super::WL_POINTER_AXIS_VERTICAL_SCROLL,
-                3,
-            );
-            super::pointer_axis::<Feature>(
-                data,
-                ptr::null_mut(),
-                0,
-                super::WL_POINTER_AXIS_VERTICAL_SCROLL,
-                15 * 256,
-            );
+            // The axis is given as the number that comes down the wire rather than as the
+            // constant naming it, so this checks the constant too: passing the symbol to the
+            // handler that compares against the same symbol agrees with itself whatever the
+            // value is.
+            const VERTICAL_SCROLL: u32 = 0;
+            super::pointer_axis_discrete::<Feature>(data, ptr::null_mut(), VERTICAL_SCROLL, 3);
+            super::pointer_axis::<Feature>(data, ptr::null_mut(), 0, VERTICAL_SCROLL, 15 * 256);
             super::pointer_frame::<Feature>(data, ptr::null_mut());
         }
 
