@@ -12,6 +12,7 @@
 //! guessing at. Those are refused so NetworkManager falls back to whatever else is registered
 //! rather than being answered badly.
 
+use super::gvariant::Variant;
 use std::cell::RefCell;
 use std::collections::VecDeque;
 use std::ffi::{CStr, CString, c_char, c_int, c_uint, c_void};
@@ -108,15 +109,6 @@ unsafe extern "C" {
         error_name: *const c_char,
         message: *const c_char,
     );
-    fn g_variant_n_children(value: *mut c_void) -> usize;
-    fn g_variant_get_child_value(value: *mut c_void, index: usize) -> *mut c_void;
-    fn g_variant_get_string(value: *mut c_void, length: *mut usize) -> *const c_char;
-    fn g_variant_get_uint32(value: *mut c_void) -> u32;
-    fn g_variant_lookup_value(
-        dictionary: *mut c_void,
-        key: *const c_char,
-        expected: *const c_void,
-    ) -> *mut c_void;
     fn g_variant_new_string(value: *const c_char) -> *mut c_void;
     fn g_variant_new_variant(value: *mut c_void) -> *mut c_void;
     fn g_variant_new_dict_entry(key: *mut c_void, value: *mut c_void) -> *mut c_void;
@@ -128,7 +120,6 @@ unsafe extern "C" {
     // Declared exactly as the notification adapter declares it, so the two `extern` blocks
     // describe the same C function the same way.
     fn g_variant_new_tuple(children: *mut *mut c_void, n_children: usize) -> *mut c_void;
-    fn g_variant_unref(value: *mut c_void);
     fn g_object_ref(object: *mut c_void) -> *mut c_void;
     fn g_object_unref(object: *mut c_void);
 }
@@ -439,28 +430,23 @@ fn refuse(invocation: *mut c_void, error: &CStr) {
 /// # Safety
 /// `parameters` must be the tuple GDBus validated against the declared signature.
 unsafe fn decode_get_secrets(parameters: *mut c_void) -> Option<SecretRequest> {
-    // SAFETY: the signature declares five arguments, so every index below exists.
-    unsafe {
-        let setting = string_child(parameters, 2)?;
-        let key = answerable(&setting, &string_array_child(parameters, 3))?;
-        let flags = {
-            let child = g_variant_get_child_value(parameters, 4);
-            let flags = g_variant_get_uint32(child);
-            g_variant_unref(child);
-            flags
-        };
-        // Without interaction NetworkManager is asking what this agent has stored, and it stores
-        // nothing. Prompting anyway would put a dialog on screen for a question nobody asked.
-        if flags & ALLOW_INTERACTION == 0 {
-            return None;
-        }
-        Some(SecretRequest {
-            name: connection_id(parameters).unwrap_or_else(|| "this network".to_owned()),
-            path: string_child(parameters, 1)?,
-            setting,
-            key,
-        })
+    // SAFETY: GDBus holds the arguments for the duration of the call, so a reference taken here
+    // is live, and it is released when this borrow goes out of scope.
+    let parameters = unsafe { Variant::borrowed(parameters) }?;
+    let setting = parameters.child(2)?.as_string()?;
+    let key = answerable(&setting, &string_array(&parameters, 3))?;
+    let flags = parameters.child(4)?.as_u32()?;
+    // Without interaction NetworkManager is asking what this agent has stored, and it stores
+    // nothing. Prompting anyway would put a dialog on screen for a question nobody asked.
+    if flags & ALLOW_INTERACTION == 0 {
+        return None;
     }
+    Some(SecretRequest {
+        name: connection_id(&parameters).unwrap_or_else(|| "this network".to_owned()),
+        path: parameters.child(1)?.as_string()?,
+        setting,
+        key,
+    })
 }
 
 /// Which key this agent will answer for a setting, or `None` when it will not answer at all.
@@ -482,28 +468,14 @@ fn answerable(setting: &str, hints: &[String]) -> Option<String> {
     }
 }
 
-/// Every entry of a string-array argument.
-///
-/// # Safety
-/// `index` must name a child of `parameters` whose type is a string array.
-unsafe fn string_array_child(parameters: *mut c_void, index: usize) -> Vec<String> {
-    // SAFETY: the caller guarantees the index and the type.
-    unsafe {
-        if g_variant_n_children(parameters) <= index {
-            return Vec::new();
-        }
-        let child = g_variant_get_child_value(parameters, index);
-        let entries = (0..g_variant_n_children(child))
-            .filter_map(|position| {
-                let entry = g_variant_get_child_value(child, position);
-                let text = read_string(entry);
-                g_variant_unref(entry);
-                text
-            })
-            .collect();
-        g_variant_unref(child);
-        entries
-    }
+/// Every entry of a string-array argument, or nothing when that argument is not one.
+fn string_array(parameters: &Variant, index: usize) -> Vec<String> {
+    let Some(array) = parameters.child(index) else {
+        return Vec::new();
+    };
+    (0..array.count())
+        .filter_map(|position| array.child(position)?.as_string())
+        .collect()
 }
 
 /// Reads a `CancelGetSecrets` call.
@@ -511,59 +483,21 @@ unsafe fn string_array_child(parameters: *mut c_void, index: usize) -> Vec<Strin
 /// # Safety
 /// As above.
 unsafe fn decode_cancel(parameters: *mut c_void) -> Option<(String, String)> {
-    // SAFETY: the signature declares two arguments.
-    unsafe { Some((string_child(parameters, 0)?, string_child(parameters, 1)?)) }
+    // SAFETY: as above — the arguments outlive this call and the borrow releases what it took.
+    let parameters = unsafe { Variant::borrowed(parameters) }?;
+    Some((
+        parameters.child(0)?.as_string()?,
+        parameters.child(1)?.as_string()?,
+    ))
 }
 
-/// The profile's own name, dug out of the nested settings map.
-///
-/// # Safety
-/// `parameters` must be the validated `GetSecrets` tuple.
-unsafe fn connection_id(parameters: *mut c_void) -> Option<String> {
-    // SAFETY: argument zero is the `a{sa{sv}}` settings map.
-    unsafe {
-        let settings = g_variant_get_child_value(parameters, 0);
-        let connection = g_variant_lookup_value(settings, c"connection".as_ptr(), ptr::null());
-        g_variant_unref(settings);
-        if connection.is_null() {
-            return None;
-        }
-        let id = g_variant_lookup_value(connection, c"id".as_ptr(), ptr::null());
-        g_variant_unref(connection);
-        if id.is_null() {
-            return None;
-        }
-        let text = read_string(id);
-        g_variant_unref(id);
-        text
-    }
-}
-
-/// One string argument of a tuple.
-///
-/// # Safety
-/// `index` must name a child of `parameters` whose type is a string or an object path.
-unsafe fn string_child(parameters: *mut c_void, index: usize) -> Option<String> {
-    // SAFETY: the caller guarantees the index and the type.
-    unsafe {
-        if g_variant_n_children(parameters) <= index {
-            return None;
-        }
-        let child = g_variant_get_child_value(parameters, index);
-        let text = read_string(child);
-        g_variant_unref(child);
-        text
-    }
-}
-
-/// # Safety
-/// `value` must be a live string variant.
-unsafe fn read_string(value: *mut c_void) -> Option<String> {
-    // SAFETY: the pointer belongs to the variant and is copied before it is released.
-    unsafe {
-        let text = g_variant_get_string(value, ptr::null_mut());
-        (!text.is_null()).then(|| CStr::from_ptr(text).to_string_lossy().to_string())
-    }
+/// The profile's own name, dug out of the nested `a{sa{sv}}` settings map at argument zero.
+fn connection_id(parameters: &Variant) -> Option<String> {
+    parameters
+        .child(0)?
+        .lookup("connection")?
+        .lookup("id")?
+        .as_string()
 }
 
 #[cfg(test)]
@@ -571,7 +505,6 @@ mod tests {
     use super::*;
 
     unsafe extern "C" {
-        fn g_variant_get_type_string(value: *mut c_void) -> *const c_char;
         fn g_variant_ref_sink(value: *mut c_void) -> *mut c_void;
         fn g_object_add_weak_pointer(object: *mut c_void, location: *mut *mut c_void);
         fn g_object_remove_weak_pointer(object: *mut c_void, location: *mut *mut c_void);
@@ -637,18 +570,42 @@ mod tests {
         // Three levels of nesting, and one of them wrong means every password is refused with
         // nothing on screen to say why. Read back out of the built variant, not asserted about
         // the code that builds it.
-        // SAFETY: the variant is sunk so this test owns it, and released once below.
-        let shape = unsafe {
-            let reply =
-                g_variant_ref_sink(secrets(c"802-11-wireless-security", c"psk", c"hunter2"));
-            let text = CStr::from_ptr(g_variant_get_type_string(reply))
-                .to_string_lossy()
-                .to_string();
-            g_variant_unref(reply);
-            text
-        };
+        // SAFETY: sinking the floating reply is what makes this reference owned, and the
+        // wrapper releases exactly that one.
+        let reply = unsafe {
+            Variant::own(g_variant_ref_sink(secrets(
+                c"802-11-wireless-security",
+                c"psk",
+                c"hunter2",
+            )))
+        }
+        .expect("the reply is built");
 
-        assert_eq!(shape, "(a{sa{sv}})");
+        assert!(reply.is("(a{sa{sv}})"), "the shape NetworkManager declared");
+    }
+
+    /// The name on the prompt, read out of the settings map NetworkManager actually sends.
+    ///
+    /// Two levels down and boxed at the bottom: the map is `a{sa{sv}}`, so `connection` holds a
+    /// plain `a{sv}` and `id` inside it holds a `v` that has to be unboxed before it is text.
+    #[test]
+    fn the_prompt_is_named_after_the_profile_being_asked_about() {
+        let settings = Variant::parsed(
+            "({'connection': {'id': <'Cafe WiFi'>, 'type': <'802-11-wireless'>}},)",
+        )
+        .expect("GLib parses this literal");
+        assert_eq!(connection_id(&settings).as_deref(), Some("Cafe WiFi"));
+    }
+
+    /// A profile with no name is answered with the generic wording rather than nothing at all.
+    #[test]
+    fn a_profile_without_a_name_falls_back_instead_of_failing() {
+        let settings = Variant::parsed("({'connection': {'type': <'802-11-wireless'>}},)")
+            .expect("GLib parses this literal");
+        assert_eq!(connection_id(&settings), None);
+
+        let empty = Variant::parsed("(@a{sa{sv}} {},)").expect("GLib parses this literal");
+        assert_eq!(connection_id(&empty), None);
     }
 
     #[test]

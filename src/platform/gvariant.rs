@@ -31,6 +31,7 @@ unsafe extern "C" {
     fn g_variant_n_children(value: *mut c_void) -> usize;
     fn g_variant_is_of_type(value: *mut c_void, kind: *const c_void) -> c_int;
     fn g_variant_type_checked_(kind: *const c_char) -> *const c_void;
+    fn g_variant_ref(value: *mut c_void) -> *mut c_void;
     fn g_variant_unref(value: *mut c_void);
     #[cfg(test)]
     fn g_variant_new_parsed(format: *const c_char, ...) -> *mut c_void;
@@ -69,6 +70,24 @@ impl Variant {
         // `then`, not `then_some`: the eager form would build a `Variant(null)` whose drop
         // hands the null to `g_variant_unref`.
         (!raw.is_null()).then(|| Self(raw))
+    }
+
+    /// Wraps a pointer somebody else owns, taking a reference of this type's own.
+    ///
+    /// The other half of [`Self::own`], and the one a callback needs: GDBus hands a method call
+    /// its arguments borrowed and releases them when the call returns, so a wrapper that unrefs
+    /// on drop would be releasing a reference it never took. Taking one here is what makes the
+    /// drop balance, and it costs an atomic increment rather than a copy of the tree.
+    ///
+    /// # Safety
+    /// `raw` must be null or a live `GVariant` the caller has a reference to for this call.
+    pub(crate) unsafe fn borrowed(raw: *mut c_void) -> Option<Self> {
+        if raw.is_null() {
+            return None;
+        }
+        // SAFETY: the caller guarantees a live variant, so taking a reference is defined and the
+        // pointer it returns is the same variant, now owed one release by this wrapper.
+        unsafe { Self::own(g_variant_ref(raw)) }
     }
 
     /// One element of a tuple or the value inside a variant box.
@@ -154,7 +173,11 @@ impl Variant {
                 std::ptr::null(),
             ))
         }?;
-        // `lookup_value` with no expected type hands back the `v` still boxed.
+        // Kept as a guard, not as the load-bearing step it reads like: with no expected type
+        // GLib already unboxes an `a{sv}` member, which is the shape every caller here passes.
+        // What it still covers is a value boxed twice, or a dictionary whose values are declared
+        // `v` in some other arrangement — neither of which any caller has met, and both of which
+        // would otherwise read back as a variant nobody can turn into a string.
         if found.is("v") {
             return found.child(0);
         }
@@ -286,6 +309,24 @@ mod tests {
         );
     }
 
+    /// Pinned because a comment here used to claim the opposite, and the next person to read it
+    /// would otherwise have to build a variant and probe GLib to find out which was true.
+    #[test]
+    fn a_dictionary_member_arrives_already_unboxed() {
+        let dictionary = parsed("{'id': <'Cafe WiFi'>}");
+        let found = dictionary.lookup("id").expect("the member is there");
+        assert!(!found.is("v"), "GLib unboxes an a{{sv}} member on lookup");
+        assert_eq!(found.as_string().as_deref(), Some("Cafe WiFi"));
+    }
+
+    /// And a value boxed a second time is what the guard in `lookup` is actually for.
+    #[test]
+    fn a_twice_boxed_member_is_unboxed_once_more() {
+        let dictionary = parsed("{'id': <<'Cafe WiFi'>>}");
+        let found = dictionary.lookup("id").expect("the member is there");
+        assert_eq!(found.as_string().as_deref(), Some("Cafe WiFi"));
+    }
+
     #[test]
     fn a_byte_array_is_readable_as_bytes_whether_or_not_it_is_text() {
         assert_eq!(
@@ -293,6 +334,28 @@ mod tests {
             Some(vec![0xff, 0xfe])
         );
         assert_eq!(parsed("'not an array'").as_bytes(), None);
+    }
+
+    /// A borrowed variant must survive its wrapper, since the borrow is what the caller still
+    /// holds. Reading through the copy after it drops is what proves the reference was taken.
+    #[test]
+    fn borrowing_a_variant_leaves_the_original_readable() {
+        let owned = parsed("'shared'");
+        // SAFETY: `owned` holds a live reference for the whole of this test.
+        let borrowed = unsafe { Variant::borrowed(owned.0) }.expect("a live variant");
+        assert_eq!(borrowed.as_string().as_deref(), Some("shared"));
+        drop(borrowed);
+        assert_eq!(
+            owned.as_string().as_deref(),
+            Some("shared"),
+            "dropping a borrow must not release the reference its owner still holds"
+        );
+    }
+
+    #[test]
+    fn borrowing_nothing_yields_nothing() {
+        // SAFETY: null is exactly the input this guards against; nothing is dereferenced.
+        assert!(unsafe { Variant::borrowed(std::ptr::null_mut()) }.is_none());
     }
 
     /// Null is what GLib returns for a reply that never came, and it must not become a variant
