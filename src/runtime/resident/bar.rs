@@ -689,7 +689,7 @@ impl ResidentRuntime {
         {
             return;
         }
-        self.backlight_worker_retry = BacklightWorkerRetry::default();
+        self.backlight_worker_retry = ServiceRetry::default();
         self.desired_backlight = None;
         if result.brightness != self.backlight {
             self.backlight = result.brightness;

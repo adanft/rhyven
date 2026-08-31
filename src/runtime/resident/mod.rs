@@ -33,12 +33,11 @@ use crate::notification::toast_stack::{
 };
 use crate::platform::audio::{self, AudioEvents, AudioState};
 use crate::platform::audio_worker::{
-    AudioRequest, AudioSnapshotDemand, AudioSnapshotResult, AudioSnapshotWorker, AudioWorkerRetry,
+    AudioRequest, AudioSnapshotDemand, AudioSnapshotResult, AudioSnapshotWorker,
 };
 use crate::platform::backlight::{self, Brightness};
 use crate::platform::backlight_worker::{
     BacklightRequest, BacklightSnapshotDemand, BacklightSnapshotResult, BacklightSnapshotWorker,
-    BacklightWorkerRetry,
 };
 use crate::platform::battery::{self, Battery};
 use crate::platform::bluetooth_agent::{AgentEvent, BluetoothAgent, PendingCall};
@@ -610,7 +609,7 @@ struct ResidentRuntime {
     backlight_intent: u64,
     desired_backlight: Option<u8>,
     pending_backlight_refresh: Option<BacklightSnapshotDemand>,
-    backlight_worker_retry: BacklightWorkerRetry,
+    backlight_worker_retry: ServiceRetry,
     #[cfg(test)]
     backlight_worker_start: Box<dyn FnMut() -> Result<BacklightSnapshotWorker, String>>,
     /// Absent on a machine with no backlight, which is an ordinary desktop rather than a fault.
@@ -707,7 +706,7 @@ struct ResidentRuntime {
     audio_write_outstanding: bool,
     audio_connection_epoch: u64,
     pending_audio_refresh: Option<AudioSnapshotDemand>,
-    audio_worker_retry: AudioWorkerRetry,
+    audio_worker_retry: ServiceRetry,
     #[cfg(test)]
     audio_worker_start: Option<Box<dyn FnMut() -> Result<AudioSnapshotWorker, String>>>,
     audio: AudioState,
@@ -1116,7 +1115,7 @@ impl ResidentRuntime {
             backlight_intent: 0,
             desired_backlight: None,
             pending_backlight_refresh: None,
-            backlight_worker_retry: BacklightWorkerRetry::default(),
+            backlight_worker_retry: ServiceRetry::default(),
             #[cfg(test)]
             backlight_worker_start: Box::new(BacklightSnapshotWorker::new),
             backlight: None,
@@ -1152,7 +1151,7 @@ impl ResidentRuntime {
             audio_write_outstanding: false,
             audio_connection_epoch: 0,
             pending_audio_refresh: None,
-            audio_worker_retry: AudioWorkerRetry::default(),
+            audio_worker_retry: ServiceRetry::default(),
             #[cfg(test)]
             audio_worker_start: None,
             audio: AudioState::default(),

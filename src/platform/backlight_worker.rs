@@ -3,7 +3,6 @@ use std::os::fd::{AsRawFd, FromRawFd, OwnedFd, RawFd};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex, TryLockError};
 use std::thread::{self, JoinHandle, Thread};
-use std::time::Duration;
 unsafe extern "C" {
     fn eventfd(initval: u32, flags: i32) -> i32;
     fn read(fd: i32, buffer: *mut u8, count: usize) -> isize;
@@ -25,32 +24,6 @@ pub(crate) struct BacklightSnapshotDemand {
 pub(crate) struct BacklightSnapshotResult {
     pub(crate) demand: BacklightSnapshotDemand,
     pub(crate) brightness: Option<Brightness>,
-}
-pub(crate) struct BacklightWorkerRetry {
-    deadline: Option<Duration>,
-    delay: Duration,
-}
-impl Default for BacklightWorkerRetry {
-    fn default() -> Self {
-        Self {
-            deadline: None,
-            delay: Duration::from_secs(1),
-        }
-    }
-}
-impl BacklightWorkerRetry {
-    pub(crate) fn failed(&mut self, now: Duration) {
-        if self.deadline.is_none() {
-            self.deadline = Some(now.saturating_add(self.delay));
-            self.delay = self.delay.saturating_mul(2).min(Duration::from_secs(30));
-        }
-    }
-    pub(crate) fn remaining(&self, now: Duration) -> Option<Duration> {
-        self.deadline.map(|deadline| deadline.saturating_sub(now))
-    }
-    pub(crate) fn cancel(&mut self) {
-        self.deadline = None;
-    }
 }
 type Executor = Box<dyn Fn(BacklightSnapshotDemand) -> Option<Brightness> + Send>;
 pub(crate) struct BacklightSnapshotWorker {
@@ -264,15 +237,5 @@ mod tests {
             Some(demand(4, BacklightRequest::Sample))
         );
         assert!(worker.drain().is_none());
-    }
-    #[test]
-    fn retry_delay_caps_at_thirty_seconds() {
-        let (mut retry, mut now) = (BacklightWorkerRetry::default(), Duration::ZERO);
-        for delay in [1, 2, 4, 8, 16, 30, 30].map(Duration::from_secs) {
-            retry.failed(now);
-            assert_eq!(retry.remaining(now), Some(delay));
-            now += delay;
-            retry.cancel();
-        }
     }
 }

@@ -4,10 +4,7 @@ use std::os::fd::{AsRawFd, FromRawFd, OwnedFd, RawFd};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex, TryLockError};
 use std::thread::{self, JoinHandle, Thread};
-use std::time::Duration;
 
-const RETRY_INITIAL: Duration = Duration::from_secs(1);
-const RETRY_MAX: Duration = Duration::from_secs(30);
 const EFD_CLOEXEC: i32 = 0o2000000;
 const EFD_NONBLOCK: i32 = 0o4000;
 unsafe extern "C" {
@@ -54,45 +51,6 @@ pub(crate) struct AudioSnapshotResult {
     pub(crate) state: AudioState,
 }
 type Reader = Box<dyn Fn(AudioSnapshotDemand) -> AudioState + Send>;
-
-pub(crate) struct AudioWorkerRetry {
-    deadline: Option<Duration>,
-    delay: Duration,
-}
-
-impl Default for AudioWorkerRetry {
-    fn default() -> Self {
-        Self {
-            deadline: None,
-            delay: RETRY_INITIAL,
-        }
-    }
-}
-
-impl AudioWorkerRetry {
-    pub(crate) fn failed(&mut self, now: Duration) {
-        if self.deadline.is_none() {
-            self.deadline = Some(now.saturating_add(self.delay));
-            self.delay = self.delay.saturating_mul(2).min(RETRY_MAX);
-        }
-    }
-
-    pub(crate) fn is_due(&self, now: Duration) -> bool {
-        self.deadline.is_some_and(|deadline| now >= deadline)
-    }
-
-    pub(crate) fn remaining(&self, now: Duration) -> Option<Duration> {
-        self.deadline.map(|deadline| deadline.saturating_sub(now))
-    }
-
-    pub(crate) fn healthy(&mut self) {
-        *self = Self::default();
-    }
-
-    pub(crate) fn cancel(&mut self) {
-        self.deadline = None;
-    }
-}
 
 pub(crate) struct AudioSnapshotWorker {
     demand: Arc<Mutex<Option<AudioSnapshotDemand>>>,
@@ -255,6 +213,7 @@ fn consume(fd: RawFd) {
 mod tests {
     use super::*;
     use crate::platform::timer::{POLLIN, PollFd, poll};
+    use std::time::Duration;
 
     #[test]
     fn slow_query_keeps_admission_immediate_and_coalesces_to_latest() {
@@ -304,22 +263,6 @@ mod tests {
         worker.shutdown();
         worker.shutdown();
         assert!(!worker.submit(demand(4)));
-    }
-
-    #[test]
-    fn retry_has_one_deadline_caps_and_resets_only_when_healthy() {
-        let mut retry = AudioWorkerRetry::default();
-        let mut now = Duration::ZERO;
-        for seconds in [1, 2, 4, 8, 16, 30, 30, 30] {
-            retry.failed(now);
-            let delay = Duration::from_secs(seconds);
-            assert_eq!(retry.remaining(now), Some(delay));
-            now += delay;
-            retry.cancel();
-        }
-        retry.healthy();
-        retry.failed(now);
-        assert_eq!(retry.remaining(now), Some(RETRY_INITIAL));
     }
 
     #[test]
