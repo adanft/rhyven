@@ -14,14 +14,9 @@
 //! is an eventfd, that its counter is eight bytes wide, and that one read empties it however many
 //! signals went in are facts that stop at this module.
 
+use super::descriptor::{CLOEXEC, NONBLOCK};
 use std::os::fd::{AsRawFd, FromRawFd, OwnedFd, RawFd};
 
-/// `EFD_CLOEXEC`. The descriptor does not survive an `exec`, so a process this shell spawns cannot
-/// inherit a wake it has no business holding.
-const EFD_CLOEXEC: i32 = 0o2000000;
-/// `EFD_NONBLOCK`. Draining an empty channel returns rather than parking the loop on a read that
-/// nothing is going to answer.
-const EFD_NONBLOCK: i32 = 0o4000;
 /// The width of an eventfd counter. Not a choice: the kernel refuses a read or write of any other
 /// size, which is why every failure below can be treated as "nothing was pending".
 const COUNTER_BYTES: usize = 8;
@@ -55,7 +50,7 @@ impl WakeChannel {
     /// worker that reports only that it did not start says nothing about which.
     pub(crate) fn new() -> Result<Self, String> {
         // SAFETY: eventfd takes no pointers and returns either a newly owned descriptor or -1.
-        let raw = unsafe { eventfd(0, EFD_CLOEXEC | EFD_NONBLOCK) };
+        let raw = unsafe { eventfd(0, CLOEXEC | NONBLOCK) };
         if raw < 0 {
             let error = std::io::Error::last_os_error();
             return Err(format!("wake channel unavailable: {error}"));

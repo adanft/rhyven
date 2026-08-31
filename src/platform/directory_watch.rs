@@ -10,8 +10,8 @@ use std::os::unix::ffi::{OsStrExt, OsStringExt};
 use std::path::{Path, PathBuf};
 use std::time::Duration;
 
-const IN_CLOEXEC: i32 = 0o2000000;
-const IN_NONBLOCK: i32 = 0o4000;
+use super::descriptor::{CLOEXEC, NONBLOCK};
+
 const IN_MODIFY: u32 = 0x0000_0002;
 const IN_ATTRIB: u32 = 0x0000_0004;
 const IN_CLOSE_WRITE: u32 = 0x0000_0008;
@@ -105,7 +105,7 @@ impl DirectoryWatcher {
         CString::new(directory.as_os_str().as_bytes())
             .map_err(|_| "watched directory contains a NUL byte")?;
         // SAFETY: inotify_init1 has no pointer arguments and returns a newly owned descriptor.
-        let fd = unsafe { inotify_init1(IN_CLOEXEC | IN_NONBLOCK) };
+        let fd = unsafe { inotify_init1(CLOEXEC | NONBLOCK) };
         if fd < 0 {
             return Err(format!(
                 "unable to watch a directory: {}",

@@ -4,9 +4,9 @@ use std::mem::MaybeUninit;
 use std::os::fd::{AsRawFd, FromRawFd, OwnedFd, RawFd};
 use std::time::Duration;
 
+use super::descriptor::{CLOEXEC, NONBLOCK};
+
 const CLOCK_MONOTONIC: i32 = 1;
-const TFD_CLOEXEC: i32 = 0o2000000;
-const TFD_NONBLOCK: i32 = 0o4000;
 pub const POLLIN: i16 = 0x0001;
 pub const POLLOUT: i16 = 0x0004;
 pub const POLLERR: i16 = 0x0008;
@@ -54,7 +54,7 @@ pub struct TimerFd {
 impl TimerFd {
     pub fn new() -> Result<Self, String> {
         // SAFETY: timerfd_create has no pointer arguments and returns an owned descriptor.
-        let fd = unsafe { timerfd_create(CLOCK_MONOTONIC, TFD_CLOEXEC | TFD_NONBLOCK) };
+        let fd = unsafe { timerfd_create(CLOCK_MONOTONIC, CLOEXEC | NONBLOCK) };
         if fd < 0 {
             return Err(format!(
                 "unable to create timerfd: {}",

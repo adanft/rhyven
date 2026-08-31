@@ -26,6 +26,11 @@ Wayface is a session-scoped Wayland shell client for an existing compositor. It 
   pixel bytes arrive bounded to the rows Cairo allocated; no consumer destroys a Cairo object by
   hand or rebuilds a slice from a pointer and a stride.
 - `src/platform/xkb.rs`: the only module that knows the xkbcommon C ABI details.
+- `src/platform/descriptor.rs`: the only module that spells the flags every descriptor this shell
+  opens is created with. `eventfd`, `timerfd_create` and `inotify_init1` each document them under
+  their own prefix, but Linux defines all three pairs as the same `open(2)` flags. Each of those
+  three modules keeps its own syscall ABI and reads the two shared flags from here rather than
+  writing the octal a third time.
 - `src/platform/timer.rs`: the only module that knows Linux `timerfd`/`poll` C ABI details.
 - `src/platform/wake.rs`: the only module that knows Linux `eventfd` C ABI details. Every worker
   that wakes the loop from its thread owns a `WakeChannel` and calls `signal`/`drain`; none of them

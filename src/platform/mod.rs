@@ -10,6 +10,7 @@ mod cairo;
 pub mod clipboard;
 pub mod control;
 pub mod dbusmenu;
+mod descriptor;
 pub mod directory_watch;
 pub mod error_notification;
 pub mod font;
