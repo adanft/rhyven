@@ -258,10 +258,22 @@ impl AttrListOwner {
 
     /// Colours one byte range of the layout's text.
     ///
-    /// Silently skips an attribute Pango could not allocate: a link drawn in the body's own ink
-    /// is a link that still opens, and refusing to draw the notification at all would be a worse
-    /// answer to being out of memory than one word in the wrong colour.
+    /// Skips the range rather than narrowing it. Pango carries a byte index in a `guint`, and a
+    /// `usize` that does not fit does not become a smaller range — it becomes a *different* one,
+    /// pointing at bytes nobody asked about. Losing the colour draws a link in the body's own ink,
+    /// which still opens; keeping a truncated one paints the wrong words in the right colour.
+    ///
+    /// Checked before anything is allocated, because an attribute is owned by this caller until
+    /// `insert` takes it: returning after allocating one would leak it.
+    ///
+    /// An attribute Pango could not allocate is skipped for the same reason. Refusing to draw the
+    /// notification at all would be a worse answer to being out of memory than one word in the
+    /// wrong colour.
     fn tint(&self, tint: Tint) {
+        let (Ok(start), Ok(end)) = (c_uint::try_from(tint.start), c_uint::try_from(tint.end))
+        else {
+            return;
+        };
         let component = |value: f32| (value.clamp(0.0, 1.0) * f32::from(u16::MAX)) as u16;
         // SAFETY: Pango returns an attribute owned by this caller; its first three fields are the
         // documented public prefix, and `insert` takes ownership of what it is given.
@@ -274,8 +286,8 @@ impl AttrListOwner {
             if attribute.is_null() {
                 return;
             }
-            (*attribute).start_index = tint.start as c_uint;
-            (*attribute).end_index = tint.end as c_uint;
+            (*attribute).start_index = start;
+            (*attribute).end_index = end;
             pango_attr_list_insert(self.raw, attribute);
         }
     }
@@ -1379,6 +1391,67 @@ mod tests {
     /// passed. Two tints of different colours over the same text is what proves it, because
     /// nothing but the attribute differs between the two runs: same content, same size, same
     /// constraint, same source colour. If the attribute never arrived, the bitmaps are identical.
+    /// A byte range wider than Pango can carry is dropped, not narrowed.
+    ///
+    /// The run still bakes four bytes a pixel, because the format is chosen from the tints a
+    /// caller offered rather than the ones that survived. That costs this run its share of the
+    /// tintable texture and nothing else, and it is left alone deliberately: a body is capped at
+    /// eight kilobytes, so a range past `guint` cannot arrive, and a report-back channel from the
+    /// layout to the format would be machinery for a case that has no way to happen.
+    ///
+    /// The cast used to be an `as`, which does not fail — it wraps. A start past `guint` would
+    /// have become a small number, and the run would have painted a stretch nobody named in the
+    /// colour of a link. The wrong words in the right colour is worse than the right words in the
+    /// wrong one, because only the second is visibly a missing feature.
+    #[test]
+    fn a_range_too_wide_for_pango_is_dropped_rather_than_wrapped() {
+        let Ok(mut fonts) = FontRasterizer::new() else {
+            return;
+        };
+        let run = |tints: &'static [Tint]| TextRunRequest {
+            weight: FontWeight::default(),
+            content: "open example.com now",
+            font_stack: FontStack::UI,
+            pixel_size: 16,
+            maximum_width: None,
+            maximum_lines: 1,
+            alignment: TextAlignment::Start,
+            overflow: TextOverflow::Clip,
+            color: Color::srgb8(255, 255, 255),
+            tints,
+        };
+        // Wrapped to `guint` this is 5..16 — the very stretch the other test tints.
+        static WRAPPED: [Tint; 1] = [Tint {
+            start: (1_usize << 32) + 5,
+            end: (1_usize << 32) + 16,
+            color: Color::srgb8(0x60, 0xa0, 0xff),
+        }];
+
+        // The stretch a wrapped range lands on: `(1 << 32) + 5` truncates to exactly this.
+        static LANDED: [Tint; 1] = [Tint {
+            start: 5,
+            end: 16,
+            color: WRAPPED[0].color,
+        }];
+
+        let dropped = fonts.rasterize(run(&WRAPPED)).expect("the run still draws");
+        let landed = fonts
+            .rasterize(run(&LANDED))
+            .expect("a tinted run rasterizes");
+
+        // Compared against what wrapping would have produced rather than against a plain run.
+        // The two differ only in colour, and colour is the one thing a coverage comparison cannot
+        // see: if the cast wraps, these are byte for byte the same bitmap.
+        assert_eq!(
+            (dropped.width, dropped.height),
+            (landed.width, landed.height)
+        );
+        assert_ne!(
+            dropped.pixels, landed.pixels,
+            "the range wrapped and painted bytes nobody asked about"
+        );
+    }
+
     #[test]
     fn a_tinted_run_bakes_its_colors_and_pango_paints_them() {
         let Ok(mut fonts) = FontRasterizer::new() else {
