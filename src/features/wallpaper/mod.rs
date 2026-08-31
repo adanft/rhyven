@@ -47,8 +47,14 @@ const CELL_HEIGHT: f32 = CARD_HEIGHT + CARD_GAP;
 const CARD_RADIUS: f32 = Theme::DEFAULT.metrics.radius.lg;
 
 const PANEL_PADDING: f32 = 12.0;
-const GRID_WIDTH: f32 = COLUMNS as f32 * CELL_WIDTH;
-const GRID_HEIGHT: f32 = ROWS as f32 * CELL_HEIGHT;
+/// As many cells as there are, less the gap the last one does not need.
+///
+/// A grid of four cards has three gaps in it, not four. Counted as four whole cells, the panel
+/// came out one gap wider than its cards, and since the cards start at the left padding the slack
+/// all landed on the right: twelve pixels of padding on one side and eighteen on the other, top
+/// and bottom the same.
+const GRID_WIDTH: f32 = COLUMNS as f32 * CELL_WIDTH - CARD_GAP;
+const GRID_HEIGHT: f32 = ROWS as f32 * CELL_HEIGHT - CARD_GAP;
 /// The search field, and the height of the chips beside it — a filter is as tall as the thing it
 /// filters, so the row reads as one control rather than as a field with buttons stuck on.
 const FIELD_HEIGHT: f32 = field::HEIGHT;
@@ -1295,13 +1301,16 @@ impl GalleryLayout {
         let content_width = (panel.width - PANEL_PADDING * 2.0).max(0.0);
         let columns = (((content_width + CARD_GAP) / (MIN_CARD_WIDTH + CARD_GAP)).floor() as usize)
             .clamp(1, COLUMNS);
-        let card_width = (content_width / columns as f32 - CARD_GAP).clamp(0.0, CARD_WIDTH);
+        // The gap the last column does not need is added back before dividing, which is the same
+        // shape the column count above is fitted with.
+        let card_width =
+            ((content_width + CARD_GAP) / columns as f32 - CARD_GAP).clamp(0.0, CARD_WIDTH);
         let desired_thumbnail_height = THUMBNAIL_HEIGHT.min(card_width * 9.0 / 16.0);
         let desired_card_height = desired_thumbnail_height + CARD_GAP + CARD_LABEL_HEIGHT;
         let grid_height = (panel.height - PANEL_PADDING * 2.0 - FIELD_HEIGHT - ROW_GAP).max(0.0);
         let rows = (((grid_height + CARD_GAP) / (desired_card_height + CARD_GAP)).floor() as usize)
             .clamp(1, ROWS);
-        let card_height = ((grid_height / rows as f32) - CARD_GAP)
+        let card_height = ((grid_height + CARD_GAP) / rows as f32 - CARD_GAP)
             .max(0.0)
             .min(desired_card_height);
         let thumbnail_height = (card_height - CARD_GAP - CARD_LABEL_HEIGHT)
@@ -2109,15 +2118,34 @@ mod tests {
 
         assert_eq!(layout.cards.len(), PAGE_SIZE);
         assert!(layout.panel.contains(960.0, 540.0));
-        // Nothing here is fitted to the output, and nothing is left over. Four columns and three
-        // rows of a known cell are what the panel is, so any slack would mean one of the numbers
-        // had drifted from the others.
-        assert_eq!(layout.panel.width, PANEL_WIDTH);
+        assert_eq!(layout.panel.width, PANEL_WIDTH, "nothing was clamped away");
         assert_eq!(layout.panel.height, PANEL_HEIGHT);
-        assert_eq!(GRID_WIDTH, layout.panel.width - PANEL_PADDING * 2.0);
+        // Measured, not restated. Every assertion here used to compare a value against the
+        // constant it had just been computed from — `GRID_WIDTH` against `PANEL_WIDTH` less its
+        // padding, which is how `GRID_WIDTH` is defined — so both sides moved together and the
+        // "slack" the comment warned about was the one thing it could not see. There was six
+        // pixels of it on the right and below, and no test noticed.
+        let first = layout.card(0);
+        let last = layout.card(layout.window.capacity() - 1);
         assert_eq!(
-            PANEL_PADDING + FIELD_HEIGHT + ROW_GAP + GRID_HEIGHT + PANEL_PADDING,
-            layout.panel.height
+            (first.width, first.height),
+            (CARD_WIDTH, CARD_HEIGHT),
+            "a full-size output gets the card as designed, with nothing clamped away"
+        );
+        assert_eq!(
+            first.x - layout.panel.x,
+            PANEL_PADDING,
+            "the grid starts one padding in"
+        );
+        assert_eq!(
+            layout.panel.x + layout.panel.width - (last.x + last.width),
+            PANEL_PADDING,
+            "and ends one padding from the other edge, not a gap further"
+        );
+        assert_eq!(
+            layout.panel.y + layout.panel.height - (last.y + last.height),
+            PANEL_PADDING,
+            "the same below the last row"
         );
     }
 
