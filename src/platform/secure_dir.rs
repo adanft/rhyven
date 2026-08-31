@@ -15,14 +15,8 @@ use std::os::unix::fs::MetadataExt;
 use std::sync::atomic::{AtomicU64, Ordering};
 
 pub(crate) const AT_FDCWD: c_int = -100;
-pub(crate) const O_RDONLY: u64 = 0;
-pub(crate) const O_WRONLY: u64 = 1;
-pub(crate) const O_RDWR: u64 = 2;
-pub(crate) const O_EXCL: u64 = 0o200;
-pub(crate) const O_CREAT: u64 = 0o100;
-pub(crate) const O_APPEND: u64 = 0o2000;
-pub(crate) const O_CLOEXEC: u64 = 0o2000000;
-pub(crate) const O_DIRECTORY: u64 = 0o200000;
+
+use super::descriptor::{CLOEXEC, CREAT, DIRECTORY, EXCL, RDONLY, WRONLY};
 
 const RESOLVE_NO_MAGICLINKS: u64 = 0x02;
 const RESOLVE_NO_SYMLINKS: u64 = 0x04;
@@ -107,7 +101,7 @@ pub(crate) fn open_root_path(
     let fd = openat2(
         AT_FDCWD,
         &path,
-        O_RDONLY | O_DIRECTORY | O_CLOEXEC,
+        RDONLY | DIRECTORY | CLOEXEC,
         0,
         RESOLVE_NO_MAGICLINKS | RESOLVE_NO_SYMLINKS,
     )
@@ -120,14 +114,14 @@ pub(crate) fn open_root_path(
 pub(crate) fn open_child(
     dirfd: RawFd,
     name: &str,
-    flags: u64,
+    flags: c_int,
     mode: u64,
 ) -> Result<OwnedFd, io::Error> {
     let name = literal_name(name)?;
     openat2(
         dirfd,
         &name,
-        flags | O_CLOEXEC,
+        flags | CLOEXEC,
         mode,
         RESOLVE_BENEATH | RESOLVE_NO_MAGICLINKS | RESOLVE_NO_SYMLINKS,
     )
@@ -139,11 +133,11 @@ pub(crate) fn open_or_create_directory(
     name: &str,
     access: DirectoryAccess,
 ) -> Result<OwnedFd, String> {
-    let directory = match open_child(dirfd, name, O_RDONLY | O_DIRECTORY, 0) {
+    let directory = match open_child(dirfd, name, RDONLY | DIRECTORY, 0) {
         Ok(fd) => fd,
         Err(error) if error.kind() == io::ErrorKind::NotFound => {
             create_directory(dirfd, name)?;
-            open_child(dirfd, name, O_RDONLY | O_DIRECTORY, 0)
+            open_child(dirfd, name, RDONLY | DIRECTORY, 0)
                 .map_err(|error| format!("unable to open the {name} directory: {error}"))?
         }
         Err(error) => return Err(format!("unable to open the {name} directory: {error}")),
@@ -166,10 +160,10 @@ pub(crate) fn create_directory(dirfd: RawFd, name: &str) -> Result<(), String> {
     Ok(())
 }
 
-/// Creates a new private file, failing if the name already exists. `O_EXCL` keeps a stale or
+/// Creates a new private file, failing if the name already exists. `EXCL` keeps a stale or
 /// planted temporary file from being written through.
 pub(crate) fn create_private_file(dirfd: RawFd, name: &str) -> Result<OwnedFd, io::Error> {
-    open_child(dirfd, name, O_WRONLY | O_CREAT | O_EXCL, 0o600)
+    open_child(dirfd, name, WRONLY | CREAT | EXCL, 0o600)
 }
 
 /// Replaces one private file atomically without leaving a reusable fixed temporary behind.
@@ -220,7 +214,7 @@ impl Drop for TemporaryFile<'_> {
 
 /// Opens an existing file for reading and refuses anything that is not a private regular file.
 pub(crate) fn open_private_file(dirfd: RawFd, name: &str) -> Result<OwnedFd, io::Error> {
-    let fd = open_child(dirfd, name, O_RDONLY, 0)?;
+    let fd = open_child(dirfd, name, RDONLY, 0)?;
     let metadata = metadata_for(&fd)?;
     if !is_safe_regular_metadata(&metadata, effective_uid()) {
         return Err(io::Error::new(
@@ -276,7 +270,7 @@ pub(crate) fn is_safe_regular_metadata(metadata: &Metadata, uid: u32) -> bool {
 /// produces would reject essentially every real one. The directory above it is already private,
 /// so the permissions on the file inside add nothing this check would gain.
 pub(crate) fn open_owned_file(dirfd: RawFd, name: &str) -> Result<OwnedFd, io::Error> {
-    let fd = open_child(dirfd, name, O_RDONLY, 0)?;
+    let fd = open_child(dirfd, name, RDONLY, 0)?;
     let metadata = metadata_for(&fd)?;
     if !metadata.is_file() || metadata.uid() != effective_uid() {
         return Err(io::Error::new(
@@ -290,12 +284,14 @@ pub(crate) fn open_owned_file(dirfd: RawFd, name: &str) -> Result<OwnedFd, io::E
 pub(crate) fn openat2(
     dirfd: RawFd,
     path: &CString,
-    flags: u64,
+    flags: c_int,
     mode: u64,
     resolve: u64,
 ) -> Result<OwnedFd, io::Error> {
+    // `open_how` is the one place the wider field is required. Callers name the flags in the width
+    // `open(2)` is written in, and the widening happens here rather than at each of their sites.
     let how = OpenHow {
-        flags,
+        flags: flags as u64,
         mode,
         resolve,
     };

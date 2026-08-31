@@ -1,6 +1,6 @@
 //! Narrow, shell-free adapters for screenshot helpers.
 
-use super::descriptor::{self, CLOEXEC};
+use super::descriptor::{self, CLOEXEC, CREAT, DIRECTORY, EXCL, NOFOLLOW, WRONLY};
 use std::env;
 use std::ffi::{CString, OsStr, c_char, c_int, c_long};
 use std::fs::{self, File};
@@ -60,11 +60,6 @@ const POLL_ERROR: i16 = 0x0008;
 const POLL_HANGUP: i16 = 0x0010;
 const POLL_INVALID: i16 = 0x0020;
 const SIGKILL: i32 = 9;
-const O_WRONLY: i32 = 0o1;
-const O_CREAT: i32 = 0o100;
-const O_EXCL: i32 = 0o200;
-const O_DIRECTORY: i32 = 0o200_000;
-const O_NOFOLLOW: i32 = 0o400_000;
 const OUTPUT_PATH_ATTEMPTS: u8 = 32;
 #[repr(C)]
 struct PollFd {
@@ -722,12 +717,12 @@ fn reserve_output_path(
         let file_name = output_file_name(target, timestamp, attempt);
         let name = c_path_component(OsStr::new(&file_name))?;
         // SAFETY: `directory_fd` is a live directory descriptor and `name` is NUL-terminated.
-        // O_EXCL atomically reserves the file while O_NOFOLLOW rejects a swapped final symlink.
+        // EXCL atomically reserves the file while NOFOLLOW rejects a swapped final symlink.
         let fd = unsafe {
             openat(
                 directory_fd.as_raw_fd(),
                 name.as_ptr(),
-                O_WRONLY | O_CREAT | O_EXCL | O_NOFOLLOW | CLOEXEC,
+                WRONLY | CREAT | EXCL | NOFOLLOW | CLOEXEC,
                 0o600_u32,
             )
         };
@@ -760,7 +755,7 @@ fn open_screenshot_directory(home: &Path) -> Result<File, String> {
 fn open_root_directory() -> Result<File, String> {
     let root = c"/";
     // SAFETY: `root` is a static NUL-terminated path and successful calls return an owned fd.
-    let fd = unsafe { open(root.as_ptr(), O_DIRECTORY | O_NOFOLLOW | CLOEXEC) };
+    let fd = unsafe { open(root.as_ptr(), DIRECTORY | NOFOLLOW | CLOEXEC) };
     if fd < 0 {
         return Err(format!(
             "unable to open filesystem root for screenshot output: {}",
@@ -790,13 +785,13 @@ fn open_or_create_directory(parent: &File, component: &str) -> Result<File, Stri
 }
 
 fn open_directory(parent: &File, component: CString, label: &str) -> Result<File, String> {
-    // SAFETY: `parent` remains open and `component` is NUL-terminated. O_NOFOLLOW rejects
-    // symlinks and O_DIRECTORY ensures each resolved component is a directory.
+    // SAFETY: `parent` remains open and `component` is NUL-terminated. NOFOLLOW rejects
+    // symlinks and DIRECTORY ensures each resolved component is a directory.
     let fd = unsafe {
         openat(
             parent.as_raw_fd(),
             component.as_ptr(),
-            O_DIRECTORY | O_NOFOLLOW | CLOEXEC,
+            DIRECTORY | NOFOLLOW | CLOEXEC,
         )
     };
     if fd < 0 {

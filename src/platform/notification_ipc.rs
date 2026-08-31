@@ -4,8 +4,8 @@
 //! descriptor-relative runtime directory policy and only accepts one fixed request.
 
 use crate::platform::secure_dir::{
-    DirectoryAccess, O_CREAT, O_DIRECTORY, O_RDONLY, O_RDWR, effective_uid, literal_name,
-    open_child, open_or_create_directory, open_root, validate_directory_fd,
+    DirectoryAccess, effective_uid, literal_name, open_child, open_or_create_directory, open_root,
+    validate_directory_fd,
 };
 use crate::platform::timer::{POLLERR, POLLHUP, POLLIN, POLLNVAL, POLLOUT, PollFd, poll};
 use std::ffi::{c_char, c_int, c_uint, c_void};
@@ -16,6 +16,7 @@ use std::os::unix::fs::{FileTypeExt, MetadataExt};
 use std::time::{Duration, Instant};
 
 use super::descriptor::{CLOEXEC, NONBLOCK};
+use super::descriptor::{CREAT, DIRECTORY, RDONLY, RDWR};
 
 const AF_UNIX: c_int = 1;
 const SOCK_SEQPACKET: c_int = 5;
@@ -105,7 +106,7 @@ impl Server {
         let lock = open_child(
             runtime.directory.as_raw_fd(),
             LOCK_NAME,
-            O_RDWR | O_CREAT,
+            RDWR | CREAT,
             0o600,
         )
         .map_err(|error| format!("unable to create notification listener lock: {error}"))?;
@@ -271,7 +272,7 @@ impl RuntimeDirectory {
         let directory = open_child(
             root.as_raw_fd(),
             APPLICATION_DIRECTORY,
-            O_RDONLY | O_DIRECTORY,
+            RDONLY | DIRECTORY,
             0,
         )
         .map_err(|_| "notification runtime directory is unavailable".to_string())?;

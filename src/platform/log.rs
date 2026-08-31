@@ -21,10 +21,10 @@
 //! output is its output. A shell that only reports to a descriptor nobody is reading is back to
 //! having no log at all.
 
+use super::descriptor::{APPEND, CREAT, RDONLY, WRONLY};
 use crate::platform::local_time::local_time;
 use crate::platform::secure_dir::{
-    DirectoryAccess, O_APPEND, O_CREAT, O_RDONLY, O_WRONLY, open_child, open_or_create_directory,
-    rename_child,
+    DirectoryAccess, open_child, open_or_create_directory, rename_child,
 };
 use crate::platform::state_dir::{APPLICATION_DIRECTORY, open_state_home, resolve_state_root};
 use std::ffi::OsStr;
@@ -154,7 +154,7 @@ fn debug_requested(value: Option<&OsStr>) -> bool {
 /// The opened file, or `None` when it could not be opened. Resolved once and never reopened.
 ///
 /// Written through a shared reference from whatever thread has a line, which is safe because the
-/// descriptor is `O_APPEND` and every line is handed to one `write_all`: the kernel places an
+/// descriptor is `APPEND` and every line is handed to one `write_all`: the kernel places an
 /// appending write at the end of the file as one act, so two threads cannot interleave halves of
 /// two lines. Nothing here waits on a lock, which is what makes it callable from the event loop.
 static FILE: OnceLock<Option<File>> = OnceLock::new();
@@ -188,7 +188,7 @@ fn open_log_file() -> Result<File, String> {
 /// Opens the file inside an already-chosen directory, so callers and tests never have to mutate
 /// the process environment to pick one.
 fn open_log_file_in(directory: RawFd) -> Result<File, String> {
-    let full = open_child(directory, LOG_NAME, O_RDONLY, 0)
+    let full = open_child(directory, LOG_NAME, RDONLY, 0)
         .ok()
         .and_then(|fd| File::from(fd).metadata().ok())
         .is_some_and(|metadata| metadata.len() >= SIZE_LIMIT);
@@ -198,7 +198,7 @@ fn open_log_file_in(directory: RawFd) -> Result<File, String> {
         // whole feature for the tidiness of its history.
         let _ = rename_child(directory, LOG_NAME, ROTATED_NAME);
     }
-    open_child(directory, LOG_NAME, O_WRONLY | O_CREAT | O_APPEND, 0o600)
+    open_child(directory, LOG_NAME, WRONLY | CREAT | APPEND, 0o600)
         .map(File::from)
         .map_err(|error| format!("unable to open {LOG_NAME}: {error}"))
 }

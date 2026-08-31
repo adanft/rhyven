@@ -11,6 +11,7 @@
 //! unreadable or unrecognised file is not an error worth reporting — the shell falls back to its
 //! default and keeps going.
 
+use super::descriptor::{DIRECTORY, RDONLY};
 use super::log::{self, Level};
 use super::secure_dir::{
     DirectoryAccess, atomic_replace_private, effective_uid, open_child, open_or_create_directory,
@@ -34,8 +35,6 @@ const WALLPAPER_FILE: &str = "wallpaper";
 /// A preference is short — a theme key, a path. The cap exists so a file replaced by something
 /// enormous cannot be read into memory before being rejected.
 const MAX_BYTES: usize = 4096;
-const O_RDONLY: u64 = 0;
-const O_DIRECTORY: u64 = 0o200_000;
 
 /// What a bounded catalogue read found.
 pub(crate) enum CatalogueRead {
@@ -312,7 +311,7 @@ fn open_existing_directory_from(root: ConfigRoot) -> Option<Directory> {
 }
 
 fn open_existing_child(parent: &OwnedFd, name: &str, access: DirectoryAccess) -> Option<OwnedFd> {
-    let directory = open_child(parent.as_raw_fd(), name, O_RDONLY | O_DIRECTORY, 0).ok()?;
+    let directory = open_child(parent.as_raw_fd(), name, RDONLY | DIRECTORY, 0).ok()?;
     validate_directory_fd(&directory, effective_uid(), access).ok()?;
     Some(directory)
 }

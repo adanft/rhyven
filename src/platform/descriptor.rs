@@ -33,6 +33,21 @@ pub(super) const CLOEXEC: c_int = 0o2000000;
 /// coming.
 pub(super) const NONBLOCK: c_int = 0o4000;
 
+/// The `open(2)` flags this shell asks for, in the width the call takes.
+///
+/// `secure_dir` had declared these as `u64` for `openat2`'s `open_how`, `screenshot` as `i32` for
+/// plain `open`, and `preferences` had declared two of them a second time rather than importing
+/// the ones already there. Three widths and one set of numbers: the width belongs to whichever ABI
+/// is being called, and the numbers belong here.
+pub(super) const RDONLY: c_int = 0;
+pub(super) const WRONLY: c_int = 1;
+pub(super) const RDWR: c_int = 2;
+pub(super) const CREAT: c_int = 0o100;
+pub(super) const EXCL: c_int = 0o200;
+pub(super) const APPEND: c_int = 0o2000;
+pub(super) const NOFOLLOW: c_int = 0o400000;
+pub(super) const DIRECTORY: c_int = 0o200000;
+
 /// `F_GETFL` and `F_SETFL` from `fcntl(2)`, the only two commands this shell issues.
 const GET_FLAGS: c_int = 3;
 const SET_FLAGS: c_int = 4;
@@ -75,7 +90,41 @@ mod tests {
     fn the_flags_are_the_ones_the_kernel_documents() {
         assert_eq!(CLOEXEC, 524_288, "O_CLOEXEC");
         assert_eq!(NONBLOCK, 2_048, "O_NONBLOCK");
-        assert_eq!(CLOEXEC & NONBLOCK, 0, "they are separate bits");
+        assert_eq!(CREAT, 64, "O_CREAT");
+        assert_eq!(EXCL, 128, "O_EXCL");
+        assert_eq!(APPEND, 1_024, "O_APPEND");
+        assert_eq!(DIRECTORY, 65_536, "O_DIRECTORY");
+        assert_eq!(NOFOLLOW, 131_072, "O_NOFOLLOW");
+    }
+
+    /// The access modes are the three the kernel numbers, and they are not bits.
+    ///
+    /// `O_RDONLY` is zero, so `flags & RDONLY` is always false: the access mode is read out of the
+    /// low two bits with a mask, never tested with an `and`. Anything that treated it as a bit
+    /// would be quietly wrong for every read-only open this shell does.
+    #[test]
+    fn the_access_modes_are_a_number_and_not_a_bitfield() {
+        assert_eq!([RDONLY, WRONLY, RDWR], [0, 1, 2]);
+        for flag in [CREAT, EXCL, APPEND, NOFOLLOW, DIRECTORY, CLOEXEC, NONBLOCK] {
+            assert_eq!(flag.count_ones(), 1, "{flag} is not a single bit");
+            assert_eq!(flag & RDWR, 0, "{flag} overlaps the access mode");
+        }
+    }
+
+    /// Every flag is its own bit, so combining them loses nothing.
+    #[test]
+    fn no_two_flags_share_a_bit() {
+        let flags = [CREAT, EXCL, APPEND, NOFOLLOW, DIRECTORY, CLOEXEC, NONBLOCK];
+        let mut seen = 0;
+        for flag in flags {
+            assert_eq!(seen & flag, 0, "{flag} repeats a bit already taken");
+            seen |= flag;
+        }
+        assert_eq!(
+            seen.count_ones(),
+            flags.len() as u32,
+            "as many bits as there are flags"
+        );
     }
 
     /// The whole point, stated as the behaviour rather than as the flag: a read that has nothing
@@ -116,9 +165,6 @@ mod tests {
     /// is a flag `F_SETFL` does change and therefore one an assignment does drop.
     #[test]
     fn it_adds_the_flag_rather_than_replacing_what_was_there() {
-        /// `O_APPEND`, one of the few status flags `F_SETFL` is allowed to change.
-        const APPEND: c_int = 0o2000;
-
         let path = std::env::temp_dir().join(format!(
             "wayface-descriptor-{}-{:?}.tmp",
             std::process::id(),
