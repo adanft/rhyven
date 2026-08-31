@@ -1052,7 +1052,7 @@ fn read_gif_color_map(input: &mut GifInput<'_>, entries: usize) -> Result<Vec<[u
     color_map
         .try_reserve_exact(entries)
         .map_err(|_| "cannot allocate GIF color map")?;
-    for color in bytes.chunks_exact(3) {
+    for color in bytes.as_chunks::<3>().0 {
         color_map.push([color[0], color[1], color[2]]);
     }
     Ok(color_map)
@@ -1790,8 +1790,10 @@ fn copy_cairo_argb32(
         .zip(pixels.chunks_exact_mut(row_bytes))
     {
         for (source_pixel, target_pixel) in source_row[..row_bytes]
-            .chunks_exact(4)
-            .zip(target_row.chunks_exact_mut(4))
+            .as_chunks::<4>()
+            .0
+            .iter()
+            .zip(target_row.as_chunks_mut::<4>().0.iter_mut())
         {
             target_pixel.copy_from_slice(&cairo_argb32_to_straight_rgba(source_pixel));
         }
@@ -2163,7 +2165,7 @@ mod tests {
 
         let bytes = encoded.as_bytes();
         let mut decoded = Vec::with_capacity(bytes.len() / 4 * 3);
-        for chunk in bytes.chunks_exact(4) {
+        for chunk in bytes.as_chunks::<4>().0 {
             let group = (u32::from(value(chunk[0])) << 18)
                 | (u32::from(value(chunk[1])) << 12)
                 | (u32::from(value(chunk[2])) << 6)
@@ -2388,7 +2390,9 @@ mod tests {
         assert!(
             thumbnail
                 .pixels
-                .chunks_exact(4)
+                .as_chunks::<4>()
+                .0
+                .iter()
                 .all(|pixel| pixel[3] == 255)
         );
         assert!(thumbnail.pixels[0] > thumbnail.pixels[2]);
@@ -2407,7 +2411,9 @@ mod tests {
         assert!(
             thumbnail
                 .pixels
-                .chunks_exact(4)
+                .as_chunks::<4>()
+                .0
+                .iter()
                 .all(|pixel| pixel[3] == 255)
         );
         fs::remove_dir_all(root).unwrap();

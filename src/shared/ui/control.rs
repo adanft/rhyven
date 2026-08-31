@@ -28,6 +28,9 @@ pub(crate) const SIZE: f32 = 24.0;
 /// surface: a mark set at [`SIZE`] fills the circle edge to edge and reads as a glyph somebody drew
 /// a ring around.
 pub(crate) const GLYPH_SIZE: f32 = METRICS.typography.caption;
+/// Held here rather than in a test, where it sat as an assertion between two constants that the
+/// compiler folded away: it can only be true or unbuildable, and this is the file that decides it.
+const _: () = assert!(GLYPH_SIZE < SIZE);
 
 /// The mark that puts something away: a toast, and the question a modal is asking.
 ///

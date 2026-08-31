@@ -826,7 +826,7 @@ mod tests {
             .map(|text| text.content.as_str())
             .collect();
         assert!(
-            !labels.iter().any(|content| *content == "Steam"),
+            !labels.contains(&"Steam"),
             "no application name is drawn: {labels:?}"
         );
     }

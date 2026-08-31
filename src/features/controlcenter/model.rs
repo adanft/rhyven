@@ -3047,8 +3047,7 @@ mod tests {
         );
         let available = rows
             .iter()
-            .filter(|row| row.id == ControlId::WifiNetworks)
-            .next_back()
+            .rfind(|row| row.id == ControlId::WifiNetworks)
             .expect("an available list");
         let ControlKind::Devices { options } = &available.kind else {
             unreachable!()

@@ -75,7 +75,7 @@ pub(crate) fn pixmap_to_pixels(width: i32, height: i32, argb: &[u8]) -> Option<I
         return None;
     }
     let mut pixels = Vec::with_capacity(expected);
-    for chunk in argb.chunks_exact(4) {
+    for chunk in argb.as_chunks::<4>().0 {
         pixels.extend_from_slice(&[chunk[1], chunk[2], chunk[3], chunk[0]]);
     }
     Some(IconPixels {

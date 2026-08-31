@@ -63,7 +63,8 @@ pub(super) fn decode_bmp_source(bytes: &[u8]) -> Result<IconPixels, String> {
     // some store alpha there and some leave it zero. Taking it literally turns every image from
     // the second kind fully transparent, so it counts only when at least one pixel disagrees with
     // the rest — which is the difference between a file that carries alpha and one that does not.
-    let alpha_carries_meaning = header.depth == 32 && pixels.chunks_exact(4).any(|px| px[3] != 0);
+    let alpha_carries_meaning =
+        header.depth == 32 && pixels.as_chunks::<4>().0.iter().any(|px| px[3] != 0);
 
     for row in 0..rows {
         // A negative height means the rows are stored top down. Both orders are ordinary files;
@@ -85,7 +86,7 @@ fn write_row(
     palette: &[[u8; 4]],
     alpha_carries_meaning: bool,
 ) -> Result<(), String> {
-    for (index, pixel) in target.chunks_exact_mut(4).enumerate() {
+    for (index, pixel) in target.as_chunks_mut::<4>().0.iter_mut().enumerate() {
         let rgba = match depth {
             // Paletted. An index past the palette is a file describing a colour it did not
             // supply, which is a defect rather than a colour worth guessing.
@@ -204,7 +205,9 @@ impl Header {
         // rather than read as alpha: a palette entry that came back transparent would be one this
         // reader invented.
         Ok(table
-            .chunks_exact(4)
+            .as_chunks::<4>()
+            .0
+            .iter()
             .map(|entry| [entry[2], entry[1], entry[0], 0xff])
             .collect())
     }
@@ -418,10 +421,18 @@ mod tests {
             assert_eq!((icon.width, icon.height), (64, 48), "{}", path.display());
             assert_eq!(icon.pixels.len(), 64 * 48 * 4);
             // A gradient is opaque everywhere and never one flat colour.
-            assert!(icon.pixels.chunks_exact(4).all(|px| px[3] == 0xff));
             assert!(
                 icon.pixels
-                    .chunks_exact(4)
+                    .as_chunks::<4>()
+                    .0
+                    .iter()
+                    .all(|px| px[3] == 0xff)
+            );
+            assert!(
+                icon.pixels
+                    .as_chunks::<4>()
+                    .0
+                    .iter()
                     .any(|px| px[0] != icon.pixels[0])
             );
             seen += 1;

@@ -89,7 +89,7 @@ impl TextInput {
             return (display <= self.text.len() && self.text.is_char_boundary(display))
                 .then_some(display);
         }
-        if display % MASK.len() != 0 {
+        if !display.is_multiple_of(MASK.len()) {
             return None;
         }
         self.text

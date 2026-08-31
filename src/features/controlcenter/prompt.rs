@@ -1227,7 +1227,6 @@ mod tests {
         // circle, so a cross twice the toast's filled the surface it was supposed to sit on.
         assert_eq!(modal::CLOSE_GLYPH, control::DISMISS_GLYPH);
         assert_eq!(mark(None).size, control::GLYPH_SIZE);
-        assert!(control::GLYPH_SIZE < control::SIZE);
 
         let hover = Some(PromptTarget::Close);
         assert_eq!(pill(None).fill, toast.fill(false));

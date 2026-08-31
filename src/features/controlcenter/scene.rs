@@ -135,6 +135,9 @@ const TRACK_INSET: f32 = Theme::DEFAULT.metrics.space.lg;
 /// takes for a plateless row to read as deliberately placed rather than as a card missing its
 /// background.
 const REPORT_INSET: f32 = Theme::DEFAULT.metrics.space.xxl;
+/// The wider step the comment above claims, held where both are declared. It used to be a line in
+/// a scene test comparing two constants, which the compiler folds away before the test can run.
+const _: () = assert!(REPORT_INSET > TRACK_INSET);
 const SWITCH_WIDTH: f32 = 44.0;
 const SWITCH_HEIGHT: f32 = 24.0;
 /// A fixed box at a row's right edge for a slider's percentage. Fixed rather than measured so the
@@ -5698,7 +5701,6 @@ mod tests {
         // One row family widened, not the shared inset. The plated rows keep what they had.
         assert_eq!(TRACK_INSET, Theme::DEFAULT.metrics.space.lg);
         assert_eq!(REPORT_INSET, Theme::DEFAULT.metrics.space.xxl);
-        assert!(REPORT_INSET > TRACK_INSET);
         let plated = [Control {
             id: ControlId::Stream(7),
             ..quick_level(50)[0].clone()

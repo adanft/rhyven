@@ -548,7 +548,7 @@ fn convert_argb32_rows_to_rgba(
             .ok_or("text bitmap is too large")?,
     );
     for row in source.chunks_exact(stride).take(height) {
-        for pixel in row[..row_bytes].chunks_exact(4) {
+        for pixel in row[..row_bytes].as_chunks::<4>().0 {
             let word = u32::from_ne_bytes([pixel[0], pixel[1], pixel[2], pixel[3]]);
             pixels.push((word >> 16) as u8);
             pixels.push((word >> 8) as u8);
@@ -831,7 +831,9 @@ impl LayoutOwner {
         // SAFETY: Pango returned `count * 2` integer endpoints in its allocated result.
         let endpoints = unsafe { std::slice::from_raw_parts(ranges, count.saturating_mul(2)) };
         let result = endpoints
-            .chunks_exact(2)
+            .as_chunks::<2>()
+            .0
+            .iter()
             .map(|pair| {
                 let start = pair[0] as f32 / PANGO_SCALE as f32;
                 let end = pair[1] as f32 / PANGO_SCALE as f32;
