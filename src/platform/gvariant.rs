@@ -145,6 +145,29 @@ impl Variant {
         }
     }
 
+    /// The text of a string variant, refused outright when it is longer than `limit` bytes.
+    ///
+    /// The bound is checked against the length GLib reports before anything is copied, which is
+    /// the point of having it: a sender that is not this shell chooses how long its strings are,
+    /// and one that sends a megabyte should cost a comparison rather than a megabyte. Reading
+    /// with [`Self::as_string`] and measuring afterwards has already paid for it.
+    pub(crate) fn as_string_within(&self, limit: usize) -> Option<String> {
+        if !self.is("s") && !self.is("o") {
+            return None;
+        }
+        let mut length: usize = 0;
+        // SAFETY: the variant is a string type, checked above; GLib returns a borrowed pointer
+        // valid for as long as this variant lives, and nothing is copied until the length passes.
+        unsafe {
+            let raw = g_variant_get_string(self.0, &mut length);
+            if raw.is_null() || length > limit {
+                return None;
+            }
+            let bytes = std::slice::from_raw_parts(raw.cast::<u8>(), length);
+            String::from_utf8(bytes.to_vec()).ok()
+        }
+    }
+
     pub(crate) fn as_bool(&self) -> Option<bool> {
         // SAFETY: as above.
         self.is("b")
@@ -406,6 +429,39 @@ mod tests {
         let nested = parsed("{'key-mgmt': <'sae'>}");
         assert_eq!(nested.type_string(), "a{sv}");
         assert!(nested.printed().contains("'key-mgmt': <'sae'>"));
+    }
+
+    /// The bound exists for text this shell did not write, so it has to refuse rather than
+    /// truncate: half a summary read as if it were whole is worse than none.
+    #[test]
+    fn a_string_longer_than_its_bound_is_refused_rather_than_cut_short() {
+        let text = parsed("'hunter2'");
+        assert_eq!(text.as_string_within(7).as_deref(), Some("hunter2"));
+        assert_eq!(text.as_string_within(6), None, "one byte over is over");
+        assert_eq!(text.as_string_within(0), None);
+
+        // The bound is bytes, not characters, because that is what a sender can inflate.
+        let accented = parsed("'ñ'");
+        assert_eq!(accented.as_string_within(2).as_deref(), Some("ñ"));
+        assert_eq!(
+            accented.as_string_within(1),
+            None,
+            "two bytes, one character"
+        );
+    }
+
+    /// The type check ahead of the read is what stops GLib being asked the wrong question.
+    ///
+    /// This assertion passes either way — `g_variant_get_string` on a number returns null and the
+    /// null guard catches it — so it does not prove the check is there. What the check buys is
+    /// silence: without it GLib logs its own assertion failure, which is fatal under
+    /// `G_DEBUG=fatal-criticals`. Proving that needs an isolated child process, the way the
+    /// secret agent's ordering test does; until one exists here, this note is what keeps the
+    /// check from being deleted as redundant.
+    #[test]
+    fn a_bounded_read_still_refuses_a_value_that_is_not_text() {
+        assert_eq!(parsed("@u 42").as_string_within(usize::MAX), None);
+        assert_eq!(parsed("true").as_string_within(usize::MAX), None);
     }
 
     #[test]

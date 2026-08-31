@@ -5,6 +5,7 @@ use super::model::{
     NotificationAction, NotificationId, NotificationRequest, Timeout, Urgency, openable_path,
 };
 use crate::platform::glib_context::GlibContext;
+use crate::platform::gvariant::Variant;
 use crate::platform::icon::IconPixels;
 use std::cell::{Cell, RefCell};
 use std::collections::VecDeque;
@@ -31,12 +32,12 @@ const CAPABILITIES: [&CStr; 3] = [c"actions", c"body", c"body-hyperlinks"];
 /// Wayface's own, rather than one of the specification's. Nothing standard means "this
 /// notification is about this file", and reading a value that means something else — an icon
 /// path, say — would put an Open button on every notification that happened to carry one.
-const FILE_HINT: &CStr = c"x-wayface-file";
+const FILE_HINT: &str = "x-wayface-file";
 /// The notification's own picture, named rather than attached.
 ///
 /// Two spellings, because the hyphenated one is the specification's and the underscored one is
 /// what older senders still write — the same split `image-data` and `icon_data` already carry.
-const IMAGE_PATH_HINTS: [&CStr; 2] = [c"image-path", c"image_path"];
+const IMAGE_PATH_HINTS: [&str; 2] = ["image-path", "image_path"];
 /// The one URI scheme the specification allows wherever an icon may be named.
 const FILE_URI_PREFIX: &str = "file://";
 
@@ -77,20 +78,6 @@ static VTABLE: GDbusInterfaceVTable = GDbusInterfaceVTable {
 };
 
 unsafe extern "C" {
-    fn g_variant_unref(value: *mut c_void);
-    fn g_variant_n_children(value: *mut c_void) -> usize;
-    fn g_variant_get_child_value(value: *mut c_void, index: usize) -> *mut c_void;
-    fn g_variant_get_type_string(value: *mut c_void) -> *const c_char;
-    fn g_variant_get_string(value: *mut c_void, length: *mut usize) -> *const c_char;
-    fn g_variant_get_byte(value: *mut c_void) -> u8;
-    fn g_variant_get_boolean(value: *mut c_void) -> c_int;
-    fn g_variant_lookup_value(
-        dictionary: *mut c_void,
-        key: *const c_char,
-        expected: *const c_void,
-    ) -> *mut c_void;
-    fn g_variant_get_uint32(value: *mut c_void) -> u32;
-    fn g_variant_get_int32(value: *mut c_void) -> i32;
     fn g_variant_new_uint32(value: u32) -> *mut c_void;
     fn g_variant_new_string(value: *const c_char) -> *mut c_void;
     fn g_variant_new_strv(value: *const *const c_char, length: isize) -> *mut c_void;
@@ -525,16 +512,21 @@ unsafe extern "C" fn method_call(
     };
     let method =
         unsafe { method.as_ref() }.and_then(|_| unsafe { CStr::from_ptr(method).to_str().ok() });
-    let request = match method {
-        Some("Notify") => parse_notify(parameters).map(|request| DbusRequest::Notify {
-            invocation,
-            request: Box::new(request),
-        }),
-        Some("CloseNotification") => {
-            parse_close(parameters).map(|id| DbusRequest::Close { invocation, id })
+    // SAFETY: GDBus holds the arguments for the duration of the call, so a reference taken here
+    // is live, and it is released when this borrow goes out of scope.
+    let arguments = unsafe { Variant::borrowed(parameters) };
+    let request = match (method, arguments.as_ref()) {
+        (Some("Notify"), Some(arguments)) => {
+            parse_notify(arguments).map(|request| DbusRequest::Notify {
+                invocation,
+                request: Box::new(request),
+            })
         }
-        Some("GetCapabilities") => Ok(DbusRequest::Capabilities { invocation }),
-        Some("GetServerInformation") => Ok(DbusRequest::ServerInformation { invocation }),
+        (Some("CloseNotification"), Some(arguments)) => {
+            parse_close(arguments).map(|id| DbusRequest::Close { invocation, id })
+        }
+        (Some("GetCapabilities"), _) => Ok(DbusRequest::Capabilities { invocation }),
+        (Some("GetServerInformation"), _) => Ok(DbusRequest::ServerInformation { invocation }),
         _ => Err(()),
     };
     let refusal = match request {
@@ -570,22 +562,16 @@ fn push(state: &CallbackState, request: DbusRequest) {
     state.mailbox.borrow_mut().push_back(request);
 }
 
-fn parse_close(parameters: *mut c_void) -> Result<u32, ()> {
-    let value = child(parameters, 0)?;
-    let id = if type_is(value, c"u") {
-        unsafe { g_variant_get_uint32(value) }
-    } else {
-        0
-    };
-    // SAFETY: child() returned an owned GVariant reference.
-    unsafe { g_variant_unref(value) };
-    (child_count(parameters) == 1 && id != 0)
-        .then_some(id)
-        .ok_or(())
+fn parse_close(parameters: &Variant) -> Result<u32, ()> {
+    let id = parameters
+        .child(0)
+        .and_then(|value| value.as_u32())
+        .unwrap_or(0);
+    (parameters.count() == 1 && id != 0).then_some(id).ok_or(())
 }
 
-fn parse_notify(parameters: *mut c_void) -> Result<NotificationRequest, ()> {
-    if child_count(parameters) != 8 {
+fn parse_notify(parameters: &Variant) -> Result<NotificationRequest, ()> {
+    if parameters.count() != 8 {
         return Err(());
     }
     // Decode all bounded strings before retaining any other child reference. A rejected string
@@ -597,10 +583,10 @@ fn parse_notify(parameters: *mut c_void) -> Result<NotificationRequest, ()> {
     // presentation, or durable storage — ever holds raw sender markup. The summary is a
     // single line of plain text by specification and carries no markup to strip.
     let sanitized = markup::sanitize(&bounded_string(parameters, 4)?);
-    let replaces = child(parameters, 1)?;
-    let actions = child(parameters, 5)?;
-    let hints = child(parameters, 6)?;
-    let timeout_value = child(parameters, 7)?;
+    let replaces = parameters.child(1).ok_or(())?;
+    let actions = parameters.child(5).ok_or(())?;
+    let hints = parameters.child(6).ok_or(())?;
+    let timeout_value = parameters.child(7).ok_or(())?;
     // Only the wire types are checked here, never the encoded size of the dictionary or the
     // action array. What has to stay bounded is what Wayface *retains*, and each of those is
     // capped where it is read: every string by MAX_NOTIFY_STRING_BYTES and the actions by
@@ -609,31 +595,24 @@ fn parse_notify(parameters: *mut c_void) -> Result<NotificationRequest, ()> {
     // sends tens of kilobytes of bitmap Wayface deliberately ignores, and the notification
     // itself was thrown away with them. GDBus has already decoded and bounded the message by
     // the time this runs, so refusing it here frees nothing.
-    let valid = type_is(replaces, c"u")
-        && type_is(actions, c"as")
-        && type_is(hints, c"a{sv}")
-        && type_is(timeout_value, c"i");
+    let valid = replaces.is("u") && actions.is("as") && hints.is("a{sv}") && timeout_value.is("i");
     let replaces_id = valid
-        .then(|| NotificationId::new(unsafe { g_variant_get_uint32(replaces) }))
+        .then(|| replaces.as_u32().and_then(NotificationId::new))
         .flatten();
-    let timeout = valid.then(|| unsafe { g_variant_get_int32(timeout_value) });
-    // SAFETY: `hints` is a live a{sv} dictionary for the rest of this scope.
-    // SAFETY: `hints` is a live a{sv} dictionary for the rest of this scope.
+    let timeout = valid.then(|| timeout_value.as_i32()).flatten();
     let (urgency, resident, transient, desktop_entry, image, image_path, file) = if valid {
-        unsafe {
-            (
-                parse_urgency(hints),
-                parse_flag(hints, c"resident"),
-                parse_flag(hints, c"transient"),
-                parse_text_hint(hints, c"desktop-entry").unwrap_or_default(),
-                parse_image(hints),
-                parse_image_path(hints),
-                // A path only, never a URL: what this becomes is a button that hands the value
-                // to an opener, and an opener told to reach a scheme reaches somewhere the
-                // notification did not name.
-                parse_text_hint(hints, FILE_HINT).filter(|path| openable_path(path)),
-            )
-        }
+        (
+            parse_urgency(&hints),
+            parse_flag(&hints, "resident"),
+            parse_flag(&hints, "transient"),
+            parse_text_hint(&hints, "desktop-entry").unwrap_or_default(),
+            parse_image(&hints),
+            parse_image_path(&hints),
+            // A path only, never a URL: what this becomes is a button that hands the value
+            // to an opener, and an opener told to reach a scheme reaches somewhere the
+            // notification did not name.
+            parse_text_hint(&hints, FILE_HINT).filter(|path| openable_path(path)),
+        )
     } else {
         (
             Urgency::Normal,
@@ -646,17 +625,10 @@ fn parse_notify(parameters: *mut c_void) -> Result<NotificationRequest, ()> {
         )
     };
     let parsed_actions = if valid {
-        parse_actions(actions)
+        parse_actions(&actions)
     } else {
         Vec::new()
     };
-    // SAFETY: Each child was returned with a new owned reference.
-    unsafe {
-        g_variant_unref(replaces);
-        g_variant_unref(actions);
-        g_variant_unref(hints);
-        g_variant_unref(timeout_value);
-    }
     let timeout = timeout.ok_or(())?;
     // The specification's own order of precedence, settled here rather than carried onward as a
     // second field: attached pixels outrank a named picture, a named picture outranks the
@@ -696,8 +668,8 @@ const fn admits(queued: usize) -> bool {
 /// A trailing unpaired entry, an over-long string, or more than the capped number of pairs
 /// drops only the offending actions. Rejecting the whole notification would cost the user the
 /// summary and body too, and losing one button is the smaller failure.
-fn parse_actions(actions: *mut c_void) -> Vec<NotificationAction> {
-    let count = child_count(actions);
+fn parse_actions(actions: &Variant) -> Vec<NotificationAction> {
+    let count = actions.count();
     let mut parsed = Vec::new();
     let mut index = 0;
     while index + 1 < count && parsed.len() < MAX_ACTION_PAIRS {
@@ -720,24 +692,11 @@ fn parse_actions(actions: *mut c_void) -> Vec<NotificationAction> {
 /// Reads one allowlisted hint. Every other hint stays ignored, and an absent or mistyped value
 /// yields `None` so callers fall back to a documented default rather than guessing.
 ///
-/// # Safety
-/// `hints` must be a live `a{sv}` dictionary.
-unsafe fn hint<T>(
-    hints: *mut c_void,
-    key: &CStr,
-    expected: &CStr,
-    read: unsafe fn(*mut c_void) -> T,
-) -> Option<T> {
-    // SAFETY: the caller guarantees a live dictionary; lookup returns an owned value or null.
-    let value = unsafe { g_variant_lookup_value(hints, key.as_ptr(), ptr::null()) };
-    if value.is_null() {
-        return None;
-    }
-    // SAFETY: the reader runs only after the value matched its expected type.
-    let parsed = type_is(value, expected).then(|| unsafe { read(value) });
-    // SAFETY: g_variant_lookup_value returned an owned reference.
-    unsafe { g_variant_unref(value) };
-    parsed
+/// The type is not named here. Every accessor below refuses a value that is not its own type, so
+/// stating the expected signature a second time only adds a place for the two to disagree —
+/// which is what the readers this replaced did, each carrying its own spelling of `s` or `y`.
+fn hint(hints: &Variant, key: &str) -> Option<Variant> {
+    hints.lookup(key)
 }
 
 /// The largest attached image accepted before anything is copied.
@@ -760,52 +719,21 @@ const IMAGE_BITS_PER_SAMPLE: i32 = 8;
 ///
 /// # Safety
 /// `hints` must be a live `a{sv}` dictionary.
-unsafe fn parse_image(hints: *mut c_void) -> Option<IconPixels> {
+fn parse_image(hints: &Variant) -> Option<IconPixels> {
     // `image-data` is the current spelling; `icon_data` is what older senders still use, and the
     // structure behind both is identical.
-    for key in [c"image-data", c"icon_data"] {
-        // SAFETY: the caller guarantees a live dictionary, and the reader runs only after the
-        // value matched the structure the specification defines.
-        if let Some(image) = unsafe { hint(hints, key, c"(iiibiiay)", read_image) }.flatten() {
-            return Some(image);
-        }
-    }
-    None
+    ["image-data", "icon_data"]
+        .into_iter()
+        .find_map(|key| hint(hints, key).and_then(|value| read_image(&value)))
 }
 
 /// Decodes one `(iiibiiay)`: width, height, rowstride, alpha, bits per sample, channels, data.
-///
-/// # Safety
-/// `value` must be a live variant of exactly that type.
-unsafe fn read_image(value: *mut c_void) -> Option<IconPixels> {
-    // SAFETY: the type was checked before this ran, so all seven members exist.
-    let (width, height, rowstride, has_alpha, bits, channels, data) = unsafe {
-        let field = |index| g_variant_get_child_value(value, index);
-        let numbers = |index| {
-            let child = field(index);
-            let number = g_variant_get_int32(child);
-            g_variant_unref(child);
-            number
-        };
-        let alpha = {
-            let child = field(3);
-            let alpha = g_variant_get_boolean(child) != 0;
-            g_variant_unref(child);
-            alpha
-        };
-        (
-            numbers(0),
-            numbers(1),
-            numbers(2),
-            alpha,
-            numbers(4),
-            numbers(5),
-            field(6),
-        )
-    };
-    let bytes = unsafe { image_bytes(data) };
-    // SAFETY: the array was owned by this scope.
-    unsafe { g_variant_unref(data) };
+fn read_image(value: &Variant) -> Option<IconPixels> {
+    let number = |index| value.child(index).and_then(|child| child.as_i32());
+    let (width, height, rowstride, bits, channels) =
+        (number(0)?, number(1)?, number(2)?, number(4)?, number(5)?);
+    let has_alpha = value.child(3).and_then(|child| child.as_bool())?;
+    let bytes = image_bytes(&value.child(6)?);
     let straight = to_rgba(
         ImageShape {
             width,
@@ -826,27 +754,14 @@ unsafe fn read_image(value: *mut c_void) -> Option<IconPixels> {
 }
 
 /// Copies a `ay` array out of GLib, refusing one too large to be an avatar before allocating.
-///
-/// # Safety
-/// `array` must be a live byte array.
-unsafe fn image_bytes(array: *mut c_void) -> Option<Vec<u8>> {
-    // SAFETY: the caller guarantees a live array of bytes.
-    let count = unsafe { g_variant_n_children(array) };
+fn image_bytes(array: &Variant) -> Option<Vec<u8>> {
+    let count = array.count();
     // Four channels at the largest edge this accepts. Anything past it is refused before a byte
     // is copied, which is the point of checking here rather than after.
     if count > (MAX_IMAGE_EDGE as usize) * (MAX_IMAGE_EDGE as usize) * 4 {
         return None;
     }
-    let mut bytes = Vec::with_capacity(count);
-    for index in 0..count {
-        // SAFETY: every index below the child count exists and is a byte.
-        unsafe {
-            let child = g_variant_get_child_value(array, index);
-            bytes.push(g_variant_get_byte(child));
-            g_variant_unref(child);
-        }
-    }
-    Some(bytes)
+    array.as_bytes()
 }
 
 /// How a sender described the bytes it attached.
@@ -904,12 +819,8 @@ fn to_rgba(shape: ImageShape, bytes: &[u8]) -> Option<Vec<u8>> {
     Some(rgba)
 }
 
-/// # Safety
-/// `hints` must be a live `a{sv}` dictionary.
-unsafe fn parse_urgency(hints: *mut c_void) -> Urgency {
-    // SAFETY: the caller guarantees a live dictionary, and the reader only runs after the
-    // value has been confirmed to be a byte.
-    let level = unsafe { hint(hints, c"urgency", c"y", |value| g_variant_get_byte(value)) };
+fn parse_urgency(hints: &Variant) -> Urgency {
+    let level = hint(hints, "urgency").and_then(|value| value.as_u8());
     match level {
         Some(0) => Urgency::Low,
         Some(2) => Urgency::Critical,
@@ -918,32 +829,17 @@ unsafe fn parse_urgency(hints: *mut c_void) -> Urgency {
 }
 
 /// Reads one bounded string hint, treating an empty value as absent.
-///
-/// # Safety
-/// `hints` must be a live `a{sv}` dictionary.
-unsafe fn parse_text_hint(hints: *mut c_void, key: &CStr) -> Option<String> {
-    // SAFETY: the caller guarantees a live dictionary, and the reader only runs after the value
-    // has been confirmed to be a string.
-    let value = unsafe {
-        hint(hints, key, c"s", |value| {
-            let mut length = 0;
-            let raw = g_variant_get_string(value, &mut length);
-            (length <= MAX_NOTIFY_STRING_BYTES)
-                .then(|| CStr::from_ptr(raw).to_str().ok().map(str::to_owned))
-                .flatten()
-        })
-    }??;
-    (!value.is_empty()).then_some(value)
+fn parse_text_hint(hints: &Variant, key: &str) -> Option<String> {
+    hint(hints, key)
+        .and_then(|value| value.as_string_within(MAX_NOTIFY_STRING_BYTES))
+        .filter(|value| !value.is_empty())
 }
 
 /// The picture a notification names for itself, ready for the icon lookup to take.
-///
-/// # Safety
-/// `hints` must be a live `a{sv}` dictionary.
-unsafe fn parse_image_path(hints: *mut c_void) -> Option<String> {
+fn parse_image_path(hints: &Variant) -> Option<String> {
     IMAGE_PATH_HINTS
         .into_iter()
-        .find_map(|key| unsafe { parse_text_hint(hints, key) })
+        .find_map(|key| parse_text_hint(hints, key))
         .map(icon_source)
 }
 
@@ -993,12 +889,10 @@ fn hex_byte(pair: &[u8]) -> Option<u8> {
     Some(digit(pair.first()?)? * 16 + digit(pair.get(1)?)?)
 }
 
-/// # Safety
-/// `hints` must be a live `a{sv}` dictionary.
-unsafe fn parse_flag(hints: *mut c_void, key: &CStr) -> bool {
-    // SAFETY: the caller guarantees a live dictionary, and the reader only runs after the
-    // value has been confirmed to be a boolean.
-    unsafe { hint(hints, key, c"b", |value| g_variant_get_boolean(value) != 0) }.unwrap_or(false)
+fn parse_flag(hints: &Variant, key: &str) -> bool {
+    hint(hints, key)
+        .and_then(|value| value.as_bool())
+        .unwrap_or(false)
 }
 
 fn timeout_from_wire(timeout: i32) -> Timeout {
@@ -1012,42 +906,20 @@ fn timeout_from_wire(timeout: i32) -> Timeout {
     }
 }
 
-fn child(value: *mut c_void, index: usize) -> Result<*mut c_void, ()> {
-    // SAFETY: GVariant child access is valid after the caller checked its tuple child count.
-    let child = unsafe { g_variant_get_child_value(value, index) };
-    (!child.is_null()).then_some(child).ok_or(())
-}
-
-fn child_count(value: *mut c_void) -> usize {
-    unsafe { g_variant_n_children(value) }
-}
-
-fn type_is(value: *mut c_void, expected: &CStr) -> bool {
-    // SAFETY: GVariant returns a valid borrowed NUL-terminated type string.
-    unsafe { CStr::from_ptr(g_variant_get_type_string(value)) == expected }
-}
-
-fn bounded_string(parameters: *mut c_void, index: usize) -> Result<String, ()> {
-    let value = child(parameters, index)?;
-    let mut length = 0;
-    let string = if type_is(value, c"s") {
-        // SAFETY: The GVariant string is borrowed for the lifetime of `value`.
-        let raw = unsafe { g_variant_get_string(value, &mut length) };
-        (length <= MAX_NOTIFY_STRING_BYTES)
-            .then(|| unsafe { CStr::from_ptr(raw).to_str().ok().map(str::to_owned) })
-            .flatten()
-    } else {
-        None
-    };
-    // SAFETY: child() returned an owned GVariant reference.
-    unsafe { g_variant_unref(value) };
-    string.ok_or(())
+/// One string argument, refused rather than truncated when a sender makes it too long.
+fn bounded_string(parameters: &Variant, index: usize) -> Result<String, ()> {
+    parameters
+        .child(index)
+        .filter(|value| value.is("s"))
+        .and_then(|value| value.as_string_within(MAX_NOTIFY_STRING_BYTES))
+        .ok_or(())
 }
 
 #[cfg(test)]
 mod tests {
 
     use super::{CAPABILITIES, INTROSPECTION_XML, admits, percent_decoded};
+    use crate::platform::gvariant::Variant;
 
     #[test]
     fn capabilities_are_the_exact_end_to_end_set() {
@@ -1086,20 +958,9 @@ mod tests {
         MAX_NOTIFY_STRING_BYTES, Refusal, parse_notify, timeout_from_wire, to_rgba,
     };
     use crate::notification::model::{NotificationAction, NotificationRequest, Timeout, Urgency};
-    use std::ffi::{CStr, CString, c_char, c_void};
+    use std::ffi::CStr;
     use std::ptr;
     use std::time::Duration;
-
-    unsafe extern "C" {
-        fn g_variant_parse(
-            type_: *const c_void,
-            text: *const c_char,
-            limit: *const c_char,
-            endptr: *mut *const c_char,
-            error: *mut *mut c_void,
-        ) -> *mut c_void;
-        fn g_variant_unref(value: *mut c_void);
-    }
 
     #[test]
     fn notification_adapter_budgets_are_fixed() {
@@ -1118,29 +979,15 @@ mod tests {
         assert_eq!(timeout_from_wire(-2), Timeout::SenderDefault);
     }
 
-    fn parsed(expression: &CStr) -> Result<NotificationRequest, ()> {
-        // SAFETY: each expression is a complete valid GVariant literal; the parsed variant is
-        // released before returning.
-        let parameters = unsafe {
-            g_variant_parse(
-                ptr::null(),
-                expression.as_ptr(),
-                ptr::null(),
-                ptr::null_mut(),
-                ptr::null_mut(),
-            )
-        };
-        assert!(!parameters.is_null());
-        let request = parse_notify(parameters);
-        // SAFETY: g_variant_parse returned this owned variant above.
-        unsafe { g_variant_unref(parameters) };
-        request
+    fn parsed(expression: &str) -> Result<NotificationRequest, ()> {
+        let parameters = Variant::parsed(expression).expect("a complete GVariant literal");
+        parse_notify(&parameters)
     }
 
     #[test]
     fn notify_accepts_every_bounded_optional_field() {
         let request = parsed(
-            c"('app', uint32 0, 'icon', 'summary', 'body', ['open', 'Open'], {'urgency': <byte 2>}, int32 -1)",
+            "('app', uint32 0, 'icon', 'summary', 'body', ['open', 'Open'], {'urgency': <byte 2>}, int32 -1)",
         )
         .expect("valid Notify parameters should parse");
 
@@ -1153,7 +1000,7 @@ mod tests {
         let expression = format!(
             "('app', uint32 0, 'icon', 'summary', 'body', {array}, @a{{sv}} {{}}, int32 -1)"
         );
-        parsed(&CString::new(expression).expect("action literal has no NUL"))
+        parsed(&expression)
             .expect("valid Notify parameters should parse")
             .actions
     }
@@ -1206,7 +1053,7 @@ mod tests {
             let expression = format!(
                 "('{app}', uint32 0, '{icon}', '{summary}', '{body}', @as [], @a{{sv}} {{}}, int32 -1)"
             );
-            parsed(&CString::new(expression).expect("no NUL")).is_ok()
+            parsed(&expression).is_ok()
         };
 
         assert!(notify("app", "icon", "summary", "body"));
@@ -1259,8 +1106,7 @@ mod tests {
     fn with_hints(hints: &str) -> NotificationRequest {
         let expression =
             format!("('app', uint32 0, 'icon', 'summary', 'body', @as [], {hints}, int32 -1)");
-        parsed(&CString::new(expression).expect("hint literal has no NUL"))
-            .expect("valid Notify parameters should parse")
+        parsed(&expression).expect("valid Notify parameters should parse")
     }
 
     #[test]
@@ -1269,7 +1115,7 @@ mod tests {
             let expression = format!(
                 "('app', uint32 0, 'icon', 'summary', '{raw}', @as [], @a{{sv}} {{}}, int32 -1)"
             );
-            parsed(&CString::new(expression).expect("body literal has no NUL"))
+            parsed(&expression)
                 .expect("valid Notify parameters should parse")
                 .body
         };
@@ -1285,8 +1131,7 @@ mod tests {
     fn body_links_reach_the_reducer_with_ranges_into_the_sanitized_text() {
         let expression = "('app', uint32 0, 'icon', 'summary', \
             'see <a href=\"https://example.com\">the site</a> now', @as [], @a{sv} {}, int32 -1)";
-        let request = parsed(&CString::new(expression).expect("body literal has no NUL"))
-            .expect("valid Notify parameters should parse");
+        let request = parsed(expression).expect("valid Notify parameters should parse");
 
         assert_eq!(request.body, "see the site now");
         assert_eq!(request.body_links.len(), 1);
@@ -1355,7 +1200,7 @@ mod tests {
     #[test]
     fn the_icon_identity_reaches_the_reducer() {
         let request = parsed(
-            c"('spotify', uint32 0, 'audio-x-generic', 'summary', 'body', @as [], \
+            "('spotify', uint32 0, 'audio-x-generic', 'summary', 'body', @as [], \
               {'desktop-entry': <'spotify'>}, int32 -1)",
         )
         .expect("valid Notify parameters should parse");
@@ -1455,6 +1300,48 @@ mod tests {
         assert_eq!(heavy.urgency, Urgency::Critical);
     }
 
+    /// A hint whose value is not the type the specification gives it is ignored, not coerced.
+    ///
+    /// The check that does this sits between the lookup and the read, and it is the only thing
+    /// standing between a sender's typo and a value read as something it is not. Every reader
+    /// here falls back to a documented default, so a mistyped hint costs the hint and nothing
+    /// else — the notification still arrives.
+    #[test]
+    fn a_hint_of_the_wrong_type_is_ignored_rather_than_coerced() {
+        // Urgency is a byte. Sent as text, as a number of another width, or boxed twice, it is
+        // not read, and the notification keeps the default the specification names.
+        assert_eq!(
+            with_hints("{'urgency': <'critical'>}").urgency,
+            Urgency::Normal
+        );
+        assert_eq!(
+            with_hints("{'urgency': <uint32 2>}").urgency,
+            Urgency::Normal
+        );
+        // And sent correctly it is read, so the test above is refusing a type rather than
+        // failing to read at all.
+        assert_eq!(
+            with_hints("{'urgency': <byte 2>}").urgency,
+            Urgency::Critical
+        );
+
+        // The flags are booleans.
+        assert!(!with_hints("{'resident': <uint32 1>}").resident);
+        assert!(!with_hints("{'transient': <'yes'>}").transient);
+        assert!(with_hints("{'resident': <true>}").resident);
+
+        // And the text hints are strings.
+        assert!(
+            with_hints("{'desktop-entry': <byte 65>}")
+                .desktop_entry
+                .is_empty()
+        );
+        assert_eq!(
+            with_hints("{'desktop-entry': <'org.example.App'>}").desktop_entry,
+            "org.example.App"
+        );
+    }
+
     #[test]
     fn a_hint_value_too_long_to_retain_is_dropped_without_the_notification() {
         // Bounding what Wayface *keeps* is still the rule; it just cannot cost the record.
@@ -1492,7 +1379,7 @@ mod tests {
                 "('app', uint32 0, 'icon', 'summary', 'body', @as [], {}, int32 -1)",
                 hints.to_str().expect("utf-8 hint literal")
             );
-            parsed(&CString::new(expression).expect("hint literal has no NUL"))
+            parsed(&expression)
                 .expect("valid Notify parameters should parse")
                 .urgency
         };
@@ -1509,7 +1396,7 @@ mod tests {
                 "('app', uint32 0, 'icon', 'summary', 'body', @as [], {}, int32 -1)",
                 hints.to_str().expect("utf-8 hint literal")
             );
-            parsed(&CString::new(expression).expect("hint literal has no NUL"))
+            parsed(&expression)
                 .expect("valid Notify parameters should parse")
                 .urgency
         };
