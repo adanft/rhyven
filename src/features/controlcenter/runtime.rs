@@ -7,6 +7,9 @@ use super::model::{
     heading_control, secret_control, sectioned, wired_profiles_control,
 };
 use super::prompt::{self, EditingField, PromptLayout, PromptTarget, PromptView};
+#[cfg(test)]
+use super::scan;
+use super::scan::ScanWindow;
 use super::scene::{self, ControlTarget, Layout};
 use super::worker::{JoinReport, RefreshAdmission, RefreshWorker, SnapshotScope, WorkerAction};
 use crate::platform::apps::{self, AppEntry};
@@ -70,17 +73,6 @@ const fn slider_diverged(asked: u8, actual: u8) -> bool {
 /// act even starts. Shorter for exactly as long as something is owed, which is the rule a Wi-Fi
 /// sweep already keeps with [`SCAN_SETTLE`].
 const ATTEMPT_SETTLE: Duration = Duration::from_millis(600);
-/// The longest a Wi-Fi sweep is waited for before the panel stops waiting on it.
-///
-/// A ceiling, not a duration. How long a sweep takes is not this shell's to decide: the radio
-/// walks its own channels — fifty-one of them on this adapter — and the adapter publishes the
-/// moment it finished. Measured here that lands between nine tenths of a second and one and a
-/// quarter, and it would land somewhere else on a radio with a different band plan, which is why
-/// the number that ends a sweep is read rather than chosen.
-///
-/// This is only what ends the waiting when no reading covers the adapter any more — which is
-/// what happens if another section is opened while a sweep is out.
-const SCAN_CEILING: Duration = Duration::from_secs(5);
 
 /// How long a Bluetooth discovery this panel started is allowed to run.
 ///
@@ -350,7 +342,7 @@ pub(crate) struct ControlCenterFeature {
     apps: Option<Vec<AppEntry>>,
     /// What is in range. Empty when the radio is off, which is also when the list is not offered.
     networks: Vec<Network>,
-    wifi_scanning: bool,
+    scan: ScanWindow,
     /// Bounded turn phase owned by the feature; the scene is handed a number, never a clock.
     ///
     /// Counted in whole spokes rather than kept as a fraction: the mark it turns is a ring of
@@ -359,22 +351,12 @@ pub(crate) struct ControlCenterFeature {
     spin_step: u32,
     /// When that mark last moved, so a busy cycle cannot turn it faster than its own step.
     spin_stepped: Option<Instant>,
-    scan_deadline: Option<Instant>,
-    /// What the adapter last reported finishing before this scan was asked for.
-    ///
-    /// The scan is over when this moves. Without it the mark could only be turned by a clock,
-    /// and a clock long enough not to stop early left it turning for twenty-five seconds after a
-    /// scan that took one and a half.
-    scan_baseline: Option<i64>,
     /// When a Bluetooth discovery this panel started is given up on.
     ///
     /// The one radio whose looking has no end of its own: a Wi-Fi scan is a burst the daemon
     /// finishes, and a discovery runs until something stops it. Left alone it ran for as long as
     /// the panel was open, which is a radio kept awake by a button somebody pressed once.
     bluetooth_deadline: Option<Instant>,
-    /// The last reading of it, kept so a scan asked for while the section is shut still has
-    /// something to be measured against when it opens.
-    wifi_last_scan: Option<i64>,
     last_nonempty_networks: Vec<Network>,
     /// What the adapter knows about. Empty when the radio is off, which is also when it is not
     /// offered.
@@ -546,13 +528,10 @@ impl Default for ControlCenterFeature {
             streams: Vec::new(),
             apps: None,
             networks: Vec::new(),
-            wifi_scanning: false,
+            scan: ScanWindow::default(),
             spin_step: 0,
             spin_stepped: None,
-            scan_deadline: None,
-            scan_baseline: None,
             bluetooth_deadline: None,
-            wifi_last_scan: None,
             last_nonempty_networks: Vec::new(),
             bluetooth_devices: Vec::new(),
             adapters: bus
@@ -905,7 +884,7 @@ impl ControlCenterFeature {
                     &mut self.last_nonempty_networks,
                     &mut self.networks,
                     networks,
-                    self.wifi_scanning,
+                    self.scan.is_running(),
                 );
             }
             self.settle_wifi_scan(snapshot.wifi_last_scan);
@@ -935,8 +914,8 @@ impl ControlCenterFeature {
             self.prompt_error = Some(REASON_SILENT.to_owned());
             due = true;
         }
-        if self.wifi_scanning && self.scan_deadline.is_some_and(|deadline| now >= deadline) {
-            self.stop_wifi_scan();
+        if self.scan.has_expired(now) {
+            self.scan.stop();
             due = true;
         }
         // A discovery nobody stopped is stopped here. Unlike the Wi-Fi clock above this ends the
@@ -1241,27 +1220,14 @@ impl ControlCenterFeature {
         if !wifi_scan_available(
             self.services.wireless_enabled,
             &self.adapters,
-            self.wifi_scanning,
+            self.scan.is_running(),
         ) {
             return;
         }
         let now = Instant::now();
-        self.wifi_scanning = true;
+        self.scan.start(now);
         self.restart_spin(now);
-        self.scan_baseline = self.wifi_last_scan;
-        self.scan_deadline = Some(now + SCAN_CEILING);
         self.next_network = now + SCAN_SETTLE;
-    }
-
-    /// Stops waiting for a scan, whether or not the adapter has finished one.
-    ///
-    /// All this ends is the mark and the clock behind it. There is no stopping the scan: the
-    /// daemon exposes only a request, so the burst it started runs its course and its results
-    /// arrive on the panel's own reading either way.
-    fn stop_wifi_scan(&mut self) {
-        self.wifi_scanning = false;
-        self.scan_deadline = None;
-        self.scan_baseline = None;
     }
 
     /// Ends a sweep when the adapter reports having finished one since it was asked for.
@@ -1275,20 +1241,14 @@ impl ControlCenterFeature {
     /// `None` is not news: a reading that did not cover this says nothing about the sweep, and
     /// the ceiling is what ends one nothing is covering.
     fn settle_wifi_scan(&mut self, last: Option<i64>) {
-        let Some(last) = last else {
-            return;
-        };
-        let moved = self.wifi_last_scan != Some(last);
-        self.wifi_last_scan = Some(last);
-        if moved && self.wifi_scanning {
-            self.stop_wifi_scan();
+        if self.scan.settle(last) {
             self.next_network = Instant::now();
         }
     }
 
     /// Whether an adapter is looking for something right now.
     fn scanning(&self) -> bool {
-        self.wifi_scanning
+        self.scan.is_running()
             || self
                 .bluetooth_adapter
                 .as_ref()
@@ -1361,7 +1321,7 @@ impl ControlCenterFeature {
         }
         // A scan window owes two things: the next sweep inside it and its own end. A cycle that
         // slept past either would leave the mark turning over a radio that had stopped.
-        if let Some(deadline) = self.scan_deadline {
+        if let Some(deadline) = self.scan.deadline() {
             due = due.min(deadline);
         }
         if let Some(deadline) = self.bluetooth_deadline {
@@ -1464,14 +1424,14 @@ impl ControlCenterFeature {
                             Control {
                                 id: ControlId::WifiScan,
                                 section: None,
-                                glyph: if self.wifi_scanning {
+                                glyph: if self.scan.is_running() {
                                     GLYPH_SCAN_BUSY
                                 } else {
                                     GLYPH_SCAN_IDLE
                                 },
                                 label: "Available networks".to_owned(),
                                 kind: ControlKind::Scan {
-                                    busy: self.wifi_scanning,
+                                    busy: self.scan.is_running(),
                                     // A burst that ends on its own: asking again while it runs
                                     // would ask for what is already happening.
                                 },
@@ -1654,8 +1614,8 @@ impl ControlCenterFeature {
             // one that is not starts it. Stopping a Wi-Fi scan is local, because the daemon
             // offers no way to stop one — what it stops is this panel's waiting, and the scan
             // itself is over in about a second either way.
-            ControlIntent::RescanWifi if self.wifi_scanning => {
-                self.stop_wifi_scan();
+            ControlIntent::RescanWifi if self.scan.is_running() => {
+                self.scan.stop();
                 self.rebuild();
                 OverlayEffect::Redraw
             }
@@ -1841,13 +1801,12 @@ impl ControlCenterFeature {
             self.open_section,
             self.services.wireless_enabled,
             &self.adapters,
-            self.wifi_scanning,
+            self.scan.is_running(),
         ) {
             self.rescan_wifi();
         }
         if before == Some(Section::Wifi) && self.open_section != before {
-            self.wifi_scanning = false;
-            self.scan_deadline = None;
+            self.scan.stop();
         }
         // Opening a section is the moment its list is needed, and a reading taken while it was
         // closed did not cover it. Asking here is what makes reading by scope work at all: the
@@ -2920,13 +2879,10 @@ mod tests {
             inputs: Vec::new(),
             streams: Vec::new(),
             networks: Vec::new(),
-            wifi_scanning: false,
+            scan: ScanWindow::default(),
             spin_step: 0,
             spin_stepped: None,
-            scan_deadline: None,
-            scan_baseline: None,
             bluetooth_deadline: None,
-            wifi_last_scan: None,
             last_nonempty_networks: Vec::new(),
             bluetooth_devices: Vec::new(),
             adapters: Vec::new(),
@@ -3247,10 +3203,10 @@ mod tests {
         const {
             // Measured on this machine a sweep lands near a second, and the ceiling has to clear
             // that by enough that no ordinary radio is cut off before it finishes.
-            assert!(SCAN_CEILING.as_millis() >= 3_000);
+            assert!(scan::CEILING.as_millis() >= 3_000);
             // And the discovery is the longer of the two, because it hears devices as they get
             // round to speaking rather than all at once.
-            assert!(DISCOVERY_LIMIT.as_millis() > SCAN_CEILING.as_millis());
+            assert!(DISCOVERY_LIMIT.as_millis() > scan::CEILING.as_millis());
         }
     }
 
@@ -3258,14 +3214,12 @@ mod tests {
     #[test]
     fn pressing_a_running_scan_stops_it_in_either_radio() {
         let mut feature = fixture();
-        feature.wifi_scanning = true;
-        feature.scan_deadline = Some(Instant::now() + SCAN_CEILING);
-        feature.scan_baseline = Some(7);
+        feature.scan.start(Instant::now());
 
         feature.perform(ControlIntent::RescanWifi);
 
-        assert!(!feature.wifi_scanning, "a second press asks it to stop");
-        assert!(feature.scan_deadline.is_none());
+        assert!(!feature.scan.is_running(), "a second press asks it to stop");
+        assert!(feature.scan.deadline().is_none());
     }
 
     /// A discovery nobody stops is stopped anyway, because it has no end of its own.
@@ -3301,23 +3255,26 @@ mod tests {
     #[test]
     fn a_sweep_ends_when_the_adapter_reports_finishing_it() {
         let mut feature = fixture();
-        feature.wifi_last_scan = Some(100);
-        feature.wifi_scanning = true;
-        feature.scan_baseline = Some(100);
-        feature.scan_deadline = Some(Instant::now() + SCAN_CEILING);
+        // The panel had already read the adapter before anybody asked for a sweep; that reading
+        // is what the next one is measured against.
+        feature.settle_wifi_scan(Some(100));
+        feature.scan.start(Instant::now());
         feature.next_network = Instant::now() + Duration::from_secs(3);
 
         // A reading that did not cover it says nothing, and one from the same moment is the
         // sweep it already knew about.
         feature.settle_wifi_scan(None);
         feature.settle_wifi_scan(Some(100));
-        assert!(feature.wifi_scanning, "neither of those is a sweep ending");
+        assert!(
+            feature.scan.is_running(),
+            "neither of those is a sweep ending"
+        );
 
         // A later one is the sweep being over.
         feature.settle_wifi_scan(Some(101));
-        assert!(!feature.wifi_scanning);
+        assert!(!feature.scan.is_running());
         assert!(
-            feature.scan_deadline.is_none(),
+            feature.scan.deadline().is_none(),
             "the ceiling that would have ended it is dropped with it"
         );
         assert!(
@@ -3337,7 +3294,6 @@ mod tests {
             inputs: Some(feature.inputs.clone()),
             streams: Some(feature.streams.clone()),
             networks: Some(feature.networks.clone()),
-            wifi_last_scan: None,
             adapters: feature.adapters.clone(),
             bluetooth_adapter: feature.bluetooth_adapter.clone(),
             wired_profiles: Some(feature.wired_profiles.clone()),
@@ -3345,6 +3301,7 @@ mod tests {
             brightness: feature.brightness,
             services: feature.services.clone(),
             uptime: feature.uptime.clone(),
+            wifi_last_scan: None,
         };
         feature.worker = RefreshWorker::new_with_observer(sender, move |_scope| snapshot.clone());
         (feature, receiver)
@@ -4776,7 +4733,7 @@ mod tests {
     #[test]
     fn wifi_scanning_uses_the_animation_clock() {
         let mut feature = fixture();
-        feature.wifi_scanning = true;
+        feature.scan.start(Instant::now());
         feature.bluetooth_adapter = Some(AdapterInfo {
             name: "bluez".into(),
             powered: true,
@@ -5803,8 +5760,7 @@ mod tests {
             carrier: true,
         });
         feature.open_section = Some(Section::Wifi);
-        feature.wifi_scanning = true;
-        feature.scan_deadline = Some(Instant::now() + Duration::from_secs(1));
+        feature.scan.start(Instant::now());
         feature.rebuild();
 
         let before = feature.spin_turns();
@@ -5828,7 +5784,7 @@ mod tests {
         // The mark is a ring of discrete spokes. A phase between two of them draws every spoke
         // off its own place, which reads as the ring vibrating rather than as anything turning.
         let mut feature = fixture();
-        feature.wifi_scanning = true;
+        feature.scan.start(Instant::now());
         let step = 1.0 / motion::SPIN_SPOKES as f32;
 
         let mut seen = Vec::new();
@@ -5889,7 +5845,7 @@ mod tests {
         // is one step away and not two. Started on the first cycle instead, the mark stood still
         // for two steps at the beginning of every scan — the stutter a step is sized to avoid.
         let mut feature = fixture();
-        feature.wifi_scanning = true;
+        feature.scan.start(Instant::now());
         feature.restart_spin(Instant::now() - motion::SPIN_STEP);
 
         assert!(feature.step_spin(Instant::now()), "the first step was owed");
@@ -5901,7 +5857,7 @@ mod tests {
         // Every frame is a whole surface repainted, and between two steps the mark stands exactly
         // where it already stood: a cycle that woke for something else owes no frame at all.
         let mut feature = fixture();
-        feature.wifi_scanning = true;
+        feature.scan.start(Instant::now());
         assert!(feature.scanning());
 
         // The first cycle of a scan starts the step clock without moving anything.

@@ -3,6 +3,7 @@
 pub(crate) mod model;
 mod prompt;
 mod runtime;
+mod scan;
 pub(crate) mod scene;
 mod worker;
 
