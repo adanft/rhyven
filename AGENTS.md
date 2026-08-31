@@ -24,6 +24,9 @@ Wayface is a session-scoped Wayland shell client for an existing compositor. It 
 - `src/platform/cairo.rs`: the only module that knows shared Cairo image-surface and context C ABI details used by text and icon rasterization.
 - `src/platform/xkb.rs`: the only module that knows the xkbcommon C ABI details.
 - `src/platform/timer.rs`: the only module that knows Linux `timerfd`/`poll` C ABI details.
+- `src/platform/wake.rs`: the only module that knows Linux `eventfd` C ABI details. Every worker
+  that wakes the loop from its thread owns a `WakeChannel` and calls `signal`/`drain`; none of them
+  opens a descriptor, writes a counter, or spells the flags itself.
 - `src/runtime/notifications.rs`: the resident `wayface` service (started once, no autostart), `NotificationRuntime`. Notifications are its reason to exist: D-Bus, storage, and the toast/center surfaces. The status bar has no logic in common with notifications; it lives here as a passenger because it shares this runtime's Wayland connection, Hyprland sockets, and one listener table with the toast/center surfaces.
 - `src/runtime/overlay/session.rs`: the short-lived overlay session (`wayface launcher|screenshot|wallpaper`), one process per invocation acquired through `platform::control`. Owns its own Wayland lifecycle, input, and render pacing; shares no runtime state with the resident service.
 - `src/notification/`, `src/bar/`: feature-local model, policy, and pure layout for the resident service's two features.

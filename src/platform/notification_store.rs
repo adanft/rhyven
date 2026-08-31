@@ -16,12 +16,13 @@ use crate::platform::secure_dir::{
 use crate::platform::state_dir::{
     APPLICATION_DIRECTORY, StateRoot, open_state_home, resolve_state_root,
 };
+use crate::platform::wake::WakeChannel;
 use std::collections::hash_map::DefaultHasher;
 use std::collections::{HashMap, HashSet};
 use std::fs::File;
 use std::hash::Hasher;
 use std::io::{Read, Write};
-use std::os::fd::{AsRawFd, FromRawFd, OwnedFd, RawFd};
+use std::os::fd::{AsRawFd, OwnedFd, RawFd};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 use std::thread::{self, JoinHandle};
@@ -461,15 +462,6 @@ impl StoreRoot {
     }
 }
 
-const EFD_CLOEXEC: i32 = 0o2000000;
-const EFD_NONBLOCK: i32 = 0o4000;
-
-unsafe extern "C" {
-    fn eventfd(initval: u32, flags: i32) -> i32;
-    fn read(fd: i32, buffer: *mut u8, count: usize) -> isize;
-    fn write(fd: i32, buffer: *const u8, count: usize) -> isize;
-}
-
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) struct SaveResult {
     pub(crate) generation: u64,
@@ -492,7 +484,7 @@ struct Request {
 pub(crate) struct NotificationStoreWorker {
     request: Arc<Mutex<Option<Request>>>,
     results: Arc<Mutex<Option<SaveResult>>>,
-    wake: Arc<OwnedFd>,
+    wake: Arc<WakeChannel>,
     stop: Arc<AtomicBool>,
     parker: thread::Thread,
     thread: Option<JoinHandle<()>>,
@@ -507,13 +499,7 @@ impl NotificationStoreWorker {
     fn new_with_saver(
         saver: impl Fn(&Snapshot) -> Result<usize, String> + Send + Sync + 'static,
     ) -> Result<Self, String> {
-        // SAFETY: eventfd is called with valid flags and an initial counter of zero.
-        let fd = unsafe { eventfd(0, EFD_CLOEXEC | EFD_NONBLOCK) };
-        if fd < 0 {
-            return Err(std::io::Error::last_os_error().to_string());
-        }
-        // SAFETY: fd is a unique, successfully-created eventfd whose ownership transfers here.
-        let wake = Arc::new(unsafe { OwnedFd::from_raw_fd(fd) });
+        let wake = Arc::new(WakeChannel::new()?);
         let request = Arc::new(Mutex::new(None));
         let results = Arc::new(Mutex::new(None));
         let stop = Arc::new(AtomicBool::new(false));
@@ -561,17 +547,7 @@ impl NotificationStoreWorker {
         SaveAdmission::Accepted
     }
     pub(crate) fn drain(&mut self) -> Option<SaveResult> {
-        let mut value = 0u64;
-        loop {
-            // SAFETY: the eventfd is nonblocking and the pointer references a valid 8-byte u64.
-            let read = unsafe { read(self.fd(), &mut value as *mut u64 as *mut u8, 8) };
-            if read < 0 {
-                if std::io::Error::last_os_error().kind() == std::io::ErrorKind::WouldBlock {
-                    break;
-                }
-                break;
-            }
-        }
+        self.wake.drain();
         let result = self.results.try_lock().ok().and_then(|mut s| s.take());
         if result.as_ref().is_some_and(|r| r.error.is_some()) {
             self.disabled = true;
@@ -626,7 +602,7 @@ fn run_store_worker(
     request: Arc<Mutex<Option<Request>>>,
     results: Arc<Mutex<Option<SaveResult>>>,
     stop: Arc<AtomicBool>,
-    wake: Arc<OwnedFd>,
+    wake: Arc<WakeChannel>,
     saver: Arc<impl Fn(&Snapshot) -> Result<usize, String> + Send + Sync>,
 ) {
     loop {
@@ -650,8 +626,7 @@ fn run_store_worker(
             if let Ok(mut s) = results.lock() {
                 *s = Some(result);
             }
-            // SAFETY: the eventfd is nonblocking and the pointer references a valid 8-byte u64.
-            let _ = unsafe { write(wake.as_raw_fd(), &1u64 as *const u64 as *const u8, 8) };
+            wake.signal();
             if terminal {
                 break;
             }

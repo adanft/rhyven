@@ -1,6 +1,7 @@
 use super::model::{ControlIntent, Section};
 use super::runtime::ControlCenterSnapshot;
 use crate::platform::system_bus::SystemBus;
+use crate::platform::wake::WakeChannel;
 use crate::platform::wifi::JoinOutcome;
 use crate::platform::{audio, backlight, bluetooth, log, network_devices, system_services, wifi};
 use std::collections::VecDeque;
@@ -9,15 +10,6 @@ use std::os::fd::RawFd;
 use std::sync::mpsc::SyncSender;
 use std::sync::{Arc, Condvar, Mutex};
 use std::thread::{self, JoinHandle};
-
-unsafe extern "C" {
-    fn eventfd(initval: u32, flags: i32) -> i32;
-    fn read(fd: i32, buf: *mut u8, count: usize) -> isize;
-    fn write(fd: i32, buf: *const u8, count: usize) -> isize;
-    fn close(fd: i32) -> i32;
-}
-const EFD_CLOEXEC: i32 = 0x80000;
-const EFD_NONBLOCK: i32 = 0x800;
 
 /// What one reading has to cover.
 ///
@@ -109,7 +101,7 @@ struct Mailbox {
 }
 
 pub(crate) struct RefreshWorker {
-    wake: RawFd,
+    wake: Arc<WakeChannel>,
     state: Arc<(Mutex<Mailbox>, Condvar)>,
     thread: Option<JoinHandle<()>>,
     #[cfg(test)]
@@ -201,10 +193,8 @@ impl RefreshWorker {
         #[cfg(test)] reader: Arc<dyn Fn(SnapshotScope) -> ControlCenterSnapshot + Send + Sync>,
         #[cfg(not(test))] _reader: (),
     ) -> Option<Self> {
-        let wake = unsafe { eventfd(0, EFD_CLOEXEC | EFD_NONBLOCK) };
-        if wake < 0 {
-            return None;
-        }
+        let wake = Arc::new(WakeChannel::new().ok()?);
+        let worker_wake = Arc::clone(&wake);
         let state = Arc::new((Mutex::new(Mailbox::default()), Condvar::new()));
         let worker_state = Arc::clone(&state);
         #[cfg(test)]
@@ -259,10 +249,7 @@ impl RefreshWorker {
                         let mut mailbox = lock.lock().expect("control center worker mailbox");
                         mailbox.join = Some(reported);
                         drop(mailbox);
-                        // SAFETY: the wake descriptor is owned by this worker for its lifetime.
-                        // SAFETY: the wake descriptor is owned by this worker for its lifetime.
-                        let value = 1u64.to_ne_bytes();
-                        let _ = unsafe { write(wake, value.as_ptr(), value.len()) };
+                        worker_wake.signal();
                     }
                     #[cfg(test)]
                     let snapshot = worker_reader.as_ref()(scope);
@@ -272,8 +259,7 @@ impl RefreshWorker {
                     let mut mailbox = lock.lock().expect("control center worker mailbox");
                     publish(&mut mailbox.result, generation, snapshot);
                     drop(mailbox);
-                    let value = 1u64.to_ne_bytes();
-                    let _ = unsafe { write(wake, value.as_ptr(), value.len()) };
+                    worker_wake.signal();
                 }
             })
             .ok()?;
@@ -288,7 +274,7 @@ impl RefreshWorker {
     pub(crate) fn fd(&self) -> RawFd {
         #[cfg(test)]
         let _ = &self.observer;
-        self.wake
+        self.wake.as_raw_fd()
     }
     pub(crate) fn submit_action(
         &self,
@@ -337,8 +323,7 @@ impl RefreshWorker {
         admission
     }
     pub(crate) fn drain_event(&self) {
-        let mut bytes = [0u8; 8];
-        while unsafe { read(self.wake, bytes.as_mut_ptr(), bytes.len()) } > 0 {}
+        self.wake.drain();
     }
     pub(crate) fn take(&self) -> Option<(u64, ControlCenterSnapshot)> {
         let Ok(mut mailbox) = self.state.0.try_lock() else {
@@ -360,8 +345,7 @@ impl RefreshWorker {
         mailbox.join.take()
     }
     fn signal_event(&self) {
-        let value = 1u64.to_ne_bytes();
-        let _ = unsafe { write(self.wake, value.as_ptr(), value.len()) };
+        self.wake.signal();
     }
 }
 
@@ -375,9 +359,6 @@ impl Drop for RefreshWorker {
         drop(mailbox);
         if let Some(thread) = self.thread.take() {
             let _ = thread.join();
-        }
-        unsafe {
-            close(self.wake);
         }
     }
 }
@@ -727,6 +708,7 @@ fn read_snapshot(scope: SnapshotScope) -> ControlCenterSnapshot {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::platform::timer::{POLLIN, PollFd, poll};
     /// The answer somebody is holding a modal open for does not wait for housekeeping.
     ///
     /// It used to be handed back together with the reading taken after the action — a reading
@@ -907,8 +889,17 @@ mod tests {
         let w = RefreshWorker::new().expect("worker starts");
         let g = w.state.0.lock().expect("mailbox lock");
         assert_eq!(w.submit(SnapshotScope::default()), RefreshAdmission::Busy);
-        let mut b = [0u8; 8];
-        assert_eq!(unsafe { read(w.fd(), b.as_mut_ptr(), b.len()) }, 8);
+        // A submit that could not take the mailbox still wakes the loop, so the panel comes back
+        // for the demand it could not queue.
+        let mut poll_fd = PollFd {
+            fd: w.fd(),
+            events: POLLIN,
+            revents: 0,
+        };
+        // SAFETY: one live PollFd and a zero timeout, so this reports the current state rather
+        // than waiting for one to arrive.
+        let ready = unsafe { poll(&mut poll_fd, 1, 0) };
+        assert!(ready > 0 && poll_fd.revents & POLLIN != 0);
         drop(g);
         assert!((0..10_000).any(|_| {
             std::thread::yield_now();

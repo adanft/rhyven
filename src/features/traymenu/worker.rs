@@ -1,7 +1,8 @@
 use crate::platform::dbusmenu;
 use crate::platform::system_bus::SystemBus;
+use crate::platform::wake::WakeChannel;
 use std::collections::VecDeque;
-use std::os::fd::{AsRawFd, FromRawFd, OwnedFd, RawFd};
+use std::os::fd::RawFd;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Condvar, Mutex};
 use std::thread::{self, JoinHandle};
@@ -51,20 +52,14 @@ struct Queues {
 pub(crate) struct NavigationWorker {
     state: Arc<(Mutex<Queues>, Condvar)>,
     results: Arc<Mutex<Option<NavigationResult>>>,
-    wake: Arc<OwnedFd>,
+    wake: Arc<WakeChannel>,
     cancelled: Arc<AtomicBool>,
     thread: Option<JoinHandle<()>>,
 }
 impl NavigationWorker {
     pub(crate) fn new(service: String, menu: String) -> Result<Self, String> {
-        let fd = unsafe { eventfd(0, 0x80000 | 0x800) };
-        if fd < 0 {
-            return Err(format!(
-                "unable to create tray navigation eventfd: {}",
-                std::io::Error::last_os_error()
-            ));
-        }
-        let wake = Arc::new(unsafe { OwnedFd::from_raw_fd(fd) });
+        let wake =
+            Arc::new(WakeChannel::new().map_err(|error| format!("tray navigation {error}"))?);
         let state = Arc::new((
             Mutex::new(Queues {
                 navigation: None,
@@ -101,7 +96,7 @@ impl NavigationWorker {
         let (lock, notify) = &*self.state;
         let Ok(mut q) = lock.try_lock() else {
             // A contended admission is retryable; wake the event source for another flush.
-            signal(self.fd());
+            self.wake.signal();
             return Admission::Full;
         };
         if q.stopping {
@@ -115,7 +110,7 @@ impl NavigationWorker {
         let (lock, notify) = &*self.state;
         let Ok(mut q) = lock.try_lock() else {
             // A contended admission is retryable; wake the event source for another flush.
-            signal(self.fd());
+            self.wake.signal();
             return Admission::Full;
         };
         if q.stopping {
@@ -132,7 +127,7 @@ impl NavigationWorker {
         let (lock, notify) = &*self.state;
         let Ok(mut q) = lock.try_lock() else {
             // A contended admission is retryable; wake the event source for another flush.
-            signal(self.fd());
+            self.wake.signal();
             return Admission::Full;
         };
         if q.stopping {
@@ -146,7 +141,7 @@ impl NavigationWorker {
         Admission::Accepted
     }
     pub(crate) fn drain(&self) -> Vec<NavigationResult> {
-        consume(self.fd());
+        self.wake.drain();
         self.results
             .try_lock()
             .ok()
@@ -183,7 +178,7 @@ const CONTEXT_INTERVAL: std::time::Duration = std::time::Duration::from_millis(1
 fn run(
     state: Arc<(Mutex<Queues>, Condvar)>,
     results: Arc<Mutex<Option<NavigationResult>>>,
-    wake: Arc<OwnedFd>,
+    wake: Arc<WakeChannel>,
     cancelled: Arc<AtomicBool>,
     service: String,
     menu: String,
@@ -218,7 +213,7 @@ fn run(
             && let Ok(mut slot) = results.lock()
         {
             *slot = Some(result);
-            signal(wake.as_raw_fd());
+            wake.signal();
         }
     };
     loop {
@@ -267,7 +262,7 @@ fn run(
                 if let Some(bus) = bus.as_ref() {
                     dbusmenu::click(bus, &service, &menu, a.id, a.timestamp);
                 }
-                signal(wake.as_raw_fd());
+                wake.signal();
             }
             Work::Event(e) => {
                 if let Some(bus) = bus.as_ref() {
@@ -414,17 +409,4 @@ fn service_announcements(
         entries: Ok(fresh.clone()),
     });
     *last_published = Some(fresh);
-}
-fn signal(fd: RawFd) {
-    let value = 1u64;
-    let _ = unsafe { write(fd, (&value as *const u64).cast(), 8) };
-}
-fn consume(fd: RawFd) {
-    let mut value = 0u64;
-    while unsafe { read(fd, (&mut value as *mut u64).cast(), 8) } == 8 {}
-}
-unsafe extern "C" {
-    fn eventfd(initval: u32, flags: i32) -> i32;
-    fn read(fd: i32, buf: *mut u8, count: usize) -> isize;
-    fn write(fd: i32, buf: *const u8, count: usize) -> isize;
 }

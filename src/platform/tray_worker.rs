@@ -2,20 +2,12 @@
 
 use super::system_bus::SystemBus;
 use super::tray::{self, TrayItem};
-use std::os::fd::{AsRawFd, FromRawFd, OwnedFd, RawFd};
+use super::wake::WakeChannel;
+use std::os::fd::RawFd;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc::{self, Receiver, SyncSender, TryRecvError, TrySendError};
 use std::thread::{self, JoinHandle};
-
-const EFD_CLOEXEC: i32 = 0o2000000;
-const EFD_NONBLOCK: i32 = 0o4000;
-
-unsafe extern "C" {
-    fn eventfd(initval: u32, flags: i32) -> i32;
-    fn read(fd: i32, buffer: *mut u8, count: usize) -> isize;
-    fn write(fd: i32, buffer: *const u8, count: usize) -> isize;
-}
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) struct TraySnapshotRequest {
@@ -32,7 +24,7 @@ pub(crate) struct TraySnapshotResult {
 pub(crate) struct TrayWorker {
     requests: Option<SyncSender<TraySnapshotRequest>>,
     results: Option<Receiver<TraySnapshotResult>>,
-    wake: Arc<OwnedFd>,
+    wake: Arc<WakeChannel>,
     cancelled: Arc<AtomicBool>,
     thread: Option<JoinHandle<()>>,
 }
@@ -41,16 +33,7 @@ type SnapshotReader = Box<dyn Fn(&TraySnapshotRequest) -> Result<Vec<TrayItem>, 
 
 impl TrayWorker {
     pub(crate) fn new() -> Result<Self, String> {
-        // SAFETY: eventfd has no pointer arguments and returns a newly owned descriptor.
-        let fd = unsafe { eventfd(0, EFD_CLOEXEC | EFD_NONBLOCK) };
-        if fd < 0 {
-            return Err(format!(
-                "unable to create tray worker eventfd: {}",
-                std::io::Error::last_os_error()
-            ));
-        }
-        // SAFETY: fd is newly returned and exclusively owned here.
-        let wake = Arc::new(unsafe { OwnedFd::from_raw_fd(fd) });
+        let wake = Arc::new(WakeChannel::new().map_err(|error| format!("tray worker {error}"))?);
         let cancelled = Arc::new(AtomicBool::new(false));
         let (tx, rx) = mpsc::sync_channel(1);
         let (result_tx, result_rx) = mpsc::sync_channel(1);
@@ -83,7 +66,7 @@ impl TrayWorker {
     }
 
     pub(crate) fn drain(&self) -> Vec<TraySnapshotResult> {
-        consume(self.fd());
+        self.wake.drain();
         let Some(results) = &self.results else {
             return Vec::new();
         };
@@ -117,7 +100,7 @@ impl Drop for TrayWorker {
 fn run(
     requests: Receiver<TraySnapshotRequest>,
     results: SyncSender<TraySnapshotResult>,
-    wake: Arc<OwnedFd>,
+    wake: Arc<WakeChannel>,
     cancelled: Arc<AtomicBool>,
     reader: Option<SnapshotReader>,
 ) {
@@ -151,26 +134,16 @@ fn run(
             })
             .is_ok()
         {
-            signal(wake.as_raw_fd());
+            wake.signal();
         }
     }
-}
-
-fn signal(fd: RawFd) {
-    let value = 1u64;
-    let _ = unsafe { write(fd, (&value as *const u64).cast(), 8) };
-}
-fn consume(fd: RawFd) {
-    let mut value = 0u64;
-    while unsafe { read(fd, (&mut value as *mut u64).cast(), 8) } == 8 {}
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
     fn worker_with(reader: SnapshotReader) -> TrayWorker {
-        let fd = unsafe { eventfd(0, EFD_CLOEXEC | EFD_NONBLOCK) };
-        let wake = Arc::new(unsafe { OwnedFd::from_raw_fd(fd) });
+        let wake = Arc::new(WakeChannel::new().expect("wake channel"));
         let cancelled = Arc::new(AtomicBool::new(false));
         let (tx, rx) = mpsc::sync_channel(1);
         let (result_tx, result_rx) = mpsc::sync_channel(1);

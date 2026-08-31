@@ -1,13 +1,9 @@
 use super::backlight::{self, Brightness};
-use std::os::fd::{AsRawFd, FromRawFd, OwnedFd, RawFd};
+use super::wake::WakeChannel;
+use std::os::fd::RawFd;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex, TryLockError};
 use std::thread::{self, JoinHandle, Thread};
-unsafe extern "C" {
-    fn eventfd(initval: u32, flags: i32) -> i32;
-    fn read(fd: i32, buffer: *mut u8, count: usize) -> isize;
-    fn write(fd: i32, buffer: *const u8, count: usize) -> isize;
-}
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) enum BacklightRequest {
     Sample,
@@ -29,7 +25,7 @@ type Executor = Box<dyn Fn(BacklightSnapshotDemand) -> Option<Brightness> + Send
 pub(crate) struct BacklightSnapshotWorker {
     demand: Arc<Mutex<Option<BacklightSnapshotDemand>>>,
     result: Arc<Mutex<Option<BacklightSnapshotResult>>>,
-    wake: Arc<OwnedFd>,
+    wake: Arc<WakeChannel>,
     stopped: Arc<AtomicBool>,
     parker: Thread,
     thread: Option<JoinHandle<()>>,
@@ -48,14 +44,8 @@ impl BacklightSnapshotWorker {
         Self::with_executor(executor)
     }
     fn with_executor(executor: Executor) -> Result<Self, String> {
-        // SAFETY: eventfd has no pointer arguments and returns a newly owned descriptor.
-        let fd = unsafe { eventfd(0, 0o2000000 | 0o4000) };
-        if fd < 0 {
-            let error = std::io::Error::last_os_error();
-            return Err(format!("backlight worker eventfd unavailable: {error}"));
-        }
-        // SAFETY: fd was just created and is exclusively owned here.
-        let wake = Arc::new(unsafe { OwnedFd::from_raw_fd(fd) });
+        let wake =
+            Arc::new(WakeChannel::new().map_err(|error| format!("backlight worker {error}"))?);
         let demand = Arc::new(Mutex::new(None));
         let result = Arc::new(Mutex::new(None));
         let stopped = Arc::new(AtomicBool::new(false));
@@ -100,18 +90,18 @@ impl BacklightSnapshotWorker {
                 true
             }
             Err(TryLockError::WouldBlock) => {
-                signal(self.fd());
+                self.wake.signal();
                 false
             }
             Err(TryLockError::Poisoned(_)) => false,
         }
     }
     pub(crate) fn drain(&self) -> Option<BacklightSnapshotResult> {
-        consume(self.fd());
+        self.wake.drain();
         match self.result.try_lock() {
             Ok(mut result) => result.take(),
             Err(TryLockError::WouldBlock) => {
-                signal(self.fd());
+                self.wake.signal();
                 None
             }
             Err(TryLockError::Poisoned(_)) => None,
@@ -133,7 +123,7 @@ impl Drop for BacklightSnapshotWorker {
 fn run(
     demand: Arc<Mutex<Option<BacklightSnapshotDemand>>>,
     result: Arc<Mutex<Option<BacklightSnapshotResult>>>,
-    wake: Arc<OwnedFd>,
+    wake: Arc<WakeChannel>,
     stopped: Arc<AtomicBool>,
     executor: Executor,
 ) {
@@ -159,19 +149,9 @@ fn run(
                 brightness,
             });
             drop(result);
-            signal(wake.as_raw_fd());
+            wake.signal();
         }
     }
-}
-fn signal(fd: RawFd) {
-    let value = 1u64;
-    // SAFETY: value is valid for eight bytes and fd is this worker's nonblocking eventfd.
-    let _ = unsafe { write(fd, (&value as *const u64).cast(), 8) };
-}
-fn consume(fd: RawFd) {
-    let mut value = 0u64;
-    // SAFETY: value is valid writable storage and fd is this worker's eventfd.
-    while unsafe { read(fd, (&mut value as *mut u64).cast(), 8) } == 8 {}
 }
 #[cfg(test)]
 mod tests {
@@ -210,7 +190,7 @@ mod tests {
             BacklightRequest::Target(43)
         );
         assert!(worker.submit(demand(4, BacklightRequest::Sample)));
-        consume(worker.fd());
+        worker.wake.drain();
         release_tx.send(()).expect("release latest target");
         assert_eq!(
             done_rx.recv().expect("completed latest target").generation,

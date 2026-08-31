@@ -1,19 +1,12 @@
 //! Bounded off-thread system-service snapshots.
 use super::system_bus::SystemBus;
 use super::system_services::{self, SystemServices};
-use std::os::fd::{AsRawFd, FromRawFd, OwnedFd, RawFd};
+use super::wake::WakeChannel;
+use std::os::fd::RawFd;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc::{self, Receiver, SyncSender, TrySendError};
 use std::sync::{Arc, Mutex, TryLockError};
 use std::thread::{self, JoinHandle};
-
-const EFD_CLOEXEC: i32 = 0o2000000;
-const EFD_NONBLOCK: i32 = 0o4000;
-unsafe extern "C" {
-    fn eventfd(initval: u32, flags: i32) -> i32;
-    fn read(fd: i32, p: *mut u8, n: usize) -> isize;
-    fn write(fd: i32, p: *const u8, n: usize) -> isize;
-}
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) struct Demand {
@@ -34,20 +27,14 @@ pub(crate) enum Admission {
 pub(crate) struct SystemServicesWorker {
     requests: Option<SyncSender<Demand>>,
     results: Arc<Mutex<Option<Result>>>,
-    wake: Arc<OwnedFd>,
+    wake: Arc<WakeChannel>,
     cancelled: Arc<AtomicBool>,
     thread: Option<JoinHandle<()>>,
 }
 impl SystemServicesWorker {
     pub(crate) fn new() -> std::result::Result<Self, String> {
-        let fd = unsafe { eventfd(0, EFD_CLOEXEC | EFD_NONBLOCK) };
-        if fd < 0 {
-            return Err(format!(
-                "unable to create system services eventfd: {}",
-                std::io::Error::last_os_error()
-            ));
-        }
-        let wake = Arc::new(unsafe { OwnedFd::from_raw_fd(fd) });
+        let wake =
+            Arc::new(WakeChannel::new().map_err(|error| format!("system services {error}"))?);
         let cancelled = Arc::new(AtomicBool::new(false));
         let (tx, rx) = mpsc::sync_channel(1);
         let results = Arc::new(Mutex::new(None));
@@ -79,11 +66,11 @@ impl SystemServicesWorker {
         }
     }
     pub(crate) fn drain(&self) -> Vec<Result> {
-        consume(self.fd());
+        self.wake.drain();
         match self.results.try_lock() {
             Ok(mut slot) => slot.take().into_iter().collect(),
             Err(TryLockError::WouldBlock) => {
-                signal(self.fd());
+                self.wake.signal();
                 Vec::new()
             }
             Err(TryLockError::Poisoned(_)) => Vec::new(),
@@ -106,7 +93,7 @@ impl Drop for SystemServicesWorker {
 fn run(
     rx: Receiver<Demand>,
     results: Arc<Mutex<Option<Result>>>,
-    wake: Arc<OwnedFd>,
+    wake: Arc<WakeChannel>,
     cancelled: Arc<AtomicBool>,
 ) {
     let bus = SystemBus::connect();
@@ -127,34 +114,36 @@ fn run(
                 generation: demand.generation,
                 services,
             },
-            wake.as_raw_fd(),
+            &wake,
         );
     }
 }
-fn publish(slot: &Arc<Mutex<Option<Result>>>, result: Result, fd: RawFd) {
+fn publish(slot: &Arc<Mutex<Option<Result>>>, result: Result, wake: &WakeChannel) {
     let Ok(mut current) = slot.lock() else {
         return;
     };
     *current = Some(result);
     drop(current);
-    signal(fd);
-}
-fn signal(fd: RawFd) {
-    let value = 1u64;
-    let _ = unsafe { write(fd, (&value as *const u64).cast(), 8) };
-}
-fn consume(fd: RawFd) {
-    loop {
-        let mut value = 0u64;
-        if unsafe { read(fd, (&mut value as *mut u64).cast(), 8) } != 8 {
-            break;
-        }
-    }
+    wake.signal();
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::platform::timer::{POLLIN, PollFd, poll};
+
+    /// Whether the loop polling this worker would be woken right now.
+    fn wake_is_readable(fd: RawFd) -> bool {
+        let mut poll_fd = PollFd {
+            fd,
+            events: POLLIN,
+            revents: 0,
+        };
+        // SAFETY: one live PollFd and a zero timeout, so this reports the current state rather
+        // than waiting for one to arrive.
+        let ready = unsafe { poll(&mut poll_fd, 1, 0) };
+        ready > 0 && poll_fd.revents & POLLIN != 0
+    }
     fn failure(generation: u64) -> Result {
         Result {
             generation,
@@ -164,23 +153,23 @@ mod tests {
     #[test]
     fn latest_publish_overwrites_undrained_result_and_wakes() {
         let worker = SystemServicesWorker::new().expect("worker");
-        publish(&worker.results, failure(1), worker.fd());
-        publish(&worker.results, failure(2), worker.fd());
+        publish(&worker.results, failure(1), &worker.wake);
+        publish(&worker.results, failure(2), &worker.wake);
         assert_eq!(worker.drain()[0].generation, 2);
     }
     #[test]
     fn busy_drain_retains_wake() {
         let worker = SystemServicesWorker::new().expect("worker");
         let guard = worker.results.lock().expect("lock");
-        let fd = worker.fd();
         assert!(matches!(
             worker.results.try_lock(),
             Err(TryLockError::WouldBlock)
         ));
-        signal(fd);
+        worker.wake.signal();
         drop(guard);
-        let mut value = 0u64;
-        assert_eq!(unsafe { read(fd, (&mut value as *mut u64).cast(), 8) }, 8);
+        // The wake outlives the contended drain that could not take the result, so the loop is
+        // told to come back for it.
+        assert!(wake_is_readable(worker.fd()));
     }
     #[test]
     fn eventfd_drain_and_shutdown_are_safe() {

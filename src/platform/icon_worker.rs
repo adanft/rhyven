@@ -8,7 +8,8 @@
 
 use crate::platform::apps;
 use crate::platform::icon::{IconPixels, decode, resolve, resolve_in_dir};
-use std::os::fd::{AsRawFd, FromRawFd, OwnedFd, RawFd};
+use crate::platform::wake::WakeChannel;
+use std::os::fd::RawFd;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -17,14 +18,6 @@ use std::thread::{self, JoinHandle};
 
 const JOB_CAPACITY: usize = 16;
 const RESULT_CAPACITY: usize = 8;
-const EFD_CLOEXEC: i32 = 0o2000000;
-const EFD_NONBLOCK: i32 = 0o4000;
-
-unsafe extern "C" {
-    fn eventfd(initval: u32, flags: i32) -> i32;
-    fn read(fd: i32, buffer: *mut u8, count: usize) -> isize;
-    fn write(fd: i32, buffer: *const u8, count: usize) -> isize;
-}
 
 /// Identifies a reusable scale-specific icon bitmap.
 #[derive(Debug, Clone, PartialEq, Eq, Hash)]
@@ -61,23 +54,14 @@ pub enum Admission {
 pub struct IconWorker {
     jobs: Option<SyncSender<IconRequest>>,
     results: Option<Receiver<DecodedIcon>>,
-    wake: Arc<OwnedFd>,
+    wake: Arc<WakeChannel>,
     cancelled: Arc<AtomicBool>,
     thread: Option<JoinHandle<()>>,
 }
 
 impl IconWorker {
     pub fn new() -> Result<Self, String> {
-        // SAFETY: eventfd has no pointer arguments and returns a newly owned descriptor.
-        let wake = unsafe { eventfd(0, EFD_CLOEXEC | EFD_NONBLOCK) };
-        if wake < 0 {
-            return Err(format!(
-                "unable to create icon worker eventfd: {}",
-                std::io::Error::last_os_error()
-            ));
-        }
-        // SAFETY: `wake` is a non-negative descriptor newly returned above.
-        let wake = Arc::new(unsafe { OwnedFd::from_raw_fd(wake) });
+        let wake = Arc::new(WakeChannel::new().map_err(|error| format!("icon worker {error}"))?);
         let cancelled = Arc::new(AtomicBool::new(false));
         let (job_sender, job_receiver) = mpsc::sync_channel(JOB_CAPACITY);
         let (result_sender, result_receiver) = mpsc::sync_channel(RESULT_CAPACITY);
@@ -108,7 +92,7 @@ impl IconWorker {
     }
 
     pub fn drain(&self) -> Vec<DecodedIcon> {
-        consume_wake(self.wake.as_raw_fd());
+        self.wake.drain();
         let mut results = Vec::new();
         let Some(receiver) = &self.results else {
             return results;
@@ -149,7 +133,7 @@ fn admit(sender: &SyncSender<IconRequest>, request: IconRequest) -> Admission {
 fn run_worker(
     jobs: Receiver<IconRequest>,
     results: SyncSender<DecodedIcon>,
-    wake: Arc<OwnedFd>,
+    wake: Arc<WakeChannel>,
     cancelled: Arc<AtomicBool>,
 ) {
     // Asked once, outside the loop: the level cannot change while this thread runs, and a
@@ -167,7 +151,7 @@ fn run_worker(
             break;
         }
         if publish_result(&results, DecodedIcon { request, pixels }, &cancelled) {
-            signal_wake(wake.as_raw_fd());
+            wake.signal();
         }
     }
 }
@@ -275,23 +259,6 @@ fn publish_result(
     cancelled: &AtomicBool,
 ) -> bool {
     !cancelled.load(Ordering::Acquire) && results.send(result).is_ok()
-}
-
-fn signal_wake(fd: RawFd) {
-    let value = 1_u64;
-    // SAFETY: `value` is eight initialized bytes and `fd` remains open through worker shutdown.
-    let _ = unsafe { write(fd, (&raw const value).cast(), std::mem::size_of::<u64>()) };
-}
-
-fn consume_wake(fd: RawFd) {
-    loop {
-        let mut value = 0_u64;
-        // SAFETY: `value` is eight writable bytes and the eventfd is nonblocking.
-        let read_count = unsafe { read(fd, (&raw mut value).cast(), std::mem::size_of::<u64>()) };
-        if read_count != std::mem::size_of::<u64>() as isize {
-            return;
-        }
-    }
 }
 
 pub fn result_is_current(request: &IconRequest, generation: u64) -> bool {
@@ -499,14 +466,10 @@ mod tests {
             .recv_timeout(Duration::from_secs(1))
             .unwrap();
 
-        // SAFETY: eventfd has no pointer arguments and returns a newly owned descriptor.
-        let wake = unsafe { eventfd(0, EFD_CLOEXEC | EFD_NONBLOCK) };
-        assert!(wake >= 0);
         let mut worker = IconWorker {
             jobs: Some(jobs),
             results: Some(receiver),
-            // SAFETY: `wake` is a non-negative descriptor newly returned above.
-            wake: Arc::new(unsafe { OwnedFd::from_raw_fd(wake) }),
+            wake: Arc::new(WakeChannel::new().expect("wake channel")),
             cancelled,
             thread: Some(thread),
         };

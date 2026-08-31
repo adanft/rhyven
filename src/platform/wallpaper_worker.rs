@@ -9,21 +9,13 @@
 //! and the size it was decoded at, because both can have moved on by the time it arrives.
 
 use super::icon::{IconPixels, decode_wallpaper, probe_dimensions};
-use std::os::fd::{AsRawFd, FromRawFd, OwnedFd, RawFd};
+use super::wake::WakeChannel;
+use std::os::fd::RawFd;
 use std::path::PathBuf;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc::{self, Receiver, SyncSender, TryRecvError, TrySendError};
 use std::thread::{self, JoinHandle};
-
-const EFD_CLOEXEC: i32 = 0o2000000;
-const EFD_NONBLOCK: i32 = 0o4000;
-
-unsafe extern "C" {
-    fn eventfd(initval: u32, flags: i32) -> i32;
-    fn read(fd: i32, buffer: *mut u8, count: usize) -> isize;
-    fn write(fd: i32, buffer: *const u8, count: usize) -> isize;
-}
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) struct WallpaperRequest {
@@ -51,23 +43,15 @@ pub(crate) struct WallpaperResult {
 pub(crate) struct WallpaperWorker {
     requests: Option<SyncSender<WallpaperRequest>>,
     results: Option<Receiver<WallpaperResult>>,
-    wake: Arc<OwnedFd>,
+    wake: Arc<WakeChannel>,
     cancelled: Arc<AtomicBool>,
     thread: Option<JoinHandle<()>>,
 }
 
 impl WallpaperWorker {
     pub(crate) fn new() -> Result<Self, String> {
-        // SAFETY: eventfd has no pointer arguments and returns a newly owned descriptor.
-        let fd = unsafe { eventfd(0, EFD_CLOEXEC | EFD_NONBLOCK) };
-        if fd < 0 {
-            return Err(format!(
-                "unable to create wallpaper worker eventfd: {}",
-                std::io::Error::last_os_error()
-            ));
-        }
-        // SAFETY: fd is newly returned and exclusively owned here.
-        let wake = Arc::new(unsafe { OwnedFd::from_raw_fd(fd) });
+        let wake =
+            Arc::new(WakeChannel::new().map_err(|error| format!("wallpaper worker {error}"))?);
         let cancelled = Arc::new(AtomicBool::new(false));
         // One outstanding request per output, so three monitors can be decoding at once without
         // a fourth choice queuing behind them.
@@ -104,7 +88,7 @@ impl WallpaperWorker {
     }
 
     pub(crate) fn drain(&self) -> Vec<WallpaperResult> {
-        consume(self.fd());
+        self.wake.drain();
         let Some(results) = &self.results else {
             return Vec::new();
         };
@@ -177,7 +161,7 @@ pub(crate) fn request_size(
 fn run(
     requests: Receiver<WallpaperRequest>,
     results: SyncSender<WallpaperResult>,
-    wake: Arc<OwnedFd>,
+    wake: Arc<WakeChannel>,
     cancelled: Arc<AtomicBool>,
 ) {
     while let Ok(request) = requests.recv() {
@@ -202,7 +186,7 @@ fn run(
         if results.try_send(result).is_err() {
             continue;
         }
-        signal(wake.as_raw_fd());
+        wake.signal();
     }
 }
 
@@ -212,22 +196,6 @@ fn decode(request: &WallpaperRequest) -> Result<IconPixels, String> {
     let (width, height) = request_size(probe_dimensions(&bytes), &request.outputs)
         .ok_or("there is no output to cover")?;
     decode_wallpaper(&request.path, width, height)
-}
-
-fn signal(fd: RawFd) {
-    let value: u64 = 1;
-    // SAFETY: the descriptor is an eventfd owned by this worker and the buffer is eight bytes.
-    unsafe {
-        write(fd, std::ptr::from_ref(&value).cast(), 8);
-    }
-}
-
-fn consume(fd: RawFd) {
-    let mut value: u64 = 0;
-    // SAFETY: the descriptor is an eventfd owned by this worker and the buffer is eight bytes.
-    unsafe {
-        read(fd, std::ptr::from_mut(&mut value).cast(), 8);
-    }
 }
 
 #[cfg(test)]

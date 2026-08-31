@@ -1,20 +1,12 @@
 //! Bounded off-thread Hyprland snapshot requests.
 
 use super::hyprland_ipc::{self, SocketPaths};
+use super::wake::WakeChannel;
 use std::collections::VecDeque;
-use std::os::fd::{AsRawFd, FromRawFd, OwnedFd, RawFd};
+use std::os::fd::RawFd;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex, mpsc};
 use std::thread::{self, JoinHandle, Thread};
-
-const EFD_CLOEXEC: i32 = 0o2000000;
-const EFD_NONBLOCK: i32 = 0o4000;
-
-unsafe extern "C" {
-    fn eventfd(init: u32, flags: i32) -> i32;
-    fn read(fd: i32, buffer: *mut u8, count: usize) -> isize;
-    fn write(fd: i32, buffer: *const u8, count: usize) -> isize;
-}
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) enum SnapshotKind {
@@ -125,7 +117,7 @@ type Requester = Box<dyn Fn(&SocketPaths, &str) -> Option<String> + Send + 'stat
 
 pub(crate) struct HyprlandSnapshotWorker {
     state: Arc<Mutex<RequestState>>,
-    wake: Arc<OwnedFd>,
+    wake: Arc<WakeChannel>,
     cancelled: Arc<AtomicBool>,
     parker: Thread,
     result: Arc<Mutex<VecDeque<HyprlandSnapshot>>>,
@@ -145,13 +137,7 @@ impl HyprlandSnapshotWorker {
     }
 
     fn with_requester(requester: Requester) -> Result<Self, String> {
-        // SAFETY: eventfd takes no pointers and returns a newly owned descriptor.
-        let fd = unsafe { eventfd(0, EFD_CLOEXEC | EFD_NONBLOCK) };
-        if fd < 0 {
-            return Err(std::io::Error::last_os_error().to_string());
-        }
-        // SAFETY: fd is a valid, uniquely owned descriptor returned by eventfd above.
-        let wake = Arc::new(unsafe { OwnedFd::from_raw_fd(fd) });
+        let wake = Arc::new(WakeChannel::new()?);
         let state = Arc::new(Mutex::new(RequestState {
             queued: None,
             dispatch: None,
@@ -195,7 +181,7 @@ impl HyprlandSnapshotWorker {
         let Ok(mut state) = self.state.try_lock() else {
             // Admission must stay nonblocking, but a failed try_lock still needs to wake the
             // owner of the queued demand so it can retry after contention clears.
-            signal(self.wake.as_raw_fd());
+            self.wake.signal();
             return false;
         };
         match state.queued.as_mut() {
@@ -210,7 +196,7 @@ impl HyprlandSnapshotWorker {
     /// Queues the latest workspace dispatch without sharing snapshot capacity.
     pub(crate) fn submit_dispatch(&self, demand: DispatchDemand) -> bool {
         let Ok(mut state) = self.state.try_lock() else {
-            signal(self.wake.as_raw_fd());
+            self.wake.signal();
             return false;
         };
         state.dispatch = Some(demand);
@@ -220,7 +206,7 @@ impl HyprlandSnapshotWorker {
     }
 
     pub(crate) fn drain(&self) -> Vec<HyprlandSnapshot> {
-        consume(self.fd());
+        self.wake.drain();
         self.result
             .try_lock()
             .map(|mut result| result.drain(..).collect())
@@ -244,7 +230,7 @@ impl Drop for HyprlandSnapshotWorker {
 
 fn run(
     state: Arc<Mutex<RequestState>>,
-    wake: Arc<OwnedFd>,
+    wake: Arc<WakeChannel>,
     cancelled: Arc<AtomicBool>,
     result: Arc<Mutex<VecDeque<HyprlandSnapshot>>>,
     request: Requester,
@@ -311,7 +297,7 @@ fn run(
             || (demand.kind == SnapshotKind::Full && snapshot.workspaces.is_none())
             || (!snapshot.urgent_addresses.is_empty() && snapshot.clients.is_none());
         publish(&result, HyprlandSnapshot { failed, ..snapshot });
-        signal(wake.as_raw_fd());
+        wake.signal();
     }
 }
 
@@ -338,20 +324,6 @@ fn publish(slot: &Arc<Mutex<VecDeque<HyprlandSnapshot>>>, incoming: HyprlandSnap
         slot.remove(evict);
     }
     slot.push_back(incoming);
-}
-
-fn signal(fd: RawFd) {
-    let value = 1u64; // SAFETY: value is a valid 8-byte input and fd is this worker's eventfd.
-    let _ = unsafe { write(fd, (&value as *const u64).cast(), 8) };
-}
-fn consume(fd: RawFd) {
-    let mut value = 0u64;
-    loop {
-        // SAFETY: value is valid writable storage for the eventfd counter.
-        if unsafe { read(fd, (&mut value as *mut u64).cast(), 8) } != 8 {
-            break;
-        }
-    }
 }
 
 #[cfg(test)]

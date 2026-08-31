@@ -45,6 +45,7 @@ pub mod timer;
 pub mod tray;
 pub mod tray_watcher;
 pub mod tray_worker;
+pub mod wake;
 pub mod wallpaper;
 pub mod wallpaper_worker;
 pub mod wayland;

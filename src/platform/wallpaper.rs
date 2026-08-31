@@ -6,10 +6,11 @@
 
 use super::preferences;
 use crate::platform::icon::{IconPixels, decode_wallpaper_thumbnail};
+use crate::platform::wake::WakeChannel;
 use std::ffi::OsStr;
 use std::fs::{self, File, OpenOptions};
 use std::io::{Read, Write};
-use std::os::fd::{AsRawFd, FromRawFd, OwnedFd, RawFd};
+use std::os::fd::RawFd;
 use std::os::unix::ffi::OsStrExt;
 use std::os::unix::fs::{OpenOptionsExt, PermissionsExt};
 use std::path::{Path, PathBuf};
@@ -40,14 +41,6 @@ const THUMBNAIL_CACHE_MAGIC: [u8; 8] = *b"WFTHMB01";
 /// contain-sized and would have kept every portrait blurry from the cache alone.
 const THUMBNAIL_CACHE_VERSION: u32 = 2;
 const THUMBNAIL_CACHE_HEADER_BYTES: usize = 72;
-const EFD_CLOEXEC: i32 = 0o2000000;
-const EFD_NONBLOCK: i32 = 0o4000;
-
-unsafe extern "C" {
-    fn eventfd(initval: u32, flags: i32) -> i32;
-    fn read(fd: i32, buffer: *mut u8, count: usize) -> isize;
-    fn write(fd: i32, buffer: *const u8, count: usize) -> isize;
-}
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) enum ImageFormat {
@@ -742,23 +735,15 @@ fn report_page_complete(elapsed: Duration, snapshot: &TimingSnapshot) {
 pub(crate) struct GalleryWorker {
     demand: Arc<(Mutex<DemandSlot>, Condvar)>,
     updates: Arc<Mutex<ResultQueue>>,
-    wake: Arc<OwnedFd>,
+    wake: Arc<WakeChannel>,
     timing: Option<Arc<Mutex<ThumbnailTiming>>>,
     thread: Option<JoinHandle<()>>,
 }
 
 impl GalleryWorker {
     pub(crate) fn start(directory: WallpaperDirectory) -> Result<Self, String> {
-        // SAFETY: eventfd has no pointer arguments and returns a newly owned descriptor.
-        let wake = unsafe { eventfd(0, EFD_CLOEXEC | EFD_NONBLOCK) };
-        if wake < 0 {
-            return Err(format!(
-                "unable to create wallpaper worker eventfd: {}",
-                std::io::Error::last_os_error()
-            ));
-        }
-        // SAFETY: `wake` is a non-negative descriptor newly returned above.
-        let wake = Arc::new(unsafe { OwnedFd::from_raw_fd(wake) });
+        let wake =
+            Arc::new(WakeChannel::new().map_err(|error| format!("wallpaper gallery {error}"))?);
         let demand = Arc::new((
             Mutex::new(DemandSlot {
                 latest: None,
@@ -861,7 +846,7 @@ impl GalleryWorker {
     }
 
     pub(crate) fn drain(&self) -> Vec<GalleryUpdate> {
-        consume_wake(self.wake.as_raw_fd());
+        self.wake.drain();
         let Ok(mut queue) = self.updates.lock() else {
             return Vec::new();
         };
@@ -893,7 +878,7 @@ fn run_gallery_worker(
     directory: WallpaperDirectory,
     shared_demand: Arc<(Mutex<DemandSlot>, Condvar)>,
     updates: Arc<Mutex<ResultQueue>>,
-    wake: Arc<OwnedFd>,
+    wake: Arc<WakeChannel>,
     timing: Option<Arc<Mutex<ThumbnailTiming>>>,
 ) {
     let cache = ThumbnailCache::open();
@@ -902,7 +887,7 @@ fn run_gallery_worker(
         &directory,
         &shared_demand,
         &updates,
-        wake.as_raw_fd(),
+        &wake,
         timing.as_ref(),
     );
     loop {
@@ -915,7 +900,7 @@ fn run_gallery_worker(
                 &directory,
                 &shared_demand,
                 &updates,
-                wake.as_raw_fd(),
+                &wake,
                 timing.as_ref(),
             ),
             WorkerDemand::Thumbnails(demand) => {
@@ -950,7 +935,7 @@ fn run_gallery_worker(
                     }
                     publish_gallery_update(
                         &updates,
-                        wake.as_raw_fd(),
+                        &wake,
                         GalleryUpdate::Thumbnail {
                             discovery_generation,
                             generation,
@@ -969,7 +954,7 @@ fn run_discovery(
     directory: &WallpaperDirectory,
     demand: &Arc<(Mutex<DemandSlot>, Condvar)>,
     updates: &Arc<Mutex<ResultQueue>>,
-    wake: RawFd,
+    wake: &WakeChannel,
     timing: Option<&Arc<Mutex<ThumbnailTiming>>>,
 ) {
     let started = timing.map(|_| Instant::now());
@@ -1041,27 +1026,14 @@ fn take_next_demand(demand: &Arc<(Mutex<DemandSlot>, Condvar)>) -> Option<Worker
     }
 }
 
-fn publish_gallery_update(updates: &Arc<Mutex<ResultQueue>>, wake: RawFd, update: GalleryUpdate) {
+fn publish_gallery_update(
+    updates: &Arc<Mutex<ResultQueue>>,
+    wake: &WakeChannel,
+    update: GalleryUpdate,
+) {
     if let Ok(mut updates) = updates.lock() {
         updates.push(update);
-        signal_wake(wake);
-    }
-}
-
-fn signal_wake(fd: RawFd) {
-    let value = 1_u64;
-    // SAFETY: `value` is eight initialized bytes and `fd` remains open through worker shutdown.
-    let _ = unsafe { write(fd, (&raw const value).cast(), std::mem::size_of::<u64>()) };
-}
-
-fn consume_wake(fd: RawFd) {
-    loop {
-        let mut value = 0_u64;
-        // SAFETY: `value` is eight writable bytes and the eventfd is nonblocking.
-        let read_count = unsafe { read(fd, (&raw mut value).cast(), std::mem::size_of::<u64>()) };
-        if read_count != std::mem::size_of::<u64>() as isize {
-            return;
-        }
+        wake.signal();
     }
 }
 
@@ -1196,11 +1168,7 @@ mod gallery_worker_tests {
 
     #[test]
     fn shutdown_returns_without_waiting_for_a_blocked_worker() {
-        // SAFETY: eventfd has no pointer arguments and returns a newly owned descriptor.
-        let wake = unsafe { eventfd(0, EFD_CLOEXEC | EFD_NONBLOCK) };
-        assert!(wake >= 0);
-        // SAFETY: `wake` is a non-negative descriptor newly returned above.
-        let wake = Arc::new(unsafe { OwnedFd::from_raw_fd(wake) });
+        let wake = Arc::new(WakeChannel::new().expect("wake channel"));
         let demand = Arc::new((
             Mutex::new(DemandSlot {
                 latest: None,
@@ -1224,7 +1192,7 @@ mod gallery_worker_tests {
             blocked_tx.send(()).unwrap();
             release_rx.recv().unwrap();
             let stopped = worker_demand.0.lock().unwrap().stopped;
-            signal_wake(worker_wake.as_raw_fd());
+            worker_wake.signal();
             done_tx.send(stopped).unwrap();
         });
         let worker = GalleryWorker {
@@ -1251,30 +1219,6 @@ mod gallery_worker_tests {
             returned_before_release,
             "shutdown waited for the blocked worker"
         );
-    }
-
-    #[test]
-    fn consuming_the_wake_drains_all_pending_signals() {
-        // SAFETY: eventfd has no pointer arguments and returns a newly owned descriptor.
-        let wake = unsafe { eventfd(0, EFD_CLOEXEC | EFD_NONBLOCK) };
-        assert!(wake >= 0);
-        // SAFETY: `wake` is a non-negative descriptor newly returned above.
-        let wake = unsafe { OwnedFd::from_raw_fd(wake) };
-
-        signal_wake(wake.as_raw_fd());
-        signal_wake(wake.as_raw_fd());
-        consume_wake(wake.as_raw_fd());
-
-        let mut value = 0_u64;
-        // SAFETY: `value` is eight writable bytes and the eventfd is nonblocking.
-        let read_count = unsafe {
-            read(
-                wake.as_raw_fd(),
-                (&raw mut value).cast(),
-                std::mem::size_of::<u64>(),
-            )
-        };
-        assert_ne!(read_count, std::mem::size_of::<u64>() as isize);
     }
 }
 
