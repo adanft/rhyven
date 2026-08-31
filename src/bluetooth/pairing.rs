@@ -10,6 +10,8 @@
 /// These are exactly the questions the agent interface can be asked. Which one arrives depends on
 /// what both sides can do — a headset with no keypad produces a different question than a phone —
 /// so none of them can be left unhandled without making some device unpairable.
+use std::time::Duration;
+
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) enum PairingPrompt {
     /// Both sides display the same code and the user confirms they match. The common case for a
@@ -279,5 +281,174 @@ mod tests {
         assert!(!PairingPrompt::Confirm { passkey: 1 }.needs_input());
         // A code already on screen is compared, not typed.
         assert!(!PairingPrompt::DisplayPin { pin: "0042".into() }.needs_input());
+    }
+}
+
+/// How often to ask the adapter whether a bonding has landed.
+///
+/// Short because the answer is expected almost at once: this is the gap between saying yes and
+/// two radios that have already agreed finishing their handshake.
+const LINK_POLL: Duration = Duration::from_millis(400);
+
+/// How long that is worth waiting for. Bonding after an answer is a handshake between two radios
+/// that have already agreed — it takes a moment or it is not going to happen.
+const LINK_DEADLINE: Duration = Duration::from_secs(20);
+
+/// A pairing that was accepted and is being followed through to a working link.
+///
+/// `Pair` bonds and stops, so an accepted question leaves half an act done: the link still has to
+/// go up, and the panel that asked is already gone by then, because taking the compositor's grab
+/// dismisses whatever held it. This carries what is left.
+///
+/// Owns its own schedule. The runtime that polls it asks whether a look is due and tells it a
+/// look happened; when to look again and when to stop are this type's business, which is what
+/// keeps two constants out of a loop that has no other reason to know them.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct PairingLink {
+    device: String,
+    /// When to ask the adapter again whether the bonding landed.
+    next: Duration,
+    /// When to stop asking.
+    deadline: Duration,
+}
+
+impl PairingLink {
+    /// Starts following a device through, with the first look one poll away.
+    pub(crate) fn following(device: String, now: Duration) -> Self {
+        Self {
+            device,
+            next: now.saturating_add(LINK_POLL),
+            deadline: now.saturating_add(LINK_DEADLINE),
+        }
+    }
+
+    /// The object path to ask the adapter about.
+    pub(crate) fn device(&self) -> &str {
+        &self.device
+    }
+
+    /// Whether the moment to ask again has come.
+    pub(crate) fn is_due(&self, now: Duration) -> bool {
+        now >= self.next
+    }
+
+    /// Whether it has run out of time to land.
+    pub(crate) fn has_expired(&self, now: Duration) -> bool {
+        now >= self.deadline
+    }
+
+    /// Records that a look happened and nothing had landed yet.
+    pub(crate) fn looked(&mut self, now: Duration) {
+        self.next = now.saturating_add(LINK_POLL);
+    }
+
+    /// How long the loop may sleep before this is owed a look.
+    ///
+    /// Nothing else will wake it for this: BlueZ announces the bonding to nobody on this side, so
+    /// the only thing that notices is the loop coming back to ask.
+    pub(crate) fn until_due(&self, now: Duration) -> Duration {
+        self.next.saturating_sub(now)
+    }
+}
+
+/// What to do about a pairing being followed through, on one turn of the loop.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum LinkStep {
+    /// Not yet: either the moment to ask again has not come, or the answer was "not bonded".
+    Wait,
+    /// Bonded. Bring the link up, which is the half of the act `Pair` does not do.
+    Connect,
+    /// It was never going to. Stop asking rather than asking for the rest of the session.
+    GiveUp,
+}
+
+/// One turn's decision, as a function of the clock and what the adapter says.
+///
+/// Pure so the policy can be read and tested without an adapter: the only thing this side does
+/// with a bus is ask one question and make one call, and neither belongs in the deciding.
+pub(crate) const fn link_step(paired: bool, due: bool, expired: bool) -> LinkStep {
+    match (paired, expired, due) {
+        // A bonding that landed is followed through even on the turn it runs out of time: the
+        // deadline exists to stop asking, not to refuse an answer already in hand.
+        (true, _, true) => LinkStep::Connect,
+        (_, true, _) => LinkStep::GiveUp,
+        _ => LinkStep::Wait,
+    }
+}
+
+#[cfg(test)]
+mod link_tests {
+    use super::*;
+
+    /// A pairing the user accepted is followed through to a working link.
+    ///
+    /// `Pair` bonds and stops, so saying yes leaves half an act done — and the panel that asked
+    /// for it is gone by then, because the question took the compositor's grab and taking one
+    /// dismisses whatever held it. This side has to finish what it started.
+    #[test]
+    fn an_accepted_pairing_is_followed_through_to_a_link() {
+        // Before the moment to look, nothing is asked of the adapter at all.
+        assert_eq!(link_step(false, false, false), LinkStep::Wait);
+        assert_eq!(link_step(true, false, false), LinkStep::Wait);
+
+        // Bonded: bring the link up, which is the half `Pair` does not do.
+        assert_eq!(link_step(true, true, false), LinkStep::Connect);
+
+        // Not bonded yet: look again next turn rather than giving up on the first no.
+        assert_eq!(link_step(false, true, false), LinkStep::Wait);
+
+        // Out of time and still not bonded: stop asking. A device that was never going to bond
+        // must not be polled for the rest of the session.
+        assert_eq!(link_step(false, true, true), LinkStep::GiveUp);
+        assert_eq!(link_step(false, false, true), LinkStep::GiveUp);
+
+        // And a bonding that landed on the very turn the clock ran out is still followed through:
+        // the deadline is there to stop asking, not to refuse an answer already in hand.
+        assert_eq!(link_step(true, true, true), LinkStep::Connect);
+    }
+
+    /// The schedule the link keeps for itself, which used to be two constants a loop had to know.
+    #[test]
+    fn a_link_is_looked_at_often_and_given_up_on_before_the_session_ends() {
+        let start = Duration::from_secs(100);
+        let link = PairingLink::following("/org/bluez/hci0/dev_AA".to_owned(), start);
+
+        // Nothing is asked the instant the answer is given: the handshake has not had a moment.
+        assert!(!link.is_due(start));
+        assert!(!link.has_expired(start));
+
+        // Looked at often enough to be worth calling a follow-through.
+        assert!(
+            link.until_due(start) < Duration::from_secs(1),
+            "a follow-through nobody looks at within a second is not one"
+        );
+        assert!(link.is_due(start + link.until_due(start)));
+
+        // And given up on long before a device could sit there being asked about all session.
+        assert!(link.has_expired(start + Duration::from_secs(60)));
+        assert!(!link.has_expired(start + Duration::from_secs(1)));
+    }
+
+    /// A look that found nothing schedules the next one from now, not from when the last was due,
+    /// so a loop that was busy does not come straight back with a burst of catch-up reads.
+    #[test]
+    fn a_look_that_found_nothing_waits_again_from_the_moment_it_looked() {
+        let start = Duration::from_secs(100);
+        let mut link = PairingLink::following("/org/bluez/hci0/dev_AA".to_owned(), start);
+        let gap = link.until_due(start);
+
+        // The loop came back late — much later than the look was owed.
+        let late = start + Duration::from_secs(5);
+        assert!(link.is_due(late));
+        link.looked(late);
+
+        assert!(!link.is_due(late), "the look just happened");
+        assert_eq!(link.until_due(late), gap, "the next one is a full gap away");
+    }
+
+    #[test]
+    fn a_link_answers_for_the_device_it_was_started_for() {
+        let link = PairingLink::following("/org/bluez/hci0/dev_AA".to_owned(), Duration::ZERO);
+        assert_eq!(link.device(), "/org/bluez/hci0/dev_AA");
     }
 }

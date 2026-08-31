@@ -8,7 +8,8 @@ use crate::bar::layout::{
 use crate::bar::model::{IndicatorState, ModuleContent, ModuleId};
 use crate::bar::modules as bar_modules;
 use crate::bluetooth::pairing::{
-    PairingAnswer, PairingEnd, PairingPrompt, PairingState, parse_passkey,
+    LinkStep, PairingAnswer, PairingEnd, PairingLink, PairingPrompt, PairingState, link_step,
+    parse_passkey,
 };
 use crate::bluetooth::prompt::{self, PromptLayout, PromptStrings, PromptZone};
 use crate::notification::card::{
@@ -192,46 +193,6 @@ const CENTER_MARGIN: i32 = 24;
 /// dialog over somebody's desktop, and a device holding a connection open, because nobody was at
 /// the machine when the question arrived.
 const PAIRING_TIMEOUT: Duration = Duration::from_secs(90);
-/// How often a pairing that was accepted is checked for having finished bonding.
-const LINK_POLL: Duration = Duration::from_millis(400);
-/// How long that is worth waiting for. Bonding after an answer is a handshake between two radios
-/// that have already agreed — it takes a moment or it is not going to happen.
-const LINK_DEADLINE: Duration = Duration::from_secs(20);
-
-/// A pairing that was accepted and is being followed through to a working link.
-#[derive(Debug, Clone, PartialEq, Eq)]
-struct PairingLink {
-    device: String,
-    /// When to ask the adapter again whether the bonding landed.
-    next: Duration,
-    /// When to stop asking.
-    deadline: Duration,
-}
-
-/// What to do about a pairing being followed through, on one turn of the loop.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-enum LinkStep {
-    /// Not yet: either the moment to ask again has not come, or the answer was "not bonded".
-    Wait,
-    /// Bonded. Bring the link up, which is the half of the act `Pair` does not do.
-    Connect,
-    /// It was never going to. Stop asking rather than asking for the rest of the session.
-    GiveUp,
-}
-
-/// One turn's decision, as a function of the clock and what the adapter says.
-///
-/// Pure so the policy can be read and tested without an adapter: the only thing this side does
-/// with a bus is ask one question and make one call, and neither belongs in the deciding.
-const fn link_step(paired: bool, due: bool, expired: bool) -> LinkStep {
-    match (paired, expired, due) {
-        // A bonding that landed is followed through even on the turn it runs out of time: the
-        // deadline exists to stop asking, not to refuse an answer already in hand.
-        (true, _, true) => LinkStep::Connect,
-        (false, true, _) => LinkStep::GiveUp,
-        _ => LinkStep::Wait,
-    }
-}
 /// A pairing question takes the whole output and the keyboard, because it is the one thing here
 /// that is genuinely modal: something outside is waiting on an answer, and nothing behind it
 /// should be reachable until it has one.
@@ -2381,7 +2342,7 @@ impl ResidentRuntime {
         let Some(link) = self.pairing_link.as_ref() else {
             return timeout;
         };
-        let left = link.next.saturating_sub(self.now());
+        let left = link.until_due(self.now());
         let due = i32::try_from(left.as_millis()).unwrap_or(i32::MAX);
         if timeout < 0 { due } else { timeout.min(due) }
     }
@@ -2395,15 +2356,15 @@ impl ResidentRuntime {
             return;
         };
         let now = self.now();
-        let due = now >= link.next;
+        let due = link.is_due(now);
         let Some(bus) = self.system_bus.as_ref() else {
             return;
         };
         // Only when the moment has come, because this is a bus read on the loop's own thread.
-        let paired = due && crate::platform::bluetooth::is_paired(bus, &link.device);
-        match link_step(paired, due, now >= link.deadline) {
+        let paired = due && crate::platform::bluetooth::is_paired(bus, link.device());
+        match link_step(paired, due, link.has_expired(now)) {
             LinkStep::Connect => {
-                crate::platform::bluetooth::connect(bus, &link.device);
+                crate::platform::bluetooth::connect(bus, link.device());
                 self.pairing_link = None;
                 self.log.state(
                     "bluetooth.agent",
@@ -2417,7 +2378,7 @@ impl ResidentRuntime {
             }
             LinkStep::Wait => {
                 if due && let Some(link) = self.pairing_link.as_mut() {
-                    link.next = now.saturating_add(LINK_POLL);
+                    link.looked(now);
                 }
             }
         }
@@ -2504,11 +2465,7 @@ impl ResidentRuntime {
                 "bluetooth.link",
                 &format!("following {} through to a link", request.device),
             );
-            self.pairing_link = Some(PairingLink {
-                device: request.device.clone(),
-                next: now.saturating_add(LINK_POLL),
-                deadline: now.saturating_add(LINK_DEADLINE),
-            });
+            self.pairing_link = Some(PairingLink::following(request.device.clone(), now));
         }
         self.pairing_typed.clear();
         self.prompt_deadline = None;
@@ -7958,55 +7915,24 @@ mod tests {
         assert_eq!(PROMPT_KEYBOARD_MODE, KEYBOARD_EXCLUSIVE);
     }
 
-    /// A pairing the user accepted is followed through to a working link.
-    ///
-    /// `Pair` bonds and stops, so saying yes leaves half an act done — and the panel that asked
-    /// for it is gone by then, because the question took the compositor's grab and taking one
-    /// dismisses whatever held it. This side has to finish what it started.
-    #[test]
-    fn an_accepted_pairing_is_followed_through_to_a_link() {
-        // Before the moment to look, nothing is asked of the adapter at all.
-        assert_eq!(link_step(false, false, false), LinkStep::Wait);
-        assert_eq!(link_step(true, false, false), LinkStep::Wait);
-
-        // Bonded: bring the link up, which is the half `Pair` does not do.
-        assert_eq!(link_step(true, true, false), LinkStep::Connect);
-
-        // Not bonded yet: look again next turn rather than giving up on the first no.
-        assert_eq!(link_step(false, true, false), LinkStep::Wait);
-
-        // Out of time and still not bonded: stop asking. A device that was never going to bond
-        // must not be polled for the rest of the session.
-        assert_eq!(link_step(false, true, true), LinkStep::GiveUp);
-        assert_eq!(link_step(false, false, true), LinkStep::GiveUp);
-
-        // And a bonding that landed on the very turn the clock ran out is still followed through:
-        // the deadline is there to stop asking, not to refuse an answer already in hand.
-        assert_eq!(link_step(true, true, true), LinkStep::Connect);
-    }
-
     /// The follow-up keeps the cycle awake, because nothing else will.
+    ///
+    /// What the link is worth waiting for, and when to look again, is the pairing module's to
+    /// answer and tested there. What only the loop can answer is this: that its own sleep is
+    /// shortened to meet the look the link is owed.
     #[test]
     fn a_pairing_being_followed_through_is_owed_a_look() {
         let mut runtime = runtime_with_notification();
         assert!(runtime.pairing_link.is_none());
 
         let now = runtime.now();
-        runtime.pairing_link = Some(PairingLink {
-            device: "/org/bluez/hci0/dev_AA".to_owned(),
-            next: now + LINK_POLL,
-            deadline: now + LINK_DEADLINE,
-        });
-
-        // Looked at often enough to be worth calling a follow-through, and given up on long
-        // before a device could sit there being asked about all session.
-        assert!(LINK_POLL < Duration::from_secs(1));
-        assert!(LINK_DEADLINE <= PAIRING_TIMEOUT);
+        let link = PairingLink::following("/org/bluez/hci0/dev_AA".to_owned(), now);
+        let ceiling = i32::try_from(link.until_due(now).as_millis()).unwrap_or(i32::MAX);
+        runtime.pairing_link = Some(link);
 
         // The cycle cannot sleep past the next look. Asked of this clause alone rather than of
         // the whole fold, because the fold is already at nought for its own reasons and a ceiling
         // that happens to sit under it would prove nothing.
-        let ceiling = i32::try_from(LINK_POLL.as_millis()).unwrap_or(i32::MAX);
         assert!(runtime.link_wakeup(60_000) <= ceiling);
         // Even a cycle with nothing else to wait for is brought back for this.
         assert_eq!(runtime.link_wakeup(-1), runtime.link_wakeup(60_000));
