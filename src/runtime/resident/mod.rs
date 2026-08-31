@@ -518,8 +518,7 @@ struct ResidentRuntime {
     /// What it costs to keep is a second copy of text history already holds, bounded by
     /// [`MEASURED_TEXT_CEILING`] and swept back down to what is on screen — kilobytes for the
     /// bodies a session actually sees, against a frame budget it was otherwise spending twice.
-    measured_body_lines: HashMap<String, u16>,
-    measured_name_widths: HashMap<String, f32>,
+    measured: MeasuredText,
     /// Bounded recovery for the open-center socket. It carries one command and nothing else, so
     /// a socket that cannot be bound costs `wayface notifications` and leaves the rest running.
     notification_ipc_retry: ServiceRetry,
@@ -1041,8 +1040,7 @@ impl ResidentRuntime {
             glib,
             notification_ipc: None,
             center_origin: None,
-            measured_body_lines: HashMap::new(),
-            measured_name_widths: HashMap::new(),
+            measured: MeasuredText::default(),
             notification_ipc_retry: ServiceRetry::default(),
             notification_service_retry: ServiceRetry::default(),
             store,
@@ -1721,23 +1719,18 @@ impl ResidentRuntime {
     /// Gated on a ceiling rather than on what is live, so an ordinary turn does not build the
     /// sets below at all.
     fn sweep_measurements(&mut self) {
-        if self.measured_body_lines.len() <= MEASURED_TEXT_CEILING
-            && self.measured_name_widths.len() <= MEASURED_TEXT_CEILING
-        {
+        if !self.measured.is_over_budget() {
             return;
         }
         let bodies: HashSet<&str> = card_bodies(&self.state)
             .into_iter()
             .chain(toast_bodies(&self.state))
             .collect();
-        self.measured_body_lines
-            .retain(|text, _| bodies.contains(text.as_str()));
         let names: HashSet<&str> = card_names(&self.state)
             .into_iter()
             .chain(toast_names(&self.state))
             .collect();
-        self.measured_name_widths
-            .retain(|text, _| names.contains(text.as_str()));
+        self.measured.keep_only(&bodies, &names);
     }
 
     fn persist_history(&mut self) {
@@ -2069,14 +2062,11 @@ impl ResidentRuntime {
     fn measured_toast_lines(&mut self) -> Vec<u16> {
         let budget = self.toast_expanded_budget();
         let bodies = toast_bodies(&self.state);
-        body_line_counts(
-            self.toasts.measuring_renderer(),
-            &mut self.measured_body_lines,
-            &bodies,
-        )
-        .into_iter()
-        .map(|lines| lines.min(budget))
-        .collect()
+        self.measured
+            .body_lines(self.toasts.measuring_renderer(), &bodies)
+            .into_iter()
+            .map(|lines| lines.min(budget))
+            .collect()
     }
 
     /// Notes that something under the preference directory moved.
@@ -3235,11 +3225,9 @@ impl ResidentRuntime {
     fn first_visible_center_index(&mut self) -> usize {
         let ages = card_ages(&self.state, wall_clock_seconds());
         let bodies = card_bodies(&self.state);
-        let lines = body_line_counts(
-            self.center.renderer.as_mut(),
-            &mut self.measured_body_lines,
-            &bodies,
-        );
+        let lines = self
+            .measured
+            .body_lines(self.center.renderer.as_mut(), &bodies);
         let records = card_records(
             &self.state,
             Measured {
@@ -3263,11 +3251,9 @@ impl ResidentRuntime {
         self.center_focus = id;
         let ages = card_ages(&self.state, wall_clock_seconds());
         let bodies = card_bodies(&self.state);
-        let lines = body_line_counts(
-            self.center.renderer.as_mut(),
-            &mut self.measured_body_lines,
-            &bodies,
-        );
+        let lines = self
+            .measured
+            .body_lines(self.center.renderer.as_mut(), &bodies);
         let records = card_records(
             &self.state,
             Measured {
@@ -3710,11 +3696,9 @@ impl ResidentRuntime {
     fn press_center(&mut self, x: f32, y: f32) {
         let ages = card_ages(&self.state, wall_clock_seconds());
         let bodies = card_bodies(&self.state);
-        let lines = body_line_counts(
-            self.center.renderer.as_mut(),
-            &mut self.measured_body_lines,
-            &bodies,
-        );
+        let lines = self
+            .measured
+            .body_lines(self.center.renderer.as_mut(), &bodies);
         let records = card_records(
             &self.state,
             Measured {
@@ -3778,11 +3762,9 @@ impl ResidentRuntime {
                 // has to come back before the next frame reads it.
                 let ages = card_ages(&self.state, wall_clock_seconds());
                 let bodies = card_bodies(&self.state);
-                let lines = body_line_counts(
-                    self.center.renderer.as_mut(),
-                    &mut self.measured_body_lines,
-                    &bodies,
-                );
+                let lines = self
+                    .measured
+                    .body_lines(self.center.renderer.as_mut(), &bodies);
                 let remaining = card_records(
                     &self.state,
                     Measured {
@@ -3819,11 +3801,9 @@ impl ResidentRuntime {
                 // valid a moment ago may now point past the end.
                 let ages = card_ages(&self.state, wall_clock_seconds());
                 let bodies = card_bodies(&self.state);
-                let lines = body_line_counts(
-                    self.center.renderer.as_mut(),
-                    &mut self.measured_body_lines,
-                    &bodies,
-                );
+                let lines = self
+                    .measured
+                    .body_lines(self.center.renderer.as_mut(), &bodies);
                 let records = card_records(
                     &self.state,
                     Measured {
@@ -3937,11 +3917,9 @@ impl ResidentRuntime {
     fn scroll_center(&mut self, delta_rows: i32) {
         let ages = card_ages(&self.state, wall_clock_seconds());
         let bodies = card_bodies(&self.state);
-        let lines = body_line_counts(
-            self.center.renderer.as_mut(),
-            &mut self.measured_body_lines,
-            &bodies,
-        );
+        let lines = self
+            .measured
+            .body_lines(self.center.renderer.as_mut(), &bodies);
         let records = card_records(
             &self.state,
             Measured {
@@ -4336,11 +4314,9 @@ impl ResidentRuntime {
             .map(|(sender, file)| card_actions(sender, file, true))
             .collect();
         let labels = action_labels_of(&actions);
-        let widths = app_name_widths(
-            self.toasts.measuring_renderer(),
-            &mut self.measured_name_widths,
-            &names,
-        );
+        let widths = self
+            .measured
+            .name_widths(self.toasts.measuring_renderer(), &names);
         let lines = self.measured_toast_lines();
         let action_widths = action_label_widths(self.toasts.measuring_renderer(), &labels);
         // Hover resolution tests against exactly what this paint measured, so it never needs to
@@ -4535,16 +4511,12 @@ impl ResidentRuntime {
         let bodies = card_bodies(&self.state);
         let actions = card_action_lists(&self.state);
         let labels = action_labels_of(&actions);
-        let widths = app_name_widths(
-            self.center.renderer.as_mut(),
-            &mut self.measured_name_widths,
-            &names,
-        );
-        let lines = body_line_counts(
-            self.center.renderer.as_mut(),
-            &mut self.measured_body_lines,
-            &bodies,
-        );
+        let widths = self
+            .measured
+            .name_widths(self.center.renderer.as_mut(), &names);
+        let lines = self
+            .measured
+            .body_lines(self.center.renderer.as_mut(), &bodies);
         let action_widths = action_label_widths(self.center.renderer.as_mut(), &labels);
         // Hover resolution tests against exactly what this paint measured, so it never needs to
         // re-shape text on a motion event.
@@ -5473,37 +5445,103 @@ fn card_names(state: &NotificationState) -> Vec<&str> {
 /// Capped at what an *expanded* card draws rather than at what a collapsed one does. A count that
 /// stopped at three could not tell a body that ends on its third line from one with ten more, and
 /// that difference is exactly what decides whether the card offers to open at all.
-fn body_line_counts(
-    renderer: Option<&mut Renderer>,
-    measured: &mut HashMap<String, u16>,
-    bodies: &[&str],
-) -> Vec<u16> {
-    let Some(renderer) = renderer else {
-        return Vec::new();
-    };
-    bodies
-        .iter()
-        .map(|body| {
-            if body.is_empty() {
-                return 0;
-            }
-            if let Some(lines) = measured.get(*body) {
-                return *lines;
-            }
-            let lines = renderer
-                .wrapped_line_count(measured_body_text(body))
-                .unwrap_or(BODY_LINES);
-            measured.insert((*body).to_owned(), lines);
-            lines
-        })
-        .collect()
-}
-
 /// How much measured text may accumulate before it is swept.
 ///
 /// Above history's own cap with room for the toasts and some churn, so an ordinary session never
 /// reaches it and the sweep stays off the frame path entirely.
 const MEASURED_TEXT_CEILING: usize = 640;
+
+/// What each distinct string measures, kept so the same words are shaped once.
+///
+/// Keyed by the text rather than by the record it came from. A notification that replaces another
+/// keeps its identity and changes its words, so an id would hand the new message the old message's
+/// shape. Every other input to the shaping — size, width, line cap, font — is a constant, which is
+/// what makes the same string always measure the same.
+///
+/// Measuring is not cheap: five hundred bodies cost about seventeen milliseconds to shape, and the
+/// frame they are shaped for has under seventeen to spend. Only a handful are ever visible, but
+/// the scroll geometry needs every card's height to place any of them, so the answer is to measure
+/// each one once rather than to measure fewer.
+///
+/// One type rather than two maps because the two are swept together and must be: sweeping either
+/// alone against what is on screen would throw away what the other had just measured.
+#[derive(Debug, Default)]
+struct MeasuredText {
+    bodies: HashMap<String, u16>,
+    names: HashMap<String, f32>,
+}
+
+impl MeasuredText {
+    /// How many lines each body wraps onto, measuring the ones not seen before.
+    ///
+    /// Without a renderer nothing can be measured and nothing is guessed: an empty answer is what
+    /// a caller before the first paint gets, and what it already handles.
+    fn body_lines(&mut self, renderer: Option<&mut Renderer>, bodies: &[&str]) -> Vec<u16> {
+        let Some(renderer) = renderer else {
+            return Vec::new();
+        };
+        bodies
+            .iter()
+            .map(|body| {
+                if body.is_empty() {
+                    return 0;
+                }
+                if let Some(lines) = self.bodies.get(*body) {
+                    return *lines;
+                }
+                let lines = renderer
+                    .wrapped_line_count(measured_body_text(body))
+                    .unwrap_or(BODY_LINES);
+                self.bodies.insert((*body).to_owned(), lines);
+                lines
+            })
+            .collect()
+    }
+
+    /// How wide each sender name draws, measuring the ones not seen before.
+    fn name_widths(&mut self, renderer: Option<&mut Renderer>, names: &[&str]) -> Vec<f32> {
+        let Some(renderer) = renderer else {
+            return Vec::new();
+        };
+        names
+            .iter()
+            .map(|name| {
+                if name.is_empty() {
+                    return 0.0;
+                }
+                if let Some(width) = self.names.get(*name) {
+                    return *width;
+                }
+                let width = renderer
+                    .constrained_cursor_map(app_name_text(name))
+                    // Whole pixels with a hair of slack, the same as the bar's own readings. The
+                    // card draws the name in a slot exactly this wide, so a fraction lost to the
+                    // output's scale rounding is enough to ellipsize a name that plainly fits —
+                    // which is what put "notify-send …" on a card with most of its header empty.
+                    .map_or(0.0, |map| map.advance().ceil() + VALUE_MEASURE_SLACK);
+                self.names.insert((*name).to_owned(), width);
+                width
+            })
+            .collect()
+    }
+
+    /// Whether enough has accumulated to be worth sweeping.
+    ///
+    /// Asked before the caller gathers what is live, so an ordinary turn does not build those
+    /// sets at all — the sweep stays off the frame path until a session actually churns.
+    fn is_over_budget(&self) -> bool {
+        self.bodies.len() > MEASURED_TEXT_CEILING || self.names.len() > MEASURED_TEXT_CEILING
+    }
+
+    /// Drops everything that is no longer on screen.
+    ///
+    /// Both halves together, never one at a time: they are measured on the same pass and a sweep
+    /// of one alone would discard what the other had just paid to shape.
+    fn keep_only(&mut self, bodies: &HashSet<&str>, names: &HashSet<&str>) {
+        self.bodies.retain(|text, _| bodies.contains(text.as_str()));
+        self.names.retain(|text, _| names.contains(text.as_str()));
+    }
+}
 
 /// The body as the card would lay it out with its largest budget. Measuring at anything else
 /// would answer a question about a different paragraph.
@@ -5544,36 +5582,6 @@ fn app_name_text(app_name: &str) -> Text<'_> {
 ///
 /// This is a Pango pass per card, on a surface that only redraws when something changed. An
 /// unmeasurable name yields zero rather than dropping the frame.
-fn app_name_widths(
-    renderer: Option<&mut Renderer>,
-    measured: &mut HashMap<String, f32>,
-    names: &[&str],
-) -> Vec<f32> {
-    let Some(renderer) = renderer else {
-        return Vec::new();
-    };
-    names
-        .iter()
-        .map(|name| {
-            if name.is_empty() {
-                return 0.0;
-            }
-            if let Some(width) = measured.get(*name) {
-                return *width;
-            }
-            let width = renderer
-                .constrained_cursor_map(app_name_text(name))
-                // Whole pixels with a hair of slack, the same as the bar's own readings. The
-                // card draws the name in a slot exactly this wide, so a fraction lost to the
-                // output's scale rounding is enough to ellipsize a name that plainly fits —
-                // which is what put "notify-send …" on a card with most of its header empty.
-                .map_or(0.0, |map| map.advance().ceil() + VALUE_MEASURE_SLACK);
-            measured.insert((*name).to_owned(), width);
-            width
-        })
-        .collect()
-}
-
 /// The actions one card offers, which is not always the ones its sender sent.
 ///
 /// Two rules meet here. A sender's actions die with the sender: a record that has closed cannot
@@ -8921,41 +8929,38 @@ mod tests {
             "the transient body is presented without being retained"
         );
 
-        runtime.measured_body_lines.insert("body".into(), 2);
-        runtime
-            .measured_body_lines
-            .insert("transient body".into(), 3);
-        runtime.measured_name_widths.insert("test app".into(), 40.0);
+        runtime.measured.bodies.insert("body".into(), 2);
+        runtime.measured.bodies.insert("transient body".into(), 3);
+        runtime.measured.names.insert("test app".into(), 40.0);
         for index in 0..MEASURED_TEXT_CEILING + 1 {
             runtime
-                .measured_body_lines
+                .measured
+                .bodies
                 .insert(format!("evicted {index}"), 1);
             runtime
-                .measured_name_widths
+                .measured
+                .names
                 .insert(format!("departed {index}"), 1.0);
         }
 
         runtime.sweep_measurements();
 
         assert_eq!(
-            runtime.measured_body_lines.get("body").copied(),
+            runtime.measured.bodies.get("body").copied(),
             Some(2),
             "a body the centre still lists keeps its shape"
         );
         assert_eq!(
-            runtime.measured_body_lines.get("transient body").copied(),
+            runtime.measured.bodies.get("transient body").copied(),
             Some(3),
             "so does one only the column is showing"
         );
-        assert_eq!(
-            runtime.measured_name_widths.get("test app").copied(),
-            Some(40.0)
-        );
+        assert_eq!(runtime.measured.names.get("test app").copied(), Some(40.0));
         assert!(
-            !runtime.measured_body_lines.contains_key("evicted 0"),
+            !runtime.measured.bodies.contains_key("evicted 0"),
             "text nothing shows any more is released"
         );
-        assert!(!runtime.measured_name_widths.contains_key("departed 0"));
+        assert!(!runtime.measured.names.contains_key("departed 0"));
     }
 
     /// The gate is what keeps the sweep off the frame path.
@@ -8963,16 +8968,14 @@ mod tests {
     fn an_ordinary_amount_of_measured_text_is_never_swept() {
         let mut runtime = runtime_with_notification();
         runtime
-            .measured_body_lines
+            .measured
+            .bodies
             .insert("a body nothing shows".into(), 9);
 
         runtime.sweep_measurements();
 
         assert_eq!(
-            runtime
-                .measured_body_lines
-                .get("a body nothing shows")
-                .copied(),
+            runtime.measured.bodies.get("a body nothing shows").copied(),
             Some(9),
             "below the ceiling nothing is walked, stale entries included"
         );
