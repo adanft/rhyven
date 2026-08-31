@@ -1,22 +1,23 @@
 //! The two flags every descriptor this shell opens is created with.
 //!
-//! `eventfd`, `timerfd_create` and `inotify_init1` each document these under their own prefix —
-//! `EFD_`, `TFD_`, `IN_` — and each of the three modules using them had written the octal out
-//! again. They are not three facts. Linux defines all three pairs as the same `open(2)` flags, so
-//! what the three prefixes name is one kernel behaviour wearing three labels.
+//! `eventfd`, `timerfd_create`, `inotify_init1` and `socket` each document these under their own
+//! prefix — `EFD_`, `TFD_`, `IN_`, `SOCK_` — and each of the five modules using them had written
+//! the octal out again. They are not four facts. Linux defines all four pairs as the same `open(2)`
+//! flags, so what the four prefixes name is one kernel behaviour wearing four labels.
 //!
-//! Written by hand three times, in octal, nothing would have caught a digit. Here they are one
+//! Written by hand five times, in octal, nothing would have caught a digit. Here they are one
 //! pair, and a test holds them against the values the man pages give in decimal — which is the
 //! form a typo in the octal cannot survive.
 
 use std::ffi::c_int;
 
-/// `O_CLOEXEC`, spelled `EFD_CLOEXEC`, `TFD_CLOEXEC` and `IN_CLOEXEC` by the three calls that take
-/// it. The descriptor does not survive an `exec`, so a process this shell spawns cannot inherit
+/// `O_CLOEXEC`, spelled `EFD_CLOEXEC`, `TFD_CLOEXEC`, `IN_CLOEXEC` and `SOCK_CLOEXEC` by the four
+/// calls that take it. The descriptor does not survive an `exec`, so a process this shell spawns cannot inherit
 /// one it has no business holding.
 pub(super) const CLOEXEC: c_int = 0o2000000;
 
-/// `O_NONBLOCK`, spelled `EFD_NONBLOCK`, `TFD_NONBLOCK` and `IN_NONBLOCK` by the same three.
+/// `O_NONBLOCK`, spelled `EFD_NONBLOCK`, `TFD_NONBLOCK`, `IN_NONBLOCK` and `SOCK_NONBLOCK` by the
+/// same four.
 /// Reading an empty descriptor returns rather than parking the loop on an answer that is not
 /// coming.
 pub(super) const NONBLOCK: c_int = 0o4000;

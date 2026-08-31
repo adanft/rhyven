@@ -15,10 +15,10 @@ use std::os::fd::{AsRawFd, FromRawFd, OwnedFd, RawFd};
 use std::os::unix::fs::{FileTypeExt, MetadataExt};
 use std::time::{Duration, Instant};
 
+use super::descriptor::{CLOEXEC, NONBLOCK};
+
 const AF_UNIX: c_int = 1;
 const SOCK_SEQPACKET: c_int = 5;
-const SOCK_NONBLOCK: c_int = 0o4000;
-const SOCK_CLOEXEC: c_int = 0o2000000;
 const SOL_SOCKET: c_int = 1;
 const SO_ERROR: c_int = 4;
 const SO_PEERCRED: c_int = 17;
@@ -185,7 +185,7 @@ impl Server {
                     self.listener.as_raw_fd(),
                     std::ptr::null_mut(),
                     std::ptr::null_mut(),
-                    SOCK_NONBLOCK | SOCK_CLOEXEC,
+                    NONBLOCK | CLOEXEC,
                 )
             };
             if fd < 0 {
@@ -359,7 +359,7 @@ fn socket_refused(path: &str) -> Result<bool, String> {
 }
 
 fn new_socket() -> Result<OwnedFd, String> {
-    let fd = unsafe { socket(AF_UNIX, SOCK_SEQPACKET | SOCK_NONBLOCK | SOCK_CLOEXEC, 0) };
+    let fd = unsafe { socket(AF_UNIX, SOCK_SEQPACKET | NONBLOCK | CLOEXEC, 0) };
     if fd < 0 {
         return Err(format!(
             "unable to create notification socket: {}",

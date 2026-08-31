@@ -16,10 +16,10 @@ use std::os::unix::net::UnixStream;
 use std::path::PathBuf;
 use std::time::Duration;
 
+use super::descriptor::{CLOEXEC, NONBLOCK};
+
 const AF_UNIX: c_int = 1;
 const SOCK_STREAM: c_int = 1;
-const SOCK_NONBLOCK: c_int = 0o4000;
-const SOCK_CLOEXEC: c_int = 0o2000000;
 /// One event line cannot legitimately approach this. A longer one is discarded up to its
 /// terminator rather than grown, so a stuck writer cannot make the buffer the failure.
 const MAX_LINE_BYTES: usize = 4 * 1024;
@@ -461,7 +461,7 @@ fn connect_nonblocking(path: &std::path::Path) -> Option<UnixStream> {
         return None;
     }
     // SAFETY: the descriptor is owned from here and closed by UnixStream.
-    let fd = unsafe { socket(AF_UNIX, SOCK_STREAM | SOCK_NONBLOCK | SOCK_CLOEXEC, 0) };
+    let fd = unsafe { socket(AF_UNIX, SOCK_STREAM | NONBLOCK | CLOEXEC, 0) };
     if fd < 0 {
         return None;
     }
