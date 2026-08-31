@@ -13,6 +13,7 @@
 //! Registering it makes BlueZ route every pairing question here, so it is registered only while
 //! the control centre is open — which is the only time there is somewhere to draw one.
 
+use super::gvariant::Variant;
 use crate::bluetooth::pairing::{PairingAnswer, PairingPrompt, PairingRequest};
 use std::cell::RefCell;
 use std::collections::VecDeque;
@@ -102,11 +103,6 @@ unsafe extern "C" {
         message: *const c_char,
     );
     fn g_variant_new(format: *const c_char, ...) -> *mut c_void;
-    fn g_variant_get_child_value(value: *mut c_void, index: usize) -> *mut c_void;
-    fn g_variant_get_string(value: *mut c_void, length: *mut usize) -> *const c_char;
-    fn g_variant_get_uint32(value: *mut c_void) -> u32;
-    fn g_variant_get_uint16(value: *mut c_void) -> u16;
-    fn g_variant_unref(value: *mut c_void);
     fn g_object_ref(object: *mut c_void) -> *mut c_void;
     fn g_object_unref(object: *mut c_void);
 }
@@ -386,7 +382,14 @@ unsafe extern "C" fn on_method_call(
         return;
     }
 
-    let Some(device) = argument_string(parameters, 0) else {
+    // SAFETY: BlueZ holds the arguments for this call, and the borrow releases the reference it
+    // took when it goes out of scope.
+    let arguments = unsafe { Variant::borrowed(parameters) };
+    let device = arguments
+        .as_ref()
+        .and_then(|arguments| arguments.child(0))
+        .and_then(|device| device.as_string());
+    let Some((device, arguments)) = device.zip(arguments.as_ref()) else {
         // SAFETY: as above.
         unsafe {
             g_dbus_method_invocation_return_dbus_error(
@@ -398,48 +401,16 @@ unsafe extern "C" fn on_method_call(
         return;
     };
 
-    let (prompt, reply) = match method {
-        "RequestConfirmation" => (
-            PairingPrompt::Confirm {
-                passkey: argument_u32(parameters, 1).unwrap_or(0),
-            },
-            ReplyShape::Empty,
-        ),
-        "DisplayPasskey" => (
-            PairingPrompt::DisplayPasskey {
-                passkey: argument_u32(parameters, 1).unwrap_or(0),
-                entered: argument_u16(parameters, 2).unwrap_or(0),
-            },
-            ReplyShape::Empty,
-        ),
-        // A displayed PIN keeps its string. Parsing one into a number drops leading zeros and
-        // anything non-decimal — exactly the characters the user has to read off the screen.
-        "DisplayPinCode" => (
-            PairingPrompt::DisplayPin {
-                pin: argument_string(parameters, 1).unwrap_or_default(),
-            },
-            ReplyShape::Empty,
-        ),
-        "RequestPasskey" => (PairingPrompt::RequestPasskey, ReplyShape::Passkey),
-        "RequestPinCode" => (PairingPrompt::RequestPin, ReplyShape::Pin),
-        "RequestAuthorization" => (PairingPrompt::Authorize, ReplyShape::Empty),
-        "AuthorizeService" => (
-            PairingPrompt::AuthorizeService {
-                uuid: argument_string(parameters, 1).unwrap_or_default(),
-            },
-            ReplyShape::Empty,
-        ),
-        _ => {
-            // SAFETY: as above.
-            unsafe {
-                g_dbus_method_invocation_return_dbus_error(
-                    invocation,
-                    ERROR_REJECTED.as_ptr(),
-                    c"".as_ptr(),
-                );
-            }
-            return;
+    let Some((prompt, reply)) = prompt_for(method, arguments) else {
+        // SAFETY: as above.
+        unsafe {
+            g_dbus_method_invocation_return_dbus_error(
+                invocation,
+                ERROR_REJECTED.as_ptr(),
+                c"".as_ptr(),
+            );
         }
+        return;
     };
 
     push(
@@ -486,63 +457,147 @@ fn push(
     queue.push_back(event);
 }
 
-fn argument_string(parameters: *mut c_void, index: usize) -> Option<String> {
-    if parameters.is_null() {
-        return None;
-    }
-    // SAFETY: the parameter tuple is live for this call and the index is within the signature
-    // declared for the method being handled.
-    unsafe {
-        let child = g_variant_get_child_value(parameters, index);
-        if child.is_null() {
-            return None;
-        }
-        let mut length = 0_usize;
-        let raw = g_variant_get_string(child, &mut length);
-        let decoded = (!raw.is_null()).then(|| {
-            let bytes = std::slice::from_raw_parts(raw.cast::<u8>(), length);
-            String::from_utf8_lossy(bytes).into_owned()
-        });
-        g_variant_unref(child);
-        decoded
-    }
-}
-
-fn argument_u32(parameters: *mut c_void, index: usize) -> Option<u32> {
-    if parameters.is_null() {
-        return None;
-    }
-    // SAFETY: as above.
-    unsafe {
-        let child = g_variant_get_child_value(parameters, index);
-        if child.is_null() {
-            return None;
-        }
-        let value = g_variant_get_uint32(child);
-        g_variant_unref(child);
-        Some(value)
-    }
-}
-
-fn argument_u16(parameters: *mut c_void, index: usize) -> Option<u16> {
-    if parameters.is_null() {
-        return None;
-    }
-    // SAFETY: as above.
-    unsafe {
-        let child = g_variant_get_child_value(parameters, index);
-        if child.is_null() {
-            return None;
-        }
-        let value = g_variant_get_uint16(child);
-        g_variant_unref(child);
-        Some(value)
-    }
+/// What BlueZ is asking, read out of one agent method call.
+///
+/// Split from the callback because this is the whole decision and none of it needs a bus: which
+/// method carries which arguments, and what each one means to the person about to be shown a
+/// dialog. The callback around it owns answering the invocation.
+///
+/// `None` is a method this agent does not implement, which BlueZ is told to take elsewhere.
+fn prompt_for(method: &str, arguments: &Variant) -> Option<(PairingPrompt, ReplyShape)> {
+    Some(match method {
+        "RequestConfirmation" => (
+            PairingPrompt::Confirm {
+                passkey: arguments.child(1).and_then(|v| v.as_u32()).unwrap_or(0),
+            },
+            ReplyShape::Empty,
+        ),
+        "DisplayPasskey" => (
+            PairingPrompt::DisplayPasskey {
+                passkey: arguments.child(1).and_then(|v| v.as_u32()).unwrap_or(0),
+                entered: arguments.child(2).and_then(|v| v.as_u16()).unwrap_or(0),
+            },
+            ReplyShape::Empty,
+        ),
+        // A displayed PIN keeps its string. Parsing one into a number drops leading zeros and
+        // anything non-decimal — exactly the characters the user has to read off the screen.
+        "DisplayPinCode" => (
+            PairingPrompt::DisplayPin {
+                pin: arguments
+                    .child(1)
+                    .and_then(|v| v.as_string())
+                    .unwrap_or_default(),
+            },
+            ReplyShape::Empty,
+        ),
+        "RequestPasskey" => (PairingPrompt::RequestPasskey, ReplyShape::Passkey),
+        "RequestPinCode" => (PairingPrompt::RequestPin, ReplyShape::Pin),
+        "RequestAuthorization" => (PairingPrompt::Authorize, ReplyShape::Empty),
+        "AuthorizeService" => (
+            PairingPrompt::AuthorizeService {
+                uuid: arguments
+                    .child(1)
+                    .and_then(|v| v.as_string())
+                    .unwrap_or_default(),
+            },
+            ReplyShape::Empty,
+        ),
+        _ => return None,
+    })
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn call(signature: &str) -> Variant {
+        Variant::parsed(signature).expect("GLib parses this literal")
+    }
+
+    /// Which argument each BlueZ method carries, and what it means on screen.
+    ///
+    /// The indices are the whole risk here: every one of these tuples starts with the device
+    /// path, so a passkey read from argument zero would show the user an object path where a
+    /// six-digit code belongs, and they would confirm a pairing against a number that matches
+    /// nothing on the other device.
+    #[test]
+    fn each_method_reads_the_argument_it_declares() {
+        let confirm = call("(@o '/org/bluez/hci0/dev_AA', @u 123456)");
+        assert!(matches!(
+            prompt_for("RequestConfirmation", &confirm),
+            Some((
+                PairingPrompt::Confirm { passkey: 123456 },
+                ReplyShape::Empty
+            ))
+        ));
+
+        let display = call("(@o '/org/bluez/hci0/dev_AA', @u 654321, @q 3)");
+        assert!(matches!(
+            prompt_for("DisplayPasskey", &display),
+            Some((
+                PairingPrompt::DisplayPasskey {
+                    passkey: 654321,
+                    entered: 3
+                },
+                ReplyShape::Empty
+            ))
+        ));
+
+        let service = call("(@o '/org/bluez/hci0/dev_AA', '0000110b-0000-1000-8000-00805f9b34fb')");
+        let Some((PairingPrompt::AuthorizeService { uuid }, ReplyShape::Empty)) =
+            prompt_for("AuthorizeService", &service)
+        else {
+            panic!("a service authorization carries its uuid");
+        };
+        assert_eq!(uuid, "0000110b-0000-1000-8000-00805f9b34fb");
+    }
+
+    /// A PIN stays a string all the way through, because the characters are what the user reads
+    /// off the screen and types into the other device.
+    #[test]
+    fn a_displayed_pin_keeps_the_zeros_it_was_given() {
+        let pin = call("(@o '/org/bluez/hci0/dev_AA', '007021')");
+        let Some((PairingPrompt::DisplayPin { pin }, ReplyShape::Empty)) =
+            prompt_for("DisplayPinCode", &pin)
+        else {
+            panic!("a displayed pin carries its text");
+        };
+        assert_eq!(pin, "007021", "a leading zero is a character, not a value");
+    }
+
+    /// The three that ask without carrying anything, and the reply shape each one owes BlueZ.
+    #[test]
+    fn a_request_with_nothing_to_show_still_names_the_reply_it_owes() {
+        let bare = call("(@o '/org/bluez/hci0/dev_AA',)");
+        assert!(matches!(
+            prompt_for("RequestPasskey", &bare),
+            Some((PairingPrompt::RequestPasskey, ReplyShape::Passkey))
+        ));
+        assert!(matches!(
+            prompt_for("RequestPinCode", &bare),
+            Some((PairingPrompt::RequestPin, ReplyShape::Pin))
+        ));
+        assert!(matches!(
+            prompt_for("RequestAuthorization", &bare),
+            Some((PairingPrompt::Authorize, ReplyShape::Empty))
+        ));
+    }
+
+    /// A method this agent does not implement is refused rather than answered with a guess, and
+    /// a call whose arguments are not the declared shape falls back rather than reading garbage.
+    #[test]
+    fn an_unknown_method_or_a_missing_argument_is_not_invented() {
+        let bare = call("(@o '/org/bluez/hci0/dev_AA',)");
+        assert!(prompt_for("RequestSomethingElse", &bare).is_none());
+        assert!(prompt_for("", &bare).is_none());
+
+        // The passkey argument is absent, so the prompt shows zero rather than whatever the
+        // next read off the end of the tuple would have produced.
+        assert!(matches!(
+            prompt_for("RequestConfirmation", &bare),
+            Some((PairingPrompt::Confirm { passkey: 0 }, _))
+        ));
+    }
 
     unsafe extern "C" {
         fn g_object_add_weak_pointer(object: *mut c_void, location: *mut *mut c_void);

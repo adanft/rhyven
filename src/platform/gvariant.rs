@@ -25,6 +25,7 @@ unsafe extern "C" {
     fn g_variant_get_string(value: *mut c_void, length: *mut usize) -> *const c_char;
     fn g_variant_get_byte(value: *mut c_void) -> u8;
     fn g_variant_get_boolean(value: *mut c_void) -> c_int;
+    fn g_variant_get_uint16(value: *mut c_void) -> u16;
     fn g_variant_get_uint32(value: *mut c_void) -> u32;
     fn g_variant_get_int32(value: *mut c_void) -> i32;
     fn g_variant_get_int64(value: *mut c_void) -> i64;
@@ -140,6 +141,12 @@ impl Variant {
         // SAFETY: as above.
         self.is("b")
             .then(|| unsafe { g_variant_get_boolean(self.0) } != 0)
+    }
+
+    pub(crate) fn as_u16(&self) -> Option<u16> {
+        // SAFETY: guarded by the type check, which is what makes the read well-defined.
+        self.is("q")
+            .then(|| unsafe { g_variant_get_uint16(self.0) })
     }
 
     pub(crate) fn as_u32(&self) -> Option<u32> {
@@ -270,10 +277,15 @@ mod tests {
     /// behaviour. Here the type is checked before the read, so the wrong assumption is a `None`.
     #[test]
     fn reading_a_value_as_the_wrong_type_answers_nothing_rather_than_guessing() {
+        let small = parsed("@q 7");
+        assert_eq!(small.as_u16(), Some(7));
+        assert_eq!(small.as_u32(), None, "a u16 is not a u32");
+
         let number = parsed("@u 42");
         assert_eq!(number.as_string(), None, "a number is not text");
         assert_eq!(number.as_bool(), None, "a number is not a boolean");
         assert_eq!(number.as_i32(), None, "a u32 is not an i32");
+        assert_eq!(number.as_u16(), None, "and it is not a u16 either");
         assert_eq!(number.as_u32(), Some(42), "and it is what it says it is");
 
         let text = parsed("'42'");
