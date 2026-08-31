@@ -1201,36 +1201,30 @@ mod tests {
             Ok(snapshot.records.len())
         })
         .expect("test worker starts");
-        assert_eq!(
-            worker.submit(
-                1,
-                Snapshot {
-                    records: vec![record(1, "one", "")],
-                    ..Snapshot::default()
-                }
-            ),
-            SaveAdmission::Accepted
+        accept(
+            &mut worker,
+            1,
+            &Snapshot {
+                records: vec![record(1, "one", "")],
+                ..Snapshot::default()
+            },
         );
         entered.wait();
-        assert_eq!(
-            worker.submit(
-                2,
-                Snapshot {
-                    records: vec![record(2, "two", "")],
-                    ..Snapshot::default()
-                }
-            ),
-            SaveAdmission::Accepted
+        accept(
+            &mut worker,
+            2,
+            &Snapshot {
+                records: vec![record(2, "two", "")],
+                ..Snapshot::default()
+            },
         );
-        assert_eq!(
-            worker.submit(
-                3,
-                Snapshot {
-                    records: vec![record(3, "three", "")],
-                    ..Snapshot::default()
-                }
-            ),
-            SaveAdmission::Accepted
+        accept(
+            &mut worker,
+            3,
+            &Snapshot {
+                records: vec![record(3, "three", "")],
+                ..Snapshot::default()
+            },
         );
         release.wait();
         worker.shutdown();
@@ -1256,15 +1250,13 @@ mod tests {
             Err("save failed".to_owned())
         })
         .unwrap();
-        assert_eq!(
-            worker.submit(
-                1,
-                Snapshot {
-                    records: vec![record(1, "one", "")],
-                    ..Snapshot::default()
-                }
-            ),
-            SaveAdmission::Accepted
+        accept(
+            &mut worker,
+            1,
+            &Snapshot {
+                records: vec![record(1, "one", "")],
+                ..Snapshot::default()
+            },
         );
         let result = worker
             .shutdown_with_latest(None)
@@ -1285,16 +1277,33 @@ mod tests {
     /// came back passes just as well when the descriptor the loop watches is never touched. A loop
     /// never woken leaves the reading sitting there unread; one never settled spins on a wake that
     /// nothing cleared.
+    /// Submits until the worker takes it, which is the contract rather than a workaround.
+    ///
+    /// `submit` answers `Busy` when the worker thread happens to be holding the request slot, and
+    /// it takes that lock every time round its loop — including the pass it makes on startup,
+    /// before anything has parked it. The runtime's answer to `Busy` is to come back next cycle.
+    /// A test that demanded `Accepted` from a single try was asserting it had won that race, and
+    /// under load it lost about a quarter of the time.
+    fn accept(worker: &mut NotificationStoreWorker, generation: u64, snapshot: &Snapshot) {
+        for _ in 0..10_000 {
+            match worker.submit(generation, snapshot.clone()) {
+                SaveAdmission::Accepted => return,
+                SaveAdmission::Busy => std::thread::yield_now(),
+                SaveAdmission::Disabled => {
+                    panic!("generation {generation}: the worker is disabled")
+                }
+            }
+        }
+        panic!("generation {generation} was never taken");
+    }
+
     #[test]
     fn a_saved_snapshot_wakes_the_loop_and_draining_settles_it() {
         let mut worker =
             NotificationStoreWorker::new_with_saver(|snapshot| Ok(snapshot.records.len()))
                 .expect("test worker starts");
         assert!(!is_woken(worker.fd()), "nothing has been saved yet");
-        assert_eq!(
-            worker.submit(1, Snapshot::default()),
-            SaveAdmission::Accepted
-        );
+        accept(&mut worker, 1, &Snapshot::default());
         assert!(
             woken_within(worker.fd(), std::time::Duration::from_secs(2)),
             "a completed save must wake the loop that polls for it"
