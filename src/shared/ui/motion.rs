@@ -102,6 +102,101 @@ impl Motion {
     }
 }
 
+/// When each of a changing set of things started moving, and how far through each one is.
+///
+/// [`Motion`] answers for one thing. This answers for a list whose members come and go: a column
+/// of toasts, where each card starts its own movement when it appears and takes that movement
+/// with it when it leaves. Two of these run side by side over the same column — one for a card
+/// sliding in, one for a card opening — and before this existed each was a bare map in the
+/// runtime with its own copy of the sweep, the lookup and the fold over what is left.
+///
+/// Keyed by whatever the caller identifies its things with. A key that leaves is forgotten, so
+/// one reused later starts its movement over rather than inheriting a finished one.
+#[derive(Debug, Clone)]
+pub(crate) struct MotionSet<K> {
+    started: std::collections::HashMap<K, Duration>,
+    duration: Duration,
+}
+
+impl<K: std::hash::Hash + Eq + Copy> MotionSet<K> {
+    /// An empty set whose movements each run for `duration`.
+    pub(crate) fn lasting(duration: Duration) -> Self {
+        Self {
+            started: std::collections::HashMap::new(),
+            duration,
+        }
+    }
+
+    /// Starts `key` moving now, replacing any movement it was already making.
+    pub(crate) fn start(&mut self, key: K, now: Duration) {
+        self.started.insert(key, now);
+    }
+
+    /// Starts every key that is not already moving, and forgets every key that is no longer
+    /// present — the sweep that keeps a set from growing for the life of the session.
+    pub(crate) fn admit(&mut self, keys: &[K], now: Duration) {
+        self.started.retain(|key, _| keys.contains(key));
+        for key in keys {
+            self.started.entry(*key).or_insert(now);
+        }
+    }
+
+    /// Forgets every key that is no longer present, and every movement already finished.
+    ///
+    /// The other sweep: for a set where not moving is the ordinary state, so a key absent from it
+    /// reads as "finished" rather than as "not started".
+    pub(crate) fn settle(&mut self, keys: &[K], now: Duration) {
+        self.started.retain(|key, started| {
+            keys.contains(key)
+                && Motion::starting(*started, self.duration)
+                    .remaining(now)
+                    .is_some()
+        });
+    }
+
+    /// How far through each of `keys` is, in the order given.
+    ///
+    /// A key this set has never seen reads as one, which is what makes "not animating" and
+    /// "finished animating" the same case for whatever draws it.
+    pub(crate) fn progress(&self, keys: &[K], now: Duration) -> Vec<f32> {
+        keys.iter()
+            .map(|key| {
+                self.started.get(key).map_or(1.0, |started| {
+                    Motion::starting(*started, self.duration).at(now)
+                })
+            })
+            .collect()
+    }
+
+    /// How long until the last of them is over, or nothing when none is moving.
+    ///
+    /// What a caller bounds its next wait by. The longest, not the shortest: a frame drawn when
+    /// the first finishes would leave the rest mid-movement with nothing to wake them again.
+    pub(crate) fn remaining(&self, now: Duration) -> Option<Duration> {
+        self.started
+            .values()
+            .filter_map(|started| Motion::starting(*started, self.duration).remaining(now))
+            .max()
+    }
+
+    /// Whether `key` is one this set is tracking.
+    #[cfg(test)]
+    pub(crate) fn holds(&self, key: &K) -> bool {
+        self.started.contains_key(key)
+    }
+
+    /// Forgets everything, for a column being torn down.
+    pub(crate) fn clear(&mut self) {
+        self.started.clear();
+    }
+
+    /// Whether nothing is moving.
+    #[cfg(test)]
+    pub(crate) fn is_empty(&self) -> bool {
+        self.started.is_empty()
+    }
+}
+
 /// Decelerating: immediate on the way out, soft on the landing.
 ///
 /// A movement the person asked for has to answer at once and still settle. Linear has no
@@ -115,6 +210,108 @@ fn ease_out_cubic(t: f32) -> f32 {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// The two sweeps are not interchangeable, and picking the wrong one is silent.
+    ///
+    /// `admit` starts anything new, so a set built with it treats an unknown key as "just
+    /// arrived" — that is the column of toasts sliding in. `settle` never starts anything, so an
+    /// unknown key reads as finished — that is a card that opens only when somebody opens it.
+    /// Swapping them would either animate every card that was already on screen, or never animate
+    /// the one that arrived.
+    #[test]
+    fn admitting_starts_what_settling_only_forgets() {
+        let now = Duration::from_secs(10);
+
+        let mut arriving = MotionSet::lasting(NORMAL);
+        arriving.admit(&[1, 2], now);
+        assert_eq!(
+            arriving.progress(&[1, 2], now),
+            vec![0.0, 0.0],
+            "just begun"
+        );
+        assert!(arriving.remaining(now).is_some());
+
+        let mut opening = MotionSet::lasting(SHORT);
+        opening.settle(&[1, 2], now);
+        assert_eq!(
+            opening.progress(&[1, 2], now),
+            vec![1.0, 1.0],
+            "settling starts nothing, so an unknown key is already finished"
+        );
+        assert!(opening.remaining(now).is_none());
+    }
+
+    /// A key that leaves is forgotten, so one reused later starts over rather than inheriting a
+    /// movement that finished while somebody else held the token.
+    #[test]
+    fn a_key_that_leaves_takes_its_movement_with_it() {
+        let start = Duration::from_secs(10);
+        let mut set = MotionSet::lasting(NORMAL);
+        set.admit(&[1, 2], start);
+
+        let later = start + NORMAL;
+        set.admit(&[2], later);
+        assert!(!set.holds(&1), "the one that left is gone");
+
+        // The same token again, much later: it begins now, not where it left off.
+        set.admit(&[1, 2], later);
+        assert_eq!(set.progress(&[1], later), vec![0.0], "started over");
+        assert_eq!(
+            set.progress(&[2], later),
+            vec![1.0],
+            "the survivor finished"
+        );
+    }
+
+    /// Settling also drops movements that have run out, which is what keeps a set that nobody
+    /// clears from holding every card the session ever opened.
+    #[test]
+    fn settling_forgets_a_movement_that_has_finished() {
+        let start = Duration::from_secs(10);
+        let mut set = MotionSet::lasting(SHORT);
+        set.start(7, start);
+        assert!(set.holds(&7));
+
+        set.settle(&[7], start + SHORT / 2);
+        assert!(set.holds(&7), "still moving");
+
+        set.settle(&[7], start + SHORT);
+        assert!(!set.holds(&7), "finished movements are not kept");
+        assert!(set.is_empty());
+    }
+
+    /// The wait is bounded by the last one to finish, not the first.
+    ///
+    /// A frame drawn when the earliest movement ends would leave the rest mid-slide with nothing
+    /// scheduled to wake them again.
+    #[test]
+    fn the_remaining_wait_covers_the_slowest_movement() {
+        let start = Duration::from_secs(10);
+        let mut set = MotionSet::lasting(NORMAL);
+        set.start(1, start);
+        set.start(2, start + NORMAL / 2);
+
+        let left = set
+            .remaining(start + NORMAL / 2)
+            .expect("both still moving");
+        assert_eq!(left, NORMAL, "the later one has a full duration left");
+    }
+
+    #[test]
+    fn a_key_nobody_started_reads_as_finished_rather_than_as_not_begun() {
+        let set: MotionSet<u8> = MotionSet::lasting(NORMAL);
+        assert_eq!(set.progress(&[9], Duration::from_secs(1)), vec![1.0]);
+        assert!(set.remaining(Duration::from_secs(1)).is_none());
+    }
+
+    #[test]
+    fn clearing_leaves_nothing_moving() {
+        let mut set = MotionSet::lasting(NORMAL);
+        set.admit(&[1, 2, 3], Duration::ZERO);
+        set.clear();
+        assert!(set.is_empty());
+        assert!(set.remaining(Duration::ZERO).is_none());
+    }
 
     const START: Duration = Duration::from_secs(10);
 

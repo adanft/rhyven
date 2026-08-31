@@ -80,7 +80,7 @@ use crate::runtime::paced_timer::PacedTimer;
 use crate::runtime::scroll::{AxisSource, AxisStepAccumulator};
 use crate::runtime::surface_scale::SurfaceScale;
 use crate::shared::ui::Motion;
-use crate::shared::ui::motion;
+use crate::shared::ui::motion::{self, MotionSet};
 use crate::shared::ui::{
     Clip, Color, ConstrainedTextGeometry, CornerRadii, EditAction, FontStack, FontWeight,
     IconGlyph, Rect, RoundedRect, Text, TextAlignment, TextConstraint, TextInput, TextOverflow,
@@ -822,7 +822,7 @@ struct ResidentRuntime {
     ///
     /// Keyed by lifecycle rather than by id: a replacement reuses the id, and a replaced toast
     /// that inherited the original's arrival would be a new message that never announced itself.
-    toast_arrivals: HashMap<LifecycleToken, Duration>,
+    toast_arrivals: MotionSet<LifecycleToken>,
     /// What each visible toast is, kept so it can still be drawn after it stops being one.
     ///
     /// Cloned once when a toast appears rather than once per frame: a record carries an image,
@@ -847,7 +847,7 @@ struct ResidentRuntime {
     /// cards by different identities, and a toast replaced by its sender must not inherit the
     /// movement of the message it replaced. Only the ones in flight, for the same reason the
     /// centre keeps only those.
-    toast_openings: HashMap<LifecycleToken, Duration>,
+    toast_openings: MotionSet<LifecycleToken>,
     /// The one toast the user opened to read in full.
     ///
     /// At most one at a time, and expanding another closes it: the surface has to find room for
@@ -1175,11 +1175,11 @@ impl ResidentRuntime {
             center_action_widths: Vec::new(),
             toast_actions: Vec::new(),
             center_actions: Vec::new(),
-            toast_arrivals: HashMap::new(),
+            toast_arrivals: MotionSet::lasting(motion::NORMAL),
             toast_content: HashMap::new(),
             departing_toasts: Vec::new(),
             center_openings: HashMap::new(),
-            toast_openings: HashMap::new(),
+            toast_openings: MotionSet::lasting(motion::SHORT),
             toast_expanded: None,
             // What `create_toast` allocates before any output has said how tall it is.
             toast_surface: expanded_surface_height(DEFAULT_VISIBLE_CARDS, EXPANDED_BODY_LINES),
@@ -1877,15 +1877,8 @@ impl ResidentRuntime {
         let now = self.now();
         let visible = self.state.visible_toasts().to_vec();
         // Anything that has left takes its arrival with it, so a token reused later starts over.
-        self.toast_arrivals
-            .retain(|token, _| visible.contains(token));
-        visible
-            .iter()
-            .map(|token| {
-                let arrived = *self.toast_arrivals.entry(*token).or_insert(now);
-                Motion::starting(arrived, motion::NORMAL).at(now)
-            })
-            .collect()
+        self.toast_arrivals.admit(&visible, now);
+        self.toast_arrivals.progress(&visible, now)
     }
 
     /// Current arrival geometry for input resolution, without starting an unseen movement.
@@ -1894,15 +1887,8 @@ impl ResidentRuntime {
     /// buffer exists to hit, and retaining settled geometry preserves the prior synthetic and
     /// pre-render behavior without moving that clock to a pointer event.
     fn resolved_toast_arrivals(&self, now: Duration) -> Vec<f32> {
-        self.state
-            .visible_toasts()
-            .iter()
-            .map(|token| {
-                self.toast_arrivals.get(token).map_or(1.0, |arrived| {
-                    Motion::starting(*arrived, motion::NORMAL).at(now)
-                })
-            })
-            .collect()
+        self.toast_arrivals
+            .progress(self.state.visible_toasts(), now)
     }
 
     /// Notices which toasts have left, and keeps them on screen long enough to leave.
@@ -2010,49 +1996,24 @@ impl ResidentRuntime {
     fn toast_opening_progress(&mut self) -> Vec<f32> {
         let now = self.now();
         let visible = self.state.visible_toasts().to_vec();
-        self.toast_openings.retain(|token, started| {
-            visible.contains(token)
-                && Motion::starting(*started, motion::SHORT)
-                    .remaining(now)
-                    .is_some()
-        });
-        visible
-            .iter()
-            .map(|token| {
-                self.toast_openings.get(token).map_or(1.0, |started| {
-                    Motion::starting(*started, motion::SHORT).at(now)
-                })
-            })
-            .collect()
+        self.toast_openings.settle(&visible, now);
+        self.toast_openings.progress(&visible, now)
     }
 
     /// Current opening geometry for input resolution, without pruning a movement a paint owns.
     fn resolved_toast_openings(&self, now: Duration) -> Vec<f32> {
-        self.state
-            .visible_toasts()
-            .iter()
-            .map(|token| {
-                self.toast_openings.get(token).map_or(1.0, |started| {
-                    Motion::starting(*started, motion::SHORT).at(now)
-                })
-            })
-            .collect()
+        self.toast_openings
+            .progress(self.state.visible_toasts(), now)
     }
 
     /// How long until the opening or closing toast has finished, or nothing when none is moving.
     fn toast_opening_remaining(&self) -> Option<Duration> {
-        self.toast_openings
-            .values()
-            .filter_map(|started| Motion::starting(*started, motion::SHORT).remaining(self.now()))
-            .max()
+        self.toast_openings.remaining(self.now())
     }
 
     /// How long until every toast has finished arriving, or nothing when they all have.
     fn toast_arrival_remaining(&self) -> Option<Duration> {
-        self.toast_arrivals
-            .values()
-            .filter_map(|arrived| Motion::starting(*arrived, motion::NORMAL).remaining(self.now()))
-            .max()
+        self.toast_arrivals.remaining(self.now())
     }
 
     /// Whether the toast column still owes frames.
@@ -2853,8 +2814,7 @@ impl ResidentRuntime {
         let gone = self
             .toast_expanded
             .is_some_and(|token| !visible.contains(&token));
-        self.toast_openings
-            .retain(|token, _| visible.contains(token));
+        self.toast_openings.settle(visible, self.now());
         if !gone {
             return;
         }
@@ -2888,11 +2848,11 @@ impl ResidentRuntime {
         }
         // Both ends move: the card that was open closes while the pressed one opens.
         if let Some(previous) = previous {
-            self.toast_openings.insert(previous, now);
+            self.toast_openings.start(previous, now);
         }
         // Restarted from now rather than reversed from where it was: pressing the control twice
         // quickly is two decisions, and the second one is the answer.
-        self.toast_openings.insert(lifecycle, now);
+        self.toast_openings.start(lifecycle, now);
         self.apply_toast_expiry_pause(now);
     }
 
@@ -10375,8 +10335,8 @@ mod tests {
         // enough for the column to reserve.
         assert_eq!(runtime.toast_expanded, Some(visible[1]));
         // Both ends of the swap move, so the first is drawn closing rather than snapping shut.
-        assert!(runtime.toast_openings.contains_key(&visible[0]));
-        assert!(runtime.toast_openings.contains_key(&visible[1]));
+        assert!(runtime.toast_openings.holds(&visible[0]));
+        assert!(runtime.toast_openings.holds(&visible[1]));
     }
 
     #[test]
@@ -11059,7 +11019,7 @@ mod tests {
         assert!(!runtime.toast_column_owes_a_frame());
         assert_eq!(runtime.bounded_timeout(-1), -1);
 
-        runtime.toast_openings.insert(token, runtime.now());
+        runtime.toast_openings.start(token, runtime.now());
 
         // Both halves or neither. The wait alone brings the loop round on time to draw nothing,
         // and the movement then advances only when unrelated traffic — a pointer crossing the
