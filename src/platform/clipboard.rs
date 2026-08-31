@@ -2,14 +2,10 @@
 
 use std::os::fd::{AsRawFd, FromRawFd, OwnedFd};
 
-const O_CLOEXEC: i32 = 0o2_000_000;
-const O_NONBLOCK: i32 = 0o4_000;
-const F_GETFL: i32 = 3;
-const F_SETFL: i32 = 4;
+use super::descriptor::{self, CLOEXEC};
 
 unsafe extern "C" {
     fn pipe2(pipefd: *mut i32, flags: i32) -> i32;
-    fn fcntl(fd: i32, command: i32, ...) -> i32;
     fn read(fd: i32, buffer: *mut u8, count: usize) -> isize;
     fn write(fd: i32, buffer: *const u8, count: usize) -> isize;
 }
@@ -24,11 +20,7 @@ pub struct ClipboardWrite {
 impl ClipboardWrite {
     pub fn new(write: OwnedFd, bytes: Vec<u8>) -> Result<Self, String> {
         // SAFETY: `write` remains live. We only add nonblocking mode to its status flags.
-        let flags = unsafe { fcntl(write.as_raw_fd(), F_GETFL) };
-        if flags < 0
-            // SAFETY: `write` remains live and `flags | O_NONBLOCK` is an fcntl status flag value.
-            || unsafe { fcntl(write.as_raw_fd(), F_SETFL, flags | O_NONBLOCK) } < 0
-        {
+        if !descriptor::set_nonblocking(write.as_raw_fd()) {
             return Err("unable to configure the clipboard source descriptor".into());
         }
         Ok(Self {
@@ -86,7 +78,7 @@ impl ClipboardRead {
     pub fn new(limit: usize) -> Result<(Self, OwnedFd), String> {
         let mut fds = [-1; 2];
         // SAFETY: `fds` has room for two descriptors. CLOEXEC prevents leaking either end.
-        if unsafe { pipe2(fds.as_mut_ptr(), O_CLOEXEC) } != 0 {
+        if unsafe { pipe2(fds.as_mut_ptr(), CLOEXEC) } != 0 {
             return Err("unable to create a clipboard transfer pipe".into());
         }
         // SAFETY: pipe2 returned two owned, valid file descriptors.
@@ -94,11 +86,7 @@ impl ClipboardRead {
         // SAFETY: pipe2 returned two owned, valid file descriptors.
         let write = unsafe { OwnedFd::from_raw_fd(fds[1]) };
         // SAFETY: `read` remains live. We only add nonblocking mode to its status flags.
-        let flags = unsafe { fcntl(read.as_raw_fd(), F_GETFL) };
-        if flags < 0
-            // SAFETY: `read` remains live and `flags | O_NONBLOCK` is an fcntl status flag value.
-            || unsafe { fcntl(read.as_raw_fd(), F_SETFL, flags | O_NONBLOCK) } < 0
-        {
+        if !descriptor::set_nonblocking(read.as_raw_fd()) {
             return Err("unable to configure the clipboard transfer pipe".into());
         }
         Ok((

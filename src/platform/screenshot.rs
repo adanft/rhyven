@@ -1,5 +1,6 @@
 //! Narrow, shell-free adapters for screenshot helpers.
 
+use super::descriptor::{self, CLOEXEC};
 use std::env;
 use std::ffi::{CString, OsStr, c_char, c_int, c_long};
 use std::fs::{self, File};
@@ -54,9 +55,6 @@ const MAX_HELPER_OUTPUT: usize = 16 * 1024;
 const MAX_PNG_BYTES: u64 = 64 * 1024 * 1024;
 const WRITE_POLL_INTERVAL: Duration = Duration::from_millis(10);
 const WRITE_POLL_INTERVAL_MILLIS: i32 = 10;
-const O_NONBLOCK: i32 = 0o4_000;
-const F_GETFL: i32 = 3;
-const F_SETFL: i32 = 4;
 const POLL_OUT: i16 = 0x0004;
 const POLL_ERROR: i16 = 0x0008;
 const POLL_HANGUP: i16 = 0x0010;
@@ -67,7 +65,6 @@ const O_CREAT: i32 = 0o100;
 const O_EXCL: i32 = 0o200;
 const O_DIRECTORY: i32 = 0o200_000;
 const O_NOFOLLOW: i32 = 0o400_000;
-const O_CLOEXEC: i32 = 0o2_000_000;
 const OUTPUT_PATH_ATTEMPTS: u8 = 32;
 #[repr(C)]
 struct PollFd {
@@ -103,7 +100,6 @@ struct LocalTimestamp {
 }
 
 unsafe extern "C" {
-    fn fcntl(fd: i32, command: i32, ...) -> i32;
     fn kill(process_id: i32, signal: i32) -> i32;
     fn localtime_r(time: *const i64, result: *mut Tm) -> *mut Tm;
     fn mkdirat(directory_fd: i32, path: *const i8, mode: u32) -> i32;
@@ -418,11 +414,7 @@ fn write_png_to_child(
 ) -> Result<(), HelperError> {
     let fd = stdin.as_raw_fd();
     // SAFETY: `stdin` owns `fd` for this function's lifetime. We only add O_NONBLOCK.
-    let flags = unsafe { fcntl(fd, F_GETFL) };
-    if flags < 0
-        // SAFETY: `stdin` still owns `fd`, and this only updates its status flags.
-        || unsafe { fcntl(fd, F_SETFL, flags | O_NONBLOCK) } < 0
-    {
+    if !descriptor::set_nonblocking(fd) {
         return Err(HelperError::Failed(
             "unable to configure wl-copy standard input".into(),
         ));
@@ -735,7 +727,7 @@ fn reserve_output_path(
             openat(
                 directory_fd.as_raw_fd(),
                 name.as_ptr(),
-                O_WRONLY | O_CREAT | O_EXCL | O_NOFOLLOW | O_CLOEXEC,
+                O_WRONLY | O_CREAT | O_EXCL | O_NOFOLLOW | CLOEXEC,
                 0o600_u32,
             )
         };
@@ -768,7 +760,7 @@ fn open_screenshot_directory(home: &Path) -> Result<File, String> {
 fn open_root_directory() -> Result<File, String> {
     let root = c"/";
     // SAFETY: `root` is a static NUL-terminated path and successful calls return an owned fd.
-    let fd = unsafe { open(root.as_ptr(), O_DIRECTORY | O_NOFOLLOW | O_CLOEXEC) };
+    let fd = unsafe { open(root.as_ptr(), O_DIRECTORY | O_NOFOLLOW | CLOEXEC) };
     if fd < 0 {
         return Err(format!(
             "unable to open filesystem root for screenshot output: {}",
@@ -804,7 +796,7 @@ fn open_directory(parent: &File, component: CString, label: &str) -> Result<File
         openat(
             parent.as_raw_fd(),
             component.as_ptr(),
-            O_DIRECTORY | O_NOFOLLOW | O_CLOEXEC,
+            O_DIRECTORY | O_NOFOLLOW | CLOEXEC,
         )
     };
     if fd < 0 {

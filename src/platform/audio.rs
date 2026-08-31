@@ -10,6 +10,7 @@
 //! session spawns nothing at all. That is the same rule the status bar plan already applies to
 //! compositor state: events trigger, a request resolves.
 
+use super::descriptor;
 use crate::platform::glib_context::GlibContext;
 use crate::platform::wireplumber::Session;
 #[cfg(not(test))]
@@ -206,7 +207,9 @@ impl Subscription {
         }
         let mut child = command.spawn().ok()?;
         let stdout = child.stdout.take()?;
-        set_nonblocking(stdout.as_raw_fd())?;
+        // A read on this pipe while the subscription is quiet must return rather than stall the
+        // one event loop this process has.
+        descriptor::set_nonblocking(stdout.as_raw_fd()).then_some(())?;
         Some(Self {
             child,
             stdout,
@@ -859,29 +862,6 @@ fn run(command: &str, target: &str) -> Option<String> {
         return None;
     }
     String::from_utf8(output.stdout).ok()
-}
-
-/// Marks a descriptor non-blocking, so a read on an empty pipe returns rather than stalling the
-/// one event loop this process has.
-fn set_nonblocking(fd: RawFd) -> Option<()> {
-    const F_GETFL: i32 = 3;
-    const F_SETFL: i32 = 4;
-    const O_NONBLOCK: i32 = 0o4000;
-
-    unsafe extern "C" {
-        fn fcntl(fd: RawFd, command: i32, ...) -> i32;
-    }
-
-    // SAFETY: `fd` is owned by the caller and outlives this call; both commands take an int.
-    let flags = unsafe { fcntl(fd, F_GETFL) };
-    if flags < 0 {
-        return None;
-    }
-    // SAFETY: as above.
-    if unsafe { fcntl(fd, F_SETFL, flags | O_NONBLOCK) } < 0 {
-        return None;
-    }
-    Some(())
 }
 
 #[cfg(test)]

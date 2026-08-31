@@ -31,10 +31,12 @@ Wayface is a session-scoped Wayland shell client for an existing compositor. It 
   hand or rebuilds a slice from a pointer and a stride.
 - `src/platform/xkb.rs`: the only module that knows the xkbcommon C ABI details.
 - `src/platform/descriptor.rs`: the only module that spells the flags every descriptor this shell
-  opens is created with. `eventfd`, `timerfd_create`, `inotify_init1` and `socket` each document
-  them under their own prefix, but Linux defines all four pairs as the same `open(2)` flags. Each
-  module keeps its own syscall ABI and reads the two shared flags from here rather than writing the
-  octal again.
+  opens is created with, and the only one that makes a descriptor it was handed non-blocking.
+  `eventfd`, `timerfd_create`, `inotify_init1` and `socket` each document the two creation flags
+  under their own prefix, but Linux defines all four pairs as the same `open(2)` flags. Each module
+  keeps its own syscall ABI and reads the two shared flags from here rather than writing the octal
+  again; a module that needs `O_NONBLOCK` on a descriptor it did not open calls `set_nonblocking`
+  rather than spelling the `fcntl` read-modify-write for itself.
 - `src/platform/timer.rs`: the only module that knows Linux `timerfd`/`poll` C ABI details.
 - `src/platform/wake.rs`: the only module that knows Linux `eventfd` C ABI details. Every worker
   that wakes the loop from its thread owns a `WakeChannel` and calls `signal`/`drain`; none of them
