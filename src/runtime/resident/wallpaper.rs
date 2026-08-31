@@ -8,8 +8,21 @@
 //! exclusive zone; a background is what windows sit on top of, so it asks for none of it and is
 //! pushed aside by nobody.
 
-use super::*;
+// Named rather than glob-imported, the same way the bar half is. Of the twenty-three names
+// `use super::*` pulled in here, two were the runtime's; the rest were Wayland, the render
+// scene, the layer surface — reached through the parent because the glob made that free.
+use super::{LAYER_BACKGROUND, ResidentRuntime};
+use crate::platform::wayland::{
+    add_listener, compositor_create_surface, layer_set_anchor, layer_set_exclusive_zone,
+    layer_set_keyboard_interactivity, layer_set_margin, layer_set_size, layer_shell_get_surface,
+    surface_commit, surface_set_buffer_scale, wl_callback, wl_surface, zwlr_layer_surface_v1,
+};
 use crate::render::RenderImage;
+use crate::render::RenderScene;
+use crate::runtime::layer_surface::{FramePrep, LayerSurface, prepare_frame};
+use crate::runtime::surface_scale::SurfaceScale;
+use crate::shared::ui::Rect;
+use std::time::{Duration, Instant};
 
 /// Anchored to all four edges, which is how a layer surface asks to be the whole output rather
 /// than a strip of it: with every anchor set, the compositor sizes it and the zeroes below mean
