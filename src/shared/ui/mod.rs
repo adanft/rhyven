@@ -1,5 +1,6 @@
 pub(crate) mod control;
 pub(crate) mod field;
+pub(crate) mod glyph;
 mod grid;
 mod image;
 pub(crate) mod input;

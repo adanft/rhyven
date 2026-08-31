@@ -15,6 +15,10 @@ use crate::platform::battery::{Battery, ChargeState};
 use crate::platform::network::{Throughput, format_rate};
 use crate::platform::system_services::{BluetoothState, PowerProfile, WirelessConnection};
 use crate::platform::tray::{ItemStatus, TrayItem};
+use crate::shared::ui::glyph::{
+    BALANCED, BLUETOOTH, BLUETOOTH_CONNECTED, BLUETOOTH_OFF, MICROPHONE, MICROPHONE_MUTED,
+    PERFORMANCE, POWER_SAVER, WIFI_CONNECTED, WIFI_IDLE, WIFI_OFF,
+};
 use crate::shared::ui::volume;
 
 /// A bell.
@@ -52,11 +56,6 @@ fn load_tint(percentage: u8, warning: u8, danger: u8) -> ModuleTint {
     }
 }
 
-/// A speaker at each of the three levels, and the crossed-out speaker that means silence.
-/// A microphone, and the crossed-out microphone that means silence.
-const GLYPH_MICROPHONE: &str = "\u{ed03}";
-const GLYPH_MICROPHONE_MUTED: &str = "\u{f131}";
-
 /// Output volume.
 ///
 /// Muted keeps its level, dimmed: mute is a lid, not a loss, and showing the level under it is
@@ -88,23 +87,19 @@ pub(crate) fn sound(endpoint: Endpoint) -> ModuleContent {
 /// Input volume, stated exactly as the output is — muted dims, unavailable hides the level.
 pub(crate) fn microphone(endpoint: Endpoint) -> ModuleContent {
     if !endpoint.available {
-        return ModuleContent::glyph(
-            ModuleId::Microphone,
-            GLYPH_MICROPHONE_MUTED,
-            ModuleTint::Muted,
-        );
+        return ModuleContent::glyph(ModuleId::Microphone, MICROPHONE_MUTED, ModuleTint::Muted);
     }
     if endpoint.muted {
         return ModuleContent::valued(
             ModuleId::Microphone,
-            GLYPH_MICROPHONE_MUTED,
+            MICROPHONE_MUTED,
             format!("{}%", endpoint.volume),
             ModuleTint::Muted,
         );
     }
     ModuleContent::valued(
         ModuleId::Microphone,
-        GLYPH_MICROPHONE,
+        MICROPHONE,
         format!("{}%", endpoint.volume),
         ModuleTint::Normal,
     )
@@ -142,21 +137,6 @@ pub(crate) fn network_throughput(throughput: Throughput) -> ModuleContent {
     content
 }
 
-/// A leaf for power-saving, a scale for balanced, a speedometer for performance.
-const GLYPH_POWER_SAVER: &str = "\u{f1906}";
-const GLYPH_BALANCED: &str = "\u{f0680}";
-const GLYPH_PERFORMANCE: &str = "\u{f1807}";
-
-/// The wireless radio carrying traffic, idle but on, and switched off.
-const GLYPH_WIFI_CONNECTED: &str = "\u{f0928}";
-const GLYPH_WIFI_ENABLED: &str = "\u{f092f}";
-const GLYPH_WIFI_OFF: &str = "\u{f092d}";
-
-/// Bluetooth on, switched off, and carrying at least one connection.
-const GLYPH_BLUETOOTH: &str = "\u{f00af}";
-const GLYPH_BLUETOOTH_OFF: &str = "\u{f00b2}";
-const GLYPH_BLUETOOTH_CONNECTED: &str = "\u{f00b1}";
-
 /// The mark the shell is known by, which is what a button that opens the shell's own panel
 /// should carry — every other mark on the row names the reading beside it, and this one names
 /// where it goes.
@@ -181,9 +161,9 @@ pub(crate) fn control_center() -> ModuleContent {
 /// steady accent, and saving is the deliberately gentle one.
 pub(crate) fn power_profile(profile: PowerProfile) -> ModuleContent {
     let (glyph, tint) = match profile {
-        PowerProfile::PowerSaver => (GLYPH_POWER_SAVER, ModuleTint::Calm),
-        PowerProfile::Balanced => (GLYPH_BALANCED, ModuleTint::Accent),
-        PowerProfile::Performance => (GLYPH_PERFORMANCE, ModuleTint::Danger),
+        PowerProfile::PowerSaver => (POWER_SAVER, ModuleTint::Calm),
+        PowerProfile::Balanced => (BALANCED, ModuleTint::Accent),
+        PowerProfile::Performance => (PERFORMANCE, ModuleTint::Danger),
     };
     ModuleContent::glyph(ModuleId::PowerProfile, glyph, tint)
 }
@@ -202,15 +182,15 @@ pub(crate) fn wifi(
     if let Some(connection) = wireless {
         return Some(ModuleContent::valued(
             ModuleId::Wifi,
-            GLYPH_WIFI_CONNECTED,
+            WIFI_CONNECTED,
             format!("{}%", connection.strength),
             ModuleTint::Engaged,
         ));
     }
     Some(if enabled {
-        ModuleContent::glyph(ModuleId::Wifi, GLYPH_WIFI_ENABLED, ModuleTint::Normal)
+        ModuleContent::glyph(ModuleId::Wifi, WIFI_IDLE, ModuleTint::Normal)
     } else {
-        ModuleContent::glyph(ModuleId::Wifi, GLYPH_WIFI_OFF, ModuleTint::Muted)
+        ModuleContent::glyph(ModuleId::Wifi, WIFI_OFF, ModuleTint::Muted)
     })
 }
 
@@ -222,11 +202,9 @@ pub(crate) fn wifi(
 /// without opening anything — and only a radio with connections wears the accent.
 pub(crate) fn bluetooth(state: BluetoothState, connected: u32) -> ModuleContent {
     let (glyph, tint) = match state {
-        BluetoothState::Off => (GLYPH_BLUETOOTH_OFF, ModuleTint::Muted),
-        BluetoothState::Powered if connected > 0 => {
-            (GLYPH_BLUETOOTH_CONNECTED, ModuleTint::Engaged)
-        }
-        BluetoothState::Powered => (GLYPH_BLUETOOTH, ModuleTint::Normal),
+        BluetoothState::Off => (BLUETOOTH_OFF, ModuleTint::Muted),
+        BluetoothState::Powered if connected > 0 => (BLUETOOTH_CONNECTED, ModuleTint::Engaged),
+        BluetoothState::Powered => (BLUETOOTH, ModuleTint::Normal),
     };
     ModuleContent::valued(ModuleId::Bluetooth, glyph, connected.to_string(), tint)
 }
@@ -500,19 +478,16 @@ mod tests {
     #[test]
     fn the_microphone_states_its_level_like_the_output_does() {
         assert_eq!(microphone(live(90)).value(), Some("90%"));
-        assert_eq!(microphone(live(90)).glyph, GLYPH_MICROPHONE);
-        assert_eq!(microphone(live(10)).glyph, GLYPH_MICROPHONE);
+        assert_eq!(microphone(live(90)).glyph, MICROPHONE);
+        assert_eq!(microphone(live(10)).glyph, MICROPHONE);
 
         let muted = Endpoint {
             volume: 90,
             muted: true,
             available: true,
         };
-        assert_eq!(microphone(muted).glyph, GLYPH_MICROPHONE_MUTED);
-        assert_eq!(
-            microphone(Endpoint::default()).glyph,
-            GLYPH_MICROPHONE_MUTED
-        );
+        assert_eq!(microphone(muted).glyph, MICROPHONE_MUTED);
+        assert_eq!(microphone(Endpoint::default()).glyph, MICROPHONE_MUTED);
     }
 
     #[test]

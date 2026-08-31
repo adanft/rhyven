@@ -17,6 +17,10 @@ use crate::platform::system_services::{
     BluetoothState, PowerProfile, SystemServices, WirelessConnection,
 };
 use crate::platform::wifi::Network;
+use crate::shared::ui::glyph::{
+    BALANCED, BLUETOOTH, BLUETOOTH_CONNECTED, BLUETOOTH_OFF, MICROPHONE, MICROPHONE_MUTED,
+    PERFORMANCE, POWER_SAVER, WIFI_CONNECTED, WIFI_IDLE, WIFI_OFF,
+};
 use crate::shared::ui::volume;
 
 /// A control the panel can offer, in the order they are laid out.
@@ -364,7 +368,7 @@ fn bluetooth_kind_glyph(icon: Option<&str>) -> &'static str {
         Some("input-gaming") => "\u{f0296}",
         Some("watch") => "\u{f0597}",
         Some("audio-card" | "audio-speaker" | "multimedia-player") => "\u{f04c3}",
-        _ => GLYPH_BLUETOOTH,
+        _ => BLUETOOTH,
     }
 }
 
@@ -628,8 +632,6 @@ pub(crate) enum ControlIntent {
 /// per-application stream — the same vocabulary the bar and the reference speak.
 const GLYPH_OUTPUT_DEVICE: &str = "\u{f04c3}";
 const GLYPH_STREAM: &str = "\u{f0386}";
-const GLYPH_INPUT: &str = "\u{ed03}";
-const GLYPH_INPUT_MUTED: &str = "\u{f131}";
 const GLYPH_BRIGHTNESS: &str = "\u{f0335}";
 /// The signal in five steps, plus the radio switched off and the radio on with nothing joined.
 ///
@@ -642,17 +644,8 @@ const GLYPH_WIFI_STRENGTH: [&str; 5] = [
     "\u{f0925}",
     "\u{f0928}",
 ];
-const GLYPH_WIFI_CONNECTED: &str = "\u{f0928}";
-const GLYPH_WIFI_OFF: &str = "\u{f092d}";
-/// On with nothing joined: the empty arc. Not the alert outline — a radio that is on and has
-/// joined nothing is doing exactly what a radio does, and nothing is wrong for a mark to warn of.
-const GLYPH_WIFI_IDLE: &str = "\u{f092f}";
 /// The mark the lists of networks wear, which is about the networks rather than about the radio.
 const GLYPH_WIFI_ALERT: &str = "\u{f092b}";
-/// Bluetooth on, off, and carrying a connection — plus the adapter's own mark.
-const GLYPH_BLUETOOTH: &str = "\u{f00af}";
-const GLYPH_BLUETOOTH_OFF: &str = "\u{f00b2}";
-const GLYPH_BLUETOOTH_CONNECTED: &str = "\u{f00b1}";
 const GLYPH_BLUETOOTH_ADAPTER: &str = "\u{f00b3}";
 /// The rescan arrow, and the spinner it becomes while a scan runs. Either radio's, because
 /// looking around is the same errand whichever one is asked to do it.
@@ -701,9 +694,9 @@ const fn wifi_signal_glyph(strength: u8) -> &'static str {
 /// route reads a perfectly connected radio as idle for as long as the cable stays plugged in.
 fn wifi_glyph(enabled: bool, wireless: Option<&WirelessConnection>) -> &'static str {
     match (enabled, wireless) {
-        (false, _) => GLYPH_WIFI_OFF,
+        (false, _) => WIFI_OFF,
         (true, Some(connection)) => wifi_signal_glyph(connection.strength),
-        (true, None) => GLYPH_WIFI_IDLE,
+        (true, None) => WIFI_IDLE,
     }
 }
 
@@ -917,21 +910,12 @@ pub(crate) fn is_section_detail(id: ControlId, section: Section) -> bool {
         .is_some_and(|(_, hidden, _)| hidden(id))
 }
 
-/// A leaf for power-saving, a scale for balanced, a speedometer for performance.
-///
-/// The bar draws the same three, from its own constants. Two features naming one mark is what a
-/// test holds together here — the speaker the two share is kept in step exactly this way, and an
-/// import across them would tie an overlay's drawing to the resident service's.
-const GLYPH_POWER_SAVER: &str = "\u{f1906}";
-const GLYPH_BALANCED: &str = "\u{f0680}";
-const GLYPH_PERFORMANCE: &str = "\u{f1807}";
-
 /// The mark a stance wears.
 pub(crate) const fn power_profile_glyph(profile: PowerProfile) -> &'static str {
     match profile {
-        PowerProfile::PowerSaver => GLYPH_POWER_SAVER,
-        PowerProfile::Balanced => GLYPH_BALANCED,
-        PowerProfile::Performance => GLYPH_PERFORMANCE,
+        PowerProfile::PowerSaver => POWER_SAVER,
+        PowerProfile::Balanced => BALANCED,
+        PowerProfile::Performance => PERFORMANCE,
     }
 }
 
@@ -1247,7 +1231,7 @@ pub(crate) fn enterprise_control(
     Control {
         id: ControlId::Enterprise,
         section: None,
-        glyph: GLYPH_WIFI_CONNECTED,
+        glyph: WIFI_CONNECTED,
         label: format!("Account for {ssid}"),
         kind: ControlKind::Prompt {
             detail: Some(identity.to_owned()),
@@ -1279,7 +1263,7 @@ pub(crate) fn secret_control(name: &str, typed: &str, revealed: bool, busy: bool
     Control {
         id: ControlId::Secret,
         section: None,
-        glyph: GLYPH_WIFI_CONNECTED,
+        glyph: WIFI_CONNECTED,
         label: format!("Enter password for {name}"),
         kind: ControlKind::Prompt {
             detail: Some(typed.to_owned()),
@@ -1425,9 +1409,9 @@ pub(crate) fn controls(
             id: ControlId::Input,
             section: None,
             glyph: if audio.source.muted {
-                GLYPH_INPUT_MUTED
+                MICROPHONE_MUTED
             } else {
-                GLYPH_INPUT
+                MICROPHONE
             },
             label: "Input".to_owned(),
             kind: ControlKind::Info {
@@ -1442,9 +1426,9 @@ pub(crate) fn controls(
             id: ControlId::Bluetooth,
             section: None,
             glyph: if bluetooth == BluetoothState::Powered {
-                GLYPH_BLUETOOTH
+                BLUETOOTH
             } else {
-                GLYPH_BLUETOOTH_OFF
+                BLUETOOTH_OFF
             },
             label: "Bluetooth".to_owned(),
             kind: ControlKind::Switch {
@@ -1522,7 +1506,7 @@ pub(crate) fn controls(
         let device_list = |devices: Vec<BluetoothDevice>, label: &str| Control {
             id: ControlId::BluetoothDevices,
             section: None,
-            glyph: GLYPH_BLUETOOTH_CONNECTED,
+            glyph: BLUETOOTH_CONNECTED,
             label: label.to_owned(),
             kind: ControlKind::Devices {
                 options: devices.into_iter().map(DeviceOption::from).collect(),
@@ -1627,9 +1611,9 @@ pub(crate) fn controls(
             id: ControlId::InputVolume,
             section: None,
             glyph: if audio.source.muted {
-                GLYPH_INPUT_MUTED
+                MICROPHONE_MUTED
             } else {
-                GLYPH_INPUT
+                MICROPHONE
             },
             label: "Input volume".to_owned(),
             kind: ControlKind::Slider {
@@ -1643,7 +1627,7 @@ pub(crate) fn controls(
         controls.push(heading_control("Input devices"));
         controls.push(device_list(
             ControlId::InputDevice,
-            GLYPH_INPUT,
+            MICROPHONE,
             "Input devices",
             "No input device selected",
             "The active microphone is already selected",
@@ -2935,9 +2919,9 @@ mod tests {
             assert_eq!(wifi_band(strength), band, "strength {strength}");
         }
         // Off outranks every signal, and a radio on with nothing joined wears the alert.
-        assert_eq!(wifi_glyph(false, None), GLYPH_WIFI_OFF);
+        assert_eq!(wifi_glyph(false, None), WIFI_OFF);
         // On and joined to nothing is the ordinary state of a radio, not a fault to warn about.
-        assert_eq!(wifi_glyph(true, None), GLYPH_WIFI_IDLE);
+        assert_eq!(wifi_glyph(true, None), WIFI_IDLE);
         assert_eq!(
             wifi_glyph(
                 true,
@@ -2957,7 +2941,7 @@ mod tests {
                     strength: 90,
                 })
             ),
-            GLYPH_WIFI_OFF
+            WIFI_OFF
         );
     }
 
@@ -3742,7 +3726,7 @@ mod tests {
             option.glyph,
             Some(bluetooth_kind_glyph(Some("audio-headset")))
         );
-        assert_ne!(option.glyph, Some(GLYPH_BLUETOOTH));
+        assert_ne!(option.glyph, Some(BLUETOOTH));
         assert_eq!(option.meta.as_deref(), Some("87% · Connected"));
 
         // A device that reports neither stays a plain Bluetooth row.
@@ -3755,7 +3739,7 @@ mod tests {
             icon: None,
             battery: None,
         });
-        assert_eq!(plain.glyph, Some(GLYPH_BLUETOOTH));
+        assert_eq!(plain.glyph, Some(BLUETOOTH));
         assert_eq!(plain.meta.as_deref(), Some("Available"));
     }
 
