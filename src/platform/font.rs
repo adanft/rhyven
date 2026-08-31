@@ -1124,7 +1124,7 @@ mod tests {
         TextPixelFormat, TextRunRequest, analysis_run_is_visible, convert_argb32_rows_to_rgba,
         is_color_promoted, pango_alignment, pango_lines, pango_width,
     };
-    use crate::shared::ui::{Color, FontStack, FontWeight, TextAlignment, TextOverflow};
+    use crate::shared::ui::{Color, FontStack, FontWeight, TextAlignment, TextOverflow, Tint};
 
     #[test]
     fn end_alignment_maps_to_pango_right() {
@@ -1370,6 +1370,66 @@ mod tests {
         assert_eq!(pixels, expected);
         // A stride too small to hold a row is Cairo misbehaving, not a smaller image.
         assert!(convert_argb32_rows_to_rgba(&source, 4, 2, 12).is_err());
+    }
+
+    /// A tinted range reaches Pango and changes what it paints.
+    ///
+    /// Every link in this chain was unguarded: the whole colouring half could be deleted — the
+    /// attribute never built, the format left a coverage mask — and two thousand tests still
+    /// passed. Two tints of different colours over the same text is what proves it, because
+    /// nothing but the attribute differs between the two runs: same content, same size, same
+    /// constraint, same source colour. If the attribute never arrived, the bitmaps are identical.
+    #[test]
+    fn a_tinted_run_bakes_its_colors_and_pango_paints_them() {
+        let Ok(mut fonts) = FontRasterizer::new() else {
+            return;
+        };
+        let run = |tints: &'static [Tint]| TextRunRequest {
+            weight: FontWeight::default(),
+            content: "open example.com now",
+            font_stack: FontStack::UI,
+            pixel_size: 16,
+            maximum_width: None,
+            maximum_lines: 1,
+            alignment: TextAlignment::Start,
+            overflow: TextOverflow::Clip,
+            color: Color::srgb8(255, 255, 255),
+            tints,
+        };
+        const SPAN: std::ops::Range<usize> = 5..16;
+        static BLUE: [Tint; 1] = [Tint {
+            start: SPAN.start,
+            end: SPAN.end,
+            color: Color::srgb8(0x60, 0xa0, 0xff),
+        }];
+        static RED: [Tint; 1] = [Tint {
+            start: SPAN.start,
+            end: SPAN.end,
+            color: Color::srgb8(0xff, 0x40, 0x40),
+        }];
+
+        let plain = fonts.rasterize(run(&[])).expect("plain text rasterizes");
+        let blue = fonts
+            .rasterize(run(&BLUE))
+            .expect("a tinted run rasterizes");
+        let red = fonts.rasterize(run(&RED)).expect("a tinted run rasterizes");
+
+        // A coverage byte per pixel carries one colour; a run with a link in it is two.
+        assert_eq!(plain.format, TextPixelFormat::Alpha);
+        assert_eq!(blue.format, TextPixelFormat::Rgba);
+        assert_eq!(
+            blue.pixels.len(),
+            (blue.width * blue.height * 4) as usize,
+            "four bytes a pixel, as a baked run is"
+        );
+
+        // The same glyphs at the same size: only the attribute differs, so only the attribute can
+        // make the bitmaps differ.
+        assert_eq!((blue.width, blue.height), (red.width, red.height));
+        assert_ne!(
+            blue.pixels, red.pixels,
+            "the tint never reached Pango: two colours painted the same bytes"
+        );
     }
 
     #[test]

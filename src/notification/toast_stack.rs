@@ -842,13 +842,13 @@ mod tests {
         assert!(stack.hit(dismiss.0, dismiss.1, &records).is_none());
         assert!(stack.hover(dismiss.0, dismiss.1, &records).is_none());
         assert!(stack.card_at(dismiss.0, dismiss.1, &records).is_none());
-        let mut tints_0 = Vec::new();
+        let mut tints = Vec::new();
         let stale_hover = stack.scene(
             &records,
             Some((0, CardZone::Dismiss)),
             1.0,
             COLORS,
-            &mut tints_0,
+            &mut tints,
         );
         assert_eq!(
             stale_hover.shapes[0].border.map(|border| border.color),
@@ -1089,10 +1089,10 @@ mod tests {
         assert_eq!(stack.hover(last.x + 4.0, past, &records), None);
         assert_eq!(stack.hit(last.x + 4.0, past, &records), None);
         // And the scene draws the five it kept, never the six it was handed.
-        let mut tints_1 = Vec::new();
+        let mut tints = Vec::new();
         assert_eq!(
             stack
-                .scene(&records, None, 1.0, COLORS, &mut tints_1)
+                .scene(&records, None, 1.0, COLORS, &mut tints)
                 .icon_glyphs
                 .len(),
             5
@@ -1176,13 +1176,13 @@ mod tests {
             stack.hover(aim.0, aim.1, &records),
             Some((0, CardZone::Expand))
         );
-        let mut tints_2 = Vec::new();
+        let mut tints = Vec::new();
         assert_eq!(
             stack.hit(aim.0, aim.1, &records),
             Some((0, CardIntent::ToggleExpanded))
         );
 
-        let scene = stack.scene(&records, None, 1.0, COLORS, &mut tints_2);
+        let scene = stack.scene(&records, None, 1.0, COLORS, &mut tints);
         assert_eq!(scene.icon_glyphs.len(), 2, "toast draws expand and dismiss");
         assert!(
             scene
@@ -1211,10 +1211,10 @@ mod tests {
         records[0].expanded = true;
         records[0].opening = 0.5;
         let stack = ToastStack::default();
-        let mut tints_3 = Vec::new();
+        let mut tints = Vec::new();
         let cards = stack.cards(&records);
 
-        let scene = stack.scene(&records, None, 1.0, COLORS, &mut tints_3);
+        let scene = stack.scene(&records, None, 1.0, COLORS, &mut tints);
 
         assert!(
             !scene
@@ -1254,10 +1254,10 @@ mod tests {
 
         assert_eq!(records[0].body_lines, BODY_LINES);
         assert!(stack.cards(&records)[0].expand.is_none());
-        let mut tints_4 = Vec::new();
+        let mut tints = Vec::new();
         assert_eq!(
             stack
-                .scene(&records, None, 1.0, COLORS, &mut tints_4)
+                .scene(&records, None, 1.0, COLORS, &mut tints)
                 .icon_glyphs
                 .len(),
             1,
@@ -1433,16 +1433,17 @@ mod tests {
 
         // Each scene call only carries one (index, zone) pair, so card 1 must keep its ordinary
         // border while card 0 gets the hover role.
-        let mut tints_5 = Vec::new();
-        let mut tints_6 = Vec::new();
+        let mut hovered_tints = Vec::new();
+        let mut unhovered_tints = Vec::new();
         let hovered = ToastStack::default().scene(
             &records,
             Some((0, CardZone::Surface)),
             1.0,
             COLORS,
-            &mut tints_5,
+            &mut hovered_tints,
         );
-        let unhovered = ToastStack::default().scene(&records, None, 1.0, COLORS, &mut tints_6);
+        let unhovered =
+            ToastStack::default().scene(&records, None, 1.0, COLORS, &mut unhovered_tints);
 
         assert_ne!(hovered.shapes, unhovered.shapes);
         assert_eq!(
@@ -1460,11 +1461,11 @@ mod tests {
     #[test]
     fn only_the_toast_carrying_a_countdown_adds_its_bar_to_the_scene() {
         let entries = entries(2);
-        let mut tints_7 = Vec::new();
+        let mut tints = Vec::new();
         let mut records = records(&entries);
         records[0].expiry_fraction = Some(0.5);
 
-        let scene = ToastStack::default().scene(&records, None, 1.0, COLORS, &mut tints_7);
+        let scene = ToastStack::default().scene(&records, None, 1.0, COLORS, &mut tints);
 
         // Card 0 contributes its bar on top of the ordinary two shapes; card 1, with nothing
         // to count, keeps exactly the shapes it always had.
@@ -1482,10 +1483,10 @@ mod tests {
     #[test]
     fn every_card_contributes_its_own_primitives() {
         let entries = entries(2);
-        let mut tints_8 = Vec::new();
+        let mut tints = Vec::new();
         let records = records(&entries);
 
-        let scene = ToastStack::default().scene(&records, None, 1.0, COLORS, &mut tints_8);
+        let scene = ToastStack::default().scene(&records, None, 1.0, COLORS, &mut tints);
 
         assert_eq!(scene.shapes.len(), 2 * 2);
         let contents: Vec<_> = scene.text.iter().map(|item| item.content).collect();

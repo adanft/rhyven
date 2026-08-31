@@ -2648,6 +2648,93 @@ mod tests {
         assert_ne!(TextRunKey::new(base, 16), TextRunKey::new(symbols, 16));
     }
 
+    /// A run's tints are part of what its bitmap holds, so they are part of its key.
+    ///
+    /// This was unguarded in both directions. Dropping the tints from the key let two bodies that
+    /// read the same and link differently share one texture — whichever rasterized first would be
+    /// drawn for both. Keying on something that does not change the bitmap would mint a texture
+    /// per frame, which is what the color field's own comment exists to prevent.
+    /// What the key remembers and what the shaper is given have to be the same run.
+    ///
+    /// They are built from the same `Text` by two functions, so they can disagree — and the
+    /// disagreement is invisible: keying per tint while rasterizing without them mints a correct
+    /// cache entry per link colour and fills every one of them with a link drawn in the body's
+    /// ink. Nothing in this suite noticed until this test existed.
+    #[test]
+    fn the_shaper_is_asked_for_the_same_stretches_the_key_remembers() {
+        static BLUE: [Tint; 1] = [Tint {
+            start: 5,
+            end: 16,
+            color: Color::srgb8(0x60, 0xa0, 0xff),
+        }];
+        let text = Text {
+            content: "open example.com now",
+            baseline: (0.0, 0.0),
+            style: TextStyle::new(FontStack::UI, 16.0, Color::srgb8(255, 255, 255)),
+            constraint: None,
+            tints: &BLUE,
+        };
+
+        let request = text_run_request(text, 16).expect("a run this shell can shape");
+        assert_eq!(
+            request.tints, text.tints,
+            "the shaper was asked for a different run than the key remembers"
+        );
+        assert_ne!(
+            TextRunKey::new(text, 16),
+            TextRunKey::new(Text { tints: &[], ..text }, 16),
+            "and the key tells the two apart, so the entry it fills is the right one"
+        );
+    }
+
+    #[test]
+    fn a_run_is_keyed_by_the_stretches_it_bakes_in_another_ink() {
+        let run = |tints: &'static [Tint]| Text {
+            content: "open example.com now",
+            baseline: (0.0, 0.0),
+            style: TextStyle::new(FontStack::UI, 16.0, Color::srgb8(255, 255, 255)),
+            constraint: None,
+            tints,
+        };
+        static BLUE: [Tint; 1] = [Tint {
+            start: 5,
+            end: 16,
+            color: Color::srgb8(0x60, 0xa0, 0xff),
+        }];
+        static RED: [Tint; 1] = [Tint {
+            start: 5,
+            end: 16,
+            color: Color::srgb8(0xff, 0x40, 0x40),
+        }];
+        static ELSEWHERE: [Tint; 1] = [Tint {
+            start: 0,
+            end: 4,
+            color: BLUE[0].color,
+        }];
+
+        // A tinted run bakes, so it stops sharing the tintable texture.
+        assert_ne!(
+            TextRunKey::new(run(&[]), 16),
+            TextRunKey::new(run(&BLUE), 16)
+        );
+        // Same stretch, other ink.
+        assert_ne!(
+            TextRunKey::new(run(&BLUE), 16),
+            TextRunKey::new(run(&RED), 16)
+        );
+        // Same ink, other stretch.
+        assert_ne!(
+            TextRunKey::new(run(&BLUE), 16),
+            TextRunKey::new(run(&ELSEWHERE), 16)
+        );
+        // And two runs that bake the same thing still share one texture, which is the half a key
+        // that keyed on everything would break.
+        assert_eq!(
+            TextRunKey::new(run(&BLUE), 16),
+            TextRunKey::new(run(&BLUE), 16)
+        );
+    }
+
     #[test]
     fn promoted_runs_key_per_color_while_tintable_runs_share_one_texture() {
         let styled = |content, color| Text {
