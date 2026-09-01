@@ -13,7 +13,7 @@
 //! and fix, while a refused file loses every choice they made and looks exactly like the shell
 //! ignoring them.
 
-use super::layout::{BarShape, Margin, Rounding};
+use super::layout::{BarShape, Edges, Rounding, standard_margin};
 use super::model::{ModuleContent, ModuleId, starts_island};
 
 /// Far past any bar anyone arranges. Read before parsing, so a replaced file is refused whole
@@ -273,6 +273,9 @@ pub(crate) fn parse(text: &str) -> (BarConfig, Vec<String>) {
     // falls back to depends on whether the bar has a ground, and `background` may be written
     // after `[bar.margin]` — so a side answered as it was read would answer to half the file.
     let mut margins: [Option<f32>; 4] = [None; 4];
+    // The padding falls back to nothing whatever the file said elsewhere, but it is collected the
+    // same way so a side given twice is reported the same way too.
+    let mut paddings: [Option<f32>; 4] = [None; 4];
     let mut table: Option<String> = None;
     let mut pending: Option<(String, String)> = None;
 
@@ -318,7 +321,18 @@ pub(crate) fn parse(text: &str) -> (BarConfig, Vec<String>) {
         match table.as_deref() {
             Some("bar") => {}
             Some("bar.margin") => {
-                apply_margin(&key, &value, line, &mut margins, &mut complaints);
+                apply_edges("margin", &key, &value, line, &mut margins, &mut complaints);
+                continue;
+            }
+            Some("bar.padding") => {
+                apply_edges(
+                    "padding",
+                    &key,
+                    &value,
+                    line,
+                    &mut paddings,
+                    &mut complaints,
+                );
                 continue;
             }
             _ => {
@@ -341,16 +355,22 @@ pub(crate) fn parse(text: &str) -> (BarConfig, Vec<String>) {
 
     // Now that the ground is known: every side the file did not name takes this shell's answer
     // for the bar it asked for, and a bar with a plate hangs evenly.
-    lanes.shape.margin = Margin::standard(lanes.shape.ground);
-    let sides = [
-        &mut lanes.shape.margin.top,
-        &mut lanes.shape.margin.bottom,
-        &mut lanes.shape.margin.left,
-        &mut lanes.shape.margin.right,
-    ];
-    for (side, given) in sides.into_iter().zip(margins) {
-        if let Some(given) = given {
-            *side = given;
+    lanes.shape.margin = standard_margin(lanes.shape.ground);
+    lanes.shape.padding = Edges::ZERO;
+    for (edges, given) in [
+        (&mut lanes.shape.margin, margins),
+        (&mut lanes.shape.padding, paddings),
+    ] {
+        let sides = [
+            &mut edges.top,
+            &mut edges.bottom,
+            &mut edges.left,
+            &mut edges.right,
+        ];
+        for (side, given) in sides.into_iter().zip(given) {
+            if let Some(given) = given {
+                *side = given;
+            }
         }
     }
     (lanes, complaints)
@@ -374,19 +394,20 @@ fn balanced(value: &str) -> bool {
     value.matches('[').count() == value.matches(']').count()
 }
 
-/// One side of the bar's inset, in whole logical pixels.
+/// One side of an inset, in logical pixels.
 ///
-/// Bounded, because this becomes the exclusive zone: the room the bar reserves is room no window
-/// can reach into, and a margin is the wallpaper a bar floats on rather than a way to hand the
-/// bar the screen. A number past the cap is refused with its own line rather than clamped
-/// silently, so a mistyped digit is something a person is told about.
-const MAX_MARGIN: f32 = 64.0;
+/// Bounded, because both of these reach the exclusive zone: the room the bar reserves is room no
+/// window can enter, and neither the wallpaper a bar floats on nor the air inside it is a way to
+/// hand the bar the screen. A number past the cap is refused with its own line rather than
+/// clamped silently, so a mistyped digit is something a person is told about.
+const MAX_EDGE: f32 = 64.0;
 
-fn apply_margin(
+fn apply_edges(
+    what: &str,
     key: &str,
     value: &str,
     line: usize,
-    margins: &mut [Option<f32>; 4],
+    sides: &mut [Option<f32>; 4],
     complaints: &mut Vec<String>,
 ) {
     let index = match key {
@@ -396,21 +417,25 @@ fn apply_margin(
         "right" => 3,
         other => {
             complaints.push(format!(
-                "line {line}: `{other}` is not a side; [bar.margin] takes top, bottom, left, right"
+                "line {line}: `{other}` is not a side; [bar.{what}] takes top, bottom, left, right"
             ));
             return;
         }
     };
+    // Named by its table as well as its side. Two tables take the same four names, so `top`
+    // alone leaves a person to work out which of them was refused.
     let Ok(given) = value.trim().parse::<f32>() else {
-        complaints.push(format!("line {line}: `{key}` is not a number"));
+        complaints.push(format!("line {line}: `{what}.{key}` is not a number"));
         return;
     };
-    if !(0.0..=MAX_MARGIN).contains(&given) {
-        complaints.push(format!("line {line}: `{key}` is outside 0 to {MAX_MARGIN}"));
+    if !(0.0..=MAX_EDGE).contains(&given) {
+        complaints.push(format!(
+            "line {line}: `{what}.{key}` is outside 0 to {MAX_EDGE}"
+        ));
         return;
     }
-    if margins[index].replace(given).is_some() {
-        complaints.push(format!("line {line}: `{key}` was already given"));
+    if sides[index].replace(given).is_some() {
+        complaints.push(format!("line {line}: `{what}.{key}` was already given"));
     }
 }
 
@@ -903,20 +928,95 @@ mod tests {
         assert!(complaints.is_empty(), "{complaints:?}");
         assert_eq!(grounded.shape.margin.left, 20.0, "what the file named");
         assert_eq!(
-            Margin {
-                left: Margin::standard(true).left,
+            Edges {
+                left: standard_margin(true).left,
                 ..grounded.shape.margin
             },
-            Margin::standard(true),
+            standard_margin(true),
             "and every other side is the answer for a bar with a ground"
         );
 
         let (bare, _) = parse("[bar.margin]\nleft = 20\n");
-        assert_eq!(bare.shape.margin.top, Margin::standard(false).top);
+        assert_eq!(bare.shape.margin.top, standard_margin(false).top);
         assert_ne!(
             bare.shape.margin.top, grounded.shape.margin.top,
             "the two bars do not hang the same way"
         );
+    }
+
+    /// The bar's own padding, which is nothing until a file asks.
+    #[test]
+    fn the_file_holds_the_row_in_from_the_bar_s_own_edge() {
+        assert_eq!(
+            BarConfig::standard().shape.padding,
+            Edges::ZERO,
+            "the row sits where it always has until somebody says otherwise"
+        );
+
+        let (config, complaints) = parse(
+            r#"
+            [bar]
+            background = true
+
+            [bar.margin]
+            top = 8
+
+            [bar.padding]
+            top    = 2
+            bottom = 2
+            left   = 10
+            right  = 10
+            "#,
+        );
+        assert!(complaints.is_empty(), "{complaints:?}");
+        assert_eq!(config.shape.padding.top, 2.0);
+        assert_eq!(config.shape.padding.bottom, 2.0);
+        assert_eq!(config.shape.padding.left, 10.0);
+        assert_eq!(config.shape.padding.right, 10.0);
+        // The two are read separately and neither takes the other's numbers.
+        assert_eq!(config.shape.margin.top, 8.0);
+        assert_eq!(config.shape.margin.left, standard_margin(true).left);
+    }
+
+    /// A side of the padding nobody names is nothing, whatever the file said about the margin.
+    ///
+    /// Unlike a margin, which falls back to what this shell draws — there is no shell answer for
+    /// air inside the bar, because the bar has never had any.
+    #[test]
+    fn a_padding_side_nobody_names_is_nothing() {
+        let (config, complaints) = parse("[bar]\nbackground = true\n[bar.padding]\nleft = 12\n");
+        assert!(complaints.is_empty(), "{complaints:?}");
+        assert_eq!(config.shape.padding.left, 12.0);
+        assert_eq!(
+            Edges {
+                left: 0.0,
+                ..config.shape.padding
+            },
+            Edges::ZERO,
+            "and every other side is nothing"
+        );
+    }
+
+    /// A padding the shell cannot use costs its own line and no more.
+    #[test]
+    fn a_padding_the_shell_cannot_use_costs_only_its_own_line() {
+        for written in ["top = wide", "sideways = 4", "top = -4", "top = 500"] {
+            let (config, complaints) = parse(&format!(
+                "[bar]\nright = [\"date\"]\n[bar.padding]\n{written}\n"
+            ));
+            assert_eq!(complaints.len(), 1, "{written}: {complaints:?}");
+            assert!(
+                complaints[0].contains("padding"),
+                "{written}: a complaint about one of two tables that take the same four \
+                 names has to say which: {complaints:?}"
+            );
+            assert_eq!(config.shape.padding, Edges::ZERO, "{written}");
+            assert_eq!(
+                config.right,
+                vec![Group::alone(Slot::Fixed(ModuleId::Date))],
+                "{written}: the rest of the file still stands"
+            );
+        }
     }
 
     /// A side that is not a number, not a side, or out of range costs its own line and no more.
@@ -935,7 +1035,7 @@ mod tests {
             assert!(complaints[0].contains(wanted), "{written}: {complaints:?}");
             assert_eq!(
                 config.shape.margin,
-                Margin::standard(false),
+                standard_margin(false),
                 "{written}: the inset is left as this shell draws it"
             );
             assert_eq!(

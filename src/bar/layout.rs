@@ -23,34 +23,42 @@ use crate::shared::ui::{
 /// far side. It stops being defensible the moment the bar paints a ground, because then the thing
 /// hanging is one plate, and a plate hangs evenly.
 #[derive(Debug, Clone, Copy, PartialEq)]
-pub(crate) struct Margin {
+pub(crate) struct Edges {
     pub top: f32,
     pub bottom: f32,
     pub left: f32,
     pub right: f32,
 }
 
-impl Margin {
-    /// What this shell draws when a file says nothing, which is not one answer.
-    ///
-    /// Without a ground it is exactly what the bar has always drawn, remainder and all — the row
-    /// hangs from the screen edge and the deeper inset above is what makes it read that way. With
-    /// a ground the plate is what hangs, and it hangs evenly.
-    pub(crate) const fn standard(ground: bool) -> Self {
-        if ground {
-            Self {
-                top: EDGE_PADDING,
-                bottom: EDGE_PADDING,
-                left: EDGE_PADDING,
-                right: EDGE_PADDING,
-            }
-        } else {
-            Self {
-                top: EDGE_PADDING + HANG,
-                bottom: HANG,
-                left: EDGE_PADDING,
-                right: EDGE_PADDING,
-            }
+impl Edges {
+    /// Nothing on any side, which is what the bar's own padding is until a file asks otherwise.
+    pub(crate) const ZERO: Self = Self {
+        top: 0.0,
+        bottom: 0.0,
+        left: 0.0,
+        right: 0.0,
+    };
+}
+
+/// The margin this shell draws when a file says nothing, which is not one answer.
+///
+/// Without a ground it is exactly what the bar has always drawn, remainder and all — the row
+/// hangs from the screen edge and the deeper inset above is what makes it read that way. With a
+/// ground the plate is what hangs, and it hangs evenly.
+pub(crate) const fn standard_margin(ground: bool) -> Edges {
+    if ground {
+        Edges {
+            top: EDGE_PADDING,
+            bottom: EDGE_PADDING,
+            left: EDGE_PADDING,
+            right: EDGE_PADDING,
+        }
+    } else {
+        Edges {
+            top: EDGE_PADDING + HANG,
+            bottom: HANG,
+            left: EDGE_PADDING,
+            right: EDGE_PADDING,
         }
     }
 }
@@ -64,8 +72,8 @@ impl Margin {
 ///
 /// The exclusive zone is this too: the bar reserves the room it actually occupies, margins
 /// included, so a floating bar leaves a strip of wallpaper the windows below do not reach into.
-pub(crate) fn bar_height(margin: Margin) -> u32 {
-    (margin.top + ISLAND_HEIGHT + margin.bottom).ceil() as u32
+pub(crate) fn bar_height(margin: Edges, padding: Edges) -> u32 {
+    (margin.top + padding.top + ISLAND_HEIGHT + padding.bottom + margin.bottom).ceil() as u32
 }
 
 /// The hairline between an island and the bar's far side, which is what made the old inset
@@ -330,7 +338,12 @@ pub(crate) struct BarModules<'a> {
 /// behind is a bar drawn with half the file it was given.
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub(crate) struct BarShape {
-    pub margin: Margin,
+    pub margin: Edges,
+    /// How far the bar holds its row in from its own edge, on each side.
+    ///
+    /// The inside of the box the margin is outside of. Nothing on any side until a file asks,
+    /// which is what keeps the row exactly where it has always been.
+    pub padding: Edges,
     pub rounding: Rounding,
     /// Whether the bar paints a plate of its own under the islands.
     pub ground: bool,
@@ -340,7 +353,8 @@ impl BarShape {
     /// The bar as this shell draws it when a file says nothing.
     pub(crate) const fn standard() -> Self {
         Self {
-            margin: Margin::standard(false),
+            margin: standard_margin(false),
+            padding: Edges::ZERO,
             rounding: Rounding::CAPSULE,
             ground: false,
         }
@@ -376,15 +390,15 @@ impl BarLayout {
     /// makes the two read as one shape in two tones rather than as a plate with a band of
     /// something else showing around it.
     fn island_top(self) -> f32 {
-        self.shape.margin.top
+        self.shape.margin.top + self.shape.padding.top
     }
 
     fn content_left(self) -> f32 {
-        self.shape.margin.left
+        self.shape.margin.left + self.shape.padding.left
     }
 
     fn content_right(self) -> f32 {
-        self.width - self.shape.margin.right
+        self.width - self.shape.margin.right - self.shape.padding.right
     }
 
     /// The bar's own plate as it is actually painted, with any end a plate already caps left to
@@ -403,7 +417,7 @@ impl BarLayout {
     fn ground_plate(self, plates: &[Rect], fill: Color) -> RoundedRect {
         let bounds = self.ground_bounds();
         let (near, far) = (bounds.x, bounds.x + bounds.width);
-        let radius = self.shape.rounding.of(ISLAND_HEIGHT);
+        let radius = self.shape.rounding.of(bounds.height);
         let capped_near = plates.iter().any(|plate| plate.x <= near);
         let capped_far = plates.iter().any(|plate| plate.x + plate.width >= far);
 
@@ -432,11 +446,12 @@ impl BarLayout {
     /// Derived from the same margin the islands are placed against, so the plate and what sits on
     /// it cannot disagree about where the bar begins.
     fn ground_bounds(self) -> Rect {
+        let padding = self.shape.padding;
         Rect::new(
             self.shape.margin.left,
             self.shape.margin.top,
             self.width - self.shape.margin.left - self.shape.margin.right,
-            ISLAND_HEIGHT,
+            padding.top + ISLAND_HEIGHT + padding.bottom,
         )
     }
 
@@ -1268,7 +1283,7 @@ mod tests {
     }
 
     fn standard_bar_height() -> f32 {
-        bar_height(Margin::standard(false)) as f32
+        bar_height(standard_margin(false), Edges::ZERO) as f32
     }
 
     use crate::bar::model::IndicatorState;
@@ -2381,16 +2396,17 @@ mod tests {
         );
         assert_eq!(grounded.island, palette.surface, "one rung up");
 
-        let margin = Margin::standard(true);
+        let margin = standard_margin(true);
         let layout = BarLayout::sized(
             1920.0,
             BarShape {
                 margin,
+                padding: Edges::ZERO,
                 rounding: Rounding::CAPSULE,
                 ground: true,
             },
         );
-        let height = bar_height(margin) as f32;
+        let height = bar_height(margin, Edges::ZERO) as f32;
         let row = bell(IndicatorState::Empty);
         let mut labels = Vec::new();
         let scene = layout.scene(right(&row), None, 1.0, &mut labels, grounded);
@@ -2460,7 +2476,8 @@ mod tests {
             right: &row,
         };
         let shape = BarShape {
-            margin: Margin::standard(true),
+            margin: standard_margin(true),
+            padding: Edges::ZERO,
             rounding: Rounding::CAPSULE,
             ground: true,
         };
@@ -2516,7 +2533,8 @@ mod tests {
         ));
         let centre = a_clock();
         let shape = BarShape {
-            margin: Margin::standard(true),
+            margin: standard_margin(true),
+            padding: Edges::ZERO,
             rounding: Rounding::CAPSULE,
             ground: true,
         };
@@ -2566,6 +2584,118 @@ mod tests {
         assert_eq!(radii, CornerRadii::all(radius));
     }
 
+    /// Padding is the inside of the box the margin is outside of.
+    ///
+    /// It holds the row in from the bar's own edge on every side, and the two vertical sides take
+    /// room: a bar told to keep air above and below its row is a taller bar, and reserves it.
+    /// Nothing at all until a file asks, which is what keeps the row where it has always been.
+    #[test]
+    fn padding_holds_the_row_in_from_the_bar_s_own_edge() {
+        let margin = standard_margin(true);
+        let bare = BarShape {
+            margin,
+            padding: Edges::ZERO,
+            rounding: Rounding::CAPSULE,
+            ground: true,
+        };
+        let padded = BarShape {
+            padding: Edges {
+                top: 4.0,
+                bottom: 4.0,
+                left: 10.0,
+                right: 10.0,
+            },
+            ..bare
+        };
+
+        let (a, b) = (
+            BarLayout::sized(1920.0, bare),
+            BarLayout::sized(1920.0, padded),
+        );
+        assert_eq!(b.island_top() - a.island_top(), 4.0, "down from the top");
+        assert_eq!(
+            b.content_left() - a.content_left(),
+            10.0,
+            "in from the left"
+        );
+        assert_eq!(a.content_right() - b.content_right(), 10.0, "and the right");
+
+        // The bar's own plate keeps its ends where they were — padding is inside it, not outside.
+        let (ga, gb) = (a.ground_bounds(), b.ground_bounds());
+        assert_eq!(gb.x, ga.x, "the plate begins where the margin says");
+        assert_eq!(gb.width, ga.width, "and ends there");
+        assert_eq!(
+            gb.height - ga.height,
+            8.0,
+            "and grows to hold what it holds in"
+        );
+
+        // Vertical padding is room the bar takes, so it is room the bar reserves.
+        assert_eq!(
+            bar_height(margin, padded.padding),
+            bar_height(margin, Edges::ZERO) + 8
+        );
+        // Sideways costs nothing: the bar is as wide as the output either way.
+        let sideways = Edges {
+            left: 20.0,
+            right: 20.0,
+            ..Edges::ZERO
+        };
+        assert_eq!(
+            bar_height(margin, sideways),
+            bar_height(margin, Edges::ZERO)
+        );
+    }
+
+    /// With padding, no plate reaches the ground's ends — so the ground draws its own caps again.
+    ///
+    /// The end that a plate used to cap is bare now, and the rule that decides which caps are
+    /// drawn reads the plates rather than the file: it answers this without being told.
+    #[test]
+    fn a_padded_bar_caps_its_own_ends() {
+        let list = workspaces(3, 0);
+        let held = pills(&list);
+        let row = flat(crate::bar::modules::right_edge(
+            "08-12",
+            Some(IndicatorState::Empty),
+        ));
+        let modules = BarModules {
+            left: &held,
+            centre: &[],
+            right: &row,
+        };
+        let shape = BarShape {
+            margin: standard_margin(true),
+            padding: Edges {
+                left: 8.0,
+                right: 8.0,
+                ..Edges::ZERO
+            },
+            rounding: Rounding::CAPSULE,
+            ground: true,
+        };
+        let layout = BarLayout::sized(1920.0, shape);
+        let colors = BarColors::resolve(&Theme::DEFAULT.palette, true);
+        let mut labels = Vec::new();
+        let scene = layout.scene(modules, None, 1.0, &mut labels, colors);
+
+        let outline = layout.ground_bounds();
+        let ground = scene.shapes[0];
+        assert_eq!(ground.bounds, outline, "the whole plate is painted");
+        assert_eq!(
+            ground.radii,
+            CornerRadii::all(Rounding::CAPSULE.of(outline.height)),
+            "and both caps are its own, because nothing else reaches them"
+        );
+        for plate in scene.shapes[1..].iter() {
+            assert!(plate.bounds.x > outline.x, "no plate reaches the near end");
+            assert!(
+                plate.bounds.x + plate.bounds.width < outline.x + outline.width,
+                "nor the far one"
+            );
+        }
+    }
+
     /// A bar with no ground puts its row in exactly the same place.
     ///
     /// The ground changes what is painted, never where anything sits — which is what lets a
@@ -2576,7 +2706,8 @@ mod tests {
         let grounded = BarLayout::sized(
             1920.0,
             BarShape {
-                margin: Margin::standard(false),
+                margin: standard_margin(false),
+                padding: Edges::ZERO,
                 rounding: Rounding::CAPSULE,
                 ground: true,
             },
@@ -2593,20 +2724,30 @@ mod tests {
     /// the islands hang nine above and three below, a plate hangs six and six.
     #[test]
     fn a_ground_takes_no_room_of_its_own() {
-        let bare = Margin::standard(false);
-        let floating = Margin::standard(true);
+        let bare = standard_margin(false);
+        let floating = standard_margin(true);
 
-        assert_eq!(bar_height(bare), 42, "unchanged, which is the point");
-        assert_eq!(bar_height(floating), bar_height(bare));
+        assert_eq!(
+            bar_height(bare, Edges::ZERO),
+            42,
+            "unchanged, which is the point"
+        );
+        assert_eq!(
+            bar_height(floating, Edges::ZERO),
+            bar_height(bare, Edges::ZERO)
+        );
         assert_ne!(bare.top, floating.top, "and they do not hang the same way");
 
         // A margin somebody widened is room the bar actually takes, which is the one thing that
         // does move it.
-        let wider = Margin {
+        let wider = Edges {
             top: floating.top + 10.0,
             ..floating
         };
-        assert_eq!(bar_height(wider), bar_height(floating) + 10);
+        assert_eq!(
+            bar_height(wider, Edges::ZERO),
+            bar_height(floating, Edges::ZERO) + 10
+        );
     }
 
     /// One turn of the corners for the bar's own plate and for the plates on it.
@@ -2629,7 +2770,8 @@ mod tests {
             let layout = BarLayout::sized(
                 1920.0,
                 BarShape {
-                    margin: Margin::standard(true),
+                    margin: standard_margin(true),
+                    padding: Edges::ZERO,
                     rounding: written,
                     ground: true,
                 },

@@ -1920,11 +1920,11 @@ impl ResidentRuntime {
     /// Wayland calls that use them cannot be reached by a test, so what a test can reach and what
     /// a surface is created with are held to one answer here instead.
     pub(super) fn bar_surface_size(&self) -> (u32, u32) {
-        bar_size(self.bar_config.shape.margin)
+        bar_size(self.bar_config.shape.margin, self.bar_config.shape.padding)
     }
 
     pub(super) fn bar_reserved_height(&self) -> i32 {
-        bar_exclusive_zone(self.bar_config.shape.margin)
+        bar_exclusive_zone(self.bar_config.shape.margin, self.bar_config.shape.padding)
     }
 
     pub(super) fn bar_layout(&self, width: f32) -> BarLayout {

@@ -7181,6 +7181,31 @@ mod tests {
             runtime.bar_layout(1920.0),
             crate::bar::layout::BarLayout::sized(1920.0, runtime.bar_config.shape)
         );
+        // And the padding, which only the geometry and the surface's own height ever read.
+        let (padded, complaints) =
+            config::parse("[bar]\nbackground = true\n[bar.padding]\ntop = 4\nbottom = 4\n");
+        assert!(complaints.is_empty(), "{complaints:?}");
+        // Measured against the same file without the padding, not against whatever was set
+        // before — the margins differ there and the comparison would be about those.
+        runtime.bar_config = config::parse("[bar]\nbackground = true\n").0;
+        let bare_height = runtime.bar_surface_size().1;
+        runtime.bar_config = padded;
+        assert_eq!(
+            runtime.bar_layout(1920.0),
+            crate::bar::layout::BarLayout::sized(1920.0, runtime.bar_config.shape),
+            "a file naming a padding has to reach the geometry that lays the row out"
+        );
+        assert_eq!(
+            runtime.bar_surface_size().1,
+            bare_height + 8,
+            "and the height the surface asks for"
+        );
+        assert_eq!(
+            runtime.bar_reserved_height(),
+            runtime.bar_surface_size().1 as i32,
+            "and the room it reserves"
+        );
+
         // And the turn of the corners, which only the geometry ever reads.
         let (turned, complaints) = config::parse("[bar]\nrounded = 4\n");
         assert!(complaints.is_empty(), "{complaints:?}");
