@@ -1920,15 +1920,15 @@ impl ResidentRuntime {
     /// Wayland calls that use them cannot be reached by a test, so what a test can reach and what
     /// a surface is created with are held to one answer here instead.
     pub(super) fn bar_surface_size(&self) -> (u32, u32) {
-        bar_size(self.bar_config.margin, self.bar_config.background)
+        bar_size(self.bar_config.shape.margin)
     }
 
     pub(super) fn bar_reserved_height(&self) -> i32 {
-        bar_exclusive_zone(self.bar_config.margin, self.bar_config.background)
+        bar_exclusive_zone(self.bar_config.shape.margin)
     }
 
     pub(super) fn bar_layout(&self, width: f32) -> BarLayout {
-        BarLayout::sized(width, self.bar_config.margin, self.bar_config.background)
+        BarLayout::sized(width, self.bar_config.shape)
     }
 
     /// The colours this bar paints with, which is the theme and the one thing the file says about
@@ -1939,7 +1939,7 @@ impl ResidentRuntime {
     /// different answers. Resolved at the call rather than held, because the theme changes under
     /// a running shell and a held copy would keep painting the old one.
     pub(super) fn bar_colors(&self) -> BarColors {
-        BarColors::resolve(&self.theme.palette, self.bar_config.background)
+        BarColors::resolve(&self.theme.palette, self.bar_config.shape.ground)
     }
 
     fn render_bar(&mut self, index: usize) {
@@ -1959,7 +1959,7 @@ impl ResidentRuntime {
         // Read before the surface is borrowed mutably, exactly as the display and the listener
         // below are, and through the one method every other path reads it through.
         let colors = self.bar_colors();
-        let (margin, ground) = (self.bar_config.margin, self.bar_config.background);
+        let shape = self.bar_config.shape;
 
         let data = (self as *mut Self).cast();
         let listener = &self.frame_listener;
@@ -1985,7 +1985,7 @@ impl ResidentRuntime {
                 FramePrep::Ready { width, height } => (width, height),
             };
         let factor = bar.surface.scale.factor();
-        let layout = BarLayout::sized(bar.surface.width as f32, margin, ground);
+        let layout = BarLayout::sized(bar.surface.width as f32, shape);
         let hover = self.bars.hover_for(output_global);
         let mut labels = Vec::new();
         let composed = layout.scene(modules, hover, factor, &mut labels, colors);

@@ -7179,8 +7179,23 @@ mod tests {
         );
         assert_eq!(
             runtime.bar_layout(1920.0),
-            crate::bar::layout::BarLayout::sized(1920.0, runtime.bar_config.margin, true)
+            crate::bar::layout::BarLayout::sized(1920.0, runtime.bar_config.shape)
         );
+        // And the turn of the corners, which only the geometry ever reads.
+        let (turned, complaints) = config::parse("[bar]\nrounded = 4\n");
+        assert!(complaints.is_empty(), "{complaints:?}");
+        runtime.bar_config = turned;
+        assert_eq!(
+            runtime.bar_layout(1920.0),
+            crate::bar::layout::BarLayout::sized(1920.0, runtime.bar_config.shape),
+            "a file naming a turn has to reach the geometry that draws it"
+        );
+        // Put back the held-in file, which is what the two below are about.
+        runtime.bar_config = config::parse(
+            "[bar]\nbackground = true\n[bar.margin]\ntop = 20\nleft = 20\nbottom = 20\nright = 20\n",
+        )
+        .0;
+
         // And the surface itself: a bar held further in is taller, and reserves that height.
         // Both read while the file is still the held-in one — checked after a reset they would
         // agree at this shell's own numbers whatever they had ignored.

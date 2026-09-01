@@ -13,7 +13,7 @@
 //! and fix, while a refused file loses every choice they made and looks exactly like the shell
 //! ignoring them.
 
-use super::layout::Margin;
+use super::layout::{BarShape, Margin, Rounding};
 use super::model::{ModuleContent, ModuleId, starts_island};
 
 /// Far past any bar anyone arranges. Read before parsing, so a replaced file is refused whole
@@ -119,8 +119,9 @@ impl Group {
 /// the file's answer too and is not a lane.
 #[derive(Debug, Clone, PartialEq)]
 pub(crate) struct BarConfig {
-    /// How far the bar is held in from the screen, on each side.
-    pub(crate) margin: Margin,
+    /// How the bar is held in from the screen, how far its corners are turned, and whether it
+    /// paints a plate of its own. One value, because the geometry reads them together.
+    pub(crate) shape: BarShape,
     /// Whether the bar paints a ground of its own rather than letting the wallpaper through.
     ///
     /// Off is what this shell has always drawn: islands floating on whatever is behind them. On
@@ -152,7 +153,7 @@ impl BarConfig {
         Self {
             // Islands on the wallpaper: what this shell has always drawn.
             background: false,
-            margin: Margin::standard(false),
+            shape: BarShape::standard(),
             bare: vec![Slot::Tray, Slot::Fixed(ModuleId::PowerProfile)],
             left: vec![
                 fixed(ModuleId::Workspaces),
@@ -267,7 +268,7 @@ pub(crate) fn parse(text: &str) -> (BarConfig, Vec<String>) {
     }
 
     let mut lanes = BarConfig::standard();
-    let mut seen = (false, false, false, false, false);
+    let mut seen = (false, false, false, false, false, false);
     // Collected rather than applied, and resolved once the whole file has been read. What a side
     // falls back to depends on whether the bar has a ground, and `background` may be written
     // after `[bar.margin]` — so a side answered as it was read would answer to half the file.
@@ -340,12 +341,12 @@ pub(crate) fn parse(text: &str) -> (BarConfig, Vec<String>) {
 
     // Now that the ground is known: every side the file did not name takes this shell's answer
     // for the bar it asked for, and a bar with a plate hangs evenly.
-    lanes.margin = Margin::standard(lanes.background);
+    lanes.shape.margin = Margin::standard(lanes.shape.ground);
     let sides = [
-        &mut lanes.margin.top,
-        &mut lanes.margin.bottom,
-        &mut lanes.margin.left,
-        &mut lanes.margin.right,
+        &mut lanes.shape.margin.top,
+        &mut lanes.shape.margin.bottom,
+        &mut lanes.shape.margin.left,
+        &mut lanes.shape.margin.right,
     ];
     for (side, given) in sides.into_iter().zip(margins) {
         if let Some(given) = given {
@@ -418,17 +419,37 @@ fn apply(
     value: &str,
     line: usize,
     lanes: &mut BarConfig,
-    seen: &mut (bool, bool, bool, bool, bool),
+    seen: &mut (bool, bool, bool, bool, bool, bool),
     complaints: &mut Vec<String>,
 ) {
-    // Answered before the value is read as a list, because it is not one.
+    // Answered before the value is read as a list, because neither is one.
+    if key == "rounded" {
+        if std::mem::replace(&mut seen.5, true) {
+            complaints.push(format!("line {line}: `rounded` was already given"));
+        }
+        let trimmed = value.trim();
+        // `full` is the word for what any large number already does, kept because it is what a
+        // person means and saves them guessing which number is large enough.
+        if trimmed == "full" {
+            lanes.shape.rounding = Rounding::FULL;
+        } else if let Ok(radius) = trimmed.parse::<f32>()
+            && radius >= 0.0
+        {
+            lanes.shape.rounding = Rounding::new(radius);
+        } else {
+            complaints.push(format!(
+                "line {line}: `rounded` is `full` or a number from zero up, not `{trimmed}`"
+            ));
+        }
+        return;
+    }
     if key == "background" {
         if std::mem::replace(&mut seen.4, true) {
             complaints.push(format!("line {line}: `background` was already given"));
         }
         match value.trim() {
-            "true" => lanes.background = true,
-            "false" => lanes.background = false,
+            "true" => lanes.shape.ground = true,
+            "false" => lanes.shape.ground = false,
             other => complaints.push(format!(
                 "line {line}: `background` is `true` or `false`, not `{other}`"
             )),
@@ -762,14 +783,14 @@ mod tests {
     #[test]
     fn the_file_decides_whether_the_bar_paints_a_ground() {
         assert!(
-            !BarConfig::standard().background,
+            !BarConfig::standard().shape.ground,
             "islands on the wallpaper is what this shell has always drawn"
         );
 
         for (written, wanted) in [("true", true), ("false", false)] {
             let (config, complaints) = parse(&format!("[bar]\nbackground = {written}\n"));
             assert!(complaints.is_empty(), "{written}: {complaints:?}");
-            assert_eq!(config.background, wanted);
+            assert_eq!(config.shape.ground, wanted);
         }
     }
 
@@ -788,12 +809,57 @@ mod tests {
         );
         assert_eq!(complaints.len(), 1, "{complaints:?}");
         assert!(complaints[0].contains("background"), "{complaints:?}");
-        assert!(!config.background, "left as this shell draws it");
+        assert!(!config.shape.ground, "left as this shell draws it");
         assert_eq!(
             config.right,
             vec![Group::alone(Slot::Fixed(ModuleId::Date))],
             "the rest of the file still stands"
         );
+    }
+
+    /// How far the corners are turned, in pixels or as the word for all the way.
+    #[test]
+    fn the_file_decides_how_far_the_corners_are_turned() {
+        assert_eq!(
+            BarConfig::standard().shape.rounding,
+            Rounding::FULL,
+            "a capsule is what this shell has always drawn"
+        );
+
+        for (written, wanted) in [
+            ("full", Rounding::FULL),
+            ("0", Rounding::new(0.0)),
+            ("8", Rounding::new(8.0)),
+            ("999", Rounding::new(999.0)),
+        ] {
+            let (config, complaints) = parse(&format!("[bar]\nrounded = {written}\n"));
+            assert!(complaints.is_empty(), "{written}: {complaints:?}");
+            assert_eq!(config.shape.rounding, wanted, "{written}");
+        }
+    }
+
+    /// A turn the shell cannot use costs its own line and no more.
+    #[test]
+    fn a_rounding_the_shell_cannot_use_costs_only_its_own_line() {
+        for written in ["round", "-4", "8px"] {
+            let (config, complaints) =
+                parse(&format!("[bar]\nrounded = {written}\nright = [\"date\"]\n"));
+            assert_eq!(complaints.len(), 1, "{written}: {complaints:?}");
+            assert!(
+                complaints[0].contains("rounded"),
+                "{written}: {complaints:?}"
+            );
+            assert_eq!(
+                config.shape.rounding,
+                Rounding::FULL,
+                "{written}: left as this shell draws it"
+            );
+            assert_eq!(
+                config.right,
+                vec![Group::alone(Slot::Fixed(ModuleId::Date))],
+                "{written}: the rest of the file still stands"
+            );
+        }
     }
 
     /// Each side of the inset, named on its own.
@@ -812,10 +878,10 @@ mod tests {
             "#,
         );
         assert!(complaints.is_empty(), "{complaints:?}");
-        assert_eq!(config.margin.top, 8.0);
-        assert_eq!(config.margin.bottom, 4.0);
-        assert_eq!(config.margin.left, 12.0);
-        assert_eq!(config.margin.right, 12.0);
+        assert_eq!(config.shape.margin.top, 8.0);
+        assert_eq!(config.shape.margin.bottom, 4.0);
+        assert_eq!(config.shape.margin.left, 12.0);
+        assert_eq!(config.shape.margin.right, 12.0);
     }
 
     /// A side nobody named takes this shell's answer for the bar the file asked for.
@@ -836,20 +902,20 @@ mod tests {
             "#,
         );
         assert!(complaints.is_empty(), "{complaints:?}");
-        assert_eq!(grounded.margin.left, 20.0, "what the file named");
+        assert_eq!(grounded.shape.margin.left, 20.0, "what the file named");
         assert_eq!(
             Margin {
                 left: Margin::standard(true).left,
-                ..grounded.margin
+                ..grounded.shape.margin
             },
             Margin::standard(true),
             "and every other side is the answer for a bar with a ground"
         );
 
         let (bare, _) = parse("[bar.margin]\nleft = 20\n");
-        assert_eq!(bare.margin.top, Margin::standard(false).top);
+        assert_eq!(bare.shape.margin.top, Margin::standard(false).top);
         assert_ne!(
-            bare.margin.top, grounded.margin.top,
+            bare.shape.margin.top, grounded.shape.margin.top,
             "the two bars do not hang the same way"
         );
     }
@@ -869,7 +935,7 @@ mod tests {
             assert_eq!(complaints.len(), 1, "{written}: {complaints:?}");
             assert!(complaints[0].contains(wanted), "{written}: {complaints:?}");
             assert_eq!(
-                config.margin,
+                config.shape.margin,
                 Margin::standard(false),
                 "{written}: the inset is left as this shell draws it"
             );

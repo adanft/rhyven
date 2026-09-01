@@ -20,10 +20,10 @@ use std::time::Duration;
 pub(crate) const BAR_ANCHOR: u32 = 1 | 4 | 8;
 /// Zero width means "as wide as the anchors imply".
 ///
-/// The height answers to the file now: a bar with a ground under it is taller by that plate's own
-/// padding, and a margin somebody widened is room the bar actually takes.
-pub(crate) fn bar_size(margin: Margin, ground: bool) -> (u32, u32) {
-    (0, bar_height(margin, ground))
+/// The height answers to the file now: a margin somebody widened is room the bar actually takes.
+/// A ground is not, because the bar's plate is the row it holds rather than a frame around it.
+pub(crate) fn bar_size(margin: Margin) -> (u32, u32) {
+    (0, bar_height(margin))
 }
 
 /// Reserving the bar's own height keeps maximized windows from sitting underneath it.
@@ -31,8 +31,8 @@ pub(crate) fn bar_size(margin: Margin, ground: bool) -> (u32, u32) {
 /// The whole height, margins included. A floating bar's margin is not spare room for a window to
 /// reach into — it is the wallpaper the bar is floating on, and a window sitting in it would be
 /// under the bar rather than beside it.
-pub(crate) fn bar_exclusive_zone(margin: Margin, ground: bool) -> i32 {
-    bar_height(margin, ground) as i32
+pub(crate) fn bar_exclusive_zone(margin: Margin) -> i32 {
+    bar_height(margin) as i32
 }
 
 /// One bar, bound to the output it belongs to.
@@ -539,32 +539,27 @@ mod tests {
         // Three anchored edges plus a zero width is how a layer surface is told to span the
         // output without the client ever measuring it.
         assert_eq!(BAR_ANCHOR, 13);
-        let standard = (Margin::standard(false), false);
+        let standard = Margin::standard(false);
+        assert_eq!(bar_size(standard), (0, bar_height(standard)));
+        assert_eq!(bar_exclusive_zone(standard), bar_height(standard) as i32);
+
+        // A ground moves neither: it is painted under the row rather than around it.
         assert_eq!(
-            bar_size(standard.0, standard.1),
-            (0, bar_height(standard.0, standard.1))
-        );
-        assert_eq!(
-            bar_exclusive_zone(standard.0, standard.1),
-            bar_height(standard.0, standard.1) as i32
+            bar_exclusive_zone(Margin::standard(true)),
+            bar_exclusive_zone(standard),
+            "turning a ground on does not take room from the windows below"
         );
 
-        // Held against a bar that is not the standard one, because the standard one's height is
-        // the number this used to be written as: a zone that ignored its argument entirely would
-        // still match it, and a floating bar would hand its own margin back to the windows.
-        let floating = (Margin::standard(true), true);
-        assert_ne!(
-            bar_exclusive_zone(floating.0, floating.1),
-            bar_exclusive_zone(standard.0, standard.1)
-        );
-        assert_eq!(
-            bar_exclusive_zone(floating.0, floating.1),
-            bar_height(floating.0, floating.1) as i32
-        );
-        assert_eq!(
-            bar_size(floating.0, floating.1),
-            (0, bar_height(floating.0, floating.1))
-        );
+        // A wider margin does, and this is held against one — the standard bar's height is the
+        // number these used to be written as, so a zone ignoring its argument entirely would
+        // still match there and hand a bar's own margin back to the windows.
+        let held_in = Margin {
+            top: standard.top + 10.0,
+            ..standard
+        };
+        assert_ne!(bar_exclusive_zone(held_in), bar_exclusive_zone(standard));
+        assert_eq!(bar_exclusive_zone(held_in), bar_height(held_in) as i32);
+        assert_eq!(bar_size(held_in), (0, bar_height(held_in)));
     }
 
     #[test]
@@ -624,7 +619,7 @@ mod tests {
             surface: LayerSurface {
                 surface,
                 width: 640,
-                height: bar_height(Margin::standard(false), false) as i32,
+                height: bar_height(Margin::standard(false)) as i32,
                 ..LayerSurface::default()
             },
         });
@@ -635,7 +630,7 @@ mod tests {
         assert_eq!(bar.scale, SurfaceScale::Integer(2));
         assert_eq!(
             bar.physical_size(),
-            Some((1280, bar_height(Margin::standard(false), false) as i32 * 2))
+            Some((1280, bar_height(Margin::standard(false)) as i32 * 2))
         );
         assert!(bar.pacing.is_dirty());
     }

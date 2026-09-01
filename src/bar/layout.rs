@@ -57,20 +57,15 @@ impl Margin {
 
 /// What the bar measures top to bottom, which is what its contents ask for.
 ///
-/// The exclusive zone is this too: the bar reserves the room it actually occupies, ground and
-/// margins included, so a floating bar leaves a strip of wallpaper the windows below do not
-/// reach into.
-pub(crate) fn bar_height(margin: Margin, ground: bool) -> u32 {
-    let padding = ground_padding(ground) * 2.0;
-    (margin.top + padding + ISLAND_HEIGHT + margin.bottom).ceil() as u32
-}
-
-/// Between the bar's own plate and the islands on it, and nothing at all without a plate.
+/// A ground does not add to it. The bar's plate is the row it holds — the same height, painted
+/// under it rather than around it — so turning one on changes what is drawn and not how much room
+/// the bar takes. Both ways of hanging come to the same total: the islands hang nine above and
+/// three below, a plate hangs six and six, and either is a row of thirty in a bar of forty-two.
 ///
-/// A plate's contents are held in from its edge exactly as an island's are. With no plate there
-/// is no edge to be held in from: the islands are the bar, and the margin is the whole inset.
-const fn ground_padding(ground: bool) -> f32 {
-    if ground { EDGE_PADDING } else { 0.0 }
+/// The exclusive zone is this too: the bar reserves the room it actually occupies, margins
+/// included, so a floating bar leaves a strip of wallpaper the windows below do not reach into.
+pub(crate) fn bar_height(margin: Margin) -> u32 {
+    (margin.top + ISLAND_HEIGHT + margin.bottom).ceil() as u32
 }
 
 /// The hairline between an island and the bar's far side, which is what made the old inset
@@ -81,10 +76,41 @@ const HANG: f32 = 3.0;
 /// sits closer to the screen edge than to the window's, which is what makes the row read as
 /// hanging from the top rather than as a band drawn across it.
 const EDGE_PADDING: f32 = 6.0;
-/// An island's height, and with it every radius on the bar: a capsule is half its own height, so
-/// there is no separate rounding constant that could drift from the shape it rounds.
+/// An island's height, and with it the ceiling on every radius the bar turns: a capsule is half
+/// its own height, so [`Rounding`] derives that ceiling from the shape rather than from a second
+/// constant that could drift from it.
 const ISLAND_HEIGHT: f32 = 30.0;
-const ISLAND_RADIUS: f32 = ISLAND_HEIGHT * 0.5;
+/// How far the bar's corners are turned, on its own plate and on every plate that sits on it.
+///
+/// One number for both, because they are the same shape at two depths: a ground with square
+/// corners under capsule islands reads as two designs sharing a bar. The pills inside a plate are
+/// not part of it — they are a size down and a shape of their own, and the same absolute radius
+/// on an eighteen-tall pill is not the same shape it is on a thirty-tall plate.
+///
+/// Clamped to half the height it is turning, which is what makes a capsule the ceiling rather
+/// than a value somebody has to know: anything at or past it is fully round, so `999` and `full`
+/// mean the same thing and neither can bend a corner back into the shape.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub(crate) struct Rounding(f32);
+
+impl Rounding {
+    /// A capsule, which is what this shell has always drawn.
+    pub(crate) const FULL: Self = Self(f32::MAX);
+
+    pub(crate) const fn new(radius: f32) -> Self {
+        Self(radius)
+    }
+
+    /// The radius a shape of this height actually gets.
+    fn of(self, height: f32) -> f32 {
+        self.0.clamp(0.0, height * 0.5)
+    }
+
+    fn corners(self, height: f32) -> CornerRadii {
+        CornerRadii::all(self.of(height))
+    }
+}
+
 /// Between two islands. Deliberately narrower than the padding inside one, so a gap reads as a
 /// seam between groups rather than as more of the same row.
 const ISLAND_GAP: f32 = 6.0;
@@ -289,16 +315,36 @@ pub(crate) struct BarModules<'a> {
     pub right: &'a [ModuleContent],
 }
 
+/// Everything a file says about the bar's own shape.
+///
+/// One value rather than three fields read separately. A frame builds its geometry outside the
+/// borrow it takes on its surface, so it cannot go through the runtime's own accessor and copies
+/// what it needs by hand — three copies are three chances to leave one behind, and leaving one
+/// behind is a bar drawn with half the file it was given.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub(crate) struct BarShape {
+    pub margin: Margin,
+    pub rounding: Rounding,
+    /// Whether the bar paints a plate of its own under the islands.
+    pub ground: bool,
+}
+
+impl BarShape {
+    /// The bar as this shell draws it when a file says nothing.
+    pub(crate) const fn standard() -> Self {
+        Self {
+            margin: Margin::standard(false),
+            rounding: Rounding::FULL,
+            ground: false,
+        }
+    }
+}
+
 /// Bar geometry for one output width, in logical surface coordinates.
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub(crate) struct BarLayout {
     width: f32,
-    margin: Margin,
-    /// Whether the bar paints a plate of its own under the islands.
-    ///
-    /// Here rather than only in the colours because it is a geometry decision first: it is what
-    /// puts a padding between the bar's edge and its contents, and with it the bar is taller.
-    ground: bool,
+    shape: BarShape,
 }
 
 impl BarLayout {
@@ -309,29 +355,26 @@ impl BarLayout {
     /// shell ignoring what it was told.
     #[cfg(test)]
     pub(crate) const fn new(width: f32) -> Self {
-        Self::sized(width, Margin::standard(false), false)
+        Self::sized(width, BarShape::standard())
     }
 
-    pub(crate) const fn sized(width: f32, margin: Margin, ground: bool) -> Self {
-        Self {
-            width,
-            margin,
-            ground,
-        }
+    pub(crate) const fn sized(width: f32, shape: BarShape) -> Self {
+        Self { width, shape }
     }
 
-    /// Where the islands begin, top and left, which is the margin plus whatever plate is under
-    /// them.
+    /// Where the islands begin, which is the margin and nothing else.
+    ///
+    /// A ground is under the row rather than around it, so it takes none of the row's own room.
     fn island_top(self) -> f32 {
-        self.margin.top + ground_padding(self.ground)
+        self.shape.margin.top
     }
 
     fn content_left(self) -> f32 {
-        self.margin.left + ground_padding(self.ground)
+        self.shape.margin.left
     }
 
     fn content_right(self) -> f32 {
-        self.width - self.margin.right - ground_padding(self.ground)
+        self.width - self.shape.margin.right
     }
 
     /// The bar's own plate, whether or not it paints one.
@@ -339,12 +382,11 @@ impl BarLayout {
     /// Derived from the same margin the islands are placed against, so the plate and what sits on
     /// it cannot disagree about where the bar begins.
     fn ground_bounds(self) -> Rect {
-        let padding = ground_padding(self.ground) * 2.0;
         Rect::new(
-            self.margin.left,
-            self.margin.top,
-            self.width - self.margin.left - self.margin.right,
-            ISLAND_HEIGHT + padding,
+            self.shape.margin.left,
+            self.shape.margin.top,
+            self.width - self.shape.margin.left - self.shape.margin.right,
+            ISLAND_HEIGHT,
         )
     }
 
@@ -580,14 +622,23 @@ impl BarLayout {
         // around it and the bar reads as floating on it. Drawn edge to edge and square it would
         // be a band painted across the screen, which is the one thing a floating bar is not.
         shapes.extend(colors.ground.map(|fill| {
-            RoundedRect::new(self.ground_bounds(), CornerRadii::all(ISLAND_RADIUS), fill)
-                .scaled(factor)
+            RoundedRect::new(
+                self.ground_bounds(),
+                self.shape.rounding.corners(ISLAND_HEIGHT),
+                fill,
+            )
+            .scaled(factor)
         }));
 
         // Then every plate, so nothing that sits on one can be painted under it. With no ground
         // the bar contributes no shape at all: what is not an island is the wallpaper.
         let plate = |bounds: Rect| {
-            RoundedRect::new(bounds, CornerRadii::all(ISLAND_RADIUS), colors.island).scaled(factor)
+            RoundedRect::new(
+                bounds,
+                self.shape.rounding.corners(bounds.height),
+                colors.island,
+            )
+            .scaled(factor)
         };
         shapes.extend(
             module_islands(&left_row)
@@ -1171,7 +1222,7 @@ mod tests {
     }
 
     fn standard_bar_height() -> f32 {
-        bar_height(Margin::standard(false), false) as f32
+        bar_height(Margin::standard(false)) as f32
     }
 
     use crate::bar::model::IndicatorState;
@@ -2285,8 +2336,15 @@ mod tests {
         assert_eq!(grounded.island, palette.surface, "one rung up");
 
         let margin = Margin::standard(true);
-        let layout = BarLayout::sized(1920.0, margin, true);
-        let height = bar_height(margin, true) as f32;
+        let layout = BarLayout::sized(
+            1920.0,
+            BarShape {
+                margin,
+                rounding: Rounding::FULL,
+                ground: true,
+            },
+        );
+        let height = bar_height(margin) as f32;
         let row = bell(IndicatorState::Empty);
         let mut labels = Vec::new();
         let scene = layout.scene(right(&row), None, 1.0, &mut labels, grounded);
@@ -2305,7 +2363,6 @@ mod tests {
             ground.bounds.y + ground.bounds.height < height,
             "clear of the bottom"
         );
-        assert_eq!(ground.radii, CornerRadii::all(ISLAND_RADIUS), "rounded");
         // Evenly, because with a ground it is the plate that hangs rather than the islands.
         assert_eq!(
             ground.bounds.x,
@@ -2316,37 +2373,25 @@ mod tests {
             height - (ground.bounds.y + ground.bounds.height)
         );
 
-        // And what sits on it is held in from its edge, not from the screen's — on every side.
-        // An island flush against the plate under it does not read as being on it; it reads as
-        // the plate having a stripe of another colour along its edge.
+        // The ground is the row, not a frame around it: same top, same height. A plate that held
+        // its contents in the way an island holds its readings would be a second inset nobody
+        // asked for, and the bar would be taller for it.
+        assert_eq!(ground.bounds.y, layout.island_top(), "the row's own top");
+        assert_eq!(ground.bounds.height, ISLAND_HEIGHT, "and its own height");
+        assert_eq!(layout.content_left(), ground.bounds.x, "and its own left");
+        assert_eq!(
+            layout.content_right(),
+            ground.bounds.x + ground.bounds.width,
+            "and its own right"
+        );
+
+        // What sits on it is told apart by colour and by the padding its own plate keeps, which
+        // is why the plates had to move a rung.
         let island = scene.shapes[1];
-        let inset = ground_padding(true);
-        assert_eq!(
-            island.bounds.y - ground.bounds.y,
-            inset,
-            "held in from the plate's top"
-        );
-        assert_eq!(
-            (ground.bounds.y + ground.bounds.height) - (island.bounds.y + island.bounds.height),
-            inset,
-            "and from its bottom"
-        );
-        // Horizontally the plates add their own padding on top, so the row's own edges are what
-        // this has to hold — an island is inset by more than this and a `>=` would pass with the
-        // plate's inset gone entirely.
-        assert_eq!(
-            layout.content_left() - ground.bounds.x,
-            inset,
-            "the row begins a plate's padding inside the ground"
-        );
-        assert_eq!(
-            (ground.bounds.x + ground.bounds.width) - layout.content_right(),
-            inset,
-            "and ends one inside it"
-        );
+        assert_eq!(island.bounds.y, ground.bounds.y, "the same row");
         assert!(
-            island.bounds.x >= layout.content_left() - run_padding(&row[0], 1),
-            "and no plate begins before the row does"
+            island.bounds.x > ground.bounds.x,
+            "a plate's own padding still holds it in horizontally"
         );
         assert!(
             scene.shapes[1..]
@@ -2356,29 +2401,81 @@ mod tests {
         );
     }
 
-    /// A bar with a ground is taller, and reserves that height.
+    /// A ground costs the bar no room at all.
     ///
-    /// The plate holds its contents in exactly as an island does, so the room it needs is real
-    /// room. Reserved rather than borrowed: the margin around a floating bar is the wallpaper it
-    /// floats on, and a window reaching into it would be under the bar rather than beside it.
+    /// It is painted under the row rather than around it, so turning one on changes what is drawn
+    /// and not how much of the screen the bar takes. Both ways of hanging come to the same total:
+    /// the islands hang nine above and three below, a plate hangs six and six.
     #[test]
-    fn a_ground_makes_the_bar_taller_by_the_room_its_plate_needs() {
+    fn a_ground_takes_no_room_of_its_own() {
         let bare = Margin::standard(false);
         let floating = Margin::standard(true);
 
-        assert_eq!(bar_height(bare, false), 42, "unchanged without a ground");
-        assert!(bar_height(floating, true) > bar_height(bare, false));
+        assert_eq!(bar_height(bare), 42, "unchanged, which is the point");
+        assert_eq!(bar_height(floating), bar_height(bare));
+        assert_ne!(bare.top, floating.top, "and they do not hang the same way");
 
-        // Every side answers: a margin somebody widened is room the bar actually takes.
+        // A margin somebody widened is room the bar actually takes, which is the one thing that
+        // does move it.
         let wider = Margin {
             top: floating.top + 10.0,
             ..floating
         };
-        assert_eq!(
-            bar_height(wider, true),
-            bar_height(floating, true) + 10,
-            "a wider margin is a taller bar"
-        );
+        assert_eq!(bar_height(wider), bar_height(floating) + 10);
+    }
+
+    /// One turn of the corners for the bar's own plate and for the plates on it.
+    ///
+    /// A ground with square corners under capsule islands reads as two designs sharing a bar.
+    #[test]
+    fn the_ground_and_the_plates_turn_their_corners_together() {
+        let palette = &Theme::DEFAULT.palette;
+        let colors = BarColors::resolve(palette, true);
+        let row = bell(IndicatorState::Empty);
+
+        for (written, wanted) in [
+            (Rounding::new(0.0), 0.0),
+            (Rounding::new(8.0), 8.0),
+            (Rounding::FULL, ISLAND_HEIGHT * 0.5),
+            // Anything past half the height is a capsule, so `999` needs no special word.
+            (Rounding::new(999.0), ISLAND_HEIGHT * 0.5),
+        ] {
+            let layout = BarLayout::sized(
+                1920.0,
+                BarShape {
+                    margin: Margin::standard(true),
+                    rounding: written,
+                    ground: true,
+                },
+            );
+            let mut labels = Vec::new();
+            let scene = layout.scene(right(&row), None, 1.0, &mut labels, colors);
+
+            assert_eq!(
+                scene.shapes[0].radii,
+                CornerRadii::all(wanted),
+                "{written:?}: the bar's own plate"
+            );
+            assert_eq!(
+                scene.shapes[1].radii,
+                CornerRadii::all(wanted),
+                "{written:?}: and every plate on it, the same turn"
+            );
+        }
+    }
+
+    /// A corner is never turned past the shape it is turning.
+    ///
+    /// Past half the height the two corners of one side meet and keep going, which does not round
+    /// the shape further — it bends the edge back into it.
+    #[test]
+    fn a_corner_never_bends_back_into_its_own_shape() {
+        for height in [4.0, 18.0, 30.0, 42.0] {
+            assert_eq!(Rounding::FULL.of(height), height * 0.5);
+            assert_eq!(Rounding::new(1_000.0).of(height), height * 0.5);
+            assert_eq!(Rounding::new(0.0).of(height), 0.0);
+            assert_eq!(Rounding::new(height * 0.25).of(height), height * 0.25);
+        }
     }
 
     /// The pills are drawn wherever the lane put them, which is the whole point of their being a
