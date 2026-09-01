@@ -14,7 +14,7 @@
 //! the control centre is open — which is the only time there is somewhere to draw one.
 
 use super::gvariant::Variant;
-use crate::bluetooth::pairing::{PairingAnswer, PairingPrompt, PairingRequest};
+use crate::features::pairing::link::{PairingAnswer, PairingPrompt, PairingRequest};
 use std::cell::RefCell;
 use std::collections::VecDeque;
 use std::ffi::{CStr, CString, c_char, c_int, c_uint, c_void};

@@ -957,7 +957,9 @@ mod tests {
         CallbackState, Cell, IMAGE_EDGE, ImageShape, MAX_ACTION_PAIRS, MAX_IMAGE_EDGE, MAX_MAILBOX,
         MAX_NOTIFY_STRING_BYTES, Refusal, parse_notify, timeout_from_wire, to_rgba,
     };
-    use crate::notification::model::{NotificationAction, NotificationRequest, Timeout, Urgency};
+    use crate::features::notifications::model::{
+        NotificationAction, NotificationRequest, Timeout, Urgency,
+    };
     use std::ffi::CStr;
     use std::ptr;
     use std::time::Duration;

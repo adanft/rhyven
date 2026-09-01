@@ -15,11 +15,11 @@ use super::{
     ICON_FALLBACK, LAYER_BOTTOM, PointerFocus, ResidentRuntime, cursor_shape_for_hover,
     focused_connector_name, scaled_rect, wall_clock_seconds,
 };
-use crate::bar::layout::{BarColors, BarIntent, BarLayout, BarZone, value_measure_style};
-use crate::bar::model::{IndicatorState, ModuleContent, ModuleId};
-use crate::bar::modules as bar_modules;
+use crate::features::bar::layout::{BarColors, BarIntent, BarLayout, BarZone, value_measure_style};
+use crate::features::bar::model::{IndicatorState, ModuleContent, ModuleId};
+use crate::features::bar::modules as bar_modules;
 use crate::features::controlcenter::model::Quick;
-use crate::notification::card::CardColors;
+use crate::features::notifications::card::CardColors;
 use crate::platform::audio;
 use crate::platform::audio::{AudioEvents, AudioState};
 use crate::platform::audio_worker::{
@@ -1814,8 +1814,8 @@ impl ResidentRuntime {
     /// same machine on every screen.
     pub(super) fn bar_modules(
         &self,
-        workspaces: Vec<crate::bar::model::Workspace>,
-    ) -> crate::bar::config::Arranged {
+        workspaces: Vec<crate::features::bar::model::Workspace>,
+    ) -> crate::features::bar::config::Arranged {
         let mut pool = vec![
             bar_modules::processor(self.stats.cpu()),
             bar_modules::ram(self.stats.memory()),

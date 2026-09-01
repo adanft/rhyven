@@ -1,8 +1,5 @@
-mod bar;
-mod bluetooth;
 mod cli;
 mod features;
-mod notification;
 mod platform;
 mod render;
 mod runtime;
@@ -25,7 +22,7 @@ fn main() {
 
     match command {
         cli::Command::Service => {
-            if let Err(error) = notification::service::run() {
+            if let Err(error) = features::notifications::service::run() {
                 eprintln!("wayface: {error}");
                 std::process::exit(1);
             }

@@ -4,9 +4,9 @@
 //! outputs have a bar and what the clock currently reads; the runtime owns the Wayland calls.
 
 #[cfg(test)]
-use crate::bar::layout::standard_margin;
-use crate::bar::layout::{BarZone, Edges, bar_height};
-use crate::bar::model::Workspace;
+use crate::features::bar::layout::standard_margin;
+use crate::features::bar::layout::{BarZone, Edges, bar_height};
+use crate::features::bar::model::Workspace;
 use crate::platform::hyprland_ipc::{parse_active_workspaces, parse_workspaces};
 use crate::platform::local_time::{local_time, seconds_to_next_minute};
 use crate::platform::wayland::*;
@@ -534,7 +534,7 @@ impl Bars {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::bar::model::ModuleId;
+    use crate::features::bar::model::ModuleId;
 
     #[test]
     fn the_bar_stretches_across_its_output_and_reserves_its_height() {

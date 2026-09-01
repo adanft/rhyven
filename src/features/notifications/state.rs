@@ -612,12 +612,12 @@ impl NotificationState {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::notification::toast::PENDING_CAPACITY;
-    use crate::notification::toast_stack::DEFAULT_VISIBLE_CARDS;
+    use crate::features::notifications::toast::PENDING_CAPACITY;
+    use crate::features::notifications::toast_stack::DEFAULT_VISIBLE_CARDS;
 
     /// Fixtures pin the wall clock so an assertion never depends on when the suite ran.
     const TEST_WALL_CLOCK: u64 = 1_700_000_000;
-    use crate::notification::model::{NotificationAction, Timeout};
+    use crate::features::notifications::model::{NotificationAction, Timeout};
 
     #[derive(Default)]
     struct FakeClock(Duration);

@@ -417,11 +417,11 @@ mod tests {
     /// The default palette, resolved once for every test that asserts against a colour.
     const COLORS: CardColors = CardColors::resolve(&Theme::DEFAULT.palette);
     use super::*;
-    use crate::notification::card::{
+    use crate::features::notifications::card::{
         BODY_LINES, DEFAULT_ACTION, MAX_CARD_HEIGHT, TIMEOUT_BAR_HEIGHT,
     };
-    use crate::notification::markup::BodyLink;
-    use crate::notification::model::{
+    use crate::features::notifications::markup::BodyLink;
+    use crate::features::notifications::model::{
         LifecycleGeneration, NotificationAction, NotificationId, Urgency,
     };
 

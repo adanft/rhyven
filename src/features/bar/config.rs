@@ -678,7 +678,7 @@ fn quoted(entry: &str, line: usize, complaints: &mut Vec<String>) -> Option<Slot
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::bar::model::ModuleTint;
+    use crate::features::bar::model::ModuleTint;
 
     fn module(id: ModuleId) -> ModuleContent {
         ModuleContent::glyph(id, "x", ModuleTint::Normal)

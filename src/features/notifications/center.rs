@@ -559,9 +559,9 @@ mod tests {
     const CHROME: CenterColors = CenterColors::resolve(&Theme::DEFAULT.palette);
     const PALETTE: CenterPalette = CenterPalette::resolve(&Theme::DEFAULT.palette);
     use super::*;
-    use crate::notification::card::{BODY_LINES, EXPANDED_BODY_LINES};
-    use crate::notification::markup::BodyLink;
-    use crate::notification::model::{NotificationAction, Urgency};
+    use crate::features::notifications::card::{BODY_LINES, EXPANDED_BODY_LINES};
+    use crate::features::notifications::markup::BodyLink;
+    use crate::features::notifications::model::{NotificationAction, Urgency};
 
     /// Owned backing for the borrowed card view.
     struct Entry {

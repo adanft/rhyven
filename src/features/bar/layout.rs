@@ -1365,7 +1365,7 @@ mod tests {
     #[test]
     fn a_stance_wears_one_hue_on_the_bar_and_on_the_panel() {
         use super::{BarColors, tint_color};
-        use crate::bar::modules::power_profile;
+        use crate::features::bar::modules::power_profile;
         use crate::platform::system_services::PowerProfile;
         use crate::shared::ui::stance::power_profile_tone;
         use crate::theme::Theme;
@@ -1428,7 +1428,7 @@ mod tests {
         bar_height(standard_margin(false), Edges::ZERO) as f32
     }
 
-    use crate::bar::model::IndicatorState;
+    use crate::features::bar::model::IndicatorState;
     use crate::theme::Theme;
 
     /// The default palette, resolved once for every test that asserts against a colour.
@@ -1458,7 +1458,7 @@ mod tests {
     /// gets and quietly makes every plate assertion meaningless.
     fn flat(mut lane: Vec<ModuleContent>) -> Vec<ModuleContent> {
         for module in &mut lane {
-            module.opens_plate = crate::bar::model::starts_island(module.id);
+            module.opens_plate = crate::features::bar::model::starts_island(module.id);
         }
         lane
     }
@@ -1533,13 +1533,13 @@ mod tests {
     /// The one-module row every layout test that is not itself about the row uses: the
     /// notification indicator, which is the module the bar was built for.
     fn bell(state: IndicatorState) -> Vec<ModuleContent> {
-        vec![crate::bar::modules::notifications(state)]
+        vec![crate::features::bar::modules::notifications(state)]
     }
 
     /// The end of the shell's own right lane, stamped as a flat lane stamps it: the indicator on
     /// the reading plate, the date alone at the edge.
     fn product_right_edge() -> Vec<ModuleContent> {
-        flat(crate::bar::modules::right_edge(
+        flat(crate::features::bar::modules::right_edge(
             "08-12",
             Some(IndicatorState::Empty),
         ))
@@ -1577,7 +1577,7 @@ mod tests {
     /// below mean when they say "the clock". It is an ordinary module now, so a test that wants
     /// one in the middle has to put it there.
     fn a_clock() -> Vec<ModuleContent> {
-        vec![crate::bar::modules::clock("14:32")]
+        vec![crate::features::bar::modules::clock("14:32")]
     }
 
     /// That centre, with a right cluster beside it.
@@ -1606,21 +1606,23 @@ mod tests {
     fn every_mark_on_the_row_paints_its_ink_on_one_centre_line() {
         let workspaces = workspaces(3, 0);
         let left = vec![
-            crate::bar::modules::processor(37),
-            crate::bar::modules::ram(61),
+            crate::features::bar::modules::processor(37),
+            crate::features::bar::modules::ram(61),
         ];
         let right_modules = vec![
-            crate::bar::modules::network_throughput(crate::platform::network::Throughput {
-                transmitted: 152,
-                received: 208,
-            }),
-            crate::bar::modules::notifications(IndicatorState::Empty),
-            crate::bar::modules::date("08-12"),
+            crate::features::bar::modules::network_throughput(
+                crate::platform::network::Throughput {
+                    transmitted: 152,
+                    received: 208,
+                },
+            ),
+            crate::features::bar::modules::notifications(IndicatorState::Empty),
+            crate::features::bar::modules::date("08-12"),
         ];
         let centre = flat(vec![
-            crate::bar::modules::control_center(),
-            crate::bar::modules::clock("14:32"),
-            crate::bar::modules::power_profile(
+            crate::features::bar::modules::control_center(),
+            crate::features::bar::modules::clock("14:32"),
+            crate::features::bar::modules::power_profile(
                 crate::platform::system_services::PowerProfile::Balanced,
             ),
         ]);
@@ -1711,7 +1713,7 @@ mod tests {
     fn every_mark_the_bar_draws() -> Vec<(&'static str, &'static str, f32, f32)> {
         let mut marks = vec![(
             "the control-centre button",
-            crate::bar::modules::control_center().glyph,
+            crate::features::bar::modules::control_center().glyph,
             FLANK_GLYPH_SIZE,
             FLANK_SLOT_WIDTH,
         )];
@@ -1724,7 +1726,7 @@ mod tests {
         for profile in profiles {
             marks.push((
                 "a power profile",
-                crate::bar::modules::power_profile(profile).glyph,
+                crate::features::bar::modules::power_profile(profile).glyph,
                 FLANK_GLYPH_SIZE,
                 FLANK_SLOT_WIDTH,
             ));
@@ -1738,7 +1740,7 @@ mod tests {
     /// Every mark a reading module can show, taken from the modules themselves across the whole
     /// state each of them ramps through — so a level added to a ramp cannot slip past this.
     fn every_module_mark() -> Vec<&'static str> {
-        use crate::bar::modules;
+        use crate::features::bar::modules;
         use crate::platform::audio::Endpoint;
         use crate::platform::backlight::Brightness;
         use crate::platform::battery::{Battery, ChargeState};
@@ -1803,11 +1805,12 @@ mod tests {
     /// readings running on keep none of them — they are two words, and a space separates words.
     #[test]
     fn the_row_keeps_one_gap_for_a_mark_and_none_between_two_readings() {
-        let throughput =
-            crate::bar::modules::network_throughput(crate::platform::network::Throughput {
+        let throughput = crate::features::bar::modules::network_throughput(
+            crate::platform::network::Throughput {
                 transmitted: 152,
                 received: 208,
-            });
+            },
+        );
         assert_eq!(throughput.readings.len(), 2);
         // The second reading carries its own separator, so it is measured and drawn with it.
         assert!(throughput.readings[1].text.starts_with(' '));
@@ -1848,7 +1851,7 @@ mod tests {
 
     /// The time, measured, on a plate of its own.
     fn measured_clock(width: f32) -> ModuleContent {
-        let mut clock = crate::bar::modules::clock("14:32");
+        let mut clock = crate::features::bar::modules::clock("14:32");
         clock.readings[0].width = Some(width);
         clock
     }
@@ -1885,7 +1888,7 @@ mod tests {
         let face = scene
             .icon_glyphs
             .iter()
-            .find(|glyph| glyph.content == crate::bar::modules::clock("").glyph)
+            .find(|glyph| glyph.content == crate::features::bar::modules::clock("").glyph)
             .expect("the clock draws its face");
         let digits = scene
             .text
@@ -1938,8 +1941,8 @@ mod tests {
     /// different rule from the module next to it.
     #[test]
     fn the_unmeasured_clock_is_budgeted_like_every_other_reading() {
-        let clock = crate::bar::modules::clock("14:32");
-        let date = crate::bar::modules::date("08-31");
+        let clock = crate::features::bar::modules::clock("14:32");
+        let date = crate::features::bar::modules::date("08-31");
         assert!(clock.readings[0].width.is_none(), "nothing has shaped it");
         assert_eq!(
             Spacing::STANDARD.module_width(&clock),
@@ -1981,8 +1984,8 @@ mod tests {
     fn a_tray_icon_gets_no_plate_but_keeps_its_place() {
         let layout = BarLayout::new(1920.0);
         let row = vec![
-            crate::bar::modules::processor(12),
-            crate::bar::modules::tray(0, &tray_item()),
+            crate::features::bar::modules::processor(12),
+            crate::features::bar::modules::tray(0, &tray_item()),
         ];
         let placed = layout.left_row(left_only(&row));
         assert_eq!(placed.len(), 2);
@@ -2010,12 +2013,12 @@ mod tests {
     /// "centred" means and it holds whatever the clock happens to measure.
     #[test]
     fn the_whole_centre_is_centred_rather_than_the_clock_alone() {
-        let button = crate::bar::modules::control_center();
-        let profile = crate::bar::modules::power_profile(
+        let button = crate::features::bar::modules::control_center();
+        let profile = crate::features::bar::modules::power_profile(
             crate::platform::system_services::PowerProfile::Balanced,
         );
 
-        let clock = crate::bar::modules::clock("14:32");
+        let clock = crate::features::bar::modules::clock("14:32");
         for centre in [
             vec![button.clone(), clock.clone(), profile.clone()],
             vec![button.clone(), clock.clone()],
@@ -2047,12 +2050,12 @@ mod tests {
     /// crowded bar rather than as a fault.
     #[test]
     fn what_the_centre_measures_is_what_it_places() {
-        let button = crate::bar::modules::control_center();
-        let profile = crate::bar::modules::power_profile(
+        let button = crate::features::bar::modules::control_center();
+        let profile = crate::features::bar::modules::power_profile(
             crate::platform::system_services::PowerProfile::Balanced,
         );
-        let clock = crate::bar::modules::clock("14:32");
-        let date = crate::bar::modules::date("08-31");
+        let clock = crate::features::bar::modules::clock("14:32");
+        let date = crate::features::bar::modules::date("08-31");
 
         for centre in [
             vec![clock.clone()],
@@ -2105,9 +2108,9 @@ mod tests {
     /// to pass if no width ever ran the row out of room.
     #[test]
     fn the_pills_stop_clear_of_whatever_flanks_the_clock() {
-        let button = crate::bar::modules::control_center();
+        let button = crate::features::bar::modules::control_center();
         let workspaces = workspaces(60, 0);
-        let centre = vec![button, crate::bar::modules::clock("14:32")];
+        let centre = vec![button, crate::features::bar::modules::clock("14:32")];
         let modules = BarModules {
             centre: &centre,
             ..Default::default()
@@ -2145,14 +2148,14 @@ mod tests {
     #[test]
     fn a_row_gets_one_plate_for_each_group_it_names() {
         let mut row = vec![
-            crate::bar::modules::processor(12),
-            crate::bar::modules::ram(40),
-            crate::bar::modules::sound(crate::platform::audio::Endpoint {
+            crate::features::bar::modules::processor(12),
+            crate::features::bar::modules::ram(40),
+            crate::features::bar::modules::sound(crate::platform::audio::Endpoint {
                 volume: 50,
                 muted: false,
                 available: true,
             }),
-            crate::bar::modules::date("08-12"),
+            crate::features::bar::modules::date("08-12"),
         ];
         // Two groups: the two loads together, then the other two.
         row[0].opens_plate = true;
@@ -2177,9 +2180,9 @@ mod tests {
         // A reading, then a free-floating mark, then a reading again: the plates either side must
         // stop at the mark rather than running behind it.
         let row = vec![
-            crate::bar::modules::processor(12),
-            crate::bar::modules::tray(0, &tray_item()),
-            crate::bar::modules::ram(40),
+            crate::features::bar::modules::processor(12),
+            crate::features::bar::modules::tray(0, &tray_item()),
+            crate::features::bar::modules::ram(40),
         ];
         let placed = layout.left_row(left_only(&row));
         let islands = module_islands(Spacing::STANDARD, &placed);
@@ -2264,8 +2267,8 @@ mod tests {
     fn the_left_cluster_follows_the_pills_rather_than_a_fixed_offset() {
         let layout = BarLayout::new(1920.0);
         let load = vec![
-            crate::bar::modules::processor(12),
-            crate::bar::modules::ram(40),
+            crate::features::bar::modules::processor(12),
+            crate::features::bar::modules::ram(40),
         ];
         // The lane, exactly as this shell writes it: the pills first, then the readings.
         let lane = |count: usize| {
@@ -2310,7 +2313,7 @@ mod tests {
     #[test]
     fn with_no_workspaces_the_left_cluster_starts_at_the_edge() {
         let layout = BarLayout::new(1920.0);
-        let load = vec![crate::bar::modules::processor(12)];
+        let load = vec![crate::features::bar::modules::processor(12)];
 
         // An absent compositor empties the workspace module; the load readings must not be left
         // hanging in space where the pills would have been. Their island claims the bar's edge,
@@ -2325,8 +2328,8 @@ mod tests {
     fn the_left_cluster_stops_at_the_clock_and_keeps_nothing_by_exception() {
         let layout = BarLayout::new(1920.0);
         let load = [
-            crate::bar::modules::processor(12),
-            crate::bar::modules::ram(40),
+            crate::features::bar::modules::processor(12),
+            crate::features::bar::modules::ram(40),
         ];
 
         // Enough workspaces to fill the space up to the centre: unlike the indicator, a reading
@@ -2349,7 +2352,7 @@ mod tests {
     #[test]
     fn both_clusters_resolve_a_press_and_never_collide() {
         let layout = BarLayout::new(1920.0);
-        let load = vec![crate::bar::modules::processor(12)];
+        let load = vec![crate::features::bar::modules::processor(12)];
         let row = bell(IndicatorState::Empty);
         let modules = BarModules {
             left: &load,
@@ -2380,8 +2383,8 @@ mod tests {
     fn hovering_a_module_draws_nothing_extra() {
         let layout = BarLayout::new(1920.0);
         let load = vec![
-            crate::bar::modules::processor(12),
-            crate::bar::modules::ram(40),
+            crate::features::bar::modules::processor(12),
+            crate::features::bar::modules::ram(40),
         ];
         let row = bell(IndicatorState::Empty);
         let centre = a_clock();
@@ -2408,8 +2411,8 @@ mod tests {
 
     #[test]
     fn a_module_with_a_reading_is_wider_than_a_glyph_alone() {
-        let bare = crate::bar::modules::notifications(IndicatorState::Empty);
-        let valued = crate::bar::modules::date("08-12");
+        let bare = crate::features::bar::modules::notifications(IndicatorState::Empty);
+        let valued = crate::features::bar::modules::date("08-12");
 
         assert!(Spacing::STANDARD.module_width(&valued) > Spacing::STANDARD.module_width(&bare));
         // The extra width is exactly the gap plus the reading's own character budget.
@@ -2421,7 +2424,7 @@ mod tests {
 
     #[test]
     fn a_measured_reading_overrides_the_character_budget() {
-        let mut module = crate::bar::modules::date("08-12");
+        let mut module = crate::features::bar::modules::date("08-12");
         let budgeted = reading_width(&module.readings[0]);
         module.readings[0].width = Some(97.0);
 
@@ -2436,11 +2439,12 @@ mod tests {
 
     #[test]
     fn the_throughput_pair_wears_a_color_per_direction() {
-        let module =
-            crate::bar::modules::network_throughput(crate::platform::network::Throughput {
+        let module = crate::features::bar::modules::network_throughput(
+            crate::platform::network::Throughput {
                 transmitted: 152,
                 received: 208,
-            });
+            },
+        );
 
         assert_eq!(module.readings.len(), 2);
         assert_eq!(module.readings[0].text, "152 B/s");
@@ -2454,11 +2458,13 @@ mod tests {
 
     #[test]
     fn a_mark_spelled_with_two_glyphs_still_gets_one_box() {
-        let pair = crate::bar::modules::network_throughput(crate::platform::network::Throughput {
-            transmitted: 152,
-            received: 208,
-        });
-        let single = crate::bar::modules::date("08-12");
+        let pair = crate::features::bar::modules::network_throughput(
+            crate::platform::network::Throughput {
+                transmitted: 152,
+                received: 208,
+            },
+        );
+        let single = crate::features::bar::modules::date("08-12");
 
         // One box per mark, however many glyphs spell it. The pair paints no wider than the
         // widest single mark on the row, so a box per glyph left it centred in twice the room it
@@ -2628,7 +2634,7 @@ mod tests {
     fn the_row_begins_and_ends_exactly_where_the_ground_does() {
         let list = workspaces(3, 0);
         let held = pills(&list);
-        let row = flat(crate::bar::modules::right_edge(
+        let row = flat(crate::features::bar::modules::right_edge(
             "08-12",
             Some(IndicatorState::Empty),
         ));
@@ -2691,7 +2697,7 @@ mod tests {
     fn the_ground_is_painted_once_at_each_end() {
         let list = workspaces(3, 0);
         let held = pills(&list);
-        let row = flat(crate::bar::modules::right_edge(
+        let row = flat(crate::features::bar::modules::right_edge(
             "08-12",
             Some(IndicatorState::Empty),
         ));
@@ -2821,7 +2827,7 @@ mod tests {
     fn a_padded_bar_caps_its_own_ends() {
         let list = workspaces(3, 0);
         let held = pills(&list);
-        let row = flat(crate::bar::modules::right_edge(
+        let row = flat(crate::features::bar::modules::right_edge(
             "08-12",
             Some(IndicatorState::Empty),
         ));
@@ -2899,14 +2905,14 @@ mod tests {
         };
 
         // A mark-only module is exactly a slot wide, whatever the reading gap is set to.
-        let bare = crate::bar::modules::notifications(IndicatorState::Empty);
+        let bare = crate::features::bar::modules::notifications(IndicatorState::Empty);
         assert_eq!(
             wide.module_width(&bare),
             Spacing::STANDARD.module_width(&bare),
             "a module with no reading has nothing to hold apart"
         );
         // And one with a reading grows by exactly the difference, once.
-        let valued = crate::bar::modules::date("08-12");
+        let valued = crate::features::bar::modules::date("08-12");
         assert_eq!(
             wide.module_width(&valued) - Spacing::STANDARD.module_width(&valued),
             40.0 - Spacing::STANDARD.reading,
@@ -2941,21 +2947,21 @@ mod tests {
         let slot = MODULE_GLYPH_WIDTH;
 
         // Mark and reading: the gap, once.
-        let both = crate::bar::modules::date("08-12");
+        let both = crate::features::bar::modules::date("08-12");
         let words: f32 = both.readings.iter().map(reading_width).sum();
         assert_eq!(spacing.intrinsic_width(&both), slot + 40.0 + words);
 
         // A mark alone: exactly its slot.
-        let mark_only = crate::bar::modules::notifications(IndicatorState::Empty);
+        let mark_only = crate::features::bar::modules::notifications(IndicatorState::Empty);
         assert_eq!(spacing.intrinsic_width(&mark_only), slot);
 
         // Readings alone: exactly their words, from the module's own edge.
-        let mut wordy = crate::bar::modules::date("08-12");
+        let mut wordy = crate::features::bar::modules::date("08-12");
         wordy.glyph = "";
         assert_eq!(spacing.intrinsic_width(&wordy), words);
 
         // A reading that measures nothing is not a side either.
-        let mut hollow = crate::bar::modules::date("");
+        let mut hollow = crate::features::bar::modules::date("");
         hollow.readings[0].width = Some(0.0);
         assert_eq!(spacing.intrinsic_width(&hollow), slot);
 
@@ -3047,17 +3053,17 @@ mod tests {
         let spacing = Spacing::STANDARD;
 
         // |mark|: the slot, nothing else.
-        let mark_only = crate::bar::modules::notifications(IndicatorState::Empty);
+        let mark_only = crate::features::bar::modules::notifications(IndicatorState::Empty);
         assert_eq!(spacing.intrinsic_width(&mark_only), MODULE_GLYPH_WIDTH);
 
         // |words|: the measured words, nothing else.
-        let mut words_only = crate::bar::modules::date("08-12");
+        let mut words_only = crate::features::bar::modules::date("08-12");
         words_only.glyph = "";
         words_only.readings[0].width = Some(37.0);
         assert_eq!(spacing.intrinsic_width(&words_only), 37.0);
 
         // |mark gap words|: the sum of the three, and the words' own edge is the module's.
-        let mut both = crate::bar::modules::date("08-12");
+        let mut both = crate::features::bar::modules::date("08-12");
         both.readings[0].width = Some(37.0);
         assert_eq!(
             spacing.intrinsic_width(&both),
@@ -3112,8 +3118,8 @@ mod tests {
             };
             assert_eq!(spacing.tray(), module * 0.5);
             let tray = [
-                crate::bar::modules::tray(1, &tray_item()),
-                crate::bar::modules::tray(2, &tray_item()),
+                crate::features::bar::modules::tray(1, &tray_item()),
+                crate::features::bar::modules::tray(2, &tray_item()),
             ];
             assert_eq!(
                 spacing.gap_between(&tray[0], &tray[1]),
@@ -3359,14 +3365,18 @@ mod tests {
     #[test]
     fn the_modules_beside_the_clock_sit_bare_against_its_plate() {
         let layout = BarLayout::new(1920.0);
-        let mut button = crate::bar::modules::control_center();
-        let mut profile = crate::bar::modules::power_profile(
+        let mut button = crate::features::bar::modules::control_center();
+        let mut profile = crate::features::bar::modules::power_profile(
             crate::platform::system_services::PowerProfile::Balanced,
         );
         // Beside the time and on no plate of their own, which is where this shell puts them.
         button.plated = false;
         profile.plated = false;
-        let centre = vec![button, crate::bar::modules::clock("14:32"), profile];
+        let centre = vec![
+            button,
+            crate::features::bar::modules::clock("14:32"),
+            profile,
+        ];
         let modules = BarModules {
             centre: &centre,
             ..Default::default()

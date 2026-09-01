@@ -9,7 +9,7 @@
 //! No D-Bus and no state in here. What the surface draws is decided from the request and what has
 //! been typed, so every rule below can be asserted without a Bluetooth adapter.
 
-use crate::bluetooth::pairing::{PairingPrompt, PairingRequest};
+use crate::features::pairing::link::{PairingPrompt, PairingRequest};
 use crate::shared::ui::{
     Color, CornerRadii, FontStack, FontWeight, Rect, RoundedRect, Text, TextAlignment,
     TextConstraint, TextOverflow, TextStyle,

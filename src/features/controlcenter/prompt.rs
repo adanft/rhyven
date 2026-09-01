@@ -632,7 +632,7 @@ fn text(
 mod tests {
     use super::*;
     use crate::features::controlcenter::model::{enterprise_control, secret_control};
-    use crate::notification::card::CardColors;
+    use crate::features::notifications::card::CardColors;
     use crate::shared::ui::{CornerRadii, RoundedRect};
 
     const PALETTE: Palette = Theme::DEFAULT.palette;

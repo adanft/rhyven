@@ -17,7 +17,7 @@ use super::secure_dir::{
     DirectoryAccess, atomic_replace_private, effective_uid, open_child, open_or_create_directory,
     open_owned_file, open_private_file, open_root_path, validate_directory_fd,
 };
-use crate::bar::config::{self as bar_config, BarConfig};
+use crate::features::bar::config::{self as bar_config, BarConfig};
 use crate::theme::catalogue_file;
 use crate::theme::{Catalogue, CatalogueTheme, Theme};
 use std::env;

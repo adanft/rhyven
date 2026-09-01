@@ -232,7 +232,7 @@ fn oldest_with_urgency(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::notification::model::{LifecycleGeneration, NotificationId};
+    use crate::features::notifications::model::{LifecycleGeneration, NotificationId};
 
     fn token(id: u32, generation: u64) -> LifecycleToken {
         LifecycleToken {

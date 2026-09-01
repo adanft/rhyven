@@ -2,31 +2,31 @@
 //! GLib/Wayland/timerfd poll loop. The bar's hosting lives in [`bar`]; what remains here is
 //! the loop itself and the notification surfaces it owns.
 
-use crate::bluetooth::pairing::{
-    LinkStep, PairingAnswer, PairingEnd, PairingLink, PairingPrompt, PairingState, link_step,
-    parse_passkey,
-};
-use crate::bluetooth::prompt::{self, PromptLayout, PromptStrings, PromptZone};
-use crate::notification::card::{
+use crate::features::notifications::card::{
     BODY_LINES, BODY_SIZE, BodyActivation, CARD_WIDTH, CardColors, CardIntent, CardRecord,
     CardZone, DEFAULT_ACTION, EXPANDED_BODY_LINES, HEADER_SIZE, UNDERLINE_HEIGHT, UNDERLINE_OFFSET,
     body_width, resolve_body_activation,
 };
-use crate::notification::center::{
+use crate::features::notifications::center::{
     CenterIntent, CenterLayout, CenterPalette, CenterZone, PANEL_HEIGHT as CENTER_HEIGHT,
     PANEL_WIDTH as CENTER_WIDTH,
 };
-use crate::notification::dbus::{DbusRequest, NotificationDbus};
-use crate::notification::markup::BodyLink;
-use crate::notification::model::{
+use crate::features::notifications::dbus::{DbusRequest, NotificationDbus};
+use crate::features::notifications::markup::BodyLink;
+use crate::features::notifications::model::{
     CloseReason, FileAction, LifecycleToken, NotificationAction, NotificationId,
     NotificationRecord, openable_path,
 };
-use crate::notification::state::{NotificationEffect, NotificationState};
-use crate::notification::toast_stack::{
+use crate::features::notifications::state::{NotificationEffect, NotificationState};
+use crate::features::notifications::toast_stack::{
     ColumnFrame, DEFAULT_VISIBLE_CARDS, DepartingToast, Departures, SURFACE_WIDTH as TOAST_WIDTH,
     ToastStack, expanded_body_budget, expanded_surface_height, visible_cards,
 };
+use crate::features::pairing::link::{
+    LinkStep, PairingAnswer, PairingEnd, PairingLink, PairingPrompt, PairingState, link_step,
+    parse_passkey,
+};
+use crate::features::pairing::prompt::{self, PromptLayout, PromptStrings, PromptZone};
 #[cfg(test)]
 use crate::platform::audio;
 use crate::platform::audio::{AudioEvents, AudioState};
@@ -619,7 +619,7 @@ struct ResidentRuntime {
     /// arrangement is a file they edit — and this shell does not yet reread it, so a change takes
     /// a restart. Cached here rather than read per tick for the reason the theme is: a bar tick
     /// touching the filesystem is a bar tick that can stall.
-    bar_config: crate::bar::config::BarConfig,
+    bar_config: crate::features::bar::config::BarConfig,
     /// The palette every bar draws with.
     ///
     /// Unlike an overlay, this process does not exit, so watcher invalidations update this cached
@@ -837,7 +837,7 @@ struct ResidentRuntime {
     center_scroll_offset: f32,
     /// The body line count each visible card measured on its last paint. Hover resolution tests
     /// pointer motion against these rather than re-shaping text on every motion event, which
-    /// would Pango-shape up to [`crate::notification::state`]'s whole history hundreds of times
+    /// would Pango-shape up to [`crate::features::notifications::state`]'s whole history hundreds of times
     /// a second. Empty until the first render; hover resolution no-ops against an empty cache
     /// rather than hit-testing stale geometry.
     toast_body_lines: Vec<u16>,
@@ -6187,7 +6187,7 @@ fn body_geometries(
 
 fn refined_card_hover(
     zone: CardZone,
-    card: &crate::notification::card::Card,
+    card: &crate::features::notifications::card::Card,
     record: &CardRecord<'_>,
     geometry: Option<&ConstrainedTextGeometry>,
     x: f32,
@@ -7064,7 +7064,7 @@ mod tests {
         // A file that makes the bar taller changes what both are told, which is the whole reason
         // they are told at all.
         runtime.bar_config =
-            crate::bar::config::parse("[bar]\n[bar.margin]\ntop = 30\nbottom = 30\n").0;
+            crate::features::bar::config::parse("[bar]\n[bar.margin]\ntop = 30\nbottom = 30\n").0;
         let taller = ends(&runtime);
         assert_ne!(taller, bare, "a bar held further in ends further down");
         assert!(
@@ -7163,7 +7163,8 @@ mod tests {
         assert_eq!(runtime.toast_margin_from_the_far_edge(9), 0);
 
         // And a bar told to sit further in takes the column with it.
-        runtime.bar_config = crate::bar::config::parse("[bar]\n[bar.margin]\nright = 40\n").0;
+        runtime.bar_config =
+            crate::features::bar::config::parse("[bar]\n[bar.margin]\nright = 40\n").0;
         assert_eq!(runtime.toast_margin_from_the_far_edge(7), 40);
 
         assert_notification_runtime_remains_alive(&mut runtime);
@@ -7224,7 +7225,11 @@ mod tests {
         let mut runtime = runtime_with_notification();
         assert!(runtime.center_anchor_x.is_none(), "nothing has opened it");
 
-        runtime.press_bar_module(crate::bar::model::ModuleId::Notifications, Some(640), 7);
+        runtime.press_bar_module(
+            crate::features::bar::model::ModuleId::Notifications,
+            Some(640),
+            7,
+        );
         assert!(runtime.state.center_open(), "the bell opens the center");
         assert_eq!(
             runtime.center_anchor_x,
@@ -7234,7 +7239,11 @@ mod tests {
 
         // Closing forgets it, so a center opened by the command next does not inherit a place
         // from a press nobody remembers making.
-        runtime.press_bar_module(crate::bar::model::ModuleId::Notifications, Some(640), 7);
+        runtime.press_bar_module(
+            crate::features::bar::model::ModuleId::Notifications,
+            Some(640),
+            7,
+        );
         assert!(!runtime.state.center_open());
         assert_eq!(runtime.center_anchor_x, None);
 
@@ -7336,7 +7345,7 @@ mod tests {
     }
 
     use super::*;
-    use crate::notification::toast_stack::surface_height;
+    use crate::features::notifications::toast_stack::surface_height;
     use crate::platform::icon::IconPixels;
 
     #[test]
@@ -7532,11 +7541,11 @@ mod tests {
     /// none to the right — and the whole suite still passed.
     #[test]
     fn the_bar_draws_the_lanes_the_configuration_asked_for() {
-        use crate::bar::config;
-        use crate::bar::model::ModuleId;
+        use crate::features::bar::config;
+        use crate::features::bar::model::ModuleId;
 
         let mut runtime = runtime_with_notification();
-        let ids = |modules: &[crate::bar::model::ModuleContent]| {
+        let ids = |modules: &[crate::features::bar::model::ModuleContent]| {
             modules.iter().map(|module| module.id).collect::<Vec<_>>()
         };
 
@@ -7572,7 +7581,7 @@ mod tests {
         assert!(complaints.is_empty(), "{complaints:?}");
         runtime.bar_config = centred;
         // The workspaces this bar's own output has, carried in like any other content.
-        let arranged = runtime.bar_modules(vec![crate::bar::model::Workspace {
+        let arranged = runtime.bar_modules(vec![crate::features::bar::model::Workspace {
             id: 1,
             name: "1".into(),
             output: "DP-1".into(),
@@ -7626,12 +7635,12 @@ mod tests {
         runtime.bar_config = held_in;
         assert_ne!(
             runtime.bar_layout(1920.0),
-            crate::bar::layout::BarLayout::new(1920.0),
+            crate::features::bar::layout::BarLayout::new(1920.0),
             "a file holding the bar in has to reach the geometry it is placed against"
         );
         assert_eq!(
             runtime.bar_layout(1920.0),
-            crate::bar::layout::BarLayout::sized(1920.0, runtime.bar_config.shape)
+            crate::features::bar::layout::BarLayout::sized(1920.0, runtime.bar_config.shape)
         );
         // And the padding, which only the geometry and the surface's own height ever read.
         let (padded, complaints) =
@@ -7644,7 +7653,7 @@ mod tests {
         runtime.bar_config = padded;
         assert_eq!(
             runtime.bar_layout(1920.0),
-            crate::bar::layout::BarLayout::sized(1920.0, runtime.bar_config.shape),
+            crate::features::bar::layout::BarLayout::sized(1920.0, runtime.bar_config.shape),
             "a file naming a padding has to reach the geometry that lays the row out"
         );
         assert_eq!(
@@ -7663,7 +7672,7 @@ mod tests {
         runtime.bar_text_anchor = Some(0.3);
         assert_eq!(
             runtime.bar_layout(1920.0),
-            crate::bar::layout::BarLayout::sized(1920.0, runtime.bar_config.shape)
+            crate::features::bar::layout::BarLayout::sized(1920.0, runtime.bar_config.shape)
                 .with_text_anchor(Some(0.3)),
             "what the renderer measured has to reach the baselines the layout sets"
         );
@@ -7675,12 +7684,12 @@ mod tests {
         runtime.bar_config = spaced;
         assert_eq!(
             runtime.bar_layout(1920.0),
-            crate::bar::layout::BarLayout::sized(1920.0, runtime.bar_config.shape),
+            crate::features::bar::layout::BarLayout::sized(1920.0, runtime.bar_config.shape),
             "a file spreading the row out has to reach the geometry that lays it out"
         );
         assert_ne!(
             runtime.bar_config.shape.spacing,
-            crate::bar::layout::Spacing::STANDARD,
+            crate::features::bar::layout::Spacing::STANDARD,
             "and the shape it reaches through actually carries it"
         );
 
@@ -7690,7 +7699,7 @@ mod tests {
         runtime.bar_config = turned;
         assert_eq!(
             runtime.bar_layout(1920.0),
-            crate::bar::layout::BarLayout::sized(1920.0, runtime.bar_config.shape),
+            crate::features::bar::layout::BarLayout::sized(1920.0, runtime.bar_config.shape),
             "a file naming a turn has to reach the geometry that draws it"
         );
         // Put back the held-in file, which is what the two below are about.
@@ -8089,7 +8098,9 @@ mod tests {
             runtime.center_focus,
         )
     }
-    use crate::notification::model::{NotificationAction, NotificationRequest, Timeout, Urgency};
+    use crate::features::notifications::model::{
+        NotificationAction, NotificationRequest, Timeout, Urgency,
+    };
     use crate::runtime::overlay::pacing::RenderPacing;
 
     /// Fixtures pin the wall clock so an assertion never depends on when the suite ran.
@@ -8361,8 +8372,8 @@ mod tests {
         assert_eq!(reloads, 1);
     }
 
-    use crate::bluetooth::pairing::PairingRequest;
-    use crate::notification::model::HistoryRecord;
+    use crate::features::notifications::model::HistoryRecord;
+    use crate::features::pairing::link::PairingRequest;
 
     /// A frame callback belongs to whichever surface asked for it, and every one is asked.
     #[test]
@@ -9890,7 +9901,7 @@ mod tests {
             let palette = theme.palette();
             let colors = CardColors::resolve(&palette);
             let rules = underlines(&geometry, &links, body, None, 1.0, colors);
-            let tints = crate::notification::card::body_tints(&links, colors.link);
+            let tints = crate::features::notifications::card::body_tints(&links, colors.link);
 
             assert!(!rules.is_empty(), "{}: a link is ruled", theme.label());
             assert_eq!(tints.len(), links.len());
@@ -10599,7 +10610,7 @@ mod tests {
 
         assert_eq!(
             runtime.center_scroll_offset,
-            3.0 * crate::notification::center::SCROLL_STEP
+            3.0 * crate::features::notifications::center::SCROLL_STEP
         );
     }
 
@@ -11524,7 +11535,7 @@ mod tests {
         runtime.scroll_center(3);
         assert_eq!(
             runtime.center_scroll_offset,
-            3.0 * crate::notification::center::SCROLL_STEP
+            3.0 * crate::features::notifications::center::SCROLL_STEP
         );
 
         runtime.scroll_center(99);

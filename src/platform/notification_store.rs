@@ -4,8 +4,8 @@
 //! leaves notification delivery untouched. There is deliberately no `/tmp` fallback, because a
 //! world-writable directory cannot hold private notification content.
 
-use crate::notification::markup::BodyLink;
-use crate::notification::model::{
+use crate::features::notifications::markup::BodyLink;
+use crate::features::notifications::model::{
     HistoryRecord, NotificationAction, NotificationId, Urgency, openable_path,
 };
 use crate::platform::icon::IconPixels;
