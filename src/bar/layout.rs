@@ -371,33 +371,20 @@ impl BarLayout {
 
     /// Where the islands begin, which is the margin and nothing else.
     ///
-    /// A ground is under the row rather than around it, so it takes none of the row's own height.
-    /// The plate's straight edges and the ground's coincide, and that is harmless: they land on
-    /// whole pixels, so neither is antialiased and one simply covers the other.
+    /// A ground is under the row rather than around it: none of the row's height, and none of its
+    /// width either. Every edge of the plate at each end lands on the ground's own, which is what
+    /// makes the two read as one shape in two tones rather than as a plate with a band of
+    /// something else showing around it.
     fn island_top(self) -> f32 {
         self.shape.margin.top
     }
 
     fn content_left(self) -> f32 {
-        self.shape.margin.left + self.row_inset()
+        self.shape.margin.left
     }
 
     fn content_right(self) -> f32 {
-        self.width - self.shape.margin.right - self.row_inset()
-    }
-
-    /// How far the row is held in from the ground's own ends.
-    ///
-    /// Sideways only, and only with a ground. The plate at each end used to begin exactly where
-    /// the ground did, which put two identical curves on the same pixels in two colours: an
-    /// antialiased edge is a blend, so a curve drawn on its own twin comes out a mixture of both
-    /// rather than the one on top. That is visible, and it is what a person sees as the ends of
-    /// the bar fighting the plate on them.
-    ///
-    /// Sideways costs nothing — the bar is as wide as the output either way. Upwards it would
-    /// cost height, and the row is the whole of what the bar is tall.
-    fn row_inset(self) -> f32 {
-        if self.shape.ground { EDGE_PADDING } else { 0.0 }
+        self.width - self.shape.margin.right
     }
 
     /// The bar's own plate, whether or not it paints one.
@@ -2417,19 +2404,18 @@ mod tests {
         );
     }
 
-    /// No plate ever begins or ends where the ground does.
+    /// The row begins and ends exactly where the ground does.
     ///
-    /// Two identical curves on the same pixels in two colours is not one covering the other: an
-    /// antialiased edge is a blend, so the cap comes out a mixture of both and the ends of the
-    /// bar read as fighting whatever plate is on them. The plates used to share both ends
-    /// exactly — the leftmost began at the ground's own left and the rightmost ended at its
-    /// right — and nothing said so.
+    /// Not held in from it. A plate that started a padding inside the ground would leave a band
+    /// of the floor showing before the first module and after the last — something extra between
+    /// two things that are meant to read as one shape in two tones. The ground is the row's own
+    /// ground: same top, same height, same ends.
     ///
-    /// Held sideways only. The straight edges do coincide and that is harmless: they land on
-    /// whole pixels, so neither is antialiased and one simply covers the other. It is the caps
-    /// that cannot be shared, and it is the caps this holds.
+    /// The caps do land on the same pixels, and one is drawn over the other. That is the whole
+    /// intent, and it is what this holds: it was tried the other way and the gap read worse than
+    /// the seam it was avoiding.
     #[test]
-    fn no_plate_shares_an_end_with_the_ground_under_it() {
+    fn the_row_begins_and_ends_exactly_where_the_ground_does() {
         let list = workspaces(3, 0);
         let held = pills(&list);
         let row = flat(crate::bar::modules::right_edge(
@@ -2449,40 +2435,52 @@ mod tests {
         };
         let layout = BarLayout::sized(1920.0, shape);
         let ground = layout.ground_bounds();
-        let (near, far) = (ground.x, ground.x + ground.width);
 
-        let placed = [
-            layout.left_row(modules),
-            layout.centre_row(modules),
-            layout.right_row(modules),
-        ];
-        let plates: Vec<Rect> = placed.iter().flat_map(|row| module_islands(row)).collect();
-        assert!(plates.len() >= 3, "every lane drew one: {plates:?}");
-
-        for plate in plates {
-            assert!(
-                plate.x > near,
-                "a plate beginning at {near} shares the ground's own cap: {plate:?}"
-            );
-            assert!(
-                plate.x + plate.width < far,
-                "a plate ending at {far} shares the ground's own cap: {plate:?}"
-            );
-        }
-    }
-
-    /// A bar with no ground keeps its row exactly where it always had it.
-    ///
-    /// Nothing is underneath to fight, so there is nothing to be held in from — and holding the
-    /// row in anyway would move every module on a bar nobody had changed.
-    #[test]
-    fn a_bar_with_no_ground_holds_its_row_in_from_nothing() {
-        let layout = BarLayout::new(1920.0);
-        assert_eq!(layout.content_left(), Margin::standard(false).left);
+        assert_eq!(layout.content_left(), ground.x, "the row's own near end");
         assert_eq!(
             layout.content_right(),
-            1920.0 - Margin::standard(false).right
+            ground.x + ground.width,
+            "and its own far end"
         );
+
+        // Read off the plates the lanes actually drew, not off the numbers above: the row's edges
+        // are where a module may start, and a plate's own padding is what reaches back to them.
+        let first = module_islands(&layout.left_row(modules))
+            .into_iter()
+            .next()
+            .expect("the left lane drew a plate");
+        let last = module_islands(&layout.right_row(modules))
+            .into_iter()
+            .next_back()
+            .expect("the right lane drew a plate");
+        assert_eq!(first.x, ground.x, "flush at the near end");
+        assert_eq!(
+            last.x + last.width,
+            ground.x + ground.width,
+            "and at the far end"
+        );
+        assert_eq!(first.y, ground.y, "and on the same row");
+        assert_eq!(first.height, ground.height);
+    }
+
+    /// A bar with no ground puts its row in exactly the same place.
+    ///
+    /// The ground changes what is painted, never where anything sits — which is what lets a
+    /// person turn it on and off without every module moving under them.
+    #[test]
+    fn a_ground_moves_nothing_on_the_row() {
+        let bare = BarLayout::new(1920.0);
+        let grounded = BarLayout::sized(
+            1920.0,
+            BarShape {
+                margin: Margin::standard(false),
+                rounding: Rounding::CAPSULE,
+                ground: true,
+            },
+        );
+        assert_eq!(bare.content_left(), grounded.content_left());
+        assert_eq!(bare.content_right(), grounded.content_right());
+        assert_eq!(bare.island_top(), grounded.island_top());
     }
 
     /// A ground costs the bar no room at all.
