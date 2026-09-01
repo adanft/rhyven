@@ -1921,7 +1921,10 @@ impl ResidentRuntime {
             .chain(arranged.right.iter_mut())
         {
             for reading in &mut module.readings {
-                reading.width = self.bar_value_widths.get(&reading.text).copied();
+                reading.width = self
+                    .bar_value_widths
+                    .get(&(reading.text.clone(), reading.weight))
+                    .copied();
             }
         }
         arranged
@@ -1949,7 +1952,9 @@ impl ResidentRuntime {
         if self.bar_value_widths.len() > VALUE_WIDTH_CACHE_LIMIT {
             self.bar_value_widths.clear();
         }
-        let style = value_measure_style();
+        // The anchor is measured in the readings' own weight. The digits on the row are all
+        // Semibold; a title's Medium moves an advance, not where the digit band sits.
+        let style = value_measure_style(crate::shared::ui::FontWeight::Semibold);
         // Where this font inks its digits, once per style: the readings are digit-dominated, so
         // the digits' band is an anchor that is stable across every string actually drawn — and
         // it is the same kind of centre the marks are composed to, which is what keeps a mark
@@ -1971,6 +1976,7 @@ impl ResidentRuntime {
                     continue;
                 }
                 let text = module.readings[index].text.clone();
+                let weight = module.readings[index].weight;
                 let Some(renderer) = self
                     .bars
                     .bars_mut()
@@ -1979,7 +1985,7 @@ impl ResidentRuntime {
                 else {
                     return;
                 };
-                let Ok(width) = renderer.text_width(&text, style) else {
+                let Ok(width) = renderer.text_width(&text, value_measure_style(weight)) else {
                     continue;
                 };
                 // Whole pixels with a hair of slack: each output draws at its own scale, and the
@@ -1989,7 +1995,7 @@ impl ResidentRuntime {
                 // own box now, so a stored width past the ink was a plate wider than its words.
                 let width = width.ceil();
                 module.readings[index].width = Some(width);
-                self.bar_value_widths.insert(text, width);
+                self.bar_value_widths.insert((text, weight), width);
             }
         }
     }

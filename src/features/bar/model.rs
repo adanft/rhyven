@@ -166,6 +166,9 @@ pub(crate) enum ModuleTint {
 pub(crate) struct ModuleReading {
     pub text: String,
     pub tint: ModuleTint,
+    /// How heavy the words are set. Semibold, like every reading before weights reached the row —
+    /// a module that wants prose-weight words says so, and is measured at the weight it paints.
+    pub weight: crate::shared::ui::FontWeight,
     /// The text's measured width in logical pixels, stamped by the host from the renderer's
     /// own shaping. Absent until a renderer has measured this string, in which case the layout
     /// falls back to its per-character budget.
@@ -177,6 +180,7 @@ impl ModuleReading {
         Self {
             text: text.into(),
             tint,
+            weight: crate::shared::ui::FontWeight::Semibold,
             width: None,
         }
     }

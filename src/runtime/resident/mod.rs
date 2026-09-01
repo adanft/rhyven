@@ -668,7 +668,7 @@ struct ResidentRuntime {
     /// the render, press, and hover paths, so all three lay modules out identically. A string no
     /// renderer has measured yet falls back to the layout's per-character budget — which only
     /// lasts until the first paint, since painting is what fills this map.
-    bar_value_widths: std::collections::HashMap<String, f32>,
+    bar_value_widths: std::collections::HashMap<(String, crate::shared::ui::FontWeight), f32>,
     /// Where the bar's font sets its baseline below a line's centre, per unit of size — measured
     /// once through a live renderer, `None` until one exists. The layout's budget stands until
     /// then, exactly as a reading's per-character budget does.
@@ -7225,6 +7225,62 @@ mod tests {
             title_shown(&mut runtime),
             None,
             "absence, not an empty plate"
+        );
+
+        assert_notification_runtime_remains_alive(&mut runtime);
+    }
+
+    /// A width measured at one weight never dresses the same words at another.
+    ///
+    /// The title is the row's one prose-weight reading and Medium is narrower than Semibold. A
+    /// cache keyed by the words alone would hand a Semibold width to the Medium title the moment
+    /// the same string appeared in both — a plate wider than its ink, or the ellipsis this
+    /// measuring exists to prevent, depending on which was measured first.
+    #[test]
+    fn a_width_measured_at_one_weight_never_dresses_another() {
+        use crate::features::bar::model::ModuleId;
+        use crate::platform::hyprland_ipc::HyprEvent;
+        use crate::shared::ui::FontWeight;
+
+        let mut runtime = runtime_with_notification();
+        runtime.bar_config =
+            crate::features::bar::config::parse("[bar]\ncenter = [\"window-title\"]\n").0;
+        runtime.handle_compositor_events(&[
+            HyprEvent::ActiveWindow {
+                title: "Firefox".into(),
+            },
+            HyprEvent::ActiveClient {
+                address: "5c32".into(),
+            },
+        ]);
+        let title_width = |runtime: &mut ResidentRuntime| {
+            let arranged = runtime.bar_modules(Vec::new());
+            let module = arranged
+                .centre
+                .iter()
+                .find(|module| module.id == ModuleId::WindowTitle)
+                .cloned()
+                .expect("the title is on the row");
+            (module.readings[0].weight, module.readings[0].width)
+        };
+
+        // The same words, already measured for a Semibold reading elsewhere on the row.
+        runtime
+            .bar_value_widths
+            .insert(("Firefox".to_owned(), FontWeight::Semibold), 100.0);
+        assert_eq!(
+            title_width(&mut runtime),
+            (FontWeight::Medium, None),
+            "a Semibold width is not this reading's"
+        );
+
+        runtime
+            .bar_value_widths
+            .insert(("Firefox".to_owned(), FontWeight::Medium), 90.0);
+        assert_eq!(
+            title_width(&mut runtime),
+            (FontWeight::Medium, Some(90.0)),
+            "its own weight's width is"
         );
 
         assert_notification_runtime_remains_alive(&mut runtime);

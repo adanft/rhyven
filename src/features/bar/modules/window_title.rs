@@ -1,6 +1,7 @@
 //! The focused window's title, said beside a mark of its own.
 
 use super::super::model::{ModuleContent, ModuleId, ModuleTint};
+use crate::shared::ui::FontWeight;
 
 /// A window, as the row's own mark for "whatever holds focus".
 const GLYPH_WINDOW: &str = "\u{f0c03}";
@@ -38,12 +39,19 @@ pub(crate) fn window_title(title: &str) -> Option<ModuleContent> {
     if cleaned.chars().count() > TITLE_LIMIT {
         shown.push('\u{2026}');
     }
-    Some(ModuleContent::valued(
+    let mut module = ModuleContent::valued(
         ModuleId::WindowTitle,
         GLYPH_WINDOW,
         shown,
         ModuleTint::Normal,
-    ))
+    );
+    // The mark wears the theme's informational tone and sits a size up with the flanks; the
+    // title stays in ordinary ink at prose weight. The split is the module's whole statement:
+    // a tinted mark says "this names a window", and words dressed like a reading would say the
+    // title measures something.
+    module.tint = ModuleTint::Accent;
+    module.readings[0].weight = FontWeight::Medium;
+    Some(module)
 }
 
 #[cfg(test)]
@@ -77,5 +85,25 @@ mod tests {
         // At the limit exactly, nothing is cut and no ellipsis pretends something was.
         let exact = "y".repeat(TITLE_LIMIT);
         assert_eq!(window_title(&exact).unwrap().value().unwrap(), exact);
+    }
+
+    /// The mark is the informational tone; the words are ordinary ink at prose weight.
+    ///
+    /// The pair is the point: tint them alike and the title reads as one more reading about the
+    /// machine, when it is the only thing on the row that measures nothing.
+    #[test]
+    fn the_mark_wears_info_and_the_words_stay_prose() {
+        let module = window_title("Firefox").expect("a named window");
+        assert_eq!(module.tint, ModuleTint::Accent, "the mark carries the tone");
+        assert_eq!(
+            module.readings[0].tint,
+            ModuleTint::Normal,
+            "the words stay ordinary ink"
+        );
+        assert_eq!(
+            module.readings[0].weight,
+            FontWeight::Medium,
+            "and prose weight, not a reading's"
+        );
     }
 }

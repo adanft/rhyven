@@ -836,8 +836,11 @@ impl BarLayout {
                         self.text_anchor,
                     ),
                 ),
-                WORKSPACE_LABEL_SIZE,
-                colors.text_on_focus,
+                bar_text_style(
+                    WORKSPACE_LABEL_SIZE,
+                    colors.text_on_focus,
+                    crate::shared::ui::FontWeight::Semibold,
+                ),
                 pill.bounds.width,
                 TextAlignment::Center,
                 factor,
@@ -1116,8 +1119,7 @@ fn draw_module<'a>(
         text.push(label(
             &reading.text,
             (x, baseline_y),
-            LABEL_SIZE,
-            tint_color(reading.tint, colors),
+            bar_text_style(LABEL_SIZE, tint_color(reading.tint, colors), reading.weight),
             // The insurance rides in the paint box alone; the row reserved exactly `width`.
             width + READING_CLIP_SLACK,
             TextAlignment::Start,
@@ -1158,7 +1160,14 @@ fn draw_module<'a>(
 fn glyph_slot_width(module: &ModuleContent) -> f32 {
     if module.bitmap_slot {
         TRAY_ICON_SIZE
-    } else if matches!(module.id, ModuleId::ControlCenter | ModuleId::PowerProfile) {
+    } else if matches!(
+        module.id,
+        ModuleId::ControlCenter | ModuleId::PowerProfile | ModuleId::WindowTitle
+    ) {
+        // The marks drawn a size up keep their stated slot: it is the size that says what they
+        // are. The window's mark joins the pair because a title is prose, and prose beside a
+        // reading-sized mark read as one more reading — the larger mark is what says "this names
+        // a window, it measures nothing".
         FLANK_SLOT_WIDTH
     } else {
         MODULE_GLYPH_WIDTH
@@ -1167,7 +1176,10 @@ fn glyph_slot_width(module: &ModuleContent) -> f32 {
 
 /// The pixel size the mark is drawn at, following its slot.
 fn glyph_size(module: &ModuleContent) -> f32 {
-    if matches!(module.id, ModuleId::ControlCenter | ModuleId::PowerProfile) {
+    if matches!(
+        module.id,
+        ModuleId::ControlCenter | ModuleId::PowerProfile | ModuleId::WindowTitle
+    ) {
         FLANK_GLYPH_SIZE
     } else {
         LABEL_SIZE
@@ -1292,10 +1304,11 @@ fn pill_width(workspace: &Workspace) -> f32 {
     PILL_HEIGHT * (1.0 + workspace.growth.clamp(0.0, 1.0) * (PILL_ACTIVE_WIDTH_FACTOR - 1.0))
 }
 
-/// The style module values are drawn in, at logical scale, for the host to measure them with.
-/// Color plays no part in shaping, so any serves; the measured width is what matters.
-pub(crate) fn value_measure_style() -> TextStyle {
-    bar_text_style(LABEL_SIZE, Color::TRANSPARENT)
+/// The style one module value is drawn in, at logical scale, for the host to measure it with.
+/// Color plays no part in shaping, so any serves; the weight does, so the caller states the
+/// reading's own — a width measured in another weight is the width of another string.
+pub(crate) fn value_measure_style(weight: crate::shared::ui::FontWeight) -> TextStyle {
+    bar_text_style(LABEL_SIZE, Color::TRANSPARENT, weight)
 }
 
 /// Every word this bar sets, in the one face it sets them in.
@@ -1307,8 +1320,8 @@ pub(crate) fn value_measure_style() -> TextStyle {
 /// edge came out as an ellipsis where a number should have been.
 ///
 /// The reference's bar text is Semibold throughout; Medium reads a weight lighter.
-fn bar_text_style(size: f32, color: Color) -> TextStyle {
-    TextStyle::new(FontStack::UI, size, color).with_weight(crate::shared::ui::FontWeight::Semibold)
+fn bar_text_style(size: f32, color: Color, weight: crate::shared::ui::FontWeight) -> TextStyle {
+    TextStyle::new(FontStack::UI, size, color).with_weight(weight)
 }
 
 /// One mark, composed into the box it is given rather than set from a baseline.
@@ -1335,8 +1348,7 @@ fn mark(content: &str, box_: Rect, size: f32, color: Color, factor: f32) -> Icon
 fn label(
     content: &str,
     baseline: (f32, f32),
-    size: f32,
-    color: Color,
+    style: TextStyle,
     maximum_width: f32,
     alignment: TextAlignment,
     factor: f32,
@@ -1344,7 +1356,12 @@ fn label(
     Text {
         content,
         baseline: (baseline.0 * factor, baseline.1 * factor),
-        style: bar_text_style(size * factor, color),
+        // The style arrives at logical scale, like every other measure here; the factor is
+        // this function's to apply, exactly once, to everything the output's scale touches.
+        style: TextStyle {
+            size: style.size * factor,
+            ..style
+        },
         constraint: Some(TextConstraint {
             maximum_width: (maximum_width * factor).max(0.0),
             maximum_lines: 1,
@@ -1393,27 +1410,30 @@ mod tests {
     /// grown a digit, a longer throughput — came out as an ellipsis instead of a number.
     #[test]
     fn a_reading_is_measured_in_the_face_it_is_drawn_in() {
-        let drawn = label(
-            "100%",
-            (0.0, 0.0),
-            LABEL_SIZE,
-            Color::TRANSPARENT,
-            1000.0,
-            TextAlignment::Start,
-            1.0,
-        );
-        let measured = value_measure_style();
-        let painted = drawn.style;
+        use crate::shared::ui::FontWeight;
+        // Both weights the row actually sets: the readings' Semibold and the title's Medium.
+        for weight in [FontWeight::Semibold, FontWeight::Medium] {
+            let drawn = label(
+                "100%",
+                (0.0, 0.0),
+                bar_text_style(LABEL_SIZE, Color::TRANSPARENT, weight),
+                1000.0,
+                TextAlignment::Start,
+                1.0,
+            );
+            let measured = value_measure_style(weight);
+            let painted = drawn.style;
 
-        assert_eq!(
-            painted.weight, measured.weight,
-            "measured in another weight"
-        );
-        assert_eq!(painted.size, measured.size, "measured at another size");
-        assert_eq!(
-            painted.font_stack, measured.font_stack,
-            "measured in another family"
-        );
+            assert_eq!(
+                painted.weight, measured.weight,
+                "measured in another weight"
+            );
+            assert_eq!(painted.size, measured.size, "measured at another size");
+            assert_eq!(
+                painted.font_stack, measured.font_stack,
+                "measured in another family"
+            );
+        }
     }
     use super::*;
 
@@ -1600,6 +1620,42 @@ mod tests {
             .expect("the centre draws a plate")
     }
 
+    /// A reading is painted at the weight it carries, not at the row's.
+    ///
+    /// The title is the one prose-weight reading. Its weight already decides its measured width;
+    /// a paint that fell back to the row's Semibold would draw wider ink into a Medium-sized
+    /// box, and the clip this bar measures to avoid would be back for the title alone.
+    #[test]
+    fn a_reading_paints_at_the_weight_it_carries() {
+        use crate::shared::ui::FontWeight;
+        let lane = flat(vec![
+            crate::features::bar::modules::window_title("Firefox").expect("a named window"),
+            crate::features::bar::modules::processor(37),
+        ]);
+        let mut labels = Vec::new();
+        let scene = BarLayout::new(1920.0).scene(right(&lane), None, 1.0, &mut labels, COLORS);
+
+        let weight_of = |needle: &str| {
+            scene
+                .text
+                .iter()
+                .find(|text| text.content.contains(needle))
+                .unwrap_or_else(|| panic!("{needle} is on the row"))
+                .style
+                .weight
+        };
+        assert_eq!(
+            weight_of("Firefox"),
+            FontWeight::Medium,
+            "the title is prose"
+        );
+        assert_eq!(
+            weight_of("37"),
+            FontWeight::Semibold,
+            "a reading beside it keeps the row's weight"
+        );
+    }
+
     /// Every mark the bar draws — both clusters, the pills, the clock, and the two flanks that
     /// are the only things on the row drawn a size up.
     #[test]
@@ -1731,6 +1787,14 @@ mod tests {
                 FLANK_SLOT_WIDTH,
             ));
         }
+        marks.push((
+            "the window's mark",
+            crate::features::bar::modules::window_title("x")
+                .expect("a named window has a mark")
+                .glyph,
+            FLANK_GLYPH_SIZE,
+            FLANK_SLOT_WIDTH,
+        ));
         for glyph in every_module_mark() {
             marks.push(("a module's mark", glyph, LABEL_SIZE, MODULE_GLYPH_WIDTH));
         }
@@ -3159,6 +3223,19 @@ mod tests {
                 "{id:?} is drawn a size up and still sits on a plate"
             );
         }
+
+        // The window's mark is the third drawn a size up — and the only one that keeps its
+        // plate and its words. The flanks say "control" with their size; this one says "a
+        // window's name, not a reading", so the size travels alone while the plate stays.
+        let window =
+            crate::features::bar::modules::window_title("Firefox").expect("a named window");
+        assert_eq!(
+            glyph_slot_width(&window),
+            FLANK_SLOT_WIDTH,
+            "the window's mark is given the wider slot"
+        );
+        assert_eq!(glyph_size(&window), FLANK_GLYPH_SIZE, "and set larger");
+        assert!(window.plated, "while its plate stays under the words");
 
         // And the row's readings are the other way on all three, which is what makes it a pair
         // rather than a list of exceptions.
