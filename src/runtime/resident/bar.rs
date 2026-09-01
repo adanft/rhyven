@@ -1838,7 +1838,7 @@ impl ResidentRuntime {
         // What this machine can show, sorted into what somebody asked to see. Both are needed: a
         // lane naming a battery a desktop does not have draws nothing, and hardware no lane names
         // is not drawn either.
-        let mut arranged = self.bar_lanes.arrange(pool);
+        let mut arranged = self.bar_config.arrange(pool);
         // Stamped as the lists leave, so the render, press, and hover paths all budget the same
         // widths for the same strings. A string the cache has not met yet keeps `None` and the
         // layout's own budget until a paint measures it.
@@ -1914,6 +1914,17 @@ impl ResidentRuntime {
         BarLayout::new(width)
     }
 
+    /// The colours this bar paints with, which is the theme and the one thing the file says about
+    /// it.
+    ///
+    /// A method for the same reason [`Self::bar_layout`] is one: every path that asks goes
+    /// through here, so what a test can reach and what a frame is painted with cannot be two
+    /// different answers. Resolved at the call rather than held, because the theme changes under
+    /// a running shell and a held copy would keep painting the old one.
+    pub(super) fn bar_colors(&self) -> BarColors {
+        BarColors::resolve(&self.theme.palette, self.bar_config.background)
+    }
+
     fn render_bar(&mut self, index: usize) {
         let now = self.now();
         let Some(bar) = self.bars.bars().get(index) else {
@@ -1956,13 +1967,7 @@ impl ResidentRuntime {
         let layout = BarLayout::new(bar.surface.width as f32);
         let hover = self.bars.hover_for(output_global);
         let mut labels = Vec::new();
-        let composed = layout.scene(
-            modules,
-            hover,
-            factor,
-            &mut labels,
-            BarColors::resolve(&self.theme.palette),
-        );
+        let composed = layout.scene(modules, hover, factor, &mut labels, self.bar_colors());
         // Named icons go through the same cache and decode worker every other icon in the shell
         // uses, so a tray icon is not a second icon pipeline. Resolved before the render list is
         // built, because requesting a decode needs the cache mutably and drawing only needs it

@@ -4,7 +4,7 @@
 //! either — those are the next questions, and answering them early would fix a shape for them
 //! before anyone has asked one.
 //!
-//! Absence of a file is not a state to handle: [`Lanes::standard`] is the order this shell has
+//! Absence of a file is not a state to handle: [`BarConfig::standard`] is the order this shell has
 //! always drawn, so a machine with no configuration and a machine whose configuration names
 //! exactly that order run the same code down the same path.
 //!
@@ -112,13 +112,19 @@ impl Group {
     }
 }
 
-/// The two clusters the bar draws, each in its own reading order.
+/// Everything the file says: the three lanes, what carries no plate, and what the bar sits on.
 ///
-/// The clock and its two flanks are not here. They are not a cluster: the control-centre button
-/// and the power profile sit either side of the clock and move with it, so listing them among the
-/// readings would offer a placement the bar cannot honour.
+/// Named for the file rather than for the lanes it mostly holds, because the ground under them is
+/// the file's answer too and is not a lane.
 #[derive(Debug, Clone, PartialEq, Eq)]
-pub(crate) struct Lanes {
+pub(crate) struct BarConfig {
+    /// Whether the bar paints a ground of its own rather than letting the wallpaper through.
+    ///
+    /// Off is what this shell has always drawn: islands floating on whatever is behind them. On
+    /// is one strip, and the plates move a rung up so the groups a file spells out stay legible —
+    /// a plate is one rung above whatever it sits on, and with a ground beneath it that is no
+    /// longer the wallpaper.
+    pub(crate) background: bool,
     /// The modules nothing is drawn under, wherever they sit.
     ///
     /// A list of its own rather than a property of a group, because that is what it is: a tray
@@ -133,7 +139,7 @@ pub(crate) struct Lanes {
     pub(crate) right: Vec<Group>,
 }
 
-impl Lanes {
+impl BarConfig {
     /// What this shell draws when nobody has said otherwise.
     ///
     /// The split follows what a module is: the left cluster reports on this machine's own load,
@@ -141,6 +147,8 @@ impl Lanes {
     pub(crate) fn standard() -> Self {
         let fixed = |id| Group::alone(Slot::Fixed(id));
         Self {
+            // Islands on the wallpaper: what this shell has always drawn.
+            background: false,
             bare: vec![Slot::Tray, Slot::Fixed(ModuleId::PowerProfile)],
             left: vec![
                 fixed(ModuleId::Workspaces),
@@ -247,15 +255,15 @@ impl Arranged {
 /// The complaints are returned rather than logged here: this module is pure, and what a shell does
 /// about a line it did not understand — write it to a log, say nothing — belongs to whoever owns
 /// the log.
-pub(crate) fn parse(text: &str) -> (Lanes, Vec<String>) {
+pub(crate) fn parse(text: &str) -> (BarConfig, Vec<String>) {
     let mut complaints = Vec::new();
     if text.len() > MAX_BYTES {
         complaints.push(format!("bar.toml is larger than {MAX_BYTES} bytes"));
-        return (Lanes::standard(), complaints);
+        return (BarConfig::standard(), complaints);
     }
 
-    let mut lanes = Lanes::standard();
-    let mut seen = (false, false, false, false);
+    let mut lanes = BarConfig::standard();
+    let mut seen = (false, false, false, false, false);
     let mut table: Option<String> = None;
     let mut pending: Option<(String, String)> = None;
 
@@ -342,10 +350,24 @@ fn apply(
     key: &str,
     value: &str,
     line: usize,
-    lanes: &mut Lanes,
-    seen: &mut (bool, bool, bool, bool),
+    lanes: &mut BarConfig,
+    seen: &mut (bool, bool, bool, bool, bool),
     complaints: &mut Vec<String>,
 ) {
+    // Answered before the value is read as a list, because it is not one.
+    if key == "background" {
+        if std::mem::replace(&mut seen.4, true) {
+            complaints.push(format!("line {line}: `background` was already given"));
+        }
+        match value.trim() {
+            "true" => lanes.background = true,
+            "false" => lanes.background = false,
+            other => complaints.push(format!(
+                "line {line}: `background` is `true` or `false`, not `{other}`"
+            )),
+        }
+        return;
+    }
     let slots = match names(value, line, complaints) {
         Some(slots) => slots,
         None => return,
@@ -518,7 +540,7 @@ mod tests {
     /// arrangement cannot quietly differ between them.
     #[test]
     fn no_file_at_all_arranges_the_bar_this_shell_has_always_drawn() {
-        let arranged = Lanes::standard().arrange(pool());
+        let arranged = BarConfig::standard().arrange(pool());
         let (left, right) = (arranged.left, arranged.right);
         assert_eq!(
             ids(&left),
@@ -555,7 +577,7 @@ mod tests {
             "#,
         );
         assert!(complaints.is_empty(), "{complaints:?}");
-        assert_eq!(written, Lanes::standard());
+        assert_eq!(written, BarConfig::standard());
     }
 
     /// The three things this file is for.
@@ -667,6 +689,44 @@ mod tests {
         for lane in [&arranged.left, &arranged.centre, &arranged.right] {
             assert!(!ids(lane).contains(&ModuleId::Clock));
         }
+    }
+
+    /// The ground under the whole bar, which is off until a file asks for it.
+    #[test]
+    fn the_file_decides_whether_the_bar_paints_a_ground() {
+        assert!(
+            !BarConfig::standard().background,
+            "islands on the wallpaper is what this shell has always drawn"
+        );
+
+        for (written, wanted) in [("true", true), ("false", false)] {
+            let (config, complaints) = parse(&format!("[bar]\nbackground = {written}\n"));
+            assert!(complaints.is_empty(), "{written}: {complaints:?}");
+            assert_eq!(config.background, wanted);
+        }
+    }
+
+    /// A word that is not `true` or `false` costs that one line and says so.
+    ///
+    /// Never the whole file: somebody who mistyped one key still gets the bar the rest of their
+    /// file asked for, which is the rule every other name here follows.
+    #[test]
+    fn a_ground_that_is_not_yes_or_no_costs_only_its_own_line() {
+        let (config, complaints) = parse(
+            r#"
+            [bar]
+            background = "yes"
+            right = ["date"]
+            "#,
+        );
+        assert_eq!(complaints.len(), 1, "{complaints:?}");
+        assert!(complaints[0].contains("background"), "{complaints:?}");
+        assert!(!config.background, "left as this shell draws it");
+        assert_eq!(
+            config.right,
+            vec![Group::alone(Slot::Fixed(ModuleId::Date))],
+            "the rest of the file still stands"
+        );
     }
 
     /// Both spellings of the middle, because people write both.
@@ -973,7 +1033,7 @@ mod tests {
     #[test]
     fn a_lane_written_outside_the_table_is_reported_rather_than_obeyed() {
         let (lanes, complaints) = parse("left = [\"date\"]\n");
-        assert_eq!(lanes, Lanes::standard(), "the default stands");
+        assert_eq!(lanes, BarConfig::standard(), "the default stands");
         assert_eq!(complaints.len(), 1);
         assert!(complaints[0].contains("[bar]"), "{complaints:?}");
     }

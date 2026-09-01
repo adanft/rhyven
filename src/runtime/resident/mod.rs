@@ -542,7 +542,7 @@ struct ResidentRuntime {
     /// arrangement is a file they edit — and this shell does not yet reread it, so a change takes
     /// a restart. Cached here rather than read per tick for the reason the theme is: a bar tick
     /// touching the filesystem is a bar tick that can stall.
-    bar_lanes: crate::bar::config::Lanes,
+    bar_config: crate::bar::config::BarConfig,
     /// The palette every bar draws with.
     ///
     /// Unlike an overlay, this process does not exit, so watcher invalidations update this cached
@@ -1041,7 +1041,7 @@ impl ResidentRuntime {
             backlight: None,
             battery: None,
             theme,
-            bar_lanes: preferences::bar_lanes(),
+            bar_config: preferences::bar_config(),
             theme_from_catalogue_file,
             #[cfg(test)]
             theme_loader: None,
@@ -7092,7 +7092,7 @@ mod tests {
         let (lanes, complaints) =
             config::parse("[bar]\nleft = [\"sound\"]\nright = [\"ram\", \"processor\"]\n");
         assert!(complaints.is_empty(), "{complaints:?}");
-        runtime.bar_lanes = lanes;
+        runtime.bar_config = lanes;
         let arranged = runtime.bar_modules(Vec::new());
         let (left, right) = (arranged.left, arranged.right);
         assert_eq!(ids(&left), vec![ModuleId::Sound]);
@@ -7100,13 +7100,13 @@ mod tests {
 
         // And a lane that names nothing draws nothing, which is how a module is removed.
         let (empty, _) = config::parse("[bar]\nleft = []\nright = []\n");
-        runtime.bar_lanes = empty;
+        runtime.bar_config = empty;
         let arranged = runtime.bar_modules(Vec::new());
         let (left, right) = (arranged.left, arranged.right);
         assert!(left.is_empty() && right.is_empty());
 
         // The default is not the empty case in disguise: it draws both clusters.
-        runtime.bar_lanes = config::Lanes::standard();
+        runtime.bar_config = config::BarConfig::standard();
         let arranged = runtime.bar_modules(Vec::new());
         let (left, right) = (arranged.left, arranged.right);
         assert!(ids(&left).contains(&ModuleId::Processor));
@@ -7118,7 +7118,7 @@ mod tests {
             "[bar]\ncenter = [\"control-center\", \"clock\", \"workspaces\"]\nleft = []\nright = []\n",
         );
         assert!(complaints.is_empty(), "{complaints:?}");
-        runtime.bar_lanes = centred;
+        runtime.bar_config = centred;
         // The workspaces this bar's own output has, carried in like any other content.
         let arranged = runtime.bar_modules(vec![crate::bar::model::Workspace {
             id: 1,
@@ -7148,6 +7148,23 @@ mod tests {
             Some(1),
             "and the pills have to arrive with it"
         );
+
+        // And the ground: the colours a frame is painted with have to come from the file too.
+        // Every other half of this file is read by the arrangement, which a test can hold; this
+        // one is read once at the paint and nothing else would notice it being ignored.
+        let ground = runtime.theme.palette.background;
+        let (grounded, complaints) = config::parse("[bar]\nbackground = true\n");
+        assert!(complaints.is_empty(), "{complaints:?}");
+        runtime.bar_config = grounded;
+        assert_eq!(
+            runtime.bar_colors().ground,
+            Some(ground),
+            "a file asking for a ground has to reach the colours a frame is painted with"
+        );
+        let (floating, _) = config::parse("[bar]\nbackground = false\n");
+        runtime.bar_config = floating;
+        assert_eq!(runtime.bar_colors().ground, None);
+
         assert_notification_runtime_remains_alive(&mut runtime);
     }
 

@@ -17,7 +17,7 @@ use super::secure_dir::{
     DirectoryAccess, atomic_replace_private, effective_uid, open_child, open_or_create_directory,
     open_owned_file, open_private_file, open_root_path, validate_directory_fd,
 };
-use crate::bar::config::{self as bar_config, Lanes};
+use crate::bar::config::{self as bar_config, BarConfig};
 use crate::theme::catalogue_file;
 use crate::theme::{Catalogue, CatalogueTheme, Theme};
 use std::env;
@@ -146,12 +146,12 @@ pub(crate) fn read_theme() -> (CatalogueRead, Option<String>) {
 /// not is noise about a choice nobody made. What is worth saying is a file that exists and says
 /// something this shell could not use — every one of those complaints is written out, because the
 /// person is looking at a bar that is not what they asked for and has nothing else to go on.
-pub(crate) fn bar_lanes() -> Lanes {
+pub(crate) fn bar_config() -> BarConfig {
     let Some(directory) = open_existing_directory() else {
-        return Lanes::standard();
+        return BarConfig::standard();
     };
     let Ok(file) = open_owned_file(directory.as_raw(), BAR_FILE) else {
-        return Lanes::standard();
+        return BarConfig::standard();
     };
     let mut text = String::new();
     let mut reader = std::fs::File::from(file);
@@ -161,7 +161,7 @@ pub(crate) fn bar_lanes() -> Lanes {
         .is_err()
     {
         log::line(Level::State, "bar.toml", "it could not be read");
-        return Lanes::standard();
+        return BarConfig::standard();
     }
     let (lanes, complaints) = bar_config::parse(&text);
     for complaint in &complaints {

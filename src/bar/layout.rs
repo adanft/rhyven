@@ -108,6 +108,8 @@ const PILL_EMPTY_ALPHA: f32 = 0.5;
 pub(crate) struct BarColors {
     /// The plate a run of controls floats on. The bar itself paints nothing — the wallpaper
     /// shows through everywhere an island is not — so this is the only ground the bar has.
+    /// What the bar paints under everything, or nothing when the wallpaper shows through.
+    pub(crate) ground: Option<Color>,
     island: Color,
     pill_focused: Color,
     pill_occupied: Color,
@@ -138,9 +140,24 @@ pub(crate) struct BarColors {
 }
 
 impl BarColors {
-    pub(crate) const fn resolve(palette: &Palette) -> Self {
+    /// A plate is one rung above whatever it sits on.
+    ///
+    /// With no ground the plates sit on the wallpaper, and the theme's floor is what tells them
+    /// apart from it. With a ground they sit on that floor, so the floor can no longer be their
+    /// own colour — a strip of one tone, and every group a file spells out invisible inside it.
+    /// They take the rung above, which is what the three surface rungs are for.
+    pub(crate) const fn resolve(palette: &Palette, background: bool) -> Self {
         Self {
-            island: palette.background,
+            ground: if background {
+                Some(palette.background)
+            } else {
+                None
+            },
+            island: if background {
+                palette.surface
+            } else {
+                palette.background
+            },
             pill_focused: palette.primary,
             // The reference paints occupied pills in its `secondary` and hovers in its
             // `hover`; across the imported palettes those land in this theme's `warning` and
@@ -453,8 +470,20 @@ impl BarLayout {
         let mut text = Vec::with_capacity(1 + pills.len());
         let mut bitmap_slots = Vec::new();
 
-        // Every plate first, so nothing that sits on one can be painted under it. The bar itself
-        // contributes no shape at all: what is not an island is the wallpaper.
+        // The bar's own ground under everything, when it has one. Square: it spans the whole
+        // surface, and a corner rounded against the screen's own edge reads as a rendering fault
+        // rather than as a shape.
+        shapes.extend(colors.ground.map(|fill| {
+            RoundedRect::new(
+                Rect::new(0.0, 0.0, self.width, BAR_HEIGHT as f32),
+                CornerRadii::all(0.0),
+                fill,
+            )
+            .scaled(factor)
+        }));
+
+        // Then every plate, so nothing that sits on one can be painted under it. With no ground
+        // the bar contributes no shape at all: what is not an island is the wallpaper.
         let plate = |bounds: Rect| {
             RoundedRect::new(bounds, CornerRadii::all(ISLAND_RADIUS), colors.island).scaled(factor)
         };
@@ -986,7 +1015,10 @@ mod tests {
         let palette = &Theme::DEFAULT.palette;
         for profile in PowerProfile::ALL {
             assert_eq!(
-                tint_color(power_profile(profile).tint, BarColors::resolve(palette)),
+                tint_color(
+                    power_profile(profile).tint,
+                    BarColors::resolve(palette, false)
+                ),
                 power_profile_tone(profile, palette),
                 "the two disagree about {profile:?}"
             );
@@ -1030,7 +1062,7 @@ mod tests {
     use crate::theme::Theme;
 
     /// The default palette, resolved once for every test that asserts against a colour.
-    const COLORS: BarColors = BarColors::resolve(&Theme::DEFAULT.palette);
+    const COLORS: BarColors = BarColors::resolve(&Theme::DEFAULT.palette, false);
 
     /// Every non-focused workspace defaults to one window, so it reads as occupied — matching
     /// what most tests here actually want to hold constant while they vary focus.
@@ -2102,6 +2134,63 @@ mod tests {
         assert_eq!(one, six);
     }
 
+    /// With no ground the bar paints nothing of its own: what is not a plate is the wallpaper.
+    #[test]
+    fn a_bar_without_a_ground_paints_nothing_behind_its_plates() {
+        let row = bell(IndicatorState::Empty);
+        let mut labels = Vec::new();
+        let scene = BarLayout::new(1920.0).scene(right(&row), None, 1.0, &mut labels, COLORS);
+
+        assert!(
+            scene.shapes.iter().all(|shape| shape.bounds.width < 1920.0),
+            "nothing spans the bar"
+        );
+    }
+
+    /// A ground is one square shape under everything, and it moves the plates a rung up.
+    ///
+    /// Both halves matter. Without the ground nothing is painted behind the plates; with a ground
+    /// the plates cannot keep the floor's own colour, or the bar is one flat strip and every group
+    /// a file spells out is invisible inside it — which is a bar that silently ignores most of
+    /// what its own file said.
+    #[test]
+    fn a_ground_sits_under_everything_and_lifts_the_plates_off_it() {
+        let palette = &Theme::DEFAULT.palette;
+        let grounded = BarColors::resolve(palette, true);
+        let floating = BarColors::resolve(palette, false);
+
+        assert_eq!(grounded.ground, Some(palette.background));
+        assert_eq!(floating.ground, None);
+        assert_eq!(floating.island, palette.background, "on the wallpaper");
+        assert_ne!(
+            grounded.island, palette.background,
+            "a plate the colour of the ground under it is not a plate"
+        );
+        assert_eq!(grounded.island, palette.surface, "one rung up");
+
+        let row = bell(IndicatorState::Empty);
+        let mut labels = Vec::new();
+        let scene = BarLayout::new(1920.0).scene(right(&row), None, 1.0, &mut labels, grounded);
+
+        let first = scene.shapes.first().expect("something is drawn");
+        assert_eq!(
+            first.fill, palette.background,
+            "the ground is painted first"
+        );
+        assert_eq!(first.bounds, Rect::new(0.0, 0.0, 1920.0, BAR_HEIGHT as f32));
+        assert_eq!(
+            first.radii,
+            CornerRadii::all(0.0),
+            "square against the screen's own edge"
+        );
+        assert!(
+            scene.shapes[1..]
+                .iter()
+                .all(|shape| shape.fill != palette.background),
+            "nothing else is painted in the ground's own colour"
+        );
+    }
+
     /// The pills are drawn wherever the lane put them, which is the whole point of their being a
     /// module at all.
     ///
@@ -2271,11 +2360,11 @@ mod tests {
     #[test]
     fn catppuccin_occupied_pills_use_the_reference_secondary_colors() {
         assert_eq!(
-            BarColors::resolve(&Palette::CATPPUCCIN_MOCHA).pill_occupied,
+            BarColors::resolve(&Palette::CATPPUCCIN_MOCHA, false).pill_occupied,
             Color::srgb8(0xfa, 0xb3, 0x87)
         );
         assert_eq!(
-            BarColors::resolve(&Palette::CATPPUCCIN_LATTE).pill_occupied,
+            BarColors::resolve(&Palette::CATPPUCCIN_LATTE, false).pill_occupied,
             Color::srgb8(0xfe, 0x64, 0x0b)
         );
     }
