@@ -13,7 +13,7 @@
 //! and fix, while a refused file loses every choice they made and looks exactly like the shell
 //! ignoring them.
 
-use super::model::{ModuleContent, ModuleId};
+use super::model::{ModuleContent, ModuleId, starts_island};
 
 /// Far past any bar anyone arranges. Read before parsing, so a replaced file is refused whole
 /// rather than half-read.
@@ -94,6 +94,27 @@ impl Slot {
     }
 }
 
+/// One plate's worth of a lane.
+///
+/// A list inside a lane is a group of modules sharing one plate; a bare name is a group of one.
+/// A lane written flat — every entry a group of one — keeps this shell's own rule for where the
+/// plates fall, because a person who wrote no brackets has not asked to decide it.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct Group {
+    pub(crate) slots: Vec<Slot>,
+    /// Whether the file said so, as against a bare name that says nothing about plates.
+    pub(crate) declared: bool,
+}
+
+impl Group {
+    fn alone(slot: Slot) -> Self {
+        Self {
+            slots: vec![slot],
+            declared: false,
+        }
+    }
+}
+
 /// The two clusters the bar draws, each in its own reading order.
 ///
 /// The clock and its two flanks are not here. They are not a cluster: the control-centre button
@@ -101,11 +122,11 @@ impl Slot {
 /// readings would offer a placement the bar cannot honour.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) struct Lanes {
-    pub(crate) left: Vec<Slot>,
+    pub(crate) left: Vec<Group>,
     /// What sits in the middle, the clock among it. Split at the clock when it is placed, so the
     /// entries before it and after it end up either side of its plate.
-    pub(crate) centre: Vec<Slot>,
-    pub(crate) right: Vec<Slot>,
+    pub(crate) centre: Vec<Group>,
+    pub(crate) right: Vec<Group>,
 }
 
 impl Lanes {
@@ -114,12 +135,16 @@ impl Lanes {
     /// The split follows what a module is: the left cluster reports on this machine's own load,
     /// the right on everything it talks to — devices, links, and the notifications they produce.
     pub(crate) fn standard() -> Self {
-        let fixed = |id| Slot::Fixed(id);
+        let fixed = |id| Group::alone(Slot::Fixed(id));
         Self {
-            left: vec![fixed(ModuleId::Processor), fixed(ModuleId::Ram), Slot::Tray],
+            left: vec![
+                fixed(ModuleId::Processor),
+                fixed(ModuleId::Ram),
+                Group::alone(Slot::Tray),
+            ],
             centre: vec![
                 fixed(ModuleId::ControlCenter),
-                Slot::Clock,
+                Group::alone(Slot::Clock),
                 fixed(ModuleId::PowerProfile),
             ],
             right: vec![
@@ -146,26 +171,49 @@ impl Lanes {
     /// A module the pool holds and neither lane names is dropped. That is how a module is removed.
     pub(crate) fn arrange(&self, pool: Vec<ModuleContent>) -> Arranged {
         let mut pool: Vec<Option<ModuleContent>> = pool.into_iter().map(Some).collect();
-        let mut take = |slots: &[Slot]| {
-            let mut taken = Vec::new();
-            for slot in slots {
-                for held in &mut pool {
-                    if held.as_ref().is_some_and(|module| slot.holds(module.id))
-                        && let Some(module) = held.take()
-                    {
-                        taken.push(module);
-                        // A fixed slot names one module; only `tray` keeps looking.
-                        if !matches!(slot, Slot::Tray) {
-                            break;
+        let mut take = |groups: &[Group]| {
+            let mut taken: Vec<ModuleContent> = Vec::new();
+            for group in groups {
+                let opened = taken.len();
+                for slot in &group.slots {
+                    for held in &mut pool {
+                        if held.as_ref().is_some_and(|module| slot.holds(module.id))
+                            && let Some(module) = held.take()
+                        {
+                            taken.push(module);
+                            // A fixed slot names one module; only `tray` keeps looking.
+                            if !matches!(slot, Slot::Tray) {
+                                break;
+                            }
                         }
                     }
+                }
+                // Where the plate falls, stamped as the row is built: the file's answer when it
+                // grouped, and this shell's own when it did not. The layout is handed a row and
+                // asked where the plates go; it has no file to consult.
+                if let Some(first) = taken.get_mut(opened) {
+                    first.opens_plate = if group.declared {
+                        true
+                    } else {
+                        starts_island(first.id)
+                    };
+                }
+                for later in taken.iter_mut().skip(opened + 1) {
+                    later.opens_plate = if group.declared {
+                        false
+                    } else {
+                        starts_island(later.id)
+                    };
                 }
             }
             taken
         };
         // The centre first: it is what the other two stop against, so it takes what it names
         // before either cluster can claim it.
-        let clock = self.centre.iter().position(|slot| *slot == Slot::Clock);
+        let clock = self
+            .centre
+            .iter()
+            .position(|group| group.slots.contains(&Slot::Clock));
         let (before, after) = clock.map_or((&self.centre[..], &[][..]), |at| {
             (&self.centre[..at], &self.centre[at + 1..])
         });
@@ -262,11 +310,14 @@ pub(crate) fn parse(text: &str) -> (Lanes, Vec<String>) {
             continue;
         };
         let (key, value) = (key.trim().to_owned(), value.trim().to_owned());
-        if table.as_deref() != Some("bar") {
-            complaints.push(format!(
-                "line {line}: `{key}` is outside [bar] and was ignored"
-            ));
-            continue;
+        match table.as_deref() {
+            Some("bar") => {}
+            _ => {
+                complaints.push(format!(
+                    "line {line}: `{key}` is outside [bar] and was ignored"
+                ));
+                continue;
+            }
         }
         if balanced(&value) {
             apply(&key, &value, line, &mut lanes, &mut seen, &mut complaints);
@@ -334,8 +385,11 @@ fn apply(
     }
 }
 
-/// The slots named by an array of strings, or nothing when the value is not one.
-fn names(value: &str, line: usize, complaints: &mut Vec<String>) -> Option<Vec<Slot>> {
+/// The groups named by an array, or nothing when the value is not one.
+///
+/// A nested list is one plate; a bare name is a group of one that says nothing about plates. The
+/// two are told apart so a lane written flat keeps this shell's own rule for where they fall.
+fn names(value: &str, line: usize, complaints: &mut Vec<String>) -> Option<Vec<Group>> {
     let Some(inner) = value
         .trim()
         .strip_prefix('[')
@@ -346,33 +400,81 @@ fn names(value: &str, line: usize, complaints: &mut Vec<String>) -> Option<Vec<S
         ));
         return None;
     };
-    let mut slots = Vec::new();
-    for entry in inner.split(',') {
+    let mut groups: Vec<Group> = Vec::new();
+    for entry in split_entries(inner) {
         let entry = entry.trim();
         if entry.is_empty() {
             continue;
         }
-        let Some(name) = entry
-            .strip_prefix('"')
-            .and_then(|rest| rest.strip_suffix('"'))
-            .filter(|name| !name.contains(['"', '\\']))
-        else {
-            complaints.push(format!("line {line}: {entry} is not a quoted name"));
+        // A list inside the list: one plate under everything it holds.
+        if let Some(members) = entry.strip_prefix('[').and_then(|r| r.strip_suffix(']')) {
+            let mut slots = Vec::new();
+            for member in members.split(',') {
+                if let Some(slot) = quoted(member.trim(), line, complaints)
+                    && !slots.contains(&slot)
+                {
+                    slots.push(slot);
+                }
+            }
+            if !slots.is_empty() {
+                groups.push(Group {
+                    slots,
+                    declared: true,
+                });
+            }
             continue;
-        };
-        match Slot::named(name) {
-            Some(slot) if slots.contains(&slot) => {
-                complaints.push(format!("line {line}: `{name}` is named twice"));
-            }
-            Some(slot) if slots.len() >= MAX_ENTRIES => {
+        }
+        if let Some(slot) = quoted(entry, line, complaints) {
+            if groups.iter().any(|group| group.slots.contains(&slot)) {
+                complaints.push(format!("line {line}: that module is named twice"));
+            } else if groups.len() >= MAX_ENTRIES {
                 complaints.push(format!("line {line}: more than {MAX_ENTRIES} entries"));
-                let _ = slot;
+            } else {
+                groups.push(Group::alone(slot));
             }
-            Some(slot) => slots.push(slot),
-            None => complaints.push(format!("line {line}: this shell has no `{name}` module")),
         }
     }
-    Some(slots)
+    Some(groups)
+}
+
+/// One entry of a lane, keeping a nested list whole.
+///
+/// Splitting on every comma would cut a group into pieces and leave each of them wearing half a
+/// bracket — which is what it did, and it reported four unquoted names for one nested list rather
+/// than reading the list.
+fn split_entries(inner: &str) -> Vec<&str> {
+    let mut entries = Vec::new();
+    let (mut depth, mut start) = (0_usize, 0);
+    for (index, character) in inner.char_indices() {
+        match character {
+            '[' => depth += 1,
+            ']' => depth = depth.saturating_sub(1),
+            ',' if depth == 0 => {
+                entries.push(&inner[start..index]);
+                start = index + 1;
+            }
+            _ => {}
+        }
+    }
+    entries.push(&inner[start..]);
+    entries
+}
+
+/// The slot a quoted name asks for, complaining about anything else.
+fn quoted(entry: &str, line: usize, complaints: &mut Vec<String>) -> Option<Slot> {
+    let Some(name) = entry
+        .strip_prefix('"')
+        .and_then(|rest| rest.strip_suffix('"'))
+        .filter(|name| !name.contains(['"', '\\']))
+    else {
+        complaints.push(format!("line {line}: {entry} is not a quoted name"));
+        return None;
+    };
+    let slot = Slot::named(name);
+    if slot.is_none() {
+        complaints.push(format!("line {line}: this shell has no `{name}` module"));
+    }
+    slot
 }
 
 #[cfg(test)]
@@ -544,7 +646,7 @@ mod tests {
         for key in ["centre", "center"] {
             let (lanes, complaints) = parse(&format!("[bar]\n{key} = [\"clock\"]\n"));
             assert!(complaints.is_empty(), "{key}: {complaints:?}");
-            assert_eq!(lanes.centre, vec![Slot::Clock]);
+            assert_eq!(lanes.centre, vec![Group::alone(Slot::Clock)]);
         }
     }
 
@@ -561,6 +663,86 @@ mod tests {
         let arranged = lanes.arrange(pool());
         assert_eq!(ids(&arranged.centre.1), vec![ModuleId::Date]);
         assert_eq!(ids(&arranged.right), vec![ModuleId::Sound]);
+    }
+
+    /// A list inside a lane is one plate under everything it holds.
+    #[test]
+    fn brackets_inside_a_lane_put_one_plate_under_the_group() {
+        let (lanes, complaints) = parse(
+            r#"
+            [bar]
+            right = [["wifi", "bluetooth"], "date", ["sound", "battery"]]
+            "#,
+        );
+        assert!(complaints.is_empty(), "{complaints:?}");
+        assert_eq!(lanes.right.len(), 3, "three plates, not five modules");
+
+        let arranged = lanes.arrange(pool());
+        let opens: Vec<bool> = arranged.right.iter().map(|m| m.opens_plate).collect();
+        assert_eq!(
+            ids(&arranged.right),
+            vec![
+                ModuleId::Wifi,
+                ModuleId::Bluetooth,
+                ModuleId::Date,
+                ModuleId::Sound,
+                ModuleId::Battery
+            ]
+        );
+        // A plate opens at each group and nowhere inside one.
+        assert_eq!(opens, vec![true, false, true, true, false]);
+    }
+
+    /// A lane written flat keeps this shell's own rule for where the plates fall.
+    ///
+    /// Somebody who wrote no brackets has not asked to decide it, so the date still opens its own
+    /// plate the way it always has and nothing else does.
+    #[test]
+    fn a_flat_lane_leaves_the_plates_where_this_shell_puts_them() {
+        let (lanes, complaints) = parse(
+            r#"
+            [bar]
+            right = ["wifi", "bluetooth", "date", "sound"]
+            "#,
+        );
+        assert!(complaints.is_empty(), "{complaints:?}");
+        let arranged = lanes.arrange(pool());
+        let opens: Vec<bool> = arranged.right.iter().map(|m| m.opens_plate).collect();
+        assert_eq!(opens, vec![false, false, true, false], "only the date");
+    }
+
+    /// The complaint a nested list used to draw, and the reason this test exists.
+    ///
+    /// Splitting every comma cut a group into pieces wearing half a bracket each, and reported
+    /// four unquoted names for one list. A person reading that had no way to know their brackets
+    /// were the problem — and the modules either side of the comma silently vanished from the bar.
+    #[test]
+    fn a_nested_list_is_read_rather_than_cut_at_every_comma() {
+        let (lanes, complaints) = parse(
+            r#"
+            [bar]
+            right = [
+              ["throughput", "wifi", "bluetooth"],
+              ["sound", "backlight", "battery"],
+              "date",
+            ]
+            "#,
+        );
+        assert!(complaints.is_empty(), "{complaints:?}");
+        let arranged = lanes.arrange(pool());
+        assert_eq!(
+            ids(&arranged.right),
+            vec![
+                ModuleId::NetworkThroughput,
+                ModuleId::Wifi,
+                ModuleId::Bluetooth,
+                ModuleId::Sound,
+                ModuleId::Backlight,
+                ModuleId::Battery,
+                ModuleId::Date,
+            ],
+            "the ends of each group went missing"
+        );
     }
 
     /// A module named twice is drawn once.
@@ -637,9 +819,12 @@ mod tests {
         assert!(complaints.is_empty(), "{complaints:?}");
         assert_eq!(
             lanes.left,
-            vec![Slot::Fixed(ModuleId::Processor), Slot::Fixed(ModuleId::Ram)]
+            vec![
+                Group::alone(Slot::Fixed(ModuleId::Processor)),
+                Group::alone(Slot::Fixed(ModuleId::Ram)),
+            ]
         );
-        assert_eq!(lanes.right, vec![Slot::Fixed(ModuleId::Date)]);
+        assert_eq!(lanes.right, vec![Group::alone(Slot::Fixed(ModuleId::Date))]);
     }
 
     /// A `#` inside a name is part of the name, not the start of a comment.

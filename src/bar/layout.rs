@@ -769,20 +769,12 @@ struct ModuleGeometry<'a> {
     module: &'a ModuleContent,
 }
 
-/// Whether a module opens an island of its own rather than joining the run before it.
-///
-/// The date is the one that does. It is not a reading about the machine — every other module in
-/// the row is — and sitting on its own plate is how the row says so without a separator glyph.
-const fn starts_island(id: ModuleId) -> bool {
-    matches!(id, ModuleId::Date)
-}
-
 /// A cluster's modules split into the runs that each share one plate.
 fn runs(modules: &[ModuleContent]) -> Vec<&[ModuleContent]> {
     let mut runs = Vec::new();
     let mut start = 0;
     for (index, module) in modules.iter().enumerate() {
-        if index > start && breaks_run(modules[index - 1].id, module.id) {
+        if index > start && breaks_run(&modules[index - 1], module) {
             runs.push(&modules[start..index]);
             start = index;
         }
@@ -810,8 +802,8 @@ const fn floats_free(id: ModuleId) -> bool {
 ///
 /// A run breaks when a module opens an island of its own, and wherever plated and unplated
 /// modules meet — a plate cannot stretch under something that is not meant to have one.
-fn breaks_run(previous: ModuleId, next: ModuleId) -> bool {
-    starts_island(next) || floats_free(previous) != floats_free(next)
+fn breaks_run(previous: &ModuleContent, next: &ModuleContent) -> bool {
+    next.opens_plate || floats_free(previous.id) != floats_free(next.id)
 }
 
 /// A lone module gets the narrower padding. A run's worth of room around one short reading
@@ -837,8 +829,7 @@ fn module_islands(placed: &[ModuleGeometry<'_>]) -> Vec<Rect> {
     let mut islands = Vec::new();
     let mut start = 0;
     for index in 1..=placed.len() {
-        if index < placed.len() && !breaks_run(placed[index - 1].module.id, placed[index].module.id)
-        {
+        if index < placed.len() && !breaks_run(placed[index - 1].module, placed[index].module) {
             continue;
         }
         let run = &placed[start..index];
@@ -1746,6 +1737,41 @@ mod tests {
             truncated,
             "no width ran out of room, so the limit was never what stopped the row"
         );
+    }
+
+    /// The plates fall where the row says they do.
+    ///
+    /// The row is stamped as the lanes are arranged — by the file when it grouped its modules and
+    /// by this shell's own rule when it did not — and the layout reads that stamp. It could stop
+    /// reading it entirely and every test still passed: the grouping was proved where it is
+    /// decided and nowhere where it is drawn.
+    #[test]
+    fn a_row_gets_one_plate_for_each_group_it_names() {
+        let mut row = vec![
+            crate::bar::modules::processor(12),
+            crate::bar::modules::ram(40),
+            crate::bar::modules::sound(crate::platform::audio::Endpoint {
+                volume: 50,
+                muted: false,
+                available: true,
+            }),
+            crate::bar::modules::date("08-12"),
+        ];
+        // Two groups: the two loads together, then the other two.
+        row[0].opens_plate = true;
+        row[2].opens_plate = true;
+
+        let layout = BarLayout::new(1920.0);
+        let placed = layout.left_row(&[], left_only(&row));
+        let islands = module_islands(&placed);
+        assert_eq!(islands.len(), 2, "one plate for each group named");
+
+        // And with nothing named, the row is one plate until the shell's own rule breaks it.
+        for module in &mut row {
+            module.opens_plate = false;
+        }
+        let placed = layout.left_row(&[], left_only(&row));
+        assert_eq!(module_islands(&placed).len(), 1);
     }
 
     #[test]

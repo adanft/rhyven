@@ -159,6 +159,16 @@ impl ModuleReading {
 
 /// What one right-side bar module draws for a frame.
 ///
+/// Whether a module opens a plate of its own rather than joining the one before it.
+///
+/// This shell's own answer, used where a file did not give one.
+///
+/// The date is the one that does. It is not a reading about the machine — every other module in
+/// the row is — and sitting on its own plate is how the row says so without a separator glyph.
+pub(crate) const fn starts_island(id: ModuleId) -> bool {
+    matches!(id, ModuleId::Date)
+}
+
 /// A module is always a glyph, optionally followed by formatted readings. It carries no unit, no
 /// threshold, and no policy: whoever builds it has already decided what the reading means, which
 /// is why the layout can place a battery and a CPU load with the same code.
@@ -179,6 +189,13 @@ pub(crate) struct ModuleContent {
     /// would cost more than the redraw it is trying to avoid. The layout emits the slot's bounds
     /// instead, and the host — which already owns the pixels — fills it.
     pub bitmap_slot: bool,
+    /// Whether this module begins a plate rather than joining the one before it.
+    ///
+    /// Stamped as the lanes are arranged, from the file when it groups its modules and from this
+    /// shell's own rule when it does not. Here rather than derived in the layout because a person
+    /// writing brackets is naming a group, and the layout has no file to read — it is handed a
+    /// row and asked where the plates go, and this is that answer.
+    pub opens_plate: bool,
 }
 
 impl ModuleContent {
@@ -192,6 +209,7 @@ impl ModuleContent {
             tint,
             badge: false,
             bitmap_slot: false,
+            opens_plate: false,
         }
     }
 
@@ -210,6 +228,7 @@ impl ModuleContent {
             tint,
             badge: false,
             bitmap_slot: false,
+            opens_plate: false,
         }
     }
 
