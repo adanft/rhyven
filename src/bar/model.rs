@@ -225,6 +225,14 @@ pub(crate) const fn floats_free(id: ModuleId) -> bool {
 pub(crate) struct ModuleContent {
     pub id: ModuleId,
     pub glyph: &'static str,
+    /// What the glyph measures on this machine's font, once a paint has shaped it.
+    ///
+    /// Stamped from the same cache the readings use — a mark is a string in the row's own style,
+    /// measured through the same shaping. `None` keeps the layout's budget, exactly as a
+    /// reading's does. Measured because the budget was declared "wide enough for the widest ink"
+    /// and was not: on this font the wireless mark inks twenty-one wide in a box of twenty, so
+    /// it was drawn shrunk while a narrow rune beside it swam in four pixels of air a side.
+    pub glyph_width: Option<f32>,
     /// The readings beside the glyph, in drawing order. Empty for a glyph-only module.
     pub readings: Vec<ModuleReading>,
     /// The glyph's tint. Each reading carries its own.
@@ -267,6 +275,7 @@ impl ModuleContent {
         Self {
             id,
             glyph,
+            glyph_width: None,
             readings: Vec::new(),
             tint,
             badge: false,
@@ -288,6 +297,7 @@ impl ModuleContent {
         Self {
             id,
             glyph,
+            glyph_width: None,
             readings: vec![ModuleReading::new(value, tint)],
             tint,
             badge: false,
@@ -305,6 +315,7 @@ impl ModuleContent {
         Self {
             id: ModuleId::Workspaces,
             glyph: "",
+            glyph_width: None,
             readings: Vec::new(),
             tint: ModuleTint::Normal,
             badge: false,

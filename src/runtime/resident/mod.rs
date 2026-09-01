@@ -7596,6 +7596,26 @@ mod tests {
             "and the pills have to arrive with it"
         );
 
+        // And a mark measured by an earlier paint reaches the modules the same way a reading's
+        // width does — through the one cache, stamped as the lists leave.
+        let bell =
+            crate::bar::modules::notifications(crate::bar::model::IndicatorState::Empty).glyph;
+        runtime.bar_value_widths.insert(bell.to_owned(), 17.0);
+        // Back on the shell's own lanes, which do seat the indicator.
+        runtime.bar_config = crate::bar::config::BarConfig::standard();
+        let arranged = runtime.bar_modules(Vec::new());
+        assert_eq!(
+            arranged
+                .centre
+                .iter()
+                .chain(arranged.left.iter())
+                .chain(arranged.right.iter())
+                .find(|module| module.id == ModuleId::Notifications)
+                .and_then(|module| module.glyph_width),
+            Some(17.0),
+            "what the font painted has to reach the slot the row reserves"
+        );
+
         // And the ground: the colours a frame is painted with have to come from the file too.
         // Every other half of this file is read by the arrangement, which a test can hold; this
         // one is read once at the paint and nothing else would notice it being ignored.
