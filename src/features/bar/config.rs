@@ -38,9 +38,10 @@ pub(crate) enum Slot {
 
 impl Slot {
     /// The name a person writes for this slot, and the only spelling this shell answers to.
-    const NAMES: [(&'static str, Self); 17] = [
+    const NAMES: [(&'static str, Self); 18] = [
         ("processor", Self::Fixed(ModuleId::Processor)),
         ("ram", Self::Fixed(ModuleId::Ram)),
+        ("temperature", Self::Fixed(ModuleId::Temperature)),
         ("tray", Self::Tray),
         // Named for the reading rather than for the subject: `network` beside a `wifi` entry reads
         // as a second wireless indicator, and this is the bytes moving in either direction.
@@ -74,6 +75,7 @@ impl Slot {
                 (wanted, id),
                 (ModuleId::Processor, ModuleId::Processor)
                     | (ModuleId::Ram, ModuleId::Ram)
+                    | (ModuleId::Temperature, ModuleId::Temperature)
                     | (ModuleId::NetworkThroughput, ModuleId::NetworkThroughput)
                     | (ModuleId::Wifi, ModuleId::Wifi)
                     | (ModuleId::Bluetooth, ModuleId::Bluetooth)
@@ -167,6 +169,7 @@ impl BarConfig {
                 fixed(ModuleId::Workspaces),
                 fixed(ModuleId::Processor),
                 fixed(ModuleId::Ram),
+                fixed(ModuleId::Temperature),
                 Group::alone(Slot::Tray),
             ],
             centre: vec![
@@ -755,7 +758,7 @@ mod tests {
         let (written, complaints) = parse(
             r#"
             [bar]
-            left  = ["workspaces", "processor", "ram", "tray"]
+            left  = ["workspaces", "processor", "ram", "temperature", "tray"]
             right = ["throughput", "wifi", "bluetooth", "sound", "backlight",
                      "battery", "microphone", "notifications", "date"]
             "#,

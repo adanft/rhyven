@@ -633,6 +633,7 @@ struct ResidentRuntime {
     /// The default route's interface and how much it is moving. Sampled on the same tick, since
     /// byte counters are cumulative and only their movement is a rate.
     traffic: NetworkTraffic,
+    thermometer: crate::platform::cpu_temperature::CpuThermometer,
     /// The system bus, for the three readings only a daemon can answer. Absent when there is no
     /// system bus to reach, which leaves those three modules out and nothing else affected.
     system_bus: Option<SystemBus>,
@@ -1133,6 +1134,7 @@ impl ResidentRuntime {
             #[cfg(test)]
             theme_loader: None,
             traffic: NetworkTraffic::default(),
+            thermometer: crate::platform::cpu_temperature::CpuThermometer::default(),
             system_bus: None,
             session_bus: None,
             tray_worker: TrayWorker::new().ok(),
@@ -7282,6 +7284,39 @@ mod tests {
             (FontWeight::Medium, Some(90.0)),
             "its own weight's width is"
         );
+
+        assert_notification_runtime_remains_alive(&mut runtime);
+    }
+
+    /// The processor's heat reaches the row only while a sensor answers.
+    ///
+    /// Both halves of the hardware rule: a machine whose sysfs names no CPU sensor contributes
+    /// no module — absence, not a dash — and one that does shows the sampled degree wherever a
+    /// lane asked for it.
+    #[test]
+    fn the_processors_heat_reaches_the_row_only_while_a_sensor_answers() {
+        use crate::features::bar::model::ModuleId;
+
+        let mut runtime = runtime_with_notification();
+        runtime.bar_config =
+            crate::features::bar::config::parse("[bar]\nleft = [\"temperature\"]\n").0;
+        assert!(
+            runtime
+                .bar_modules(Vec::new())
+                .left
+                .iter()
+                .all(|module| module.id != ModuleId::Temperature),
+            "no sensor, no module"
+        );
+
+        runtime.thermometer = crate::platform::cpu_temperature::CpuThermometer::holding(48);
+        let arranged = runtime.bar_modules(Vec::new());
+        let module = arranged
+            .left
+            .iter()
+            .find(|module| module.id == ModuleId::Temperature)
+            .expect("a sampled degree reaches the lane that asked");
+        assert_eq!(module.readings[0].text, "48\u{b0}C");
 
         assert_notification_runtime_remains_alive(&mut runtime);
     }

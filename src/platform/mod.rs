@@ -9,6 +9,7 @@ pub mod bluetooth_agent;
 mod cairo;
 pub mod clipboard;
 pub mod control;
+pub mod cpu_temperature;
 pub mod dbusmenu;
 mod descriptor;
 pub mod directory_watch;

@@ -678,9 +678,10 @@ impl ResidentRuntime {
         // Both samplers run unconditionally: each must fold in every interval to keep its delta
         // meaningful, whether or not anything else moved.
         let traffic_changed = self.traffic.sample(STATS_INTERVAL);
+        let heat_changed = self.thermometer.sample();
         self.reconcile_tray();
 
-        if self.stats.sample() || hardware_changed || traffic_changed {
+        if self.stats.sample() || hardware_changed || traffic_changed || heat_changed {
             self.bars.mark_all_dirty();
             self.try_render();
         }
@@ -1498,6 +1499,7 @@ impl ResidentRuntime {
             // that was pressed.
             ModuleId::Processor
             | ModuleId::Ram
+            | ModuleId::Temperature
             | ModuleId::NetworkThroughput
             | ModuleId::Battery
             | ModuleId::Date
@@ -1861,6 +1863,9 @@ impl ResidentRuntime {
             bar_modules::processor(self.stats.cpu()),
             bar_modules::ram(self.stats.memory()),
         ];
+        // A machine whose sysfs names no CPU sensor contributes no thermometer, exactly as a
+        // desktop contributes no battery: absence, not a dash.
+        pool.extend(self.thermometer.celsius().map(bar_modules::temperature));
         // Tray items sit with the load readings rather than with the devices: they belong to
         // applications running on this machine, which is what the left cluster is about.
         pool.extend(self.tray.iter().filter_map(|item| {

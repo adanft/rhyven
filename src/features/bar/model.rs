@@ -81,6 +81,7 @@ pub(crate) enum ModuleId {
     Tray(usize),
     Processor,
     Ram,
+    Temperature,
     PowerProfile,
     NetworkThroughput,
     Wifi,
@@ -122,6 +123,7 @@ impl ModuleId {
             self,
             Self::Processor
                 | Self::Ram
+                | Self::Temperature
                 | Self::NetworkThroughput
                 | Self::Battery
                 | Self::Date
@@ -385,6 +387,7 @@ mod tests {
         for reading in [
             ModuleId::Processor,
             ModuleId::Ram,
+            ModuleId::Temperature,
             ModuleId::NetworkThroughput,
             ModuleId::Battery,
             ModuleId::Date,

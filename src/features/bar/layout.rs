@@ -1813,6 +1813,7 @@ mod tests {
         let mut marks = vec![
             modules::processor(37).glyph,
             modules::ram(61).glyph,
+            modules::temperature(48).glyph,
             modules::network_throughput(crate::platform::network::Throughput::default()).glyph,
             modules::date("08-12").glyph,
             modules::clock("14:32").glyph,

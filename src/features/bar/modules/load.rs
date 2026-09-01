@@ -14,11 +14,12 @@ const PROCESSOR_WARNING: u8 = 60;
 const PROCESSOR_DANGER: u8 = 80;
 const RAM_WARNING: u8 = 75;
 const RAM_DANGER: u8 = 90;
-/// Tints a percentage against its own two thresholds.
+/// Tints a reading against its own two thresholds.
 ///
-/// Shared by both load modules so "warning" and "danger" cannot come to mean different distances
-/// from a limit depending on which reading you are looking at.
-fn load_tint(percentage: u8, warning: u8, danger: u8) -> ModuleTint {
+/// Shared by the machine's own readings — the two loads and the temperature — so "warning" and
+/// "danger" cannot come to mean different distances from a limit depending on which you are
+/// looking at.
+pub(super) fn load_tint(percentage: u8, warning: u8, danger: u8) -> ModuleTint {
     if percentage > danger {
         ModuleTint::Danger
     } else if percentage > warning {
