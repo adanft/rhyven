@@ -53,7 +53,7 @@ use crate::platform::wayland::{
     surface_commit, surface_set_buffer_scale, wl_surface,
 };
 use crate::render::{RenderIcon, RenderScene};
-use crate::runtime::bar::{BAR_ANCHOR, BAR_EXCLUSIVE_ZONE, BAR_SIZE, Bar, Bars, FocusAdoption};
+use crate::runtime::bar::{BAR_ANCHOR, Bar, Bars, FocusAdoption, bar_exclusive_zone, bar_size};
 use crate::runtime::layer_surface::{FramePrep, LayerSurface, prepare_frame};
 use crate::runtime::surface_scale::SurfaceScale;
 use crate::shared::ui::{FontStack, IconGlyph, Rect, TextStyle};
@@ -1744,11 +1744,12 @@ impl ResidentRuntime {
                 surface.destroy(synthetic);
                 return;
             }
-            layer_set_size(surface.layer, BAR_SIZE.0, BAR_SIZE.1);
+            let size = self.bar_surface_size();
+            layer_set_size(surface.layer, size.0, size.1);
             layer_set_anchor(surface.layer, BAR_ANCHOR);
             layer_set_margin(surface.layer, 0, 0, 0, 0);
             // Reserving the bar's height is what keeps maximized windows out from under it.
-            layer_set_exclusive_zone(surface.layer, BAR_EXCLUSIVE_ZONE);
+            layer_set_exclusive_zone(surface.layer, self.bar_reserved_height());
             layer_set_keyboard_interactivity(surface.layer, 0);
             surface_set_buffer_scale(surface.surface, surface.scale.buffer_scale());
             surface_commit(surface.surface);
@@ -1910,8 +1911,24 @@ impl ResidentRuntime {
     /// Kept as a method rather than inlined at its three call sites so the geometry every path
     /// asks for is still built one way. It carried the time's measured width until the time
     /// became a module and took its measurement with it.
-    fn bar_layout(&self, width: f32) -> BarLayout {
-        BarLayout::new(width)
+    ///
+    /// Every path that asks where the bar's parts are goes through here, so a press, a hover and
+    /// a frame cannot each place the row against a different edge.
+    /// What a bar surface asks the compositor for, and what it reserves.
+    ///
+    /// Owners for the same reason [`Self::bar_layout`] and [`Self::bar_colors`] are: the two
+    /// Wayland calls that use them cannot be reached by a test, so what a test can reach and what
+    /// a surface is created with are held to one answer here instead.
+    pub(super) fn bar_surface_size(&self) -> (u32, u32) {
+        bar_size(self.bar_config.margin, self.bar_config.background)
+    }
+
+    pub(super) fn bar_reserved_height(&self) -> i32 {
+        bar_exclusive_zone(self.bar_config.margin, self.bar_config.background)
+    }
+
+    pub(super) fn bar_layout(&self, width: f32) -> BarLayout {
+        BarLayout::sized(width, self.bar_config.margin, self.bar_config.background)
     }
 
     /// The colours this bar paints with, which is the theme and the one thing the file says about
@@ -1939,6 +1956,10 @@ impl ResidentRuntime {
         self.measure_bar_values(&mut arranged.centre);
         self.measure_bar_values(&mut arranged.right);
         let modules = arranged.modules();
+        // Read before the surface is borrowed mutably, exactly as the display and the listener
+        // below are, and through the one method every other path reads it through.
+        let colors = self.bar_colors();
+        let (margin, ground) = (self.bar_config.margin, self.bar_config.background);
 
         let data = (self as *mut Self).cast();
         let listener = &self.frame_listener;
@@ -1964,10 +1985,10 @@ impl ResidentRuntime {
                 FramePrep::Ready { width, height } => (width, height),
             };
         let factor = bar.surface.scale.factor();
-        let layout = BarLayout::new(bar.surface.width as f32);
+        let layout = BarLayout::sized(bar.surface.width as f32, margin, ground);
         let hover = self.bars.hover_for(output_global);
         let mut labels = Vec::new();
-        let composed = layout.scene(modules, hover, factor, &mut labels, self.bar_colors());
+        let composed = layout.scene(modules, hover, factor, &mut labels, colors);
         // Named icons go through the same cache and decode worker every other icon in the shell
         // uses, so a tray icon is not a second icon pipeline. Resolved before the render list is
         // built, because requesting a decode needs the cache mutably and drawing only needs it

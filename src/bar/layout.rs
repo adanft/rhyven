@@ -14,19 +14,76 @@ use crate::shared::ui::{
 
 /// The bar claims this much of the screen edge. The islands are shorter than it: the difference
 /// is the margin they float in, which is what lets the wallpaper read as continuous behind them.
-pub(crate) const BAR_HEIGHT: u32 = 42;
+/// The bar's inset from the screen, on each side.
+///
+/// Stated rather than derived, which is the inversion this type exists for. The height used to be
+/// the number written down and the inset beneath the row fell out of it as a remainder — three
+/// pixels nobody chose, against nine above. That was defensible while the bar was its islands and
+/// nothing else: an island hanging from the screen's own edge sits closer to it than to the row's
+/// far side. It stops being defensible the moment the bar paints a ground, because then the thing
+/// hanging is one plate, and a plate hangs evenly.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub(crate) struct Margin {
+    pub top: f32,
+    pub bottom: f32,
+    pub left: f32,
+    pub right: f32,
+}
+
+impl Margin {
+    /// What this shell draws when a file says nothing, which is not one answer.
+    ///
+    /// Without a ground it is exactly what the bar has always drawn, remainder and all — the row
+    /// hangs from the screen edge and the deeper inset above is what makes it read that way. With
+    /// a ground the plate is what hangs, and it hangs evenly.
+    pub(crate) const fn standard(ground: bool) -> Self {
+        if ground {
+            Self {
+                top: EDGE_PADDING,
+                bottom: EDGE_PADDING,
+                left: EDGE_PADDING,
+                right: EDGE_PADDING,
+            }
+        } else {
+            Self {
+                top: EDGE_PADDING + HANG,
+                bottom: HANG,
+                left: EDGE_PADDING,
+                right: EDGE_PADDING,
+            }
+        }
+    }
+}
+
+/// What the bar measures top to bottom, which is what its contents ask for.
+///
+/// The exclusive zone is this too: the bar reserves the room it actually occupies, ground and
+/// margins included, so a floating bar leaves a strip of wallpaper the windows below do not
+/// reach into.
+pub(crate) fn bar_height(margin: Margin, ground: bool) -> u32 {
+    let padding = ground_padding(ground) * 2.0;
+    (margin.top + padding + ISLAND_HEIGHT + margin.bottom).ceil() as u32
+}
+
+/// Between the bar's own plate and the islands on it, and nothing at all without a plate.
+///
+/// A plate's contents are held in from its edge exactly as an island's are. With no plate there
+/// is no edge to be held in from: the islands are the bar, and the margin is the whole inset.
+const fn ground_padding(ground: bool) -> f32 {
+    if ground { EDGE_PADDING } else { 0.0 }
+}
+
+/// The hairline between an island and the bar's far side, which is what made the old inset
+/// asymmetric. Not a step on the spacing scale — a seam between two surfaces.
+const HANG: f32 = 3.0;
 
 /// The bar's own inset, on the left, the right, and the top. Nothing at the bottom — an island
 /// sits closer to the screen edge than to the window's, which is what makes the row read as
 /// hanging from the top rather than as a band drawn across it.
 const EDGE_PADDING: f32 = 6.0;
-const CONTENT_TOP: f32 = 6.0;
 /// An island's height, and with it every radius on the bar: a capsule is half its own height, so
 /// there is no separate rounding constant that could drift from the shape it rounds.
 const ISLAND_HEIGHT: f32 = 30.0;
-/// Islands are centred in what is left of the bar under [`CONTENT_TOP`], leaving three pixels
-/// beneath them. Not a step on the spacing scale — a hairline between two surfaces.
-const ISLAND_TOP: f32 = CONTENT_TOP + (BAR_HEIGHT as f32 - CONTENT_TOP - ISLAND_HEIGHT) * 0.5;
 const ISLAND_RADIUS: f32 = ISLAND_HEIGHT * 0.5;
 /// Between two islands. Deliberately narrower than the padding inside one, so a gap reads as a
 /// seam between groups rather than as more of the same row.
@@ -236,11 +293,59 @@ pub(crate) struct BarModules<'a> {
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub(crate) struct BarLayout {
     width: f32,
+    margin: Margin,
+    /// Whether the bar paints a plate of its own under the islands.
+    ///
+    /// Here rather than only in the colours because it is a geometry decision first: it is what
+    /// puts a padding between the bar's edge and its contents, and with it the bar is taller.
+    ground: bool,
 }
 
 impl BarLayout {
+    /// The bar as this shell draws it when a file says nothing.
+    ///
+    /// Only tests reach for it. Every production path builds its geometry from the file, through
+    /// the runtime's one `bar_layout`, so a shell that answered to this in a frame would be a
+    /// shell ignoring what it was told.
+    #[cfg(test)]
     pub(crate) const fn new(width: f32) -> Self {
-        Self { width }
+        Self::sized(width, Margin::standard(false), false)
+    }
+
+    pub(crate) const fn sized(width: f32, margin: Margin, ground: bool) -> Self {
+        Self {
+            width,
+            margin,
+            ground,
+        }
+    }
+
+    /// Where the islands begin, top and left, which is the margin plus whatever plate is under
+    /// them.
+    fn island_top(self) -> f32 {
+        self.margin.top + ground_padding(self.ground)
+    }
+
+    fn content_left(self) -> f32 {
+        self.margin.left + ground_padding(self.ground)
+    }
+
+    fn content_right(self) -> f32 {
+        self.width - self.margin.right - ground_padding(self.ground)
+    }
+
+    /// The bar's own plate, whether or not it paints one.
+    ///
+    /// Derived from the same margin the islands are placed against, so the plate and what sits on
+    /// it cannot disagree about where the bar begins.
+    fn ground_bounds(self) -> Rect {
+        let padding = ground_padding(self.ground) * 2.0;
+        Rect::new(
+            self.margin.left,
+            self.margin.top,
+            self.width - self.margin.left - self.margin.right,
+            ISLAND_HEIGHT + padding,
+        )
     }
 
     /// What the centre lane occupies, its plates' padding and the seams between them included.
@@ -288,7 +393,7 @@ impl BarLayout {
         // The row stops against the centre's own far edge, whatever the centre holds.
         let limit = self.centre_left(modules) + Self::centre_width(modules) + ISLAND_GAP;
         let modules = modules.right;
-        let mut right = self.width - EDGE_PADDING;
+        let mut right = self.content_right();
         let mut placed = Vec::new();
         for run in runs(modules).into_iter().rev() {
             let padding = slice_padding(run);
@@ -304,7 +409,7 @@ impl BarLayout {
                     break;
                 }
                 placed.push(ModuleGeometry {
-                    bounds: Rect::new(x - width, ISLAND_TOP, width, MODULE_HEIGHT),
+                    bounds: Rect::new(x - width, self.island_top(), width, MODULE_HEIGHT),
                     module,
                 });
                 x -= width;
@@ -332,7 +437,7 @@ impl BarLayout {
     fn left_row<'a>(self, modules: BarModules<'a>) -> Vec<ModuleGeometry<'a>> {
         // Stops against the centre's own near edge, exactly as the right row does on its side.
         let limit = self.centre_left(modules) - ISLAND_GAP;
-        let mut left = EDGE_PADDING;
+        let mut left = self.content_left();
         let modules = modules.left;
         let mut placed = Vec::new();
         for run in runs(modules) {
@@ -351,7 +456,7 @@ impl BarLayout {
                     break;
                 }
                 placed.push(ModuleGeometry {
-                    bounds: Rect::new(x, ISLAND_TOP, width, MODULE_HEIGHT),
+                    bounds: Rect::new(x, self.island_top(), width, MODULE_HEIGHT),
                     module,
                 });
                 x += width;
@@ -387,7 +492,7 @@ impl BarLayout {
                 // crowded and every module gets the room it asks for.
                 let width = module_width(module);
                 placed.push(ModuleGeometry {
-                    bounds: Rect::new(x, ISLAND_TOP, width, MODULE_HEIGHT),
+                    bounds: Rect::new(x, self.island_top(), width, MODULE_HEIGHT),
                     module,
                 });
                 x += width;
@@ -470,16 +575,13 @@ impl BarLayout {
         let mut text = Vec::with_capacity(1 + pills.len());
         let mut bitmap_slots = Vec::new();
 
-        // The bar's own ground under everything, when it has one. Square: it spans the whole
-        // surface, and a corner rounded against the screen's own edge reads as a rendering fault
-        // rather than as a shape.
+        // The bar's own plate under everything, when it has one. A plate like any other: held in
+        // from the screen by the margin on all four sides, and rounded, so the wallpaper reads
+        // around it and the bar reads as floating on it. Drawn edge to edge and square it would
+        // be a band painted across the screen, which is the one thing a floating bar is not.
         shapes.extend(colors.ground.map(|fill| {
-            RoundedRect::new(
-                Rect::new(0.0, 0.0, self.width, BAR_HEIGHT as f32),
-                CornerRadii::all(0.0),
-                fill,
-            )
-            .scaled(factor)
+            RoundedRect::new(self.ground_bounds(), CornerRadii::all(ISLAND_RADIUS), fill)
+                .scaled(factor)
         }));
 
         // Then every plate, so nothing that sits on one can be painted under it. With no ground
@@ -712,7 +814,9 @@ fn module_islands(placed: &[ModuleGeometry<'_>]) -> Vec<Rect> {
         let padding = run_padding(first.module, run.len());
         let left = first.bounds.x - padding;
         let right = last.bounds.x + last.bounds.width + padding;
-        islands.push(Rect::new(left, ISLAND_TOP, right - left, ISLAND_HEIGHT));
+        // Taken from the row it was placed on rather than from a constant: the plate and the
+        // modules on it are then one answer, whatever inset the bar was drawn with.
+        islands.push(Rect::new(left, first.bounds.y, right - left, ISLAND_HEIGHT));
         start = index;
     }
     islands
@@ -1058,6 +1162,18 @@ mod tests {
         );
     }
     use super::*;
+
+    /// Where an island sits on the bar this shell draws, which is what these tests mean when
+    /// they place one. Read off the layout rather than restated, so a test cannot hold the row
+    /// to a top the bar no longer uses.
+    fn standard_island_top() -> f32 {
+        BarLayout::new(1920.0).island_top()
+    }
+
+    fn standard_bar_height() -> f32 {
+        bar_height(Margin::standard(false), false) as f32
+    }
+
     use crate::bar::model::IndicatorState;
     use crate::theme::Theme;
 
@@ -1279,7 +1395,7 @@ mod tests {
         assert!(text_sizes.contains(&LABEL_SIZE));
         assert!(text_sizes.contains(&WORKSPACE_LABEL_SIZE));
 
-        let centre = ISLAND_TOP + ISLAND_HEIGHT * 0.5;
+        let centre = standard_island_top() + ISLAND_HEIGHT * 0.5;
         // A reading is placed by its baseline and centred on its cap height, deliberately, and
         // never on the box its ink happens to fill: it is not allowed to jump up the row because
         // the string it is showing this second has no descender in it.
@@ -1621,7 +1737,7 @@ mod tests {
         // It still takes its place in the row and its gap from it — what it gives up is the
         // ground under it, not its position.
         assert!(icon.x > placed[0].bounds.x);
-        assert_eq!(icon.y, ISLAND_TOP);
+        assert_eq!(icon.y, standard_island_top());
     }
 
     /// What is centred is the centre, not the clock's plate.
@@ -1847,7 +1963,7 @@ mod tests {
         // Everything sits inside the bar's own height.
         for module in [first, indicator] {
             assert!(module.y >= 0.0);
-            assert!(module.y + module.height <= BAR_HEIGHT as f32);
+            assert!(module.y + module.height <= standard_bar_height());
         }
     }
 
@@ -2147,14 +2263,14 @@ mod tests {
         );
     }
 
-    /// A ground is one square shape under everything, and it moves the plates a rung up.
+    /// A ground floats: the wallpaper reads around it on all four sides, and it moves the
+    /// plates a rung up.
     ///
-    /// Both halves matter. Without the ground nothing is painted behind the plates; with a ground
-    /// the plates cannot keep the floor's own colour, or the bar is one flat strip and every group
-    /// a file spells out is invisible inside it — which is a bar that silently ignores most of
-    /// what its own file said.
+    /// Both halves matter. Drawn edge to edge and square it is a band painted across the screen,
+    /// which is the one thing a floating bar is not — and a plate keeping the floor's own colour
+    /// makes the whole bar one flat tone, with every group a file spells out invisible inside it.
     #[test]
-    fn a_ground_sits_under_everything_and_lifts_the_plates_off_it() {
+    fn a_ground_floats_clear_of_every_edge_and_lifts_the_plates_off_it() {
         let palette = &Theme::DEFAULT.palette;
         let grounded = BarColors::resolve(palette, true);
         let floating = BarColors::resolve(palette, false);
@@ -2168,26 +2284,100 @@ mod tests {
         );
         assert_eq!(grounded.island, palette.surface, "one rung up");
 
+        let margin = Margin::standard(true);
+        let layout = BarLayout::sized(1920.0, margin, true);
+        let height = bar_height(margin, true) as f32;
         let row = bell(IndicatorState::Empty);
         let mut labels = Vec::new();
-        let scene = BarLayout::new(1920.0).scene(right(&row), None, 1.0, &mut labels, grounded);
+        let scene = layout.scene(right(&row), None, 1.0, &mut labels, grounded);
 
-        let first = scene.shapes.first().expect("something is drawn");
-        assert_eq!(
-            first.fill, palette.background,
-            "the ground is painted first"
+        let ground = scene.shapes.first().expect("something is drawn");
+        assert_eq!(ground.fill, palette.background, "painted first, under all");
+        // Held in from all four edges, which is the whole of what "floating" means: whatever is
+        // behind the bar reads around it rather than being covered to the screen's own edge.
+        assert!(ground.bounds.x > 0.0, "clear of the left edge");
+        assert!(ground.bounds.y > 0.0, "clear of the top");
+        assert!(
+            ground.bounds.x + ground.bounds.width < 1920.0,
+            "clear of the right edge"
         );
-        assert_eq!(first.bounds, Rect::new(0.0, 0.0, 1920.0, BAR_HEIGHT as f32));
+        assert!(
+            ground.bounds.y + ground.bounds.height < height,
+            "clear of the bottom"
+        );
+        assert_eq!(ground.radii, CornerRadii::all(ISLAND_RADIUS), "rounded");
+        // Evenly, because with a ground it is the plate that hangs rather than the islands.
         assert_eq!(
-            first.radii,
-            CornerRadii::all(0.0),
-            "square against the screen's own edge"
+            ground.bounds.x,
+            1920.0 - (ground.bounds.x + ground.bounds.width)
+        );
+        assert_eq!(
+            ground.bounds.y,
+            height - (ground.bounds.y + ground.bounds.height)
+        );
+
+        // And what sits on it is held in from its edge, not from the screen's — on every side.
+        // An island flush against the plate under it does not read as being on it; it reads as
+        // the plate having a stripe of another colour along its edge.
+        let island = scene.shapes[1];
+        let inset = ground_padding(true);
+        assert_eq!(
+            island.bounds.y - ground.bounds.y,
+            inset,
+            "held in from the plate's top"
+        );
+        assert_eq!(
+            (ground.bounds.y + ground.bounds.height) - (island.bounds.y + island.bounds.height),
+            inset,
+            "and from its bottom"
+        );
+        // Horizontally the plates add their own padding on top, so the row's own edges are what
+        // this has to hold — an island is inset by more than this and a `>=` would pass with the
+        // plate's inset gone entirely.
+        assert_eq!(
+            layout.content_left() - ground.bounds.x,
+            inset,
+            "the row begins a plate's padding inside the ground"
+        );
+        assert_eq!(
+            (ground.bounds.x + ground.bounds.width) - layout.content_right(),
+            inset,
+            "and ends one inside it"
+        );
+        assert!(
+            island.bounds.x >= layout.content_left() - run_padding(&row[0], 1),
+            "and no plate begins before the row does"
         );
         assert!(
             scene.shapes[1..]
                 .iter()
                 .all(|shape| shape.fill != palette.background),
             "nothing else is painted in the ground's own colour"
+        );
+    }
+
+    /// A bar with a ground is taller, and reserves that height.
+    ///
+    /// The plate holds its contents in exactly as an island does, so the room it needs is real
+    /// room. Reserved rather than borrowed: the margin around a floating bar is the wallpaper it
+    /// floats on, and a window reaching into it would be under the bar rather than beside it.
+    #[test]
+    fn a_ground_makes_the_bar_taller_by_the_room_its_plate_needs() {
+        let bare = Margin::standard(false);
+        let floating = Margin::standard(true);
+
+        assert_eq!(bar_height(bare, false), 42, "unchanged without a ground");
+        assert!(bar_height(floating, true) > bar_height(bare, false));
+
+        // Every side answers: a margin somebody widened is room the bar actually takes.
+        let wider = Margin {
+            top: floating.top + 10.0,
+            ..floating
+        };
+        assert_eq!(
+            bar_height(wider, true),
+            bar_height(floating, true) + 10,
+            "a wider margin is a taller bar"
         );
     }
 
@@ -2311,7 +2501,11 @@ mod tests {
         let island = plates[0];
 
         let (id, bounds) = layout
-            .module_geometry_at(island.x - ISLAND_GAP - 1.0, ISLAND_TOP + 1.0, modules)
+            .module_geometry_at(
+                island.x - ISLAND_GAP - 1.0,
+                standard_island_top() + 1.0,
+                modules,
+            )
             .expect("the button sits just left of the plate");
         assert_eq!(id, ModuleId::ControlCenter);
         assert!(bounds.x + bounds.width <= island.x);
@@ -2319,7 +2513,7 @@ mod tests {
         let (id, bounds) = layout
             .module_geometry_at(
                 island.x + island.width + ISLAND_GAP + 1.0,
-                ISLAND_TOP + 1.0,
+                standard_island_top() + 1.0,
                 modules,
             )
             .expect("the profile sits just right of the plate");

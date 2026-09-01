@@ -13,6 +13,7 @@
 //! and fix, while a refused file loses every choice they made and looks exactly like the shell
 //! ignoring them.
 
+use super::layout::Margin;
 use super::model::{ModuleContent, ModuleId, starts_island};
 
 /// Far past any bar anyone arranges. Read before parsing, so a replaced file is refused whole
@@ -116,8 +117,10 @@ impl Group {
 ///
 /// Named for the file rather than for the lanes it mostly holds, because the ground under them is
 /// the file's answer too and is not a lane.
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq)]
 pub(crate) struct BarConfig {
+    /// How far the bar is held in from the screen, on each side.
+    pub(crate) margin: Margin,
     /// Whether the bar paints a ground of its own rather than letting the wallpaper through.
     ///
     /// Off is what this shell has always drawn: islands floating on whatever is behind them. On
@@ -149,6 +152,7 @@ impl BarConfig {
         Self {
             // Islands on the wallpaper: what this shell has always drawn.
             background: false,
+            margin: Margin::standard(false),
             bare: vec![Slot::Tray, Slot::Fixed(ModuleId::PowerProfile)],
             left: vec![
                 fixed(ModuleId::Workspaces),
@@ -264,6 +268,10 @@ pub(crate) fn parse(text: &str) -> (BarConfig, Vec<String>) {
 
     let mut lanes = BarConfig::standard();
     let mut seen = (false, false, false, false, false);
+    // Collected rather than applied, and resolved once the whole file has been read. What a side
+    // falls back to depends on whether the bar has a ground, and `background` may be written
+    // after `[bar.margin]` — so a side answered as it was read would answer to half the file.
+    let mut margins: [Option<f32>; 4] = [None; 4];
     let mut table: Option<String> = None;
     let mut pending: Option<(String, String)> = None;
 
@@ -308,6 +316,10 @@ pub(crate) fn parse(text: &str) -> (BarConfig, Vec<String>) {
         let (key, value) = (key.trim().to_owned(), value.trim().to_owned());
         match table.as_deref() {
             Some("bar") => {}
+            Some("bar.margin") => {
+                apply_margin(&key, &value, line, &mut margins, &mut complaints);
+                continue;
+            }
             _ => {
                 complaints.push(format!(
                     "line {line}: `{key}` is outside [bar] and was ignored"
@@ -324,6 +336,21 @@ pub(crate) fn parse(text: &str) -> (BarConfig, Vec<String>) {
 
     if let Some((key, _)) = pending {
         complaints.push(format!("`{key}` was never closed"));
+    }
+
+    // Now that the ground is known: every side the file did not name takes this shell's answer
+    // for the bar it asked for, and a bar with a plate hangs evenly.
+    lanes.margin = Margin::standard(lanes.background);
+    let sides = [
+        &mut lanes.margin.top,
+        &mut lanes.margin.bottom,
+        &mut lanes.margin.left,
+        &mut lanes.margin.right,
+    ];
+    for (side, given) in sides.into_iter().zip(margins) {
+        if let Some(given) = given {
+            *side = given;
+        }
     }
     (lanes, complaints)
 }
@@ -344,6 +371,46 @@ fn strip_comment(line: &str) -> &str {
 /// Whether a value has as many closing brackets as opening ones.
 fn balanced(value: &str) -> bool {
     value.matches('[').count() == value.matches(']').count()
+}
+
+/// One side of the bar's inset, in whole logical pixels.
+///
+/// Bounded, because this becomes the exclusive zone: the room the bar reserves is room no window
+/// can reach into, and a margin is the wallpaper a bar floats on rather than a way to hand the
+/// bar the screen. A number past the cap is refused with its own line rather than clamped
+/// silently, so a mistyped digit is something a person is told about.
+const MAX_MARGIN: f32 = 64.0;
+
+fn apply_margin(
+    key: &str,
+    value: &str,
+    line: usize,
+    margins: &mut [Option<f32>; 4],
+    complaints: &mut Vec<String>,
+) {
+    let index = match key {
+        "top" => 0,
+        "bottom" => 1,
+        "left" => 2,
+        "right" => 3,
+        other => {
+            complaints.push(format!(
+                "line {line}: `{other}` is not a side; [bar.margin] takes top, bottom, left, right"
+            ));
+            return;
+        }
+    };
+    let Ok(given) = value.trim().parse::<f32>() else {
+        complaints.push(format!("line {line}: `{key}` is not a number"));
+        return;
+    };
+    if !(0.0..=MAX_MARGIN).contains(&given) {
+        complaints.push(format!("line {line}: `{key}` is outside 0 to {MAX_MARGIN}"));
+        return;
+    }
+    if margins[index].replace(given).is_some() {
+        complaints.push(format!("line {line}: `{key}` was already given"));
+    }
 }
 
 fn apply(
@@ -727,6 +794,91 @@ mod tests {
             vec![Group::alone(Slot::Fixed(ModuleId::Date))],
             "the rest of the file still stands"
         );
+    }
+
+    /// Each side of the inset, named on its own.
+    #[test]
+    fn the_file_holds_the_bar_in_from_each_edge_by_itself() {
+        let (config, complaints) = parse(
+            r#"
+            [bar]
+            background = true
+
+            [bar.margin]
+            top    = 8
+            bottom = 4
+            left   = 12
+            right  = 12
+            "#,
+        );
+        assert!(complaints.is_empty(), "{complaints:?}");
+        assert_eq!(config.margin.top, 8.0);
+        assert_eq!(config.margin.bottom, 4.0);
+        assert_eq!(config.margin.left, 12.0);
+        assert_eq!(config.margin.right, 12.0);
+    }
+
+    /// A side nobody named takes this shell's answer for the bar the file asked for.
+    ///
+    /// Resolved after the whole file is read, and it has to be. What a side falls back to depends
+    /// on whether there is a ground — the islands hang from the screen edge and the plate hangs
+    /// evenly — and `background` may be written after `[bar.margin]`. Answered as it was read, a
+    /// side would answer to half the file.
+    #[test]
+    fn a_side_nobody_named_follows_the_ground_the_file_asked_for() {
+        let (grounded, complaints) = parse(
+            r#"
+            [bar.margin]
+            left = 20
+
+            [bar]
+            background = true
+            "#,
+        );
+        assert!(complaints.is_empty(), "{complaints:?}");
+        assert_eq!(grounded.margin.left, 20.0, "what the file named");
+        assert_eq!(
+            Margin {
+                left: Margin::standard(true).left,
+                ..grounded.margin
+            },
+            Margin::standard(true),
+            "and every other side is the answer for a bar with a ground"
+        );
+
+        let (bare, _) = parse("[bar.margin]\nleft = 20\n");
+        assert_eq!(bare.margin.top, Margin::standard(false).top);
+        assert_ne!(
+            bare.margin.top, grounded.margin.top,
+            "the two bars do not hang the same way"
+        );
+    }
+
+    /// A side that is not a number, not a side, or out of range costs its own line and no more.
+    #[test]
+    fn a_margin_the_shell_cannot_use_costs_only_its_own_line() {
+        for (written, wanted) in [
+            ("top = wide", "not a number"),
+            ("sideways = 4", "not a side"),
+            ("top = -4", "outside"),
+            ("top = 500", "outside"),
+        ] {
+            let (config, complaints) = parse(&format!(
+                "[bar]\nright = [\"date\"]\n[bar.margin]\n{written}\n"
+            ));
+            assert_eq!(complaints.len(), 1, "{written}: {complaints:?}");
+            assert!(complaints[0].contains(wanted), "{written}: {complaints:?}");
+            assert_eq!(
+                config.margin,
+                Margin::standard(false),
+                "{written}: the inset is left as this shell draws it"
+            );
+            assert_eq!(
+                config.right,
+                vec![Group::alone(Slot::Fixed(ModuleId::Date))],
+                "{written}: the rest of the file still stands"
+            );
+        }
     }
 
     /// Both spellings of the middle, because people write both.

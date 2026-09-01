@@ -3,7 +3,7 @@
 //! The bars share the runtime's poll cycle, renderer, and layer shell. This module owns which
 //! outputs have a bar and what the clock currently reads; the runtime owns the Wayland calls.
 
-use crate::bar::layout::{BAR_HEIGHT, BarZone};
+use crate::bar::layout::{BarZone, Margin, bar_height};
 use crate::bar::model::Workspace;
 use crate::platform::hyprland_ipc::{parse_active_workspaces, parse_workspaces};
 use crate::platform::local_time::{local_time, seconds_to_next_minute};
@@ -19,9 +19,21 @@ use std::time::Duration;
 /// bar never has to learn the output's width to fill it.
 pub(crate) const BAR_ANCHOR: u32 = 1 | 4 | 8;
 /// Zero width means "as wide as the anchors imply".
-pub(crate) const BAR_SIZE: (u32, u32) = (0, BAR_HEIGHT);
+///
+/// The height answers to the file now: a bar with a ground under it is taller by that plate's own
+/// padding, and a margin somebody widened is room the bar actually takes.
+pub(crate) fn bar_size(margin: Margin, ground: bool) -> (u32, u32) {
+    (0, bar_height(margin, ground))
+}
+
 /// Reserving the bar's own height keeps maximized windows from sitting underneath it.
-pub(crate) const BAR_EXCLUSIVE_ZONE: i32 = BAR_HEIGHT as i32;
+///
+/// The whole height, margins included. A floating bar's margin is not spare room for a window to
+/// reach into — it is the wallpaper the bar is floating on, and a window sitting in it would be
+/// under the bar rather than beside it.
+pub(crate) fn bar_exclusive_zone(margin: Margin, ground: bool) -> i32 {
+    bar_height(margin, ground) as i32
+}
 
 /// One bar, bound to the output it belongs to.
 pub(crate) struct Bar {
@@ -527,8 +539,32 @@ mod tests {
         // Three anchored edges plus a zero width is how a layer surface is told to span the
         // output without the client ever measuring it.
         assert_eq!(BAR_ANCHOR, 13);
-        assert_eq!(BAR_SIZE, (0, BAR_HEIGHT));
-        assert_eq!(BAR_EXCLUSIVE_ZONE, BAR_HEIGHT as i32);
+        let standard = (Margin::standard(false), false);
+        assert_eq!(
+            bar_size(standard.0, standard.1),
+            (0, bar_height(standard.0, standard.1))
+        );
+        assert_eq!(
+            bar_exclusive_zone(standard.0, standard.1),
+            bar_height(standard.0, standard.1) as i32
+        );
+
+        // Held against a bar that is not the standard one, because the standard one's height is
+        // the number this used to be written as: a zone that ignored its argument entirely would
+        // still match it, and a floating bar would hand its own margin back to the windows.
+        let floating = (Margin::standard(true), true);
+        assert_ne!(
+            bar_exclusive_zone(floating.0, floating.1),
+            bar_exclusive_zone(standard.0, standard.1)
+        );
+        assert_eq!(
+            bar_exclusive_zone(floating.0, floating.1),
+            bar_height(floating.0, floating.1) as i32
+        );
+        assert_eq!(
+            bar_size(floating.0, floating.1),
+            (0, bar_height(floating.0, floating.1))
+        );
     }
 
     #[test]
@@ -588,7 +624,7 @@ mod tests {
             surface: LayerSurface {
                 surface,
                 width: 640,
-                height: BAR_HEIGHT as i32,
+                height: bar_height(Margin::standard(false), false) as i32,
                 ..LayerSurface::default()
             },
         });
@@ -597,7 +633,10 @@ mod tests {
 
         let bar = &bars.bars()[0].surface;
         assert_eq!(bar.scale, SurfaceScale::Integer(2));
-        assert_eq!(bar.physical_size(), Some((1280, BAR_HEIGHT as i32 * 2)));
+        assert_eq!(
+            bar.physical_size(),
+            Some((1280, bar_height(Margin::standard(false), false) as i32 * 2))
+        );
         assert!(bar.pacing.is_dirty());
     }
 

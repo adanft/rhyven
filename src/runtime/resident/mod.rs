@@ -7165,6 +7165,41 @@ mod tests {
         runtime.bar_config = floating;
         assert_eq!(runtime.bar_colors().ground, None);
 
+        // And the inset: the geometry every press, hover and frame is placed against has to be
+        // built from the file too, not from this shell's own answer.
+        let (held_in, complaints) = config::parse(
+            "[bar]\nbackground = true\n[bar.margin]\ntop = 20\nleft = 20\nbottom = 20\nright = 20\n",
+        );
+        assert!(complaints.is_empty(), "{complaints:?}");
+        runtime.bar_config = held_in;
+        assert_ne!(
+            runtime.bar_layout(1920.0),
+            crate::bar::layout::BarLayout::new(1920.0),
+            "a file holding the bar in has to reach the geometry it is placed against"
+        );
+        assert_eq!(
+            runtime.bar_layout(1920.0),
+            crate::bar::layout::BarLayout::sized(1920.0, runtime.bar_config.margin, true)
+        );
+        // And the surface itself: a bar held further in is taller, and reserves that height.
+        // Both read while the file is still the held-in one — checked after a reset they would
+        // agree at this shell's own numbers whatever they had ignored.
+        let held_in = runtime.bar_surface_size();
+        assert_eq!(
+            runtime.bar_reserved_height(),
+            held_in.1 as i32,
+            "the room a bar reserves is the room it takes"
+        );
+        runtime.bar_config = config::parse("[bar]\n").0;
+        assert!(
+            held_in.1 > runtime.bar_surface_size().1,
+            "a file holding the bar in has to reach the size the surface asks for"
+        );
+        assert!(
+            runtime.bar_reserved_height() < held_in.1 as i32,
+            "and the room it reserves follows it"
+        );
+
         assert_notification_runtime_remains_alive(&mut runtime);
     }
 
