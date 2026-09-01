@@ -200,13 +200,22 @@ pub(crate) const fn starts_island(id: ModuleId) -> bool {
 ///
 /// A tray icon is an application's own mark, already carrying that application's colours and
 /// already a shape somebody else designed; a plate behind it frames their artwork in the shell's
-/// furniture. The power profile is one glyph that is entirely its own state — a plate would be
-/// saying "here is a control" around something already saying what it is.
+/// furniture.
+///
+/// The power profile and the door into the control centre are the row's two marks drawn a size
+/// up, and they are a pair in both of the decisions that makes — the slot they are given and the
+/// size they are set at. A plate under one of them and not the other was the only place they
+/// parted, and nothing said why. Neither is a reading: the profile is one glyph that is entirely
+/// its own state, the door is a way through, and a plate around either says "here is a control"
+/// about something already saying so.
 ///
 /// They still take their place in the row and their gaps from it. The only thing they give up
 /// is the ground under them.
 pub(crate) const fn floats_free(id: ModuleId) -> bool {
-    matches!(id, ModuleId::Tray(_) | ModuleId::PowerProfile)
+    matches!(
+        id,
+        ModuleId::Tray(_) | ModuleId::PowerProfile | ModuleId::ControlCenter
+    )
 }
 
 /// A module is always a glyph, optionally followed by formatted readings. It carries no unit, no

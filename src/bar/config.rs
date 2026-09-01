@@ -14,7 +14,7 @@
 //! ignoring them.
 
 use super::layout::{BarShape, Edges, Rounding, standard_margin};
-use super::model::{ModuleContent, ModuleId, starts_island};
+use super::model::{ModuleContent, ModuleId, floats_free, starts_island};
 
 /// Far past any bar anyone arranges. Read before parsing, so a replaced file is refused whole
 /// rather than half-read.
@@ -129,13 +129,19 @@ pub(crate) struct BarConfig {
     /// a plate is one rung above whatever it sits on, and with a ground beneath it that is no
     /// longer the wallpaper.
     pub(crate) background: bool,
-    /// The modules nothing is drawn under, wherever they sit.
+    /// The modules the file said nothing is drawn under, and nothing when it did not say.
     ///
-    /// A list of its own rather than a property of a group, because that is what it is: a tray
-    /// icon carries an application's own mark and the power profile is one glyph entirely its own
-    /// state, and neither wants a plate in any lane. Naming it replaces this list rather than
-    /// adding to it, the way naming a lane replaces that lane — so `bare = []` plates everything.
-    pub(crate) bare: Vec<Slot>,
+    /// A list of its own rather than a property of a group, because that is what it is: neither a
+    /// tray icon nor either of the marks the row draws a size up wants a plate in any lane.
+    /// Naming it replaces this shell's own answer rather than adding to it, the way naming a lane
+    /// replaces that lane — so `bare = []` plates everything.
+    ///
+    /// An option rather than a list this shell fills in, because [`Self::arrange`]
+    /// overwrites what a module was built with: a list here would be the only answer that ever
+    /// reached a bar, while [`floats_free`] carried the same decision beside it and never decided
+    /// anything. Written both ways they could disagree, and one of them would be the one nobody
+    /// saw. Nothing here means that one owner.
+    pub(crate) bare: Option<Vec<Slot>>,
     pub(crate) left: Vec<Group>,
     /// What sits in the middle, the clock among it. Split at the clock when it is placed, so the
     /// entries before it and after it end up either side of its plate.
@@ -154,7 +160,7 @@ impl BarConfig {
             // Islands on the wallpaper: what this shell has always drawn.
             background: false,
             shape: BarShape::standard(),
-            bare: vec![Slot::Tray, Slot::Fixed(ModuleId::PowerProfile)],
+            bare: None,
             left: vec![
                 fixed(ModuleId::Workspaces),
                 fixed(ModuleId::Processor),
@@ -190,7 +196,7 @@ impl BarConfig {
     /// A module the pool holds and neither lane names is dropped. That is how a module is removed.
     pub(crate) fn arrange(&self, pool: Vec<ModuleContent>) -> Arranged {
         let mut pool: Vec<Option<ModuleContent>> = pool.into_iter().map(Some).collect();
-        let bare = &self.bare;
+        let bare = self.bare.as_deref();
         let mut take = |groups: &[Group]| {
             let mut taken: Vec<ModuleContent> = Vec::new();
             for group in groups {
@@ -217,7 +223,10 @@ impl BarConfig {
                     } else {
                         starts_island(module.id)
                     };
-                    module.plated = !bare.iter().any(|slot| slot.holds(module.id));
+                    module.plated = match bare {
+                        Some(named) => !named.iter().any(|slot| slot.holds(module.id)),
+                        None => !floats_free(module.id),
+                    };
                 }
             }
             taken
@@ -494,7 +503,7 @@ fn apply(
             if std::mem::replace(&mut seen.3, true) {
                 complaints.push(format!("line {line}: `bare` was already given"));
             }
-            lanes.bare = slots.into_iter().flat_map(|group| group.slots).collect();
+            lanes.bare = Some(slots.into_iter().flat_map(|group| group.slots).collect());
         }
         "left" => {
             if std::mem::replace(&mut seen.0, true) {
@@ -1232,20 +1241,28 @@ mod tests {
     /// A tray icon is an application's own mark and the power profile is one glyph entirely its
     /// own state. Both went bare before any file could ask, and a flat lane leaves them that way.
     #[test]
-    fn a_flat_lane_keeps_the_two_this_shell_never_plates() {
-        let (lanes, _) = parse("[bar]\nleft = [\"processor\", \"tray\"]\n");
+    fn a_flat_lane_keeps_the_three_this_shell_never_plates() {
+        let (lanes, _) = parse(
+            "[bar]\ncenter = []\nleft = [\"processor\", \"tray\", \"power-profile\", \"control-center\"]\n",
+        );
         let mut pool = pool();
         pool.push(module(ModuleId::PowerProfile));
+        pool.push(module(ModuleId::ControlCenter));
         let arranged = lanes.arrange(pool);
-        let plated: Vec<bool> = arranged.left.iter().map(|m| m.plated).collect();
-        assert_eq!(
-            ids(&arranged.left).len(),
-            3,
-            "the processor and both tray items"
-        );
+        let plated: Vec<(ModuleId, bool)> = arranged
+            .left
+            .iter()
+            .map(|module| (module.id, module.plated))
+            .collect();
         assert_eq!(
             plated,
-            vec![true, false, false],
+            vec![
+                (ModuleId::Processor, true),
+                (ModuleId::Tray(1), false),
+                (ModuleId::Tray(2), false),
+                (ModuleId::PowerProfile, false),
+                (ModuleId::ControlCenter, false),
+            ],
             "only the reading is plated"
         );
     }

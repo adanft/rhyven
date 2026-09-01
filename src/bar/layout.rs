@@ -2722,6 +2722,47 @@ mod tests {
         assert_eq!(bare.island_top(), grounded.island_top());
     }
 
+    /// The two marks the row draws a size up carry no plate.
+    ///
+    /// Three decisions about the same pair — the slot each is given, the size each is set at, and
+    /// whether anything is drawn under it. They agreed on the first two and parted on the third,
+    /// with nothing anywhere saying why: the door into the control centre sat on a plate and the
+    /// power profile beside it did not.
+    ///
+    /// Neither is a reading. The profile is one glyph that is entirely its own state, the door is
+    /// a way through, and a plate around either says "here is a control" about something already
+    /// saying so. A file may still ask for one — that is what naming them outside `bare` means.
+    #[test]
+    fn the_marks_drawn_a_size_up_carry_no_plate() {
+        let flanks = [ModuleId::ControlCenter, ModuleId::PowerProfile];
+        for id in flanks {
+            let module = ModuleContent::glyph(id, "x", ModuleTint::Normal);
+            assert_eq!(
+                glyph_slot_width(&module),
+                FLANK_SLOT_WIDTH,
+                "{id:?} is given the wider slot"
+            );
+            assert_eq!(
+                glyph_size(&module),
+                FLANK_GLYPH_SIZE,
+                "{id:?} is set larger"
+            );
+            assert!(
+                !module.plated,
+                "{id:?} is drawn a size up and still sits on a plate"
+            );
+        }
+
+        // And the row's readings are the other way on all three, which is what makes it a pair
+        // rather than a list of exceptions.
+        for id in [ModuleId::Processor, ModuleId::Date, ModuleId::Clock] {
+            let module = ModuleContent::glyph(id, "x", ModuleTint::Normal);
+            assert_eq!(glyph_slot_width(&module), MODULE_GLYPH_WIDTH);
+            assert_eq!(glyph_size(&module), LABEL_SIZE);
+            assert!(module.plated, "{id:?} is a reading and reads on a plate");
+        }
+    }
+
     /// A ground costs the bar no room at all.
     ///
     /// It is painted under the row rather than around it, so turning one on changes what is drawn
