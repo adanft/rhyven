@@ -1807,14 +1807,14 @@ impl ResidentRuntime {
     /// The split follows what a module is, not where it fits: the left cluster reports on this
     /// machine's own load, and the right cluster reports on everything the machine talks to —
     /// devices, links, and the notifications they produce.
-    fn bar_modules(&self) -> (Vec<ModuleContent>, Vec<ModuleContent>) {
-        let mut left = vec![
+    pub(super) fn bar_modules(&self) -> (Vec<ModuleContent>, Vec<ModuleContent>) {
+        let mut pool = vec![
             bar_modules::processor(self.stats.cpu()),
             bar_modules::ram(self.stats.memory()),
         ];
         // Tray items sit with the load readings rather than with the devices: they belong to
         // applications running on this machine, which is what the left cluster is about.
-        left.extend(self.tray.iter().filter_map(|item| {
+        pool.extend(self.tray.iter().filter_map(|item| {
             let handle = *self.tray_handles.get(&item.key())?;
             Some(bar_modules::tray(handle, item))
         }));
@@ -1823,27 +1823,30 @@ impl ResidentRuntime {
         // rather than merely uninformative.
         // Throughput only appears while something is actually routed: a machine with no default
         // route has no link to report on, and `0B 0B` would suggest an idle one that works.
-        let mut right = Vec::new();
         if self.traffic.interface().is_some() {
-            right.push(bar_modules::network_throughput(self.traffic.throughput()));
+            pool.push(bar_modules::network_throughput(self.traffic.throughput()));
         }
-        right.extend(bar_modules::wifi(
+        pool.extend(bar_modules::wifi(
             self.services.wireless.as_ref(),
             self.services.wireless_enabled,
         ));
-        right.extend(
+        pool.extend(
             self.services
                 .bluetooth
                 .map(|state| bar_modules::bluetooth(state, self.services.bluetooth_connected)),
         );
-        right.push(bar_modules::sound(self.audio.sink));
-        right.extend(self.backlight.map(bar_modules::backlight));
-        right.extend(self.battery.map(bar_modules::battery));
-        right.push(bar_modules::microphone(self.audio.source));
+        pool.push(bar_modules::sound(self.audio.sink));
+        pool.extend(self.backlight.map(bar_modules::backlight));
+        pool.extend(self.battery.map(bar_modules::battery));
+        pool.push(bar_modules::microphone(self.audio.source));
         let indicator = self.dbus.is_some().then(|| {
             IndicatorState::resolve(self.state.dnd_enabled(), !self.state.history().is_empty())
         });
-        right.extend(bar_modules::right_edge(self.bars.date(), indicator));
+        pool.extend(bar_modules::right_edge(self.bars.date(), indicator));
+        // What this machine can show, sorted into what somebody asked to see. Both are needed: a
+        // lane naming a battery a desktop does not have draws nothing, and hardware no lane names
+        // is not drawn either.
+        let (mut left, mut right) = self.bar_lanes.arrange(pool);
         // Stamped as the lists leave, so the render, press, and hover paths all budget the same
         // widths for the same strings. A string the cache has not met yet keeps `None` and the
         // layout's own budget until a paint measures it.

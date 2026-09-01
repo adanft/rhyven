@@ -536,6 +536,13 @@ struct ResidentRuntime {
     backlight: Option<Brightness>,
     /// Absent on a machine with no battery, for the same reason.
     battery: Option<Battery>,
+    /// Which modules the bar shows, and in what order.
+    ///
+    /// Read once at start. Unlike the theme, which a person changes from inside this shell, the
+    /// arrangement is a file they edit — and this shell does not yet reread it, so a change takes
+    /// a restart. Cached here rather than read per tick for the reason the theme is: a bar tick
+    /// touching the filesystem is a bar tick that can stall.
+    bar_lanes: crate::bar::config::Lanes,
     /// The palette every bar draws with.
     ///
     /// Unlike an overlay, this process does not exit, so watcher invalidations update this cached
@@ -1034,6 +1041,7 @@ impl ResidentRuntime {
             backlight: None,
             battery: None,
             theme,
+            bar_lanes: preferences::bar_lanes(),
             theme_from_catalogue_file,
             #[cfg(test)]
             theme_loader: None,
@@ -7062,6 +7070,44 @@ mod tests {
             "a folded sample is answered by the change that folded it, not owed again"
         );
         let _ = release_tx.try_send(());
+        assert_notification_runtime_remains_alive(&mut runtime);
+    }
+
+    /// The arrangement a file asked for is the arrangement the bar draws.
+    ///
+    /// The pure half of this is tested where it lives; what is tested here is the wiring, which
+    /// was not: the call could be dropped entirely — every module handed to the left cluster and
+    /// none to the right — and the whole suite still passed.
+    #[test]
+    fn the_bar_draws_the_lanes_the_configuration_asked_for() {
+        use crate::bar::config;
+        use crate::bar::model::ModuleId;
+
+        let mut runtime = runtime_with_notification();
+        let ids = |modules: &[crate::bar::model::ModuleContent]| {
+            modules.iter().map(|module| module.id).collect::<Vec<_>>()
+        };
+
+        // Two readings this machine always has, swapped across the clusters.
+        let (lanes, complaints) =
+            config::parse("[bar]\nleft = [\"sound\"]\nright = [\"ram\", \"processor\"]\n");
+        assert!(complaints.is_empty(), "{complaints:?}");
+        runtime.bar_lanes = lanes;
+        let (left, right) = runtime.bar_modules();
+        assert_eq!(ids(&left), vec![ModuleId::Sound]);
+        assert_eq!(ids(&right), vec![ModuleId::Ram, ModuleId::Processor]);
+
+        // And a lane that names nothing draws nothing, which is how a module is removed.
+        let (empty, _) = config::parse("[bar]\nleft = []\nright = []\n");
+        runtime.bar_lanes = empty;
+        let (left, right) = runtime.bar_modules();
+        assert!(left.is_empty() && right.is_empty());
+
+        // The default is not the empty case in disguise: it draws both clusters.
+        runtime.bar_lanes = config::Lanes::standard();
+        let (left, right) = runtime.bar_modules();
+        assert!(ids(&left).contains(&ModuleId::Processor));
+        assert!(ids(&right).contains(&ModuleId::Sound));
         assert_notification_runtime_remains_alive(&mut runtime);
     }
 

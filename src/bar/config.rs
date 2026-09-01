@@ -1,0 +1,550 @@
+//! Which modules the bar shows, in the order a person wrote down.
+//!
+//! Order and presence only. What a module *says* is not configurable here and a spacing is not
+//! either — those are the next questions, and answering them early would fix a shape for them
+//! before anyone has asked one.
+//!
+//! Absence of a file is not a state to handle: [`Lanes::standard`] is the order this shell has
+//! always drawn, so a machine with no configuration and a machine whose configuration names
+//! exactly that order run the same code down the same path.
+//!
+//! A name this shell does not know is skipped and reported rather than refusing the file. The
+//! cost of the two is not symmetric: a skipped name loses one module, which the person can see
+//! and fix, while a refused file loses every choice they made and looks exactly like the shell
+//! ignoring them.
+
+use super::model::{ModuleContent, ModuleId};
+
+/// Far past any bar anyone arranges. Read before parsing, so a replaced file is refused whole
+/// rather than half-read.
+pub(crate) const MAX_BYTES: usize = 4096;
+/// More entries than there are modules, several times over. A list longer than this is not a bar
+/// somebody arranged.
+const MAX_ENTRIES: usize = 64;
+
+/// One entry of a lane.
+///
+/// Not a [`ModuleId`], because a tray item's id carries the handle the runtime assigned it and a
+/// person writing a file has no handle to write. `tray` names every item at once, which is also
+/// what somebody means by it.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum Slot {
+    /// One module, named exactly.
+    Fixed(ModuleId),
+    /// Every tray item, keeping the order the applications were discovered in.
+    Tray,
+}
+
+impl Slot {
+    /// The name a person writes for this slot, and the only spelling this shell answers to.
+    const NAMES: [(&'static str, Self); 12] = [
+        ("processor", Self::Fixed(ModuleId::Processor)),
+        ("ram", Self::Fixed(ModuleId::Ram)),
+        ("tray", Self::Tray),
+        // Named for the reading rather than for the subject: `network` beside a `wifi` entry reads
+        // as a second wireless indicator, and this is the bytes moving in either direction.
+        ("throughput", Self::Fixed(ModuleId::NetworkThroughput)),
+        ("wifi", Self::Fixed(ModuleId::Wifi)),
+        ("bluetooth", Self::Fixed(ModuleId::Bluetooth)),
+        ("sound", Self::Fixed(ModuleId::Sound)),
+        ("microphone", Self::Fixed(ModuleId::Microphone)),
+        ("backlight", Self::Fixed(ModuleId::Backlight)),
+        ("battery", Self::Fixed(ModuleId::Battery)),
+        ("date", Self::Fixed(ModuleId::Date)),
+        ("notifications", Self::Fixed(ModuleId::Notifications)),
+    ];
+
+    fn named(name: &str) -> Option<Self> {
+        Self::NAMES
+            .iter()
+            .find(|(known, _)| *known == name)
+            .map(|(_, slot)| *slot)
+    }
+
+    /// Whether a module the runtime built belongs in this slot.
+    const fn holds(self, id: ModuleId) -> bool {
+        match self {
+            Self::Fixed(wanted) => matches!(
+                (wanted, id),
+                (ModuleId::Processor, ModuleId::Processor)
+                    | (ModuleId::Ram, ModuleId::Ram)
+                    | (ModuleId::NetworkThroughput, ModuleId::NetworkThroughput)
+                    | (ModuleId::Wifi, ModuleId::Wifi)
+                    | (ModuleId::Bluetooth, ModuleId::Bluetooth)
+                    | (ModuleId::Sound, ModuleId::Sound)
+                    | (ModuleId::Microphone, ModuleId::Microphone)
+                    | (ModuleId::Backlight, ModuleId::Backlight)
+                    | (ModuleId::Battery, ModuleId::Battery)
+                    | (ModuleId::Date, ModuleId::Date)
+                    | (ModuleId::Notifications, ModuleId::Notifications)
+            ),
+            Self::Tray => matches!(id, ModuleId::Tray(_)),
+        }
+    }
+}
+
+/// The two clusters the bar draws, each in its own reading order.
+///
+/// The clock and its two flanks are not here. They are not a cluster: the control-centre button
+/// and the power profile sit either side of the clock and move with it, so listing them among the
+/// readings would offer a placement the bar cannot honour.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct Lanes {
+    pub(crate) left: Vec<Slot>,
+    pub(crate) right: Vec<Slot>,
+}
+
+impl Lanes {
+    /// What this shell draws when nobody has said otherwise.
+    ///
+    /// The split follows what a module is: the left cluster reports on this machine's own load,
+    /// the right on everything it talks to — devices, links, and the notifications they produce.
+    pub(crate) fn standard() -> Self {
+        let fixed = |id| Slot::Fixed(id);
+        Self {
+            left: vec![fixed(ModuleId::Processor), fixed(ModuleId::Ram), Slot::Tray],
+            right: vec![
+                fixed(ModuleId::NetworkThroughput),
+                fixed(ModuleId::Wifi),
+                fixed(ModuleId::Bluetooth),
+                fixed(ModuleId::Sound),
+                fixed(ModuleId::Backlight),
+                fixed(ModuleId::Battery),
+                fixed(ModuleId::Microphone),
+                fixed(ModuleId::Date),
+                fixed(ModuleId::Notifications),
+            ],
+        }
+    }
+
+    /// Sorts everything the runtime could build into the two clusters.
+    ///
+    /// The pool is what this machine *can* show and the lanes are what somebody *wants* shown, and
+    /// a module needs both. Hardware that is not there contributes nothing to the pool, so naming
+    /// a battery on a desktop is not an error — it is a preference the machine cannot satisfy, and
+    /// the same file works on the laptop it was written for.
+    ///
+    /// A module the pool holds and neither lane names is dropped. That is how a module is removed.
+    pub(crate) fn arrange(
+        &self,
+        pool: Vec<ModuleContent>,
+    ) -> (Vec<ModuleContent>, Vec<ModuleContent>) {
+        let mut pool: Vec<Option<ModuleContent>> = pool.into_iter().map(Some).collect();
+        let mut take = |slots: &[Slot]| {
+            let mut taken = Vec::new();
+            for slot in slots {
+                for held in &mut pool {
+                    if held.as_ref().is_some_and(|module| slot.holds(module.id))
+                        && let Some(module) = held.take()
+                    {
+                        taken.push(module);
+                        // A fixed slot names one module; only `tray` keeps looking.
+                        if !matches!(slot, Slot::Tray) {
+                            break;
+                        }
+                    }
+                }
+            }
+            taken
+        };
+        let left = take(&self.left);
+        let right = take(&self.right);
+        (left, right)
+    }
+}
+
+/// Reads the lanes out of a file, with everything it could not use.
+///
+/// The complaints are returned rather than logged here: this module is pure, and what a shell does
+/// about a line it did not understand — write it to a log, say nothing — belongs to whoever owns
+/// the log.
+pub(crate) fn parse(text: &str) -> (Lanes, Vec<String>) {
+    let mut complaints = Vec::new();
+    if text.len() > MAX_BYTES {
+        complaints.push(format!("bar.toml is larger than {MAX_BYTES} bytes"));
+        return (Lanes::standard(), complaints);
+    }
+
+    let mut lanes = Lanes::standard();
+    let mut seen = (false, false);
+    let mut table: Option<String> = None;
+    let mut pending: Option<(String, String)> = None;
+
+    for (number, raw) in text.lines().enumerate() {
+        let line = number + 1;
+        let content = strip_comment(raw).trim();
+        if content.is_empty() {
+            continue;
+        }
+
+        // A value that spans lines keeps collecting until its bracket closes.
+        if let Some((key, mut collected)) = pending.take() {
+            collected.push(' ');
+            collected.push_str(content);
+            if balanced(&collected) {
+                apply(
+                    &key,
+                    &collected,
+                    line,
+                    &mut lanes,
+                    &mut seen,
+                    &mut complaints,
+                );
+            } else {
+                pending = Some((key, collected));
+            }
+            continue;
+        }
+
+        if let Some(name) = content
+            .strip_prefix('[')
+            .and_then(|rest| rest.strip_suffix(']'))
+        {
+            table = Some(name.trim().to_owned());
+            continue;
+        }
+
+        let Some((key, value)) = content.split_once('=') else {
+            complaints.push(format!("line {line}: not a table header or a key"));
+            continue;
+        };
+        let (key, value) = (key.trim().to_owned(), value.trim().to_owned());
+        if table.as_deref() != Some("bar") {
+            complaints.push(format!(
+                "line {line}: `{key}` is outside [bar] and was ignored"
+            ));
+            continue;
+        }
+        if balanced(&value) {
+            apply(&key, &value, line, &mut lanes, &mut seen, &mut complaints);
+        } else {
+            pending = Some((key, value));
+        }
+    }
+
+    if let Some((key, _)) = pending {
+        complaints.push(format!("`{key}` was never closed"));
+    }
+    (lanes, complaints)
+}
+
+/// Everything before an unquoted `#`.
+fn strip_comment(line: &str) -> &str {
+    let mut quoted = false;
+    for (index, character) in line.char_indices() {
+        match character {
+            '"' => quoted = !quoted,
+            '#' if !quoted => return &line[..index],
+            _ => {}
+        }
+    }
+    line
+}
+
+/// Whether a value has as many closing brackets as opening ones.
+fn balanced(value: &str) -> bool {
+    value.matches('[').count() == value.matches(']').count()
+}
+
+fn apply(
+    key: &str,
+    value: &str,
+    line: usize,
+    lanes: &mut Lanes,
+    seen: &mut (bool, bool),
+    complaints: &mut Vec<String>,
+) {
+    let slots = match names(value, line, complaints) {
+        Some(slots) => slots,
+        None => return,
+    };
+    match key {
+        "left" => {
+            if std::mem::replace(&mut seen.0, true) {
+                complaints.push(format!("line {line}: `left` was already given"));
+            }
+            lanes.left = slots;
+        }
+        "right" => {
+            if std::mem::replace(&mut seen.1, true) {
+                complaints.push(format!("line {line}: `right` was already given"));
+            }
+            lanes.right = slots;
+        }
+        other => complaints.push(format!("line {line}: `{other}` is not a lane of this bar")),
+    }
+}
+
+/// The slots named by an array of strings, or nothing when the value is not one.
+fn names(value: &str, line: usize, complaints: &mut Vec<String>) -> Option<Vec<Slot>> {
+    let Some(inner) = value
+        .trim()
+        .strip_prefix('[')
+        .and_then(|rest| rest.strip_suffix(']'))
+    else {
+        complaints.push(format!(
+            "line {line}: a lane is a list of names in brackets"
+        ));
+        return None;
+    };
+    let mut slots = Vec::new();
+    for entry in inner.split(',') {
+        let entry = entry.trim();
+        if entry.is_empty() {
+            continue;
+        }
+        let Some(name) = entry
+            .strip_prefix('"')
+            .and_then(|rest| rest.strip_suffix('"'))
+            .filter(|name| !name.contains(['"', '\\']))
+        else {
+            complaints.push(format!("line {line}: {entry} is not a quoted name"));
+            continue;
+        };
+        match Slot::named(name) {
+            Some(slot) if slots.contains(&slot) => {
+                complaints.push(format!("line {line}: `{name}` is named twice"));
+            }
+            Some(slot) if slots.len() >= MAX_ENTRIES => {
+                complaints.push(format!("line {line}: more than {MAX_ENTRIES} entries"));
+                let _ = slot;
+            }
+            Some(slot) => slots.push(slot),
+            None => complaints.push(format!("line {line}: this shell has no `{name}` module")),
+        }
+    }
+    Some(slots)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::bar::model::ModuleTint;
+
+    fn module(id: ModuleId) -> ModuleContent {
+        ModuleContent::glyph(id, "x", ModuleTint::Normal)
+    }
+
+    /// Everything this shell can build, in the order the runtime builds it.
+    fn pool() -> Vec<ModuleContent> {
+        let mut pool = vec![
+            module(ModuleId::Processor),
+            module(ModuleId::Ram),
+            module(ModuleId::Tray(1)),
+            module(ModuleId::Tray(2)),
+        ];
+        pool.extend(
+            [
+                ModuleId::NetworkThroughput,
+                ModuleId::Wifi,
+                ModuleId::Bluetooth,
+                ModuleId::Sound,
+                ModuleId::Backlight,
+                ModuleId::Battery,
+                ModuleId::Microphone,
+                ModuleId::Date,
+                ModuleId::Notifications,
+            ]
+            .map(module),
+        );
+        pool
+    }
+
+    fn ids(modules: &[ModuleContent]) -> Vec<ModuleId> {
+        modules.iter().map(|module| module.id).collect()
+    }
+
+    /// A file nobody wrote draws the bar this shell has always drawn.
+    ///
+    /// The whole point of the default living here rather than in the parser: a machine with no
+    /// configuration and a machine whose file names exactly this order take the same path, so the
+    /// arrangement cannot quietly differ between them.
+    #[test]
+    fn no_file_at_all_arranges_the_bar_this_shell_has_always_drawn() {
+        let (left, right) = Lanes::standard().arrange(pool());
+        assert_eq!(
+            ids(&left),
+            vec![
+                ModuleId::Processor,
+                ModuleId::Ram,
+                ModuleId::Tray(1),
+                ModuleId::Tray(2)
+            ]
+        );
+        assert_eq!(
+            ids(&right),
+            vec![
+                ModuleId::NetworkThroughput,
+                ModuleId::Wifi,
+                ModuleId::Bluetooth,
+                ModuleId::Sound,
+                ModuleId::Backlight,
+                ModuleId::Battery,
+                ModuleId::Microphone,
+                ModuleId::Date,
+                ModuleId::Notifications,
+            ]
+        );
+
+        // And a file that writes that order down reaches the same place.
+        let (written, complaints) = parse(
+            r#"
+            [bar]
+            left  = ["processor", "ram", "tray"]
+            right = ["throughput", "wifi", "bluetooth", "sound", "backlight",
+                     "battery", "microphone", "date", "notifications"]
+            "#,
+        );
+        assert!(complaints.is_empty(), "{complaints:?}");
+        assert_eq!(written, Lanes::standard());
+    }
+
+    /// The three things this file is for.
+    #[test]
+    fn a_lane_can_be_reordered_shortened_and_moved_across() {
+        let (lanes, complaints) = parse(
+            r#"
+            [bar]
+            # Nothing on the left but what this machine is doing.
+            left  = ["tray", "processor"]
+            right = ["date", "battery", "ram"]
+            "#,
+        );
+        assert!(complaints.is_empty(), "{complaints:?}");
+        let (left, right) = lanes.arrange(pool());
+
+        // Reordered, and the tray still expands to every item it holds.
+        assert_eq!(
+            ids(&left),
+            vec![ModuleId::Tray(1), ModuleId::Tray(2), ModuleId::Processor]
+        );
+        // Reordered, and `ram` moved to the other cluster entirely.
+        assert_eq!(
+            ids(&right),
+            vec![ModuleId::Date, ModuleId::Battery, ModuleId::Ram]
+        );
+        // Removed: everything the pool held and neither lane named is simply not drawn.
+        for gone in [ModuleId::Wifi, ModuleId::Sound, ModuleId::Notifications] {
+            assert!(!ids(&left).contains(&gone) && !ids(&right).contains(&gone));
+        }
+    }
+
+    /// A module named twice is drawn once.
+    ///
+    /// Not a refusal: two lanes both naming `date` is somebody editing, and the shell cannot draw
+    /// one module in two places. The first lane to name it keeps it.
+    #[test]
+    fn a_module_named_in_both_lanes_is_drawn_in_the_first() {
+        let (lanes, _) = parse(
+            r#"
+            [bar]
+            left  = ["date"]
+            right = ["date", "battery"]
+            "#,
+        );
+        let (left, right) = lanes.arrange(pool());
+        assert_eq!(ids(&left), vec![ModuleId::Date]);
+        assert_eq!(ids(&right), vec![ModuleId::Battery]);
+    }
+
+    /// Hardware that is not there is not an error in a file.
+    ///
+    /// The same file has to work on the laptop it was written for and on the desktop beside it.
+    #[test]
+    fn naming_hardware_this_machine_does_not_have_is_not_an_error() {
+        let (lanes, complaints) = parse(
+            r#"
+            [bar]
+            left  = []
+            right = ["battery", "backlight", "date"]
+            "#,
+        );
+        assert!(complaints.is_empty(), "{complaints:?}");
+        // A desktop: no battery, no backlight in the pool at all.
+        let desktop = vec![module(ModuleId::Date), module(ModuleId::Sound)];
+        let (left, right) = lanes.arrange(desktop);
+        assert!(left.is_empty());
+        assert_eq!(ids(&right), vec![ModuleId::Date]);
+    }
+
+    /// A name this shell does not know costs one module, not the file.
+    #[test]
+    fn an_unknown_name_is_skipped_and_named_while_the_rest_stands() {
+        let (lanes, complaints) = parse(
+            r#"
+            [bar]
+            right = ["wifi", "weather", "date"]
+            "#,
+        );
+        assert_eq!(complaints.len(), 1);
+        assert!(complaints[0].contains("weather"), "{complaints:?}");
+        let (_, right) = lanes.arrange(pool());
+        assert_eq!(ids(&right), vec![ModuleId::Wifi, ModuleId::Date]);
+    }
+
+    /// Comments, blank lines, and a list that spans them.
+    #[test]
+    fn a_file_written_the_way_people_write_them_is_read() {
+        let (lanes, complaints) = parse(
+            r#"
+            # my bar
+            [bar]
+
+            left = [
+                "processor",   # the load
+                "ram",
+            ]
+
+            right = ["date"]   # nothing else on the right
+            "#,
+        );
+        assert!(complaints.is_empty(), "{complaints:?}");
+        assert_eq!(
+            lanes.left,
+            vec![Slot::Fixed(ModuleId::Processor), Slot::Fixed(ModuleId::Ram)]
+        );
+        assert_eq!(lanes.right, vec![Slot::Fixed(ModuleId::Date)]);
+    }
+
+    /// A `#` inside a name is part of the name, not the start of a comment.
+    #[test]
+    fn a_hash_inside_quotes_does_not_start_a_comment() {
+        let (_, complaints) = parse(
+            r#"
+            [bar]
+            left = ["ram#1"]
+            "#,
+        );
+        // The name is wrong, but it arrived whole rather than truncated to `["ram`.
+        assert_eq!(complaints.len(), 1);
+        assert!(complaints[0].contains("ram#1"), "{complaints:?}");
+    }
+
+    /// A lane outside `[bar]` is not silently obeyed, and not silently dropped either.
+    #[test]
+    fn a_lane_written_outside_the_table_is_reported_rather_than_obeyed() {
+        let (lanes, complaints) = parse("left = [\"date\"]\n");
+        assert_eq!(lanes, Lanes::standard(), "the default stands");
+        assert_eq!(complaints.len(), 1);
+        assert!(complaints[0].contains("[bar]"), "{complaints:?}");
+    }
+
+    /// Nothing a malformed file can say changes the bar into something undrawable.
+    #[test]
+    fn malformed_input_leaves_a_bar_that_still_draws() {
+        for text in [
+            "[bar]\nleft = date\n",
+            "[bar]\nleft = [\"date\"\n",
+            "[bar]\nleft\n",
+            "[bar]\nleft = [date]\n",
+            "\u{0}\u{0}\u{0}",
+            &"x".repeat(MAX_BYTES + 1),
+        ] {
+            let (lanes, complaints) = parse(text);
+            assert!(!complaints.is_empty(), "silently accepted: {text:?}");
+            // Whatever it said, the shell still has two lanes it can draw.
+            let (left, right) = lanes.arrange(pool());
+            assert!(left.len() + right.len() <= pool().len());
+        }
+    }
+}

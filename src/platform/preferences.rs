@@ -17,6 +17,7 @@ use super::secure_dir::{
     DirectoryAccess, atomic_replace_private, effective_uid, open_child, open_or_create_directory,
     open_owned_file, open_private_file, open_root_path, validate_directory_fd,
 };
+use crate::bar::config::{self as bar_config, Lanes};
 use crate::theme::catalogue_file;
 use crate::theme::{Catalogue, CatalogueTheme, Theme};
 use std::env;
@@ -28,6 +29,7 @@ use std::path::{Path, PathBuf};
 const CONFIG_HOME_FALLBACK: &str = ".config";
 const WAYFACE_DIRECTORY: &str = "wayface";
 const THEME_FILE: &str = "theme";
+const BAR_FILE: &str = "bar.toml";
 /// The catalogue of selectable themes, in the reference rice's own format. Absent on most
 /// machines: the shell ships its own and nobody has to write one.
 const THEMES_FILE: &str = "themes.json";
@@ -135,6 +137,37 @@ pub(crate) fn read_theme() -> (CatalogueRead, Option<String>) {
         return (CatalogueRead::Missing, None);
     };
     (read_catalogue_in(&directory), theme_in(&directory))
+}
+
+/// The bar's arrangement, as the person running this shell wrote it down.
+///
+/// Absent, unreadable or empty all mean the same thing and are not worth telling anybody about:
+/// almost nobody writes this file, and a line in the log for every start of every shell that does
+/// not is noise about a choice nobody made. What is worth saying is a file that exists and says
+/// something this shell could not use — every one of those complaints is written out, because the
+/// person is looking at a bar that is not what they asked for and has nothing else to go on.
+pub(crate) fn bar_lanes() -> Lanes {
+    let Some(directory) = open_existing_directory() else {
+        return Lanes::standard();
+    };
+    let Ok(file) = open_owned_file(directory.as_raw(), BAR_FILE) else {
+        return Lanes::standard();
+    };
+    let mut text = String::new();
+    let mut reader = std::fs::File::from(file);
+    if Read::by_ref(&mut reader)
+        .take(bar_config::MAX_BYTES as u64 + 1)
+        .read_to_string(&mut text)
+        .is_err()
+    {
+        log::line(Level::State, "bar.toml", "it could not be read");
+        return Lanes::standard();
+    }
+    let (lanes, complaints) = bar_config::parse(&text);
+    for complaint in &complaints {
+        log::line(Level::State, "bar.toml", complaint);
+    }
+    lanes
 }
 
 /// The theme in force: what is stored, resolved against the catalogue.
