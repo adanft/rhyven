@@ -782,9 +782,9 @@ impl Renderer {
         })
     }
 
-    /// [`Self::text_width`]'s vertical sibling: where this style's baseline sits below its
-    /// line box's centre. See `run_line_offset` for what that centres.
-    pub fn text_line_offset(&mut self, content: &str, style: TextStyle) -> Result<f32, String> {
+    /// [`Self::text_width`]'s vertical sibling: how far above the baseline a run's ink is
+    /// centred. See `run_ink_centre` for why ink, not the font's declared line.
+    pub fn text_ink_centre(&mut self, content: &str, style: TextStyle) -> Result<f32, String> {
         if style.size <= 0.0 || !style.size.is_finite() {
             return Err("text size must be positive".into());
         }
@@ -795,7 +795,7 @@ impl Renderer {
         let Some(fonts) = self.fonts.as_mut() else {
             return Err("font rasterizer could not be initialized".into());
         };
-        fonts.run_line_offset(TextRunRequest {
+        fonts.run_ink_centre(TextRunRequest {
             weight: style.weight,
             content,
             font_stack: style.font_stack,

@@ -524,21 +524,23 @@ impl FontRasterizer {
         Ok(logical.width as f32)
     }
 
-    /// How far below a line box's centre the baseline sits, for this run's font and size.
+    /// How far above the baseline this run's ink is centred.
     ///
-    /// The number that centres text the way a browser's `align-items: center` does: the box being
-    /// centred is the font's own line — ascent above the baseline, descent below — so every
-    /// string of one style shares one anchor and none of them jumps for the ink it happens to
-    /// carry. Half the ascent-descent difference is exactly that anchor.
+    /// The anchor that puts a run's actual pixels on a box's centre line — the same centre the
+    /// shell's marks are composed to, since a mark is cropped to its ink and centred. Centring
+    /// the font's declared line instead leaves text and marks on two different centres whenever
+    /// the font's metrics and its ink disagree, which is the misalignment every icon-font bar
+    /// ends up hand-tuning; centring declared metrics that lie is only as good as the lie.
     ///
-    /// From the logical extents, which span the font's declared line regardless of what the run
-    /// says — measuring "0" here answers for every reading.
-    pub fn run_line_offset(&mut self, request: TextRunRequest<'_>) -> Result<f32, String> {
-        // Derived from the metrics reader this file already validates, rather than reading the
-        // same extents a second way beside it. `descender` is negative below the baseline, so
-        // the half-difference is half the sum as this struct spells them.
-        let metrics = self.line_metrics(request)?;
-        Ok((metrics.ascender + metrics.descender) * 0.5)
+    /// Ask it about a run whose ink is stable across what will actually be drawn — the digits,
+    /// for a row of readings — and it is also an anchor nothing jumps on.
+    pub fn run_ink_centre(&mut self, request: TextRunRequest<'_>) -> Result<f32, String> {
+        let layout = self.create_layout(request)?;
+        let (ink, _) = layout.pixel_extents();
+        let baseline = layout.baseline_pixels()?;
+        // Ink y runs downward from the layout origin; the baseline sits below the ink of
+        // anything that stands on it, so this is positive for digits.
+        Ok(baseline as f32 - (ink.y as f32 + ink.height as f32 * 0.5))
     }
 
     /// The ink one shaped run actually paints, without painting it.
@@ -1233,19 +1235,19 @@ mod tests {
         assert!(analysis_run_is_visible(PANGO_ANALYSIS_FLAG_NEED_HYPHEN));
     }
 
-    /// The line anchor is a real distance below the line's centre, for a face that exists.
+    /// The digits' ink centres a real distance above the baseline, for a face that exists.
     ///
-    /// The baseline of every text face sits below its line box's centre — ascent outweighs
-    /// descent — and by less than half the size. Zero would mean the metric never reached the
-    /// numbers, and every reading on the bar would fall back to the budget forever while
-    /// claiming to be measured.
+    /// Digits stand on the baseline and reach toward the cap height, so their ink's centre is
+    /// above it — by more than nothing and less than the size. Zero would mean the measurement
+    /// never reached the ink, and every reading on the bar would fall back to the budget forever
+    /// while claiming to be measured.
     #[test]
-    fn the_line_anchor_sits_below_the_centre_and_within_the_size() {
+    fn the_digits_ink_centres_above_the_baseline_and_within_the_size() {
         let mut fonts = FontRasterizer::new().expect("font rasterizer should initialize");
         let offset = fonts
-            .run_line_offset(TextRunRequest {
+            .run_ink_centre(TextRunRequest {
                 weight: FontWeight::default(),
-                content: "0",
+                content: "0123456789",
                 font_stack: FontStack::UI,
                 pixel_size: 16,
                 maximum_width: None,
@@ -1256,8 +1258,11 @@ mod tests {
                 tints: &[],
             })
             .expect("a line has metrics");
-        assert!(offset > 0.0, "the baseline sits below the centre: {offset}");
-        assert!(offset < 8.0, "and within half the size: {offset}");
+        assert!(
+            offset > 0.0,
+            "digit ink stands above the baseline: {offset}"
+        );
+        assert!(offset < 16.0, "and within the size: {offset}");
     }
 
     #[test]

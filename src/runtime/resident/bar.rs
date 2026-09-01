@@ -1902,18 +1902,20 @@ impl ResidentRuntime {
             self.bar_value_widths.clear();
         }
         let style = value_measure_style();
-        // The font's own line anchor, once per style: what `align-items: center` centres. One
-        // string answers for every reading — the logical extents span the font's declared line,
-        // not the ink of what happened to be written.
+        // Where this font inks its digits, once per style: the readings are digit-dominated, so
+        // the digits' band is an anchor that is stable across every string actually drawn — and
+        // it is the same kind of centre the marks are composed to, which is what keeps a mark
+        // and the words beside it on one optical line. All ten digits, so one quirky glyph
+        // cannot tilt the band.
         if self.bar_text_anchor.is_none()
             && let Some(renderer) = self
                 .bars
                 .bars_mut()
                 .iter_mut()
                 .find_map(|bar| bar.surface.renderer.as_mut())
-            && let Ok(offset) = renderer.text_line_offset("0", style)
+            && let Ok(centre) = renderer.text_ink_centre("0123456789", style)
         {
-            self.bar_text_anchor = Some(offset / style.size);
+            self.bar_text_anchor = Some(centre / style.size);
         }
         for module in modules.iter_mut() {
             for index in 0..module.readings.len() {
