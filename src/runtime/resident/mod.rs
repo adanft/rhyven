@@ -7077,31 +7077,52 @@ mod tests {
         assert_notification_runtime_remains_alive(&mut runtime);
     }
 
-    /// Two panels opened from the same bar land at the same height.
+    /// What a bar opens lands at the same height under it.
     ///
-    /// They were twenty-one pixels apart, and the two halves of that are worth stating because
-    /// they are what makes it easy to get wrong again: an overlay covers the whole output and
-    /// ignores what the bar reserves, so it adds the seam to the end the bar told it; a layer
-    /// surface that respects that strip has already been moved to the bar's end, so its margin
-    /// is the seam and nothing more. Adding a gap to it adds one twice.
+    /// Three surfaces, two of them in another process, and each was carrying its own idea of how
+    /// far under the bar to sit — forty-five here, twenty-four on top of a strip the compositor
+    /// had already moved past there, six from the pressed icon in the third. Each number is
+    /// reasonable in the file that declares it. What is wrong is only visible with all three at
+    /// once, which is why this is held with all three at once.
+    ///
+    /// The two halves of the arithmetic are worth stating because they are what makes it easy to
+    /// get wrong again: an overlay covers the whole output and ignores what the bar reserves, so
+    /// it adds the seam to the end the bar told it; a layer surface that respects that strip has
+    /// already been moved to the bar's end, so its margin is the seam and nothing more.
     #[test]
-    fn the_center_and_the_control_centre_hang_at_the_same_height() {
+    fn everything_a_bar_opens_hangs_at_the_same_height_under_it() {
+        use crate::features::controlcenter;
+
         let runtime = runtime_with_notification();
-        let bar_bottom = runtime.bar_reserved_height() as f32;
+        let bar_bottom = runtime.bar_reserved_height();
 
-        // What the control centre computes for itself, out of what this bar tells it.
-        let overlay = bar_bottom + crate::features::controlcenter::scene::PANEL_GAP;
-        // What the compositor gives this one, plus what it asks for on top.
-        let layered = bar_bottom + runtime.center_margin_from_the_bar() as f32;
+        // The layer surface: already at the bar's end, so it adds the seam to nothing.
+        let center = bar_bottom as f32 + runtime.center_margin_from_the_bar() as f32;
 
-        assert_eq!(
-            layered, overlay,
-            "two panels from one bar cannot open at two heights"
+        // The control centre's overlay: the whole output, so it adds the seam to the end it was
+        // told.
+        let panel = controlcenter::scene::Layout::anchored_open(
+            1920,
+            1080,
+            960.0,
+            bar_bottom as f32,
+            &[],
+            0,
+            None,
         );
+
         assert_eq!(
-            runtime.center_margin_from_the_bar(),
-            crate::shared::ui::seam::UNDER_THE_BAR as i32,
-            "and the number they share is the seam, not a margin of its own"
+            panel.panel.y, center,
+            "the control centre and the center opened from one bar"
+        );
+        // The tray menu is the third and its scene is private to its own feature, which is right:
+        // widening a module so a test elsewhere can see it is a worse trade than pinning each
+        // surface to the shared seam where it lives. Its own test does that, and this holds the
+        // half that makes them all one answer.
+        assert_eq!(
+            runtime.center_margin_from_the_bar() as f32,
+            crate::shared::ui::seam::UNDER_THE_BAR,
+            "every one of them measures from the same seam"
         );
     }
 

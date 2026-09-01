@@ -49,8 +49,13 @@ const LEADING_SLOT: f32 = 16.0;
 /// Drawn when an entry names an icon that could not be found. A tile rather than nothing: the
 /// entry asked for a mark, and a blank where one was promised reads as a menu still loading.
 const ICON_FALLBACK: &str = "\u{f0eb}";
-/// How far the menu sits from the icon that opened it, and from the edges of the display.
-const ANCHOR_GAP: f32 = 6.0;
+/// How far the menu sits from the bar that opened it.
+///
+/// The same hairline the control centre and the notification center keep, from the same owner.
+/// It was six here and its own — the distance to the pressed icon's own edge, which is what this
+/// was anchored to before the bar started saying where it ends. Anchored to the bar and still
+/// keeping six, the menu opened three pixels below the two panels that open from the same bar.
+use crate::shared::ui::seam::UNDER_THE_BAR as ANCHOR_GAP;
 const SCREEN_MARGIN: f32 = 8.0;
 
 #[derive(Debug, Clone, Copy)]
@@ -496,6 +501,25 @@ fn text(
 mod tests {
     use super::*;
     use crate::platform::dbusmenu::Toggle;
+
+    /// The menu hangs the shared seam under the bar that opened it.
+    ///
+    /// Its own number was six — the distance to the pressed icon's edge, which is what this used
+    /// to be anchored to. The bar says where it ends now, and six under that put the menu three
+    /// pixels below the two panels that open from the same bar. Each of the three is reasonable
+    /// in its own file; they are only wrong together, so each is pinned to the one seam.
+    #[test]
+    fn the_menu_hangs_the_shared_seam_under_the_bar() {
+        let entries = [entry(1, "Open", EntryKind::Command, true)];
+        for bar_bottom in [42, 54, 96] {
+            let layout = Layout::placed(1920, 1080, &entries, Some((960, bar_bottom)), 0);
+            assert_eq!(
+                layout.panel.y,
+                bar_bottom as f32 + crate::shared::ui::seam::UNDER_THE_BAR,
+                "a bar ending at {bar_bottom} puts the menu just under it"
+            );
+        }
+    }
 
     fn entry(id: i32, label: &str, kind: EntryKind, enabled: bool) -> MenuEntry {
         MenuEntry {
