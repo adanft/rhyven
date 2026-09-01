@@ -7653,6 +7653,21 @@ mod tests {
             "and the room it reserves"
         );
 
+        // And the spacing, which rides the same shape the geometry is built from.
+        let (spaced, complaints) = config::parse("[bar]\n[bar.spacing]\nmodule = 30\n");
+        assert!(complaints.is_empty(), "{complaints:?}");
+        runtime.bar_config = spaced;
+        assert_eq!(
+            runtime.bar_layout(1920.0),
+            crate::bar::layout::BarLayout::sized(1920.0, runtime.bar_config.shape),
+            "a file spreading the row out has to reach the geometry that lays it out"
+        );
+        assert_ne!(
+            runtime.bar_config.shape.spacing,
+            crate::bar::layout::Spacing::STANDARD,
+            "and the shape it reaches through actually carries it"
+        );
+
         // And the turn of the corners, which only the geometry ever reads.
         let (turned, complaints) = config::parse("[bar]\nrounded = 4\n");
         assert!(complaints.is_empty(), "{complaints:?}");

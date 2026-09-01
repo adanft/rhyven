@@ -13,7 +13,7 @@
 //! and fix, while a refused file loses every choice they made and looks exactly like the shell
 //! ignoring them.
 
-use super::layout::{BarShape, Edges, Rounding, standard_margin};
+use super::layout::{BarShape, Edges, Rounding, Spacing, standard_margin};
 use super::model::{ModuleContent, ModuleId, floats_free, starts_island};
 
 /// Far past any bar anyone arranges. Read before parsing, so a replaced file is refused whole
@@ -285,6 +285,7 @@ pub(crate) fn parse(text: &str) -> (BarConfig, Vec<String>) {
     // The padding falls back to nothing whatever the file said elsewhere, but it is collected the
     // same way so a side given twice is reported the same way too.
     let mut paddings: [Option<f32>; 4] = [None; 4];
+    let mut spacings: [Option<f32>; 5] = [None; 5];
     let mut table: Option<String> = None;
     let mut pending: Option<(String, String)> = None;
 
@@ -344,6 +345,10 @@ pub(crate) fn parse(text: &str) -> (BarConfig, Vec<String>) {
                 );
                 continue;
             }
+            Some("bar.spacing") => {
+                apply_spacing(&key, &value, line, &mut spacings, &mut complaints);
+                continue;
+            }
             _ => {
                 complaints.push(format!(
                     "line {line}: `{key}` is outside [bar] and was ignored"
@@ -366,6 +371,21 @@ pub(crate) fn parse(text: &str) -> (BarConfig, Vec<String>) {
     // for the bar it asked for, and a bar with a plate hangs evenly.
     lanes.shape.margin = standard_margin(lanes.shape.ground);
     lanes.shape.padding = Edges::ZERO;
+    lanes.shape.spacing = Spacing::STANDARD;
+    {
+        let measures = [
+            &mut lanes.shape.spacing.plate,
+            &mut lanes.shape.spacing.module,
+            &mut lanes.shape.spacing.reading,
+            &mut lanes.shape.spacing.padding,
+            &mut lanes.shape.spacing.pills,
+        ];
+        for (measure, given) in measures.into_iter().zip(spacings) {
+            if let Some(given) = given {
+                *measure = given;
+            }
+        }
+    }
     for (edges, given) in [
         (&mut lanes.shape.margin, margins),
         (&mut lanes.shape.padding, paddings),
@@ -410,6 +430,48 @@ fn balanced(value: &str) -> bool {
 /// hand the bar the screen. A number past the cap is refused with its own line rather than
 /// clamped silently, so a mistyped digit is something a person is told about.
 const MAX_EDGE: f32 = 64.0;
+
+/// One measure of `[bar.spacing]`, in logical pixels.
+///
+/// The same bound the edges keep, for the same reason: several of these reach the row's width and
+/// none of them is a way to hand the bar the screen. Zero is allowed everywhere — a gap of
+/// nothing between two things is a choice; a gap where there is only one thing never existed to
+/// be set.
+fn apply_spacing(
+    key: &str,
+    value: &str,
+    line: usize,
+    measures: &mut [Option<f32>; 5],
+    complaints: &mut Vec<String>,
+) {
+    let index = match key {
+        "plate" => 0,
+        "module" => 1,
+        "reading" => 2,
+        "padding" => 3,
+        "pills" => 4,
+        other => {
+            complaints.push(format!(
+                "line {line}: `{other}` is not a measure; [bar.spacing] takes plate, module, \
+                 reading, padding, pills"
+            ));
+            return;
+        }
+    };
+    let Ok(given) = value.trim().parse::<f32>() else {
+        complaints.push(format!("line {line}: `spacing.{key}` is not a number"));
+        return;
+    };
+    if !(0.0..=MAX_EDGE).contains(&given) {
+        complaints.push(format!(
+            "line {line}: `spacing.{key}` is outside 0 to {MAX_EDGE}"
+        ));
+        return;
+    }
+    if measures[index].replace(given).is_some() {
+        complaints.push(format!("line {line}: `spacing.{key}` was already given"));
+    }
+}
 
 fn apply_edges(
     what: &str,
@@ -951,6 +1013,75 @@ mod tests {
             bare.shape.margin.top, grounded.shape.margin.top,
             "the two bars do not hang the same way"
         );
+    }
+
+    /// The five measures of the row, each its own line, everything unwritten left alone.
+    #[test]
+    fn the_file_decides_how_far_apart_everything_sits() {
+        assert_eq!(
+            BarConfig::standard().shape.spacing,
+            Spacing::STANDARD,
+            "the row this shell has always drawn, until somebody says otherwise"
+        );
+
+        let (config, complaints) = parse(
+            r#"
+            [bar.spacing]
+            plate   = 10
+            module  = 20
+            reading = 3
+            padding = 24
+            pills   = 8
+            "#,
+        );
+        assert!(complaints.is_empty(), "{complaints:?}");
+        assert_eq!(
+            config.shape.spacing,
+            Spacing {
+                plate: 10.0,
+                module: 20.0,
+                reading: 3.0,
+                padding: 24.0,
+                pills: 8.0
+            }
+        );
+
+        // One named measure moves alone.
+        let (config, complaints) = parse("[bar.spacing]\nmodule = 4\n");
+        assert!(complaints.is_empty(), "{complaints:?}");
+        assert_eq!(
+            config.shape.spacing,
+            Spacing {
+                module: 4.0,
+                ..Spacing::STANDARD
+            }
+        );
+    }
+
+    /// A measure the shell cannot use costs its own line and no more.
+    #[test]
+    fn a_spacing_the_shell_cannot_use_costs_only_its_own_line() {
+        for written in [
+            "module = wide",
+            "sideways = 4",
+            "module = -1",
+            "module = 500",
+        ] {
+            let (config, complaints) = parse(&format!(
+                "[bar]\nright = [\"date\"]\n[bar.spacing]\n{written}\n"
+            ));
+            assert_eq!(complaints.len(), 1, "{written}: {complaints:?}");
+            assert!(
+                complaints[0].contains("spacing") || complaints[0].contains("measure"),
+                "{written}: {complaints:?}"
+            );
+            assert_eq!(config.shape.spacing, Spacing::STANDARD, "{written}");
+            assert_eq!(
+                config.right,
+                vec![Group::alone(Slot::Fixed(ModuleId::Date))],
+                "{written}: the rest of the file still stands"
+            );
+        }
     }
 
     /// The bar's own padding, which is nothing until a file asks.

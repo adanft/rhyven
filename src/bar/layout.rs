@@ -4,7 +4,7 @@
 //! already-formatted time, and the indicator state, and it returns primitives and hit targets.
 
 use super::model::{ModuleContent, ModuleId, ModuleReading, ModuleTint, Workspace, WorkspaceState};
-use crate::theme::{Palette, Theme};
+use crate::theme::Palette;
 
 /// Every color below names a role; the shades themselves live in [`crate::theme`].
 use crate::shared::ui::{
@@ -126,19 +126,63 @@ impl Rounding {
     }
 }
 
-/// Between two islands. Deliberately narrower than the padding inside one, so a gap reads as a
-/// seam between groups rather than as more of the same row.
-const ISLAND_GAP: f32 = 6.0;
-/// Breathing room inside an island that holds readings, on each side of the run.
-const ISLAND_PADDING_X: f32 = Theme::DEFAULT.metrics.space.lg + Theme::DEFAULT.metrics.space.sm;
-/// Inside an island that holds a single reading — the clock, the date — where a run's worth of
-/// padding would leave one short string swimming.
-const ISLAND_PADDING_X_SOLO: f32 = 12.0;
-/// The workspace island's own padding. Wider than a reading's, because a pill is already a
-/// filled shape and needs the extra room to stop reading as though it were touching the edge.
-const ISLAND_PADDING_X_PILLS: f32 = 16.0;
+/// How far apart everything on the bar sits, which is the file's to say.
+///
+/// Five measures, because five is how many kinds of "between" the row actually has — and none of
+/// them ever separates fewer than two things. A module with no reading has no reading gap, a
+/// plate holding one module has no module gap, a lane of one plate has no seam: every gap here
+/// exists only where both of its sides do, so setting one never invents space in a row that has
+/// nothing to separate.
+///
+/// The three plate paddings are one measure and two offsets rather than three numbers. A plate
+/// holding one short reading swims in a full run's air, so a solo plate carries six less; the
+/// workspace pills are shorter than their plate, so theirs carries two less. Those relations are
+/// this shell's design — a file says how much air, not how the kinds of plate relate.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub(crate) struct Spacing {
+    /// Between two plates: the seam. Deliberately narrower than the padding inside one, so a gap
+    /// reads as a seam between groups rather than as more of the same row.
+    pub plate: f32,
+    /// Between two modules sharing a plate. There is no plate between them to separate — they sit
+    /// on one — so this is the whole separation. Two tray icons keep half of it: icon-only
+    /// neighbours read as a set, not a list.
+    pub module: f32,
+    /// Between a module's mark and the reading beside it, and nothing at all for a module that is
+    /// only a mark.
+    pub reading: f32,
+    /// Inside a plate holding a run of modules, each side.
+    pub padding: f32,
+    /// Between two workspace pills.
+    pub pills: f32,
+}
+
+impl Spacing {
+    /// The bar as this shell draws it when a file says nothing.
+    pub(crate) const STANDARD: Self = Self {
+        plate: 6.0,
+        module: 12.0,
+        reading: 6.0,
+        padding: 18.0,
+        pills: 4.0,
+    };
+
+    /// Inside a plate holding exactly one module: six less than a run's, floored at nothing.
+    fn padding_solo(self) -> f32 {
+        (self.padding - 6.0).max(0.0)
+    }
+
+    /// Inside the workspace pills' plate: two less than a run's, floored at nothing.
+    fn padding_pills(self) -> f32 {
+        (self.padding - 2.0).max(0.0)
+    }
+
+    /// Between two tray icons: half a module gap, because icons alone sit as a set.
+    fn tray(self) -> f32 {
+        self.module * 0.5
+    }
+}
+
 const PILL_HEIGHT: f32 = 18.0;
-const PILL_GAP: f32 = 4.0;
 /// The active workspace's pill grows rather than merely recoloring, so it reads as the one
 /// you're on even at a glance. Capsule radius is always half the pill's own height — there is
 /// no separate radius to keep in sync with it.
@@ -146,9 +190,6 @@ const PILL_ACTIVE_WIDTH_FACTOR: f32 = 2.0;
 /// Every module is as tall as the island it sits in, so a run reads as one plate rather than as
 /// a set of separately-sized controls stacked on a backing.
 const MODULE_HEIGHT: f32 = ISLAND_HEIGHT;
-/// Between two modules sharing an island. There is no plate between them to separate — they sit
-/// on one — so this is the whole separation and it is wider than a gap between plates would be.
-const MODULE_GAP: f32 = 12.0;
 /// Breathing room inside a module, on each side of its contents. Zero: a module no longer draws
 /// a plate of its own, so its bounds are exactly its contents and the island supplies the room.
 const MODULE_PADDING_X: f32 = 0.0;
@@ -160,12 +201,8 @@ const MODULE_GLYPH_WIDTH: f32 = 20.0;
 /// they are the bar's only controls-without-readings, and the larger mark is what says so.
 const FLANK_SLOT_WIDTH: f32 = 24.0;
 const FLANK_GLYPH_SIZE: f32 = 24.0;
-/// A tray icon's slot, matching the reference's own icon size…
+/// A tray icon's slot, matching the reference's own icon size.
 const TRAY_ICON_SIZE: f32 = 24.0;
-/// …and the tighter gap tray icons keep between themselves.
-const TRAY_GAP: f32 = 6.0;
-/// The gap between a glyph and the reading beside it.
-const MODULE_VALUE_GAP: f32 = 6.0;
 /// The width one value character is budgeted. Module readings are short and digit-dominated, so
 /// a per-character budget places the row deterministically without a text measurement pass that
 /// a pure layout has no rasterizer to run.
@@ -339,6 +376,8 @@ pub(crate) struct BarModules<'a> {
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub(crate) struct BarShape {
     pub margin: Edges,
+    /// How far apart everything on the bar sits.
+    pub spacing: Spacing,
     /// How far the bar holds its row in from its own edge, on each side.
     ///
     /// The inside of the box the margin is outside of. Nothing on any side until a file asks,
@@ -354,6 +393,7 @@ impl BarShape {
     pub(crate) const fn standard() -> Self {
         Self {
             margin: standard_margin(false),
+            spacing: Spacing::STANDARD,
             padding: Edges::ZERO,
             rounding: Rounding::CAPSULE,
             ground: false,
@@ -381,6 +421,10 @@ impl BarLayout {
 
     pub(crate) const fn sized(width: f32, shape: BarShape) -> Self {
         Self { width, shape }
+    }
+
+    fn spacing(self) -> Spacing {
+        self.shape.spacing
     }
 
     /// Where the islands begin, which is the margin and nothing else.
@@ -470,13 +514,14 @@ impl BarLayout {
     /// Walked the same way [`Self::centre_row`] walks it, and a test holds the two together: the
     /// width is what the row it produces actually spans, or the clusters stop against an edge
     /// nothing is drawn at.
-    fn centre_width(modules: BarModules<'_>) -> f32 {
+    fn centre_width(shape: BarShape, modules: BarModules<'_>) -> f32 {
+        let spacing = shape.spacing;
         let mut span = 0.0;
         for run in runs(modules.centre) {
-            span += slice_padding(run) * 2.0 + row_width(run) + ISLAND_GAP;
+            span += spacing.slice_padding(run) * 2.0 + spacing.row_width(run) + spacing.plate;
         }
         // The seam belongs between two runs, never past the last one.
-        (span - ISLAND_GAP).max(0.0)
+        (span - spacing.plate).max(0.0)
     }
 
     /// Where the centre begins, which is what the left cluster and the pills stop against.
@@ -484,7 +529,7 @@ impl BarLayout {
     /// The centre is centred on the bar itself and not on the space left over by its neighbours,
     /// so it stays put as workspaces appear and disappear.
     fn centre_left(self, modules: BarModules<'_>) -> f32 {
-        (self.width - Self::centre_width(modules)) * 0.5
+        (self.width - Self::centre_width(self.shape, modules)) * 0.5
     }
 
     /// The right-side module row, placed right to left so the last module in the slice ends at
@@ -503,20 +548,24 @@ impl BarLayout {
     /// readings gets a shorter plate instead of the row losing the whole group at once.
     fn right_row<'a>(self, modules: BarModules<'a>) -> Vec<ModuleGeometry<'a>> {
         // The row stops against the centre's own far edge, whatever the centre holds.
-        let limit = self.centre_left(modules) + Self::centre_width(modules) + ISLAND_GAP;
+        let limit = self.centre_left(modules)
+            + Self::centre_width(self.shape, modules)
+            + self.spacing().plate;
         let modules = modules.right;
         let mut right = self.content_right();
         let mut placed = Vec::new();
         for run in runs(modules).into_iter().rev() {
-            let padding = slice_padding(run);
+            let padding = self.spacing().slice_padding(run);
             let mut x = right - padding;
             let mut placed_here = 0;
             let mut neighbour: Option<&ModuleContent> = None;
             for module in run.iter().rev() {
                 if let Some(neighbour) = neighbour {
-                    x -= gap_between(module, neighbour);
+                    x -= self.spacing().gap_between(module, neighbour);
                 }
-                let width = module_width_within(module, x - limit - padding);
+                let width = self
+                    .spacing()
+                    .module_width_within(module, x - limit - padding);
                 if x - width < limit + padding && !placed.is_empty() {
                     break;
                 }
@@ -533,7 +582,7 @@ impl BarLayout {
             }
             // From the leftmost survivor out past this island's own padding and the seam to the
             // next one.
-            right = x - padding - ISLAND_GAP;
+            right = x - padding - self.spacing().plate;
         }
         // Rebuilt left to right so the row is drawn in the slice's own reading order.
         placed.sort_by(|left, right| left.bounds.x.total_cmp(&right.bounds.x));
@@ -548,22 +597,24 @@ impl BarLayout {
     /// only a missing number, not an unreachable control.
     fn left_row<'a>(self, modules: BarModules<'a>) -> Vec<ModuleGeometry<'a>> {
         // Stops against the centre's own near edge, exactly as the right row does on its side.
-        let limit = self.centre_left(modules) - ISLAND_GAP;
+        let limit = self.centre_left(modules) - self.spacing().plate;
         let mut left = self.content_left();
         let modules = modules.left;
         let mut placed = Vec::new();
         for run in runs(modules) {
-            let padding = slice_padding(run);
+            let padding = self.spacing().slice_padding(run);
             let mut x = left + padding;
             let mut placed_here = 0;
             let mut neighbour: Option<&ModuleContent> = None;
             for module in run {
                 if let Some(neighbour) = neighbour {
-                    x += gap_between(neighbour, module);
+                    x += self.spacing().gap_between(neighbour, module);
                 }
                 // Only the pills answer to the room; everything else is dropped whole by the
                 // check below rather than squeezed into what is left.
-                let width = module_width_within(module, limit - padding - x);
+                let width = self
+                    .spacing()
+                    .module_width_within(module, limit - padding - x);
                 if x + width > limit - padding {
                     break;
                 }
@@ -580,7 +631,7 @@ impl BarLayout {
             }
             // From the rightmost survivor out past this island's own padding and the seam to
             // the next one.
-            left = x + padding + ISLAND_GAP;
+            left = x + padding + self.spacing().plate;
         }
         placed
     }
@@ -594,22 +645,22 @@ impl BarLayout {
         let mut placed = Vec::with_capacity(modules.centre.len());
         let mut x = self.centre_left(modules);
         for run in runs(modules.centre) {
-            let padding = slice_padding(run);
+            let padding = self.spacing().slice_padding(run);
             x += padding;
             for (index, module) in run.iter().enumerate() {
                 if index > 0 {
-                    x += gap_between(&run[index - 1], module);
+                    x += self.spacing().gap_between(&run[index - 1], module);
                 }
                 // The centre is the anchor the clusters stop against, so nothing here is
                 // crowded and every module gets the room it asks for.
-                let width = module_width(module);
+                let width = self.spacing().module_width(module);
                 placed.push(ModuleGeometry {
                     bounds: Rect::new(x, self.island_top(), width, MODULE_HEIGHT),
                     module,
                 });
                 x += width;
             }
-            x += padding + ISLAND_GAP;
+            x += padding + self.spacing().plate;
         }
         placed
     }
@@ -645,7 +696,7 @@ impl BarLayout {
                 ),
                 workspace,
             });
-            x += width + PILL_GAP;
+            x += width + self.spacing().pills;
         }
         pills
     }
@@ -687,10 +738,10 @@ impl BarLayout {
         let mut text = Vec::with_capacity(1 + pills.len());
         let mut bitmap_slots = Vec::new();
 
-        let plates: Vec<Rect> = module_islands(&left_row)
+        let plates: Vec<Rect> = module_islands(self.spacing(), &left_row)
             .into_iter()
-            .chain(module_islands(&centre_row))
-            .chain(module_islands(&right_row))
+            .chain(module_islands(self.spacing(), &centre_row))
+            .chain(module_islands(self.spacing(), &right_row))
             .collect();
 
         // The bar's own plate under everything, when it has one. A plate like any other: held in
@@ -762,9 +813,12 @@ impl BarLayout {
             .chain(right_row.iter())
         {
             draw_module(
+                Paint {
+                    spacing: self.spacing(),
+                    factor,
+                    colors,
+                },
                 placed,
-                factor,
-                colors,
                 &mut shapes,
                 &mut text,
                 &mut icon_glyphs,
@@ -876,34 +930,36 @@ fn breaks_run(previous: &ModuleContent, next: &ModuleContent) -> bool {
         || pills(previous) != pills(next)
 }
 
-/// A lone module gets the narrower padding. A run's worth of room around one short reading
-/// leaves it swimming, and the clock and the date are exactly that case.
-/// Taken from what the run begins with and how long it is, rather than from the slice, because
-/// the plates are derived from a row of placed geometry and the placers walk a row of content.
-/// Those were two copies of this rule and they had already drifted: the plate under the pills was
-/// drawn with the padding of a lone reading while the row placed them with their own.
-fn run_padding(first: &ModuleContent, len: usize) -> f32 {
-    // Nothing to pad when there is no plate: the run's own gaps are the whole separation.
-    if !first.plated {
-        return 0.0;
+impl Spacing {
+    /// What one run's plate keeps around its contents.
+    ///
+    /// Taken from what the run begins with and how long it is, rather than from the slice,
+    /// because the plates are derived from a row of placed geometry and the placers walk a row of
+    /// content. Those were two copies of this rule and they had already drifted: the plate under
+    /// the pills was drawn with the padding of a lone reading while the row placed them with
+    /// their own.
+    fn run_padding(self, first: &ModuleContent, len: usize) -> f32 {
+        // Nothing to pad when there is no plate: the run's own gaps are the whole separation.
+        if !first.plated {
+            return 0.0;
+        }
+        // The pills' plate and a lone module's each keep their own offset from the run's air —
+        // relations this shell decided once, whatever the file makes the air itself.
+        if first.id == ModuleId::Workspaces {
+            return self.padding_pills();
+        }
+        if len == 1 {
+            self.padding_solo()
+        } else {
+            self.padding
+        }
     }
-    // The pills keep the wider padding they have always had. They are shorter than the plate they
-    // sit on, so the room that reads as snug around a full-height reading reads as cramped
-    // around them.
-    if first.id == ModuleId::Workspaces {
-        return ISLAND_PADDING_X_PILLS;
-    }
-    if len == 1 {
-        ISLAND_PADDING_X_SOLO
-    } else {
-        ISLAND_PADDING_X
-    }
-}
 
-/// The same answer for a run the caller holds as content.
-fn slice_padding(run: &[ModuleContent]) -> f32 {
-    run.first()
-        .map_or(0.0, |first| run_padding(first, run.len()))
+    /// The same answer for a run the caller holds as content.
+    fn slice_padding(self, run: &[ModuleContent]) -> f32 {
+        run.first()
+            .map_or(0.0, |first| self.run_padding(first, run.len()))
+    }
 }
 
 /// The plates under one cluster, derived from the modules already placed on them.
@@ -911,7 +967,7 @@ fn slice_padding(run: &[ModuleContent]) -> f32 {
 /// Read back out of the placed row rather than remembered from placing it, so a plate cannot
 /// end up describing a run the row no longer holds — a module dropped for want of room takes
 /// its share of the island with it.
-fn module_islands(placed: &[ModuleGeometry<'_>]) -> Vec<Rect> {
+fn module_islands(spacing: Spacing, placed: &[ModuleGeometry<'_>]) -> Vec<Rect> {
     let mut islands = Vec::new();
     let mut start = 0;
     for index in 1..=placed.len() {
@@ -928,7 +984,7 @@ fn module_islands(placed: &[ModuleGeometry<'_>]) -> Vec<Rect> {
             start = index;
             continue;
         }
-        let padding = run_padding(first.module, run.len());
+        let padding = spacing.run_padding(first.module, run.len());
         let left = first.bounds.x - padding;
         let right = last.bounds.x + last.bounds.width + padding;
         // Taken from the row it was placed on rather than from a constant: the plate and the
@@ -943,15 +999,28 @@ fn module_islands(placed: &[ModuleGeometry<'_>]) -> Vec<Rect> {
 ///
 /// No hover visual: the reference bar draws none, and the pointer cursor already says which
 /// modules press. Hover state still exists — it is what the cursor shape reads.
-fn draw_module<'a>(
-    placed: &ModuleGeometry<'a>,
+/// Everything a module is painted with, which travels as one thing because it is one thing:
+/// the same spacing, scale and palette paint every module of a frame.
+#[derive(Clone, Copy)]
+struct Paint {
+    spacing: Spacing,
     factor: f32,
     colors: BarColors,
+}
+
+fn draw_module<'a>(
+    paint: Paint,
+    placed: &ModuleGeometry<'a>,
     shapes: &mut Vec<RoundedRect>,
     text: &mut Vec<Text<'a>>,
     icon_glyphs: &mut Vec<IconGlyph<'a>>,
     bitmap_slots: &mut Vec<(ModuleId, Rect)>,
 ) {
+    let Paint {
+        spacing,
+        factor,
+        colors,
+    } = paint;
     // The pills are placed, plated, measured and hit-tested as this module; what they are not is
     // a glyph and a reading, so they are painted by the one loop that knows a workspace's state
     // colours and its label. Nothing to draw here, and an empty mark would be pushed otherwise.
@@ -989,7 +1058,7 @@ fn draw_module<'a>(
         // between two words is a space — which the reading carries in its own text, where the
         // font measures it along with everything else.
         if index == 0 {
-            x += MODULE_VALUE_GAP;
+            x += spacing.reading;
         }
         let width = reading_width(reading);
         text.push(label(
@@ -1062,69 +1131,76 @@ fn reading_width(reading: &ModuleReading) -> f32 {
         .unwrap_or_else(|| reading.text.chars().count() as f32 * MODULE_VALUE_CHAR_WIDTH)
 }
 
-/// The distance between two neighbouring modules. Tray icons pack tighter between themselves,
-/// exactly as the reference spaces them; every other pair keeps the plate's own gap.
-fn gap_between(left: &ModuleContent, right: &ModuleContent) -> f32 {
-    if matches!(left.id, ModuleId::Tray(_)) && matches!(right.id, ModuleId::Tray(_)) {
-        TRAY_GAP
-    } else {
-        MODULE_GAP
-    }
-}
-
-/// What a row of modules measures, its own gaps included.
-fn row_width(modules: &[ModuleContent]) -> f32 {
-    modules
-        .windows(2)
-        .map(|pair| gap_between(&pair[0], &pair[1]))
-        .sum::<f32>()
-        + modules.iter().map(module_width).sum::<f32>()
-}
-
-/// What a module measures with all the room it wants, which is every module but one.
-fn module_width(module: &ModuleContent) -> f32 {
-    module_width_within(module, f32::INFINITY)
-}
-
-/// What a module measures inside the room it is actually given.
-///
-/// Only the workspaces answer to it: a lane too narrow for every pill shows fewer rather than
-/// none, which is the behaviour the pills have always had and the reason this parameter exists.
-/// Every other module is as wide as its own content and ignores the room entirely — a module the
-/// row cannot fit is dropped by the row, not squeezed.
-fn module_width_within(module: &ModuleContent, room: f32) -> f32 {
-    if module.id == ModuleId::Workspaces {
-        return pill_span(&module.pills, room);
-    }
-    intrinsic_width(module)
-}
-
-/// What the pills that fit in `room` measure, their own gaps included.
-///
-/// Truncation proceeds rightward, so the pills nearest the start survive a narrow bar and a
-/// pill's position stays put as its neighbours come and go.
-fn pill_span(pills: &[Workspace], room: f32) -> f32 {
-    let mut span = 0.0;
-    for (index, pill) in pills.iter().enumerate() {
-        let next = span + if index > 0 { PILL_GAP } else { 0.0 } + pill_width(pill);
-        if next > room {
-            break;
+impl Spacing {
+    /// The distance between two neighbouring modules. Tray icons pack tighter between themselves,
+    /// exactly as the reference spaces them; every other pair keeps the plate's own gap.
+    fn gap_between(self, left: &ModuleContent, right: &ModuleContent) -> f32 {
+        if matches!(left.id, ModuleId::Tray(_)) && matches!(right.id, ModuleId::Tray(_)) {
+            self.tray()
+        } else {
+            self.module
         }
-        span = next;
     }
-    span
-}
 
-fn intrinsic_width(module: &ModuleContent) -> f32 {
-    // One gap, for the one place a gap goes: between the mark and the run of readings after it.
-    // Whatever separates two of those readings rides in their own text, so it is already counted.
-    let gap = if module.readings.is_empty() {
-        0.0
-    } else {
-        MODULE_VALUE_GAP
-    };
-    let readings: f32 = module.readings.iter().map(reading_width).sum();
-    MODULE_PADDING_X * 2.0 + glyph_slot_width(module) + gap + readings
+    /// What a row of modules measures, its own gaps included.
+    fn row_width(self, modules: &[ModuleContent]) -> f32 {
+        modules
+            .windows(2)
+            .map(|pair| self.gap_between(&pair[0], &pair[1]))
+            .sum::<f32>()
+            + modules
+                .iter()
+                .map(|module| self.module_width(module))
+                .sum::<f32>()
+    }
+
+    /// What a module measures with all the room it wants, which is every module but one.
+    fn module_width(self, module: &ModuleContent) -> f32 {
+        self.module_width_within(module, f32::INFINITY)
+    }
+
+    /// What a module measures inside the room it is actually given.
+    ///
+    /// Only the workspaces answer to it: a lane too narrow for every pill shows fewer rather than
+    /// none, which is the behaviour the pills have always had and the reason this parameter
+    /// exists. Every other module is as wide as its own content and ignores the room entirely —
+    /// a module the row cannot fit is dropped by the row, not squeezed.
+    fn module_width_within(self, module: &ModuleContent, room: f32) -> f32 {
+        if module.id == ModuleId::Workspaces {
+            return self.pill_span(&module.pills, room);
+        }
+        self.intrinsic_width(module)
+    }
+
+    /// What the pills that fit in `room` measure, their own gaps included.
+    ///
+    /// Truncation proceeds rightward, so the pills nearest the start survive a narrow bar and a
+    /// pill's position stays put as its neighbours come and go.
+    fn pill_span(self, pills: &[Workspace], room: f32) -> f32 {
+        let mut span = 0.0;
+        for (index, pill) in pills.iter().enumerate() {
+            let next = span + if index > 0 { self.pills } else { 0.0 } + pill_width(pill);
+            if next > room {
+                break;
+            }
+            span = next;
+        }
+        span
+    }
+
+    fn intrinsic_width(self, module: &ModuleContent) -> f32 {
+        // One gap, for the one place a gap goes: between the mark and the run of readings after
+        // it. Whatever separates two of those readings rides in their own text, so it is already
+        // counted — and a module that is only a mark has nothing to hold apart, so no value of
+        // [`Self::reading`] can put air in it.
+        let gap = if module.readings.is_empty() {
+            0.0
+        } else {
+            self.reading
+        };
+        let readings: f32 = module.readings.iter().map(reading_width).sum();
+        MODULE_PADDING_X * 2.0 + glyph_slot_width(module) + gap + readings
+    }
 }
 
 const fn tint_color(tint: ModuleTint, colors: BarColors) -> Color {
@@ -1457,7 +1533,7 @@ mod tests {
 
     /// Where the centre's plate begins and ends, for a centre holding one plated run.
     fn centre_island(layout: BarLayout, modules: BarModules<'_>) -> Rect {
-        module_islands(&layout.centre_row(modules))
+        module_islands(Spacing::STANDARD, &layout.centre_row(modules))
             .into_iter()
             .next()
             .expect("the centre draws a plate")
@@ -1678,10 +1754,10 @@ mod tests {
         // And the module is exactly its mark, one gap, and the readings — no second gap hiding
         // in the width that the drawing would then have to agree about.
         assert_eq!(
-            module_width(&throughput),
+            Spacing::STANDARD.module_width(&throughput),
             MODULE_PADDING_X * 2.0
                 + glyph_slot_width(&throughput)
-                + MODULE_VALUE_GAP
+                + Spacing::STANDARD.reading
                 + reading_width(&throughput.readings[0])
                 + reading_width(&throughput.readings[1])
         );
@@ -1701,7 +1777,7 @@ mod tests {
         assert_eq!(readings.len(), 2);
         assert_eq!(
             readings[0].baseline.0 - module.bounds.x,
-            glyph_slot_width(module.module) + MODULE_VALUE_GAP
+            glyph_slot_width(module.module) + Spacing::STANDARD.reading
         );
         assert_eq!(
             readings[1].baseline.0 - readings[0].baseline.0,
@@ -1734,7 +1810,7 @@ mod tests {
         // The plate is derived from what sits on it, so it cannot end up deeper on one side.
         let placed = layout.centre_row(modules);
         let clock = placed.first().expect("the clock is placed").bounds;
-        let island = module_islands(&placed)
+        let island = module_islands(Spacing::STANDARD, &placed)
             .into_iter()
             .next()
             .expect("on a plate of its own");
@@ -1761,7 +1837,7 @@ mod tests {
         // pushed in between, which is what had the face sitting a gap and a half from its time.
         assert_eq!(
             digits.baseline.0 - face.visual_bounds.x,
-            MODULE_GLYPH_WIDTH + MODULE_VALUE_GAP
+            MODULE_GLYPH_WIDTH + Spacing::STANDARD.reading
         );
         let constraint = digits.constraint.expect("the time is given a box");
         assert_eq!(constraint.alignment, TextAlignment::Start);
@@ -1778,10 +1854,13 @@ mod tests {
                 centre: &centre,
                 ..Default::default()
             };
-            let island = module_islands(&BarLayout::new(1920.0).centre_row(modules))
-                .into_iter()
-                .next()
-                .expect("the time is on a plate");
+            let island = module_islands(
+                Spacing::STANDARD,
+                &BarLayout::new(1920.0).centre_row(modules),
+            )
+            .into_iter()
+            .next()
+            .expect("the time is on a plate");
             assert_eq!(island.x + island.width * 0.5, 960.0);
         }
     }
@@ -1801,8 +1880,8 @@ mod tests {
         let date = crate::bar::modules::date("08-31");
         assert!(clock.readings[0].width.is_none(), "nothing has shaped it");
         assert_eq!(
-            module_width(&clock),
-            module_width(&date),
+            Spacing::STANDARD.module_width(&clock),
+            Spacing::STANDARD.module_width(&date),
             "the same five characters get the same room"
         );
         assert_eq!(
@@ -1849,7 +1928,7 @@ mod tests {
         // One plate, under the reading. The icon is an application's own mark and already a
         // shape somebody else designed; framing it in the shell's furniture is not the shell's
         // to do.
-        let islands = module_islands(&placed);
+        let islands = module_islands(Spacing::STANDARD, &placed);
         assert_eq!(islands.len(), 1);
         let plate = islands[0];
         let icon = placed[1].bounds;
@@ -1889,7 +1968,7 @@ mod tests {
             };
             let layout = BarLayout::new(1920.0);
             let left = layout.centre_left(modules);
-            let right = left + BarLayout::centre_width(modules);
+            let right = left + BarLayout::centre_width(BarShape::standard(), modules);
             let (before_air, after_air) = (left, layout.width - right);
             assert!(
                 (before_air - after_air).abs() < 0.001,
@@ -1931,8 +2010,8 @@ mod tests {
             let last = placed.last().expect("something was placed");
             // Out past each end plate's own padding, which is inside the reserved width.
             let runs = runs(&centre);
-            let opening = slice_padding(runs.first().expect("a run"));
-            let closing = slice_padding(runs.last().expect("a run"));
+            let opening = Spacing::STANDARD.slice_padding(runs.first().expect("a run"));
+            let closing = Spacing::STANDARD.slice_padding(runs.last().expect("a run"));
             let left = first.bounds.x - opening;
             let right = last.bounds.x + last.bounds.width + closing;
 
@@ -1942,10 +2021,11 @@ mod tests {
                 layout.centre_left(modules)
             );
             assert!(
-                (right - left - BarLayout::centre_width(modules)).abs() < 0.001,
+                (right - left - BarLayout::centre_width(BarShape::standard(), modules)).abs()
+                    < 0.001,
                 "placed {} wide, reserved {}",
                 right - left,
-                BarLayout::centre_width(modules)
+                BarLayout::centre_width(BarShape::standard(), modules)
             );
         }
     }
@@ -2018,7 +2098,7 @@ mod tests {
 
         let layout = BarLayout::new(1920.0);
         let placed = layout.left_row(left_only(&row));
-        let islands = module_islands(&placed);
+        let islands = module_islands(Spacing::STANDARD, &placed);
         assert_eq!(islands.len(), 2, "one plate for each group named");
 
         // And with nothing named, the row is one plate until the shell's own rule breaks it.
@@ -2026,7 +2106,7 @@ mod tests {
             module.opens_plate = false;
         }
         let placed = layout.left_row(left_only(&row));
-        assert_eq!(module_islands(&placed).len(), 1);
+        assert_eq!(module_islands(Spacing::STANDARD, &placed).len(), 1);
     }
 
     #[test]
@@ -2040,7 +2120,7 @@ mod tests {
             crate::bar::modules::ram(40),
         ];
         let placed = layout.left_row(left_only(&row));
-        let islands = module_islands(&placed);
+        let islands = module_islands(Spacing::STANDARD, &placed);
 
         assert_eq!(islands.len(), 2);
         let icon = placed[1].bounds;
@@ -2067,15 +2147,15 @@ mod tests {
         // The bar itself paints nothing; it is the islands that claim the edges, and each one
         // holds its contents a padding's width in from its own.
         let held = pills(&list);
-        let pill_island = module_islands(&layout.left_row(on_the_left(&held)))
+        let pill_island = module_islands(Spacing::STANDARD, &layout.left_row(on_the_left(&held)))
             .into_iter()
             .next()
             .expect("a pill fits");
         assert_eq!(pill_island.x, EDGE_PADDING);
-        assert_eq!(first.x, EDGE_PADDING + ISLAND_PADDING_X_PILLS);
+        assert_eq!(first.x, EDGE_PADDING + Spacing::STANDARD.padding_pills());
         assert_eq!(
             indicator.x + indicator.width,
-            1920.0 - EDGE_PADDING - ISLAND_PADDING_X_SOLO
+            1920.0 - EDGE_PADDING - Spacing::STANDARD.padding_solo()
         );
         // The clock is centered on the bar, not on the leftover space.
         assert_eq!(clock.x + clock.width * 0.5, 960.0);
@@ -2104,7 +2184,7 @@ mod tests {
         // padding in from it, which is where that island's edge lands on the bar's.
         assert_eq!(
             placed[1].bounds.x + placed[1].bounds.width,
-            1920.0 - EDGE_PADDING - ISLAND_PADDING_X_SOLO
+            1920.0 - EDGE_PADDING - Spacing::STANDARD.padding_solo()
         );
         // Two plates, not one: the date opens an island of its own, so what separates the pair
         // is the seam between islands and each plate's own padding rather than a module gap.
@@ -2112,9 +2192,9 @@ mod tests {
             placed[1].bounds.x,
             placed[0].bounds.x
                 + placed[0].bounds.width
-                + slice_padding(&row[..1])
-                + ISLAND_GAP
-                + ISLAND_PADDING_X_SOLO
+                + Spacing::STANDARD.slice_padding(&row[..1])
+                + Spacing::STANDARD.plate
+                + Spacing::STANDARD.padding_solo()
         );
     }
 
@@ -2152,13 +2232,16 @@ mod tests {
         assert!(many_readings[0].1 > few_readings[0].1);
         // It follows the workspace island's edge, not the last pill's: the padding between the
         // two belongs to the island, and a reading starting inside it would sit on their plate.
-        let island = module_islands(&many)
+        let island = module_islands(Spacing::STANDARD, &many)
             .into_iter()
             .next()
             .expect("the pills are on a plate");
         assert_eq!(
             many_readings[0].1,
-            island.x + island.width + ISLAND_GAP + slice_padding(&load)
+            island.x
+                + island.width
+                + Spacing::STANDARD.plate
+                + Spacing::STANDARD.slice_padding(&load)
         );
     }
 
@@ -2172,7 +2255,7 @@ mod tests {
         // and the reading sits a padding's width inside it.
         assert_eq!(
             layout.left_row(left_only(&load))[0].bounds.x,
-            EDGE_PADDING + slice_padding(&load)
+            EDGE_PADDING + Spacing::STANDARD.slice_padding(&load)
         );
     }
 
@@ -2266,11 +2349,11 @@ mod tests {
         let bare = crate::bar::modules::notifications(IndicatorState::Empty);
         let valued = crate::bar::modules::date("08-12");
 
-        assert!(module_width(&valued) > module_width(&bare));
+        assert!(Spacing::STANDARD.module_width(&valued) > Spacing::STANDARD.module_width(&bare));
         // The extra width is exactly the gap plus the reading's own character budget.
         assert_eq!(
-            module_width(&valued) - module_width(&bare),
-            MODULE_VALUE_GAP + reading_width(&valued.readings[0])
+            Spacing::STANDARD.module_width(&valued) - Spacing::STANDARD.module_width(&bare),
+            Spacing::STANDARD.reading + reading_width(&valued.readings[0])
         );
     }
 
@@ -2284,8 +2367,8 @@ mod tests {
         assert_ne!(budgeted, 97.0);
         // And the module's own width follows the measurement, so the row and the text agree.
         assert_eq!(
-            module_width(&module),
-            MODULE_PADDING_X * 2.0 + MODULE_GLYPH_WIDTH + MODULE_VALUE_GAP + 97.0
+            Spacing::STANDARD.module_width(&module),
+            MODULE_PADDING_X * 2.0 + MODULE_GLYPH_WIDTH + Spacing::STANDARD.reading + 97.0
         );
     }
 
@@ -2340,7 +2423,7 @@ mod tests {
         assert_eq!(placed[0].module.id, ModuleId::Date);
         assert_eq!(
             placed[0].bounds.x + placed[0].bounds.width,
-            200.0 - EDGE_PADDING - ISLAND_PADDING_X_SOLO
+            200.0 - EDGE_PADDING - Spacing::STANDARD.padding_solo()
         );
 
         // Absurdly narrow still draws it: a bar with nothing at its own edge is a bar that reads
@@ -2418,6 +2501,7 @@ mod tests {
             1920.0,
             BarShape {
                 margin,
+                spacing: Spacing::STANDARD,
                 padding: Edges::ZERO,
                 rounding: Rounding::CAPSULE,
                 ground: true,
@@ -2494,6 +2578,7 @@ mod tests {
         };
         let shape = BarShape {
             margin: standard_margin(true),
+            spacing: Spacing::STANDARD,
             padding: Edges::ZERO,
             rounding: Rounding::CAPSULE,
             ground: true,
@@ -2510,11 +2595,11 @@ mod tests {
 
         // Read off the plates the lanes actually drew, not off the numbers above: the row's edges
         // are where a module may start, and a plate's own padding is what reaches back to them.
-        let first = module_islands(&layout.left_row(modules))
+        let first = module_islands(Spacing::STANDARD, &layout.left_row(modules))
             .into_iter()
             .next()
             .expect("the left lane drew a plate");
-        let last = module_islands(&layout.right_row(modules))
+        let last = module_islands(Spacing::STANDARD, &layout.right_row(modules))
             .into_iter()
             .next_back()
             .expect("the right lane drew a plate");
@@ -2551,6 +2636,7 @@ mod tests {
         let centre = a_clock();
         let shape = BarShape {
             margin: standard_margin(true),
+            spacing: Spacing::STANDARD,
             padding: Edges::ZERO,
             rounding: Rounding::CAPSULE,
             ground: true,
@@ -2611,6 +2697,7 @@ mod tests {
         let margin = standard_margin(true);
         let bare = BarShape {
             margin,
+            spacing: Spacing::STANDARD,
             padding: Edges::ZERO,
             rounding: Rounding::CAPSULE,
             ground: true,
@@ -2683,6 +2770,7 @@ mod tests {
         };
         let shape = BarShape {
             margin: standard_margin(true),
+            spacing: Spacing::STANDARD,
             padding: Edges {
                 left: 8.0,
                 right: 8.0,
@@ -2724,6 +2812,7 @@ mod tests {
             1920.0,
             BarShape {
                 margin: standard_margin(false),
+                spacing: Spacing::STANDARD,
                 padding: Edges::ZERO,
                 rounding: Rounding::CAPSULE,
                 ground: true,
@@ -2732,6 +2821,81 @@ mod tests {
         assert_eq!(bare.content_left(), grounded.content_left());
         assert_eq!(bare.content_right(), grounded.content_right());
         assert_eq!(bare.island_top(), grounded.island_top());
+    }
+
+    /// Every gap separates two things, so no measure can put air where there is only one.
+    ///
+    /// The half of the file's new powers that matters most: a person raising `reading` must not
+    /// widen a module that is only a mark, and a lone module's plate must hold no module gap.
+    /// The spaces exist between pairs — set to anything, they appear nowhere a pair does not.
+    #[test]
+    fn no_measure_puts_air_where_there_is_only_one_thing() {
+        let wide = Spacing {
+            reading: 40.0,
+            module: 40.0,
+            ..Spacing::STANDARD
+        };
+
+        // A mark-only module is exactly a slot wide, whatever the reading gap is set to.
+        let bare = crate::bar::modules::notifications(IndicatorState::Empty);
+        assert_eq!(
+            wide.module_width(&bare),
+            Spacing::STANDARD.module_width(&bare),
+            "a module with no reading has nothing to hold apart"
+        );
+        // And one with a reading grows by exactly the difference, once.
+        let valued = crate::bar::modules::date("08-12");
+        assert_eq!(
+            wide.module_width(&valued) - Spacing::STANDARD.module_width(&valued),
+            40.0 - Spacing::STANDARD.reading,
+            "one gap, for the one seam it names"
+        );
+
+        // A single pill spans its own width alone, whatever the pill gap is set to.
+        let one = workspaces(1, 0);
+        assert_eq!(
+            Spacing {
+                pills: 40.0,
+                ..Spacing::STANDARD
+            }
+            .pill_span(&one, f32::INFINITY),
+            Spacing::STANDARD.pill_span(&one, f32::INFINITY)
+        );
+    }
+
+    /// The relations between the plates are this shell's, whatever the file makes the air.
+    ///
+    /// One `padding` moves all three kinds of plate together: a solo plate keeps six less than a
+    /// run's — one short reading swims in a full run's air — and the pills' plate two less. The
+    /// tray keeps half the module gap, because icons alone sit as a set rather than a list. A
+    /// file says how much; how the kinds relate is design, and floored at nothing so a small
+    /// number cannot turn an inset negative.
+    #[test]
+    fn the_relations_between_the_measures_are_the_shells_own() {
+        for padding in [0.0, 4.0, 18.0, 30.0] {
+            let spacing = Spacing {
+                padding,
+                ..Spacing::STANDARD
+            };
+            assert_eq!(spacing.padding_solo(), (padding - 6.0).max(0.0));
+            assert_eq!(spacing.padding_pills(), (padding - 2.0).max(0.0));
+        }
+        for module in [0.0, 6.0, 12.0, 40.0] {
+            let spacing = Spacing {
+                module,
+                ..Spacing::STANDARD
+            };
+            assert_eq!(spacing.tray(), module * 0.5);
+            let tray = [
+                crate::bar::modules::tray(1, &tray_item()),
+                crate::bar::modules::tray(2, &tray_item()),
+            ];
+            assert_eq!(
+                spacing.gap_between(&tray[0], &tray[1]),
+                module * 0.5,
+                "two icons keep half of {module}"
+            );
+        }
     }
 
     /// The two marks the row draws a size up carry no plate.
@@ -2829,6 +2993,7 @@ mod tests {
                 1920.0,
                 BarShape {
                     margin: standard_margin(true),
+                    spacing: Spacing::STANDARD,
                     padding: Edges::ZERO,
                     rounding: written,
                     ground: true,
@@ -2908,14 +3073,14 @@ mod tests {
         // On the left they start at the bar's own edge, past the plate's padding.
         assert_eq!(
             on_left[0].bounds.x,
-            EDGE_PADDING + ISLAND_PADDING_X_PILLS,
+            EDGE_PADDING + Spacing::STANDARD.padding_pills(),
             "the left lane still puts them exactly where they always were"
         );
         // On the right the last one ends against the far edge, the same distance in.
         let last = on_right.last().expect("a pill");
         assert_eq!(
             last.bounds.x + last.bounds.width,
-            1920.0 - EDGE_PADDING - ISLAND_PADDING_X_PILLS,
+            1920.0 - EDGE_PADDING - Spacing::STANDARD.padding_pills(),
             "the right lane anchors them to its own edge"
         );
         // And in the middle they are centred on the bar with everything else the centre holds.
@@ -2982,13 +3147,13 @@ mod tests {
             ..Default::default()
         };
         // The plate under the time alone: unplated neighbours break the run either side of it.
-        let plates = module_islands(&layout.centre_row(modules));
+        let plates = module_islands(Spacing::STANDARD, &layout.centre_row(modules));
         assert_eq!(plates.len(), 1, "only the time is on a plate");
         let island = plates[0];
 
         let (id, bounds) = layout
             .module_geometry_at(
-                island.x - ISLAND_GAP - 1.0,
+                island.x - Spacing::STANDARD.plate - 1.0,
                 standard_island_top() + 1.0,
                 modules,
             )
@@ -2998,7 +3163,7 @@ mod tests {
 
         let (id, bounds) = layout
             .module_geometry_at(
-                island.x + island.width + ISLAND_GAP + 1.0,
+                island.x + island.width + Spacing::STANDARD.plate + 1.0,
                 standard_island_top() + 1.0,
                 modules,
             )
@@ -3397,11 +3562,11 @@ mod tests {
         let second = nth_pill(layout, &list, 1);
 
         assert_eq!(first.width, PILL_HEIGHT * PILL_ACTIVE_WIDTH_FACTOR);
-        assert_eq!(second.x, first.x + first.width + PILL_GAP);
+        assert_eq!(second.x, first.x + first.width + Spacing::STANDARD.pills);
         // The gap the wider pill opens up stays click-through, same as any other gap.
         assert_eq!(
             layout.hit(
-                first.x + first.width + PILL_GAP * 0.5,
+                first.x + first.width + Spacing::STANDARD.pills * 0.5,
                 first.y + 1.0,
                 right(&row),
             ),
