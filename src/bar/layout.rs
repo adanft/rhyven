@@ -193,15 +193,9 @@ const MODULE_HEIGHT: f32 = ISLAND_HEIGHT;
 /// Breathing room inside a module, on each side of its contents. Zero: a module no longer draws
 /// a plate of its own, so its bounds are exactly its contents and the island supplies the room.
 const MODULE_PADDING_X: f32 = 0.0;
-/// The budget a mark is given until a paint has measured it, the way a reading's per-character
-/// budget stands until one has.
-///
-/// A budget and nothing more. It was declared the width of the widest ink the icon font paints,
-/// and on this machine's font that was false: the wireless mark inks twenty-one wide, so it was
-/// drawn shrunk into twenty while a narrow rune beside it swam in four pixels of air a side —
-/// which read as a gap wider at that seam than anywhere else on the row. A mark is a string in
-/// the row's own style, so it is measured like one, and the slot hugs what the font actually
-/// paints here.
+/// The space a mark is given. Wide enough for the widest ink the icon font paints at the row's
+/// size — a mark is composed into this box, and a box narrower than the shape would shrink that
+/// one mark to fit while its neighbours stayed whole. A test holds it to that.
 const MODULE_GLYPH_WIDTH: f32 = 20.0;
 /// The two marks flanking the clock are drawn a size up, exactly as the reference sizes them:
 /// they are the bar's only controls-without-readings, and the larger mark is what says so.
@@ -1132,12 +1126,9 @@ fn glyph_slot_width(module: &ModuleContent) -> f32 {
     if module.bitmap_slot {
         TRAY_ICON_SIZE
     } else if matches!(module.id, ModuleId::ControlCenter | ModuleId::PowerProfile) {
-        // The two marks drawn a size up keep their stated slot: it is the size that says they
-        // are controls, and a measured hug would shrink the statement with the glyph.
         FLANK_SLOT_WIDTH
     } else {
-        // What this font actually paints, once a paint has shaped it; the budget until then.
-        module.glyph_width.unwrap_or(MODULE_GLYPH_WIDTH)
+        MODULE_GLYPH_WIDTH
     }
 }
 
@@ -2968,42 +2959,6 @@ mod tests {
                 .any(|glyph| glyph.content.is_empty()),
             "an empty mark never reaches the renderer"
         );
-    }
-
-    /// A measured mark's slot is what the font painted, not the budget.
-    ///
-    /// The budget claimed to fit the widest ink and did not: on this machine's font the wireless
-    /// mark inks twenty-one in a box of twenty, so it drew shrunk, while the narrow rune beside
-    /// it swam in four pixels of air a side — a seam that read wider at that one join than
-    /// anywhere else on the row. Measured, a wide mark gets its width and a narrow one hugs.
-    #[test]
-    fn a_measured_mark_gets_the_slot_the_font_painted() {
-        let mut wide = crate::bar::modules::notifications(IndicatorState::Empty);
-        wide.glyph_width = Some(21.0);
-        assert_eq!(
-            glyph_slot_width(&wide),
-            21.0,
-            "wider than the budget, unshrunk"
-        );
-
-        let mut narrow = crate::bar::modules::notifications(IndicatorState::Empty);
-        narrow.glyph_width = Some(11.0);
-        assert_eq!(glyph_slot_width(&narrow), 11.0, "narrower, and it hugs");
-        assert_eq!(
-            Spacing::STANDARD.intrinsic_width(&narrow),
-            11.0,
-            "and the module is exactly its mark"
-        );
-
-        // Unmeasured keeps the budget, exactly as an unmeasured reading keeps its own.
-        let raw = crate::bar::modules::notifications(IndicatorState::Empty);
-        assert_eq!(glyph_slot_width(&raw), MODULE_GLYPH_WIDTH);
-
-        // The stated slots do not follow the font: the tray's box is the icon's, and the two
-        // marks drawn a size up are saying something with their size.
-        let mut door = crate::bar::modules::control_center();
-        door.glyph_width = Some(11.0);
-        assert_eq!(glyph_slot_width(&door), FLANK_SLOT_WIDTH);
     }
 
     /// A plate hugs exactly what is on it: a mark, some words, or the two and one gap.

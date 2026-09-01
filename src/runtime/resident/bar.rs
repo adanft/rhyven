@@ -1875,12 +1875,6 @@ impl ResidentRuntime {
             for reading in &mut module.readings {
                 reading.width = self.bar_value_widths.get(&reading.text).copied();
             }
-            // A mark is a string in the row's own style, measured through the same cache. The
-            // flanks and the tray never read this — their slots are stated — and an empty glyph
-            // has no width to have.
-            if !module.glyph.is_empty() {
-                module.glyph_width = self.bar_value_widths.get(module.glyph).copied();
-            }
         }
         arranged
     }
@@ -1909,23 +1903,6 @@ impl ResidentRuntime {
         }
         let style = value_measure_style();
         for module in modules.iter_mut() {
-            // The mark first, through the same cache: it is a string in the same style, and the
-            // slot it gets should be what this machine's font actually paints rather than a
-            // budget that claimed to fit the widest ink and did not.
-            if !module.glyph.is_empty() && module.glyph_width.is_none() {
-                let glyph = module.glyph.to_owned();
-                if let Some(renderer) = self
-                    .bars
-                    .bars_mut()
-                    .iter_mut()
-                    .find_map(|bar| bar.surface.renderer.as_mut())
-                    && let Ok(width) = renderer.text_width(&glyph, style)
-                {
-                    let width = width.ceil();
-                    self.bar_value_widths.insert(glyph, width);
-                    module.glyph_width = Some(width);
-                }
-            }
             for index in 0..module.readings.len() {
                 if module.readings[index].width.is_some() {
                     continue;
