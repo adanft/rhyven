@@ -387,6 +387,46 @@ impl BarLayout {
         self.width - self.shape.margin.right
     }
 
+    /// The bar's own plate as it is actually painted, with any end a plate already caps left to
+    /// that plate.
+    ///
+    /// Two shapes with the same outline in two colours do not composite to the one on top. A
+    /// smoothed edge is a coverage, and drawing a cap on its own twin adds the two: at half
+    /// coverage the pixel comes out three-quarters opaque instead of half, and its colour a
+    /// mixture of both tones. That is up to nine tenths too much edge, and it is what a person
+    /// sees as a flaw at the two ends of the bar and nowhere else.
+    ///
+    /// So each end is painted once. Where a plate already reaches an end, the ground stops a
+    /// radius short of it with that corner squared — under the plate's own opaque middle, where
+    /// nothing of it can be seen — and the plate's cap is the only cap there. Where no plate
+    /// reaches, the ground keeps its own.
+    fn ground_plate(self, plates: &[Rect], fill: Color) -> RoundedRect {
+        let bounds = self.ground_bounds();
+        let (near, far) = (bounds.x, bounds.x + bounds.width);
+        let radius = self.shape.rounding.of(ISLAND_HEIGHT);
+        let capped_near = plates.iter().any(|plate| plate.x <= near);
+        let capped_far = plates.iter().any(|plate| plate.x + plate.width >= far);
+
+        let left = if capped_near { radius } else { 0.0 };
+        let right = if capped_far { radius } else { 0.0 };
+        let radii = CornerRadii {
+            top_left: if capped_near { 0.0 } else { radius },
+            bottom_left: if capped_near { 0.0 } else { radius },
+            top_right: if capped_far { 0.0 } else { radius },
+            bottom_right: if capped_far { 0.0 } else { radius },
+        };
+        RoundedRect::new(
+            Rect::new(
+                bounds.x + left,
+                bounds.y,
+                bounds.width - left - right,
+                bounds.height,
+            ),
+            radii,
+            fill,
+        )
+    }
+
     /// The bar's own plate, whether or not it paints one.
     ///
     /// Derived from the same margin the islands are placed against, so the plate and what sits on
@@ -627,36 +667,32 @@ impl BarLayout {
         let mut text = Vec::with_capacity(1 + pills.len());
         let mut bitmap_slots = Vec::new();
 
+        let plates: Vec<Rect> = module_islands(&left_row)
+            .into_iter()
+            .chain(module_islands(&centre_row))
+            .chain(module_islands(&right_row))
+            .collect();
+
         // The bar's own plate under everything, when it has one. A plate like any other: held in
         // from the screen by the margin on all four sides, and rounded, so the wallpaper reads
         // around it and the bar reads as floating on it. Drawn edge to edge and square it would
         // be a band painted across the screen, which is the one thing a floating bar is not.
-        shapes.extend(colors.ground.map(|fill| {
-            RoundedRect::new(
-                self.ground_bounds(),
-                self.shape.rounding.corners(ISLAND_HEIGHT),
-                fill,
-            )
-            .scaled(factor)
-        }));
+        shapes.extend(
+            colors
+                .ground
+                .map(|fill| self.ground_plate(&plates, fill).scaled(factor)),
+        );
 
         // Then every plate, so nothing that sits on one can be painted under it. With no ground
         // the bar contributes no shape at all: what is not an island is the wallpaper.
-        let plate = |bounds: Rect| {
+        shapes.extend(plates.iter().map(|&bounds| {
             RoundedRect::new(
                 bounds,
                 self.shape.rounding.corners(bounds.height),
                 colors.island,
             )
             .scaled(factor)
-        };
-        shapes.extend(
-            module_islands(&left_row)
-                .into_iter()
-                .chain(module_islands(&centre_row))
-                .chain(module_islands(&right_row))
-                .map(plate),
-        );
+        }));
 
         for (index, pill) in pills.iter().enumerate() {
             let state = WorkspaceState::resolve(
@@ -2359,42 +2395,37 @@ mod tests {
         let mut labels = Vec::new();
         let scene = layout.scene(right(&row), None, 1.0, &mut labels, grounded);
 
-        let ground = scene.shapes.first().expect("something is drawn");
-        assert_eq!(ground.fill, palette.background, "painted first, under all");
+        // The outline the bar occupies, which is what "floating" is about. The shape actually
+        // painted may be shorter than it — see `the_ground_is_painted_once_at_each_end`.
+        let ground = layout.ground_bounds();
+        assert_eq!(
+            scene.shapes[0].fill, palette.background,
+            "painted first, under all"
+        );
         // Held in from all four edges, which is the whole of what "floating" means: whatever is
         // behind the bar reads around it rather than being covered to the screen's own edge.
-        assert!(ground.bounds.x > 0.0, "clear of the left edge");
-        assert!(ground.bounds.y > 0.0, "clear of the top");
-        assert!(
-            ground.bounds.x + ground.bounds.width < 1920.0,
-            "clear of the right edge"
-        );
-        assert!(
-            ground.bounds.y + ground.bounds.height < height,
-            "clear of the bottom"
-        );
+        assert!(ground.x > 0.0, "clear of the left edge");
+        assert!(ground.y > 0.0, "clear of the top");
+        assert!(ground.x + ground.width < 1920.0, "clear of the right edge");
+        assert!(ground.y + ground.height < height, "clear of the bottom");
         // Evenly, because with a ground it is the plate that hangs rather than the islands.
-        assert_eq!(
-            ground.bounds.x,
-            1920.0 - (ground.bounds.x + ground.bounds.width)
-        );
-        assert_eq!(
-            ground.bounds.y,
-            height - (ground.bounds.y + ground.bounds.height)
-        );
+        assert_eq!(ground.x, 1920.0 - (ground.x + ground.width));
+        assert_eq!(ground.y, height - (ground.y + ground.height));
 
         // The ground is the row, not a frame around it: same top, same height. A plate that held
         // its contents in the way an island holds its readings would be a second inset nobody
         // asked for, and the bar would be taller for it.
-        assert_eq!(ground.bounds.y, layout.island_top(), "the row's own top");
-        assert_eq!(ground.bounds.height, ISLAND_HEIGHT, "and its own height");
+        assert_eq!(ground.y, layout.island_top(), "the row's own top");
+        assert_eq!(ground.height, ISLAND_HEIGHT, "and its own height");
 
-        // What sits on it is told apart by colour and by the row being held in from its ends.
+        // What sits on it is told apart by colour alone, the ends included. This scene names
+        // only a right lane, so it is the far end its one plate reaches.
         let island = scene.shapes[1];
-        assert_eq!(island.bounds.y, ground.bounds.y, "the same row");
-        assert!(
-            island.bounds.x > ground.bounds.x,
-            "held in from the ground's near end"
+        assert_eq!(island.bounds.y, ground.y, "the same row");
+        assert_eq!(
+            island.bounds.x + island.bounds.width,
+            ground.x + ground.width,
+            "and the same far end"
         );
         assert!(
             scene.shapes[1..]
@@ -2461,6 +2492,78 @@ mod tests {
         );
         assert_eq!(first.y, ground.y, "and on the same row");
         assert_eq!(first.height, ground.height);
+    }
+
+    /// Each end of the bar is painted once.
+    ///
+    /// Two shapes with the same outline in two colours do not composite to the one on top. A
+    /// smoothed edge is a coverage, so a cap drawn over its own twin adds the two: at half
+    /// coverage the pixel lands three-quarters opaque instead of half, in a mixture of both
+    /// tones. Up to nine tenths too much edge, at the two ends of the bar and nowhere else —
+    /// exactly where a person sees a flaw and cannot say what it is.
+    ///
+    /// So where a plate already caps an end, the ground stops a radius short of it and squares
+    /// that corner. A radius short is under the plate's own opaque middle: at the far side of a
+    /// cap the plate covers the whole row, so nothing of the ground's squared edge can be seen.
+    /// Where no plate reaches, the ground keeps its own cap and is the only thing drawn there.
+    #[test]
+    fn the_ground_is_painted_once_at_each_end() {
+        let list = workspaces(3, 0);
+        let held = pills(&list);
+        let row = flat(crate::bar::modules::right_edge(
+            "08-12",
+            Some(IndicatorState::Empty),
+        ));
+        let centre = a_clock();
+        let shape = BarShape {
+            margin: Margin::standard(true),
+            rounding: Rounding::CAPSULE,
+            ground: true,
+        };
+        let layout = BarLayout::sized(1920.0, shape);
+        let colors = BarColors::resolve(&Theme::DEFAULT.palette, true);
+        let outline = layout.ground_bounds();
+        let radius = Rounding::CAPSULE.of(ISLAND_HEIGHT);
+
+        let painted = |modules: BarModules<'_>| {
+            let mut labels = Vec::new();
+            let scene = layout.scene(modules, None, 1.0, &mut labels, colors);
+            (scene.shapes[0].bounds, scene.shapes[0].radii)
+        };
+
+        // Both ends capped: the ground draws no cap at all, and stops where the plates are solid.
+        let (bounds, radii) = painted(BarModules {
+            left: &held,
+            centre: &centre,
+            right: &row,
+        });
+        assert_eq!(bounds.x, outline.x + radius, "a radius inside the near end");
+        assert_eq!(
+            bounds.x + bounds.width,
+            outline.x + outline.width - radius,
+            "and inside the far one"
+        );
+        assert_eq!(
+            radii,
+            CornerRadii::all(0.0),
+            "so it turns no corner of its own"
+        );
+
+        // One end bare: that cap is the ground's, because nothing else is drawing it.
+        let (bounds, radii) = painted(BarModules {
+            left: &[],
+            centre: &centre,
+            right: &row,
+        });
+        assert_eq!(bounds.x, outline.x, "the near end is the ground's own");
+        assert_eq!(radii.top_left, radius);
+        assert_eq!(radii.bottom_left, radius);
+        assert_eq!(radii.top_right, 0.0, "the far one is still the plate's");
+
+        // Nothing on the bar: the ground is the whole shape, as it always was.
+        let (bounds, radii) = painted(BarModules::default());
+        assert_eq!(bounds, outline);
+        assert_eq!(radii, CornerRadii::all(radius));
     }
 
     /// A bar with no ground puts its row in exactly the same place.
@@ -2535,14 +2638,18 @@ mod tests {
             let scene = layout.scene(right(&row), None, 1.0, &mut labels, colors);
 
             assert_eq!(
-                scene.shapes[0].radii,
-                CornerRadii::all(wanted),
-                "{written:?}: the bar's own plate"
-            );
-            assert_eq!(
                 scene.shapes[1].radii,
                 CornerRadii::all(wanted),
-                "{written:?}: and every plate on it, the same turn"
+                "{written:?}: every plate on the bar, the same turn"
+            );
+            // The ground here is capped by the plate at each end, so what it draws of its own is
+            // squared and hidden. Where it keeps a cap, it keeps this turn.
+            let mut bare = Vec::new();
+            let alone = layout.scene(BarModules::default(), None, 1.0, &mut bare, colors);
+            assert_eq!(
+                alone.shapes[0].radii,
+                CornerRadii::all(wanted),
+                "{written:?}: and the bar's own plate, where nothing caps it"
             );
         }
     }
