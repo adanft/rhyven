@@ -443,13 +443,22 @@ pub(crate) fn compose(
             TextAlignment::Start,
         ));
         if matches!(entry.kind, EntryKind::Submenu | EntryKind::Back) {
-            scene.text.push(text(
-                if entry.kind == EntryKind::Back {
+            // A mark, not a word. It was pushed as text on the row's own baseline, and that
+            // baseline centres a capital's height — which is what a label is measured by and what
+            // an angle quotation mark is not: its ink lives in the lowercase band, so centring the
+            // box a capital would fill left it sitting low in every row that has one.
+            //
+            // A mark states the box it belongs in and nothing else. The renderer crops it to its
+            // own ink and centres that, so there is no figure here to get wrong — which is how
+            // every other mark in this shell is placed.
+            scene.icon_glyphs.push(OverlayIconGlyph {
+                content: if entry.kind == EntryKind::Back {
                     BACK_MARKER
                 } else {
                     SUBMENU_MARKER
-                },
-                Rect::new(
+                }
+                .to_owned(),
+                visual_bounds: Rect::new(
                     // The way out sits on the left, where the way in points from.
                     if entry.kind == EntryKind::Back {
                         bounds.x + LABEL_INSET
@@ -460,15 +469,18 @@ pub(crate) fn compose(
                     MARKER_WIDTH,
                     ROW_HEIGHT,
                 ),
-                bounds.y + ROW_HEIGHT * 0.5 + LABEL_SIZE * 0.35,
-                LABEL_SIZE,
-                if is_hovered {
-                    colors.text_hover
-                } else {
-                    colors.text_muted
-                },
-                TextAlignment::Center,
-            ));
+                // The label's own face: these are the UI font's angle quotation marks rather than
+                // anything the symbol font carries.
+                style: TextStyle::new(
+                    FontStack::UI,
+                    LABEL_SIZE,
+                    if is_hovered {
+                        colors.text_hover
+                    } else {
+                        colors.text_muted
+                    },
+                ),
+            });
         }
     }
     scene
@@ -501,6 +513,72 @@ fn text(
 mod tests {
     use super::*;
     use crate::platform::dbusmenu::Toggle;
+
+    /// Both markers are marks, and a mark states a box rather than a baseline.
+    ///
+    /// They were pushed as text on the row's own baseline, and that baseline centres a capital's
+    /// height: it is what a label is measured by, and what an angle quotation mark is not — its
+    /// ink lives in the lowercase band, so the box a capital would fill left the mark sitting low
+    /// in every row that has one.
+    ///
+    /// A mark carries no baseline at all. It states the box it belongs in, the renderer crops it
+    /// to its own ink and centres that, and there is no figure here to get wrong. What this holds
+    /// is the box: as tall as the row, so its centre is the row's.
+    #[test]
+    fn both_markers_are_marks_in_the_row_s_own_box() {
+        let entries = [
+            entry(-1, "Back", EntryKind::Back, true),
+            entry(3, "Settings", EntryKind::Submenu, true),
+        ];
+        let scene = compose(
+            &entries,
+            Some((450, 42)),
+            None,
+            &Theme::DEFAULT,
+            900,
+            700,
+            0,
+        );
+
+        assert!(
+            !scene
+                .text
+                .iter()
+                .any(|text| text.content == BACK_MARKER || text.content == SUBMENU_MARKER),
+            "a mark placed as a word is placed by a figure that is not its own"
+        );
+
+        for (marker, label) in [(BACK_MARKER, "Back"), (SUBMENU_MARKER, "Settings")] {
+            let mark = scene
+                .icon_glyphs
+                .iter()
+                .find(|glyph| glyph.content == marker)
+                .unwrap_or_else(|| panic!("{marker} is drawn"));
+            assert_eq!(
+                mark.visual_bounds.height, ROW_HEIGHT,
+                "{marker} is composed into the whole row"
+            );
+            assert_eq!(
+                mark.visual_bounds.width, MARKER_WIDTH,
+                "{marker} keeps the width its column reserves"
+            );
+
+            // And its box is the row's own, which is the whole of what a mark has to get right.
+            // Read back from the label's baseline, because that is the only figure the row leaves
+            // behind — and it is the very figure this mark used to be placed by.
+            let row = scene
+                .text
+                .iter()
+                .find(|text| text.content == label)
+                .expect("the row it marks is drawn");
+            let row_top = row.baseline.1 - ROW_HEIGHT * 0.5 - LABEL_SIZE * 0.35;
+            assert!(
+                (mark.visual_bounds.y - row_top).abs() < 0.001,
+                "{marker} starts at {}, its row at {row_top}",
+                mark.visual_bounds.y
+            );
+        }
+    }
 
     /// The menu hangs the shared seam under the bar that opened it.
     ///
@@ -886,9 +964,9 @@ mod tests {
             .expect("the hovered label is drawn");
         assert_eq!(label.style.color, colors.text_hover);
         let marker = scene
-            .text
+            .icon_glyphs
             .iter()
-            .find(|text| text.content == SUBMENU_MARKER)
+            .find(|glyph| glyph.content == SUBMENU_MARKER)
             .expect("the hovered marker is drawn");
         assert_eq!(marker.style.color, colors.text_hover);
         // An unhovered row keeps its ordinary ink.
@@ -905,7 +983,12 @@ mod tests {
         let entries = menu();
         let scene = scene_of(&entries);
 
-        assert!(scene.text.iter().any(|text| text.content == SUBMENU_MARKER));
+        assert!(
+            scene
+                .icon_glyphs
+                .iter()
+                .any(|glyph| glyph.content == SUBMENU_MARKER)
+        );
     }
 
     #[test]
@@ -988,8 +1071,18 @@ mod tests {
 
         let scene = scene_of(&entries);
 
-        assert!(scene.text.iter().any(|text| text.content == BACK_MARKER));
-        assert!(scene.text.iter().any(|text| text.content == SUBMENU_MARKER));
+        assert!(
+            scene
+                .icon_glyphs
+                .iter()
+                .any(|glyph| glyph.content == BACK_MARKER)
+        );
+        assert!(
+            scene
+                .icon_glyphs
+                .iter()
+                .any(|glyph| glyph.content == SUBMENU_MARKER)
+        );
     }
 
     #[test]
