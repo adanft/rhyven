@@ -184,18 +184,59 @@ const CENTER_MARGIN: i32 = 24;
 /// The anchor is a bar coordinate, so the width it is measured against is the bar's own. Nothing
 /// opened by a press has one — the command asks for the center with no module behind it — and
 /// that keeps the corner.
-fn center_right_margin(anchor_x: Option<i32>, bar_width: i32) -> i32 {
+fn center_right_margin(anchor_x: Option<i32>, bar: BarFrame) -> i32 {
+    // Lined up with the bar's own far edge, not the screen's. A panel flush with the screen when
+    // the bar is held in from it lines up with nothing a person can see.
+    let corner = bar.margin_beyond_far_edge();
     let Some(anchor_x) = anchor_x else {
-        return CENTER_MARGIN;
+        return corner;
     };
-    // A bar too narrow to hold the panel and both margins has no room to clamp into; the corner
-    // is the one answer that is still on the screen.
-    let far = bar_width - CENTER_WIDTH as i32 - CENTER_MARGIN;
-    if far < CENTER_MARGIN {
-        return CENTER_MARGIN;
+    // A bar too narrow to hold the panel between its own edges has no room to clamp into; its far
+    // corner is the one answer still on the screen.
+    let near = bar.margin_beyond_near_edge() + bar.width() - CENTER_WIDTH as i32;
+    if near < corner {
+        return corner;
     }
-    let centred = bar_width - anchor_x - CENTER_WIDTH as i32 / 2;
-    centred.clamp(CENTER_MARGIN, far)
+    let centred = bar.output_width() - anchor_x - CENTER_WIDTH as i32 / 2;
+    centred.clamp(corner, near)
+}
+
+/// Where a bar sits on its output, for the surfaces that open against it.
+///
+/// Every panel and column this shell opens belongs to a bar rather than to a screen: it is opened
+/// from one, it hangs under one, and with more than one screen it has to be the one that was
+/// pressed. Placing them against the output's own edges was right only while the bar reached
+/// those edges, which stopped being true the moment a file could hold it in.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub(crate) struct BarFrame {
+    output_width: f32,
+    box_of_the_bar: Rect,
+}
+
+impl BarFrame {
+    pub(crate) fn new(output_width: f32, box_of_the_bar: Rect) -> Self {
+        Self {
+            output_width,
+            box_of_the_bar,
+        }
+    }
+
+    fn output_width(self) -> i32 {
+        self.output_width.round() as i32
+    }
+
+    fn width(self) -> i32 {
+        self.box_of_the_bar.width.round() as i32
+    }
+
+    /// What a surface anchored to the output's far edge must keep to line up with the bar's.
+    pub(crate) fn margin_beyond_far_edge(self) -> i32 {
+        (self.output_width - (self.box_of_the_bar.x + self.box_of_the_bar.width)).round() as i32
+    }
+
+    fn margin_beyond_near_edge(self) -> i32 {
+        self.box_of_the_bar.x.round() as i32
+    }
 }
 /// How long a pairing question waits before it gives up on its own.
 ///
@@ -2707,6 +2748,15 @@ impl ResidentRuntime {
     ///
     /// Independent of what is open. Only the capacity moves this number, and the capacity only
     /// moves when an output arrives, leaves, or changes mode.
+    /// What the toast column on one output keeps from that output's far edge.
+    ///
+    /// The bar's own margin there, so the column and the bar line up. A screen with no bar on it
+    /// keeps the corner: there is nothing to line up with.
+    pub(super) fn toast_margin_from_the_far_edge(&self, output_global: u32) -> i32 {
+        self.bar_frame(Some(output_global))
+            .map_or(0, BarFrame::margin_beyond_far_edge)
+    }
+
     fn toast_surface_height(&self) -> u32 {
         expanded_surface_height(self.state.visible_capacity(), self.toast_expanded_budget())
     }
@@ -2965,9 +3015,18 @@ impl ResidentRuntime {
             }
             layer_set_size(surface.layer, TOAST_WIDTH, height);
             layer_set_anchor(surface.layer, TOAST_ANCHOR);
-            // Flush into the corner the compositor offers, which is already below the bar's
-            // reserved strip. Every gap the design asks for is padding inside the surface.
-            layer_set_margin(surface.layer, 0, 0, 0, 0);
+            // Lined up with the bar's own far edge rather than the screen's, which is the same
+            // edge the center opened from that bar lines up with. Vertically it needs nothing:
+            // the corner the compositor offers is already below the bar's reserved strip, and
+            // that strip follows whatever height the file gives the bar. Every gap the design
+            // asks for beyond this is padding inside the surface.
+            layer_set_margin(
+                surface.layer,
+                0,
+                self.toast_margin_from_the_far_edge(output_global),
+                0,
+                0,
+            );
             layer_set_exclusive_zone(surface.layer, 0);
             layer_set_keyboard_interactivity(surface.layer, 0);
             surface_set_buffer_scale(surface.surface, surface.scale.buffer_scale());
@@ -3031,16 +3090,25 @@ impl ResidentRuntime {
     /// carried from the press: the anchor outlives the frame it was taken on, and an output that
     /// changed mode in between should place the panel by what is on the screen now.
     pub(super) fn center_margin_from_the_far_edge(&self) -> i32 {
-        let bar_width = self
+        match self.bar_frame(self.center_origin) {
+            Some(bar) => center_right_margin(self.center_anchor_x, bar),
+            None => CENTER_MARGIN,
+        }
+    }
+
+    /// Where the bar on one output sits, for whatever is opening against it.
+    ///
+    /// Read when it is needed rather than carried from a press: the bar can be reconfigured or an
+    /// output can change mode while a panel is open, and a panel should be placed by what is on
+    /// the screen now.
+    pub(super) fn bar_frame(&self, output: Option<u32>) -> Option<BarFrame> {
+        let bar = self
             .bars
             .bars()
             .iter()
-            .find(|bar| Some(bar.output_global) == self.center_origin)
-            .map(|bar| bar.surface.width);
-        match bar_width {
-            Some(width) => center_right_margin(self.center_anchor_x, width),
-            None => CENTER_MARGIN,
-        }
+            .find(|bar| Some(bar.output_global) == output)?;
+        let width = bar.surface.width as f32;
+        Some(BarFrame::new(width, self.bar_layout(width).bar_box()))
     }
 
     fn toggle_center(&mut self, origin: Option<u32>, anchor_x: Option<i32>) {
@@ -6938,6 +7006,53 @@ unsafe extern "C" fn frame_done(data: *mut c_void, callback: *mut wl_callback, _
 
 #[cfg(test)]
 mod tests {
+
+    /// The toast column lines up with its own bar's far edge, on its own screen.
+    ///
+    /// A toast is not opened by anybody, so it follows no module — but it still belongs to a bar,
+    /// and with more than one screen it belongs to that screen's. Flushing it into the corner the
+    /// compositor offers lines it up with the output rather than with the bar, which is only the
+    /// same edge while the bar reaches it.
+    #[test]
+    fn the_toast_column_lines_up_with_its_own_bar() {
+        use crate::runtime::bar::Bar;
+        use crate::runtime::layer_surface::LayerSurface;
+
+        let mut runtime = runtime_with_notification();
+        runtime.bars.push(Bar {
+            output_global: 7,
+            surface: LayerSurface {
+                width: 1920,
+                ..LayerSurface::default()
+            },
+        });
+
+        let held_in = runtime.bar_config.shape.margin.right as i32;
+        assert!(held_in > 0, "this shell holds its bar in from the edge");
+        assert_eq!(
+            runtime.toast_margin_from_the_far_edge(7),
+            held_in,
+            "the column keeps the same margin the bar does"
+        );
+
+        // A screen with no bar on it has nothing to line up with, and keeps the corner.
+        assert_eq!(runtime.toast_margin_from_the_far_edge(9), 0);
+
+        // And a bar told to sit further in takes the column with it.
+        runtime.bar_config = crate::bar::config::parse("[bar]\n[bar.margin]\nright = 40\n").0;
+        assert_eq!(runtime.toast_margin_from_the_far_edge(7), 40);
+
+        assert_notification_runtime_remains_alive(&mut runtime);
+    }
+
+    /// A bar spanning `output`, held in from it by `inset` on each side.
+    fn frame(output: f32, inset: f32) -> super::BarFrame {
+        super::BarFrame::new(
+            output,
+            crate::shared::ui::Rect::new(inset, 6.0, output - inset * 2.0, 30.0),
+        )
+    }
+
     /// The center hangs under the module that opened it, the way the control centre's does.
     ///
     /// Both are panels a bar module opens. One snapping to a corner while the other followed its
@@ -6946,23 +7061,33 @@ mod tests {
     /// still opened on the right.
     #[test]
     fn the_center_hangs_under_the_module_that_opened_it() {
-        let bar = 1920;
-        let panel = crate::notification::center::PANEL_WIDTH as i32;
+        let bar = frame(1920.0, 0.0);
+        let panel = CENTER_WIDTH as i32;
 
-        // Centred on the module, which is the whole point.
-        let middle = super::center_right_margin(Some(bar / 2), bar);
-        assert_eq!(middle, bar - bar / 2 - panel / 2);
-        // A module further left puts the panel further left, by exactly as much.
-        let left = super::center_right_margin(Some(bar / 2 - 200), bar);
+        let middle = super::center_right_margin(Some(960), bar);
+        assert_eq!(middle, 1920 - 960 - panel / 2, "centred on the module");
+        let left = super::center_right_margin(Some(760), bar);
         assert_eq!(
             left - middle,
             200,
             "the panel follows its module one for one"
         );
+    }
 
-        // Nothing opened by a press keeps the corner: the command asks for the center with no
-        // module behind it.
-        assert_eq!(super::center_right_margin(None, bar), super::CENTER_MARGIN);
+    /// Nothing opened by a press lines up with the bar's own far edge, not the screen's.
+    ///
+    /// A panel flush with the screen when the bar is held in from it lines up with nothing a
+    /// person can see. The bar is what the panel belongs to, so the bar is what it is placed
+    /// against — and when a file moves the bar, the panel moves with it.
+    #[test]
+    fn a_center_with_no_module_behind_it_lines_up_with_its_bar() {
+        for inset in [0.0, 6.0, 24.0] {
+            assert_eq!(
+                super::center_right_margin(None, frame(1920.0, inset)),
+                inset as i32,
+                "a bar held in by {inset} puts the panel there too"
+            );
+        }
     }
 
     /// Pressing the bell hands the center where the bell is.
@@ -7024,7 +7149,10 @@ mod tests {
         runtime.center_origin = Some(7);
         assert_eq!(
             runtime.center_margin_from_the_far_edge(),
-            center_right_margin(Some(400), 1920)
+            center_right_margin(
+                Some(400),
+                runtime.bar_frame(Some(7)).expect("a bar on that output")
+            )
         );
         assert_ne!(
             runtime.center_margin_from_the_far_edge(),
@@ -7035,49 +7163,50 @@ mod tests {
         assert_notification_runtime_remains_alive(&mut runtime);
     }
 
-    /// The panel is clamped to the screen it opens on.
+    /// The panel is clamped to the bar it opens against.
     ///
-    /// A module at either end would otherwise hang half the panel off the output, which is the
-    /// same clamp the control centre keeps and for the same reason.
+    /// A module at either end would otherwise hang half the panel past the bar, which is the same
+    /// clamp the control centre keeps and for the same reason.
     #[test]
-    fn the_center_is_clamped_to_the_screen_it_opens_on() {
-        let bar = 1920;
-        let panel = crate::notification::center::PANEL_WIDTH as i32;
-        let (near, far) = (super::CENTER_MARGIN, bar - panel - super::CENTER_MARGIN);
+    fn the_center_is_clamped_to_the_bar_it_opens_against() {
+        let output = 1920.0;
+        let inset = 12.0;
+        let bar = frame(output, inset);
+        let panel = CENTER_WIDTH as i32;
+        let (far, near) = (inset as i32, output as i32 - inset as i32 - panel);
 
-        for anchor in [-500, 0, 20, bar / 2, bar - 20, bar, bar + 500] {
+        for anchor in [-500, 0, 20, 960, 1900, 1920, 2400] {
             let margin = super::center_right_margin(Some(anchor), bar);
             assert!(
-                (near..=far).contains(&margin),
-                "an anchor at {anchor} put the panel at {margin}, off the screen"
+                (far..=near).contains(&margin),
+                "an anchor at {anchor} put the panel at {margin}, off its bar"
             );
         }
         assert_eq!(
-            super::center_right_margin(Some(bar), bar),
-            near,
-            "hard right"
+            super::center_right_margin(Some(1920), bar),
+            far,
+            "hard against the bar's far edge"
         );
-        assert_eq!(super::center_right_margin(Some(0), bar), far, "hard left");
+        assert_eq!(
+            super::center_right_margin(Some(0), bar),
+            near,
+            "and its near one"
+        );
     }
 
-    /// A bar too narrow to hold the panel and both margins keeps the corner.
+    /// A bar too narrow to hold the panel between its own edges keeps its far corner.
     ///
     /// There is no room to clamp into there — the near bound is past the far one — and a clamp
     /// with its bounds crossed is a panic, not a placement.
     #[test]
     fn a_bar_too_narrow_to_clamp_into_keeps_the_corner() {
-        let panel = crate::notification::center::PANEL_WIDTH as i32;
-        for bar in [
-            0,
-            1,
-            panel,
-            panel + super::CENTER_MARGIN,
-            panel + super::CENTER_MARGIN * 2,
-        ] {
+        let panel = CENTER_WIDTH as f32;
+        for output in [0.0, 1.0, panel, panel + 12.0] {
+            let bar = frame(output, 6.0);
             assert_eq!(
-                super::center_right_margin(Some(bar / 2), bar),
-                super::CENTER_MARGIN,
-                "a bar of {bar} has nowhere to put a panel of {panel}"
+                super::center_right_margin(Some(output as i32 / 2), bar),
+                bar.margin_beyond_far_edge(),
+                "a bar of {output} has nowhere to put a panel of {panel}"
             );
         }
     }

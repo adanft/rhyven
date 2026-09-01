@@ -415,7 +415,7 @@ impl BarLayout {
     /// nothing of it can be seen — and the plate's cap is the only cap there. Where no plate
     /// reaches, the ground keeps its own.
     fn ground_plate(self, plates: &[Rect], fill: Color) -> RoundedRect {
-        let bounds = self.ground_bounds();
+        let bounds = self.bar_box();
         let (near, far) = (bounds.x, bounds.x + bounds.width);
         let radius = self.shape.rounding.of(bounds.height);
         let capped_near = plates.iter().any(|plate| plate.x <= near);
@@ -441,11 +441,16 @@ impl BarLayout {
         )
     }
 
-    /// The bar's own plate, whether or not it paints one.
+    /// The bar's own box, whether or not it paints one.
     ///
     /// Derived from the same margin the islands are placed against, so the plate and what sits on
     /// it cannot disagree about where the bar begins.
-    fn ground_bounds(self) -> Rect {
+    ///
+    /// Public because it is what everything else the shell opens is placed against. A panel or a
+    /// column lining up with the screen's edge lines up with nothing a person can see; lining up
+    /// with this lines it up with the bar, which is the thing it belongs to and the thing that
+    /// moves when a file moves it.
+    pub(crate) fn bar_box(self) -> Rect {
         let padding = self.shape.padding;
         Rect::new(
             self.shape.margin.left,
@@ -2413,7 +2418,7 @@ mod tests {
 
         // The outline the bar occupies, which is what "floating" is about. The shape actually
         // painted may be shorter than it — see `the_ground_is_painted_once_at_each_end`.
-        let ground = layout.ground_bounds();
+        let ground = layout.bar_box();
         assert_eq!(
             scene.shapes[0].fill, palette.background,
             "painted first, under all"
@@ -2482,7 +2487,7 @@ mod tests {
             ground: true,
         };
         let layout = BarLayout::sized(1920.0, shape);
-        let ground = layout.ground_bounds();
+        let ground = layout.bar_box();
 
         assert_eq!(layout.content_left(), ground.x, "the row's own near end");
         assert_eq!(
@@ -2540,7 +2545,7 @@ mod tests {
         };
         let layout = BarLayout::sized(1920.0, shape);
         let colors = BarColors::resolve(&Theme::DEFAULT.palette, true);
-        let outline = layout.ground_bounds();
+        let outline = layout.bar_box();
         let radius = Rounding::CAPSULE.of(ISLAND_HEIGHT);
 
         let painted = |modules: BarModules<'_>| {
@@ -2621,7 +2626,7 @@ mod tests {
         assert_eq!(a.content_right() - b.content_right(), 10.0, "and the right");
 
         // The bar's own plate keeps its ends where they were — padding is inside it, not outside.
-        let (ga, gb) = (a.ground_bounds(), b.ground_bounds());
+        let (ga, gb) = (a.bar_box(), b.bar_box());
         assert_eq!(gb.x, ga.x, "the plate begins where the margin says");
         assert_eq!(gb.width, ga.width, "and ends there");
         assert_eq!(
@@ -2679,7 +2684,7 @@ mod tests {
         let mut labels = Vec::new();
         let scene = layout.scene(modules, None, 1.0, &mut labels, colors);
 
-        let outline = layout.ground_bounds();
+        let outline = layout.bar_box();
         let ground = scene.shapes[0];
         assert_eq!(ground.bounds, outline, "the whole plate is painted");
         assert_eq!(
