@@ -1391,18 +1391,12 @@ impl ResidentRuntime {
             .bars
             .find_surface(surface)
             .and_then(|index| self.bars.bars().get(index))?;
+        let arranged = self.bar_modules();
         let layout = self.bar_layout(bar.surface.width as f32);
         let workspaces = self
             .bars
             .workspaces_for(&self.output_name(bar.output_global), self.now());
-        let (left, right) = self.bar_modules();
-        let (before_clock, after_clock) = self.bar_flanks();
-        let modules = BarModules {
-            left: &left,
-            right: &right,
-            before_clock: Some(&before_clock),
-            after_clock: after_clock.as_ref(),
-        };
+        let modules = arranged.modules();
         layout.module_geometry_at(x, y, &workspaces, modules)
     }
 
@@ -1417,18 +1411,12 @@ impl ResidentRuntime {
             return;
         };
         let origin = bar.output_global;
+        let arranged = self.bar_modules();
         let layout = self.bar_layout(bar.surface.width as f32);
         let workspaces = self
             .bars
             .workspaces_for(&self.output_name(bar.output_global), self.now());
-        let (left, right) = self.bar_modules();
-        let (before_clock, after_clock) = self.bar_flanks();
-        let modules = BarModules {
-            left: &left,
-            right: &right,
-            before_clock: Some(&before_clock),
-            after_clock: after_clock.as_ref(),
-        };
+        let modules = arranged.modules();
         match layout.hit(x, y, &workspaces, modules) {
             Some(BarIntent::ActivateModule(id)) => {
                 // Where the pressed module sits, so a panel it opens can hang under it.
@@ -1657,24 +1645,13 @@ impl ResidentRuntime {
             return;
         };
         let output_global = bar.output_global;
+        let arranged = self.bar_modules();
         let layout = self.bar_layout(bar.surface.width as f32);
         let workspaces = self
             .bars
             .workspaces_for(&self.output_name(output_global), self.now());
-        let (left, right) = self.bar_modules();
-        let (before_clock, after_clock) = self.bar_flanks();
         let hover = layout
-            .hover(
-                x,
-                y,
-                &workspaces,
-                BarModules {
-                    left: &left,
-                    right: &right,
-                    before_clock: Some(&before_clock),
-                    after_clock: after_clock.as_ref(),
-                },
-            )
+            .hover(x, y, &workspaces, arranged.modules())
             // Filtered at the source, so neither the plate nor the pointer cursor can ever
             // claim a reading is pressable. Presses on one already resolve to nothing.
             .filter(|zone| match zone {
@@ -1807,7 +1784,7 @@ impl ResidentRuntime {
     /// The split follows what a module is, not where it fits: the left cluster reports on this
     /// machine's own load, and the right cluster reports on everything the machine talks to —
     /// devices, links, and the notifications they produce.
-    pub(super) fn bar_modules(&self) -> (Vec<ModuleContent>, Vec<ModuleContent>) {
+    pub(super) fn bar_modules(&self) -> crate::bar::config::Arranged {
         let mut pool = vec![
             bar_modules::processor(self.stats.cpu()),
             bar_modules::ram(self.stats.memory()),
@@ -1843,45 +1820,40 @@ impl ResidentRuntime {
             IndicatorState::resolve(self.state.dnd_enabled(), !self.state.history().is_empty())
         });
         pool.extend(bar_modules::right_edge(self.bars.date(), indicator));
+        // The door into the control centre, and the stance the whole machine has taken. Neither
+        // is a reading, which is why they used to sit apart beside the clock — but a lane can name
+        // them now, so they join the pool like everything else and the file decides where.
+        pool.push(bar_modules::control_center());
+        pool.extend(self.services.power_profile.map(bar_modules::power_profile));
         // What this machine can show, sorted into what somebody asked to see. Both are needed: a
         // lane naming a battery a desktop does not have draws nothing, and hardware no lane names
         // is not drawn either.
-        let (mut left, mut right) = self.bar_lanes.arrange(pool);
+        let mut arranged = self.bar_lanes.arrange(pool);
         // Stamped as the lists leave, so the render, press, and hover paths all budget the same
         // widths for the same strings. A string the cache has not met yet keeps `None` and the
         // layout's own budget until a paint measures it.
-        for module in left.iter_mut().chain(right.iter_mut()) {
+        for module in arranged
+            .left
+            .iter_mut()
+            .chain(arranged.centre.0.iter_mut())
+            .chain(arranged.centre.1.iter_mut())
+            .chain(arranged.right.iter_mut())
+        {
             for reading in &mut module.readings {
                 reading.width = self.bar_value_widths.get(&reading.text).copied();
             }
         }
-        (left, right)
-    }
-
-    /// The two modules floating beside the clock: the control-centre button on its left, and the
-    /// power profile on its right when the daemon reports one.
-    ///
-    /// Beside the clock rather than in a cluster because neither is a reading about load or
-    /// about a device — one is a door, the other is a stance the whole machine has taken.
-    fn bar_flanks(&self) -> (ModuleContent, Option<ModuleContent>) {
-        (
-            bar_modules::control_center(),
-            self.services.power_profile.map(bar_modules::power_profile),
-        )
+        arranged
     }
 
     pub(super) fn render_bars(&mut self) {
-        let (mut left, mut right) = self.bar_modules();
-        self.measure_bar_values(&mut left);
-        self.measure_bar_values(&mut right);
+        let mut arranged = self.bar_modules();
+        self.measure_bar_values(&mut arranged.left);
+        self.measure_bar_values(&mut arranged.centre.0);
+        self.measure_bar_values(&mut arranged.centre.1);
+        self.measure_bar_values(&mut arranged.right);
         self.measure_bar_clock();
-        let (before_clock, after_clock) = self.bar_flanks();
-        let modules = BarModules {
-            left: &left,
-            right: &right,
-            before_clock: Some(&before_clock),
-            after_clock: after_clock.as_ref(),
-        };
+        let modules = arranged.modules();
         for index in 0..self.bars.bars().len() {
             self.render_bar(index, modules);
         }
@@ -1960,10 +1932,7 @@ impl ResidentRuntime {
     /// plate is what both clusters stop against: a caller that built a layout without the
     /// measurement would place its row against an edge the scene does not draw.
     fn bar_layout(&self, width: f32) -> BarLayout {
-        let (before, after) = self.bar_flanks();
-        BarLayout::new(width)
-            .with_clock_text(self.measured_clock_text())
-            .with_flanks(Some(&before), after.as_ref())
+        BarLayout::new(width).with_clock_text(self.measured_clock_text())
     }
 
     /// What the time currently on the bar measures, if anything has shaped it yet.
@@ -1979,9 +1948,6 @@ impl ResidentRuntime {
         // Read before the surface is borrowed mutably, exactly as the display and the listener
         // above are, and from the one accessor every other path reads it through.
         let clock_text = self.measured_clock_text();
-        // And for the same reason: the centre is centred as a group, so where both clusters stop
-        // depends on what flanks the clock.
-        let (before_clock, after_clock) = self.bar_flanks();
         let Some(bar) = self.bars.bars_mut().get_mut(index) else {
             return;
         };
@@ -2003,9 +1969,7 @@ impl ResidentRuntime {
                 FramePrep::Ready { width, height } => (width, height),
             };
         let factor = bar.surface.scale.factor();
-        let layout = BarLayout::new(bar.surface.width as f32)
-            .with_clock_text(clock_text)
-            .with_flanks(Some(&before_clock), after_clock.as_ref());
+        let layout = BarLayout::new(bar.surface.width as f32).with_clock_text(clock_text);
         let output_global = self.bars.bars()[index].output_global;
         let output_name = self.output_name(output_global);
         // The clock is cloned for this frame so the scene's borrow does not outlive the

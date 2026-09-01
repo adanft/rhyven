@@ -7093,21 +7093,40 @@ mod tests {
             config::parse("[bar]\nleft = [\"sound\"]\nright = [\"ram\", \"processor\"]\n");
         assert!(complaints.is_empty(), "{complaints:?}");
         runtime.bar_lanes = lanes;
-        let (left, right) = runtime.bar_modules();
+        let arranged = runtime.bar_modules();
+        let (left, right) = (arranged.left, arranged.right);
         assert_eq!(ids(&left), vec![ModuleId::Sound]);
         assert_eq!(ids(&right), vec![ModuleId::Ram, ModuleId::Processor]);
 
         // And a lane that names nothing draws nothing, which is how a module is removed.
         let (empty, _) = config::parse("[bar]\nleft = []\nright = []\n");
         runtime.bar_lanes = empty;
-        let (left, right) = runtime.bar_modules();
+        let arranged = runtime.bar_modules();
+        let (left, right) = (arranged.left, arranged.right);
         assert!(left.is_empty() && right.is_empty());
 
         // The default is not the empty case in disguise: it draws both clusters.
         runtime.bar_lanes = config::Lanes::standard();
-        let (left, right) = runtime.bar_modules();
+        let arranged = runtime.bar_modules();
+        let (left, right) = (arranged.left, arranged.right);
         assert!(ids(&left).contains(&ModuleId::Processor));
         assert!(ids(&right).contains(&ModuleId::Sound));
+
+        // And the centre: the door and the stance are ordinary modules of the pool now, so a lane
+        // that names them has to actually find them there.
+        let (centred, complaints) = config::parse(
+            "[bar]\ncenter = [\"control-center\", \"clock\"]\nleft = []\nright = []\n",
+        );
+        assert!(complaints.is_empty(), "{complaints:?}");
+        runtime.bar_lanes = centred;
+        let arranged = runtime.bar_modules();
+        assert!(arranged.clock);
+        assert_eq!(
+            ids(&arranged.centre.0),
+            vec![ModuleId::ControlCenter],
+            "the button that opens the control centre never reached the pool"
+        );
+        assert!(arranged.centre.1.is_empty());
         assert_notification_runtime_remains_alive(&mut runtime);
     }
 
