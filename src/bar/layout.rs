@@ -203,6 +203,17 @@ const FLANK_SLOT_WIDTH: f32 = 24.0;
 const FLANK_GLYPH_SIZE: f32 = 24.0;
 /// A tray icon's slot, matching the reference's own icon size.
 const TRAY_ICON_SIZE: f32 = 24.0;
+/// Logical pixels of clipping insurance a reading's paint box carries past its measured width.
+///
+/// In the box only, never in the layout: a reading is measured once at logical size and drawn
+/// per output at that output's integer scale, and the rounding between the two can differ by a
+/// hair — enough to ellipsize a value that plainly fits. This used to ride in the stored width
+/// itself, which made every plate two pixels wider than the words on it: the module ended, the
+/// plate went on, and a person saw air after the text that no measure of theirs explained. Paid
+/// here instead, the worst case is ink reaching two pixels into the plate's own padding, which
+/// twelve pixels of padding absorb without anything clipping or moving.
+const READING_CLIP_SLACK: f32 = 2.0;
+
 /// The width one value character is budgeted. Module readings are short and digit-dominated, so
 /// a per-character budget places the row deterministically without a text measurement pass that
 /// a pure layout has no rasterizer to run.
@@ -1074,7 +1085,8 @@ fn draw_module<'a>(
             (x, baseline_y),
             LABEL_SIZE,
             tint_color(reading.tint, colors),
-            width,
+            // The insurance rides in the paint box alone; the row reserved exactly `width`.
+            width + READING_CLIP_SLACK,
             TextAlignment::Start,
             factor,
         ));
@@ -1857,7 +1869,8 @@ mod tests {
         );
         let constraint = digits.constraint.expect("the time is given a box");
         assert_eq!(constraint.alignment, TextAlignment::Start);
-        assert_eq!(constraint.maximum_width, measured);
+        // The box carries the clipping insurance; the row reserved the measured width alone.
+        assert_eq!(constraint.maximum_width, measured + READING_CLIP_SLACK);
     }
 
     #[test]
@@ -2945,6 +2958,59 @@ mod tests {
                 .iter()
                 .any(|glyph| glyph.content.is_empty()),
             "an empty mark never reaches the renderer"
+        );
+    }
+
+    /// A plate hugs exactly what is on it: a mark, some words, or the two and one gap.
+    ///
+    /// The three drawings that define the row. `|mark|` and `|words|` carry nothing on the side
+    /// the other half would have taken, and `|mark gap words|` ends where the words end — no
+    /// trailing air. The measured width used to carry two pixels of clipping insurance, which put
+    /// exactly that air after every reading: the module ended, the plate went on, and nothing a
+    /// person could point at explained the difference.
+    #[test]
+    fn a_plate_hugs_exactly_what_is_on_it() {
+        let spacing = Spacing::STANDARD;
+
+        // |mark|: the slot, nothing else.
+        let mark_only = crate::bar::modules::notifications(IndicatorState::Empty);
+        assert_eq!(spacing.intrinsic_width(&mark_only), MODULE_GLYPH_WIDTH);
+
+        // |words|: the measured words, nothing else.
+        let mut words_only = crate::bar::modules::date("08-12");
+        words_only.glyph = "";
+        words_only.readings[0].width = Some(37.0);
+        assert_eq!(spacing.intrinsic_width(&words_only), 37.0);
+
+        // |mark gap words|: the sum of the three, and the words' own edge is the module's.
+        let mut both = crate::bar::modules::date("08-12");
+        both.readings[0].width = Some(37.0);
+        assert_eq!(
+            spacing.intrinsic_width(&both),
+            MODULE_GLYPH_WIDTH + spacing.reading + 37.0
+        );
+
+        // And the paint agrees: the last thing drawn ends where the module does, so the plate's
+        // padding is the only air after it. The clip box may reach further — that is insurance
+        // against an output's scale rounding, not room the row reserved.
+        let centre = flat(vec![both.clone()]);
+        let modules = BarModules {
+            centre: &centre,
+            ..Default::default()
+        };
+        let layout = BarLayout::new(1920.0);
+        let mut labels = Vec::new();
+        let scene = layout.scene(modules, None, 1.0, &mut labels, COLORS);
+        let placed = layout.centre_row(modules)[0].bounds;
+        let words = scene
+            .text
+            .iter()
+            .find(|text| text.content == "08-12")
+            .expect("the reading is drawn");
+        assert_eq!(
+            words.baseline.0 + 37.0,
+            placed.x + placed.width,
+            "the words end exactly where the module does"
         );
     }
 

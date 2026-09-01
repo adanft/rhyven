@@ -12,8 +12,8 @@
 // glob made that free. They come from where they live now, and what is left against super
 // is the real coupling: the items this file shares with the impl it continues.
 use super::{
-    ICON_FALLBACK, LAYER_BOTTOM, PointerFocus, ResidentRuntime, VALUE_MEASURE_SLACK,
-    cursor_shape_for_hover, focused_connector_name, scaled_rect, wall_clock_seconds,
+    ICON_FALLBACK, LAYER_BOTTOM, PointerFocus, ResidentRuntime, cursor_shape_for_hover,
+    focused_connector_name, scaled_rect, wall_clock_seconds,
 };
 use crate::bar::layout::{BarColors, BarIntent, BarLayout, BarZone, value_measure_style};
 use crate::bar::model::{IndicatorState, ModuleContent, ModuleId};
@@ -1922,7 +1922,9 @@ impl ResidentRuntime {
                 // Whole pixels with a hair of slack: each output draws at its own scale, and the
                 // rounding there must never reintroduce the ellipsis this measurement exists to
                 // prevent. The slack vanishes into the gap after the module.
-                let width = width.ceil() + VALUE_MEASURE_SLACK;
+                // Whole pixels and nothing more: the clipping insurance lives in the paint's
+                // own box now, so a stored width past the ink was a plate wider than its words.
+                let width = width.ceil();
                 module.readings[index].width = Some(width);
                 self.bar_value_widths.insert(text, width);
             }
