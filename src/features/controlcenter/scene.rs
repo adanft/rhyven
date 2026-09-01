@@ -20,11 +20,21 @@ use crate::theme::{Palette, Theme};
 pub(crate) const PANEL_WIDTH: f32 = 420.0;
 const PANEL_PADDING: f32 = 12.0;
 const PANEL_RADIUS: f32 = 16.0;
-/// Where the panel's top edge sits: just under the bar, exactly the reference's own offset —
-/// its bar is 42 tall and the panel hangs 3 below it. Never centred: this panel belongs to the
-/// bar module that opened it, and a menu that appears in the middle of the screen has walked
-/// away from the thing that was pressed.
-const PANEL_TOP: f32 = 45.0;
+/// How far under the bar the panel's top edge sits.
+///
+/// Under the bar, never centred: this panel belongs to the bar module that opened it, and a menu
+/// that appears in the middle of the screen has walked away from the thing that was pressed.
+///
+/// The bar's own end comes from the bar. It used to be written here as forty-five — a bar of
+/// forty-two and three below it — which was a copy of a number that lives in another process, and
+/// it went wrong the first time a file could change the bar's margins.
+pub(crate) const PANEL_GAP: f32 = 3.0;
+
+/// Where the panel hangs when nothing told it where the bar ends.
+///
+/// Only reached by a `controlcenter` typed by hand, which has no bar behind it to ask. This
+/// shell's own bar, as it comes.
+pub(crate) const BAR_BOTTOM_FALLBACK: f32 = 42.0;
 /// The closest the panel may sit to any screen edge, the reference's `space8`.
 const EDGE_MARGIN: f32 = 8.0;
 /// As tall as the panel is allowed to get. Past this it scrolls, because a panel taller than the
@@ -352,7 +362,15 @@ impl Layout {
         controls: &[Control],
         scroll: usize,
     ) -> Self {
-        Self::anchored_open(width, height, anchor_x, controls, scroll, None)
+        Self::anchored_open(
+            width,
+            height,
+            anchor_x,
+            BAR_BOTTOM_FALLBACK,
+            controls,
+            scroll,
+            None,
+        )
     }
 
     /// Hangs the panel under the bar, horizontally centred on the module that opened it and
@@ -370,6 +388,7 @@ impl Layout {
         width: i32,
         height: i32,
         anchor_x: f32,
+        bar_bottom: f32,
         controls: &[Control],
         scroll: usize,
         open: Option<Section>,
@@ -423,7 +442,7 @@ impl Layout {
         let x = (anchor_x - PANEL_WIDTH * 0.5)
             .min(width as f32 - PANEL_WIDTH - EDGE_MARGIN)
             .max(EDGE_MARGIN);
-        let y = PANEL_TOP
+        let y = (bar_bottom + PANEL_GAP)
             .min(height as f32 - panel_height - EDGE_MARGIN)
             .max(EDGE_MARGIN);
         let panel = Rect::new(x, y, PANEL_WIDTH, panel_height);
@@ -1561,6 +1580,8 @@ pub(crate) struct View<'a> {
     pub height: i32,
     /// The screen x the panel centres itself on: the middle of the bar module that opened it.
     pub anchor_x: f32,
+    /// Where the bar that opened this panel ends, given by that bar.
+    pub bar_bottom: f32,
 }
 
 pub(crate) fn compose(view: View<'_>) -> OverlayScene {
@@ -1579,7 +1600,15 @@ pub(crate) fn compose(view: View<'_>) -> OverlayScene {
         height,
         ..
     } = view;
-    let layout = Layout::anchored_open(width, height, view.anchor_x, controls, view.scroll, open);
+    let layout = Layout::anchored_open(
+        width,
+        height,
+        view.anchor_x,
+        view.bar_bottom,
+        controls,
+        view.scroll,
+        open,
+    );
     let colors = Colors::resolve(&theme.palette);
     let mut scene = OverlayScene::default();
 
@@ -2885,9 +2914,56 @@ mod tests {
 
     const COLORS: Colors = Colors::resolve(&Theme::DEFAULT.palette);
 
+    /// The panel hangs under the bar that opened it, whatever that bar measures.
+    ///
+    /// This process used to hold the bar's height as a number of its own — forty-two, written
+    /// down here and true of one configuration. A bar whose height a file decides makes a copy of
+    /// it wrong the first time somebody changes a margin, and wrong in the way nobody reports: a
+    /// taller bar and the panel opens inside it.
+    #[test]
+    fn the_panel_hangs_under_whatever_bar_opened_it() {
+        let controls = [wifi_control(Vec::new())];
+
+        let mut seen = Vec::new();
+        for bar_bottom in [42.0, 54.0, 70.0, 96.0] {
+            let layout = Layout::anchored_open(1920, 1080, 960.0, bar_bottom, &controls, 0, None);
+            assert_eq!(
+                layout.panel.y,
+                bar_bottom + PANEL_GAP,
+                "a bar ending at {bar_bottom} puts the panel just under it"
+            );
+            assert!(
+                layout.panel.y >= bar_bottom,
+                "and never inside it: {} is above {bar_bottom}",
+                layout.panel.y
+            );
+            seen.push(layout.panel.y);
+        }
+        seen.dedup();
+        assert_eq!(seen.len(), 4, "every bar gets its own placement");
+    }
+
+    /// A screen too short for the panel under the bar pulls it back on.
+    ///
+    /// The clamp is the same one the horizontal anchor keeps: a panel that hangs off the bottom
+    /// has controls nobody can reach by any means at all.
+    #[test]
+    fn a_screen_too_short_pulls_the_panel_back_onto_it() {
+        let controls = [wifi_control(Vec::new())];
+        let layout = Layout::anchored_open(1920, 200, 960.0, 900.0, &controls, 0, None);
+
+        assert!(layout.panel.y >= EDGE_MARGIN, "on the screen");
+        assert!(
+            layout.panel.y + layout.panel.height <= 200.0 - EDGE_MARGIN + 0.001,
+            "and wholly on it: {:?}",
+            layout.panel
+        );
+    }
+
     /// The panel as it opens: nothing hovered, no list unfolded, no picture set.
     fn view<'a>(controls: &'a [Control]) -> View<'a> {
         View {
+            bar_bottom: BAR_BOTTOM_FALLBACK,
             prompt: None,
             controls,
             open: None,
@@ -3141,7 +3217,8 @@ mod tests {
     fn scrolling_open_ethernet_reaches_the_last_saved_profile() {
         let controls = ethernet_open_controls();
         let open = Some(Section::Ethernet);
-        let layout = Layout::anchored_open(422, 648, 211.0, &controls, 0, open);
+        let layout =
+            Layout::anchored_open(422, 648, 211.0, BAR_BOTTOM_FALLBACK, &controls, 0, open);
         let max_scroll = layout.max_scroll_for(&controls);
         assert!(max_scroll > 0);
         let mut scrolled = view(&controls);
@@ -3159,9 +3236,18 @@ mod tests {
     fn maximum_detail_scroll_keeps_the_last_profile_border_inside_the_viewport() {
         let controls = ethernet_open_controls();
         let open = Some(Section::Ethernet);
-        let initial = Layout::anchored_open(422, 648, 211.0, &controls, 0, open);
+        let initial =
+            Layout::anchored_open(422, 648, 211.0, BAR_BOTTOM_FALLBACK, &controls, 0, open);
         let scroll = initial.max_scroll_for(&controls);
-        let layout = Layout::anchored_open(422, 648, 211.0, &controls, scroll, open);
+        let layout = Layout::anchored_open(
+            422,
+            648,
+            211.0,
+            BAR_BOTTOM_FALLBACK,
+            &controls,
+            scroll,
+            open,
+        );
         let viewport = layout
             .detail_viewport(&controls)
             .expect("ethernet detail viewport");
@@ -3239,8 +3325,15 @@ mod tests {
     fn an_open_section_never_draws_past_the_panels_own_bottom() {
         let controls = output_open_controls();
         for height in [1080, 800, 600, 535] {
-            let layout =
-                Layout::anchored_open(1920, height, 960.0, &controls, 0, Some(Section::Output));
+            let layout = Layout::anchored_open(
+                1920,
+                height,
+                960.0,
+                BAR_BOTTOM_FALLBACK,
+                &controls,
+                0,
+                Some(Section::Output),
+            );
             let bottom = layout.panel.y + layout.panel.height;
             let mut opened = view(&controls);
             opened.open = Some(Section::Output);
@@ -3297,10 +3390,10 @@ mod tests {
 
     #[test]
     fn inactive_control_center_respects_reference_minimum_height() {
-        let layout = Layout::anchored_open(1920, 1080, 960.0, &[], 0, None);
+        let layout = Layout::anchored_open(1920, 1080, 960.0, BAR_BOTTOM_FALLBACK, &[], 0, None);
         assert_eq!(layout.panel.height, 360.0);
 
-        let short = Layout::anchored_open(1920, 360, 960.0, &[], 0, None);
+        let short = Layout::anchored_open(1920, 360, 960.0, BAR_BOTTOM_FALLBACK, &[], 0, None);
         assert_eq!(short.panel.height, 344.0);
     }
 
@@ -3311,12 +3404,28 @@ mod tests {
                 .map(|i| wifi_option(&format!("Network {i}")))
                 .collect(),
         )];
-        let layout = Layout::anchored_open(1920, 1080, 960.0, &controls, 0, Some(Section::Wifi));
+        let layout = Layout::anchored_open(
+            1920,
+            1080,
+            960.0,
+            BAR_BOTTOM_FALLBACK,
+            &controls,
+            0,
+            Some(Section::Wifi),
+        );
         assert!(layout.panel.height <= PANEL_MAX_HEIGHT);
 
         // A short display no longer halves the panel: it grants everything above its own
         // margins, so a section that fits the screen is never pushed below the fold.
-        let short = Layout::anchored_open(1920, 600, 960.0, &controls, 0, Some(Section::Wifi));
+        let short = Layout::anchored_open(
+            1920,
+            600,
+            960.0,
+            BAR_BOTTOM_FALLBACK,
+            &controls,
+            0,
+            Some(Section::Wifi),
+        );
         assert!(short.panel.height <= 600.0 - 16.0);
         assert!(short.panel.height > 420.0);
         assert!(short.panel.y + short.panel.height <= 600.0 - EDGE_MARGIN);
@@ -3330,12 +3439,20 @@ mod tests {
                 .collect(),
         )];
         let open = Some(Section::Wifi);
-        let zero = Layout::anchored_open(648, 648, 324.0, &controls, 0, open);
+        let zero = Layout::anchored_open(648, 648, 324.0, BAR_BOTTOM_FALLBACK, &controls, 0, open);
         let max = zero.max_scroll_for(&controls);
         assert!(max > 0);
 
         for scroll in [0, max] {
-            let layout = Layout::anchored_open(648, 648, 324.0, &controls, scroll, open);
+            let layout = Layout::anchored_open(
+                648,
+                648,
+                324.0,
+                BAR_BOTTOM_FALLBACK,
+                &controls,
+                scroll,
+                open,
+            );
             let row = layout.row_for(&controls, 0);
             for option in 0..10 {
                 let entry = layout.device(&controls, 0, option);
@@ -3362,20 +3479,35 @@ mod tests {
                 .iter()
                 .any(|(_, text)| text.content.starts_with("Network "))
         );
-        let first_layout =
-            Layout::anchored_open(1920, 1080, 960.0, &controls, 0, Some(Section::Wifi));
+        let first_layout = Layout::anchored_open(
+            1920,
+            1080,
+            960.0,
+            BAR_BOTTOM_FALLBACK,
+            &controls,
+            0,
+            Some(Section::Wifi),
+        );
         assert_eq!(
             first_layout.device(&controls, 0, 1).y - first_layout.device(&controls, 0, 0).y,
             DEVICE_HEIGHT + ROW_GAP
         );
-        let max_scroll =
-            Layout::anchored_open(1920, 1080, 960.0, &controls, 0, Some(Section::Wifi))
-                .max_scroll_for(&controls);
+        let max_scroll = Layout::anchored_open(
+            1920,
+            1080,
+            960.0,
+            BAR_BOTTOM_FALLBACK,
+            &controls,
+            0,
+            Some(Section::Wifi),
+        )
+        .max_scroll_for(&controls);
         assert!(max_scroll > 0);
         let last_layout = Layout::anchored_open(
             1920,
             1080,
             960.0,
+            BAR_BOTTOM_FALLBACK,
             &controls,
             max_scroll,
             Some(Section::Wifi),
@@ -3437,9 +3569,10 @@ mod tests {
             },
         ];
         let open = Some(Section::Wifi);
-        let zero = Layout::anchored_open(648, 648, 324.0, &controls, 0, open);
+        let zero = Layout::anchored_open(648, 648, 324.0, BAR_BOTTOM_FALLBACK, &controls, 0, open);
         let max = zero.max_scroll_for(&controls);
-        let scrolled = Layout::anchored_open(648, 648, 324.0, &controls, max, open);
+        let scrolled =
+            Layout::anchored_open(648, 648, 324.0, BAR_BOTTOM_FALLBACK, &controls, max, open);
         assert_eq!(zero.row_for(&controls, 0), scrolled.row_for(&controls, 0));
         assert_eq!(zero.row_for(&controls, 2), scrolled.row_for(&controls, 2));
     }
@@ -3458,9 +3591,10 @@ mod tests {
             ),
         ];
         let open = Some(Section::Wifi);
-        let zero = Layout::anchored_open(648, 648, 324.0, &controls, 0, open);
+        let zero = Layout::anchored_open(648, 648, 324.0, BAR_BOTTOM_FALLBACK, &controls, 0, open);
         let max = zero.max_scroll_for(&controls);
-        let scrolled = Layout::anchored_open(648, 648, 324.0, &controls, max, open);
+        let scrolled =
+            Layout::anchored_open(648, 648, 324.0, BAR_BOTTOM_FALLBACK, &controls, max, open);
         assert_eq!(zero.row_for(&controls, 0), scrolled.row_for(&controls, 0));
         assert!(scrolled.device(&controls, 1, 0).y < zero.device(&controls, 1, 0).y);
     }
@@ -3474,7 +3608,15 @@ mod tests {
             }),
             wifi_control(vec![wifi_option("Network")]),
         ];
-        let layout = Layout::anchored_open(648, 220, 324.0, &controls, 0, Some(Section::Wifi));
+        let layout = Layout::anchored_open(
+            648,
+            220,
+            324.0,
+            BAR_BOTTOM_FALLBACK,
+            &controls,
+            0,
+            Some(Section::Wifi),
+        );
         let viewport = layout
             .detail_viewport(&controls)
             .expect("wifi detail viewport");
@@ -3523,7 +3665,15 @@ mod tests {
     #[test]
     fn a_card_the_viewport_cuts_paints_every_one_of_its_parts() {
         let controls = cut_wifi_list();
-        let layout = Layout::anchored_open(648, 439, 324.0, &controls, 0, Some(Section::Wifi));
+        let layout = Layout::anchored_open(
+            648,
+            439,
+            324.0,
+            BAR_BOTTOM_FALLBACK,
+            &controls,
+            0,
+            Some(Section::Wifi),
+        );
         let viewport = layout
             .detail_viewport(&controls)
             .expect("wifi detail viewport");
@@ -3597,7 +3747,15 @@ mod tests {
     #[test]
     fn a_card_entirely_past_the_fold_paints_nothing() {
         let controls = cut_wifi_list();
-        let layout = Layout::anchored_open(648, 439, 324.0, &controls, 0, Some(Section::Wifi));
+        let layout = Layout::anchored_open(
+            648,
+            439,
+            324.0,
+            BAR_BOTTOM_FALLBACK,
+            &controls,
+            0,
+            Some(Section::Wifi),
+        );
         let viewport = layout
             .detail_viewport(&controls)
             .expect("wifi detail viewport");
@@ -3625,7 +3783,15 @@ mod tests {
     #[test]
     fn the_visible_sliver_of_a_cut_card_answers_a_press() {
         let controls = cut_wifi_list();
-        let layout = Layout::anchored_open(648, 439, 324.0, &controls, 0, Some(Section::Wifi));
+        let layout = Layout::anchored_open(
+            648,
+            439,
+            324.0,
+            BAR_BOTTOM_FALLBACK,
+            &controls,
+            0,
+            Some(Section::Wifi),
+        );
         let viewport = layout
             .detail_viewport(&controls)
             .expect("wifi detail viewport");
@@ -3688,7 +3854,15 @@ mod tests {
         view.width = 648;
         view.height = 648;
         view.anchor_x = 324.0;
-        let layout = Layout::anchored_open(648, 648, 324.0, &controls, 0, Some(Section::Wifi));
+        let layout = Layout::anchored_open(
+            648,
+            648,
+            324.0,
+            BAR_BOTTOM_FALLBACK,
+            &controls,
+            0,
+            Some(Section::Wifi),
+        );
         let viewport = layout
             .detail_viewport(&controls)
             .expect("wifi detail viewport");
@@ -3732,7 +3906,15 @@ mod tests {
                     .collect(),
             ),
         ];
-        let layout = Layout::anchored_open(648, 648, 324.0, &controls, 0, Some(Section::Wifi));
+        let layout = Layout::anchored_open(
+            648,
+            648,
+            324.0,
+            BAR_BOTTOM_FALLBACK,
+            &controls,
+            0,
+            Some(Section::Wifi),
+        );
         let viewport = layout
             .detail_viewport(&controls)
             .expect("wifi detail viewport");
@@ -3785,7 +3967,15 @@ mod tests {
         let controls = [wifi_control(Vec::new())];
         assert_eq!(Layout::max_scroll(&controls), 0);
         assert_eq!(Layout::visible_lines(&controls), 1);
-        let layout = Layout::anchored_open(1920, 1080, 960.0, &controls, 0, Some(Section::Wifi));
+        let layout = Layout::anchored_open(
+            1920,
+            1080,
+            960.0,
+            BAR_BOTTOM_FALLBACK,
+            &controls,
+            0,
+            Some(Section::Wifi),
+        );
         assert_eq!(layout.row_height(&controls, 0), 0.0);
         let scene = compose({
             let mut view = view(&controls);
@@ -5277,7 +5467,7 @@ mod tests {
         // it, so it hangs just under the bar, centred on that module's x.
         let controls = [empty()];
         let layout = Layout::anchored(1920, 1080, 1700.0, &controls, 0);
-        assert_eq!(layout.panel.y, PANEL_TOP);
+        assert_eq!(layout.panel.y, BAR_BOTTOM_FALLBACK + PANEL_GAP);
         assert_eq!(layout.panel.x, 1700.0 - PANEL_WIDTH * 0.5);
 
         // Until an edge pushes back, on either side.
@@ -5323,7 +5513,8 @@ mod tests {
     #[test]
     fn the_buttons_are_square_evenly_spaced_and_centred_in_their_row() {
         let controls = vec![quicks(4)];
-        let layout = Layout::anchored_open(1920, 1080, 960.0, &controls, 0, None);
+        let layout =
+            Layout::anchored_open(1920, 1080, 960.0, BAR_BOTTOM_FALLBACK, &controls, 0, None);
         let card = layout.row_for(&controls, 0);
         // The card's own air around them, the same air the header card keeps.
         let row = Rect::new(
@@ -5375,7 +5566,8 @@ mod tests {
             .filter(|quick| quick.section().is_some())
             .count();
         let controls = vec![quicks(most)];
-        let layout = Layout::anchored_open(1920, 1080, 960.0, &controls, 0, None);
+        let layout =
+            Layout::anchored_open(1920, 1080, 960.0, BAR_BOTTOM_FALLBACK, &controls, 0, None);
         let card = layout.row_for(&controls, 0);
         let buttons = layout.quick_buttons(&controls, 0);
 
@@ -5402,7 +5594,8 @@ mod tests {
     #[test]
     fn every_button_answers_a_press_and_the_air_between_them_does_not() {
         let controls = vec![quicks(4)];
-        let layout = Layout::anchored_open(1920, 1080, 960.0, &controls, 0, None);
+        let layout =
+            Layout::anchored_open(1920, 1080, 960.0, BAR_BOTTOM_FALLBACK, &controls, 0, None);
         let buttons = layout.quick_buttons(&controls, 0);
 
         for (option, button) in buttons.iter().enumerate() {
@@ -5465,7 +5658,8 @@ mod tests {
             },
             ..quicks(1)
         }];
-        let layout = Layout::anchored_open(1920, 1080, 960.0, &controls, 0, None);
+        let layout =
+            Layout::anchored_open(1920, 1080, 960.0, BAR_BOTTOM_FALLBACK, &controls, 0, None);
         let buttons = layout.quick_buttons(&controls, 0);
         let mut view = view(&controls);
         // The pointer on the last one, which is off — so the hover tone is told apart from both
@@ -5520,7 +5714,8 @@ mod tests {
                 },
                 ..quicks(1)
             }];
-            let layout = Layout::anchored_open(1920, 1080, 960.0, &controls, 0, None);
+            let layout =
+                Layout::anchored_open(1920, 1080, 960.0, BAR_BOTTOM_FALLBACK, &controls, 0, None);
             let button = layout.quick_buttons(&controls, 0)[0];
             let fill = |view: View<'_>| {
                 compose(view)
@@ -6893,11 +7088,13 @@ mod tests {
                 .collect(),
         )];
         let open = Some(Section::Wifi);
-        let initial = Layout::anchored_open(640, 420, 320.0, &controls, 0, open);
+        let initial =
+            Layout::anchored_open(640, 420, 320.0, BAR_BOTTOM_FALLBACK, &controls, 0, open);
         let layout = Layout::anchored_open(
             640,
             420,
             320.0,
+            BAR_BOTTOM_FALLBACK,
             &controls,
             initial.max_scroll_for(&controls),
             open,
@@ -6918,10 +7115,19 @@ mod tests {
                 .collect(),
         )];
         let open = Some(Section::Wifi);
-        let initial = Layout::anchored_open(640, 360, 320.0, &controls, 0, open);
+        let initial =
+            Layout::anchored_open(640, 360, 320.0, BAR_BOTTOM_FALLBACK, &controls, 0, open);
         let target = ControlTarget::Option { row: 0, option: 9 };
         let scroll = initial.reveal_target(&controls, target);
-        let layout = Layout::anchored_open(640, 360, 320.0, &controls, scroll, open);
+        let layout = Layout::anchored_open(
+            640,
+            360,
+            320.0,
+            BAR_BOTTOM_FALLBACK,
+            &controls,
+            scroll,
+            open,
+        );
         let viewport = layout.detail_viewport(&controls).expect("detail viewport");
         let entry = layout.device(&controls, 0, 9);
 
@@ -6940,11 +7146,13 @@ mod tests {
                 .collect(),
         )];
         let open = Some(Section::Wifi);
-        let initial = Layout::anchored_open(640, 360, 320.0, &controls, 0, open);
+        let initial =
+            Layout::anchored_open(640, 360, 320.0, BAR_BOTTOM_FALLBACK, &controls, 0, open);
         let layout = Layout::anchored_open(
             640,
             360,
             320.0,
+            BAR_BOTTOM_FALLBACK,
             &controls,
             initial.max_scroll_for(&controls),
             open,
@@ -6988,7 +7196,8 @@ mod tests {
                     .collect(),
             )];
             let open = Some(Section::Wifi);
-            let layout = Layout::anchored_open(640, height, 320.0, &controls, 0, open);
+            let layout =
+                Layout::anchored_open(640, height, 320.0, BAR_BOTTOM_FALLBACK, &controls, 0, open);
             let viewport = layout.detail_viewport(&controls).expect("detail viewport");
             let first = layout.device(&controls, 0, 0);
             assert!(
@@ -7031,9 +7240,25 @@ mod tests {
                         .collect(),
                 )];
                 let open = Some(Section::Wifi);
-                let initial = Layout::anchored_open(640, height, 320.0, &controls, 0, open);
+                let initial = Layout::anchored_open(
+                    640,
+                    height,
+                    320.0,
+                    BAR_BOTTOM_FALLBACK,
+                    &controls,
+                    0,
+                    open,
+                );
                 let scroll = initial.max_scroll_for(&controls);
-                let layout = Layout::anchored_open(640, height, 320.0, &controls, scroll, open);
+                let layout = Layout::anchored_open(
+                    640,
+                    height,
+                    320.0,
+                    BAR_BOTTOM_FALLBACK,
+                    &controls,
+                    scroll,
+                    open,
+                );
                 let last = layout.device(&controls, 0, count - 1);
 
                 let mut view = view(&controls);
@@ -7068,10 +7293,19 @@ mod tests {
                     .collect(),
             )];
             let open = Some(Section::Wifi);
-            let initial = Layout::anchored_open(420, 180, 210.0, &controls, 0, open);
+            let initial =
+                Layout::anchored_open(420, 180, 210.0, BAR_BOTTOM_FALLBACK, &controls, 0, open);
             let maximum = initial.max_scroll_for(&controls);
             for scroll in 0..=maximum {
-                let layout = Layout::anchored_open(420, 180, 210.0, &controls, scroll, open);
+                let layout = Layout::anchored_open(
+                    420,
+                    180,
+                    210.0,
+                    BAR_BOTTOM_FALLBACK,
+                    &controls,
+                    scroll,
+                    open,
+                );
                 let viewport = layout.detail_viewport(&controls).expect("detail viewport");
                 let visible: Vec<_> = (0..count)
                     .filter(|option| {

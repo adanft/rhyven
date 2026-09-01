@@ -96,7 +96,11 @@ fn main() {
                 std::process::exit(1);
             }
         }
-        cli::Command::ControlCenter { anchor_x, quick } => {
+        cli::Command::ControlCenter {
+            anchor_x,
+            bar_bottom,
+            quick,
+        } => {
             // The card it opens on is its identity, so pressing one module twice closes the
             // panel and pressing a different one replaces it in that same press — the rule the
             // tray menu already runs on. The whole panel has no identity, which makes it a
@@ -104,7 +108,7 @@ fn main() {
             if let Err(error) = run_overlay_for(
                 platform::control::Command::ControlCenter,
                 quick.map(|quick| quick.token().to_owned()),
-                move |control| features::controlcenter::run(anchor_x, quick, control),
+                move |control| features::controlcenter::run(anchor_x, bar_bottom, quick, control),
             ) {
                 eprintln!("wayface: {error}");
                 std::process::exit(1);

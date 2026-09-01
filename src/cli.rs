@@ -23,6 +23,9 @@ pub(crate) enum Command {
     /// module rather than in the middle of the screen. Absent when typed by hand.
     ControlCenter {
         anchor_x: Option<i32>,
+        /// Where the bar this was opened from ends, so the panel hangs under that bar rather than
+        /// under a height written down in another process.
+        bar_bottom: Option<i32>,
         /// Which fixed card to open on, showing that one expanded above a strip of the rest.
         /// Absent opens the whole panel, which is what the control centre module itself does.
         quick: Option<Quick>,
@@ -121,6 +124,7 @@ pub(crate) fn parse(arguments: impl IntoIterator<Item = String>) -> Result<Comma
         }),
         [command] if command == "controlcenter" => Ok(Command::ControlCenter {
             anchor_x: None,
+            bar_bottom: None,
             quick: None,
         }),
         // One argument is either the anchor or the card, and it cannot be both: no card is
@@ -129,6 +133,7 @@ pub(crate) fn parse(arguments: impl IntoIterator<Item = String>) -> Result<Comma
         [command, one] if command == "controlcenter" && Quick::from_token(one).is_some() => {
             Ok(Command::ControlCenter {
                 anchor_x: None,
+                bar_bottom: None,
                 quick: Quick::from_token(one),
             })
         }
@@ -136,11 +141,28 @@ pub(crate) fn parse(arguments: impl IntoIterator<Item = String>) -> Result<Comma
         // menu's is: the panel is still worth opening, just at its resting place.
         [command, x] if command == "controlcenter" => Ok(Command::ControlCenter {
             anchor_x: x.parse().ok(),
+            bar_bottom: None,
             quick: None,
         }),
-        // Both, which is what the bar sends: where the module sits, and which card it is about.
+        // Where the module sits and where the bar ends. Two numbers, told from the pair below by
+        // shape rather than by position — no card is written as a number, which is the same rule
+        // the single argument above already turns on.
+        [command, x, y] if command == "controlcenter" && y.parse::<i32>().is_ok() => {
+            Ok(Command::ControlCenter {
+                anchor_x: x.parse().ok(),
+                bar_bottom: y.parse().ok(),
+                quick: None,
+            })
+        }
         [command, x, quick] if command == "controlcenter" => Ok(Command::ControlCenter {
             anchor_x: x.parse().ok(),
+            bar_bottom: None,
+            quick: Quick::from_token(quick),
+        }),
+        // All three, which is what the bar sends when a module opens its own card.
+        [command, x, y, quick] if command == "controlcenter" => Ok(Command::ControlCenter {
+            anchor_x: x.parse().ok(),
+            bar_bottom: y.parse().ok(),
             quick: Quick::from_token(quick),
         }),
         [command, rest @ ..] if command == "screenshot-capture" => match rest {
@@ -190,6 +212,7 @@ mod tests {
             parse(["controlcenter".into(), "wifi".into()]),
             Ok(Command::ControlCenter {
                 anchor_x: None,
+                bar_bottom: None,
                 quick: Some(Quick::Wifi)
             })
         );
@@ -197,19 +220,55 @@ mod tests {
             parse(["controlcenter".into(), "500".into()]),
             Ok(Command::ControlCenter {
                 anchor_x: Some(500),
+                bar_bottom: None,
                 quick: None
             })
         );
     }
 
-    /// What the bar sends: where the module sits, and which card it is about.
+    /// What the bar sends: where the module sits, where the bar ends, and which card it is about.
+    ///
+    /// The bar's own end has to come from the bar. The panel used to hold that number itself —
+    /// forty-two, written down in another process — and a bar whose height a file decides makes
+    /// a copy of it wrong the first time somebody changes a margin.
     #[test]
-    fn the_bar_sends_both_the_anchor_and_the_card() {
+    fn the_bar_sends_the_anchor_its_own_end_and_the_card() {
         assert_eq!(
-            parse(["controlcenter".into(), "1620".into(), "brightness".into()]),
+            parse([
+                "controlcenter".into(),
+                "1620".into(),
+                "54".into(),
+                "brightness".into()
+            ]),
             Ok(Command::ControlCenter {
                 anchor_x: Some(1620),
+                bar_bottom: Some(54),
                 quick: Some(Quick::Brightness)
+            })
+        );
+        // And without a card, which is what a module that opens the whole panel sends.
+        assert_eq!(
+            parse(["controlcenter".into(), "1620".into(), "54".into()]),
+            Ok(Command::ControlCenter {
+                anchor_x: Some(1620),
+                bar_bottom: Some(54),
+                quick: None
+            })
+        );
+    }
+
+    /// Two arguments are told apart by shape, not by position.
+    ///
+    /// A bar's end is a number and a card never is, which is the same rule the single argument
+    /// already turns on — so `controlcenter 1620 wifi` still means the card and not an end.
+    #[test]
+    fn a_second_control_centre_argument_is_read_as_what_it_looks_like() {
+        assert_eq!(
+            parse(["controlcenter".into(), "1620".into(), "wifi".into()]),
+            Ok(Command::ControlCenter {
+                anchor_x: Some(1620),
+                bar_bottom: None,
+                quick: Some(Quick::Wifi)
             })
         );
     }
@@ -222,6 +281,7 @@ mod tests {
             parse(["controlcenter".into(), "1620".into(), "toaster".into()]),
             Ok(Command::ControlCenter {
                 anchor_x: Some(1620),
+                bar_bottom: None,
                 quick: None
             })
         );

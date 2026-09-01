@@ -489,6 +489,12 @@ pub(crate) struct ControlCenterFeature {
     /// The screen x the panel centres itself on: the middle of the bar module that opened it.
     /// Zero when nothing said — the panel then sits at the left margin, as the reference's does.
     anchor_x: f32,
+    /// Where the bar that opened this panel ends, which is what the panel hangs under.
+    ///
+    /// Given by that bar rather than known here. This process used to hold the bar's height as a
+    /// number of its own, which was a copy of something in another process — and it became wrong
+    /// the first time a file changed the bar's margins.
+    bar_bottom: f32,
 }
 
 fn reveals_networks(before: Option<Section>, after: Option<Section>) -> bool {
@@ -583,6 +589,7 @@ impl Default for ControlCenterFeature {
             width: 0,
             height: 0,
             anchor_x: 0.0,
+            bar_bottom: super::scene::BAR_BOTTOM_FALLBACK,
         };
         // Registered after the first read, so a question that arrives immediately finds a panel
         // whose rows already exist to be drawn beside. Only the secret agent: pairing is answered
@@ -620,11 +627,25 @@ fn same_action_resource(left: &WorkerAction, right: &WorkerAction) -> bool {
 }
 
 impl ControlCenterFeature {
+    /// Takes what the bar that opened this panel said about itself.
+    ///
+    /// Both or neither, and neither is what a `controlcenter` typed by hand gives: it has no bar
+    /// behind it to ask, and the panel keeps its resting place.
+    fn opened_from_a_bar(&mut self, anchor_x: Option<i32>, bar_bottom: Option<i32>) {
+        if let Some(anchor_x) = anchor_x {
+            self.anchor_x = anchor_x as f32;
+        }
+        if let Some(bar_bottom) = bar_bottom {
+            self.bar_bottom = bar_bottom as f32;
+        }
+    }
+
     fn layout(&self) -> Layout {
         Layout::anchored_open(
             self.width,
             self.height,
             self.anchor_x,
+            self.bar_bottom,
             &self.rows,
             self.scroll,
             self.open_section,
@@ -2152,6 +2173,7 @@ impl OverlayFeature for ControlCenterFeature {
             width,
             height,
             self.anchor_x,
+            self.bar_bottom,
             &self.rows,
             self.scroll,
             self.open_section,
@@ -2413,12 +2435,14 @@ impl OverlayFeature for ControlCenterFeature {
             width,
             height,
             anchor_x: self.anchor_x,
+            bar_bottom: self.bar_bottom,
         })
     }
 }
 
 pub(crate) fn run(
     anchor_x: Option<i32>,
+    bar_bottom: Option<i32>,
     quick: Option<Quick>,
     control: crate::platform::control::Server,
 ) -> Result<(), String> {
@@ -2426,9 +2450,7 @@ pub(crate) fn run(
     if feature.worker.is_none() {
         return Err("control center refresh worker is unavailable".into());
     }
-    if let Some(anchor_x) = anchor_x {
-        feature.anchor_x = anchor_x as f32;
-    }
+    feature.opened_from_a_bar(anchor_x, bar_bottom);
     feature.open_compact(quick);
     OverlaySession::with_control(feature, control).run()
 }
@@ -2605,9 +2627,45 @@ mod tests {
         );
     }
 
+    /// What the bar said reaches the scene, both halves of it.
+    ///
+    /// Two places to drop it and neither reports: taken on the way in and handed to the scene on
+    /// the way out. The panel opens inside the bar either way, and looks like a rendering fault
+    /// rather than a number that never arrived.
+    #[test]
+    fn what_the_bar_said_about_itself_reaches_the_scene() {
+        let mut feature = fixture();
+        let resting = feature.scene(1920, 1080, false);
+        let top = |scene: &OverlayScene| {
+            scene
+                .shapes
+                .first()
+                .map(|shape| shape.bounds.y)
+                .expect("the panel is drawn")
+        };
+
+        feature.opened_from_a_bar(Some(1620), Some(96));
+        assert_eq!(feature.bar_bottom, 96.0, "taken on the way in");
+
+        let hung = feature.scene(1920, 1080, false);
+        assert!(
+            top(&hung) > top(&resting),
+            "and handed to the scene: a taller bar puts the panel lower, {} vs {}",
+            top(&hung),
+            top(&resting)
+        );
+        assert_eq!(top(&hung), 96.0 + super::super::scene::PANEL_GAP);
+
+        // Nothing from a bar leaves both where they were.
+        let mut typed = fixture();
+        typed.opened_from_a_bar(None, None);
+        assert_eq!(top(&typed.scene(1920, 1080, false)), top(&resting));
+    }
+
     /// A feature with a known state and no bus, so nothing here can reach a real daemon.
     pub(super) fn fixture() -> ControlCenterFeature {
         let mut feature = ControlCenterFeature {
+            bar_bottom: super::scene::BAR_BOTTOM_FALLBACK,
             field_cursor_map: None,
             field_metrics: None,
             pointer_edit: editor::EditorPointer::default(),

@@ -7007,6 +7007,55 @@ unsafe extern "C" fn frame_done(data: *mut c_void, callback: *mut wl_callback, _
 #[cfg(test)]
 mod tests {
 
+    /// What a bar tells the overlays it opens is that bar's own end, not a number.
+    ///
+    /// The panel and the menu are separate processes and cannot look the bar up. The control
+    /// centre used to hold the height itself — forty-two, written in its own file — and the tray
+    /// menu anchored to the icon's edge rather than the bar's, which is the same edge only while
+    /// the bar keeps nothing below its row.
+    #[test]
+    fn a_bar_tells_the_overlays_it_opens_where_it_ends() {
+        use crate::shared::ui::Rect;
+
+        let mut runtime = runtime_with_notification();
+        let icon = Rect::new(100.0, 9.0, 24.0, 30.0);
+
+        let ends = |runtime: &ResidentRuntime| runtime.bar_reserved_height().to_string();
+        let bare = ends(&runtime);
+        assert!(
+            runtime
+                .control_centre_argv("/w", Some(1620), None)
+                .contains(&bare),
+            "the panel is told this bar's own end"
+        );
+        assert!(
+            runtime
+                .tray_menu_argv("/w", "s", "/p", icon)
+                .contains(&bare),
+            "and so is the menu"
+        );
+
+        // A file that makes the bar taller changes what both are told, which is the whole reason
+        // they are told at all.
+        runtime.bar_config =
+            crate::bar::config::parse("[bar]\n[bar.margin]\ntop = 30\nbottom = 30\n").0;
+        let taller = ends(&runtime);
+        assert_ne!(taller, bare, "a bar held further in ends further down");
+        assert!(
+            runtime
+                .control_centre_argv("/w", Some(1620), None)
+                .contains(&taller)
+        );
+        assert!(
+            runtime
+                .tray_menu_argv("/w", "s", "/p", icon)
+                .contains(&taller),
+            "the menu is not anchored to the icon, which did not move"
+        );
+
+        assert_notification_runtime_remains_alive(&mut runtime);
+    }
+
     /// The toast column lines up with its own bar's far edge, on its own screen.
     ///
     /// A toast is not opened by anybody, so it follows no module — but it still belongs to a bar,

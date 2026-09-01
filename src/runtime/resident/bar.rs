@@ -1356,17 +1356,11 @@ impl ResidentRuntime {
         };
         // The bus name and the object path are passed as separate arguments to a process, never
         // interpolated into a shell: both are chosen by whichever application published the item.
-        // Where the icon sits, so the menu opens under the thing that was pressed rather than in
-        // the middle of the screen. The overlay is its own process, so the only way across is its
-        // arguments — and it is only a hint: a menu that would fall off an edge moves back on.
-        let argv = vec![
-            executable.to_owned(),
-            "traymenu".to_owned(),
-            item.service.clone(),
-            item.path.clone(),
-            format!("{}", (icon.x + icon.width * 0.5).round() as i32),
-            format!("{}", (icon.y + icon.height).round() as i32),
-        ];
+        // Where the icon sits and where the bar ends, so the menu opens under the thing that was
+        // pressed rather than in the middle of the screen. The overlay is its own process, so the
+        // only way across is its arguments — and it is only a hint: a menu that would fall off an
+        // edge moves back on.
+        let argv = self.tray_menu_argv(executable, &item.service.clone(), &item.path.clone(), icon);
         self.launch(&argv, "bar.traymenu");
     }
 
@@ -1516,15 +1510,7 @@ impl ResidentRuntime {
         // the overlay is its own process, and its arguments are the only way across. The card
         // travels the same way, and it is also what the running panel is known by, so pressing
         // one module twice closes it and a different one replaces it in one press.
-        let mut argv = vec![executable.to_owned(), "controlcenter".to_owned()];
-        if let Some(anchor_x) = anchor_x {
-            argv.push(anchor_x.to_string());
-        }
-        if let Some(quick) = quick {
-            // The card is the second position, so an absent anchor would put it in the first,
-            // where it still reads correctly: the parser decides by shape, not by position.
-            argv.push(quick.token().to_owned());
-        }
+        let argv = self.control_centre_argv(executable, anchor_x, quick);
         self.launch(&argv, "bar.controlcentre");
     }
 
@@ -1532,6 +1518,41 @@ impl ResidentRuntime {
     ///
     /// A press that opens nothing is the whole failure a person sees. Swallowed, it left them
     /// with a button that did nothing and nothing anywhere to say why.
+    /// What this bar tells an overlay it opens.
+    ///
+    /// Owners for the same reason the layout and the colours are: the call that spawns a process
+    /// cannot be reached by a test, and the numbers these carry are this bar's own. A panel told
+    /// a height somebody wrote down instead of the one this bar actually reserves opens inside
+    /// it, and nothing reports that.
+    pub(super) fn control_centre_argv(
+        &self,
+        executable: &str,
+        anchor_x: Option<i32>,
+        quick: Option<Quick>,
+    ) -> Vec<String> {
+        control_centre_argv(executable, anchor_x, self.bar_reserved_height(), quick)
+    }
+
+    pub(super) fn tray_menu_argv(
+        &self,
+        executable: &str,
+        service: &str,
+        path: &str,
+        icon: Rect,
+    ) -> Vec<String> {
+        vec![
+            executable.to_owned(),
+            "traymenu".to_owned(),
+            service.to_owned(),
+            path.to_owned(),
+            format!("{}", (icon.x + icon.width * 0.5).round() as i32),
+            // Where the bar ends, not where the icon does. They differ by whatever the bar keeps
+            // below its row, and a menu opened at the icon's own edge sits inside the bar the
+            // moment a file gives it any room down there.
+            format!("{}", self.bar_reserved_height()),
+        ]
+    }
+
     fn launch(&mut self, argv: &[String], key: &'static str) {
         match process::command_for(argv, false, None) {
             Ok(command) => {
@@ -2111,8 +2132,78 @@ impl ResidentRuntime {
     }
 }
 
+/// What the bar tells the control centre, which is where the pressed module sits and where the
+/// bar itself ends.
+///
+/// The bar's own end goes because the panel cannot work it out: that process held the number as a
+/// constant of its own, and a bar whose height a file decides makes a copy of it wrong the first
+/// time somebody changes a margin — wrong in the way nobody reports, because a taller bar simply
+/// opens the panel inside itself.
+///
+/// The end rides with the anchor rather than alone. Both are about where the press came from, and
+/// a panel opened by the command has neither.
+fn control_centre_argv(
+    executable: &str,
+    anchor_x: Option<i32>,
+    bar_bottom: i32,
+    quick: Option<Quick>,
+) -> Vec<String> {
+    let mut argv = vec![executable.to_owned(), "controlcenter".to_owned()];
+    if let Some(anchor_x) = anchor_x {
+        argv.push(anchor_x.to_string());
+        argv.push(bar_bottom.to_string());
+    }
+    if let Some(quick) = quick {
+        // The card is last whatever came before it, and the parser tells it from a coordinate by
+        // shape rather than by position: no card is written as a number.
+        argv.push(quick.token().to_owned());
+    }
+    argv
+}
+
 #[cfg(test)]
 mod tests {
+    /// The bar tells the control centre where it ends, and the panel is parsed back out of it.
+    ///
+    /// Held against the parser rather than against a string, because the two are the contract:
+    /// an argument list nobody can read back is the same as not sending it.
+    #[test]
+    fn the_bar_tells_the_control_centre_where_it_ends() {
+        use crate::cli::{Command, parse};
+
+        let argv = control_centre_argv("/w", Some(1620), 54, Some(Quick::Brightness));
+        assert_eq!(
+            parse(argv[1..].to_vec()),
+            Ok(Command::ControlCenter {
+                anchor_x: Some(1620),
+                bar_bottom: Some(54),
+                quick: Some(Quick::Brightness),
+            })
+        );
+
+        // A taller bar sends a different end, which is the whole point of sending it at all.
+        let taller = control_centre_argv("/w", Some(1620), 96, None);
+        assert_eq!(
+            parse(taller[1..].to_vec()),
+            Ok(Command::ControlCenter {
+                anchor_x: Some(1620),
+                bar_bottom: Some(96),
+                quick: None,
+            })
+        );
+
+        // Nothing pressed it: no anchor and no end, because neither is about a bar.
+        let bare = control_centre_argv("/w", None, 54, Some(Quick::Wifi));
+        assert_eq!(
+            parse(bare[1..].to_vec()),
+            Ok(Command::ControlCenter {
+                anchor_x: None,
+                bar_bottom: None,
+                quick: Some(Quick::Wifi),
+            })
+        );
+    }
+
     use super::*;
 
     #[test]
