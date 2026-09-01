@@ -88,14 +88,21 @@ const ISLAND_HEIGHT: f32 = 30.0;
 /// on an eighteen-tall pill is not the same shape it is on a thirty-tall plate.
 ///
 /// Clamped to half the height it is turning, which is what makes a capsule the ceiling rather
-/// than a value somebody has to know: anything at or past it is fully round, so `999` and `full`
-/// mean the same thing and neither can bend a corner back into the shape.
+/// than a value somebody has to know: anything at or past it is fully round, so a number too big
+/// is a capsule rather than a fault, and none can bend a corner back into the shape.
+///
+/// A number and nothing else. There was a word for the ceiling and it earned nothing the clamp
+/// was not already doing — a second spelling for a value any large number already reaches, and
+/// one more thing to be wrong about in a file.
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub(crate) struct Rounding(f32);
 
 impl Rounding {
     /// A capsule, which is what this shell has always drawn.
-    pub(crate) const FULL: Self = Self(f32::MAX);
+    ///
+    /// Derived from the height it turns rather than written down, so it stays a capsule if that
+    /// height ever changes — which is what the radius constant it replaced was for.
+    pub(crate) const CAPSULE: Self = Self(ISLAND_HEIGHT * 0.5);
 
     pub(crate) const fn new(radius: f32) -> Self {
         Self(radius)
@@ -334,7 +341,7 @@ impl BarShape {
     pub(crate) const fn standard() -> Self {
         Self {
             margin: Margin::standard(false),
-            rounding: Rounding::FULL,
+            rounding: Rounding::CAPSULE,
             ground: false,
         }
     }
@@ -2340,7 +2347,7 @@ mod tests {
             1920.0,
             BarShape {
                 margin,
-                rounding: Rounding::FULL,
+                rounding: Rounding::CAPSULE,
                 ground: true,
             },
         );
@@ -2436,8 +2443,9 @@ mod tests {
         for (written, wanted) in [
             (Rounding::new(0.0), 0.0),
             (Rounding::new(8.0), 8.0),
-            (Rounding::FULL, ISLAND_HEIGHT * 0.5),
-            // Anything past half the height is a capsule, so `999` needs no special word.
+            (Rounding::CAPSULE, ISLAND_HEIGHT * 0.5),
+            // Anything past half the height is a capsule, which is why a number is the whole
+            // vocabulary: there is nothing a word for the ceiling would add.
             (Rounding::new(999.0), ISLAND_HEIGHT * 0.5),
         ] {
             let layout = BarLayout::sized(
@@ -2471,7 +2479,6 @@ mod tests {
     #[test]
     fn a_corner_never_bends_back_into_its_own_shape() {
         for height in [4.0, 18.0, 30.0, 42.0] {
-            assert_eq!(Rounding::FULL.of(height), height * 0.5);
             assert_eq!(Rounding::new(1_000.0).of(height), height * 0.5);
             assert_eq!(Rounding::new(0.0).of(height), 0.0);
             assert_eq!(Rounding::new(height * 0.25).of(height), height * 0.25);

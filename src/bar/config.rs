@@ -428,17 +428,15 @@ fn apply(
             complaints.push(format!("line {line}: `rounded` was already given"));
         }
         let trimmed = value.trim();
-        // `full` is the word for what any large number already does, kept because it is what a
-        // person means and saves them guessing which number is large enough.
-        if trimmed == "full" {
-            lanes.shape.rounding = Rounding::FULL;
-        } else if let Ok(radius) = trimmed.parse::<f32>()
+        // A number and nothing else. Any value past half the height it turns is a capsule, so
+        // there is nothing a word for the ceiling would say that a large number does not.
+        if let Ok(radius) = trimmed.parse::<f32>()
             && radius >= 0.0
         {
             lanes.shape.rounding = Rounding::new(radius);
         } else {
             complaints.push(format!(
-                "line {line}: `rounded` is `full` or a number from zero up, not `{trimmed}`"
+                "line {line}: `rounded` is a number from zero up, not `{trimmed}`"
             ));
         }
         return;
@@ -822,14 +820,15 @@ mod tests {
     fn the_file_decides_how_far_the_corners_are_turned() {
         assert_eq!(
             BarConfig::standard().shape.rounding,
-            Rounding::FULL,
+            Rounding::CAPSULE,
             "a capsule is what this shell has always drawn"
         );
 
         for (written, wanted) in [
-            ("full", Rounding::FULL),
             ("0", Rounding::new(0.0)),
             ("8", Rounding::new(8.0)),
+            // A number past half the height it turns is a capsule, which is the whole reason
+            // there is no word for one.
             ("999", Rounding::new(999.0)),
         ] {
             let (config, complaints) = parse(&format!("[bar]\nrounded = {written}\n"));
@@ -841,7 +840,7 @@ mod tests {
     /// A turn the shell cannot use costs its own line and no more.
     #[test]
     fn a_rounding_the_shell_cannot_use_costs_only_its_own_line() {
-        for written in ["round", "-4", "8px"] {
+        for written in ["round", "full", "-4", "8px"] {
             let (config, complaints) =
                 parse(&format!("[bar]\nrounded = {written}\nright = [\"date\"]\n"));
             assert_eq!(complaints.len(), 1, "{written}: {complaints:?}");
@@ -851,7 +850,7 @@ mod tests {
             );
             assert_eq!(
                 config.shape.rounding,
-                Rounding::FULL,
+                Rounding::CAPSULE,
                 "{written}: left as this shell draws it"
             );
             assert_eq!(
