@@ -1960,7 +1960,10 @@ impl ResidentRuntime {
     /// plate is what both clusters stop against: a caller that built a layout without the
     /// measurement would place its row against an edge the scene does not draw.
     fn bar_layout(&self, width: f32) -> BarLayout {
-        BarLayout::new(width).with_clock_text(self.measured_clock_text())
+        let (before, after) = self.bar_flanks();
+        BarLayout::new(width)
+            .with_clock_text(self.measured_clock_text())
+            .with_flanks(Some(&before), after.as_ref())
     }
 
     /// What the time currently on the bar measures, if anything has shaped it yet.
@@ -1976,6 +1979,9 @@ impl ResidentRuntime {
         // Read before the surface is borrowed mutably, exactly as the display and the listener
         // above are, and from the one accessor every other path reads it through.
         let clock_text = self.measured_clock_text();
+        // And for the same reason: the centre is centred as a group, so where both clusters stop
+        // depends on what flanks the clock.
+        let (before_clock, after_clock) = self.bar_flanks();
         let Some(bar) = self.bars.bars_mut().get_mut(index) else {
             return;
         };
@@ -1997,7 +2003,9 @@ impl ResidentRuntime {
                 FramePrep::Ready { width, height } => (width, height),
             };
         let factor = bar.surface.scale.factor();
-        let layout = BarLayout::new(bar.surface.width as f32).with_clock_text(clock_text);
+        let layout = BarLayout::new(bar.surface.width as f32)
+            .with_clock_text(clock_text)
+            .with_flanks(Some(&before_clock), after_clock.as_ref());
         let output_global = self.bars.bars()[index].output_global;
         let output_name = self.output_name(output_global);
         // The clock is cloned for this frame so the scene's borrow does not outlive the

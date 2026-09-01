@@ -253,6 +253,12 @@ pub(crate) struct BarLayout {
     /// stop against: the scene, the hit test and the hover path all have to agree about where
     /// its edges are, and they can only do that from one number.
     clock_text: f32,
+    /// What the two modules beside the clock measure, or zero where there is none.
+    ///
+    /// Here for the reason `clock_text` is, and it is the same reason: with the group centred
+    /// rather than the plate, a flank moves the edges both clusters stop against. The pills used
+    /// to take their limit from the plate alone and could run under the control-centre button.
+    flanks: (f32, f32),
 }
 
 impl BarLayout {
@@ -260,6 +266,7 @@ impl BarLayout {
         Self {
             width,
             clock_text: CLOCK_TEXT_BUDGET,
+            flanks: (0.0, 0.0),
         }
     }
 
@@ -273,16 +280,52 @@ impl BarLayout {
         }
     }
 
+    /// The same layout knowing what sits either side of the clock.
+    pub(crate) fn with_flanks(
+        self,
+        before: Option<&ModuleContent>,
+        after: Option<&ModuleContent>,
+    ) -> Self {
+        let width = |flank: Option<&ModuleContent>| flank.map_or(0.0, module_width);
+        Self {
+            flanks: (width(before), width(after)),
+            ..self
+        }
+    }
+
+    /// What one flank takes from the row, including the gap that separates it from the plate.
+    fn flank_span(width: f32) -> f32 {
+        if width > 0.0 { width + ISLAND_GAP } else { 0.0 }
+    }
+
+    /// The whole centre — both flanks and the clock's plate — as one width.
+    fn centre_width(self) -> f32 {
+        Self::flank_span(self.flanks.0)
+            + self.clock_width()
+            + ISLAND_PADDING_X_SOLO * 2.0
+            + Self::flank_span(self.flanks.1)
+    }
+
+    /// Where the centre begins, which is what the left cluster and the pills stop against.
+    fn centre_left(self) -> f32 {
+        (self.width - self.centre_width()) * 0.5
+    }
+
     /// The plate's whole content: the clock glyph, the gap every module keeps, then the time.
     fn clock_width(self) -> f32 {
         self.clock_text + MODULE_GLYPH_WIDTH + MODULE_VALUE_GAP
     }
 
-    /// The clock is centered on the bar itself, not on the space left over by its neighbours, so
-    /// it stays put as workspaces appear and disappear.
+    /// The time itself, inside its plate.
+    ///
+    /// The centre is centred on the bar itself and not on the space left over by its neighbours,
+    /// so it stays put as workspaces appear and disappear. What is centred is the whole centre —
+    /// both flanks and the plate — rather than the plate alone: with one flank present and not the
+    /// other, centring the plate left the group visibly off to one side.
     pub(crate) fn clock(self) -> Rect {
+        let island = self.clock_island();
         Rect::new(
-            (self.width - self.clock_width()) * 0.5,
+            island.x + ISLAND_PADDING_X_SOLO,
             ISLAND_TOP,
             self.clock_width(),
             ISLAND_HEIGHT,
@@ -442,11 +485,10 @@ impl BarLayout {
     /// The clock's own plate. Its edges are what the two clusters stop against, so they stop
     /// against the thing they can actually see rather than against the text inside it.
     fn clock_island(self) -> Rect {
-        let clock = self.clock();
         Rect::new(
-            clock.x - ISLAND_PADDING_X_SOLO,
+            self.centre_left() + Self::flank_span(self.flanks.0),
             ISLAND_TOP,
-            clock.width + ISLAND_PADDING_X_SOLO * 2.0,
+            self.clock_width() + ISLAND_PADDING_X_SOLO * 2.0,
             ISLAND_HEIGHT,
         )
     }
@@ -468,7 +510,9 @@ impl BarLayout {
     /// no longer be derived from its index alone; `scene`, `hit`, and `hover` all call this once
     /// and share the result, so the three can never disagree about where a pill actually sits.
     fn visible_pills<'a>(self, workspaces: &'a [Workspace]) -> Vec<PillGeometry<'a>> {
-        let limit = self.clock_island().x - ISLAND_GAP - ISLAND_PADDING_X_PILLS;
+        // The centre's own left edge, not the plate's: a flank sits outside the plate, and a
+        // limit taken from the plate let the pills run under it.
+        let limit = self.centre_left() - ISLAND_GAP - ISLAND_PADDING_X_PILLS;
         let mut x = EDGE_PADDING + ISLAND_PADDING_X_PILLS;
         let mut pills = Vec::new();
         for workspace in workspaces {
@@ -1581,6 +1625,89 @@ mod tests {
         // ground under it, not its position.
         assert!(icon.x > placed[0].bounds.x);
         assert_eq!(icon.y, ISLAND_TOP);
+    }
+
+    /// What is centred is the centre, not the clock's plate.
+    ///
+    /// With one flank present and not the other, centring the plate alone left the group visibly
+    /// off to one side — and nothing here noticed: the flanks could stop counting toward the
+    /// centre entirely and every test still passed. Measured as symmetry, because that is what
+    /// "centred" means and it holds whatever the clock happens to measure.
+    #[test]
+    fn the_whole_centre_is_centred_rather_than_the_clock_alone() {
+        let button = crate::bar::modules::control_center();
+        let profile = crate::bar::modules::power_profile(
+            crate::platform::system_services::PowerProfile::Balanced,
+        );
+
+        for (before, after) in [
+            (Some(&button), Some(&profile)),
+            (Some(&button), None),
+            (None, Some(&profile)),
+            (None, None),
+        ] {
+            let modules = BarModules {
+                before_clock: before,
+                after_clock: after,
+                ..Default::default()
+            };
+            let layout = BarLayout::new(1920.0).with_flanks(before, after);
+            let island = layout.clock_island();
+            let left = layout
+                .before_clock_geometry(modules)
+                .map_or(island.x, |flank| flank.bounds.x);
+            let right = layout
+                .after_clock_geometry(modules)
+                .map_or(island.x + island.width, |flank| {
+                    flank.bounds.x + flank.bounds.width
+                });
+            let (before_air, after_air) = (left, layout.width - right);
+            assert!(
+                (before_air - after_air).abs() < 0.001,
+                "the centre sits {before_air} from one edge and {after_air} from the other"
+            );
+        }
+    }
+
+    /// The pills stop before whatever flanks the clock, not before the plate behind it.
+    ///
+    /// They took their limit from the plate, and a flank sits outside the plate — so the row was
+    /// allowed one pill too many and it landed under the button that opens the control centre.
+    ///
+    /// Swept rather than asserted at one width, because at most widths the overlap is not
+    /// reachable: the row has to end within a pill of the flank for the extra room to matter, and
+    /// at 1920 it stops thirty-five pixels short. Asserting there proved nothing. The narrow bars
+    /// are where it bites — eight pixels of it at six hundred and ninety — and the sweep refuses
+    /// to pass if no width ever ran the row out of room.
+    #[test]
+    fn the_pills_stop_clear_of_whatever_flanks_the_clock() {
+        let button = crate::bar::modules::control_center();
+        let workspaces = workspaces(60, 0);
+        let modules = BarModules {
+            before_clock: Some(&button),
+            ..Default::default()
+        };
+
+        let mut truncated = false;
+        for width in (600..=1920).step_by(10) {
+            let layout = BarLayout::new(width as f32).with_flanks(Some(&button), None);
+            let Some(flank) = layout.before_clock_geometry(modules) else {
+                continue;
+            };
+            let pills = layout.visible_pills(&workspaces);
+            truncated |= pills.len() < workspaces.len();
+            for pill in pills {
+                let end = pill.bounds.x + pill.bounds.width;
+                assert!(
+                    end <= flank.bounds.x,
+                    "at {width} wide a pill runs under the button that opens the control centre"
+                );
+            }
+        }
+        assert!(
+            truncated,
+            "no width ran out of room, so the limit was never what stopped the row"
+        );
     }
 
     #[test]
