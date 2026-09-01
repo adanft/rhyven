@@ -24,6 +24,7 @@ mod power_profile;
 mod throughput;
 mod tray;
 mod wifi;
+mod window_title;
 
 pub(crate) use audio::{microphone, sound};
 pub(crate) use backlight::backlight;
@@ -38,6 +39,7 @@ pub(crate) use power_profile::power_profile;
 pub(crate) use throughput::network_throughput;
 pub(crate) use tray::tray;
 pub(crate) use wifi::wifi;
+pub(crate) use window_title::window_title;
 
 use super::model::{IndicatorState, ModuleContent};
 

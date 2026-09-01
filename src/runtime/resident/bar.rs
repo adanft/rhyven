@@ -131,10 +131,14 @@ pub(super) enum WorkspaceEventRoute {
 }
 
 pub(super) fn workspace_event_route(events: &[HyprEvent]) -> WorkspaceEventRoute {
-    if events
-        .iter()
-        .any(|event| matches!(event, HyprEvent::StateChanged))
-    {
+    // A focus change re-reads state exactly as it did when its event carried no payload: the
+    // address it carries now is for matching titles, not a reason to stop refreshing.
+    if events.iter().any(|event| {
+        matches!(
+            event,
+            HyprEvent::StateChanged | HyprEvent::ActiveClient { .. }
+        )
+    }) {
         WorkspaceEventRoute::Full
     } else if events
         .iter()
@@ -419,6 +423,11 @@ impl ResidentRuntime {
     /// `StateChanged` events landed in the batch — so an urgent client resolved afterward sees
     /// already-current focus state.
     pub(super) fn handle_compositor_events(&mut self, events: &[HyprEvent]) {
+        // The focused window's title, applied whatever else the batch carries: a focus change
+        // both re-reads workspaces and renames the row, and neither half waits for the other.
+        if self.adopt_window_titles(events) {
+            self.bars.mark_all_dirty();
+        }
         match workspace_event_route(events) {
             WorkspaceEventRoute::Full => self.refresh_workspaces(),
             WorkspaceEventRoute::MonitorsOnly => self.refresh_monitor_focus(),
@@ -506,6 +515,37 @@ impl ResidentRuntime {
         demand.paths = paths;
         self.hypr_focus_epoch = demand.epoch;
         self.submit_hypr_demand(demand);
+    }
+
+    /// Takes what a batch of events says about the focused window's name, and answers whether
+    /// the row changed for it.
+    ///
+    /// Three events feed one answer. A focus change carries the new title and the new address; a
+    /// title changing in place carries an address, and only the one holding focus is worth
+    /// repainting a bar for — every other window renames itself off-screen all day.
+    fn adopt_window_titles(&mut self, events: &[HyprEvent]) -> bool {
+        let mut changed = false;
+        for event in events {
+            match event {
+                HyprEvent::ActiveWindow { title } => {
+                    let title = (!title.is_empty()).then(|| title.clone());
+                    changed |= self.window_title != title;
+                    self.window_title = title;
+                }
+                HyprEvent::ActiveClient { address } => {
+                    self.focused_client = (!address.is_empty()).then(|| address.clone());
+                }
+                HyprEvent::WindowTitle { address, title }
+                    if self.focused_client.as_deref() == Some(address.as_str()) =>
+                {
+                    let title = (!title.is_empty()).then(|| title.clone());
+                    changed |= self.window_title != title;
+                    self.window_title = title;
+                }
+                _ => {}
+            }
+        }
+        changed
     }
 
     fn refresh_workspaces(&mut self) {
@@ -1462,6 +1502,7 @@ impl ResidentRuntime {
             | ModuleId::Battery
             | ModuleId::Date
             | ModuleId::Clock
+            | ModuleId::WindowTitle
             // A press on the pills is an `ActivateWorkspace`, resolved before this: what reaches
             // here is the strip of plate around them, which activates nothing.
             | ModuleId::Workspaces => {}
@@ -1846,6 +1887,13 @@ impl ResidentRuntime {
         pool.push(bar_modules::sound(self.audio.sink));
         pool.extend(self.backlight.map(bar_modules::backlight));
         pool.extend(self.battery.map(bar_modules::battery));
+        // The focused window's name, for a lane that asks for it. Nothing while focus rests on
+        // no window: absence, not an empty plate.
+        pool.extend(
+            self.window_title
+                .as_deref()
+                .and_then(bar_modules::window_title),
+        );
         pool.push(bar_modules::microphone(self.audio.source));
         let indicator = self.dbus.is_some().then(|| {
             IndicatorState::resolve(self.state.dnd_enabled(), !self.state.history().is_empty())

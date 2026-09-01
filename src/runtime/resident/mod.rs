@@ -673,6 +673,11 @@ struct ResidentRuntime {
     /// once through a live renderer, `None` until one exists. The layout's budget stands until
     /// then, exactly as a reading's per-character budget does.
     bar_text_anchor: Option<f32>,
+    /// What the focused window's title bar says, and nothing while focus rests on no window.
+    window_title: Option<String>,
+    /// The focused client's address, for matching a title that changes in place to the one
+    /// window worth repainting a bar for.
+    focused_client: Option<String>,
     /// Set by a `PropertiesChanged` callback and cleared once the re-read has happened.
     ///
     /// Boxed so its address stays put: the subscription holds a raw pointer to it for the whole
@@ -1139,6 +1144,8 @@ impl ResidentRuntime {
             tray_handles: std::collections::HashMap::new(),
             bar_value_widths: std::collections::HashMap::new(),
             bar_text_anchor: None,
+            window_title: None,
+            focused_client: None,
             next_tray_handle: 0,
             services: SystemServices::default(),
             services_worker: None,
@@ -7129,6 +7136,98 @@ mod tests {
             crate::shared::ui::seam::UNDER_THE_BAR,
             "every one of them measures from the same seam"
         );
+    }
+
+    /// A focus change still re-reads workspaces, now that its event carries a payload.
+    ///
+    /// `activewindowv2` was classified as a bare state change and rode the full-refresh route;
+    /// giving it an address to carry must not quietly take it off that route, or a focus change
+    /// stops updating the window counts the workspaces show.
+    #[test]
+    fn a_focus_change_still_rides_the_full_refresh_route() {
+        use crate::platform::hyprland_ipc::HyprEvent;
+        use crate::runtime::resident::bar::{WorkspaceEventRoute, workspace_event_route};
+
+        assert_eq!(
+            workspace_event_route(&[HyprEvent::ActiveClient {
+                address: "5c32".into()
+            }]),
+            WorkspaceEventRoute::Full
+        );
+        // And its two companions are row-local: neither is a reason to re-read anything.
+        assert_eq!(
+            workspace_event_route(&[
+                HyprEvent::ActiveWindow {
+                    title: "Docs".into()
+                },
+                HyprEvent::WindowTitle {
+                    address: "5c32".into(),
+                    title: "New".into()
+                },
+            ]),
+            WorkspaceEventRoute::EventLocal
+        );
+    }
+
+    /// The focused window's name travels from the event socket to the row, and leaves it too.
+    ///
+    /// The whole chain a person sees: focus lands on a window and its title appears wherever a
+    /// lane named `window-title`; the title changes in place and the row follows, but only for
+    /// the window actually holding focus; focus lands on nothing and the module is gone rather
+    /// than empty.
+    #[test]
+    fn the_focused_windows_name_reaches_the_row_and_leaves_it() {
+        use crate::platform::hyprland_ipc::HyprEvent;
+
+        let mut runtime = runtime_with_notification();
+        runtime.bar_config =
+            crate::features::bar::config::parse("[bar]\ncenter = [\"window-title\"]\n").0;
+        let title_shown = |runtime: &mut ResidentRuntime| {
+            runtime
+                .bar_modules(Vec::new())
+                .centre
+                .iter()
+                .find(|module| module.id == crate::features::bar::model::ModuleId::WindowTitle)
+                .and_then(|module| module.readings.first().map(|reading| reading.text.clone()))
+        };
+
+        assert_eq!(title_shown(&mut runtime), None, "no focus yet, no module");
+
+        runtime.handle_compositor_events(&[
+            HyprEvent::ActiveWindow {
+                title: "Docs - Firefox".into(),
+            },
+            HyprEvent::ActiveClient {
+                address: "5c32".into(),
+            },
+        ]);
+        assert_eq!(title_shown(&mut runtime), Some("Docs - Firefox".into()));
+
+        // A title changing in place follows only for the focused window.
+        runtime.handle_compositor_events(&[HyprEvent::WindowTitle {
+            address: "beef".into(),
+            title: "somebody else".into(),
+        }]);
+        assert_eq!(
+            title_shown(&mut runtime),
+            Some("Docs - Firefox".into()),
+            "another window renaming itself is not this row's news"
+        );
+        runtime.handle_compositor_events(&[HyprEvent::WindowTitle {
+            address: "5c32".into(),
+            title: "New Tab - Firefox".into(),
+        }]);
+        assert_eq!(title_shown(&mut runtime), Some("New Tab - Firefox".into()));
+
+        // Focus on nothing takes the module with it.
+        runtime.handle_compositor_events(&[HyprEvent::ActiveWindow { title: "".into() }]);
+        assert_eq!(
+            title_shown(&mut runtime),
+            None,
+            "absence, not an empty plate"
+        );
+
+        assert_notification_runtime_remains_alive(&mut runtime);
     }
 
     /// The toast column lines up with its own bar's far edge, on its own screen.

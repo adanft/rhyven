@@ -96,6 +96,11 @@ pub(crate) enum ModuleId {
     /// The one module whose content is a list rather than a reading, and the one whose width
     /// answers to the room it is given: a lane too narrow shows fewer pills rather than none.
     Workspaces,
+    /// The focused window's title, beside a mark of its own.
+    ///
+    /// The one module whose reading a third party writes: the title is whatever the focused
+    /// application put in its title bar.
+    WindowTitle,
     /// The time.
     ///
     /// A module like the rest. It used to be the one thing the layout carried itself, on a plate
@@ -121,6 +126,7 @@ impl ModuleId {
                 | Self::Battery
                 | Self::Date
                 | Self::Clock
+                | Self::WindowTitle
                 // The pills are pressable; the strip of plate around them is not, and each pill
                 // reports a zone of its own rather than this module's.
                 | Self::Workspaces

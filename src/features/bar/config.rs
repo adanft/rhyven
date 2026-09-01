@@ -38,7 +38,7 @@ pub(crate) enum Slot {
 
 impl Slot {
     /// The name a person writes for this slot, and the only spelling this shell answers to.
-    const NAMES: [(&'static str, Self); 16] = [
+    const NAMES: [(&'static str, Self); 17] = [
         ("processor", Self::Fixed(ModuleId::Processor)),
         ("ram", Self::Fixed(ModuleId::Ram)),
         ("tray", Self::Tray),
@@ -55,6 +55,7 @@ impl Slot {
         ("notifications", Self::Fixed(ModuleId::Notifications)),
         ("clock", Self::Fixed(ModuleId::Clock)),
         ("workspaces", Self::Fixed(ModuleId::Workspaces)),
+        ("window-title", Self::Fixed(ModuleId::WindowTitle)),
         ("control-center", Self::Fixed(ModuleId::ControlCenter)),
         ("power-profile", Self::Fixed(ModuleId::PowerProfile)),
     ];
@@ -86,6 +87,7 @@ impl Slot {
                     | (ModuleId::PowerProfile, ModuleId::PowerProfile)
                     | (ModuleId::Clock, ModuleId::Clock)
                     | (ModuleId::Workspaces, ModuleId::Workspaces)
+                    | (ModuleId::WindowTitle, ModuleId::WindowTitle)
             ),
             Self::Tray => matches!(id, ModuleId::Tray(_)),
         }

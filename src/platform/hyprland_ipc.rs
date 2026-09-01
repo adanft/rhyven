@@ -69,6 +69,23 @@ pub(crate) enum HyprEvent {
     Urgent {
         address: String,
     },
+    /// Focus landed on a window, and this is what its title bar says. Empty when focus landed on
+    /// nothing — the payload is a bare comma then — which is a title to clear, not to keep.
+    ActiveWindow {
+        title: String,
+    },
+    /// The v2 twin of the above: the focused client's address, for matching later title changes
+    /// to the window that actually holds focus. Still a state change like it always was — the
+    /// route must go on re-reading workspaces when it arrives.
+    ActiveClient {
+        address: String,
+    },
+    /// A window's title changed in place. Whose, is the address's business: only the one holding
+    /// focus is worth repainting a bar for.
+    WindowTitle {
+        address: String,
+        title: String,
+    },
 }
 
 /// Resolves the socket directory, preferring the runtime directory and falling back to `/tmp`
@@ -224,8 +241,28 @@ pub(crate) fn classify(line: &str) -> Option<HyprEvent> {
         });
     }
     // Focus landing on nothing is reported by its own event with no payload to read.
-    if name == "closewindow" || name == "activewindowv2" {
+    if name == "closewindow" {
         return Some(HyprEvent::StateChanged);
+    }
+    // The pair one focus change emits: v1 carries `class,title`, v2 the address. The title is
+    // everything after the first comma, because a comma in a window's own title is the window's.
+    if name == "activewindow" {
+        let title = payload.split_once(',').map_or("", |(_, title)| title);
+        return Some(HyprEvent::ActiveWindow {
+            title: title.to_owned(),
+        });
+    }
+    if name == "activewindowv2" {
+        return Some(HyprEvent::ActiveClient {
+            address: payload.trim().to_owned(),
+        });
+    }
+    if name == "windowtitlev2" {
+        let (address, title) = payload.split_once(',')?;
+        return Some(HyprEvent::WindowTitle {
+            address: address.to_owned(),
+            title: title.to_owned(),
+        });
     }
     if name == "focusedmonv2" {
         let (output, workspace) = payload.split_once(',')?;
@@ -587,8 +624,36 @@ mod tests {
         assert_eq!(classify("closewindow>>abc"), Some(HyprEvent::StateChanged));
         assert_eq!(
             classify("activewindowv2>>abc"),
-            Some(HyprEvent::StateChanged)
+            Some(HyprEvent::ActiveClient {
+                address: "abc".into()
+            })
         );
+        // The v1 twin carries what the title bar says, comma and all: the split is at the first
+        // comma because any further one belongs to the window's own title.
+        assert_eq!(
+            classify("activewindow>>firefox,Docs, and more - Firefox"),
+            Some(HyprEvent::ActiveWindow {
+                title: "Docs, and more - Firefox".into()
+            })
+        );
+        // Focus on nothing is a bare comma or nothing at all, and both clear rather than keep.
+        assert_eq!(
+            classify("activewindow>>,"),
+            Some(HyprEvent::ActiveWindow { title: "".into() })
+        );
+        assert_eq!(
+            classify("activewindow>>"),
+            Some(HyprEvent::ActiveWindow { title: "".into() })
+        );
+        assert_eq!(
+            classify("windowtitlev2>>5c32,New Tab - Firefox"),
+            Some(HyprEvent::WindowTitle {
+                address: "5c32".into(),
+                title: "New Tab - Firefox".into()
+            })
+        );
+        // A title event that names no window matches no window.
+        assert_eq!(classify("windowtitlev2>>notitle"), None);
     }
 
     #[test]
