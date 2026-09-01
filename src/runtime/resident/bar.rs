@@ -1902,6 +1902,19 @@ impl ResidentRuntime {
             self.bar_value_widths.clear();
         }
         let style = value_measure_style();
+        // The font's own line anchor, once per style: what `align-items: center` centres. One
+        // string answers for every reading — the logical extents span the font's declared line,
+        // not the ink of what happened to be written.
+        if self.bar_text_anchor.is_none()
+            && let Some(renderer) = self
+                .bars
+                .bars_mut()
+                .iter_mut()
+                .find_map(|bar| bar.surface.renderer.as_mut())
+            && let Ok(offset) = renderer.text_line_offset("0", style)
+        {
+            self.bar_text_anchor = Some(offset / style.size);
+        }
         for module in modules.iter_mut() {
             for index in 0..module.readings.len() {
                 if module.readings[index].width.is_some() {
@@ -1953,7 +1966,7 @@ impl ResidentRuntime {
     }
 
     pub(super) fn bar_layout(&self, width: f32) -> BarLayout {
-        BarLayout::sized(width, self.bar_config.shape)
+        BarLayout::sized(width, self.bar_config.shape).with_text_anchor(self.bar_text_anchor)
     }
 
     /// The colours this bar paints with, which is the theme and the one thing the file says about
@@ -1985,6 +1998,7 @@ impl ResidentRuntime {
         // below are, and through the one method every other path reads it through.
         let colors = self.bar_colors();
         let shape = self.bar_config.shape;
+        let text_anchor = self.bar_text_anchor;
 
         let data = (self as *mut Self).cast();
         let listener = &self.frame_listener;
@@ -2010,7 +2024,8 @@ impl ResidentRuntime {
                 FramePrep::Ready { width, height } => (width, height),
             };
         let factor = bar.surface.scale.factor();
-        let layout = BarLayout::sized(bar.surface.width as f32, shape);
+        let layout =
+            BarLayout::sized(bar.surface.width as f32, shape).with_text_anchor(text_anchor);
         let hover = self.bars.hover_for(output_global);
         let mut labels = Vec::new();
         let composed = layout.scene(modules, hover, factor, &mut labels, colors);

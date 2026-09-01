@@ -782,6 +782,33 @@ impl Renderer {
         })
     }
 
+    /// [`Self::text_width`]'s vertical sibling: where this style's baseline sits below its
+    /// line box's centre. See `run_line_offset` for what that centres.
+    pub fn text_line_offset(&mut self, content: &str, style: TextStyle) -> Result<f32, String> {
+        if style.size <= 0.0 || !style.size.is_finite() {
+            return Err("text size must be positive".into());
+        }
+        let pixel_size = style.size.round().max(1.0) as u32;
+        if self.fonts.is_none() {
+            self.fonts = Some(FontRasterizer::new()?);
+        }
+        let Some(fonts) = self.fonts.as_mut() else {
+            return Err("font rasterizer could not be initialized".into());
+        };
+        fonts.run_line_offset(TextRunRequest {
+            weight: style.weight,
+            content,
+            font_stack: style.font_stack,
+            pixel_size,
+            maximum_width: None,
+            maximum_lines: 1,
+            alignment: TextAlignment::Start,
+            overflow: TextOverflow::Clip,
+            color: style.color,
+            tints: &[],
+        })
+    }
+
     /// Defers texture deletion until the renderer has made its EGL context current.
     pub fn invalidate_icon_cache(&mut self) {
         self.icon_cache_invalidated = true;

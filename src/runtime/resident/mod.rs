@@ -669,6 +669,10 @@ struct ResidentRuntime {
     /// renderer has measured yet falls back to the layout's per-character budget — which only
     /// lasts until the first paint, since painting is what fills this map.
     bar_value_widths: std::collections::HashMap<String, f32>,
+    /// Where the bar's font sets its baseline below a line's centre, per unit of size — measured
+    /// once through a live renderer, `None` until one exists. The layout's budget stands until
+    /// then, exactly as a reading's per-character budget does.
+    bar_text_anchor: Option<f32>,
     /// Set by a `PropertiesChanged` callback and cleared once the re-read has happened.
     ///
     /// Boxed so its address stays put: the subscription holds a raw pointer to it for the whole
@@ -1134,6 +1138,7 @@ impl ResidentRuntime {
             tray_watcher: None,
             tray_handles: std::collections::HashMap::new(),
             bar_value_widths: std::collections::HashMap::new(),
+            bar_text_anchor: None,
             next_tray_handle: 0,
             services: SystemServices::default(),
             services_worker: None,
@@ -7652,6 +7657,17 @@ mod tests {
             runtime.bar_surface_size().1 as i32,
             "and the room it reserves"
         );
+
+        // And the font's measured line anchor, which is a measurement rather than configuration
+        // and so rides the layout the way the clock's text once did.
+        runtime.bar_text_anchor = Some(0.3);
+        assert_eq!(
+            runtime.bar_layout(1920.0),
+            crate::bar::layout::BarLayout::sized(1920.0, runtime.bar_config.shape)
+                .with_text_anchor(Some(0.3)),
+            "what the renderer measured has to reach the baselines the layout sets"
+        );
+        runtime.bar_text_anchor = None;
 
         // And the spacing, which rides the same shape the geometry is built from.
         let (spaced, complaints) = config::parse("[bar]\n[bar.spacing]\nmodule = 30\n");

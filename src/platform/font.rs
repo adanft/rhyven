@@ -524,6 +524,23 @@ impl FontRasterizer {
         Ok(logical.width as f32)
     }
 
+    /// How far below a line box's centre the baseline sits, for this run's font and size.
+    ///
+    /// The number that centres text the way a browser's `align-items: center` does: the box being
+    /// centred is the font's own line — ascent above the baseline, descent below — so every
+    /// string of one style shares one anchor and none of them jumps for the ink it happens to
+    /// carry. Half the ascent-descent difference is exactly that anchor.
+    ///
+    /// From the logical extents, which span the font's declared line regardless of what the run
+    /// says — measuring "0" here answers for every reading.
+    pub fn run_line_offset(&mut self, request: TextRunRequest<'_>) -> Result<f32, String> {
+        // Derived from the metrics reader this file already validates, rather than reading the
+        // same extents a second way beside it. `descender` is negative below the baseline, so
+        // the half-difference is half the sum as this struct spells them.
+        let metrics = self.line_metrics(request)?;
+        Ok((metrics.ascender + metrics.descender) * 0.5)
+    }
+
     /// The ink one shaped run actually paints, without painting it.
     ///
     /// The same numbers [`rasterize`](Self::rasterize) reports alongside its bitmap, for a caller
@@ -1214,6 +1231,33 @@ mod tests {
     fn ellipsis_runs_are_hidden_without_hiding_runs_that_need_a_hyphen() {
         assert!(!analysis_run_is_visible(PANGO_ANALYSIS_FLAG_IS_ELLIPSIS));
         assert!(analysis_run_is_visible(PANGO_ANALYSIS_FLAG_NEED_HYPHEN));
+    }
+
+    /// The line anchor is a real distance below the line's centre, for a face that exists.
+    ///
+    /// The baseline of every text face sits below its line box's centre — ascent outweighs
+    /// descent — and by less than half the size. Zero would mean the metric never reached the
+    /// numbers, and every reading on the bar would fall back to the budget forever while
+    /// claiming to be measured.
+    #[test]
+    fn the_line_anchor_sits_below_the_centre_and_within_the_size() {
+        let mut fonts = FontRasterizer::new().expect("font rasterizer should initialize");
+        let offset = fonts
+            .run_line_offset(TextRunRequest {
+                weight: FontWeight::default(),
+                content: "0",
+                font_stack: FontStack::UI,
+                pixel_size: 16,
+                maximum_width: None,
+                maximum_lines: 1,
+                alignment: TextAlignment::Start,
+                overflow: TextOverflow::Clip,
+                color: Color::srgb8(255, 255, 255),
+                tints: &[],
+            })
+            .expect("a line has metrics");
+        assert!(offset > 0.0, "the baseline sits below the centre: {offset}");
+        assert!(offset < 8.0, "and within half the size: {offset}");
     }
 
     #[test]

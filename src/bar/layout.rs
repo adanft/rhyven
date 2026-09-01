@@ -229,17 +229,24 @@ const LABEL_SIZE: f32 = 16.0;
 /// of colour around the digit — the shape stops reading as a pill and starts reading as a
 /// number with a smudge behind it. The reference makes the same exception for the same slot.
 const WORKSPACE_LABEL_SIZE: f32 = 12.0;
-/// Half a cap height as a share of the pixel size: what separates a line's centre from the
-/// baseline it is drawn from, for the faces this bar sets text in.
+/// The budget for how far a baseline sits below its line box's centre, as a share of the text's
+/// size, until a paint has measured the real thing from the font.
+///
+/// A budget like the reading's per-character one, and for the same reason: this layout is pure
+/// and cannot ask a font anything. What centring text actually needs is the font's own line —
+/// ascent above the baseline, descent below, the box `align-items: center` centres — and the
+/// renderer measures exactly that once per style and hands it in. This number only ever decides
+/// a frame that nothing has measured yet.
 const CAP_CENTRE: f32 = 0.35;
 
 /// The baseline that centres text of one size in a box of one height.
 ///
-/// The offset is a share of the text's OWN size, not of the box's, so a mark drawn a size up
-/// needs a lower baseline to sit on the same centre line as its neighbours. Every caller passes
-/// the size it actually draws at — which is the entire reason this takes one.
-const fn centred_baseline(top: f32, height: f32, size: f32) -> f32 {
-    top + height * 0.5 + size * CAP_CENTRE
+/// The offset is a share of the text's OWN size, not of the box's, so text drawn at another size
+/// needs its own baseline to sit on the same centre line as its neighbours. Every caller passes
+/// the size it actually draws at — which is the entire reason this takes one — and the anchor
+/// the font was measured to, or the budget when nothing has measured it yet.
+fn centred_baseline(top: f32, height: f32, size: f32, anchor: Option<f32>) -> f32 {
+    top + height * 0.5 + size * anchor.unwrap_or(CAP_CENTRE)
 }
 
 /// How much an empty workspace's fill dims relative to an occupied one — the two share a hue and
@@ -417,6 +424,12 @@ impl BarShape {
 pub(crate) struct BarLayout {
     width: f32,
     shape: BarShape,
+    /// Where the font's baseline sits below its line's centre, per unit of size.
+    ///
+    /// A measurement, not configuration — which is why it is not on [`BarShape`]. The renderer
+    /// measures it once per style, the way it measures a reading's width, and the layout carries
+    /// it the way it once carried the clock's measured text.
+    text_anchor: Option<f32>,
 }
 
 impl BarLayout {
@@ -431,7 +444,17 @@ impl BarLayout {
     }
 
     pub(crate) const fn sized(width: f32, shape: BarShape) -> Self {
-        Self { width, shape }
+        Self {
+            width,
+            shape,
+            text_anchor: None,
+        }
+    }
+
+    /// The same layout with the font's measured line anchor, when a paint has taken one.
+    pub(crate) const fn with_text_anchor(mut self, anchor: Option<f32>) -> Self {
+        self.text_anchor = anchor;
+        self
     }
 
     fn spacing(self) -> Spacing {
@@ -806,7 +829,12 @@ impl BarLayout {
                 &labels[index],
                 (
                     pill.bounds.x,
-                    centred_baseline(pill.bounds.y, PILL_HEIGHT, WORKSPACE_LABEL_SIZE),
+                    centred_baseline(
+                        pill.bounds.y,
+                        PILL_HEIGHT,
+                        WORKSPACE_LABEL_SIZE,
+                        self.text_anchor,
+                    ),
                 ),
                 WORKSPACE_LABEL_SIZE,
                 colors.text_on_focus,
@@ -828,6 +856,7 @@ impl BarLayout {
                     spacing: self.spacing(),
                     factor,
                     colors,
+                    text_anchor: self.text_anchor,
                 },
                 placed,
                 &mut shapes,
@@ -1017,6 +1046,9 @@ struct Paint {
     spacing: Spacing,
     factor: f32,
     colors: BarColors,
+    /// Where this font's baseline sits below its line's centre, per unit of size — measured, or
+    /// nothing while the budget stands.
+    text_anchor: Option<f32>,
 }
 
 fn draw_module<'a>(
@@ -1031,6 +1063,7 @@ fn draw_module<'a>(
         spacing,
         factor,
         colors,
+        text_anchor: _,
     } = paint;
     // The pills are placed, plated, measured and hit-tested as this module; what they are not is
     // a glyph and a reading, so they are painted by the one loop that knows a workspace's state
@@ -1048,7 +1081,7 @@ fn draw_module<'a>(
         0.0
     };
     let ink = tint_color(placed.module.tint, colors);
-    let baseline_y = centred_baseline(bounds.y, MODULE_HEIGHT, LABEL_SIZE);
+    let baseline_y = centred_baseline(bounds.y, MODULE_HEIGHT, LABEL_SIZE, paint.text_anchor);
     let glyph_slot = Rect::new(
         bounds.x + MODULE_PADDING_X,
         bounds.y + (MODULE_HEIGHT - slot) * 0.5,
@@ -2958,6 +2991,47 @@ mod tests {
                 .iter()
                 .any(|glyph| glyph.content.is_empty()),
             "an empty mark never reaches the renderer"
+        );
+    }
+
+    /// Text centres on the measured line anchor once a paint has taken one, and on the budget
+    /// until then.
+    ///
+    /// The anchor is what `align-items: center` centres: the font's own line, ascent above the
+    /// baseline and descent below, measured once per style. The budget is a share of the size
+    /// declared for faces nobody measured — it only ever decides a frame no renderer has seen.
+    #[test]
+    fn text_centres_on_the_measured_anchor_once_one_exists() {
+        assert_eq!(
+            centred_baseline(0.0, 30.0, 16.0, None),
+            15.0 + 16.0 * CAP_CENTRE,
+            "the budget stands until something measures"
+        );
+        assert_eq!(
+            centred_baseline(0.0, 30.0, 16.0, Some(0.30)),
+            15.0 + 16.0 * 0.30,
+            "and the measurement replaces it, scaled by the size it centres"
+        );
+        // The anchor is per unit of size, so both label sizes share one measurement.
+        assert_eq!(
+            centred_baseline(0.0, 18.0, 12.0, Some(0.30)),
+            9.0 + 12.0 * 0.30
+        );
+
+        // The layout hands its own anchor to the scene's words.
+        let with_anchor = BarLayout::new(1920.0).with_text_anchor(Some(0.25));
+        let row = bell(IndicatorState::Empty);
+        let held = pills(&workspaces(1, 0));
+        let modules = bar(&held, &row);
+        let mut labels = Vec::new();
+        let anchored = with_anchor.scene(modules, None, 1.0, &mut labels, COLORS);
+        let mut labels = Vec::new();
+        let budgeted = BarLayout::new(1920.0).scene(modules, None, 1.0, &mut labels, COLORS);
+        let pill_label = |scene: &BarScene<'_>| scene.text[0].baseline.1;
+        assert_ne!(
+            pill_label(&anchored),
+            pill_label(&budgeted),
+            "a measured font moves every word to its real centre"
         );
     }
 
