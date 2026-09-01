@@ -1428,11 +1428,13 @@ impl ResidentRuntime {
 
     /// What pressing each right-side module does. The layout reports only which module was
     /// pressed; every behavior a module has lives here, so adding one never touches geometry.
-    fn press_bar_module(&mut self, id: ModuleId, anchor_x: Option<i32>, origin: u32) {
+    pub(super) fn press_bar_module(&mut self, id: ModuleId, anchor_x: Option<i32>, origin: u32) {
         match id {
             // The panel opens on the screen this bar is on, not on whichever one the compositor
             // reports as focused — those are the same monitor only by coincidence.
-            ModuleId::Notifications if self.dbus.is_some() => self.toggle_center(Some(origin)),
+            ModuleId::Notifications if self.dbus.is_some() => {
+                self.toggle_center(Some(origin), anchor_x)
+            }
             ModuleId::Notifications => {}
             // A tray press is sent back to the application that published the item. The
             // position is resolved against the list the frame was drawn from, so an item that

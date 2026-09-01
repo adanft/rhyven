@@ -172,6 +172,31 @@ const CENTER_ANCHOR: u32 = ANCHOR_TOP | ANCHOR_RIGHT;
 /// over whatever the user is actually looking at.
 const TOAST_ANCHOR: u32 = ANCHOR_TOP | ANCHOR_RIGHT;
 const CENTER_MARGIN: i32 = 24;
+
+/// Where the center's right edge sits, as a margin from the output's own.
+///
+/// The panel hangs under the module that opened it, the way the control centre's does — centred
+/// on it and clamped so the whole panel stays on the screen. Both are panels a bar module opens,
+/// and one of them snapping to a corner while the other follows its module was a difference
+/// nothing justified. It became visible when a lane could name `notifications` anywhere: the
+/// module could sit on the left and the panel still opened on the right.
+///
+/// The anchor is a bar coordinate, so the width it is measured against is the bar's own. Nothing
+/// opened by a press has one — the command asks for the center with no module behind it — and
+/// that keeps the corner.
+fn center_right_margin(anchor_x: Option<i32>, bar_width: i32) -> i32 {
+    let Some(anchor_x) = anchor_x else {
+        return CENTER_MARGIN;
+    };
+    // A bar too narrow to hold the panel and both margins has no room to clamp into; the corner
+    // is the one answer that is still on the screen.
+    let far = bar_width - CENTER_WIDTH as i32 - CENTER_MARGIN;
+    if far < CENTER_MARGIN {
+        return CENTER_MARGIN;
+    }
+    let centred = bar_width - anchor_x - CENTER_WIDTH as i32 / 2;
+    centred.clamp(CENTER_MARGIN, far)
+}
 /// How long a pairing question waits before it gives up on its own.
 ///
 /// BlueZ has a timeout of its own, and this is not it. This is the shell refusing to leave a
@@ -462,6 +487,8 @@ struct ResidentRuntime {
     /// None when nothing pressed it — the `wayface notifications` command has no origin to
     /// offer, and neither does a bar that has since gone.
     center_origin: Option<u32>,
+    /// Where on the bar the module that opened the center sits, and nothing when no module did.
+    center_anchor_x: Option<i32>,
     /// What each distinct body wraps onto, and how wide each distinct sender name draws.
     ///
     /// Keyed by the text rather than by the record it came from. A notification that replaces
@@ -1001,6 +1028,7 @@ impl ResidentRuntime {
             glib,
             notification_ipc: None,
             center_origin: None,
+            center_anchor_x: None,
             measured: MeasuredText::default(),
             notification_ipc_retry: ServiceRetry::default(),
             notification_service_retry: ServiceRetry::default(),
@@ -1438,7 +1466,7 @@ impl ResidentRuntime {
                 && let Some(NotificationIpcAction::OpenCenter) =
                     server.process_poll(&revents, Instant::now())
             {
-                self.toggle_center(None);
+                self.toggle_center(None, None);
             }
             self.note_phase(
                 "dbus",
@@ -2996,16 +3024,37 @@ impl ResidentRuntime {
     }
 
     /// A repeated center command closes the panel. Without seat input this is its only exit.
-    fn toggle_center(&mut self, origin: Option<u32>) {
+    /// The margin the center's own edge keeps from the output's, for the bar it belongs to.
+    ///
+    /// An owner rather than the arithmetic at the one Wayland call, so what a test can reach and
+    /// what a surface is configured with are one answer. The bar's width is read here rather than
+    /// carried from the press: the anchor outlives the frame it was taken on, and an output that
+    /// changed mode in between should place the panel by what is on the screen now.
+    pub(super) fn center_margin_from_the_far_edge(&self) -> i32 {
+        let bar_width = self
+            .bars
+            .bars()
+            .iter()
+            .find(|bar| Some(bar.output_global) == self.center_origin)
+            .map(|bar| bar.surface.width);
+        match bar_width {
+            Some(width) => center_right_margin(self.center_anchor_x, width),
+            None => CENTER_MARGIN,
+        }
+    }
+
+    fn toggle_center(&mut self, origin: Option<u32>, anchor_x: Option<i32>) {
         if self.dbus.is_none() {
             return;
         }
         if self.state.center_open() {
             self.state.close_center();
             self.center_origin = None;
+            self.center_anchor_x = None;
         } else {
-            // Recorded before the surface is resolved, which is the one moment it is read.
+            // Recorded before the surface is resolved, which is the one moment either is read.
             self.center_origin = origin;
+            self.center_anchor_x = anchor_x;
             // A reopened center always starts at the newest record.
             self.center_scroll_offset = 0.0;
             // Checked as it opens, which is the one moment somebody is about to read the list.
@@ -3937,7 +3986,13 @@ impl ResidentRuntime {
             }
             layer_set_size(self.center.layer, CENTER_WIDTH, CENTER_HEIGHT);
             layer_set_anchor(self.center.layer, CENTER_ANCHOR);
-            layer_set_margin(self.center.layer, CENTER_MARGIN, CENTER_MARGIN, 0, 0);
+            layer_set_margin(
+                self.center.layer,
+                CENTER_MARGIN,
+                self.center_margin_from_the_far_edge(),
+                0,
+                0,
+            );
             layer_set_exclusive_zone(self.center.layer, 0);
             layer_set_keyboard_interactivity(self.center.layer, self.center_keyboard_mode());
             surface_set_buffer_scale(self.center.surface, self.center.scale.buffer_scale());
@@ -6883,6 +6938,150 @@ unsafe extern "C" fn frame_done(data: *mut c_void, callback: *mut wl_callback, _
 
 #[cfg(test)]
 mod tests {
+    /// The center hangs under the module that opened it, the way the control centre's does.
+    ///
+    /// Both are panels a bar module opens. One snapping to a corner while the other followed its
+    /// module was a difference nothing justified, and it became wrong rather than merely odd when
+    /// a lane could name `notifications` anywhere: the module could sit on the left and the panel
+    /// still opened on the right.
+    #[test]
+    fn the_center_hangs_under_the_module_that_opened_it() {
+        let bar = 1920;
+        let panel = crate::notification::center::PANEL_WIDTH as i32;
+
+        // Centred on the module, which is the whole point.
+        let middle = super::center_right_margin(Some(bar / 2), bar);
+        assert_eq!(middle, bar - bar / 2 - panel / 2);
+        // A module further left puts the panel further left, by exactly as much.
+        let left = super::center_right_margin(Some(bar / 2 - 200), bar);
+        assert_eq!(
+            left - middle,
+            200,
+            "the panel follows its module one for one"
+        );
+
+        // Nothing opened by a press keeps the corner: the command asks for the center with no
+        // module behind it.
+        assert_eq!(super::center_right_margin(None, bar), super::CENTER_MARGIN);
+    }
+
+    /// Pressing the bell hands the center where the bell is.
+    ///
+    /// The anchor was already computed for every module press and this one arm threw it away —
+    /// the arithmetic above would have been correct and reached nothing. That is the half of a
+    /// change like this that no test of the placement can see.
+    #[test]
+    fn pressing_the_indicator_hands_the_center_where_it_was_pressed() {
+        let mut runtime = runtime_with_notification();
+        assert!(runtime.center_anchor_x.is_none(), "nothing has opened it");
+
+        runtime.press_bar_module(crate::bar::model::ModuleId::Notifications, Some(640), 7);
+        assert!(runtime.state.center_open(), "the bell opens the center");
+        assert_eq!(
+            runtime.center_anchor_x,
+            Some(640),
+            "and hands it the module's own place on the bar"
+        );
+
+        // Closing forgets it, so a center opened by the command next does not inherit a place
+        // from a press nobody remembers making.
+        runtime.press_bar_module(crate::bar::model::ModuleId::Notifications, Some(640), 7);
+        assert!(!runtime.state.center_open());
+        assert_eq!(runtime.center_anchor_x, None);
+
+        assert_notification_runtime_remains_alive(&mut runtime);
+    }
+
+    /// The surface's own margin is the placement, not a constant beside it.
+    ///
+    /// The arithmetic can be right and reach nothing. This holds the one method the Wayland call
+    /// asks, against a bar on the output the center was opened from — which is also where the
+    /// width comes from, because the anchor is a bar coordinate.
+    #[test]
+    fn the_margin_the_surface_keeps_is_the_placement_it_was_given() {
+        use crate::runtime::bar::Bar;
+        use crate::runtime::layer_surface::LayerSurface;
+
+        let mut runtime = runtime_with_notification();
+        runtime.bars.push(Bar {
+            output_global: 7,
+            surface: LayerSurface {
+                width: 1920,
+                ..LayerSurface::default()
+            },
+        });
+
+        // No bar on the center's own output: nothing to measure against, so the corner.
+        runtime.center_origin = Some(9);
+        runtime.center_anchor_x = Some(400);
+        assert_eq!(
+            runtime.center_margin_from_the_far_edge(),
+            CENTER_MARGIN,
+            "a bar that is not there places nothing"
+        );
+
+        // And on the output that has one, the placement the anchor asks for.
+        runtime.center_origin = Some(7);
+        assert_eq!(
+            runtime.center_margin_from_the_far_edge(),
+            center_right_margin(Some(400), 1920)
+        );
+        assert_ne!(
+            runtime.center_margin_from_the_far_edge(),
+            CENTER_MARGIN,
+            "a module four hundred in does not put the panel in the corner"
+        );
+
+        assert_notification_runtime_remains_alive(&mut runtime);
+    }
+
+    /// The panel is clamped to the screen it opens on.
+    ///
+    /// A module at either end would otherwise hang half the panel off the output, which is the
+    /// same clamp the control centre keeps and for the same reason.
+    #[test]
+    fn the_center_is_clamped_to_the_screen_it_opens_on() {
+        let bar = 1920;
+        let panel = crate::notification::center::PANEL_WIDTH as i32;
+        let (near, far) = (super::CENTER_MARGIN, bar - panel - super::CENTER_MARGIN);
+
+        for anchor in [-500, 0, 20, bar / 2, bar - 20, bar, bar + 500] {
+            let margin = super::center_right_margin(Some(anchor), bar);
+            assert!(
+                (near..=far).contains(&margin),
+                "an anchor at {anchor} put the panel at {margin}, off the screen"
+            );
+        }
+        assert_eq!(
+            super::center_right_margin(Some(bar), bar),
+            near,
+            "hard right"
+        );
+        assert_eq!(super::center_right_margin(Some(0), bar), far, "hard left");
+    }
+
+    /// A bar too narrow to hold the panel and both margins keeps the corner.
+    ///
+    /// There is no room to clamp into there — the near bound is past the far one — and a clamp
+    /// with its bounds crossed is a panic, not a placement.
+    #[test]
+    fn a_bar_too_narrow_to_clamp_into_keeps_the_corner() {
+        let panel = crate::notification::center::PANEL_WIDTH as i32;
+        for bar in [
+            0,
+            1,
+            panel,
+            panel + super::CENTER_MARGIN,
+            panel + super::CENTER_MARGIN * 2,
+        ] {
+            assert_eq!(
+                super::center_right_margin(Some(bar / 2), bar),
+                super::CENTER_MARGIN,
+                "a bar of {bar} has nowhere to put a panel of {panel}"
+            );
+        }
+    }
+
     use super::*;
     use crate::notification::toast_stack::surface_height;
     use crate::platform::icon::IconPixels;
@@ -11393,7 +11592,7 @@ mod tests {
     #[test]
     fn keys_are_ignored_while_xkb_is_unavailable() {
         let mut runtime = runtime_with_notification();
-        runtime.toggle_center(None);
+        runtime.toggle_center(None, None);
         assert!(runtime.xkb.is_none());
 
         runtime.press_center_key(1);
@@ -11437,12 +11636,12 @@ mod tests {
         let mut runtime = runtime_with_notification();
         assert!(runtime.focus_grab_manager.is_null());
 
-        runtime.toggle_center(None);
+        runtime.toggle_center(None, None);
         assert!(runtime.state.center_open());
         // No manager means no grab, and the indicator keeps toggling rather than becoming inert.
         assert!(runtime.focus_grab.is_null());
 
-        runtime.toggle_center(None);
+        runtime.toggle_center(None, None);
         assert!(!runtime.state.center_open());
         assert_notification_runtime_remains_alive(&mut runtime);
     }
@@ -11453,12 +11652,12 @@ mod tests {
         assert!(!runtime.state.center_open());
         assert!(runtime.state.history()[0].unread);
 
-        runtime.toggle_center(None);
+        runtime.toggle_center(None, None);
 
         assert!(runtime.state.center_open());
         assert!(runtime.state.history().iter().all(|entry| !entry.unread));
 
-        runtime.toggle_center(None);
+        runtime.toggle_center(None, None);
 
         assert!(!runtime.state.center_open());
         assert_center_torn_down(&runtime);
@@ -11988,7 +12187,7 @@ mod tests {
         runtime.toast_hover = Some((0, CardZone::WholeCard));
         runtime.toast_expiry_pause = Some(paused);
 
-        runtime.toggle_center(None);
+        runtime.toggle_center(None, None);
 
         assert!(runtime.state.center_open());
         assert!(runtime.toast_hover.is_none());
